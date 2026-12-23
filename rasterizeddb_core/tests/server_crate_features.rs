@@ -5,7 +5,7 @@
 
 /// Features of the engine's defaults the enterprise server leaves out on
 /// purpose, each with its reason.
-const LEFT_OUT: &[(&str, &str)] = &[("js_functions", "a preview; running users' JavaScript on shared servers is not decided")];
+const LEFT_OUT: &[(&str, &str)] = &[];
 
 fn default_features(manifest: &str) -> Vec<String> {
     let line = manifest.lines().find(|l| l.starts_with("default = [")).expect("a `default = [` line");

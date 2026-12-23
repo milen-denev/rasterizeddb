@@ -18,6 +18,9 @@ KillSignal=SIGTERM
 TimeoutStopSec=120
 Restart=on-failure
 RestartSec=5
+# JavaScript functions run in worker processes, which the kernel ends first
+# when memory is short: that ends one statement and not the service.
+OOMPolicy=continue
 LimitNOFILE=1048576
 
 NoNewPrivileges=yes

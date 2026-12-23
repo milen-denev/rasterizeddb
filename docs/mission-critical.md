@@ -93,6 +93,7 @@ writes.
 | backup verification | `rdb_backup_verify_last_ok` = 0, `_last_timestamp_seconds` old | any failure, or none in 2 intervals |
 | disk under the write floor | `/readyz` 503, `rdb_write_floor_low` = 1, `rdb_write_floor_free_bytes`, client `53100` | at once: free space or grow the disk; writes resume within a second |
 | statements ended for memory | `rdb_memory_guard_cancels_total`, `rdb_memory_resident_bytes` near `rdb_memory_limit_bytes`, client `53200` | any: find the statement in the log and narrow it |
+| JavaScript workers ended | `rdb_js_workers_ended_total{why="crash"}`, client `38000` | any crash: the server log names the function and the database |
 | checkpoints failing | `rdb_wal_checkpoints_failed_total` | sustained growth (the log is not shrinking) |
 | a panic | server log `panic at …` | any: report it with the backtrace |
 | a disk failing slowly | `rdb_wal_syncs_slow_total` growing, `rdb_wal_sync_max_seconds` in seconds, `rdb_wal_sync_seconds_total / rdb_wal_syncs_total` (mean fsync) rising | check the device (smartctl, kernel log) and plan its replacement |

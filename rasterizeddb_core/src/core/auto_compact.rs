@@ -344,6 +344,10 @@ enum Outcome {
     Failed(String),
 }
 
+/// Whose the server's own statements are, for the JavaScript they may run
+/// (`core::js`): a name no role can have.
+const NO_ROLE: &str = "";
+
 /// `VACUUM FULL "<name>"`, as a statement, bounded by [`LOCK_WAIT_MS`].
 async fn compact(database: &rclite::Arc<Database>, name: &str) -> Outcome {
     let sql = format!("VACUUM FULL \"{}\"", name.replace('"', "\"\""));
@@ -351,6 +355,7 @@ async fn compact(database: &rclite::Arc<Database>, name: &str) -> Outcome {
         return Outcome::Failed(format!("could not read {sql}"));
     };
     let cancel = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None).with_lock_timeout(LOCK_WAIT_MS));
+    crate::core::js::begin_statement(&cancel, database.id, NO_ROLE);
     let budget = Duration::from_millis(crate::auto_compact_checkpoint_wait_ms());
     let response = CHECKPOINT_BUDGET
         .scope(
@@ -377,6 +382,7 @@ async fn compact(database: &rclite::Arc<Database>, name: &str) -> Outcome {
 /// `Done` with nothing to do.
 async fn compact_part(database: &rclite::Arc<Database>, name: &str, pid: u32) -> Outcome {
     let cancel = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None).with_lock_timeout(LOCK_WAIT_MS));
+    crate::core::js::begin_statement(&cancel, database.id, NO_ROLE);
     let budget = Duration::from_millis(crate::auto_compact_checkpoint_wait_ms());
     let result = CHECKPOINT_BUDGET
         .scope(

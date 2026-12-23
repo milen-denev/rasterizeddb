@@ -119,7 +119,9 @@ where
                     crate::core::js::check(&routine.name, &routine.arg_names, &routine.body)
                 };
                 if let Err(e) = checked {
-                    return fail_statement(state, stream, "42601", &e).await.map(|()| None);
+                    // A full pool or a stopped statement is no syntax error.
+                    let code = if e.contains(": SyntaxError") { "42601" } else { sqlstate_for(&e) };
+                    return fail_statement(state, stream, code, &e).await.map(|()| None);
                 }
                 crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
             }

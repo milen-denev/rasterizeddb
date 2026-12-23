@@ -32,7 +32,9 @@
 //!
 //! Before ending any statement it drops what the server holds only to be
 //! faster (the query cache) and hands the pages back: that costs cache
-//! misses, not a client's statement. Over the limit with no statement
+//! misses, not a client's statement. The worker processes of JavaScript
+//! functions (`core::js`) count as the server's memory, and those that answer
+//! nothing are ended at the same point. Over the limit with no statement
 //! running, it is the only thing the guard can do; on a 2 GB shard the
 //! server sat at its limit at rest and the kernel's killer ended it while
 //! the guard had nothing to end.
@@ -84,7 +86,7 @@ pub fn start(limit: u64) {
     if limit == 0 {
         return;
     }
-    if own_bytes().is_none() {
+    if held_bytes().is_none() {
         log::warn!("--memory-limit: this server's resident memory cannot be read on this system, so the memory guard does not run");
         return;
     }
@@ -101,17 +103,30 @@ pub fn start(limit: u64) {
         let mut trim_after = Instant::now();
         loop {
             std::thread::sleep(SAMPLE);
-            let Some(mut rss) = own_bytes() else { continue };
+            let Some(mut rss) = held_bytes() else { continue };
             if rss > limit / 2 && Instant::now() >= trim_after {
                 crate::release_freed_memory();
-                let after = own_bytes().unwrap_or(rss);
+                let after = held_bytes().unwrap_or(rss);
                 let freed = rss.saturating_sub(after);
                 trim_after = Instant::now() + if freed >= TRIM_WORTH { TRIM_EVERY } else { TRIM_IDLE };
                 rss = after;
             }
             if rss > limit && DROP_CACHES.load(Ordering::Relaxed) {
+                let idle = crate::core::js::drop_idle();
+                if idle > 0 {
+                    let after = held_bytes().unwrap_or(rss);
+                    log::warn!(
+                        "resident memory {} is over the limit {} (--memory-limit): ended {idle} idle JavaScript worker processes; now {}",
+                        human(rss),
+                        human(limit),
+                        human(after)
+                    );
+                    rss = after;
+                }
+            }
+            if rss > limit && DROP_CACHES.load(Ordering::Relaxed) {
                 let cached = crate::cache::query_cache::cached_bytes();
-                if let Some(after) = shed(rss, cached, crate::cache::query_cache::clear, own_bytes) {
+                if let Some(after) = shed(rss, cached, crate::cache::query_cache::clear, held_bytes) {
                     log::warn!(
                         "resident memory {} is over the limit {} (--memory-limit): dropped the query cache ({}); now {}",
                         human(rss),
@@ -140,7 +155,7 @@ pub fn start(limit: u64) {
                     // What the ended statements freed, handed back before
                     // the size is judged again.
                     crate::release_freed_memory();
-                    match own_bytes() {
+                    match held_bytes() {
                         Some(rss) if rss <= limit => {
                             RSS.store(rss, Ordering::Relaxed);
                             acted = None;
@@ -291,10 +306,16 @@ pub(crate) fn limit() -> u64 {
     LIMIT.load(Ordering::Relaxed)
 }
 
+/// What the server holds: this process ([`own_bytes`]) and the worker
+/// processes of JavaScript functions, which came to be for its statements.
+pub(crate) fn held_bytes() -> Option<u64> {
+    own_bytes().map(|own| own.saturating_add(crate::core::js::resident_bytes()))
+}
+
 /// What the process holds of its own: the resident size without the pages of
 /// files, which the system takes back by itself.
 #[cfg(target_os = "linux")]
-pub(crate) fn own_bytes() -> Option<u64> {
+fn own_bytes() -> Option<u64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let mut fields = statm.split_whitespace().skip(1).map(|f| f.parse::<u64>());
     let (resident, shared) = (fields.next()?.ok()?, fields.next()?.ok()?);
@@ -304,7 +325,7 @@ pub(crate) fn own_bytes() -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn own_bytes() -> Option<u64> {
+fn own_bytes() -> Option<u64> {
     resident_bytes()
 }
 

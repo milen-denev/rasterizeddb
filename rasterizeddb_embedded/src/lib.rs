@@ -182,6 +182,19 @@ pub use rasterizeddb_client::{Client, Login, Options};
 /// may need changes on any upgrade.
 #[doc(hidden)]
 pub use rasterizeddb_core as engine;
+/// For an application that uses functions written in JavaScript: call it
+/// first in `main`, before any thread is started. They run in worker
+/// processes, which are the application's own executable started again; this
+/// is where such a process turns into a worker, and it then never returns.
+/// Without the call JavaScript functions are refused.
+///
+/// ```no_run
+/// fn main() {
+///     rasterizeddb_embedded::js_worker();
+///     // the application
+/// }
+/// ```
+pub use rasterizeddb_core::core::js::run_if_asked as js_worker;
 /// Where indexes keep their entries; see [`Builder::index_residency`].
 pub use rasterizeddb_core::core::index::paged::Residency as IndexResidency;
 /// What an open does with the indexes; see [`Builder::index_storage`].

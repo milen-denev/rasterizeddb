@@ -690,6 +690,8 @@ impl super::raft_group::Snapshots for NodeSnapshots {
 /// exits for its supervisor to start again.
 pub fn restart() -> ! {
     log::warn!("restarting to install a raft snapshot");
+    // Waited for here: the next image would not know them as its children.
+    crate::core::js::stop();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

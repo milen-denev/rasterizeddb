@@ -202,7 +202,7 @@ async fn wait(
         }
         // Made before the look, so one that finishes in between is not missed.
         let next = freed().notified();
-        let Some(held) = crate::core::memory_guard::own_bytes() else { return Ok(Room { bytes: 0 }) };
+        let Some(held) = crate::core::memory_guard::held_bytes() else { return Ok(Room { bytes: 0 }) };
         let alone = {
             let mut l = ledger();
             if l.take(need, held, limit) {

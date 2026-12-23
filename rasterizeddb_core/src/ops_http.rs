@@ -327,6 +327,22 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         family(&mut out, "rdb_memory_guard_cancels_total", "counter", "statements the memory guard ended");
         let _ = writeln!(out, "rdb_memory_guard_cancels_total {ended}");
     }
+    if crate::core::js::built() {
+        let js = crate::core::js::worker_stats();
+        family(&mut out, "rdb_js_workers", "gauge", "worker processes of JavaScript functions there are now");
+        let _ = writeln!(out, "rdb_js_workers {}", js.workers);
+        family(&mut out, "rdb_js_calls_total", "counter", "calls of JavaScript functions");
+        let _ = writeln!(out, "rdb_js_calls_total {}", crate::core::js::CALLS.load(std::sync::atomic::Ordering::Relaxed));
+        family(&mut out, "rdb_js_workers_ended_total", "counter", "JavaScript worker processes ended during a call, by why");
+        for (why, ended) in [
+            ("time", js.ended_time),
+            ("statement", js.ended_statement),
+            ("memory", js.ended_memory),
+            ("crash", js.ended_crash),
+        ] {
+            let _ = writeln!(out, "rdb_js_workers_ended_total{{why=\"{why}\"}} {ended}");
+        }
+    }
     if let Some((floor, free, refused)) = crate::core::write_floor::stats() {
         family(&mut out, "rdb_write_floor_bytes", "gauge", "--write-min-free: writes stop below this much free space");
         let _ = writeln!(out, "rdb_write_floor_bytes {floor}");

@@ -37,6 +37,22 @@ async fn refused(pool: &sqlx::PgPool, sql: &str) -> (String, String) {
     (db.code().map(|c| c.to_string()).unwrap_or_default(), db.message().to_string())
 }
 
+/// This test binary as a worker: what the server inside it starts, as there
+/// is no server executable here.
+#[test]
+fn js_worker_process() {
+    rasterizeddb_core::core::js::worker_of_a_test();
+}
+
+/// Turns JavaScript on, its workers this binary ([`js_worker_process`]).
+async fn enable_javascript(pool: &sqlx::PgPool) {
+    rasterizeddb_core::core::js::use_program(
+        std::env::current_exe().expect("this test binary"),
+        ["js_worker_process", "--exact", "--nocapture", "--test-threads=1"].map(Into::into).to_vec(),
+    );
+    run(pool, "SET CONFIG js.enabled = on").await;
+}
+
 /// `js.enabled` is the process's: the tests that set it take turns.
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -88,7 +104,7 @@ async fn a_replaced_function_is_the_one_a_table_calls() {
         let path = root.to_string_lossy().to_string();
         let server = TestServer::start_file_backed(&path).await.expect("server");
         let pool = server.connect_sqlx().await.expect("connect");
-        run(&pool, "SET CONFIG js.enabled = on").await;
+        enable_javascript(&pool).await;
         run(&pool, &functions(language, 1)).await;
         run(&pool, TABLE).await;
         run(&pool, "INSERT INTO s (id, b) VALUES (1, 50)").await;
@@ -112,7 +128,7 @@ async fn a_replaced_function_is_the_one_a_table_calls() {
         drop(server);
         let server = TestServer::start_file_backed(&path).await.expect("server again");
         let pool = server.connect_sqlx().await.expect("connect again");
-        run(&pool, "SET CONFIG js.enabled = on").await;
+        enable_javascript(&pool).await;
         run(&pool, "INSERT INTO s (id, b) VALUES (3, 250)").await;
         assert_eq!(rows(&pool, "SELECT d::text, g::text FROM s WHERE id = 3").await, ["30|1500"], "{language}");
         run(&pool, "UPDATE s SET b = 1 WHERE id = 3").await;
@@ -153,7 +169,7 @@ async fn a_default_that_fails_fails_the_statement() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let server = TestServer::start().await.expect("server");
     let pool = server.connect_sqlx().await.expect("connect");
-    run(&pool, "SET CONFIG js.enabled = on").await;
+    enable_javascript(&pool).await;
     run(
         &pool,
         "CREATE FUNCTION boom() RETURNS int LANGUAGE javascript AS 'throw new Error(\"no value\")'; \
@@ -209,7 +225,7 @@ async fn a_generated_column_that_fails_is_not_added() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let server = TestServer::start().await.expect("server");
     let pool = server.connect_sqlx().await.expect("connect");
-    run(&pool, "SET CONFIG js.enabled = on").await;
+    enable_javascript(&pool).await;
     run(
         &pool,
         "CREATE FUNCTION picky(x int) RETURNS int LANGUAGE javascript IMMUTABLE AS \
@@ -266,7 +282,7 @@ async fn the_internal_call_is_not_a_clients_to_write() {
     let _turn = ONE_AT_A_TIME.lock().await;
     let server = TestServer::start().await.expect("server");
     let pool = server.connect_sqlx().await.expect("connect");
-    run(&pool, "SET CONFIG js.enabled = on").await;
+    enable_javascript(&pool).await;
     run(&pool, "CREATE FUNCTION dbl(x int) RETURNS int LANGUAGE javascript AS 'return x * 2'").await;
     assert_eq!(rows(&pool, "SELECT dbl(2)::text").await, ["4"]);
     // The source of `dbl`, as the rewrite writes it: its name, its

@@ -24,6 +24,22 @@ async fn error(c: &tokio_postgres::Client, sql: &str) -> (String, String) {
     (db.code().code().to_string(), db.message().to_string())
 }
 
+/// This test binary as a worker: what the server inside it starts, as there
+/// is no server executable here.
+#[test]
+fn js_worker_process() {
+    rasterizeddb_core::core::js::worker_of_a_test();
+}
+
+/// A server whose JavaScript workers are this binary ([`js_worker_process`]).
+async fn started() -> TestServer {
+    rasterizeddb_core::core::js::use_program(
+        std::env::current_exe().expect("this test binary"),
+        ["js_worker_process", "--exact", "--nocapture", "--test-threads=1"].map(Into::into).to_vec(),
+    );
+    TestServer::start().await.expect("server")
+}
+
 async fn client(server: &TestServer) -> tokio_postgres::Client {
     let (c, conn) = tokio_postgres::connect(&server.url(), tokio_postgres::NoTls).await.expect("connect");
     tokio::spawn(conn);
@@ -36,7 +52,7 @@ static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 #[tokio::test(flavor = "multi_thread")]
 async fn javascript_functions_run_over_rows() {
     let _turn = ONE_AT_A_TIME.lock().await;
-    let server = TestServer::start().await.expect("server");
+    let server = started().await;
     let c = client(&server).await;
 
     // A preview: off until asked for.
@@ -498,7 +514,7 @@ $$;
 #[tokio::test(flavor = "multi_thread")]
 async fn the_article_examples_answer_as_printed() {
     let _turn = ONE_AT_A_TIME.lock().await;
-    let server = TestServer::start().await.expect("server");
+    let server = started().await;
     let c = client(&server).await;
     c.batch_execute("SET CONFIG js.enabled = on").await.expect("enable");
     c.batch_execute(ARTICLE_SETUP).await.unwrap_or_else(|e| panic!("setup: {:?}", e.as_db_error().map(|d| d.message().to_string())));
@@ -588,7 +604,7 @@ async fn the_article_examples_answer_as_printed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_javascript_trigger_changes_what_it_names() {
     let _turn = ONE_AT_A_TIME.lock().await;
-    let server = TestServer::start().await.expect("server");
+    let server = started().await;
     let c = client(&server).await;
     c.batch_execute("SET CONFIG js.enabled = on").await.expect("enable");
     c.batch_execute(
@@ -622,4 +638,74 @@ async fn a_javascript_trigger_changes_what_it_names() {
     assert_eq!(code, "42804", "{message}");
     let (code, message) = error(&c, "INSERT INTO d (say) VALUES ('maybe')").await;
     assert_eq!(code, "22P02", "{message}");
+}
+
+/// What JavaScript cannot hold, and what a type reads otherwise, crosses
+/// whole; and a worker's end is one statement's error.
+#[tokio::test(flavor = "multi_thread")]
+async fn values_cross_whole_and_a_crash_is_one_statement() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = started().await;
+    let c = client(&server).await;
+    c.batch_execute("SET CONFIG js.enabled = on").await.expect("enable");
+    c.batch_execute(
+        "CREATE FUNCTION show_time(a time) RETURNS text LANGUAGE javascript AS 'return a'; \
+         CREATE FUNCTION show_inet(a inet) RETURNS text LANGUAGE javascript AS 'return a'; \
+         CREATE FUNCTION millis(a timestamptz) RETURNS double precision LANGUAGE javascript AS 'return new Date(a).getTime()'; \
+         CREATE FUNCTION p70() RETURNS double precision LANGUAGE javascript AS 'return 2n ** 70n'; \
+         CREATE FUNCTION ints() RETURNS int[] LANGUAGE javascript AS 'return [1, null, 3]'; \
+         CREATE FUNCTION none() RETURNS int[] LANGUAGE javascript AS 'return []'; \
+         CREATE FUNCTION bytes() RETURNS bytea LANGUAGE javascript AS 'return new Uint8Array([1, 2, 255])'; \
+         CREATE FUNCTION floats() RETURNS SETOF double precision LANGUAGE javascript AS 'return [NaN, Infinity, 1]'; \
+         CREATE FUNCTION bigs() RETURNS SETOF bigint LANGUAGE javascript AS 'return [2 ** 60, 9007199254740993n]'; \
+         CREATE FUNCTION cols() RETURNS TABLE(orderid int, doc jsonb) LANGUAGE javascript AS 'return [{orderId: 3, doc: null}]'; \
+         CREATE FUNCTION nul() RETURNS text LANGUAGE javascript AS $$ return 'a\\u0000b' $$; \
+         CREATE FUNCTION spaced(\"my arg\" text) RETURNS text LANGUAGE javascript AS 'return $1'; \
+         CREATE FUNCTION forever() RETURNS int LANGUAGE javascript AS 'return new Array(4294967295).indexOf(1)'",
+    )
+    .await
+    .expect("functions");
+    for (sql, expected) in [
+        ("SELECT show_time('12:34:56'), show_inet('10.0.0.1/8')", &["12:34:56|10.0.0.1/8"][..]),
+        ("SELECT millis('2024-02-29 10:34:56+00') = 1709202896000", &["t"]),
+        ("SELECT p70() = 1180591620717411303424", &["t"]),
+        ("SELECT ints(), none(), bytes()", &["{1,NULL,3}|{}|\\x0102ff"]),
+        ("SELECT * FROM floats()", &["NaN", "Infinity", "1"]),
+        ("SELECT * FROM bigs()", &["1152921504606846976", "9007199254740993"]),
+        ("SELECT orderid, doc IS NULL FROM cols()", &["3|t"]),
+        ("SELECT spaced('x')", &["x"]),
+    ] {
+        assert_eq!(rows(&c, sql).await, expected, "{sql}");
+    }
+    let (code, message) = error(&c, "SELECT nul()").await;
+    assert_eq!(code, "38000", "{message}");
+
+    // A trigger's row: a column the body never touched keeps its own value,
+    // digits JavaScript has no number for included.
+    c.batch_execute(
+        "CREATE TABLE kept (id INT PRIMARY KEY, at TIMESTAMP, n NUMERIC(30,10), v TEXT, big BIGINT); \
+         CREATE FUNCTION touch() RETURNS trigger LANGUAGE javascript AS 'NEW.v = NEW.v + \"!\"; NEW.big = 2 ** 60; return NEW'; \
+         CREATE TRIGGER kept_touch BEFORE INSERT ON kept FOR EACH ROW EXECUTE FUNCTION touch(); \
+         INSERT INTO kept VALUES (1, '2024-01-01 00:00:00.123456', 12345678901234567890.0123456789, 'a', 1)",
+    )
+    .await
+    .expect("trigger");
+    assert_eq!(
+        rows(&c, "SELECT at, n, v, big FROM kept").await,
+        ["2024-01-01 00:00:00.123456|12345678901234567890.0123456789|a!|1152921504606846976"]
+    );
+
+    // Native code that asks nobody is ended, on time and with its statement.
+    c.batch_execute("SET CONFIG js.timeout_ms = 200").await.expect("timeout");
+    let started = std::time::Instant::now();
+    let (code, message) = error(&c, "SELECT forever()").await;
+    assert_eq!(code, "38000", "{message}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    assert_eq!(rows(&c, "SELECT spaced('after')").await, ["after"]);
+    c.batch_execute("SET CONFIG js.timeout_ms = 0; SET statement_timeout = 200").await.expect("timeouts");
+    let started = std::time::Instant::now();
+    let (code, message) = error(&c, "SELECT forever()").await;
+    assert_eq!(code, "57014", "{message}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    c.batch_execute("SET statement_timeout = 0; SET CONFIG js.timeout_ms = 5000").await.expect("timeouts back");
 }

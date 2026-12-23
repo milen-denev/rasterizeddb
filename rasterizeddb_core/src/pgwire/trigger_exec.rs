@@ -1748,7 +1748,7 @@ fn fire_javascript(
         level: if trigger.row_level { "ROW" } else { "STATEMENT" },
         args: &trigger.args,
     };
-    let returned = crate::core::js::call_trigger(&call).map_err(|message| ("38000".to_string(), message))?;
+    let returned = crate::core::js::call_trigger(&call).map_err(failure)?;
     if !(trigger.timing == Timing::Before && trigger.row_level) {
         return Ok(new.or(old));
     }

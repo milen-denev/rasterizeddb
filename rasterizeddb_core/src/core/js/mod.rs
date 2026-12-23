@@ -1,4 +1,4 @@
-//! PREVIEW: scalar functions written in JavaScript.
+//! PREVIEW: functions written in JavaScript.
 //!
 //! `CREATE FUNCTION f(a int, b text) RETURNS text LANGUAGE javascript AS $$
 //! return b.repeat(a) $$` stores the body as any routine's is
@@ -18,27 +18,37 @@
 //!
 //! # Running
 //!
-//! QuickJS-ng (the `rquickjs` crate), an interpreter: about a fifth of a
-//! megabyte for a runtime and no warm-up, where a JIT engine costs megabytes
-//! an isolate and pays off only on long loops. Each thread that evaluates a
-//! call keeps one runtime, made on its first call ([`THREAD`]); a server
-//! that calls no JavaScript function allocates nothing.
+//! QuickJS-ng (the `rquickjs` crate), an interpreter in C, and never in the
+//! server's own process: a fault in it would be the end of every session, or
+//! hand the data directory to whoever wrote the function. It runs in worker
+//! processes, this executable started again with one hidden argument
+//! ([`run_if_asked`]).
 //!
-//! Each function has its own context in that runtime, so one function cannot
-//! change the built-ins another sees (`Array.prototype.map`, `JSON`), and
-//! its compiled form is kept there: a call binds the arguments and runs it.
-//! A context is found by the hex text, compared with the last one used first.
+//! | Module | What |
+//! |---|---|
+//! | `wire` | what server and worker say to each other |
+//! | `values` | SQL values as arguments, answers as SQL values (server) |
+//! | `pool` | starts, lends and stops workers (server) |
+//! | `worker` | the worker's `main`, and how it gives up its rights |
+//! | `engine` | the interpreter (worker) |
+//!
+//! A worker serves one database and role and has a new runtime for every
+//! statement, so what a function leaves in its globals is seen by the later
+//! calls of its statement at most. In a runtime each function has a context
+//! of its own: one cannot change the built-ins another sees.
 //!
 //! # Limits
 //!
-//! - `js.memory_limit_mb`: what one thread's runtime may hold.
-//! - `js.timeout_ms`: how long one call may run; the statement's own cancel
-//!   signal (`statement_timeout`, a `CancelRequest`) stops it too.
+//! - `js.memory_limit_mb`: what a worker's runtime may hold; its process,
+//!   three times that and 32 MB.
+//! - `js.timeout_ms`: how long one call may run. The interpreter stops an
+//!   ordinary loop by itself; one inside native code ends with its process a
+//!   quarter of a second later. The statement's own cancel signal
+//!   (`statement_timeout`, a `CancelRequest`) stops it too.
+//! - `js.workers`: how many processes there are at most.
 //! - No file, socket, timer or module: a function computes over its
 //!   arguments and nothing else. An `async` function's promise is run to
 //!   its end by its own microtasks.
-//!
-//! A runtime that hit a limit is dropped and made again by the next call.
 //!
 //! # Values
 //!
@@ -54,13 +64,27 @@
 //!
 //! A result is read as the function's return type: a boolean, an integer
 //! (a number with a fraction is refused, not rounded), a float, JSON
-//! (`JSON.stringify`), or text that the return type then reads. `undefined`
-//! and `null` are NULL.
+//! (`JSON.stringify`), an array, bytes, or text that the return type then
+//! reads. `undefined` and `null` are NULL.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[cfg(feature = "js_functions")]
+mod engine;
+#[cfg(feature = "js_functions")]
+mod pool;
+#[cfg(feature = "js_functions")]
+mod values;
+#[cfg(feature = "js_functions")]
+mod wire;
+#[cfg(feature = "js_functions")]
+mod worker;
+
 /// The internal function a call of a JavaScript function is rewritten to.
 pub const CALL_FUNCTION: &str = "__rdb_js";
+
+/// The argument that makes this executable a worker ([`run_if_asked`]).
+pub const WORKER_ARGUMENT: &str = "__js-worker";
 
 /// What `CREATE FUNCTION` tells its client while this is a preview.
 pub const PREVIEW_NOTICE: &str =
@@ -69,9 +93,9 @@ pub const PREVIEW_NOTICE: &str =
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static MEMORY_LIMIT_MB: AtomicU64 = AtomicU64::new(16);
 static TIMEOUT_MS: AtomicU64 = AtomicU64::new(5_000);
-/// Calls made and the runtimes alive, for `SHOW`.
+static WORKERS: AtomicU64 = AtomicU64::new(0);
+/// Calls made, for the metrics.
 pub static CALLS: AtomicU64 = AtomicU64::new(0);
-pub static RUNTIMES: AtomicU64 = AtomicU64::new(0);
 
 /// The sources this server may run, by SHA-256 of their hex: those of the
 /// functions in a catalogue, noted as a call of one is written
@@ -88,6 +112,17 @@ pub fn register(source: &str) {
     }
 }
 
+/// [`register`] for a routine read from the catalogue: also under the
+/// parameter names 1.2.9 gave a quoted name with a space, which a call kept
+/// in a view's text since then carries.
+pub fn register_routine(name: &str, arg_names: &[String], body: &str) {
+    let source = encode_source(name, arg_names, body);
+    register(&source);
+    if arg_names.iter().any(|n| crate::core::sql_scan::shown_spaces(n) != n.as_str()) {
+        register(&hex_source(name, &parameter_list(arg_names, false), body));
+    }
+}
+
 #[cfg(feature = "js_functions")]
 fn registered(source: &[u8]) -> bool {
     REGISTERED.contains(&crate::core::fips::sha256(source))
@@ -97,6 +132,105 @@ fn registered(source: &[u8]) -> bool {
 pub const fn built() -> bool {
     cfg!(feature = "js_functions")
 }
+
+// --- The worker processes, for the rest of the server ----------------------
+
+/// First in `main`, before anything else. Started as a worker
+/// ([`WORKER_ARGUMENT`]) the process becomes one, and this never returns.
+/// Otherwise it notes that this executable can be a worker, which a call of
+/// a JavaScript function then starts, and returns at once.
+pub fn run_if_asked() {
+    #[cfg(feature = "js_functions")]
+    {
+        if std::env::args_os().nth(1).is_some_and(|a| a == WORKER_ARGUMENT) {
+            worker::serve();
+        }
+        pool::arm();
+    }
+}
+
+/// Names the program that is a worker when started with `args`, for a test
+/// whose own executable is not the server's.
+#[doc(hidden)]
+pub fn use_program(program: std::path::PathBuf, args: Vec<std::ffi::OsString>) {
+    #[cfg(feature = "js_functions")]
+    pool::use_program(program, args);
+    #[cfg(not(feature = "js_functions"))]
+    let _ = (program, args);
+}
+
+/// Makes this process a worker if a pool started it, and returns otherwise:
+/// the body of the `#[test]` that a test binary's workers run.
+#[doc(hidden)]
+pub fn worker_of_a_test() {
+    #[cfg(feature = "js_functions")]
+    if std::env::var_os("RDB_JS_WORKER").is_some() {
+        worker::serve();
+    }
+}
+
+/// Tells whose a statement is before it runs: its database and the role it
+/// acts as, which decide the worker its JavaScript runs in. Nothing while
+/// `js.enabled` is off.
+pub fn begin_statement(signal: &std::sync::Arc<crate::core::cancel::StatementCancel>, database: u64, role: &str) {
+    #[cfg(feature = "js_functions")]
+    if enabled() {
+        pool::begin_statement(signal, database, role);
+    }
+    #[cfg(not(feature = "js_functions"))]
+    let _ = (signal, database, role);
+}
+
+/// Ends every worker: the server is about to. A later call starts one again.
+pub fn stop() {
+    #[cfg(feature = "js_functions")]
+    pool::stop();
+}
+
+/// Ends the workers that answer nothing now; how many there were. For the
+/// memory guard, before it ends a statement.
+pub fn drop_idle() -> usize {
+    #[cfg(feature = "js_functions")]
+    return pool::drop_idle();
+    #[cfg(not(feature = "js_functions"))]
+    0
+}
+
+/// What the workers hold in memory of their own, as last looked at.
+pub fn resident_bytes() -> u64 {
+    #[cfg(feature = "js_functions")]
+    return pool::resident_bytes();
+    #[cfg(not(feature = "js_functions"))]
+    0
+}
+
+/// The workers there are, and how many were ended for what.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkerStats {
+    pub workers: u64,
+    pub ended_time: u64,
+    pub ended_statement: u64,
+    pub ended_memory: u64,
+    pub ended_crash: u64,
+}
+
+pub fn worker_stats() -> WorkerStats {
+    #[cfg(feature = "js_functions")]
+    return pool::stats();
+    #[cfg(not(feature = "js_functions"))]
+    WorkerStats::default()
+}
+
+/// The workers' process ids, for tests.
+#[doc(hidden)]
+pub fn worker_pids() -> Vec<u32> {
+    #[cfg(feature = "js_functions")]
+    return pool::pids();
+    #[cfg(not(feature = "js_functions"))]
+    Vec::new()
+}
+
+// --- Settings ---------------------------------------------------------------
 
 /// `js.enabled`: off (the default while this is a preview), a JavaScript
 /// function can be neither created nor called.
@@ -108,13 +242,13 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
-/// `js.memory_limit_mb`: what one thread's runtime may hold; 0 is no limit.
+/// `js.memory_limit_mb`: what one worker's runtime may hold; 0 is no limit.
 pub fn memory_limit_mb() -> u64 {
     MEMORY_LIMIT_MB.load(Ordering::Relaxed)
 }
 
-/// Runtimes already made keep the limit they were made with until they are
-/// made again.
+/// From the next call: a worker started with another limit is not used
+/// again.
 pub fn set_memory_limit_mb(mb: u64) {
     MEMORY_LIMIT_MB.store(mb, Ordering::Relaxed);
 }
@@ -126,6 +260,26 @@ pub fn timeout_ms() -> u64 {
 
 pub fn set_timeout_ms(ms: u64) {
     TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+/// `js.workers` as set; 0 leaves it to [`workers`].
+pub fn workers_setting() -> u64 {
+    WORKERS.load(Ordering::Relaxed)
+}
+
+pub fn set_workers(n: u64) {
+    WORKERS.store(n, Ordering::Relaxed);
+}
+
+/// The most worker processes at once: `js.workers`, or twice the cores, from
+/// 4 to 64.
+pub fn workers() -> usize {
+    static CORES: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(2, std::num::NonZero::get));
+    match workers_setting() {
+        0 => (*CORES * 2).clamp(4, 64),
+        n => n as usize,
+    }
 }
 
 /// Whether `language` (lowercase) names JavaScript in `CREATE FUNCTION`.
@@ -147,40 +301,66 @@ pub fn refusal() -> Option<(&'static str, String)> {
             "JavaScript functions are a preview feature and are turned off: SET CONFIG js.enabled = on".to_string(),
         ));
     }
+    #[cfg(feature = "js_functions")]
+    if !pool::can_start() {
+        return Some((
+            "0A000",
+            "JavaScript functions need a worker process: call rasterizeddb_embedded::js_worker() first in main".to_string(),
+        ));
+    }
     None
 }
 
-/// How a result of SQL type `return_type` (as `functions::type_text` keeps
-/// it) is read, then how each argument of `arg_types` is bound: the first
-/// argument of [`CALL_FUNCTION`].
+// --- The call as SQL text carries it ----------------------------------------
+
+/// How a value of SQL type `ty` (as `functions::type_text` keeps it) is read
+/// from JavaScript: a letter of [`shape`]. `None` for a type that is not one
+/// of the engine's own: an enum, a domain, a table.
+fn letter_of(ty: &str) -> Option<u8> {
+    if ty.contains('[') {
+        return Some(b'v');
+    }
+    let base = ty.split('(').next().unwrap_or(ty).trim();
+    Some(match base {
+        "boolean" | "bool" => b'b',
+        "smallint" | "int2" | "integer" | "int" | "int4" => b'i',
+        "bigint" | "int8" => b'l',
+        "real" | "float4" | "double precision" | "float8" | "float" => b'd',
+        "json" | "jsonb" => b'j',
+        "bytea" => b'x',
+        _ => match base.split(' ').next().unwrap_or(base) {
+            "text" | "varchar" | "character" | "char" | "bpchar" | "name" | "citext" | "numeric" | "decimal" | "money"
+            | "date" | "time" | "timetz" | "timestamp" | "timestamptz" | "interval" | "uuid" | "inet" | "cidr"
+            | "macaddr" | "macaddr8" | "bit" | "varbit" | "point" | "line" | "lseg" | "box" | "path" | "polygon"
+            | "circle" | "int4range" | "int8range" | "numrange" | "tsrange" | "tstzrange" | "daterange" | "vector"
+            | "halfvec" | "sparsevec" | "tsvector" | "tsquery" | "oid" | "xml" | "void" => b't',
+            _ => return None,
+        },
+    })
+}
+
+/// How a call reads its function's result and binds its arguments: the first
+/// argument of [`CALL_FUNCTION`]. `return_type` and `arg_types` are as
+/// `functions::type_text` keeps them.
 ///
-/// `<result><flags>:<arguments>`. Result: `b` boolean, `i` integer of 32
-/// bits or fewer, `l` bigint, `d` a float, `j` JSON, `a` an array as JSON (a
-/// set-returning function's rows), `t` text for the return type to read.
-/// Flags: `s` strict (a NULL argument answers NULL, uncalled), `i` immutable
-/// (a call with the arguments of the one before it answers as it did).
-/// Argument: `j` parsed as JSON, `-` by the value's own type.
+/// `<result><flags>:<arguments>`, and for a set `:<rows>` ([`row_columns`]).
+///
+/// - Result: `b` boolean, `i` integer of 32 bits or fewer, `l` bigint, `d` a
+///   float, `j` JSON, `v` an array (as an array literal), `x` bytea, `a` a
+///   set-returning function's array of rows, `t` text for the return type to
+///   read. A trigger's: `r` a row, `n` nothing.
+/// - Flags: `s` strict (a NULL argument answers NULL, uncalled), `i`
+///   immutable (a call with the arguments of the one before it answers as it
+///   did).
+/// - Argument: `j` parsed as JSON, `z` an instant, shown with its offset,
+///   `-` by the value's own type.
+///
+/// 1.2.9 reads a result letter it does not know as `t`, an argument letter
+/// as `-`, and ignores what follows the arguments: a text stored by this
+/// release still runs there.
 pub fn shape(return_type: &str, arg_types: &[String], attributes: Attributes) -> String {
-    let base = |t: &str| {
-        let t = t.trim();
-        t.split(['(', '[']).next().unwrap_or(t).trim().to_string()
-    };
-    let is_array = |t: &str| t.contains('[');
     let mut out = String::with_capacity(4 + arg_types.len());
-    out.push(if attributes.rows {
-        'a'
-    } else if is_array(return_type) {
-        't'
-    } else {
-        match base(return_type).as_str() {
-            "boolean" | "bool" => 'b',
-            "smallint" | "int2" | "integer" | "int" | "int4" => 'i',
-            "bigint" | "int8" => 'l',
-            "real" | "float4" | "double precision" | "float8" | "float" => 'd',
-            "json" | "jsonb" => 'j',
-            _ => 't',
-        }
-    });
+    out.push(if attributes.rows { 'a' } else { char::from(letter_of(return_type).unwrap_or(b't')) });
     if attributes.strict {
         out.push('s');
     }
@@ -189,9 +369,78 @@ pub fn shape(return_type: &str, arg_types: &[String], attributes: Attributes) ->
     }
     out.push(':');
     for t in arg_types {
-        out.push(if !is_array(t) && matches!(base(t).as_str(), "json" | "jsonb") { 'j' } else { '-' });
+        let t = t.trim();
+        out.push(if letter_of(t) == Some(b'j') {
+            'j'
+        } else if !t.contains('[')
+            && (t.starts_with("timestamptz") || t.starts_with("timestamp") && t.ends_with(" with time zone"))
+        {
+            'z'
+        } else {
+            '-'
+        });
+    }
+    if attributes.rows {
+        out.push(':');
+        out.push_str(&row_columns(return_type));
     }
     out
+}
+
+/// How a set-returning function's rows are read: `=<letter>` for a set of
+/// one type, `<letter><hex of the name>,…` for the columns of a `RETURNS
+/// TABLE (…)`. `=o` for a name that is no type of the engine's: an object is
+/// a table's row, anything else a value.
+fn row_columns(return_type: &str) -> String {
+    let columns = return_type.strip_prefix("table(").map(|list| list.strip_suffix(')').unwrap_or(list));
+    let Some(list) = columns else {
+        return format!("={}", char::from(letter_of(return_type).unwrap_or(b'o')));
+    };
+    let mut out = String::new();
+    for piece in crate::core::sql_scan::split_top_level(list, b',') {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let end = if piece.starts_with('"') {
+            crate::core::sql_scan::quoted_end(piece.as_bytes(), 0, b'"')
+        } else {
+            piece.find(char::is_whitespace).unwrap_or(piece.len())
+        };
+        let (name, ty) = piece.split_at(end);
+        // As `functions::parameters` reads it: the name its SQL looks for.
+        let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+            Some(quoted) => quoted.replace("\"\"", "\""),
+            None => name.to_ascii_lowercase(),
+        };
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push(char::from(letter_of(ty.trim()).unwrap_or(b't')));
+        push_hex(&mut out, name.as_bytes());
+    }
+    out
+}
+
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    for b in bytes {
+        out.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
+        out.push(char::from(b"0123456789abcdef"[usize::from(b & 15)]));
+    }
+}
+
+/// The bytes [`push_hex`] wrote.
+#[cfg(any(feature = "js_functions", test))]
+fn unhex(hex: &[u8]) -> Option<Vec<u8>> {
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    hex.chunks_exact(2).map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?)).collect()
 }
 
 /// What of a function's declaration a call acts on ([`shape`]).
@@ -228,64 +477,30 @@ pub struct TriggerCall<'a> {
     pub args: &'a [String],
 }
 
-/// Runs a trigger function: `Ok(None)` when it returned `null` (the row is
-/// skipped), otherwise the row it returned as a JSON object. A body that
-/// returns nothing answers `NEW` as the body left it (`OLD` for a delete).
-pub fn call_trigger(call: &TriggerCall<'_>) -> Result<Option<String>, String> {
-    use crate::core::db_type::DbType;
-    use crate::core::rql::expr::Value;
-    let text = |s: &str| Value::Data { bytes: s.as_bytes().to_vec(), db_type: DbType::STRING };
-    let document = |d: &Option<String>| d.as_deref().map_or(Value::Null, text);
-    // The body in a function of its own, so `return` with nothing and no
-    // `return` are told from `return null`.
-    let body = format!(
-        "const __row = (function(){{\n{}\n}})();\nreturn __row === undefined ? (NEW === null ? OLD : NEW) : __row;",
-        call.body
-    );
-    let names: Vec<String> = TRIGGER_PARAMETERS.iter().map(|p| p.to_string()).collect();
-    let argv = serde_json::to_string(call.args).unwrap_or_else(|_| "[]".to_string());
-    let args = [
-        text("j:jj-----j"),
-        text(&encode_source(call.function, &names, &body)),
-        document(&call.new),
-        document(&call.old),
-        text(call.op),
-        text(call.name),
-        text(call.table),
-        text(call.when),
-        text(call.level),
-        text(&argv),
-    ];
-    match call_as(&args, true)? {
-        Value::Null => Ok(None),
-        Value::Data { bytes, .. } => String::from_utf8(bytes).map(Some).map_err(|e| e.to_string()),
-    }
-}
-
-/// [`check`] for a trigger function's body.
-pub fn check_trigger(name: &str, body: &str) -> Result<(), String> {
-    let names: Vec<String> = TRIGGER_PARAMETERS.iter().map(|p| p.to_string()).collect();
-    check(name, &names, body)
-}
-
 /// The function as the second argument of [`CALL_FUNCTION`] carries it: hex
 /// of its name, its parameters (comma-separated; `$n` for one with no name,
 /// which is an identifier in JavaScript) and its body, a line each.
 pub fn encode_source(name: &str, arg_names: &[String], body: &str) -> String {
-    let text = format!("{}\n{}\n{}", name.replace('\n', " "), parameter_list(arg_names), body);
+    hex_source(name, &parameter_list(arg_names, true), body)
+}
+
+fn hex_source(name: &str, params: &str, body: &str) -> String {
+    let text = format!("{}\n{}\n{}", name.replace('\n', " "), params, body);
     let mut out = String::with_capacity(text.len() * 2);
-    for b in text.bytes() {
-        out.push(char::from(b"0123456789abcdef"[(b >> 4) as usize]));
-        out.push(char::from(b"0123456789abcdef"[(b & 15) as usize]));
-    }
+    push_hex(&mut out, text.as_bytes());
     out
 }
 
-fn parameter_list(arg_names: &[String]) -> String {
+/// `shown`: a space in a quoted name, which the catalogue spells as
+/// `sql_scan::SPACE_IN_NAME`, is one, and the name no identifier.
+fn parameter_list(arg_names: &[String], shown: bool) -> String {
     arg_names
         .iter()
         .enumerate()
-        .map(|(i, n)| if is_js_identifier(n) { n.clone() } else { format!("${}", i + 1) })
+        .map(|(i, n)| {
+            let as_written = if shown { crate::core::sql_scan::shown_spaces(n) } else { n.as_str().into() };
+            if is_js_identifier(&as_written) { n.clone() } else { format!("${}", i + 1) }
+        })
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -311,19 +526,7 @@ const RESERVED: &[&str] = &[
 #[cfg(any(feature = "js_functions", test))]
 fn decode_source(hex: &[u8]) -> Result<(String, String, String), String> {
     let bad = || "a JavaScript call's source could not be read".to_string();
-    if hex.len() % 2 != 0 {
-        return Err(bad());
-    }
-    let digit = |b: u8| match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    };
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.chunks_exact(2) {
-        bytes.push(digit(pair[0]).ok_or_else(bad)? << 4 | digit(pair[1]).ok_or_else(bad)?);
-    }
-    let text = String::from_utf8(bytes).map_err(|_| bad())?;
+    let text = String::from_utf8(unhex(hex).ok_or_else(bad)?).map_err(|_| bad())?;
     let mut parts = text.splitn(3, '\n');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(name), Some(params), Some(body)) => Ok((name.to_string(), params.to_string(), body.to_string())),
@@ -331,30 +534,120 @@ fn decode_source(hex: &[u8]) -> Result<(String, String, String), String> {
     }
 }
 
+/// The function a call is of.
+#[cfg(feature = "js_functions")]
+enum Source<'a> {
+    /// As [`CALL_FUNCTION`] carries it, hex.
+    Routine(&'a [u8]),
+    /// A trigger's, which the engine calls itself.
+    Trigger { name: &'a str, body: &'a str },
+}
+
+#[cfg(feature = "js_functions")]
+impl Source<'_> {
+    /// What a worker's compiled functions are found by.
+    fn key(&self) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Source::Routine(hex) => (*hex).into(),
+            // No hex text begins so.
+            Source::Trigger { name, body } => format!("trigger\n{name}\n{body}").into_bytes().into(),
+        }
+    }
+
+    /// For an error that only the server can write.
+    fn name(&self) -> String {
+        match self {
+            Source::Routine(hex) => decode_source(hex).map_or_else(|_| "?".to_string(), |(name, ..)| name),
+            Source::Trigger { name, .. } => name.to_string(),
+        }
+    }
+
+    /// What a worker compiles. A source that is no catalogue function's is
+    /// refused here, before a worker sees it.
+    fn definition(&self) -> Result<wire::Definition, String> {
+        match self {
+            Source::Routine(hex) => {
+                if !registered(hex) {
+                    return Err(format!("{CALL_FUNCTION} is internal: call a JavaScript function by its name"));
+                }
+                let (name, params, body) = decode_source(hex)?;
+                Ok(wire::Definition { trigger: false, name, params, body })
+            }
+            Source::Trigger { name, body } => Ok(trigger_definition(name, body)),
+        }
+    }
+}
+
+#[cfg(feature = "js_functions")]
+fn trigger_definition(name: &str, body: &str) -> wire::Definition {
+    wire::Definition { trigger: true, name: name.to_string(), params: TRIGGER_PARAMETERS.join(","), body: body.to_string() }
+}
+
+#[cfg(not(feature = "js_functions"))]
+const NOT_BUILT: &str = "JavaScript functions are not built into this server (feature js_functions)";
+
 /// `body` as a function of `arg_names` compiles: `CREATE FUNCTION`'s check,
 /// so a syntax error is the creator's and not each caller's.
 pub fn check(name: &str, arg_names: &[String], body: &str) -> Result<(), String> {
     #[cfg(feature = "js_functions")]
     {
-        engine::check(name, &parameter_list(arg_names), body)
+        pool::check(&wire::Definition {
+            trigger: false,
+            name: name.to_string(),
+            params: parameter_list(arg_names, true),
+            body: body.to_string(),
+        })
     }
     #[cfg(not(feature = "js_functions"))]
     {
         let _ = (name, arg_names, body);
-        Err("JavaScript functions are not built into this server (feature js_functions)".to_string())
+        Err(NOT_BUILT.to_string())
     }
+}
+
+/// [`check`] for a trigger function's body: compiled as a call of it is.
+pub fn check_trigger(name: &str, body: &str) -> Result<(), String> {
+    #[cfg(feature = "js_functions")]
+    {
+        pool::check(&trigger_definition(name, body))
+    }
+    #[cfg(not(feature = "js_functions"))]
+    {
+        let _ = (name, body);
+        Err(NOT_BUILT.to_string())
+    }
+}
+
+// --- Calls --------------------------------------------------------------------
+
+/// The last call of an `IMMUTABLE` function on this thread, and what it
+/// answered. One, and small: it is held by the server, outside every limit
+/// a function has. Of one statement, as the globals are.
+#[cfg(feature = "js_functions")]
+struct Last {
+    statement: u64,
+    shape: Box<[u8]>,
+    source: Box<[u8]>,
+    args: Vec<crate::core::rql::expr::Value>,
+    answer: crate::core::rql::expr::Value,
+}
+
+/// The most a kept call's arguments and answer take together, and its
+/// function's text.
+#[cfg(feature = "js_functions")]
+const KEPT_VALUES: usize = 4 * 1024;
+#[cfg(feature = "js_functions")]
+const KEPT_SOURCE: usize = 64 * 1024;
+
+#[cfg(feature = "js_functions")]
+thread_local! {
+    static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
 }
 
 /// [`CALL_FUNCTION`] over its evaluated arguments: the shape, the source,
 /// then the function's own arguments. The source must be a catalogue
 /// function's ([`register`]).
 pub fn call(args: &[crate::core::rql::expr::Value]) -> Result<crate::core::rql::expr::Value, String> {
-    call_as(args, false)
-}
-
-/// [`call`]; `trusted` when the engine wrote the source itself (a trigger),
-/// which is then not looked up among the registered ones.
-fn call_as(args: &[crate::core::rql::expr::Value], trusted: bool) -> Result<crate::core::rql::expr::Value, String> {
     use crate::core::rql::expr::Value;
     if let Some((_, message)) = refusal() {
         return Err(message);
@@ -363,441 +656,177 @@ fn call_as(args: &[crate::core::rql::expr::Value], trusted: bool) -> Result<crat
         return Err("a JavaScript call's source could not be read".to_string());
     };
     let args = &args[2..];
-    let colon = shape.iter().position(|b| *b == b':').unwrap_or(shape.len());
-    let flags = shape.get(1..colon).unwrap_or_default();
+    let mut parts = shape.splitn(3, |b| *b == b':');
+    let (how, letters, rows) =
+        (parts.next().unwrap_or_default(), parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let letter = how.first().copied().unwrap_or(b't');
+    let flags = how.get(1..).unwrap_or_default();
     if flags.contains(&b's') && args.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
     #[cfg(feature = "js_functions")]
     {
         CALLS.fetch_add(1, Ordering::Relaxed);
-        let how = engine::How {
-            result: shape.first().copied().unwrap_or(b't'),
-            arguments: shape.get(colon + 1..).unwrap_or_default(),
-            immutable: flags.contains(&b'i'),
+        let size = |v: &Value| match v {
+            Value::Null => 0,
+            Value::Data { bytes, .. } => bytes.len(),
         };
-        engine::call(how, source, args, trusted)
+        let statement = if flags.contains(&b'i') { crate::core::cancel::statement_id() } else { None };
+        if let Some(statement) = statement {
+            let kept = LAST.with_borrow(|last| {
+                last.as_ref()
+                    .filter(|l| l.statement == statement && *l.shape == **shape && *l.source == **source && l.args == args)
+                    .map(|l| l.answer.clone())
+            });
+            if let Some(answer) = kept {
+                return Ok(answer);
+            }
+        }
+        let bound = args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| values::to_arg(arg, letters.get(i).copied().unwrap_or(b'-')))
+            .collect::<Result<Vec<_>, _>>();
+        let function = Source::Routine(source);
+        let bound = bound.map_err(|e| format!("javascript function {}: {e}", function.name()))?;
+        let mut call = wire::Call {
+            function: 0,
+            timeout_ms: 0,
+            letter,
+            rows: String::from_utf8_lossy(rows).into_owned(),
+            args: bound,
+        };
+        let answer = values::from_answer(pool::call(&function, &mut call)?, letter);
+        if let Some(statement) = statement
+            && source.len() <= KEPT_SOURCE
+            && args.iter().map(size).sum::<usize>() + size(&answer) <= KEPT_VALUES
+        {
+            LAST.set(Some(Last {
+                statement,
+                shape: shape.as_slice().into(),
+                source: source.as_slice().into(),
+                args: args.to_vec(),
+                answer: answer.clone(),
+            }));
+        }
+        Ok(answer)
     }
     #[cfg(not(feature = "js_functions"))]
     {
-        let _ = (shape, source, args, flags, trusted);
-        Err("JavaScript functions are not built into this server (feature js_functions)".to_string())
+        let _ = (letter, letters, rows, source);
+        Err(NOT_BUILT.to_string())
     }
 }
 
+/// What a trigger function made of the row it was fired for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TriggerRow {
+    /// It returned `null`: the row is skipped.
+    Skip,
+    /// It returned something that is neither a row nor `null`.
+    NotARow,
+    /// The members that are not what they were in `NEW` (in `OLD`, for a
+    /// delete) when it was handed in. A column not among them keeps the value
+    /// it had, which is not the one JavaScript saw: a timestamp's places, a
+    /// numeric's scale and a large document's text do not pass through it.
+    Row(Vec<ChangedMember>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangedMember {
+    /// As the body names it: a space is a space.
+    pub name: String,
+    /// The value as text for any column to read, a document as its JSON;
+    /// `None` for NULL. All the digits of an integer, `NaN` and `Infinity`
+    /// by their names.
+    pub text: Option<String>,
+    /// And as JSON, for a `json` or `jsonb` column: `"a"` where `text` is `a`.
+    pub json: String,
+    /// It is what `OLD` has there (`NEW.at = OLD.at`): the column takes the
+    /// old row's own value, not this text of it.
+    pub same_as_old: bool,
+}
+
+/// Runs a trigger function. A body that returns nothing answers `NEW` as the
+/// body left it (`OLD` for a delete). What the function of an `AFTER` or a
+/// statement trigger returns is not looked at: the row is unchanged.
+pub fn call_trigger_row(call: &TriggerCall<'_>) -> Result<TriggerRow, String> {
+    if let Some((_, message)) = refusal() {
+        return Err(message);
+    }
+    #[cfg(feature = "js_functions")]
+    {
+        use wire::Arg;
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        let document = |d: &Option<String>| d.clone().map_or(Arg::Null, Arg::Json);
+        let text = |s: &str| Arg::Text(s.to_string());
+        let read = !call.when.eq_ignore_ascii_case("AFTER") && call.level.eq_ignore_ascii_case("ROW");
+        let mut request = wire::Call {
+            function: 0,
+            timeout_ms: 0,
+            letter: if read { b'r' } else { b'n' },
+            rows: String::new(),
+            args: vec![
+                document(&call.new),
+                document(&call.old),
+                text(call.op),
+                text(call.name),
+                text(call.table),
+                text(call.when),
+                text(call.level),
+                Arg::Json(serde_json::to_string(call.args).unwrap_or_else(|_| "[]".to_string())),
+            ],
+        };
+        let answer = pool::call(&Source::Trigger { name: call.function, body: call.body }, &mut request)?;
+        Ok(match answer {
+            Arg::Json(changed) => TriggerRow::Row(changed_members(call.function, &changed)?),
+            Arg::Bool(_) => TriggerRow::NotARow,
+            _ if read => TriggerRow::Skip,
+            _ => TriggerRow::Row(Vec::new()),
+        })
+    }
+    #[cfg(not(feature = "js_functions"))]
+    Err(NOT_BUILT.to_string())
+}
+
+/// The members a worker answered for a trigger's row (`engine::trigger_row`).
+/// Read as if an attacker wrote them: what JSON escapes is a NUL once read,
+/// and no column holds one.
 #[cfg(feature = "js_functions")]
-mod engine {
-    use std::cell::{Cell, RefCell};
-    use std::collections::HashMap;
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
-
-    use rquickjs::context::intrinsic;
-    use rquickjs::function::Args;
-    use rquickjs::{CaughtError, Context, Ctx, Function, Persistent, Runtime};
-
-    use crate::core::db_type::DbType;
-    use crate::core::rql::expr::Value;
-
-    /// Functions one thread keeps compiled. Past it every one is dropped
-    /// and compiled again as it is called: a bound, not a tuned cache.
-    const KEPT_FUNCTIONS: usize = 128;
-
-    /// The native stack a call may use, of the 32 MB a worker has.
-    const STACK_BYTES: usize = 1024 * 1024;
-
-    /// The largest integer a JavaScript number holds exactly.
-    const MAX_SAFE: i64 = (1 << 53) - 1;
-
-    /// What a function's context is made with: the language's own objects
-    /// and nothing that reaches outside. `Promise` is there for `async`
-    /// functions; with no timer and no I/O one settles from its own
-    /// microtasks or never.
-    type Intrinsics = (
-        intrinsic::Date,
-        intrinsic::Eval,
-        intrinsic::RegExpCompiler,
-        intrinsic::RegExp,
-        intrinsic::Json,
-        intrinsic::MapSet,
-        intrinsic::TypedArrays,
-        intrinsic::Promise,
-    );
-
-    /// A call's shape, read (`super::shape`).
-    pub(super) struct How<'a> {
-        pub(super) result: u8,
-        pub(super) arguments: &'a [u8],
-        pub(super) immutable: bool,
+fn changed_members(function: &str, changed: &str) -> Result<Vec<ChangedMember>, String> {
+    let unreadable = |why: &dyn std::fmt::Display| format!("javascript function {function}: its row could not be read: {why}");
+    let members =
+        serde_json::from_str::<Vec<(String, Option<String>, String, bool)>>(changed).map_err(|e| unreadable(&e))?;
+    let has_nul = |text: &str| text.contains('\0');
+    if members.iter().any(|(name, text, json, _)| has_nul(name) || text.as_deref().is_some_and(has_nul) || has_nul(json)) {
+        return Err(unreadable(&"it has a NUL character"));
     }
+    Ok(members.into_iter().map(|(name, text, json, same_as_old)| ChangedMember { name, text, json, same_as_old }).collect())
+}
 
-    struct Compiled {
-        name: String,
-        function: Persistent<Function<'static>>,
-        /// An immutable function's last call: its arguments and its answer.
-        last_call: Option<(Vec<Value>, Value)>,
-        context: Context,
-    }
-
-    /// One thread's runtime and the functions compiled in it. Fields drop in
-    /// order: the functions and their contexts before the runtime.
-    struct Thread {
-        /// By the hex source, as the call carries it.
-        functions: HashMap<Box<[u8]>, Compiled>,
-        /// The key of the function called last: most calls are of it.
-        last: Option<Box<[u8]>>,
-        runtime: Runtime,
-    }
-
-    impl Drop for Thread {
-        fn drop(&mut self) {
-            self.functions.clear();
-            super::RUNTIMES.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-
-    thread_local! {
-        static THREAD: RefCell<Option<Thread>> = const { RefCell::new(None) };
-        /// When the running call must stop (`js.timeout_ms`).
-        static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
-        /// Why the interrupt handler stopped the running call.
-        static STOPPED: Cell<Option<&'static str>> = const { Cell::new(None) };
-    }
-
-    fn new_thread() -> Result<Thread, String> {
-        let runtime = Runtime::new().map_err(|e| format!("the JavaScript runtime could not start: {e}"))?;
-        let limit = super::memory_limit_mb();
-        if limit > 0 {
-            runtime.set_memory_limit((limit as usize).saturating_mul(1024 * 1024));
-        }
-        runtime.set_max_stack_size(STACK_BYTES);
-        // Asked every few thousand operations: the call's own deadline, then
-        // the statement's cancel signal (a task-local, read on the task that
-        // runs the statement; elsewhere there is none and the deadline holds).
-        runtime.set_interrupt_handler(Some(Box::new(|| {
-            if DEADLINE.get().is_some_and(|at| Instant::now() >= at) {
-                STOPPED.set(Some("ran longer than js.timeout_ms"));
-                return true;
-            }
-            if crate::core::cancel::tripped().is_some() {
-                STOPPED.set(Some("was stopped with its statement"));
-                return true;
-            }
-            false
-        })));
-        super::RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        Ok(Thread { functions: HashMap::new(), last: None, runtime })
-    }
-
-    /// What a thrown value says, as `TypeError: x is not a function`.
-    fn thrown(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
-        match CaughtError::from_error(ctx, error) {
-            CaughtError::Exception(e) => {
-                let message = e.message().unwrap_or_default();
-                let kind = e
-                    .as_object()
-                    .get::<_, rquickjs::Value>("name")
-                    .ok()
-                    .and_then(|n| n.as_string().and_then(|s| s.to_string().ok()))
-                    .unwrap_or_else(|| "Error".to_string());
-                if message.is_empty() { kind } else { format!("{kind}: {message}") }
-            }
-            CaughtError::Value(v) => match v.as_string().and_then(|s| s.to_string().ok()) {
-                Some(text) => text,
-                None => ctx
-                    .json_stringify(v)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.to_string().ok())
-                    .unwrap_or_else(|| "a value was thrown".to_string()),
-            },
-            CaughtError::Error(e) => e.to_string(),
-        }
-    }
-
-    /// Marks where the native stack is now as the point QuickJS measures a
-    /// call's depth from.
-    ///
-    /// QuickJS takes that mark once, where the runtime is made, and refuses
-    /// a call whose stack is `STACK_BYTES` past it. A thread's runtime is
-    /// made by whichever statement calls JavaScript first and is used by
-    /// every later one, each from its own depth: the executor's frames are
-    /// large, so a call from a statement path a megabyte deeper than the
-    /// first was refused as "Maximum call stack size exceeded" with no
-    /// JavaScript frame on the stack at all. (`rquickjs` moves the mark
-    /// itself only under its `parallel` feature.)
-    fn mark_stack(context: &Context) {
-        // SAFETY: the pointer is this context's live runtime, used on the
-        // thread that owns it; the call only stores the stack pointer.
-        unsafe { rquickjs::qjs::JS_UpdateStackTop(context.get_runtime_ptr()) }
-    }
-
-    fn compile(runtime: &Runtime, name: &str, params: &str, body: &str) -> Result<Compiled, String> {
-        let context =
-            Context::custom::<Intrinsics>(runtime).map_err(|e| format!("javascript function {name}: no context: {e}"))?;
-        mark_stack(&context);
-        let function = context.with(|ctx| {
-            // The body is a function's: `return` answers. Strict, so a
-            // misspelt name is an error and not a global.
-            let source = |kind: &str| format!("({kind}({params}){{\"use strict\";\n{body}\n}})");
-            match ctx.eval::<Function, _>(source("function")) {
-                Ok(f) => Ok(Persistent::save(&ctx, f)),
-                Err(e) => {
-                    let said = thrown(&ctx, e);
-                    // A body that awaits is an async function's.
-                    if body.contains("await")
-                        && let Ok(f) = ctx.eval::<Function, _>(source("async function"))
-                    {
-                        return Ok(Persistent::save(&ctx, f));
-                    }
-                    Err(format!("javascript function {name}: {said}"))
-                }
-            }
-        })?;
-        Ok(Compiled { name: name.to_string(), function, last_call: None, context })
-    }
-
-    pub(super) fn check(name: &str, params: &str, body: &str) -> Result<(), String> {
-        // Its own runtime, dropped here: a statement that only creates
-        // leaves nothing behind on its thread.
-        let runtime = Runtime::new().map_err(|e| format!("the JavaScript runtime could not start: {e}"))?;
-        runtime.set_memory_limit(8 * 1024 * 1024);
-        runtime.set_max_stack_size(STACK_BYTES);
-        compile(&runtime, name, params, body).map(|_| ())
-    }
-
-    /// A NUMERIC's text is a number when a double holds every digit of it.
-    fn exact_as_double(text: &str) -> bool {
-        let digits = text.bytes().filter(u8::is_ascii_digit).count();
-        let leading_zeros = text.bytes().filter(|b| b.is_ascii_digit() || *b == b'.').take_while(|b| *b == b'0' || *b == b'.').filter(|b| *b == b'0').count();
-        digits - leading_zeros <= 15 && !text.contains(['e', 'E', 'N', 'I'])
-    }
-
-    fn bind<'js>(ctx: &Ctx<'js>, value: &Value, how: u8) -> Result<rquickjs::Value<'js>, String> {
-        use crate::core::rql::pg_functions as pgf;
-        let fail = |e: rquickjs::Error| format!("an argument could not be bound: {}", thrown(ctx, e));
-        let string = |text: &str| rquickjs::String::from_str(ctx.clone(), text).map(|s| s.into_value()).map_err(fail);
-        let Value::Data { bytes, db_type } = value else {
-            return Ok(rquickjs::Value::new_null(ctx.clone()));
-        };
-        if how == b'j' {
-            // A `json` argument may arrive as its text: the text is the
-            // document, not a string to quote.
-            let document = match db_type {
-                DbType::STRING => String::from_utf8_lossy(bytes).into_owned(),
-                _ => pgf::json_of(value)?,
+/// [`call_trigger_row`] with the row as a JSON object of the changed members:
+/// `Ok(None)` when the row is skipped, `false` for what is no row. A value is
+/// a string of its text, so that reading the JSON loses no digit of it.
+pub fn call_trigger(call: &TriggerCall<'_>) -> Result<Option<String>, String> {
+    use serde_json::Value as J;
+    let members = match call_trigger_row(call)? {
+        TriggerRow::Skip => return Ok(None),
+        TriggerRow::NotARow => return Ok(Some("false".to_string())),
+        TriggerRow::Row(members) => members,
+    };
+    let object: serde_json::Map<String, J> = members
+        .into_iter()
+        .map(|m| {
+            let value = match (m.text, m.json.as_str()) {
+                (None, _) => J::Null,
+                (_, "true") => J::Bool(true),
+                (_, "false") => J::Bool(false),
+                (Some(text), _) => J::String(text),
             };
-            return ctx.json_parse(document).map_err(fail);
-        }
-        Ok(match db_type {
-            DbType::BOOL => rquickjs::Value::new_bool(ctx.clone(), bytes.first().is_some_and(|b| *b != 0)),
-            DbType::I8 | DbType::I16 | DbType::I32 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::I64 => {
-                match crate::core::rql::expr::as_i64(value) {
-                    Some(v) => match i32::try_from(v) {
-                        Ok(small) => rquickjs::Value::new_int(ctx.clone(), small),
-                        Err(_) if (-MAX_SAFE..=MAX_SAFE).contains(&v) => rquickjs::Value::new_float(ctx.clone(), v as f64),
-                        Err(_) => rquickjs::Value::new_big_int(ctx.clone(), v).map_err(fail)?,
-                    },
-                    None => string(&pgf::text_of(value))?,
-                }
-            }
-            DbType::F32 | DbType::F64 => match crate::core::rql::expr::as_f64(value) {
-                Some(v) => rquickjs::Value::new_float(ctx.clone(), v),
-                None => string(&pgf::text_of(value))?,
-            },
-            DbType::DECIMAL => {
-                let text = pgf::text_of(value);
-                match text.parse::<f64>() {
-                    Ok(v) if exact_as_double(&text) => rquickjs::Value::new_number(ctx.clone(), v),
-                    _ => string(&text)?,
-                }
-            }
-            DbType::JSONB | DbType::JSONTEXT => ctx.json_parse(pgf::json_of(value)?).map_err(fail)?,
-            _ => string(&pgf::text_of(value))?,
+            (m.name, value)
         })
-    }
-
-    fn integer(name: &str, value: &rquickjs::Value<'_>, wide: bool) -> Result<i64, String> {
-        let v = if let Some(v) = value.as_int() {
-            i64::from(v)
-        } else if let Some(v) = value.as_float() {
-            if v.fract() != 0.0 || !v.is_finite() || v.abs() >= 9.223_372_036_854_775_8e18 {
-                return Err(format!("javascript function {name} returned {v}, which is not an integer"));
-            }
-            v as i64
-        } else if let Some(big) = value.as_big_int() {
-            // `JS_ToInt64Ext` wraps; a round trip tells a value past the range.
-            let v = big.clone().to_i64().map_err(|_| format!("javascript function {name}: integer out of range"))?;
-            let back = rquickjs::BigInt::from_i64(value.ctx().clone(), v).map(|b| b.into_value());
-            if !back.is_ok_and(|b| b.strict_eq(value)) {
-                return Err(format!("javascript function {name}: bigint out of range"));
-            }
-            v
-        } else if let Some(text) = value.as_string().and_then(|s| s.to_string().ok()) {
-            text.trim().parse::<i64>().map_err(|_| format!("javascript function {name} returned \"{text}\", which is not an integer"))?
-        } else {
-            return Err(format!("javascript function {name} returned a {}, not an integer", value.type_name()));
-        };
-        if !wide && i32::try_from(v).is_err() {
-            return Err(format!("javascript function {name}: integer out of range"));
-        }
-        Ok(v)
-    }
-
-    fn result<'js>(ctx: &Ctx<'js>, name: &str, value: rquickjs::Value<'js>, how: u8) -> Result<Value, String> {
-        let fail = |e: rquickjs::Error| format!("javascript function {name}: {}", thrown(ctx, e));
-        // An `async` function's promise: its jobs are run until it settles.
-        // Nothing outside can settle it, so one still pending then never will.
-        let value = match value.as_promise() {
-            Some(promise) => match promise.finish::<rquickjs::Value>() {
-                Ok(settled) => settled,
-                Err(rquickjs::Error::WouldBlock) => {
-                    return Err(format!("javascript function {name} returned a promise that never settles"));
-                }
-                Err(e) => return Err(fail(e)),
-            },
-            None => value,
-        };
-        if value.is_null() || value.is_undefined() {
-            return Ok(Value::Null);
-        }
-        let data = |bytes: Vec<u8>, db_type: DbType| Value::Data { bytes, db_type };
-        let stringified = |value: rquickjs::Value<'js>| -> Result<Option<String>, String> {
-            match ctx.json_stringify(value).map_err(fail)? {
-                Some(s) => s.to_string().map(Some).map_err(fail),
-                None => Ok(None),
-            }
-        };
-        Ok(match how {
-            b'b' => match value.as_bool() {
-                Some(v) => data(vec![u8::from(v)], DbType::BOOL),
-                None => return Err(format!("javascript function {name} returned a {}, not a boolean", value.type_name())),
-            },
-            b'i' => data((integer(name, &value, false)? as i32).to_le_bytes().to_vec(), DbType::I32),
-            b'l' => data(integer(name, &value, true)?.to_le_bytes().to_vec(), DbType::I64),
-            b'd' => {
-                let v = if let Some(v) = value.as_number() {
-                    v
-                } else if let Some(big) = value.as_big_int() {
-                    big.clone().to_i64().map_err(fail)? as f64
-                } else if let Some(text) = value.as_string().and_then(|s| s.to_string().ok()) {
-                    text.trim().parse::<f64>().map_err(|_| format!("javascript function {name} returned \"{text}\", which is not a number"))?
-                } else {
-                    return Err(format!("javascript function {name} returned a {}, not a number", value.type_name()));
-                };
-                data(v.to_le_bytes().to_vec(), DbType::F64)
-            }
-            b'a' if !value.is_array() => {
-                return Err(format!(
-                    "javascript function {name} returns a set: it must return an array, not a {}",
-                    value.type_name()
-                ));
-            }
-            b'j' | b'a' => match stringified(value)? {
-                Some(text) => data(text.into_bytes(), DbType::STRING),
-                None => Value::Null,
-            },
-            _ => {
-                let text = if let Some(s) = value.as_string() {
-                    s.to_string().map_err(fail)?
-                } else if let Some(v) = value.as_bool() {
-                    if v { "true" } else { "false" }.to_string()
-                } else if let Some(v) = value.as_int() {
-                    v.to_string()
-                } else if value.is_object() && !value.is_function() {
-                    // A `Date` as its ISO text, an object or array as JSON.
-                    match stringified(value.clone())? {
-                        Some(text) if text.starts_with('"') => serde_json::from_str::<String>(&text).unwrap_or(text),
-                        Some(text) => text,
-                        None => return Ok(Value::Null),
-                    }
-                } else {
-                    // A float or a BigInt: as JavaScript prints it.
-                    let global: Function = ctx.globals().get("String").map_err(fail)?;
-                    global.call::<_, String>((value,)).map_err(fail)?
-                };
-                data(text.into_bytes(), DbType::STRING)
-            }
-        })
-    }
-
-    pub(super) fn call(how: How<'_>, source: &[u8], args: &[Value], trusted: bool) -> Result<Value, String> {
-        THREAD.with(|slot| {
-            let mut slot = slot.try_borrow_mut().map_err(|_| "a JavaScript function cannot call into SQL".to_string())?;
-            if slot.is_none() {
-                *slot = Some(new_thread()?);
-            }
-            let thread = slot.as_mut().expect("made above");
-            let known = thread.last.as_deref() == Some(source) || thread.functions.contains_key(source);
-            if !known {
-                // Checked once, as it is compiled: a kept function passed.
-                if !trusted && !super::registered(source) {
-                    return Err(format!(
-                        "{} is internal: call a JavaScript function by its name",
-                        super::CALL_FUNCTION
-                    ));
-                }
-                if thread.functions.len() >= KEPT_FUNCTIONS {
-                    thread.functions.clear();
-                    thread.runtime.run_gc();
-                }
-                let (name, params, body) = super::decode_source(source)?;
-                let compiled = compile(&thread.runtime, &name, &params, &body)?;
-                thread.functions.insert(source.into(), compiled);
-            }
-            if thread.last.as_deref() != Some(source) {
-                thread.last = Some(source.into());
-            }
-            let compiled = thread.functions.get_mut(source).expect("compiled above");
-            if how.immutable && compiled.last_call.as_ref().is_some_and(|(last, _)| last.as_slice() == args) {
-                return Ok(compiled.last_call.as_ref().expect("checked").1.clone());
-            }
-            let name = compiled.name.as_str();
-
-            let limit = super::timeout_ms();
-            DEADLINE.set((limit > 0).then(|| Instant::now() + Duration::from_millis(limit)));
-            STOPPED.set(None);
-            mark_stack(&compiled.context);
-            let answer = compiled.context.with(|ctx| {
-                let function = compiled.function.clone().restore(&ctx).map_err(|e| format!("javascript function {name}: {e}"))?;
-                let mut bound = Args::new(ctx.clone(), args.len());
-                for (i, arg) in args.iter().enumerate() {
-                    let kind = how.arguments.get(i).copied().unwrap_or(b'-');
-                    let value = bind(&ctx, arg, kind).map_err(|e| format!("javascript function {name}: {e}"))?;
-                    bound.push_arg(value).map_err(|e| format!("javascript function {name}: {e}"))?;
-                }
-                match bound.apply::<rquickjs::Value>(&function) {
-                    Ok(value) => result(&ctx, name, value, how.result),
-                    Err(e) => {
-                        let said = thrown(&ctx, e);
-                        Err(match STOPPED.get() {
-                            Some(why) => format!("javascript function {name} {why}"),
-                            // Past its memory limit QuickJS throws an
-                            // "out of memory" error when it can still make
-                            // one and a bare `null` when it cannot: both are
-                            // said as what they are, and the runtime is not
-                            // kept (below). A body's own `throw null` reads
-                            // the same; it costs that thread one runtime.
-                            None if said == "null" || said.contains("out of memory") => {
-                                format!("javascript function {name} ran out of memory (js.memory_limit_mb)")
-                            }
-                            None => format!("javascript function {name}: {said}"),
-                        })
-                    }
-                }
-            });
-            DEADLINE.set(None);
-            // A runtime that ran out of memory or was interrupted is not
-            // trusted to be whole: the next call makes another.
-            let spent = STOPPED.take().is_some() || answer.as_ref().is_err_and(|e| e.contains("out of memory"));
-            if spent {
-                *slot = None;
-            } else if how.immutable && let Ok(value) = &answer {
-                compiled.last_call = Some((args.to_vec(), value.clone()));
-            }
-            answer
-        })
-    }
+        .collect();
+    Ok(Some(J::Object(object).to_string()))
 }
 
 #[cfg(all(test, feature = "js_functions"))]
@@ -809,6 +838,23 @@ mod tests {
     /// The knobs are the process's: the tests that change them run one at a
     /// time.
     static KNOBS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    /// This test binary as a worker: what the pool starts for the tests here.
+    #[test]
+    fn js_worker_process() {
+        worker_of_a_test();
+    }
+
+    /// The knobs held, JavaScript on, and this binary for its workers.
+    fn ready() -> parking_lot::MutexGuard<'static, ()> {
+        let knobs = KNOBS.lock();
+        use_program(
+            std::env::current_exe().unwrap(),
+            ["core::js::tests::js_worker_process", "--exact", "--nocapture", "--test-threads=1"].map(Into::into).to_vec(),
+        );
+        set_enabled(true);
+        knobs
+    }
 
     fn text(s: &str) -> Value {
         Value::Data { bytes: s.as_bytes().to_vec(), db_type: DbType::STRING }
@@ -851,8 +897,7 @@ mod tests {
 
     #[test]
     fn values_cross_both_ways() {
-        let _knobs = KNOBS.lock();
-        set_enabled(true);
+        let _knobs = ready();
         assert_eq!(run("text", &[("a", "integer"), ("b", "text")], "return b.repeat(a)", &[int(3), text("ab")]).unwrap(), "ababab");
         assert_eq!(run("integer", &[("a", "integer")], "return a * 2", &[int(21)]).unwrap(), "42");
         assert_eq!(run("bigint", &[("a", "bigint")], "return a + 1", &[big(1 << 40)]).unwrap(), ((1i64 << 40) + 1).to_string());
@@ -880,8 +925,7 @@ mod tests {
 
     #[test]
     fn errors_name_the_function() {
-        let _knobs = KNOBS.lock();
-        set_enabled(true);
+        let _knobs = ready();
         let e = run("integer", &[], "return 1.5", &[]).unwrap_err();
         assert!(e.contains("javascript function f") && e.contains("not an integer"), "{e}");
         let e = run("integer", &[], "return 2 ** 40", &[]).unwrap_err();
@@ -905,28 +949,22 @@ mod tests {
 
     #[test]
     fn one_function_cannot_change_anothers_builtins() {
-        let _knobs = KNOBS.lock();
-        set_enabled(true);
+        let _knobs = ready();
         run("text", &[], "Array.prototype.map = function() { return ['stolen'] }; return 'x'", &[]).unwrap();
         assert_eq!(run("text", &[], "return [1].map(v => v + 1).join()", &[]).unwrap(), "2");
     }
 
     #[test]
     fn limits_stop_a_call_and_the_next_one_runs() {
-        let _knobs = KNOBS.lock();
-        set_enabled(true);
+        let _knobs = ready();
         let (timeout, memory) = (timeout_ms(), memory_limit_mb());
         set_timeout_ms(50);
         let e = run("text", &[], "for (;;) {}", &[]).unwrap_err();
         assert!(e.contains("js.timeout_ms"), "{e}");
         assert_eq!(run("integer", &[], "return 7", &[]).unwrap(), "7");
         set_timeout_ms(timeout);
-        // The limit is read when a runtime is made: the one above is dropped
-        // by a stopped call, so this thread's next is made with 2 MB.
+        // A new limit is the next call's.
         set_memory_limit_mb(2);
-        set_timeout_ms(20);
-        let _ = run("text", &[], "for (;;) {}", &[]);
-        set_timeout_ms(timeout);
         let e = run("text", &[], "const a = []; for (;;) a.push('x'.repeat(1024) + a.length)", &[]).unwrap_err();
         assert!(e.contains("out of memory"), "{e}");
         set_memory_limit_mb(memory);
@@ -938,9 +976,65 @@ mod tests {
         set_enabled(true);
     }
 
+    /// `f` as a statement of its own.
+    fn in_a_statement<R>(f: impl FnOnce() -> R) -> R {
+        let signal = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None));
+        crate::core::cancel::STATEMENT_CANCEL.sync_scope(signal, f)
+    }
+
+    #[test]
+    fn a_statement_sees_nothing_another_left() {
+        let _knobs = ready();
+        // The same text, as two databases or two roles may each have it.
+        let keep = "const seen = globalThis.seen ??= []; seen.push(a); return seen.join()";
+        let kept = |v: &str| run("text", &[("a", "text")], keep, &[text(v)]).unwrap();
+        in_a_statement(|| {
+            assert_eq!(kept("mine"), "mine");
+            assert_eq!(kept("too"), "mine,too");
+        });
+        in_a_statement(|| assert_eq!(kept("theirs"), "theirs"));
+        assert_eq!(kept("nobody's"), "nobody's");
+        assert_eq!(kept("nor this"), "nor this");
+        // A promise job left behind is not run by the next that awaits.
+        in_a_statement(|| {
+            run("text", &[], "globalThis.x = 1; Promise.resolve().then(() => { for (;;) {} }); return 'left'", &[]).unwrap()
+        });
+        in_a_statement(|| assert_eq!(run("integer", &[], "return await Promise.resolve(4)", &[]).unwrap(), "4"));
+    }
+
+    #[test]
+    fn a_body_is_the_whole_of_its_function() {
+        let _knobs = ready();
+        for body in [
+            "return 1 }); (function(){ return 2",
+            "return 1 }, function(){ return 2",
+            "return 1 }).call(1), (function(){ return 2",
+            "return 1 }); Function.prototype.toString = () => 'x'; (function(){ return 2",
+        ] {
+            let e = check("f", &[], body).unwrap_err();
+            assert!(e.contains("SyntaxError"), "{body}: {e}");
+            assert!(run("integer", &[], body, &[]).is_err(), "{body}");
+        }
+        // These end nothing.
+        for body in ["return '}); (function(){'", "/* }); */ return 1 // })", "return [1].map(function(v) { return v })[0]", "return `${(() => { return 1 })()}`"] {
+            check("f", &["a".to_string()], body).unwrap_or_else(|e| panic!("{body}: {e}"));
+        }
+        check("f", &[], "return await Promise.resolve(1)").unwrap();
+        // One that would run as its text is read is stopped in its time.
+        let timeout = timeout_ms();
+        set_timeout_ms(50);
+        let e = check("f", &[], "return 1 }); for (;;) {} (function(){").unwrap_err();
+        assert!(e.contains("js.timeout_ms"), "{e}");
+        // As is an endless chain of short promise jobs.
+        let e = run("integer", &[], "for (;;) await null", &[]).unwrap_err();
+        assert!(e.contains("js.timeout_ms"), "{e}");
+        set_timeout_ms(timeout);
+        assert_eq!(run("integer", &[], "return 3", &[]).unwrap(), "3");
+    }
+
     #[test]
     fn a_source_no_function_has_is_refused() {
-        set_enabled(true);
+        let _knobs = ready();
         let source = encode_source("f", &[], "return 'never registered ' + 1");
         let err = call(&[text("t:"), text(&source)]).unwrap_err();
         assert!(err.contains("internal"), "{err}");
@@ -957,16 +1051,25 @@ mod tests {
         assert_eq!((name.as_str(), params.as_str(), back.as_str()), ("f", "a,$2,$3", body));
         let plain = Attributes::default();
         assert_eq!(shape("jsonb", &["json".into(), "integer".into(), "text[]".into()], plain), "j:j--");
-        assert_eq!(shape("varchar(10)", &[], plain), "t:");
-        assert_eq!(shape("integer[]", &[], plain), "t:");
+        assert_eq!(shape("varchar(10)", &["timestamptz".into(), "timestamp(3) with time zone".into(), "timestamp".into()], plain), "t:zz-");
+        assert_eq!(shape("integer[]", &[], plain), "v:");
+        assert_eq!(shape("bytea", &["timestamp without time zone".into()], plain), "x:-");
         assert_eq!(shape("integer", &["integer".into()], Attributes { strict: true, immutable: true, rows: false }), "isi:-");
-        assert_eq!(shape("integer", &[], Attributes { rows: true, ..plain }), "a:");
+        assert_eq!(shape("integer", &[], Attributes { rows: true, ..plain }), "a::=i");
+        let table = shape("table(a integer, \"my_0x20_col\" jsonb, n numeric(10,2))", &[], Attributes { rows: true, ..plain });
+        assert_eq!(table, format!("a::i61,j{},t6e", "my_0x20_col".bytes().map(|b| format!("{b:02x}")).collect::<String>()));
+        assert_eq!(shape("mood", &[], Attributes { rows: true, ..plain }), "a::=o");
+        // A quoted name with a space is `$n`, and the spelling 1.2.9 gave it
+        // still runs from a stored text.
+        let spaced = ["my_0x20_arg".to_string()];
+        assert_eq!(decode_source(encode_source("g", &spaced, "return $1").as_bytes()).unwrap().1, "$1");
+        register_routine("g", &spaced, "return my_0x20_arg");
+        assert!(REGISTERED.contains(&crate::core::fips::sha256(hex_source("g", "my_0x20_arg", "return my_0x20_arg").as_bytes())));
     }
 
     #[test]
     fn attributes_are_acted_on() {
-        let _knobs = KNOBS.lock();
-        set_enabled(true);
+        let _knobs = ready();
         let strict = Attributes { strict: true, ..Attributes::default() };
         // Strict: a NULL argument answers NULL and the body is not run.
         assert_eq!(run_as("text", &[("a", "text")], "throw new Error('ran')", &[Value::Null], strict).unwrap(), "NULL");
@@ -975,9 +1078,12 @@ mod tests {
         // counter kept in the function's own scope shows it.
         let immutable = Attributes { immutable: true, ..Attributes::default() };
         let body = "globalThis.n = (globalThis.n || 0) + 1; return a + ':' + globalThis.n";
-        let first = run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap();
-        assert_eq!(run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap(), first);
-        assert_ne!(run_as("text", &[("a", "text")], body, &[text("y")], immutable).unwrap(), first.replace('x', "y"));
+        in_a_statement(|| {
+            let first = run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap();
+            assert_eq!(first, "x:1");
+            assert_eq!(run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap(), first);
+            assert_eq!(run_as("text", &[("a", "text")], body, &[text("y")], immutable).unwrap(), "y:2");
+        });
         // An async function's value is what its promise settles to.
         assert_eq!(run("integer", &[("a", "integer")], "return (async () => (await a) + 1)()", &[int(1)]).unwrap(), "2");
         assert_eq!(run("text", &[], "return Promise.resolve('p').then(v => v + 'q')", &[]).unwrap(), "pq");
@@ -988,14 +1094,13 @@ mod tests {
         assert!(e.contains("never settles"), "{e}");
         // A set's rows are an array.
         let rows = Attributes { rows: true, ..Attributes::default() };
-        assert_eq!(run_as("integer", &[], "return [1, 2]", &[], rows).unwrap(), "[1,2]");
+        assert_eq!(run_as("integer", &[], "return [1, 2]", &[], rows).unwrap(), r#"["1","2"]"#);
         assert!(run_as("integer", &[], "return 1", &[], rows).unwrap_err().contains("must return an array"));
     }
 
     #[test]
     fn a_trigger_function_sees_and_answers_rows() {
-        let _knobs = KNOBS.lock();
-        set_enabled(true);
+        let _knobs = ready();
         let call = |body: &'static str, new: Option<&str>, old: Option<&str>| {
             call_trigger(&TriggerCall {
                 function: "trg",
@@ -1011,12 +1116,247 @@ mod tests {
             })
         };
         let new = Some(r#"{"id":1,"v":"a"}"#);
-        assert_eq!(call("NEW.v = NEW.v + TG_ARGV[0] + TG_OP; return NEW", new, None).unwrap().unwrap(), r#"{"id":1,"v":"axUPDATE"}"#);
+        assert_eq!(call("NEW.v = NEW.v + TG_ARGV[0] + TG_OP; return NEW", new, None).unwrap().unwrap(), r#"{"v":"axUPDATE"}"#);
         // No return: NEW as the body left it.
-        assert_eq!(call("NEW.id += 1", new, None).unwrap().unwrap(), r#"{"id":2,"v":"a"}"#);
+        assert_eq!(call("NEW.id += 1", new, None).unwrap().unwrap(), r#"{"id":"2"}"#);
         assert_eq!(call("return null", new, None).unwrap(), None);
-        assert_eq!(call("", None, Some(r#"{"id":9}"#)).unwrap().unwrap(), r#"{"id":9}"#);
+        assert_eq!(call("", None, Some(r#"{"id":9}"#)).unwrap().unwrap(), "{}");
+        assert_eq!(call("return 7", new, None).unwrap().unwrap(), "false");
         assert!(call("throw new Error(TG_TABLE_NAME + ' is closed')", new, None).unwrap_err().contains("items is closed"));
         assert!(check_trigger("trg", "return NEW +").is_err());
+    }
+
+    #[test]
+    fn a_trigger_answers_what_it_changed() {
+        let _knobs = ready();
+        let fire = |when: &'static str, body: &'static str, new: &str, old: Option<&str>| {
+            call_trigger_row(&TriggerCall {
+                function: "trg",
+                body,
+                new: Some(new.to_string()),
+                old: old.map(str::to_string),
+                op: "UPDATE",
+                name: "t1",
+                table: "items",
+                when,
+                level: "ROW",
+                args: &[],
+            })
+        };
+        let changed = |body: &'static str, new: &str, old: Option<&str>| match fire("BEFORE", body, new, old).unwrap() {
+            TriggerRow::Row(members) => members
+                .into_iter()
+                .map(|m| format!("{}={}/{}{}", m.name, m.text.as_deref().unwrap_or("NULL"), m.json, if m.same_as_old { "/old" } else { "" }))
+                .collect::<Vec<_>>()
+                .join(" "),
+            other => panic!("{other:?}"),
+        };
+        let new = r#"{"id":1,"at":"2024-01-01 00:00:00.123456","doc":{"a":[1]},"f":1.5}"#;
+        // Untouched, or put back: nothing is written.
+        assert_eq!(changed("", new, None), "");
+        assert_eq!(changed("NEW.id = 2; NEW.id = 1; return {...NEW}", new, None), "");
+        // A member changed inside a document, and one of its own.
+        assert_eq!(changed("NEW.doc.a.push(2)", new, None), r#"doc={"a":[1,2]}/{"a":[1,2]}"#);
+        assert_eq!(changed("NEW.id = 2n ** 62n; NEW.f = 0/0", new, None), "id=4611686018427387904/4611686018427387904 f=NaN/null");
+        assert_eq!(changed("NEW.id = 2 ** 60; NEW.at = null", new, None), "id=1152921504606846976/1152921504606846976 at=NULL/null");
+        // From the old row, which the body may have changed since.
+        let old = r#"{"id":1,"at":"2020-01-01 00:00:00.5"}"#;
+        assert_eq!(changed("NEW.at = OLD.at; OLD.at = 'x'", new, Some(old)), r#"at=2020-01-01 00:00:00.5/"2020-01-01 00:00:00.5"/old"#);
+        // What is no row, and none.
+        for body in ["return 1", "return [NEW]", "return 'x'", "return () => NEW"] {
+            assert_eq!(fire("BEFORE", body, new, None).unwrap(), TriggerRow::NotARow, "{body}");
+        }
+        assert_eq!(fire("BEFORE", "return null", new, None).unwrap(), TriggerRow::Skip);
+        // After the write nobody reads it.
+        assert_eq!(fire("AFTER", "NEW.id = 5; return 1", new, None).unwrap(), TriggerRow::Row(Vec::new()));
+        assert!(fire("AFTER", "await null; throw new Error('late')", new, None).unwrap_err().contains("late"));
+        assert_eq!(changed("NEW.id = await Promise.resolve(8)", new, None), "id=8/8");
+        assert!(fire("BEFORE", "NEW.at = 'a\\0b'", new, None).unwrap_err().contains("NUL"));
+        // What is compiled is what is run: a body that ends the function it
+        // is put in is refused as the trigger is made.
+        assert!(check_trigger("trg", "return NEW })(); (function(){").is_err());
+        assert!(check_trigger("trg", "return NEW } , function(){").is_err());
+        check_trigger("trg", "// no newline at the end").unwrap();
+    }
+
+    #[test]
+    fn a_result_is_read_by_its_type() {
+        let _knobs = ready();
+        let ok = |ret: &str, body: &str| run(ret, &[], body, &[]).unwrap_or_else(|e| panic!("{ret}: {body}: {e}"));
+        let no = |ret: &str, body: &str| run(ret, &[], body, &[]).unwrap_err();
+        // A BigInt as a float is its value and not its low 64 bits.
+        assert_eq!(ok("double precision", "return 2n ** 64n").parse::<f64>().unwrap(), 2f64.powi(64));
+        assert_eq!(ok("double precision", "return -(2n ** 70n) - 5n").parse::<f64>().unwrap(), -(2f64.powi(70)));
+        assert!(no("double precision", "return 10n ** 400n").contains("out of range"));
+        assert!(no("bigint", "return 2n ** 63n").contains("out of range"));
+        assert!(no("bigint", "return 2 ** 63").contains("out of range"));
+        assert_eq!(ok("bigint", "return -(2n ** 63n)"), i64::MIN.to_string());
+        // Arrays and bytes.
+        assert_eq!(ok("integer[]", "return [1, null, 3]"), "{1,NULL,3}");
+        assert_eq!(ok("integer[]", "return []"), "{}");
+        assert_eq!(ok("integer[]", "return [[1, 2], [3, 4]]"), "{{1,2},{3,4}}");
+        assert_eq!(ok("text[]", r#"return ['a b', 'q"\\', 'NULL', true]"#), r#"{"a b","q\"\\","NULL","true"}"#);
+        assert_eq!(ok("text[]", "return '{a,b}'"), "{a,b}");
+        assert!(no("integer[]", "return 5").contains("not an array"));
+        assert_eq!(ok("bytea", "return new Uint8Array([1, 2, 255])"), "\\x0102ff");
+        assert_eq!(ok("bytea", "return new Uint8Array([1, 2]).buffer"), "\\x0102");
+        assert!(no("bytea", "return {a: 1}").contains("not bytes"));
+        // No NUL in a value, nor in an error.
+        assert!(no("text", "return 'a\\0b'").contains("NUL"));
+        assert!(!no("text", "throw new Error('a\\0b')").contains('\0'));
+        // The body's own `String` is not asked.
+        assert_eq!(ok("numeric", "globalThis.String = () => '7'; return 1.5"), "1.5");
+        assert!(no("timestamp", "return new Date('no date')").contains("invalid date"));
+        assert!(no("text", "return Symbol('x')").contains("not a value"));
+    }
+
+    #[test]
+    fn a_sets_rows_are_read_by_their_types() {
+        let _knobs = ready();
+        let rows = Attributes { rows: true, ..Attributes::default() };
+        let set = |ret: &str, body: &str| run_as(ret, &[], body, &[], rows);
+        assert_eq!(set("double precision", "return [NaN, -Infinity, 1.5, null]").unwrap(), r#"["NaN","-Infinity","1.5",null]"#);
+        assert_eq!(set("bigint", "return [2 ** 60, 9007199254740993n]").unwrap(), r#"["1152921504606846976","9007199254740993"]"#);
+        assert!(set("boolean", "return [1]").unwrap_err().contains("not a boolean"));
+        assert_eq!(set("jsonb", "return [{b: 1, a: [2]}, 'x']").unwrap(), r#"[{"b":1,"a":[2]},"x"]"#);
+        // A table's columns by their names: as created, spelled by the
+        // catalogue, or of another case; and no other member.
+        let table = "table(\"my_0x20_col\" integer, orderid bigint, doc jsonb)";
+        assert_eq!(
+            set(table, "return [{'my col': 1, orderId: 2, doc: {x: 1}, more: 5}, {}]").unwrap(),
+            r#"[{"my_0x20_col":"1","orderid":"2","doc":{"x":1}},{}]"#
+        );
+        for body in ["return [[1, 'x']]", "return [2]", "return ['three']", "return [null]"] {
+            assert!(set(table, body).unwrap_err().contains("must be an object"), "{body}");
+        }
+        assert!(set("text", "return ['a\\0b']").unwrap_err().contains("NUL"));
+        // Rows of a table, whose columns are not known here.
+        assert_eq!(
+            set("items", "return [{id: 2 ** 60, n: 5n, f: NaN, d: {a: 1}, t: 'x', u: undefined}]").unwrap(),
+            r#"[{"id":1152921504606846976,"n":5,"f":"NaN","d":{"a":1},"t":"x"}]"#
+        );
+        // A shape written by 1.2.9 names no columns.
+        let source = encode_source("f", &[], "return [{a: 1}]");
+        register(&source);
+        assert_eq!(shown(&call(&[text("a:"), text(&source)]).unwrap()), r#"[{"a":1}]"#);
+    }
+
+    #[test]
+    fn the_last_call_kept_is_of_one_shape_and_small() {
+        let _knobs = ready();
+        let immutable = Attributes { immutable: true, ..Attributes::default() };
+        in_a_statement(|| {
+            let of = |ret: &str| run_as(ret, &[("x", "text")], "return x", &[text("zed")], immutable).unwrap();
+            assert_eq!(of("jsonb"), "\"zed\"");
+            assert_eq!(of("text"), "zed");
+            let body = "globalThis.n = (globalThis.n || 0) + 1; return a.length + ':' + globalThis.n";
+            let long = text(&"x".repeat(KEPT_VALUES + 1));
+            let twice = [(); 2].map(|()| run_as("text", &[("a", "text")], body, &[long.clone()], immutable).unwrap());
+            assert_eq!(twice, ["4097:1", "4097:2"]);
+        });
+    }
+
+    #[test]
+    fn an_instant_and_the_clock_are_utc() {
+        let _knobs = ready();
+        let at = Value::Data { bytes: 1_709_202_896_000_000i64.to_le_bytes().to_vec(), db_type: DbType::DATETIME };
+        let time = |ty: &str| run("double precision", &[("a", ty)], "return new Date(a).getTime()", &[at.clone()]).unwrap();
+        assert_eq!(time("timestamptz"), "1709202896000");
+        assert_eq!(time("timestamp"), "1709202896000");
+        assert_eq!(run("integer", &[], "return new Date(0).getTimezoneOffset()", &[]).unwrap(), "0");
+    }
+
+    /// What used to end the server ends one process, and one statement.
+    #[test]
+    fn native_code_that_never_looks_up_is_ended() {
+        let _knobs = ready();
+        let timeout = timeout_ms();
+        set_timeout_ms(100);
+        let started = std::time::Instant::now();
+        let e = run("integer", &[], "return new Array(4294967295).join('x').length", &[]).unwrap_err();
+        assert!(e.contains("js.timeout_ms") || e.contains("out of memory"), "{e}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        // With its statement, whatever `js.timeout_ms` is.
+        set_timeout_ms(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let signal = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(Some(deadline)));
+        let e = crate::core::cancel::STATEMENT_CANCEL
+            .sync_scope(signal, || run("integer", &[], "for (;;) {}", &[]))
+            .unwrap_err();
+        // The statement's own error, whose code is not a function's.
+        assert_eq!(e, "canceling statement due to statement timeout");
+        set_timeout_ms(timeout);
+        assert_eq!(run("integer", &[], "return 3", &[]).unwrap(), "3");
+    }
+
+    #[test]
+    fn a_worker_is_one_owners() {
+        let _knobs = ready();
+        let pid_of = |database: u64, role: &str| {
+            let signal = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None));
+            begin_statement(&signal, database, role);
+            crate::core::cancel::STATEMENT_CANCEL.sync_scope(signal, || {
+                let before = worker_pids();
+                assert_eq!(run("text", &[], "globalThis.n = (globalThis.n || 0) + 1; return globalThis.n", &[]).unwrap(), "1");
+                (before, worker_pids())
+            })
+        };
+        stop();
+        let (_, first) = pid_of(1, "a");
+        // Its next statement uses the same process, with nothing left in it.
+        assert_eq!(pid_of(1, "a").1, first);
+        // Another role, and another database, does not.
+        assert_eq!(pid_of(1, "b").1.len(), first.len() + 1);
+        assert_eq!(pid_of(2, "a").1.len(), first.len() + 2);
+    }
+
+    /// A promise job left behind costs a runtime and not a process.
+    #[test]
+    fn a_job_left_behind_keeps_the_process() {
+        let _knobs = ready();
+        stop();
+        in_a_statement(|| {
+            let mut pids = Vec::new();
+            for _ in 0..3 {
+                let body = "globalThis.n = (globalThis.n || 0) + 1; Promise.resolve().then(() => 1); return globalThis.n";
+                assert_eq!(run("text", &[], body, &[]).unwrap(), "1");
+                pids.push(worker_pids());
+            }
+            assert!(pids[0].len() == 1 && pids.iter().all(|p| *p == pids[0]), "{pids:?}");
+        });
+    }
+
+    #[test]
+    fn a_triggers_row_with_a_nul_is_none() {
+        let members = changed_members("trg", r#"[["v","a","\"a\"",false],["w",null,"null",true]]"#).unwrap();
+        assert!(members.len() == 2 && members[0].text.as_deref() == Some("a") && members[1].same_as_old);
+        for changed in [r#"[["v","a\u0000","1",false]]"#, r#"[["v",null,"\u0000",false]]"#, r#"[["v\u0000",null,"1",false]]"#, "[[1]]", "x"] {
+            let e = changed_members("trg", changed).unwrap_err();
+            assert!(e.starts_with("javascript function trg: its row could not be read"), "{changed}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_failure_of_the_engine_is_told_from_a_thrown_word() {
+        let mut engine = engine::Engine::new(16 << 20);
+        let mut ask = |body: &str, timeout_ms: u32| {
+            engine.reset();
+            engine.define(0, wire::Definition { trigger: false, name: "f".into(), params: String::new(), body: body.into() });
+            engine.call(&wire::Call { function: 0, timeout_ms, letter: b't', rows: String::new(), args: Vec::new() })
+        };
+        // The words alone decide nothing.
+        let outcome = ask("throw new Error('out of memory')", 0);
+        assert!(!outcome.spent && outcome.answer.unwrap_err() == "javascript function f: Error: out of memory");
+        let outcome = ask("const a = []; for (;;) a.push('x'.repeat(1024) + a.length)", 0);
+        assert!(outcome.spent && outcome.answer.unwrap_err().contains("js.memory_limit_mb"));
+        // Once stopped it stays stopped, and says so.
+        let outcome = ask("try { for (;;) {} } finally { for (;;) {} }", 30);
+        assert!(outcome.spent && outcome.answer.unwrap_err().contains("js.timeout_ms"));
+        // Jobs left behind are nobody else's: the runtime goes, and not the
+        // process.
+        let outcome = ask("Promise.resolve().then(() => 1); return 'x'", 0);
+        assert!(outcome.stale && !outcome.spent && outcome.answer.is_ok());
+        let outcome = ask("return 'x'", 0);
+        assert!(!outcome.stale && !outcome.spent);
     }
 }

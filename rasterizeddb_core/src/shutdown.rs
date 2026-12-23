@@ -156,6 +156,8 @@ pub fn finalize() {
     crate::core::kv_cache::save_all_on_exit();
     #[cfg(feature = "broker")]
     crate::core::broker::shutdown_all();
+    // No statement needs its JavaScript any more.
+    crate::core::js::stop();
     match crate::core::wal::checkpoint_all() {
         Ok(()) => info!("WAL checkpointed on shutdown"),
         Err(e) => error!("WAL checkpoint failed during shutdown: {e}"),
