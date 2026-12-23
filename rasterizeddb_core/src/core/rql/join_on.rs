@@ -165,7 +165,14 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
                 (Some(rel), Some(other)) => rel != other && !is_bare_reference(sides[k]) && known[rel].1.is_some(),
                 _ => false,
             };
+            // (Not the key of a `LATERAL` item, `rql::lateral`: that pass
+            // answers for a row that matched nothing itself, and its join on
+            // the key alone is a hash join; with the `OR` it tested every
+            // pair, 2.4 s where it takes 20 ms.)
             let of_no_row = |k: usize| {
+                if sides[1 - k].contains(".__lat_k") {
+                    return None;
+                }
                 let rel = owners[k].filter(|&rel| computes(k) && may_be_padded(&relations, rel, i))?;
                 may_have_a_value_for_null(sides[k]).then(|| (rel, sides[k]))
             };
@@ -533,6 +540,11 @@ mod tests {
             let got = rewrite_statement(&sql(kind, side), &columns).unwrap();
             assert!(got.ends_with("LEFT JOIN w ON w.k = b.__j0"), "{got}");
         }
+        // A `LATERAL` item's own key stays one equality.
+        let lateral = |name: &str| if name == "x" { Some(vec!["__lat_k1".to_string()]) } else { columns(name) };
+        let keyed = "SELECT a.id FROM t a LEFT JOIN u b ON a.id = b.id LEFT JOIN x ON x.__lat_k1 = coalesce('v' || b.v::text, 'n')";
+        let got = rewrite_statement(keyed, &lateral).unwrap();
+        assert!(got.ends_with("LEFT JOIN x ON x.__lat_k1 = b.__j0"), "{got}");
         let got = rewrite_statement(&sql("RIGHT", "coalesce(a.g, 'n')"), &columns).unwrap();
         assert!(got.ends_with("ON (w.k = a.__j2 OR (a.__j0 IS NULL AND w.k = w.__j1))"), "{got}");
     }
