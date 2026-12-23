@@ -8245,6 +8245,15 @@ async fn process_native_request_plain(
                 let verb = statement.tag();
                 info!("Received {} from {}", verb, principal);
 
+                // A write as any other: a follower of a Raft group refuses it.
+                // Run here, it changed this replica's roles alone.
+                #[cfg(feature = "sharding_raft")]
+                if crate::core::shard::raft_apply::replicated()
+                    && let Err(e) = Box::pin(crate::core::shard::raft_apply::statement_barrier(&query)).await
+                {
+                    return error_response(&e);
+                }
+
                 if !native_admin(&context, &principal, session).await {
                     // Its own password, or a CREATEROLE role's (R2).
                     if let Err(e) =
