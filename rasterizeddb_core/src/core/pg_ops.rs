@@ -325,7 +325,10 @@ fn structural(
                 if op != PgOp::Contains {
                     return None;
                 }
-                let key = element_key_of(&element, right_type, right)?;
+                // A `tsrange`'s element is a `timestamp`, whose text drops an
+                // offset.
+                let as_text = if *t == DbType::TSRANGE { DbType::TIMESTAMP } else { element.clone() };
+                let key = element_key_of(&element, &as_text, right_type, right)?;
                 return pg_types::range_contains_key(t, left, key);
             }
             let (lo_a, hi_a, lo_inc_a, hi_inc_a) = match pg_types::range_bounds_key(t, left) {
@@ -394,12 +397,15 @@ fn is_geometry(db_type: &DbType) -> bool {
 ///
 /// So the operand is decoded here as what it is, and only then lifted onto the
 /// element's scale.
-fn element_key_of(element: &DbType, actual: &DbType, bytes: &[u8]) -> Option<i128> {
-    // Text is re-parsed at the element's own type, which yields a bound-shaped
-    // value and so goes through the bound reader.
+///
+/// `as_text` is the type the element's text is read by.
+fn element_key_of(element: &DbType, as_text: &DbType, actual: &DbType, bytes: &[u8]) -> Option<i128> {
+    // Text is read as a bound's is, so the bound reader takes it. Encoded as a
+    // column's value, a timestamp was in the other byte order and counted from
+    // 1970, and `r @> '…'::timestamp` compared another number.
     if matches!(actual, DbType::STRING) {
         let text = std::str::from_utf8(bytes).ok()?;
-        let encoded = crate::core::value_codec::encode_literal(element, text)?;
+        let encoded = pg_types::encode_range_element(as_text, text)?;
         return pg_types::range_element_key(element, &encoded);
     }
 
@@ -1092,6 +1098,29 @@ mod tests {
                 value
             );
         }
+    }
+
+    /// An element that comes as text, its cast dropped by the WHERE's lexer.
+    #[test]
+    fn a_range_contains_an_element_written_as_text() {
+        let holds = |t: DbType, range: &str, element: &str| {
+            let range = pg_types::parse_range(&t, range).unwrap();
+            evaluate(PgOp::Contains, &t, &range, &DbType::STRING, element.as_bytes())
+        };
+        let hours = "[2026-07-01 10:00,2026-07-01 12:00)";
+        for (element, expected) in
+            [("2026-07-01 10:00", true), ("2026-07-01 11:00", true), ("2026-07-01 12:00", false), ("2026-07-01 09:59", false)]
+        {
+            assert_eq!(holds(DbType::TSRANGE, hours, element), Some(expected), "tsrange {element}");
+            assert_eq!(holds(DbType::TSTZRANGE, hours, element), Some(expected), "tstzrange {element}");
+        }
+        // A `timestamp` drops the offset, a `timestamptz` applies it.
+        assert_eq!(holds(DbType::TSRANGE, hours, "2026-07-01 11:00+05"), Some(true));
+        assert_eq!(holds(DbType::TSTZRANGE, hours, "2026-07-01 11:00+05"), Some(false));
+        assert_eq!(holds(DbType::DATERANGE, "[2026-07-01,2026-07-03)", "2026-07-02"), Some(true));
+        assert_eq!(holds(DbType::DATERANGE, "[2026-07-01,2026-07-03)", "2026-07-03"), Some(false));
+        assert_eq!(holds(DbType::NUMRANGE, "[1.5,2.5)", "2.25"), Some(true));
+        assert_eq!(holds(DbType::INT4RANGE, "[1,5)", "5"), Some(false));
     }
 
     #[test]

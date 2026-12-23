@@ -1426,3 +1426,35 @@ SELECT 'UW4', id, w FROM seen_u4 ORDER BY id
 SELECT 'UW5', id FROM seen_u5 ORDER BY id
 -- 714
 SELECT 'UW6', id, w FROM seen_u6 ORDER BY id
+-- 715
+SET TIME ZONE 'UTC'
+-- 716
+CREATE TABLE cat1 (id int, aw timestamptz[], ap timestamp[])
+-- 717
+INSERT INTO cat1 VALUES (1, '{2026-07-01 10:00+00}', '{2026-07-01 10:00}')
+-- 718
+CREATE TABLE rng1 (id int, rw tstzrange, rp tsrange)
+-- 719
+INSERT INTO rng1 VALUES (1, '[2026-07-01 10:00+00,2026-07-01 12:00+00)', '[2026-07-01 10:00,2026-07-01 12:00)'), (2, '[2026-07-01 07:00+00,2026-07-01 09:00+00)', '[2026-07-01 07:00,2026-07-01 09:00)'), (3, '[2026-07-01 04:30+00,2026-07-01 06:30+00)', '[2026-07-01 13:00,2026-07-01 15:00)'), (4, '[2026-07-01 13:00+00,2026-07-01 15:00+00)', NULL)
+-- 720
+SET TIME ZONE :'zone'
+-- 721
+SELECT 'V1', aw || '{2026-07-01 12:00}', '{2026-07-01 12:00}' || aw FROM cat1
+-- 722
+SELECT 'V2', ap || '{2026-07-01 12:00}', '{2026-07-01 12:00+09}' || ap FROM cat1
+-- 723
+SELECT 'V3', aw || '{2026-07-01 12:00+00,NULL}', array_length(aw || '{2026-07-01 12:00}', 1) FROM cat1
+-- 724
+SELECT 'V4', aw || '{x}' FROM cat1
+-- 725
+SELECT 'V5', id FROM rng1 WHERE rp @> '2026-07-01 11:00'::timestamp ORDER BY id
+-- 726
+SELECT 'V6', id FROM rng1 WHERE rw @> '2026-07-01 11:00'::timestamptz ORDER BY id
+-- 727
+SELECT 'V7', id FROM rng1 WHERE rw @> '2026-07-01 11:00+00'::timestamptz ORDER BY id
+-- 728
+SELECT 'V8', id FROM rng1 WHERE rp @> '2026-07-01 11:00+05'::timestamp ORDER BY id
+-- 729
+UPDATE cat1 SET aw = aw || '{2026-07-01 12:00}', ap = ap || '{2026-07-01 12:00}'
+-- 730
+SELECT 'V9', aw, ap FROM cat1

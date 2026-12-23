@@ -2205,9 +2205,25 @@ fn element_order(typed: Option<&crate::core::db_type::DbType>, x: &[u8], y: &[u8
 /// untyped `ARRAY['1']` builds, takes the other side's type when its
 /// elements read as it.
 pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
+    use crate::core::db_type::DbType;
     let unreadable = || "could not read an array operand of ||".to_string();
     let (oid_a, dims_a, elements_a) = decode_array_dims(a).ok_or_else(unreadable)?;
     let (oid_b, dims_b, elements_b) = decode_array_dims(b).ok_or_else(unreadable)?;
+    // A text side beside dates or times is read as that type first. Its text
+    // was kept as written, and a bare timestamp was then taken for UTC in a
+    // session of another zone.
+    let read_as = |side: &[u8], side_oid: i32, oid: i32| match element_type_of_oid(oid) {
+        Some(
+            t @ (DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::TIMESTAMP | DbType::DATETIME | DbType::INTERVAL),
+        ) if side_oid == OID_TEXT => hold_array_elements(side, &t),
+        _ => Ok(None),
+    };
+    if let Some(read) = read_as(a, oid_a, oid_b)? {
+        return array_cat(&read, b);
+    }
+    if let Some(read) = read_as(b, oid_b, oid_a)? {
+        return array_cat(a, &read);
+    }
     if elements_a.is_empty() {
         return Ok(b.to_vec());
     }
@@ -3959,6 +3975,38 @@ mod tests {
         assert_eq!(format_uuid(&raw), s);
         assert_eq!(parse_uuid(&s.replace('-', "")).unwrap(), raw);
         assert_eq!(parse_uuid(&s.to_uppercase()).unwrap(), raw);
+    }
+
+    /// A bare timestamp of a text array joined to a `timestamptz[]` is the
+    /// session's wall clock, not UTC's.
+    #[test]
+    fn a_text_array_joined_to_timestamps_is_read_as_them() {
+        use crate::core::{session_zone, statement_clock};
+        let stored = parse_array_literal_as("{\"2026-07-01 10:00:00+00\"}", 1184).unwrap();
+        let written = parse_array_literal("{2026-07-01 12:00,NULL}").unwrap();
+        let shown = |zone: &str| {
+            let zone = session_zone::parse(zone).unwrap().0;
+            let clock = statement_clock::StatementClock { zone, ..statement_clock::StatementClock::starting(None) };
+            statement_clock::on_thread(Some(clock), || {
+                let both = [array_cat(&stored, &written).unwrap(), array_cat(&written, &stored).unwrap()];
+                both.map(|joined| format_array(&joined).unwrap())
+            })
+        };
+        assert_eq!(
+            shown("UTC"),
+            [
+                "{\"2026-07-01 10:00:00+00\",\"2026-07-01 12:00:00+00\",NULL}",
+                "{\"2026-07-01 12:00:00+00\",NULL,\"2026-07-01 10:00:00+00\"}"
+            ]
+        );
+        assert_eq!(
+            shown("Europe/Sofia"),
+            [
+                "{\"2026-07-01 13:00:00+03\",\"2026-07-01 12:00:00+03\",NULL}",
+                "{\"2026-07-01 12:00:00+03\",NULL,\"2026-07-01 13:00:00+03\"}"
+            ]
+        );
+        assert!(array_cat(&stored, &parse_array_literal("{x}").unwrap()).is_err());
     }
 
     #[test]
