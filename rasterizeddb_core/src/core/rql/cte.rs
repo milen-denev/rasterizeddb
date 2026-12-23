@@ -19,6 +19,7 @@ use rclite::Arc;
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::row::schema::SchemaField;
+use crate::core::rql::row_pieces::HeldRows;
 
 /// The columns of a relation that exists only while one statement is
 /// described: a CTE or a derived table, resolved from its own query.
@@ -1159,8 +1160,9 @@ fn refuse_repeated_labels<S: AsRef<str>>(labels: &[S], subject: &str) -> Result<
 }
 
 /// Creates `temp` with one column per label, typed by [`relation_columns`],
-/// and writes `rows` into it. `subject` names what is being materialised in
-/// an error: "the WITH clause 'x'" or "the subquery for 's'".
+/// and writes `rows` into it, one after the other. `subject` names what is
+/// being materialised in an error: "the WITH clause 'x'" or "the subquery for
+/// 's'".
 ///
 /// `created` is set as soon as the table exists, so a caller can drop it
 /// when the fill then fails: DDL is not transactional here.
@@ -1169,7 +1171,7 @@ async fn build_relation(
     query: &str,
     temp: &str,
     labels: &[String],
-    rows: &[crate::core::row::row::Row],
+    mut rows: HeldRows,
     scales: Option<&[u32]>,
     subject: &str,
     database: &Arc<Database>,
@@ -1180,7 +1182,8 @@ async fn build_relation(
     // A scan fetches the columns its `WHERE` reads as well as the selected
     // ones, so a row may carry more than the select list names. The visible
     // columns come first, which is what `visible_columns` trims to elsewhere.
-    if let Some(row) = rows.first() {
+    let telling = rows.telling(labels.len())?;
+    if let Some(row) = telling.first() {
         if row.columns.len() < labels.len() {
             return Err(format!(
                 "{} returned {} columns but names {}",
@@ -1190,7 +1193,7 @@ async fn build_relation(
             ));
         }
     }
-    let columns = relation_columns(query, labels, rows, scales, database)
+    let columns = relation_columns(query, labels, &telling, scales, database)
         .await
         .map_err(|index| {
             format!(
@@ -1199,6 +1202,7 @@ async fn build_relation(
                 labels.get(index).map(String::as_str).unwrap_or("?")
             )
         })?;
+    drop(telling);
 
     let definitions: Vec<String> = labels
         .iter()
@@ -1214,7 +1218,7 @@ async fn build_relation(
     .map_err(|e| format!("could not materialise {}: {}", subject, e))?;
     *created = true;
 
-    if rows.is_empty() {
+    if rows.is_done() {
         return Ok(());
     }
     // Filled in INSERTs of about FILL_CHUNK_BYTES of literal text each, not
@@ -1237,8 +1241,10 @@ async fn build_relation(
     let mut record = direct.as_ref().and_then(|_| FillRecord::new(&head, database));
     let column_list = labels.join(", ");
     let fill_names = crate::core::rql::executor::fill_columns(column_list.split(','));
-    for (n, row) in rows.iter().enumerate() {
-        if n % 256 == 0 {
+    let mut n = 0usize;
+    while let Some(row) = rows.next_row()? {
+        n += 1;
+        if n % 256 == 1 {
             if let Some(reason) = crate::core::cancel::tripped() {
                 return Err(reason.eval_error().as_str().to_string());
             }
@@ -2934,7 +2940,7 @@ async fn materialize_inner(
                 .await
                 .map(|rows| (rows, scales))
         } else {
-            crate::core::rql::executor::run_query_rows_scaled(body, database, tx).await
+            crate::core::rql::executor::run_query_rows_held(body, database, tx).await
         }
         .map_err(|e| format!("the WITH clause '{}' failed: {}", def.name, e))?;
 
@@ -2970,7 +2976,7 @@ async fn materialize_inner(
             body,
             &temp,
             &labels,
-            &rows,
+            rows,
             scales.as_deref(),
             &format!("the WITH clause '{}'", def.name),
             database,
@@ -3925,7 +3931,7 @@ async fn count_rows_of(
 ) -> Result<(String, String), String> {
     let nested = Box::pin(materialize_derived(query, database, tx)).await?;
     let body = nested.as_ref().map_or(query, |inner| inner.rewritten.as_str());
-    let counted = crate::core::rql::executor::run_query_rows_scaled(body, database, tx).await;
+    let counted = crate::core::rql::executor::run_query_rows_held(body, database, tx).await;
     if let Some(inner) = &nested {
         drop_temps(database, &inner.temps, tx).await;
     }
@@ -3945,7 +3951,7 @@ async fn count_rows_of(
         .await
         .map_err(|e| format!("could not materialise '{alias}': {e}"))?;
     let filled = crate::core::rql::executor::run_statement(
-        &format!("INSERT INTO {temp} (\"count\") VALUES ({})", rows.len()),
+        &format!("INSERT INTO {temp} (\"count\") VALUES ({})", rows.count()),
         database,
         tx,
     )
@@ -3965,7 +3971,7 @@ async fn build_derived(
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<String, String> {
-    let (rows, scales) = crate::core::rql::executor::run_query_rows_scaled(query, database, tx)
+    let (rows, scales) = crate::core::rql::executor::run_query_rows_held(query, database, tx)
         .await
         .map_err(|e| {
             // A value's input error is PostgreSQL's own words, unwrapped:
@@ -3996,7 +4002,7 @@ async fn build_derived(
         query,
         &temp,
         &labels,
-        &rows,
+        rows,
         scales.as_deref(),
         &format!("the subquery for '{}'", alias),
         database,
@@ -4015,15 +4021,15 @@ async fn build_derived(
     Ok(temp)
 }
 
-/// Rows per `INSERT` a `CREATE TABLE … AS` fills its table with: a statement
-/// per this many rows rather than one holding every row's text.
+/// Rows per `INSERT` such a relation is filled with: a statement per this many
+/// rows rather than one holding every row's text.
 const TABLE_AS_FILL_ROWS: usize = 512;
 
 /// `CREATE TABLE … AS` (`ctas`): runs the query once in `tx`, creates the
 /// table typed as a CTE's relation over the same query would be (the query's
 /// description, so a client reading the new table sees the types it was
-/// told), and fills it by `INSERT`s of its own. `Ok(Some(rows))` written, or
-/// `Ok(None)` for `WITH NO DATA`. The caller has checked the name is free.
+/// told), and fills it by `INSERT`s of its own, each of a piece of the rows.
+/// `Ok(Some(rows))` written, or `Ok(None)` for `WITH NO DATA`. The caller has checked the name is free.
 ///
 /// DDL is not transactional here: a fill that fails drops the table it
 /// created, so a failed statement leaves nothing behind, as in PostgreSQL.
@@ -4094,7 +4100,7 @@ async fn build_table_as(
     let query = named.as_deref().unwrap_or(query);
     // The query's own error, as it would be on its own: not the subquery
     // runner's prefix.
-    let (rows, scales) = crate::core::rql::statement_snapshot::of_source(crate::core::rql::executor::run_query_rows_scaled(query, database, tx))
+    let (mut rows, scales) = crate::core::rql::statement_snapshot::of_source(crate::core::rql::executor::run_query_rows_held(query, database, tx))
         .await
         .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
     let labels = result_labels(query, database)
@@ -4114,7 +4120,8 @@ async fn build_table_as(
             return Err(format!("column \"{name}\" specified more than once"));
         }
     }
-    if let Some(row) = rows.first() {
+    let telling = rows.telling(labels.len())?;
+    if let Some(row) = telling.first() {
         if row.columns.len() < labels.len() {
             return Err(format!(
                 "CREATE TABLE … AS: the query returned {} columns but names {}",
@@ -4125,7 +4132,7 @@ async fn build_table_as(
     }
     // Typed under the query's own labels, which is what the declared-type
     // lookups match against; the table then takes the statement's names.
-    let columns = relation_columns(query, &labels, &rows, scales.as_deref(), database)
+    let columns = relation_columns(query, &labels, &telling, scales.as_deref(), database)
         .await
         .map_err(|index| {
             format!(
@@ -4133,6 +4140,7 @@ async fn build_table_as(
                 names.get(index).copied().unwrap_or("?")
             )
         })?;
+    drop(telling);
     // A column of an enum or a domain stays one: as its base type the new
     // table took any value, and sorted an enum by its letters.
     let own_types = named_types(query, &labels, database);
@@ -4165,10 +4173,15 @@ async fn build_table_as(
     }
     let column_list: Vec<String> = names.iter().map(|name| quote_ident(name)).collect();
     let column_list = column_list.join(", ");
+    let count = rows.count();
     let filled: Result<(), String> = async {
-        for chunk in rows.chunks(TABLE_AS_FILL_ROWS) {
+        loop {
+            let chunk = rows.next_piece()?;
+            if chunk.is_empty() {
+                break;
+            }
             let mut tuples: Vec<String> = Vec::with_capacity(chunk.len());
-            for row in chunk {
+            for row in &chunk {
                 let mut parts: Vec<String> = Vec::with_capacity(names.len());
                 for (index, (cell, column)) in row.columns.iter().zip(columns.iter()).enumerate() {
                     parts.push(cell_literal(column, cell).ok_or_else(|| {
@@ -4195,7 +4208,7 @@ async fn build_table_as(
         let _ = crate::core::rql::executor::run_statement(&format!("DROP TABLE {}", statement.name), database, tx).await;
         return Err(e);
     }
-    Ok(Some(rows.len() as u64))
+    Ok(Some(count))
 }
 
 /// Drops the temporary tables a statement materialised. Best effort: a failure
