@@ -6962,7 +6962,10 @@ fn build_post_join_filter(
             // `a.d <= b.ts`, a date against a timestamp: the tokenizer
             // compared the two columns' bytes as one type and kept the wrong
             // rows (or refused `b.ts >= a.d` by operand size).
-            || crate::core::tokenizer::predicate_rewrite::compares_date_with_timestamp_columns(&rewritten, &schema_sv);
+            || crate::core::tokenizer::predicate_rewrite::compares_date_with_timestamp_columns(&rewritten, &schema_sv)
+            // `a.l = 9007199254740992.5 OR b.k = 1`: the tokenizer compares
+            // the integer column with the number as doubles.
+            || crate::core::tokenizer::predicate_rewrite::mentions_long_decimal(&rewritten);
         if touches_optional || too_wide_for_tokenizer || needs_evaluator {
             expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &schema)?);
             continue;

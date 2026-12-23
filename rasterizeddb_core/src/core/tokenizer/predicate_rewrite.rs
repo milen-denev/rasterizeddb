@@ -3892,6 +3892,15 @@ fn computes(text: &str) -> bool {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80) {
                     i += 1;
                 }
+                // The sign of an exponent, `1e-5`, is the number's.
+                if c.is_ascii_digit()
+                    && matches!(bytes[i - 1], b'e' | b'E')
+                    && bytes[start..i - 1].iter().all(u8::is_ascii_digit)
+                    && matches!(bytes.get(i), Some(b'+' | b'-'))
+                    && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+                {
+                    i += 1;
+                }
                 operand = !["AND", "OR", "NOT", "IN", "BETWEEN", "WHEN", "THEN", "ELSE", "LIKE", "FROM"]
                     .iter()
                     .any(|k| text[start..i].eq_ignore_ascii_case(k));
@@ -4091,16 +4100,18 @@ fn float_column(side: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         .is_some_and(|name| schema.iter().any(|f| !f.is_deleted && f.name == name && matches!(f.db_type, DbType::F32 | DbType::F64)))
 }
 
-/// Whether `text` writes a number a double may not hold: a fraction of more
-/// than fifteen digits, or one with an exponent. The gate for
-/// [`inexact_beside_integers`].
-fn mentions_long_decimal(text: &str) -> bool {
+/// Whether `text` writes a number that compared as a double with an integer
+/// may answer wrong: a fraction of more than fifteen digits, or an exponent's
+/// number of 10^15 and more. `n * 2 > 1e5` stays the scan's. The gate for
+/// [`inexact_beside_integers`], and asked of a join's terms (`rql::join`).
+pub(crate) fn mentions_long_decimal(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             q @ (b'\'' | b'"') => i = crate::core::sql_scan::quoted_end(bytes, i, q),
             c if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) => {
+                let start = i;
                 let (mut digits, mut point) = (0usize, false);
                 while let Some(&c) = bytes.get(i).filter(|c| c.is_ascii_digit() || **c == b'.') {
                     point |= c == b'.';
@@ -4109,8 +4120,17 @@ fn mentions_long_decimal(text: &str) -> bool {
                 }
                 let exponent = matches!(bytes.get(i), Some(b'e' | b'E'))
                     && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'+' | b'-'));
-                if exponent || (point && digits > f64::DIGITS as usize) {
+                if (point || exponent) && digits > f64::DIGITS as usize {
                     return true;
+                }
+                if exponent {
+                    i += 2;
+                    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                        i += 1;
+                    }
+                    if text[start..i].parse::<f64>().is_ok_and(|v| v >= 1e15) {
+                        return true;
+                    }
                 }
                 // `0x1f`, `1abc`: a word, not another number.
                 while bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
@@ -5966,8 +5986,8 @@ fn distinct_from_expression(body: &str, schema: &SmallVec<[SchemaField; 20]>) ->
     let right = body[words[from].1..].trim();
     // A call is no one word (`CAST(1 AS int)`, `lower(x)`): the token rewrite
     // below would take its name as the value and stop at its parenthesis.
-    // Nor is an array, `ARRAY['a']`.
-    let one_word = |side: &str| top_level_words(side).len() == 1 && !side.contains(['(', '[']);
+    // Nor is an array, `ARRAY['a']`; a quoted `'[1,5)'` is a value.
+    let one_word = |side: &str| top_level_words(side).len() == 1 && !side.contains('(') && (side.starts_with('\'') || !side.contains('['));
     let column_left = one_word(left) && resolve_column(left, schema).is_some();
     let simple_right = one_word(right) || right.starts_with('-') && one_word(right[1..].trim_start());
     !(column_left && simple_right)
@@ -7322,10 +7342,7 @@ fn integers_for_the_scan(toks: Vec<Tok>, schema: &SmallVec<[SchemaField; 20]>) -
             w.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit() || c == '.')
                 && !w.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit())
         }
-        Tok::Str(s) => {
-            s.trim_start_matches(['\'', ' ', '-', '+']).starts_with(|c: char| c.is_ascii_digit())
-                && s.bytes().any(|b| matches!(b, b'x' | b'X' | b'o' | b'O' | b'b' | b'B' | b'_'))
-        }
+        Tok::Str(s) => s.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).is_some_and(|s| spelled_integer(s).is_some()),
         _ => false,
     };
     if !toks.iter().any(may) {
@@ -11600,6 +11617,7 @@ mod lifted_operand_tests {
             ("1.25e1", Some((12, false))),
             ("1.25e2", Some((125, true))),
             ("125e-2", Some((1, false))),
+            ("5e-2147483648", Some((0, false))),
             ("1e-40", Some((0, false))),
             ("1e40", Some((i128::MAX, true))),
             ("-1e40", Some((i128::MIN, true))),
@@ -11608,6 +11626,25 @@ mod lifted_operand_tests {
         ] {
             assert_eq!(decimal_floor(text), want, "{text}");
         }
+    }
+
+    /// Only a number a double would get wrong beside an integer leaves the
+    /// scan, and the sign of an exponent is no subtraction.
+    #[test]
+    fn a_number_a_double_holds_stays_with_the_scan() {
+        for (text, long) in [
+            ("age + 1 < 1e5", false),
+            ("age + 1 > 1e-5", false),
+            ("age + 1 > 2.5", false),
+            ("age + 1 < 1e16", true),
+            ("age + 1 = 9007199254740992.5", true),
+            ("name = '9007199254740992.5'", false),
+        ] {
+            assert_eq!(mentions_long_decimal(text), long, "{text}");
+        }
+        assert!(!computes("name = 'a' OR age > 1e-5"));
+        assert!(computes("age - 1 > '5'"));
+        assert!(!computes("doc -> 'a' = 'x'"));
     }
 
     /// No stage after the lift may find a value, a comparison or a keyword

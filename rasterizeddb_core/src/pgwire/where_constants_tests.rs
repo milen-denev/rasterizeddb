@@ -99,6 +99,19 @@ async fn an_integer_column_meets_a_decimal_exactly() {
     finds("big", BIG, &cases).await;
 }
 
+/// A term over two tables is read after the join, not by a scan.
+#[tokio::test]
+async fn a_joined_integer_column_meets_a_decimal_exactly() {
+    let cases = [
+        ("id IN (SELECT a.id FROM big a JOIN big b ON a.id = b.id WHERE a.l = 9007199254740992.5 OR b.i = -5)", "7"),
+        ("id IN (SELECT a.id FROM big a JOIN big b ON a.id = b.id WHERE a.l < 9007199254740992.5 OR b.i = 77)", "1 4 6 7"),
+        ("id IN (SELECT a.id FROM big a JOIN big b ON a.id = b.id AND a.l < 9007199254740992.5)", "1 4 6 7"),
+        ("i / 2 < 1e5 AND i / 2 > 1e-5", "1 2"),
+        ("l * 1 < 1e16 AND l * 1 > 1e15", "1 2 6"),
+    ];
+    finds("big", BIG, &cases).await;
+}
+
 /// `0x10` and `1_000`, as PostgreSQL 16 reads them.
 #[tokio::test]
 async fn an_integer_in_another_base_is_read() {
@@ -169,6 +182,8 @@ async fn a_quoted_constant_beside_a_subtraction() {
         ("tm - iv > '09:00'", "1 2 3"),
         ("ts - iv BETWEEN '2024-02-01' AND '2024-03-05'", "1 5"),
         ("k - 1 > '0'", "2 3"),
+        ("ts - interval '1 day' > '2024-02-01'", "1 3"),
+        ("k = '5' - 3", "2"),
         ("make_interval(days => k) > '1 day'", "2 3"),
         ("k + 1 BETWEEN '0' AND '3'", "1 2"),
         ("k * 1 IN ('1', 2)", "1 2"),
