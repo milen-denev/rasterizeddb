@@ -51,18 +51,25 @@ pub(super) struct Rows {
 
 /// Every message of a run's output: its type and its whole bytes.
 fn messages(bytes: &[u8]) -> Vec<(u8, &[u8])> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at + 5 <= bytes.len() {
-        let len = u32::from_be_bytes([bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4]]) as usize;
-        let end = (at + 1 + len).min(bytes.len());
-        out.push((bytes[at], &bytes[at..end]));
-        at = end.max(at + 5);
-    }
-    out
+    each_message(bytes).collect()
 }
 
-fn decode(output: &[u8]) -> Rows {
+/// The same, one after the other.
+pub(super) fn each_message(bytes: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if at + 5 > bytes.len() {
+            return None;
+        }
+        let len = u32::from_be_bytes([bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4]]) as usize;
+        let end = (at + 1 + len).min(bytes.len());
+        let message = (bytes[at], &bytes[at..end]);
+        at = end.max(at + 5);
+        Some(message)
+    })
+}
+
+pub(super) fn decode(output: &[u8]) -> Rows {
     let mut rows = Rows { names: Vec::new(), types: Vec::new(), rows: Vec::new(), description: None, data: Vec::new() };
     for (kind, message) in messages(output) {
         match kind {
@@ -150,6 +157,24 @@ pub(super) async fn query_resolved_as_caller(
     ran
 }
 
+/// [`query_resolved_as_caller`] for a query that may give many rows: the
+/// messages as they came, for [`each_message`].
+pub(super) async fn wire_resolved_as_caller(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+) -> io::Result<Result<Vec<u8>, String>> {
+    if let Some((_, message)) = Box::pin(policy_paths::ddl_refusal(database, state, sql)).await {
+        return Ok(Err(message));
+    }
+    let client_text = state.role_rights();
+    state.names_resolved = true;
+    let ran = wire_held(database, state, sql, result_formats, client_text).await;
+    state.names_resolved = false;
+    ran
+}
+
 /// [`query_in`], as [`query_resolved`] runs a query.
 pub(super) async fn query_resolved_in(
     database: &Arc<Database>,
@@ -203,6 +228,17 @@ async fn query_held(
     result_formats: &[i16],
     client_text: bool,
 ) -> io::Result<Result<Rows, String>> {
+    Ok(wire_held(database, state, sql, result_formats, client_text).await?.map(|wire| decode(&wire)))
+}
+
+/// What [`query_held`] reads, as it came.
+async fn wire_held(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+    client_text: bool,
+) -> io::Result<Result<Vec<u8>, String>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let was_internal = std::mem::replace(&mut state.view_internal, true);
     let was_client = std::mem::replace(&mut state.client_text, client_text);
@@ -219,7 +255,7 @@ async fn query_held(
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
     }
-    Ok(Ok(decode(sink.get_ref())))
+    Ok(Ok(sink.into_inner()))
 }
 
 /// An error raised while firing, with its SQLSTATE.
