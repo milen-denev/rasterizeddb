@@ -1052,6 +1052,25 @@ pub(crate) async fn check_role(
     check_reading(database, me, tx, stmt, &none, &[]).await
 }
 
+/// The tables the foreign keys of a table's DDL name.
+fn referenced_tables(stmt: &str) -> Vec<String> {
+    use crate::core::rql::lock_set;
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"references") {
+        return Vec::new();
+    }
+    let (toks, _) = lock_set::tokens_spanned(stmt);
+    let mut names: Vec<String> = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        if lock_set::is_kw(tok, "REFERENCES")
+            && let Some((name, _, _)) = lock_set::relation_span_at(&toks, i + 1)
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// [`check_role`], but for the reads of the relations in `asked`: those a
 /// row security policy put in the statement, asked for when it did. `me`
 /// owns the tables `own` besides those the catalogue says it does.
@@ -1118,6 +1137,10 @@ async fn check_reading(
             TableDdl::Create { .. } => Vec::new(),
         };
         let creating = names.is_empty();
+        let made = match crate::core::rql::views::table_ddl(stmt) {
+            Some(TableDdl::Create { name, .. }) => Some(name),
+            _ => None,
+        };
         for name in names {
             // One that is not there is the engine's to report (42P01, or
             // nothing for `IF EXISTS`).
@@ -1127,6 +1150,19 @@ async fn check_reading(
             if !privileges::owns(&rows, me, &name) {
                 return Some(("42501", format!("must be owner of table {name}")));
             }
+        }
+        // A foreign key tells who writes the row whether the other table has
+        // it, and holds that table's rows: REFERENCES on it is asked for.
+        for name in referenced_tables(stmt) {
+            if made.as_ref() == Some(&name)
+                || privileges::engine_relation(rows, &name)
+                || !relation_exists(database, &name, tx).await
+                || privileges::allows(rows, me, &name, "REFERENCES")
+                || !privileges::granted_columns(rows, me, &name, "REFERENCES").is_empty()
+            {
+                continue;
+            }
+            return Some(("42501", format!("permission denied for table {name}")));
         }
         if !creating {
             return None;

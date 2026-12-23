@@ -983,3 +983,39 @@ async fn a_sequence_is_its_owners_to_change() {
     ok(&db, &mut s, "CREATE SEQUENCE sq").await;
     ok(&db, &mut s, "SELECT nextval('sq')").await;
 }
+
+/// What a new table takes from another's is asked for: SELECT to copy its
+/// columns, REFERENCES to hold its rows with a foreign key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_made_after_anothers_needs_its_rights() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE kk (id INT PRIMARY KEY, secret TEXT)").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "CREATE TABLE own (id INT PRIMARY KEY, k INT, up INT REFERENCES own (id))").await;
+    let copies = ["CREATE TABLE alike (LIKE kk)", "CREATE TABLE alike (x INT, LIKE public.kk INCLUDING ALL)"];
+    let holds = [
+        "CREATE TABLE held (k INT REFERENCES kk (id))",
+        "CREATE TABLE held (k INT, FOREIGN KEY (k) REFERENCES public.kk (id))",
+        "ALTER TABLE own ADD CONSTRAINT own_k FOREIGN KEY (k) REFERENCES kk (id)",
+    ];
+    for sql in copies.iter().chain(&holds) {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501") && e.contains("permission denied for table kk"), "{sql}: {e}");
+    }
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "GRANT SELECT ON kk TO bob").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, copies[0]).await;
+    refused(&db, &mut s, holds[0]).await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "GRANT REFERENCES ON kk TO bob").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, holds[0]).await;
+    ok(&db, &mut s, holds[2]).await;
+    ok(&db, &mut s, "CREATE TEMP TABLE tmp (id INT)").await;
+    ok(&db, &mut s, "CREATE TABLE from_tmp (LIKE tmp)").await;
+}
