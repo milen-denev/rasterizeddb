@@ -695,6 +695,7 @@ const ROWS_REFUSED: &[Refusal] = &[
     ("CREATE TABLE rx AS SELECT array_agg(ROW(id, 2)) AS r FROM u", "42P16", r#"column "r" has pseudo-type record[]"#),
     ("SELECT ROW(1, 2)::int", "42846", "cannot cast type record to integer"),
     ("SELECT ROW(a, b)::int FROM t", "42846", "cannot cast type record to integer"),
+    ("SELECT DISTINCT ROW(js::json) FROM t", "42883", "could not identify"),
     ("SELECT ROW(1, 2) = ROW(1, 2, 3)", "42601", "unequal number of entries in row expressions"),
     ("SELECT (u).nope FROM u", "42703", "column u.nope does not exist"),
 ];

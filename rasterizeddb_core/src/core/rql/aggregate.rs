@@ -1181,7 +1181,9 @@ pub(crate) fn refuse_json_equality(
                 SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| counted(i.distinct, &i.arg, &i.arg_expr)),
                 _ => false,
             };
-            called || distinct && item.declared_type() == DbType::JSONTEXT
+            // `ROW(js)`: a row is told apart by its values.
+            let made = matches!(item, SelectItem::RowExpr { expr, .. } | SelectItem::Computed { expr, .. } if lacks_equality(expr));
+            called || distinct && (made || item.declared_type() == DbType::JSONTEXT)
         });
     if refused { Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string()) } else { Ok(()) }
 }
