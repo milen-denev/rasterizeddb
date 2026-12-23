@@ -264,6 +264,22 @@ async fn entry(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result
     }))
 }
 
+/// The settling table whose settled rows `name` holds, if it holds any's.
+async fn settled_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Option<String> {
+    if !database.has_table(TABLE) {
+        return None;
+    }
+    let sql = format!("SELECT tbl FROM {TABLE} WHERE settled = {}", crate::auth::quote(name));
+    dp::rows(database, &sql, tx).await.ok()?.pop()?.into_iter().next()
+}
+
+/// Whether `name` is a settling table or the table beside one, whose
+/// columns are not altered as another table's are.
+pub(in crate::pgwire) async fn is_one(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(entry(database, &name, tx).await, Ok(Some(_))) || settled_of(database, &name, tx).await.is_some()
+}
+
 /// The columns of `name` as a table of its own declares them, and their
 /// names alone.
 fn columns_of(database: &Database, name: &str) -> Result<(Vec<String>, Vec<String>), Failure> {
@@ -417,11 +433,22 @@ async fn alter_refusal(database: &Arc<Database>, state: &SessionState, stmt: &st
     let name = name.to_ascii_lowercase();
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
     let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
-    let found = entry(database, &name, state.current_tx()).await.ok()??;
+    let found = entry(database, &name, state.current_tx()).await.ok()?;
     // (Whoever may not change the table is told that.)
     if state.role_rights() && privilege_statements::check(database, state, stmt).await.is_some() {
         return None;
     }
+    let Some(found) = found else {
+        // The table beside one: what its columns are is said by the first.
+        let of = settled_of(database, &name, state.current_tx()).await?;
+        let columns = actions.iter().any(|a| {
+            matches!(&a.action, AlterAction::RenameColumn { .. } | AlterAction::DropColumn { .. } | AlterAction::AddColumn { .. })
+                || matches!(&a.action, AlterAction::AlterColumn { detail, .. } if detail.trim_start().get(..4).is_some_and(|d| d.eq_ignore_ascii_case("TYPE")))
+        });
+        return columns.then(|| {
+            refuse("0A000", format!("\"{name}\" holds the settled rows of \"{of}\", and its columns follow that table's: ALTER TABLE {} instead", quote_ident(&of)))
+        });
+    };
     let what = actions.iter().find_map(|a| match &a.action {
         AlterAction::RenameColumn { .. } => Some("RENAME COLUMN"),
         AlterAction::DropColumn { .. } => Some("DROP COLUMN"),
@@ -942,9 +969,10 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
     }
     let statements: Vec<String> = match ddl {
         TableDdl::Drop { names, .. } => names.iter().map(|n| format!("DELETE FROM {TABLE} WHERE tbl = {}", quote(&n.to_ascii_lowercase()))).collect(),
-        TableDdl::Alter { name, rename_to: Some(to) } => {
-            vec![format!("UPDATE {TABLE} SET tbl = {} WHERE tbl = {}", quote(&to.to_ascii_lowercase()), quote(&name.to_ascii_lowercase()))]
-        }
+        TableDdl::Alter { name, rename_to: Some(to) } => ["tbl", "settled"]
+            .iter()
+            .map(|column| format!("UPDATE {TABLE} SET {column} = {} WHERE {column} = {}", quote(&to.to_ascii_lowercase()), quote(&name.to_ascii_lowercase())))
+            .collect(),
         _ => Vec::new(),
     };
     for sql in statements {

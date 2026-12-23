@@ -789,28 +789,97 @@ where
     send_command_complete(stream, verb).await
 }
 
-/// Why `stmt`, an `ALTER TABLE` of `table`, may not run: it renames, drops
-/// or retypes a column that a view's query names. The query is kept as text,
-/// and went on over whatever had the name next, another column too.
-pub(super) async fn column_ddl_refusal(database: &Arc<Database>, stmt: &str, table: &str, tx: Option<TxId>) -> Option<(&'static str, String)> {
+/// What an `ALTER TABLE` of a table's columns does to the views that name
+/// them. A view's query is kept as text, and went on over whatever had the
+/// name next, another column too.
+pub(super) enum ColumnChange {
+    /// No view names a column it changes.
+    Unseen,
+    /// It may not run.
+    Refused(&'static str, String),
+    /// Views that read a renamed column under its new name, and still show
+    /// what they showed.
+    Renamed(Vec<Followed>),
+    /// Views that go before it does, those that read others first.
+    Dropped(Vec<ViewDef>),
+}
+
+/// A view that follows a rename.
+pub(super) struct Followed {
+    view: ViewDef,
+    /// The columns its query was described with, when it could be.
+    shown: Option<Vec<String>>,
+}
+
+/// The columns `view`'s query is described with; `None` when it cannot be
+/// without running it.
+async fn described(database: &Arc<Database>, view: &ViewDef, tx: Option<TxId>) -> Option<Vec<String>> {
+    let expanded = views::expand(database, &view.definition, tx, Default::default()).await.ok()?;
+    let mut text = expanded.unwrap_or_else(|| view.definition.clone());
+    if view.kind == ViewKind::Rollup {
+        text = crate::core::rql::rollups::counted(&text);
+    }
+    match Box::pin(describe_query(database, &text)).await {
+        Ok(Some((fields, true))) if !fields.is_empty() => Some(fields.into_iter().map(|(n, _)| n).collect()),
+        _ => None,
+    }
+}
+
+/// Whether the `ALTER TABLE` `stmt` drops `column` with `CASCADE`.
+fn drops_with_cascade(stmt: &str, column: &str) -> bool {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, tokens_spanned};
+    let (toks, _) = tokens_spanned(stmt);
+    let kw = |i: usize, word: &str| toks.get(i).is_some_and(|t| is_kw(t, word));
+    (0..toks.len()).any(|i| {
+        let mut at = i + 1;
+        if kw(at, "COLUMN") {
+            at += 1;
+        }
+        if kw(at, "IF") && kw(at + 1, "EXISTS") {
+            at += 2;
+        }
+        let named = matches!(toks.get(at), Some(Tok::Word { text, quoted }) if column_key(text, *quoted).eq_ignore_ascii_case(column));
+        kw(i, "DROP") && named && kw(at + 1, "CASCADE")
+    })
+}
+
+/// What `stmt`, an `ALTER TABLE` of the first of `tables`, does to the views
+/// over any of them, whose columns it changes alike; `except` is a view the
+/// caller makes again itself. Nothing is changed yet.
+pub(super) async fn column_change(
+    database: &Arc<Database>,
+    stmt: &str,
+    tables: &[&str],
+    except: Option<&str>,
+    tx: Option<TxId>,
+) -> ColumnChange {
     use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
     let holds = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, word);
+    let Some(table) = tables.first().copied() else { return ColumnChange::Unseen };
     if !(holds(b"RENAME") || holds(b"DROP") || holds(b"TYPE")) || !database.has_table(views::VIEW_TABLE) {
-        return None;
+        return ColumnChange::Unseen;
     }
     // (What does not parse is the engine's to refuse.)
     let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
-    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
-    let all = views::load(database, None, tx).await.ok()?;
-    let lower = table.to_ascii_lowercase();
-    if !all.iter().any(|v| v.deps.contains(&lower)) {
-        return None;
+    let Ok(actions) = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)) else { return ColumnChange::Unseen };
+    let all = match views::load(database, None, tx).await {
+        Ok(all) => all,
+        Err(e) => return ColumnChange::Refused("XX000", e),
+    };
+    let lower: Vec<String> = tables.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let readers: Vec<&ViewDef> = all
+        .iter()
+        .filter(|v| v.deps.iter().any(|d| lower.contains(d)) && !except.is_some_and(|e| e.eq_ignore_ascii_case(&v.name)))
+        .collect();
+    if readers.is_empty() {
+        return ColumnChange::Unseen;
     }
     let has = |relation: &str, column: &str| {
         all.iter().any(|v| v.name.eq_ignore_ascii_case(relation) && v.columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
             || database.schema_view(relation).is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))
     };
-    for action in actions {
+    let mut going: Vec<String> = Vec::new();
+    for action in &actions {
         let column = match &action.action {
             AlterAction::RenameColumn { from, .. } => from,
             AlterAction::DropColumn { name, .. } => name,
@@ -821,36 +890,172 @@ pub(super) async fn column_ddl_refusal(database: &Arc<Database>, stmt: &str, tab
         if !has(table, column) {
             continue;
         }
-        let Some(view) = all.iter().find(|v| v.deps.contains(&lower) && views::names_column(&v.definition, table, column, &has)) else {
-            continue;
-        };
+        // Every one that reads the table is asked: the new name may be in a
+        // query that does not have the old one.
+        if let AlterAction::RenameColumn { from, to } = &action.action {
+            if actions.len() > 1 {
+                return ColumnChange::Refused(
+                    "0A000",
+                    format!("RENAME COLUMN of table \"{table}\", which views read, is not supported beside other actions: write it alone"),
+                );
+            }
+            let renamed = match views::rename_column(database, tables, from, to, except, tx).await {
+                Ok(renamed) => renamed,
+                Err((code, message)) => return ColumnChange::Refused(code, message),
+            };
+            let mut out = Vec::with_capacity(renamed.len());
+            for view in renamed {
+                let shown = match all.iter().find(|v| v.name == view.name) {
+                    Some(before) => described(database, before, tx).await,
+                    None => None,
+                };
+                out.push(Followed { view, shown });
+            }
+            return if out.is_empty() { ColumnChange::Unseen } else { ColumnChange::Renamed(out) };
+        }
+        let naming: Vec<&ViewDef> = readers
+            .iter()
+            .copied()
+            .filter(|v| tables.iter().any(|t| views::names_column(&v.definition, t, column, &has)))
+            .collect();
+        let Some(view) = naming.first() else { continue };
         let (noun, view) = (view.kind.noun(), &view.name);
-        return Some(match &action.action {
-            AlterAction::RenameColumn { .. } => (
-                "0A000",
-                format!(
-                    "cannot rename column \"{column}\" of table \"{table}\": {noun} \"{view}\" names it, and its query does not follow the \
-                     rename yet; drop the {noun} first and create it again"
-                ),
-            ),
-            AlterAction::DropColumn { .. } if holds(b"CASCADE") => (
-                "0A000",
-                format!("DROP COLUMN ... CASCADE does not drop {noun} \"{view}\", which depends on column {column} of table {table}: drop it first"),
-            ),
-            AlterAction::DropColumn { .. } => (
-                "2BP01",
-                format!(
-                    "cannot drop column {column} of table {table} because other objects depend on it: {noun} {view} depends on column \
-                     {column} of table {table}"
-                ),
-            ),
-            _ => (
-                "0A000",
-                format!("cannot alter type of a column used by a view or rule: {noun} \"{view}\" depends on column \"{column}\""),
-            ),
-        });
+        match &action.action {
+            AlterAction::DropColumn { .. } if drops_with_cascade(&text, column) => {
+                for view in naming {
+                    if !going.contains(&view.name) {
+                        crate::core::notice::push("NOTICE", "00000", format!("drop cascades to {} {}", view.kind.noun(), view.name));
+                        going.push(view.name.clone());
+                    }
+                }
+            }
+            AlterAction::DropColumn { .. } => {
+                return ColumnChange::Refused(
+                    "2BP01",
+                    format!(
+                        "cannot drop column {column} of table {table} because other objects depend on it: {noun} {view} depends on column \
+                         {column} of table {table} (use DROP ... CASCADE to drop the dependent objects too)"
+                    ),
+                );
+            }
+            _ => {
+                return ColumnChange::Refused(
+                    "0A000",
+                    format!("cannot alter type of a column used by a view or rule: {noun} \"{view}\" depends on column \"{column}\""),
+                );
+            }
+        }
     }
-    None
+    if going.is_empty() {
+        return ColumnChange::Unseen;
+    }
+    match drop_order(database, &going, None, true, true, tx).await {
+        Ok(order) => ColumnChange::Dropped(order),
+        Err((code, message)) => ColumnChange::Refused(code, message),
+    }
+}
+
+/// What `change` does to the views before the `ALTER TABLE` runs, in the
+/// transaction it runs in.
+pub(super) async fn before_columns_change(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    change: &ColumnChange,
+) -> io::Result<Result<(), (String, String)>> {
+    let ColumnChange::Dropped(order) = change else { return Ok(Ok(())) };
+    let mut said = std::io::Cursor::new(Vec::<u8>::new());
+    Ok(match drop_in_order(database, state, &mut said, order).await? {
+        Ok(()) => Ok(()),
+        Err(()) => Err(error_in(said.get_ref()).unwrap_or_else(|| ("XX000".to_string(), "a view could not be dropped".to_string()))),
+    })
+}
+
+/// What `change` does to them once it has run: each view that follows a
+/// rename is kept as it reads now, and is asked whether it shows what it did.
+pub(super) async fn after_columns_change(database: &Arc<Database>, tx: Option<TxId>, change: &ColumnChange) -> Result<(), (String, String)> {
+    let ColumnChange::Renamed(followed) = change else { return Ok(()) };
+    for one in followed {
+        views::store(database, &one.view, true, tx).await.map_err(|e| (sqlstate_for(&e).to_string(), e))?;
+    }
+    for one in followed {
+        if one.shown.is_some() && described(database, &one.view, tx).await != one.shown {
+            let (noun, name) = (one.view.kind.noun(), &one.view.name);
+            return Err((
+                "0A000".to_string(),
+                format!("the query of {noun} \"{name}\" does not follow the renamed column; drop the {noun} first and create it again"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An `ALTER TABLE` of a column that views name: it and what it does to them,
+/// as one transaction. `Ok(false)` when no view is concerned.
+async fn alter_columns<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str, table: &str) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let change = column_change(database, stmt, &[table], None, state.current_tx()).await;
+    match &change {
+        ColumnChange::Unseen => return Ok(false),
+        ColumnChange::Refused(code, message) => {
+            fail_statement(state, stream, code, message).await?;
+            return Ok(true);
+        }
+        _ => {}
+    }
+    if read_only(state) {
+        fail_statement(state, stream, "25006", &read_only_message("ALTER TABLE")).await?;
+        return Ok(true);
+    }
+    // A policy that cannot follow the rename refuses it, as it does where no
+    // view is concerned: a block asks here before it asks the policies.
+    if let Some((of, from, to)) = renamed_column(database, stmt)
+        && let Err((code, message)) = crate::core::rql::policies::rename_column(database, &of, &from, &to, state.current_tx(), false).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    // What is said on the way is said with the statement's own completion.
+    let notices = crate::core::notice::hold();
+    let own_block = state.transaction.is_none();
+    if own_block && let Err(e) = open_own_block(database, state).await? {
+        drop(notices);
+        fail_statement(state, stream, sqlstate_for(&e), &e).await?;
+        return Ok(true);
+    }
+    let lost = |e: io::Error| Err(("XX000".to_string(), e.to_string()));
+    let mut result = before_columns_change(database, state, &change).await.unwrap_or_else(lost);
+    if result.is_ok() {
+        // (Its names are the tables' own by now: a temporary table's is written.)
+        result = match run_resolved_ddl(database, state, stmt).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(message)) => {
+                let code = state.statement_sqlstate.take().filter(|c| state.statement_failed && c != "XX000");
+                Err((code.unwrap_or_else(|| sqlstate_for(&message).to_string()), message))
+            }
+            Err(e) => lost(e),
+        };
+    }
+    if result.is_ok() {
+        result = after_columns_change(database, state.current_tx(), &change).await;
+    }
+    if own_block {
+        // The locks it kept go with the block.
+        state.kept_ddl_locks = false;
+        let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        if result.is_ok()
+            && let Err((code, message)) = ended
+        {
+            result = Err((code.to_string(), message));
+        }
+    }
+    drop(notices);
+    match result {
+        Ok(()) => send_command_complete(stream, "ALTER TABLE").await?,
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await?,
+    }
+    Ok(true)
 }
 
 /// The view guards on table DDL: a table may not take a view's name, `DROP
@@ -962,13 +1167,13 @@ where
                 return Ok(true);
             }
             let Some(to) = rename_to else {
-                return Ok(match column_ddl_refusal(database, stmt, &name, tx).await {
-                    Some((code, message)) => {
-                        fail_statement(state, stream, code, &message).await?;
-                        true
-                    }
-                    None => false,
-                });
+                // A settling table is altered with what is beside it, the
+                // view of both among that (`settling::statement`).
+                #[cfg(feature = "columnar")]
+                if super::declared_partition_statements::settling::is_one(database, &name, tx).await {
+                    return Ok(false);
+                }
+                return alter_columns(database, state, stream, stmt, &name).await;
             };
             if views::dependents(database, &name, tx).await.unwrap_or_default().is_empty() {
                 return Ok(false);

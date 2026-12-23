@@ -37,6 +37,8 @@ use crate::core::database::Database;
 use crate::core::mvcc::TxId;
 use crate::core::rql::lock_set::RelationRef;
 
+pub mod columns;
+
 /// The system table views are kept in. The `__` prefix keeps it out of the
 /// catalogue relations a client lists (`catalog_views::is_internal`).
 pub const VIEW_TABLE: &str = "__rdb_views";
@@ -780,6 +782,78 @@ pub fn names_column(query: &str, table: &str, column: &str, has: &dyn Fn(&str, &
         }
     }
     false
+}
+
+/// The views that read one of `tables`, each as it reads once their column
+/// `from` is named `to` (`columns::rename_in_query`), the changed ones alone;
+/// not the view `except`. Refused (0A000) where a query names the column in a
+/// way its text does not tell apart. Nothing is stored: [`store`] is called
+/// for each once the column has its new name.
+pub async fn rename_column(
+    database: &Arc<Database>,
+    tables: &[&str],
+    from: &str,
+    to: &str,
+    except: Option<&str>,
+    tx: Option<TxId>,
+) -> Result<Vec<ViewDef>, Refusal> {
+    let all = load(database, None, tx).await.map_err(|e| refusal("XX000", e))?;
+    let shown = |relation: &str| -> Option<Vec<String>> {
+        if let Some(view) = all.iter().find(|v| v.name.eq_ignore_ascii_case(relation)) {
+            // (One over a `*` shows what its tables have by now.)
+            return (!view.definition.contains('*')).then(|| view.columns.clone());
+        }
+        let view = database.schema_view(relation)?;
+        let mut fields: Vec<_> =
+            view.schema().fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)).collect();
+        fields.sort_by_key(|f| f.write_order);
+        Some(fields.into_iter().map(|f| f.name.clone()).collect())
+    };
+    let rename = columns::Rename { tables, from, to, columns: &shown };
+    let mut out = Vec::new();
+    for view in &all {
+        let reads = tables.iter().any(|t| view.deps.contains(&t.to_ascii_lowercase()));
+        if !reads || except.is_some_and(|e| view.name.eq_ignore_ascii_case(e)) {
+            continue;
+        }
+        let untold = |_| {
+            refusal(
+                "0A000",
+                format!(
+                    "cannot rename column \"{from}\" of table \"{}\": the query of {} \"{}\" names it in a way this cannot follow; drop \
+                     the {} first and create it again",
+                    tables.first().unwrap_or(&""),
+                    view.kind.noun(),
+                    view.name,
+                    view.kind.noun(),
+                ),
+            )
+        };
+        let mut changed = view.clone();
+        let mut touched = false;
+        if let Some(query) = columns::rename_in_query(&view.definition, &rename).map_err(untold)? {
+            changed.definition = query;
+            touched = true;
+        }
+        if let Some(rollup) = changed.rollup.as_mut().filter(|r| tables.iter().any(|t| r.source.eq_ignore_ascii_case(t))) {
+            // What it keeps is computed by expressions of its own.
+            let (source, alias) = (rollup.source.clone(), rollup.alias.clone());
+            for expression in rollup.filter.iter_mut().chain(&mut rollup.keys).chain(&mut rollup.partials) {
+                if let Some(renamed) = columns::rename_in_expression(expression, &source, &alias, &rename).map_err(untold)? {
+                    *expression = renamed;
+                    touched = true;
+                }
+            }
+            if rollup.time.eq_ignore_ascii_case(from) {
+                rollup.time = to.to_string();
+                touched = true;
+            }
+        }
+        if touched {
+            out.push(changed);
+        }
+    }
+    Ok(out)
 }
 
 /// Writes `view` (a new row, or the one under its name replaced).

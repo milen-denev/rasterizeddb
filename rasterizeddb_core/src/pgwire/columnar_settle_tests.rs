@@ -245,41 +245,110 @@ async fn one_node_settles_for_its_peers() {
     assert_eq!(one(&first, &mut s, "SELECT count(*) FROM loose").await, "1");
 }
 
-/// What an ALTER does to a view's column, and to a settling table's. A view
-/// went on over whatever had the name next, and settled rows read NULL.
+/// A view reads a renamed column under its new name and shows the old one,
+/// whatever has the old name next: it went on over that.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_column_a_view_or_a_settled_row_has_is_not_changed_under_it() {
+async fn a_view_follows_a_renamed_column() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for sql in [
         "CREATE TABLE vt (id INT PRIMARY KEY, a INT, b INT, c TEXT, d INT)",
-        "INSERT INTO vt VALUES (1, 10, 20, 'x', 5)",
+        "INSERT INTO vt VALUES (1, 10, 20, 'x', 5), (2, 30, 40, 'y', 6)",
         "CREATE VIEW v1 AS SELECT id, sum(a) AS total FROM vt GROUP BY id",
-        "CREATE MATERIALIZED VIEW m1 AS SELECT x.b FROM vt x",
+        "CREATE VIEW v2 AS SELECT a, b, c::text FROM vt WHERE a > 5",
+        "CREATE VIEW v3 AS SELECT * FROM vt",
+        "CREATE VIEW v4 AS SELECT v2.a + 1 AS n FROM v2 WHERE a < 20",
+        "CREATE VIEW v5 (x, y) AS SELECT t.a, u.b FROM vt t JOIN vt u ON u.id = t.id",
+        "CREATE MATERIALIZED VIEW m1 AS SELECT x.a, x.b FROM vt x",
     ] {
         ok(&db, &mut s, sql).await;
     }
+    async fn as_they_were(db: &Arc<Database>, s: &mut Session) {
+        let some = |v: &[&str]| v.iter().map(|v| Some(v.to_string())).collect::<Vec<_>>();
+        assert_eq!(pg_rows(db, s, "SELECT * FROM v1 ORDER BY id").await, [some(&["1", "10"]), some(&["2", "30"])]);
+        assert_eq!(pg_rows(db, s, "SELECT * FROM v2 ORDER BY a").await, [some(&["10", "20", "x"]), some(&["30", "40", "y"])]);
+        assert_eq!(pg_rows(db, s, "SELECT * FROM v3 ORDER BY id").await[0], some(&["1", "10", "20", "x", "5"]));
+        assert_eq!(pg_rows(db, s, "SELECT * FROM v4").await, [some(&["11"])]);
+        assert_eq!(pg_rows(db, s, "SELECT * FROM v5 ORDER BY x").await, [some(&["10", "20"]), some(&["30", "40"])]);
+        ok(db, s, "REFRESH MATERIALIZED VIEW m1").await;
+        assert_eq!(pg_rows(db, s, "SELECT a, b FROM m1 ORDER BY a").await, [some(&["10", "20"]), some(&["30", "40"])]);
+    }
+    // Undone with its block, and done.
+    for sql in ["BEGIN", "ALTER TABLE vt RENAME a TO q"] {
+        ok(&db, &mut s, sql).await;
+    }
+    as_they_were(&db, &mut s).await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    as_they_were(&db, &mut s).await;
+    assert_eq!(column(&db, &mut s, "SELECT a FROM vt ORDER BY id").await, ["10", "30"]);
+    assert_eq!(tag(&db, &mut s, "ALTER TABLE vt RENAME COLUMN a TO aa").await, "ALTER TABLE");
+    for sql in ["ALTER TABLE vt ADD COLUMN a INT", "UPDATE vt SET a = -1"] {
+        ok(&db, &mut s, sql).await;
+    }
+    as_they_were(&db, &mut s).await;
+    // The new name is a word of a query, or a column of the other table.
+    ok(&db, &mut s, "ALTER TABLE vt RENAME COLUMN b TO total").await;
+    as_they_were(&db, &mut s).await;
+
     for (sql, code, says) in [
-        ("ALTER TABLE vt RENAME COLUMN a TO aa", "0A000", "v1"),
-        ("ALTER TABLE vt RENAME a TO aa", "0A000", "v1"),
-        ("ALTER TABLE vt ALTER COLUMN a TYPE BIGINT", "0A000", "cannot alter type of a column used by a view or rule"),
-        ("ALTER TABLE vt ALTER a SET DATA TYPE BIGINT", "0A000", "cannot alter type of a column used by a view or rule"),
-        ("ALTER TABLE vt DROP COLUMN a", "2BP01", "cannot drop column a of table vt because other objects depend on it"),
-        ("ALTER TABLE vt DROP COLUMN d, DROP COLUMN b", "2BP01", "materialized view m1 depends on column b of table vt"),
-        ("ALTER TABLE vt DROP COLUMN a CASCADE", "0A000", "v1"),
+        ("ALTER TABLE vt ALTER COLUMN aa TYPE BIGINT", "0A000", "cannot alter type of a column used by a view or rule"),
+        ("ALTER TABLE vt ALTER aa SET DATA TYPE BIGINT", "0A000", "cannot alter type of a column used by a view or rule"),
+        ("ALTER TABLE vt DROP COLUMN aa", "2BP01", "cannot drop column aa of table vt because other objects depend on it"),
+        ("ALTER TABLE vt DROP COLUMN total", "2BP01", "depends on column total of table vt"),
     ] {
         let e = failed(&db, &mut s, sql).await;
         assert!(e.contains(code) && e.contains(says), "{sql}: {e}");
     }
-    // A column no view names, and one that is not there.
-    ok(&db, &mut s, "ALTER TABLE vt RENAME COLUMN c TO label").await;
-    ok(&db, &mut s, "ALTER TABLE vt ALTER COLUMN d TYPE BIGINT").await;
-    ok(&db, &mut s, "ALTER TABLE vt DROP COLUMN d, DROP COLUMN IF EXISTS nope").await;
+    // With CASCADE they go, and what reads them; another view stays.
+    ok(&db, &mut s, "CREATE VIEW v6 AS SELECT id, d FROM vt").await;
+    for sql in ["BEGIN", "ALTER TABLE vt DROP COLUMN aa CASCADE"] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(column(&db, &mut s, "SELECT viewname FROM pg_views WHERE schemaname = 'public'").await, ["v6"]);
+    ok(&db, &mut s, "ROLLBACK").await;
+    as_they_were(&db, &mut s).await;
+    ok(&db, &mut s, "ALTER TABLE vt DROP COLUMN aa CASCADE").await;
+    assert_eq!(column(&db, &mut s, "SELECT viewname FROM pg_views WHERE schemaname = 'public'").await, ["v6"]);
+    assert_eq!(column(&db, &mut s, "SELECT d FROM v6 ORDER BY id").await, ["5", "6"]);
+    assert!(failed(&db, &mut s, "SELECT * FROM v4").await.contains("42P01"));
+    // One that is not there is the engine's to say.
     assert!(failed(&db, &mut s, "ALTER TABLE vt DROP COLUMN nope").await.contains("42703"));
-    assert_eq!(one(&db, &mut s, "SELECT total FROM v1").await, "10");
-    ok(&db, &mut s, "DROP VIEW v1").await;
-    ok(&db, &mut s, "ALTER TABLE vt RENAME COLUMN a TO aa").await;
+    ok(&db, &mut s, "ALTER TABLE vt DROP COLUMN IF EXISTS nope").await;
+}
 
+/// A rename a view's text does not tell apart is refused, and nothing of it
+/// is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_a_view_cannot_follow_is_refused() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE l (id INT, a INT)",
+        "CREATE TABLE r (id INT, a INT)",
+        "INSERT INTO l VALUES (1, 2)",
+        "INSERT INTO r VALUES (1, 2)",
+        "CREATE VIEW j AS SELECT l.id FROM l JOIN r USING (id, a)",
+        "CREATE VIEW p AS SELECT a FROM l",
+        "CREATE VIEW g AS SELECT id % 2 AS c, count(*) AS n FROM r GROUP BY c",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = failed(&db, &mut s, "ALTER TABLE l RENAME COLUMN a TO b").await;
+    assert!(e.contains("0A000") && e.contains("\"j\""), "{e}");
+    assert_eq!(one(&db, &mut s, "SELECT a FROM l").await, "2");
+    // A query without the column may have its new name.
+    assert!(failed(&db, &mut s, "ALTER TABLE r RENAME COLUMN a TO c").await.contains("0A000"));
+    ok(&db, &mut s, "DROP VIEW j").await;
+    ok(&db, &mut s, "ALTER TABLE l RENAME COLUMN a TO b").await;
+    assert_eq!(one(&db, &mut s, "SELECT a FROM p").await, "2");
+}
+
+/// The settled side and what an ALTER does to it: a column it did not follow
+/// read NULL there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_rows_column_is_not_changed_under_it() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
     for sql in [
         "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN NOT NULL, v INT) SETTLE WHEN (done)",
         "INSERT INTO carts VALUES (1, true, 1), (2, false, 2)",
@@ -314,20 +383,42 @@ async fn a_column_a_view_or_a_settled_row_has_is_not_changed_under_it() {
 }
 
 /// The same of a partitioned table, whose ALTER is carried to its
-/// partitions before the tables' own guards are asked.
+/// partitions, and of a rollup of it, which keeps expressions of its own.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_partitioned_tables_column_is_not_changed_under_a_view() {
+async fn a_partitioned_tables_views_follow_a_renamed_column() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for sql in [
-        "CREATE ANALYTICS TABLE hits (ts TIMESTAMPTZ NOT NULL, n INT, m INT) WITH (partition_interval = '1 month')",
-        "INSERT INTO hits VALUES ('2026-01-05 10:00:00+00', 1, 2), ('2026-02-05 10:00:00+00', 3, 4)",
-        "CREATE VIEW per AS SELECT sum(n) AS total FROM hits",
+        "CREATE ANALYTICS TABLE hits (ts TIMESTAMPTZ NOT NULL, k INT, v INT) WITH (partition_interval = '1 month')",
+        "INSERT INTO hits SELECT '2026-01-05 10:00:00+00'::timestamptz + i * INTERVAL '1 hour', i % 2, i FROM generate_series(1, 100) i",
+        "CREATE VIEW per AS SELECT sum(v) AS total FROM hits",
+        "CREATE MATERIALIZED VIEW roll WITH (refresh = 'continuous') AS \
+         SELECT time_bucket('1 day', ts) AS day, k, sum(v) AS total FROM hits WHERE v > 0 GROUP BY time_bucket('1 day', ts), k",
     ] {
         ok(&db, &mut s, sql).await;
     }
-    for (sql, code) in [("ALTER TABLE hits RENAME COLUMN n TO k", "0A000"), ("ALTER TABLE hits DROP COLUMN n", "2BP01")] {
-        assert!(failed(&db, &mut s, sql).await.contains(code), "{sql}");
+    // 2 + 4 + … + 100, and 1 + 3 + … + 99.
+    async fn rolled(db: &Arc<Database>, s: &mut Session) -> [String; 2] {
+        [one(db, s, "SELECT sum(total) FROM roll WHERE k = 0").await, one(db, s, "SELECT sum(total) FROM roll WHERE k = 1").await]
     }
-    assert_eq!(one(&db, &mut s, "SELECT total FROM per").await, "4");
+    assert_eq!(rolled(&db, &mut s).await, ["2550", "2500"]);
+    assert!(failed(&db, &mut s, "ALTER TABLE hits DROP COLUMN v").await.contains("2BP01"));
+    for sql in ["BEGIN", "ALTER TABLE hits RENAME COLUMN v TO w"] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(one(&db, &mut s, "SELECT total FROM per").await, "5050");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, "SELECT total FROM per").await, "5050");
+    // Another column under the old name is not the one they read.
+    for sql in [
+        "ALTER TABLE hits RENAME COLUMN v TO w",
+        "ALTER TABLE hits ADD COLUMN v INT",
+        "INSERT INTO hits (ts, k, w, v) VALUES ('2026-01-20 10:00:00+00', 0, 1, 1000)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(rolled(&db, &mut s).await, ["2551", "2500"]);
+    ok(&db, &mut s, "REFRESH MATERIALIZED VIEW roll").await;
+    assert_eq!(rolled(&db, &mut s).await, ["2551", "2500"]);
+    assert_eq!(one(&db, &mut s, "SELECT total FROM per").await, "5051");
 }
