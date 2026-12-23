@@ -3335,12 +3335,25 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr), _star: &mut bool) {
 /// sorted or compared by its stored bytes, which would be other rows than
 /// PostgreSQL's. Asked of the whole plan, before it is run, so that no way
 /// into it is forgotten.
+///
+/// A `json` value is carried as its text and is neither told apart nor
+/// sorted: the row engine has PostgreSQL's refusals.
 pub fn sound(plan: &Plan) -> Result<(), String> {
     let held = |what: &str| Err(format!("{what} a value of a type the engine only shows"));
     let any = |v: &[BE]| v.iter().any(|e| e.ty.only_shown() || e.looks_inside());
     let inside = |v: &[BE]| v.iter().any(BE::looks_inside);
     let sorts = |keys: &[SortKey]| keys.iter().any(|k| k.e.ty.only_shown() || k.e.looks_inside());
+    let json = |v: &[BE]| v.iter().any(|e| e.db == DbType::JSONTEXT);
+    let json_sorts = |keys: &[SortKey]| keys.iter().any(|k| k.e.db == DbType::JSONTEXT);
     match plan {
+        Plan::Agg { keys, .. } if json(keys) => return held("GROUP BY"),
+        Plan::Agg { aggs, .. } if aggs.iter().any(|a| a.distinct && a.arg.as_ref().is_some_and(|e| e.db == DbType::JSONTEXT)) => {
+            return held("a DISTINCT aggregate of");
+        }
+        Plan::Sort { keys, .. } if json_sorts(keys) => return held("ORDER BY"),
+        Plan::Distinct { input } if input.shape().iter().any(|(_, db)| *db == DbType::JSONTEXT) => return held("DISTINCT of"),
+        Plan::Union { all: false, .. } if plan.shape().iter().any(|(_, db)| *db == DbType::JSONTEXT) => return held("UNION of"),
+        Plan::Window { parts, order, .. } if json(parts) || json_sorts(order) => return held("a window over"),
         Plan::Scan { filter, .. } if filter.as_ref().is_some_and(BE::looks_inside) => return held("a condition on"),
         Plan::Filter { pred, .. } if pred.looks_inside() => return held("a condition on"),
         Plan::Project { exprs, .. } if inside(exprs) => return held("a computation on"),

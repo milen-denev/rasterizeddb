@@ -2822,6 +2822,44 @@ fn parse_select_query(
         }
     };
 
+    // `json` has no equality to group by and no order to sort by.
+    if distinct || !group_by.is_empty() || has_aggregate {
+        crate::core::rql::aggregate::refuse_json_equality(
+            &select_items,
+            &group_by,
+            &computed_group_keys,
+            distinct && distinct_on.is_empty(),
+        )?;
+    }
+    let is_json = |f: &SchemaField| f.literal_type() == crate::core::db_type::DbType::JSONTEXT;
+    if schema.iter().any(|f| is_json(f) && !f.is_deleted) {
+        // A list of plain columns or a `*` may be no items here.
+        if distinct && distinct_on.is_empty() && select_items.is_empty() {
+            let listed = crate::core::rql::join::split_top_level_commas(columns_part);
+            let all = listed.iter().any(|item| item.trim() == "*" || item.trim().ends_with(".*"));
+            let json = if all {
+                schema.iter().any(|f| is_json(f) && !f.is_deleted)
+            } else {
+                listed.iter().any(|item| plain_group_column(split_alias(item.trim()).0, schema).is_some_and(is_json))
+            };
+            if json {
+                return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+            }
+        }
+        if distinct_on.iter().any(crate::core::rql::expr::yields_json_text) {
+            return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+        }
+        for (term, output) in order_terms.iter().zip(&order_outputs) {
+            let json = match output {
+                Some(at) => select_items[*at].declared_type() == crate::core::db_type::DbType::JSONTEXT,
+                None => plain_group_column(&term.token, schema).is_some_and(is_json),
+            };
+            if json {
+                return Err(crate::core::rql::set_ops::NO_JSON_ORDER.to_string());
+            }
+        }
+    }
+
     // What makes a query grouped is a GROUP BY, not an aggregate in the select
     // list. `SELECT city FROM t GROUP BY city` is a DISTINCT and perfectly
     // legal, and so is putting the only aggregate in the HAVING —

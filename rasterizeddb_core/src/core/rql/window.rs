@@ -824,11 +824,18 @@ fn build(
         None => "",
     };
 
-    let partition_by = resolve(partition_text)?
+    let partition_by: Vec<SchemaField> = resolve(partition_text)?
         .into_iter()
         .map(|(f, _, _)| f)
         .collect();
     let order_by = resolve(order_text)?;
+    // `json` has neither an equality nor an order.
+    if partition_by.iter().any(|f| f.literal_type() == DbType::JSONTEXT) {
+        return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+    }
+    if order_by.iter().any(|(f, _, _)| f.literal_type() == DbType::JSONTEXT) {
+        return Err(crate::core::rql::set_ops::NO_JSON_ORDER.to_string());
+    }
 
     let first = frame_at.and_then(|at| first_rows(&body[at..])).filter(|_| func.ranks());
     let frame = match frame_at {
