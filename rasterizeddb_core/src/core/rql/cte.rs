@@ -3367,7 +3367,7 @@ mod tests {
         let statement = std::sync::Arc::new(StatementCancel::new(None));
         let temps = STATEMENT_CANCEL
             .scope(statement, async {
-                let sql = "WITH a AS MATERIALIZED (SELECT 1 AS x) SELECT a.x, b.x FROM a JOIN a b ON a.x = b.x";
+                let sql = "WITH a AS (SELECT 1 AS x) SELECT a.x, b.x FROM a JOIN a b ON a.x = b.x";
                 let tx = crate::core::mvcc::transaction::FROZEN_TX;
                 let made = Box::pin(materialize(sql, &db, tx)).await.unwrap().expect("a CTE");
                 assert!(!made.temps.is_empty() && made.temps.iter().all(|t| db.has_table(t)), "{:?}", made.temps);

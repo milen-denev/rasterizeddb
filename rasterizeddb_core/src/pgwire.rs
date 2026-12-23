@@ -16119,7 +16119,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "21000"
     } else if has("violates check constraint") || (has("check constraint") && has("is violated by some row")) {
         "23514"
-    } else if has("permission denied") || has("is not a superuser") {
+    } else if has("permission denied") || has("is not a superuser") || has("within security-definer function") {
         "42501"
     } else if has("row-level security") {
         // A policy's refusals, read back from a statement run for another

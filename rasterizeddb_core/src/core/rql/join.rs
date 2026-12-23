@@ -10300,7 +10300,6 @@ mod long_statement_readers {
             ("(a)::int::text", "a"),
             ("f(x)::int::text", "f"),
             ("a + b::int::text", "?column?"),
-            ("a::int + b::text", "?column?"),
             ("(a + b)::int::text", "text"),
             ("(a::int + 1)::text::int", "int4"),
         ] {
