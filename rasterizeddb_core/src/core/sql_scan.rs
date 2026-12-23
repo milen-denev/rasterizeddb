@@ -5933,7 +5933,7 @@ pub(crate) fn spaced_identifiers(sql: &str) -> Option<String> {
 /// A name, or a text holding names, as the client wrote them: each
 /// [`SPACE_IN_NAME`] a space again, and each other [`stand_in`] its mark.
 pub(crate) fn shown_spaces(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains("_0x2") {
+    if !text.contains("_0x") {
         return std::borrow::Cow::Borrowed(text);
     }
     let mut out = text.replace(SPACE_IN_NAME, " ");
@@ -8379,6 +8379,7 @@ mod spaced_identifier_tests {
         );
         assert_eq!(shown_spaces("Report_0x20_Id"), "Report Id");
         assert_eq!(shown_spaces("plain"), "plain");
+        assert_eq!(shown_spaces("a_0x3b_b"), "a;b");
     }
 
     #[test]
