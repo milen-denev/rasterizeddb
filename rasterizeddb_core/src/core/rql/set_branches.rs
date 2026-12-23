@@ -134,6 +134,43 @@ pub(crate) fn each(sql: &str, rewrite: &dyn Fn(&str) -> Option<String>) -> Optio
     Some(format!("{}{}{}", &sql[..start], spliced(query, &spans, &texts), &sql[end..]))
 }
 
+/// `rewrite` of each branch of the set operation that `sql` ends with, after
+/// a `WITH`, an `INSERT INTO …` or a `CREATE … AS` too. `None` when there is
+/// none.
+pub(crate) fn by_branch(
+    sql: &str,
+    rewrite: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> Option<Result<Option<String>, String>> {
+    if !may_be_one(sql) {
+        return None;
+    }
+    let (start, end) = match range(sql) {
+        Some(range) => range,
+        None => {
+            let first = OPERATORS.iter().filter_map(|kw| find_keyword(sql, kw, 0)).min()?;
+            let before = &sql[..first];
+            let start = find_keyword(before, "SELECT", 0).or_else(|| last_bracket(before))?;
+            (start, sql.len())
+        }
+    };
+    let query = &sql[start..end];
+    let spans = set_op_branch_spans(query);
+    if spans.len() < 2 {
+        return None;
+    }
+    let mut texts = Vec::with_capacity(spans.len());
+    for &(a, b) in &spans {
+        match rewrite(&query[a..b]) {
+            Ok(text) => texts.push(text.map(|t| t.trim_end().to_string())),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    if texts.iter().all(Option::is_none) {
+        return Some(Ok(None));
+    }
+    Some(Ok(Some(format!("{}{}{}", &sql[..start], spliced(query, &spans, &texts), &sql[end..]))))
+}
+
 /// A `VALUES` list that is a branch, as the `SELECT` it means: the engine's
 /// readers of a branch's types and rows know a `SELECT` alone. More than one
 /// row is a derived table of them, as a group of branches in brackets is
