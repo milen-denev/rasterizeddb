@@ -775,7 +775,7 @@ async fn a_trigger_does_not_misplace_another_partitions_row() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for sql in [
-        "CREATE TABLE tm (k INT, v INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE tm (k INT, v INT, PRIMARY KEY (k, v)) PARTITION BY RANGE (k)",
         "CREATE TABLE tm_1 PARTITION OF tm FOR VALUES FROM (0) TO (10)",
         "CREATE TABLE tm_2 PARTITION OF tm FOR VALUES FROM (10) TO (20)",
         "INSERT INTO tm VALUES (1, 1), (2, 2), (11, 3)",

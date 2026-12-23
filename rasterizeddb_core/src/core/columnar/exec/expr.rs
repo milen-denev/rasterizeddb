@@ -401,6 +401,8 @@ impl BE {
                 arms.iter().any(|(c, v)| held(c) || of(v)) || otherwise.as_ref().is_some_and(|o| of(o))
             }
             _ if self.ty.only_shown() => true,
+            // (A document's text is worked out from its stored form.)
+            K::Cast(e) if self.ty == Ty::Str && is_document(e) => e.looks_inside(),
             K::Arith(_, a, b) | K::Cmp(_, a, b) | K::Concat(a, b) => held(a) || held(b),
             K::Shift { e, .. } | K::Fit { e, .. } | K::Not(e) | K::InList(e, _, _) | K::Like(e, _, _) | K::Cast(e) | K::Extract(_, e)
             | K::Neg(e) => held(e),
@@ -411,7 +413,7 @@ impl BE {
 
     /// Whether a text it computes may be much longer than those it is of.
     pub fn widens(&self) -> bool {
-        if matches!(self.k, K::Concat(..) | K::Func(Func::Replace | Func::Row(_), _)) {
+        if matches!(self.k, K::Concat(..) | K::Func(Func::Replace | Func::Row(_), _)) || matches!(&self.k, K::Cast(e) if is_document(e)) {
             return true;
         }
         let mut found = false;
@@ -1474,6 +1476,12 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
     cast_to(b, ty, db)
 }
 
+/// Whether `b` is a `jsonb` as it is stored, whose text the engine knows. (A
+/// constant only when it is NULL: any other is refused where it is bound.)
+fn is_document(b: &BE) -> bool {
+    b.ty == Ty::Opaque && b.db == DbType::JSONB && !matches!(&b.k, K::Lit(s) if !s.is_null())
+}
+
 /// Refuses `what` of a value the engine does not look inside.
 fn not_opaque(b: &BE, what: &str) -> Result<(), String> {
     if b.ty == Ty::Opaque { Err(format!("{what} of a {}", b.db)) } else { Ok(()) }
@@ -1663,6 +1671,9 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
     if ty == Ty::Opaque {
         return Err(format!("cast from {:?} to a type the engine only shows", b.ty));
     }
+    if ty == Ty::Str && is_document(&b) {
+        return Ok(if b.is_const() { BE::null(Ty::Str, DbType::STRING) } else { BE::new(K::Cast(Box::new(b)), Ty::Str) });
+    }
     not_opaque(&b, "a cast")?;
     // (A real's own digits, not those of the double it is computed in.)
     if is_real(&b) && matches!(ty, Ty::Dec(_) | Ty::Num) {
@@ -1805,6 +1816,13 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
             Raw::Time => crate::core::pg_types::format_time(b).unwrap_or_default(),
             Raw::Numeric => crate::core::rql::wide_numeric::read_cell(b, None).map(|v| v.to_text()).unwrap_or_default(),
         },
+        (Scalar::Str(b), Ty::Opaque) if db == DbType::JSONB && crate::core::jsonb::looks_encoded(b) => {
+            let mut text = Vec::with_capacity(b.len() + 16);
+            match crate::core::jsonb::render_text_into(b, &mut text) {
+                Ok(()) => String::from_utf8_lossy(&text).into_owned(),
+                Err(_) => String::from_utf8_lossy(b).into_owned(),
+            }
+        }
         (Scalar::Str(b), _) => String::from_utf8_lossy(b).into_owned(),
         (Scalar::Int(v), _) => v.to_string(),
         (Scalar::Null, _) => String::new(),

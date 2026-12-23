@@ -1103,7 +1103,7 @@ impl RowLocks {
     /// the edges recorded here. A cycle of row waits alone fails its
     /// youngest member, the highest id, as the least work is lost. A cycle
     /// through a table wait is decided by the table locks' rule
-    /// ([`choose_victim`]: a DDL, then an S or AE requester, then the
+    /// ([`choose_victim`]: a DDL, then an S, X or AE requester, then the
     /// youngest that is not an autocommit reader), which the table side
     /// applies to the same cycle; when it picks a table waiter, the table
     /// side fails that wait and every row waiter here is told no.

@@ -83,12 +83,16 @@ async fn a_restored_database_knows_the_files_it_took() {
     // Nothing taken: the dump has no such table.
     let mut dump = session(&db);
     ok(&db, &mut dump, "SET synchronize_seqscans TO off").await;
-    assert!(failed(&db, &mut dump, &format!("COPY public.rdb_imported_files ({LIST}) TO stdout")).await.contains("rdb_imported_files"));
+    let listed = "SELECT c.relname, c.relkind, c.relpersistence, c.reloptions FROM pg_class c WHERE c.relkind IN ('r', 'S', 'v')\nORDER BY c.oid";
+    let is_listed = |rows: Vec<Vec<Option<String>>>| rows.iter().any(|r| r[0].as_deref() == Some("rdb_imported_files"));
+    assert!(!is_listed(pg_rows(&db, &mut dump, listed).await));
+    assert!(dumped_list(&db).await.is_empty());
     ok(&db, &mut s, "IMPORT CRDB INTO once FROM pieces ONCE").await;
     ok(&db, &mut s, "IMPORT CRDB INTO plain FROM pieces").await;
     ok(&db, &mut s, "IMPORT CRDB INTO old_name FROM pieces ONCE").await;
     ok(&db, &mut s, "ALTER TABLE old_name RENAME TO new_name").await;
     assert_eq!(answer(&db, &mut s, "COPY once FROM STDIN (FORMAT crdb)", Some(&file)).await.end.unwrap(), "COPY 5");
+    assert!(is_listed(pg_rows(&db, &mut dump, listed).await));
     let list = String::from_utf8(dumped_list(&db).await).unwrap();
     for table in ["once", "plain", "new_name"] {
         assert!(list.lines().any(|l| l.split('\t').nth(1) == Some(table)), "{table}: {list}");
@@ -192,7 +196,7 @@ async fn on_disk(name: &str) -> (tempfile::TempDir, Arc<Database>) {
 async fn changes(db: &Arc<Database>, s: &mut Session, name: &str, table: &str) -> Vec<String> {
     let mut out = Vec::new();
     loop {
-        let got = pg_rows(db, s, &format!("SELECT * FROM pg_logical_slot_get_changes('{name}', NULL, 200)")).await;
+        let got = super::feature_round_tests::ok(db, s, &format!("SELECT * FROM pg_logical_slot_get_changes('{name}', NULL, 200)")).await;
         if got.is_empty() {
             return out;
         }
@@ -218,7 +222,8 @@ async fn a_load_beside_a_change_stream_goes_into_row_groups() {
     ok(&db, &mut s, "INSERT INTO src SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE 'v' || i END, i / 4.0 FROM generate_series(1, 700) i").await;
     let file = answer(&db, &mut s, "COPY src TO STDOUT (FORMAT crdb)", None).await.data;
     let text = answer(&db, &mut s, "COPY src TO STDOUT", None).await.data;
-    pg_rows(&db, &mut s, "SELECT pg_create_logical_replication_slot('loads', 'test_decoding', true)").await;
+    // (As its tests do: this answer has a description of its own.)
+    super::feature_round_tests::ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('loads', 'test_decoding', true)").await;
     for (table, sql, data) in [("by_file", "COPY by_file FROM STDIN (FORMAT crdb)", &file), ("by_text", "COPY by_text FROM STDIN", &text)] {
         ok(&db, &mut s, &format!("CREATE TABLE {table} ({columns}) USING column_only")).await;
         changes(&db, &mut s, "loads", table).await;

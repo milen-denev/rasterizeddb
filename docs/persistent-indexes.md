@@ -2205,15 +2205,16 @@ from `feat/secondary-indexes` at `7fc0dd0`, where `reload_table` is
 
 **Modes.** One lock per table name, in the table space `RowLocks` already keeps
 for `LOCK TABLE` (`TableLockMode`, `row_locks.rs:55`; `table_blockers`, `:584`),
-widened to four modes. A PostgreSQL mode with no exact match maps to a
+widened to five modes (X since 1.2.10). A PostgreSQL mode with no exact match maps to a
 stricter one, never a weaker one.
 
 | Mode | Taken by | Conflicts with |
 |---|---|---|
 | AS (ACCESS SHARE) | SELECT; the FK parent check | AE |
-| RX (ROW EXCLUSIVE) | INSERT, UPDATE, DELETE, COPY FROM, `SELECT … FOR UPDATE`, replication apply, plain VACUUM (B4; finding L6) | S, AE |
-| S (SHARE) | `LOCK TABLE … SHARE`; an FK parent for ADD/DROP FOREIGN KEY and `CREATE TABLE … REFERENCES` (B4; finding L11) | RX, AE |
-| AE (ACCESS EXCLUSIVE) | every reloading DDL: CREATE/DROP INDEX, path-index DDL, every ALTER arm (and the FK children whose sidecars it rewrites), DROP, RENAME (both names), MOVE, CREATE TABLE (its name), VACUUM FULL (B4: was RX here), a JSON shadow type widening (below; a shadow ADD COLUMN takes none); `LOCK TABLE` in EXCLUSIVE, SHARE ROW EXCLUSIVE or ACCESS EXCLUSIVE | all |
+| RX (ROW EXCLUSIVE) | INSERT, UPDATE, DELETE, COPY FROM, `SELECT … FOR UPDATE`, replication apply, plain VACUUM (B4; finding L6) | S, X, AE |
+| S (SHARE) | `LOCK TABLE … SHARE`; an FK parent for ADD/DROP FOREIGN KEY and `CREATE TABLE … REFERENCES` (B4; finding L11) | RX, X, AE |
+| X (EXCLUSIVE) | `LOCK TABLE` in EXCLUSIVE, SHARE ROW EXCLUSIVE or SHARE UPDATE EXCLUSIVE; `SETTLE TABLE`, `UNSETTLE TABLE` and a drain, on the table rows leave | RX, S, X, AE |
+| AE (ACCESS EXCLUSIVE) | every reloading DDL: CREATE/DROP INDEX, path-index DDL, every ALTER arm (and the FK children whose sidecars it rewrites), DROP, RENAME (both names), MOVE, CREATE TABLE (its name), VACUUM FULL (B4: was RX here), a JSON shadow type widening (below; a shadow ADD COLUMN takes none); `LOCK TABLE … ACCESS EXCLUSIVE` | all |
 
 CREATE INDEX under S, as PostgreSQL runs it, is v2.
 
@@ -2408,7 +2409,7 @@ bound or cancellation.
 
 **Victims.** A cycle fails, in order of preference: a DDL that has not begun
 retirement (step 2), and so has written nothing (with two such, the younger);
-otherwise any other S or AE requester, `LOCK TABLE` included (Q6); otherwise
+otherwise any other S, X or AE requester, `LOCK TABLE` included (Q6); otherwise
 its youngest member that is not an autocommit reader. A reader past
 `max_lock_restarts` waits holding its set with edges, so it can sit on a
 cycle. But AS and RX conflict only with S and AE, so every cycle through a

@@ -13,18 +13,23 @@
 //!
 //! # Modes
 //!
-//! PostgreSQL's eight table modes, narrowed to the four this engine takes. A
+//! PostgreSQL's eight table modes, narrowed to the five this engine takes. A
 //! PostgreSQL mode with no exact match maps to a stricter one, never a weaker
 //! one ([`PgLockMode::table_mode`]):
 //!
 //! | Mode | Taken by | Conflicts with |
 //! |---|---|---|
 //! | AS (ACCESS SHARE) | SELECT; the FK parent check | AE |
-//! | RX (ROW EXCLUSIVE) | INSERT, UPDATE, DELETE, `FOR UPDATE`, replication apply, VACUUM | S, AE |
-//! | S (SHARE) | `LOCK TABLE … SHARE` | RX, AE |
-//! | AE (ACCESS EXCLUSIVE) | every reloading DDL; `LOCK TABLE` in the exclusive modes | all |
+//! | RX (ROW EXCLUSIVE) | INSERT, UPDATE, DELETE, `FOR UPDATE`, replication apply, VACUUM | S, X, AE |
+//! | S (SHARE) | `LOCK TABLE … SHARE` | RX, X, AE |
+//! | X (EXCLUSIVE) | `LOCK TABLE` in EXCLUSIVE, SHARE ROW EXCLUSIVE and SHARE UPDATE EXCLUSIVE; `SETTLE TABLE`, a drain | RX, S, X, AE |
+//! | AE (ACCESS EXCLUSIVE) | every reloading DDL; `LOCK TABLE … ACCESS EXCLUSIVE` | all |
 //!
-//! Restricted to these four, the matrix is PostgreSQL's own (the tests check
+//! X keeps every writer out and lets readers through, and two owners cannot
+//! both hold it: rows can be moved out of a table under it without a reader
+//! waiting, and without two movers that each hold S waiting for the other's RX.
+//!
+//! Restricted to these five, the matrix is PostgreSQL's own (the tests check
 //! it against PostgreSQL's full table).
 //!
 //! # Holders hold a mode *set*
@@ -50,7 +55,7 @@
 //! owner). Rule (a) is what stops a stream of requests starving a waiter they
 //! conflict with: a waiting ALTER behind readers, and also a waiting RX
 //! behind a stream of S holders (S does not conflict with S, so a rule that
-//! counted only S and AE waiters let every new S pass the RX). Rule (b) is
+//! counted only strong waiters let every new S pass the RX). Rule (b) is
 //! what keeps a block that already holds the table from queueing behind an
 //! ALTER that is itself waiting for that block (R1: `BEGIN; INSERT`, a
 //! waiting `CREATE INDEX`, and the block's next statement and COMMIT go
@@ -66,7 +71,7 @@
 //! AS and RX must not serialise on one mutex. As in PostgreSQL:
 //! - [`FAST_PATH_SHARDS`] shards keyed by owner, each a mutex over that
 //!   owner's weak holdings;
-//! - [`STRONG_SLOTS`] counters of strong (S or AE) requests held or pending,
+//! - [`STRONG_SLOTS`] counters of strong (S, X or AE) requests held or pending,
 //!   keyed by a hash of the table name; two tables sharing a slot only send
 //!   each other's weak requests down the main path, never the reverse;
 //! - a weak request reads its table's counter **under its shard's lock**, and
@@ -95,13 +100,13 @@
 //! with 40P01:
 //! 1. a DDL that has not begun retirement, the younger of two (no wait
 //!    happens after retirement begins, so every waiting DDL qualifies);
-//! 2. otherwise any S or AE requester, `LOCK TABLE` included;
+//! 2. otherwise any S, X or AE requester, `LOCK TABLE` included;
 //! 3. otherwise the youngest member that is not an autocommit reader.
 //!
-//! An autocommit reader is never chosen: AS and RX conflict only with S and
-//! AE, so the member whose edge points at a reader (it conflicts with what
-//! the reader holds or requests) requests S or AE, and every cycle through a
-//! reader contains an S or AE requester.
+//! An autocommit reader is never chosen: AS and RX conflict only with
+//! S, X and AE, so the member whose edge points at a reader (it conflicts
+//! with what the reader holds or requests) requests one of those three, and
+//! every cycle through a reader contains such a requester.
 //!
 //! # lock_timeout
 //!
@@ -148,7 +153,7 @@ impl std::hash::Hasher for OwnerHasher {
 type OwnerMap<V> = HashMap<LockOwner, V, std::hash::BuildHasherDefault<OwnerHasher>>;
 type TableMap<V> = HashMap<Arc<str>, V, ahash::RandomState>;
 
-/// The four table-lock modes.
+/// The five table-lock modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum TableMode {
@@ -158,29 +163,34 @@ pub enum TableMode {
     RowExclusive = 1,
     /// SHARE.
     Share = 2,
+    /// EXCLUSIVE.
+    Exclusive = 3,
     /// ACCESS EXCLUSIVE.
-    AccessExclusive = 3,
+    AccessExclusive = 4,
 }
 
 const AS: u8 = 1 << TableMode::AccessShare as u8;
 const RX: u8 = 1 << TableMode::RowExclusive as u8;
 const S: u8 = 1 << TableMode::Share as u8;
+const X: u8 = 1 << TableMode::Exclusive as u8;
 const AE: u8 = 1 << TableMode::AccessExclusive as u8;
-const STRONG: u8 = S | AE;
+const STRONG: u8 = S | X | AE;
 
 /// Row `m`: the modes `m` conflicts with. Symmetric, as PostgreSQL's is.
-const CONFLICTS: [u8; 4] = [
-    AE,                // AS
-    S | AE,            // RX
-    RX | AE,           // S
-    AS | RX | S | AE,  // AE
+const CONFLICTS: [u8; 5] = [
+    AE,                    // AS
+    S | X | AE,            // RX
+    RX | X | AE,           // S
+    RX | S | X | AE,       // X
+    AS | RX | S | X | AE,  // AE
 ];
 
 impl TableMode {
-    pub const ALL: [TableMode; 4] = [
+    pub const ALL: [TableMode; 5] = [
         TableMode::AccessShare,
         TableMode::RowExclusive,
         TableMode::Share,
+        TableMode::Exclusive,
         TableMode::AccessExclusive,
     ];
 
@@ -194,7 +204,7 @@ impl TableMode {
         CONFLICTS[self as usize] & other.bit() != 0
     }
 
-    /// S and AE: the modes that take the main path and raise the table's
+    /// S, X and AE: the modes that take the main path and raise the table's
     /// strong counter.
     pub const fn is_strong(self) -> bool {
         self.bit() & STRONG != 0
@@ -206,6 +216,7 @@ impl TableMode {
             TableMode::AccessShare => "AS",
             TableMode::RowExclusive => "RX",
             TableMode::Share => "S",
+            TableMode::Exclusive => "X",
             TableMode::AccessExclusive => "AE",
         }
     }
@@ -247,7 +258,7 @@ impl ModeSet {
         CONFLICTS[mode as usize] & self.0 != 0
     }
 
-    /// How many of S and AE the set holds: each raised the strong counter
+    /// How many of S, X and AE the set holds: each raised the strong counter
     /// once when it was requested.
     fn strong_count(self) -> u32 {
         (self.0 & STRONG).count_ones()
@@ -296,10 +307,10 @@ impl PgLockMode {
             PgLockMode::AccessShare => TableMode::AccessShare,
             PgLockMode::RowShare | PgLockMode::RowExclusive => TableMode::RowExclusive,
             PgLockMode::Share => TableMode::Share,
-            PgLockMode::ShareUpdateExclusive
-            | PgLockMode::ShareRowExclusive
-            | PgLockMode::Exclusive
-            | PgLockMode::AccessExclusive => TableMode::AccessExclusive,
+            PgLockMode::ShareUpdateExclusive | PgLockMode::ShareRowExclusive | PgLockMode::Exclusive => {
+                TableMode::Exclusive
+            }
+            PgLockMode::AccessExclusive => TableMode::AccessExclusive,
         }
     }
 }
@@ -1316,7 +1327,7 @@ impl TableLocks {
 
     /// Another owner holding a mode on `table` that conflicts with `mode`,
     /// read from the main path alone: exact for a weak `mode` (AS and RX
-    /// conflict only with S and AE, which never sit on the fast path), and
+    /// conflict only with S, X and AE, which never sit on the fast path), and
     /// for a strong one right after a request for it on this table (which
     /// migrated the fast path). Diagnostic and for tests.
     pub fn conflicting_holder(&self, owner: LockOwner, table: &str, mode: TableMode) -> Option<LockOwner> {
@@ -1554,7 +1565,7 @@ fn wake(
 }
 
 /// `owner`'s wait-for edges, from the main table alone: a queued weak request
-/// waits only on S/AE holders and waiters, which are always there; a queued
+/// waits only on S/X/AE holders and waiters, which are always there; a queued
 /// strong one migrated its table's fast-path entries before queueing; and
 /// every waiter, weak or strong, is in the main table's queue.
 fn edges(main: &Main, owner: LockOwner) -> SmallVec<[LockOwner; 4]> {

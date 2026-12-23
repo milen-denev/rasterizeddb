@@ -5,7 +5,7 @@
 
 use super::*;
 
-use TableMode::{AccessExclusive as AEm, AccessShare as ASm, RowExclusive as RXm, Share as Sm};
+use TableMode::{AccessExclusive as AEm, AccessShare as ASm, Exclusive as Xm, RowExclusive as RXm, Share as Sm};
 
 fn owner(id: TxId) -> LockOwner {
     LockOwner::block(id).expect("a real id")
@@ -51,12 +51,13 @@ fn pg_of(m: TableMode) -> PgLockMode {
         ASm => PgLockMode::AccessShare,
         RXm => PgLockMode::RowExclusive,
         Sm => PgLockMode::Share,
+        Xm => PgLockMode::Exclusive,
         AEm => PgLockMode::AccessExclusive,
     }
 }
 
 #[test]
-fn the_four_modes_conflict_exactly_as_in_postgresql() {
+fn the_five_modes_conflict_exactly_as_in_postgresql() {
     for a in TableMode::ALL {
         for b in TableMode::ALL {
             let pg = PG_CONFLICTS[pg_index(pg_of(a))][pg_index(pg_of(b))];
@@ -70,7 +71,8 @@ fn the_four_modes_conflict_exactly_as_in_postgresql() {
     assert!(RXm.conflicts_with(Sm) && !RXm.conflicts_with(RXm));
     assert!(!Sm.conflicts_with(Sm));
     assert!(TableMode::ALL.iter().all(|m| AEm.conflicts_with(*m)));
-    assert!(Sm.is_strong() && AEm.is_strong() && !ASm.is_strong() && !RXm.is_strong());
+    assert!(!Xm.conflicts_with(ASm) && [RXm, Sm, Xm, AEm].iter().all(|m| Xm.conflicts_with(*m)));
+    assert!(Sm.is_strong() && Xm.is_strong() && AEm.is_strong() && !ASm.is_strong() && !RXm.is_strong());
 }
 
 #[test]
@@ -88,6 +90,35 @@ fn every_lock_table_mode_maps_to_one_never_weaker() {
             }
         }
     }
+}
+
+/// A reader passes LOCK TABLE in the modes PostgreSQL lets it pass, a writer
+/// in none of them, and a second mover waits for the first.
+#[test]
+fn readers_pass_every_mode_but_access_exclusive() {
+    for mode in PgLockMode::ALL {
+        let locks = TableLocks::new();
+        assert!(granted(locks.request(owner(10), "t", mode.table_mode(), WaitRole::Other)));
+        assert_eq!(locks.try_acquire(owner(11), "t", ASm), mode != PgLockMode::AccessExclusive, "{mode:?}");
+        let written = locks.try_acquire(owner(12), "t", RXm);
+        assert_eq!(written, !mode.table_mode().is_strong(), "{mode:?}");
+    }
+    // X over the RX a block already has, with a reader there; the next X
+    // waits, holding nothing the first one needs to write.
+    let locks = TableLocks::new();
+    assert!(granted(locks.request(owner(11), "t", ASm, WaitRole::AutocommitReader)));
+    assert!(granted(locks.request(owner(10), "t", RXm, WaitRole::Other)));
+    assert!(granted(locks.request(owner(10), "t", Xm, WaitRole::Other)));
+    let second = queued(locks.request(owner(12), "t", Xm, WaitRole::Other));
+    assert!(granted(locks.request(owner(10), "t", RXm, WaitRole::Other)));
+    assert!(granted(locks.request(owner(13), "t", ASm, WaitRole::AutocommitReader)));
+    locks.release_owner(owner(10));
+    assert_eq!(second.outcome(), WaitOutcome::Granted);
+    for id in [11, 12, 13] {
+        locks.release_owner(owner(id));
+    }
+    assert!(locks.main_is_empty());
+    assert_eq!(locks.strong_pending_for("t"), 0);
 }
 
 #[test]
@@ -527,7 +558,7 @@ fn the_victim_is_chosen_by_role_before_age() {
     assert_eq!(v, Some(owner(10)));
     let v = choose_victim(&[member(10, Some(AEm), Ddl), member(30, Some(AEm), Ddl), member(20, Some(RXm), Other)]);
     assert_eq!(v, Some(owner(30)));
-    // No DDL: an S or AE requester (LOCK TABLE), however old.
+    // No DDL: an S, X or AE requester (LOCK TABLE), however old.
     let v = choose_victim(&[member(10, Some(Sm), Other), member(20, Some(RXm), Other), member(30, Some(ASm), AutocommitReader)]);
     assert_eq!(v, Some(owner(10)));
     // Neither: the youngest that is not an autocommit reader.
