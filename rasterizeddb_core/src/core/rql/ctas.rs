@@ -197,6 +197,43 @@ pub(crate) fn quote_ident(name: &str) -> String {
     }
 }
 
+/// `SELECT (SELECT a FROM t), …` with each item that is a whole subquery
+/// given its column's name, as PostgreSQL names it. `None` when there is none.
+pub(crate) fn subquery_items_named(query: &str) -> Option<String> {
+    use crate::core::sql_scan::{matching_close, split_top_level, starts_with_keyword};
+    let select = query.len() - query.trim_start().len() + "SELECT".len();
+    if !query.get(..select)?.trim_start().eq_ignore_ascii_case("SELECT") || !query[select..].contains('(') {
+        return None;
+    }
+    let end = crate::core::rql::join::find_keyword(query, "FROM", select).unwrap_or(query.len());
+    let list = crate::core::rql::cte::without_set_quantifier(&query[select..end]);
+    let mut out = String::new();
+    let mut copied = 0usize;
+    for item in split_top_level(list, b',') {
+        let whole = item.starts_with('(')
+            && matching_close(item, 0) == Some(item.len() - 1)
+            && starts_with_keyword(item[1..].trim_start(), "SELECT");
+        if !whole {
+            continue;
+        }
+        let name = crate::core::rql::join::pg_column_name(item);
+        if name == "?column?" {
+            continue;
+        }
+        // The item is a part of `query`.
+        let past = item.as_ptr() as usize - query.as_ptr() as usize + item.len();
+        out.push_str(&query[copied..past]);
+        out.push_str(" AS ");
+        out.push_str(&format!("\"{}\"", name.replace('"', "\"\"")));
+        copied = past;
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.push_str(&query[copied..]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +277,19 @@ mod tests {
         assert!(table_as_select("TABLE src WHERE x").is_none());
         assert!(table_as_select("SELECT * FROM src").is_none());
         assert!(table_as_select("tables").is_none());
+    }
+
+    #[test]
+    fn a_subquery_item_is_named_after_its_column() {
+        let n = |q: &str| subquery_items_named(q);
+        assert_eq!(n("SELECT (SELECT a FROM bp)").as_deref(), Some("SELECT (SELECT a FROM bp) AS \"a\""));
+        assert_eq!(
+            n("SELECT k, (SELECT max(d) FROM bp), (SELECT a FROM bp) FROM t WHERE k = 1").as_deref(),
+            Some("SELECT k, (SELECT max(d) FROM bp) AS \"max\", (SELECT a FROM bp) AS \"a\" FROM t WHERE k = 1")
+        );
+        for kept in ["SELECT (SELECT a FROM bp) AS z", "SELECT (SELECT 1)", "SELECT (SELECT a FROM bp) + 1", "SELECT (a) FROM bp", "SELECT a FROM bp"] {
+            assert_eq!(n(kept), None, "{kept}");
+        }
     }
 
     #[test]
