@@ -720,6 +720,11 @@ impl Inner {
             tokio::select! {
                 _ = me.end_when_idle(&message) => {}
                 _ = &mut dropped => me.cut(gone).await,
+                // A block that is still open can be ended for a restart too.
+                _ = ended_work(&weak, &mut ends) => {
+                    log::info!("database {database}: a native session's transaction is ended for a restart of its shard");
+                    me.end_now(format!("57P01: {}", crate::state::ENDED_FOR_RESTART)).await;
+                }
                 _ = shared.drain.reached(Stage::Cut) => {
                     me.cut_off.notify_waiters();
                     // Its sessions end with the gateway's links.
