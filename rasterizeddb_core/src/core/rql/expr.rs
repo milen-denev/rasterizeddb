@@ -1395,11 +1395,15 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
         Some(t) => vec![t.to_byte()],
         None => Vec::new(),
     };
+    // An element of a `timestamp[]` is a `timestamp` as any other expression
+    // of one is (`yields_timestamp`): `tss[1] + interval '1 day'`.
+    let stamp = tag.first() == Some(&DbType::TIMESTAMP.to_byte());
     let mut args = vec![base, Expr::Literal { bytes: tag, db_type: DbType::STRING }];
     for g in groups {
         args.push(parse(g, schema)?);
     }
-    Ok(Some(Expr::Call(TextFunc::Pg(PgFunc::ArraySubscript), args)))
+    let element = Expr::Call(TextFunc::Pg(PgFunc::ArraySubscript), args);
+    Ok(Some(if stamp { Expr::Cast(Box::new(element), DbType::TIMESTAMP) } else { element }))
 }
 
 /// The type an element of the array `base` evaluates to is read back as:
@@ -1502,6 +1506,77 @@ fn constructed_element(args: &[Expr]) -> Option<u8> {
         });
     }
     common.map(|t| t.to_byte())
+}
+
+/// `ARRAY[args…]`. An untyped constant among typed elements takes their type
+/// (`ARRAY[tm, '10:15']` holds 10:15:00), a date beside timestamps is one, and
+/// an array of times, addresses, intervals, bit strings, documents or
+/// timestamps is held as an array of that type, as a cast to it is.
+fn array_constructor(mut args: Vec<Expr>) -> Expr {
+    use crate::core::rql::pg_functions::PgFunc;
+    let untyped = |e: &Expr| matches!(e, Expr::Literal { db_type: DbType::STRING, .. });
+    let plain = |args: Vec<Expr>| Expr::Call(TextFunc::Pg(PgFunc::ArrayCtor), args);
+    // `date`, `timestamp`, `timestamptz`: the later takes the earlier in.
+    let stamp = |t: &DbType| match t {
+        DbType::DATE => 1,
+        DbType::TIMESTAMP => 2,
+        DbType::DATETIME => 3,
+        _ => 0,
+    };
+    let own_type = |e: &Expr| match static_type(e) {
+        _ if matches!(e, Expr::Scalar(crate::core::rql::aggregate::ScalarFunc::CurrentDate)) => DbType::DATE,
+        DbType::DATETIME if yields_timestamp(e) => DbType::TIMESTAMP,
+        t => t,
+    };
+    let mut common: Option<DbType> = None;
+    let (mut constants, mut mixed) = (false, false);
+    for arg in &args {
+        if matches!(arg, Expr::Null) {
+            continue;
+        }
+        if untyped(arg) {
+            constants = true;
+            continue;
+        }
+        let ty = own_type(arg);
+        common = Some(match common {
+            None => ty,
+            Some(have) if have == ty => have,
+            Some(have) if stamp(&have) > 0 && stamp(&ty) > 0 => {
+                mixed = true;
+                if stamp(&have) > stamp(&ty) { have } else { ty }
+            }
+            // Numbers of two types, and what this cannot name.
+            Some(_) => return plain(args),
+        });
+    }
+    let Some(ty) = common else { return plain(args) };
+    let held = match ty {
+        DbType::TIME
+        | DbType::TIMETZ
+        | DbType::INTERVAL
+        | DbType::INET
+        | DbType::BIT
+        | DbType::VARBIT
+        | DbType::BYTEA
+        | DbType::JSONB
+        | DbType::TIMESTAMP
+        | DbType::DATETIME => true,
+        DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::BOOL | DbType::UUID | DbType::DATE => false,
+        _ => return plain(args),
+    };
+    if constants || mixed {
+        for arg in args.iter_mut() {
+            if untyped(arg) || (mixed && !matches!(arg, Expr::Null) && own_type(arg) != ty) {
+                *arg = Expr::Cast(Box::new(std::mem::replace(arg, Expr::Null)), ty.clone());
+            }
+        }
+    }
+    if !held {
+        return plain(args);
+    }
+    let tag = Expr::Literal { bytes: vec![ty.to_byte()], db_type: DbType::STRING };
+    Expr::Call(TextFunc::Pg(PgFunc::ArrayCast), vec![plain(args), tag])
 }
 
 /// The inside of `ARRAY[…]` when `text` is exactly one, else `None`.
@@ -1702,7 +1777,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             return Err("ARRAY[[…]] is not supported yet; write the inner arrays as ARRAY[…]".to_string());
         }
         let args = elements.iter().map(|e| parse(e, schema)).collect::<Result<Vec<_>, _>>()?;
-        return Ok(Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCtor), args));
+        return Ok(array_constructor(args));
     }
 
     // `&`, `|`, `#`, `<<` and `>>` are PostgreSQL's "other operators", one
@@ -2822,7 +2897,18 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         DbType::TIME => "time without time zone",
                         DbType::TIMETZ => "time with time zone",
                         DbType::STRING => "text",
-                        DbType::ARRAY => "text[]",
+                        DbType::ARRAY => {
+                            let element = match typed_array_element(&args[0]).map(DbType::from_byte) {
+                                None => "text",
+                                Some(DbType::DATETIME) => "timestamp with time zone",
+                                Some(DbType::TIMESTAMP) => "timestamp without time zone",
+                                Some(DbType::TIME) => "time without time zone",
+                                Some(DbType::TIMETZ) => "time with time zone",
+                                Some(DbType::JSONB) => "jsonb",
+                                Some(other) => crate::core::value_codec::pg_input_type_name(&other),
+                            };
+                            return Ok(Expr::Literal { bytes: format!("{element}[]").into_bytes(), db_type: DbType::STRING });
+                        }
                         DbType::JSONB => "jsonb",
                         DbType::NULL => "unknown",
                         other => crate::core::value_codec::pg_input_type_name(&other),
@@ -5429,7 +5515,18 @@ fn concat_arrays(lhs: (&Expr, Value, bool), rhs: (&Expr, Value, bool)) -> Result
                 .map(Some)
                 .ok_or_else(|| format!("malformed array literal: \"{text}\""));
         }
-        match crate::core::rql::pg_functions::call(crate::core::rql::pg_functions::PgFunc::ArrayCtor, &[v])? {
+        // (A timestamp's value counts from UTC's epoch.)
+        let one = [v];
+        let array_of_it = || crate::core::rql::pg_functions::call(crate::core::rql::pg_functions::PgFunc::ArrayCtor, &one);
+        let stamp = static_type(e) == DbType::DATETIME;
+        match (if stamp { crate::core::session_zone::in_utc(array_of_it) } else { array_of_it() })? {
+            // A timestamp as an array of its kind holds it: a `timestamptz`
+            // with its offset, a `timestamp` under that type.
+            Value::Data { bytes, db_type: DbType::ARRAY } if stamp => {
+                let kind = if yields_timestamp(e) { DbType::TIMESTAMP } else { DbType::DATETIME };
+                let held = crate::core::session_zone::in_utc(|| crate::core::value_codec::hold_array_elements(&bytes, &kind))?;
+                Ok(Some(held.unwrap_or(bytes)))
+            }
             Value::Data { bytes, db_type: DbType::ARRAY } => Ok(Some(bytes)),
             _ => Err("could not make an array of the element beside ||".to_string()),
         }
@@ -10586,7 +10683,12 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                         db_type: DbType::STRING,
                     }
                 }
-                _ => cast(value, target)?,
+                _ => match cast(value, target)? {
+                    // An array's element is tagged `TIMESTAMP`; what is
+                    // computed from it reads a `DATETIME`.
+                    Value::Data { bytes, db_type: DbType::TIMESTAMP } => Value::Data { bytes, db_type: DbType::DATETIME },
+                    value => value,
+                },
             }
         }
         Expr::TypmodCast { value, typmod } => apply_cast_typmod(eval(value, row, schema)?, *typmod)?,

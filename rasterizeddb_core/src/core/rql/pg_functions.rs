@@ -3266,9 +3266,30 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     _ => Err(format!("{name}: could not make an array of the element")),
                 }
             };
+            // A timestamp under the array's own kind of it: a value does not
+            // say in a session under UTC which of the two it is.
+            let held = |array: &Option<Vec<u8>>, one: Vec<u8>| -> Result<Vec<u8>, String> {
+                use crate::core::value_codec::{array_element_type, hold_array_elements};
+                match (array.as_deref().and_then(array_element_type), array_element_type(&one)) {
+                    (Some(kind @ (DbType::TIMESTAMP | DbType::DATETIME)), Some(DbType::DATETIME))
+                        if crate::core::session_zone::current().is_utc() =>
+                    {
+                        Ok(hold_array_elements(&one, &kind)?.unwrap_or(one))
+                    }
+                    _ => Ok(one),
+                }
+            };
             let (a, b) = match func {
-                ArrayAppend => (array(&args[0])?, Some(element(&args[1])?)),
-                ArrayPrepend => (Some(element(&args[0])?), array(&args[1])?),
+                ArrayAppend => {
+                    let array = array(&args[0])?;
+                    let one = held(&array, element(&args[1])?)?;
+                    (array, Some(one))
+                }
+                ArrayPrepend => {
+                    let array = array(&args[1])?;
+                    let one = held(&array, element(&args[0])?)?;
+                    (Some(one), array)
+                }
                 _ => (array(&args[0])?, array(&args[1])?),
             };
             match func {
