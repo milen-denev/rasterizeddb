@@ -616,8 +616,9 @@ pub(crate) struct NativeSession {
     /// own, a one-database catalogue made the first time a block opens.
     catalog: std::sync::OnceLock<Arc<DatabaseCatalog>>,
     /// The connection counted among its database's sessions in the server's
-    /// catalogue, as a pgwire connection is, until it closes.
-    attached: Option<crate::core::database::catalog::SessionGuard>,
+    /// catalogue, as a pgwire connection is, until it closes or is ended
+    /// ([`Self::watch_for_the_end`]).
+    attached: StdArc<std::sync::Mutex<Option<crate::core::database::catalog::SessionGuard>>>,
     /// The connection's `nextval` results, for `currval` and `lastval`,
     /// across its statements (each statement's session reads them).
     sequence_values:
@@ -709,7 +710,7 @@ impl NativeSession {
             mode: StdArc::new(AtomicU8::new(0)),
             state: StdArc::default(),
             catalog: std::sync::OnceLock::new(),
-            attached: None,
+            attached: StdArc::default(),
             sequence_values: StdArc::default(),
             temp_tables: std::sync::Mutex::new(Vec::new()),
             temp_session: fastrand::u64(..),
@@ -1077,10 +1078,10 @@ impl NativeSession {
     /// database, and `CREATE DATABASE` answered success having made an
     /// in-memory database inside the view, which nothing else could see and
     /// which was gone when the connection closed.
-    pub(crate) fn attach(mut self, catalog: &Arc<DatabaseCatalog>) -> Self {
+    pub(crate) fn attach(self, catalog: &Arc<DatabaseCatalog>) -> Self {
         let name = self.database.name.clone();
         if let Some(guard) = catalog.connect(&name) {
-            self.attached = Some(guard);
+            *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(guard);
             let _ = self.catalog.set(catalog.clone());
         }
         self
@@ -1803,11 +1804,16 @@ impl NativeSession {
 
     /// Has `pg_terminate_backend` end this session. Called once, by the
     /// connection's first request, which runs in its `SESSION_CANCEL`.
+    ///
+    /// It is none of its database's sessions from then on, though its client
+    /// or a gateway keeps the connection: `DROP DATABASE … WITH (FORCE)` ended
+    /// it, and then waited for it and was refused.
     fn watch_for_the_end(&self) {
         let Some(connection) = super::current_session_cancel() else {
             return;
         };
         let (mode, state, database) = (self.mode.clone(), self.state.clone(), self.database.clone());
+        let attached = self.attached.clone();
         connection.when_terminated(Box::new(move || {
             mode.fetch_or(ENDED, Ordering::AcqRel);
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
@@ -1820,6 +1826,7 @@ impl NativeSession {
                 if let Some(mut taken) = taken {
                     roll_back(&database, &mut taken).await;
                 }
+                drop(attached.lock().unwrap_or_else(|e| e.into_inner()).take());
             });
         }));
     }

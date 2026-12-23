@@ -579,9 +579,17 @@ impl Directory {
         )])
     }
 
+    /// `DROP TENANT [IF EXISTS] name [[WITH] (FORCE)]`. FORCE ends the
+    /// database's sessions first, as `DROP DATABASE`'s does.
     fn drop(&self, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
         let if_exists = up.get(2) == Some(&"IF") && up.get(3) == Some(&"EXISTS");
-        let name = ident(words.get(if if_exists { 4 } else { 2 }).ok_or("DROP TENANT names no tenant")?)?;
+        let at = if if_exists { 4 } else { 2 };
+        let name = ident(words.get(at).ok_or("DROP TENANT names no tenant")?)?;
+        let force = match up.get(at + 1..).unwrap_or_default().concat().as_str() {
+            "" => "",
+            "(FORCE)" | "WITH(FORCE)" => " WITH (FORCE)",
+            _ => return Err("the statement is `DROP TENANT [IF EXISTS] name [WITH (FORCE)]`".to_string()),
+        };
         let mut tenants = self.tenants.write().unwrap();
         let Some(record) = tenants.remove(&name) else {
             return if if_exists {
@@ -601,7 +609,7 @@ impl Directory {
         // IF EXISTS: a record whose database is gone already (one left by
         // a failure before the directory took such records back) is
         // dropped too, never put back by a DROP DATABASE that found nothing.
-        Ok(vec![format!("DROP DATABASE IF EXISTS \"{name}\"")])
+        Ok(vec![format!("DROP DATABASE IF EXISTS \"{name}\"{force}")])
     }
 
     /// `RESTORE TENANT src AS dst [AT '2026-11-28T10:00:00Z' | AT LSN n | AT SNAPSHOT '…']`:
@@ -1155,6 +1163,30 @@ mod tests {
         assert!(d.dropping.lock().unwrap().is_empty());
         let again = Directory::open(Some(t.path().join("tenants"))).unwrap();
         assert_eq!(tenants(&again), vec!["c_r"], "what was taken back is saved");
+    }
+
+    #[test]
+    fn a_drop_takes_force_and_nothing_else() {
+        let (_t, d) = dir();
+        let tenants = |d: &Directory| d.tenants.read().unwrap().keys().cloned().collect::<Vec<_>>();
+        for (sql, runs) in [
+            ("DROP TENANT acme WITH (FORCE)", "DROP DATABASE IF EXISTS \"acme\" WITH (FORCE)"),
+            ("drop tenant if exists acme with ( force );", "DROP DATABASE IF EXISTS \"acme\" WITH (FORCE)"),
+            ("DROP TENANT acme", "DROP DATABASE IF EXISTS \"acme\""),
+        ] {
+            d.rewrite("CREATE TENANT acme OWNER boss PASSWORD 'p'").unwrap().unwrap();
+            assert_eq!(d.rewrite(sql).unwrap().unwrap(), vec![runs.to_string()], "{sql}");
+            // One that fails puts the record back whatever it was asked with.
+            d.finished(sql, Some(0));
+            assert_eq!(tenants(&d), vec!["acme"], "{sql}");
+            for wrong in ["DROP TENANT acme CASCADE", "DROP TENANT acme, other", "DROP TENANT acme WITH (FORCE) now"] {
+                assert!(d.rewrite(wrong).unwrap().is_err(), "{wrong}");
+                assert_eq!(tenants(&d), vec!["acme"], "{wrong}");
+            }
+            d.rewrite(sql).unwrap().unwrap();
+            d.finished(sql, None);
+            assert!(tenants(&d).is_empty());
+        }
     }
 
     /// Records `name` as made at `time`.
