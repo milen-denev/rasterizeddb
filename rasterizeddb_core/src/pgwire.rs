@@ -6317,15 +6317,19 @@ where
     // A portal an earlier Execute suspended resumes where it stopped; the
     // statement is not run again. One it already ran to the end answers with
     // an empty `CommandComplete`.
+    if state.transaction.as_ref().is_some_and(|t| t.failed)
+        && state.portals.get(&portal).is_some_and(|info| info.suspended.is_some())
+    {
+        // Refused with the rest left in place: a portal whose block goes on
+        // after `ROLLBACK TO SAVEPOINT` must not run its statement again.
+        let message = "current transaction is aborted, commands ignored until end of transaction block";
+        return fail_statement(state, stream, "25P02", message).await;
+    }
     if let Some(mut pending) = state
         .portals
         .get_mut(&portal)
         .and_then(|info| info.suspended.take())
     {
-        if state.transaction.as_ref().is_some_and(|t| t.failed) {
-            let message = "current transaction is aborted, commands ignored until end of transaction block";
-            return fail_statement(state, stream, "25P02", message).await;
-        }
         let next = if pending.at == usize::MAX {
             stream.write_all(&pending.bytes).await?;
             pending
