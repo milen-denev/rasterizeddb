@@ -2466,7 +2466,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                                 static_type(&args[0]).to_string().to_lowercase()
                             ));
                         }
-                        date_field_applies("YEAR", &static_type(&args[1]), false)?;
+                        date_field_applies("EPOCH", &static_type(&args[1]), false)?;
                         return Ok(Expr::Call(TextFunc::DatePart, args));
                     };
                     let canonical = date_field(&String::from_utf8_lossy(bytes).to_ascii_uppercase())?;
@@ -3366,6 +3366,11 @@ fn jsonb_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, S
         || crate::core::rql::pg_functions::is_range(&static_type(&right))
     {
         return Ok(None);
+    }
+    // An array's containment (`ia @> ARRAY[3]`), likewise the select list's
+    // expression: read as documents, the elements were no JSON.
+    if len == 2 && (static_type(&left) == DbType::ARRAY || static_type(&right) == DbType::ARRAY) {
+        return Ok(bare_boolean(text, schema).map(Cond::Cmp));
     }
     let call = if len == 1 {
         Expr::Call(TextFunc::JsonbHasKey, vec![left, right])
@@ -4584,6 +4589,13 @@ pub fn static_type(expr: &Expr) -> DbType {
         {
             DbType::BYTEA
         }
+        // An interval is truncated as one, and a time of day as the interval
+        // it is cast to.
+        Expr::Call(TextFunc::DateTrunc, args)
+            if args.get(1).is_some_and(|a| matches!(static_type(a), DbType::INTERVAL | DbType::TIME)) =>
+        {
+            DbType::INTERVAL
+        }
         Expr::Call(TextFunc::DateTrunc, _) => DbType::DATETIME,
         // `double precision`, which is what PostgreSQL's own `EXTRACT` returned
         // before it moved to `numeric`, and what every driver decodes without a
@@ -4635,7 +4647,19 @@ pub fn static_type(expr: &Expr) -> DbType {
         // NULLIF's result is its first argument, typed as that argument
         // resolves on its own.
         Expr::NullIf(lhs, _) => common_type(std::iter::once(&**lhs)).0,
-        Expr::Mod(lhs, _) => static_type(lhs),
+        // The wider operand's type, as `%` has (`wider_integer`).
+        Expr::Mod(lhs, rhs) => {
+            let rank = |e: &Expr| match static_type(e) {
+                DbType::I8 | DbType::U8 | DbType::I16 => 1,
+                DbType::I32 | DbType::U16 => 2,
+                _ => 3,
+            };
+            match rank(lhs).max(rank(rhs)) {
+                1 => DbType::I16,
+                2 => DbType::I32,
+                _ => DbType::I64,
+            }
+        }
         Expr::Case { whens, otherwise } => {
             common_type(
                 whens
@@ -5695,6 +5719,9 @@ pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, S
             let Value::Data { bytes, db_type } = &args[1] else {
                 return Ok(Value::Null);
             };
+            if matches!(db_type, DbType::INTERVAL | DbType::TIME) {
+                return truncate_interval(&unit, db_type, bytes);
+            }
             // A date is truncated as its midnight, the timestamp PostgreSQL
             // casts it to. Only eight bytes were read, so every date —
             // `x::date`, `CURRENT_DATE - 7` — came back NULL, and a GROUP BY
@@ -5971,7 +5998,7 @@ pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, S
             let field = date_field(&as_text(&args[0]).to_ascii_uppercase())?;
             // A field read from the row is checked against the value here,
             // as a constant one is when the call is parsed.
-            if let Value::Data { db_type: db_type @ (DbType::DATE | DbType::INTERVAL), .. } = &args[1] {
+            if let Value::Data { db_type: db_type @ (DbType::DATE | DbType::INTERVAL | DbType::TIME | DbType::TIMETZ), .. } = &args[1] {
                 date_field_applies(field, db_type, func == TextFunc::ExtractField)?;
             }
             match date_field_value(field, &args[1])? {
@@ -9144,6 +9171,13 @@ fn date_field_applies(field: &str, ty: &DbType, extract: bool) -> Result<(), Str
             Err(format!("unit \"{}\" not supported for type timestamp without time zone", field.to_lowercase()))
         }
         DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP | DbType::INTERVAL | DbType::NULL => Ok(()),
+        // A time of day has its own fields, and a `timetz` its offset.
+        DbType::TIME | DbType::TIMETZ if time_of_day || field == "EPOCH" || (*ty == DbType::TIMETZ && zone_field(field)) => Ok(()),
+        DbType::TIME | DbType::TIMETZ => Err(format!(
+            "unit \"{}\" not supported for type time {} time zone",
+            field.to_lowercase(),
+            if *ty == DbType::TIME { "without" } else { "with" }
+        )),
         other => Err(format!(
             "function {}({}) does not exist",
             if extract { "extract" } else { "date_part" },
@@ -9153,6 +9187,38 @@ fn date_field_applies(field: &str, ty: &DbType, extract: bool) -> Result<(), Str
             }
         )),
     }
+}
+
+/// `date_trunc` of an interval, or of a time of day as the interval it is:
+/// every part below `unit` dropped, towards zero. Its bytes were read as a
+/// timestamp's: NULL for an interval, a far-off date for a time.
+fn truncate_interval(unit: &str, db_type: &DbType, bytes: &[u8]) -> Result<Value, String> {
+    use crate::core::pg_types::{Interval, decode_interval, encode_interval};
+    let span = match db_type {
+        DbType::TIME => bytes.try_into().ok().map(|b| Interval { months: 0, days: 0, micros: i64::from_be_bytes(b) }),
+        _ => decode_interval(bytes),
+    }
+    .ok_or("an interval could not be read")?;
+    let field = date_field(&unit.to_ascii_uppercase())
+        .map_err(|_| format!("unit \"{unit}\" not recognized for type interval"))?;
+    let months = |n: i32| Interval { months: span.months / n * n, days: 0, micros: 0 };
+    let micros = |n: i64| Interval { micros: span.micros / n * n, ..span };
+    let kept = match field {
+        "MILLENNIUM" => months(12_000),
+        "CENTURY" => months(1_200),
+        "DECADE" => months(120),
+        "YEAR" => months(12),
+        "QUARTER" => months(3),
+        "MONTH" => months(1),
+        "DAY" => Interval { micros: 0, ..span },
+        "HOUR" => micros(3_600_000_000),
+        "MINUTE" => micros(60_000_000),
+        "SECOND" => micros(1_000_000),
+        "MILLISECONDS" => micros(1_000),
+        "MICROSECONDS" => span,
+        _ => return Err(format!("unit \"{unit}\" not supported for type interval")),
+    };
+    Ok(Value::Data { bytes: encode_interval(kept), db_type: DbType::INTERVAL })
 }
 
 /// Whether `field` is part of an instant's offset from UTC, which only a
@@ -9221,6 +9287,28 @@ pub(crate) fn date_field_value(field: &str, value: &Value) -> Result<Option<crat
                 + (span.months / 12) as i128 * 31_557_600_000_000
                 + ((span.months % 12) as i128 * 30 + span.days as i128) * 86_400_000_000)?,
             other => return Err(format!("unit \"{}\" not supported for type interval", other.to_lowercase())),
+        }));
+    }
+    if matches!(db_type, DbType::TIME | DbType::TIMETZ) {
+        // Microseconds since midnight, big-endian, and for a `timetz` the
+        // seconds west of UTC after them.
+        let unreadable = || "a time could not be read".to_string();
+        let us = bytes.get(..8).and_then(|b| b.try_into().ok()).map(i64::from_be_bytes).ok_or_else(unreadable)? as i128;
+        let west = match db_type {
+            DbType::TIMETZ => bytes.get(8..12).and_then(|b| b.try_into().ok()).map(i32::from_be_bytes).ok_or_else(unreadable)? as i128,
+            _ => 0,
+        };
+        let minute_us = 60_000_000i128;
+        return Ok(Some(match field {
+            "HOUR" => PgNum::int(us / 3_600_000_000),
+            "MINUTE" => PgNum::int(us / minute_us % 60),
+            "SECOND" | "MILLISECONDS" => at(us % minute_us)?,
+            "MICROSECONDS" => PgNum::int(us % minute_us),
+            "EPOCH" => at(us + west * 1_000_000)?,
+            "TIMEZONE" => PgNum::int(-west),
+            "TIMEZONE_HOUR" => PgNum::int(-west / 3600),
+            "TIMEZONE_MINUTE" => PgNum::int(-west / 60 % 60),
+            other => return Err(format!("unit \"{}\" not supported for type time", other.to_lowercase())),
         }));
     }
     let us = match db_type {
@@ -9491,7 +9579,9 @@ pub(crate) fn compare_total(a: &Value, b: &Value) -> Option<std::cmp::Ordering> 
         // which cannot be ordered. Without this arm `NULLIF(x, '')` never
         // fired: the two empty strings compared as incomparable, so the empty
         // string leaked through to whatever consumed it.
-        return if matches!(at, DbType::STRING) {
+        // So is an empty BYTEA, `'\x'`: incomparable, it made a sort's order
+        // no order at all.
+        return if matches!(at, DbType::STRING | DbType::BYTEA) {
             Some(ab.as_slice().cmp(bb.as_slice()))
         } else {
             None
@@ -10161,16 +10251,12 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             if left.is_null() || right.is_null() {
                 return Ok(Value::Null);
             }
-            let (Some(l), Some(r)) = (as_i64(&left), as_i64(&right)) else {
+            if as_i64(&left).is_none() || as_i64(&right).is_none() {
                 return Err("MOD needs integer arguments".to_string());
-            };
-            if r == 0 {
-                return Err("division by zero".to_string());
             }
-            Value::Data {
-                bytes: (l % r).to_le_bytes().to_vec(),
-                db_type: DbType::I64,
-            }
+            // `%`'s own: the value has the width `static_type` says. Eight
+            // bytes for an `int4` key read as NULL in every group.
+            arith(&left, ArithOp::Rem, &right)?
         }
         Expr::Truth(condition) => match eval_cond_3vl(condition, row, schema)? {
             Some(truth) => Value::Data { bytes: vec![u8::from(truth)], db_type: DbType::BOOL },

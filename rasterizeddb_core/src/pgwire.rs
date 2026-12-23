@@ -100,6 +100,8 @@ mod block_error_tests;
 mod feature_round_tests;
 #[cfg(test)]
 mod untyped_param_tests;
+#[cfg(test)]
+mod value_type_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
 #[cfg(all(test, feature = "vector"))]
