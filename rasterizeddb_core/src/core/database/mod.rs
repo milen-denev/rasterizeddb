@@ -8753,7 +8753,7 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         Err((_, message)) => return error_response(&message),
     };
     let stmt = with_types.as_deref().unwrap_or(stmt);
-    let with_blanks = crate::core::rql::char_blanks::rewrite_in(&database, stmt);
+    let with_blanks = crate::core::rql::char_blanks::rewrite_in(&database, stmt, &|_| None);
     let stmt = with_blanks.as_deref().unwrap_or(stmt);
     if let Some(message) = crate::core::rql::assignment::refusal(&database, stmt) {
         return error_response(&message);

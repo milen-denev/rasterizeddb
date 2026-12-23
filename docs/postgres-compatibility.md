@@ -250,9 +250,11 @@ derived table, `CASE`, `COALESCE`, `NULLIF`, `GREATEST`/`LEAST`, and a
 resolves that column to `bpchar`, so `'ab'` and `'ab  '` are one row).
 Where such a column has no length of its own (`COALESCE(c, 'zz')`, a `CASE`
 over two lengths, a `UNION` of `char(4)` and `char(6)`), each value a client
-is sent has the blanks of its own length. A stored `bpchar` column without a
-length, a derived table's and a `WITH` query's hold such a value without its
-blanks, and so does a list with `DISTINCT` or `GROUP BY`.
+is sent has the blanks of its own length, also out of a group, a derived
+table, a `WITH` query, a cursor or a `COPY`. Its blanks are lost where it was
+stored in a `bpchar` column without a length (`CREATE TABLE … AS` makes one of
+it), and where the list groups by it through a set operation, a `ROLLUP` or
+another derived table with a `DISTINCT` or a `GROUP BY` of its own.
 
 A `timestamp(p)`, `timestamptz(p)`, `time(p)`, `timetz(p)` or `interval(p)`
 column rounds what is written to it to `p` fractional digits, on every write

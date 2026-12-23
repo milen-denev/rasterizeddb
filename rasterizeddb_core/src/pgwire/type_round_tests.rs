@@ -283,6 +283,43 @@ async fn a_char_keeps_its_blanks_beside_another_length() {
     .await;
 }
 
+/// So it does as a group's value, and through a query in the `FROM` clause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_char_keeps_its_blanks_through_groups_and_queries() {
+    answers(CHARS, &[
+        ("SELECT coalesce(c, 'zz') AS x, count(*) FROM ch GROUP BY x ORDER BY x", "x   |1 / y   |1 / zz|1"),
+        ("SELECT coalesce(c, 'zz'), count(*) FROM ch GROUP BY 1 ORDER BY 1", "x   |1 / y   |1 / zz|1"),
+        ("SELECT CASE WHEN id = 1 THEN c ELSE d END AS k, max(id) FROM ch GROUP BY CASE WHEN id = 1 THEN c ELSE d END ORDER BY 2", "x   |1 / cd    |2 / NULL|3"),
+        ("SELECT DISTINCT coalesce(c, 'zz') AS x, 1 AS one FROM ch ORDER BY x DESC", "zz|1 / y   |1 / x   |1"),
+        ("SELECT DISTINCT id, greatest(c, 'a') FROM ch WHERE id > 1 ORDER BY id LIMIT 1", "2|y   "),
+        ("SELECT x FROM (SELECT coalesce(c, 'zz') AS x, id FROM ch) s ORDER BY id", "x    / y    / zz"),
+        ("SELECT * FROM (SELECT id, coalesce(c, 'zz') AS x FROM ch) s WHERE x = 'x' OR id = 3 ORDER BY id", "1|x    / 3|zz"),
+        ("SELECT s.*, s.x FROM (SELECT coalesce(c, 'zz') x FROM ci) s", "x   |x   "),
+        ("SELECT x || '|', x FROM (SELECT x FROM (SELECT coalesce(c, 'zz') AS x FROM ci) q) s", "x||x   "),
+        ("SELECT t.id, s.x FROM ch t LEFT JOIN (SELECT id, coalesce(d, 'zz') AS x FROM ci) s ON s.id = t.id ORDER BY 1", "1|x      / 2|NULL / 3|NULL"),
+        ("WITH w AS (SELECT id, coalesce(c, 'zz') AS x FROM ch) SELECT x FROM w WHERE id < 3 ORDER BY x", "x    / y   "),
+        ("WITH w AS (SELECT id, coalesce(c, 'zz') AS x FROM ch) SELECT * FROM w ORDER BY id", "1|x    / 2|y    / 3|zz"),
+    ])
+    .await;
+}
+
+/// So it does out of a prepared statement, a cursor, a `COPY` and a
+/// temporary table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_char_keeps_its_blanks_out_of_a_cursor_and_a_prepared_statement() {
+    once_in(&storages(), CHARS, &[
+        ("PREPARE p AS SELECT coalesce(c, 'zz') FROM ch WHERE id = $1", ""),
+        ("EXECUTE p(1)", "x   "),
+        ("BEGIN", ""),
+        ("DECLARE cu CURSOR FOR SELECT coalesce(c, 'zz') x FROM ch ORDER BY id", ""),
+        ("FETCH ALL FROM cu", "x    / y    / zz"),
+        ("COMMIT", ""),
+        ("CREATE TEMP TABLE te AS SELECT id, c, d FROM ch", ""),
+        ("SELECT CASE WHEN id = 1 THEN c ELSE d END FROM te ORDER BY id", "x    / cd     / NULL"),
+    ])
+    .await;
+}
+
 const DOCUMENTS: &[&str] = &[
     "CREATE TABLE ja (id int, o text[], b jsonb[]){u}",
     "INSERT INTO ja VALUES (1, ARRAY['{\"a\":1}'], ARRAY['{\"a\":1}']::jsonb[]), (2, ARRAY['{\"a\": 1.0}'], ARRAY['{\"a\":1.0}']::jsonb[]), \

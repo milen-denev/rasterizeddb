@@ -90,12 +90,12 @@ pub(super) struct Relation {
 }
 
 pub(super) struct With {
-    name: String,
+    pub(super) name: String,
     /// Of a `WITH RECURSIVE`, whose queries may name themselves.
-    recursive: bool,
-    names: Option<Vec<String>>,
-    lo: usize,
-    hi: usize,
+    pub(super) recursive: bool,
+    pub(super) names: Option<Vec<String>>,
+    pub(super) lo: usize,
+    pub(super) hi: usize,
 }
 
 /// A row, as the names and values of the record call.
@@ -1384,7 +1384,7 @@ fn renamed(columns: Option<Vec<Column>>, names: &[String]) -> Option<Vec<Column>
 }
 
 /// A name as a statement writes it: quoted unless it reads the same bare.
-fn identifier(name: &str) -> String {
+pub(super) fn identifier(name: &str) -> String {
     const WORDS: &[&str] = &[
         "all", "and", "any", "array", "as", "asc", "between", "both", "by", "case", "cast", "check", "collate", "column",
         "constraint", "create", "cross", "default", "desc", "distinct", "do", "else", "end", "except", "exists", "false", "fetch",

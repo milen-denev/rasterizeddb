@@ -1663,7 +1663,8 @@ where
         return crdb_to(database, state, stream, copy).await;
     }
     let sql = match (&copy.query, &copy.table) {
-        (Some(q), _) => q.clone(),
+        // (Its names are resolved.)
+        (Some(q), _) => crate::core::rql::char_blanks::of_query(database, q, &|_| None).unwrap_or_else(|| q.clone()),
         (None, Some(t)) => {
             let list = if copy.columns.is_empty() {
                 "*".to_string()

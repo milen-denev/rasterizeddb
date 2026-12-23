@@ -7916,7 +7916,7 @@ async fn describe_query_text(
     if let Ok(Some(text)) = crate::core::rql::user_types::rewrite(database, &shorthands, None).await {
         shorthands = text;
     }
-    if let Some(text) = crate::core::rql::char_blanks::rewrite_in(database, &shorthands) {
+    if let Some(text) = crate::core::rql::char_blanks::rewrite_in(database, &shorthands, &|_| None) {
         shorthands = text;
     }
     if crate::core::sql_scan::contains_ignore_ascii_case(&shorthands, b"_description") {
@@ -13835,7 +13835,9 @@ where
     // client is sent (`rql::char_blanks`).
     let with_blanks = match new_text {
         true => None,
-        false => crate::core::rql::char_blanks::rewrite_in(database, stmt),
+        false => crate::core::rql::char_blanks::rewrite_in(database, stmt, &|name| {
+            state.temp_tables.iter().find(|t| !resolved && t.name == name).map(|t| t.real.clone())
+        }),
     };
     if with_blanks.is_some() {
         crate::core::rql::prepared::note_rewritten();

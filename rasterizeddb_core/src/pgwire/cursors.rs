@@ -1278,10 +1278,14 @@ where
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    // Its rows are the client's.
+    let with_blanks = crate::core::rql::char_blanks::of_query(database, what.query, &|name| {
+        state.temp_tables.iter().find(|t| t.name == name).map(|t| t.real.clone())
+    });
     let ran = FILL
         .scope(
             fill.clone(),
-            internal_run(run_query(database, state, &mut sink, what.query)),
+            internal_run(run_query(database, state, &mut sink, with_blanks.as_deref().unwrap_or(what.query))),
         )
         .await;
     state.native_capture = was_capturing;
