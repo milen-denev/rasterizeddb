@@ -23,6 +23,7 @@
 - **A `bit` cast to an integer is the number its bits write**: `B'1010'::int` is ten. It was one thousand and ten. A `bit varying` has no such cast (`42846`).
 - `date_trunc` of a `timetz`, a number or a text is refused (`42883`). It answered `NULL`.
 - `DISTINCT` inside a window function is refused (`0A000`).
+- **An `ON` that names a table left of a comma is refused** (`42P01`), as in PostgreSQL: a comma binds looser than a join, so `FROM a, b JOIN c ON c.id = a.id` does not reach `a`. It was accepted. Write `FROM a CROSS JOIN b JOIN c ON …`, or put the condition in the `WHERE`.
 
 ### Servers and gateways shared by several customers: read this before you update
 
@@ -64,6 +65,10 @@ This release keeps the databases of different customers on one server further ap
 - A dump taken with `pg_dump` 16 has no `SET STATISTICS 0` for every column.
 
 - **An `UPDATE … FROM` or `DELETE … USING` beside a writer that never pauses gets its turn.** It could lose the same row at every attempt and end in `40001`. It now locks the rows it lost before it tries again.
+- **A subquery inside a query with `JOIN … USING (id)` or `NATURAL JOIN` reads its own `id`.** `WHERE id IN (SELECT id FROM s)` compared the outer `id` with itself, so it held for the wrong rows; `(SELECT max(id) FROM s)` had the same fault. `ORDER BY id` now reads the output column of that name first.
+- **`USING` and `NATURAL JOIN` work in every branch of a `UNION`, `INTERSECT` or `EXCEPT`**, and in the source of an `UPDATE … FROM` or `DELETE … USING`, also with `RETURNING *`.
+- `UPDATE … FROM` works without a `WHERE`: each row is written once.
+- `SELECT *` works beside a `LATERAL` item, and `CROSS JOIN` before a `RIGHT` or `FULL JOIN` in parentheses.
 - **`'today'`, `'now'`, `'epoch'`, `AM`/`PM` and zone names are read in dates and timestamps**, as in PostgreSQL. `'infinity'` can be compared and shown; storing it is refused.
 - **`SELECT … FOR UPDATE` or `FOR SHARE` in a `READ ONLY` transaction is refused** (`25006`), as in PostgreSQL. Temporary tables may still be locked there.
 - **An unknown condition name in a PL/pgSQL `EXCEPTION` clause is refused** (`42704`) by `CREATE FUNCTION` and `DO`; it was taken and never matched. Functions already stored keep working.
