@@ -438,6 +438,70 @@ async fn a_settling_tables_columns_are_altered_on_both_sides() {
     }
 }
 
+/// In a block, SETTLE TABLE is a statement of that block: it moves what the
+/// block changed, is undone with it, and leaves the block open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_in_a_block_is_the_blocks() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    for sql in [
+        "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN NOT NULL) SETTLE WHEN (done)",
+        "CREATE TABLE items (id INT PRIMARY KEY, cart INT REFERENCES carts(id))",
+        "INSERT INTO carts SELECT i, i = 1 FROM generate_series(1, 5) i",
+        "INSERT INTO items VALUES (1, 3)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let sides = ["SELECT count(*) FROM carts", "SELECT count(*) FROM carts_settled", "SELECT count(*) FROM carts_all"];
+    async fn counts(db: &Arc<Database>, s: &mut Session, sides: &[&str]) -> Vec<String> {
+        let mut out = Vec::new();
+        for sql in sides {
+            out.push(one(db, s, sql).await);
+        }
+        out
+    }
+    for end in ["ROLLBACK", "COMMIT"] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "UPDATE carts SET done = true WHERE id IN (2, 3)").await;
+        assert_eq!(tag(&db, &mut s, "SETTLE TABLE carts").await, "SETTLE 2");
+        assert_eq!(counts(&db, &mut s, &sides).await, ["3", "2", "5"]);
+        // Nobody else sees it yet, and the block goes on.
+        assert_eq!(counts(&db, &mut other, &sides).await, ["5", "0", "5"]);
+        ok(&db, &mut s, "INSERT INTO carts VALUES (6, true)").await;
+        ok(&db, &mut s, "SAVEPOINT more").await;
+        assert_eq!(tag(&db, &mut s, "SETTLE TABLE carts").await, "SETTLE 1");
+        ok(&db, &mut s, "ROLLBACK TO SAVEPOINT more").await;
+        assert_eq!(counts(&db, &mut s, &sides).await, ["4", "2", "6"]);
+        ok(&db, &mut s, end).await;
+        let left: &[&str] = if end == "COMMIT" { &["4", "2", "6"] } else { &["5", "0", "5"] };
+        assert_eq!(counts(&db, &mut other, &sides).await, left);
+    }
+    assert_eq!(column(&db, &mut s, "SELECT id FROM carts WHERE done ORDER BY id").await, ["3", "6"]);
+
+    // One that finds nothing, or no settling table: the block is as it was,
+    // or failed as by any statement.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "UPDATE carts SET done = false").await;
+    assert_eq!(tag(&db, &mut s, "SETTLE TABLE carts").await, "SETTLE 0");
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts WHERE done").await, "0");
+    ok(&db, &mut s, "BEGIN").await;
+    assert!(failed(&db, &mut s, "SETTLE TABLE items").await.contains("42809"));
+    assert!(failed(&db, &mut s, "SELECT 1").await.contains("25P02"));
+    ok(&db, &mut s, "ROLLBACK").await;
+
+    // Under one snapshot, a row changed since is a conflict.
+    ok(&db, &mut s, "UPDATE carts SET done = true WHERE id = 4").await;
+    ok(&db, &mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts WHERE done").await, "1");
+    ok(&db, &mut other, "UPDATE carts SET done = false WHERE id = 4").await;
+    let e = failed(&db, &mut s, "SETTLE TABLE carts").await;
+    assert!(e.contains("40001"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(counts(&db, &mut s, &sides).await, ["4", "2", "6"]);
+}
+
 /// A database on disk, opened again.
 async fn opened(dir: &std::path::Path, name: &str) -> Arc<Database> {
     crate::replication::test_support::init_globals();
