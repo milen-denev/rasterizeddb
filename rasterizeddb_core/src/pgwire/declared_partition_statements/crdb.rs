@@ -1691,10 +1691,9 @@ async fn restored_counts(database: &Arc<Database>, tx: TxId, table: &str) -> Res
     if privileges::owner_of(&rows, &name) == Some(owner) {
         return Ok(true);
     }
-    Ok(match crate::auth::lookup_role_in(database, owner, Some(tx)).await {
-        Some(role) => role.is_superuser,
-        None => !database.has_table(crate::auth::ROLE_TABLE),
-    })
+    // An owner the catalogue does not have is the server's own administrator,
+    // who restored the dump: a role that owns a table cannot be dropped.
+    Ok(crate::auth::lookup_role_in(database, owner, Some(tx)).await.is_none_or(|role| role.is_superuser))
 }
 
 /// Every file on either list, as [`FILES_COLUMNS`], for a dump: each once,
