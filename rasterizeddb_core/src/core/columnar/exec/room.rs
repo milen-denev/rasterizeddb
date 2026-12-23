@@ -16,7 +16,7 @@
 //! The room is the thread's own while it works for the statement: the pool
 //! hands it to the workers that take part ([`super::pool::share`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -350,6 +350,66 @@ pub fn most() -> u64 {
 /// What may still be held.
 pub fn left() -> u64 {
     with(Room::left).unwrap_or(u64::MAX)
+}
+
+/// The most bytes of text one worker computes at a time: all of them
+/// together a quarter of what the statement may hold.
+pub fn piece_most() -> usize {
+    (most() as usize / 4 / super::run::threads()).clamp(4 << 20, 64 << 20)
+}
+
+/// The longest string there is, as in PostgreSQL.
+pub const TEXT_MOST: usize = 1_073_741_822;
+pub const TEXT_TOO_LONG: &str = "54000: string buffer exceeds maximum allowed length (1073741823 bytes)";
+
+thread_local! {
+    /// The bytes of text a column of several rows may grow to: past them who
+    /// asked ([`narrow`]) computes fewer rows at a time.
+    static WIDEST: Cell<usize> = const { Cell::new(usize::MAX) };
+    static TOO_WIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What `f` computes of some rows; `None` when a column of text grew past
+/// [`piece_most`], and it is to be asked for fewer of them.
+pub fn narrow<T>(f: impl FnOnce() -> Result<T, String>) -> Option<Result<T, String>> {
+    struct Back(usize);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WIDEST.set(self.0);
+            TOO_WIDE.set(false);
+        }
+    }
+    let back = Back(WIDEST.replace(piece_most()));
+    let made = f();
+    let wide = made.is_err() && too_wide();
+    drop(back);
+    if wide { None } else { Some(made) }
+}
+
+/// Whether the error on its way is only that of a column grown too large.
+pub fn too_wide() -> bool {
+    TOO_WIDE.get()
+}
+
+/// Asked before row `i` of `rows` is put to a column of text that holds
+/// `bytes`: the error it must end with, when it must. Now and then the
+/// statement is asked too: a function of a long text takes its time.
+#[inline]
+pub fn growing(i: usize, rows: usize, bytes: usize) -> Result<(), String> {
+    if i % 256 == 255 {
+        check()?;
+        if bytes >= 64 << 20 {
+            may_stay(bytes)?;
+        }
+    }
+    if rows > 1 && bytes > WIDEST.get() {
+        TOO_WIDE.set(true);
+        return Err("a column of text grew too large".into());
+    }
+    if bytes > u32::MAX as usize - TEXT_MOST {
+        return Err("53200: out of memory: a column of several GiB of text".into());
+    }
+    Ok(())
 }
 
 /// What one operator and those below it hold: when it ends, only its result

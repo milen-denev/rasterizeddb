@@ -198,7 +198,9 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 return collect(&stream(plan, ctx, Vec::new())?, &plan.shape());
             }
             let batches = run(input, ctx)?;
-            try_par(batches, |b| filter_batch(&b, pred))
+            let wide = pred.widens();
+            let kept = try_par(batches, |b| all_halves(b, wide, &|b| passes(b, pred), &|b, pass| Ok(b.filter(&pass))))?;
+            Ok(kept.into_iter().flatten().collect())
         }
         Plan::Project { input, exprs } => {
             if let Plan::Shared { key, plan } = &**input {
@@ -215,7 +217,9 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 return collect(&stream(plan, ctx, Vec::new())?, &plan.shape());
             }
             let batches = run(input, ctx)?;
-            try_par(batches, |b| project(b, exprs))
+            let wide = exprs.iter().any(BE::widens);
+            let made = try_par(batches, |b| all_halves(b, wide, &|b| computed(b, exprs), &|b, out| projected(b, exprs, out)))?;
+            Ok(made.into_iter().flatten().collect())
         }
         Plan::Union { inputs, .. } => {
             let mut out = Vec::new();
@@ -675,6 +679,58 @@ fn mask_of(c: &Col) -> Result<Vec<bool>, String> {
     })
 }
 
+/// `f` of `b`, handed to `sink` with it: at once, or, where a text it
+/// computes grows past a worker's part of the room, of fewer rows at a time.
+/// (`wide`: whether one may, [`BE::widens`].)
+fn in_halves<T>(
+    b: Batch,
+    wide: bool,
+    f: &dyn Fn(&Batch) -> Result<T, String>,
+    sink: &mut dyn FnMut(Batch, T) -> Result<(), String>,
+) -> Result<(), String> {
+    if !wide || b.rows < 2 {
+        let made = f(&b)?;
+        return sink(b, made);
+    }
+    if let Some(made) = room::narrow(|| f(&b)) {
+        return sink(b, made?);
+    }
+    // (A column nobody wants may be empty.)
+    let part = |from: usize, rows: usize| Batch {
+        cols: b.cols.iter().map(|c| if c.len() == 0 { c.clone() } else { c.slice(from, rows) }).collect(),
+        rows,
+    };
+    let half = b.rows / 2;
+    let (first, last) = (part(0, half), part(half, b.rows - half));
+    drop(b);
+    in_halves(first, wide, f, sink)?;
+    in_halves(last, wide, f, sink)
+}
+
+/// [`in_halves`] into batches of their own, held while they are gathered.
+fn all_halves<T>(
+    b: Batch,
+    wide: bool,
+    f: &dyn Fn(&Batch) -> Result<T, String>,
+    made: &dyn Fn(Batch, T) -> Result<Batch, String>,
+) -> Result<Vec<Batch>, String> {
+    let mut out = Vec::new();
+    in_halves(b, wide, f, &mut |b, x| {
+        let b = made(b, x)?;
+        if wide {
+            room::grown(b.bytes())?;
+        }
+        out.push(b);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// The rows of `b` that `pred` is true for.
+fn passes(b: &Batch, pred: &BE) -> Result<Vec<bool>, String> {
+    mask_of(&*eval_col(pred, b)?)
+}
+
 fn filter_batch(b: &Batch, pred: &BE) -> Result<Batch, String> {
     let m = eval_col(pred, b)?;
     Ok(b.filter(&mask_of(&m)?))
@@ -683,20 +739,27 @@ fn filter_batch(b: &Batch, pred: &BE) -> Result<Batch, String> {
 /// The batch's columns an expression list names: a column named once is
 /// moved out, not copied.
 fn project(b: Batch, exprs: &[BE]) -> Result<Batch, String> {
+    let made = computed(&b, exprs)?;
+    projected(b, exprs, made)
+}
+
+/// The columns of [`project`] that are computed, `None` for the others.
+fn computed(b: &Batch, exprs: &[BE]) -> Result<Vec<Option<Col>>, String> {
+    let one = |e: &BE| match e.k {
+        K::Col(_) => Ok(None),
+        _ => Ok(Some(eval(e, b)?.into_col(b.rows))),
+    };
+    exprs.iter().map(one).collect()
+}
+
+/// [`project`], what it computes being `out`.
+fn projected(b: Batch, exprs: &[BE], out: Vec<Option<Col>>) -> Result<Batch, String> {
     let rows = b.rows;
     let mut uses = vec![0usize; b.cols.len()];
     for e in exprs {
         if let K::Col(i) = e.k {
             uses[i] += 1;
         }
-    }
-    // Computed values first, while the batch is whole.
-    let mut out: Vec<Option<Col>> = Vec::with_capacity(exprs.len());
-    for e in exprs {
-        out.push(match e.k {
-            K::Col(_) => None,
-            _ => Some(eval(e, &b)?.into_col(rows)),
-        });
     }
     let mut src: Vec<Option<Col>> = b.cols.into_iter().map(Some).collect();
     let mut cols = Vec::with_capacity(exprs.len());
@@ -1007,7 +1070,10 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, tests: Vec<KeyTest>) -> Result<Strea
                 // (A column handed on as it is keeps what is known of it.)
                 let mut below = stream(input, ctx, tests)?;
                 let ranges = below.ranges.take();
-                let mut out = below.then(|b| project(b, exprs));
+                let wide = exprs.iter().any(BE::widens);
+                let mut out = below.into_each(move |b, sink| {
+                    in_halves(b, wide, &|b| computed(b, exprs), &mut |b, out| sink(projected(b, exprs, out)?))
+                });
                 out.ranges = ranges.map(|of| -> Ranges<'a> {
                     Box::new(move |col| match exprs.get(col)?.k {
                         K::Col(from) => of(from),
@@ -1094,7 +1160,10 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
         Plan::Filter { input, pred } => {
             let mut below = stream(input, ctx, tests)?;
             let ranges = below.ranges.take();
-            let mut out = below.then(|b| filter_batch(&b, pred));
+            let wide = pred.widens();
+            let mut out = below.into_each(move |b, sink| {
+                in_halves(b, wide, &|b| passes(b, pred), &mut |b, pass| sink(b.filter(&pass)))
+            });
             out.ranges = ranges;
             out
         }
@@ -2425,15 +2494,10 @@ fn scan_group(
         }
         // (Not `Batch::new`: the columns not wanted are empty.)
         let b = Batch { cols: out, rows: len };
-        let b = match &pred {
-            Some(p) => {
-                let pass = mask_of(&*eval_col(p, &b)?)?;
-                emitted(b, emit).filter(&pass)
-            }
-            None => emitted(b, emit),
-        };
-        if b.rows > 0 {
-            sink(b)?;
+        let mut hand_on = |b: Batch| if b.rows > 0 { sink(b) } else { Ok(()) };
+        match &pred {
+            Some(p) => in_halves(b, p.widens(), &|b| passes(b, p), &mut |b, pass| hand_on(emitted(b, emit).filter(&pass)))?,
+            None => hand_on(emitted(b, emit))?,
         }
     }
     Ok(())
@@ -4231,7 +4295,21 @@ fn aggregate_inner(
     let int_key = keys.len() == 1 && matches!(keys[0].ty, Ty::Int | Ty::Date | Ty::Ts);
     // Arithmetic the arguments share (`price * (1 - disc)` in two sums) is
     // computed once per batch, as extra columns.
-    let (shared, cse_aggs) = share_args(&aggs, width);
+    let (mut shared, mut cse_aggs) = share_args(&aggs, width);
+    // What may grow long is computed beside them, all of it before any group
+    // is changed: of fewer rows at a time where it does.
+    let mut keys_in = keys.to_vec();
+    if width > 0 {
+        let args = cse_aggs.iter_mut().flat_map(|a| a.arg.iter_mut().chain(a.by.iter_mut()));
+        for e in keys_in.iter_mut().chain(args) {
+            if e.widens() {
+                let to = BE::col(width + shared.len(), e.ty, e.db.clone());
+                shared.push(std::mem::replace(e, to));
+            }
+        }
+    }
+    let wide = shared.iter().any(BE::widens);
+    let keys: &[BE] = &keys_in;
     let aggs_in: &[AggSpec] = &cse_aggs;
     // MIN and MAX share one accumulator kind; which one is the spec's.
     //
@@ -4261,17 +4339,12 @@ fn aggregate_inner(
         let mut rows = 0;
         let mut elsewhere = false;
         // A morsel at a time: what each one computes stays in cache.
-        make(i, &mut |piece| {
-          for mut b in morsels(piece) {
+        let mut one = |b: Batch, large: bool| -> Result<(), String> {
             rows += b.rows;
-            if rows >= every {
+            if rows >= every || large {
                 rows = 0;
                 shares.say(&mut p, global)?;
                 room::check()?;
-            }
-            for e in &shared {
-                let c = eval(e, &b)?.into_col(b.rows);
-                b.cols.push(c);
             }
             let kc = eval_cols(&b, keys)?;
             let gid: Vec<u32> = if global {
@@ -4282,7 +4355,7 @@ fn aggregate_inner(
                 if shares.full.load(Ordering::Relaxed) || wide_ok && scattered(v) {
                     shares.take(&mut held, kc, None, &b)?;
                     elsewhere = true;
-                    continue;
+                    return Ok(());
                 }
                 p.int_gids(&kc[0], v)
             } else if !shares.full.load(Ordering::Relaxed)
@@ -4331,7 +4404,7 @@ fn aggregate_inner(
                 if shares.full.load(Ordering::Relaxed) || wide_ok && shares.many(&p) {
                     shares.take(&mut held, kc, Some(hashes), &b)?;
                     elsewhere = true;
-                    continue;
+                    return Ok(());
                 }
                 let gid = p.keys.of_hashed(&kc, None, &hashes);
                 p.seen += b.rows;
@@ -4346,8 +4419,25 @@ fn aggregate_inner(
                 let by = spec.by.as_ref().map(|a| eval_col(a, &b)).transpose()?;
                 acc.update(&gid, arg.as_deref(), by.as_deref(), few.as_ref());
             }
-          }
-          Ok(())
+            Ok(())
+        };
+        make(i, &mut |piece| {
+            for mut b in morsels(piece) {
+                if wide {
+                    in_halves(b, true, &|b| beside(b, &shared), &mut |mut b, more| {
+                        let large = more.iter().map(|c| c.data.bytes()).sum::<usize>() >= 1 << 20;
+                        b.cols.extend(more);
+                        one(b, large)
+                    })?;
+                    continue;
+                }
+                for e in &shared {
+                    let c = eval(e, &b)?.into_col(b.rows);
+                    b.cols.push(c);
+                }
+                one(b, false)?;
+            }
+            Ok(())
         })?;
         shares.say(&mut p, global)?;
         if held.rows > 0 {
@@ -4530,6 +4620,8 @@ fn scattered(v: &[i64]) -> bool {
 struct Held {
     batches: Vec<Batch>,
     rows: usize,
+    /// Of texts of its own: computed ones may be long.
+    text: usize,
 }
 
 /// Groups kept once for all workers, in parts by their key. A worker gathers
@@ -4641,8 +4733,10 @@ impl<'a> Shares<'a> {
             keys.push(eval_col(a, b)?.into_owned());
         }
         held.rows += b.rows;
-        held.batches.push(Batch::new(keys, b.rows));
-        if held.rows + MORSEL > Self::ROWS {
+        let b = Batch::new(keys, b.rows);
+        held.text += b.cols.iter().map(|c| if let Data::Str(v) = &c.data { v.own_text() } else { 0 }).sum::<usize>();
+        held.batches.push(b);
+        if held.rows + MORSEL > Self::ROWS || held.text >= room::piece_most() {
             self.fold(std::mem::take(held), Self::PARTS)?;
         }
         Ok(())
@@ -4881,6 +4975,18 @@ impl<'a> Shares<'a> {
         })?;
         Ok(Some(out))
     }
+}
+
+/// `exprs` as columns to stand after those of `b`, each written over these
+/// and the ones before it.
+fn beside(b: &Batch, exprs: &[BE]) -> Result<Vec<Col>, String> {
+    let mut all = b.clone();
+    let own = all.cols.len();
+    for e in exprs {
+        let c = eval(e, &all)?.into_col(all.rows);
+        all.cols.push(c);
+    }
+    Ok(all.cols.split_off(own))
 }
 
 /// The arithmetic subexpressions found more than once among `aggs`'

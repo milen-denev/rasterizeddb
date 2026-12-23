@@ -460,3 +460,40 @@ async fn the_two_zeros_are_one_value_to_an_order() {
         ok(&db, &mut s, "DROP TABLE t").await;
     }
 }
+
+/// Texts far longer than those they are made of, more of them than there is
+/// room for at once: computed for fewer rows at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn texts_that_grow_are_made_a_few_at_a_time() {
+    use crate::core::columnar::exec::room;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (t, using) in [("grown_o", "column_only"), ("grown_c", "columnar")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id int, a int, s text) USING {using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT i, i % 1000, 'abcd' || (i % 10)::text FROM generate_series(1, 4990) i")).await;
+        let last: Vec<String> = (4991..=5000).map(|i| format!("({i}, {}, 'abcd{}')", i % 1000, i % 10)).collect();
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES {}", last.join(", "))).await;
+        // 50 MB of text and less room than that.
+        room::given_for_tests().lock().unwrap().insert(t.into(), 32 << 20);
+        for (sql, want) in [
+            ("SELECT count(*) FROM (SELECT repeat(s, 2000) r FROM {t}) q WHERE length(r) > 1", "5000"),
+            ("SELECT max(length(repeat(s, 2000))), sum(a) FROM {t}", "10000|2497500"),
+            ("SELECT sum(a) FROM {t}", "2497500"),
+            ("SELECT left(k, 6), length(k) FROM (SELECT repeat(s, 2000) k FROM {t} ORDER BY repeat(s, 2000) LIMIT 1) q", "abcd0a|10000"),
+            ("SELECT length(string_agg(repeat(s, 20), ',')) FROM {t}", "504999"),
+            ("SELECT count(*), max(n) FROM (SELECT repeat(s || id::text, 200) k, count(*) n FROM {t} GROUP BY 1) q", "5000|1"),
+            ("SELECT count(DISTINCT repeat(s, 2000)) FROM {t}", "10"),
+            ("SELECT count(*) FROM {t} x JOIN {t} y ON repeat(x.s || x.id::text, 20) = repeat(y.s || y.id::text, 20)", "5000"),
+            ("SELECT count(*) FROM (SELECT row_number() OVER (PARTITION BY repeat(s, 20) ORDER BY id) n FROM {t}) q WHERE n = 1", "10"),
+            ("SELECT length(repeat('ab', 5000)) FROM {t} WHERE id = 1", "10000"),
+            ("SELECT sum(length(replace(s, 'a', repeat('xy', 1000)))) FROM {t} WHERE length(repeat(s, 2000) || s) > 10003", "10020000"),
+            ("SELECT max(CASE WHEN id % 2 = 0 THEN repeat(s, 2000) ELSE 'z' END) = 'z' FROM {t}", "t"),
+        ] {
+            let sql = sql.replace("{t}", t);
+            assert_eq!(shown(&db, &mut s, &sql).await, want, "{sql}");
+        }
+        let e = tag(&db, &mut s, &format!("SELECT length(repeat('x', 1100000000)) FROM {t}")).await.expect_err("a text of more than 1 GB");
+        assert!(!e.contains("panicked"), "{e}");
+        assert_eq!(shown(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, "5000");
+    }
+}

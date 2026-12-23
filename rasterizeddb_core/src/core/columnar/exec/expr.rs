@@ -11,6 +11,7 @@ use rasterizeddb_asm::vec64;
 
 use crate::simds::cpu::kernels;
 
+use super::room;
 use super::value::*;
 use crate::core::session_zone::SessionZone;
 use crate::core::columnar::sql::ast::{BinOp, Expr, Ident, Literal, TypeName, UnOp};
@@ -406,6 +407,21 @@ impl BE {
             K::And(v) | K::Or(v) | K::Func(_, v) => v.iter().any(held),
             K::Substr(a, b, c) => held(a) || held(b) || c.as_ref().is_some_and(|c| held(c)),
         }
+    }
+
+    /// Whether a text it computes may be much longer than those it is of.
+    pub fn widens(&self) -> bool {
+        if matches!(self.k, K::Concat(..) | K::Func(Func::Replace | Func::Row(_), _)) {
+            return true;
+        }
+        let mut found = false;
+        if !matches!(self.k, K::Col(_) | K::Lit(_)) {
+            self.map(&mut |e| {
+                found |= e.widens();
+                BE::null(e.ty, e.db.clone())
+            });
+        }
+        found
     }
 
     /// The expression with every column index mapped through `f`.
@@ -2276,6 +2292,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             for p in parts {
                 let v = match eval_col(p, b) {
                     Ok(v) => v,
+                    Err(e) if room::too_wide() => return Err(e),
                     // An error in rows an earlier part has decided is none.
                     Err(_) => {
                         let undecided: Vec<bool> = val.iter().zip(&null).map(|(v, n)| *v == and || *n).collect();
@@ -2570,6 +2587,10 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                         None => *null = true,
                     }
                 }
+                if text.len() > room::TEXT_MOST {
+                    return Err(room::TEXT_TOO_LONG.into());
+                }
+                room::growing(i, n, out.bytes() + text.len())?;
                 out.push(if *null { b"" } else { &text });
             }
             let any = nulls.contains(&true);
@@ -2695,6 +2716,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 if turned && let (Scalar::F64(x), Scalar::F64(v)) = (vals[0].scalar(i), &out) {
                     in_range(*v, x.is_finite(), x != 0.0)?;
                 }
+                room::growing(i, n, bld.text() + out.bytes())?;
                 bld.push(&out);
             }
             V::Col(bld.finish())
@@ -2703,7 +2725,9 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
             let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
             for i in 0..n {
-                bld.push(&func1(*f, &vals, i)?);
+                let out = func1(*f, &vals, i)?;
+                room::growing(i, n, bld.text() + out.bytes())?;
+                bld.push(&out);
             }
             let c = bld.finish();
             if let (Func::Abs, Data::I64(v)) = (f, &c.data) {
@@ -2718,8 +2742,10 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
 /// what cannot be computed of them (a division by zero that the CASE around
 /// it keeps away) is no error.
 fn eval_where(e: &BE, b: &Batch, mask: &[bool]) -> Result<V, String> {
-    if let Ok(v) = eval(e, b) {
-        return Ok(v);
+    match eval(e, b) {
+        Err(e) if room::too_wide() => return Err(e),
+        Err(_) => {}
+        made => return made,
     }
     let rows: Vec<u32> = (0u32..).zip(mask).filter(|(_, m)| **m).map(|(i, _)| i).collect();
     let mut read = Vec::new();

@@ -426,6 +426,20 @@ fn on_blocking_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static)
     tokio::task::spawn_blocking(move || crate::core::statement_clock::on_thread(clock, f))
 }
 
+/// The error of a statement whose thread ended by itself: a column of more
+/// text than one can hold says so.
+fn ended(e: tokio::task::JoinError) -> String {
+    let e = match e.try_into_panic() {
+        Ok(why) => match why.downcast_ref::<&str>() {
+            Some(why) if why.starts_with("53200:") => return why.to_string(),
+            Some(why) => why.to_string(),
+            None => why.downcast_ref::<String>().cloned().unwrap_or_else(|| "a worker failed".into()),
+        },
+        Err(e) => e.to_string(),
+    };
+    format!("columnar engine: {e}")
+}
+
 async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>) -> Option<Result<Described, String>> {
     // A statement the engine gives up keeps no snapshot of its taking: the
     // row executor, or the column-only copy, takes the statement's own.
@@ -581,7 +595,7 @@ async fn answer_taken(
         })
     })
     .await;
-    joined.unwrap_or_else(|e| Some(Err(format!("columnar engine: {e}"))))
+    joined.unwrap_or_else(|e| Some(Err(ended(e))))
 }
 
 /// Whether `q` reads one table's columns as they are: `SELECT` of columns
@@ -1078,5 +1092,5 @@ async fn matching_rows_as(
         })
     })
     .await;
-    joined.unwrap_or_else(|e| Err(format!("columnar engine: {e}")))
+    joined.unwrap_or_else(|e| Err(ended(e)))
 }

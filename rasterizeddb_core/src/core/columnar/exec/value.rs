@@ -427,6 +427,11 @@ impl StrVec {
         }
     }
 
+    /// The bytes of its text, none of it shared with another column's.
+    pub fn own_text(&self) -> usize {
+        if let Form::Plain { bytes, .. } = &self.form { bytes.len() } else { 0 }
+    }
+
     /// What it holds beside the texts in `seen`, to which its own are added:
     /// rows gathered from one column share its text, and all of them
     /// together hold it once.
@@ -651,7 +656,8 @@ fn fits(bytes: usize) {
 
 #[cold]
 fn too_much_text() -> ! {
-    panic!("a column of more than 4 GiB of text in one batch")
+    // (Said as an error: `exec::ended`.)
+    panic!("53200: out of memory: a column of more than 4 GiB of text")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -973,6 +979,11 @@ impl ColBuilder {
             (Data::Str(v), _) => v.push(b""),
             (Data::D64(..), _) => unreachable!("a builder's decimals are wide"),
         }
+    }
+
+    /// The bytes of the text built so far.
+    pub fn text(&self) -> usize {
+        if let Data::Str(v) = &self.data { v.own_text() } else { 0 }
     }
 
     pub fn push_from(&mut self, c: &Col, i: usize) {
