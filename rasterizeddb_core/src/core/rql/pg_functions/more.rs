@@ -1426,7 +1426,9 @@ fn element_json(oid: i32, e: &Option<&[u8]>) -> String {
         1184 if !crate::core::session_zone::current().is_utc() => {
             json_string(&crate::core::rql::aggregate::json_timestamptz(&codec::session_element(&text)))
         }
-        1114 | 1184 => json_string(&text.replacen(' ', "T", 1)),
+        // (`ARRAY[…]` of a `timestamp` is of this type too, and has no offset.)
+        1184 => json_string(&crate::core::rql::aggregate::json_timestamptz(&text)),
+        1114 => json_string(&text.replacen(' ', "T", 1)),
         _ => json_string(&text),
     }
 }

@@ -736,8 +736,14 @@ fn own_type_name(cell: &crate::core::row::row::Column) -> Option<String> {
     use crate::core::db_type::DbType;
     match &cell.column_type {
         DbType::ARRAY => {
-            let element = crate::core::value_codec::array_element_type(cell.data.into_slice())?;
-            Some(format!("{}[]", crate::core::rql::table_functions::sql_type(&element, None, false)))
+            // (Elements of no type of their own are text; an empty array's say
+            // nothing.)
+            let raw = cell.data.into_slice();
+            let Some(element) = crate::core::value_codec::array_element_type(raw) else {
+                let held = crate::core::value_codec::decode_array(raw).is_some_and(|(_, elements)| !elements.is_empty());
+                return held.then(|| "text[]".to_string());
+            };
+            Some(format!("{}[]", crate::core::rql::table_functions::values_sql_type(&element, None)))
         }
         ty if *ty == DbType::BYTEA || crate::core::rql::pg_functions::is_range(ty) => {
             crate::core::rql::cte::sql_type_name(ty).map(str::to_string)
@@ -3746,6 +3752,9 @@ pub async fn substitute_in_subqueries(
             }),
             subquery::ValuePlace::Whole => false,
         };
+        // A whole select item is described by the type it is written with: as
+        // bare text a document or a uuid was text to the client.
+        let item = listed && place == subquery::ValuePlace::Item && !crate::core::statement_clock::front_end();
         let boolean = cell.is_some_and(|c| c.column_type == crate::core::db_type::DbType::BOOL);
         // A MySQL or SQL Server session reads a flag as a number (`(SELECT
         // flag …) + 1`, an integer column's value), but for a condition.
@@ -3761,12 +3770,14 @@ pub async fn substitute_in_subqueries(
             // as no value (`(SELECT flag …) = 'true'` kept no row).
             format!("{}::boolean", literal != "0")
         } else if let Some(cell) = cell.filter(|_| listed || read) {
-            let own = if read {
+            let own = if read || item {
                 let declared = if cell.column_type == crate::core::db_type::DbType::STRING
                     || cell.column_type == crate::core::db_type::DbType::JSON
                 {
                     match crate::core::rql::cte::declared_item_types(&found.inner_sql, database).into_iter().next().flatten() {
                         Some(declared) => Some(declared),
+                        // (Text, unless the subquery calls or casts to JSON.)
+                        None if !read && !crate::core::sql_scan::contains_ignore_ascii_case(&found.inner_sql, b"json") => None,
                         None => Box::pin(crate::core::rql::cte::first_item_type(&found.inner_sql, &rows, database)).await,
                     }
                 } else {

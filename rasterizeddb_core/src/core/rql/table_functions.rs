@@ -1290,13 +1290,14 @@ fn common_type(types: &[DbType]) -> Result<DbType, String> {
 
 /// The SQL type a `VALUES` column of `ty` is declared with: [`sql_type`]'s,
 /// and the types it leaves to text.
-fn values_sql_type(ty: &DbType, scale: Option<u32>) -> String {
+pub(crate) fn values_sql_type(ty: &DbType, scale: Option<u32>) -> String {
     match ty {
         DbType::TIMETZ => "TIMETZ".into(),
         DbType::BIT => "BIT".into(),
         DbType::VARBIT => "VARBIT".into(),
         DbType::MACADDR => "MACADDR".into(),
         DbType::MACADDR8 => "MACADDR8".into(),
+        DbType::JSONTEXT => "JSON".into(),
         DbType::ARRAYOF(code) => format!("{}[]", values_sql_type(&DbType::from_byte(*code), None)),
         other => sql_type(other, scale, false),
     }

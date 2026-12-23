@@ -1401,7 +1401,12 @@ fn subscript_element(base: &Expr) -> Option<DbType> {
             {
                 return Some(DbType::TIMESTAMP);
             }
-            if types.all(|t| t == first) { crate::core::value_codec::element_read_type(&first) } else { None }
+            if !types.all(|t| t == first) {
+                return None;
+            }
+            // (The widest of the integers.)
+            let widest = if first == DbType::I64 { constructed_element(elements).map(DbType::from_byte) } else { None };
+            crate::core::value_codec::element_read_type(&widest.unwrap_or(first))
         }
         Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCast), _) => typed_array_element(base)
             .map(DbType::from_byte)
@@ -1429,7 +1434,28 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
             _ => None,
         },
         Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCtor), args) => constructed_element(args),
+        // `coalesce(ids, '{}')`: the literal takes the others' type.
+        Expr::Coalesce(args) => {
+            let mut common = None;
+            for arg in args.iter().filter(|a| !matches!(a, Expr::Null) && !is_empty_array(a)) {
+                let element = typed_array_element(arg)?;
+                if common.is_some_and(|c| c != element) {
+                    return None;
+                }
+                common = Some(element);
+            }
+            common
+        }
         _ => None,
+    }
+}
+
+/// `'{}'`, with a cast or without.
+fn is_empty_array(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal { bytes, db_type: DbType::STRING } => bytes == b"{}",
+        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCast), args) => args.first().is_some_and(is_empty_array),
+        _ => false,
     }
 }
 
@@ -1450,6 +1476,8 @@ fn constructed_element(args: &[Expr]) -> Option<u8> {
             | DbType::DECIMAL
             | DbType::BOOL
             | DbType::UUID
+            | DbType::JSONB
+            | DbType::JSONTEXT
             | DbType::DATE) => ty,
             _ => return None,
         };
@@ -1611,6 +1639,22 @@ pub(crate) fn is_predicate(text: &str) -> bool {
     false
 }
 
+/// The element type of `ARRAY[args…]` where the arguments' values do not say
+/// it: a `json` travels as its text, and a `timestamptz` is no other value
+/// than a `timestamp` (in a zone of its own `zoned` tells them apart).
+fn element_values_do_not_tell(args: &[Expr]) -> Option<DbType> {
+    let typed = || args.iter().filter(|a| !matches!(a, Expr::Null));
+    if typed().next().is_none() {
+        return None;
+    }
+    if typed().all(yields_json_text) {
+        return Some(DbType::JSONTEXT);
+    }
+    let instants = crate::core::session_zone::current().is_utc()
+        && typed().all(|a| static_type(a) == DbType::DATETIME && !crate::core::rql::zoned::is_wall(a));
+    instants.then_some(DbType::DATETIME)
+}
+
 pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     let text = text.trim();
     // Each step over a large text copies it again: one the memory guard
@@ -1670,7 +1714,15 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             return Err("ARRAY[[…]] is not supported yet; write the inner arrays as ARRAY[…]".to_string());
         }
         let args = elements.iter().map(|e| parse(e, schema)).collect::<Result<Vec<_>, _>>()?;
-        return Ok(Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCtor), args));
+        let element = element_values_do_not_tell(&args);
+        let array = Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCtor), args);
+        return Ok(match element {
+            Some(element) => Expr::Call(
+                TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCast),
+                vec![array, Expr::Literal { bytes: vec![element.to_byte()], db_type: DbType::STRING }],
+            ),
+            None => array,
+        });
     }
 
     // `&`, `|`, `#`, `<<` and `>>` are PostgreSQL's "other operators", one
