@@ -1272,14 +1272,33 @@ impl Parser<'_, '_> {
                     let read = parse_float(&text).ok_or_else(|| format!("invalid input syntax for type real: \"{text}\""))?;
                     Raw::Lit { text: as_real(&text, read)?.to_string(), quoted: false }
                 }
-                // A cast that changes the constant is computed, not read past.
-                Raw::Lit { text, .. }
+                // A cast that rounds the constant leaves the rounded one.
+                Raw::Lit { text, quoted }
                     if matches!(name.as_str(), "int" | "integer" | "int2" | "int4" | "int8" | "smallint" | "bigint")
-                        && parse_exact(&text).is_some_and(|(_, scale)| scale > 0)
-                        || matches!(name.as_str(), "numeric" | "decimal")
-                            && matches!(self.toks.get(self.pos + 1).map(|t| &t.tk), Some(Tk::LPar)) =>
+                        && parse_exact(&text).is_some_and(|(_, scale)| scale > 0) =>
                 {
-                    return Err(format!("the cast of {text} to {name} is not a constant HAVING can read"));
+                    if quoted {
+                        return Err(format!("invalid input syntax for type {name}: \"{text}\""));
+                    }
+                    Raw::Lit { text: rounded(&text, None, 0)?, quoted }
+                }
+                Raw::Lit { text, quoted }
+                    if matches!(name.as_str(), "numeric" | "decimal")
+                        && matches!(self.toks.get(self.pos + 1).map(|t| &t.tk), Some(Tk::LPar)) =>
+                {
+                    let number = |at: usize| match self.toks.get(self.pos + at).map(|t| &t.tk) {
+                        Some(Tk::Num(n)) => n.parse::<u32>().ok(),
+                        _ => None,
+                    };
+                    let places = match self.toks.get(self.pos + 3).map(|t| &t.tk) {
+                        Some(Tk::RPar) => Some(0),
+                        Some(Tk::Comma) => number(4),
+                        _ => None,
+                    };
+                    let (Some(precision), Some(places)) = (number(2), places) else {
+                        return Err(format!("the cast of {text} to {name} is not a constant HAVING can read"));
+                    };
+                    Raw::Lit { text: rounded(&text, Some(precision), places)?, quoted }
                 }
                 raw => raw,
             };
@@ -1411,6 +1430,31 @@ fn parse_exact(text: &str) -> Option<(i128, u32)> {
         m = m.checked_mul(10)?.checked_add((b - b'0') as i128)?;
     }
     Some((if negative { -m } else { m }, scale))
+}
+
+/// The exact decimal `text` holds, rounded to `places` half away from zero;
+/// refused when it has more digits than `precision` leaves room for.
+fn rounded(text: &str, precision: Option<u32>, places: u32) -> Result<String, String> {
+    let unread = || format!("the cast of {} is not a constant HAVING can read", text.trim());
+    let (mut mantissa, mut scale) = parse_exact(text).ok_or_else(unread)?;
+    if scale > places {
+        let unit = 10i128.checked_pow(scale - places).ok_or_else(unread)?;
+        let up = (mantissa % unit).abs() >= unit / 2;
+        mantissa = mantissa / unit + if up { if mantissa < 0 { -1 } else { 1 } } else { 0 };
+        scale = places;
+    }
+    if let Some(precision) = precision {
+        let room = precision.checked_sub(places).ok_or_else(unread)?;
+        // (Past what `i128` holds there is room for any.)
+        if 10i128.checked_pow(room.saturating_add(scale)).is_some_and(|limit| mantissa.abs() >= limit) {
+            return Err("numeric field overflow".to_string());
+        }
+    }
+    let digits = format!("{:0>width$}", mantissa.unsigned_abs(), width = scale as usize + 1);
+    let (whole, part) = digits.split_at(digits.len() - scale as usize);
+    let sign = if mantissa < 0 { "-" } else { "" };
+    let point = if part.is_empty() { "" } else { "." };
+    Ok(format!("{sign}{whole}{point}{part}"))
 }
 
 fn parse_float(text: &str) -> Option<f64> {
