@@ -1018,4 +1018,13 @@ async fn a_table_made_after_anothers_needs_its_rights() {
     ok(&db, &mut s, holds[2]).await;
     ok(&db, &mut s, "CREATE TEMP TABLE tmp (id INT)").await;
     ok(&db, &mut s, "CREATE TABLE from_tmp (LIKE tmp)").await;
+    // What is there already takes nothing from another's table.
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "REVOKE ALL ON kk FROM bob").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "CREATE TABLE IF NOT EXISTS held (k INT REFERENCES kk (id))").await;
+    ok(&db, &mut s, "CREATE TABLE IF NOT EXISTS alike (LIKE kk)").await;
+    refused(&db, &mut s, "CREATE TABLE IF NOT EXISTS held_too (k INT REFERENCES kk (id))").await;
+    refused(&db, &mut s, "CREATE TABLE IF NOT EXISTS alike_too (LIKE kk)").await;
+    refused(&db, &mut s, "CREATE TEMP TABLE IF NOT EXISTS alike (LIKE kk)").await;
 }

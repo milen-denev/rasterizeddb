@@ -13869,7 +13869,11 @@ where
         crate::core::rql::create_like::expand(database, stmt, &source)
     };
     // It reads them: PostgreSQL asks SELECT of who copies a table's columns.
-    if like.is_some() && state.role_rights() && !state.principal.may_administer() {
+    if like.is_some()
+        && state.role_rights()
+        && !state.principal.may_administer()
+        && !privilege_statements::makes_nothing(database, stmt)
+    {
         for name in crate::core::rql::create_like::sources(stmt) {
             let read = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&name));
             let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &read) };

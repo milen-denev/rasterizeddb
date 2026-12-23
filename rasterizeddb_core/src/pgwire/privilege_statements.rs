@@ -1052,6 +1052,16 @@ pub(crate) async fn check_role(
     check_reading(database, me, tx, stmt, &none, &[]).await
 }
 
+/// Whether `stmt` is a `CREATE TABLE IF NOT EXISTS` of a table that is there:
+/// it takes nothing from another's, and as in PostgreSQL is asked for nothing
+/// on it. An application that runs its schema at every start sends these.
+pub(super) fn makes_nothing(database: &Database, stmt: &str) -> bool {
+    use crate::core::rql::views::{TableDdl, table_ddl};
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    !creates_temp_object(stmt)
+        && matches!(table_ddl(stmt), Some(TableDdl::Create { name, if_not_exists: true }) if database.has_table(&name))
+}
+
 /// The tables the foreign keys of a table's DDL name.
 fn referenced_tables(stmt: &str) -> Vec<String> {
     use crate::core::rql::lock_set;
@@ -1154,6 +1164,9 @@ async fn check_reading(
         // A foreign key tells who writes the row whether the other table has
         // it, and holds that table's rows: REFERENCES on it is asked for.
         for name in referenced_tables(stmt) {
+            if makes_nothing(database, stmt) {
+                break;
+            }
             if made.as_ref() == Some(&name)
                 || privileges::engine_relation(rows, &name)
                 || !relation_exists(database, &name, tx).await
