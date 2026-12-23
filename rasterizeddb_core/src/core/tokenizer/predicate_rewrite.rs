@@ -5373,10 +5373,11 @@ fn typed_constant(item: &str, field: &SchemaField) -> Result<Option<String>, Str
     {
         return Ok(Some(number));
     }
-    if !called && !(item.starts_with('\'') && item.contains("::")) {
+    let numeral = !called && number_as_text(item);
+    if !called && !numeral && !(item.starts_with('\'') && item.contains("::")) {
         return Ok(None);
     }
-    if !called && literal_with_modifier(item) && let Some(text) = modified_constant(item, &own)? {
+    if !called && (numeral || literal_with_modifier(item)) && let Some(text) = modified_constant(item, &own)? {
         return Ok(Some(text));
     }
     // `'…'::uuid` over a uuid, which the rewrite reads as the literal: a list
@@ -5430,6 +5431,19 @@ fn typed_constant(item: &str, field: &SchemaField) -> Result<Option<String>, Str
         return Err(format!("operator does not exist: {} = {}", operator_type_of(field), operator_type_name(&ty)));
     }
     Ok(None)
+}
+
+/// Whether `text` is a plain number under a cast to a text type: `5::text`,
+/// `77::varchar(1)`.
+fn number_as_text(text: &str) -> bool {
+    let text = text.trim();
+    let Some(at) = text.find("::") else { return false };
+    let number = text[..at].trim();
+    let name = text[at + 2..].trim();
+    let word = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+    is_numeric_literal_word(number)
+        && ["text", "varchar", "character", "char", "bpchar"].iter().any(|n| word.eq_ignore_ascii_case(n))
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b" ()".contains(&b))
 }
 
 /// Whether `text` is a quoted literal under a cast that may change its value

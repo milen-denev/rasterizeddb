@@ -553,6 +553,9 @@ async fn answer_taken(
     let handle = tokio::runtime::Handle::current();
     let sql_owned = sql.to_string();
     let room = room::Room::new(crate::core::cancel::current(), database.location.as_ref().map(std::path::PathBuf::from));
+    if crate::core::policy_hooks::installed() {
+        let _ = room.shared.set(crate::core::policy_hooks::tenancy().limits(&database.name).max_bytes.unwrap_or(u64::MAX));
+    }
     // Tests of what goes to files name the tables whose statements do so.
     #[cfg(test)]
     if catalog.keys().any(|n| room::forced_for_tests().lock().unwrap().contains(n.as_str())) {

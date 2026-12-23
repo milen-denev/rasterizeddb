@@ -277,6 +277,9 @@ async fn a_cast_to_a_length_or_a_precision_takes_effect() {
         ("c = 'a '::varchar(6)", "1"),
         ("n IN ('10'::numeric(12,3), 2.5)", "1 2"),
         ("v NOT IN ('x'::varchar(3), 'xy'::varchar(1))", "2 3 5"),
+        ("t IN (5::text, 'p')", "1"),
+        ("t IN ('p'::varchar(3), 77::varchar(1))", "1"),
+        ("t NOT IN (5::text, 'p'::text)", "2 3 5"),
     ];
     finds("iv", IV, &cases).await;
 }

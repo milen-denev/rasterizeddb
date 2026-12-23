@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use super::value::{Batch, Col, Data, StrVec, Ty};
 use crate::core::db_type::DbType;
 use crate::core::rql::pg_numeric::PgNum;
+use crate::core::temp_files::OnFiles;
 
 /// Bytes a part gathers before they are written.
 const BLOCK: usize = 256 << 10;
@@ -43,6 +44,7 @@ pub struct Parts {
     empty: Vec<(Ty, DbType)>,
     parts: Vec<Mutex<Part>>,
     spilled: Option<Arc<super::room::Spilled>>,
+    held: OnFiles,
 }
 
 /// The part among `n` of a row whose key's hash is `h`. Not by the bits a
@@ -64,6 +66,7 @@ impl Parts {
         Ok(Parts {
             file,
             spilled,
+            held: super::room::on_files(),
             end: AtomicU64::new(0),
             shape: OnceLock::new(),
             empty,
@@ -138,6 +141,7 @@ impl Parts {
         all.cols.iter().for_each(|c| put_col(&mut out, c));
         let at = self.end.fetch_add(out.len() as u64, Ordering::Relaxed);
         super::room::to_file(out.len() as u64)?;
+        self.held.grow(out.len() as u64)?;
         write_at(&self.file, &out, at).map_err(failed)?;
         super::room::SPILLED.fetch_add(out.len() as u64, Ordering::Relaxed);
         if let Some(s) = &self.spilled {
@@ -194,6 +198,7 @@ pub struct Loose {
     file: File,
     end: AtomicU64,
     spilled: Option<Arc<super::room::Spilled>>,
+    held: OnFiles,
 }
 
 impl Loose {
@@ -204,13 +209,14 @@ impl Loose {
         if let Some(s) = &spilled {
             s.files.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(Loose { file, end: AtomicU64::new(0), spilled })
+        Ok(Loose { file, end: AtomicU64::new(0), spilled, held: super::room::on_files() })
     }
 
     /// Writes `bytes`; where they lie.
     pub fn put(&self, bytes: &[u8]) -> Result<u64, String> {
         let n = bytes.len() as u64;
         super::room::to_file(n)?;
+        self.held.grow(n)?;
         let at = self.end.fetch_add(n, Ordering::Relaxed);
         write_at(&self.file, bytes, at).map_err(failed)?;
         super::room::SPILLED.fetch_add(n, Ordering::Relaxed);

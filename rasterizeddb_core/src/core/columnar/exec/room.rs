@@ -116,6 +116,8 @@ pub struct Room {
     /// Where a file of its rows may lie: the database's own directory.
     pub dir: Option<PathBuf>,
     pub spilled: Option<Arc<Spilled>>,
+    /// On a shared server the storage limit of the statement's database.
+    pub shared: OnceLock<u64>,
     /// Bytes it wrote to files, and how many it may.
     written: AtomicU64,
     writes_most: OnceLock<u64>,
@@ -134,6 +136,7 @@ impl Room {
             kept: AtomicI64::new(0),
             dir,
             spilled,
+            shared: OnceLock::new(),
             written: AtomicU64::new(0),
             writes_most: OnceLock::new(),
             forced: Default::default(),
@@ -251,6 +254,15 @@ fn files_most(dir: Option<&std::path::Path>) -> u64 {
 /// ([`Room::to_file`]).
 pub fn to_file(bytes: u64) -> Result<(), String> {
     with(|r| r.to_file(bytes)).unwrap_or(Ok(()))
+}
+
+/// The count of a file this thread's statement makes
+/// ([`crate::core::temp_files`]).
+pub fn on_files() -> crate::core::temp_files::OnFiles {
+    let room = current();
+    let dir = room.as_ref().and_then(|r| r.dir.as_deref());
+    let shared = room.as_ref().and_then(|r| r.shared.get().copied());
+    crate::core::temp_files::OnFiles::new(super::spill::dir_of(dir), dir, shared)
 }
 
 thread_local!(static ROOM: RefCell<Option<Arc<Room>>> = const { RefCell::new(None) });

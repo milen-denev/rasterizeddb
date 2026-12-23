@@ -458,6 +458,7 @@ struct Kept {
     count: u64,
     held: u64,
     file: Option<File>,
+    on_files: Option<crate::core::temp_files::OnFiles>,
     /// Bytes written to `file`, and how many may be.
     written: u64,
     most: u64,
@@ -694,6 +695,7 @@ impl Fill {
                     }
                 }
                 kept.file = Some(nameless(&dir).map_err(failed)?);
+                kept.on_files = Some(crate::core::temp_files::OnFiles::new(dir, self.dir.as_deref(), None));
             }
             let at = kept.written;
             if at + len as u64 > kept.most {
@@ -704,6 +706,9 @@ impl Fill {
             }
             if let (Some(shared), Some(on_disk)) = (&self.shared, &mut kept.on_disk) {
                 on_disk.grow(len as u64, shared.most)?;
+            }
+            if let Some(on_files) = &kept.on_files {
+                on_files.grow(len as u64)?;
             }
             if let Some(file) = &kept.file {
                 write_at(file, &bytes, at).map_err(failed)?;

@@ -354,3 +354,33 @@ async fn a_date_key_is_asked_once_for_every_outer_row() {
                AND date_trunc('month', g.ts) = '2026-01-01') ORDER BY id";
     assert_eq!(q(&db, &mut s, sql).await.map(shown).as_deref(), Ok("3 / 4 / 5"), "{sql}");
 }
+
+/// What a client is sent, names and values: an aggregate of a `timestamp`
+/// over a join was described as a `timestamptz` in a session at UTC, its
+/// value with `+00`, and an expression over aggregates was `?column?`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joins_aggregates_are_described_as_one_tables_are() {
+    let db = db().await;
+    let mut s = session(&db);
+    run(&db, &mut s, &TABLES).await;
+    let cases = [
+        ("SELECT max(f.ts) FROM jt f JOIN jt g ON f.id = g.id", "max", "2026-02-02 03:04:05"),
+        ("SELECT max(f.tz) FROM jt f JOIN jt g ON f.id = g.id", "max", "2026-02-02 03:04:05+00"),
+        ("SELECT max(f.ts) AS m FROM jt f LEFT JOIN jt g ON f.id = g.id GROUP BY f.k HAVING f.k = 1", "m", "2026-02-02 03:04:05"),
+        ("SELECT max(coalesce(f.ts, g.ts)) FROM jt f JOIN jt g ON f.id = g.id", "max", "2026-02-02 03:04:05"),
+        ("SELECT coalesce(max(f.ts), min(g.ts)) FROM jt f JOIN jt g ON f.id = g.id", "coalesce", "2026-02-02 03:04:05"),
+        ("SELECT max(f.k)::text FROM jt f JOIN jt g ON f.id = g.id", "max", "2"),
+        ("SELECT count(*)::int FROM jt f JOIN jt g ON f.id = g.id", "count", "3"),
+        ("SELECT upper(max(f.k)::text) FROM jt f JOIN jt g ON f.id = g.id", "upper", "2"),
+        ("SELECT CASE WHEN max(f.k) > 0 THEN 1 END FROM jt f JOIN jt g ON f.id = g.id", "case", "1"),
+        ("SELECT max(f.k) + 1 FROM jt f JOIN jt g ON f.id = g.id", "?column?", "3"),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, name, value) in cases {
+        let (names, rows) = super::correlated_subquery_tests::pg_named(&db, &mut s, sql).await;
+        if names != [name] || rows != [[Some(value.to_string())]] {
+            wrong.push(format!("{sql}\n  got {names:?} {rows:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
