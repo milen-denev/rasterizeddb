@@ -85,8 +85,9 @@ pub struct TransactionOptions {
     /// `BEGIN READ ONLY`: a write in the transaction fails with `25006`.
     pub read_only: bool,
     /// How many times [`Client::transaction_with`](crate::Client::transaction_with)
-    /// runs its closure again after a serialization failure or a deadlock
-    /// ([`Error::is_retryable`]), each time in a new transaction. Default
+    /// runs its closure again after a serialization failure, a deadlock
+    /// ([`Error::is_retryable`]), or a connection lost before the COMMIT
+    /// within the transaction's first 10 s, each time in a new transaction. Default
     /// [`DEFAULT_TRANSACTION_RETRIES`]. Not used by `begin_with`, whose
     /// caller decides.
     pub retries: u32,
@@ -178,9 +179,9 @@ impl Connections {
         if let Some(setup) = &self.dial.setup {
             builder = builder.setup(setup.clone());
         }
-        builder = builder.add_setup(crate::notice::setup());
+        builder = builder.add_setup(crate::notice::setup(Arc::default()));
         let mut tcp = builder.build().await?;
-        tcp.connect().await?;
+        tcp.connect().await.map_err(Error::not_sent)?;
         Ok(tcp)
     }
 
@@ -400,7 +401,10 @@ impl Transaction {
         match sent {
             Ok(response) => {
                 state.last_used = Instant::now();
+                // Refused before its COMMIT, the transaction has left
+                // nothing, whatever the refusal promises about the statement.
                 decode_response(response, &self.connections.dial.notices)
+                    .map_err(|e| if commit { e } else { e.refused() })
             }
             Err(e) => {
                 let mut why = format!("its connection failed: {e}");
@@ -558,9 +562,30 @@ fn check_savepoint_name(name: &str) -> Result<()> {
 /// returns: `Box::pin(async move { … })`.
 pub type TransactionFuture<'t, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 't>>;
 
+/// A transaction lost with its connection (the server was replaced) is run
+/// again only when it was lost this soon: one that waited out a timeout, or
+/// sat idle until the server closed it, would do so again.
+const RERUN_WITHIN: Duration = Duration::from_secs(10);
+
+/// Whether a transaction that failed with `failure`, `after` it was begun,
+/// is run again: certainly nothing of it is left, and trying again may help.
+/// A statement of the body's own on another connection that was not sent
+/// ([`Error::NotSent`]) says nothing about what the body did before it, so it
+/// counts only for `begun` false, a transaction that could not be opened.
+fn runs_again(failure: &Error, begun: bool, after: Duration) -> bool {
+    if failure.is_retryable() {
+        return true;
+    }
+    let lost = match failure {
+        Error::NotSent(_) => !begun,
+        _ => failure.is_safe_to_retry(),
+    };
+    lost && after < RERUN_WITHIN
+}
+
 /// Runs `body` in a transaction, committing on `Ok` and rolling back on `Err`,
-/// and running it again in a new transaction after a serialization failure
-/// or a deadlock, up to `options.retries` times.
+/// and running it again in a new transaction after a failure that certainly
+/// left nothing of it ([`runs_again`]), up to `options.retries` times.
 pub(crate) async fn run<T, F>(
     connections: &Arc<Connections>,
     options: TransactionOptions,
@@ -572,23 +597,35 @@ where
 {
     let mut attempt: u32 = 0;
     loop {
-        let transaction = connections.begin(&options).await?;
-        let outcome = body(&transaction).await;
-        let failure = match outcome {
-            Ok(value) => match transaction.commit().await {
-                Ok(()) => return Ok(value),
-                Err(e) => e,
-            },
-            Err(e) => {
-                // Rolled back whatever the rollback says: a lost connection
-                // rolls it back too.
-                let _ = transaction.rollback().await;
-                e
+        let started = Instant::now();
+        let (failure, begun) = match connections.begin(&options).await {
+            Ok(transaction) => {
+                let outcome = body(&transaction).await;
+                let failure = match outcome {
+                    Ok(value) => match transaction.commit().await {
+                        Ok(()) => return Ok(value),
+                        Err(e) => e,
+                    },
+                    Err(e) => {
+                        // Rolled back whatever the rollback says: a lost
+                        // connection rolls it back too.
+                        let _ = transaction.rollback().await;
+                        e
+                    }
+                };
+                (failure, true)
             }
+            Err(e) => (e, false),
         };
-        if failure.is_retryable() && attempt < options.retries {
+        if attempt < options.retries && runs_again(&failure, begun, started.elapsed()) {
             attempt += 1;
-            tokio::time::sleep(backoff(attempt)).await;
+            let mut pause = backoff(attempt);
+            if !failure.is_retryable() {
+                // A conflict is over in milliseconds; a server that is being
+                // replaced needs longer.
+                pause *= 20;
+            }
+            tokio::time::sleep(pause).await;
             continue;
         }
         return Err(failure);
@@ -640,6 +677,23 @@ mod tests {
         for bad in ["", "1a", "a b", "a;b", "\"q\"", "a-b", &"x".repeat(64)] {
             assert!(check_savepoint_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_transaction_is_run_again_only_when_nothing_of_it_is_left() {
+        let soon = Duration::from_millis(5);
+        let lost = |unknown| Error::TransactionLost {
+            commit_outcome_unknown: unknown,
+            message: String::new(),
+        };
+        let not_sent = Error::NotSent(rastcp::error::RastcpError::ConnectionClosed);
+        assert!(runs_again(&lost(false), true, soon));
+        assert!(!runs_again(&lost(false), true, RERUN_WITHIN), "it had waited long enough");
+        assert!(!runs_again(&lost(true), true, soon), "it may have committed");
+        assert!(runs_again(&not_sent, false, soon));
+        assert!(!runs_again(&not_sent, true, soon), "a statement on another connection");
+        assert!(runs_again(&Error::Server("x (SQLSTATE 40001)".into()), true, RERUN_WITHIN * 2));
+        assert!(!runs_again(&Error::Server("57P01: stopping".into()), true, soon));
     }
 
     #[test]

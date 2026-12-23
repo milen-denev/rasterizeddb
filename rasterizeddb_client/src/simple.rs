@@ -319,6 +319,7 @@ fn server_failure(text: &str) -> bool {
     let b = text.as_bytes();
     b.len() > 6
         && b[..5].iter().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+        && b[..5].iter().any(u8::is_ascii_digit)
         && b[5] == b':'
         && !text.starts_with("42")
         && !text.starts_with("0A")
