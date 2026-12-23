@@ -64,6 +64,7 @@ mod called_values;
 mod alter_objects;
 mod pg_dump;
 mod sql_prepare;
+mod cursors;
 mod policy_paths;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
@@ -98,6 +99,14 @@ mod temp_relation_tests;
 mod block_error_tests;
 #[cfg(test)]
 mod feature_round_tests;
+#[cfg(test)]
+mod cursors_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod join_subquery_tests;
+#[cfg(test)]
+mod untyped_param_tests;
+#[cfg(test)]
+mod value_type_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
 #[cfg(all(test, feature = "vector"))]
@@ -112,6 +121,10 @@ mod engine_bug_tests;
 mod result_stream_tests;
 #[cfg(test)]
 mod correlated_subquery_tests;
+#[cfg(test)]
+mod grouping_and_windows_tests;
+#[cfg(test)]
+mod where_constants_tests;
 #[cfg(test)]
 mod direct_fill_tests;
 #[cfg(test)]
@@ -3085,6 +3098,10 @@ where
             state.reported = Some(now);
         }
     }
+    // The cursors of a block that has ended go with it.
+    if !state.cursors.is_empty() {
+        state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
+    }
     let status = state.ready_status();
     send_ready_for_query(stream, status).await
 }
@@ -3826,6 +3843,8 @@ struct SessionState {
     definer_caller: Option<(Principal, Option<Principal>)>,
     /// `PREPARE`d statements by name (`sql_prepare`).
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
+    /// The cursors `DECLARE` made (`cursors`).
+    cursors: cursors::Cursors,
     /// What a `pg_dump` session's catalogue queries are answered from
     /// (`pg_dump`), built once for the transaction it reads in.
     dump_model: Option<(TxId, StdArc<pg_dump::DumpModel>)>,
@@ -4126,6 +4145,9 @@ struct Savepoint {
     /// Where it stands among the block's advisory locks (`advisory`):
     /// `ROLLBACK TO` lets go of the ones taken after.
     advisory: usize,
+    /// Where it stands among the session's cursors (`cursors`): `ROLLBACK
+    /// TO` closes the ones made after.
+    cursors: u64,
 }
 
 /// An open `BEGIN` block.
@@ -4305,6 +4327,7 @@ impl SessionState {
             settings_undo: None,
             definer_caller: None,
             sql_prepared: HashMap::new(),
+            cursors: cursors::Cursors::default(),
             dump_model: None,
             branch_ddl: Vec::new(),
             login_application_name: String::new(),
@@ -4620,13 +4643,14 @@ struct StatementInfo {
     /// client declared none (`param_infer`). Bind decodes values as these: a
     /// client encodes each one as the type it was told.
     inferred_oids: Option<Vec<i32>>,
-    /// For each parameter, whether it stands, whole, where a text column
-    /// takes it (`param_infer`), with the schema generation that was read
-    /// under. Bind asks this of every untyped number-looking value, and the
-    /// answer is the text's and the schema's alone, so it is worked out once
-    /// rather than by tokenizing the statement twice per Bind. Keyed like a
-    /// [`DescribeCacheEntry`]: the generation is read before the inference.
-    text_slots: Option<(u64, Box<[bool]>)>,
+    /// For each parameter, the type an untyped number-looking value of it is
+    /// read as, 0 for the number (`param_infer::literal_types`), with the
+    /// schema generation that was read under. Bind asks this of every untyped
+    /// number-looking value, and the answer is the text's and the schema's
+    /// alone, so it is worked out once rather than by tokenizing the statement
+    /// per Bind. Keyed like a [`DescribeCacheEntry`]: the generation is read
+    /// before the inference.
+    text_slots: Option<(u64, Box<[i32]>)>,
 }
 
 /// The column list a `Describe` gave the client, and how it was computed.
@@ -5018,8 +5042,10 @@ where
     // into a text column is rendered as its value (`'007'` stored as `7`,
     // `'+15551234'` as `15551234`). A parameter's text is stored as sent, as
     // PostgreSQL stores an unknown-typed value in a text column, so one bound
-    // where a text column takes it is typed `text` and quoted. Only a client
-    // that declared no type and did not describe the statement (libpq's
+    // where a text column takes it is typed `text` and quoted. One beside an
+    // interval, a `real`, a date and every other type a bare number is not of
+    // is typed so too (`param_infer::literal_types`). Only a client that
+    // declared no type and did not describe the statement (libpq's
     // `PQexecParams`, psql's `\bind`) reaches here with OID 0; the position
     // is read only then.
     let untyped_number = |p: &BoundParam| {
@@ -5039,24 +5065,18 @@ where
         if let Some(info) = state.statements.get_mut(&stmt) {
             let known = matches!(&info.text_slots, Some((at, slots)) if *at == generation && slots.len() == params.len());
             if !known {
-                let placed = param_infer::infer_where_placed(database, &info.sql, &[]);
-                // Only where the parameter is the slot's whole value: an
-                // operand of an expression there (`$1 + 1`, `-$1`) is the
-                // expression's to type, and typed text it made `'007' + 1`
-                // refuse where base and PostgreSQL store 8.
-                let whole = param_infer::whole_value_params(&info.sql, params.len());
-                let slots = (0..params.len())
-                    .map(|idx| {
-                        whole.get(idx).copied().unwrap_or(false)
-                            && matches!(placed.get(idx).copied().flatten(), Some(25 | 1042 | 1043 | 19))
-                    })
-                    .collect();
+                let mut slots = param_infer::literal_types(database, cursors::query_of(&info.sql), params.len());
+                // MySQL and SQL Server compare their numbers by rules of their
+                // own: only a text column's value is read as text for them.
+                if PROXIED_SESSION.try_with(|_| ()).is_ok() {
+                    slots.iter_mut().filter(|oid| **oid != 25).for_each(|oid| *oid = 0);
+                }
                 info.text_slots = Some((generation, slots));
             }
             if let Some((_, slots)) = &info.text_slots {
-                for (p, text) in params.iter_mut().zip(slots.iter()) {
-                    if p.oid == 0 && *text {
-                        p.oid = 25;
+                for (p, &oid) in params.iter_mut().zip(slots.iter()) {
+                    if p.oid == 0 && (oid == 25 || (oid != 0 && untyped_number(p))) {
+                        p.oid = oid;
                     }
                 }
             }
@@ -5072,7 +5092,7 @@ where
     {
         let placed: Vec<Option<i32>> = match &info.inferred_oids {
             Some(oids) => oids.iter().map(|o| (*o != 0).then_some(*o)).collect(),
-            None => param_infer::infer_where_placed(database, &info.sql, &[]),
+            None => param_infer::infer_where_placed(database, cursors::query_of(&info.sql), &[]),
         };
         for (idx, p) in params.iter_mut().enumerate() {
             if p.oid == 0
@@ -5148,6 +5168,10 @@ where
             // Not the unnamed portal: describing a name Bind never saw has to
             // say so, or the client caches the shape of some other statement.
             None => {
+                // A cursor is described by its name.
+                if let Some(description) = cursors::describe_portal(state, &name) {
+                    return send_message(stream, b'T', &description).await;
+                }
                 return fail_statement(
                     state,
                     stream,
@@ -5205,8 +5229,10 @@ where
         // inferred from where they stand. Reporting the declared list alone
         // told a client that declared nothing that there was nothing to bind.
         // Only a statement with an undeclared parameter has one to infer.
-        let scratch = if (param_oids.is_empty() || param_oids.contains(&0)) && has_placeholder(&sql) {
-            param_scratch_relations(database, &sql).await
+        // (A `DECLARE`'s parameters are its query's.)
+        let read = cursors::query_of(&sql);
+        let scratch = if (param_oids.is_empty() || param_oids.contains(&0)) && has_placeholder(read) {
+            param_scratch_relations(database, read).await
         } else {
             Vec::new()
         };
@@ -5214,15 +5240,22 @@ where
         // (`$1::posint` is int4): read after the domains' rewrite, where it is
         // `$1::int`. Unrewritten it was an unknown type, so text, and a client
         // binding an integer refused to send it.
-        let domain_free = match crate::core::rql::domains::rewrite(database, &sql, state.current_tx()).await {
+        let domain_free = match crate::core::rql::domains::rewrite(database, read, state.current_tx()).await {
             Ok(Some(text)) => std::borrow::Cow::Owned(text),
-            _ => std::borrow::Cow::Borrowed(&*sql),
+            _ => std::borrow::Cow::Borrowed(read),
         };
         let reported = param_infer::infer(database, &domain_free, &param_oids, &scratch);
         send_parameter_description(stream, &reported).await?;
         if let Some(info) = state.statements.get_mut(&stmt_name) {
             info.inferred_oids = (reported != param_oids).then_some(reported);
         }
+    }
+    // A `FETCH` is described as its cursor's query was, its fellows by nothing.
+    match cursors::describe(state, &sql, &result_formats) {
+        None => {}
+        Some(Ok(Some(description))) => return send_message(stream, b'T', &description).await,
+        Some(Ok(None)) => return send_message(stream, b'n', &[]).await,
+        Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
     }
     // After the parameters' types are known: a select item that is a
     // placeholder is described at its parameter's type.
@@ -6722,7 +6755,10 @@ where
             state.statements.remove(&name);
         }
         b'P' => {
-            state.portals.remove(&name);
+            // A cursor is a portal of its name.
+            if state.portals.remove(&name).is_none() {
+                state.cursors.close(&name);
+            }
         }
         _ => {}
     }
@@ -7399,6 +7435,12 @@ pub(crate) async fn describe_query(
     {
         return Ok(Some((fields, true)));
     }
+    // Nor does the engine take it: the aggregates left to it are described as
+    // the row executor reads them.
+    #[cfg(feature = "columnar")]
+    let respelled = if crate::core::columnar::exec::may_answer(stmt) { crate::core::rql::more_syntax::rewrite(stmt) } else { None };
+    #[cfg(feature = "columnar")]
+    let stmt = respelled.as_deref().unwrap_or(stmt);
     let grouping_sets = match crate::core::rql::grouping_sets::rewrite_statement(stmt) {
         Some(Ok(text)) => Some(text),
         _ => None,
@@ -8746,6 +8788,15 @@ where
     });
     let (sqlstate, message) = match &diagnosed {
         Some((code, worded)) => (*code, worded.as_str()),
+        None => (sqlstate, message),
+    };
+    // `WHERE CURRENT OF c` with no cursor open was read as a column `c`.
+    let no_cursor = matches!(sqlstate, "42703" | "42601")
+        .then(|| cursors::current_of(&state.error_text))
+        .flatten()
+        .map(|name| format!("cursor \"{name}\" does not exist"));
+    let (sqlstate, message) = match &no_cursor {
+        Some(message) => ("34000", message.as_str()),
         None => (sqlstate, message),
     };
     state.statement_failed = true;
@@ -12292,7 +12343,7 @@ where
 /// Whether other nodes run `stmt` from its text (`replicated_values`), so it
 /// may hold nothing that reads otherwise there or later.
 fn ships_its_text(database: &Database, stmt: &str) -> bool {
-    database.replication.is_active() && !crate::core::rql::statement_snapshot::is_read_only(stmt)
+    database.replication.is_active() && !crate::core::rql::statement_snapshot::is_read_only(cursors::query_of(stmt))
 }
 
 /// [`execute_single_statement_unscoped`], with this session's sequence values
@@ -12469,6 +12520,16 @@ where
     // rewrite, which would act on a `PREPARE`'s statement as if it ran now.
     if let Some(parsed) = sql_prepare::parse(stmt) {
         return run_sql_prepare(database, state, stream, parsed, result_formats, omit_description).await;
+    }
+    // `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (`cursors`): before any rewrite, as
+    // the query is run as a statement of its own.
+    if let Some(parsed) = cursors::parse(stmt) {
+        return Box::pin(cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
+    }
+    if !state.cursors.is_empty()
+        && let Some((code, message)) = cursors::current_of_refusal(state, stmt)
+    {
+        return fail_statement(state, stream, code, &message).await;
     }
     // `ALTER INDEX [IF EXISTS] a RENAME TO b`: an index's name is the
     // database's, so its table is found first, and the rename is that
@@ -13236,7 +13297,7 @@ where
         {
             return fail_statement(state, stream, code, &message).await;
         }
-        match crate::core::rql::views::expand(database, stmt, state.current_tx(), options).await {
+        match view_statements::expand_locked(database, state, stmt, options, snapshots_before).await {
             Ok(None) => stmt,
             Ok(Some(text)) => {
                 crate::core::rql::prepared::note_rewritten();
@@ -13813,7 +13874,20 @@ where
     #[cfg(feature = "columnar")]
     let spared;
     #[cfg(feature = "columnar")]
-    let stmt = if crate::core::columnar::exec::wants(database, stmt) {
+    let whole = crate::core::columnar::exec::wants(database, stmt);
+    // An aggregate left to the engine (`regr_count`, `corr`), as the row
+    // executor reads it: declined for something beside it, it was "not
+    // supported yet".
+    #[cfg(feature = "columnar")]
+    let respelled = if asked { crate::core::rql::more_syntax::rewrite(stmt) } else { None };
+    #[cfg(feature = "columnar")]
+    if respelled.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    #[cfg(feature = "columnar")]
+    let stmt = respelled.as_deref().unwrap_or(stmt);
+    #[cfg(feature = "columnar")]
+    let stmt = if whole {
         match relational_rewrites(stmt, database) {
             Ok(None) => stmt,
             Ok(Some(text)) => {
@@ -15504,7 +15578,10 @@ where
                         let message = bad.to_string();
                         fail_statement(state, stream, "XX001", &message).await?;
                     }
-                    None => return Err(e),
+                    None => match cursors::refused(&e) {
+                        Some((code, message)) => fail_statement(state, stream, code, &message).await?,
+                        None => return Err(e),
+                    },
                 }
             }
         }
@@ -16210,6 +16287,13 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     {
         return "0A000";
     }
+    // `extract`, `date_part` and `date_trunc` of a unit there is not.
+    // So with a length `varchar(n)`, `char(n)` or `bit(n)` cannot have.
+    if has(" not recognized for type ")
+        || (has("length for type ") && (has(" must be at least 1") || has(" cannot exceed ")))
+    {
+        return "22023";
+    }
     // A regular-expression flag PostgreSQL refuses: invalid_parameter_value,
     // also when a CHECK meets it.
     if has("regexp_like() does not support the") || has("invalid regular expression option") {
@@ -16473,7 +16557,12 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "42601"
     } else if has("already exists") {
         "42710"
-    } else if has("value too long for type character") || has("value too long for type bpchar") {
+    } else if has("bit string length") && has("does not match type bit") {
+        "22026"
+    } else if has("value too long for type character")
+        || has("value too long for type bpchar")
+        || has("bit string too long for type bit varying")
+    {
         // A value past a declared `character(n)` / `character varying(n)`
         // length (`type_modifier::TextTypmod::assign`).
         "22001"
@@ -17083,6 +17172,7 @@ async fn commit_block(
     #[cfg(not(feature = "broker"))]
     let must_sync = false;
     let settings = t.settings.take();
+    let block = t.id;
     let committed = Box::pin(commit_block_inner(database, state, t, must_sync)).await;
     state.advisory.end_block();
     // A block that did not commit takes its settings back (08007 did).
@@ -17105,6 +17195,7 @@ async fn commit_block(
     // 08007 is a block that committed here and whose peers did not
     // acknowledge it in time: committed, so its notifications go.
     if committed.is_ok() || matches!(committed, Err(("08007", _))) {
+        state.cursors.committed(block);
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
         }
@@ -17776,6 +17867,10 @@ where
             fail_statement(state, stream, "0A000", "cannot PREPARE a transaction that has dropped tables").await?;
             return Ok(Some(true));
         }
+        if state.cursors.holds_of(tx.id) {
+            fail_statement(state, stream, "0A000", "cannot PREPARE a transaction that has created a cursor WITH HOLD").await?;
+            return Ok(Some(true));
+        }
         let mut t = state.transaction.take().expect("checked above");
         state.end_block_settings(&t);
         let notifies = std::mem::take(&mut t.notifies);
@@ -18361,6 +18456,7 @@ where
                     settings,
                     ddl_steps: database.block_ddl_len(t.id),
                     advisory: state.advisory.mark(),
+                    cursors: state.cursors.mark(),
                 });
                 send_command_complete(stream, "SAVEPOINT").await?;
             }
@@ -18421,6 +18517,8 @@ where
                         database.transactions.rollback_savepoint(target);
                         let advisory = t.savepoints[index].advisory;
                         state.advisory.rollback_to(advisory);
+                        let cursors = t.savepoints[index].cursors;
+                        state.cursors.rollback_to(t.id, cursors);
                         t.savepoints.truncate(index);
 
                         let parent = t.savepoints.last().map(|sp| sp.id).unwrap_or(t.id);
@@ -18432,6 +18530,7 @@ where
                             settings,
                             ddl_steps,
                             advisory,
+                            cursors,
                         });
 
                         // The block is usable again: rolling back to a savepoint
@@ -18825,6 +18924,7 @@ fn session_rewrite(
     database: &Database,
 ) -> Result<Option<String>, (&'static str, String)> {
     let setting = |key: &str| show_parameter(state, key);
+    let cursors = || state.cursors.listed(state.transaction.as_ref().map(|t| t.id));
     session_values::rewrite(
         sql,
         &session_values::Session {
@@ -18836,6 +18936,7 @@ fn session_rewrite(
             backend_pid: state.backend_pid,
             xact: state.current_tx().map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx)),
             setting: &setting,
+            cursors: &cursors,
         },
     )
 }
@@ -19171,6 +19272,7 @@ where
             state.statements.clear();
             state.portals.clear();
             state.sql_prepared.clear();
+            state.cursors.clear();
             "DISCARD ALL"
         }
         ["discard", "plans"] => {
@@ -20684,6 +20786,16 @@ where
         send_row_description(stream, col_meta, result_formats).await?;
     }
 
+    // A cursor's query: its rows are kept, not sent.
+    if result_formats == cursors::KEEP {
+        let mut kept = Vec::new();
+        rows.iter().for_each(|row| row.extend_serialized(&mut kept));
+        if let Some(done) = Box::pin(cursors::keep(col_meta, scales, &kept)).await {
+            done?;
+            return send_command_complete(stream, command_tag).await;
+        }
+    }
+
     // Each row is encoded straight into one reused frame — cells written in
     // place, lengths patched in after — and handed over as a single write.
     let mut frame: Vec<u8> = Vec::with_capacity(256);
@@ -20934,6 +21046,12 @@ async fn send_serialized_rows<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    // A cursor's query: its rows are kept, not sent.
+    if result_formats == cursors::KEEP
+        && let Some(kept) = Box::pin(cursors::keep(col_meta, scales, rows_bytes)).await
+    {
+        return kept;
+    }
     let invalid = |e: io::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
     // Planned from the first row; every row is still checked against it.
     let fixed_shape = crate::core::row::row::serialized_rows(rows_bytes)

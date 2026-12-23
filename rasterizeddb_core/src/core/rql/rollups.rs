@@ -611,6 +611,43 @@ impl Reader<'_> {
         out
     }
 
+    /// Whether the last word of the select-list item `from..to` is the name
+    /// it goes by, written without an AS (`tn % 3 t`).
+    fn bare_alias(&self, from: usize, to: usize) -> bool {
+        // Words that end an expression or a type, and those PostgreSQL takes
+        // for a name after an AS alone.
+        const NO_NAME: &[&str] = &[
+            "end", "null", "true", "false", "unknown", "isnull", "notnull", "precision", "varying", "zone", "year", "month", "day", "hour",
+            "minute", "second", "over", "filter", "within", "without", "with", "char", "character", "collate", "array", "as", "to", "on",
+        ];
+        let last = &self.words[to - 1];
+        let quoted = self.sql[..last.to].ends_with('"');
+        to >= from + 2 && last.name && (quoted || !NO_NAME.contains(&last.norm.as_str())) && self.ends_an_operand(from, to - 2)
+    }
+
+    /// Whether an operand of the item that begins at `from` ends with word
+    /// `at`: a name after it is no operand.
+    fn ends_an_operand(&self, from: usize, at: usize) -> bool {
+        let w = &self.words[at];
+        if !w.name {
+            // A literal, or the end of brackets.
+            return !matches!(w.norm.as_bytes(), [b] if b.is_ascii_punctuation() && !matches!(b, b')' | b']'));
+        }
+        if self.sql[..w.to].ends_with('"') {
+            return true;
+        }
+        let word = w.norm.as_str();
+        if ["is", "isnull", "notnull", "collate", "operator", "similar", "overlaps"].contains(&word)
+            || crate::core::rql::views::columns::BEFORE_AN_OPERAND.iter().any(|b| b.eq_ignore_ascii_case(word))
+        {
+            // (`timestamp with time zone`, a type, is whole.)
+            return word == "zone" && at >= from + 2 && ["with", "without"].iter().any(|b| self.is(at - 2, b));
+        }
+        // A name after an operand is an operator's (`a div b`), but for the
+        // words an operand ends with.
+        matches!(word, "end" | "null" | "true" | "false" | "unknown" | "precision" | "varying") || at == from || !self.ends_an_operand(from, at - 1)
+    }
+
     fn norms(&self, from: usize, to: usize) -> Vec<String> {
         self.words[from..to].iter().map(|w| w.norm.clone()).collect()
     }
@@ -864,7 +901,12 @@ pub fn draft(sql: &str, columns_of: impl Fn(&str) -> Option<Vec<String>>) -> Res
         }
         let last = &r.words[b - 1];
         let said = b - a >= 3 && last.name && r.is(b - 2, "as");
-        let bare = b - a >= 2 && last.name && !said && (r.is(b - 2, ")") && last.norm != "end" || b - a == 2 && r.words[a].name && r.columns.iter().any(|c| c.eq_ignore_ascii_case(&r.words[a].norm)));
+        let bare = b - a >= 2
+            && last.name
+            && !said
+            && (r.is(b - 2, ")") && last.norm != "end"
+                || b - a == 2 && r.words[a].name && r.columns.iter().any(|c| c.eq_ignore_ascii_case(&r.words[a].norm))
+                || r.bare_alias(a, b));
         let name = (said || bare).then(|| last.norm.clone());
         items.push((a, b - if said { 2 } else { bare as usize }, name));
     }
@@ -1247,6 +1289,33 @@ mod tests {
         assert_eq!(d.items, ["k0", "k1", "'x'"]);
         assert_eq!(d.asks(), None);
         assert_eq!(read("SELECT ALL k, count(*) FROM m GROUP BY k").unwrap().items[0], "k0");
+    }
+
+    /// `v % 3 t` is `v % 3 AS t`: the name was taken for a part of the key.
+    #[test]
+    fn a_name_without_an_as_is_no_part_of_its_item() {
+        for item in [
+            "v % 3", "v + 1", "(v % 3)::bigint", "ts::date", "date_trunc('day', ts)::date", "(ts AT TIME ZONE 'UTC')::date", "k || 'a'",
+            "CASE WHEN v > 1 THEN 1 ELSE 0 END", "v::double precision", "ts::timestamp with time zone", "x.v", "v IS NULL", "v IS NOT NULL",
+            "ARRAY[v]", "ts AT TIME ZONE 'UTC'", "v::numeric(10, 2)",
+        ] {
+            for (name, by) in [("t", "1"), ("t", "t"), ("\"T x\"", "1"), ("naïve", "1")] {
+                let d = read(&format!("SELECT {item} {name}, count(*) c FROM m x GROUP BY {by}")).unwrap_or_else(|e| panic!("{item} {name}: {e:?}"));
+                assert_eq!(d.keys, [item], "{item} {name}");
+                assert_eq!(d.items, ["k0", "\u{1}0\u{1}"], "{item} {name}");
+            }
+            let d = read(&format!("SELECT {item} t, count(*) c FROM m x GROUP BY {item}")).unwrap();
+            assert_eq!((d.keys.as_slice(), d.items[0].as_str()), ([item.to_string()].as_slice(), "k0"));
+        }
+        let d = read("SELECT k, sum(v)+1 t, count(*)*2 u FROM m GROUP BY 1").unwrap();
+        assert_eq!(d.items, ["k0", "\u{1}0\u{1}+1", "\u{1}1\u{1}*2"]);
+        // These end in a word of their own.
+        for item in [
+            "CASE WHEN v > 1 THEN 1 END", "v::double precision", "v IS NULL", "k = 1 OR v = k", "ts::timestamp with time zone", "k IS DISTINCT FROM v",
+            "v::character varying", "v BETWEEN 1 AND k", "NOT v", "ts::date", "v - k",
+        ] {
+            assert_eq!(read(&format!("SELECT {item}, count(*) FROM m GROUP BY 1")).unwrap().keys, [item], "{item}");
+        }
     }
 
     #[test]

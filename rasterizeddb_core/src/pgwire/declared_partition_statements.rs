@@ -136,6 +136,45 @@ async fn load(database: &Arc<Database>, state: &SessionState, name: &str) -> Res
     }))
 }
 
+/// What is committed now, with the session's own: the catalogue under a lock
+/// that was waited for, in a `REPEATABLE READ` block too, whose snapshot is
+/// from before the wait. PostgreSQL reads its catalogue so at every level.
+fn as_of_now(database: &Arc<Database>, state: &SessionState) -> Option<Visibility> {
+    let manager = &database.transactions;
+    state.current_tx().map(|tx| Visibility::for_snapshot(manager.snapshot_now(tx), manager.clone()))
+}
+
+/// [`load`] under a lock of the parent ([`as_of_now`]).
+async fn load_now(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<Option<Loaded>, Failure> {
+    crate::core::rql::statement_snapshot::under(as_of_now(database, state), load(database, state, name)).await
+}
+
+/// Takes ACCESS EXCLUSIVE on the parent `name` and then on its partitions,
+/// and gives the parent as it is under them. In this order, as every reader
+/// and writer locks: the partitions first, and a reader that held the parent
+/// waited for one of them while this waited for the parent. And listed under
+/// the parent's lock: a partition made while this waited is one of them.
+async fn lock_with_partitions(database: &Arc<Database>, state: &SessionState, name: &str) -> Result<Loaded, Failure> {
+    lock_parent(database, name, TableMode::AccessExclusive).await?;
+    let owner = crate::core::mvcc::owner::ensure();
+    for _ in 0..PLANS {
+        let Some(loaded) = load_now(database, state, name).await? else {
+            return Err(not_partitioned(database, name));
+        };
+        let locks: Vec<(String, TableMode)> =
+            loaded.parent.partitions.iter().map(|p| (p.name.clone(), TableMode::AccessExclusive)).collect();
+        database.tables_for(&locks, owner).await.map_err(engine)?;
+        // A partition's own `DROP TABLE` does not lock the parent: when it is
+        // done, the list is without it.
+        let gone: Vec<(String, TableMode)> = locks.into_iter().filter(|(p, _)| !database.has_table(p)).collect();
+        if gone.is_empty() {
+            return Ok(loaded);
+        }
+        database.lock_names(&gone, owner).await.map_err(engine)?;
+    }
+    Err(refuse("40001", format!("the partitions of \"{name}\" were dropped while the statement waited; run it again")))
+}
+
 fn read_only(state: &SessionState) -> bool {
     state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only)
 }
@@ -756,7 +795,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             if !state.parent_held {
                 step!(lock_parent(database, &parent, TableMode::RowExclusive).await);
             }
-            let Some(loaded) = step!(load(database, state, &parent).await) else {
+            let Some(loaded) = step!(load_now(database, state, &parent).await) else {
                 return Ok(Err(not_partitioned(database, &parent)));
             };
             if let Some(e) = owner_refusal(database, state, &loaded.parent.name).await {
@@ -802,7 +841,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
         }
         Statement::Attach { parent, name, bound } => {
             step!(lock_parent(database, &parent, TableMode::RowExclusive).await);
-            let Some(loaded) = step!(load(database, state, &parent).await) else {
+            let Some(loaded) = step!(load_now(database, state, &parent).await) else {
                 return Ok(Err(not_partitioned(database, &parent)));
             };
             if let Some(e) = owner_refusal(database, state, &loaded.parent.name).await {
@@ -883,7 +922,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
         Statement::HashPartition { .. } => Ok(Ok(())),
         Statement::Detach { parent, name } => {
             step!(lock_parent(database, &parent, TableMode::RowExclusive).await);
-            let Some(loaded) = step!(load(database, state, &parent).await) else {
+            let Some(loaded) = step!(load_now(database, state, &parent).await) else {
                 return Ok(Err(not_partitioned(database, &parent)));
             };
             if let Some(e) = owner_refusal(database, state, &loaded.parent.name).await {
@@ -1175,21 +1214,9 @@ where
         return Ok(false);
     }
     crate::core::rql::prepared::note_rewritten();
-    let keys = loaded.parent.keys.clone();
-    let altered = keys.iter().find(|key| alters_key(stmt, key));
-    let refusal = match &ddl {
-        _ if read_only(state) => Some(refuse("25006", read_only_message("this statement"))),
-        ParentDdl::Alter { .. } if altered.is_some() => Some(refuse(
-            "0A000",
-            format!("the partition key column \"{}\" cannot be dropped, renamed or retyped", altered.map_or("", |k| k.as_str())),
-        )),
-        ParentDdl::CreateIndex { .. }
-            if lock_set::tokens_spanned(stmt).0.get(1).is_some_and(|t| lock_set::is_kw(t, "UNIQUE"))
-                && !keys.iter().all(|key| index_names_column(stmt, key)) =>
-        {
-            Some(unique_refusal("a unique index", &keys))
-        }
-        _ => None,
+    let refusal = match read_only(state) {
+        true => Some(refuse("25006", read_only_message("this statement"))),
+        false => key_refusal(stmt, &ddl, &loaded.parent.keys),
     };
     let refusal = match refusal {
         Some(r) => Some(r),
@@ -1198,15 +1225,6 @@ where
             privilege_statements::check(database, state, stmt).await.map(|(code, message)| (code.to_string(), message))
         }
         None => None,
-    };
-    // The views that name a column it changes follow it, or refuse it.
-    let mut views = super::view_statements::ColumnChange::Unseen;
-    if refusal.is_none() && matches!(ddl, ParentDdl::Alter { .. }) {
-        views = super::view_statements::column_change(database, stmt, &[table.as_str()], None, state.current_tx()).await;
-    }
-    let refusal = match &views {
-        super::view_statements::ColumnChange::Refused(code, message) => Some((code.to_string(), message.clone())),
-        _ => refusal,
     };
     if let Some((code, message)) = refusal {
         fail_statement(state, stream, &code, &message).await?;
@@ -1219,17 +1237,67 @@ where
             return Ok(true);
         }
     };
-    let mut result = match super::view_statements::before_columns_change(database, state, &views).await? {
-        Ok(()) => Box::pin(carry_ddl(database, state, stmt, &ddl, &loaded)).await?,
+    // Only now, for a role that may change the table: one that may not would
+    // hold up its readers by asking.
+    let result = match Box::pin(lock_with_partitions(database, state, &table)).await {
+        Ok(loaded) => Box::pin(change_parent(database, state, stmt, &ddl, &table, &loaded)).await?,
         Err(failure) => Err(failure),
     };
-    if result.is_ok()
-        && let Err(failure) = super::view_statements::after_columns_change(database, state.current_tx(), &views).await
-    {
-        result = Err(failure);
-    }
     finish(database, state, stream, own_block, result, &[]).await?;
     Ok(true)
+}
+
+/// Why a parent with the key columns `keys` does not take `ddl`.
+fn key_refusal(stmt: &str, ddl: &ParentDdl, keys: &[String]) -> Option<Failure> {
+    match ddl {
+        ParentDdl::Alter { .. } => keys
+            .iter()
+            .find(|key| alters_key(stmt, key))
+            .map(|key| refuse("0A000", format!("the partition key column \"{key}\" cannot be dropped, renamed or retyped"))),
+        ParentDdl::CreateIndex { .. }
+            if lock_set::tokens_spanned(stmt).0.get(1).is_some_and(|t| lock_set::is_kw(t, "UNIQUE"))
+                && !keys.iter().all(|key| index_names_column(stmt, key)) =>
+        {
+            Some(unique_refusal("a unique index", keys))
+        }
+        _ => None,
+    }
+}
+
+/// [`carry_ddl`] for `loaded`, the parent `table` as it is under its locks,
+/// with the views that name a column it changes.
+async fn change_parent(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    ddl: &ParentDdl,
+    table: &str,
+    loaded: &Loaded,
+) -> io::Result<Result<String, Failure>> {
+    use super::view_statements::{ColumnChange, after_columns_change, before_columns_change, column_change};
+    // (Another table of the name may have come while it waited.)
+    if let Some(failure) = key_refusal(stmt, ddl, &loaded.parent.keys) {
+        return Ok(Err(failure));
+    }
+    // The views that name a column it changes follow it, or refuse it.
+    let mut views = ColumnChange::Unseen;
+    if matches!(ddl, ParentDdl::Alter { .. }) {
+        // (As the partitions are: a view made since a block's snapshot too.)
+        let tables = [table];
+        let change = column_change(database, stmt, &tables, None, state.current_tx());
+        views = crate::core::rql::statement_snapshot::under(as_of_now(database, state), change).await;
+    }
+    if let ColumnChange::Refused(code, message) = &views {
+        return Ok(Err((code.to_string(), message.clone())));
+    }
+    if let Err(failure) = before_columns_change(database, state, &views).await? {
+        return Ok(Err(failure));
+    }
+    let tag = match carry_ddl(database, state, stmt, ddl, loaded).await? {
+        Ok(tag) => tag,
+        Err(failure) => return Ok(Err(failure)),
+    };
+    Ok(after_columns_change(database, state.current_tx(), &views).await.map(|()| tag))
 }
 
 /// `DROP INDEX` of an index made on a parent: each partition's copy goes
@@ -1258,11 +1326,7 @@ where
                 return Ok(true);
             }
         };
-        let made: Vec<String> = names
-            .iter()
-            .filter(|name| loaded.parent.recipe.iter().any(|step| dp::created_index(step).as_deref() == Some(name.as_str())))
-            .cloned()
-            .collect();
+        let made = made_indexes(&loaded, &names);
         if !made.is_empty() {
             found.push((made, loaded));
         }
@@ -1288,9 +1352,37 @@ where
             return Ok(true);
         }
     };
-    let result = Box::pin(drop_parent_index_steps(database, state, stmt, &found)).await?;
+    // As an `ALTER TABLE` of each parent: a partition made meanwhile would
+    // have kept its index.
+    found.sort_by(|(_, a), (_, b)| a.parent.name.cmp(&b.parent.name));
+    let mut failed = None;
+    for (made, loaded) in &mut found {
+        match Box::pin(lock_with_partitions(database, state, &loaded.parent.name)).await {
+            Ok(now) => {
+                *made = made_indexes(&now, &names);
+                *loaded = now;
+            }
+            Err(failure) => {
+                failed = Some(failure);
+                break;
+            }
+        }
+    }
+    let result = match failed {
+        Some(failure) => Err(failure),
+        None => Box::pin(drop_parent_index_steps(database, state, stmt, &found)).await?,
+    };
     finish(database, state, stream, own_block, result, &[]).await?;
     Ok(true)
+}
+
+/// Those of `names`, lowercased, that a `CREATE INDEX` on the parent made.
+fn made_indexes(loaded: &Loaded, names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| loaded.parent.recipe.iter().any(|step| dp::created_index(step).as_deref() == Some(name.as_str())))
+        .cloned()
+        .collect()
 }
 
 async fn drop_parent_index_steps(
@@ -1479,7 +1571,8 @@ pub(super) async fn lock_dropped(database: &Arc<Database>, state: &SessionState,
     // A partition made since the statement was written out (`widen_drop`)
     // would outlive its parent as a table of its own.
     for name in &parents {
-        let made = dp::partition_names(database, name, state.current_tx()).await.map_err(engine)?;
+        let made = dp::partition_names(database, name, state.current_tx());
+        let made = crate::core::rql::statement_snapshot::under(as_of_now(database, state), made).await.map_err(engine)?;
         if made.iter().any(|p| !names.iter().any(|n| n.eq_ignore_ascii_case(p))) {
             return Err(refuse("40001", &format!("a partition of \"{name}\" was made while its DROP waited; run it again")));
         }

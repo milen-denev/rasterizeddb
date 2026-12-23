@@ -97,7 +97,11 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
     // A window's `PARTITION BY` or `ORDER BY` term that is an expression
     // (`PARTITION BY n % 2`, `ORDER BY lower(g)`) is computed by the inner
     // query as a column of its own: the scan's windows read columns only.
-    let mut refs: Vec<String> = Vec::new();
+    // The names go on after those the statement has: it may read a derived
+    // table an earlier pass wrote, whose columns are `__w0`, `__w1`, … too,
+    // and a term named `__w0` as one of them took that column's values.
+    let base = first_free(sql);
+    let mut refs: Vec<String> = vec![String::new(); base];
     let list = window_terms(list, &mut refs)?;
     let list = list.as_str();
     let order_text = match order_text {
@@ -105,7 +109,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         None => None,
     };
     let order_text = order_text.as_deref();
-    let computed = !refs.is_empty();
+    let computed = refs.len() > base;
 
     // The source: a join, or one table whose windows need such a column;
     // every relation a table with known columns.
@@ -194,10 +198,10 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         }
         None => None,
     };
-    if refs.is_empty() {
+    if refs.len() == base {
         return None;
     }
-    let inner: Vec<String> = refs.iter().enumerate().map(|(i, r)| format!("{r} AS __w{i}")).collect();
+    let inner: Vec<String> = refs.iter().enumerate().skip(base).map(|(i, r)| format!("{r} AS __w{i}")).collect();
     let mut out = format!(
         "SELECT {}{} FROM (SELECT {} FROM {}) __w",
         if distinct { "DISTINCT " } else { "" },
@@ -214,6 +218,22 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         out.push_str(tail);
     }
     Some(out)
+}
+
+/// The first `N` whose `__wN`, and every later one, `sql` does not hold.
+fn first_free(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let mut free = 0;
+    for at in memchr::memmem::find_iter(bytes, b"__w") {
+        let digits = bytes[at + 3..].iter().take_while(|b| b.is_ascii_digit()).count();
+        // A longer number is no name of these passes.
+        if (1..=4).contains(&digits)
+            && let Ok(n) = sql[at + 3..at + 3 + digits].parse::<usize>()
+        {
+            free = free.max(n + 1);
+        }
+    }
+    free
 }
 
 /// The index of `reference` in `refs`, added when it is new.
@@ -274,13 +294,22 @@ pub(super) fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String>
                 let name = text[..o].trim_end();
                 let name = name.rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).next().unwrap_or("");
                 let count = name.eq_ignore_ascii_case("ntile") && is_bare_reference(argument);
+                // Of `lag(k << 2, 2)` the first argument alone: the offset
+                // is read as a number where the function is planned, as
+                // `ntile`'s count is, and the default as a constant.
+                let parts = crate::core::sql_scan::split_top_level(argument, b',');
+                let takes_more = ["lag", "lead", "nth_value"].iter().any(|f| name.eq_ignore_ascii_case(f));
+                let several = parts.len() > 1;
+                let argument = if several && takes_more { parts[0] } else { argument };
                 let plain = argument.is_empty()
                     || argument == "*"
                     || count
                     || is_column_reference(argument)
                     || argument.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT "))
-                    || crate::core::sql_scan::split_top_level(argument, b',').len() > 1;
-                (!plain).then(|| (o, c, argument.to_string()))
+                    || several && !takes_more;
+                let start = text[o + 1..c].len() - text[o + 1..c].trim_start().len() + o + 1;
+                let end = if several { start + argument.len() } else { c };
+                (!plain).then(|| (o, end, argument.to_string()))
             }
             _ => None,
         };
@@ -674,6 +703,35 @@ mod tests {
         let got = rewrite_statement("SELECT id, rank() OVER (PARTITION BY 1 ORDER BY id) FROM a", &columns).unwrap();
         assert!(got.contains("PARTITION BY __w0 ORDER BY"), "{got}");
         assert!(got.contains("1 AS __w0"), "{got}");
+    }
+
+    #[test]
+    fn the_first_of_several_arguments_is_computed_alone() {
+        let got = rewrite_statement("SELECT lead(id << 2, 2) OVER (PARTITION BY g ORDER BY id) FROM a", &columns).unwrap();
+        assert_eq!(
+            got,
+            "SELECT lead(__w0, 2) OVER (PARTITION BY __w1 ORDER BY __w2) AS \"lead\" \
+             FROM (SELECT id << 2 AS __w0, a.g AS __w1, a.id AS __w2 FROM a) __w"
+        );
+        let got = rewrite_statement("SELECT lag( concat(g, ','), 1, 'x') OVER (ORDER BY id) FROM a", &columns).unwrap();
+        assert!(got.starts_with("SELECT lag(__w0, 1, 'x') OVER (ORDER BY __w1)"), "{got}");
+        // A column stays, and nothing is left to do.
+        assert!(rewrite_statement("SELECT lag(id, 2, 0) OVER (ORDER BY id) FROM a", &columns).is_none());
+    }
+
+    #[test]
+    fn names_go_on_after_those_of_the_source() {
+        let known = |table: &str| (table == "q").then(|| vec!["__w0".to_string(), "__w1".to_string(), "__w2".to_string()]);
+        let got = rewrite_statement(
+            "SELECT __w1 AS \"id\", rank() OVER (PARTITION BY __w0 ORDER BY abs(__w2)) AS \"rank\" FROM q",
+            &known,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            "SELECT __w4 AS \"id\", rank() OVER (PARTITION BY __w5 ORDER BY __w3) AS \"rank\" \
+             FROM (SELECT abs(__w2) AS __w3, q.__w1 AS __w4, q.__w0 AS __w5 FROM q) __w"
+        );
     }
 
     #[test]

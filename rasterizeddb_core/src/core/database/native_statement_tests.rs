@@ -604,6 +604,44 @@ async fn a_simple_query_block_belongs_to_a_dedicated_connection_only() {
     assert_eq!(count(&context, "t").await, 1);
 }
 
+/// A cursor over the plain native form: typed rows, a count for a MOVE, one
+/// WITH HOLD kept between requests on rastcp/1 and refused on rastcp/2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cursor_over_the_native_protocol() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let own = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, false);
+    let shared = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let run = |session, sql: &'static str| {
+        process_native_request(
+            context.clone(),
+            std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+            Some(session),
+            sql.as_bytes().to_vec(),
+        )
+    };
+    let first = |answer: &[u8]| -> Vec<Vec<u8>> {
+        assert_eq!(answer.first(), Some(&2), "{}", text(answer));
+        let rows = crate::core::row::row::vec_into_rows(&answer[1..]).expect("rows");
+        rows.iter().map(|r| r.columns[0].data.into_slice().to_vec()).collect()
+    };
+    for sql in [
+        "CREATE TABLE t (id BIGINT PRIMARY KEY)",
+        "INSERT INTO t (id) VALUES (1), (2), (3)",
+        "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id",
+    ] {
+        let answer = run(&own, sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    assert_eq!(first(&run(&own, "FETCH 2 FROM c").await), [1i64.to_le_bytes().to_vec(), 2i64.to_le_bytes().to_vec()]);
+    let moved = run(&own, "MOVE BACKWARD ALL IN c").await;
+    assert_eq!((moved[0], &moved[1..9]), (1, &1u64.to_le_bytes()[..]));
+    assert_eq!(run(&own, "CLOSE c").await.first(), Some(&0));
+    assert_eq!(run(&own, "FETCH c").await.first(), Some(&3));
+    let refused = run(&shared, "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t").await;
+    assert_eq!(refused.first(), Some(&3), "{}", text(&refused));
+}
+
 /// The prefix is what keeps a server without the form from running the text:
 /// to the plain path it is two statements, which are refused whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -508,3 +508,349 @@ async fn a_policy_may_read_a_parent() {
     ok(&db, &mut s, "INSERT INTO kept SELECT id FROM docs").await;
     assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM kept").await[0][0].as_deref(), Some("2"));
 }
+
+/// `sql` waits for `held`, which has written to `t`; `made` makes a partition
+/// meanwhile, before it or after it, and nobody waits for ever.
+async fn ddl_beside_a_new_partition(db: &Arc<Database>, t: &str, sql: &str, made: &str) -> (Result<usize, String>, Result<usize, String>) {
+    let mut held = session(db);
+    ok(db, &mut held, "BEGIN").await;
+    ok(db, &mut held, &format!("INSERT INTO {t} (ts, u) VALUES ('2025-01-01 00:00:00+00', 2)")).await;
+    let ddl = spawn(db, session(db), sql);
+    tokio::time::sleep(SETTLE).await;
+    assert!(!ddl.is_finished(), "{sql}: did not wait for the writer");
+    let made = spawn(db, session(db), made);
+    tokio::time::sleep(SETTLE).await;
+    ok(db, &mut held, "COMMIT").await;
+    let ddl = within(sql, ddl).await.unwrap().1;
+    (ddl, within("the new partition", made).await.unwrap().1)
+}
+
+/// A partition made while an `ALTER TABLE` or a `CREATE INDEX` of its parent
+/// waited did not get the change: the table could not be read, or the rule
+/// did not hold in that partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_a_parent_reaches_a_partition_made_while_it_waited() {
+    let db = db().await;
+    let mut s = session(&db);
+    let day = "('2025-01-06 00:00:00+00', 5)";
+    // The change, and a row that the changed table refuses, with its code.
+    for (at, (change, refused)) in [
+        ("ALTER TABLE {t} ADD COLUMN q INT", None),
+        ("ALTER TABLE {t} DROP COLUMN w", None),
+        ("ALTER TABLE {t} RENAME COLUMN w TO ww", None),
+        ("ALTER TABLE {t} ALTER COLUMN w SET DEFAULT 3", None),
+        ("ALTER TABLE {t} ALTER COLUMN u SET NOT NULL", Some(("('2025-01-06 00:00:00+00', NULL)", "23502"))),
+        ("ALTER TABLE {t} ADD CONSTRAINT few CHECK (u < 7)", Some(("('2025-01-06 00:00:00+00', 9)", "23514"))),
+        ("CREATE UNIQUE INDEX {t}_ti ON {t} (ts, u)", Some((day, "23505"))),
+        ("ALTER TABLE {t} ADD PRIMARY KEY (ts, u)", Some((day, "23505"))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for analytics in [true, false] {
+            let t = format!("dp{at}_{}", if analytics { "a" } else { "r" });
+            if analytics {
+                ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE {t} (ts TIMESTAMPTZ NOT NULL, u INT, w INT) WITH (partition_interval = '1 day')")).await;
+            } else {
+                ok(&db, &mut s, &format!("CREATE TABLE {t} (ts TIMESTAMPTZ NOT NULL, u INT, w INT) PARTITION BY RANGE (ts)")).await;
+                ok(&db, &mut s, &format!("CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM ('2025-01-01 00:00:00+00') TO ('2025-01-02 00:00:00+00')")).await;
+            }
+            ok(&db, &mut s, &format!("INSERT INTO {t} (ts, u) VALUES ('2025-01-01 00:00:00+00', 1)")).await;
+            let sql = change.replace("{t}", &t);
+            let insert = format!("INSERT INTO {t} (ts, u) VALUES {day}");
+            let made = match analytics {
+                true => insert.clone(),
+                false => format!("CREATE TABLE {t}_6 PARTITION OF {t} FOR VALUES FROM ('2025-01-06 00:00:00+00') TO ('2025-01-07 00:00:00+00')"),
+            };
+            let (altered, made) = ddl_beside_a_new_partition(&db, &t, &sql, &made).await;
+            altered.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            made.unwrap_or_else(|e| panic!("beside {sql}: {e}"));
+            if !analytics {
+                ok(&db, &mut s, &insert).await;
+            }
+            assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM {t}")).await, 3, "{sql}");
+            if let Some((row, code)) = refused {
+                let e = send(&db, &mut s, &format!("INSERT INTO {t} (ts, u) VALUES {row}")).await.unwrap_err();
+                assert!(e.contains(code), "{sql}: {e}");
+            }
+        }
+    }
+}
+
+/// `DROP INDEX` of a parent's index left it on a partition made meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_index_of_a_parent_leaves_no_partition_unique() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE di (ts TIMESTAMPTZ NOT NULL, u INT) WITH (partition_interval = '1 day')").await;
+    ok(&db, &mut s, "INSERT INTO di VALUES ('2025-01-01 00:00:00+00', 1)").await;
+    ok(&db, &mut s, "CREATE UNIQUE INDEX di_ti ON di (ts, u)").await;
+    let row = "INSERT INTO di VALUES ('2025-01-06 00:00:00+00', 5)";
+    let (dropped, made) = ddl_beside_a_new_partition(&db, "di", "DROP INDEX di_ti", row).await;
+    dropped.unwrap();
+    made.unwrap();
+    ok(&db, &mut s, row).await;
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM di").await, 4);
+}
+
+/// A change of a parent that waits for a writer goes on when the writer is
+/// done, whoever reads or writes the table meanwhile: it locked the
+/// partitions before the parent, and each of them ended it by 40P01.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_a_parent_waits_beside_readers_and_writers() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE lo (id INT, v INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE lo1 PARTITION OF lo FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE lo2 PARTITION OF lo FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO lo VALUES (1, 1), (11, 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let changes = [
+        "ALTER TABLE lo ADD COLUMN q INT",
+        "CREATE INDEX lo_v ON lo (v)",
+        "ALTER TABLE lo ALTER COLUMN v SET DEFAULT 3",
+        "DROP INDEX lo_v",
+        "ALTER TABLE lo DROP COLUMN q",
+        "TRUNCATE lo",
+    ];
+    for change in changes {
+        let mut held = session(&db);
+        ok(&db, &mut held, "BEGIN").await;
+        ok(&db, &mut held, "INSERT INTO lo (id, v) VALUES (3, 3)").await;
+        let ddl = spawn(&db, session(&db), change);
+        tokio::time::sleep(SETTLE).await;
+        let reader = spawn(&db, session(&db), "SELECT count(*) FROM lo");
+        let writer = spawn(&db, session(&db), "INSERT INTO lo (id, v) VALUES (2, 2), (12, 2)");
+        tokio::time::sleep(SETTLE).await;
+        ok(&db, &mut held, "COMMIT").await;
+        for (what, run) in [("the change", ddl), ("the reader", reader), ("the writer", writer)] {
+            if let Err(e) = within(what, run).await.unwrap().1 {
+                panic!("{what} of {change}: {e}");
+            }
+        }
+    }
+}
+
+/// The wait ends by `lock_timeout` and leaves nothing locked; a role that may
+/// not change the table is refused without a wait; and a block whose
+/// snapshot is older than a partition changes that partition too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_a_parent_waits_as_any_lock_does() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE lt (id INT, v INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE lt1 PARTITION OF lt FOR VALUES FROM (0) TO (10)",
+        "CREATE ROLE stranger LOGIN",
+        "GRANT SELECT ON lt TO stranger",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let mut held = session(&db);
+    ok(&db, &mut held, "BEGIN").await;
+    ok(&db, &mut held, "INSERT INTO lt VALUES (3, 3)").await;
+    ok(&db, &mut s, "SET lock_timeout = '300ms'").await;
+    let e = within("lock_timeout", send(&db, &mut s, "ALTER TABLE lt ADD COLUMN q INT")).await.unwrap_err();
+    assert!(e.contains("55P03"), "{e}");
+    ok(&db, &mut s, "SET lock_timeout = 0").await;
+    let mut other = session(&db);
+    ok(&db, &mut other, "SET ROLE stranger").await;
+    let e = within("a role without rights", send(&db, &mut other, "ALTER TABLE lt ADD COLUMN q INT")).await.unwrap_err();
+    assert!(e.contains("42501"), "{e}");
+    within("a reader", ok(&db, &mut s, "SELECT * FROM lt")).await;
+    ok(&db, &mut held, "COMMIT").await;
+
+    ok(&db, &mut held, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&db, &mut held, "SELECT 1 FROM lt").await;
+    ok(&db, &mut s, "CREATE TABLE lt2 PARTITION OF lt FOR VALUES FROM (10) TO (20)").await;
+    within("the change", ok(&db, &mut held, "ALTER TABLE lt ADD COLUMN q INT")).await;
+    ok(&db, &mut held, "COMMIT").await;
+    ok(&db, &mut s, "INSERT INTO lt VALUES (11, 1, 1)").await;
+    assert_eq!(pg_rows(&db, &mut s, "SELECT sum(q)::text FROM lt").await[0][0].as_deref(), Some("1"));
+}
+
+/// A reader of a view that waited for a column the view names to be renamed
+/// or dropped reads the view as it is then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_of_a_view_sees_the_columns_of_after_its_wait() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SETTLING TABLE se (id INT PRIMARY KEY, v INT) SETTLE WHEN (v > 5)",
+        "INSERT INTO se VALUES (1, 1), (2, 9)",
+        "SETTLE TABLE se",
+        "ALTER TABLE se ADD COLUMN q INT",
+        "CREATE TABLE ro (id INT, v INT)",
+        "INSERT INTO ro VALUES (2, 10)",
+        "CREATE VIEW ro_v AS SELECT id, v FROM ro",
+        "CREATE VIEW ro_w AS SELECT * FROM ro_v",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (change, read) in [
+        ("ALTER TABLE se RENAME COLUMN q TO qq", "SELECT count(*)::text, sum(v)::text FROM se_all"),
+        ("ALTER TABLE se DROP COLUMN qq", "SELECT count(*)::text, sum(v)::text FROM se_all"),
+        ("ALTER TABLE ro RENAME COLUMN v TO vv", "SELECT id::text, v::text FROM ro_v"),
+        ("ALTER TABLE ro RENAME COLUMN vv TO v3", "SELECT id::text, v::text FROM ro_w"),
+    ] {
+        for block in ["", "BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, change).await;
+            let db2 = db.clone();
+            let run = tokio::spawn(async move {
+                let mut r = session(&db2);
+                if !block.is_empty() {
+                    ok(&db2, &mut r, block).await;
+                    ok(&db2, &mut r, "SELECT 1").await;
+                }
+                pg_rows(&db2, &mut r, read).await
+            });
+            tokio::time::sleep(SETTLE).await;
+            assert!(!run.is_finished(), "{read}: did not wait for {change}");
+            // Undone but for the last time, so each round has the same change.
+            let last = block.ends_with("READ");
+            ok(&db, &mut s, if last { "COMMIT" } else { "ROLLBACK" }).await;
+            let rows = within(read, run).await.unwrap();
+            assert_eq!(rows, [[Some("2".to_string()), Some("10".to_string())]], "{read} beside {change} {block}");
+        }
+    }
+}
+
+/// Two renames of one table at the same time each wrote the view out from
+/// the text it had before either: the second one's named a column that was
+/// gone, and every read of the view failed from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_renames_at_once_leave_the_views_right() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE rn (a INT, b INT, c INT)",
+        "INSERT INTO rn VALUES (1, 2, 3)",
+        "CREATE VIEW rn_v AS SELECT a, c FROM rn",
+        "CREATE TABLE rp (a INT, b INT, c INT) PARTITION BY RANGE (b)",
+        "CREATE TABLE rp1 PARTITION OF rp FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO rp VALUES (1, 2, 3)",
+        "CREATE VIEW rp_v AS SELECT a, c FROM rp",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for t in ["rn", "rp"] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} RENAME COLUMN a TO a2")).await;
+        let second = spawn(&db, session(&db), &format!("ALTER TABLE {t} RENAME COLUMN c TO c2"));
+        tokio::time::sleep(SETTLE).await;
+        assert!(!second.is_finished(), "{t}: the second rename did not wait");
+        ok(&db, &mut s, "COMMIT").await;
+        within("the second rename", second).await.unwrap().1.unwrap();
+        let row = [[Some("1".to_string()), Some("3".to_string())]];
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT a::text, c::text FROM {t}_v")).await, row, "{t}");
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT a2::text, c2::text FROM {t}")).await, row, "{t}");
+    }
+}
+
+/// `REFRESH` in the block that wrote the source kept the rows from before
+/// the write as the view's, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_in_the_block_that_wrote_leaves_the_view_right() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (at, (write, want)) in [
+        ("INSERT INTO {t} VALUES ('2025-01-01 00:00:00+00', 1)", Some("2")),
+        ("INSERT INTO {t} VALUES ('2025-01-09 00:00:00+00', 1)", Some("2")),
+        ("DELETE FROM {t}", None),
+        ("TRUNCATE {t}", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = format!("rf{at}");
+        for sql in [
+            "CREATE ANALYTICS TABLE {t} (ts TIMESTAMPTZ NOT NULL, u INT)",
+            "CREATE MATERIALIZED VIEW {t}_m WITH (refresh = 'continuous') AS SELECT u, count(*) AS c FROM {t} GROUP BY 1",
+            "INSERT INTO {t} VALUES ('2025-01-01 00:00:00+00', 1)",
+            "REFRESH MATERIALIZED VIEW {t}_m",
+            "BEGIN",
+            write,
+            "REFRESH MATERIALIZED VIEW {t}_m",
+        ] {
+            ok(&db, &mut s, &sql.replace("{t}", &t)).await;
+        }
+        let want: Vec<Vec<Option<String>>> = want.into_iter().map(|n| vec![Some(n.to_string())]).collect();
+        let read = format!("SELECT c::text FROM {t}_m");
+        assert_eq!(pg_rows(&db, &mut s, &read).await, want, "in the block: {write}");
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(pg_rows(&db, &mut s, &read).await, want, "after it: {write}");
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {t}_m")).await;
+        assert_eq!(pg_rows(&db, &mut s, &read).await, want, "refreshed again: {write}");
+    }
+}
+
+/// An enum or domain column of a partition is of its type when the partition
+/// is read by name, and follows `ALTER TYPE`, `ALTER DOMAIN` and a rename.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partitions_enum_and_domain_columns_keep_their_types() {
+    let db = db().await;
+    let mut s = session(&db);
+    async fn list(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+        let rows = pg_rows(db, s, sql).await;
+        let rows: Vec<String> = rows.into_iter().map(|r| r.into_iter().map(|v| v.unwrap_or_default()).collect::<Vec<_>>().join("|")).collect();
+        rows.join(",")
+    }
+    for sql in ["CREATE TYPE md AS ENUM ('sad', 'ok', 'happy')", "CREATE DOMAIN posi AS INT CHECK (VALUE > 0)"] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "CREATE TABLE ep (id INT, m md, p posi) PARTITION BY RANGE (id)",
+        "CREATE TABLE ep1 PARTITION OF ep FOR VALUES FROM (0) TO (100)",
+        "CREATE TABLE ep2 (id INT, m md, p posi)",
+        "ALTER TABLE ep ATTACH PARTITION ep2 FOR VALUES FROM (100) TO (200)",
+        "INSERT INTO ep VALUES (1, 'happy', 1), (2, 'sad', 2), (3, 'ok', 3), (101, 'happy', 1), (102, 'sad', 2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, want) in [
+        ("SELECT id FROM ep1 ORDER BY m", "2,3,1"),
+        ("SELECT min(m), max(m) FROM ep1", "sad|happy"),
+        ("SELECT id FROM ep1 WHERE m > 'ok'", "1"),
+        ("SELECT m FROM ep1 WHERE m < 'ok'", "sad"),
+        ("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ep1'::regclass AND attname IN ('m', 'p') ORDER BY attnum", "md,posi"),
+        ("SELECT count(*) FROM pg_constraint WHERE conrelid = 'ep1'::regclass", "0"),
+    ] {
+        assert_eq!(list(&db, &mut s, sql).await, want, "{sql}");
+    }
+    ok(&db, &mut s, "ALTER TYPE md ADD VALUE 'mad' BEFORE 'sad'").await;
+    ok(&db, &mut s, "INSERT INTO ep VALUES (4, 'mad', 4), (103, 'mad', 4)").await;
+    assert_eq!(list(&db, &mut s, "SELECT id FROM ep1 ORDER BY m").await, "4,2,3,1");
+    assert_eq!(list(&db, &mut s, "SELECT id FROM ep2 ORDER BY m").await, "103,102,101");
+    ok(&db, &mut s, "ALTER TYPE md RENAME VALUE 'ok' TO 'fine'").await;
+    assert_eq!(list(&db, &mut s, "SELECT m FROM ep WHERE id = 3").await, "fine");
+    ok(&db, &mut s, "ALTER TYPE md RENAME TO md2").await;
+    assert_eq!(list(&db, &mut s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ep2'::regclass AND attname IN ('m', 'p') ORDER BY attnum").await, "md2,posi");
+    ok(&db, &mut s, "ALTER DOMAIN posi ADD CONSTRAINT small CHECK (VALUE < 50)").await;
+    let e = send(&db, &mut s, "INSERT INTO ep1 VALUES (5, 'sad', 60)").await.unwrap_err();
+    assert!(e.contains("23514"), "{e}");
+    ok(&db, &mut s, "ALTER DOMAIN posi DROP CONSTRAINT small").await;
+    ok(&db, &mut s, "INSERT INTO ep1 VALUES (5, 'sad', 60)").await;
+    ok(&db, &mut s, "ALTER TABLE ep RENAME COLUMN m TO mood").await;
+    ok(&db, &mut s, "ALTER TABLE ep RENAME COLUMN p TO pos").await;
+    assert_eq!(list(&db, &mut s, "SELECT id FROM ep1 ORDER BY mood, id").await, "4,2,5,3,1");
+    assert_eq!(list(&db, &mut s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ep1'::regclass AND attname IN ('mood', 'pos') ORDER BY attnum").await, "md2,posi");
+    ok(&db, &mut s, "ALTER TYPE md2 ADD VALUE 'bad'").await;
+    ok(&db, &mut s, "CREATE TABLE ep3 PARTITION OF ep FOR VALUES FROM (200) TO (300)").await;
+    ok(&db, &mut s, "INSERT INTO ep VALUES (6, 'bad', 1), (201, 'bad', 1), (202, 'mad', 1)").await;
+    assert_eq!(list(&db, &mut s, "SELECT id FROM ep3 ORDER BY mood").await, "202,201");
+    for (row, code) in [("(7, 'none', 1)", "22P02"), ("(7, 'sad', -1)", "23514")] {
+        let e = send(&db, &mut s, &format!("INSERT INTO ep VALUES {row}")).await.unwrap_err();
+        assert!(e.contains(code), "{row}: {e}");
+    }
+    // A table of no partitions, whose renamed column was plain text since.
+    ok(&db, &mut s, "CREATE TABLE pl (id INT, m md2, p posi)").await;
+    ok(&db, &mut s, "INSERT INTO pl VALUES (1, 'happy', 1), (2, 'sad', 2), (3, 'fine', 3)").await;
+    ok(&db, &mut s, "ALTER TABLE pl RENAME COLUMN m TO mm").await;
+    ok(&db, &mut s, "ALTER TABLE pl RENAME COLUMN p TO pp").await;
+    assert_eq!(list(&db, &mut s, "SELECT id FROM pl ORDER BY mm").await, "2,3,1");
+    assert_eq!(list(&db, &mut s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'pl'::regclass AND attname IN ('mm', 'pp') ORDER BY attnum").await, "md2,posi");
+}

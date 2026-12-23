@@ -56,6 +56,9 @@ pub enum WindowFunc {
     Count,
     Min,
     Max,
+    /// `bool_and` and `every`.
+    BoolAnd,
+    BoolOr,
 }
 
 impl WindowFunc {
@@ -77,6 +80,8 @@ impl WindowFunc {
             "COUNT" => WindowFunc::Count,
             "MIN" => WindowFunc::Min,
             "MAX" => WindowFunc::Max,
+            "BOOL_AND" | "EVERY" => WindowFunc::BoolAnd,
+            "BOOL_OR" => WindowFunc::BoolOr,
             _ => return None,
         })
     }
@@ -104,6 +109,12 @@ impl WindowFunc {
     /// that a limit on it is a limit on the partition.
     fn ranks(&self) -> bool {
         matches!(self, WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank)
+    }
+
+    /// Whether the least value of the frame is the answer, not the greatest:
+    /// `bool_and` is false where any value is.
+    fn takes_least(&self) -> bool {
+        matches!(self, WindowFunc::Min | WindowFunc::BoolAnd)
     }
 
     /// The ranking functions and `LAG`/`LEAD` address the partition directly
@@ -354,6 +365,7 @@ impl WindowSpec {
             | WindowFunc::NthValue
             | WindowFunc::Min
             | WindowFunc::Max => arg.unwrap_or(DbType::I64),
+            WindowFunc::BoolAnd | WindowFunc::BoolOr => DbType::BOOL,
             // The grouped aggregates' own rule, so `SUM(x)` and
             // `SUM(x) OVER ()` describe the same type to a client — they are
             // folded by the same accumulator (`numeric_fold`).
@@ -419,7 +431,18 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         }
         None => (None, expr[close + 1..].trim()),
     };
-    if filter_text.is_some() && !matches!(func, WindowFunc::Sum | WindowFunc::Avg | WindowFunc::Count | WindowFunc::Min | WindowFunc::Max) {
+    if filter_text.is_some()
+        && !matches!(
+            func,
+            WindowFunc::Sum
+                | WindowFunc::Avg
+                | WindowFunc::Count
+                | WindowFunc::Min
+                | WindowFunc::Max
+                | WindowFunc::BoolAnd
+                | WindowFunc::BoolOr
+        )
+    {
         if starts_with_word(rest, "OVER") {
             return Some(Err("FILTER is not implemented for non-aggregate window functions".to_string()));
         }
@@ -441,7 +464,9 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
             | WindowFunc::Avg
             | WindowFunc::Count
             | WindowFunc::Min
-            | WindowFunc::Max => None,
+            | WindowFunc::Max
+            | WindowFunc::BoolAnd
+            | WindowFunc::BoolOr => None,
             _ => Some(Err(format!(
                 "{}() is a window function and needs an OVER clause",
                 name
@@ -507,6 +532,8 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         WindowFunc::Avg => Some(AggFunc::Avg),
         WindowFunc::Min => Some(AggFunc::Min),
         WindowFunc::Max => Some(AggFunc::Max),
+        // By its name: `every` is refused as `every`.
+        WindowFunc::BoolAnd | WindowFunc::BoolOr => AggFunc::parse(name),
         _ => None,
     };
     if let Some(aggregate) = as_aggregate {
@@ -773,8 +800,7 @@ fn window_slot(spec: &WindowSpec, n: usize) -> SchemaField {
     let ty = spec.value_type();
     let name = if n == 0 { WINDOW_VALUE_COLUMN.to_string() } else { format!("__win_{n}") };
     let mut slot = SchemaField::new(name, ty.clone(), ty.get_size(), 0, WINDOW_VALUE_WRITE_ORDER - n as u64, false);
-    // (Told apart where the session's zone tells them apart.)
-    slot.without_time_zone = !crate::core::session_zone::current().is_utc() && spec.yields_timestamp();
+    slot.without_time_zone = spec.yields_timestamp();
     if ty == DbType::DECIMAL {
         // The scale the value's bytes are at, so the expression lifts it as
         // it lifts a column. A value function over an unconstrained NUMERIC
@@ -1542,7 +1568,7 @@ impl<'a> Sliding<'a> {
                 .and_then(|n| n.checked_sub(1))
                 .and_then(|n| self.cells[from..to].get(n))
                 .and_then(|cell| owned(*cell)),
-            WindowFunc::Min | WindowFunc::Max => self.extreme(from, to)?,
+            WindowFunc::Min | WindowFunc::Max | WindowFunc::BoolAnd | WindowFunc::BoolOr => self.extreme(from, to)?,
             WindowFunc::Sum | WindowFunc::Avg => self.total(from, to)?,
             _ => None,
         })
@@ -1554,7 +1580,7 @@ impl<'a> Sliding<'a> {
             self.best.clear();
             self.to = from;
         }
-        let wanted = if self.spec.func == WindowFunc::Min { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+        let wanted = if self.spec.func.takes_least() { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
         for at in self.to..to {
             crate::core::rql::join::stop_if_cancelled(at)?;
             let Some(new) = self.cells[at] else { continue };
@@ -1865,7 +1891,7 @@ fn evaluate_over(
                 .and_then(|at| frame.get(at))
                 .and_then(|at| argument_bytes(rows, *at, spec))
         }
-        WindowFunc::Min | WindowFunc::Max => {
+        WindowFunc::Min | WindowFunc::Max | WindowFunc::BoolAnd | WindowFunc::BoolOr => {
             let Some(field) = spec.argument.as_ref() else {
                 return Ok(None);
             };
@@ -1883,7 +1909,7 @@ fn evaluate_over(
                                 &bytes,
                                 &current,
                             );
-                        let takes = if spec.func == WindowFunc::Min {
+                        let takes = if spec.func.takes_least() {
                             ord == std::cmp::Ordering::Less
                         } else {
                             ord == std::cmp::Ordering::Greater

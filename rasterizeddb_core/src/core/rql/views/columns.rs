@@ -31,7 +31,7 @@ pub struct Untold;
 
 /// Words an operand follows. After any other word a name is an alias, or
 /// part of what the word began.
-const BEFORE_AN_OPERAND: &[&str] = &[
+pub(in crate::core::rql) const BEFORE_AN_OPERAND: &[&str] = &[
     "SELECT", "DISTINCT", "ALL", "ANY", "SOME", "WHERE", "HAVING", "ON", "AND", "OR", "NOT", "CASE", "WHEN", "THEN", "ELSE", "BY", "IN",
     "LIKE", "ILIKE", "TO", "ESCAPE", "BETWEEN", "SYMMETRIC", "ASYMMETRIC", "FROM", "FOR", "LIMIT", "OFFSET", "USING", "VALUES", "PLACING",
     "ZONE", "BOTH", "LEADING", "TRAILING", "ROWS", "RANGE", "GROUPS", "FILTER",
@@ -162,10 +162,29 @@ impl<'t> Text<'t> {
     /// Whether `t` ends an operand, so that a name after it is no operand.
     fn ends_an_operand(&self, i: usize) -> bool {
         match &self.toks[i] {
-            Tok::Other | Tok::Punct(')' | ']') | Tok::Word { quoted: true, .. } => true,
+            Tok::Punct(')') => !self.ends_an_operator(i),
+            Tok::Other | Tok::Punct(']') | Tok::Word { quoted: true, .. } => true,
             t @ Tok::Word { .. } => !one_of(t, BEFORE_AN_OPERAND) && !is_kw(t, "IS"),
             Tok::Punct(_) => false,
         }
+    }
+
+    /// Whether the `)` at `i` is that of `a OPERATOR(pg_catalog.+) b`.
+    fn ends_an_operator(&self, i: usize) -> bool {
+        let mut depth = 0usize;
+        for at in (0..=i).rev() {
+            match self.toks[at] {
+                Tok::Punct(')') => depth += 1,
+                Tok::Punct('(') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at > 0 && self.kw(at - 1, "OPERATOR");
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn read(sql: &'t str) -> Self {
@@ -628,6 +647,45 @@ fn sorts_by_an_output(text: &Text<'_>, block: &Block, i: usize, key: &str) -> bo
     i > order && shallow.contains(&i) && (text.punct(i - 1, ',') || text.kw(i - 1, "BY")) && ends(i + 1)
 }
 
+/// Whether token `i` is a whole item of `block`'s `GROUP BY` and a name its
+/// select list gives, which it stands for where no column has it.
+fn groups_by_an_output(text: &Text<'_>, block: &Block, i: usize, key: &str) -> bool {
+    if !block.outputs.iter().any(|o| o.name.as_deref().is_some_and(|n| same(n, key))) {
+        return false;
+    }
+    let shallow = text.shallow(block.tokens.clone());
+    let Some(group) = shallow.iter().copied().find(|n| text.kw(*n, "GROUP")) else { return false };
+    let ends = |n: usize| {
+        n >= block.tokens.end
+            || text.punct(n, ',')
+            || ["HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"].iter().any(|w| text.kw(n, w))
+    };
+    i > group && shallow.contains(&i) && (text.punct(i - 1, ',') || text.kw(i - 1, "BY")) && ends(i + 1)
+}
+
+/// The tokens of a query that stand for what its select lists show, and for
+/// nothing it reads.
+pub(super) struct Labels {
+    /// An alias, or a name an `ORDER BY` sorts by: whatever columns there are.
+    pub shown: Vec<bool>,
+    /// A name a `GROUP BY` groups by: where no column has it.
+    pub grouped: Vec<bool>,
+}
+
+pub(super) fn labels(query: &str) -> Labels {
+    let text = Text::read(query);
+    let mut out = Labels { shown: vec![false; text.toks.len()], grouped: vec![false; text.toks.len()] };
+    for i in 0..text.toks.len() {
+        let Some(key) = text.key(i) else { continue };
+        let Some(block) = text.block_of(i).map(|b| &text.blocks[b]) else { continue };
+        out.shown[i] = i >= block.order_of_all
+            || block.outputs.iter().any(|o| o.alias_at == Some(i) || i > 0 && i + 1 == o.end && text.kw(i - 1, "AS"))
+            || sorts_by_an_output(&text, block, i, &key);
+        out.grouped[i] = groups_by_an_output(&text, block, i, &key);
+    }
+    out
+}
+
 /// [`rename_in_query`] of `expression`, a condition over the rows of `table`
 /// read as `label`.
 pub fn rename_in_expression(expression: &str, table: &str, label: &str, rename: &Rename<'_>) -> Result<Option<String>, Untold> {
@@ -663,6 +721,7 @@ mod tests {
             ("SELECT id, sum(a) total FROM t GROUP BY id HAVING sum(a) > 1", "SELECT id, sum(\"b\") total FROM t GROUP BY id HAVING sum(\"b\") > 1"),
             ("SELECT a::numeric(10,2), a AS n FROM t", "SELECT \"b\"::numeric(10,2) AS \"a\", \"b\" AS n FROM t"),
             ("SELECT a::text shown FROM t", "SELECT \"b\"::text shown FROM t"),
+            ("SELECT c OPERATOR(pg_catalog.+) a FROM t", "SELECT c OPERATOR(pg_catalog.+) \"b\" FROM t"),
             // What is sorted by is what is shown under the name.
             ("SELECT a FROM t ORDER BY a DESC LIMIT 3", "SELECT \"b\" AS \"a\" FROM t ORDER BY a DESC LIMIT 3"),
             ("SELECT id FROM t ORDER BY a, a + 1", "SELECT id FROM t ORDER BY \"b\", \"b\" + 1"),

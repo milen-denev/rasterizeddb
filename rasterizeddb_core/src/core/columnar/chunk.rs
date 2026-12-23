@@ -993,6 +993,20 @@ pub fn repeated_bytes(chunk: &[u8]) -> Result<u64, String> {
     }
 }
 
+/// The bytes a text chunk kept by symbols says its strings have, 0 for any
+/// other chunk: up to eight times what it is stored in.
+pub fn symbol_bytes(chunk: &[u8]) -> Result<u64, String> {
+    let h = header(chunk)?;
+    if h.encoding != Encoding::Symbols {
+        return Ok(0);
+    }
+    let payload = chunk.get(HEADER_LEN + bitmap_len(chunk, h.rows)..).ok_or("chunk payload ends early")?;
+    let mut r = Reader { buf: payload, at: 0 };
+    let (_, used) = super::symbols::Table::read(payload)?;
+    r.take(used)?;
+    Ok(r.u32()? as u64)
+}
+
 /// Decodes a chunk [`encode`] wrote. Checks its CRC and every length.
 pub fn decode(chunk: &[u8]) -> Result<Column, String> {
     verify(chunk)?;

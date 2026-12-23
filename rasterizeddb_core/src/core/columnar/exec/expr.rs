@@ -789,6 +789,8 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if x.ty == Ty::Raw(Raw::Bytea) {
                 return Err("LIKE of a bytea".into());
             }
+            // (Nor has a `jsonb` one: it is refused, not matched as its text.)
+            not_opaque(&x, "LIKE")?;
             if x.ty != Ty::Str {
                 // As its text, as PostgreSQL's `LIKE` on a value cast to it.
                 x = cast(x, Ty::Str).map_err(|_| "LIKE on a value with no text".to_string())?;
@@ -1889,6 +1891,9 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
         if [&l, &r].iter().any(|b| b.ty == Ty::Raw(Raw::Bytea)) {
             return Err("|| of a bytea".into());
         }
+        // (`jsonb || jsonb` is a document, not the text of two.)
+        not_opaque(&l, "||")?;
+        not_opaque(&r, "||")?;
         let l = cast(as_text(l), Ty::Str)?;
         let r = cast(as_text(r), Ty::Str)?;
         return Ok(BE::new(K::Concat(Box::new(l), Box::new(r)), Ty::Str));

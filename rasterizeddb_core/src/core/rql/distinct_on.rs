@@ -121,14 +121,11 @@ fn grouped_order_select(sql: &str) -> Option<String> {
     if has_word(list, "OVER") || has_word(order_text, "OVER") {
         return None;
     }
-    // `t.system_key k` names its output `k`, which `select_columns` (reading
-    // only `AS`) would miss: a sort by `k` became a term to compute, and the
-    // derived table cannot see the output name — "Column 'k' not found" for
-    // a statement the fold answered. Such a list is left as written.
-    if crate::core::rql::lexer_ct::split_definitions(list).iter().any(|item| may_have_bare_alias(item)) {
-        return None;
-    }
-    let mut columns = select_columns(list)?;
+    // `t.system_key k` names its output `k`, which `select_columns` reads
+    // only after an `AS`: written so.
+    let group_at = find_phrase(sql, &["GROUP", "BY"], from_at)?;
+    let named = with_written_aliases(list, sql.get(group_at..order_at)?)?;
+    let mut columns = select_columns(&named)?;
     let mut order = Vec::new();
     for raw in crate::core::rql::lexer_ct::split_definitions(order_text) {
         let (expr, modifiers) = sort_term(&raw)?;
@@ -144,6 +141,46 @@ fn grouped_order_select(sql: &str) -> Option<String> {
         return None;
     }
     Some(assemble("SELECT", "SELECT", &columns, body, &order, tail))
+}
+
+/// The select list with an `AS` before each alias written without one. `None`
+/// where `grouping` (`GROUP BY … HAVING …`) reads such an alias: the derived
+/// table cannot see an output's name, and that statement is left as written.
+/// A last word that is no alias (`CASE … END`, `x IS NULL`) stays.
+fn with_written_aliases(list: &str, grouping: &str) -> Option<String> {
+    let items = crate::core::rql::lexer_ct::split_definitions(list);
+    if !items.iter().any(|item| may_have_bare_alias(item)) {
+        return Some(list.to_string());
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        let item = item.trim();
+        let split = if may_have_bare_alias(item) { crate::core::rql::lexer_query::split_alias(item) } else { (item, None) };
+        let (expr, Some(alias)) = split else {
+            // An alias `split_alias` does not see (`k + 1 total`) is lost
+            // here: only a last word that can be none stays.
+            let last = item.rfind(char::is_whitespace).map_or(item, |at| &item[at..]).trim();
+            let operand = item[..item.len() - last.len()].trim_end().ends_with(|c: char| "+-*/%^|&#<>=~,".contains(c));
+            let word = ["end", "null", "true", "false", "unknown"].iter().any(|w| last.eq_ignore_ascii_case(w));
+            if may_have_bare_alias(item) && !operand && !word {
+                return None;
+            }
+            out.push(item.to_string());
+            continue;
+        };
+        let written = item.get(expr.trim_end().len()..)?.trim();
+        as_identifier(written)?;
+        // The end of a type's name (`x::double precision`) or a constant.
+        if ["precision", "varying", "zone", "null", "true", "false", "unknown", "end"].iter().any(|w| written.eq_ignore_ascii_case(w)) {
+            return None;
+        }
+        let read = word_positions(grouping, &alias).any(|at| at == 0 || grouping.as_bytes()[at - 1] != b'.');
+        if read || written.starts_with('"') && grouping.contains(written) {
+            return None;
+        }
+        out.push(format!("{} AS {written}", expr.trim_end()));
+    }
+    Some(out.join(", "))
 }
 
 fn mentions_distinct(sql: &str) -> bool {
@@ -404,18 +441,30 @@ struct Columns {
 impl Columns {
     /// The select item that is the aggregate call `term` under a cast alone
     /// (`CAST(sum(x) AS bigint)`, `sum(x)::bigint`), when no item is the
-    /// call itself.
+    /// call itself. Of a sum or a count to a wide number, which sorts as it
+    /// does: by `sum(x)::text`, 10 was before 9.
     fn cast_of(&self, term: &str) -> Option<usize> {
         let key = norm(term);
         if self.items.iter().any(|item| norm(&item.expr) == key) {
             return None;
         }
         let open = key.find('(')?;
-        crate::core::rql::aggregate::AggFunc::parse(key[..open].trim())?;
+        if !matches!(key[..open].trim(), "sum" | "count") {
+            return None;
+        }
         if crate::core::rql::expr::matching_paren(&key, open) != Some(key.len() - 1) {
             return None;
         }
-        self.items.iter().position(|item| cast_operand(&item.expr).is_some_and(|inner| norm(inner) == key))
+        let to_wide_number = |expr: &str| {
+            let text = norm(expr);
+            let text = text.trim_end_matches(')');
+            ["bigint", "int8", "numeric", "decimal", "double precision", "float8"]
+                .iter()
+                .any(|ty| text.strip_suffix(*ty).is_some_and(|before| before.ends_with([' ', ':'])))
+        };
+        self.items
+            .iter()
+            .position(|item| cast_operand(&item.expr).is_some_and(|inner| norm(inner) == key) && to_wide_number(&item.expr))
     }
 
     /// The derived table's column a key or sort term reads, or `None` when it
@@ -728,6 +777,8 @@ mod tests {
         // Not a cast alone, another aggregate, another argument: computed.
         for sql in [
             "SELECT k, sum(n) * -1 AS s FROM t GROUP BY k ORDER BY sum(n)",
+            "SELECT k, sum(n)::text AS s FROM t GROUP BY k ORDER BY sum(n)",
+            "SELECT k, avg(n)::bigint AS s FROM t GROUP BY k ORDER BY avg(n)",
             "SELECT k, CAST(sum(n) AS bigint) FROM t GROUP BY k ORDER BY max(n)",
             "SELECT k, CAST(sum(n) AS bigint) FROM t GROUP BY k ORDER BY sum(m)",
             "SELECT k, CAST(sum(n) AS bigint) FROM t GROUP BY k ORDER BY sum(n) + 1",
@@ -746,7 +797,25 @@ mod tests {
             rw("SELECT t.system_key k, count(*) FROM zz_utr r JOIN zz_ut t ON t.id = r.table_id GROUP BY k ORDER BY k"),
             None
         );
-        assert_eq!(rw("SELECT k kk, count(*) FROM t GROUP BY k ORDER BY max(n)"), None);
+        // One the grouping does not read is an alias like any other.
+        assert_eq!(
+            rw("SELECT k kk, count(*) FROM t GROUP BY k ORDER BY max(n)").as_deref(),
+            Some(
+                "SELECT __don_c0 AS kk, __don_c1 AS \"count\" FROM (SELECT k AS __don_c0, count(*) AS __don_c1, max(n) AS __don_k0 \
+                 FROM t GROUP BY k) __don ORDER BY __don_k0"
+            )
+        );
+        // The last word of a `CASE` or a test is none.
+        assert_eq!(
+            rw("SELECT CASE WHEN k = 1 THEN 2 END, k IS NULL FROM t GROUP BY k ORDER BY max(n)").as_deref(),
+            Some(
+                "SELECT __don_c0 AS \"case\", __don_c1 AS \"?column?\" FROM (SELECT CASE WHEN k = 1 THEN 2 END AS __don_c0, \
+                 k IS NULL AS __don_c1, max(n) AS __don_k0 FROM t GROUP BY k) __don ORDER BY __don_k0"
+            )
+        );
+        assert_eq!(rw("SELECT k::double precision FROM t GROUP BY k ORDER BY max(n)"), None);
+        assert_eq!(rw("SELECT k + 1 total FROM t GROUP BY k ORDER BY total"), None);
+        assert!(rw("SELECT k - j FROM t GROUP BY k, j ORDER BY max(n)").is_some());
         assert!(may_have_bare_alias("t.system_key k"));
         assert!(!may_have_bare_alias("t.system_key AS k"));
         assert!(!may_have_bare_alias("count(*)"));

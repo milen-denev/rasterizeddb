@@ -1342,7 +1342,8 @@ pub fn note_row_partitions(sql: &str, method: &str) {
 /// table `to`: the name after `CREATE TABLE`, `ALTER TABLE`, an index's
 /// `ON` and a self-reference's `REFERENCES`, and an index's own name
 /// prefixed with `to` so that it is unique. Names a statement gives its
-/// constraints are prefixed likewise.
+/// constraints are prefixed likewise, but for those that stand for a
+/// column's type (`catalog_model::is_type_check`).
 pub fn retarget(statement: &str, from: &str, to: &str) -> String {
     let (toks, spans) = lock_set::tokens_spanned(statement);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
@@ -1384,6 +1385,10 @@ pub fn retarget(statement: &str, from: &str, to: &str) -> String {
             && let Some(Tok::Word { text, quoted }) = toks.get(i)
         {
             let name = if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() };
+            // The name is what tells the column's enum or domain type.
+            if constraint_name && crate::core::rql::catalog_model::is_type_check(&name) {
+                continue;
+            }
             edits.push((spans[i].clone(), crate::core::rql::views::quote_ident(&own_name(&name, from, to))));
         }
     }
@@ -1658,26 +1663,31 @@ fn decode_bound(strategy: Strategy, kinds: &[Kind], stored: &str) -> Option<(Bou
 
 /// Whether the catalogue of partitions stayed as it was read: a mark taken
 /// before the reading.
-pub struct Settled(Option<TxId>);
+pub struct Settled(Option<TxId>, &'static str);
 
 impl Settled {
     /// Now, before the catalogue is read.
     pub fn mark(database: &Database) -> Settled {
+        Self::mark_of(database, PART_TABLE)
+    }
+
+    /// [`Settled::mark`] of another catalogue table.
+    pub fn mark_of(database: &Database, table: &'static str) -> Settled {
         // The writer first: one that ends in between is below the `xmin`.
-        let last = Self::last_writer(database);
+        let last = Self::last_writer(database, table);
         let xmin = database.transactions.snapshot_now(crate::core::mvcc::transaction::FROZEN_TX).xmin;
-        Settled(last.filter(|last| *last < xmin))
+        Settled(last.filter(|last| *last < xmin), table)
     }
 
     /// Nothing was being written at the mark, and nothing has been since:
     /// whatever has read the catalogue in between, or reads it now, reads
     /// the same.
     pub fn still(&self, database: &Database) -> bool {
-        self.0.is_some() && Self::last_writer(database) == self.0
+        self.0.is_some() && Self::last_writer(database, self.1) == self.0
     }
 
-    fn last_writer(database: &Database) -> Option<TxId> {
-        match database.relation(PART_TABLE) {
+    fn last_writer(database: &Database, table: &str) -> Option<TxId> {
+        match database.relation(table) {
             Some(crate::core::database::relation::Relation::Plain(table)) => Some(table.last_writer()),
             _ => None,
         }
@@ -1798,7 +1808,7 @@ fn partitions_are_known(database: &Database) -> bool {
     if read_at == 0 {
         return false;
     }
-    let last = Settled::last_writer(database);
+    let last = Settled::last_writer(database, PART_TABLE);
     if last.is_some_and(|last| registry.partitions_as_of.load(Ordering::Acquire) == last + 1) {
         return true;
     }
@@ -1827,7 +1837,7 @@ async fn read_partitions(database: &Arc<Database>) -> Result<(), String> {
 async fn rule_of(database: &Arc<Database>, name: &str, tx: TxId) -> Result<Option<Arc<Rule>>, String> {
     let registry = &database.declared_partitions;
     let key = name.to_ascii_lowercase();
-    let last = Settled::last_writer(database);
+    let last = Settled::last_writer(database, PART_TABLE);
     if let Some(kept) = registry.rules.get(&key)
         && last == Some(kept.0)
     {
@@ -2460,6 +2470,10 @@ mod tests {
         assert_eq!(
             retarget("CREATE TABLE events (id bigint, CONSTRAINT pk PRIMARY KEY (id, at))", "events", "e1"),
             "CREATE TABLE \"e1\" (id bigint, CONSTRAINT \"e1_pk\" PRIMARY KEY (id, at))"
+        );
+        assert_eq!(
+            retarget("ALTER TABLE events ADD CONSTRAINT \"__enum_mood__m\" CHECK (m IN ('a'))", "events", "e1"),
+            "ALTER TABLE \"e1\" ADD CONSTRAINT \"__enum_mood__m\" CHECK (m IN ('a'))"
         );
         assert_eq!(
             retarget("CREATE INDEX by_at ON public.events (at)", "events", "e1"),

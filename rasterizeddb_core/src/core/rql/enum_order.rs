@@ -82,6 +82,8 @@ struct Outputs {
     list: Vec<Output>,
     /// A `*` over a relation whose columns are not known.
     partial: bool,
+    /// A `*`: a join with `USING` puts out fewer columns than are listed.
+    starred: bool,
     distinct: bool,
     /// The query has a `GROUP BY`: it sorts by what it puts out.
     grouped: bool,
@@ -540,6 +542,11 @@ impl<'a> Pass<'a> {
         }
         let mut outputs = outputs.unwrap_or_default();
         for output in &mut outputs.list {
+            if output.name.is_none()
+                && let Source::Expr(a, b) = &output.source
+            {
+                output.name = Some(super::distinct_on::figure_name(&self.sql[self.bytes(*a, *b)]));
+            }
             output.source = Source::Unknown;
             output.window = false;
             output.fold = false;
@@ -596,10 +603,13 @@ impl<'a> Pass<'a> {
             self.from_list(from + 1, end, scope, &mut rels, &mut ons)?;
         }
         let scope = Scope { rels: &rels, outer: Some(scope), ctes: scope.ctes };
-        for (a, b) in ons.into_iter().chain(distinct_on) {
+        for (a, b) in ons {
             self.expressions(a, b, &scope)?;
         }
         let mut outputs = self.select_list(list, list_end, &scope)?;
+        if let Some((a, b)) = distinct_on {
+            self.distinct_keys(a, b, tail, hi, &outputs, &scope)?;
+        }
         let rest = self.first_of(list_end, tail, &clauses[1..]);
         if rest < tail {
             let window = self.find(rest, tail, "window", None).filter(|w| self.is(w + 2, "as")).unwrap_or(tail);
@@ -628,11 +638,66 @@ impl<'a> Pass<'a> {
         }
         let mut end = tail;
         if self.is(tail, "order") {
-            end = self.first_of(tail + 2, hi, &[("limit", None), ("offset", None), ("fetch", None), ("for", None)]);
+            end = self.order_end(tail, hi);
             let locks = self.find(end, hi, "for", None).is_some();
             self.order_by(lo, tail, end, hi, outputs, whole, distinct_on || locks, scope)?;
         }
         self.expressions(end, hi, scope)
+    }
+
+    /// Where the `ORDER BY` at `order` ends.
+    fn order_end(&self, order: usize, hi: usize) -> usize {
+        self.first_of(order + 2, hi, &[("limit", None), ("offset", None), ("fetch", None), ("for", None)])
+    }
+
+    /// The keys `lo..hi` of a `DISTINCT ON`, written as the `ORDER BY` at
+    /// `tail` is: the two are compared as text, and with the sort alone by
+    /// position `DISTINCT ON (e) … ORDER BY e` was refused (42P10).
+    fn distinct_keys(&mut self, lo: usize, hi: usize, tail: usize, end: usize, outputs: &Outputs, scope: &Scope<'_>) -> Read<()> {
+        if tail >= end || !self.is(tail, "order") {
+            return self.expressions(lo, hi, scope);
+        }
+        let terms: Vec<(usize, usize)> =
+            self.commas(tail + 2, self.order_end(tail, end)).into_iter().map(|(a, b)| (a, self.sort_tail(a, b))).collect();
+        for (a, b) in self.commas(lo, hi) {
+            let own = self.sort_key_text(a, b, outputs, scope)?;
+            // `a.e` and `e` name one column.
+            let by_term = match terms.iter().copied().find(|t| self.one_column((a, b), *t, outputs)) {
+                Some((from, to)) => {
+                    let text = self.sort_key_text(from, to, outputs, scope)?;
+                    (text != self.sql[self.bytes(from, to)]).then_some(text)
+                }
+                None => None,
+            };
+            let text = by_term.unwrap_or(own);
+            if text != self.sql[self.bytes(a, b)] {
+                self.edits.push(Edit::Replace(self.bytes(a, b), text));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether two sort keys are one column, qualified in one and not in the
+    /// other.
+    fn one_column(&self, a: (usize, usize), b: (usize, usize), outputs: &Outputs) -> bool {
+        let column = |(lo, hi): (usize, usize)| -> Option<(bool, String)> {
+            let (lo, hi) = match self.output_named(lo, hi, outputs).map(|k| &outputs.list[k]) {
+                Some(Output { source: Source::Expr(from, to), .. }) => (*from, *to),
+                Some(Output { source: Source::Column(_), name: Some(name), .. }) if self.toks[lo] == Tok::Other => {
+                    return Some((true, name.clone()));
+                }
+                _ => (lo, hi),
+            };
+            match hi - lo {
+                1 => Some((false, self.ident(lo)?)),
+                3 if self.punct(lo + 1, '.') => Some((true, self.ident(lo + 2)?)),
+                _ => None,
+            }
+        };
+        match (column(a), column(b)) {
+            (Some((qualified, x)), Some((other, y))) => qualified != other && x == y,
+            _ => false,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -667,52 +732,108 @@ impl<'a> Pass<'a> {
                 let name = &outputs.list[k].name;
                 name.is_some() && outputs.list.iter().filter(|o| o.name == *name).count() == 1
             };
+            // By name, or, where an output has none or shares it (`k % 2`, a
+            // `CASE`), every output by a name given here. A sort by names
+            // alone left such a query sorted by its enums' text.
+            let by_name = items.iter().all(|(_, _, _, k)| k.is_some_and(named_once))
+                && (outputs.starred || (0..outputs.list.len()).filter(|k| !named_once(*k)).count() < 2);
             if items.iter().any(|(_, _, _, k)| enums(k))
                 && !in_place
                 && !outputs.partial
-                && items.iter().all(|(_, _, _, k)| k.is_some_and(named_once))
+                && (by_name || !outputs.starred && items.iter().all(|(_, _, _, k)| k.is_some()))
             {
                 let mut terms = Vec::new();
                 for (_, stop, b, k) in &items {
-                    let output = &outputs.list[k.unwrap_or_default()];
-                    let column = format!("__rdb_o.{}", quote_ident(output.name.as_deref().unwrap_or_default()));
+                    let k = k.unwrap_or_default();
+                    let output = &outputs.list[k];
+                    let column = if by_name {
+                        format!("__rdb_o.{}", quote_ident(output.name.as_deref().unwrap_or_default()))
+                    } else {
+                        format!("__rdb_o.c{k}")
+                    };
                     let term = match output.ty {
                         Some(ty) => format!("{}{column})", self.position_of(ty)),
-                        None => column,
+                        None if by_name => column,
+                        None => (k + 1).to_string(),
                     };
                     let direction = if stop < b { format!(" {}", &self.sql[self.bytes(*stop, *b)]) } else { String::new() };
                     terms.push(format!("{term}{direction}"));
                 }
                 let (to, gap) = if end < hi { (self.spans[end].start, " ") } else { (self.spans[end - 1].end, "") };
-                self.edits.push(Edit::Before(self.spans[lo].start, "SELECT * FROM (".to_string()));
-                self.edits.push(Edit::Replace(self.spans[order].start..to, format!(") AS __rdb_o ORDER BY {}{gap}", terms.join(", "))));
+                let (head, columns) = if by_name {
+                    ("*".to_string(), String::new())
+                } else {
+                    let name = |o: &Output| match (&o.name, &o.source) {
+                        (Some(name), _) => name.clone(),
+                        (None, Source::Expr(a, b)) => super::distinct_on::figure_name(&self.sql[self.bytes(*a, *b)]),
+                        _ => "?column?".to_string(),
+                    };
+                    let shown: Vec<String> =
+                        outputs.list.iter().enumerate().map(|(k, o)| format!("__rdb_o.c{k} AS {}", quote_ident(&name(o)))).collect();
+                    let given: Vec<String> = (0..outputs.list.len()).map(|k| format!("c{k}")).collect();
+                    (shown.join(", "), format!("({})", given.join(", ")))
+                };
+                self.edits.push(Edit::Before(self.spans[lo].start, format!("SELECT {head} FROM (")));
+                self.edits.push(Edit::Replace(
+                    self.spans[order].start..to,
+                    format!(") AS __rdb_o{columns} ORDER BY {}{gap}", terms.join(", ")),
+                ));
                 return Ok(());
             }
             if whole {
+                // A term that is an item, written as the item is now.
+                for (a, stop, _, k) in items {
+                    if k.is_some_and(|k| outputs.list[k].ty.is_none()) {
+                        self.sort_key(a, stop, k, outputs, scope)?;
+                    }
+                }
                 return Ok(());
             }
         }
         for (a, stop, _, k) in items {
-            // One of a `*`'s columns, by its name, is that column itself.
-            let numbered = self.toks[a] == Tok::Other;
-            let Some(k) = k.filter(|k| numbered || !matches!(outputs.list[*k].source, Source::Column(_))) else {
-                self.sorted(a, stop, scope)?;
-                continue;
-            };
-            // Sorted by what the output is computed from: an output's own
-            // name is no expression's operand.
-            let output = &outputs.list[k];
-            let Some(ty) = output.ty else { continue };
-            let by = match &output.source {
-                Source::Expr(from, to) => self.position_text(*from, *to, scope)?,
-                Source::Column(text) => Some(format!("{}{text})", self.position_of(ty))),
-                Source::Unknown => None,
-            };
-            if let Some(by) = by {
-                self.edits.push(Edit::Replace(self.bytes(a, stop), by));
-            }
+            self.sort_key(a, stop, k, outputs, scope)?;
         }
         Ok(())
+    }
+
+    /// The sort key `lo..hi`, which names the output `k` if any, by its
+    /// position when it is an enum's.
+    fn sort_key(&mut self, lo: usize, hi: usize, k: Option<usize>, outputs: &Outputs, scope: &Scope<'_>) -> Read<()> {
+        // One of a `*`'s columns, by its name, is that column itself.
+        let numbered = self.toks[lo] == Tok::Other;
+        let Some(k) = k.filter(|k| numbered || !matches!(outputs.list[*k].source, Source::Column(_))) else {
+            self.sorted(lo, hi, scope)?;
+            return Ok(());
+        };
+        // Sorted by what the output is computed from: an output's own
+        // name is no expression's operand.
+        let output = &outputs.list[k];
+        let Some(ty) = output.ty else {
+            // The item's own text (`e > 'ok'`), which is by position there.
+            if hi > lo + 1 {
+                self.sorted(lo, hi, scope)?;
+            }
+            return Ok(());
+        };
+        let by = match &output.source {
+            Source::Expr(from, to) => self.position_text(*from, *to, scope)?,
+            Source::Column(text) => Some(format!("{}{text})", self.position_of(ty))),
+            Source::Unknown => None,
+        };
+        if let Some(by) = by {
+            self.edits.push(Edit::Replace(self.bytes(lo, hi), by));
+        }
+        Ok(())
+    }
+
+    /// The sort key `lo..hi` as [`Self::sort_key`] writes it.
+    fn sort_key_text(&mut self, lo: usize, hi: usize, outputs: &Outputs, scope: &Scope<'_>) -> Read<String> {
+        let kept = std::mem::take(&mut self.edits);
+        let k = self.output_named(lo, hi, outputs);
+        let sorted = self.sort_key(lo, hi, k, outputs, scope);
+        let edits = std::mem::replace(&mut self.edits, kept);
+        sorted?;
+        Ok(apply(self.sql, self.bytes(lo, hi), edits))
     }
 
     /// The output the item `lo..hi` names: by number, by name, or by being
@@ -1048,6 +1169,7 @@ impl<'a> Pass<'a> {
                     }
                 };
                 outputs.partial |= starred.partial;
+                outputs.starred = true;
                 outputs.list.extend(starred.list);
                 continue;
             }
@@ -1764,8 +1886,42 @@ mod tests {
             "SELECT id, max(m) OVER (PARTITION BY g) AS z FROM t ORDER BY z",
             "SELECT * FROM (SELECT id, (@)[max(~m~) OVER (PARTITION BY g)] AS z FROM t ) AS __rdb_o ORDER BY ~__rdb_o.\"z\"~",
         );
+        // An output with no name of its own, or one of two of a name: every
+        // output is given one.
+        check(
+            "SELECT m, id % 2, count(*) FROM t GROUP BY m, id % 2 ORDER BY 1 DESC, 2",
+            "SELECT __rdb_o.c0 AS \"m\", __rdb_o.c1 AS \"?column?\", __rdb_o.c2 AS \"count\" FROM (SELECT m, id % 2, count(*) FROM t \
+             GROUP BY m, id % 2 ) AS __rdb_o(c0, c1, c2) ORDER BY ~__rdb_o.c0~ DESC, 2",
+        );
+        check(
+            "SELECT m, id, id FROM t UNION ALL SELECT k, id, id FROM c ORDER BY 2, m",
+            "SELECT __rdb_o.c0 AS \"m\", __rdb_o.c1 AS \"id\", __rdb_o.c2 AS \"id\" FROM (SELECT m, id, id FROM t UNION ALL \
+             SELECT k, id, id FROM c ) AS __rdb_o(c0, c1, c2) ORDER BY 2, ~__rdb_o.c0~",
+        );
+        check("SELECT m > 'sad', id FROM t ORDER BY m > 'sad', id", "SELECT ~m~ > 1, id FROM t ORDER BY ~m~ > 1, id");
         unchanged("SELECT id FROM t ORDER BY note");
         unchanged("SELECT note AS m FROM t ORDER BY m");
+    }
+
+    /// The keys are compared with the sort terms as text.
+    #[test]
+    fn a_distinct_on_is_by_what_its_order_by_is() {
+        check("SELECT DISTINCT ON (m) m, id FROM t ORDER BY m, id", "SELECT DISTINCT ON (~m~) m, id FROM t ORDER BY ~m~, id");
+        check("SELECT DISTINCT ON (g, m) id FROM t ORDER BY g, m DESC", "SELECT DISTINCT ON (g, ~m~) id FROM t ORDER BY g, ~m~ DESC");
+        check("SELECT DISTINCT ON (1) m, id FROM t ORDER BY m, id", "SELECT DISTINCT ON (~m~) m, id FROM t ORDER BY ~m~, id");
+        check("SELECT DISTINCT ON (z) m AS z FROM t ORDER BY 1", "SELECT DISTINCT ON (~m~) m AS z FROM t ORDER BY ~m~");
+        // A qualifier in one of the two.
+        check("SELECT DISTINCT ON (t.m) id FROM t ORDER BY m", "SELECT DISTINCT ON (~m~) id FROM t ORDER BY ~m~");
+        check("SELECT DISTINCT ON (m) * FROM t ORDER BY t.m, id", "SELECT DISTINCT ON (~t.m~) * FROM t ORDER BY ~t.m~, id");
+        // Two columns of one name are two.
+        check(
+            "SELECT DISTINCT ON (x.m) y.m FROM t x, t y ORDER BY m",
+            "SELECT DISTINCT ON (~x.m~) y.m FROM t x, t y ORDER BY ~y.m~",
+        );
+        // Nothing to agree with.
+        unchanged("SELECT DISTINCT ON (m) m, id FROM t");
+        unchanged("SELECT DISTINCT ON (m) m, id FROM t LIMIT 1");
+        unchanged("SELECT DISTINCT ON (note) m, id FROM t ORDER BY note");
     }
 
     #[test]

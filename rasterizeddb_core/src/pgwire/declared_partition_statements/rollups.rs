@@ -359,6 +359,17 @@ async fn look(database: &Arc<Database>, view: &ViewDef, how: Look) -> Result<Loo
 /// those the store has of it, and tells the marks they go with; `None` when
 /// their writers were in the way.
 async fn aggregate(database: &Arc<Database>, own: &mut Own, rollup: &Rollup, names: &[String], from: i64) -> Result<Option<Vec<u64>>, Failure> {
+    // What the block this runs in wrote is not seen by a transaction of its
+    // own, and does not hold its lock off either: both lock as one owner. The
+    // rows without it were kept as the partition's, for good. Left without
+    // rows it is read as it is, and the job takes it after the COMMIT.
+    let written = crate::core::mvcc::owner::current().is_some_and(|o| {
+        let locks = database.row_locks.table_locks();
+        names.iter().any(|name| locks.holds(o.owner, &database.lock_key(name)).conflicts_with(TableMode::Share))
+    });
+    if written {
+        return Ok(None);
+    }
     own.run("BEGIN").await?;
     let mut marks = Vec::with_capacity(names.len());
     for name in names {

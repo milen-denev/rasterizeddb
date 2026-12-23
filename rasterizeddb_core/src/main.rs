@@ -3834,9 +3834,12 @@ fn main() -> std::io::Result<()> {
         #[cfg(feature = "sharding")]
         rasterizeddb_core::core::shard::rshard::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
         // The Redis and broker connections, which finish what they were sent.
-        let left = rasterizeddb_core::core::listen::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(5))).await;
-        if left > 0 {
-            log::warn!("{left} Redis or broker connection(s) still open at the end; they are cut");
+        #[cfg(any(feature = "kv_cache", feature = "broker"))]
+        {
+            let left = rasterizeddb_core::core::listen::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(5))).await;
+            if left > 0 {
+                log::warn!("{left} Redis or broker connection(s) still open at the end; they are cut");
+            }
         }
         // Every listener has drained and ended its sessions: the shutdown
         // clean point (docs/persistent-indexes.md §3).

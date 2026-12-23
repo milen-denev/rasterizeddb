@@ -1702,6 +1702,10 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
     if crate::core::rql::json_map::shadow_for(&field.name, &schema.json_columns).is_some() {
         return info("jsonb", "jsonb");
     }
+    let bits = match typmod {
+        Some(TextTypmod::Bits(n)) => Some(n),
+        _ => None,
+    };
     match field.literal_type() {
         DbType::BOOL => info("boolean", "bool"),
         DbType::I8 | DbType::I16 => ColumnInfo { numeric_scale: Some(0), ..binary("smallint", "int2", 16) },
@@ -1765,8 +1769,8 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::ARRAY => info("ARRAY", "_text"),
         DbType::MACADDR => info("macaddr", "macaddr"),
         DbType::MACADDR8 => info("macaddr8", "macaddr8"),
-        DbType::BIT => info("bit", "bit"),
-        DbType::VARBIT => info("bit varying", "varbit"),
+        DbType::BIT => ColumnInfo { character_maximum_length: bits, ..info("bit", "bit") },
+        DbType::VARBIT => ColumnInfo { character_maximum_length: bits, ..info("bit varying", "varbit") },
         DbType::POINT => info("point", "point"),
         DbType::LINE => info("line", "line"),
         DbType::LSEG => info("lseg", "lseg"),
@@ -1916,6 +1920,7 @@ fn with_system_columns(view: &str, system: SystemColumns, create: &mut String, i
 /// column, PostgreSQL's 1 GB bound for `text`, NULL for anything else.
 fn octet_length(info: &ColumnInfo) -> Option<i64> {
     match (info.character_maximum_length, info.udt_name) {
+        (_, "bit" | "varbit") => None,
         (Some(n), _) => Some(i64::from(n) * 4),
         (None, "text" | "varchar" | "bpchar") => Some(1_073_741_824),
         _ => None,
@@ -2578,7 +2583,24 @@ pub(crate) async fn database_bytes(db: &Arc<Database>) -> u64 {
 
 pub(crate) async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64, u64), String> {
     let totals = totals_of(database, name).await?;
-    Ok((totals.bytes, live_and_dead(&totals).0, totals.index_bytes))
+    let live = live_and_dead(&totals).0.saturating_add(grouped_rows(database, name).await);
+    Ok((totals.bytes, live, totals.index_bytes))
+}
+
+/// The rows of a column-only table that no pointer record counts: those in
+/// its row groups. 0 for any other table, and for one whose groups cannot be
+/// read, which a query of it reports.
+pub(crate) async fn grouped_rows(database: &Arc<Database>, name: &str) -> i64 {
+    #[cfg(feature = "columnar")]
+    if let Some(Relation::Plain(table)) = database.relation(name)
+        && table.schema.special.is_column_only()
+    {
+        let rows = crate::core::columnar::store::grouped_rows(&*table).await.unwrap_or(0);
+        return i64::try_from(rows).unwrap_or(i64::MAX);
+    }
+    #[cfg(not(feature = "columnar"))]
+    let _ = (database, name);
+    0
 }
 
 /// One relation's figures through its [`SchemaView`]'s stats accessor: no
@@ -2616,6 +2638,9 @@ async fn totals_of(database: &Arc<Database>, name: &str) -> Result<crate::core::
 ///         either clamped to slots
 /// dead  = slots - live
 /// ```
+///
+/// A column-only table's rows in row groups have no slot: they are added to
+/// `live` after the clamp ([`grouped_rows`]).
 ///
 /// # Why not from dead bytes
 ///
@@ -2685,6 +2710,7 @@ async fn tuple_counts(
 ) -> Result<(i64, i64, crate::core::database::RelationTotals), String> {
     let totals = totals_of(database, name).await?;
     let (live, dead) = live_and_dead(&totals);
+    let live = live.saturating_add(grouped_rows(database, name).await);
     Ok((live, dead, totals))
 }
 

@@ -338,11 +338,18 @@ const COLUMNAR: &[&str] = &[
     "regr_intercept", "regr_r2", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
 ];
 
+/// Whether one of the calls [`rewrite_in`] leaves to the columnar engine may
+/// be in `sql`.
+#[cfg(feature = "columnar")]
+pub fn left_for_columnar(sql: &str) -> bool {
+    COLUMNAR.iter().any(|c| crate::core::sql_scan::contains_ignore_ascii_case(sql, c.as_bytes()))
+}
+
 /// [`rewrite`] for a statement of `database`, whose tables say which engine
 /// answers it.
 pub fn rewrite_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
     #[cfg(feature = "columnar")]
-    if COLUMNAR.iter().any(|c| crate::core::sql_scan::contains_ignore_ascii_case(sql, c.as_bytes())) {
+    if left_for_columnar(sql) {
         // A view's query, or the rows of an INSERT, is answered where it
         // would be on its own.
         let head = sql.trim_start().as_bytes();
@@ -751,9 +758,10 @@ fn filtered(tail: &str, condition: &str) -> String {
 }
 
 /// Whether token `i` begins a select item and `end` ends one with no name
-/// of its own: the item is then named as PostgreSQL names the call.
+/// of its own: the item is then named as PostgreSQL names the call. (An
+/// aggregate's `DISTINCT` begins no item.)
 fn names_itself(t: &Text, i: usize, end: usize) -> bool {
-    let begins = i > 0 && (t.is(i - 1, "SELECT") || t.is(i - 1, "DISTINCT") || (t.kind(i - 1) == Some(Kind::Comma) && in_select_list(t, i)));
+    let begins = i > 0 && (t.is(i - 1, "SELECT") || (i > 1 && t.is(i - 1, "DISTINCT") && t.is(i - 2, "SELECT")) || (t.kind(i - 1) == Some(Kind::Comma) && in_select_list(t, i)));
     let ends = end >= t.tokens.len()
         || matches!(t.kind(end), Some(Kind::Comma | Kind::Semicolon))
         || t.is(end, "FROM")

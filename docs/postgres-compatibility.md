@@ -232,8 +232,19 @@ path, and `ALTER COLUMN … TYPE` to a narrower precision rounds the stored
 values. A timestamp written with more than six fractional digits is rounded
 to the microsecond, ties to even, as PostgreSQL rounds it (it was cut).
 
+A `bit(n)` column takes bit strings of exactly `n` bits (22026) and a `bit
+varying(n)` one up to `n` (22001), on every write path; the length is in
+`format_type`, `information_schema` and a dump. A bare `bit` is `bit(1)` in
+PostgreSQL and has no length here, since an older dump says `bit` for every
+`bit(n)`; it is shown, and dumped, as `"bit"`, PostgreSQL's own spelling of a
+`bit` with no length. A `bit(n)` column created before 1.2.10 has none either:
+`ALTER TABLE … ALTER COLUMN c TYPE bit(n)` gives it one, and is refused while a
+stored value has another length. The length of an array's elements (`bit(3)[]`)
+is kept to, and is not shown, as with every array.
+
 A cast applies its modifier as PostgreSQL's explicit
 cast does: `'abcd'::varchar(2)` is `ab`, `::char(n)` pads (and cuts),
+`::bit(n)` fills with zeros at the right (and cuts),
 `::timestamp(p)`, `::timestamptz(p)`, `::time(p)`, `::timetz(p)` and
 `::interval(p)` round half away from zero (a timestamp on PostgreSQL's epoch,
 so `1999-12-31 23:59:59.5::timestamp(0)` is `23:59:59`). `WHERE tm::time(0) =
@@ -489,6 +500,48 @@ Where it differs from PostgreSQL:
 - A domain's `NOT NULL` reports the column's 23502 message, not `domain d
   does not allow null values`.
 - Domain statements are refused over the native protocol.
+
+### Cursors
+
+`DECLARE name [BINARY] [INSENSITIVE | ASENSITIVE] [[NO] SCROLL] CURSOR
+[{WITH | WITHOUT} HOLD] FOR query`, `FETCH` and `MOVE` with every direction
+PostgreSQL has, `CLOSE name` and `CLOSE ALL`, over the simple and the extended
+protocol and over the native one. `pg_cursors` lists the session's cursors.
+`FETCH` can be described before it runs, and takes text or binary results.
+
+A cursor without `HOLD` needs a transaction block (`25P01`) and ends with it.
+One made `WITH HOLD` lasts until `CLOSE`, `DISCARD ALL` or the end of the
+session, if its block commits. `ROLLBACK TO` closes the cursors made after the
+savepoint.
+
+What differs from PostgreSQL:
+
+- **The query runs whole at the `DECLARE`**, and its rows are kept. So the
+  `DECLARE` takes the time the query takes and `statement_timeout` counts it, an
+  error in a late row is the `DECLARE`'s, not a `FETCH`'s, and `FOR UPDATE`
+  locks every row at once. The first row does not come sooner than without a
+  cursor, but the client reads the result in parts.
+- **Memory.** A cursor holds up to 1 MB of rows in memory, and the cursors of a
+  session 8 MB. The rest goes to a temporary file in the database's directory
+  (`RDB_SPILL_DIR` names another), which may take half of the free disk space
+  (`RDB_COLUMNAR_TEMP_BYTES` sets the limit; past it the `DECLARE` fails with
+  `53400`). A plain read of one table goes there while it is scanned. A query
+  that is gathered whole before it is sent (see "Large results are sent while
+  they are read") is gathered whole here too, and is held to
+  `statement_memory`. Over the native protocol, and for an `Execute` with a row
+  limit, one `FETCH` is built whole: fetch in parts.
+- **A cursor can go backwards unless it is declared `NO SCROLL`** or its query
+  locks rows. PostgreSQL also refuses it (`55000`) for some plans when `SCROLL`
+  is not given.
+- **`UPDATE` and `DELETE … WHERE CURRENT OF`** are refused (`0A000`): select the
+  row's key and use it. `EXPLAIN DECLARE` is not supported.
+
+A `rastcp/2` native connection refuses a `WITH HOLD` cursor left open for a
+later request, as it refuses a `PREPARE`.
+
+`pg_dump --inserts`, `--column-inserts` and `--rows-per-insert` read through a
+cursor. `pg_dump -j` (a parallel dump) is not supported: its workers share one
+snapshot by `pg_export_snapshot()`, which is missing. Dump with one job.
 
 ### Subqueries reading outer columns
 

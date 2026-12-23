@@ -2195,6 +2195,12 @@ pub fn encode_element(element: &crate::core::db_type::DbType, text: &str) -> Opt
 /// Arrays were ordered by their stored bytes, which put the element count
 /// first: `'{z}'` sorted before `'{a,b}'`, and `{10}` after `{9}` as text.
 pub fn array_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    array_order_as(a, b, None)
+}
+
+/// [`array_order`], both arrays' elements read as `element` when one is
+/// given: arrays of several element types have one order only by one type.
+pub fn array_order_as(a: &[u8], b: &[u8], element: Option<&crate::core::db_type::DbType>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (Some((oid_a, ea)), Some((oid_b, eb))) = (decode_array(a), decode_array(b)) else {
         return match (decode_array(a).is_some(), decode_array(b).is_some()) {
@@ -2203,7 +2209,7 @@ pub fn array_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
             _ => a.cmp(b),
         };
     };
-    let typed = element_type_of_oid(oid_a).or_else(|| element_type_of_oid(oid_b));
+    let typed = element.cloned().or_else(|| element_type_of_oid(oid_a)).or_else(|| element_type_of_oid(oid_b));
     for (x, y) in ea.iter().zip(eb.iter()) {
         let order = match (x, y) {
             (None, None) => Ordering::Equal,
@@ -2362,10 +2368,11 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
                         _ => {}
                     }
                 }
-                // Quote when the value could otherwise be misread as syntax.
+                // Quote when the value could otherwise be misread as syntax:
+                // any white space `array_out` quotes, not the space alone.
                 let needs_quotes = value.is_empty()
                     || value.eq_ignore_ascii_case("NULL")
-                    || value.contains([',', '{', '}', '"', '\\', ' ']);
+                    || value.contains([',', '{', '}', '"', '\\', ' ', '\t', '\n', '\r', '\x0b', '\x0c']);
                 if needs_quotes {
                     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
                 } else {
@@ -2841,6 +2848,11 @@ pub fn coerce_literal(
                 .trim()
                 .parse::<i128>()
                 .ok()
+                // PostgreSQL 16's other spellings: `'0x10'`, `'1_000'`.
+                .or_else(|| {
+                    let integer = !matches!(to, DbType::F32 | DbType::F64 | DbType::DATETIME | DbType::BOOL);
+                    integer.then(|| crate::core::rql::expr::pg_integer_text(text)).flatten()
+                })
                 .and_then(|v| encode_integer(v, to))
                 .or_else(|| match to {
                     DbType::F32 => parse_float4(text).map(|v| v.to_le_bytes().to_vec()),

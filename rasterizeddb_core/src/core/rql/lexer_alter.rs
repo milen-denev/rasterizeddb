@@ -654,6 +654,7 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             }
             let text_typmod = match crate::core::rql::type_modifier::parse_text_typmod(&declared)
                 .or_else(|| crate::core::rql::type_modifier::parse_time_precision(&declared))
+                .or_else(|| crate::core::rql::type_modifier::parse_bit_typmod(&declared))
                 .or_else(|| crate::core::rql::type_modifier::parse_array_element(&declared).map(Ok))
             {
                 Some(Ok(t)) if !json => Some(t),
@@ -1026,7 +1027,8 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         "INTERVAL" => DbType::INTERVAL,
         "MACADDR" => DbType::MACADDR,
         "MACADDR8" => DbType::MACADDR8,
-        "BIT" => DbType::BIT,
+        // Quoted, as `format_type` writes a `bit` with no length.
+        "BIT" | "\"BIT\"" => DbType::BIT,
         "VARBIT" => DbType::VARBIT,
         "POINT" => DbType::POINT,
         "LINE" => DbType::LINE,

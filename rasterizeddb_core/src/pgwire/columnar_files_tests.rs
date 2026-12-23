@@ -1,7 +1,7 @@
 //! `.crdb` files beside what else keeps or carries rows: a dump, a change
 //! stream, another node, and `COPY` with the statements' own options.
 
-use super::columnar_settle_tests::{failed, one, tag};
+use super::columnar_settle_tests::{one, tag};
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
 use super::*;
@@ -254,7 +254,7 @@ async fn a_load_beside_a_change_stream_goes_into_row_groups() {
     let told = changes(&db, &mut s, "loads", "by_file").await;
     assert_eq!(told.iter().filter(|d| d.contains(": DELETE: ")).count(), 690);
     assert_eq!(told.len(), 690);
-    pg_rows(&db, &mut s, "SELECT pg_drop_replication_slot('loads')").await;
+    super::feature_round_tests::ok(&db, &mut s, "SELECT pg_drop_replication_slot('loads')").await;
 }
 
 /// On a node that replicates by statements a file went row by row through a

@@ -57,13 +57,21 @@ fn wide_word(v: i128) -> i64 {
     (v as i64) ^ (((v >> 64) as i64) ^ ((v as i64) >> 63)).wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
+/// The bits a double is told apart by: one zero, and one NaN, whose sign is
+/// the processor's (`'Infinity' - 'Infinity'` has the other one).
 #[inline(always)]
 fn float_bits(v: f64) -> u64 {
-    if v == 0.0 { 0 } else { v.to_bits() }
+    if v == 0.0 {
+        0
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
 }
 
 /// A word for every row's key. Equal keys (NULLs equal, blank padding and
-/// the sign of zero aside) have equal words. With `dicts`, a dictionary's
+/// the signs of zero and NaN aside) have equal words. With `dicts`, a dictionary's
 /// strings are hashed once for as long as batches share it.
 pub fn hash_rows<C: AsRef<Col>>(cols: &[C], rows: usize, mut dicts: Option<&mut DictWords>) -> Vec<u64> {
     let mut out = vec![0u64; rows];
@@ -851,6 +859,18 @@ mod tests {
         assert_eq!(*matched.borrow(), want);
         // (Of the first lots only: not five thousand times five thousand.)
         assert!(pairs < 10 * left.rows, "{pairs} pairs");
+    }
+
+    /// Every NaN is one key, and both zeros are one.
+    #[test]
+    fn a_nan_is_one_key_whatever_its_bits() {
+        let v = vec![f64::NAN, -f64::NAN, f64::from_bits(f64::NAN.to_bits() | 1), 0.0, -0.0, 1.0];
+        let col = Col { ty: Ty::F64, db: crate::core::db_type::DbType::F64, data: Data::F64(v), nulls: None };
+        let h = hash_rows(&[&col], 6, None);
+        assert!(h[0] == h[1] && h[1] == h[2] && h[3] == h[4] && h[0] != h[3] && h[3] != h[5]);
+        let mut ok = vec![true; 6];
+        same(&col, &[1, 2, 0, 4, 3, 0], &col, None, &mut ok);
+        assert_eq!(ok, [true, true, true, true, true, false]);
     }
 
     /// A column that says of every row that it is no NULL has none.

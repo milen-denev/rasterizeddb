@@ -88,7 +88,7 @@ impl CheckConstraint {
         let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
             .map_err(|e| format!("invalid UTF-8 in check-constraint record: {}", e))?;
         Ok(CheckConstraint {
-            name: read(0, 129)?,
+            name: super::user_types::type_check_name(read(0, 129)?, &expression),
             expression,
             written,
             is_deleted: raw[129 + 513] != 0,
@@ -917,8 +917,41 @@ pub fn bare_regex_calls(text: &str) -> String {
     out
 }
 
+/// Where the `CASE` that the `END` ending at `at` closes starts.
+fn case_before(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let mut open = Vec::new();
+    let mut i = 0;
+    while i < at {
+        if matches!(bytes[i], b'\'' | b'"') {
+            i = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]);
+            continue;
+        }
+        if !part(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < at && part(bytes[i]) {
+            i += 1;
+        }
+        let word = &bytes[start..i];
+        if word.eq_ignore_ascii_case(b"CASE") {
+            open.push(start);
+        } else if word.eq_ignore_ascii_case(b"END") {
+            let case = open.pop();
+            if i == at {
+                return case;
+            }
+        }
+    }
+    None
+}
+
 /// Where the operand ending just before `at` starts: a name, a string
-/// literal, a parenthesised group or a call, with any `::type` cast.
+/// literal, a parenthesised group or a call, with any `::type` cast, an
+/// array's element (`tags[1]`) or a `CASE … END`.
 fn operand_before(text: &str, at: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut i = at;
@@ -928,8 +961,26 @@ fn operand_before(text: &str, at: usize) -> Option<usize> {
     if i == 0 {
         return None;
     }
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"';
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"' || b >= 0x80;
     match bytes[i - 1] {
+        // An element: the operand is the array and its subscript.
+        b']' => {
+            let mut depth = 0i32;
+            while i > 0 {
+                i -= 1;
+                match bytes[i] {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return operand_before(text, i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
         b')' => {
             // Back to the matching parenthesis, then a call's name.
             let mut depth = 0i32;
@@ -948,6 +999,10 @@ fn operand_before(text: &str, at: usize) -> Option<usize> {
             }
             while i > 0 && word(bytes[i - 1]) {
                 i -= 1;
+            }
+            // A type's length: the operand is what is cast.
+            if text[..i].ends_with("::") {
+                return operand_before(text, i - 2);
             }
             Some(with_concat_before(text, i))
         }
@@ -970,9 +1025,17 @@ fn operand_before(text: &str, at: usize) -> Option<usize> {
             }
             start.map(|s| with_concat_before(text, s))
         }
+        // `CASE … END ~ 'a'`: the whole block, not its last word.
+        b'D' | b'd' if i >= 3 && bytes[i - 3..i].eq_ignore_ascii_case(b"END") && (i == 3 || !word(bytes[i - 4])) => {
+            case_before(text, i).map(|start| with_concat_before(text, start))
+        }
         b if word(b) => {
             while i > 0 && (word(bytes[i - 1]) || bytes[i - 1] == b':') {
                 i -= 1;
+            }
+            // `tags[1]::text`, `(CASE … END)::text`: what is cast is no name.
+            if text[i..].starts_with("::") {
+                return operand_before(text, i);
             }
             Some(with_concat_before(text, i))
         }
@@ -997,7 +1060,7 @@ fn operand_after(text: &str, at: usize) -> Option<usize> {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"';
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"' || b >= 0x80;
     match bytes.get(i)? {
         b'\'' => i = crate::core::sql_scan::quoted_end(bytes, i, b'\''),
         b'(' => i = crate::core::sql_scan::matching_close(text, i)? + 1,
@@ -1290,6 +1353,32 @@ mod tests {
             is_deleted: false,
         };
         assert_eq!(CheckConstraint::from_vec(&entry.into_vec()).unwrap(), entry);
+    }
+
+    /// Partitions made through 1.2.9 kept the check of an enum or domain
+    /// column under a name of their own, and were read as plain text.
+    #[test]
+    fn a_type_check_stored_under_a_partitions_name_is_read_under_its_own() {
+        let read = |name: &str, expression: &str| {
+            let entry = CheckConstraint {
+                name: name.to_string(),
+                expression: expression.to_string(),
+                written: None,
+                is_deleted: false,
+            };
+            CheckConstraint::from_vec(&entry.into_vec()).unwrap().name
+        };
+        assert_eq!(read("ep1___enum_md__m", "\"m\" IN ('sad', 'ok')"), "__enum_md__m");
+        assert_eq!(read("ep1___domain_posi__p__posi_check", "\"p\" > 0"), "__domain_posi__p__posi_check");
+        assert_eq!(read("ep1___domain_posi__p", "TRUE"), "__domain_posi__p");
+        // The column renamed since.
+        assert_eq!(read("__enum_md__m", "\"mood\" IN ('sad', 'ok')"), "__enum_md__mood");
+        assert_eq!(read("ep1___enum_md__m", "\"mood\" IN ('sad', 'ok')"), "__enum_md__mood");
+        assert_eq!(read("__enum_md__Mm", "Mm IN ('sad')"), "__enum_md__Mm");
+        // A client's own names.
+        assert_eq!(read("a___domain_b_check", "domain_b > 0"), "a___domain_b_check");
+        assert_eq!(read("a___enum_b_check", "enum_b > 0"), "a___enum_b_check");
+        assert_eq!(read("é___enum_md__m", "\"m\" IN ('é')"), "__enum_md__m");
     }
 
     #[test]

@@ -3150,12 +3150,17 @@ impl Built {
 
     /// [`Built::probe`] for a side that matches few rows, in one batch.
     fn probe_whole(&self, left: Batch, kind: JoinKind, lkeys: &[BE], emit: &[(usize, crate::core::db_type::DbType)]) -> Result<Batch, String> {
+        // Of no row it has the columns still: what is above reads them.
+        let width = left.cols.len();
+        let col = |i: usize| if i < width { left.cols.get(i) } else { self.right.cols.get(i - width) };
+        let shape: Vec<(Ty, crate::core::db_type::DbType)> =
+            emit.iter().filter_map(|(i, db)| col(*i).map(|c| (c.ty, db.clone()))).collect();
         let mut out = Vec::new();
         self.probe(left, kind, lkeys, None, emit, &mut |b| {
             out.push(b);
             Ok(())
         })?;
-        Ok(Batch::concat(out, &[]))
+        Ok(Batch::concat(out, &shape))
     }
 }
 

@@ -176,7 +176,9 @@ pub const VARCHAR_MARKER: &str = "\u{1}varchar:";
 
 /// The prefix of a record saying a `timestamp(p)`, `timestamptz(p)`,
 /// `time(p)`, `timetz(p)` or `interval(p)` column rounds what it is given to
-/// `p` fractional digits, stored as `p + 1` as the lengths are.
+/// `p` fractional digits, stored as `p + 1` as the lengths are. A `bit(n)` or
+/// `bit varying(n)` column's length is one too ([`BIT_LENGTH`]): a binary that
+/// predates it rounds no bit string, and keeps the column without a length.
 pub const PRECISION_MARKER: &str = "\u{1}precision:";
 
 /// The prefix of a record giving an array column its element type
@@ -315,6 +317,10 @@ pub fn parse_array_element(declared: &str) -> Option<TextTypmod> {
             Some(Ok(TextTypmod::Bpchar(n))) if n > 0 => Some(ElementModifier::Bpchar(n)),
             _ => None,
         },
+        DbType::BIT | DbType::VARBIT => match parse_bit_typmod(base) {
+            Some(Ok(TextTypmod::Bits(n))) => Some(ElementModifier::Bits(n)),
+            _ => None,
+        },
         _ => match parse_time_precision(base) {
             Some(Ok(TextTypmod::Precision(p))) => Some(ElementModifier::Precision(p)),
             _ => None,
@@ -336,6 +342,9 @@ pub fn parse_array_element(declared: &str) -> Option<TextTypmod> {
 /// recorded without it, the array took any value and said nothing.
 pub fn array_element_refusal(declared: &str) -> Option<String> {
     let upper = declared.trim().to_ascii_uppercase();
+    if let Some(Err(reason)) = parse_bit_typmod(array_base(&upper)?) {
+        return Some(reason);
+    }
     match parse_numeric_modifier(array_base(&upper)?)? {
         Err(reason) => Some(reason),
         Ok((_, scale)) if scale > SCALED_SLOT_PRECISION => {
@@ -361,6 +370,8 @@ pub enum ElementModifier {
     /// compare unequal to its own unpadded spelling.
     Bpchar(u32),
     Precision(u32),
+    /// `bit(n)[]` and `bit varying(n)[]`, told apart by the element type.
+    Bits(u32),
 }
 
 /// [`TextTypmod::Element`]'s value: the element type's code in the low
@@ -388,6 +399,7 @@ pub fn element_typmod(code: u8, modifier: Option<ElementModifier>) -> Option<Tex
         Some(ElementModifier::Varchar(n)) => (2, n),
         Some(ElementModifier::Bpchar(n)) => (3, n),
         Some(ElementModifier::Precision(p)) => (4, p),
+        Some(ElementModifier::Bits(n)) => (5, n),
     };
     if value > ELEMENT_VALUE_MAX {
         return None;
@@ -416,6 +428,7 @@ pub fn element_modifier(raw: u32) -> Option<ElementModifier> {
         2 => Some(ElementModifier::Varchar(value)),
         3 => Some(ElementModifier::Bpchar(value)),
         4 => Some(ElementModifier::Precision(value)),
+        5 => Some(ElementModifier::Bits(value)),
         _ => None,
     }
 }
@@ -457,6 +470,16 @@ pub fn hold_element(
             Some(rounded) => crate::pgwire::format_column_text_scaled(element.clone(), &rounded, None).unwrap_or(canonical),
             None => canonical,
         }),
+        ElementModifier::Bits(n) => {
+            let fixed = *element == crate::core::db_type::DbType::BIT;
+            if !explicit {
+                crate::core::pg_types::check_bit_length(encoded, n, fixed)?;
+                return Ok(canonical);
+            }
+            Ok(crate::core::pg_types::resize_bits(encoded, n, fixed)
+                .and_then(|b| crate::core::pg_types::format_bit_string(&b))
+                .unwrap_or(canonical))
+        }
     }
 }
 
@@ -536,7 +559,19 @@ pub enum TextTypmod {
     /// none is the untyped array every array once was: text elements, as
     /// written.
     Element(u32),
+    /// The length of `bit(n)` or `bit varying(n)`, told apart by the
+    /// column's type. A column with none takes a bit string of any length: a
+    /// bare `bit varying`, a bare `bit`, and every bit column declared before
+    /// lengths were kept.
+    Bits(u32),
 }
+
+/// Marks a [`TextTypmod::Bits`] length where a [`TextTypmod::Precision`] is
+/// packed and recorded, above every precision and every length.
+const BIT_LENGTH: u32 = 1 << 29;
+
+/// The longest `bit(n)` / `bit varying(n)` PostgreSQL accepts.
+pub const MAX_BIT_LENGTH: u32 = 83_886_080;
 
 /// A [`TextTypmod`] in four bytes, as a `SchemaField` carries it: the kind in
 /// the top two bits, the length plus one below. An enum of three `u32`
@@ -553,6 +588,7 @@ impl PackedTypmod {
             TextTypmod::Varchar(n) => (1, n),
             TextTypmod::Precision(p) => (2, p),
             TextTypmod::Element(b) => (3, b),
+            TextTypmod::Bits(n) => (2, n | BIT_LENGTH),
         };
         // Lengths are at most `MAX_TEXT_LENGTH`, far below the 30 bits.
         let value = n.checked_add(1).filter(|v| *v <= Self::VALUE)?;
@@ -565,10 +601,15 @@ impl PackedTypmod {
         match raw >> 30 {
             0 => TextTypmod::Bpchar(n),
             1 => TextTypmod::Varchar(n),
-            2 => TextTypmod::Precision(n),
+            2 => precision_or_bits(n),
             _ => TextTypmod::Element(n),
         }
     }
+}
+
+/// What a packed or recorded [`TextTypmod::Precision`] value is.
+fn precision_or_bits(n: u32) -> TextTypmod {
+    if n & BIT_LENGTH != 0 { TextTypmod::Bits(n & !BIT_LENGTH) } else { TextTypmod::Precision(n) }
 }
 
 impl TextTypmod {
@@ -580,11 +621,14 @@ impl TextTypmod {
             TextTypmod::Varchar(0) => "character varying".to_string(),
             TextTypmod::Varchar(n) => format!("character varying({n})"),
             TextTypmod::Precision(p) => format!("precision({p})"),
+            TextTypmod::Bits(n) => format!("bit({n})"),
             TextTypmod::Element(b) => match element_modifier(*b) {
                 Some(ElementModifier::Numeric { precision, scale }) => format!("numeric({precision},{scale})[]"),
                 Some(ElementModifier::Varchar(n)) => format!("character varying({n})[]"),
                 Some(ElementModifier::Bpchar(n)) => format!("character({n})[]"),
-                Some(ElementModifier::Precision(p)) => format!("{}({p})[]", element_type_name(*b)),
+                Some(ElementModifier::Precision(p) | ElementModifier::Bits(p)) => {
+                    format!("{}({p})[]", element_type_name(*b))
+                }
                 None => format!("{}[]", element_type_name(*b)),
             },
         }
@@ -593,13 +637,21 @@ impl TextTypmod {
     /// The declared length, when there is one.
     pub fn length(&self) -> Option<u32> {
         match self {
-            TextTypmod::Bpchar(0) | TextTypmod::Varchar(0) | TextTypmod::Precision(_) | TextTypmod::Element(_) => None,
+            TextTypmod::Bpchar(0)
+            | TextTypmod::Varchar(0)
+            | TextTypmod::Precision(_)
+            | TextTypmod::Element(_)
+            | TextTypmod::Bits(_) => None,
             TextTypmod::Bpchar(n) | TextTypmod::Varchar(n) => Some(*n),
         }
     }
 
-    /// `atttypmod` as the wire carries it: the length plus four, or -1.
+    /// `atttypmod` as the wire carries it: the length plus four (a bit
+    /// string's as it is), or -1.
     pub fn wire_typmod(&self) -> i32 {
+        if let TextTypmod::Bits(n) = self {
+            return *n as i32;
+        }
         self.length().map_or(-1, |n| n.saturating_add(4).min(i32::MAX as u32) as i32)
     }
 
@@ -616,7 +668,7 @@ impl TextTypmod {
                 }
                 Ok(stripped)
             }
-            TextTypmod::Varchar(0) | TextTypmod::Precision(_) | TextTypmod::Element(_) => Ok(text),
+            TextTypmod::Varchar(0) | TextTypmod::Precision(_) | TextTypmod::Element(_) | TextTypmod::Bits(_) => Ok(text),
             TextTypmod::Varchar(n) => match char_boundary(text, n) {
                 None => Ok(text),
                 Some(at) if text[at..].bytes().all(|b| b == b' ') => Ok(&text[..at]),
@@ -635,7 +687,7 @@ impl TextTypmod {
         };
         match self {
             TextTypmod::Bpchar(_) => cut.trim_end_matches(' '),
-            TextTypmod::Varchar(_) | TextTypmod::Precision(_) | TextTypmod::Element(_) => cut,
+            TextTypmod::Varchar(_) | TextTypmod::Precision(_) | TextTypmod::Element(_) | TextTypmod::Bits(_) => cut,
         }
     }
 
@@ -659,6 +711,7 @@ impl TextTypmod {
             TextTypmod::Precision(p) => (PRECISION_MARKER, p + 1),
             // Plus one too: no type's code is relied on to be non-zero.
             TextTypmod::Element(b) => (ELEMENT_MARKER, b + 1),
+            TextTypmod::Bits(n) => (PRECISION_MARKER, (n | BIT_LENGTH) + 1),
         };
         TypeModifier {
             column: format!("{prefix}{column}"),
@@ -716,6 +769,14 @@ pub fn assign_bytes(field: &crate::core::row::schema::SchemaField, bytes: &[u8])
         // to it, as PostgreSQL's assignment does.
         let rounded = round_time_bytes(&field.db_type, bytes, p);
         return Ok(rounded.filter(|r| r.as_slice() != bytes));
+    }
+    if let TextTypmod::Bits(n) = typmod {
+        // (No bytes are a NULL's; an empty bit string has its count.)
+        use crate::core::db_type::DbType;
+        if matches!(field.db_type, DbType::BIT | DbType::VARBIT) {
+            crate::core::pg_types::check_bit_length(bytes, n, field.db_type == DbType::BIT)?;
+        }
+        return Ok(None);
     }
     if field.db_type != crate::core::db_type::DbType::STRING {
         return Ok(None);
@@ -926,6 +987,31 @@ pub fn parse_time_precision(declared: &str) -> Option<Result<TextTypmod, String>
     }
 }
 
+/// The length a declared type, as written, gives a bit string column:
+/// `bit(3)`, `bit varying(3)`, `varbit(3)`. `None` for any other type, and for
+/// one of these without a length: `bit varying` has none, and a bare `bit`,
+/// which PostgreSQL reads as `bit(1)`, is what every older dump of this server
+/// wrote for `bit(n)`, so it still takes any length.
+pub fn parse_bit_typmod(declared: &str) -> Option<Result<TextTypmod, String>> {
+    let text = declared.trim();
+    let open = text.find('(')?;
+    let mut words = text[..open].split_whitespace();
+    let first = words.next()?;
+    let name = match words.next() {
+        None if first.eq_ignore_ascii_case("bit") => "bit",
+        None if first.eq_ignore_ascii_case("varbit") => "varbit",
+        Some(w) if first.eq_ignore_ascii_case("bit") && w.eq_ignore_ascii_case("varying") && words.next().is_none() => "varbit",
+        _ => return None,
+    };
+    let digits = text[open + 1..].strip_suffix(')')?.trim();
+    Some(match digits.parse::<i64>() {
+        Ok(n) if n < 1 => Err(format!("length for type {name} must be at least 1")),
+        Ok(n) if n > i64::from(MAX_BIT_LENGTH) => Err(format!("length for type {name} cannot exceed {MAX_BIT_LENGTH}")),
+        Ok(n) => Ok(TextTypmod::Bits(n as u32)),
+        Err(_) => Err(format!("invalid type modifier '{digits}'")),
+    })
+}
+
 /// `text` blank-padded to `n` characters (PostgreSQL counts characters, not
 /// bytes).
 pub fn pad_to(text: &str, n: u32) -> std::borrow::Cow<'_, str> {
@@ -1005,7 +1091,7 @@ pub fn text_typmod_of(column: &str, modifiers: &[TypeModifier]) -> Option<TextTy
     }
     if let Some(m) = live_marker(PRECISION_MARKER, column, modifiers) {
         let stored = u32::from(m.precision) | (u32::from(m.scale) << 16);
-        return stored.checked_sub(1).map(TextTypmod::Precision);
+        return stored.checked_sub(1).map(precision_or_bits);
     }
     live_marker(VARCHAR_MARKER, column, modifiers)
         .and_then(marker_length)
@@ -1042,7 +1128,7 @@ pub fn text_typmod_records(column: &str, typmod: Option<TextTypmod>, modifiers: 
     let mut out = Vec::new();
     let bpchar_now = matches!(typmod, Some(TextTypmod::Bpchar(_)));
     let varchar_now = matches!(typmod, Some(TextTypmod::Varchar(_)));
-    let precision_now = matches!(typmod, Some(TextTypmod::Precision(_)));
+    let precision_now = matches!(typmod, Some(TextTypmod::Precision(_) | TextTypmod::Bits(_)));
     let element_now = matches!(typmod, Some(TextTypmod::Element(_)));
     if !element_now && live_marker(ELEMENT_MARKER, column, modifiers).is_some() {
         out.push(TypeModifier { column: format!("{ELEMENT_MARKER}{column}"), precision: 0, scale: 0, is_deleted: true });
@@ -1347,6 +1433,16 @@ mod tests {
         assert_eq!(read("character varying(3)"), Some(Ok(TextTypmod::Varchar(3))));
         assert_eq!(read("CHARACTER  VARYING ( 3 )"), Some(Ok(TextTypmod::Varchar(3))));
         assert_eq!(read("varchar"), Some(Ok(TextTypmod::Varchar(0))));
+        let bits = |t: &str| parse_bit_typmod(t).map(|r| r.map_err(|_| ()));
+        for t in ["bit(3)", "BIT (3)", "bit varying(3)", "BIT  VARYING ( 3 )", "varbit(3)"] {
+            assert_eq!(bits(t), Some(Ok(TextTypmod::Bits(3))), "{t}");
+        }
+        for t in ["bit", "\"bit\"", "varbit", "bit varying", "bit(3)[]", "bitter(3)", "varchar(3)"] {
+            assert_eq!(bits(t), None, "{t}");
+        }
+        for t in ["bit(0)", "varbit(83886081)", "bit(-1)", "bit(a)"] {
+            assert_eq!(bits(t), Some(Err(())), "{t}");
+        }
         assert_eq!(read("text"), None);
         assert_eq!(read("char(3)[]"), None);
         assert_eq!(read("char(0)"), Some(Err(())));
@@ -1358,7 +1454,17 @@ mod tests {
     /// read as no length (the column keeps text semantics).
     #[test]
     fn a_text_length_round_trips_through_its_marker() {
-        for t in [TextTypmod::Bpchar(1), TextTypmod::Bpchar(0), TextTypmod::Bpchar(70_000), TextTypmod::Varchar(255)] {
+        for t in [
+            TextTypmod::Bpchar(1),
+            TextTypmod::Bpchar(0),
+            TextTypmod::Bpchar(70_000),
+            TextTypmod::Varchar(255),
+            TextTypmod::Precision(6 | (13 << INTERVAL_FIELDS_SHIFT)),
+            TextTypmod::Precision(SQLSERVER_SMALLDATETIME),
+            TextTypmod::Bits(1),
+            TextTypmod::Bits(MAX_BIT_LENGTH),
+        ] {
+            assert_eq!(PackedTypmod::pack(t).map(PackedTypmod::unpack), Some(t));
             let record = TypeModifier::from_vec(&t.marker("naïve col").into_vec()).expect("decodes");
             assert_eq!(text_typmod_of("naïve col", &[record]), Some(t), "{t:?}");
         }

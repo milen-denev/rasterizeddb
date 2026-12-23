@@ -5813,8 +5813,17 @@ pub fn plan(
                 // correlated `EXISTS` whose subquery returned nothing, where the
                 // answer is "true for every row" or "false for every row". The
                 // scan evaluates constants, so it rides along with the first
-                // relation rather than needing a plan-level short circuit.
-                predicates[0].push(conjunct);
+                // relation rather than needing a plan-level short circuit —
+                // the first whose every joined row holds one of its own: with
+                // none read from the null-supplying side of a RIGHT join, the
+                // other side's rows came out padded (`f RIGHT JOIN g … WHERE
+                // false`). A FULL join has no such relation, and the term is
+                // tested on its joined rows.
+                let kinds: Vec<Option<JoinKind>> = joins.iter().map(|j| j.as_ref().map(|j| j.kind)).collect();
+                match (0..relations.len()).find(|rel| !may_be_unmatched(&kinds, *rel)) {
+                    Some(rel) => predicates[rel].push(conjunct),
+                    None => cross_relation.push(conjunct),
+                }
             }
             0 if crate::core::rql::replicated_values::calls_volatile(&conjunct)
                 || crate::core::rql::generated::moves_a_sequence(&conjunct) =>
@@ -6401,7 +6410,7 @@ pub fn plan(
                             if field.write_order as usize == *position {
                                 field.db_type = db_type.clone();
                                 field.size = db_type.get_size();
-                                field.without_time_zone = without_zone && !crate::core::session_zone::current().is_utc();
+                                field.without_time_zone = without_zone;
                             }
                         }
                         // An expression over the grouping keys, echoed as
@@ -6419,7 +6428,7 @@ pub fn plan(
                                 if field.write_order as usize == *position {
                                     field.db_type = db_type.clone();
                                     field.size = db_type.get_size();
-                                    field.without_time_zone = without_zone && !crate::core::session_zone::current().is_utc();
+                                    field.without_time_zone = without_zone;
                                 }
                             }
                         }
@@ -6540,7 +6549,7 @@ fn strip_keyword_prefix<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
 /// An expression's text with the spaces outside quotes dropped and the rest
 /// lowercased outside quotes: how a select item is matched to the grouping
 /// key it repeats (`COALESCE(n.name,'?')` is `coalesce(n.name, '?')`).
-fn key_spelling(text: &str) -> String {
+pub(crate) fn key_spelling(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut quote: Option<char> = None;
     for c in text.trim().chars() {
@@ -6615,7 +6624,7 @@ fn computed_argument_type(
         rewritten = replace_qualified(&rewritten, from, to);
     }
     let parsed = crate::core::rql::expr::parse(&rewritten, &schema)
-        .map_err(|e| format!("the HAVING aggregate argument '{}' could not be read over this join: {}", text.trim(), e))?;
+        .map_err(|e| format!("the aggregate argument '{}' could not be read over this join: {}", text.trim(), e))?;
     Ok(crate::core::rql::expr::static_type(&parsed))
 }
 
@@ -6631,6 +6640,9 @@ fn computed_synth_schema(inputs: &[crate::core::rql::aggregate::ComputedInput]) 
             if ty == DbType::DECIMAL {
                 field.scale = input.func.synthetic_scale(input.arg.as_ref());
             }
+            // `max(coalesce(f.ts, g.ts))::text` is a wall clock's.
+            field.without_time_zone = matches!(input.func, crate::core::rql::aggregate::AggFunc::Min | crate::core::rql::aggregate::AggFunc::Max)
+                && input.arg.as_ref().is_some_and(|f| f.without_time_zone);
             field
         })
         .collect()
@@ -6962,8 +6974,13 @@ fn build_post_join_filter(
             // `a.d <= b.ts`, a date against a timestamp: the tokenizer
             // compared the two columns' bytes as one type and kept the wrong
             // rows (or refused `b.ts >= a.d` by operand size).
-            || crate::core::tokenizer::predicate_rewrite::compares_date_with_timestamp_columns(&rewritten, &schema_sv);
-        if touches_optional || too_wide_for_tokenizer || needs_evaluator {
+            || crate::core::tokenizer::predicate_rewrite::compares_date_with_timestamp_columns(&rewritten, &schema_sv)
+            // `a.l = 9007199254740992.5 OR b.k = 1`: the tokenizer compares
+            // the integer column with the number as doubles.
+            || crate::core::tokenizer::predicate_rewrite::mentions_long_decimal(&rewritten);
+        // One of literals alone, over padded rows (`FULL JOIN … WHERE false`).
+        let constant = optional.iter().all(|o| *o) && is_constant_term(&rewritten);
+        if touches_optional || too_wide_for_tokenizer || needs_evaluator || constant {
             expr_terms.push(crate::core::rql::expr::parse_cond(&rewritten, &schema)?);
             continue;
         }
@@ -7241,7 +7258,12 @@ fn build_aggregate_stage(
             pos as u64,
             false,
         );
-        positioned.without_time_zone = field.without_time_zone && !crate::core::session_zone::current().is_utc();
+        // What its bytes are said to be: `min(f.ts)` of a `timestamp` was
+        // described as a `timestamptz` and shown with `+00`, and
+        // `json_agg(f.doc)` of a `json` quoted the document.
+        positioned.without_time_zone = field.without_time_zone;
+        positioned.json_text = field.json_text;
+        positioned.cidr = field.cidr;
         // The projected bytes are the column's own, at its declared scale. The
         // fold's `SUM`/`AVG`, `HAVING`'s literal coercion and the rendered
         // scale all read it from here; dropping it compared a `NUMERIC(10,2)`
@@ -7251,21 +7273,27 @@ fn build_aggregate_stage(
     }
 
     /// An `ORDER BY` key inside an aggregate over the join: a column of one
-    /// of its relations, projected as an aggregate's argument is, and read
-    /// from the joined row by position. A computed key is refused (its type
-    /// is only known once the fetch lists are settled).
+    /// of its relations, or an expression over them, projected as an
+    /// aggregate's argument is, and read from the joined row by position. An
+    /// expression is typed here, as HAVING's arguments are
+    /// (`computed_argument_type`).
     fn join_order_key(
         text: &str,
         resolve: &dyn Fn(&str) -> Result<(usize, SchemaField), String>,
         items: &mut Vec<JoinSelectItem>,
+        expr_arguments: &mut Vec<String>,
     ) -> Result<(crate::core::rql::expr::Expr, Vec<SchemaField>), String> {
-        let (rel, field) = resolve(text.trim()).map_err(|_| {
-            format!(
-                "ORDER BY {} inside an aggregate over a join is not supported yet; order by a column",
-                text.trim()
-            )
-        })?;
-        let f = positional(rel, field, items);
+        let f = match resolve(text.trim()) {
+            Ok((rel, field)) => positional(rel, field, items),
+            Err(e) if is_column_reference(text) => return Err(e),
+            Err(_) => {
+                let ty = computed_argument_type(text, resolve)?;
+                let mut field = project_computed_argument(text, items, expr_arguments);
+                field.size = ty.get_size();
+                field.db_type = ty;
+                field
+            }
+        };
         Ok((crate::core::rql::expr::Expr::Column(f.clone()), vec![f]))
     }
 
@@ -7565,7 +7593,7 @@ fn build_aggregate_stage(
                 };
                 let (arg_text, second, order) = crate::core::rql::aggregate::split_call_arguments(inner)?;
                 let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
-                    join_order_key(key, resolve, items)
+                    join_order_key(key, resolve, items, expr_arguments)
                 })?;
 
                 let arg = if arg_text == "*" {
@@ -7603,10 +7631,8 @@ fn build_aggregate_stage(
                 if ty == DbType::DECIMAL {
                     synth.scale = func.synthetic_scale(arg.as_ref());
                 }
-                // `max(b.p)::text` is a wall clock's, which another zone than
-                // UTC tells from an instant's.
+                // `max(b.p)::text` is a wall clock's, with no offset.
                 synth.without_time_zone = matches!(func, AggFunc::Min | AggFunc::Max)
-                    && !crate::core::session_zone::current().is_utc()
                     && arg.as_ref().is_some_and(|f| f.without_time_zone);
                 synth_schema.push(synth);
                 inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr: None, filter, call: extras, distinct });
@@ -7655,7 +7681,7 @@ fn build_aggregate_stage(
                 return Err(format!("{}(DISTINCT *) is not valid", func_name.to_uppercase()));
             }
             let call = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
-                join_order_key(key, resolve, items)
+                join_order_key(key, resolve, items, expr_arguments)
             })?;
 
             let arg = if arg_text == "*" {
@@ -7797,7 +7823,7 @@ fn build_aggregate_stage(
                     let mut field = project_computed_argument(arg_text, items, expr_arguments);
                     field.size = ty.get_size();
                     field.db_type = ty;
-                    func.check_argument(Some(&field))?;
+                    func.check_argument_as_written(Some(&field), arg_text)?;
                     Some(field)
                 };
                 let filter = match &filter_text {
@@ -7833,18 +7859,73 @@ fn build_aggregate_stage(
     };
 
     // Ordering is by output label: a group has no relation to sort within.
+    // Two items may share one (`f.k, g.k`; `max(f.a), max(g.a)`), so the
+    // item a term means is found by what it reads, its label last: `ORDER BY
+    // g.k` sorted by `f.k`, and a LIMIT then kept the wrong rows.
+    let entries: Vec<String> = if order_by.is_empty() {
+        Vec::new()
+    } else {
+        split_top_level(select_list)
+            .iter()
+            .map(|entry| split_expr_alias(entry.trim()).0.trim().to_string())
+            .filter(|entry| !entry.is_empty())
+            .collect()
+    };
+    let item_read = |token: &str| -> Option<usize> {
+        // (One entry makes one item, in order.)
+        if entries.len() != fold_items.len() {
+            return None;
+        }
+        let token = token.trim();
+        if is_column_reference(token) {
+            // A bare name is an output column before it is an input one.
+            let bare = crate::core::rql::lexer_query::column_name(token);
+            if split_qualified(token).0.is_none()
+                && let Some(at) = fold_items.iter().position(|i| i.label().eq_ignore_ascii_case(bare))
+            {
+                return Some(at);
+            }
+            let (rel, field) = resolve(token).ok()?;
+            return entries.iter().position(|entry| {
+                is_column_reference(entry)
+                    && resolve(entry).is_ok_and(|(r, f)| r == rel && f.write_order == field.write_order)
+            });
+        }
+        let spelled = key_spelling(token);
+        if let Some(at) = entries.iter().position(|entry| key_spelling(entry) == spelled) {
+            return Some(at);
+        }
+        // (A call by the column it reads: `resolve_order_label`.)
+        None
+    };
     let mut fold_order = Vec::with_capacity(order_by.len());
+    let position_of = |argument: &str| -> Option<u64> {
+        let (rel, field) = resolve(argument).ok()?;
+        let at = items.iter().position(|i| i.reads_column() && i.rel == rel && i.field.write_order == field.write_order);
+        // A column the rows do not have is no item's: `sum(b.v)` is not the
+        // `sum(a.v)` of the same name.
+        Some(at.map_or(u64::MAX, |at| at as u64))
+    };
     for term in order_by {
         // `ORDER BY 1`: the first output column, as PostgreSQL reads a
         // position. It was refused over a grouped join.
         let position = term.token.trim().parse::<usize>().ok();
         let label = match position {
-            Some(n) => fold_items
-                .get(n.wrapping_sub(1))
-                .map(|item| item.label().to_string())
+            Some(n) => n
+                .checked_sub(1)
+                .filter(|at| *at < fold_items.len())
+                .map(|at| crate::core::rql::aggregate::output_key(at, &fold_items))
                 .ok_or_else(|| format!("ORDER BY position {} is not in the select list, which has {} item(s)", n, fold_items.len()))?,
-            None => crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items)
-                .ok_or_else(|| format!("ORDER BY term '{}' is not in the SELECT list", term.token))?,
+            None => match item_read(&term.token)
+                .map(|at| crate::core::rql::aggregate::output_key(at, &fold_items))
+                .or_else(|| crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items, &position_of))
+                .or_else(|| crate::core::rql::aggregate::resolve_order_text(&term.token, select_list, &fold_items))
+            {
+                Some(label) => label,
+                // No GROUP BY: one row, which no aggregate reorders.
+                None if group_by.is_empty() && crate::core::rql::distinct_on::calls_an_aggregate(&term.token) => continue,
+                None => return Err(format!("ORDER BY term '{}' is not in the SELECT list", term.token)),
+            },
         };
         fold_order.push((label, term.descending, term.nulls_first));
     }

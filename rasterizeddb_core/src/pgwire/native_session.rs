@@ -551,11 +551,15 @@ async fn roll_back(database: &Arc<Database>, state: &mut SessionState) -> bool {
 }
 
 /// `SET`, `RESET`, `DISCARD`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `LISTEN`,
-/// `UNLISTEN`, `NOTIFY`, `COPY`, `EXPLAIN`: statements of a session, which the
+/// `UNLISTEN`, `NOTIFY`, `COPY`, `EXPLAIN` and the cursor statements
+/// (`DECLARE`, `FETCH`, `MOVE`, `CLOSE`): statements of a session, which the
 /// engine has none of. `SET CONFIG` and the like are the engine's own.
 fn is_session_statement(stmt: &str) -> bool {
     let first = stmt.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
-    ["set", "reset", "discard", "prepare", "execute", "deallocate", "listen", "unlisten", "notify", "copy", "explain"]
+    [
+        "set", "reset", "discard", "prepare", "execute", "deallocate", "listen", "unlisten", "notify", "copy", "explain",
+        "declare", "fetch", "move", "close",
+    ]
         .iter()
         .any(|w| first.eq_ignore_ascii_case(w))
         && crate::core::rql::lexer_s1::recognize_query_purpose(stmt).is_none()
@@ -1334,6 +1338,7 @@ impl NativeSession {
         let set = |(key, value): (&String, &String)| !(self.multiplexed && value.is_empty() && key.contains('.'));
         let kept = state.settings.iter().any(set)
             || !state.sql_prepared.is_empty()
+            || !state.cursors.is_empty()
             || state.advisory.holds_session_lock()
             || state.shape_change != shape_change.unwrap_or_default()
             || state.idle_session_timeout != state.limits.idle_session_timeout
@@ -1344,6 +1349,10 @@ impl NativeSession {
     /// After a request: the state is let go unless a block is open in it or
     /// something of it lasts, and the mode says which.
     fn settle(&self, slot: &mut Option<SessionState>) {
+        // The cursors of a block that has ended go with it.
+        if let Some(state) = slot.as_mut().filter(|s| !s.cursors.is_empty()) {
+            state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
+        }
         let Some(state) = slot.as_ref() else {
             return;
         };
@@ -2166,7 +2175,7 @@ fn translate(stmt: &str, out: &[u8], engine: Option<Vec<u8>>) -> Vec<u8> {
                 .next()
                 .filter(|_| {
                     [
-                        "INSERT ", "UPDATE ", "DELETE ", "SELECT ", "MERGE ", "COPY ",
+                        "INSERT ", "UPDATE ", "DELETE ", "SELECT ", "MERGE ", "COPY ", "MOVE ",
                     ]
                     .iter()
                     .any(|verb| tag.starts_with(verb))

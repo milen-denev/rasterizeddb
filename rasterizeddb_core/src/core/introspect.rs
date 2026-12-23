@@ -5017,6 +5017,7 @@ pub(crate) fn declared_type(
             DbType::TIMESTAMP | DbType::DATETIME | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL,
             Some(TextTypmod::Precision(p)),
         ) => format!("{}({})", sql_type_name(&base), p & crate::core::rql::type_modifier::PRECISION_DIGITS),
+        (DbType::BIT | DbType::VARBIT, Some(TextTypmod::Bits(n))) => format!("{}({n})", sql_type_name(&base)),
         _ => sql_type_name(&base).to_string(),
     }
 }

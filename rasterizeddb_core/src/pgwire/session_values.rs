@@ -39,6 +39,8 @@ pub(crate) struct Session<'a> {
     /// A run-time parameter's value as `SHOW` reports it (`key` lowercase),
     /// `None` for one this server does not have.
     pub setting: &'a dyn Fn(&str) -> Option<String>,
+    /// The session's cursors, asked for only by a statement on `pg_cursors`.
+    pub cursors: &'a dyn Fn() -> Vec<super::cursors::Listed>,
 }
 
 /// Whether `sql` names a session value that [`rewrite`] would put in it, or
@@ -47,7 +49,18 @@ pub(crate) struct Session<'a> {
 /// needs_session_path`).
 pub(crate) fn names_any(sql: &str) -> bool {
     let nothing = |_: &str| None;
-    let session = Session { user: "", session_user: "", superuser: false, acl: None, database: "", backend_pid: 0, xact: 0, setting: &nothing };
+    let no_cursors = || Vec::new();
+    let session = Session {
+        user: "",
+        session_user: "",
+        superuser: false,
+        acl: None,
+        database: "",
+        backend_pid: 0,
+        xact: 0,
+        setting: &nothing,
+        cursors: &no_cursors,
+    };
     names_privilege_function(sql) || !matches!(rewrite(sql, &session), Ok(None))
 }
 
@@ -56,6 +69,7 @@ pub(crate) fn names_any(sql: &str) -> bool {
 /// where no session is at hand. `None` when it names none.
 pub(crate) fn stand_ins(sql: &str) -> Option<String> {
     let empty = |_: &str| Some(String::new());
+    let no_cursors = || Vec::new();
     let session = Session {
         user: "",
         session_user: "",
@@ -65,6 +79,7 @@ pub(crate) fn stand_ins(sql: &str) -> Option<String> {
         backend_pid: 0,
         xact: 0,
         setting: &empty,
+        cursors: &no_cursors,
     };
     rewrite(sql, &session).ok().flatten()
 }
@@ -497,6 +512,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "pg_get_keywords",
             "pg_stat_",
             "pg_locks",
+            "pg_cursors",
             "pg_control_system",
             "rdb_sessions",
             "sessions",
@@ -581,6 +597,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         || contains_ignore_ascii_case(sql, b"pg_get_keywords")
         || contains_ignore_ascii_case(sql, b"pg_stat_")
         || contains_ignore_ascii_case(sql, b"pg_locks")
+        || contains_ignore_ascii_case(sql, b"pg_cursors")
         || contains_ignore_ascii_case(sql, b"pg_control_system")
         || contains_ignore_ascii_case(sql, b"rdb_sessions")
         || SCALAR_RELATIONS.iter().any(|f| contains_ignore_ascii_case(sql, f.as_bytes())))
@@ -856,6 +873,7 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
 /// - `pg_stat_replication`: empty. No PostgreSQL standby streams from this
 ///   server; its own peers replicate through the engine (`SHOW REPLICATION`).
 /// - `pg_stat_archiver`: nothing archived, since `archive_mode` is off.
+/// - `pg_cursors`: the session's own cursors.
 /// - `pg_locks`: the locks held and waited for, with PostgreSQL's columns.
 ///   Advisory ones (`advisory::listed`): `classid` and `objid` are the key's
 ///   high and low halves, `objsubid` 1 for a `bigint` key and 2 for a pair.
@@ -866,6 +884,26 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
 fn statistics_relation(name: &str, session: &Session) -> Option<String> {
     Some(match name {
         "rdb_sessions" => sessions_relation(session),
+        "pg_cursors" => {
+            let columns = [
+                ("name", "text"), ("statement", "text"), ("is_holdable", "boolean"), ("is_binary", "boolean"),
+                ("is_scrollable", "boolean"), ("creation_time", "timestamptz"),
+            ];
+            let rows = (session.cursors)()
+                .into_iter()
+                .map(|c| {
+                    vec![
+                        literal(&c.name),
+                        literal(&c.statement),
+                        c.hold.to_string(),
+                        c.binary.to_string(),
+                        c.scroll.to_string(),
+                        timestamp_sql(c.created),
+                    ]
+                })
+                .collect();
+            typed_relation(&columns, rows)
+        }
         "pg_stat_activity" => {
             let columns = [
                 ("datid", "bigint"), ("datname", "text"), ("pid", "integer"), ("leader_pid", "integer"),
@@ -1374,7 +1412,17 @@ mod tests {
         };
         rewrite(
             sql,
-            &Session { user: "alice", session_user: "alice", superuser: false, acl: None, database: "shop", backend_pid: 42, xact: 7, setting: &setting },
+            &Session {
+                user: "alice",
+                session_user: "alice",
+                superuser: false,
+                acl: None,
+                database: "shop",
+                backend_pid: 42,
+                xact: 7,
+                setting: &setting,
+                cursors: &|| Vec::new(),
+            },
         )
     }
 
