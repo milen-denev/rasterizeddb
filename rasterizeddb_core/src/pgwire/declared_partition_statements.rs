@@ -11,7 +11,8 @@
 // What is run here names tables by their own names: a temporary table of the
 // session that has a partition's name, or the parent's, is not it.
 use super::trigger_exec::{
-    cast_of, field, literal, query_resolved as query, query_resolved_as_caller as query_as_caller, quote_ident, visible_fields,
+    cast_of, decode, each_message, field, literal, query_resolved as query, query_resolved_as_caller as query_as_caller, quote_ident,
+    visible_fields, wire_resolved_as_caller,
 };
 use super::view_statements::{open_own_block, run_resolved as run_internal, run_resolved_ddl as run_internal_ddl};
 use super::*;
@@ -1999,7 +2000,27 @@ pub(super) enum Rewrite {
     /// Several, run in one block; the first `counted` statements' counts
     /// add up under `verb` (the rest move rows a key `UPDATE` sent to
     /// another partition, and are not the statement's own).
-    Many { statements: Vec<String>, verb: &'static str, counted: usize },
+    Many { statements: Statements, verb: &'static str, counted: usize },
+}
+
+/// The statements of a [`Rewrite::Many`].
+#[derive(Default)]
+pub(super) struct Statements {
+    texts: Vec<String>,
+    /// For an `INSERT … RETURNING`, which of its rows each one writes: they
+    /// are answered in the order they were given, whatever partition took
+    /// them. Empty for any other statement.
+    rows: Vec<Vec<u32>>,
+    /// For an `INSERT`, the partitioned table and the partitions written.
+    tables: Vec<String>,
+    /// The memory the texts were given.
+    _room: crate::core::large_memory::Growth,
+}
+
+impl From<Vec<String>> for Statements {
+    fn from(texts: Vec<String>) -> Self {
+        Statements { texts, ..Default::default() }
+    }
 }
 
 /// The constraints a statement's `WHERE` puts on the key columns, each one
@@ -2656,7 +2677,7 @@ fn plan_into(
             ));
             statements.push(format!("DELETE FROM {} WHERE {stray}", quote_ident(&p.name)));
         }
-        return Ok(Some(Rewrite::Many { statements, verb, counted }));
+        return Ok(Some(Rewrite::Many { statements: statements.into(), verb, counted }));
     }
     Ok(Some(match statements.len() {
         // No partition can hold such a row: the parent, which holds none,
@@ -2666,7 +2687,7 @@ fn plan_into(
         1 => Rewrite::Text(statements.remove(0)),
         _ => {
             let counted = statements.len();
-            Rewrite::Many { statements, verb, counted }
+            Rewrite::Many { statements: statements.into(), verb, counted }
         }
     }))
 }
@@ -2923,7 +2944,6 @@ async fn route_insert(
     let Some(shape) = insert_shape(stmt, target) else {
         return Ok(Err(refuse("0A000", format!("this form of INSERT into the partitioned table \"{}\" is not supported", parent.name))));
     };
-    let key_count = parent.keys.len();
     // Each key column's default.
     let default_of = |key: &String| loaded.schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(key));
     let defaults: Vec<Option<String>> = parent
@@ -2941,6 +2961,10 @@ async fn route_insert(
     // Each key column's place among the named columns.
     let key_at: Vec<Option<usize>> = parent.keys.iter().map(|key| named.iter().position(|c| c.eq_ignore_ascii_case(key))).collect();
 
+    // The rows of a query, as they came: each is a tuple's text once its
+    // partition is known, and they are taken apart some at a time.
+    let mut wire: Vec<u8> = Vec::new();
+    let mut wire_at = 0;
     // Each row as its tuple's pieces, the key among them or to be added.
     let mut rows: Vec<Vec<String>> = Vec::new();
     // What the tuples have of the named columns when there is no list.
@@ -2966,38 +2990,215 @@ async fn route_insert(
             // were asked before its views were put in: asked again, those
             // of the tables under a view were the role's to hold.
             let was = std::mem::replace(&mut state.partition_internal, true);
-            let ran = query_as_caller(database, state, &stmt[span.clone()], &[]).await;
+            let ran = wire_resolved_as_caller(database, state, &stmt[span.clone()], &[]).await;
             state.partition_internal = was;
             let found = match ran? {
                 Ok(found) => found,
                 Err(e) => return Ok(Err(engine(e))),
             };
-            if found.names.len() > named.len() {
+            wire_at = each_message(&found).take_while(|(kind, _)| *kind != b'D').map(|(_, message)| message.len()).sum();
+            let given = decode(&found[..wire_at]).names.len();
+            if given > named.len() {
                 return Ok(Err(refuse("42601", "INSERT has more expressions than target columns")));
             }
             if shape.columns.is_none() {
-                width = found.names.len();
+                width = given;
             }
-            for row in found.rows {
-                rows.push(
-                    row.iter()
-                        .zip(&named)
-                        .map(|(value, column)| routed_literal(value, field(&loaded.fields, column).and_then(cast_of)))
-                        .collect(),
-                );
-            }
+            wire = found;
         }
     }
     let from_query = matches!(shape.source, InsertSource::Query(_));
     // Each key column's place in a tuple, when the tuples carry it.
     let carried: Vec<Option<usize>> = key_at.iter().map(|at| at.filter(|at| *at < width)).collect();
+    // The key columns the tuples leave out whose one default was computed:
+    // appended to every row, in this order, and to the column list.
+    let mut appended: Vec<usize> = Vec::new();
+    // An analytics table's partitions with those these rows need and it did
+    // not have.
+    let mut grown: Option<Loaded> = None;
+    // The text around the tuples, for a partition's name.
+    let tail = &stmt[shape.tail..];
+    let keep_name = !target.aliased && qualifies_with(stmt, &target.name, &target.span);
+    let head = |partition: &str, appended: &[usize]| {
+        let mut text = stmt[..target.span.start].to_string();
+        text.push_str(&quote_ident(partition));
+        if keep_name {
+            text.push_str(&format!(" AS {}", quote_ident(&target.name)));
+        }
+        let listed = |names: &[String]| names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ");
+        let source_at = match &shape.source {
+            InsertSource::Values { first, .. } => *first,
+            InsertSource::Defaults { at } => *at,
+            InsertSource::Query(span) => span.start,
+        };
+        let rebuilt = from_query || matches!(shape.source, InsertSource::Defaults { .. });
+        match &shape.columns {
+            Some((span, names)) => {
+                text.push_str(&stmt[target.span.end..span.end - 1]);
+                for column in appended {
+                    text.push_str(&format!(", {}", quote_ident(&parent.keys[*column])));
+                }
+                let _ = names;
+                text.push(')');
+                text.push_str(&stmt[span.end..source_at]);
+                if rebuilt {
+                    text.push_str(" VALUES ");
+                }
+            }
+            None => {
+                text.push_str(&stmt[target.span.end..shape.list_at]);
+                if !appended.is_empty() || rebuilt {
+                    let mut names: Vec<String> = all_columns.iter().take(width).cloned().collect();
+                    names.extend(appended.iter().map(|column| parent.keys[*column].clone()));
+                    if names.is_empty() {
+                        // `DEFAULT VALUES` with nothing computed.
+                        text.push_str(&stmt[shape.list_at..source_at]);
+                        text.push_str("DEFAULT VALUES");
+                        return text;
+                    }
+                    text.push_str(&format!(" ({}) ", listed(&names)));
+                }
+                text.push_str(&stmt[shape.list_at..source_at]);
+                if rebuilt {
+                    text.push_str(" VALUES ");
+                }
+            }
+        }
+        text
+    };
+    let returning = crate::core::rql::lexer_ir::returning_split(stmt).is_some();
+    let mut statements = Statements { tables: vec![loaded.parent.name.clone()], ..Default::default() };
+    let mut text_bytes = 0u64;
+    // By partition, its tuples no statement has yet: their text, how many
+    // they are, and which rows.
+    let mut groups: Vec<(String, String, usize, Vec<u32>)> = Vec::new();
+    let mut number = 0u32;
+    loop {
+        if from_query {
+            let mut taken = 0;
+            for (kind, message) in each_message(&wire[wire_at..]) {
+                if rows.len() >= crate::core::rql::row_pieces::piece_rows() || taken > ROUTED_BYTES {
+                    break;
+                }
+                taken += message.len();
+                if kind != b'D' {
+                    continue;
+                }
+                rows.push(
+                    super::copy::data_row_fields(message)
+                        .into_iter()
+                        .zip(&named)
+                        .map(|(value, column)| {
+                            let value = value.map(|v| String::from_utf8_lossy(v).into_owned());
+                            routed_literal(&value, field(&loaded.fields, column).and_then(cast_of))
+                        })
+                        .collect(),
+                );
+            }
+            wire_at = if taken == 0 { wire.len() } else { wire_at + taken };
+        }
+        let (keys, texts) = match key_values(database, state, loaded, &defaults, &carried, &mut rows, &mut appended).await? {
+            Ok(found) => found,
+            Err(e) => return Ok(Err(e)),
+        };
+        let known = &grown.as_ref().unwrap_or(loaded).parent;
+        if known.analytics.is_some() && keys.iter().any(|k| known.route(k).is_none()) {
+            let mut more = grown.take().unwrap_or_else(|| loaded.clone());
+            if let Err(e) = analytics::make_missing(database, state, &mut more, &keys).await? {
+                return Ok(Err(e));
+            }
+            grown = Some(more);
+        }
+        let parent = &grown.as_ref().unwrap_or(loaded).parent;
+        for (i, row) in rows.drain(..).enumerate() {
+            let Some(partition) = parent.route(&keys[i]) else {
+                return Ok(Err(no_partition(parent, &texts[i])));
+            };
+            let at = match groups.iter().position(|(name, ..)| *name == partition.name) {
+                Some(at) => at,
+                None => {
+                    statements.tables.push(partition.name.clone());
+                    groups.push((partition.name.clone(), String::new(), 0, Vec::new()));
+                    groups.len() - 1
+                }
+            };
+            let (name, tuples, count, numbers) = &mut groups[at];
+            if *count > 0 {
+                tuples.push_str(", ");
+            }
+            tuples.push('(');
+            tuples.push_str(&row.join(", "));
+            tuples.push(')');
+            *count += 1;
+            if returning {
+                numbers.push(number);
+            }
+            number = number.wrapping_add(1);
+            if from_query && (*count >= ROWS_PER_INSERT || tuples.len() >= ROUTED_BYTES) {
+                let text = format!("{}{tuples} {tail}", head(name, &appended));
+                text_bytes += text.len() as u64;
+                statements.texts.push(text);
+                statements.rows.push(std::mem::take(numbers));
+                tuples.clear();
+                *count = 0;
+            }
+        }
+        if let Err(e) = statements._room.reach(wire.len() as u64 + text_bytes) {
+            return Ok(Err(engine(e)));
+        }
+        if !from_query || wire_at >= wire.len() {
+            break;
+        }
+    }
+    for (name, tuples, count, numbers) in groups {
+        if count == 0 {
+            continue;
+        }
+        let head = head(&name, &appended);
+        statements.texts.push(match head.ends_with("DEFAULT VALUES") {
+            true => format!("{head} {tail}"),
+            false => format!("{head}{tuples} {tail}"),
+        });
+        statements.rows.push(numbers);
+    }
+    if !returning {
+        statements.rows.clear();
+    }
+    Ok(Ok(match statements.texts.len() {
+        1 => Rewrite::Text(statements.texts.remove(0)),
+        counted => Rewrite::Many { statements, verb: "INSERT", counted },
+    }))
+}
+
+/// The most bytes of a query's rows taken apart at once, and of the tuples
+/// one statement writes to a partition.
+const ROUTED_BYTES: usize = 1 << 20;
+
+/// What places each of `rows`: the values of the key columns, and those as
+/// written, for a refusal's words.
+type KeyValues = (Vec<Vec<Option<Scalar>>>, Vec<Vec<Option<String>>>);
+
+/// The key values of `rows`, an `INSERT`'s tuples, which have a key column at
+/// its place in `carried`, or leave it out: it has then its one of
+/// `defaults`. A value that had to be computed is put in its row, so that
+/// the one routed is the one stored; `appended` are the key columns put
+/// behind the row for it.
+async fn key_values(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    loaded: &Loaded,
+    defaults: &[Option<String>],
+    carried: &[Option<usize>],
+    rows: &mut [Vec<String>],
+    appended: &mut Vec<usize>,
+) -> io::Result<Result<KeyValues, Failure>> {
+    let parent = &loaded.parent;
+    let key_count = parent.keys.len();
+    let default_of = |key: &String| loaded.schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(key));
     // Each row's key values, read here when a value is a plain literal,
     // else by the engine; and as written, for a refusal's words.
     let mut keys: Vec<Vec<Option<Scalar>>> = vec![vec![None; key_count]; rows.len()];
     let mut texts: Vec<Vec<Option<String>>> = vec![vec![None; key_count]; rows.len()];
-    // The key columns the tuples leave out whose one default was computed:
-    // appended to every row, in this order, and to the column list.
-    let mut appended: Vec<usize> = Vec::new();
     for column in 0..key_count {
         let kind = loaded.kinds[column];
         // The row, the expression, and whether the client wrote it (the
@@ -3077,102 +3278,12 @@ async fn route_insert(
             }
             texts[*i][column] = value;
         }
-        if pushed {
+        // (Every row leaves out the same ones.)
+        if pushed && !appended.contains(&column) {
             appended.push(column);
         }
     }
-    // An analytics table gets the partitions these rows need and it does not
-    // have.
-    let grown;
-    let parent = if parent.analytics.is_some() && keys.iter().any(|k| parent.route(k).is_none()) {
-        let mut more = loaded.clone();
-        if let Err(e) = analytics::make_missing(database, state, &mut more, &keys).await? {
-            return Ok(Err(e));
-        }
-        grown = more;
-        &grown.parent
-    } else {
-        parent
-    };
-    let mut groups: Vec<(&Partition, Vec<String>)> = Vec::new();
-    for (i, row) in rows.into_iter().enumerate() {
-        let Some(partition) = parent.route(&keys[i]) else {
-            return Ok(Err(no_partition(parent, &texts[i])));
-        };
-        let routed = format!("({})", row.join(", "));
-        match groups.iter_mut().find(|(p, _)| p.name == partition.name) {
-            Some((_, list)) => list.push(routed),
-            None => groups.push((partition, vec![routed])),
-        }
-    }
-    // The text around the tuples, for a partition's name.
-    let tail = &stmt[shape.tail..];
-    let keep_name = !target.aliased && qualifies_with(stmt, &target.name, &target.span);
-    let head = |partition: &Partition| {
-        let mut text = stmt[..target.span.start].to_string();
-        text.push_str(&quote_ident(&partition.name));
-        if keep_name {
-            text.push_str(&format!(" AS {}", quote_ident(&target.name)));
-        }
-        let listed = |names: &[String]| names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ");
-        let source_at = match &shape.source {
-            InsertSource::Values { first, .. } => *first,
-            InsertSource::Defaults { at } => *at,
-            InsertSource::Query(span) => span.start,
-        };
-        let rebuilt = from_query || matches!(shape.source, InsertSource::Defaults { .. });
-        match &shape.columns {
-            Some((span, names)) => {
-                text.push_str(&stmt[target.span.end..span.end - 1]);
-                for column in &appended {
-                    text.push_str(&format!(", {}", quote_ident(&parent.keys[*column])));
-                }
-                let _ = names;
-                text.push(')');
-                text.push_str(&stmt[span.end..source_at]);
-                if rebuilt {
-                    text.push_str(" VALUES ");
-                }
-            }
-            None => {
-                text.push_str(&stmt[target.span.end..shape.list_at]);
-                if !appended.is_empty() || rebuilt {
-                    let mut names: Vec<String> = all_columns.iter().take(width).cloned().collect();
-                    names.extend(appended.iter().map(|column| parent.keys[*column].clone()));
-                    if names.is_empty() {
-                        // `DEFAULT VALUES` with nothing computed.
-                        text.push_str(&stmt[shape.list_at..source_at]);
-                        text.push_str("DEFAULT VALUES");
-                        return text;
-                    }
-                    text.push_str(&format!(" ({}) ", listed(&names)));
-                }
-                text.push_str(&stmt[shape.list_at..source_at]);
-                if rebuilt {
-                    text.push_str(" VALUES ");
-                }
-            }
-        }
-        text
-    };
-    let mut statements = Vec::new();
-    for (partition, rows) in &groups {
-        let head = head(partition);
-        if head.ends_with("DEFAULT VALUES") {
-            statements.push(format!("{head} {tail}"));
-            continue;
-        }
-        for chunk in rows.chunks(if from_query { ROWS_PER_INSERT } else { usize::MAX }) {
-            statements.push(format!("{head}{} {tail}", chunk.join(", ")));
-        }
-    }
-    Ok(Ok(match statements.len() {
-        1 => Rewrite::Text(statements.remove(0)),
-        _ => {
-            let counted = statements.len();
-            Rewrite::Many { statements, verb: "INSERT", counted }
-        }
-    }))
+    Ok(Ok((keys, texts)))
 }
 
 /// A query's value as it is written into its column in a routed `VALUES`
@@ -3200,7 +3311,7 @@ pub(super) async fn run_many<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
-    statements: Vec<String>,
+    statements: Statements,
     verb: &'static str,
     counted: usize,
     result_formats: &[i16],
@@ -3216,11 +3327,92 @@ where
     if own_block && let Some(tx) = state.current_tx() {
         crate::core::rql::statement_snapshot::hand_over(&database.transactions, tx);
     }
+    let each = run_each(database, state, &statements, verb, counted, result_formats, omit_description);
+    let mut ran = if verb == "INSERT" && statements.texts.len() > 1 { as_one_insert(database, &statements, each).await? } else { (each.await?, None) };
+    if ran.0.result.is_ok()
+        && let Some(deferred) = ran.1.filter(|d| !d.is_empty())
+        && let Some(tx) = state.current_tx()
+        && let Err(e) = crate::core::rql::executor::check_deferred_self_references_in_txn(database, deferred, tx).await
+    {
+        ran.0.result = Err(engine(e));
+    }
+    let Ran { out, total, result } = ran.0;
+    let tag = if verb == "INSERT" { format!("INSERT 0 {total}") } else { format!("{verb} {total}") };
+    finish(database, state, stream, own_block, result.map(|()| tag), &out).await
+}
+
+/// What the statements of a [`Rewrite::Many`] gave: the messages for the
+/// client, and the rows counted.
+struct Ran {
+    out: Vec<u8>,
+    total: u64,
+    result: Result<(), Failure>,
+}
+
+/// Runs `each`, the statements one `INSERT` became, as the one it is: a row
+/// that would update one of another statement's is refused, a default that is
+/// one value is worked out once, and a row may name one of a later statement
+/// as its parent. The keys asked again when all are written are returned.
+async fn as_one_insert(
+    database: &Arc<Database>,
+    statements: &Statements,
+    each: analytics::Boxed<'_, io::Result<Ran>>,
+) -> io::Result<(Ran, Option<crate::core::rql::executor::DeferredSelfReferences>)> {
+    use crate::core::rql::{executor, triggers::may_have_triggers};
+    // A trigger's function may write the same tables by statements of its own.
+    let mut fires = false;
+    for table in &statements.tables {
+        fires = fires || may_have_triggers(database, table).await;
+    }
+    let each: analytics::Boxed<'_, io::Result<Ran>> = if fires {
+        each
+    } else {
+        let known = executor::InsertPieces::of(statements.tables.clone());
+        Box::pin(async move { executor::pieces_of_one_insert(known, each).await.0 })
+    };
+    if !database.may_reference_itself() {
+        return Ok((each.await?, None));
+    }
+    Ok(match executor::statement_foreign_keys_scope(each).await {
+        Ok((ran, deferred)) => (ran?, Some(deferred)),
+        Err(ran) => (ran?, None),
+    })
+}
+
+/// The statements of [`run_many`], one after the other in the session's
+/// block. Boxed with its type hidden: a statement is run from inside one.
+fn run_each<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    statements: &'a Statements,
+    verb: &'static str,
+    counted: usize,
+    result_formats: &'a [i16],
+    omit_description: bool,
+) -> analytics::Boxed<'a, io::Result<Ran>> {
+    Box::pin(run_each_of(database, state, statements, verb, counted, result_formats, omit_description))
+}
+
+async fn run_each_of(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    statements: &Statements,
+    verb: &'static str,
+    counted: usize,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<Ran> {
     let mut out = Vec::<u8>::new();
+    // The rows returned, when each has a place among them: where each is in
+    // `rows_out`, by the row's number.
+    let mut rows_out = Vec::<u8>::new();
+    let mut placed: Vec<(u32, std::ops::Range<usize>)> = Vec::new();
+    let mut in_order = !statements.rows.is_empty();
+    let mut room = crate::core::large_memory::Growth::default();
     let mut described = false;
     let mut total: u64 = 0;
     let mut result: Result<(), Failure> = Ok(());
-    for (at_statement, sql) in statements.iter().enumerate() {
+    for (at_statement, sql) in statements.texts.iter().enumerate() {
         let own_count = at_statement < counted;
         // Its time is up, or its client gone: asked here too, since a
         // partition's short statement may end before it asks.
@@ -3270,6 +3462,8 @@ where
             });
             break;
         }
+        let numbers = statements.rows.get(at_statement).map_or(&[][..], Vec::as_slice);
+        let mut returned = 0;
         let bytes = sink.get_ref();
         let mut at = 0;
         while at + 5 <= bytes.len() {
@@ -3288,15 +3482,35 @@ where
                     let tag = String::from_utf8_lossy(&message[5..]);
                     total += tag.trim_end_matches('\0').rsplit(' ').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
                 }
+                b'D' if !statements.rows.is_empty() => {
+                    let from = rows_out.len();
+                    rows_out.extend_from_slice(message);
+                    placed.push((numbers.get(returned).copied().unwrap_or(u32::MAX), from..rows_out.len()));
+                    returned += 1;
+                }
                 // An empty query's or a ready's are not this statement's.
                 b'Z' | b'I' => {}
                 _ => out.extend_from_slice(message),
             }
             at = end.max(at + 5);
         }
+        // (A row an `ON CONFLICT` skipped is not told from the others: the
+        // rows are then left partition by partition.)
+        in_order &= returned == numbers.len();
+        // Twice the rows: they are put in their order in a copy.
+        if let Err(e) = room.reach(out.len() as u64 + 2 * rows_out.len() as u64) {
+            result = Err(engine(e));
+            break;
+        }
     }
-    let tag = if verb == "INSERT" { format!("INSERT 0 {total}") } else { format!("{verb} {total}") };
-    finish(database, state, stream, own_block, result.map(|()| tag), &out).await
+    if in_order {
+        placed.sort_unstable_by_key(|(number, _)| *number);
+    }
+    out.reserve(rows_out.len());
+    for (_, row) in placed {
+        out.extend_from_slice(&rows_out[row]);
+    }
+    Ok(Ran { out, total, result })
 }
 
 #[cfg(test)]
