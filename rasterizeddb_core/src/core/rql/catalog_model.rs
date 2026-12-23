@@ -525,6 +525,37 @@ pub(crate) struct Index {
     pub predicate: Option<String>,
 }
 
+impl Index {
+    /// `pg_index.indexprs`: the keys that are no columns, as `pg_get_expr`
+    /// prints them.
+    fn expressions(&self) -> Option<String> {
+        let texts: Vec<String> =
+            (0..self.keys.len()).filter(|at| self.keys[*at] == 0).filter_map(|at| expression_of(&self.definition, at)).collect();
+        (!texts.is_empty()).then(|| texts.join(", "))
+    }
+
+    /// `pg_index.indoption`: 1 for a key declared `DESC`, and 2 for one with
+    /// its NULLs first. An index that is built is ascending.
+    fn options(&self) -> Vec<i64> {
+        let mut options = vec![0; self.keys.len()];
+        if crate::core::sql_scan::contains_ignore_ascii_case(&self.definition, b" desc")
+            || crate::core::sql_scan::contains_ignore_ascii_case(&self.definition, b" nulls ")
+        {
+            for (at, option) in options.iter_mut().enumerate() {
+                let key = key_text(&self.definition, at).unwrap_or_default().to_ascii_lowercase();
+                let words: Vec<&str> = key.split_whitespace().rev().take(3).collect();
+                let (nulls, order) = match words.as_slice() {
+                    [end @ ("first" | "last"), "nulls", rest @ ..] => (Some(*end == "first"), rest.first().copied()),
+                    all => (None, all.first().copied()),
+                };
+                let descending = order == Some("desc");
+                *option = i64::from(descending) | if nulls.unwrap_or(descending) { 2 } else { 0 };
+            }
+        }
+        options
+    }
+}
+
 /// A constraint, as `pg_constraint` lists it.
 #[derive(Debug, Clone)]
 pub(crate) struct Constraint {
@@ -2459,13 +2490,16 @@ pub fn user_by_id(oid: i64) -> String {
 }
 
 /// `pg_get_indexdef(oid[, column, pretty])`: the index's `CREATE INDEX`, or
-/// with a column number, that key column's name. `None` (NULL) for an oid
-/// that names no index.
+/// with a column number, that key column's name or expression. `None` (NULL)
+/// for an oid that names no index.
 pub fn index_definition(oid: i64, column: i64) -> Option<String> {
     let model = lookup()?;
     let (rel, index) = model.index(oid)?;
     if column > 0 {
         let attnum = *index.keys.get(column as usize - 1)?;
+        if attnum == 0 {
+            return expression_of(&index.definition, column as usize - 1);
+        }
         return rel
             .columns
             .iter()
@@ -2473,6 +2507,27 @@ pub fn index_definition(oid: i64, column: i64) -> Option<String> {
             .map(|c| quote_ident(&c.name));
     }
     Some(index.definition.clone())
+}
+
+/// The key at `at` of the list in `definition`, a `CREATE INDEX`, as written.
+fn key_text(definition: &str, at: usize) -> Option<&str> {
+    let using = definition.find(" USING ")?;
+    let open = using + definition[using..].find('(')?;
+    let close = crate::core::sql_scan::matching_close(definition, open)?;
+    crate::core::sql_scan::split_top_level(&definition[open + 1..close], b',').get(at).map(|key| key.trim())
+}
+
+/// The expression that key is, without its sort order and operator class.
+fn expression_of(definition: &str, at: usize) -> Option<String> {
+    use crate::core::sql_scan::matching_close;
+    let mut item = key_text(definition, at)?;
+    let end = matching_close(item, item.find('(')?)?;
+    item = &item[..=end];
+    // One pair of parentheses around an expression that is no call.
+    while item.starts_with("((") && matching_close(item, 1) == Some(item.len() - 2) {
+        item = &item[1..item.len() - 1];
+    }
+    Some(item.to_string())
 }
 
 /// `pg_get_constraintdef(oid)`.
@@ -3123,10 +3178,10 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("indcheckxmin", BOOL),
             ("indisreplident", BOOL),
             ("indkey", INT2_ARRAY),
-            // One operator class and one option word per key column, zero
-            // each: a key compares by the engine's own rule for its type,
-            // ascending, NULLs last. What a catalogue query needs of them is
-            // that two indexes over the same columns answer the same.
+            // One operator class per key column, zero each: a key compares
+            // by the engine's own rule for its type. What a catalogue query
+            // needs of them is that two indexes over the same columns answer
+            // the same.
             ("indclass", INT2_ARRAY),
             ("indoption", INT2_ARRAY),
             ("indcollation", INT2_ARRAY),
@@ -3910,7 +3965,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         // as PostgreSQL has it (the empty string made
                         // `indpred IS NOT NULL` true of every index).
                         i.predicate.as_ref().map_or(V::N, t),
-                        V::N,
+                        i.expressions().map_or(V::N, t),
                         V::I(i.keys.len() as i64),
                         V::B(false),
                         V::B(false),
@@ -3920,7 +3975,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::B(false),
                         V::A(i.keys.clone()),
                         V::A(vec![0; i.keys.len()]),
-                        V::A(vec![0; i.keys.len()]),
+                        V::A(i.options()),
                         V::A(vec![0; i.keys.len()]),
                     ]
                 })

@@ -153,9 +153,9 @@ pub fn string_literal_end(bytes: &[u8], start: usize, escapes: bool) -> usize {
 /// - `COLLATE` dropped for the collations byte order already is (`"C"`,
 ///   `"POSIX"`, `"default"`, `pg_catalog.default`, `ucs_basic`); any other
 ///   is left, and refused as before;
-/// - `pg_table_is_visible(…)`, `pg_function_is_visible(…)` and
-///   `pg_type_is_visible(…)` as TRUE: everything here is in `public`, which
-///   is on every search path;
+/// - `pg_table_is_visible(…)`, `pg_type_is_visible(…)` and their like
+///   ([`VISIBLE`]) as TRUE: everything here is in `public`, which is on every
+///   search path;
 /// - `::"char"` as `::text` and `::oid` as `::bigint`, the types those
 ///   columns have here.
 ///
@@ -222,8 +222,7 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
             }
         }
         if boundary {
-            let visible =
-                ["pg_table_is_visible", "pg_function_is_visible", "pg_type_is_visible"].iter().find(|w| at(i, w)).copied();
+            let visible = if at(i, "pg_") { VISIBLE.iter().find(|w| at(i, w)).copied() } else { None };
             if let Some(word) = visible {
                 let open = i + word.len() + sql[i + word.len()..].len() - sql[i + word.len()..].trim_start().len();
                 if bytes.get(open) == Some(&b'(')
@@ -461,8 +460,10 @@ fn constant_name_text(expr: &str) -> Option<String> {
 /// operand cast to `regclass` or `regtype`. A constant one becomes the
 /// literal it computes (`'public.customers'::regclass`), which the catalogue
 /// rewrite reads as the name or the oid the place asks for; any other the
-/// `(…)::regclass` [`computed_reg_casts`] reads. A literal's and a column's
-/// `CAST` are left as written: they are read already.
+/// `(…)::regclass` [`computed_reg_casts`] reads. A column's is `c::regclass`,
+/// and `CAST(CAST(c AS regclass) AS text)` (SQLAlchemy's reads of a table's
+/// columns) `c::regclass::text`. A literal's and a number's alone are left as
+/// written: they are read already.
 fn reg_type_casts(sql: &str) -> Option<String> {
     if !contains_ignore_ascii_case(sql, b"regclass") && !contains_ignore_ascii_case(sql, b"regtype") {
         return None;
@@ -493,25 +494,9 @@ fn reg_type_casts(sql: &str) -> Option<String> {
         }
         let Some(close) = matching_close(sql, open) else { return None };
         let inner = &sql[open + 1..close];
-        let found = crate::core::rql::join::find_keyword(inner, "AS", 0).and_then(|at| {
-            let target = inner[at + 2..].trim().trim_matches('"').to_ascii_lowercase();
-            let target = ["regclass", "regtype"].into_iter().find(|t| *t == target)?;
-            let operand = inner[..at].trim();
-            // Only a name that is built: a number cast to `regclass` is an
-            // oid, which the catalogue rewrite reads.
-            let builds = operand.contains("||")
-                || (operand.ends_with(')')
-                    && BUILDS_A_NAME.iter().any(|f| {
-                        starts_with_keyword(operand, f) && operand[f.len()..].trim_start().starts_with('(')
-                    }));
-            builds.then_some((operand, target))
-        });
-        match found {
-            Some((operand, target)) => {
-                let text = match constant_name_text(operand) {
-                    Some(name) => format!("'{}'::{target}", name.replace('\'', "''")),
-                    None => format!("({operand})::{target}"),
-                };
+        let literal = inner.trim_start().starts_with(|c: char| c == '\'' || c == '$' || c.is_ascii_digit());
+        match if literal { None } else { reg_type_cast(inner) } {
+            Some(text) => {
                 edits.push((i, close + 1, text));
                 i = close + 1;
             }
@@ -520,6 +505,71 @@ fn reg_type_casts(sql: &str) -> Option<String> {
     }
     if edits.is_empty() { None } else { with_edits(sql, edits) }
 }
+
+/// One `CAST(inner)` of [`reg_type_casts`] in the `::` spelling: to
+/// `regclass` or `regtype`, or such a value on to its oid or its text.
+/// `None` when it is another cast.
+fn reg_type_cast(inner: &str) -> Option<String> {
+    let at = crate::core::rql::join::find_keyword(inner, "AS", 0)?;
+    let operand = inner[..at].trim();
+    let target = inner[at + 2..].trim().trim_matches('"').to_ascii_lowercase();
+    let Some(target) = ["regclass", "regtype"].into_iter().find(|t| *t == target) else {
+        let target = match target.as_str() {
+            // As `::oid` is written (`catalog_qualifiers`).
+            "oid" | "bigint" => "bigint",
+            "text" | "varchar" => "text",
+            _ => return None,
+        };
+        let value = if starts_with_keyword(operand, "CAST") && operand.ends_with(')') {
+            let open = operand.find('(')?;
+            if !operand[4..open].trim().is_empty() || matching_close(operand, open)? + 1 != operand.len() {
+                return None;
+            }
+            reg_type_cast(&operand[open + 1..operand.len() - 1])?
+        } else {
+            operand.to_string()
+        };
+        let lower = value.to_ascii_lowercase();
+        return (lower.ends_with("::regclass") || lower.ends_with("::regtype")).then(|| format!("{value}::{target}"));
+    };
+    let nested = reg_type_casts(operand);
+    let operand = nested.as_deref().unwrap_or(operand);
+    let builds = operand.contains("||")
+        || (operand.ends_with(')')
+            && BUILDS_A_NAME
+                .iter()
+                .any(|f| starts_with_keyword(operand, f) && operand[f.len()..].trim_start().starts_with('(')));
+    if builds {
+        return Some(match constant_name_text(operand) {
+            Some(name) => format!("'{}'::{target}", name.replace('\'', "''")),
+            None => format!("({operand})::{target}"),
+        });
+    }
+    // A name, a literal or one call as it is; an expression in parentheses.
+    let bytes = operand.as_bytes();
+    let name_end = operand.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '"')).unwrap_or(operand.len());
+    let simple = name_end == operand.len()
+        || (bytes[0] == b'\'' && skip_quoted(bytes, 0) == Some(operand.len()))
+        || (name_end > 0 && bytes[name_end] == b'(' && matching_close(operand, name_end)? + 1 == operand.len());
+    Some(if simple { format!("{operand}::{target}") } else { format!("({operand})::{target}") })
+}
+
+/// The functions that say whether an object is found without its schema.
+const VISIBLE: &[&str] = &[
+    "pg_table_is_visible",
+    "pg_function_is_visible",
+    "pg_type_is_visible",
+    "pg_collation_is_visible",
+    "pg_operator_is_visible",
+    "pg_opclass_is_visible",
+    "pg_opfamily_is_visible",
+    "pg_conversion_is_visible",
+    "pg_statistics_obj_is_visible",
+    "pg_ts_config_is_visible",
+    "pg_ts_dict_is_visible",
+    "pg_ts_parser_is_visible",
+    "pg_ts_template_is_visible",
+];
 
 /// A `WITH` query standing where a value or a condition's subquery does,
 /// `(WITH c AS (SELECT 1 AS a) SELECT a FROM c)`, `EXISTS (WITH …)`,
@@ -4864,8 +4914,9 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
     let composite = expand_array_composites(sql);
     let mut text = composite.unwrap_or_else(|| sql.to_string());
     let mut counter = 0usize;
-    let mut expanded: Vec<(String, String)> = Vec::new();
-    for _ in 0..8 {
+    // `(…).n` ends with its own array where another one is longer.
+    let several = several_expanded(&text);
+    for _ in 0..16 {
         let lower = text.to_ascii_lowercase();
         let Some(name_at) = lower.find("_pg_expandarray") else { break };
         // `(information_schema._pg_expandarray(a)).n`: the opening paren of
@@ -4936,10 +4987,10 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
             }
             i += 1;
         }
-        from_at?;
-        // The same array again (`.x` beside `.n`): its one expansion.
-        let known = expanded.iter().find(|(a, _)| *a == array).map(|(_, alias)| alias.clone());
-        let alias = known.clone().unwrap_or_else(|| {
+        // One series for all the arrays of a SELECT, whose elements stand
+        // side by side, NULL past the end of the shorter ones.
+        let known = expansion_in(&text, from_at?, list_end);
+        let alias = known.as_ref().map(|(alias, _)| alias.clone()).unwrap_or_else(|| {
             counter += 1;
             format!("__ea{counter}")
         });
@@ -4948,30 +4999,83 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
         // unnest(a) FROM t`). A bare `.n` item keeps its name `n`.
         let after = text[outer_close + 3..].trim_start();
         let next = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '"')).next().unwrap_or("");
-        let named = next.eq_ignore_ascii_case("AS") || (!next.is_empty() && !next.eq_ignore_ascii_case("FROM"));
+        // An operator after it: part of an expression.
+        let named = next.eq_ignore_ascii_case("AS")
+            || (!next.is_empty() && !next.eq_ignore_ascii_case("FROM"))
+            || after.starts_with(['+', '-', '*', '/', '%', '<', '>', '=', ':', ')']);
         let replacement = match (field, named) {
+            ("n", _) if several => format!(
+                "(CASE WHEN {alias}.__ean <= array_length({array}, 1) THEN {alias}.__ean END){}",
+                if named { "" } else { " AS n" }
+            ),
             ("n", true) => format!("{alias}.__ean"),
             ("n", false) => format!("{alias}.__ean AS n"),
             _ => format!("({array})[{alias}.__ean]"),
         };
-        let join = if known.is_some() {
-            String::new()
-        } else {
-            format!(" CROSS JOIN LATERAL generate_series(1, array_length({array}, 1)) AS {alias}(__ean) ")
+        let length = format!("array_length({array}, 1)");
+        let (from_list, join) = match known {
+            // The same array again (`.x` beside `.n`): its series as it is.
+            Some((_, bound)) if text[bound.clone()].contains(&length) => (text[outer_close + 3..list_end].to_string(), " ".to_string()),
+            Some((_, bound)) => (
+                format!(
+                    "{}greatest({}, {length}){}",
+                    &text[outer_close + 3..bound.start],
+                    &text[bound.clone()],
+                    &text[bound.end..list_end]
+                ),
+                " ".to_string(),
+            ),
+            None => (
+                text[outer_close + 3..list_end].to_string(),
+                format!(" CROSS JOIN LATERAL generate_series(1, {length}) AS {alias}(__ean) "),
+            ),
         };
-        text = format!(
-            "{}{}{}{}{}",
-            &text[..outer_open],
-            replacement,
-            &text[outer_close + 3..list_end].trim_end(),
-            join,
-            &text[list_end..]
-        );
-        if known.is_none() {
-            expanded.push((array, alias));
-        }
+        text = format!("{}{}{}{}{}", &text[..outer_open], replacement, from_list.trim_end(), join, &text[list_end..]);
     }
     Some(text)
+}
+
+/// Whether `sql` expands two different arrays.
+fn several_expanded(sql: &str) -> bool {
+    const CALL: &str = "_pg_expandarray(";
+    let lower = sql.to_ascii_lowercase();
+    let mut arrays = lower.match_indices(CALL).filter_map(|(at, _)| {
+        let open = at + CALL.len() - 1;
+        Some(sql[open + 1..matching_close(sql, open)?].trim())
+    });
+    let first = arrays.next();
+    arrays.any(|array| Some(array) != first)
+}
+
+/// The series [`expand_array_calls`] has put in the FROM list `from..end`,
+/// not in one of a subquery there: its alias, and where its last value is.
+fn expansion_in(sql: &str, from: usize, end: usize) -> Option<(String, std::ops::Range<usize>)> {
+    const JOIN: &str = " CROSS JOIN LATERAL generate_series(1, ";
+    sql[from..end].match_indices(JOIN).find_map(|(at, _)| {
+        let start = from + at + JOIN.len();
+        let close = matching_close(sql, from + at + " CROSS JOIN LATERAL generate_series".len())?;
+        let alias = sql.get(close + 1..end)?.strip_prefix(" AS __ea")?;
+        let digits = alias.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || !alias[digits..].starts_with("(__ean)") {
+            return None;
+        }
+        // Outside every parenthesis of the list.
+        let bytes = sql.as_bytes();
+        let (mut i, mut depth) = (from, 0i32);
+        while i < from + at {
+            if let Some(q) = skip_quoted(bytes, i) {
+                i = q.max(i + 1);
+                continue;
+            }
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        (depth == 0).then(|| (format!("__ea{}", &alias[..digits]), start..close))
+    })
 }
 
 /// `information_schema._pg_expandarray(a) AS k`, the whole record as a
@@ -5654,9 +5758,12 @@ pub(crate) fn bare_select_aliases(sql: &str) -> Option<String> {
 /// per element), as `(information_schema._pg_expandarray(a)).x`, which
 /// [`expand_array_calls`] answers. In a FROM list it is a table function,
 /// left alone. It was "function 'unnest' is not supported yet" (TypeORM's
-/// reads of catalogue arrays). `None` when there is none.
+/// reads of catalogue arrays). `generate_subscripts(a, 1)` there is the
+/// position, counted from 0 for `pg_index`'s vectors (SQLAlchemy's reads of
+/// an index's columns). `None` when there is none.
 fn unnest_items(sql: &str) -> Option<String> {
-    if !contains_ignore_ascii_case(sql, b"unnest") {
+    const SUBSCRIPTS: &str = "generate_subscripts";
+    if !contains_ignore_ascii_case(sql, b"unnest") && !contains_ignore_ascii_case(sql, SUBSCRIPTS.as_bytes()) {
         return None;
     }
     let bytes = sql.as_bytes();
@@ -5701,8 +5808,36 @@ fn unnest_items(sql: &str) -> Option<String> {
                     let close = matching_close(sql, open)?;
                     out.push_str(&sql[copied..i]);
                     out.push_str(&format!("(information_schema._pg_expandarray({})).x", &sql[open + 1..close]));
+                    if whole_select_item(sql, i, close + 1) {
+                        out.push_str(" AS unnest");
+                    }
                     copied = close + 1;
                     changed = true;
+                    i = close + 1;
+                    continue;
+                }
+                SUBSCRIPTS if last.last().copied().flatten() == Some(true) && bytes.get(end) == Some(&b'(') => {
+                    let close = matching_close(sql, end)?;
+                    let args = split_top_level(&sql[end + 1..close], b',');
+                    // The dimension: these arrays have one.
+                    if let [array, dimension] = args.as_slice()
+                        && dimension.trim() == "1"
+                    {
+                        let array = array.trim();
+                        let column = array.rsplit('.').next().unwrap_or(array).trim_matches('"');
+                        let vector = ["indkey", "indclass", "indoption", "indcollation"].iter().any(|v| column.eq_ignore_ascii_case(v));
+                        out.push_str(&sql[copied..i]);
+                        out.push_str(&if vector {
+                            format!("((information_schema._pg_expandarray({array})).n - 1)")
+                        } else {
+                            format!("((information_schema._pg_expandarray({array})).n + 0)")
+                        });
+                        if whole_select_item(sql, i, close + 1) {
+                            out.push_str(" AS generate_subscripts");
+                        }
+                        copied = close + 1;
+                        changed = true;
+                    }
                     i = close + 1;
                     continue;
                 }
@@ -8573,9 +8708,42 @@ mod tool_spelling_tests {
             "SELECT extract(epoch FROM age(a)) FROM t",
             "SELECT trim(both FROM lower(a)) FROM t",
             "SELECT * FROM upper(t.a) u",
-            "SELECT CAST(c AS regclass), CAST('t' AS regclass) FROM t",
+            "SELECT CAST('t' AS regclass), CAST(25 AS regtype), CAST($1 AS regclass), CAST(c AS oid) FROM t",
         ] {
             assert_eq!(seen(kept), kept);
         }
+        assert_eq!(
+            seen("SELECT CAST(c AS regclass), CAST(CAST('t' AS REGCLASS) AS OID) FROM t"),
+            "SELECT c::regclass, 't'::regclass::bigint FROM t"
+        );
+        // SQLAlchemy's read of an identity column's sequence.
+        assert_eq!(
+            seen("SELECT CAST(CAST(pg_get_serial_sequence(CAST(CAST(a.r AS REGCLASS) AS TEXT), a.n) AS REGCLASS) AS OID) FROM a"),
+            "SELECT pg_get_serial_sequence(a.r::regclass::text, a.n)::regclass::bigint FROM a"
+        );
+    }
+
+    #[test]
+    fn arrays_expanded_in_one_select_share_a_series() {
+        let read = |sql: &str| expand_array_calls(sql).unwrap();
+        assert_eq!(
+            read("SELECT id, unnest(a) FROM t"),
+            "SELECT id, (a)[__ea1.__ean] AS unnest FROM t CROSS JOIN LATERAL generate_series(1, array_length(a, 1)) AS __ea1(__ean) "
+        );
+        assert_eq!(
+            read("SELECT unnest(a) AS x, unnest(b) AS y FROM t WHERE id = 1"),
+            "SELECT (a)[__ea1.__ean] AS x, (b)[__ea1.__ean] AS y FROM t CROSS JOIN LATERAL \
+             generate_series(1, greatest(array_length(a, 1), array_length(b, 1))) AS __ea1(__ean) WHERE id = 1"
+        );
+        // The subscripts of an index's columns count from 0.
+        assert_eq!(
+            read("SELECT unnest(i.indkey) AS n, generate_subscripts(i.indkey, 1) AS ord FROM pg_index i"),
+            "SELECT (i.indkey)[__ea1.__ean] AS n, (__ea1.__ean - 1) AS ord FROM pg_index i CROSS JOIN LATERAL \
+             generate_series(1, array_length(i.indkey, 1)) AS __ea1(__ean) "
+        );
+        // Each SELECT has its own.
+        let two = read("SELECT unnest(a) AS x FROM t UNION ALL SELECT unnest(b) AS x FROM u");
+        assert_eq!(two.matches("CROSS JOIN LATERAL").count(), 2);
+        assert_eq!(expand_array_calls("SELECT * FROM unnest(ARRAY[1]) u"), None);
     }
 }

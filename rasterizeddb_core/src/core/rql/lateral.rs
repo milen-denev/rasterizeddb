@@ -1684,9 +1684,127 @@ pub(crate) fn rewrite_for_describe(sql: &str, item: &Item, relation: &str) -> St
     }
 }
 
+/// The statement with a bare `*` of its select list as one `alias.*` for
+/// each item of its FROM list, in order, for [`star_as_columns`]; `None`
+/// when it has no bare `*`, or when an item cannot be named so: `USING` and
+/// `NATURAL` show a column once, and two items may have one name.
+fn star_by_item(sql: &str, item: &Item) -> Option<String> {
+    let from = find_keyword(&sql[..item.start], "FROM", 0)?;
+    let end = clause_end_of_from(sql);
+    if end <= item.start || find_keyword(&sql[..end], "USING", from).is_some() || find_keyword(&sql[..end], "NATURAL", from).is_some() {
+        return None;
+    }
+    // The bare stars at the list's own level.
+    let bytes = sql.as_bytes();
+    let mut stars = Vec::new();
+    let (mut depth, mut i) = (0i32, 0usize);
+    while i < from {
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, q);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'*' if depth == 0 => {
+                let before = sql[..i].trim_end();
+                let word = before.rsplit(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+                if before.ends_with(',') || ["SELECT", "DISTINCT", "ALL"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+                    stars.push(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if stars.is_empty() {
+        return None;
+    }
+    // Each item's alias: after the list's `FROM`, a `,` or a `JOIN`.
+    let mut aliases: Vec<String> = Vec::new();
+    let mut at = from + "FROM".len();
+    loop {
+        at = skip_ws(sql, at);
+        if word_at(sql, at, "LATERAL") && bytes.get(at + 7).is_some_and(|b| !is_word(*b)) {
+            at = skip_ws(sql, at + 7);
+        }
+        // The relation: a name, a call with its arguments, or a subquery.
+        let mut name = String::new();
+        if bytes.get(at) != Some(&b'(') {
+            let (relation, after) = identifier_at(sql, at)?;
+            name = relation.rsplit('.').next().unwrap_or(&relation).to_string();
+            at = skip_ws(sql, after);
+            if bytes.get(at) == Some(&b'.') {
+                return None;
+            }
+        }
+        if bytes.get(at) == Some(&b'(') {
+            at = skip_ws(sql, matching_paren(sql, at)? + 1);
+        }
+        if word_at(sql, at, "WITH") {
+            at = skip_ws(sql, at + 4);
+            if !word_at(sql, at, "ORDINALITY") {
+                return None;
+            }
+            at = skip_ws(sql, at + 10);
+        }
+        if word_at(sql, at, "AS") && bytes.get(at + 2).is_some_and(|b| !is_word(*b)) {
+            at = skip_ws(sql, at + 2);
+        }
+        if at < end
+            && let Some((alias, after)) = identifier_at(sql, at)
+            && !NOT_ALIASES.iter().any(|w| w.eq_ignore_ascii_case(&alias))
+        {
+            name = alias;
+            at = after;
+        }
+        let plain = !name.is_empty() && name.bytes().all(is_word);
+        if !plain || aliases.iter().any(|a| a.eq_ignore_ascii_case(&name)) {
+            return None;
+        }
+        aliases.push(name);
+        // Past its columns and its condition, to the next one.
+        depth = 0;
+        let mut next = None;
+        while at < end {
+            match bytes[at] {
+                q @ (b'\'' | b'"') => {
+                    at = crate::core::sql_scan::quoted_end(bytes, at, q);
+                    continue;
+                }
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                b',' if depth == 0 => next = Some(at + 1),
+                b'J' | b'j'
+                    if depth == 0 && !is_word(bytes[at - 1]) && word_at(sql, at, "JOIN") && bytes.get(at + 4).is_some_and(|b| !is_word(*b)) =>
+                {
+                    next = Some(at + 4);
+                }
+                _ => {}
+            }
+            if next.is_some() {
+                break;
+            }
+            at += 1;
+        }
+        match next {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    if !aliases.iter().any(|a| *a == item.alias) {
+        return None;
+    }
+    let shown = aliases.iter().map(|a| format!("{a}.*")).collect::<Vec<_>>().join(", ");
+    let mut out = sql.to_string();
+    for star in stars.into_iter().rev() {
+        out.replace_range(star..star + 1, &shown);
+    }
+    Some(out)
+}
+
 /// The statement with each `alias.*` of its select list as the item's
-/// columns by name (`s.a, s.b`); `None` when the list has no `alias.*` (a
-/// bare `*` shows other items' columns too and is left to the refusal).
+/// columns by name (`s.a, s.b`); `None` when the list has no `alias.*`.
 async fn star_as_columns(
     sql: &str,
     item: &Item,
@@ -1738,7 +1856,8 @@ async fn star_as_columns(
                 .collect()
         }
     };
-    if names.is_empty() {
+    // Two columns of one name cannot be told apart by it.
+    if names.is_empty() || names.iter().enumerate().any(|(n, a)| names[n + 1..].contains(a)) {
         return Ok(None);
     }
     let shown = names
@@ -1815,13 +1934,17 @@ pub(crate) async fn materialize(
         found = true;
         let mut every = every_outer_reference(&current, &item)?;
         // `SELECT s.*` over the item: its columns by name, so the keys it
-        // is joined back on are not shown with them.
-        if !every.is_empty()
-            && selects_star(&current, &item)
-            && let Some(named) = star_as_columns(&current, &item, &every, database).await?
-        {
-            current = named;
-            continue;
+        // is joined back on are not shown with them. A bare `*` first reads
+        // as the columns of each item.
+        if !every.is_empty() && selects_star(&current, &item) {
+            let by_item = star_by_item(&current, &item);
+            let text = by_item.as_deref().unwrap_or(&current);
+            // The item starts later by what the list has grown.
+            let moved = Item { start: item.start + text.len() - current.len(), ..item.clone() };
+            if let Some(named) = star_as_columns(text, &moved, &every, database).await? {
+                current = named;
+                continue;
+            }
         }
         if every.len() > 1 {
             if selects_star(&current, &item) {
