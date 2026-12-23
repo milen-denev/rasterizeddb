@@ -8,7 +8,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rasterizeddb_compat::TestServer;
-use rasterizeddb_core::core::row::table::counts::TABLES_READ;
+use rasterizeddb_core::core::database::Relation;
+use rasterizeddb_core::core::row::table::counts::{FOUND_BY_INDEX, TABLES_READ};
 use sqlx::{AssertSqlSafe, Connection, Executor, PgConnection, Row};
 
 /// One test at a time: they count what the process reads and holds.
@@ -46,6 +47,17 @@ impl Site {
         }
         drop(server);
         self.open().await;
+    }
+
+    /// Waits until `table`'s indexes are loaded or built.
+    async fn indexes_ready(&self, table: &str) {
+        let relation = self.server.as_ref().expect("a running server").database().relation(table);
+        let Some(Relation::Plain(t)) = relation else { panic!("{table}: no such table") };
+        let deadline = std::time::Instant::now() + LIMIT;
+        while !t.filters_ready().unwrap() || t.indexes().unwrap().is_some_and(|ix| !ix.is_ready()) {
+            assert!(std::time::Instant::now() < deadline, "{table}: its indexes never came");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn connect(&self) -> PgConnection {
@@ -182,6 +194,49 @@ async fn ids_are_counted_from_the_rows_that_are_there() {
                 "empty" => assert_eq!(id, 1, "{what}"),
                 _ if clean => assert_eq!(id, 4, "{what}"),
                 _ => assert!((4..=4 + WIDEST_GAP).contains(&id), "{what}: {id}"),
+            }
+        }
+        drop(c);
+        site.end();
+    }
+}
+
+/// With a primary key over the ids the table is not read at all: the index
+/// says where the highest are. Where its top is thousands of ids that are
+/// gone, or rows that were given lower ones, the table is read after all.
+/// (The ids are written out, above what any counter recorded, so that a
+/// wrong answer is not covered by the record.)
+///
+/// Mutations: `largest_by_index` taking the highest key without reading its
+/// row, or `highest` answering `exhausted` where it stopped (`gone`: far too
+/// high or 1); the answer not held against the lowest value looked at
+/// (`lowered`, should an update leave the old key behind).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_index_over_the_ids_saves_reading_the_table() {
+    let _alone = ALONE.lock().await;
+    for clean in [true, false] {
+        let mut site = Site::start(&format!("index_{clean}")).await;
+        let mut c = site.connect().await;
+        for table in ["top", "gone", "lowered"] {
+            run(&mut c, &format!("CREATE TABLE {table} (id BIGSERIAL PRIMARY KEY, v BIGINT)")).await;
+            run(&mut c, &format!("INSERT INTO {table} (id, v) SELECT 100000 + g, g FROM generate_series(1, 12000) AS g")).await;
+        }
+        run(&mut c, "DELETE FROM top WHERE id > 111990").await;
+        run(&mut c, "DELETE FROM gone WHERE id > 105000").await;
+        run(&mut c, "UPDATE lowered SET id = id - 100000 WHERE id > 105000").await;
+        drop(c);
+        site.restart(clean).await;
+        let mut c = site.connect().await;
+        for (table, expected) in [("top", 111_991), ("gone", 105_001), ("lowered", 105_001)] {
+            site.indexes_ready(table).await;
+            let (read, found) = (TABLES_READ.load(Ordering::Relaxed), FOUND_BY_INDEX.load(Ordering::Relaxed));
+            let id = number(&mut c, &format!("INSERT INTO {table} (v) VALUES (0) RETURNING id")).await;
+            assert_eq!(id, expected, "{table}, {}", if clean { "stopped" } else { "killed" });
+            let read = TABLES_READ.load(Ordering::Relaxed) - read;
+            let found = FOUND_BY_INDEX.load(Ordering::Relaxed) - found;
+            assert_eq!(read + found, 1, "{table}: one answer");
+            if table == "top" {
+                assert_eq!(read, 0, "{table}: read from end to end");
             }
         }
         drop(c);

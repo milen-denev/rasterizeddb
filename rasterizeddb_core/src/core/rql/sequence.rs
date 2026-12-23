@@ -12,7 +12,7 @@
 //! The obvious design writes the counter back on every allocation: a write per
 //! inserted row, on the latency path. Instead the counter lives in memory and
 //! is seeded, once per process, from two things: the largest value the column
-//! holds ([`max_of_column`]), and the table's own record of how far the
+//! holds (`Table::largest_counts`), and the table's own record of how far the
 //! counter may have got ([`crate::core::row::table::serials`]).
 //!
 //! The rows alone were not enough. They say nothing of a row that was deleted,
@@ -679,6 +679,15 @@ pub(crate) fn count_of(v: i64) -> Option<i64> {
         Some(prefix) => (v >> SHARD_SERIAL_BITS == prefix as i64).then_some(v & SHARD_SERIAL_MASK),
         None => Some(v),
     }
+}
+
+/// The stored values whose count is this node's ([`count_of`]), lowest and
+/// highest: a shard's own; `None` when every value is.
+pub(crate) fn own_values() -> Option<(i64, i64)> {
+    shard_prefix().map(|prefix| {
+        let first = i64::from(prefix) << SHARD_SERIAL_BITS;
+        (first, first | SHARD_SERIAL_MASK)
+    })
 }
 
 /// Bits of a sharded `BIGSERIAL` value its counter fills; the shard id is
