@@ -566,7 +566,9 @@ pub(crate) fn marked(sql: &str) -> std::borrow::Cow<'_, str> {
         actions: HELD.try_with(|(all, held)| (!held.lock().is_empty()).then_some(*all)).ok().flatten(),
         checks: crate::core::rql::executor::checks_put_off(),
     };
-    if put_off == PutOff::default() {
+    // A client's comment that reads as a mark is followed by one that says
+    // nothing was put off: the peer reads the last.
+    if put_off == PutOff::default() && unmarked(sql).0.len() == sql.len() {
         return std::borrow::Cow::Borrowed(sql);
     }
     let which = match put_off.actions {
@@ -1328,6 +1330,10 @@ mod tests {
         assert_eq!(unmarked("DELETE FROM t"), ("DELETE FROM t", PutOff::default()));
         assert_eq!(unmarked("DELETE FROM t /*rdb:keys=all.7*/"), ("DELETE FROM t", PutOff { actions: Some(true), checks: 7 }));
         assert_eq!(unmarked("DELETE FROM t /*rdb:keys=fired.0*/"), ("DELETE FROM t", PutOff { actions: Some(false), checks: 0 }));
+        // A client's comment is not taken for one.
+        let written = "DELETE FROM t /*rdb:keys=all.7*/";
+        assert_eq!(unmarked(&marked(written)), (written, PutOff::default()));
+        assert_eq!(marked("DELETE FROM t"), "DELETE FROM t");
         assert_eq!(unmarked("SELECT 1 /*rdb:keys=x*/"), ("SELECT 1 /*rdb:keys=x*/", PutOff::default()));
     }
 
