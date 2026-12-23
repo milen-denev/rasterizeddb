@@ -314,14 +314,15 @@ pub fn is_read_only(sql: &str) -> bool {
     if !["SELECT", "VALUES", "TABLE", "WITH"].contains(&first.as_str()) {
         return false;
     }
-    let words = words_outside_quotes(sql);
-    let writes = ["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"];
-    if words.iter().any(|w| writes.contains(&w.as_str())) {
-        return false;
+    let mut after_for = false;
+    for word in words_outside_quotes(sql) {
+        let is_one_of = |names: &[&str]| names.iter().any(|name| word.eq_ignore_ascii_case(name));
+        if is_one_of(&["INSERT", "UPDATE", "DELETE", "MERGE", "INTO"]) || (after_for && is_one_of(&["SHARE", "NO", "KEY"])) {
+            return false;
+        }
+        after_for = is_one_of(&["FOR"]);
     }
-    !words
-        .windows(2)
-        .any(|w| w[0] == "FOR" && ["SHARE", "NO", "KEY"].contains(&w[1].as_str()))
+    true
 }
 
 /// Whether `sql` is an `UPDATE` or a `DELETE` part of whose reading the wire
@@ -367,7 +368,7 @@ pub fn mentions_select(sql: &str) -> bool {
         .any(|at| bytes.get(at..at + 6).is_some_and(|w| w.eq_ignore_ascii_case(b"SELECT")))
 }
 
-/// The first of [`words_outside_quotes`], found without the rest.
+/// The first of [`words_outside_quotes`], upper-cased.
 fn first_word_outside_quotes(sql: &str) -> Option<String> {
     let mut word = String::new();
     let mut quote: Option<char> = None;
@@ -392,34 +393,34 @@ fn first_word_outside_quotes(sql: &str) -> Option<String> {
     (!word.is_empty()).then_some(word)
 }
 
-/// The bare words of `sql`, upper-cased, skipping quoted strings and
-/// identifiers.
-fn words_outside_quotes(sql: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
+/// The bare words of `sql` as written, skipping quoted strings and
+/// identifiers. Slices of it: every read is asked about, and a `String` per
+/// word was a cost on each.
+fn words_outside_quotes(sql: &str) -> impl Iterator<Item = &str> {
+    let of_a_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut chars = sql.char_indices().peekable();
     let mut quote: Option<char> = None;
-    for c in sql.chars() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
+    std::iter::from_fn(move || {
+        while let Some((start, c)) = chars.next() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                }
+                continue;
             }
-            continue;
+            if of_a_word(c) {
+                let mut end = start + c.len_utf8();
+                while let Some((at, c)) = chars.next_if(|(_, c)| of_a_word(*c)) {
+                    end = at + c.len_utf8();
+                }
+                return Some(&sql[start..end]);
+            }
+            if c == '\'' || c == '"' {
+                quote = Some(c);
+            }
         }
-        if c.is_alphanumeric() || c == '_' {
-            word.push(c.to_ascii_uppercase());
-            continue;
-        }
-        if !word.is_empty() {
-            words.push(std::mem::take(&mut word));
-        }
-        if c == '\'' || c == '"' {
-            quote = Some(c);
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words
+        None
+    })
 }
 
 #[cfg(test)]
@@ -628,7 +629,7 @@ mod tests {
             "a",
             "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
         ] {
-            assert_eq!(first_word_outside_quotes(sql), words_outside_quotes(sql).into_iter().next(), "{sql:?}");
+            assert_eq!(first_word_outside_quotes(sql), words_outside_quotes(sql).next().map(str::to_ascii_uppercase), "{sql:?}");
         }
     }
 }

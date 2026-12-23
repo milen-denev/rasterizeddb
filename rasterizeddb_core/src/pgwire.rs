@@ -11994,7 +11994,7 @@ where
 
 /// Whether other nodes run `stmt` from its text (`replicated_values`), so it
 /// may hold nothing that reads otherwise there or later.
-pub(crate) fn ships_its_text(database: &Database, stmt: &str) -> bool {
+fn ships_its_text(database: &Database, stmt: &str) -> bool {
     database.replication.is_active() && !crate::core::rql::statement_snapshot::is_read_only(stmt)
 }
 

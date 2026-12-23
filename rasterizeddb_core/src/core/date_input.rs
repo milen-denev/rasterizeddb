@@ -325,13 +325,28 @@ pub fn infinity_of(db_type: &DbType, bytes: &[u8]) -> Option<bool> {
 
 /// Whether `expression` may hold a literal that says `now`, `today`,
 /// `tomorrow` or `yesterday`: its reading is then the statement's, not to be
-/// kept for the next. Quick, and too ready to say yes (`'today'::text`).
+/// kept for the next. Quick (asked per row by a default), and ready to say
+/// yes (`'today'::text`), but only to a whole word: `'unknown'` holds none.
 pub fn may_say_today(expression: &str) -> bool {
-    if !expression.contains('\'') {
+    const WORDS: [&[u8]; 4] = [b"now", b"today", b"tomorrow", b"yesterday"];
+    let bytes = expression.as_bytes();
+    let Some(quote) = memchr::memchr(b'\'', bytes) else {
         return false;
-    }
-    let lower = expression.to_ascii_lowercase();
-    ["now", "today", "tomorrow", "yesterday"].iter().any(|w| lower.contains(w))
+    };
+    let bytes = &bytes[quote..];
+    // What `read` takes a word apart at, and an array's or a range's marks.
+    // A time may be written against the word (`10:00today`).
+    let before = |b: u8| b <= b' ' || b >= 0x80 || b.is_ascii_digit() || b"',.:\"{[(".contains(&b);
+    // Not `(`: `now()` is no literal.
+    let after = |b: u8| b <= b' ' || b >= 0x80 || b"',\"}])".contains(&b);
+    (1..bytes.len()).any(|at| {
+        matches!(bytes[at], b'n' | b'N' | b't' | b'T' | b'y' | b'Y')
+            && before(bytes[at - 1])
+            && WORDS.iter().any(|word| {
+                let end = at + word.len();
+                bytes.get(at..end).is_some_and(|w| w.eq_ignore_ascii_case(word)) && bytes.get(end).is_none_or(|b| after(*b))
+            })
+    })
 }
 
 /// `expression` with its date and timestamp literals that say `now`, `today`,
@@ -426,8 +441,7 @@ pub fn freeze_words(expression: &str, whole: Option<&DbType>, column: &dyn Fn(&s
             continue;
         }
         let text = &expression[start + 1..end - 1];
-        let lower = text.to_ascii_lowercase();
-        if !lower.split_ascii_whitespace().any(|w| w == "now" || day_word(w).is_some()) {
+        if !may_say_today(&expression[*start..*end]) {
             continue;
         }
         let before = |n: usize| at.checked_sub(n);
@@ -583,6 +597,16 @@ mod tests {
         assert_eq!(format_timestamp_us(i64::MIN), "-infinity");
     }
 
+    #[test]
+    fn only_a_whole_word_in_a_literal_may_say_today() {
+        for yes in ["d = 'today'", "ts < ' NOW '", "d = 'Tomorrow, 10:00'", "d = '10:00yesterday'", "d = ANY ('{today,2024-01-01}')"] {
+            assert!(may_say_today(yes), "{yes}");
+        }
+        for no in ["state IN ('known', 'unknown')", "d = today", "now() > '2024-01-01'", "note = 'x' AND ts < now()", "'todays'", "'"] {
+            assert!(!may_say_today(no), "{no}");
+        }
+    }
+
     #[tokio::test]
     async fn a_stored_expressions_words_become_constants() {
         let column = |name: &str| match name {
@@ -601,6 +625,7 @@ mod tests {
                 ("d < 'today'", Some("d < '2023-11-14'")),
                 ("'today' >= d AND note <> 'today'", Some("'2023-11-14' >= d AND note <> 'today'")),
                 ("\"Made At\" > 'today 10:00'", Some("\"Made At\" > '2023-11-14 10:00:00'")),
+                ("\"Made At\" > 'today, 10:00'", Some("\"Made At\" > '2023-11-14 10:00:00'")),
                 ("'now'::text", None),
                 ("note = 'now'", None),
                 ("'2024-01-01'", None),

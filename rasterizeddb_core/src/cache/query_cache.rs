@@ -344,6 +344,13 @@ pub fn lookup(
     hit
 }
 
+/// Whether the next statement with this clause may be given this one's rows.
+fn may_be_kept(where_clause: &str) -> bool {
+    // A clause naming one statement's keys is never asked again. `d = 'today'`
+    // names other rows tomorrow, with no write in between to say so.
+    !where_clause.contains(crate::core::rql::key_set::FUNCTION) && !crate::core::date_input::may_say_today(where_clause)
+}
+
 /// Stores a complete match set.
 ///
 /// `generation` must be the value read *before* the scan began: a write that
@@ -359,8 +366,7 @@ pub fn store(
     limit: Option<u64>,
     pointers: Vec<RowPointer>,
 ) {
-    // A clause naming one statement's keys is never asked again.
-    if !enabled() || where_clause.contains(crate::core::rql::key_set::FUNCTION) {
+    if !enabled() || !may_be_kept(where_clause) {
         return;
     }
 
@@ -475,6 +481,13 @@ mod budget_tests {
         assert_eq!(sized_default(Some(64 << 30)), DEFAULT_BYTE_BUDGET, "a large machine keeps 256 MiB");
         assert_eq!(sized_default(Some(1914 << 20)), (1914 << 20) / 16, "a 2 GB shard: about 120 MiB");
         assert_eq!(sized_default(Some(128 << 20)), 16 << 20, "never under 16 MiB");
+    }
+
+    #[test]
+    fn a_clause_that_says_today_is_not_kept() {
+        assert!(!may_be_kept("d = 'today'"));
+        assert!(!may_be_kept("ts < 'now'"));
+        assert!(may_be_kept("state = 'unknown' AND d = '2024-01-01'"));
     }
 
     fn pointers(n: usize) -> Vec<RowPointer> {
