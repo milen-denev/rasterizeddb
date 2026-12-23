@@ -781,3 +781,65 @@ async fn a_held_table_is_let_go_by_its_owner() {
     ok(&db, &mut s, "DROP TABLE w").await;
     assert_eq!(column(&db, &mut s, "SELECT table_name FROM pg_rdb_settling_tables").await, ["t", "u"]);
 }
+
+/// Settled rows come back to be changed, all of them or none.
+#[tokio::test(flavor = "multi_thread")]
+async fn settled_rows_come_back() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SETTLING TABLE us (id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, note TEXT, done BOOLEAN NOT NULL) SETTLE WHEN (done)",
+        "INSERT INTO us (note, done) SELECT 'n' || i, i <= 4 FROM generate_series(1, 6) i",
+        "SETTLE TABLE us",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    // From row groups, and with a row in a row file beside them.
+    move_waiting(&db, "us_settled").await.unwrap();
+    ok(&db, &mut s, "UPDATE us SET done = true WHERE id = 5").await;
+    ok(&db, &mut s, "SETTLE TABLE us").await;
+    ok(&db, &mut s, "BEGIN").await;
+    assert_eq!(tag(&db, &mut s, "UNSETTLE TABLE us WHERE (id IN (1, 5))").await, "UNSETTLE 2");
+    assert_eq!(column(&db, &mut s, "SELECT id FROM us ORDER BY id").await, ["1", "5", "6"]);
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(column(&db, &mut s, "SELECT id FROM us").await, ["6"]);
+
+    ok(&db, &mut s, "BEGIN").await;
+    assert_eq!(tag(&db, &mut s, "UNSETTLE TABLE us WHERE (id IN (1, 5))").await, "UNSETTLE 2");
+    ok(&db, &mut s, "UPDATE us SET done = false, note = 'again' WHERE id = 1").await;
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(tag(&db, &mut s, "UNSETTLE TABLE us WHERE (id = 99)").await, "UNSETTLE 0");
+    assert_eq!(column(&db, &mut s, "SELECT id FROM us_settled ORDER BY id").await, ["2", "3", "4"]);
+    // The one whose rule still holds goes again.
+    assert_eq!(tag(&db, &mut s, "SETTLE TABLE us").await, "SETTLE 1");
+    assert_eq!(column(&db, &mut s, "SELECT note FROM us ORDER BY id").await, ["again", "n6"]);
+    assert_eq!(column(&db, &mut s, "SELECT id FROM us_all ORDER BY id").await, ["1", "2", "3", "4", "5", "6"]);
+
+    // Its key was given to another row: nothing is moved.
+    ok(&db, &mut s, "INSERT INTO us OVERRIDING SYSTEM VALUE VALUES (3, 'new', false)").await;
+    assert!(failed(&db, &mut s, "UNSETTLE TABLE us WHERE (id >= 2)").await.contains("23505"));
+    assert_eq!(column(&db, &mut s, "SELECT id FROM us_settled ORDER BY id").await, ["2", "3", "4", "5"]);
+    assert_eq!(column(&db, &mut s, "SELECT id FROM us ORDER BY id").await, ["1", "3", "6"]);
+    for (sql, code) in [
+        ("UNSETTLE TABLE us", "42601"),
+        ("UNSETTLE TABLE us WHERE (id IN (SELECT 1))", "0A000"),
+        ("UNSETTLE TABLE us WHERE (random() < 0.5)", "0A000"),
+        ("UNSETTLE TABLE us_settled WHERE (true)", "42809"),
+    ] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains(code), "{sql}: {e}");
+    }
+
+    // By a role with the rights of an INSERT here and a DELETE there.
+    for sql in ["CREATE ROLE clerk LOGIN PASSWORD 'pw'", "GRANT SELECT, INSERT ON us TO clerk", "GRANT SELECT ON us_settled TO clerk"] {
+        ok(&db, &mut s, sql).await;
+    }
+    let superuser = s.state.principal.clone();
+    let clerk = Principal { name: "clerk".to_string(), superuser: false, authenticated: true };
+    s.state.principal = clerk.clone();
+    assert!(failed(&db, &mut s, "UNSETTLE TABLE us WHERE (id = 2)").await.contains("42501"));
+    s.state.principal = superuser;
+    ok(&db, &mut s, "GRANT DELETE ON us_settled TO clerk").await;
+    s.state.principal = clerk;
+    assert_eq!(tag(&db, &mut s, "UNSETTLE TABLE us WHERE (id = 2)").await, "UNSETTLE 1");
+}
