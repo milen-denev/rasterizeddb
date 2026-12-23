@@ -693,11 +693,29 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 }
                 let time = &keys[keys.len() - 1];
                 let kind = field(&fields, time).and_then(Kind::of);
-                if !matches!(kind, Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz)) {
-                    return Ok(Err(refuse(
-                        "42P16",
-                        format!("the time column \"{time}\" of an analytics table must be a timestamptz, timestamp or date"),
-                    )));
+                match (kind, options.time_unit) {
+                    (Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz), None) => {}
+                    (Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz), Some(_)) => {
+                        return Ok(Err(refuse("42P16", format!("\"time_unit\" is for a bigint time column, and \"{time}\" is not one"))));
+                    }
+                    // (A smaller integer: the end of a partition may be past
+                    // its greatest value.)
+                    (Some(Kind::Int), Some(_)) if field(&fields, time).is_some_and(|c| c.db_type == crate::core::db_type::DbType::I64) => {}
+                    (Some(Kind::Int), None) => {
+                        return Ok(Err(refuse(
+                            "42P16",
+                            format!(
+                                "the time column \"{time}\" of an analytics table must be a timestamptz, timestamp or date, or a bigint \
+                                 with \"time_unit\" set to what it counts: seconds, milliseconds or microseconds"
+                            ),
+                        )));
+                    }
+                    _ => {
+                        return Ok(Err(refuse(
+                            "42P16",
+                            format!("the time column \"{time}\" of an analytics table must be a timestamptz, timestamp, date or bigint"),
+                        )));
+                    }
                 }
                 if let Some(e) = column_only_refusal(options, &schema, &name) {
                     return Ok(Err(e));

@@ -34,7 +34,7 @@
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
-use crate::core::rql::analytics::{self, printed};
+use crate::core::rql::analytics::{self, TimeUnit};
 use crate::core::rql::declared_partitions::{self as dp, Kind, Parent, Refusal};
 use crate::core::rql::lock_set::{self, Tok};
 use crate::core::rql::views::quote_ident;
@@ -62,7 +62,8 @@ pub struct Rollup {
     pub source: String,
     pub alias: String,
     pub time: String,
-    /// `date`, `timestamp` or `timestamptz`.
+    /// `date`, `timestamp` or `timestamptz`, or the unit of a time column
+    /// that counts.
     pub kind: String,
     pub filter: Option<String>,
     /// The grouping expressions, `k0`, `k1`, … in the store.
@@ -94,6 +95,10 @@ impl Rollup {
         }
     }
 
+    fn unit(&self) -> Option<TimeUnit> {
+        TimeUnit::read(&self.kind).ok()
+    }
+
     /// The columns of the store after `part` and `kept`, in order.
     pub fn kept_columns(&self) -> Vec<String> {
         (0..self.keys.len()).map(|i| format!("k{i}")).chain((0..self.partials.len()).map(|i| format!("p{i}"))).collect()
@@ -105,7 +110,10 @@ impl Rollup {
         items.extend(self.partials.iter().enumerate().map(|(i, p)| format!("{p} AS p{i}")));
         let mut tests: Vec<String> = self.filter.iter().map(|f| format!("({f})")).collect();
         let at = |op: &str, v: i64| {
-            format!("{}.{} {op} '{}'", quote_ident(&self.alias), quote_ident(&self.time), printed(self.kind(), v))
+            let end = analytics::bound_text(self.kind(), self.unit(), v);
+            // (A number is written bare, a negative one in brackets.)
+            let end = if self.unit().is_some() { format!("({end})") } else { format!("'{end}'") };
+            format!("{}.{} {op} {end}", quote_ident(&self.alias), quote_ident(&self.time))
         };
         tests.extend(within.0.map(|v| at(">=", v)));
         tests.extend(within.1.map(|v| at("<", v)));
@@ -160,7 +168,7 @@ pub fn holds(database: &Database, name: &str, stored: &Stored) -> bool {
 pub fn partitions_of(parent: &Parent) -> Option<Vec<(String, i64, i64)>> {
     let mut out = Vec::with_capacity(parent.partitions.len());
     for p in &parent.partitions {
-        let (from, to) = analytics::stretch(&p.bound)?;
+        let (from, to) = parent.stretch(p)?;
         if from == i64::MIN || to == i64::MAX {
             return None;
         }
@@ -713,7 +721,7 @@ impl Draft {
 
     /// The rollup, its aggregates of the SQL types `types`, its columns
     /// named `names`.
-    pub fn finish(self, types: &[String], names: &[String], every: Option<String>, store: String, time: &str, kind: Kind) -> Result<Rollup, Refusal> {
+    pub fn finish(self, types: &[String], names: &[String], every: Option<String>, store: String, time: &str, kind: Kind, unit: Option<TimeUnit>) -> Result<Rollup, Refusal> {
         let mut partials: Vec<String> = Vec::new();
         let mut finals: Vec<String> = Vec::with_capacity(self.calls.len());
         for (call, ty) in self.calls.iter().zip(types) {
@@ -769,10 +777,11 @@ impl Draft {
             source: self.source.clone(),
             alias: self.alias.clone(),
             time: time.to_string(),
-            kind: match kind {
-                Kind::Date => "date",
-                Kind::Timestamp => "timestamp",
-                _ => "timestamptz",
+            kind: match (unit, kind) {
+                (Some(unit), _) => unit.word(),
+                (None, Kind::Date) => "date",
+                (None, Kind::Timestamp) => "timestamp",
+                (None, _) => "timestamptz",
             }
             .to_string(),
             filter: self.filter.clone(),
@@ -888,7 +897,7 @@ mod tests {
         assert_eq!(d.having.as_deref(), Some("\u{1}3\u{1} > 1"));
         let names: Vec<String> = ["h", "k", "a", "d", "o"].map(String::from).to_vec();
         let types: Vec<String> = ["numeric", "integer", "integer", "bigint"].map(String::from).to_vec();
-        let r = d.finish(&types, &names, None, "__rdb_rollup_x".into(), "ts", Kind::TimestampTz).unwrap();
+        let r = d.finish(&types, &names, None, "__rdb_rollup_x".into(), "ts", Kind::TimestampTz, None).unwrap();
         assert_eq!(r.partials, ["count(v)", "sum(v)", "max(x.v)", "min(v)", "count(*)"]);
         assert_eq!(Rollup::decode(&r.encode()), Some(r.clone()));
         assert_eq!(
@@ -899,6 +908,15 @@ mod tests {
              min(v) AS p3, count(*) AS p4 FROM \"m\" AS \"x\" WHERE (v > 0) AND \"x\".\"ts\" >= '1970-01-01 00:00:00+00' \
              GROUP BY 1, 2) AS __r GROUP BY k0, k1 HAVING coalesce(sum(p4), 0)::bigint > 1"
         );
+    }
+
+    #[test]
+    fn a_time_column_that_counts_is_bounded_by_numbers() {
+        let d = read("SELECT ts / 3600000 AS h, count(*) AS n FROM m GROUP BY 1").unwrap();
+        let names = ["h", "n"].map(String::from).to_vec();
+        let r = d.finish(&["bigint".into()], &names, None, "__rdb_rollup_x".into(), "ts", Kind::Int, Some(TimeUnit::Milliseconds)).unwrap();
+        assert_eq!(r.kind, "milliseconds");
+        assert!(r.partial("m", (Some(-5_000), Some(7_000))).contains("WHERE \"m\".\"ts\" >= (-5) AND \"m\".\"ts\" < (7) GROUP BY 1"));
     }
 
     #[test]

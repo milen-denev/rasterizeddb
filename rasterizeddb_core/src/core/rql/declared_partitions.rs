@@ -722,6 +722,17 @@ impl Parent {
         self.analytics.as_ref().and_then(|o| o.partitions).filter(|_| self.keys.len() == 2)
     }
 
+    /// What the numbers of the time column count, in an analytics table whose
+    /// time is a `bigint`.
+    pub fn time_unit(&self) -> Option<analytics::TimeUnit> {
+        self.analytics.as_ref().and_then(|o| o.time_unit)
+    }
+
+    /// The stretch of time of `partition`; `None` when it has none.
+    pub fn stretch(&self, partition: &Partition) -> Option<(i64, i64)> {
+        analytics::stretch(&partition.bound, self.time_unit())
+    }
+
     /// A row's key values as the bounds are compared with them: the first
     /// one's bucket in its place, in a table with [`Parent::buckets`].
     pub fn bucketed<'v>(&self, values: &'v [Option<Scalar>]) -> std::borrow::Cow<'v, [Option<Scalar>]> {
@@ -2029,6 +2040,7 @@ pub async fn store_parent(
 ) -> Result<(), String> {
     use crate::auth::quote;
     ensure_table(database).await?;
+    fence_time_unit(database, analytics)?;
     let recipe = serde_json::to_string(recipe).map_err(|e| e.to_string())?;
     let sql = format!(
         "INSERT INTO {PART_TABLE} (name, parent, strategy, key_column, bound, recipe) VALUES ({}, '', {}, {}, {}, {})",
@@ -2041,6 +2053,16 @@ pub async fn store_parent(
     run(database, &sql, tx).await?;
     database.declared_partitions.note(name);
     Ok(())
+}
+
+/// Marks the directory of a table whose time column counts, before its row is
+/// written: a build that does not know the setting would find no partition
+/// for a row of it, and drop none.
+pub fn fence_time_unit(database: &Database, analytics: Option<&Options>) -> Result<(), String> {
+    if analytics.is_none_or(|o| o.time_unit.is_none()) {
+        return Ok(());
+    }
+    database.require_on_disk(crate::core::database::incompat::ANALYTICS_TIME_UNIT_V1).map_err(|e| e.to_string())
 }
 
 /// Replaces a parent's recipe.

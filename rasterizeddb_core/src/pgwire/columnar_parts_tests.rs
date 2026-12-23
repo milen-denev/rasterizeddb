@@ -567,3 +567,81 @@ async fn an_analytics_table_shows_its_settings_and_all_its_rows() {
     let sql = "SELECT partition_by, buckets, row_group_size FROM pg_rdb_analytics_tables WHERE table_name = 'ay'";
     assert_eq!(lines(&db, &mut s, sql).await, "||");
 }
+
+/// A time column that is a number: its partitions are cut at the instants
+/// the number stands for in the table's unit, whichever way a row comes, and
+/// the retention goes by them too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bigint_time_column_is_partitioned_by_its_unit() {
+    use super::declared_partition_statements::analytics::pass_now;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for (unit, per) in [("seconds", 1i64), ("milliseconds", 1_000), ("microseconds", 1_000_000)] {
+        let t = format!("tu_{unit}");
+        ok(
+            &db,
+            &mut s,
+            &format!("CREATE ANALYTICS TABLE {t} (ts BIGINT NOT NULL, v INT) WITH (time_unit = '{unit}', partition_interval = '1 day', column_only_after = '0')"),
+        )
+        .await;
+        // The first instant of 2026-01-01, the last before it, and one of 1969.
+        let day = 1_767_225_600 * per;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ({day}, 1), ({}, 2), (-1, 4)", day - 1)).await;
+        for p in [format!("{t}_p20260101"), format!("{t}_p20251231"), format!("{t}_p19691231")] {
+            assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {p}")).await, "1", "{p}");
+            group(&db, &p).await;
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ({}, 8)", day + 86_400 * per - 1)).await;
+        assert_eq!(copy_in(&db, &mut s, &t, &format!("{}\t16\n{}\t32\n", day + 5, now as i64 * per)).await.unwrap(), "COPY 2");
+        assert_eq!(one(&db, &mut s, &format!("SELECT sum(v) FROM {t}_p20260101")).await, "25", "{t}");
+        for (condition, total) in [
+            (format!("ts >= {day} AND ts < {}", day + 86_400 * per), "25"),
+            (format!("ts < {day}"), "6"),
+            (format!("ts = {}", day + 5), "16"),
+            ("ts < 0".to_string(), "4"),
+        ] {
+            assert_eq!(one(&db, &mut s, &format!("SELECT sum(v) FROM {t} WHERE {condition}")).await, total, "{t}: {condition}");
+        }
+        assert_eq!(
+            lines(&db, &mut s, &format!("SELECT range_from, range_to FROM pg_rdb_columnar_partitions WHERE partition_name = '{t}_p20260101'")).await,
+            format!("{day}|{}", day + 86_400 * per)
+        );
+        assert_eq!(one(&db, &mut s, &format!("SELECT time_unit FROM pg_rdb_analytics_tables WHERE table_name = '{t}'")).await, unit);
+        // No instant, by a statement or by COPY: never another day's row.
+        for far in [i64::MAX, i64::MIN + 1] {
+            let e = failed(&db, &mut s, &format!("INSERT INTO {t} VALUES ({far}, 0)")).await;
+            assert!(e.contains("22008") && e.contains(unit), "{e}");
+            let e = copy_in(&db, &mut s, &t, &format!("{far}\t0\n")).await.unwrap_err();
+            assert!(e.contains("22008"), "{e}");
+        }
+        // The view over it, its rows stored and read from the source.
+        ok(
+            &db,
+            &mut s,
+            &format!("CREATE MATERIALIZED VIEW {t}_v WITH (refresh = 'continuous') AS SELECT CASE WHEN ts < {day} THEN 1 ELSE 0 END AS early, sum(v) AS total FROM {t} GROUP BY 1"),
+        )
+        .await;
+        assert_eq!(lines(&db, &mut s, &format!("SELECT early, total FROM {t}_v ORDER BY 1")).await, "0|57 1|6");
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ({day}, 1)")).await;
+        assert_eq!(lines(&db, &mut s, &format!("SELECT early, total FROM {t}_v ORDER BY 1")).await, "0|58 1|6");
+        ok(&db, &mut s, &format!("DROP MATERIALIZED VIEW {t}_v")).await;
+        // What is old goes, and what is of today stays.
+        ok(&db, &mut s, &format!("ALTER TABLE {t} DROP PARTITIONS OLDER THAN '50 years'")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT sum(v) FROM {t}")).await, "60");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} SET (retention = '2 days')")).await;
+        pass_now(&db).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT sum(v) FROM {t}")).await, "32");
+        let e = failed(&db, &mut s, &format!("ALTER TABLE {t} SET (time_unit = 'seconds')")).await;
+        assert!(e.contains("0A000"), "{e}");
+        ok(&db, &mut s, &format!("DROP TABLE {t}")).await;
+    }
+    for sql in [
+        "CREATE ANALYTICS TABLE tu (ts BIGINT) WITH (time_column = 'ts')",
+        "CREATE ANALYTICS TABLE tu (ts INT) WITH (time_column = 'ts', time_unit = 'seconds')",
+        "CREATE ANALYTICS TABLE tu (ts TIMESTAMPTZ) WITH (time_column = 'ts', time_unit = 'seconds')",
+    ] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains("42P16"), "{sql}: {e}");
+    }
+}

@@ -46,7 +46,7 @@ pub(in crate::pgwire) async fn create(
     let loaded = match load(database, state, &draft.source).await {
         // By time alone, or by a `partition_by` bucket and then time.
         Ok(Some(loaded))
-            if matches!(loaded.kinds.last(), Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz))
+            if (matches!(loaded.kinds.last(), Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz)) || loaded.parent.time_unit().is_some())
                 && (loaded.kinds.len() == 1 || loaded.parent.analytics.as_ref().is_some_and(|o| o.partitions.is_some())) =>
         {
             loaded
@@ -90,7 +90,8 @@ pub(in crate::pgwire) async fn create(
     };
     // Its own name for ever: a rename of the view leaves it.
     let store = format!("{}{:x}_{:x}", rollups::STORE, settings::now(), crate::core::rql::catalog_model::oid_of(&view.name));
-    let rollup = match draft.finish(&types, &view.columns, every, store, loaded.parent.keys.last().expect("a time key"), *loaded.kinds.last().expect("a time key")) {
+    let time = loaded.parent.keys.last().expect("a time key");
+    let rollup = match draft.finish(&types, &view.columns, every, store, time, loaded.time_kind(), loaded.parent.time_unit()) {
         Ok(rollup) => rollup,
         Err(e) => return Ok(Err(refused(e))),
     };

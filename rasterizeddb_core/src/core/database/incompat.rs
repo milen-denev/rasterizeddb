@@ -97,6 +97,12 @@ pub const CUSTOMER_KEYS_V1: &str = "customer_keys_v1";
 /// says so before any table is opened.
 pub const COLUMNAR_V1: &str = "columnar_v1";
 
+/// An analytics table in the directory has a `bigint` time column and a
+/// `time_unit` (`rql::analytics::TimeUnit`): its partitions' bounds are
+/// numbers of that unit. An older build takes the table for one with no time
+/// column, makes no partition for its rows and never drops one.
+pub const ANALYTICS_TIME_UNIT_V1: &str = "analytics_time_unit_v1";
+
 /// The flags a licensed crate may make known at run time, through
 /// [`register_licensed`]. Every other flag is decided by this build's
 /// features alone.
@@ -133,6 +139,7 @@ const DESCRIBED: &[(&str, &str)] = &[
     (VAULT_V1, "secret vaults (the enterprise build, feature `vault`)"),
     (CUSTOMER_KEYS_V1, "customer-controlled databases encrypted at rest (Cargo feature `tde`)"),
     (COLUMNAR_V1, "columnar tables (Cargo feature `columnar`)"),
+    (ANALYTICS_TIME_UNIT_V1, "analytics tables whose time column is a bigint with a time_unit"),
 ];
 
 /// The flags this build understands: those its features decide, and the
@@ -151,7 +158,7 @@ fn built_in() -> &'static [&'static str] {
         if cfg!(feature = "persistent_indexes") {
             k.push(INDEX_STORE_V1);
         }
-        k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1]);
+        k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1, ANALYTICS_TIME_UNIT_V1]);
         if cfg!(feature = "storage_compression") {
             k.push(COMPRESSED_VALUES_V1);
         }
@@ -405,7 +412,20 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
             require(&database, COMPRESSED_VALUES_V1)?;
         }
     }
+    for database in directories_with_a_time_unit(dir)? {
+        require(&database, ANALYTICS_TIME_UNIT_V1)?;
+    }
     Ok(())
+}
+
+/// The database directories under `dir` whose partition catalogue has a table
+/// with a `time_unit`, for [`ANALYTICS_TIME_UNIT_V1`]. A row deleted since
+/// counts too.
+fn directories_with_a_time_unit(dir: &Path) -> io::Result<Vec<std::path::PathBuf>> {
+    const SETTING: &[u8] = b"\ntime_unit=";
+    directories_where(dir, &format!("{}.db", crate::core::rql::declared_partitions::PART_TABLE), |bytes| {
+        bytes.windows(SETTING.len()).any(|w| w == SETTING)
+    })
 }
 
 /// Sets [`COMPOSITE_FOREIGN_KEY_V1`] in `dir` when `keys` (a table's, read
@@ -477,6 +497,22 @@ mod tests {
         assert_eq!(check(dir.path()), Ok(()));
         write(dir.path(), &format!("{HEADER}\n\n"));
         assert_eq!(check(dir.path()), Ok(()));
+    }
+
+    /// A copy of the files brings the setting and not the flag.
+    #[test]
+    fn a_restored_time_unit_is_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (with, without) = (dir.path().join("a"), dir.path().join("b"));
+        for (at, setting) in [(&with, "analytics=true\ntime_unit=seconds"), (&without, "analytics=true\nretention=1 year")] {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join("db_data_schema.db"), b"").unwrap();
+            std::fs::write(at.join("__rdb_partitions.db"), setting).unwrap();
+        }
+        fence_restored_directory(dir.path()).unwrap();
+        assert_eq!(flags(&with), Ok(vec![ANALYTICS_TIME_UNIT_V1.to_string()]));
+        assert_eq!(flags(&without), Ok(Vec::new()));
+        assert_eq!(check(&with), Ok(()));
     }
 
     /// V14: a flag the build does not know is refused, by name.
