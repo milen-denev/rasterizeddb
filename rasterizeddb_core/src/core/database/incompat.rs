@@ -149,6 +149,101 @@ const DESCRIBED: &[(&str, &str)] = &[
     (ROLLUP_DISTINCT_V1, "continuous materialized views with DISTINCT aggregates"),
 ];
 
+/// The first released version that opens a directory carrying each flag. A
+/// new flag gets its line here with the version it ships in, or going back to
+/// an older program could not be refused ([`oldest_version`]).
+const FIRST_VERSION: &[(&str, [u16; 3])] = &[
+    (INDEX_STORE_V1, [1, 0, 0]),
+    (NUMERIC_OWN_SCALE_V1, [1, 0, 0]),
+    (COMPOSITE_FOREIGN_KEY_V1, [1, 0, 1]),
+    (COMPRESSED_VALUES_V1, [1, 1, 0]),
+    (SHARD_V1, [1, 1, 0]),
+    (LEDGER_V1, [1, 1, 0]),
+    (ENCRYPTED_VALUES_V1, [1, 1, 0]),
+    (VAULT_V1, [1, 1, 0]),
+    (CUSTOMER_KEYS_V1, [1, 2, 0]),
+    (NUMERIC_WIDE_V1, [1, 2, 9]),
+    (COLUMNAR_V1, [1, 2, 9]),
+    (ANALYTICS_TIME_UNIT_V1, [1, 2, 10]),
+    (ROLLUP_DISTINCT_V1, [1, 2, 10]),
+];
+
+/// What a directory with no flag answers: the first version that reads the
+/// flags at all.
+const FIRST_WITH_FLAGS: [u16; 3] = [1, 0, 0];
+
+/// The oldest version that opens everything under the data directory `root`,
+/// as `major.minor.patch`: what `--data-dir-oldest DIR` prints, asked before a
+/// program is replaced by an older one. Reads the flags of the default
+/// database (the root itself), of every other database in it and of the bases
+/// kept for branches. Takes no lock and writes nothing, so a running server's
+/// directory can be asked about.
+///
+/// An error is no answer, and never "any version": a directory that is no
+/// data directory, one of its databases that cannot be read (a
+/// customer-controlled one whose key is not there), a damaged flag file, or a
+/// flag from a version later than this one.
+pub fn oldest_version(root: &Path) -> Result<String, String> {
+    const CATALOGUE: &str = "db_data_schema.db";
+    let holds = |dir: &Path| -> Result<bool, String> {
+        match std::fs::symlink_metadata(dir.join(CATALOGUE)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("{} could not be read: {e}", dir.display())),
+        }
+    };
+    let below = |dir: &Path| -> Result<Vec<std::path::PathBuf>, String> {
+        let failed = |e: io::Error| format!("{} could not be read: {e}", dir.display());
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(failed)? {
+            let path = entry.map_err(failed)?.path();
+            match std::fs::metadata(&path) {
+                Ok(m) if m.is_dir() => found.push(path),
+                Ok(_) => {}
+                // Dropped or renamed since it was listed: the server may run.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{} could not be read: {e}", path.display())),
+            }
+        }
+        Ok(found)
+    };
+
+    if !holds(root)? {
+        return Err(format!("{} is not a data directory: it has no {CATALOGUE}", root.display()));
+    }
+    let mut databases = vec![root.to_path_buf()];
+    for dir in below(root)? {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if name == super::branch::BASES_DIR {
+            databases.extend(below(&dir)?);
+        } else if holds(&dir)? {
+            databases.push(dir);
+        } else if root.join(".rdb_tde").join(format!("{name}.key")).exists() {
+            // Its file names are encrypted while the key is not there, the
+            // flag file's too.
+            return Err(format!(
+                "the database \"{name}\" is encrypted with its customer's key and is locked now, so what it \
+                 uses cannot be read; ask while its server runs"
+            ));
+        }
+    }
+
+    let mut oldest = FIRST_WITH_FLAGS;
+    for dir in databases {
+        for flag in flags(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let Some((_, first)) = FIRST_VERSION.iter().find(|(name, _)| *name == flag) else {
+                return Err(format!(
+                    "{} uses the on-disk feature {flag}, which this program does not know; ask the newest \
+                     version that ran on it",
+                    dir.display()
+                ));
+            };
+            oldest = oldest.max(*first);
+        }
+    }
+    Ok(format!("{}.{}.{}", oldest[0], oldest[1], oldest[2]))
+}
+
 /// The flags this build understands: those its features decide, and the
 /// licensed ones installed hooks registered.
 fn known() -> Vec<&'static str> {
@@ -523,6 +618,69 @@ mod tests {
         assert_eq!(flags(&with), Ok(vec![ANALYTICS_TIME_UNIT_V1.to_string()]));
         assert_eq!(flags(&without), Ok(vec![ROLLUP_DISTINCT_V1.to_string()]));
         assert_eq!(check(&with), Ok(()));
+    }
+
+    /// Catches a new flag added without the version it first ships in.
+    #[test]
+    fn every_flag_has_its_first_version() {
+        for (flag, _) in DESCRIBED {
+            assert_eq!(FIRST_VERSION.iter().filter(|(f, _)| f == flag).count(), 1, "{flag}");
+        }
+        assert_eq!(FIRST_VERSION.len(), DESCRIBED.len());
+    }
+
+    /// Catches a way back offered over a database, or a branch's base, that
+    /// the older program would refuse or misread.
+    #[test]
+    fn the_oldest_version_counts_every_database() {
+        let root = tempfile::tempdir().unwrap();
+        let database = |at: &str| {
+            let dir = root.path().join(at);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("db_data_schema.db"), b"").unwrap();
+            dir
+        };
+        assert!(oldest_version(root.path()).is_err(), "an empty directory was answered for");
+        assert!(oldest_version(&root.path().join("missing")).is_err());
+
+        database("");
+        let customer = database("customer");
+        std::fs::create_dir_all(root.path().join("not_a_database")).unwrap();
+        assert_eq!(oldest_version(root.path()), Ok("1.0.0".to_string()));
+        write(root.path(), &format!("{HEADER}\n{INDEX_STORE_V1}\n{SHARD_V1}\n"));
+        assert_eq!(oldest_version(root.path()), Ok("1.1.0".to_string()));
+        write(&customer, &format!("{HEADER}\n{COLUMNAR_V1}\n"));
+        assert_eq!(oldest_version(root.path()), Ok("1.2.9".to_string()));
+        // Compared as numbers: 1.2.10 is later than 1.2.9.
+        write(&customer, &format!("{HEADER}\n{COLUMNAR_V1}\n{ROLLUP_DISTINCT_V1}\n"));
+        assert_eq!(oldest_version(root.path()), Ok("1.2.10".to_string()));
+
+        write(&customer, &format!("{HEADER}\n"));
+        let base = database(&format!("{}/b.0", crate::core::database::branch::BASES_DIR));
+        write(&base, &format!("{HEADER}\n{CUSTOMER_KEYS_V1}\n"));
+        assert_eq!(oldest_version(root.path()), Ok("1.2.0".to_string()));
+    }
+
+    /// Catches "any version will do" said of what could not be read.
+    #[test]
+    fn the_oldest_version_is_not_guessed() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("db_data_schema.db"), b"").unwrap();
+        let customer = root.path().join("customer");
+        std::fs::create_dir_all(&customer).unwrap();
+
+        // Locked: a key record, and no readable catalogue.
+        std::fs::create_dir_all(root.path().join(".rdb_tde")).unwrap();
+        let record = root.path().join(".rdb_tde/customer.key");
+        std::fs::write(&record, b"").unwrap();
+        assert!(oldest_version(root.path()).unwrap_err().contains("customer"));
+        std::fs::remove_file(&record).unwrap();
+
+        std::fs::write(customer.join("db_data_schema.db"), b"").unwrap();
+        for text in ["damaged".to_string(), format!("{HEADER}\nfrom_a_later_version_v1\n")] {
+            write(&customer, &text);
+            assert!(oldest_version(root.path()).is_err(), "{text}");
+        }
     }
 
     /// V14: a flag the build does not know is refused, by name.
