@@ -1977,7 +1977,7 @@ impl<'a> Pass<'a> {
                 continue;
             }
             if let [left, Prim { array: Some(array), .. }] = prims.as_slice() {
-                let ty = left.ty.or_else(|| array.elements.iter().find_map(|p| p.ty)).or_else(|| array.ty.map(element_of));
+                let ty = left.ty.or_else(|| array.elements.iter().find_map(|p| p.ty)).or(array.ty).map(element_of);
                 if let Some(ty) = ty.filter(|ty| comparable(left, *ty))
                     && self.array_positions(array, ty)?
                     && let Item::Prim(p) = &mut items[first]
@@ -2163,11 +2163,13 @@ impl<'a> Pass<'a> {
             // One of arrays (`ARRAY[ARRAY['ok']]`) has its elements' places
             // worked out as any array's are.
             let flat = !array.elements.iter().any(|e| e.ty.is_some_and(is_array) || !e.elements.is_empty());
-            if flat && !array.elements.iter().all(|e| comparable(e, ty)) {
+            // One of columns that are no enum's is of the enum by its cast.
+            let cast = flat && !array.elements.iter().all(|e| comparable(e, ty));
+            if cast && array.ty != Some(ty | ARRAY) {
                 return Ok(false);
             }
             // One of columns and constants, its own text as it is written.
-            if !flat || array.elements_end == 0 {
+            if !flat || cast || array.elements_end == 0 {
                 self.edits.push(Edit::Before(array.span.start, self.position_of(ty | ARRAY)));
                 self.edits.push(Edit::After(array.span.end, placed_end(ty | ARRAY).to_string()));
                 return Ok(true);
@@ -2183,9 +2185,8 @@ impl<'a> Pass<'a> {
         }
         let def = &self.defs[ty];
         if let Kind::Literal(text) = &array.kind
-            && !nested(text)
+            && let Some(elements) = flat_elements(text)
         {
-            let Some(elements) = flat_elements(text) else { return Ok(false) };
             let mut positions = Vec::with_capacity(elements.len());
             for element in elements {
                 positions.push(match element {
@@ -2546,6 +2547,13 @@ mod tests {
             "SELECT id FROM t WHERE ms NOT BETWEEN '{sad}' AND '{ok}' AND id > 1",
             "SELECT id FROM t WHERE NOT (~ms~ >= ARRAY[1] AND ~ms~ <= ARRAY[2]) AND id > 1",
         );
+        // One that cannot be taken apart here is when the statement runs.
+        check_array("SELECT id FROM t WHERE ms > '[0:0]={ok}'", "SELECT id FROM t WHERE ~ms~ > ~'[0:0]={ok}'~");
+        check_array("SELECT id FROM t WHERE ms > ARRAY[note]::mood[]", "SELECT id FROM t WHERE ~ms~ > ~ARRAY[note]::mood[]~");
+        check_array("SELECT id FROM t WHERE 'ok' < ANY (ARRAY[note]::mood[])", "SELECT id FROM t WHERE 2 < ANY (~ARRAY[note]::mood[]~)");
+        check_array("SELECT id FROM t WHERE 'ok' < ANY (ARRAY[ms, ms])", "SELECT id FROM t WHERE 2 < ANY (~ARRAY[ms, ms]~)");
+        // An array is not compared with the elements of one.
+        unchanged("SELECT id FROM t WHERE ms < ANY ('{ok}')");
         check_array("SELECT max(ms) FROM t", "SELECT __rdb_labels_of(@, max(~ms~)) AS max FROM t");
         check_array("SELECT greatest(ms, '{ok}') AS g FROM t", "SELECT __rdb_labels_of(@, greatest(~ms~, ARRAY[2])) AS g FROM t");
         check_array(

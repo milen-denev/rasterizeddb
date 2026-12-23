@@ -86,6 +86,9 @@ async fn an_array_of_an_enum_goes_by_the_labels_order() {
         ("SELECT ARRAY['ok']::mood[] < ARRAY['happy']::mood[]", "t"),
         ("SELECT '{sad}'::mood[] < '{happy}'::mood[], 'sad'::mood < ANY ('{happy}'::mood[])", "t|t"),
         ("SELECT greatest('{sad}'::mood[], '{happy}'::mood[])", "{happy}"),
+        ("SELECT id FROM ta WHERE a > ARRAY[e::text]::mood[] ORDER BY id", "1 / 2"),
+        ("SELECT id FROM ta WHERE 'sad' < ANY (ARRAY[e::text]::mood[]) ORDER BY id", "1 / 3 / 5"),
+        ("SELECT id FROM ta WHERE 'sad' < ALL (ARRAY[a, a]) AND id < 4", "3"),
         ("SELECT a, count(*) FROM ta GROUP BY a ORDER BY a", "{sad}|1 / {sad,happy}|1 / {ok}|1 / {happy,sad}|1 / NULL|1"),
         ("SELECT DISTINCT a FROM ta ORDER BY a", "{sad} / {sad,happy} / {ok} / {happy,sad} / NULL"),
         ("SELECT unnest(a) u FROM ta ORDER BY u", "sad / sad / sad / ok / happy / happy"),
@@ -431,6 +434,32 @@ async fn a_type_is_dropped_with_its_columns() {
         ("DROP TYPE mood CASCADE", ""),
         ("SELECT * FROM tt ORDER BY id", "1|ok|3 / 2|sad|4"),
         ("SELECT 1 FROM tv", "!42P01 relation \"tv\" does not exist"),
+    ])
+    .await;
+}
+
+const JOINED_NAMES: &[&str] = &[
+    "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+    "CREATE DOMAIN p__q AS int CHECK (VALUE < 9)",
+    "CREATE TABLE ab (id int, a int, a__b pos, a__c p__q){u}",
+    "INSERT INTO ab VALUES (1, -7, 5, 6)",
+];
+
+/// A column whose name begins with another's and `__` is itself: a domain
+/// dropped, or a rename, took the other for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_of_a_domain_is_not_one_its_name_begins_with() {
+    once_in(kinds(), JOINED_NAMES, &[
+        ("SELECT pg_typeof(a), pg_typeof(a__b), pg_typeof(a__c) FROM ab", "integer|pos|p__q"),
+        ("ALTER TABLE ab ALTER a TYPE bigint", ""),
+        ("UPDATE ab SET a__b = -1", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("ALTER TABLE ab RENAME a__b TO a__d", ""),
+        ("SELECT pg_typeof(a), pg_typeof(a__d) FROM ab", "bigint|pos"),
+        ("ALTER TABLE ab ALTER a__d TYPE int", ""),
+        ("UPDATE ab SET a__d = -1", ""),
+        ("DROP DOMAIN pos", ""),
+        ("DROP DOMAIN p__q CASCADE", ""),
+        ("SELECT * FROM ab", "1|-7|-1"),
     ])
     .await;
 }

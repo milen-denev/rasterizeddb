@@ -72,6 +72,10 @@ fn starts_with(sql: &str, word: &str) -> bool {
 fn stands_for(sql: &str, start: usize, end: usize, between: &mut Option<bool>) -> Stands {
     let after = sql[end..].trim_start();
     let before = sql[..start].trim_end();
+    // One of a list's values, as most constants of an INSERT are.
+    if before.ends_with(['(', ',']) && after.starts_with([',', ')']) {
+        return Stands::Other;
+    }
     // `'yes' = true`, `'yes' IS DISTINCT FROM false`, `'yes' IS TRUE`.
     if opens_operand(before) {
         if let Some(rest) = after_comparison(after) {
