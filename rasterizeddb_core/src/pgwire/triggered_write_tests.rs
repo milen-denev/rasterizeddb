@@ -27,6 +27,62 @@ async fn a_trigger_that_fires_itself_is_refused() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM again").await, "0");
 }
 
+/// A cascade that does end runs to its end, the rows of every level kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_cascade_runs_to_its_end() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    // A level takes several times the stack in a build without optimization.
+    let levels = if cfg!(debug_assertions) { 30 } else { 200 };
+    for (table, timing) in [("down_b", "BEFORE"), ("down_a", "AFTER")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, n int)")).await;
+        ok(&db, &mut s, &format!("CREATE FUNCTION {table}_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n > 0 THEN INSERT INTO {table} VALUES (NEW.id + 1, NEW.n - 1); END IF; RETURN NEW; END $$")).await;
+        ok(&db, &mut s, &format!("CREATE TRIGGER {table}_t {timing} INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {table}_f()")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (1, {levels})")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {table}")).await, (levels + 1).to_string());
+        // One without an end is an answer, and the session goes on.
+        let e = send(&db, &mut s, &format!("INSERT INTO {table} VALUES (10000, 100000)")).await.unwrap_err();
+        assert!(e.contains("54001") && e.contains("stack depth limit exceeded"), "{table}: {e}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {table}")).await, (levels + 1).to_string());
+    }
+}
+
+/// `pg_notify` in a body takes any expression, and one NULL is empty text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_notifies_what_it_computes() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "LISTEN jobs").await;
+    ok(&db, &mut s, "CREATE TABLE told (a int, t text)").await;
+    ok(&db, &mut s, "CREATE FUNCTION told_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_notify('jobs', NEW.a::text); PERFORM pg_notify('jobs', upper(NEW.t) || '-' || (NEW.a + 1)::text); RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER told_t AFTER INSERT ON told FOR EACH ROW EXECUTE FUNCTION told_f()").await;
+    ok(&db, &mut s, "INSERT INTO told VALUES (7, 'x')").await;
+    ok(&db, &mut s, "SELECT pg_notify('jobs', NULL::text)").await;
+    ok(&db, &mut s, "SELECT pg_notify('jobs', 'a' || 'b')").await;
+    let heard = &mut s.state.listener.as_mut().expect("it listens").rx;
+    let mut notes = Vec::new();
+    while let Ok(note) = heard.try_recv() {
+        notes.push(note.payload);
+    }
+    assert_eq!(notes, ["7", "X-8", "", "ab"]);
+    let e = send(&db, &mut s, "SELECT pg_notify('jobs', nosuch::text)").await.unwrap_err();
+    assert!(e.contains("nosuch"), "{e}");
+}
+
+/// A statement refused inside a body keeps the code it was refused with,
+/// where its words do not tell one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_in_a_body_keeps_its_code() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let said = "the listen_notify feature is not enabled for this database".to_string();
+    s.state.statement_error = Some(said.clone());
+    s.state.statement_sqlstate = Some("0A000".to_string());
+    assert_eq!(super::trigger_exec::failed(&s.state, said.clone()), ("0A000".to_string(), said));
+    // Another message is not that statement's.
+    assert_eq!(super::trigger_exec::failed(&s.state, "something else".to_string()).0, "XX000");
+}
+
 /// A loop that never ends, and never waits, ends with its statement's time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_loop_without_an_end_stops_at_the_timeout() {
@@ -1540,4 +1596,56 @@ async fn an_upsert_that_writes_the_words_do_nothing_is_done() {
         assert_eq!(cells(&db, &mut s, &format!("SELECT v, note FROM {table}")).await, ["2|do nothing"], "{table}");
     }
     assert_eq!(logged(&db, &mut s).await, ["r 1:1>1:2"]);
+}
+
+/// What computes for long, wherever it does (a window's frames, pairs of
+/// rows, a sort, a document's path, one long value, a scan's workers, the
+/// writing out of functions), ends with its statement's time: an ordinary
+/// error, after which the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_computation_ends_with_its_statements_time() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE big (id int PRIMARY KEY, v int, t text)").await;
+    ok(&db, &mut s, "INSERT INTO big SELECT g, g % 97, md5(g::text) FROM generate_series(1, 20000) g").await;
+    ok(&db, &mut s, "CREATE FUNCTION fib(n int) RETURNS int LANGUAGE sql AS 'SELECT CASE WHEN n < 2 THEN n ELSE fib(n - 1) + fib(n - 2) END'").await;
+    ok(&db, &mut s, "SET statement_timeout = 300").await;
+    let within = std::time::Duration::from_secs(30);
+    for sql in [
+        "SELECT sum(s) FROM (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN 10000 PRECEDING AND 10000 FOLLOWING) AS s FROM big) q",
+        "SELECT count(*) FROM (SELECT count(*) OVER (ORDER BY v RANGE BETWEEN 50 PRECEDING AND 50 FOLLOWING) AS s FROM big) q",
+        "SELECT count(*) FROM big a JOIN big b ON a.t < b.t",
+        "SELECT count(*) FROM (SELECT a.id + b.id FROM big a, big b UNION SELECT 1) q",
+        "SELECT count(array_remove(a, g)) FROM (SELECT array_agg(g) AS a FROM generate_series(1, 20000) g) x, generate_series(1, 20000) g",
+        "SELECT jsonb_path_exists((SELECT jsonb_agg(id) FROM big), '$[*] ? (exists($[*] ? (@ < -1)))')",
+        "SELECT sum(repeat('9', 100000)::numeric) IS NULL FROM big",
+        "SELECT count(*) FROM big WHERE repeat(t, 100000) LIKE '%zzz%'",
+        "ALTER TABLE big ADD CONSTRAINT ck CHECK (length(repeat(t, 100000)) > 0)",
+    ] {
+        let began = std::time::Instant::now();
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains("57014"), "{sql}: {e}");
+        assert!(began.elapsed() < within, "{sql}: {:?}", began.elapsed());
+        assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2", "after {sql}");
+    }
+    // These may meet a limit on their size first: a statement's error too.
+    let nested = (0..16).fold("'a'".to_string(), |x, _| format!("(({x})::text LIKE ANY ('{{x,y}}'))"));
+    let phrase = "SELECT to_tsvector('simple', repeat('a ', 16000)) @@ (repeat('a <-> ', 3000) || 'b')::tsquery";
+    for sql in ["SELECT fib(40)".to_string(), format!("SELECT {nested}"), phrase.to_string()] {
+        let began = std::time::Instant::now();
+        let e = send(&db, &mut s, &sql).await.expect_err(&sql);
+        assert!(["57014", "54000", "54001"].iter().any(|code| e.contains(code)), "{sql}: {e}");
+        assert!(began.elapsed() < within, "{sql}: {:?}", began.elapsed());
+        assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2", "after {sql}");
+    }
+
+    // In a block it fails the block, which is rolled back as any other.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "INSERT INTO big VALUES (-1, 0, 'x')").await;
+    let e = send(&db, &mut s, "SELECT count(*) FROM big a JOIN big b ON a.t < b.t").await.unwrap_err();
+    assert!(e.contains("57014"), "{e}");
+    let e = send(&db, &mut s, "SELECT 1").await.unwrap_err();
+    assert!(e.contains("25P02"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM big WHERE id < 0").await, "0");
 }

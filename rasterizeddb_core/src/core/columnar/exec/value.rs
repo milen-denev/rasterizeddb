@@ -453,6 +453,19 @@ impl StrVec {
         }
     }
 
+    /// What its strings take written out one by one: a dictionary's value
+    /// counts as often as it is named.
+    pub fn spread(&self) -> usize {
+        match &self.form {
+            Form::Plain { bytes, .. } => bytes.len(),
+            Form::Coded(d, codes) => {
+                let Form::Plain { offsets, .. } = &d.form else { return self.bytes() };
+                codes.iter().map(|c| (offsets[*c as usize + 1] - offsets[*c as usize]) as usize).sum()
+            }
+            Form::Views(v, _) => v.iter().map(|v| v.len as usize).sum(),
+        }
+    }
+
     /// `f` of every row, asked once per distinct value where that is less.
     pub fn map_bool(&self, f: impl Fn(&[u8]) -> bool) -> Vec<bool> {
         match self.dict() {
@@ -814,6 +827,7 @@ impl Col {
 
     /// The rows `idx` names, in that order.
     pub fn gather(&self, idx: &[u32]) -> Col {
+        crate::core::cancel::must_turn(idx.len());
         let data = match &self.data {
             Data::Bool(v) => Data::Bool(idx.iter().map(|&i| v[i as usize]).collect()),
             Data::I64(v) => Data::I64(taken(v, idx)),
@@ -1042,6 +1056,17 @@ impl Batch {
             .sum()
     }
 
+    /// [`Self::bytes`] with its texts written out ([`StrVec::spread`]).
+    pub fn spread(&self) -> usize {
+        self.cols
+            .iter()
+            .map(|c| match &c.data {
+                Data::Str(v) => v.spread() + 8 * c.len(),
+                data => data.bytes(),
+            })
+            .sum()
+    }
+
     /// This batch for rows to be gathered from again and again
     /// ([`StrVec::shared`]).
     pub fn shared(mut self) -> Batch {
@@ -1086,6 +1111,7 @@ impl Batch {
         };
         let rest: Vec<Batch> = it.collect();
         let more: usize = rest.iter().map(|b| b.rows).sum();
+        crate::core::cancel::must_turn(more);
         first.rows += more;
         let join = |(j, mut a): (usize, Col)| {
             if let Data::Str(v) = &a.data {

@@ -158,6 +158,11 @@ pub(crate) fn words(sql: &str) -> Vec<String> {
 /// `None` for any other statement.
 pub fn parse_trigger_statement(sql: &str) -> Option<Result<TriggerStatement, Refusal>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    if !crate::core::sql_scan::starts_with_keyword(text, "CREATE") && !crate::core::sql_scan::starts_with_keyword(text, "DROP") {
+        return None;
+    }
     let w = words(text);
     let is = |i: usize, kw: &str| w.get(i).is_some_and(|x| x.eq_ignore_ascii_case(kw));
     if is(0, "DROP") && is(1, "TRIGGER") {
@@ -701,36 +706,12 @@ pub(crate) fn without_comments(text: &str) -> String {
 /// and the stack of the server.
 const MAX_NESTING: u32 = 256;
 
-thread_local! {
-    /// How many statements the one being parsed on this thread is inside.
-    static NESTING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// One level of [`NESTING`], left when dropped.
-struct Nested;
-
-impl Nested {
-    fn enter() -> Result<Nested, Refusal> {
-        use crate::core::stack_limit;
-        if NESTING.get() >= MAX_NESTING || stack_limit::low() {
-            return Err((stack_limit::SQLSTATE, stack_limit::MESSAGE.to_string()));
-        }
-        NESTING.set(NESTING.get() + 1);
-        Ok(Nested)
-    }
-}
-
-impl Drop for Nested {
-    fn drop(&mut self) {
-        NESTING.set(NESTING.get() - 1);
-    }
-}
-
 /// The statement that opens with `item`, which holds its header and, after
 /// a `THEN`, `LOOP` or `BEGIN`, the first statement inside it (the split at
 /// `;` keeps them together); the rest of it is read from `items[*at..]`.
 fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
-    let _level = Nested::enter()?;
+    use crate::core::stack_limit;
+    let _level = stack_limit::inside(MAX_NESTING).map_err(|e| (stack_limit::SQLSTATE, e))?;
     let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
     match head(item).as_str() {
         "IF" => if_statement(item, items, at),

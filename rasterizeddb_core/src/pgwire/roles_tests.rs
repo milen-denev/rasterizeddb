@@ -76,6 +76,113 @@ async fn r2r3_reassign_owned_moves_ownership_and_drop_owned_needs_it_first() {
     ok(&db, &mut s, "DROP TABLE ta").await;
 }
 
+/// A copy with its indexes is made whole by a role that is no superuser, and
+/// is not there at all when one of them cannot be; the first table's
+/// sequence stays its owner's to use either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_of_a_table_is_made_with_its_indexes_or_not_at_all() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    for sql in [
+        "CREATE TABLE orig (id BIGSERIAL PRIMARY KEY, n TEXT)",
+        "CREATE INDEX orig_n ON orig (n)",
+        // (Read before the first by its name.)
+        "CREATE TABLE acopy (LIKE orig INCLUDING ALL)",
+        "INSERT INTO acopy (n) VALUES ('x')",
+        "SELECT nextval('orig_id_seq')",
+        // There already: nothing is added to it.
+        "CREATE TABLE IF NOT EXISTS acopy (LIKE orig INCLUDING ALL)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let indexes = "SELECT count(*) FROM pg_indexes WHERE tablename = 'acopy' AND indexdef LIKE '%(n)%'";
+    assert_eq!(first_cell(&db, &mut s, indexes).await.as_deref(), Some("1"));
+    ok(&db, &mut s, "DROP TABLE acopy").await;
+    // Another's copy of its columns does not take the sequence from it.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE TABLE acopy (LIKE orig INCLUDING DEFAULTS)").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "SELECT nextval('orig_id_seq')").await;
+    // A later part of the statement fails: nothing of it is left.
+    let made = "half_made";
+    ok(&db, &mut s, "CREATE TABLE half_made (id INT)").await;
+    // (By its time running out, for one, which does not stop the undoing.)
+    let stopped = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(Some(std::time::Instant::now())));
+    crate::core::cancel::STATEMENT_CANCEL.scope(stopped, super::undo_created(&db, &mut s.state, made)).await.unwrap();
+    assert!(!db.has_table(made));
+    let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+    assert!(!rows.iter().any(|r| r.relation == made), "{rows:?}");
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "CREATE TABLE half_made (id INT)").await;
+    ok(&db, &mut s, "DROP TABLE half_made").await;
+}
+
+/// Whoever creates a relation owns it, however it is named or made: by a
+/// name with a space, with a column called `temp`, by `LIKE`. Then a grant on
+/// every table is its own to give, and another's table still is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_creator_owns_its_tables_whatever_their_names() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    for sql in [
+        "CREATE TABLE \"Weird Name\" (id BIGSERIAL PRIMARY KEY, temp INT)",
+        "INSERT INTO \"Weird Name\" (temp) VALUES (1)",
+        "CREATE TABLE plain (id INT, temp INT)",
+        "INSERT INTO plain VALUES (1, 2)",
+        "CREATE TABLE alike (LIKE \"Weird Name\" INCLUDING ALL)",
+        "INSERT INTO alike (temp) VALUES (1)",
+        "CREATE VIEW \"My View\" AS SELECT temp FROM plain",
+        "SELECT * FROM \"My View\"",
+        "GRANT SELECT ON \"Weird Name\", \"My View\", alike TO bob",
+        "GRANT INSERT ON ALL TABLES IN SCHEMA public TO bob",
+        "ALTER TABLE \"Weird Name\" RENAME TO \"Other Name\"",
+        "ALTER TABLE \"Other Name\" ADD COLUMN b INT",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "SELECT * FROM \"Other Name\"").await;
+    ok(&db, &mut s, "INSERT INTO plain VALUES (3, 4)").await;
+    for sql in ["SELECT * FROM plain", "DROP TABLE \"Other Name\"", "GRANT SELECT ON plain TO bob"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    // The role table is no table of the schema: nobody is given it this way.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE TABLE theirs (id INT)").await;
+    ok(&db, &mut s, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "SELECT * FROM theirs").await;
+    let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+    assert!(!rows.iter().any(|r| r.relation == crate::auth::ROLE_TABLE), "{rows:?}");
+    // One table that is another's refuses the grant on all, as PostgreSQL.
+    act_as(&mut s, Some("alice"));
+    let e = refused(&db, &mut s, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob").await;
+    assert!(e.contains("42501") && e.contains("theirs"), "{e}");
+    ok(&db, &mut s, "DROP VIEW \"My View\"").await;
+    // (Its default may read the other table's sequence.)
+    ok(&db, &mut s, "DROP TABLE alike").await;
+    // In a block too, where the drop waits for its end: the owner's alone,
+    // and the next table of the name is its own creator's.
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "BEGIN").await;
+    let e = refused(&db, &mut s, "DROP TABLE \"Other Name\"").await;
+    assert!(e.contains("42501"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DROP TABLE \"Other Name\"").await;
+    ok(&db, &mut s, "COMMIT").await;
+    let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+    assert!(!rows.iter().any(|r| r.relation == "Other_0x20_Name" || r.relation == "Weird_0x20_Name"), "{rows:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2r3_drop_role_refuses_while_it_owns_a_function() {
     let db = db().await;

@@ -1594,3 +1594,11 @@ async fn tcp_answers_the_tools_read() {
     raw_reply(&mut c, b"HELLO 3\r\n").await;
     assert_eq!(raw_reply(&mut c, b"PUBSUB NUMSUB a b\r\n").await, numsub);
 }
+
+/// INFO names the port a customer of a shared server came to, not where the
+/// server behind it listens; an unshared one names its own.
+#[test]
+fn info_names_the_port_a_customer_came_to() {
+    assert_eq!(super::server::shown_port(16_400, true), 6379);
+    assert_eq!(super::server::shown_port(16_400, false), 16_400);
+}

@@ -984,11 +984,11 @@ async fn a_descriptions_signal_is_the_sessions() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut st = default_state(&db);
     (st.statement_memory, st.text_room, st.lock_timeout_ms) = (Some(12_345), 999, Some(50));
-    let signal = text_signal(&st).expect("no statement runs");
+    let signal = text_signal(&st, "").expect("no statement runs");
     assert_eq!((signal.memory_budget(), signal.holding()), (12_345, 0));
     assert!(matches!(signal.lock_timeout(), crate::core::mvcc::table_locks::LockTimeout::Unbounded));
     // Inside a statement its own signal holds.
-    crate::core::cancel::STATEMENT_CANCEL.sync_scope(signal, || assert!(text_signal(&st).is_none()));
+    crate::core::cancel::STATEMENT_CANCEL.sync_scope(signal, || assert!(text_signal(&st, "").is_none()));
 
     let mut out: Vec<u8> = Vec::new();
     for (sql, first, again) in [
@@ -1014,17 +1014,18 @@ async fn reading_a_long_text_before_it_runs_ends_with_its_time() {
     use crate::core::cancel::{StatementCancel, text_read};
     let db = crate::replication::test_support::in_memory_database().await;
     let st = default_state(&db);
-    assert!(long_text_signal(&st, LONG_TEXT - 1).is_none());
-    assert!(long_text_signal(&st, LONG_TEXT).is_some());
+    let long = "x".repeat(LONG_TEXT);
+    assert!(long_text_signal(&st, &long[1..]).is_none());
+    assert!(long_text_signal(&st, &long).is_some());
     let much = || (0..600).for_each(|_| text_read(1 << 20));
     let ended = reading(Some(StdArc::new(StatementCancel::new(Some(std::time::Instant::now())))), much);
     assert_eq!(ended.map_err(|e| sqlstate_for(&e)), Err("57014"));
-    assert_eq!(reading(long_text_signal(&st, LONG_TEXT), much), Ok(()));
+    assert_eq!(reading(long_text_signal(&st, &long), much), Ok(()));
     assert_eq!(reading(None, || 7), Ok(7));
     // A cancel that comes while a text is read is heard, however short the
     // reading; its time alone does not refuse one that was read whole.
     let cancelled = || crate::core::cancel::current().unwrap().flag(crate::core::cancel::CancelReason::UserRequest);
-    let ended = reading(long_text_signal(&st, LONG_TEXT), cancelled);
+    let ended = reading(long_text_signal(&st, &long), cancelled);
     assert_eq!(ended.map_err(|e| sqlstate_for(&e)), Err("57014"));
     let late = StdArc::new(StatementCancel::new(Some(std::time::Instant::now())));
     assert_eq!(reading(Some(late), || 7), Ok(7));

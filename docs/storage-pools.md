@@ -315,3 +315,40 @@ can use one bucket or directory; give each its own `PREFIX`, as a store's
 objects are named under it. The named database then places and moves its own
 tables onto the store (`STORAGE PLACE|MOVE TABLE`), declared partitions
 included: each is an ordinary table, read through its parent wherever it is.
+
+### Locations the operator has confirmed
+
+On a server that several customers share, a database's pool file does not by
+itself vouch for a location. `STORAGE ADD LOCATION` also records it in
+`db_operator_locations.cfg`, in the data directory beside the databases, under
+the database's identity. A location that is only in the pool file, as every one
+added before 1.2.10 is, is **unconfirmed** until the operator adds it again:
+
+```sql
+STORAGE ADD LOCATION '/mnt/nvme2/analytics' FOR DATABASE analytics;
+```
+
+The location keeps the role, weight and enabled flag it was recorded with. The
+default database's locations, and those inside a database's own directory, need
+no confirmation. Until then:
+
+- Tables and partitions the database already has there are read and written as
+  before. No new table or partition goes there, and no partition file there is
+  cleaned up.
+- A table recorded there stays closed when its files are not there, or when
+  another database records a table of the same name there and it cannot be told
+  whose it is. It opens with the first start after the confirmation.
+- A location where the database has nothing, and every backup location, is not
+  used: nothing is written there, so a mirror is not kept up to date.
+
+The server's log names each such location at every start, and `SHOW STORAGE`
+marks it. `STORAGE DROP LOCATION` takes out one that is not yours.
+
+On such a server, each location belongs to one database: `ADD LOCATION` refuses
+a directory that is another database's or holds its tables. Where two databases
+were given one directory, only one can be confirmed; the other goes on with the
+tables it has there until you move them (`STORAGE MOVE TABLE`).
+That other one cannot be branched meanwhile: a branch copies whole directories.
+
+On every server, partition files are not cleaned up at start in a location that
+another database of the server names too.

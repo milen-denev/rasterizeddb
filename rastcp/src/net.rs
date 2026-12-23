@@ -25,6 +25,19 @@ use tokio::net::TcpStream;
 use crate::error::RastcpError;
 use crate::session::ChannelBinding;
 
+/// Has the kernel ask after a silent peer: first after `quiet` without
+/// traffic, then every third of it, and the connection ends when it stays
+/// silent. The kernel's to do, so it goes on while this process is busy, and
+/// the peer's kernel answers however busy the peer is.
+pub(crate) fn probe_when_quiet(stream: &TcpStream, quiet: std::time::Duration) -> io::Result<()> {
+    let probes = socket2::TcpKeepalive::new().with_time(quiet);
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let probes = probes.with_interval((quiet / 3).max(std::time::Duration::from_secs(1)));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let probes = probes.with_retries(4);
+    socket2::SockRef::from(stream).set_tcp_keepalive(&probes)
+}
+
 /// Who is at the other end of a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Peer {

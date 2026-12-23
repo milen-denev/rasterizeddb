@@ -117,7 +117,8 @@ pub fn on_thread<R>(clock: Option<StatementClock>, f: impl FnOnce() -> R) -> R {
 /// a worker evaluating `now()` for its rows reads the statement's instant.
 /// The statement's sequences go with it (`sequence::session::inherit`): a
 /// worker evaluating `nextval('s')` for its rows draws from them. So does its
-/// cancel signal, for what one row can take long over (`core::js`).
+/// cancel signal (`cancel::inherit`): an expression a worker computes, and
+/// what one row can take long over (`core::js`), ends with the statement.
 pub fn inherit<F: Future>(f: F) -> impl Future<Output = F::Output> {
     CLOCK.scope(current(), crate::core::cancel::inherit(crate::core::rql::sequence::session::inherit(f)))
 }

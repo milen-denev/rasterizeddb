@@ -1379,6 +1379,7 @@ fn bad_file(e: String) -> Failure {
 fn room_to_write() -> Result<(), Failure> {
     use crate::core::write_floor;
     if !write_floor::is_low() {
+        crate::core::tenant_limits::adding();
         return Ok(());
     }
     Err(refuse("53100", write_floor::refusal().trim_start_matches("53100: ").to_string()))

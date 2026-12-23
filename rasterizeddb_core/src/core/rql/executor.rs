@@ -220,6 +220,8 @@ async fn execute_join_with(
     // the whole relation (`join::key_restriction`).
     let mut sets: Vec<Option<crate::core::rql::join::RowSet>> =
         plan.relations.iter().map(|_| None).collect();
+    // The room the relations' rows, and then the joined tuples, take.
+    let mut held = crate::core::large_memory::Growth::in_engine();
     // Every relation is read under one snapshot, the statement's. A snapshot
     // per scan let a transaction that committed between two of them show in
     // one relation and not the other: a transfer between two tables joined
@@ -502,6 +504,10 @@ async fn execute_join_with(
                 if let (Some((_, take, limit)), 0) = (&driving, index) {
                     *page = Some(JoinPage { take: *take, scanned: set.len() as u64, limit: *limit });
                 }
+                let rows = sets.iter().flatten().map(|s| s.bytes()).sum::<u64>() + set.bytes();
+                if let Err(e) = held.reach(rows) {
+                    return error(&e);
+                }
                 sets[index] = Some(set)
             }
             Err(e) => {
@@ -512,17 +518,25 @@ async fn execute_join_with(
     }
     let scanned: Vec<crate::core::rql::join::RowSet> = sets.into_iter().flatten().collect();
 
-    let combined = match crate::core::rql::join::combine(&plan, &scanned) {
+    // A long join gives its runtime worker to the other sessions.
+    let pairs = scanned.iter().fold(1usize, |n, rows| n.saturating_mul(rows.len().max(1)));
+    let large = pairs >= 10_000_000 || scanned.iter().any(|rows| rows.len() >= FOLD_ROWS_AWAY);
+    let combined = match crate::core::cancel::computing(large, || crate::core::rql::join::combine(&plan, &scanned)) {
         Ok(rows) => rows,
         Err(e) => {
             error!("Cannot execute join: {}", e);
             return error(&e);
         }
     };
+    if let Err(e) = held.reach(scanned.iter().map(|s| s.bytes()).sum::<u64>() + combined.bytes()) {
+        return error(&e);
+    }
     if let (Some(fold), Some(groups), Some(agg)) = (&fact, &fact_groups, plan.aggregate.as_ref()) {
         crate::core::rql::join_fold::note();
         let mut result = vec![2u8];
-        return match crate::core::rql::join::fold_joined_groups(&plan, agg, &combined, fold, groups, &mut result) {
+        return match crate::core::cancel::computing(large, || {
+            crate::core::rql::join::fold_joined_groups(&plan, agg, &combined, fold, groups, &mut result)
+        }) {
             Ok(()) => result,
             Err(e) => {
                 error!("Aggregate over join failed: {}", e);
@@ -534,7 +548,9 @@ async fn execute_join_with(
         return match plan.aggregate.as_ref() {
             Some(agg) => {
                 let mut result = vec![2u8];
-                match crate::core::rql::join::fold_joined(&plan, agg, &combined, &mut result) {
+                match crate::core::cancel::computing(large, || {
+                    crate::core::rql::join::fold_joined(&plan, agg, &combined, &mut result)
+                }) {
                 Ok(()) => result,
                 Err(e) => {
                     error!("Aggregate over join failed: {}", e);
@@ -544,7 +560,9 @@ async fn execute_join_with(
             }
             None => {
                 let mut result = vec![2u8];
-                match crate::core::rql::join::project_serialized(&plan, &combined, &mut result) {
+                match crate::core::cancel::computing(large, || {
+                    crate::core::rql::join::project_serialized(&plan, &combined, &mut result)
+                }) {
                     Ok(()) => result,
                     Err(e) => {
                         error!("Join projection failed: {}", e);
@@ -554,7 +572,7 @@ async fn execute_join_with(
             }
         };
     }
-    let mut rows = match crate::core::rql::join::project(&plan, combined) {
+    let mut rows = match crate::core::cancel::computing(large, || crate::core::rql::join::project(&plan, combined)) {
         Ok(rows) => rows,
         Err(e) => {
             error!("Join projection failed: {}", e);
@@ -1005,6 +1023,7 @@ async fn cells_of_kinds(rows: &mut [crate::core::row::row::Row], sql: &str, data
         return Err("could not tell whether a value a query returned is a timestamp or a timestamptz; cast it to the one it is".to_string());
     }
     for row in rows {
+        crate::core::cancel::turn_async(crate::core::cancel::A_ROW).await?;
         for (cell, (_, described)) in row.columns.iter_mut().zip(&columns) {
             // (`CURRENT_DATE` is computed as its midnight.)
             if cell.column_type == DbType::DATETIME && matches!(described, DbType::TIMESTAMP | DbType::DATE) {
@@ -1051,6 +1070,7 @@ async fn cells_as_declared(rows: &mut [crate::core::row::row::Row], sql: &str, d
         return;
     }
     for row in rows {
+        crate::core::cancel::must_turn(8);
         if let Some(cell) = row.columns.first_mut()
             && cell.column_type == DbType::STRING
         {
@@ -1281,8 +1301,16 @@ async fn run_subquery_scaled_body(
         _ => return Err("subquery returned no result set".to_string()),
     }
 
+    // The answer, and the rows read out of it.
+    let mut held = crate::core::large_memory::Growth::in_engine();
+    if response.len() >= crate::core::large_memory::LARGE / 8 {
+        let count = crate::core::row::row::count_serialized_rows(&response[1..]);
+        let read = count * std::mem::size_of::<crate::core::row::row::Row>() as u64 + response.len() as u64;
+        held.reach(response.capacity() as u64 + read)?;
+    }
     let mut rows = crate::core::row::row::vec_into_rows(&response[1..])
         .map_err(|e| format!("subquery result could not be read: {}", e))?;
+    drop(response);
     // The scales are the select list's and the table's: read off the query
     // without its row filter, which decides none of them and is parsed with
     // it otherwise. A filter decorrelated into `id IN (4,000 keys)` was
@@ -6843,6 +6871,8 @@ async fn read_rewrite_versions(
     fetch: &crate::core::row::row::RowFetch,
     name_of: &std::collections::HashMap<u64, String>,
     read_db: &Arc<Database>,
+    held: &mut crate::core::large_memory::Growth,
+    bytes: &mut u64,
 ) -> Result<Vec<RewrittenVersion>, String> {
     let horizon = old.version_horizon();
     let io_pointers = old.io_pointers().map_err(|e| e.to_string())?.clone();
@@ -6872,6 +6902,7 @@ async fn read_rewrite_versions(
             .fetch_row(io_rows.clone(), &fetch)
             .await
             .map_err(|e| format!("could not read a row of '{}' for rewrite: {}", old.schema.name, e))?;
+        crate::core::cancel::turn_async(crate::core::cancel::A_ROW + pointer.length as usize).await?;
         let values = row
             .columns
             .iter()
@@ -6881,11 +6912,15 @@ async fn read_rewrite_versions(
                     .map(|name| (name.clone(), c.data.clone(), c.column_type.clone()))
             })
             .collect();
-        versions.push(RewrittenVersion {
+        let version = RewrittenVersion {
             xmin: pointer.xmin,
             xmax,
             values,
-        });
+        };
+        // Every row of the table is held until the new files are written.
+        *bytes += version.bytes();
+        held.reach(*bytes)?;
+        versions.push(version);
     }
     Ok(versions)
 }
@@ -7043,6 +7078,20 @@ struct RewrittenVersion {
     values: Vec<(String, crate::memory_pool::MemoryBlock, DbTypeRef)>,
 }
 
+impl RewrittenVersion {
+    /// What it takes, about.
+    fn bytes(&self) -> u64 {
+        let values: usize = self
+            .values
+            .iter()
+            .map(|(name, block, _)| {
+                std::mem::size_of::<(String, crate::memory_pool::MemoryBlock, DbTypeRef)>() + name.len() + block.len()
+            })
+            .sum();
+        (std::mem::size_of::<RewrittenVersion>() + values) as u64
+    }
+}
+
 /// Rewrites every row of `table_name` under a new definition, as one reload
 /// under the ACCESS EXCLUSIVE the caller holds (`Database::rewrite_table`,
 /// docs/persistent-indexes.md §7 "ALTER rewrites are one reload", R5).
@@ -7147,6 +7196,8 @@ where
         carried_path_indexes: Vec<crate::core::rql::path_index::PathIndex>,
         defaults: Vec<crate::core::rql::column_default::ColumnDefault>,
         added: AddedGenerated,
+        /// The room `versions` take.
+        held: crate::core::large_memory::Growth,
     }
 
     let family = database.transactions.top_level(reader);
@@ -7170,14 +7221,16 @@ where
                     let name_of: std::collections::HashMap<u64, String> =
                         schema.iter().map(|f| (f.write_order, f.name.clone())).collect();
                     let mut versions = Vec::new();
+                    let (mut held, mut bytes) = (crate::core::large_memory::Growth::in_engine(), 0u64);
                     for part in &parts {
-                        versions.extend(read_rewrite_versions(part, &fetch, &name_of, &read_db).await?);
+                        versions.extend(read_rewrite_versions(part, &fetch, &name_of, &read_db, &mut held, &mut bytes).await?);
                     }
                     let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&shell.schema, &ordered);
                     let versions = reshape(&mut definition, versions)?;
+                    held.reach(versions.iter().map(RewrittenVersion::bytes).sum())?;
                     let defaults = defaults_for_rows(&definition.defaults, filled);
                     let added = AddedGenerated::of(&definition, &ordered);
-                    Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults, added }))
+                    Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults, added, held }))
                 },
                 |plan, io_schema, fields| {
                     carry_rewrite_indexes(io_schema, fields, plan.carried_indexes.clone(), plan.carried_path_indexes.clone())
@@ -7189,6 +7242,7 @@ where
                         let schema = table.shell().schema.fields.clone();
                         let computed = plan.added.compile(&schema)?;
                         let mut family_versions = 0u64;
+                        let _held = plan.held;
                         for (n, version) in plan.versions.into_iter().enumerate() {
                             fill_goes_on(n)?;
                             let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
@@ -7232,10 +7286,12 @@ where
                 let name_of: std::collections::HashMap<u64, String> =
                     schema.iter().map(|f| (f.write_order, f.name.clone())).collect();
 
-                let versions = read_rewrite_versions(&old, &fetch, &name_of, &read_db).await?;
+                let (mut held, mut bytes) = (crate::core::large_memory::Growth::in_engine(), 0u64);
+                let versions = read_rewrite_versions(&old, &fetch, &name_of, &read_db, &mut held, &mut bytes).await?;
 
                 let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&old.schema, &ordered);
                 let versions = reshape(&mut definition, versions)?;
+                held.reach(versions.iter().map(RewrittenVersion::bytes).sum())?;
                 let defaults = defaults_for_rows(&definition.defaults, filled);
                 let added = AddedGenerated::of(&definition, &ordered);
                 Ok((
@@ -7246,6 +7302,7 @@ where
                         carried_path_indexes,
                         defaults,
                         added,
+                        held,
                     },
                 ))
             },
@@ -7263,6 +7320,7 @@ where
                     let schema = table.schema.fields.clone();
                     let computed = plan.added.compile(&schema)?;
                     let mut family_versions = 0u64;
+                    let _held = plan.held;
                     for (n, version) in plan.versions.into_iter().enumerate() {
                         fill_goes_on(n)?;
                         let mut row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
@@ -7394,6 +7452,7 @@ impl AddedGenerated {
         if computed.is_empty() {
             return Ok(());
         }
+        crate::core::cancel::turn(crate::core::cancel::A_ROW * computed.len())?;
         // The row as it will be stored, as `check_constraints_hold` reads it.
         let mut read = crate::core::row::row::Row::default();
         for payload in &row.columns_writing_data {
@@ -7755,7 +7814,9 @@ impl ComputedColumns {
     fn finish(&self, rows: &[u8]) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(rows.len());
         for span in crate::core::row::row::serialized_rows(rows) {
-            let mut row = span.and_then(crate::core::row::row::Row::decode).map_err(|e| e.to_string())?;
+            let span = span.map_err(|e| e.to_string())?;
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + span.len())?;
+            let mut row = crate::core::row::row::Row::decode(span).map_err(|e| e.to_string())?;
             retype_flagged(&mut row, &self.null_flags);
             row.columns.truncate(self.visible_columns);
             let computed = slot_values(&row, &self.slots, &self.schema)?;
@@ -8415,6 +8476,7 @@ async fn retype_column(
         let old_type = std::mem::replace(&mut declared.data_type, new_type.clone());
         let companion = nullable::flag_column_name(column);
         for version in &mut versions {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(column)) else {
                 continue;
             };
@@ -8846,6 +8908,7 @@ async fn retype_by_cast(
         }
         let companion = nullable::flag_column_name(&column);
         for version in &mut versions {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(&column)) else {
                 continue;
             };
@@ -9098,7 +9161,10 @@ async fn retype_using(
             _ => {}
         }
         let companion = nullable::flag_column_name(&column);
+        // The values the expression makes, besides the rows they go into.
+        let (mut made, mut made_bytes) = (crate::core::large_memory::Growth::in_engine(), 0u64);
         for version in &mut versions {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(&column)) else {
                 continue;
             };
@@ -9176,6 +9242,8 @@ async fn retype_using(
             }
             let null = converted.is_none();
             let bytes = converted.unwrap_or_else(|| retype_null_bytes(&target));
+            made_bytes += bytes.len() as u64;
+            made.reach(made_bytes)?;
             let mut block = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
             block.into_slice_mut().copy_from_slice(&bytes);
             let name = version.values[at].0.clone();
@@ -9263,6 +9331,7 @@ async fn retype_legacy_char(
                 .is_some_and(|(_, block, _)| nullable::flag_is_set(block.into_slice()))
         };
         for version in &mut versions {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             let Some(at) = version.values.iter().position(|(name, _, _)| *name == column) else {
                 continue;
             };
@@ -10005,8 +10074,14 @@ fn branch_rows_as(rows: Vec<u8>, columns: Option<&Vec<BranchColumn>>) -> Result<
     let Some(columns) = columns.filter(|c| c.iter().any(|m| *m != BranchColumn::AsItIs)) else { return Ok(rows) };
     let zone = crate::core::session_zone::current();
     let unreadable = |e: &dyn std::fmt::Display| format!("a UNION branch's rows could not be read: {e}");
+    // The rows once more, beside the ones they are read from.
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    room.reach(2 * rows.len() as u64)?;
     let mut out = Vec::with_capacity(rows.len());
-    for mut row in crate::core::row::row::vec_into_rows(&rows).map_err(|e| unreadable(&e))? {
+    for row in crate::core::row::row::serialized_rows(&rows) {
+        let row = row.map_err(|e| unreadable(&e))?;
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
+        let mut row = crate::core::row::row::Row::decode(row).map_err(|e| unreadable(&e))?;
         for (cell, moved) in row.columns.iter_mut().zip(columns) {
             let wall = match cell.column_type {
                 _ if *moved == BranchColumn::AsItIs => continue,
@@ -10197,6 +10272,7 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     // were refused by name.
     if !parts.is_plain_union() {
         let mut leaves: Vec<Vec<u8>> = Vec::with_capacity(parts.branches.len());
+        let mut held = crate::core::large_memory::Growth::in_engine();
         for (at, branch) in parts.branches.iter().enumerate() {
             if branch.trim().is_empty() {
                 return ddl_error("a set operation's branch is empty");
@@ -10205,11 +10281,15 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                 Ok(bytes) => leaves.push(bytes),
                 Err(e) => return ddl_error(&e),
             }
+            if let Err(e) = held.reach(leaves.iter().map(Vec::capacity).sum::<usize>() as u64) {
+                return ddl_error(&e);
+            }
         }
-        if let Err(e) = combined.push_set_ops(&parts, &leaves) {
+        let large = leaves.iter().map(Vec::len).sum::<usize>() >= FOLD_ROWS_AWAY * 100;
+        if let Err(e) = crate::core::cancel::computing(large, || combined.push_set_ops(&parts, &leaves)) {
             return ddl_error(&e);
         }
-        return match combined.finish() {
+        return match crate::core::cancel::computing(large, || combined.finish()) {
             Ok(result) => result,
             Err(e) => ddl_error(&e),
         };
@@ -10217,6 +10297,7 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
 
     // Each branch's rows stay serialized from the subquery response to the
     // result: no `Vec<Row>` (1.5 KB a row).
+    let mut rows_long = false;
     for (at, branch) in parts.branches.iter().enumerate() {
         if branch.trim().is_empty() {
             return ddl_error("a UNION branch is empty");
@@ -10231,11 +10312,14 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                 return ddl_error(&e);
             }
         };
-        if let Err(e) = combined.push(&branch_bytes, at < parts.distinct_prefix, at) {
+        let large = branch_bytes.len() >= FOLD_ROWS_AWAY * 100;
+        rows_long |= large;
+        let distinct = at < parts.distinct_prefix;
+        if let Err(e) = crate::core::cancel::computing(large, || combined.push(&branch_bytes, distinct, at)) {
             return ddl_error(&e);
         }
     }
-    match combined.finish() {
+    match crate::core::cancel::computing(rows_long, || combined.finish()) {
         Ok(result) => result,
         Err(e) => ddl_error(&e),
     }
@@ -11635,7 +11719,10 @@ async fn update_from_join(
             .collect();
         let mut answers: std::collections::HashMap<String, (String, bool)> =
             std::collections::HashMap::new();
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        let mut kept = 0u64;
         for (i, row) in rows.iter().enumerate() {
+            crate::core::cancel::turn_async(crate::core::cancel::A_ROW * (1 + correlated.len())).await?;
             let mut bindings: Vec<(String, String)> = Vec::with_capacity(carried.len());
             for (offset, reference) in carried.iter().enumerate() {
                 let column = &row.columns[carried_at + offset];
@@ -11651,6 +11738,8 @@ async fn update_from_join(
                         None => {
                             let decide = format!("SELECT 1 WHERE ({resolved})");
                             let holds = !run_subquery(&decide, database, tx).await?.is_empty();
+                            kept += resolved.len() as u64 + 128;
+                            room.reach(kept)?;
                             answers.insert(resolved, (String::new(), holds));
                             holds
                         }
@@ -11689,6 +11778,8 @@ async fn update_from_join(
                             .filter(|c| timestamp_in_a_zone(c))
                             .and_then(|c| joined_operand(c, None, 0))
                             .unwrap_or(value);
+                        kept += (resolved.len() + value.len()) as u64 + 128;
+                        room.reach(kept)?;
                         answers.insert(resolved, (value.clone(), document));
                         (value, document)
                     }
@@ -13177,6 +13268,18 @@ pub static SEARCH_TOP_WIDENED: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 /// Statements answered from the one row. For tests and diagnostics.
 pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `response`, or the statement's error where one of its loops was told to
+/// stop and the answer was given all the same (`cancel::stopped_short`).
+fn or_stopped_short(response: Vec<u8>) -> Vec<u8> {
+    if response.first() == Some(&3) {
+        return response;
+    }
+    match crate::core::cancel::stopped_short() {
+        Some(message) => ddl_error(&message),
+        None => response,
+    }
+}
 
 /// One attempt of a statement in a retry loop: [`execute_with_context`],
 /// inside a write scope of its own when it is a write that reads first
@@ -17343,6 +17446,10 @@ async fn insert_from_select(
         }
     }
     let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
+    // The rows, and the text they are written as.
+    let mut held = crate::core::large_memory::Growth::in_engine();
+    let rows_bytes = crate::core::large_memory::rows_bytes(&rows);
+    let mut written = 0u64;
     for row in &rows {
         let mut parts: Vec<String> = Vec::with_capacity(row.columns.len());
         for (at, column) in row.columns.iter().enumerate() {
@@ -17401,7 +17508,16 @@ async fn insert_from_select(
             };
             parts.push(literal);
         }
-        tuples.push(format!("({})", parts.join(", ")));
+        let tuple = format!("({})", parts.join(", "));
+        written += (tuple.len() + std::mem::size_of::<String>()) as u64;
+        tuples.push(tuple);
+        if let Err(e) = held.reach(rows_bytes + written) {
+            return Some(ddl_error(&e));
+        }
+    }
+    // And once more, as one statement.
+    if let Err(e) = held.reach(rows_bytes + 2 * written) {
+        return Some(ddl_error(&e));
     }
 
     let rewritten = format!(
@@ -17412,6 +17528,13 @@ async fn insert_from_select(
             .map(|tail| format!(" RETURNING {}", tail))
             .unwrap_or_default()
     );
+    drop(rows);
+    drop(tuples);
+    // What stays while it runs: its text, the statement read from it, and
+    // the rows that one is split into.
+    if let Err(e) = held.reach(rewritten.len() as u64 * 4) {
+        return Some(ddl_error(&e));
+    }
 
     let Some(mut purpose) = recognize_query_purpose(&rewritten) else {
         return Some(ddl_error(
@@ -18859,6 +18982,7 @@ async fn insert_values_tuples(
     let mut inserted = 0u64;
     let mut kept_defaults = crate::core::rql::table_defaults::Kept::default();
     let mut returned: Vec<u8> = Vec::new();
+    let mut held = crate::core::large_memory::Growth::in_engine();
     let mut any_returning = false;
     // A tuple returned a row, so it wrote one: an inserted row or a `DO
     // UPDATE`d one. A `RETURNING` reply with no row (a `DO NOTHING` that
@@ -18957,6 +19081,9 @@ async fn insert_values_tuples(
                 any_returning = true;
                 returned_a_row |= response.len() > 1;
                 returned.extend_from_slice(&response[1..]);
+                if let Err(e) = held.reach(returned.capacity() as u64) {
+                    return Some(ddl_error(&e));
+                }
             }
             // A row-count reply carries the count as a `u64`, and it is not
             // always one: `ON CONFLICT … DO NOTHING` answers zero for a tuple
@@ -19119,6 +19246,8 @@ async fn convert_rows(
         carried_indexes: Vec<(crate::core::index::IndexDecl, Vec<Option<String>>)>,
         carried_path_indexes: Vec<crate::core::rql::path_index::PathIndex>,
         defaults: Vec<crate::core::rql::column_default::ColumnDefault>,
+        /// The room `versions` take.
+        held: crate::core::large_memory::Growth,
     }
     let canonical = database.resolve_key(table_name);
     let table_name = canonical.as_deref().unwrap_or(table_name);
@@ -19138,10 +19267,11 @@ async fn convert_rows(
                 let fetch = crate::core::rql::join::fetch_for(&ordered, schema);
                 let name_of: std::collections::HashMap<u64, String> =
                     schema.iter().map(|f| (f.write_order, f.name.clone())).collect();
-                let versions = read_rewrite_versions(&old, &fetch, &name_of, &read_db).await?;
+                let (mut held, mut bytes) = (crate::core::large_memory::Growth::in_engine(), 0u64);
+                let versions = read_rewrite_versions(&old, &fetch, &name_of, &read_db, &mut held, &mut bytes).await?;
                 let (definition, carried_indexes, carried_path_indexes) = rewrite_definition(&old.schema, &ordered);
                 let defaults = definition.defaults.clone();
-                Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults }))
+                Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults, held }))
             },
             |plan, io_schema, fields| {
                 carry_rewrite_indexes(io_schema, fields, plan.carried_indexes.clone(), plan.carried_path_indexes.clone())
@@ -19152,6 +19282,7 @@ async fn convert_rows(
                     let table_name = table.name().to_string();
                     let schema = table.shell().schema.fields.clone();
                     let mut family_versions = 0u64;
+                    let _held = plan.held;
                     for (n, version) in plan.versions.into_iter().enumerate() {
                         fill_goes_on(n)?;
                         let row = rewrite_payload(&table_name, &schema, &plan.defaults, &version.values, database_id)?;
@@ -20182,17 +20313,19 @@ fn fold_serialized(
     let folded: Vec<Result<crate::core::rql::aggregate::Folder<'_>, String>> =
         std::thread::scope(|scope| {
             // The statement's clock goes with each worker: an aggregate's
-            // FILTER or argument may read `now()`.
+            // FILTER or argument may read `now()`. So does its cancel signal.
             let clock = crate::core::statement_clock::current();
-            let signal = crate::core::cancel::current();
+            let cancel = crate::core::cancel::current();
             let fold_part = &fold_part;
             let handles: Vec<_> = parts
                 .iter()
                 .skip(1)
                 .map(|part| {
-                    let signal = signal.clone();
+                    let cancel = cancel.clone();
                     scope.spawn(move || {
-                        crate::core::cancel::on_thread(signal, || crate::core::statement_clock::on_thread(clock, || fold_part(part)))
+                        crate::core::cancel::on_thread(cancel, || {
+                            crate::core::statement_clock::on_thread(clock, || fold_part(part))
+                        })
                     })
                 })
                 .collect();
@@ -20207,6 +20340,10 @@ fn fold_serialized(
     }
     folder.finish_into(out)
 }
+
+/// From this many rows a fold gives its runtime worker to the other sessions
+/// while it runs.
+const FOLD_ROWS_AWAY: usize = 10_000;
 
 /// Below this many rows a fold runs on the statement's own thread.
 const PARALLEL_FOLD_MIN_ROWS: u64 = 100_000;
@@ -20296,12 +20433,14 @@ fn folded_cells<'p>(
             .map(|run| {
                 let cancel = cancel.clone();
                 scope.spawn(move || {
-                    crate::core::statement_clock::on_thread(clock, || {
-                        let mut part = Folder::new(plan).charged_to(cancel);
-                        for chunk in run.iter() {
-                            part.push_chunk(sources, chunk)?;
-                        }
-                        Ok(part)
+                    crate::core::cancel::on_thread(cancel.clone(), || {
+                        crate::core::statement_clock::on_thread(clock, || {
+                            let mut part = Folder::new(plan).charged_to(cancel);
+                            for chunk in run.iter() {
+                                part.push_chunk(sources, chunk)?;
+                            }
+                            Ok(part)
+                        })
                     })
                 })
             })
@@ -20407,7 +20546,9 @@ async fn fold_fact<'f>(
         }
     }
     .map_err(|e| e.to_string())?;
-    folded_cells(&fold.plan, &sources, &chunks, true)
+    crate::core::cancel::computing(chunks.iter().map(|c| c.rows).sum::<usize>() as u64 >= PARALLEL_FOLD_MIN_ROWS, || {
+        folded_cells(&fold.plan, &sources, &chunks, true)
+    })
 }
 
 /// Splits a scan's serialized rows into contiguous parts for a parallel fold:
@@ -23893,6 +24034,7 @@ async fn retype_numeric(
         };
         let mut rounded_any = false;
         for version in versions.iter_mut() {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             let null = is_null(&version.values, &column);
             for (name, block, _) in version.values.iter_mut() {
                 if !name.eq_ignore_ascii_case(&column) || block.into_slice().is_empty() {
@@ -23959,6 +24101,7 @@ fn unique_keys_hold(
     for key in keys {
         let mut seen = std::collections::HashSet::new();
         for version in versions.iter().filter(|v| v.xmax == crate::core::mvcc::transaction::NO_TX) {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             if key.iter().any(|c| is_null(&version.values, c)) {
                 continue;
             }
@@ -24351,6 +24494,7 @@ async fn breaks_check(
     crate::core::columnar::store::stored::each_row(&*table, &seen, &read, |rows| {
         let compiled = compile_check_cached(expression, &schema.fields)?;
         for row in rows {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             if compiled.violated(row, &schema.fields, table_name, name)? {
                 return Ok(true);
             }
@@ -27629,16 +27773,22 @@ fn applied(database: &Database, own: TxId) {
     crate::core::shard::raft_apply::leave_apply(database.id, own);
 }
 
-/// The decision for every statement kind, in one place and without a
-/// catch-all: a kind added to [`QueryPurpose`] does not build until someone
-/// decides whether its writes reach the peers. Checked against what the
-/// executor actually records by `rasterizeddb_compat`'s `replication_capture`
-/// test, which runs one statement of each kind on a replicating pair.
-///
-/// Statements answered above the executor are decided where they run:
-/// `CREATE`/`DROP DATABASE` are local (replication is single-database, and
-/// `pgwire::handle_database_statement` says so on a replicating node), and
-/// role statements reach the executor as writes to the role catalogue.
+/// Whether `query` makes or fills a relation of the running statement's own
+/// (a CTE's, a function's rows in `FROM`): it is in memory and gone with the
+/// statement, so a read that needs one goes on when writes are refused.
+fn makes_for_itself(query: &QueryPurpose) -> bool {
+    let own = |name: &str| {
+        name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+            || name.starts_with(crate::core::rql::catalog_views::TEMP_PREFIX)
+    };
+    match query {
+        QueryPurpose::InsertRow(row) => own(&row.table_name),
+        // As `cte::create_temporary` writes it.
+        QueryPurpose::CreateTable(sql) => sql.split_whitespace().nth(2).is_some_and(own),
+        _ => false,
+    }
+}
+
 /// Whether `tx` is applying what was committed elsewhere (a replication peer,
 /// the Raft log, the broker's stream) or is the server's own local work:
 /// the write floor never refuses those.
@@ -27657,6 +27807,16 @@ fn floor_exempt(database: &Database, tx: TxId) -> bool {
     false
 }
 
+/// The decision for every statement kind, in one place and without a
+/// catch-all: a kind added to [`QueryPurpose`] does not build until someone
+/// decides whether its writes reach the peers. Checked against what the
+/// executor actually records by `rasterizeddb_compat`'s `replication_capture`
+/// test, which runs one statement of each kind on a replicating pair.
+///
+/// Statements answered above the executor are decided where they run:
+/// `CREATE`/`DROP DATABASE` are local (replication is single-database, and
+/// `pgwire::handle_database_statement` says so on a replicating node), and
+/// role statements reach the executor as writes to the role catalogue.
 pub(crate) fn replication_of(query: &QueryPurpose) -> Replicated {
     match query {
         QueryPurpose::CreateTable(_)
@@ -27779,6 +27939,8 @@ fn window_sort_order(
         .map(|(k, _, _)| matches!(k, WindowOrderKey::Expr(e) if crate::core::rql::expr::output_is_wide(e)))
         .collect();
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = 0u64;
     for (k, row) in rows.iter().enumerate() {
         let mut key = Vec::with_capacity(keys.len());
         for ((part, _, _), wide) in keys.iter().zip(&wide) {
@@ -27794,10 +27956,19 @@ fn window_sort_order(
                 WindowOrderKey::Expr(expr) => crate::core::rql::expr::eval_output_planned(expr, *wide, row, schema)?,
             });
         }
+        held += 32 + key.iter().map(Value::held).sum::<u64>();
+        room.reach(held)?;
         keyed.push((key, k));
     }
     keyed.sort_by(|a, b| crate::core::rql::expr::compare_key_values(&a.0, &b.0, &directions));
     Ok(keyed.into_iter().map(|(_, k)| k).collect())
+}
+
+/// The answer of a statement that failed with `message`.
+fn failed_with(message: &str) -> Vec<u8> {
+    let mut result = vec![3u8];
+    result.extend_from_slice(message.as_bytes());
+    result
 }
 
 /// `items` reordered so position `i` holds what was at `order[i]`.
@@ -27832,10 +28003,20 @@ fn sort_rows_by_expressions(
     };
 
     let total = crate::core::row::row::count_serialized_rows(rows_bytes) as usize;
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let held_by = |key: &[crate::core::rql::expr::Value]| {
+        32 + key.iter().map(crate::core::rql::expr::Value::held).sum::<u64>()
+    };
     match cap.filter(|c| *c < total) {
         Some(cap) => {
+            // Only the best `cap` keys so far are kept, thinned out each time
+            // there are twice as many (or a few thousand: thinning costs;
+            // sooner where they are wide).
+            let twice = cap.saturating_mul(2).max(1);
+            let most = twice.max(4096);
             let mut keyed: Vec<(Vec<crate::core::rql::expr::Value>, usize)> =
-                Vec::with_capacity(total);
+                Vec::with_capacity(total.min(most));
+            let mut held = 0u64;
             let mut spans: Vec<&[u8]> = Vec::with_capacity(total);
             // A lone distance key (`ORDER BY v <-> '[…]' LIMIT k`, the exact
             // nearest-neighbour scan) is read from the buffer: decoding each
@@ -27846,13 +28027,17 @@ fn sort_rows_by_expressions(
             };
             for (index, span) in crate::core::row::row::serialized_rows(rows_bytes).enumerate() {
                 let span = span.map_err(|e| e.to_string())?;
-                match lone.and_then(|expr| crate::core::rql::expr::key_of_serialized(expr, span, schema)) {
-                    Some(key) => keyed.push((vec![key?], index)),
-                    None => {
-                        let row = Row::decode(span).map_err(|e| e.to_string())?;
-                        keyed.push((eval_keys(&row)?, index));
-                    }
+                if keyed.len() >= most || (keyed.len() >= twice && held >= crate::core::large_memory::LARGE as u64) {
+                    order_keyed_rows(&mut keyed, &directions, Some(cap));
+                    held = keyed.iter().map(|(key, _)| held_by(key)).sum();
                 }
+                let key = match lone.and_then(|expr| crate::core::rql::expr::key_of_serialized(expr, span, schema)) {
+                    Some(key) => vec![key?],
+                    None => eval_keys(&Row::decode(span).map_err(|e| e.to_string())?)?,
+                };
+                held += held_by(&key);
+                room.reach(held + 16 * total as u64)?;
+                keyed.push((key, index));
                 spans.push(span);
             }
             order_keyed_rows(&mut keyed, &directions, Some(cap));
@@ -27862,12 +28047,18 @@ fn sort_rows_by_expressions(
                 .collect()
         }
         None => {
+            // Every row decoded, and its keys.
+            let mut held = (total * std::mem::size_of::<Row>() + rows_bytes.len()) as u64;
+            room.reach(held)?;
             let mut rows =
                 crate::core::row::row::vec_into_rows(rows_bytes).map_err(|e| e.to_string())?;
             let mut keyed: Vec<(Vec<crate::core::rql::expr::Value>, usize)> =
                 Vec::with_capacity(rows.len());
             for (index, row) in rows.iter().enumerate() {
-                keyed.push((eval_keys(row)?, index));
+                let key = eval_keys(row)?;
+                held += held_by(&key);
+                room.reach(held)?;
+                keyed.push((key, index));
             }
             order_keyed_rows(&mut keyed, &directions, None);
             // Each index appears once, so every row is taken exactly once.
@@ -29506,6 +29697,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         // `execute_with_context` allocated and copied a future sized for every
         // statement arm, on the per-execution path of a statement whose whole
         // dispatch is a table lookup and the scan.
+        let whole;
         let (response, met) = {
             use futures::FutureExt;
             // The blocker is read only to pace a replay, so a statement this
@@ -29513,6 +29705,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
             // task-local scope, which is entered and left on every poll
             // (slice B8b). A blocker noted inside it still reaches an
             // enclosing capture, as the capture would have passed it on.
+            whole = retryable || matches!(purpose, QueryPurpose::PreparedRows(_) | QueryPurpose::QueryRows(_));
             let (caught, met) = match purpose {
                 QueryPurpose::PreparedRows(prepared) => (
                     std::panic::AssertUnwindSafe(Box::pin(execute_prepared_rows(
@@ -29576,7 +29769,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
                     }
                 },
             };
-            (response, met)
+            (if whole && !logged_ahead { or_stopped_short(response) } else { response }, met)
         };
         let conflicted = is_retryable_conflict(&response);
 
@@ -30372,20 +30565,20 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         let ledger_mark = crate::core::ledger_hooks::pending_mark(tx);
         // See `execute_with_sync`: a prepared `SELECT` skips the box sized for
         // every statement arm.
+        let whole = retryable || matches!(query, QueryPurpose::PreparedRows(_) | QueryPurpose::QueryRows(_));
+        // An unwind (`cancel::must_turn`) is the attempt's error, as it is of
+        // a statement of its own: its savepoint is to be rolled back.
         let (response, met) = match query {
             QueryPurpose::PreparedRows(prepared) => {
-                crate::core::rql::conflict_wait::capture(Box::pin(execute_prepared_rows(
-                    prepared,
-                    database.clone(),
-                    tx,
-                    SubqueryNeed::All,
-                )))
-                .await
+                let work = Box::pin(execute_prepared_rows(prepared, database.clone(), tx, SubqueryNeed::All));
+                crate::core::rql::conflict_wait::capture(crate::core::stack_limit::answered(work)).await
             }
             query => {
-                crate::core::rql::conflict_wait::capture(execute_attempt(query, database.clone(), tx)).await
+                let work = execute_attempt(query, database.clone(), tx);
+                crate::core::rql::conflict_wait::capture(crate::core::stack_limit::answered(work)).await
             }
         };
+        let response = if whole { or_stopped_short(response) } else { response };
         if in_savepoint {
             applied(&database, tx);
             // Before the wait below: nobody waits for an attempt that is over.
@@ -31381,6 +31574,7 @@ async fn execute_with_need_inner(
                 | QueryPurpose::AddColumn(_)
         )
         && (crate::core::write_floor::disk_is_low() || !crate::core::tenant_quota::exempt_write(&query))
+        && !makes_for_itself(&query)
         && !floor_exempt(&database, tx)
     {
         return ddl_error(&crate::core::write_floor::refusal());
@@ -31396,9 +31590,17 @@ async fn execute_with_need_inner(
             QueryPurpose::CreateIndex(_) | QueryPurpose::AddColumn(_) => true,
             _ => false,
         }
+        && !makes_for_itself(&query)
         && !floor_exempt(&database, tx)
     {
         return ddl_error(&crate::core::tenant_quota::refusal(&database));
+    }
+    if depth == 0
+        && matches!(query, QueryPurpose::InsertRow(_) | QueryPurpose::UpdateRow(_) | QueryPurpose::AddColumn(_))
+        // (What goes on over the limit is not ended for it either.)
+        && !crate::core::tenant_quota::exempt_write(&query)
+    {
+        crate::core::tenant_limits::adding();
     }
     if database.replication.is_active() {
         if let Replicated::Local(why) = replication_of(&query) {
@@ -33931,7 +34133,9 @@ async fn execute_query_rows_body(
                         #[cfg(test)]
                         crate::core::processor::column_scan::note_batches_together(&chunks);
                         let mut result = vec![2u8];
-                        fold_cells(&plan, &sources, &chunks, &mut result).map(|()| result)
+                        let large = chunks.iter().map(|c| c.rows).sum::<usize>() as u64 >= PARALLEL_FOLD_MIN_ROWS;
+                        crate::core::cancel::computing(large, || fold_cells(&plan, &sources, &chunks, &mut result))
+                            .map(|()| result)
                     }
                     Err(e) => Err(e.to_string()),
                 };
@@ -33960,7 +34164,10 @@ async fn execute_query_rows_body(
             {
                 Ok(bytes) => {
                     let mut result = vec![2u8];
-                    fold_serialized(&schema, &plan, &bytes, &mut result).map(|()| result)
+                    // Some 100 bytes a row.
+                    let large = bytes.len() >= FOLD_ROWS_AWAY * 100;
+                    crate::core::cancel::computing(large, || fold_serialized(&schema, &plan, &bytes, &mut result))
+                        .map(|()| result)
                 }
                 Err(e) => Err(e.to_string()),
             };
@@ -34403,6 +34610,14 @@ async fn execute_query_rows_body(
                 // to re-encode the same bytes was wasted work.
                 let may_overfetch = predicate_needs_extra_columns && scan_overfetched;
 
+                // The room for what this statement holds from here on: the
+                // scan's rows, and what is made of them.
+                let mut held = crate::core::large_memory::Growth::in_engine();
+                let scanned_bytes = rows_bytes.capacity() as u64;
+                if let Err(e) = held.reach(scanned_bytes) {
+                    return failed_with(&e);
+                }
+
                 // Everything below that needs a row decoded. `OFFSET`
                 // is deliberately not in it: on its own it only drops
                 // rows from the front, which the length headers can do
@@ -34508,6 +34723,9 @@ async fn execute_query_rows_body(
                     if by_cells {
                         ROW_RETRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let always_trim = trim_sort_key || has_nullable;
+                        if let Err(e) = held.reach(scanned_bytes + rows_bytes.len() as u64) {
+                            return failed_with(&e);
+                        }
                         let mut out: Vec<u8> = Vec::with_capacity(rows_bytes.len());
                         let mut to_skip = offset;
                         let mut processed = 0usize;
@@ -34766,8 +34984,19 @@ async fn execute_query_rows_body(
                                 key
                             };
 
+                            // What is held beside `out`: the scan's rows, a
+                            // sort's decoded ones, the rows and keys kept.
+                            let mut grown = scanned_bytes;
+                            if let PageRows::Sorted(rows) = &source {
+                                grown += (std::mem::size_of_val(rows.as_slice())) as u64 + scanned_bytes;
+                            }
+                            // Of it, the values that wait for the windows.
+                            let mut waiting = 0u64;
                             let mut processed = 0usize;
                             loop {
+                                if let Err(e) = held.reach(grown + out.capacity() as u64) {
+                                    return failed_with(&e);
+                                }
                                 // The page is full: nothing after this
                                 // can reach the client, so it is not
                                 // decoded either.
@@ -34781,11 +35010,17 @@ async fn execute_query_rows_body(
                                 // and every task queued behind it —
                                 // other sessions' point reads — would
                                 // wait. One yield per 1024 rows.
+                                // Sooner where a row takes long.
                                 processed += 1;
-                                if processed % 1024 == 0
+                                if (processed % 1024 == 0 || crate::core::cancel::owes_way())
                                     && crate::core::processor::concurrent_processor::latency_guards_on()
                                 {
-                                    tokio::task::yield_now().await;
+                                    crate::core::cancel::give_way().await;
+                                }
+                                if let Err(e) = crate::core::cancel::turn(crate::core::cancel::A_ROW) {
+                                    let mut result = vec![3u8];
+                                    result.extend_from_slice(e.as_bytes());
+                                    return result;
                                 }
                                 let mut row = match source.next_row() {
                                     None => break,
@@ -34837,9 +35072,11 @@ async fn execute_query_rows_body(
                                             }
                                         }
                                     }
+                                    let bytes = key.len() as u64 + 64;
                                     if !seen_on.insert(key) {
                                         continue;
                                     }
+                                    grown += bytes;
                                 }
                                 // Trimming is driven by the row itself
                                 // rather than by the plan: the scan may
@@ -34981,8 +35218,13 @@ async fn execute_query_rows_body(
 
                                 // With windows the row is not whole yet:
                                 // DISTINCT is applied once they are in.
-                                if distinct && !has_windows && !seen.insert(distinct_key(&row)) {
-                                    continue;
+                                if distinct && !has_windows {
+                                    let key = distinct_key(&row);
+                                    let bytes = key.len() as u64 + 64;
+                                    if !seen.insert(key) {
+                                        continue;
+                                    }
+                                    grown += bytes;
                                 }
 
                                 if streaming {
@@ -34994,8 +35236,11 @@ async fn execute_query_rows_body(
                                     emitted += 1;
                                     continue;
                                 }
+                                grown += row.approx_bytes() as u64;
                                 kept.push(row);
                                 if has_windows && has_literals {
+                                    waiting += row_literals.iter().map(|(_, v, _)| v.len() as u64 + 64).sum::<u64>();
+                                    grown += row_literals.iter().map(|(_, v, _)| v.len() as u64 + 64).sum::<u64>();
                                     kept_literals.push(std::mem::take(&mut row_literals));
                                 }
                                 if let Some(cells) = row_key_cells {
@@ -35026,8 +35271,19 @@ async fn execute_query_rows_body(
                                     // An exact SUM/AVG that overflows
                                     // is an error, as the grouped
                                     // aggregate's is — never a NULL.
-                                    match crate::core::rql::window::assign_output(&kept, spec) {
-                                        Ok(values) => computed.push((position, spec, values)),
+                                    let assigned = crate::core::cancel::computing(kept.len() >= 1000, || {
+                                        crate::core::rql::window::assign_output(&kept, spec)
+                                    });
+                                    match assigned {
+                                        Ok(values) => {
+                                            let bytes = crate::core::rql::window::held_by(&values);
+                                            waiting += bytes;
+                                            grown += bytes;
+                                            if let Err(e) = held.reach(grown) {
+                                                return failed_with(&e);
+                                            }
+                                            computed.push((position, spec, values))
+                                        }
                                         Err(e) => {
                                             error!("Window function failed: {}", e);
                                             let mut result = vec![3u8];
@@ -35058,7 +35314,11 @@ async fn execute_query_rows_body(
                                 // value; any other is evaluated on the row as
                                 // scanned, NULL companions in it.
                                 if !window_order.is_empty() {
-                                    let order = match window_sort_order(&kept, &computed, &window_order, &slot_schema) {
+                                    let large = kept.len() >= crate::core::processor::concurrent_processor::SORT_OFF_RUNTIME_ROWS;
+                                    let sorted = crate::core::cancel::computing(large, || {
+                                        window_sort_order(&kept, &computed, &window_order, &slot_schema)
+                                    });
+                                    let order = match sorted {
                                         Ok(order) => order,
                                         Err(e) => {
                                             let mut result = vec![3u8];
@@ -35089,6 +35349,11 @@ async fn execute_query_rows_body(
                                 // and windows after, `SELECT 'x', id, sum(id)
                                 // OVER (), 'z', max(v) OVER ()` put 'z' and
                                 // the max out of place.
+                                // (Copied into the rows.)
+                                grown += waiting;
+                                if let Err(e) = held.reach(grown) {
+                                    return failed_with(&e);
+                                }
                                 let mut windows: Vec<(usize, crate::core::db_type::DbType, std::vec::IntoIter<Option<Vec<u8>>>)> = computed
                                     .into_iter()
                                     .map(|(position, spec, values)| (*position, spec.result_type(), values.into_iter()))
@@ -35197,6 +35462,9 @@ async fn execute_query_rows_body(
                                 }
                                 row.extend_serialized(&mut out);
                                 emitted += 1;
+                                if let Err(e) = held.reach(grown + out.capacity() as u64) {
+                                    return failed_with(&e);
+                                }
                             }
                             out
                             }
@@ -35212,6 +35480,13 @@ async fn execute_query_rows_body(
                     rows_bytes
                 };
 
+                // A whole result is not held twice for the byte before it.
+                if page_start == 0 {
+                    let mut result = rows_bytes;
+                    result.reserve_exact(1);
+                    result.insert(0, 2u8);
+                    return result;
+                }
                 let page = &rows_bytes[page_start..];
                 let mut final_vec = Vec::with_capacity(1 + page.len());
                 final_vec.push(2u8);

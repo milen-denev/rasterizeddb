@@ -946,13 +946,7 @@ fn a_guarded_pool_file_leads_into_no_other_database() {
     let inside = format!("{mine}/moved");
 
     let read = |text: &str, guarded: bool| {
-        let mut state = PoolState {
-            policy: PlacementPolicy::Primary,
-            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
-            locations: Vec::new(),
-            placements: HashMap::new(),
-            aliases: Vec::new(),
-        };
+        let mut state = PoolState::new(Vec::new());
         let left_out = parse_pool(text, &mine, &mut state, guarded).unwrap();
         let locations: Vec<String> = state.locations.iter().map(|l| l.path.clone()).collect();
         (left_out, locations, state.placements)

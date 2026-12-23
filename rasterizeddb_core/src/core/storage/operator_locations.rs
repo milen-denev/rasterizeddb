@@ -1,0 +1,692 @@
+//! Which storage locations of a customer's database the operator added.
+//!
+//! Where customers share a server (a tenancy policy), a location is a
+//! directory of the machine and only the operator may name one. The database's
+//! own `db_storage.cfg` does not say who did: until 1.2.9 a line in it could be
+//! a customer's. So each location an operator's `STORAGE ADD LOCATION` names is
+//! recorded in [`REGISTER_FILE`] too, in the directory all the databases are
+//! in, under the database's identity (`database::identity`, which stays its own
+//! through a rename or a new database of the name).
+//!
+//! A location the register does not have is **unconfirmed**. It may well be the
+//! operator's, from before the register, so what the database has there goes on
+//! working; nothing else of the directory is touched ([`settle`]):
+//!
+//! - It takes no new tables or partitions, is mirrored into by nothing, and no
+//!   file in it is reaped.
+//! - A table recorded there opens when its files are there, the database's own
+//!   directory has none of it, and no other database keeps a table of that name
+//!   there. Partitions open by their table's id, which is in their files' names
+//!   and is the database's own.
+//! - Every other table recorded there waits: it is said, its line kept, and its
+//!   name not given again. A location where nothing opens is not used at all:
+//!   its log is not replayed and its directory not made.
+//!
+//! The operator confirms one with the statement that adds one, `STORAGE ADD
+//! LOCATION '<path>'`, as a vault's provider and a ledger's anchor from before
+//! 1.2.10 are approved by naming them again.
+//!
+//! The default database is the operator's, and so are its locations. One inside
+//! the database's own directory (a branch's, a restored one's) needs nobody's
+//! word either.
+
+use std::collections::{BTreeSet, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use log::{error, warn};
+use parking_lot::Mutex;
+
+use super::{DATABASE_MARKER_FILE, LocationRole, POOL_FILE, PoolState, StorageLocation, TableBackend, normalize};
+use crate::core::database::identity;
+use crate::core::partition::files::{PartFile, parse_name};
+
+/// In the directory the databases are in. No table's file has such a name.
+pub(super) const REGISTER_FILE: &str = "db_operator_locations.cfg";
+
+const REGISTER_VERSION: u32 = 1;
+
+/// One rewrite of the register at a time.
+static WRITING: Mutex<()> = Mutex::new(());
+
+type Identity = [u8; 16];
+
+fn is_database(dir: &Path) -> bool {
+    dir.join(DATABASE_MARKER_FILE).exists()
+}
+
+/// `path` as the file system has it, so a link is no other place. For one that
+/// is not there, what is of it.
+fn real(path: &Path) -> PathBuf {
+    if let Ok(found) = std::fs::canonicalize(path) {
+        return found;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => real(parent).join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Whether one of two directories is, or is in, the other.
+fn overlap(a: &str, b: &str) -> bool {
+    let (a, b) = (real(Path::new(a)), real(Path::new(b)));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+fn same(a: &str, b: &str) -> bool {
+    a == b || real(Path::new(a)) == real(Path::new(b))
+}
+
+/// The directory the databases are in, for the one at `root`; `None` when
+/// `root` is that directory: the default database.
+pub(super) fn beside(root: &str) -> Option<PathBuf> {
+    real(Path::new(root)).parent().filter(|p| is_database(p)).map(Path::to_path_buf)
+}
+
+// ------------------------------------------------------------ the register
+
+/// What the operator added: a database's identity and a path, each.
+#[derive(Debug, Default)]
+struct Register(Vec<(Identity, String)>);
+
+impl Register {
+    fn holds(&self, id: &Identity, path: &str) -> bool {
+        self.0.iter().any(|(of, at)| of == id && same(at, path))
+    }
+}
+
+fn hex(id: &Identity) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn read_register(data: &Path) -> io::Result<Register> {
+    let path = data.join(REGISTER_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Register::default()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Register::default();
+    for line in text.lines() {
+        match line.split('\t').collect::<Vec<_>>().as_slice() {
+            ["version", v] if v.trim().parse::<u32>().map_or(true, |v| v > REGISTER_VERSION) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("its version is {v}, which this build does not read")));
+            }
+            ["location", id, at] if id.len() == 32 => {
+                if let Ok(id) = u128::from_str_radix(id, 16) {
+                    out.0.push((id.to_be_bytes(), normalize(at)));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Records that the operator added `path` to the database at `root`, or
+/// (`on` false) took it out.
+pub(super) fn record(root: &str, path: &str, on: bool) -> Result<(), String> {
+    let Some(data) = beside(root) else { return Ok(()) };
+    let failed = |e: io::Error| format!("{} could not be written: {e}", data.join(REGISTER_FILE).display());
+    let id = identity::ensure(Path::new(root)).map_err(failed)?;
+    let _one_at_a_time = WRITING.lock();
+    let mut register = read_register(&data).map_err(failed)?;
+    if register.holds(&id, path) == on {
+        return Ok(());
+    }
+    if on {
+        register.0.push((id, path.to_string()));
+    } else {
+        register.0.retain(|(of, at)| !(*of == id && same(at, path)));
+    }
+    let mut text = format!(
+        "# Storage locations the operator added to the databases here. Rewritten by the server.\nversion\t{REGISTER_VERSION}\n"
+    );
+    for (of, at) in &register.0 {
+        text.push_str(&format!("location\t{}\t{at}\n", hex(of)));
+    }
+    let temp = data.join(format!("{REGISTER_FILE}.tmp"));
+    std::fs::write(&temp, text.as_bytes()).map_err(failed)?;
+    crate::core::sync_path::replace_durably("storage.pool_config", &temp, &data.join(REGISTER_FILE)).map_err(failed)
+}
+
+// ----------------------------------------------------- the other databases
+
+/// Another database of the server, by what its pool file says.
+struct Neighbour {
+    root: String,
+    name: String,
+    /// Whether its pool file could be read, or is not there. What one that
+    /// could not names is not known.
+    known: bool,
+    /// The locations the operator is known to have given it.
+    vouched: Vec<String>,
+    /// The directories it names, but for its own.
+    dirs: Vec<String>,
+    /// Those of them that hold copies of its tables.
+    mirrors: Vec<String>,
+    /// `(directory, table)`, for every table it places in one.
+    tables: Vec<(String, String)>,
+}
+
+impl Neighbour {
+    /// `own` is the identity of the database that asks: a branch has its
+    /// parent's, and with it the parent's lines of the register.
+    fn read(dir: &Path, default: bool, register: &Register, own: Option<Identity>) -> Neighbour {
+        let root = dir.to_string_lossy().into_owned();
+        let mut dirs = Vec::new();
+        let mut mirrors = Vec::new();
+        let mut tables = Vec::new();
+        let (known, text) = match std::fs::read(dir.join(POOL_FILE)) {
+            Ok(bytes) => (true, String::from_utf8_lossy(&bytes).into_owned()),
+            Err(e) => (e.kind() == io::ErrorKind::NotFound, String::new()),
+        };
+        for line in text.lines().filter(|l| !l.starts_with('#')) {
+            // What waits for the operator there is claimed all the same.
+            let line = line.strip_prefix("unconfirmed\t").unwrap_or(line);
+            match line.split('\t').collect::<Vec<_>>().as_slice() {
+                ["location", role, _, _, path] if !same(path, &root) => {
+                    if LocationRole::parse(role) == Some(LocationRole::Backup) {
+                        mirrors.push(normalize(path));
+                    }
+                    dirs.push(normalize(path));
+                }
+                ["table", at, name @ ..] if !name.is_empty() => {
+                    if let Some(at) = TableBackend::parse(at).directory().filter(|at| !same(at, &root)) {
+                        tables.push((at.to_string(), name.join("\t")));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let id = identity::read(dir).ok().flatten();
+        let vouched = if default {
+            dirs.clone()
+        } else if id == own {
+            Vec::new()
+        } else {
+            register.0.iter().filter(|(of, _)| Some(*of) == id).map(|(_, at)| at.clone()).collect()
+        };
+        let name = dir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        Neighbour { root, name, known, vouched, dirs, mirrors, tables }
+    }
+
+    fn was_given(&self, path: &str) -> bool {
+        self.vouched.iter().any(|at| overlap(at, path))
+    }
+
+    /// Whether it keeps a table `name` in `path`, as far as can be told.
+    fn keeps(&self, path: &str, name: &str) -> bool {
+        if !self.known {
+            return true;
+        }
+        // A mirror has the files of its tables, wherever those are.
+        let mirrored = self.mirrors.iter().any(|at| same(at, path))
+            && (in_own_directory(&self.root, name) || self.tables.iter().any(|(_, table)| table == name));
+        mirrored || self.tables.iter().any(|(at, table)| table == name && same(at, path))
+            && (self.was_given(path) || has_table(&self.root, path, name))
+    }
+}
+
+/// The other databases of the server the one at `root` is of.
+fn neighbours(root: &str, register: &Register) -> Vec<Neighbour> {
+    let own = real(Path::new(root));
+    let data = beside(root).unwrap_or_else(|| own.clone());
+    let id = identity::read(&own).ok().flatten();
+    let mut out = Vec::new();
+    if data != own {
+        out.push(Neighbour::read(&data, true, register, id));
+    }
+    let Ok(entries) = std::fs::read_dir(&data) else { return out };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if dir.is_dir() && is_database(&dir) && real(&dir) != own {
+            out.push(Neighbour::read(&dir, false, register, id));
+        }
+    }
+    out
+}
+
+/// Whether the files of the table `name` are in `dir` and the directory of
+/// its database, `root`, has none: they were created or moved there. A line
+/// alone moves no file.
+fn has_table(root: &str, dir: &str, name: &str) -> bool {
+    let there = |file: String| Path::new(dir).join(file).exists();
+    (there(format!("{name}_schema.db")) || there(format!("{name}_pointers.db"))) && !in_own_directory(root, name)
+}
+
+/// Whether the directory of the database, `root`, has the table `name`.
+pub(super) fn in_own_directory(root: &str, name: &str) -> bool {
+    let here = |file: String| std::fs::metadata(Path::new(root).join(file)).is_ok_and(|m| m.len() > 0);
+    here(format!("{name}_schema.db")) || here(format!("{name}.memdef"))
+}
+
+/// The partitioned tables of the database at `root`, by the maps it keeps.
+fn own_uids(root: &str) -> HashSet<u64> {
+    let mut out = HashSet::new();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if let Some(PartFile::Map { uid, .. }) = entry.file_name().to_str().and_then(parse_name) {
+            out.insert(uid);
+        }
+    }
+    out
+}
+
+fn has_partition(dir: &str, uids: &HashSet<u64>) -> bool {
+    !uids.is_empty()
+        && std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+            matches!(entry.file_name().to_str().and_then(parse_name), Some(PartFile::Data { uid, .. }) if uids.contains(&uid))
+        })
+}
+
+fn register_beside(data: &Path) -> Register {
+    read_register(data).unwrap_or_else(|e| {
+        error!(
+            "{} cannot be read ({e}): no storage location of a customer's database counts as confirmed",
+            data.join(REGISTER_FILE).display()
+        );
+        Register::default()
+    })
+}
+
+/// Why the partition files in `dir` that the database at `root` does not know
+/// are not its to delete, or `None`. On every server: two databases given one
+/// directory deleted each other's.
+pub(super) fn shared(root: &str, dir: &str) -> Option<String> {
+    let register = register_beside(&beside(root).unwrap_or_else(|| real(Path::new(root))));
+    neighbours(root, &register)
+        .iter()
+        .find(|n| {
+            !n.known
+                || same(&n.root, dir)
+                || n.dirs.iter().chain(&n.vouched).chain(n.tables.iter().map(|(at, _)| at)).any(|at| same(at, dir))
+        })
+        .map(|n| {
+            if n.known {
+                format!("the database in {} uses that directory too", n.root)
+            } else {
+                format!("which directories the database in {} uses cannot be read", n.root)
+            }
+        })
+}
+
+/// Whether one of `locations`, those the customer's database at `root` has
+/// tables in, waits for the operator and is another database's too. A copy of
+/// it takes whole directories, so it would hold the other's tables.
+pub(super) fn shared_and_unconfirmed(root: &str, locations: &[String]) -> bool {
+    let Some(data) = beside(root) else { return false };
+    let own = real(Path::new(root));
+    let outside: Vec<&String> = locations.iter().filter(|at| !real(Path::new(at)).starts_with(&own)).collect();
+    if outside.is_empty() {
+        return false;
+    }
+    let register = register_beside(&data);
+    let id = identity::read(Path::new(root)).ok().flatten();
+    outside.iter().any(|at| !id.is_some_and(|id| register.holds(&id, at)) && shared(root, at).is_some())
+}
+
+/// Why the operator cannot add `path` to the customer's database at `root`,
+/// or `None`. `new`: it is not one of its locations yet, so nothing of its
+/// own is there.
+pub(super) fn refusal(root: &str, path: &str, new: bool) -> Option<String> {
+    let data = beside(root)?;
+    let register = register_beside(&data);
+    neighbours(root, &register)
+        .iter()
+        .find(|n| {
+            n.was_given(path)
+                || (new && n.tables.iter().any(|(at, table)| overlap(at, path) && has_table(&n.root, at, table)))
+        })
+        .map(|n| format!("{path} is a storage location of another database, {:?}: each needs a directory of its own", n.name))
+}
+
+/// The state's waiting tables and unused locations, to tell a change by.
+fn waiting(state: &PoolState) -> (BTreeSet<String>, BTreeSet<String>) {
+    (state.held_tables.keys().cloned().collect(), state.held_locations.iter().map(|l| l.path.clone()).collect())
+}
+
+/// Judges every location of the customer's database at `root` but its own
+/// directory (module docs), as read from its pool file. Returns whether the
+/// file has to be written again.
+pub(super) fn settle(state: &mut PoolState, root: &str) -> bool {
+    if state.locations.len() <= 1 && state.held_locations.is_empty() {
+        return false;
+    }
+    let Some(data) = beside(root) else { return false };
+    let before = waiting(state);
+    let register = register_beside(&data);
+    let id = identity::read(Path::new(root)).ok().flatten();
+    let others = neighbours(root, &register);
+    let uids = own_uids(root);
+    let own = real(Path::new(root));
+
+    let mut judged: Vec<StorageLocation> = Vec::new();
+    for location in state.locations.split_off(1).into_iter().chain(std::mem::take(&mut state.held_locations)) {
+        if !judged.iter().any(|l| l.path == location.path) {
+            judged.push(location);
+        }
+    }
+    for mut location in judged {
+        let path = location.path.clone();
+        location.confirmed =
+            real(Path::new(&path)).starts_with(&own) || id.is_some_and(|id| register.holds(&id, &path));
+        let mut tables: Vec<String> = state
+            .placements
+            .iter()
+            .filter(|(_, spec)| TableBackend::parse(spec).directory() == Some(path.as_str()))
+            .map(|(table, _)| table.clone())
+            .collect();
+        for (table, at) in &state.held_tables {
+            if *at == path && !state.placements.contains_key(table) {
+                tables.push(table.clone());
+            }
+        }
+        tables.sort_unstable();
+        let mut opens = 0usize;
+        let mut waits: Vec<String> = Vec::new();
+        for table in tables {
+            let follows = location.confirmed
+                || (location.role == LocationRole::Primary
+                    && has_table(root, &path, &table)
+                    && !others.iter().any(|n| n.keeps(&path, &table)));
+            if follows {
+                state.held_tables.remove(&table);
+                state.placements.insert(table, path.clone());
+                opens += 1;
+            } else {
+                state.placements.remove(&table);
+                state.held_tables.insert(table.clone(), path.clone());
+                waits.push(table);
+            }
+        }
+        if location.confirmed {
+            state.locations.push(location);
+            continue;
+        }
+        let used = opens > 0 || (location.role == LocationRole::Primary && has_partition(&path, &uids));
+        warn!(
+            "the database in {root} has the storage location {path}, and nothing says that the operator of this server \
+             added it: it takes no new tables{}. If it is yours, confirm it with STORAGE ADD LOCATION '{path}' in that \
+             database; if not, STORAGE DROP LOCATION '{path}' takes it out",
+            match (used, location.role) {
+                (true, _) => ", and what the database has there is served",
+                (false, LocationRole::Backup) => ", and is not mirrored into",
+                (false, LocationRole::Primary) => ", and is not used",
+            }
+        );
+        if !waits.is_empty() {
+            error!(
+                "table(s) {waits:?} of the database in {root} are recorded in {path} and stay closed until the operator \
+                 confirms that location: their files are not there, or it cannot be told that they are this database's"
+            );
+        }
+        if used {
+            state.locations.push(location);
+        } else {
+            state.held_locations.push(location);
+        }
+    }
+    waiting(state) != before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::StorageManager;
+    use super::*;
+    use crate::core::partition::files::PREFIX;
+
+    /// A server's directory with the databases `names`, and one beside it for
+    /// the disks.
+    struct Server {
+        data: tempfile::TempDir,
+        disks: tempfile::TempDir,
+    }
+
+    impl Server {
+        fn new(names: &[&str]) -> Server {
+            let server = Server { data: tempfile::tempdir().unwrap(), disks: tempfile::tempdir().unwrap() };
+            std::fs::write(server.data.path().join(DATABASE_MARKER_FILE), b"").unwrap();
+            for name in names {
+                std::fs::create_dir_all(server.root(name)).unwrap();
+                std::fs::write(Path::new(&server.root(name)).join(DATABASE_MARKER_FILE), b"").unwrap();
+                identity::ensure(Path::new(&server.root(name))).unwrap();
+            }
+            server
+        }
+
+        fn root(&self, name: &str) -> String {
+            self.data.path().join(name).to_string_lossy().into_owned()
+        }
+
+        fn disk(&self, name: &str) -> String {
+            let path = self.disks.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_string_lossy().into_owned()
+        }
+
+        /// The pool file 1.2.9 wrote for `name`, with these locations for
+        /// tables and these tables.
+        fn pool_file(&self, name: &str, locations: &[&str], tables: &[(&str, &str)]) {
+            let root = self.root(name);
+            let mut text = format!("version\t1\npolicy\tround-robin\nmin_free_bytes\t0\nlocation\tprimary\t1\tenabled\t{root}\n");
+            for at in locations {
+                text.push_str(&format!("location\tprimary\t1\tenabled\t{at}\n"));
+            }
+            for (at, table) in tables {
+                text.push_str(&format!("table\t{at}\t{table}\n"));
+            }
+            std::fs::write(Path::new(&root).join(POOL_FILE), text).unwrap();
+        }
+
+        fn open(&self, name: &str) -> StorageManager {
+            StorageManager::try_open_as(&self.root(name), true).unwrap()
+        }
+    }
+
+    fn table_in(dir: &str, name: &str) {
+        std::fs::write(Path::new(dir).join(format!("{name}_schema.db")), b"schema").unwrap();
+        std::fs::write(Path::new(dir).join(format!("{name}_pointers.db")), b"").unwrap();
+    }
+
+    fn close(pool: StorageManager) {
+        for path in pool.all_paths() {
+            let _ = crate::core::wal::remove_for(&path);
+        }
+    }
+
+    #[test]
+    fn a_location_from_before_the_register_serves_its_tables_until_it_is_confirmed() {
+        let server = Server::new(&["shop"]);
+        let disk = server.disk("d");
+        table_in(&disk, "orders");
+        server.pool_file("shop", &[&disk], &[(&disk, "orders")]);
+
+        let pool = server.open("shop");
+        assert_eq!(pool.location_of("orders").as_deref(), Some(disk.as_str()), "it goes on being served");
+        assert!(pool.holds_partitions_at(&disk));
+        assert!(!pool.takes_tables(&disk));
+        assert!(pool.not_reaped(&disk).is_some());
+        for n in 0..4 {
+            assert_eq!(pool.place(&format!("t{n}")), Some(server.root("shop")), "no new table goes there");
+            assert_eq!(pool.deal_partition(7, false), Some(server.root("shop")), "nor a partition");
+        }
+        close(pool);
+
+        // Confirmed, it is as any other, after a restart too.
+        let pool = server.open("shop");
+        assert!(pool.confirm_location(&disk).unwrap().is_some());
+        assert!(pool.takes_tables(&disk));
+        assert_eq!(pool.confirm_location(&disk).unwrap(), None, "once");
+        close(pool);
+        let pool = server.open("shop");
+        assert!(pool.takes_tables(&disk));
+        assert_eq!(pool.not_reaped(&disk), None);
+        assert_eq!(pool.place("later").as_deref(), Some(disk.as_str()), "it takes tables again");
+        close(pool);
+    }
+
+    #[test]
+    fn a_location_nothing_vouches_for_leads_to_no_other_databases_files() {
+        let server = Server::new(&["one", "two"]);
+        let (disk, empty) = (server.disk("d"), server.disk("e"));
+        table_in(&disk, "secret");
+        server.pool_file("two", &[&disk], &[(&disk, "secret")]);
+        // The first names them too; its own table never left its directory.
+        table_in(&server.root("one"), "secret");
+        server.pool_file("one", &[&disk, &empty], &[(&disk, "secret")]);
+
+        for _ in 0..2 {
+            let one = server.open("one");
+            assert_eq!(one.all_paths(), [server.root("one")]);
+            assert_eq!(one.location_of("secret"), None);
+            assert!(one.is_waiting("secret"));
+            assert!(one.pin("mine", &disk).is_err() && one.pin("mine", &empty).is_err());
+            assert_eq!(one.partition_dir_now(&disk), None);
+            let copied = super::super::data_locations(Path::new(&server.root("one"))).unwrap();
+            assert!(copied.is_empty(), "no backup or branch of it takes them: {copied:?}");
+            close(one);
+            let two = server.open("two");
+            assert_eq!(two.location_of("secret").as_deref(), Some(disk.as_str()), "their owner is not affected");
+            assert!(!two.is_waiting("secret"));
+            close(two);
+        }
+        assert!(!Path::new(&empty).join(crate::core::wal::DEFAULT_WAL_NAME).exists(), "nothing was written there");
+
+        // Two that look alike: neither, until the operator says whose it is.
+        std::fs::remove_file(Path::new(&server.root("one")).join("secret_schema.db")).unwrap();
+        for name in ["one", "two", "one"] {
+            let pool = server.open(name);
+            assert!(pool.is_waiting("secret"), "{name}");
+            close(pool);
+        }
+        let two = server.open("two");
+        assert!(two.confirm_location(&disk).unwrap().is_some());
+        assert!(two.is_waiting("secret"), "it is opened with the next start");
+        close(two);
+        let two = server.open("two");
+        assert_eq!(two.location_of("secret").as_deref(), Some(disk.as_str()));
+        close(two);
+        let one = server.open("one");
+        assert!(one.is_waiting("secret"));
+        assert!(one.confirm_location(&disk).unwrap_err().contains("another database"));
+        close(one);
+    }
+
+    #[test]
+    fn an_operators_location_is_in_the_register_and_out_of_it() {
+        let server = Server::new(&["shop", "other"]);
+        let disk = server.disk("d");
+        let pool = server.open("shop");
+        pool.add_location(&disk, LocationRole::Primary, 1, true).unwrap();
+        assert!(pool.takes_tables(&disk));
+        close(pool);
+        let pool = server.open("shop");
+        assert!(pool.takes_tables(&disk), "after a restart");
+        let other = server.open("other");
+        for at in [disk.clone(), format!("{disk}/deeper"), server.root("shop")] {
+            assert!(other.add_location(&at, LocationRole::Primary, 1, true).is_err(), "{at}");
+        }
+        close(other);
+        pool.drop_location(&disk).unwrap();
+        close(pool);
+        let text = std::fs::read_to_string(server.data.path().join(REGISTER_FILE)).unwrap();
+        assert!(!text.contains(&disk), "{text}");
+        // A line that comes back without the operator counts for nothing.
+        server.pool_file("shop", &[&disk], &[]);
+        let pool = server.open("shop");
+        assert_eq!(pool.role_of(&disk), None);
+        assert_eq!(pool.drop_location(&disk).unwrap(), disk, "the operator can take it out");
+        close(pool);
+        let text = std::fs::read_to_string(Path::new(&server.root("shop")).join(POOL_FILE)).unwrap();
+        assert!(!text.contains(&disk), "{text}");
+    }
+
+    #[test]
+    fn partitions_open_by_their_tables_id_and_nobody_elses_are_reaped() {
+        let server = Server::new(&["shop", "other"]);
+        let disk = server.disk("d");
+        let (mine, theirs) = (0x11u64, 0x22u64);
+        for (name, uid) in [("shop", mine), ("other", theirs)] {
+            std::fs::write(Path::new(&server.root(name)).join(format!("{PREFIX}{uid:016x}_map_0.db")), b"map").unwrap();
+            server.pool_file(name, &[&disk], &[]);
+        }
+        std::fs::write(Path::new(&disk).join(format!("{PREFIX}{mine:016x}_00000000.db")), b"rows").unwrap();
+        let shop = server.open("shop");
+        assert_eq!(shop.partition_dir_now(&disk).as_deref(), Some(disk.as_str()));
+        assert!(shop.not_reaped(&disk).is_some());
+        // The other has none there, confirmed or not it deletes nothing.
+        let other = server.open("other");
+        assert_eq!(other.partition_dir_now(&disk), None);
+        close(other);
+        close(shop);
+        // Without a policy as well: both are followed, neither reaps.
+        server.pool_file("shop", &[&disk], &[]);
+        server.pool_file("other", &[&disk], &[]);
+        for name in ["shop", "other"] {
+            let pool = StorageManager::try_open_as(&server.root(name), false).unwrap();
+            assert!(pool.takes_tables(&disk));
+            assert!(pool.not_reaped(&disk).is_some(), "{name}");
+            close(pool);
+        }
+    }
+
+    #[test]
+    fn a_mirror_is_its_own_databases() {
+        let server = Server::new(&["one", "two"]);
+        let disk = server.disk("m");
+        table_in(&server.root("two"), "secret");
+        table_in(&disk, "secret");
+        table_in(&disk, "mine");
+        server.pool_file("two", &[], &[]);
+        let file = Path::new(&server.root("two")).join(POOL_FILE);
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str(&format!("location\tbackup\t1\tenabled\t{disk}\n"));
+        std::fs::write(&file, text).unwrap();
+        server.pool_file("one", &[&disk], &[(&disk, "mine"), (&disk, "secret")]);
+        let one = server.open("one");
+        assert!(one.is_waiting("secret"));
+        assert_eq!(one.location_of("secret"), None);
+        assert_eq!(one.location_of("mine").as_deref(), Some(disk.as_str()), "no other database has a table of the name");
+        close(one);
+    }
+
+    /// Two databases with tables in one directory: neither is copied with the
+    /// other's until the operator has said whose it is.
+    #[test]
+    fn a_shared_directory_is_not_copied_before_it_is_confirmed() {
+        let server = Server::new(&["one", "two", "three"]);
+        let (disk, alone) = (server.disk("d"), server.disk("e"));
+        for (name, at) in [("one", &disk), ("two", &disk), ("three", &alone)] {
+            let table = format!("of_{name}");
+            table_in(at, &table);
+            server.pool_file(name, &[at], &[(at, &table)]);
+        }
+        let shared = |name: &str| super::super::shared_and_unconfirmed(Path::new(&server.root(name))).unwrap();
+        assert!(shared("one") && shared("two"));
+        assert!(!shared("three"), "nobody else is there");
+        let one = server.open("one");
+        assert_eq!(one.location_of("of_one").as_deref(), Some(disk.as_str()));
+        assert!(one.confirm_location(&disk).unwrap().is_some());
+        close(one);
+        assert!(!shared("one") && shared("two"));
+    }
+
+    #[test]
+    fn an_unconfirmed_mirror_is_not_written_into() {
+        let server = Server::new(&["shop"]);
+        let disk = server.disk("m");
+        server.pool_file("shop", &[], &[]);
+        let file = Path::new(&server.root("shop")).join(POOL_FILE);
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str(&format!("location\tbackup\t1\tenabled\t{disk}\n"));
+        std::fs::write(&file, text).unwrap();
+        let pool = server.open("shop");
+        assert!(pool.mirrors().is_empty());
+        assert!(pool.confirm_location(&disk).unwrap().is_some());
+        assert_eq!(pool.mirrors(), [disk.clone()]);
+        close(pool);
+        let pool = server.open("shop");
+        assert_eq!(pool.mirrors(), [disk]);
+        close(pool);
+    }
+}

@@ -885,6 +885,8 @@ impl Conn {
             if inbuf.is_empty() && inbuf.capacity() > 1024 * 1024 {
                 inbuf = Vec::with_capacity(16 * 1024);
             }
+            // Sooner where what it keeps counts against its database.
+            self.receiving.shrink(&mut inbuf, 16 * 1024);
             if out.capacity() > 1024 * 1024 {
                 out = Vec::with_capacity(16 * 1024);
                 sending.let_go();

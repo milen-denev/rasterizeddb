@@ -248,6 +248,13 @@ pub(super) fn reap_at_startup(
         if files::same_dir(&dir, location) {
             continue;
         }
+        // A file there that no table of this database holds may be another
+        // database's, which its reaper would keep.
+        #[cfg(feature = "storage_pools")]
+        if let Some(why) = pool.not_reaped(&dir) {
+            warn!("Partition files in {dir} are not reaped: {why}");
+            continue;
+        }
         let now = |recorded: &str| super::pool_partition_dir_now(pool, recorded).unwrap_or_else(|| recorded.to_string());
         let at = files::reap_at(Path::new(&dir), root, &live, &now, |names| {
             let Some(wal) = crate::core::wal::wal_for(&dir) else {

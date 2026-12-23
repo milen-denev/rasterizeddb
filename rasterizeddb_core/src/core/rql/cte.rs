@@ -1212,6 +1212,12 @@ async fn build_relation(
     if rows.is_empty() {
         return Ok(());
     }
+    // The caller keeps them until the table is filled.
+    let _held = crate::core::large_memory::held_by(rows)?;
+    // And the table holds them in memory until it is dropped.
+    let mut stored = crate::core::large_memory::Growth::in_engine();
+    stored.reach(crate::core::large_memory::stored_bytes(rows))?;
+    crate::core::cancel::temporary_holds(temp, stored);
     // Filled in INSERTs of about FILL_CHUNK_BYTES of literal text each, not
     // one INSERT of every row: the single statement held the rows, their
     // literals, the joined text and its parse at once, about six times the
@@ -1783,6 +1789,9 @@ async fn fill_keyed_relation(
             Err(e) => log::debug!("{subject}: asked for every outer value at once it failed ({e}); run for each"),
         }
     }
+    // The rows of every run are kept until the table is filled.
+    let mut held = crate::core::large_memory::held_by(&rows)?;
+    let mut held_bytes = 0u64;
     for (body, keys) in runs.iter().filter(|_| !batched) {
         // Asked before each run: one over a small table is too short to ask
         // for itself, and a grouped query or a batch that was stopped above
@@ -1833,6 +1842,8 @@ async fn fill_keyed_relation(
                 });
             }
         }
+        held_bytes += crate::core::large_memory::rows_bytes(&got);
+        held.reach(held_bytes)?;
         rows.extend(got);
     }
     refuse_repeated_labels(names, subject)?;
@@ -1855,10 +1866,13 @@ async fn fill_keyed_relation(
         .await
         .map_err(|e| format!("could not materialise {subject}: {e}"))?;
     temps.push(temp.to_string());
+    let mut stored = crate::core::large_memory::Growth::in_engine();
+    stored.reach(crate::core::large_memory::stored_bytes(&rows))?;
+    crate::core::cancel::temporary_holds(temp, stored);
     let direct = crate::core::rql::executor::direct_fill_target(database, temp).await;
     let head = format!("INSERT INTO {} ({}) VALUES ", temp, quoted.join(", "));
     let mut record = direct.as_ref().and_then(|_| FillRecord::new(&head, database));
-    for chunk in rows.chunks(TABLE_AS_FILL_ROWS) {
+    for chunk in fill_parts(&rows) {
         if let Some(reason) = crate::core::cancel::tripped() {
             return Err(reason.eval_error().as_str().to_string());
         }
@@ -3196,6 +3210,21 @@ async fn materialize_recursive(
     temps.push(result.clone());
     let mut working = keep(anchor_rows)?;
     let mut total = working.len();
+    // The rows of the step, their literals and the statement made of them,
+    // and without ALL every earlier row's literals too.
+    let mut held = crate::core::large_memory::Growth::in_engine();
+    let mut seen_bytes = 0u64;
+    let step_bytes = |step: &[(crate::core::row::row::Row, Vec<String>)]| -> u64 {
+        step.iter().map(|(row, _)| row.approx_bytes() as u64).sum()
+    };
+    held.reach(step_bytes(&working) * 4)?;
+    // The rows of every step, which `result` holds in memory.
+    let mut stored = crate::core::large_memory::Growth::in_engine();
+    let stored_by = |step: &[(crate::core::row::row::Row, Vec<String>)]| -> u64 {
+        step.iter().map(|(_, literals)| 64 + literals.iter().map(|l| l.len() as u64).sum::<u64>()).sum()
+    };
+    let mut stored_bytes = stored_by(&working);
+    stored.reach(stored_bytes)?;
     if !working.is_empty() {
         crate::core::rql::executor::run_statement(&fill(&result, &working), database, tx)
             .await
@@ -3237,6 +3266,11 @@ async fn materialize_recursive(
             break;
         }
         total += working.len();
+        let step = step_bytes(&working);
+        seen_bytes += if all { 0 } else { step };
+        held.reach(seen_bytes + step * 4)?;
+        stored_bytes += stored_by(&working);
+        stored.reach(stored_bytes)?;
         if total > RECURSIVE_ROW_LIMIT {
             return Err(format!(
                 "{subject} produced more than {RECURSIVE_ROW_LIMIT} rows; a recursion with no end needs a condition in its recursive term"
@@ -3246,6 +3280,7 @@ async fn materialize_recursive(
             .await
             .map_err(|e| format!("could not fill {subject}: {e}"))?;
     }
+    crate::core::cancel::temporary_holds(&result, stored);
     Ok(result)
 }
 
@@ -3993,6 +4028,24 @@ async fn build_derived(
 /// per this many rows rather than one holding every row's text.
 const TABLE_AS_FILL_ROWS: usize = 512;
 
+/// `rows` in parts of at most that many, and fewer where they are wide: a
+/// part's text is held several times over while it is written.
+fn fill_parts(rows: &[crate::core::row::row::Row]) -> Vec<&[crate::core::row::row::Row]> {
+    let mut parts = Vec::with_capacity(rows.len() / TABLE_AS_FILL_ROWS + 1);
+    let (mut start, mut bytes) = (0, 0);
+    for (at, row) in rows.iter().enumerate() {
+        bytes += row.approx_bytes();
+        if at + 1 - start == TABLE_AS_FILL_ROWS || bytes >= FILL_CHUNK_BYTES {
+            parts.push(&rows[start..=at]);
+            (start, bytes) = (at + 1, 0);
+        }
+    }
+    if start < rows.len() {
+        parts.push(&rows[start..]);
+    }
+    parts
+}
+
 /// `CREATE TABLE … AS` (`ctas`): runs the query once in `tx`, creates the
 /// table typed as a CTE's relation over the same query would be (the query's
 /// description, so a client reading the new table sees the types it was
@@ -4069,6 +4122,7 @@ async fn build_table_as(
     let (rows, scales) = crate::core::rql::statement_snapshot::of_source(crate::core::rql::executor::run_query_rows_scaled(query, database, tx))
         .await
         .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
+    let _held = crate::core::large_memory::held_by(&rows)?;
     let labels = result_labels(query, database)
         .await
         .ok_or_else(|| "CREATE TABLE … AS has a column this cannot name; alias it with AS".to_string())?;
@@ -4138,7 +4192,7 @@ async fn build_table_as(
     let column_list: Vec<String> = names.iter().map(|name| quote_ident(name)).collect();
     let column_list = column_list.join(", ");
     let filled: Result<(), String> = async {
-        for chunk in rows.chunks(TABLE_AS_FILL_ROWS) {
+        for chunk in fill_parts(&rows) {
             let mut tuples: Vec<String> = Vec::with_capacity(chunk.len());
             for row in chunk {
                 let mut parts: Vec<String> = Vec::with_capacity(names.len());
@@ -4731,6 +4785,9 @@ async fn materialize_derived_inner(
             .await
             .map_err(|e| format!("could not materialise '{}': {}", item.alias, e))?;
         temps.push(temp.clone());
+        let mut stored = crate::core::large_memory::Growth::in_engine();
+        stored.reach(computed.rows.iter().map(|row| 64 + row.iter().map(|v| v.len() as u64).sum::<u64>()).sum())?;
+        crate::core::cancel::temporary_holds(&temp, stored);
         let names: Vec<String> =
             computed.columns.iter().map(|(name, _, _)| crate::core::rql::ctas::quote_ident(name)).collect();
         for chunk in computed.rows.chunks(TABLE_AS_FILL_ROWS) {

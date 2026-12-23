@@ -434,8 +434,10 @@ enum Ours {
 
 fn ours(sql: &str) -> Option<Result<Ours, String>> {
     let t = sql.trim().trim_end_matches(';').trim();
-    let up = t.to_ascii_uppercase();
-    let words: Vec<&str> = up.split_whitespace().collect();
+    // The first words tell: a statement can be as large as a message, and
+    // none of its words here is a long one.
+    let up: Vec<String> = t.split_whitespace().take(6).map(|w| if w.len() <= 64 { w.to_ascii_uppercase() } else { "?".to_string() }).collect();
+    let words: Vec<&str> = up.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["SHOW", "CLIENT", "STATS"] => Some(Ok(Ours::Show)),
         ["SHOW", "CLIENT", "STATS", "HISTORY"] => Some(Ok(Ours::History(60))),

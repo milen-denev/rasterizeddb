@@ -1246,7 +1246,8 @@ paths stay separate.)
 - **Gateway setting `user_routing`:**
   - `off` (default): statement routing only.
   - `prefer`: mapped users are pinned, unmapped users use statement routing.
-  - `require`: an unmapped user is refused at login with `28000`. This is
+  - `require`: an unmapped user is refused at login as a wrong password is
+    (`28P01`), so that the refusal names no database or role. This is
     for gateways that serve only tenant users.
 
 *Rules:*

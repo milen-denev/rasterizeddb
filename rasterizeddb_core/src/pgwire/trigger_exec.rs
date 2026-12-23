@@ -243,6 +243,11 @@ fn failure_of(state: &SessionState, message: String, utility: bool) -> Failure {
     (told.to_string(), message)
 }
 
+/// [`failure_of`] of a statement that is no `utility` one.
+pub(super) fn failed(state: &SessionState, message: String) -> Failure {
+    failure_of(state, message, false)
+}
+
 /// The cast a value of `field` is written with, so an expression reading it
 /// computes on its type.
 pub(super) fn cast_of(field: &crate::core::row::schema::SchemaField) -> Option<&'static str> {
@@ -606,7 +611,7 @@ pub(super) async fn value_of(
 ) -> io::Result<Result<Option<String>, Failure>> {
     Ok(match query_as_caller(database, state, &format!("SELECT {expr}"), &[]).await? {
         Ok(rows) => Ok(rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten()),
-        Err(e) => Err(failure(e)),
+        Err(e) => Err(failed(state, e)),
     })
 }
 
@@ -624,7 +629,7 @@ async fn run_statements(
     // What the body raises is its statement's to send, whatever it runs
     // between raising it and ending (`notice::hold`).
     let _notices = crate::core::notice::hold();
-    if crate::core::stack_limit::low() {
+    if crate::core::stack_limit::low_for_a_statement() {
         return Ok(Err((crate::core::stack_limit::SQLSTATE.into(), crate::core::stack_limit::MESSAGE.into())));
     }
     // Every turn of a loop runs its body here, an empty one too.
@@ -800,7 +805,7 @@ async fn run_statements(
                 // change what the query read.
                 let found = match Box::pin(query_as_caller(database, state, &sql, &[])).await? {
                     Ok(found) => found,
-                    Err(e) => return Ok(Err(failure(e))),
+                    Err(e) => return Ok(Err(failed(state, e))),
                 };
                 for row in found.rows {
                     if let Err(e) = assign_row(database, vars, targets, &found.names, &found.types, Some(row)) {
@@ -1508,14 +1513,14 @@ fn stopped(reason: crate::core::row::error::EvalError) -> Failure {
 
 /// The deepest PL/pgSQL calls go (PostgreSQL stops at its stack depth).
 const MAX_FUNCTION_DEPTH: u32 = 64;
+/// The deepest triggers fire each other whatever the stack is. It is the
+/// stack that ends a chain, after some 350 firings on a worker's 32 MB.
+const MAX_FIRING_DEPTH: u32 = 1000;
 
-/// Whether one more call or firing inside `depth` of them is refused. The
-/// firings are counted with the calls where customers share the server;
-/// elsewhere a chain of triggers goes as deep as the stack does, which
-/// `run_statements` asks.
+/// Whether one more call or firing inside `depth` of them is refused: by
+/// the stack that is left, and by their number.
 fn too_deep((calls, firings): (u32, u32)) -> bool {
-    calls >= MAX_FUNCTION_DEPTH
-        || (calls + firings >= MAX_FUNCTION_DEPTH && crate::core::policy_hooks::installed())
+    calls >= MAX_FUNCTION_DEPTH || firings >= MAX_FIRING_DEPTH || crate::core::stack_limit::low_for_a_statement()
 }
 
 /// Runs a PL/pgSQL function called from a statement with `args`, SQL
@@ -4164,6 +4169,21 @@ mod tests {
     fn a_zone_is_told_from_a_dates_hyphens() {
         assert!(!names_a_zone("2026-12-23 00:11:22.5"));
         assert!(names_a_zone("2026-12-23 00:11:22+00") && names_a_zone("2026-12-23 00:11:22-05:30"));
+    }
+
+    /// Firings are bounded by the stack, not by a number a written cascade
+    /// reaches; the number is there for a stack that has no end.
+    #[test]
+    fn a_cascade_is_as_deep_as_the_stack() {
+        let on = |depth: (u32, u32)| {
+            std::thread::Builder::new().stack_size(32 << 20).spawn(move || super::too_deep(depth)).unwrap().join().unwrap()
+        };
+        for fine in [(0, 0), (0, 90), (1, 90), (0, 900), (63, 0)] {
+            assert!(!on(fine), "{fine:?}");
+        }
+        for deep in [(0, super::MAX_FIRING_DEPTH), (super::MAX_FUNCTION_DEPTH, 0)] {
+            assert!(on(deep), "{deep:?}");
+        }
     }
 
     /// The keys of a locking read are written as the scan looks them up in

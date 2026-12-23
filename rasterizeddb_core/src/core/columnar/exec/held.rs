@@ -11,7 +11,9 @@ use super::keys::hash_rows;
 use super::expr::{ends_cmp, scalar_cmp};
 use super::plan::{AggF, AggSpec, BitOp, PairF};
 use super::room;
+use super::sort::compared;
 use super::value::*;
+use crate::core::cancel::{A_ROW, must_turn};
 
 const NONE: u32 = u32::MAX;
 
@@ -493,7 +495,8 @@ impl Values {
                 let cmp = |a: &Scalar, b: &Scalar| scalar_cmp(a, b, pad).unwrap_or(Ordering::Equal);
                 for w in ends.windows(2).take(self.groups) {
                     let g = &mut v[w[0]..w[1]];
-                    g.sort_by(cmp);
+                    must_turn(A_ROW + g.len());
+                    g.sort_by(compared(cmp));
                     let s = match &spec.f {
                         _ if g.is_empty() => Scalar::Null,
                         AggF::Mode => g[longest(g, |a, b| cmp(a, b) == Ordering::Equal)].clone(),
@@ -547,6 +550,8 @@ fn one<T: Ord + Copy>(v: &mut [T], f: &AggF, own: &dyn Fn(T) -> Scalar, float: &
     if v.is_empty() {
         return Scalar::Null;
     }
+    // (Finding a place among them reads each a few times.)
+    must_turn(A_ROW + v.len() * 16);
     match f {
         AggF::Cont(f) => {
             let (lo, hi, part) = around(*f, v.len());
@@ -560,7 +565,7 @@ fn one<T: Ord + Copy>(v: &mut [T], f: &AggF, own: &dyn Fn(T) -> Scalar, float: &
             own(*v.select_nth_unstable(at).1)
         }
         _ => {
-            v.sort_unstable();
+            v.sort_unstable_by(compared(|a: &T, b: &T| a.cmp(b)));
             own(v[longest(v, |a, b| a == b)])
         }
     }

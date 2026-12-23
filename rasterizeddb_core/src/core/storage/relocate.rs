@@ -364,7 +364,7 @@ async fn plan_partitions(database: &Arc<Database>, pool: &StorageManager) -> Res
     }
     let usable: Vec<String> = reports
         .iter()
-        .filter(|r| r.location.enabled && r.location.role == LocationRole::Primary)
+        .filter(|r| r.location.takes_new() && r.location.role == LocationRole::Primary)
         .map(|r| r.location.path.clone())
         .collect();
     if usable.is_empty() {
@@ -482,7 +482,7 @@ async fn plan(database: &Arc<Database>, pool: &StorageManager) -> Vec<Move> {
 
     let usable: Vec<String> = reports
         .iter()
-        .filter(|r| r.location.enabled && r.location.role == LocationRole::Primary)
+        .filter(|r| r.location.takes_new() && r.location.role == LocationRole::Primary)
         .map(|r| r.location.path.clone())
         .collect();
 

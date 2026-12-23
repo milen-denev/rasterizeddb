@@ -1054,8 +1054,9 @@ struct Args {
     /// End the statement holding the most memory (the oldest when none has
     /// charged any) with 53200 when the server's resident memory passes this, then every running one if it stays above, before
     /// the kernel's out-of-memory killer ends the server. `8GiB`, bytes, or
-    /// `N%` of the memory this process may use; `0` is off (default off; the
-    /// mission-critical profile sets 90%). Linux and Windows.
+    /// `N%` of the memory this process may use; `0` is off (default off, but
+    /// 80% where customers share the server; the mission-critical profile
+    /// sets 90%). Linux and Windows.
     #[arg(long = "memory-limit", value_name = "SIZE|N%")]
     memory_limit: Option<String>,
 
@@ -2801,7 +2802,8 @@ fn main() -> std::io::Result<()> {
             paths.extend(args.storage_location.iter().filter_map(|spec| parse_location_spec(spec).ok().map(|(p, _, _)| p)));
             rasterizeddb_core::core::write_floor::start(floor, paths);
         }
-        if let Some(limit) = args.memory_limit.as_deref() {
+        let shared = rasterizeddb_core::core::policy_hooks::installed();
+        if let Some(limit) = rasterizeddb_core::core::memory_guard::limit_or_default(args.memory_limit.as_deref(), shared) {
             match rasterizeddb_core::core::memory_guard::parse_limit(limit) {
                 Some(bytes) => rasterizeddb_core::core::memory_guard::start(bytes),
                 // A share of memory this platform cannot read (a profile's

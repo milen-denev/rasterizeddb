@@ -637,8 +637,8 @@ pub(crate) struct NativeSession {
     /// replaces it until the block ends.
     statement_timeout_ms: Option<u64>,
     /// What the database's tenant allows a statement, in milliseconds,
-    /// whatever the listener, the role or a `SET` says
-    /// ([`super::tenant_timeout_cap`]).
+    /// whatever the listener, the role or a `SET` says: for a test, in place
+    /// of what the policy gives now ([`super::tenant_timeout_cap`]).
     tenant_timeout_ms: Option<u64>,
 }
 
@@ -697,7 +697,6 @@ impl NativeSession {
         authenticated: bool,
         multiplexed: bool,
     ) -> Self {
-        let tenant_timeout_ms = super::tenant_timeout_cap(&database.name, superuser);
         Self {
             database,
             user: user.to_string(),
@@ -716,7 +715,7 @@ impl NativeSession {
             temp_session: fastrand::u64(..),
             text_shapes: std::sync::Mutex::new(std::collections::HashMap::new()),
             statement_timeout_ms: None,
-            tenant_timeout_ms,
+            tenant_timeout_ms: None,
         }
     }
 
@@ -1514,7 +1513,7 @@ impl NativeSession {
                 &made
             }
         };
-        let described = until_stopped(text_signal(state), Box::pin(describe_in_session(&self.database, state, query)));
+        let described = until_stopped(text_signal(state, query), Box::pin(describe_in_session(&self.database, state, query)));
         let described = {
             use futures::FutureExt;
             match std::panic::AssertUnwindSafe(described).catch_unwind().await {
@@ -1643,6 +1642,25 @@ impl NativeSession {
         state.native_capture = false;
         state.native_result = None;
         let mut sink = NativeSink::simple(run.rows);
+        // Room to read a long text, as the message loop asks for it.
+        state.text_room = 0;
+        let _for_text = match crate::core::large_memory::text_need(query.as_bytes()) {
+            0 => None,
+            need => match Box::pin(crate::core::large_memory::room_for_text(query.len() as u64, need)).await {
+                Ok(room) => {
+                    state.text_room = room.bytes();
+                    Some(room)
+                }
+                Err(e) => {
+                    let _ = fail_statement(state, &mut sink, "53200", e).await;
+                    state.error_in_batch = false;
+                    state.statement_failed = false;
+                    let status = state.ready_status();
+                    let _ = send_ready_for_query(&mut sink, status).await;
+                    return sink.out;
+                }
+            },
+        };
         let ran = match &run.cancel {
             // Each statement publishes itself in the slot as it starts
             // (`execute_recorded`), as a pgwire session's statements do.
@@ -1696,10 +1714,27 @@ impl NativeSession {
         state.native_result = None;
         let mut sink = NativeSink::default();
 
+        // Room to read a long text, as a simple query asks for it.
+        state.text_room = 0;
+        let _for_text = match crate::core::large_memory::text_need(query.as_bytes()) {
+            0 => None,
+            need => match Box::pin(crate::core::large_memory::room_for_text(query.len() as u64, need)).await {
+                Ok(room) => {
+                    state.text_room = room.bytes();
+                    Some(room)
+                }
+                Err(e) => {
+                    let _ = fail_statement(state, &mut sink, "53200", e).await;
+                    state.statement_failed = false;
+                    return native_error("53200", e);
+                }
+            },
+        };
+
         // As a simple query reads its text (`handle_simple_query`): escape
         // and dollar-quoted strings normalised before anything splits it,
         // and a text that cannot be fails the block it was sent in.
-        let read = reading(long_text_signal(state, query.len()), || {
+        let read = reading(long_text_signal(state, query), || {
             crate::core::sql_scan::normalize_string_literals(query)
                 .map(|text| split_statements(&text))
                 .map_err(|e| ("22025", e))
@@ -1792,7 +1827,9 @@ impl NativeSession {
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
             None => super::native_statement_limit(listener),
         };
-        let timeout = match self.tenant_timeout_ms {
+        // Asked for each statement: a limit changed since holds here too.
+        let tenant = self.tenant_timeout_ms.or_else(|| super::tenant_timeout_cap(&self.database.name, self.superuser));
+        let timeout = match tenant {
             None => timeout,
             cap => super::bounded_timeout(timeout.map(|t| (t.as_millis() as u64).max(1)), cap)
                 .filter(|ms| *ms > 0)
@@ -1828,6 +1865,7 @@ impl NativeSession {
         );
         // Its tenant's bound, which no SET lifts.
         state.tenant_timeout_ms = self.tenant_timeout_ms;
+        state.tenant_held = !self.superuser;
         // The listener's bound on a statement; a block's own SET replaces it.
         if self.statement_timeout_ms.is_some() {
             state.statement_timeout_ms = self.statement_timeout_ms;
@@ -1970,6 +2008,8 @@ pub(super) struct NativeSink {
     scan: usize,
     /// The current result's rows kept so far.
     kept: u64,
+    /// The room `out` takes.
+    room: crate::core::large_memory::Growth,
 }
 
 /// What a simple query was sent with, past its header.
@@ -1989,6 +2029,7 @@ impl NativeSink {
             cap,
             scan: 1,
             kept: 0,
+            room: Default::default(),
         }
     }
 
@@ -2039,6 +2080,11 @@ impl AsyncWrite for NativeSink {
         _cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        // The answer is kept whole. (A failure is said as the statement's.)
+        let bytes = (self.out.len() + buf.len()) as u64;
+        if let Err(why) = self.room.reach(bytes) {
+            return std::task::Poll::Ready(Err(io::Error::new(io::ErrorKind::OutOfMemory, why)));
+        }
         self.out.extend_from_slice(buf);
         self.trim();
         std::task::Poll::Ready(Ok(buf.len()))

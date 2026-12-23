@@ -77,10 +77,23 @@ pub struct DbLimit {
     refused_logins: AtomicU64,
     /// What its clients' messages take of this gateway's memory (pg.rs).
     large: Arc<crate::pg::Share>,
+    /// The same for answers its clients have not taken, and for what its
+    /// sessions keep between statements. Apart from `large`: a bulk load does
+    /// not stop the database's reads, nor a pool's prepared statements both.
+    replies: Arc<crate::pg::Share>,
+    kept: Arc<crate::pg::Share>,
+}
+
+/// One database's shares of the memory for large messages (bytes).
+#[derive(Clone, Copy, Debug)]
+pub struct Shares {
+    pub messages: usize,
+    pub replies: usize,
+    pub kept: usize,
 }
 
 impl DbLimit {
-    fn new(d: Defaults, o: Override, large_share: usize) -> DbLimit {
+    fn new(d: Defaults, o: Override, shares: Shares) -> DbLimit {
         let l = DbLimit {
             max_sessions: AtomicUsize::new(0),
             sessions: AtomicUsize::new(0),
@@ -92,7 +105,9 @@ impl DbLimit {
             waited: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             refused_logins: AtomicU64::new(0),
-            large: Arc::new(crate::pg::Share::new(large_share)),
+            large: Arc::new(crate::pg::Share::new(shares.messages)),
+            replies: Arc::new(crate::pg::Share::new(shares.replies)),
+            kept: Arc::new(crate::pg::Share::new(shares.kept)),
         };
         l.apply(d, o);
         l
@@ -173,6 +188,16 @@ impl DbLimit {
         &self.large
     }
 
+    /// Its share for answers its clients have not taken.
+    pub fn replies(&self) -> &Arc<crate::pg::Share> {
+        &self.replies
+    }
+
+    /// Its share for what its sessions keep between statements.
+    pub fn kept(&self) -> &Arc<crate::pg::Share> {
+        &self.kept
+    }
+
     pub fn sessions(&self) -> usize {
         self.sessions.load(Ordering::Relaxed)
     }
@@ -251,21 +276,23 @@ pub struct Limits {
     defaults: RwLock<Defaults>,
     by_db: RwLock<HashMap<String, Arc<DbLimit>>>,
     overrides: RwLock<HashMap<String, Override>>,
-    /// Each database's share of the memory for large messages
-    /// (`Config::database_large_share`).
-    large_share: AtomicUsize,
+    /// Each database's shares of the memory for large messages
+    /// (`Config::database_large_share` and its neighbours).
+    shares: RwLock<Shares>,
 }
 
 impl Limits {
     pub fn new(defaults: Defaults) -> Limits {
-        Limits { defaults: RwLock::new(defaults), by_db: RwLock::new(HashMap::new()), overrides: RwLock::new(HashMap::new()), large_share: AtomicUsize::new(usize::MAX) }
+        Limits { defaults: RwLock::new(defaults), by_db: RwLock::new(HashMap::new()), overrides: RwLock::new(HashMap::new()), shares: RwLock::new(Shares { messages: usize::MAX, replies: usize::MAX, kept: usize::MAX }) }
     }
 
-    /// Each database's share of the memory for large messages (at start).
-    pub fn set_large_share(&self, bytes: usize) {
-        self.large_share.store(bytes, Ordering::Relaxed);
+    /// Each database's shares of the memory for large messages (at start).
+    pub fn set_shares(&self, shares: Shares) {
+        *self.shares.write().unwrap_or_else(|e| e.into_inner()) = shares;
         for l in self.by_db.read().unwrap_or_else(|e| e.into_inner()).values() {
-            l.large.set_limit(bytes);
+            l.large.set_limit(shares.messages);
+            l.replies.set_limit(shares.replies);
+            l.kept.set_limit(shares.kept);
         }
     }
 
@@ -291,7 +318,8 @@ impl Limits {
         let o = self.overrides.read().unwrap_or_else(|e| e.into_inner()).get(database).copied().unwrap_or_default();
         let mut g = self.by_db.write().unwrap_or_else(|e| e.into_inner());
         let d = self.defaults();
-        g.entry(database.to_string()).or_insert_with(|| Arc::new(DbLimit::new(d, o, self.large_share.load(Ordering::Relaxed)))).clone()
+        let shares = *self.shares.read().unwrap_or_else(|e| e.into_inner());
+        g.entry(database.to_string()).or_insert_with(|| Arc::new(DbLimit::new(d, o, shares))).clone()
     }
 
     /// `database` was dropped: its own values and its counts go, and the

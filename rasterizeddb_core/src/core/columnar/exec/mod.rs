@@ -433,11 +433,15 @@ pub async fn try_run_described(database: &Arc<Database>, sql: &str, tx: TxId, ch
     answer(database, sql, tx, None, chunks).await
 }
 
-/// `f` on a thread that may block, under this statement's clock: its `now()`
-/// and its time zone, which a task-local does not take there.
+/// `f` on a thread that may block, under this statement's clock (its `now()`
+/// and its time zone) and its cancel signal, which a task-local does not take
+/// there.
 fn on_blocking_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> tokio::task::JoinHandle<R> {
     let clock = crate::core::statement_clock::current();
-    tokio::task::spawn_blocking(move || crate::core::statement_clock::on_thread(clock, f))
+    let signal = crate::core::cancel::current();
+    tokio::task::spawn_blocking(move || {
+        crate::core::cancel::on_thread(signal, move || crate::core::statement_clock::on_thread(clock, f))
+    })
 }
 
 /// The error of a statement whose thread ended by itself: a column of more

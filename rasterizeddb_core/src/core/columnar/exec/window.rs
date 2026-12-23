@@ -11,6 +11,7 @@ use super::room;
 use super::run::{quotient, try_par};
 use super::sort;
 use super::value::*;
+use crate::core::cancel;
 use crate::core::columnar::sql::ast::Bound;
 
 /// `all` in the windows' order, each function's values after its columns.
@@ -199,6 +200,7 @@ impl<'a> Running<'a> {
             let arg = f.arg.as_ref().map(|a| eval_col(a, &b)).transpose()?;
             let arg = arg.as_deref();
             let mut out = ColBuilder::new(f.ty, f.db.clone(), n);
+            cancel::turn(n * cancel::A_ROW)?;
             match kept {
                 Kept::Nothing => {
                     let (mut rank, mut dense) = (self.rank, self.dense);
@@ -314,7 +316,7 @@ fn ranges(starts: &[bool]) -> Vec<Range<usize>> {
 fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mut ColBuilder) -> Result<(), String> {
     let n = p.len();
     // (One partition may be the whole table.)
-    let stopping = |i: usize| if i % 4096 == 0 { room::check() } else { Ok(()) };
+    let stopping = || cancel::turn(cancel::A_ROW);
     // The group of equal rows around a row, found as the rows are walked.
     let mut peer = p.start..p.start;
     let mut step = |i: usize| -> (Range<usize>, bool) {
@@ -330,7 +332,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
         WinF::RowNumber => (1..=n as i64).for_each(|k| out.push(&Scalar::Int(k))),
         WinF::Rank | WinF::DenseRank | WinF::PercentRank | WinF::CumeDist => {
             for i in p.clone() {
-                stopping(i)?;
+                stopping()?;
                 let (peer, new) = step(i);
                 dense += new as i64;
                 let before = (peer.start - p.start) as i64;
@@ -346,6 +348,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
             // The first buckets have a row more where they do not divide.
             let (each, more) = (n as i64 / k, n as i64 % k);
             for i in 0..n as i64 {
+                stopping()?;
                 let long = more * (each + 1);
                 out.push(&Scalar::Int(if i < long { i / (each + 1) + 1 } else { (i - long) / each.max(1) + more + 1 }));
             }
@@ -353,7 +356,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
         WinF::Offset(by) => {
             let arg = arg.ok_or("LAG()")?;
             for i in p.clone() {
-                stopping(i)?;
+                stopping()?;
                 match (i as i64).checked_add(by).filter(|j| *j >= p.start as i64 && *j < p.end as i64) {
                     Some(j) => out.push_from(arg, j as usize),
                     None => out.push(&f.otherwise),
@@ -368,7 +371,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
             let mut value: Option<Scalar> = None;
             let mut steps = 0usize;
             for i in p.clone() {
-                stopping(i)?;
+                stopping()?;
                 let (peer, _) = step(i);
                 let start = match f.frame.start {
                     Bound::All => p.start,
@@ -410,8 +413,8 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
                     for j in held.end..frame.end {
                         // (A frame added up anew for every row is slow work.)
                         steps += 1;
-                        if steps % 4096 == 0 {
-                            room::check()?;
+                        if steps % 256 == 0 {
+                            cancel::turn(256 * 16)?;
                         }
                         fold.add(arg, j)?;
                     }

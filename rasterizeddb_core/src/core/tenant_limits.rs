@@ -12,17 +12,22 @@
 //!   both have the last one, and taken after the login: a socket that proved
 //!   nothing uses none. A superuser of a customer's database is the operator,
 //!   who set the limit; it takes no place and is never turned away.
-//!   A database with no number of its own may hold three quarters of what a
-//!   PostgreSQL, MySQL or SQL Server port takes ([`share`]), each port for
-//!   itself, so that it cannot shut the other databases out of it. The other
-//!   protocols' ports take any number, and have no such share.
+//!   Whatever its number is, it may hold three quarters of what a port takes
+//!   ([`share`]), each port for itself, and a port's last places are only for
+//!   databases that hold few there, the very last for the operator ([`seat`]):
+//!   no customer, and no two of them, shut the others out. The ports that
+//!   have no number of connections of their own (Redis, Kafka, AMQP, MQTT,
+//!   the broker's) are given one from the files the process may open
+//!   ([`unnumbered`]).
 //! - **Statement time** is a ceiling: [`Opened::statement_timeout_ms`] is
 //!   what the session's own `statement_timeout` is held under.
 //! - **Bytes** are measured in the background ([`start`]), more often the
 //!   nearer a database is to its limit. A write asks one flag that is set
 //!   while any database is past its own; only then is the session's looked
 //!   up. Refused with `53100` are the statements the write floor refuses
-//!   (`core::write_floor`): what gives space back still runs. Files do not
+//!   (`core::write_floor`): what gives space back still runs, and one that
+//!   was let in and is still writing when its database passes the limit is
+//!   ended ([`end_writes`]). Files do not
 //!   shrink when a VACUUM frees rows in them, so what it freed for new rows
 //!   is taken off.
 //!
@@ -57,12 +62,20 @@ pub struct Opened {
 /// The places taken in each database, by its id (a name can be used again).
 static PLACES: Taken = Mutex::new(BTreeMap::new());
 
-/// Those of them held by clients that came to a port with a number of
-/// connections, by the database and the port's name, of the databases with
-/// no number set. A gateway's do not use up a port.
-static AT_PORTS: Taken = Mutex::new(BTreeMap::new());
+/// The sessions of clients that came to a port of this server's own, by the
+/// port's name. A gateway's do not use up a port.
+static AT_PORTS: Mutex<BTreeMap<&'static str, AtPort>> = Mutex::new(BTreeMap::new());
 
-/// A database's id and a port's name (`""` in [`PLACES`]).
+/// The sessions at one port.
+#[derive(Debug, Default)]
+struct AtPort {
+    /// All of them, the operator's too.
+    sessions: u32,
+    /// The customers', by their database's id. None is kept at zero.
+    by_database: BTreeMap<u64, u32>,
+}
+
+/// A database's id. The word is `""`; the tests have their own.
 type Key = (u64, &'static str);
 type Taken = Mutex<BTreeMap<Key, u32>>;
 
@@ -81,7 +94,31 @@ fn lock(taken: &'static Taken) -> std::sync::MutexGuard<'static, BTreeMap<Key, u
 #[derive(Debug, Default)]
 pub struct Place {
     of: Option<Held>,
-    at_port: Option<Held>,
+    at_port: Option<Seat>,
+}
+
+/// One of the sessions at a port, given back when dropped.
+#[derive(Debug)]
+struct Seat {
+    port: &'static str,
+    /// `None` for the operator's.
+    database: Option<u64>,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut all = AT_PORTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = all.get_mut(self.port) else { return };
+        at.sessions = at.sessions.saturating_sub(1);
+        if let Some(id) = self.database
+            && let Some(n) = at.by_database.get_mut(&id)
+        {
+            *n -= 1;
+            if *n == 0 {
+                at.by_database.remove(&id);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -99,10 +136,104 @@ impl Drop for Held {
     }
 }
 
-/// What a database with no number of its own may hold of a port that takes
-/// `connections`: all but a quarter, and never none.
+/// What a database may hold of a port that takes `connections`, whatever its
+/// own number is: all but a quarter, and never none.
 fn share(connections: usize) -> u32 {
     u32::try_from(connections - connections / 4).unwrap_or(u32::MAX).max(1)
+}
+
+/// A database that holds fewer connections at a port than this may have one
+/// of its last places.
+const FEW: u32 = 5;
+
+/// How many sessions a port that takes `takes` may have for a customer who
+/// holds `held` of them to be let in: all but a fifth, and for one who holds
+/// few all but the couple that are the operator's.
+fn open_to(takes: u32, held: u32) -> u32 {
+    let operators = match takes {
+        0..=3 => 0,
+        4..=9 => 1,
+        _ => 2,
+    };
+    let few = takes - operators;
+    if held < FEW { few } else { few.min(takes - takes / 5) }
+}
+
+/// A place at `port` for a session of `customer`, a database's id and name,
+/// or of the operator (`None`).
+fn seat(port: Port, customer: Option<(u64, &str)>) -> Result<Seat, Refused> {
+    let takes = u32::try_from(port.takes).unwrap_or(u32::MAX).max(1);
+    let mut all = AT_PORTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = all.entry(port.name).or_default();
+    let most = match customer {
+        None => takes,
+        Some((id, name)) => {
+            let held = at.by_database.get(&id).copied().unwrap_or(0);
+            let max = share(port.takes);
+            if held >= max {
+                return Err(Refused {
+                    code: "53300",
+                    message: format!("too many connections for database \"{name}\" (its limit is {max})"),
+                });
+            }
+            open_to(takes, held)
+        }
+    };
+    // Said as a full server says it: not who fills it.
+    if at.sessions >= most {
+        return Err(Refused { code: "53300", message: "sorry, too many clients already".to_string() });
+    }
+    at.sessions += 1;
+    let database = customer.map(|(id, _)| id);
+    if let Some(id) = database {
+        *at.by_database.entry(id).or_insert(0) += 1;
+    }
+    Ok(Seat { port: port.name, database })
+}
+
+/// What a port that has no number of connections of its own takes where
+/// customers share the server: without one, the first to open enough of them
+/// leaves the process no file to open for anybody.
+#[cfg_attr(not(any(feature = "kv_cache", feature = "broker")), allow(dead_code))]
+pub(crate) fn unnumbered() -> usize {
+    static TAKES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TAKES.get_or_init(|| part_of_files(open_files()))
+}
+
+/// The most such a port takes: Redis's own default.
+const UNNUMBERED: u64 = 10_000;
+/// Files kept out of it for everything else, and how many parts the rest
+/// has: there are five such ports.
+const OTHER_FILES: u64 = 1024;
+const PARTS: u64 = 8;
+
+fn part_of_files(files: u64) -> usize {
+    (files.saturating_sub(OTHER_FILES) / PARTS).clamp(64, UNNUMBERED) as usize
+}
+
+/// How many files the process may have open, the soft limit raised first as
+/// far as those ports need.
+#[cfg(unix)]
+fn open_files() -> u64 {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: a valid out-pointer to an `rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return 0;
+    }
+    let (soft, hard) = (limit.rlim_cur as u64, limit.rlim_max as u64);
+    let wanted = (UNNUMBERED * PARTS + OTHER_FILES).min(hard);
+    if soft >= wanted {
+        return soft;
+    }
+    let raised = libc::rlimit { rlim_cur: wanted as libc::rlim_t, rlim_max: limit.rlim_max };
+    // SAFETY: a valid pointer to an `rlimit`; a soft limit at or below the
+    // hard one is always permitted.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 { wanted } else { soft }
+}
+
+#[cfg(not(unix))]
+fn open_files() -> u64 {
+    u64::MAX
 }
 
 fn take(taken: &'static Taken, key: Key, name: &str, max: Option<u32>) -> Result<Held, Refused> {
@@ -136,10 +267,18 @@ pub fn place(database: &Database, superuser: bool) -> Result<Place, Refused> {
 /// [`place`], for a client that came to a `port` of this server's own.
 fn place_at_port(database: &Database, superuser: bool, port: Port) -> Result<Place, Refused> {
     let mut place = place(database, superuser)?;
-    if place.of.is_some() && policy_hooks::tenancy().limits(&database.name).max_connections.is_none() {
-        place.at_port = Some(take(&AT_PORTS, (database.id, port.name), &database.name, Some(share(port.takes)))?);
-    }
+    place.at_port = at_port(database, superuser, port)?.at_port;
     Ok(place)
+}
+
+/// One of the places at `port` alone, for a client that has logged in: one of
+/// the database's connections ([`place`]) it takes when it opens its session.
+pub(crate) fn at_port(database: &Database, superuser: bool, port: Port) -> Result<Place, Refused> {
+    if !policy_hooks::installed() {
+        return Ok(Place::default());
+    }
+    let customer = if superuser { None } else { Some((database.id, &*database.name)) };
+    Ok(Place { of: None, at_port: Some(seat(port, customer)?) })
 }
 
 /// [`place`], waited for up to a second: a client that comes as another
@@ -198,14 +337,20 @@ const FAR: Duration = Duration::from_secs(60);
 /// What one is taken to write in a second at most.
 const FILL_RATE: u64 = 200 << 20;
 
+/// How often one is measured whose statements write as it nears its limit.
+const WRITING: Duration = Duration::from_secs(1);
+
 /// When a database that holds `bytes` of `limit` is measured again: before
-/// it could have filled what is left.
-fn again_after(bytes: u64, limit: u64) -> Duration {
+/// it could have filled what is left. `writing`: a statement adds to it now.
+fn again_after(bytes: u64, limit: u64, writing: bool) -> Duration {
     if bytes > limit {
         return NEAR;
     }
-    Duration::from_secs((limit - bytes) / FILL_RATE).clamp(NEAR, FAR)
+    Duration::from_secs((limit - bytes) / FILL_RATE).clamp(if writing { WRITING } else { NEAR }, FAR)
 }
+
+/// When a database was measured last, and the bytes found.
+type Measured = HashMap<u64, (Instant, u64)>;
 
 /// Measures the databases that have a limit, for as long as the server runs.
 /// Called once, on its runtime.
@@ -214,17 +359,18 @@ pub fn start(catalog: Arc<DatabaseCatalog>) {
         return;
     }
     tokio::spawn(async move {
-        let mut due: HashMap<u64, Instant> = HashMap::new();
+        let mut last = Measured::new();
         loop {
-            measure(&catalog, &mut due).await;
-            tokio::time::sleep(NEAR).await;
+            measure(&catalog, &mut last).await;
+            tokio::time::sleep(WRITING).await;
         }
     });
 }
 
-async fn measure(catalog: &Arc<DatabaseCatalog>, due: &mut HashMap<u64, Instant>) {
+async fn measure(catalog: &Arc<DatabaseCatalog>, last: &mut Measured) {
     let databases = catalog.all();
-    due.retain(|id, _| databases.iter().any(|d| d.id == *id));
+    let running = crate::core::cancel::running_by_database();
+    last.retain(|id, _| databases.iter().any(|d| d.id == *id));
     let known: Vec<String> = OVER.read().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect();
     for name in known.iter().filter(|n| !databases.iter().any(|d| d.name == **n)) {
         note(name, 0, None);
@@ -232,16 +378,44 @@ async fn measure(catalog: &Arc<DatabaseCatalog>, due: &mut HashMap<u64, Instant>
     for database in databases {
         let Some(limit) = policy_hooks::tenancy().limits(&database.name).max_bytes else {
             note(&database.name, 0, None);
-            due.remove(&database.id);
+            last.remove(&database.id);
             continue;
         };
-        // One past its limit is judged at once by a limit raised since.
-        if due.get(&database.id).is_some_and(|at| Instant::now() < *at) {
-            continue;
-        }
-        let bytes = stored_bytes(&database).await;
+        let writing = running.iter().any(|(name, s)| s.adds() && *name == *database.name);
+        let known = last.get(&database.id).filter(|(at, bytes)| at.elapsed() < again_after(*bytes, limit, writing));
+        let bytes = match known {
+            Some((_, bytes)) => *bytes,
+            None => {
+                let bytes = stored_bytes(&database).await;
+                last.insert(database.id, (Instant::now(), bytes));
+                bytes
+            }
+        };
+        // Judged each time: the limit may have changed since, and a write
+        // that was let in may have begun after the last look.
         note(&database.name, bytes, Some(limit));
-        due.insert(database.id, Instant::now() + again_after(bytes, limit));
+        if bytes > limit {
+            end_writes(&database.name, &running);
+        }
+    }
+}
+
+/// Ends the statements that add to `database`, which is past its limit: they
+/// were let in before it was, and may write for as long as they like.
+fn end_writes(database: &str, running: &[(String, std::sync::Arc<crate::core::cancel::StatementCancel>)]) {
+    for (name, statement) in running {
+        if name == database && statement.adds() {
+            statement.flag(crate::core::cancel::CancelReason::StorageLimit);
+        }
+    }
+}
+
+/// The running statement, which was let in, adds rows or objects: it is
+/// among those [`end_writes`] ends. Never the operator's.
+#[inline]
+pub(crate) fn adding() {
+    if policy_hooks::installed() && !crate::core::cancel::VIEWER.try_with(|v| v.superuser).unwrap_or(false) {
+        crate::core::cancel::note_adds();
     }
 }
 
@@ -352,23 +526,70 @@ mod tests {
         assert_eq!(taken.len(), 5);
     }
 
-    /// Without a number of its own a database still leaves places at a port
-    /// to the others, and those are counted apart from the gateway's and
-    /// from another port's.
+    /// As many places at `port` as `customer` gets, of `asked`.
+    fn seats(port: Port, customer: Option<(u64, &str)>, asked: usize) -> Vec<Seat> {
+        (0..asked).filter_map(|_| seat(port, customer).ok()).collect()
+    }
+
+    /// Each port's places are counted for themselves, and come back.
     #[test]
-    fn a_database_without_a_limit_has_a_share_of_a_port() {
+    fn a_database_has_a_share_of_a_port() {
         assert_eq!((share(500), share(4), share(1), share(0)), (375, 3, 1, 1));
-        let id = (u64::MAX - 156, "");
-        let (pgwire, mysql) = ((id.0, "pgwire"), (id.0, "mysql"));
-        let gateway: Vec<_> = (0..10).map(|_| take(&PLACES, id, "shop", None).unwrap()).collect();
-        let direct: Vec<_> = (0..3).map(|_| take(&AT_PORTS, pgwire, "shop", Some(share(4))).unwrap()).collect();
-        assert_eq!(take(&AT_PORTS, pgwire, "shop", Some(share(4))).unwrap_err().code, "53300");
-        assert!(take(&AT_PORTS, mysql, "shop", Some(share(4))).is_ok(), "another port has its own");
-        assert!(take(&PLACES, id, "shop", None).is_ok());
-        drop(direct);
-        assert!(!lock(&AT_PORTS).contains_key(&pgwire));
-        assert_eq!(lock(&PLACES).get(&id), Some(&10));
-        drop(gateway);
+        let port = Port { name: "test share", takes: 500 };
+        let shop = Some((1, "shop"));
+        let held = seats(port, shop, 520);
+        assert_eq!(held.len(), 375);
+        let refused = seat(port, shop).unwrap_err();
+        assert_eq!(refused.code, "53300");
+        assert_eq!(refused.message, "too many connections for database \"shop\" (its limit is 375)");
+        assert!(seat(Port { name: "test share 2", takes: 500 }, shop).is_ok(), "another port has its own");
+        drop(held);
+        let all = AT_PORTS.lock().unwrap();
+        let at = &all["test share"];
+        assert_eq!((at.sessions, at.by_database.len()), (0, 0));
+    }
+
+    /// Two customers who take all they can leave places to one who holds
+    /// few, and to the operator.
+    #[test]
+    fn a_ports_last_places_are_for_those_who_hold_few() {
+        let port = Port { name: "test last", takes: 500 };
+        let first = seats(port, Some((1, "a")), 520);
+        let second = seats(port, Some((2, "b")), 520);
+        assert_eq!((first.len(), second.len()), (375, 25));
+        let third = seats(port, Some((3, "c")), 520);
+        assert_eq!(third.len(), FEW as usize, "a few, past the fifth kept back");
+        // Many small ones may fill what is left, but for the operator's.
+        let mut small = Vec::new();
+        for id in 10..60 {
+            small.extend(seats(port, Some((id, "s")), 4));
+        }
+        assert_eq!(400 + third.len() + small.len(), 498);
+        assert_eq!(seat(port, Some((99, "z"))).unwrap_err().message, "sorry, too many clients already");
+        let operator = seats(port, None, 5);
+        assert_eq!(operator.len(), 2);
+        assert!(seat(port, None).is_err(), "the port is full");
+        drop(small);
+        assert!(seat(port, Some((99, "z"))).is_ok());
+    }
+
+    /// The operator's sessions fill a port as the customers' do, and are held
+    /// to no share of it.
+    #[test]
+    fn a_small_port_still_admits() {
+        for takes in 0..12usize {
+            let port = Port { name: "test small", takes };
+            assert!(seat(port, Some((1, "a"))).is_ok(), "{takes}");
+            assert_eq!(seats(port, None, 20).len(), takes.max(1), "{takes}");
+        }
+        assert_eq!((open_to(500, 0), open_to(500, 5), open_to(1, 0), open_to(4, 9)), (498, 400, 1, 3));
+    }
+
+    #[test]
+    fn a_port_without_a_number_takes_what_the_files_allow() {
+        assert_eq!(part_of_files(0), 64);
+        assert_eq!(part_of_files(1024 + 8 * 500), 500);
+        assert_eq!(part_of_files(u64::MAX), 10_000);
     }
 
     #[test]
@@ -407,11 +628,31 @@ mod tests {
         crate::pgwire::with_session_cancel(session, async { assert_eq!(refused_here(), None) }).await;
     }
 
+    /// A write that was let in is ended when its database passes the limit;
+    /// a read, and another database's write, are not.
+    #[tokio::test]
+    async fn a_long_write_ends_when_its_database_is_full() {
+        use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel, go_on, note_adds};
+        let signal = || std::sync::Arc::new(StatementCancel::new(None));
+        let (write, read, other) = (signal(), signal(), signal());
+        for adding in [&write, &other] {
+            STATEMENT_CANCEL.scope(adding.clone(), async { note_adds() }).await;
+        }
+        let running = [("full", &write), ("full", &read), ("not full", &other)].map(|(d, s)| (d.to_string(), s.clone()));
+        end_writes("full", &running);
+        assert_eq!(write.tripped(), Some(CancelReason::StorageLimit));
+        assert_eq!((read.tripped(), other.tripped()), (None, None));
+        let said = STATEMENT_CANCEL.scope(write, async { go_on() }).await.unwrap_err();
+        assert_eq!(crate::pgwire::sqlstate_for(&said), "53100");
+        assert_eq!(crate::pgwire::sqlstate_for(&format!("could not materialise g: {said}")), "53100");
+    }
+
     #[test]
     fn a_database_is_measured_before_it_could_have_filled_up() {
-        assert_eq!(again_after(0, 1 << 40), FAR);
-        assert_eq!(again_after(0, 1 << 30), NEAR);
-        assert_eq!(again_after(2, 1), NEAR);
-        assert_eq!(again_after(0, 20 * FILL_RATE), Duration::from_secs(20));
+        assert_eq!(again_after(0, 1 << 40, false), FAR);
+        assert_eq!(again_after(0, 1 << 30, false), NEAR);
+        assert_eq!(again_after(0, 1 << 28, true), WRITING);
+        assert_eq!(again_after(2, 1, true), NEAR);
+        assert_eq!(again_after(0, 20 * FILL_RATE, true), Duration::from_secs(20));
     }
 }

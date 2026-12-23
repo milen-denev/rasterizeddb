@@ -906,6 +906,8 @@ struct Cursor {
     made: u64,
     at: u64,
     kept: Kept,
+    /// Its place among what the session keeps, where that is counted.
+    _counted: Option<crate::core::kept::Kept>,
 }
 
 /// The cursors of a session, by name.
@@ -1181,6 +1183,12 @@ where
         Err(message) => return fail_statement(state, stream, code_of(&message), &message).await,
     };
     kept.description = description;
+    // Bounded for the session by `Cursors::room`, so in its database's total
+    // alone.
+    let counted = match state.kept.keep(&state.database_name, kept.held + stmt.len() as u64, false) {
+        Ok(counted) => counted,
+        Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
+    };
     state.cursors.made += 1;
     let cursor = Cursor {
         statement: stmt.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).to_string(),
@@ -1192,6 +1200,7 @@ where
         made: state.cursors.made,
         at: 0,
         kept,
+        _counted: counted,
     };
     state.cursors.open.insert(what.name, cursor);
     send_command_complete(stream, "DECLARE CURSOR").await

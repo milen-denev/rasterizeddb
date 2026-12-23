@@ -1583,13 +1583,14 @@ impl Arriving {
         Arriving { arrival: parking_lot::Mutex::new(Some(arrival)), active, slot: parking_lot::Mutex::new(waiting) }
     }
 
-    /// It has logged in; whether the server has a slot for it.
-    fn seated(&self, max_connections: usize) -> bool {
+    /// It has logged in: one of the sessions a shutdown waits for. Whether
+    /// the port has a place for it is `core::tenant_limits`' to say, which
+    /// knows whose it is; refused here, by the number of all of them, the
+    /// operator and the customers with few connections were shut out by the
+    /// one with many.
+    fn seated(&self) {
         drop(self.arrival.lock().take());
-        let slot = ConnectionSlot::try_acquire(&self.active, max_connections);
-        let seated = slot.is_some();
-        *self.slot.lock() = slot;
-        seated
+        *self.slot.lock() = ConnectionSlot::try_acquire(&self.active, usize::MAX);
     }
 }
 
@@ -2611,12 +2612,8 @@ where
         }
         Err(e) => return refuse_login(stream, e).await,
     };
-    if let Some(arriving) = &context.arriving
-        && !arriving.seated(context.limits.max_connections)
-    {
-        log::warn!("pgwire connection limit reached ({} sessions)", context.limits.max_connections);
-        send_fatal_error_response(stream, "53300", "sorry, too many clients already").await?;
-        return Ok(());
+    if let Some(arriving) = &context.arriving {
+        arriving.seated();
     }
 
     // Its role's VALID UNTIL and CONNECTION LIMIT (R2), the slot held for
@@ -2692,8 +2689,10 @@ where
     // session, bounded (if at all) by the idle timeouts instead.
     context.handshake_finished.store(true, Ordering::Release);
     let startup_timeout = (
-        bounded_timeout(startup_statement_timeout(parameters), opened.statement_timeout_ms)
-            .or_else(default_statement_timeout),
+        // The database's own limit bounds it where a statement starts
+        // (`SessionState::statement_limit_ms`), in place of the server's.
+        startup_statement_timeout(parameters)
+            .or_else(|| if opened.statement_timeout_ms.is_some() { None } else { default_statement_timeout() }),
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
@@ -3325,9 +3324,9 @@ async fn run_message_loop<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let tenant_timeout = tenant_timeout_cap(&database.name, principal.superuser);
+    let tenant_held = !principal.superuser;
     let mut state = SessionState::new(catalog, database.name.clone(), auth, principal, limits);
-    state.tenant_timeout_ms = tenant_timeout;
+    state.tenant_held = tenant_held;
     state.backend_pid = backend_pid;
     state.advisory.set_pid(backend_pid);
     state.login_application_name = current_session_cancel()
@@ -3625,8 +3624,9 @@ where
                 state.error_in_batch = false;
                 state.message_us = crate::core::statement_clock::wall_us();
                 state.text_room = 0;
-                let _for_text = if payload.len() >= crate::core::large_memory::LARGE {
-                    match Box::pin(crate::core::large_memory::room_for_text(payload.len() as u64)).await {
+                let _for_text = match crate::core::large_memory::text_need(&payload) {
+                    0 => None,
+                    need => match Box::pin(crate::core::large_memory::room_for_text(payload.len() as u64, need)).await {
                         Ok(room) => {
                             state.text_room = room.bytes();
                             Some(room)
@@ -3638,9 +3638,7 @@ where
                             send_ready_for_query(stream, status).await?;
                             continue;
                         }
-                    }
-                } else {
-                    None
+                    },
                 };
                 let query = read_cstring(&payload);
                 state.system_statement = std::mem::take(&mut state.system_next);
@@ -3657,6 +3655,16 @@ where
             }
             // Extended query protocol (Parse/Bind/Describe/Execute/Sync/...)
             b'P' => {
+                let _for_text = match crate::core::large_memory::text_need(&payload) {
+                    0 => None,
+                    need => match Box::pin(crate::core::large_memory::room_for_text(payload.len() as u64, need)).await {
+                        Ok(room) => Some(room),
+                        Err(e) => {
+                            fail_statement(state, stream, "53200", e).await?;
+                            continue;
+                        }
+                    },
+                };
                 if let Err(e) = handle_parse(database, state, stream, &payload).await {
                     return Err(malformed_message(stream, "Parse", e).await);
                 }
@@ -3693,7 +3701,9 @@ where
                 // statement runs in the implicit block the session's end
                 // then rolls back. Autocommitted, it would have kept the
                 // first statement of a batch cut off after it.
-                let batch = matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E') | None);
+                // So is a `Flush`: it asks for the answer, and what ran is
+                // still undone by an error before the Sync.
+                let batch = matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E' | b'H') | None);
                 if state.transaction.is_none()
                     && !state.error_in_batch
                     && portal_sql(state, &payload).is_some_and(|sql| {
@@ -3896,8 +3906,13 @@ struct SessionState {
     /// ([`tenant_timeout_cap`]). Kept beside the setting and applied where a
     /// statement starts ([`Self::statement_limit_ms`]), not where the setting
     /// is written: `SET`, `SET LOCAL`, `RESET`, `set_config`, a function's
-    /// `SET` clause and the end of a block all write it.
+    /// `SET` clause and the end of a block all write it. Set by a test, in
+    /// place of what the policy gives.
     tenant_timeout_ms: Option<u64>,
+    /// Whether the tenant's limit holds for this session: not the operator's,
+    /// nor one the engine runs for itself. The limit is asked for by each
+    /// statement, so one changed since the session opened holds.
+    tenant_held: bool,
     /// `SET lock_timeout` for this session, in milliseconds: how long one
     /// table-lock wait may last before it fails with 55P03. `None` never set
     /// and zero both mean no bound, PostgreSQL's default (§7: a bounded
@@ -4069,6 +4084,8 @@ struct SessionState {
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
     /// The cursors `DECLARE` made (`cursors`).
     cursors: cursors::Cursors,
+    /// What its prepared statements take, where that has a limit.
+    kept: crate::core::kept::Account,
     /// What a `pg_dump` session's catalogue queries are answered from
     /// (`pg_dump`), built once for the transaction it reads in.
     dump_model: Option<(TxId, StdArc<pg_dump::DumpModel>)>,
@@ -4587,6 +4604,7 @@ impl SessionState {
             default_read_only: false,
             statement_timeout_ms: None,
             tenant_timeout_ms: None,
+            tenant_held: false,
             lock_timeout_ms: None,
             statement_memory: None,
             partition_trace: false,
@@ -4625,6 +4643,7 @@ impl SessionState {
             definer_caller: None,
             sql_prepared: HashMap::new(),
             cursors: cursors::Cursors::default(),
+            kept: Default::default(),
             dump_model: None,
             branch_ddl: Vec::new(),
             login_application_name: String::new(),
@@ -4658,7 +4677,11 @@ impl SessionState {
     /// `statement_timeout`, and never more than its tenant is given. `None`
     /// and 0 are no limit.
     fn statement_limit_ms(&self) -> Option<u64> {
-        bounded_timeout(self.statement_timeout_ms, self.tenant_timeout_ms)
+        if !self.tenant_held {
+            return bounded_timeout(self.statement_timeout_ms, self.tenant_timeout_ms);
+        }
+        let cap = self.tenant_timeout_ms.or_else(|| tenant_timeout_cap(&self.database_name, false));
+        bounded_timeout(self.statement_timeout_ms, cap)
     }
 
     /// `RESET ALL`: every setting a `SET` stores back to its session
@@ -4955,6 +4978,45 @@ struct StatementInfo {
     /// per Bind. Keyed like a [`DescribeCacheEntry`]: the generation is read
     /// before the inference.
     text_slots: Option<(u64, Box<[i32]>)>,
+    /// Its place among what the session keeps, where that is counted.
+    kept: Option<crate::core::kept::Kept>,
+}
+
+impl StatementInfo {
+    /// Counts what it was described as with it.
+    fn count_described(&mut self) -> Result<(), crate::core::kept::Full> {
+        let Some(kept) = self.kept.as_mut() else { return Ok(()) };
+        let columns = |f: &statement_intern::Fields| f.iter().map(|(name, _)| 48 + name.len() as u64).sum::<u64>();
+        let mut bytes = kept_bytes(self.sql.len(), self.param_oids.len(), kept.limited());
+        bytes += self.described.as_ref().map_or(0, |told| columns(&told.fields));
+        for entry in &self.describe_cache {
+            bytes += entry.text.as_ref().map_or(0, |t| t.len() as u64) + columns(&entry.fields);
+        }
+        kept.resize(bytes)
+    }
+}
+
+/// Whether a prepared text is no statement: empty, or blanks, comments and
+/// semicolons alone.
+fn holds_no_statement(sql: &str) -> bool {
+    let mut rest = crate::core::sql_scan::after_leading_comments(sql);
+    while let Some(after) = rest.strip_prefix(';') {
+        rest = crate::core::sql_scan::after_leading_comments(after);
+    }
+    rest.is_empty()
+}
+
+/// The unnamed statement is one for each session and goes with the next
+/// Parse: it is counted from this length on, in the database's total alone,
+/// and as its text, so that a large `INSERT` that could be sent is taken.
+const COUNTED_UNNAMED: usize = 64 << 10;
+
+/// What a statement counts as.
+fn kept_bytes(text: usize, params: usize, named: bool) -> u64 {
+    match named {
+        true => crate::core::kept::statement_bytes(text, params),
+        false => text as u64,
+    }
 }
 
 /// The column list a `Describe` gave the client, and how it was computed.
@@ -5052,6 +5114,8 @@ struct PortalInfo {
 struct SuspendedResult {
     bytes: Vec<u8>,
     at: usize,
+    /// The room `bytes` take while the portal keeps them.
+    room: Option<StdArc<crate::core::large_memory::Growth>>,
 }
 
 impl SuspendedResult {
@@ -5083,7 +5147,7 @@ impl SuspendedResult {
         bytes.push(0);
         // `at` is left at 0 and never advanced past this one message: every
         // later Execute replays it.
-        SuspendedResult { bytes, at: usize::MAX }
+        SuspendedResult { bytes, at: usize::MAX, room: None }
     }
 }
 
@@ -5093,6 +5157,10 @@ impl SuspendedResult {
 struct CaptureWrites<'a, S> {
     inner: &'a mut S,
     out: Vec<u8>,
+    /// The room `out` takes.
+    room: crate::core::large_memory::Growth,
+    /// Why nothing more is kept: there was no room for it.
+    full: Option<String>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CaptureWrites<'_, S> {
@@ -5111,7 +5179,17 @@ impl<S: Unpin> AsyncWrite for CaptureWrites<'_, S> {
         _cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        self.out.extend_from_slice(buf);
+        let this = &mut *self;
+        if this.full.is_none() {
+            match this.room.reach((this.out.len() + buf.len()) as u64) {
+                Ok(()) => this.out.extend_from_slice(buf),
+                Err(why) => {
+                    this.out = Vec::new();
+                    this.room.clear();
+                    this.full = Some(why);
+                }
+            }
+        }
         std::task::Poll::Ready(Ok(buf.len()))
     }
 
@@ -5192,7 +5270,7 @@ where
     // Stored with escape and dollar-quoted strings already rewritten as the
     // standard strings they mean, so describing, inlining and executing it all
     // read one kind of literal; see `sql_scan`.
-    let signal = long_text_signal(state, query.len());
+    let signal = long_text_signal(state, &query);
     let read = reading(signal, || {
         let (query, failed) = match crate::core::sql_scan::normalize_string_literals(&query) {
             Ok(std::borrow::Cow::Borrowed(_)) => (query, None),
@@ -5228,23 +5306,38 @@ where
         }
         _ => (Vec::new(), PreparedSelect::Unknown, None),
     };
-    state.statements.insert(
-        stmt_name,
-        StatementInfo {
-            described: None,
-            shape_refused: false,
-            undescribed: false,
-            // Shared with every other session that prepared the same text.
-            sql: statement_intern::sql(&query),
-            param_oids,
-            value_free: value_free_shape(&query),
-            write: learned_write::Learned::default(),
-            describe_cache,
-            inferred_oids: None,
-            text_slots,
-            prepared,
-        },
-    );
+    let named = !stmt_name.is_empty();
+    let kept = match named || query.len() >= COUNTED_UNNAMED {
+        true => {
+            let bytes = kept_bytes(query.len(), param_oids.len(), named);
+            state.kept.keep(&state.database_name, bytes, named)
+        }
+        false => Ok(None),
+    };
+    let kept = match kept {
+        Ok(kept) => kept,
+        Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
+    };
+    let mut info = StatementInfo {
+        described: None,
+        shape_refused: false,
+        undescribed: false,
+        // Shared with every other session that prepared the same text.
+        sql: statement_intern::sql(&query),
+        param_oids,
+        value_free: value_free_shape(&query),
+        write: learned_write::Learned::default(),
+        describe_cache,
+        inferred_oids: None,
+        text_slots,
+        prepared,
+        kept,
+    };
+    // What was learned is counted again with it, or forgotten.
+    if !info.describe_cache.is_empty() && info.count_described().is_err() {
+        info.describe_cache.clear();
+    }
+    state.statements.insert(stmt_name, info);
     // ParseComplete
     send_message(stream, b'1', &[]).await
 }
@@ -5377,7 +5470,7 @@ where
         let generation = database
             .schema_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        let signal = long_text_signal(state, state.statements.get(&stmt).map_or(0, |s| s.sql.len()));
+        let signal = long_text_signal(state, state.statements.get(&stmt).map_or("", |s| &*s.sql));
         if let Some(info) = state.statements.get_mut(&stmt) {
             let known = matches!(&info.text_slots, Some((at, slots)) if *at == generation && slots.len() == params.len());
             if !known {
@@ -5413,7 +5506,7 @@ where
         let placed: Vec<Option<i32>> = match &info.inferred_oids {
             Some(oids) => oids.iter().map(|o| (*o != 0).then_some(*o)).collect(),
             None => {
-                let signal = long_text_signal(state, info.sql.len());
+                let signal = long_text_signal(state, &info.sql);
                 match reading(signal, || param_infer::infer_where_placed(database, cursors::query_of(&info.sql), &[])) {
                     Ok(placed) => placed,
                     Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
@@ -5436,7 +5529,7 @@ where
     if large_values::any(&params)
         && let Some(info) = state.statements.get(&stmt)
     {
-        let signal = long_text_signal(state, info.sql.len());
+        let signal = long_text_signal(state, &info.sql);
         if let Err(e) = reading(signal, || large_values::read_text(database, &info.sql, &mut params)) {
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
@@ -5473,20 +5566,39 @@ where
     send_message(stream, b'2', &[]).await
 }
 
+/// When a statement of this session that starts now must have ended.
+fn statement_deadline(state: &SessionState) -> Option<std::time::Instant> {
+    // None in a failed block, whose statements are refused (25P02) and whose
+    // ROLLBACK must not be: a short limit answered 57014 for both.
+    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+        return None;
+    }
+    // Zero means no limit, as it does in PostgreSQL, so it produces no
+    // deadline rather than one that has already passed.
+    let own = state
+        .statement_limit_ms()
+        .filter(|ms| *ms > 0)
+        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    // Never past the end of the procedure or batch it is a part of.
+    let whole = SESSION_CANCEL.try_with(|s| s.whole_ends()).ok().flatten();
+    match (own, whole) {
+        (Some(own), Some(whole)) => Some(own.min(whole)),
+        (own, whole) => own.or(whole),
+    }
+}
+
 /// The signal a statement's text is read under outside the statement's run:
 /// the session's `statement_timeout` and `statement_memory`, a
 /// `CancelRequest` and the client leaving end it as they end the statement.
 /// `None` inside a run, whose own signal holds. It carries no `lock_timeout`:
 /// a wait that one ends does not trip the signal, so nothing would say it.
-fn text_signal(state: &SessionState) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
+fn text_signal(state: &SessionState, text: &str) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
     if crate::core::cancel::STATEMENT_CANCEL.try_with(|_| ()).is_ok() {
         return None;
     }
-    let deadline = state
-        .statement_limit_ms()
-        .filter(|ms| *ms > 0)
-        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
-    let mut signal = crate::core::cancel::StatementCancel::new(deadline);
+    let deadline = statement_deadline(state);
+    // Read for a write, it is read to the end as the write is run.
+    let mut signal = crate::core::cancel::StatementCancel::new(deadline).finishing(crate::core::cancel::writes(cursors::query_of(text)));
     if let Some(bytes) = state.statement_memory {
         signal = signal.with_memory_budget(bytes);
     }
@@ -5502,10 +5614,9 @@ fn text_signal(state: &SessionState) -> Option<StdArc<crate::core::cancel::State
 /// statement may read before it is asked to stop (`cancel::text_read`).
 const LONG_TEXT: usize = 16 << 10;
 
-/// [`text_signal`] for a text of `len` bytes, when it is long enough for one
-/// to be heard.
-fn long_text_signal(state: &SessionState, len: usize) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
-    if len < LONG_TEXT { None } else { text_signal(state) }
+/// [`text_signal`] for `text`, when it is long enough for one to be heard.
+fn long_text_signal(state: &SessionState, text: &str) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
+    if text.len() < LONG_TEXT { None } else { text_signal(state, text) }
 }
 
 /// Runs `read`, which goes over a statement's text and changes nothing a
@@ -5587,7 +5698,7 @@ fn describe_signal(
     let generation = database.schema_generation.load(std::sync::atomic::Ordering::Acquire);
     let remembered = info.describe_cache.iter().any(|e| e.kind == b'S' && e.generation == generation);
     let no_rows = info.value_free == Some(ValueFreeShape::NoRows) && info.sql.len() < crate::core::cancel::COUNTED_TEXT;
-    if remembered || no_rows { None } else { text_signal(state) }
+    if remembered || no_rows { None } else { text_signal(state, &info.sql) }
 }
 
 async fn handle_describe<S>(
@@ -5651,6 +5762,23 @@ where
             &format!("prepared statement \"{}\" does not exist", stmt_name),
         )
         .await;
+    };
+
+    // An empty text has no parameters to infer and no columns.
+    if holds_no_statement(&sql) {
+        if kind == b'S' {
+            send_parameter_description(stream, &param_oids).await?;
+        }
+        return send_message(stream, b'n', &[]).await;
+    }
+
+    // Describing reads the text as running it does (`large_memory`).
+    let _for_text = match crate::core::large_memory::text_need(sql.as_bytes()) {
+        0 => None,
+        need => match Box::pin(crate::core::large_memory::room_for_text(sql.len() as u64, need)).await {
+            Ok(room) => Some(room),
+            Err(e) => return fail_statement(state, stream, "53200", e).await,
+        },
     };
 
     // A portal's parameters are already bound, so the statement is described
@@ -5734,6 +5862,11 @@ where
             });
             info.shape_refused = false;
             info.undescribed = false;
+            if let Err(full) = info.count_described() {
+                info.described = None;
+                info.describe_cache.clear();
+                return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await;
+            }
         }
         describing(database, &sql, send_row_description(stream, &fields, &result_formats)).await?;
         return Ok(());
@@ -5776,9 +5909,13 @@ where
     if state.transaction.is_none() && opens_an_implicit_block(query) {
         open_implicit_block(database, state);
     }
-    let mut capture = CaptureWrites { inner: &mut *stream, out: Vec::new() };
+    let mut capture = CaptureWrites { inner: &mut *stream, out: Vec::new(), room: Default::default(), full: None };
     execute_recorded(database, state, &mut capture, query, &[], true, None).await?;
-    let out = capture.out;
+    // The room is held until the answer has been sent.
+    let CaptureWrites { out, room: _room, full, .. } = capture;
+    if let Some(why) = full {
+        return fail_statement(state, stream, sqlstate_for(&why), &why).await;
+    }
     let mut at = 0;
     while let Some(&[a, b, c, d]) = out.get(at + 1..at + 5) {
         if out[at] == b'D' {
@@ -5888,7 +6025,7 @@ async fn description_with(
         // Nothing to describe: the reply is `NoData` whatever the tables hold.
         None if value_free == Some(ValueFreeShape::NoRows) => None,
         None => {
-            let own = text_signal(state);
+            let own = text_signal(state, query);
             match until_stopped(own, Box::pin(describe_in_session(database, state, query))).await? {
                 Ok(found) => found.map(|(fields, is_select)| (statement_intern::fields(&fields), is_select)),
                 // Not remembered: it may be short of what was asked.
@@ -5912,6 +6049,10 @@ async fn description_with(
                     text: cache_text.map(Box::from),
                     fields: fields.clone(),
                 });
+                // An `Execute` describes too: no room is no error there.
+                if info.count_described().is_err() {
+                    info.describe_cache.clear();
+                }
             }
         }
     }
@@ -6809,14 +6950,16 @@ where
             info.sql.clone(),
             info.described.clone().map(|t| (state.shape_change.resolved_for(info), t)),
         ),
-        None => (StdArc::from(""), None),
+        None => {
+            let message = format!("prepared statement \"{stmt_name}\" does not exist");
+            return fail_statement(state, stream, "26000", &message).await;
+        }
     };
     let query: &str = &sql;
 
-    if query.trim().is_empty() {
-        state.error_in_batch = true;
-        send_error_response(stream, "26000", "prepared statement does not exist").await?;
-        return Ok(());
+    // EmptyQueryResponse, as a simple query's empty text is answered.
+    if holds_no_statement(query) {
+        return send_message(stream, b'I', &[]).await;
     }
 
     // What the client was told this statement returns, by its last
@@ -6882,12 +7025,14 @@ where
     // One that has to be read as text costs many times its size: it waits
     // until there is room for that too.
     state.text_room = 0;
-    let _for_text = if (holds_large && large.is_none()) || query.len() >= crate::core::large_memory::LARGE {
+    let for_query = crate::core::large_memory::text_need(query.as_bytes());
+    let _for_text = if (holds_large && large.is_none()) || for_query > 0 {
         let values: u64 = match large {
             Some(_) => 0,
             None => params.iter().map(|p| p.value.as_ref().map_or(0, Vec::len) as u64 * if p.format == 1 { 2 } else { 1 }).sum(),
         };
-        match Box::pin(crate::core::large_memory::room_for_text(values + query.len() as u64)).await {
+        let need = values.saturating_mul(crate::core::large_memory::PER_TEXT_BYTE).saturating_add(for_query);
+        match Box::pin(crate::core::large_memory::room_for_text(values + query.len() as u64, need)).await {
             Ok(room) => {
                 state.text_room = room.bytes();
                 Some(room)
@@ -6904,9 +7049,7 @@ where
     let query = match inlined {
         Ok(q) => q,
         Err(e) => {
-            state.error_in_batch = true;
-            send_error_response(stream, "08P01", &e).await?;
-            return Ok(());
+            return fail_statement(state, stream, "08P01", &e).await;
         }
     };
 
@@ -6955,6 +7098,8 @@ where
     let mut capture = CaptureWrites {
         inner: &mut *stream,
         out: Vec::new(),
+        room: Default::default(),
+        full: None,
     };
     let ran = with_shape_check(
         check.clone(),
@@ -6966,9 +7111,15 @@ where
     .await;
     finish_shape_check(state, &stmt_name, check.as_deref());
     ran?;
+    let CaptureWrites { out, room, full, .. } = capture;
+    if let Some(why) = full {
+        drop(room);
+        return fail_statement(state, stream, sqlstate_for(&why), &why).await;
+    }
     let mut result = SuspendedResult {
-        bytes: capture.out,
+        bytes: out,
         at: 0,
+        room: Some(StdArc::new(room)),
     };
     let next = if send_result_window(stream, &mut result, max_rows).await? {
         result
@@ -8450,7 +8601,7 @@ async fn param_scratch_relations(
     if with.is_none() && crate::core::rql::cte::next_derived_table(sql).is_none() {
         return Ok(Ok(found));
     }
-    let own = text_signal(state);
+    let own = text_signal(state, sql);
     let described = Box::pin(async move {
         for stand_in in ["NULL", "1", "'1'"] {
             let text = substitute_placeholders(sql, stand_in);
@@ -8848,7 +8999,7 @@ async fn describe_resolved(
         return Ok(Some((vec![("QUERY PLAN".to_string(), explain.format.column_type())], true)));
     }
     if stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
-        && let Some(Ok(_)) = notify::parse_notify_statement(stmt)
+        && (notify::call_arguments(stmt).is_some() || matches!(notify::parse_notify_statement(stmt), Some(Ok(_))))
     {
         return Ok(Some((vec![("pg_notify".to_string(), DbType::STRING)], true)));
     }
@@ -10261,6 +10412,9 @@ where
     state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // The internal call of a JavaScript function, before any pass that
     // writes one: in a client's own text it is refused, and read as the
     // function's name in a dump (`stored_calls::client_text`). A statement
@@ -10330,6 +10484,10 @@ where
     let written = stmt;
     let temp_named = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
     let stmt = temp_named.as_deref().unwrap_or(stmt);
+    // A table's DDL under the name it is kept by (`stored_ddl`): the guards
+    // below, a block's deferred DROP and the owner's record look it up.
+    let stored = stored_ddl(stmt);
+    let stmt = stored.as_deref().unwrap_or(stmt);
     let widened_drop = if state.partition_internal {
         None
     } else {
@@ -10339,7 +10497,7 @@ where
         }
     };
     let stmt = widened_drop.as_deref().unwrap_or(stmt);
-    state.error_text.push_str(if temp_named.is_some() { written } else { stmt });
+    state.error_text.push_str(if temp_named.is_some() || stored.is_some() { written } else { stmt });
     // No client statement reaches the engine's catalogues, on any path a
     // statement takes from here (a block's deferred DROP included).
     if let Some((code, message)) = catalogue_guard(state, stmt) {
@@ -10358,15 +10516,7 @@ where
     // Counted as running until it returns, so the idle trimmer
     // (`idle_trim`) never walks the heap under a statement.
     let _running = crate::idle_trim::statement();
-    // Zero means no limit, as it does in PostgreSQL, so it produces no
-    // deadline rather than one that has already passed.
-    // None in a failed block either, whose statements are refused (25P02) and
-    // whose ROLLBACK must not be: a short limit answered 57014 for both.
-    let block_failed = state.transaction.as_ref().is_some_and(|t| t.failed);
-    let deadline = state
-        .statement_limit_ms()
-        .filter(|ms| *ms > 0 && !block_failed)
-        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let deadline = statement_deadline(state);
     // The scan asks this per batch, in the same place it checks the deadline.
     // An autocommit statement's reply ends after its owner has released its
     // locks (see `ReplyHold`): held on the signal, drained below once the
@@ -10377,8 +10527,12 @@ where
     let outer = crate::core::cancel::current();
     let nested = outer.is_some() && INTERNAL_RUN.try_with(|_| ()).is_ok();
     let cancel = {
+        let executed = sql_prepare::executed(stmt).and_then(|name| state.sql_prepared.get(&name));
+        let writes = crate::core::cancel::writes(cursors::query_of(executed.map_or(stmt, |p| p.body.as_str())));
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
             .within(outer)
+            // One run for another ends with it (`within`), not for its client.
+            .finishing(writes || nested)
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
             .with_owner_cell(state.advisory.begin_statement(database, state.transaction.as_ref().map(|t| t.id)))
             .with_reserved(state.text_room);
@@ -12908,6 +13062,121 @@ fn ships_its_text(database: &Database, stmt: &str) -> bool {
     database.replication.is_active() && !crate::core::rql::statement_snapshot::is_read_only(cursors::query_of(stmt))
 }
 
+/// A statement's work, an unwind out of it (`stack_limit::said`) as `Err` of
+/// what it says. A real panic goes on.
+struct Unwinding<F>(F);
+
+impl<F: std::future::Future + Unpin> std::future::Future for Unwinding<F> {
+    type Output = Result<F::Output, String>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let work = &mut self.get_mut().0;
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::future::Future::poll(std::pin::Pin::new(work), cx)
+        }));
+        match polled {
+            Ok(polled) => polled.map(Ok),
+            Err(payload) => match crate::core::stack_limit::said(&*payload).map(str::to_string) {
+                Some(message) => std::task::Poll::Ready(Err(message)),
+                None => std::panic::resume_unwind(payload),
+            },
+        }
+    }
+}
+
+/// What a statement run for another replaces in its session while it runs
+/// and puts back after: put back here where it unwound instead.
+struct AroundStatement {
+    transaction: Option<TxId>,
+    statement_tx: Option<TxId>,
+    principal: Principal,
+    session_user: Option<Principal>,
+    definer_caller: Option<(Principal, Option<Principal>)>,
+    view_internal: bool,
+    client_text: bool,
+    partition_internal: bool,
+    system_catalog: bool,
+    native_capture: bool,
+    policy_reads: std::collections::HashSet<String>,
+    triggers_suppressed: usize,
+    refreshing_materialized: Option<String>,
+    /// How many tables were the statement's own (`SessionState::own_tables`).
+    own_tables: usize,
+}
+
+impl AroundStatement {
+    fn of(state: &SessionState) -> AroundStatement {
+        AroundStatement {
+            transaction: state.transaction.as_ref().map(|t| t.id),
+            statement_tx: state.statement_tx,
+            principal: state.principal.clone(),
+            session_user: state.session_user.clone(),
+            definer_caller: state.definer_caller.clone(),
+            view_internal: state.view_internal,
+            client_text: state.client_text,
+            partition_internal: state.partition_internal,
+            system_catalog: state.system_catalog,
+            native_capture: state.native_capture,
+            policy_reads: state.policy_reads.clone(),
+            triggers_suppressed: state.triggers_suppressed.len(),
+            refreshing_materialized: state.refreshing_materialized.clone(),
+            own_tables: state.own_tables.len(),
+        }
+    }
+
+    /// `ran`, or the failed statement an unwind with a message is: answered
+    /// as any other error, and the session goes on.
+    async fn ended<S>(
+        self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        stream: &mut S,
+        ran: Result<io::Result<()>, String>,
+    ) -> io::Result<()>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        let message = match ran {
+            Ok(ran) => return ran,
+            Err(message) => message,
+        };
+        match (self.transaction, state.transaction.as_ref().map(|t| t.id)) {
+            (before, now) if before == now => {}
+            // A block it opened for itself.
+            (None, Some(_)) => {
+                // (The locks its DDL kept go with it.)
+                state.kept_ddl_locks = false;
+                if let Some(t) = state.transaction.take() {
+                    state.end_block_settings(&t);
+                    database.block_ddl_abort(t.id).await;
+                    t.abort_unless_aborted(database);
+                    t.owner.release();
+                    state.advisory.end_block();
+                }
+            }
+            // The client's block is gone: nobody can say what is left of it.
+            _ => crate::core::stack_limit::unwind_with(message),
+        }
+        state.statement_tx = self.statement_tx;
+        state.principal = self.principal;
+        state.session_user = self.session_user;
+        state.definer_caller = self.definer_caller;
+        state.view_internal = self.view_internal;
+        state.client_text = self.client_text;
+        state.partition_internal = self.partition_internal;
+        state.system_catalog = self.system_catalog;
+        state.native_capture = self.native_capture;
+        state.native_result = None;
+        state.policy_reads = self.policy_reads;
+        state.triggers_suppressed.truncate(self.triggers_suppressed);
+        state.refreshing_materialized = self.refreshing_materialized;
+        state.own_tables.truncate(self.own_tables);
+        state.names_resolved = false;
+        state.plpgsql_values = None;
+        fail_statement(state, stream, sqlstate_for(&message), &message).await
+    }
+}
+
 /// [`execute_single_statement_unscoped`], with this session's sequence values
 /// in reach of the statement's expressions (`nextval`, `currval`, a `DEFAULT
 /// nextval(…)`), and a sequence's reservation written ahead after it.
@@ -12945,6 +13214,7 @@ where
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
     let who = (state.principal.name.clone(), state.principal.superuser);
+    let around = AroundStatement::of(state);
     let ran = crate::core::ledger_hooks::with_session(
         who.0,
         who.1,
@@ -12953,11 +13223,22 @@ where
             describing(
                 database,
                 stmt,
-                Box::pin(execute_single_statement_unscoped(database, state, stream, stmt, result_formats, omit_description)),
+                Unwinding(Box::pin(execute_single_statement_unscoped(
+                    database,
+                    state,
+                    stream,
+                    stmt,
+                    result_formats,
+                    omit_description,
+                ))),
             ),
         ),
     )
     .await;
+    let ran = match ran {
+        Ok(ran) => ran,
+        ran => Box::pin(around.ended(database, state, stream, ran)).await,
+    };
     crate::core::rql::sequence_catalog::flush(database).await;
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
@@ -12972,6 +13253,9 @@ where
         && !state.statement_failed
         && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
     {
+        // (A routine's body comes here as written.)
+        let stored = stored_ddl(temp_named.as_deref().unwrap_or(stmt));
+        let ddl = stored.as_deref().and_then(crate::core::rql::views::table_ddl).unwrap_or(ddl);
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;
@@ -12985,6 +13269,39 @@ where
         }
     }
     ran
+}
+
+/// Drops the table `name`, which the statement running made before a later
+/// part of it failed, with its owner and grants.
+async fn undo_created(database: &Arc<Database>, state: &mut SessionState, name: &str) -> io::Result<()> {
+    state.statement_failed = false;
+    state.error_in_batch = false;
+    let drop = format!("DROP TABLE {}", crate::core::rql::views::quote_ident(name));
+    // Under a signal of its own: the statement's may be what ended it (its
+    // time, a cancel), and would end this too.
+    let unasked = || std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None));
+    let scope = &crate::core::cancel::STATEMENT_CANCEL;
+    match scope.scope(unasked(), Box::pin(view_statements::run_internal_ddl(database, state, &drop))).await? {
+        Ok(_) => {
+            if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
+                let filter = format!("relation = {}", crate::auth::quote(name));
+                let forget = Box::pin(crate::core::rql::privileges::delete_where(database, &filter, None));
+                if let Err(e) = scope.scope(unasked(), forget).await {
+                    log::warn!("the owner of \"{name}\", which was not made, stays recorded: {e}");
+                }
+            }
+        }
+        Err(e) => log::error!("the table \"{name}\" was made by a statement that failed, and could not be dropped: {e}"),
+    }
+    Ok(())
+}
+
+/// A table's DDL with the spaces of its quoted names as they are kept
+/// (`sql_scan::spaced_identifiers`); `None` for any other statement, and for
+/// one with no such name.
+fn stored_ddl(stmt: &str) -> Option<String> {
+    crate::core::rql::views::table_ddl(stmt)?;
+    crate::core::sql_scan::spaced_identifiers(stmt)
 }
 
 async fn execute_single_statement_unscoped<S>(
@@ -13464,14 +13781,44 @@ where
     match like {
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
         Some(Ok((text, after))) => {
+            // The table made. One that is there already (`IF NOT EXISTS`) is
+            // not, and nothing is added to it.
+            let mut there = false;
+            let made = match crate::core::rql::views::table_ddl(&text) {
+                Some(crate::core::rql::views::TableDdl::Create { name, if_not_exists }) => {
+                    let temporary = text
+                        .split_whitespace()
+                        .nth(1)
+                        .is_some_and(|w| ["TEMP", "TEMPORARY", "GLOBAL", "LOCAL"].iter().any(|t| w.eq_ignore_ascii_case(t)));
+                    there = if_not_exists && !temporary && database.has_table(&name);
+                    Some(name)
+                }
+                _ => None,
+            };
+            let owned = if after.is_empty() || !state.role_rights() {
+                None
+            } else {
+                Box::pin(privilege_statements::about_to_create(database, state, &text)).await
+            };
             state.names_resolved = resolved;
             Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await?;
-            if !state.statement_failed {
-                for sql in after {
-                    if let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? {
-                        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-                    }
+            if there || state.statement_failed {
+                return Ok(());
+            }
+            // Its owner's before its indexes are made: only an owner may make
+            // them.
+            if let Some(name) = &owned {
+                Box::pin(privilege_statements::record_owner(database, state, name)).await;
+            }
+            for sql in after {
+                let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? else { continue };
+                // All of it or nothing. (A block's ROLLBACK undoes it there.)
+                if state.transaction.is_none()
+                    && let Some(made) = &made
+                {
+                    Box::pin(undo_created(database, state, made)).await?;
                 }
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
             return Ok(());
         }
@@ -13672,6 +14019,14 @@ where
             }
             Ok(statement) => notify::run(database, state, stream, statement, function_form, omit_description).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        };
+    }
+    if notify::call_arguments(stmt).is_some()
+        && let Some(notified) = Box::pin(notify::computed(database, state, stmt)).await?
+    {
+        return match notified {
+            Ok(statement) => notify::run(database, state, stream, statement, true, omit_description).await,
+            Err((code, message)) => fail_statement(state, stream, &code, &message).await,
         };
     }
     // `COPY … FROM STDIN` / `TO STDOUT` (`copy`).
@@ -14915,15 +15270,19 @@ where
                 // already there).
                 let mut failed_at = None;
                 for (i, s) in statements.iter().enumerate() {
-                    Box::pin(execute_single_statement_unscoped(
+                    // An unwind out of a step is its failure too: the steps
+                    // before it are undone below.
+                    let around = AroundStatement::of(state);
+                    let ran = Unwinding(Box::pin(execute_single_statement_unscoped(
                         database,
                         state,
                         stream,
                         s,
                         result_formats,
                         omit_description,
-                    ))
-                    .await?;
+                    )))
+                    .await;
+                    Box::pin(around.ended(database, state, stream, ran)).await?;
                     if state.statement_failed || state.transaction.as_ref().is_some_and(|t| t.failed) {
                         failed_at = Some(i);
                         break;
@@ -15287,12 +15646,18 @@ where
             | PurposeKind::CreateTableAs
             | PurposeKind::CreateIndex
             | PurposeKind::AlterTable
-    ) && crate::core::write_floor::is_low()
-        && (crate::core::write_floor::disk_is_low() || !crate::core::tenant_quota::exempt_write(&purpose))
-    {
-        let refusal = crate::core::write_floor::refusal();
-        fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
-        return Ok(());
+    ) {
+        if crate::core::write_floor::is_low()
+            && (crate::core::write_floor::disk_is_low() || !crate::core::tenant_quota::exempt_write(&purpose))
+        {
+            let refusal = crate::core::write_floor::refusal();
+            fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
+            return Ok(());
+        }
+        // Not the server's own upkeep, which goes on over the limit.
+        if crate::core::policy_hooks::installed() && !crate::core::tenant_quota::exempt_write(&purpose) {
+            crate::core::tenant_limits::adding();
+        }
     }
     // A database over its storage quota (`core::tenant_quota`), by the same
     // list; the server's own writes to its catalogue tables go on.
@@ -16078,6 +16443,18 @@ where
         return Ok(());
     }
 
+    // The answer stays until the client has read it, which may be long. A
+    // write that returns rows is done: it answers whatever room there is, and
+    // is not to end by its own budget now.
+    let mut held = crate::core::large_memory::Growth::default();
+    let read = resp[0] == 2 && matches!(purpose_kind, PurposeKind::QueryRows);
+    if (read || crate::core::cancel::current().is_none_or(|s| s.memory_budget() == 0))
+        && let Err(e) = held.reach(resp.capacity() as u64)
+        && read
+    {
+        drop(resp);
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     // A native-protocol session takes the engine's answer as it is
     // (`native_session`). A failure (3) still goes through
     // `fail_statement`, below, which is what fails the block.
@@ -16659,6 +17036,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     // The write floor (`core::write_floor`), wrapped the same way.
     if has("53100: this node refuses writes") {
+        return "53100";
+    }
+    // A write its database's storage limit ended (`core::tenant_limits`).
+    if has("passed its storage limit while the statement wrote") {
         return "53100";
     }
     if has("08007: transaction ") {
@@ -17439,7 +17820,7 @@ where
     // Escape and dollar-quoted strings become standard strings before the
     // splitter or anything after it reads the text; see `sql_scan`.
     type Split<'a> = (std::borrow::Cow<'a, str>, Vec<String>);
-    let read = reading(long_text_signal(state, query.len()), || -> Result<Split<'_>, (&'static str, String)> {
+    let read = reading(long_text_signal(state, query), || -> Result<Split<'_>, (&'static str, String)> {
         let text = crate::core::sql_scan::normalize_string_literals(query).map_err(|e| ("22025", e))?;
         let refused = crate::core::stack_limit::refuse_nesting(text.as_bytes())
             .or_else(|| crate::core::rql::privileges::hand_written_search(&text));
@@ -18504,8 +18885,9 @@ where
     S: AsyncWrite + Unpin,
 {
     let t = stmt.trim().trim_end_matches(';').trim();
-    let up = t.to_ascii_uppercase();
-    let words: Vec<&str> = up.split_whitespace().collect();
+    // The two words that tell, not all of a long text's.
+    let words: Vec<String> = t.split_whitespace().take(2).map(str::to_ascii_uppercase).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let kind = match words.as_slice() {
         ["PREPARE", "TRANSACTION", ..] => 0,
         ["COMMIT", "PREPARED", ..] => 1,
@@ -19186,6 +19568,10 @@ where
             .await?;
             return Ok(true);
         }
+        if let Some((code, message)) = state.no_place_for_mark() {
+            fail_statement(state, stream, code, message).await?;
+            return Ok(true);
+        }
         // Read before the borrow below, which takes `state` mutably.
         let settings = state.settings_mark();
         match state.transaction.as_mut() {
@@ -19543,15 +19929,24 @@ where
             if state.sql_prepared.contains_key(&name) {
                 return fail_statement(state, stream, "42P05", &format!("prepared statement \"{name}\" already exists")).await;
             }
-            state.sql_prepared.insert(name, sql_prepare::Prepared { types, body });
+            let text = body.len() + types.iter().map(String::len).sum::<usize>();
+            let bytes = crate::core::kept::statement_bytes(text, types.len());
+            let kept = match state.kept.keep(&state.database_name, bytes, true) {
+                Ok(kept) => kept.map(StdArc::new),
+                Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
+            };
+            state.sql_prepared.insert(name, sql_prepare::Prepared { types, body, _kept: kept });
             send_command_complete(stream, "PREPARE").await
         }
         SqlPrepare::Deallocate { name: None } => {
             state.sql_prepared.clear();
+            // Those of the protocol too, but for the unnamed one, as in
+            // PostgreSQL: a pool ends a client's statements with this.
+            state.statements.retain(|name, _| name.is_empty());
             send_command_complete(stream, "DEALLOCATE ALL").await
         }
         SqlPrepare::Deallocate { name: Some(name) } => {
-            if state.sql_prepared.remove(&name).is_none() {
+            if state.sql_prepared.remove(&name).is_none() && state.statements.remove(&name).is_none() {
                 return fail_statement(state, stream, "26000", &format!("prepared statement \"{name}\" does not exist")).await;
             }
             send_command_complete(stream, "DEALLOCATE").await
@@ -20008,7 +20403,7 @@ async fn reset_or_discard<S>(state: &mut SessionState, stream: &mut S, lower: &s
 where
     S: AsyncWrite + Unpin,
 {
-    let words: Vec<&str> = lower.trim().trim_end_matches(';').split_whitespace().collect();
+    let words: Vec<&str> = lower.trim().trim_end_matches(';').split_whitespace().take(3).collect();
     let tag = match words.as_slice() {
         ["reset", "all"] => {
             state.reset_all();
@@ -20214,6 +20609,15 @@ where
             send_command_complete(stream, "SET").await?;
             return Ok(true);
         }
+    }
+    // Asked again for what `set_config` sets, whose value may be computed.
+    if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    if let Some((code, message)) = state.no_place_for_setting(stmt, key) {
+        fail_statement(state, stream, code, message).await?;
+        return Ok(true);
     }
     state.keep_settings();
     let failed = std::mem::replace(&mut state.statement_failed, false);
@@ -23704,26 +24108,10 @@ fn frontend_message_limit(tag: u8) -> u64 {
     }
 }
 
-/// Reads a message body of `len` bytes, growing the buffer as bytes arrive.
-///
-/// The length has passed the type's limit, but it is still only a claim: a
-/// client that claims 900 MB and sends nothing would otherwise pin 900 MB for
-/// as long as it keeps the socket open. The buffer starts small and grows by
-/// what has actually been read.
-/// The rest of a frame whose tag has been read: its length, checked against
+/// The length of a frame's body, whose tag has been read, checked against
 /// the type's limit before anything is allocated (as PostgreSQL does: a
 /// length is only a claim, and allocating whatever an authenticated client
-/// claims let one message pin up to 2 GB), then its body.
-async fn read_frame_body<S>(stream: &mut S, tag: u8) -> io::Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let len = read_frame_len(stream, tag).await?;
-    read_message_body(stream, len).await
-}
-
-/// The length of a frame's body, whose tag has been read, checked against
-/// the type's limit.
+/// claims let one message pin up to 2 GB).
 async fn read_frame_len<S>(stream: &mut S, tag: u8) -> io::Result<usize>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -23801,7 +24189,7 @@ fn portal_sql(state: &SessionState, execute: &[u8]) -> Option<StdArc<str>> {
 
 /// The frames that say where an extended-query batch stands after an
 /// `Execute`: another `Execute` (the batch goes on), or `Sync`, `Flush`, a
-/// simple `Query` or `Terminate` (it does not).
+/// simple `Query` or `Terminate` (this statement is its last for now).
 fn is_batch_boundary(tag: u8) -> bool {
     matches!(tag, b'E' | b'S' | b'H' | b'Q' | b'X')
 }
@@ -23863,6 +24251,12 @@ where
     }
 }
 
+/// Reads a message body of `len` bytes, growing the buffer as bytes arrive.
+///
+/// The length has passed the type's limit, but it is still only a claim: a
+/// client that claims 900 MB and sends nothing would otherwise pin 900 MB for
+/// as long as it keeps the socket open. The buffer starts small and grows by
+/// what has actually been read.
 async fn read_message_body<S>(stream: &mut S, len: usize) -> io::Result<Vec<u8>>
 where
     S: AsyncRead + Unpin,
@@ -25501,6 +25895,164 @@ mod index_store_wire_tests {
             "a statement whose Sync never came was committed"
         );
         drop(probe);
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+
+    /// A statement answered at a Flush is not committed yet: an error before
+    /// the Sync undoes it, the Sync alone keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flushed_statement_is_committed_at_the_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::try_new_named(&dir.path().to_string_lossy(), false, "pg_flushed").await.unwrap());
+        let catalog = DatabaseCatalog::single(db.clone());
+        let auth = AuthConfig {
+            method: crate::auth::AuthMethod::Trust,
+            ..AuthConfig::default()
+        };
+        let principal = Principal {
+            name: "rasterized".to_string(),
+            superuser: true,
+            authenticated: false,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = PgSock::Tcp(server);
+        let session_db = db.clone();
+        let session = tokio::spawn(async move {
+            let mut state = SessionState::new(catalog, session_db.name.clone(), auth, principal, ConnectionLimits::default());
+            run_message_loop_inner(&session_db, &mut state, &mut server).await
+        });
+        send_query(&mut client, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").await;
+        let got = frames(&mut client).await;
+        assert!(!got.iter().any(|(tag, _)| *tag == b'E'), "CREATE failed: {got:?}");
+
+        let frame = |tag: u8, body: &[u8]| {
+            let mut f = vec![tag];
+            f.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            f.extend_from_slice(body);
+            f
+        };
+        for (fails, rows) in [(true, 0), (false, 1)] {
+            let mut bytes = frame(b'P', b"\0INSERT INTO t (id, v) VALUES (1, 1)\0\0\0");
+            bytes.extend(frame(b'B', b"\0\0\0\0\0\0\0\0"));
+            bytes.extend(frame(b'E', b"\0\0\0\0\0"));
+            bytes.extend(frame(b'H', b""));
+            if fails {
+                bytes.extend(frame(b'E', b"no such portal\0\0\0\0\0"));
+            }
+            bytes.extend(frame(b'S', b""));
+            client.write_all(&bytes).await.unwrap();
+            let got = frames(&mut client).await;
+            assert!(got.iter().any(|(tag, _)| *tag == b'C'), "the INSERT was not answered: {got:?}");
+            assert_eq!(got.iter().any(|(tag, _)| *tag == b'E'), fails, "{got:?}");
+            let mut probe = super::owner_tests::session(&db);
+            assert_eq!(super::owner_tests::ok(&db, &mut probe, "SELECT id FROM t").await, rows, "fails: {fails}");
+        }
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+
+    #[test]
+    fn a_text_without_a_statement_is_told_from_one_with() {
+        for none in ["", "  \n", ";", " ; ;", "-- a note", "-- a\n;", "/* a */ ; /* b */"] {
+            assert!(holds_no_statement(none), "{none:?}");
+        }
+        for one in ["SELECT 1", "-- a\nSELECT 1", ";SELECT 1", "/* a */ 1", "-"] {
+            assert!(!holds_no_statement(one), "{one:?}");
+        }
+    }
+
+    /// An empty text prepared, and what a session's prepared statements may
+    /// take together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_and_too_many_prepared_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::try_new_named(&dir.path().to_string_lossy(), false, "pg_kept").await.unwrap());
+        let catalog = DatabaseCatalog::single(db.clone());
+        let auth = AuthConfig {
+            method: crate::auth::AuthMethod::Trust,
+            ..AuthConfig::default()
+        };
+        let principal = Principal {
+            name: "rasterized".to_string(),
+            superuser: true,
+            authenticated: false,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = PgSock::Tcp(server);
+        let session_db = db.clone();
+        let session = tokio::spawn(async move {
+            let mut state = SessionState::new(catalog, session_db.name.clone(), auth, principal, ConnectionLimits::default());
+            state.kept.most = Some(20_000);
+            run_message_loop_inner(&session_db, &mut state, &mut server).await
+        });
+        let frame = |tag: u8, body: &[u8]| {
+            let mut f = vec![tag];
+            f.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            f.extend_from_slice(body);
+            f
+        };
+        let parse = |name: &str, text: &str| frame(b'P', format!("{name}\0{text}\0\0\0").as_bytes());
+
+        for text in ["", ";", "-- a note", "/* a */ ;"] {
+            let mut bytes = parse("", text);
+            bytes.extend(frame(b'D', b"S\0"));
+            bytes.extend(frame(b'B', b"\0\0\0\0\0\0\0\0"));
+            bytes.extend(frame(b'D', b"P\0"));
+            bytes.extend(frame(b'E', b"\0\0\0\0\0"));
+            bytes.extend(frame(b'S', b""));
+            client.write_all(&bytes).await.unwrap();
+            let got = frames(&mut client).await;
+            let tags: String = got.iter().map(|(tag, _)| *tag as char).collect();
+            assert_eq!(tags, "1tn2nIZ", "{text:?}: {got:?}");
+        }
+
+        // Two of these fit, and a third when one is closed.
+        let text = format!("SELECT '{}'", "x".repeat(2000));
+        let refused = |got: &[(u8, Vec<u8>)]| got.iter().any(|(tag, p)| *tag == b'E' && String::from_utf8_lossy(p).contains("53400"));
+        let close = [frame(b'C', b"Sa\0"), frame(b'S', b"")].concat();
+        for (name, closes, fails) in [("a", false, false), ("b", false, false), ("c", false, true), ("c", true, false)] {
+            if closes {
+                client.write_all(&close).await.unwrap();
+                frames(&mut client).await;
+            }
+            let bytes = [parse(name, &text), frame(b'S', b"")].concat();
+            client.write_all(&bytes).await.unwrap();
+            let got = frames(&mut client).await;
+            assert_eq!(refused(&got), fails, "{name}: {got:?}");
+            assert_eq!(got.iter().any(|(tag, _)| *tag == b'1'), !fails, "{name}: {got:?}");
+        }
+        // PREPARE counts with them, DEALLOCATE ends those of the protocol
+        // too, and DISCARD ALL gives all of it back.
+        for (sql, fails) in [
+            (format!("PREPARE d AS {text}"), true),
+            ("DEALLOCATE b".to_string(), false),
+            (format!("PREPARE d AS {text}"), false),
+            (format!("PREPARE e AS {text}"), true),
+            ("DEALLOCATE ALL".to_string(), false),
+            (format!("PREPARE d AS {text}"), false),
+            (format!("PREPARE g AS {text}"), false),
+            (format!("PREPARE h AS {text}"), true),
+            ("DISCARD ALL".to_string(), false),
+            (format!("PREPARE d AS {text}"), false),
+            (format!("PREPARE e AS {text}"), false),
+            (format!("PREPARE f AS {text}"), true),
+            ("DEALLOCATE d".to_string(), false),
+            (format!("PREPARE f AS {text}"), false),
+        ] {
+            send_query(&mut client, &sql).await;
+            let got = frames(&mut client).await;
+            assert_eq!(refused(&got), fails, "{:.20}: {got:?}", sql);
+            assert_eq!(got.iter().any(|(tag, _)| *tag == b'E'), fails, "{:.20}: {got:?}", sql);
+        }
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
         drop(db);
         crate::core::wal::remove_for(&dir.path().to_string_lossy());
     }

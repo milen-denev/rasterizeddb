@@ -261,6 +261,7 @@ impl Groups {
     /// The group of each row of `cols` that `rows` names (every row, when
     /// `None`), whose hashes are `hashes`.
     pub fn of_hashed<C: AsRef<Col>>(&mut self, cols: &[C], rows: Option<&[u32]>, hashes: &[u64]) -> Vec<u32> {
+        crate::core::cancel::must_turn(hashes.len() * 8);
         let before = self.len();
         let mut gid = vec![0u32; hashes.len()];
         let mut fresh: Vec<u32> = Vec::new();
@@ -293,6 +294,7 @@ impl Groups {
             return gid;
         }
         for i in (0..gid.len()).filter(|i| !ok[*i]) {
+            crate::core::cancel::must_turn(256);
             let row = rows.map_or(i as u32, |r| r[i]);
             let held = self.odd.get(&hashes[i]).into_iter().flatten().copied().find(|g| {
                 let mut ok = [true];
@@ -598,6 +600,9 @@ impl RowTable {
                 let mut t: KeyTable<u64> = KeyTable::with_capacity(b.rows);
                 // Back to front, so that a key's chain is in row order.
                 for i in (0..b.rows).rev().filter(|i| !nulls.as_ref().is_some_and(|n| n[*i])) {
+                    if i % 1024 == 0 {
+                        crate::core::cancel::turn(1024 * 16)?;
+                    }
                     if let Some(head) = t.entry(h[i], i as u32) {
                         next[i] = std::mem::replace(head, i as u32);
                         unique = false;
@@ -691,16 +696,22 @@ impl RowTable {
                 if j == NONE || skip(j) {
                     continue;
                 }
+                let mut met = 0usize;
                 while j != NONE {
                     if pi.len() >= lot {
                         super::room::check()?;
                         let next = || Vec::with_capacity(lot);
                         hand(std::mem::replace(&mut pi, next()), std::mem::replace(&mut bi, next()), i)?;
                     }
+                    met += 1;
+                    if met % 1024 == 0 {
+                        crate::core::cancel::turn(1024 * 8)?;
+                    }
                     pi.push(i as u32);
                     bi.push(j);
                     j = self.next[j as usize];
                 }
+                crate::core::cancel::turn(8 + 8 * (met % 1024))?;
             }
         }
         hand(pi, bi, probe.rows)?;
@@ -735,6 +746,7 @@ impl RowTable {
         while !pi.is_empty() {
             // A few rows with many candidates each: many of those at once.
             round += 1;
+            crate::core::cancel::turn(pi.len() * 16)?;
             if round == 8 && !self.unique {
                 let (mut p, mut b) = (Vec::new(), Vec::new());
                 for (i, h) in pi.iter().zip(&bi) {

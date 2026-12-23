@@ -290,6 +290,27 @@ impl fmt::Display for NativeListen {
     }
 }
 
+/// The most sessions a native listener has where customers share the server:
+/// what one takes of itself.
+const NATIVE_SEATS: usize = 512;
+
+/// Where customers share the server, `builder` with room for more connections
+/// than there are places for sessions ([`native_seats`]). At its number a
+/// listener accepts nobody, so one it cannot seat has to come in to be told.
+fn with_native_room(builder: TcpServerBuilder) -> TcpServerBuilder {
+    if crate::core::policy_hooks::installed() { builder.max_connections(4 * NATIVE_SEATS) } else { builder }
+}
+
+/// The places for sessions at `server`, some connections left for clients
+/// that are logging in or being refused.
+fn native_seats(server: &TcpServer) -> usize {
+    seats_within(server.max_connections())
+}
+
+fn seats_within(connections: usize) -> usize {
+    (connections - connections / 4).clamp(1, NATIVE_SEATS)
+}
+
 /// Binds the native listener, retrying a port a predecessor is still draining.
 ///
 /// A predecessor that was killed mid-connection can keep the port busy for a
@@ -313,7 +334,7 @@ async fn bind_native_listener(
         // (`NativeContext::statement_timeout`) and answers 57014, where a
         // rastcp timeout would drop it mid-way and, on a `rastcp/1`
         // connection, close the connection and roll back its block.
-        let mut builder = TcpServerBuilder::new(&listen.addr, listen.port).handler_timeout(None);
+        let mut builder = with_native_room(TcpServerBuilder::new(&listen.addr, listen.port)).handler_timeout(None);
         if let Some(timeout) = listen.request_timeout {
             builder = builder.request_timeout(timeout);
         }
@@ -1002,6 +1023,14 @@ fn backend_is_openable(_pool: &StoragePool, _kv: &KvStores, _table_name: &str) -
     #[cfg(feature = "storage_pools")]
     {
         use crate::core::storage::TableBackend;
+        if _pool.is_waiting(_table_name) {
+            error!(
+                "table {_table_name} of {} is in a storage location the operator has not confirmed; the table is \
+                 unavailable until STORAGE ADD LOCATION is run for it again and the server restarted",
+                _pool.root().unwrap_or("")
+            );
+            return false;
+        }
         match _pool.backend_of(_table_name) {
             Some(TableBackend::KeyValue(store)) => {
                 #[cfg(all(feature = "kv_storage", feature = "storage_pools"))]
@@ -1499,6 +1528,15 @@ mod table_name_line_tests {
         for good in ["orders", "Mixed Case", "caf\u{e9}", "a\"b", "a-b"] {
             assert!(!holds_control(good), "{good:?}");
         }
+    }
+
+    /// Some connections stay for clients that are told they have no place.
+    #[test]
+    fn a_native_listener_has_fewer_places_than_connections() {
+        assert_eq!(seats_within(4 * NATIVE_SEATS), NATIVE_SEATS);
+        assert_eq!(seats_within(100), 75);
+        assert_eq!(seats_within(1), 1);
+        assert_eq!(seats_within(0), 1);
     }
 
     /// A placement that cannot be written under the new name is an error to
@@ -3421,6 +3459,16 @@ impl Database {
     /// Refuses `name` while files kept under it still have live log records
     /// (see `held_names`).
     fn refuse_held_name(&self, name: &str) -> io::Result<()> {
+        #[cfg(feature = "storage_pools")]
+        if self.storage.is_waiting(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "relation \"{name}\" already exists, in a storage location that waits for the operator of this \
+                     server to confirm it"
+                ),
+            ));
+        }
         if self.held_names.lock().iter().any(|held| held == name) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -4043,6 +4091,12 @@ impl Database {
         // asked before a byte is copied.
         match destination {
             TableBackend::Directory(path) => match self.storage.role_of(path) {
+                Some(_) if !self.storage.takes_tables(path) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{path} takes no tables until the operator of this server confirms it"),
+                    ));
+                }
                 Some(LocationRole::Primary) => {}
                 Some(LocationRole::Backup) => {
                     return Err(io::Error::new(
@@ -5373,7 +5427,7 @@ impl Database {
         }
 
         // As `bind_native_listener`'s: statements bound themselves.
-        let mut builder = TcpServerBuilder::unix(&socket.path)
+        let mut builder = with_native_room(TcpServerBuilder::unix(&socket.path))
             .unix_mode(socket.mode)
             .handler_timeout(None);
         if let Some(timeout) = request_timeout {
@@ -5736,11 +5790,7 @@ impl NativeServer {
             tokio::spawn(async move {
                 info!("Also listening on {}", socket_server.local_endpoint());
                 if let Err(e) = socket_server
-                    .run_with_closable_session(
-                        context,
-                        move |context, principal, connection, closer| open_listed(&socket_open, context, principal, connection, closer),
-                        serve_native_request,
-                    )
+                    .run_with_closable_session(context, open_seated(socket_open, native_seats(&socket_server)), serve_native_request)
                     .await
                 {
                     error!("The unix socket listener stopped with an error: {}", e);
@@ -5752,11 +5802,7 @@ impl NativeServer {
             let fut = async move {
                 info!("Database started, listening on {}", listen);
                 if let Err(e) = server
-                    .run_with_closable_session(
-                        context,
-                        move |context, principal, connection, closer| open_listed(&open, context, principal, connection, closer),
-                        serve_native_request,
-                    )
+                    .run_with_closable_session(context, open_seated(open, native_seats(&server)), serve_native_request)
                     .await
                 {
                     error!("Server stopped with an error: {}", e);
@@ -7271,6 +7317,61 @@ pub(crate) struct NativeConnection {
     /// connections.
     mode: StdArc<std::sync::atomic::AtomicU8>,
     listed: Option<ListedConnection>,
+    /// Its place at the port (`core::tenant_limits`), or why it has none.
+    /// Taken as it logs in, not at its first statement: a connection that
+    /// sends none holds one of the listener's all the same.
+    seat: Option<Result<crate::core::tenant_limits::Place, NoSeat>>,
+}
+
+/// Why a native connection has no place at its port, and what ends it.
+struct NoSeat {
+    message: String,
+    closer: rastcp::server::ConnectionCloser,
+}
+
+/// How long a native connection without a place may take to ask why.
+const NO_SEAT_STAYS: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What opens the connections of a native listener with `seats` places, each
+/// put with the `open` ones ([`open_listed`]). One that gets none is told so in answer to its
+/// first request, and closed.
+fn open_seated(
+    open: StdArc<NativeConnections>,
+    seats: usize,
+) -> impl Fn(
+    &NativeContext,
+    &StdArc<rastcp::session::Principal>,
+    &rastcp::server::ConnectionInfo,
+    rastcp::server::ConnectionCloser,
+) -> NativeConnection
++ Send
++ Sync
++ Clone
++ 'static {
+    move |context: &NativeContext,
+          principal: &StdArc<rastcp::session::Principal>,
+          connection: &rastcp::server::ConnectionInfo,
+          closer: rastcp::server::ConnectionCloser| {
+        let mut opened = open_listed(&open, context, principal, connection, closer.clone());
+        if !crate::core::policy_hooks::installed() {
+            return opened;
+        }
+        let name = opened.login_database().to_string();
+        let Ok(database) = resolve_native_database(context.catalog.as_deref(), &context.database, &name) else {
+            return opened;
+        };
+        let port = crate::core::tenant_limits::Port { name: "native", takes: seats };
+        let seat = crate::core::tenant_limits::at_port(&database, principal.superuser, port).map_err(|refused| {
+            let ending = closer.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(NO_SEAT_STAYS).await;
+                ending.close();
+            });
+            NoSeat { message: format!("{} (SQLSTATE {})", refused.message, refused.code), closer }
+        });
+        opened.seat = Some(seat);
+        opened
+    }
 }
 
 impl NativeConnection {
@@ -7443,14 +7544,12 @@ impl NativeConnection {
 }
 
 impl NativeConnection {
-    /// Stops the statement the connection is running, if any, as a client
-    /// that has gone (57014): a gateway closed the session it belonged to
-    /// (rshard `CloseSession`). Without it the statement ran on with nobody
-    /// to answer, holding its locks.
-    pub(crate) fn stop_running(&self) -> bool {
-        self.activity
-            .get()
-            .is_some_and(|a| crate::core::cancel::stop_connection(&a.session, crate::core::cancel::CancelReason::ClientWentAway))
+    /// The connection's client has gone: a gateway closed the session it
+    /// belonged to (rshard `CloseSession`). The statement it runs ends
+    /// (57014), but for a write, which is finished
+    /// ([`crate::core::cancel::client_left`]). Whether one was running.
+    pub(crate) fn client_left(&self) -> bool {
+        self.activity.get().is_some_and(|a| crate::core::cancel::client_left(&a.session))
     }
 
     /// Whether the connection's session holds an open transaction block.
@@ -7490,6 +7589,7 @@ pub(crate) fn gateway_native_connection(
         peer: None,
         mode: StdArc::default(),
         listed: None,
+        seat: None,
     });
     (context, connection)
 }
@@ -7542,6 +7642,7 @@ impl DirectEndpoint {
             peer: None,
             mode: StdArc::default(),
             listed: None,
+            seat: None,
         });
         NativeDirect { context, connection }
     }
@@ -7630,6 +7731,7 @@ fn open_native_session(
         peer: connection.peer.socket_addr(),
         mode: StdArc::default(),
         listed: None,
+        seat: None,
     }
 }
 
@@ -7774,6 +7876,10 @@ async fn serve_native_request(
     connection: StdArc<NativeConnection>,
     request_vec: Vec<u8>,
 ) -> Vec<u8> {
+    if let Some(Err(none)) = &connection.seat {
+        none.closer.close();
+        return error_response(&none.message);
+    }
     // The connection's own word on it (`open_native_session`).
     context.authentication_required = connection.context.authentication_required;
     // A learned point `SELECT` is answered here, before anything is set up
@@ -7846,7 +7952,7 @@ async fn serve_native_request(
     let viewer = crate::core::cancel::Viewer { user: principal.user.clone(), superuser: principal.superuser };
     // Its statements are published in the connection's slot: what
     // `pg_cancel_backend` and a gateway's `CloseSession` stop
-    // (`NativeConnection::stop_running`).
+    // (`NativeConnection::client_left`).
     let answer = crate::pgwire::with_session_cancel(
         activity.clone(),
         crate::core::cancel::VIEWER.scope(viewer, process_native_request_for(context, principal, Some(session), request_vec, notices)),
@@ -8534,13 +8640,21 @@ async fn run_native_query_in(
     statement_timeout: Option<std::time::Duration>,
     notices: bool,
 ) -> Vec<u8> {
+    // Room to read a long text, as the pgwire listener asks for it.
+    let for_text = match crate::core::large_memory::text_need(query.as_bytes()) {
+        0 => None,
+        need => match Box::pin(crate::core::large_memory::room_for_text_in(&database.name, query.len() as u64, need)).await {
+            Ok(room) => Some(room),
+            Err(e) => return error_response(e),
+        },
+    };
     let response = match session {
         Some(session) => {
             // The signal scopes the statement's boxed future, not a copy of
             // it: moved into a scope by value, the statement's future (tens
             // of kilobytes) was copied on every request.
             let signal = {
-                let base = session.statement_cancel(statement_timeout);
+                let base = session.statement_cancel(statement_timeout).finishing(crate::core::cancel::writes(query)).with_reserved(for_text.as_ref().map_or(0, |room| room.bytes()));
                 StdArc::new(if notices { base.collecting_notices() } else { base })
             };
             session.js_statement(&signal);

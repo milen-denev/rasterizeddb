@@ -309,7 +309,10 @@ fn structural(
             // By what `=` compares an element by, and a NULL one is equal to
             // nothing, a NULL included.
             let (outer, inner) = pg_types::array_element_keys(left, right)?;
-            let held = |e: &Option<Vec<u8>>| e.is_some() && outer.contains(e);
+            let held = |e: &Option<Vec<u8>>| {
+                crate::core::cancel::must_turn(outer.len() * 8);
+                e.is_some() && outer.contains(e)
+            };
             Some(match op {
                 PgOp::Contains => inner.iter().all(held),
                 PgOp::Overlaps => inner.iter().any(held),

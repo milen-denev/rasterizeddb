@@ -75,7 +75,7 @@ fn i16_at(b: &[u8], at: usize) -> Option<i16> {
 fn parse_message(body: &[u8]) -> Option<(String, Vec<u32>)> {
     let (_, rest) = cstr(body)?;
     let (q, rest) = cstr(rest)?;
-    let n = i16_at(rest, 0)? as usize;
+    let n = i16_at(rest, 0)? as u16 as usize;
     let types = (0..n)
         .map(|k| rest.get(2 + 4 * k..6 + 4 * k).map(|x| u32::from_be_bytes(x.try_into().unwrap())))
         .collect::<Option<Vec<_>>>()?;
@@ -86,10 +86,10 @@ fn parse_message(body: &[u8]) -> Option<(String, Vec<u32>)> {
 fn bind_message(body: &[u8]) -> Option<(Vec<(i16, Option<Vec<u8>>)>, Vec<i16>)> {
     let (_, rest) = cstr(body)?;
     let (_, rest) = cstr(rest)?;
-    let nf = i16_at(rest, 0)? as usize;
+    let nf = i16_at(rest, 0)? as u16 as usize;
     let formats = (0..nf).map(|k| i16_at(rest, 2 + 2 * k)).collect::<Option<Vec<_>>>()?;
     let mut at = 2 + 2 * nf;
-    let np = i16_at(rest, at)? as usize;
+    let np = i16_at(rest, at)? as u16 as usize;
     at += 2;
     let mut params = Vec::with_capacity(np);
     for k in 0..np {
@@ -109,7 +109,7 @@ fn bind_message(body: &[u8]) -> Option<(Vec<(i16, Option<Vec<u8>>)>, Vec<i16>)> 
         };
         params.push((f, value));
     }
-    let nr = i16_at(rest, at)? as usize;
+    let nr = i16_at(rest, at)? as u16 as usize;
     let results = (0..nr).map(|k| i16_at(rest, at + 2 + 2 * k)).collect::<Option<Vec<_>>>()?;
     Some((params, results))
 }

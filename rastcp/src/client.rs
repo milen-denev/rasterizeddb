@@ -117,6 +117,7 @@ pub struct TcpClientBuilder {
     max_in_flight: usize,
     local_driver: bool,
     reconnect_when_idle_closed: bool,
+    probe_after: Option<std::time::Duration>,
 }
 
 pub struct TcpClient {
@@ -148,6 +149,8 @@ pub(crate) struct Dialer {
     pub(crate) local_driver: bool,
     /// See [`TcpClientBuilder::reconnect_when_idle_closed`].
     reconnect_when_idle_closed: bool,
+    /// See [`TcpClientBuilder::probe_when_quiet`].
+    probe_after: Option<std::time::Duration>,
 }
 
 impl TcpClientBuilder {
@@ -167,7 +170,17 @@ impl TcpClientBuilder {
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             local_driver: false,
             reconnect_when_idle_closed: false,
+            probe_after: None,
         }
+    }
+
+    /// Has the kernel ask after the server when a TCP connection has been
+    /// quiet for `quiet`, and end the connection when nothing answers: a
+    /// server that went without a word is noticed, and whatever drops quiet
+    /// connections in between sees traffic. Off by default.
+    pub fn probe_when_quiet(mut self, quiet: std::time::Duration) -> Self {
+        self.probe_after = Some(quiet);
+        self
     }
 
     /// Whether a client that finds its idle connection closed opens another
@@ -353,6 +366,7 @@ impl TcpClientBuilder {
                 max_in_flight: self.max_in_flight,
                 local_driver: self.local_driver,
                 reconnect_when_idle_closed: self.reconnect_when_idle_closed,
+                probe_after: self.probe_after,
             });
         }
 
@@ -444,6 +458,7 @@ impl TcpClientBuilder {
             max_in_flight: self.max_in_flight,
             local_driver: self.local_driver,
             reconnect_when_idle_closed: self.reconnect_when_idle_closed,
+            probe_after: self.probe_after,
         })
     }
 }
@@ -816,6 +831,9 @@ impl Dialer {
         // long-lived connection otherwise hit Linux's ~40 ms
         // delayed-ACK timer between turns.
         let _ = stream.set_nodelay(true);
+        if let Some(quiet) = self.probe_after {
+            let _ = crate::net::probe_when_quiet(&stream, quiet);
+        }
 
         info!("Connected to {}", self.addr);
 

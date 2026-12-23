@@ -85,23 +85,36 @@ impl Verifier {
     }
 }
 
-/// The secret of the stand-in salts: from `file`'s contents when the
-/// configuration names one, else from the cluster's id. Both are the same on
-/// every gateway of the cluster and after a restart: a salt that changed
-/// with either would mark the roles that do not exist.
-pub fn salt_secret(file: Option<&str>, cluster_id: u128) -> Result<[u8; 32], String> {
+/// The secret of the stand-in salts, and whether it is one: `false` when only
+/// the cluster's id was there to make it of, which shards and maps show.
+///
+/// It is made of `file`'s contents when the configuration names one, else of
+/// the configuration API's token (`token_file`), which every gateway of a
+/// cluster is given and no customer has, else of the cluster's id. All are the
+/// same on every gateway and after a restart: a salt that changed with either
+/// would mark the roles that do not exist.
+pub fn salt_secret(file: Option<&str>, token_file: Option<&std::path::Path>, cluster_id: u128) -> Result<([u8; 32], bool), String> {
     const FOR: &[u8] = b"rasterizeddb gateway stand-in salt";
-    match file {
-        Some(f) => {
-            let bytes = std::fs::read(f).map_err(|e| format!("login_salt_secret_file {f}: {e}"))?;
-            let text = bytes.trim_ascii();
-            if text.len() < 16 {
-                return Err(format!("login_salt_secret_file {f}: at least 16 bytes are needed"));
-            }
-            Ok(hmac(text, FOR))
+    if let Some(f) = file {
+        let bytes = std::fs::read(f).map_err(|e| format!("login_salt_secret_file {f}: {e}"))?;
+        let text = bytes.trim_ascii();
+        if text.len() < 16 {
+            return Err(format!("login_salt_secret_file {f}: at least 16 bytes are needed"));
         }
-        None => Ok(hmac(&cluster_id.to_le_bytes(), FOR)),
+        return Ok((hmac(text, FOR), true));
     }
+    if let Some(f) = token_file {
+        let text = std::fs::read_to_string(f).map_err(|e| format!("api_token_file {}: {e}", f.display()))?;
+        // As the API reads it. A salt is shown to anyone who asks, and a short
+        // token could be guessed from one, so only a long one is used.
+        let token = text.lines().next().unwrap_or("").trim();
+        if token.len() >= 32 {
+            let mut of = FOR.to_vec();
+            of.extend_from_slice(&cluster_id.to_le_bytes());
+            return Ok((hmac(token.as_bytes(), &of), true));
+        }
+    }
+    Ok((hmac(&cluster_id.to_le_bytes(), FOR), false))
 }
 
 /// One exchange's state between its messages.
@@ -261,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_stand_in_salt_is_the_databases_and_the_roles_own() {
-        let s = salt_secret(None, 7).unwrap();
+        let (s, _) = salt_secret(None, None, 7).unwrap();
         let salt = |d: &str, r: &str| Verifier::fake(d, r, &s).salt;
         assert_ne!(salt("shop", "ana"), salt("other", "ana"), "one role in two databases");
         assert_ne!(salt("shop", "ana"), salt("shop", "bob"));
@@ -273,16 +286,32 @@ mod tests {
 
     #[test]
     fn every_gateway_of_a_cluster_has_the_same_salt_secret() {
-        assert_eq!(salt_secret(None, 7), salt_secret(None, 7));
-        assert_ne!(salt_secret(None, 7), salt_secret(None, 8));
+        let (by_id, secret) = salt_secret(None, None, 7).unwrap();
+        assert!(!secret, "the cluster's id is no secret");
+        assert_eq!(salt_secret(None, None, 7), Ok((by_id, false)));
+        assert_ne!(salt_secret(None, None, 8), Ok((by_id, false)));
         let f = std::env::temp_dir().join(format!("rdb-gw-salt-{}", std::process::id()));
         std::fs::write(&f, "a secret of enough bytes\n").unwrap();
-        let named = salt_secret(f.to_str(), 7);
-        assert_eq!(named, salt_secret(f.to_str(), 8), "the file's, whatever the cluster");
-        assert_ne!(named, salt_secret(None, 7));
+        let named = salt_secret(f.to_str(), None, 7).unwrap();
+        assert!(named.1 && named.0 != by_id);
+        assert_eq!(salt_secret(f.to_str(), None, 8), Ok(named), "the file's, whatever the cluster");
         std::fs::write(&f, "short").unwrap();
-        assert!(salt_secret(f.to_str(), 7).is_err());
+        assert!(salt_secret(f.to_str(), None, 7).is_err());
         std::fs::remove_file(&f).unwrap();
-        assert!(salt_secret(f.to_str(), 7).is_err(), "a missing file is an error, not another salt");
+        assert!(salt_secret(f.to_str(), None, 7).is_err(), "a missing file is an error, not another salt");
+    }
+
+    #[test]
+    fn without_a_file_the_apis_token_keys_the_salts() {
+        let (by_id, _) = salt_secret(None, None, 7).unwrap();
+        let f = std::env::temp_dir().join(format!("rdb-gw-salt-token-{}", std::process::id()));
+        std::fs::write(&f, "0123456789abcdef0123456789abcdef\n").unwrap();
+        let of_token = salt_secret(None, Some(f.as_path()), 7).unwrap();
+        assert!(of_token.1 && of_token.0 != by_id);
+        assert_eq!(salt_secret(None, Some(f.as_path()), 7), Ok(of_token), "on every gateway that has it");
+        std::fs::write(&f, "a-token-of-16-ch\n").unwrap();
+        assert_eq!(salt_secret(None, Some(f.as_path()), 7), Ok((by_id, false)), "too short to be shown in salts");
+        std::fs::remove_file(&f).unwrap();
+        assert!(salt_secret(None, Some(f.as_path()), 7).is_err());
     }
 }

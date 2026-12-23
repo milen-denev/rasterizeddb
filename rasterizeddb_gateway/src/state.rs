@@ -251,7 +251,14 @@ impl LinkCompression {
     }
 }
 
-/// Role keys fetched from the home shard (G9), per `(database, role)`.
+/// The most logins whose keys are kept, and the longest names of one: a
+/// client may name what it likes, and must not fill the memory with it.
+const MOST_KEYS: usize = 100_000;
+const LONGEST_NAMES: usize = 256;
+
+/// Role keys fetched from their shard (G9), per `(database, role)`, for a
+/// login the shard does not answer (`login_keys`). Names that do not exist
+/// are kept as those that do.
 pub struct AuthCache {
     inner: Mutex<HashMap<(String, String), (AuthKeys, Instant)>>,
     ttl: Duration,
@@ -273,9 +280,17 @@ impl AuthCache {
             // The latest answer stands. A role epoch is a digest of the
             // role's credentials (`rshard`'s `role_epoch`), so which of two
             // is newer cannot be read from them.
+            if database.len() + role.len() > LONGEST_NAMES {
+                return;
+            }
             let key = (database.to_string(), role.to_string());
-            if g.len() > 100_000 {
-                g.clear();
+            if g.len() >= MOST_KEYS && !g.contains_key(&key) {
+                // Made-up names go first. When that frees little, all go: a
+                // pass over the whole table is not for every login.
+                g.retain(|_, (k, at)| k.found && at.elapsed() < self.ttl);
+                if g.len() > MOST_KEYS / 2 {
+                    g.clear();
+                }
             }
             g.insert(key, (k, Instant::now()));
         }
@@ -396,18 +411,56 @@ impl Proven {
 /// The connections that have not logged in yet, in all and by address.
 /// They are counted apart from the sessions, so a flood of connections that
 /// never log in keeps out other logins at most, and never a customer who
-/// is logged in.
+/// is logged in. Nor does it keep those out for long: some places are for
+/// addresses with few unfinished logins alone, and when all are taken the
+/// login that has kept the gateway waiting and is oldest makes room for one
+/// from such an address.
 #[derive(Default)]
 pub struct Logins {
     all: AtomicUsize,
-    by_address: Mutex<HashMap<std::net::IpAddr, usize>>,
+    unfinished: Mutex<Unfinished>,
 }
+
+#[derive(Default)]
+struct Unfinished {
+    by_address: HashMap<std::net::IpAddr, usize>,
+    /// In the order they came.
+    places: std::collections::BTreeMap<u64, Unanswered>,
+    next: u64,
+}
+
+struct Unanswered {
+    address: Option<std::net::IpAddr>,
+    /// The gateway waits for its client, not the client for the gateway.
+    silent: bool,
+    end: Arc<tokio::sync::Notify>,
+}
+
+impl Unfinished {
+    fn remove(&mut self, id: u64) -> Option<Unanswered> {
+        let gone = self.places.remove(&id)?;
+        if let Some(a) = gone.address
+            && let Some(n) = self.by_address.get_mut(&a)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.by_address.remove(&a);
+            }
+        }
+        Some(gone)
+    }
+}
+
+/// An address with fewer unfinished logins than this has few. A pool that
+/// starts seldom has more of them at one time.
+const FEW_LOGINS: usize = 16;
 
 /// A connection's place among them ([`Logins::enter`]), given back when
 /// dropped: at the end of the login, or of the connection.
 pub struct LoggingIn {
     of: Arc<Shared>,
-    address: Option<std::net::IpAddr>,
+    id: u64,
+    end: Arc<tokio::sync::Notify>,
 }
 
 impl Logins {
@@ -426,40 +479,77 @@ impl Logins {
         }
     }
 
-    /// A place, or `None` when all (`max_logins`) or the address's
-    /// (`max_logins_per_address`) are taken.
+    /// A place, or `None` when the address's (`max_logins_per_address`) are
+    /// taken, or all that it may have (`max_logins`, `max_logins_kept`) and
+    /// no login is silent that could make room.
     pub fn enter(shared: &Arc<Shared>, ip: Option<std::net::IpAddr>) -> Option<LoggingIn> {
         let (max, each) = (shared.cfg.max_logins, shared.cfg.max_logins_per_address);
-        let logins = &shared.logins;
         let address = ip.map(Self::counted);
-        if let Some(a) = address {
-            let mut g = logins.by_address.lock().unwrap_or_else(|e| e.into_inner());
-            let n = g.entry(a).or_default();
-            if each > 0 && *n >= each {
+        let logins = &shared.logins;
+        let mut g = logins.unfinished.lock().unwrap_or_else(|e| e.into_inner());
+        let own = address.and_then(|a| g.by_address.get(&a).copied()).unwrap_or(0);
+        if each > 0 && own >= each {
+            return None;
+        }
+        if max > 0 {
+            let few = own < FEW_LOGINS;
+            if !few && g.places.len() >= max - shared.cfg.max_logins_kept.min(max / 2) {
                 return None;
             }
-            *n += 1;
+            if g.places.len() >= max {
+                let oldest = g.places.iter().find(|(_, p)| p.silent).map(|(id, _)| *id)?;
+                if let Some(gone) = g.remove(oldest) {
+                    gone.end.notify_one();
+                }
+            }
         }
-        // From here on the guard gives back whatever was taken.
-        let before = logins.all.fetch_add(1, Ordering::AcqRel);
-        let place = LoggingIn { of: shared.clone(), address };
-        (max == 0 || before < max).then_some(place)
+        let id = g.next;
+        g.next += 1;
+        if let Some(a) = address {
+            *g.by_address.entry(a).or_default() += 1;
+        }
+        let end: Arc<tokio::sync::Notify> = Arc::default();
+        g.places.insert(id, Unanswered { address, silent: false, end: end.clone() });
+        logins.all.store(g.places.len(), Ordering::Release);
+        Some(LoggingIn { of: shared.clone(), id, end })
+    }
+}
+
+impl LoggingIn {
+    /// Until the answer is dropped, the gateway waits for this client.
+    pub(crate) fn silent(&self) -> Silent<'_> {
+        self.set_silent(true);
+        Silent(self)
+    }
+
+    fn set_silent(&self, silent: bool) {
+        let mut g = self.of.logins.unfinished.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = g.places.get_mut(&self.id) {
+            p.silent = silent;
+        }
+    }
+
+    /// Returns when its place was given to another login.
+    pub(crate) async fn ended(&self) {
+        self.end.notified().await
+    }
+}
+
+/// [`LoggingIn::silent`].
+pub(crate) struct Silent<'a>(&'a LoggingIn);
+
+impl Drop for Silent<'_> {
+    fn drop(&mut self) {
+        self.0.set_silent(false);
     }
 }
 
 impl Drop for LoggingIn {
     fn drop(&mut self) {
         let logins = &self.of.logins;
-        logins.all.fetch_sub(1, Ordering::AcqRel);
-        if let Some(a) = self.address {
-            let mut g = logins.by_address.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = g.get_mut(&a) {
-                *n -= 1;
-                if *n == 0 {
-                    g.remove(&a);
-                }
-            }
-        }
+        let mut g = logins.unfinished.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(self.id);
+        logins.all.store(g.places.len(), Ordering::Release);
     }
 }
 
@@ -785,6 +875,20 @@ mod ended_tests {
     }
 
     #[test]
+    fn made_up_names_neither_fill_the_kept_keys_nor_push_out_a_roles() {
+        let c = AuthCache::new(Duration::from_secs(600));
+        c.put("shop", "ana", keys(1));
+        let none = AuthKeys { found: false, can_login: false, ..keys(0) };
+        for i in 0..MOST_KEYS + 10 {
+            c.put("made_up", &format!("r{i}"), none.clone());
+        }
+        assert!(c.inner.lock().unwrap().len() <= MOST_KEYS);
+        assert_eq!(c.get("shop", "ana").map(|k| k.role_epoch), Some(1), "a role that is there stays");
+        c.put("shop", &"r".repeat(LONGEST_NAMES), none);
+        assert!(c.get("shop", &"r".repeat(LONGEST_NAMES)).is_none(), "nor a long name");
+    }
+
+    #[test]
     fn logins_are_bounded_in_all_and_by_address() {
         let mut cfg = Config::default();
         (cfg.max_logins, cfg.max_logins_per_address) = (3, 2);
@@ -801,8 +905,37 @@ mod ended_tests {
         let _e = Logins::enter(&s, ip("192.0.2.1")).unwrap();
         drop(b);
         assert_eq!(s.logins.count(), 2);
-        assert!(!s.logins.by_address.lock().unwrap().is_empty());
+        assert!(!s.logins.unfinished.lock().unwrap().by_address.is_empty());
         drop((_d, _e));
-        assert!(s.logins.by_address.lock().unwrap().is_empty(), "nothing is kept of an address that left");
+        assert!(s.logins.unfinished.lock().unwrap().by_address.is_empty(), "nothing is kept of an address that left");
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_silent_logins_makes_room_for_an_address_with_few() {
+        let mut cfg = Config::default();
+        (cfg.max_logins, cfg.max_logins_per_address, cfg.max_logins_kept) = (100, 90, 20);
+        let s = Arc::new(crate::probe_shared(cfg));
+        let ip = |t: &str| Some(t.parse::<std::net::IpAddr>().unwrap());
+        let mut flood = Vec::new();
+        while let Some(p) = Logins::enter(&s, ip("192.0.2.1")) {
+            flood.push(p);
+        }
+        assert_eq!(flood.len(), 80, "the rest is for others");
+        let customers: Vec<_> = (0..20).map(|_| Logins::enter(&s, None).expect("a kept place")).collect();
+        // All are taken, and none of them waits for its client.
+        assert!(Logins::enter(&s, ip("198.51.100.1")).is_none());
+        let silent: Vec<_> = flood.iter().skip(3).map(|p| p.silent()).collect();
+        let one = Logins::enter(&s, ip("198.51.100.1")).expect("the oldest silent one makes room");
+        assert_eq!(s.logins.count(), 100);
+        let soon = std::time::Duration::from_millis(20);
+        assert!(tokio::time::timeout(soon, flood[3].ended()).await.is_ok(), "it is told");
+        assert!(tokio::time::timeout(soon, flood[4].ended()).await.is_err(), "and no other");
+        assert!(Logins::enter(&s, ip("192.0.2.1")).is_none(), "an address with many gets no more");
+        drop(silent);
+        drop((flood, customers));
+        assert_eq!(s.logins.count(), 1);
+        drop(one);
+        assert_eq!(s.logins.count(), 0);
+        assert!(s.logins.unfinished.lock().unwrap().by_address.is_empty());
     }
 }

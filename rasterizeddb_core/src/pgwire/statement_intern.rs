@@ -32,6 +32,12 @@ pub(super) type Fields = Arc<[(String, DbType)]>;
 /// Entries each table holds before it sweeps; also its hard limit.
 const CAPACITY: usize = 16 * 1024;
 
+/// A longer text, and a list of more columns, is its session's own: the
+/// table keeps what no session holds any more until it is swept, and these
+/// are too large to be kept for nobody.
+const LONGEST_TEXT: usize = 16 * 1024;
+const MOST_COLUMNS: usize = 256;
+
 /// One interning table: values bucketed by hash, so the value type needs no
 /// `Hash` of its own (`DbType` has none).
 struct Table<T: ?Sized> {
@@ -104,6 +110,9 @@ fn fields_table() -> &'static Mutex<Table<[(String, DbType)]>> {
 
 /// The shared copy of a statement's text.
 pub(super) fn sql(text: &str) -> Arc<str> {
+    if text.len() > LONGEST_TEXT {
+        return Arc::from(text);
+    }
     let hash = hasher().hash_one(text);
     sql_table()
         .lock()
@@ -113,6 +122,9 @@ pub(super) fn sql(text: &str) -> Arc<str> {
 
 /// The shared copy of a described column list.
 pub(super) fn fields(list: &[(String, DbType)]) -> Fields {
+    if list.len() > MOST_COLUMNS {
+        return Arc::from(list);
+    }
     let mut h = hasher().build_hasher();
     list.len().hash(&mut h);
     for (name, ty) in list {
@@ -144,6 +156,17 @@ mod tests {
         let f3 = fields(&[("a".to_string(), DbType::I64), ("b".to_string(), DbType::STRING)]);
         assert!(!Arc::ptr_eq(&f1, &f3));
         assert_eq!(&*f3, &[("a".to_string(), DbType::I64), ("b".to_string(), DbType::STRING)][..]);
+    }
+
+    /// The table would go on holding these after their statement is closed.
+    #[test]
+    fn a_large_value_is_its_sessions_own() {
+        let text = "x".repeat(LONGEST_TEXT + 1);
+        assert_eq!(Arc::strong_count(&sql(&text)), 1);
+        assert!(Arc::strong_count(&sql(&text[1..])) > 1);
+        let list: Vec<_> = (0..=MOST_COLUMNS).map(|i| (format!("own_{i}"), DbType::I32)).collect();
+        assert_eq!(Arc::strong_count(&fields(&list)), 1);
+        assert_eq!(&*fields(&list), &list[..]);
     }
 
     #[test]

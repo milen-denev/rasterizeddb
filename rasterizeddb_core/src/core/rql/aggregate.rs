@@ -1820,15 +1820,25 @@ impl Acc {
         match collation {
             _ if *numeric_text => {
                 let number = |v: &[u8]| std::str::from_utf8(v).ok().and_then(|s| s.trim().parse::<f64>().ok());
-                values.sort_by(|a, b| match (number(a), number(b)) {
-                    (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
-                    _ => compare_values(a, b, ty),
+                values.sort_by(|a, b| {
+                    must_turn(A_COMPARISON * 4);
+                    match (number(a), number(b)) {
+                        (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
+                        _ => compare_values(a, b, ty),
+                    }
                 })
             }
-            Some(strength) => values.sort_by(|a, b| crate::core::rql::collation::compare(a, b, *strength)),
-            None => values.sort_by(|a, b| compare_values(a, b, ty)),
+            Some(strength) => values.sort_by(|a, b| {
+                must_turn(A_COMPARISON + a.len().min(b.len()));
+                crate::core::rql::collation::compare(a, b, *strength)
+            }),
+            None => values.sort_by(|a, b| {
+                must_turn(A_COMPARISON);
+                compare_values(a, b, ty)
+            }),
         }
         for value in values {
+            must_turn(A_COMPARISON + value.len());
             acc.accumulate(Some(value), Some(ty));
         }
         // Last, as an ascending sort puts NULL; a descending one reverses
@@ -2740,6 +2750,7 @@ impl Acc {
         let mut values: Vec<&(Vec<Option<(Vec<u8>, DbType)>>, Option<Vec<u8>>)> = values.iter().collect();
         if !order.is_empty() {
             values.sort_by(|a, b| {
+                must_turn(A_COMPARISON);
                 for (i, (descending, nulls_first)) in order.iter().enumerate() {
                     let ord = match (a.0.get(i).and_then(|k| k.as_ref()), b.0.get(i).and_then(|k| k.as_ref())) {
                         (None, None) => std::cmp::Ordering::Equal,
@@ -3909,6 +3920,7 @@ fn fold_program(
     chunk: &crate::core::processor::column_scan::ColumnChunk,
 ) -> Result<(), String> {
     use crate::core::rql::agg_program::Outcome;
+    crate::core::cancel::turn(chunk.rows * 16)?;
     // The whole chunk's arguments a column at a time, when every row's
     // comes out exactly at one scale; a row at a time otherwise, which is
     // also where a row's own error is raised.
@@ -3958,6 +3970,12 @@ enum KeySource<'p> {
     /// A scanned column, by its slot in `positions`.
     Column(usize),
 }
+
+use crate::core::cancel::must_turn;
+
+/// What one comparison of two values or groups adds to the count of a sort's
+/// turns (`cancel::must_turn`).
+const A_COMPARISON: usize = 32;
 
 /// A streaming `GROUP BY`: rows are pushed one at a time and the groups are
 /// emitted by [`Folder::finish`].
@@ -4095,11 +4113,11 @@ pub struct Folder<'p> {
     /// memory guard), taken where the folder is made: it may fold in a task
     /// the statement's task-local does not reach.
     cancel: Option<std::sync::Arc<crate::core::cancel::StatementCancel>>,
-    /// Bytes of groups made since the last charge, charged every
-    /// [`CHARGE_EVERY_GROUPS`] groups.
+    /// Bytes of what `kept` counts since the last charge: charged every
+    /// [`CHARGE_EVERY_GROUPS`] groups, or [`CHARGE_EVERY_BYTES`].
     uncharged: u64,
-    /// Bytes of values the accumulators keep (a DISTINCT set, a collecting
-    /// aggregate), and the memory taken for them.
+    /// Bytes of the groups, and of values the accumulators keep (a DISTINCT
+    /// set, a collecting aggregate), and the memory taken for them.
     kept: u64,
     room: crate::core::large_memory::Growth,
 }
@@ -4121,6 +4139,10 @@ fn note_kept(bytes: usize) {
 
 /// How many new groups are charged at once: one atomic add per this many.
 const CHARGE_EVERY_GROUPS: usize = 1024;
+/// Or fewer, when their keys are this large.
+const CHARGE_EVERY_BYTES: u64 = 1 << 20;
+/// What an ordered page's rows may take before they are thinned out.
+const WIDE_OUTPUT: u64 = 16 << 20;
 
 impl<'p> Folder<'p> {
     pub fn new(plan: &'p AggregatePlan) -> Self {
@@ -4363,7 +4385,7 @@ impl<'p> Folder<'p> {
             cancel: crate::core::cancel::current(),
             uncharged: 0,
             kept: 0,
-            room: Default::default(),
+            room: crate::core::large_memory::Growth::in_engine(),
         }
     }
 
@@ -4377,17 +4399,19 @@ impl<'p> Folder<'p> {
         let bytes = KEPT.replace(0);
         self.kept += bytes;
         self.uncharged += bytes;
-        if self.uncharged >= 1 << 20
-            && let Some(cancel) = self.cancel.as_ref()
-        {
-            cancel.charge(std::mem::take(&mut self.uncharged));
+        if self.uncharged < CHARGE_EVERY_BYTES {
+            return Ok(());
         }
-        self.room.reach(self.kept)
+        self.uncharged = 0;
+        self.room.hold(self.kept)
     }
 
     /// This folder, its groups charged to `cancel`'s statement: for one made
     /// on a thread, where no statement is the current one.
     pub fn charged_to(mut self, cancel: Option<std::sync::Arc<crate::core::cancel::StatementCancel>>) -> Self {
+        if let Some(cancel) = cancel.as_ref() {
+            self.room = crate::core::large_memory::Growth::of(cancel);
+        }
         self.cancel = cancel;
         self
     }
@@ -4406,13 +4430,19 @@ impl<'p> Folder<'p> {
         }
         self.accs.extend(self.template.iter().cloned());
         if let Some(cancel) = self.cancel.as_ref() {
-            self.uncharged += (self.key.len()
+            let bytes = (self.key.len()
                 + self.plain.len()
                 + std::mem::size_of::<Box<[u8]>>()
                 + self.stride * std::mem::size_of::<Acc>()
                 + 2 * std::mem::size_of::<u32>()) as u64;
-            if (at + 1) % CHARGE_EVERY_GROUPS == 0 {
-                cancel.charge(std::mem::take(&mut self.uncharged));
+            self.uncharged += bytes;
+            self.kept += bytes;
+            if (at + 1) % CHARGE_EVERY_GROUPS == 0 || self.uncharged >= CHARGE_EVERY_BYTES {
+                self.uncharged = 0;
+                // Making a group cannot fail: the fold stops at its next turn.
+                if self.room.hold(self.kept).is_err() {
+                    cancel.flag(crate::core::cancel::CancelReason::OutOfMemory);
+                }
             }
         }
         match byte_cell {
@@ -4453,6 +4483,7 @@ impl<'p> Folder<'p> {
 
     /// Folds one row into its group.
     pub fn push(&mut self, row: &Row) -> Result<(), String> {
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + self.stride * 16)?;
         let at = self.group_of_row(row)?;
         KEPT.set(0);
         let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
@@ -4474,6 +4505,7 @@ impl<'p> Folder<'p> {
     /// other keys, into the group `row` belongs to.
     pub fn absorb(&mut self, row: &Row, other: &Folder<'_>, g: usize) -> Result<(), String> {
         debug_assert_eq!(self.stride, other.stride);
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + self.stride * 16)?;
         let at = self.group_of_row(row)?;
         KEPT.set(0);
         let ours = &mut self.accs[at * self.stride..(at + 1) * self.stride];
@@ -4598,7 +4630,8 @@ impl<'p> Folder<'p> {
         // No scan batch follows to notice that the groups made here passed
         // the statement's budget, or that it was told to stop.
         if let Some(cancel) = self.cancel.as_ref() {
-            cancel.charge(std::mem::take(&mut self.uncharged));
+            self.uncharged = 0;
+            self.room.hold(self.kept)?;
             if let Some(reason) = cancel.tripped() {
                 return Err(reason.eval_error().to_string());
             }
@@ -4627,6 +4660,7 @@ impl<'p> Folder<'p> {
             let at = self.group_for_key(None);
             let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
             let fold = |acc: &mut Acc, arg: &Option<SchemaField>, slot: Option<usize>| {
+                must_turn(chunk.rows * 4);
                 let Some(field) = arg else {
                     // `COUNT(*)`: neither bytes nor a type, a row at a time
                     // for anything that is not the count.
@@ -4642,6 +4676,9 @@ impl<'p> Folder<'p> {
                     .is_some_and(|cells| acc.accumulate_cells(&cells, ty));
                 if !at_once {
                     for r in 0..chunk.rows {
+                        if r % 256 == 255 {
+                            must_turn(256 * 16);
+                        }
                         acc.accumulate(slot.and_then(|slot| sources.cell(chunk, slot, r)), Some(ty));
                     }
                 }
@@ -4717,6 +4754,7 @@ impl<'p> Folder<'p> {
             return self.push_chunk_by_groups(cellwise, sources, chunk);
         }
         for r in 0..chunk.rows {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + self.stride * 16)?;
             let at = self.group_of_cells(cellwise, sources, chunk, r)?;
             let cell = |slot: usize| sources.cell(chunk, slot, r);
             let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
@@ -4798,6 +4836,8 @@ impl<'p> Folder<'p> {
         if let Some(at) = known {
             return Ok(at as usize);
         }
+        // Only for a cell not met before: known ones are answered above.
+        crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
         self.key.clear();
         self.plain.clear();
         let mut plain = self.shown.is_some().then_some(&mut self.plain);
@@ -4983,6 +5023,7 @@ impl<'p> Folder<'p> {
     pub fn merge(&mut self, other: Folder<'_>) {
         KEPT.set(0);
         for (g, key) in other.keys.iter().enumerate() {
+            must_turn(A_COMPARISON + self.stride * 32);
             self.key.clear();
             self.key.extend_from_slice(key);
             // What the group shows comes along, for when it is new here.
@@ -5094,6 +5135,7 @@ impl<'p> Folder<'p> {
             if take == 0 {
                 break;
             }
+            crate::core::cancel::turn(crate::core::cancel::A_ROW * (1 + self.stride))?;
             let run = &self.accs[g * self.stride..(g + 1) * self.stride];
             if let Some(h) = plan.having.as_ref() {
                 if !having_holds(h, &run[self.n_items..self.n_items + self.n_having])? {
@@ -5109,6 +5151,8 @@ impl<'p> Folder<'p> {
                 self.key_sources.len(),
             );
             emit_group(plan, &key_parts, run, &self.computed_at)?.extend_serialized(out);
+            // The answer beside the groups.
+            self.room.reach(self.kept + out.capacity() as u64)?;
             take -= 1;
         }
         Ok(())
@@ -5178,7 +5222,10 @@ impl<'p> Folder<'p> {
         };
         let most = page.saturating_mul(2).saturating_add(4096);
         let mut out: Vec<Row> = Vec::with_capacity(self.keys.len().min(most));
+        // What `out` takes; thinned out sooner where its rows are wide.
+        let mut made = 0u64;
         for (g, key) in self.keys.iter().enumerate() {
+            crate::core::cancel::turn(crate::core::cancel::A_ROW * (1 + self.stride))?;
             let run = &self.accs[g * self.stride..(g + 1) * self.stride];
             if let Some(h) = plan.having.as_ref() {
                 if !having_holds(h, &run[self.n_items..self.n_items + self.n_having])? {
@@ -5191,9 +5238,13 @@ impl<'p> Folder<'p> {
                 self.shown.as_ref().map_or(key, |s| &*s[g]),
                 self.key_sources.len(),
             );
-            out.push(emit_group(plan, &key_parts, run, &self.computed_at)?);
-            if out.len() >= most {
+            let row = emit_group(plan, &key_parts, run, &self.computed_at)?;
+            made += row.approx_bytes() as u64;
+            self.room.reach(self.kept + made)?;
+            out.push(row);
+            if out.len() >= most || (made >= WIDE_OUTPUT && out.len() >= page.saturating_mul(2)) {
                 keep_ahead(&order, &mut out, page);
+                made = crate::core::large_memory::rows_bytes(&out);
             }
         }
 
@@ -5245,6 +5296,7 @@ fn fold_by_groups(
     sources: &CellSources,
     chunk: &crate::core::processor::column_scan::ColumnChunk,
 ) {
+    must_turn(gids.len() * 4);
     let Some(field) = arg else {
         // `COUNT(*)`: neither bytes nor a type.
         for gid in gids {
@@ -5258,6 +5310,9 @@ fn fold_by_groups(
     let ty = &field.db_type;
     let a_row_at_a_time = |accs: &mut [Acc]| {
         for (r, gid) in gids.iter().enumerate() {
+            if r % 256 == 255 {
+                must_turn(256 * 16);
+            }
             accs[*gid as usize * stride + at].accumulate(slot.and_then(|slot| sources.cell(chunk, slot, r)), Some(ty));
         }
     };
@@ -6187,6 +6242,7 @@ fn sort(&self, out: &mut Vec<Row>) {
 
 fn compare(&self, a: &Row, b: &Row) -> std::cmp::Ordering {
         use std::cmp::Ordering;
+        must_turn(A_COMPARISON);
         for (idx, descending, nulls_first, ty, collation) in self.keys.iter() {
             let (ac, bc) = (a.columns.get(*idx), b.columns.get(*idx));
             let is_null = |c: Option<&Column>| c.is_none_or(|c| c.column_type == DbType::NULL);

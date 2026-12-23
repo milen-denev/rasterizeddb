@@ -4163,7 +4163,9 @@ impl<S: StorageIO> Table<S> {
 
             // A partial unique index constrains only the rows its predicate
             // holds for; see `unique_key` for how that is judged.
-            let partial = match crate::core::rql::unique_key::partial_check(key, &self.schema.fields, row_write) {
+            let partial = match crate::core::stack_limit::caught_now(|| {
+                crate::core::rql::unique_key::partial_check(key, &self.schema.fields, row_write)
+            }) {
                 Ok(partial) => partial,
                 Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e)),
             };
@@ -4475,7 +4477,11 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
             if let Some(predicate) = predicate {
-                let covered = crate::core::rql::expr::eval_cond(predicate, &row, &self.schema.fields)
+                // An unwind is an error here: an UPDATE asks with its storage
+                // transaction open.
+                let covered = crate::core::stack_limit::caught_now(|| {
+                    crate::core::rql::expr::eval_cond(predicate, &row, &self.schema.fields)
+                })
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
                 if !covered {
                     continue;
@@ -8564,6 +8570,12 @@ impl<S: StorageIO> Table<S> {
                 .into());
             }
 
+            // The statement's time, a cancel, its database's storage limit.
+            if let Err(why) = crate::core::cancel::turn(crate::core::cancel::A_ROW + pointer.length as usize) {
+                d.io_pointers.abort_txn(txn).await;
+                return Err(std::io::Error::other(why).into());
+            }
+
             // Load full row so we can merge updates.
             // A row the scan matched and this cannot read fails the statement:
             // passed over, the client was told of one row fewer.
@@ -8622,7 +8634,10 @@ impl<S: StorageIO> Table<S> {
                 // the stored value, as PostgreSQL's assignment does: `numeric
                 // field overflow`.
                 let fields = self.schema.fields.as_slice();
-                let value = match fields.iter().find(|f| f.write_order as u32 == *write_order as u32) {
+                // An unwind out of the expression is its error too: past this
+                // loop nothing would give the storage transaction up, and the
+                // log could not be checkpointed again.
+                let value = crate::core::stack_limit::caught_now(|| match fields.iter().find(|f| f.write_order as u32 == *write_order as u32) {
                     Some(target) => crate::core::rql::expr::eval_into(expression, &row, fields, target).and_then(|value| {
                         crate::core::rql::expr::check_declared_precision(&value, target, &self.schema.type_modifiers)?;
                         // A declared text length, as an assignment holds it
@@ -8631,7 +8646,7 @@ impl<S: StorageIO> Table<S> {
                         crate::core::rql::expr::held_to_text_length(value, target)
                     }),
                     None => crate::core::rql::expr::eval(expression, &row, fields),
-                };
+                });
                 let value = match value {
                         Ok(value) => value,
                         Err(e) => {
@@ -8760,11 +8775,10 @@ impl<S: StorageIO> Table<S> {
             // reported a value the row does not hold.
             let returned_image = collect.is_some().then(|| self.returning_image(&row, &row_write, expressions));
             if !row_checks.is_empty() {
-                if let Err(e) = row_checks.hold(
-                    &self.schema.name,
-                    &self.schema.fields,
-                    &row_write.columns_writing_data,
-                ) {
+                let held = crate::core::stack_limit::caught_now(|| {
+                    row_checks.hold(&self.schema.name, &self.schema.fields, &row_write.columns_writing_data)
+                });
+                if let Err(e) = held {
                     d.io_pointers.abort_txn(txn).await;
                     return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, e).into());
                 }

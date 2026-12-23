@@ -426,6 +426,32 @@ impl BE {
         found
     }
 
+    /// Whether `f` holds of one directly under it.
+    fn under(&self, f: &dyn Fn(&BE) -> bool) -> bool {
+        match &self.k {
+            K::Col(_) | K::Lit(_) => false,
+            K::Arith(_, a, b) | K::Cmp(_, a, b) | K::Concat(a, b) => f(a) || f(b),
+            K::CellCmp { l, r, .. } => f(l) || f(r),
+            K::Shift { e, .. } | K::Fit { e, .. } | K::Not(e) | K::IsNull(e, _) | K::InList(e, _, _) | K::Like(e, _, _) | K::Cast(e)
+            | K::Extract(_, e) | K::Neg(e) => f(e),
+            K::And(v) | K::Or(v) | K::Func(_, v) => v.iter().any(|e| f(e)),
+            K::Case(w, o) => w.iter().any(|(a, b)| f(a) || f(b)) || o.as_ref().is_some_and(|o| f(o)),
+            K::Substr(a, b, c) => f(a) || f(b) || c.as_ref().is_some_and(|c| f(c)),
+        }
+    }
+
+    /// Whether it, or one it is computed from, is a text made of its
+    /// arguments, which may be many times as long.
+    pub fn holds_made_text(&self) -> bool {
+        let text = matches!(self.ty, Ty::Str | Ty::Raw(_));
+        (text && matches!(self.k, K::Func(Func::Row(_) | Func::Replace, _))) || self.under(&|e| e.holds_made_text())
+    }
+
+    /// Whether its values are such texts, or texts made of them.
+    pub fn makes_text(&self) -> bool {
+        matches!(self.ty, Ty::Str | Ty::Raw(_)) && self.holds_made_text()
+    }
+
     /// The expression with every column index mapped through `f`.
     pub fn remap(&self, f: &dyn Fn(usize) -> usize) -> BE {
         match self.k {
@@ -2311,6 +2337,16 @@ impl V {
         }
     }
 
+    /// [`Self::into_col`], with room for a long text repeated in each row.
+    pub fn held_col(self, n: usize) -> Result<Col, String> {
+        if let V::Const(Scalar::Str(s), ..) = &self
+            && s.len().saturating_mul(n) >= crate::core::large_memory::LARGE
+        {
+            super::room::enough(2 * s.len().saturating_mul(n))?;
+        }
+        Ok(self.into_col(n))
+    }
+
     pub fn into_col(self, n: usize) -> Col {
         match self {
             V::Col(c) => c,
@@ -2319,18 +2355,129 @@ impl V {
     }
 }
 
+thread_local! {
+    /// Bytes of text this thread's expressions made since it was last asked
+    /// ([`next_part`]).
+    static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// An expression is being computed, and was looked over for whether to do
+    /// so in parts: what is under it is not looked over again.
+    static LOOKED_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The rows a part begins with whose texts' length is not known yet, and the
+/// text a part is to make.
+pub const FIRST_PART: usize = 64;
+const PART_TEXT: usize = 4 << 20;
+
+/// How many rows to take next, after `rows` of them made the text counted
+/// since the last call: fewer when they are wide.
+pub fn next_part(rows: usize) -> usize {
+    let made = MADE.replace(0);
+    let most = rows.saturating_mul(16).max(1);
+    if made == 0 { most } else { (PART_TEXT / (made / rows.max(1) + 1)).clamp(1, most) }
+}
+
+/// The texts one expression makes for a batch: room is taken for them as
+/// they grow, and the statement refused when there is none.
+#[derive(Default)]
+struct Made {
+    bytes: usize,
+    looked: usize,
+    room: crate::core::large_memory::Growth,
+}
+
+impl Made {
+    #[inline]
+    fn add(&mut self, bytes: usize) -> Result<(), String> {
+        self.bytes += bytes;
+        if self.bytes - self.looked < 64 << 10 {
+            return Ok(());
+        }
+        self.looked = self.bytes;
+        // The text, and its vector's room to grow.
+        self.room.reach(2 * self.bytes as u64)
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        MADE.set(MADE.get().saturating_add(self.bytes));
+    }
+}
+
+/// Sets [`LOOKED_OVER`] while the outermost expression is computed.
+struct LookedOver;
+
+impl LookedOver {
+    fn begin() -> LookedOver {
+        LOOKED_OVER.set(true);
+        LookedOver
+    }
+}
+
+impl Drop for LookedOver {
+    fn drop(&mut self) {
+        LOOKED_OVER.set(false);
+    }
+}
+
+/// [`eval`] some rows at a time, for an expression that reads long texts it
+/// makes and answers with something shorter: only a part's texts are held.
+#[inline(never)]
+fn eval_in_parts(e: &BE, b: &Batch) -> Result<V, String> {
+    let mut read = Vec::new();
+    e.columns(&mut read);
+    let e = e.remap(&|c| read.iter().position(|r| *r == c).unwrap_or(0));
+    let mut taken = crate::core::large_memory::Growth::default();
+    let (mut out, mut held) = (Vec::new(), 0);
+    let (mut at, mut rows) = (0, FIRST_PART);
+    MADE.set(0);
+    while at < b.rows {
+        rows = rows.min(b.rows - at);
+        let part = Batch::new(read.iter().map(|c| b.cols[*c].slice(at, rows)).collect(), rows);
+        let Some(made) = room::narrow(|| eval(&e, &part)?.held_col(rows)) else {
+            // (One row alone is never too wide.)
+            MADE.set(0);
+            rows = (rows / 2).max(1);
+            continue;
+        };
+        let one = Batch::new(vec![made?], rows);
+        held += one.bytes();
+        // Whoever asked for all of these rows may be told to ask for fewer.
+        room::growing(0, b.rows, held)?;
+        taken.reach(2 * held as u64)?;
+        out.push(one);
+        at += rows;
+        rows = next_part(rows);
+    }
+    // What it answered with is what its own reader is to know of.
+    MADE.set(held);
+    let whole = Batch::concat(out, &[(e.ty, e.db.clone())]);
+    whole.cols.into_iter().next().map(V::Col).ok_or_else(|| "an expression without a column".to_string())
+}
+
 /// [`eval`] as a column, borrowing the batch's own column for a column
 /// reference instead of copying it.
 pub fn eval_col<'a>(e: &BE, b: &'a Batch) -> Result<std::borrow::Cow<'a, Col>, String> {
     match &e.k {
         K::Col(i) => Ok(std::borrow::Cow::Borrowed(&b.cols[*i])),
-        _ => Ok(std::borrow::Cow::Owned(eval(e, b)?.into_col(b.rows))),
+        _ => Ok(std::borrow::Cow::Owned(eval(e, b)?.held_col(b.rows)?)),
     }
 }
 
 pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
     crate::core::stack_limit::check()?;
     let n = b.rows;
+    crate::core::cancel::turn(n)?;
+    let _looked_over = if n > FIRST_PART && !LOOKED_OVER.get() {
+        let looked_over = LookedOver::begin();
+        if e.under(&|e| e.holds_made_text()) {
+            return eval_in_parts(e, b);
+        }
+        Some(looked_over)
+    } else {
+        None
+    };
     Ok(match &e.k {
         K::Col(i) => V::Col(b.cols[*i].clone()),
         K::Lit(s) => V::Const(s.clone(), e.ty, e.db.clone()),
@@ -2631,6 +2778,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let mut out = StrVec::with_capacity(n);
             let mut nulls = vec![false; n];
             let mut text = Vec::new();
+            let mut made = Made::default();
             for (i, null) in nulls.iter_mut().enumerate() {
                 text.clear();
                 for side in [&lc, &rc] {
@@ -2643,6 +2791,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                     return Err(room::TEXT_TOO_LONG.into());
                 }
                 room::growing(i, n, out.bytes() + text.len())?;
+                made.add(text.len())?;
                 out.push(if *null { b"" } else { &text });
             }
             let any = nulls.contains(&true);
@@ -2737,6 +2886,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
             for i in 0..n {
                 let mut best = Scalar::Null;
+                crate::core::cancel::turn(crate::core::cancel::A_ROW * vals.len())?;
                 for v in &vals {
                     let s = v.scalar(i);
                     if !s.is_null() && (best.is_null() || scalar_order(&s, &best, pad)? == want) {
@@ -2754,6 +2904,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             use crate::core::rql::{expr::TextFunc, pg_functions::PgFunc};
             let turned = matches!(rf, TextFunc::Pg(PgFunc::Degrees | PgFunc::Radians));
             let json = matches!(rf, TextFunc::Pg(PgFunc::JsonBuildObjectText | PgFunc::JsonBuildArrayText));
+            let mut made = Made::default();
             for i in 0..n {
                 values.clear();
                 for (v, a) in vals.iter().zip(args) {
@@ -2767,6 +2918,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                     };
                     values.push(row_value(&v.scalar(i), a.ty, db)?);
                 }
+                crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
                 let out = crate::core::rql::expr::call_on_values(*rf, &values)
                     .map_err(|e| if e.starts_with("value out of range") { format!("22003: {e}") } else { e })?;
                 let out = engine_value(out, e.ty)?;
@@ -2774,6 +2926,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                     in_range(*v, x.is_finite(), x != 0.0)?;
                 }
                 room::growing(i, n, bld.text() + out.bytes())?;
+                made.add(out.bytes())?;
                 bld.push(&out);
             }
             V::Col(bld.finish())
@@ -2781,9 +2934,11 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         K::Func(f, args) => {
             let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
             let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
+            let mut made = Made::default();
             for i in 0..n {
                 let out = func1(*f, &vals, i)?;
                 room::growing(i, n, bld.text() + out.bytes())?;
+                made.add(out.bytes())?;
                 bld.push(&out);
             }
             let c = bld.finish();
@@ -3133,6 +3288,9 @@ fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
         return Err(format!("{rf:?} without its types"));
     }
     let s = vals[0].scalar(i);
+    if let Scalar::Str(b) = &s {
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + 4 * b.len())?;
+    }
     if vals.iter().any(|v| matches!(v, V::Const(Scalar::Null, ..)) || v.scalar(i).is_null()) {
         return Ok(Scalar::Null);
     }
@@ -3177,6 +3335,7 @@ fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
         (Func::Ceil, Scalar::Dec(x)) => Scalar::Dec(x + (-x).rem_euclid(DEC_ONE)),
         (Func::LikeBy, Scalar::Str(s)) => {
             let Scalar::Str(p) = vals[1].scalar(i) else { return Ok(Scalar::Null) };
+            crate::core::cancel::turn(4 * p.len())?;
             if p.iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1 {
                 return Err("LIKE pattern must not end with escape character".into());
             }
@@ -3464,6 +3623,7 @@ fn eval_cells(c: Cmp, db: &DbType, l: &BE, r: &BE, b: &Batch) -> Result<Col, Str
             nulls[i] = true;
             continue;
         };
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + x.len() + y.len())?;
         // (A stored range that cannot be read is no value to compare.)
         if range && [x, y].iter().any(|x| pg_types::range_sort_key(db, x).is_none()) {
             return Err(format!("a stored {db} cannot be read"));

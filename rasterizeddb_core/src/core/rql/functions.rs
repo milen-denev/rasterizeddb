@@ -1825,6 +1825,11 @@ async fn inline_calls_of(
         let names = call_scope::Text::new(&text);
         read_view_columns(database, names.relations(), tx, &mut views).await;
         for call in &calls {
+            // The text before a call is read again for it, and a function
+            // that calls itself twice doubles the text in each pass.
+            crate::core::cancel::turn_async(crate::core::cancel::A_ROW + text.len())
+                .await
+                .map_err(|e| (crate::pgwire::sqlstate_for(&e), e))?;
             if !cache.contains_key(&call.name) {
                 let found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
                 most = most.saturating_add(found.iter().map(|r| r.body.len().saturating_mul(16)).sum());
@@ -2009,6 +2014,10 @@ pub async fn named_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) 
     while left > 0 {
         left -= 1;
         let now = text.as_deref().unwrap_or(sql);
+        // Each call reads the whole text again.
+        crate::core::cancel::turn_async(crate::core::cancel::A_ROW + now.len())
+            .await
+            .map_err(|e| (crate::pgwire::sqlstate_for(&e), e))?;
         let Some(call) = calls_in(now, &known).into_iter().nth(left) else { break };
         if !call.args.iter().any(|a| named_argument(a).is_some()) {
             continue;
