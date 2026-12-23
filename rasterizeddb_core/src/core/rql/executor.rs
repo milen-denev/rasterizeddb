@@ -10471,11 +10471,9 @@ async fn execute_update_from(
         ),
         None => (after_from.trim(), ""),
     };
-    if condition.is_empty() {
-        return ddl_error(
-            "UPDATE … FROM without a WHERE would pair every row with every other; refusing",
-        );
-    }
+    // Without a WHERE each row is written once, with a source row (any, as in
+    // PostgreSQL); none when the source has no rows.
+    let condition = if condition.is_empty() { "1 = 1" } else { condition };
     // Every qualifier names the target or a source. One naming neither was
     // dropped by the join's reader, so `WHERE u.tid = nosuch.id AND u.id =
     // 2` paired every target row with u's row 2 and rewrote them all; and an
