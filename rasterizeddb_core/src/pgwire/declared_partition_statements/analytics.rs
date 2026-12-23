@@ -1205,13 +1205,19 @@ async fn move_by_groups(database: &Arc<Database>, table: &str) -> Result<u64, Fa
         let moved = move_one_group(database, table, &target, &mover).await?;
         drop(mover);
         match moved {
-            Some(0) => {
+            Some((0, _)) => {
                 last.get_or_insert(target);
                 break;
             }
-            Some(n) => {
+            Some((n, more)) => {
                 all += n;
                 last = Some(target);
+                // Rows written since are the next query's to ask for. Under a
+                // steady stream of small inserts this would otherwise go on
+                // for ever, a few rows and a tiny group at a time.
+                if !more {
+                    break;
+                }
             }
             None => {
                 if store::waiting(&target).await.is_some_and(|slots| slots >= PILED_UP) {
@@ -1231,15 +1237,15 @@ async fn move_by_groups(database: &Arc<Database>, table: &str) -> Result<u64, Fa
     Ok(all)
 }
 
-/// [`move_by_groups`]' one step: how many rows were moved, or `None` when the
-/// writers of the table did not let go of it.
+/// [`move_by_groups`]' one step: how many rows were moved and whether more
+/// wait, or `None` when the writers of the table did not let go of it.
 #[cfg(feature = "columnar")]
 async fn move_one_group(
     database: &Arc<Database>,
     table: &str,
     target: &rclite::Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     mover: &tokio::sync::OwnedMutexGuard<()>,
-) -> Result<Option<u64>, Failure> {
+) -> Result<Option<(u64, bool)>, Failure> {
     use crate::core::mvcc::owner::{self, OwnerKind};
     let mut own = Own::new(database, "rdb_analytics");
     own.run("BEGIN").await?;
@@ -1265,16 +1271,16 @@ async fn move_one_group(
     // (Another by this name now: the next look is at that one.)
     if target.is_retired() {
         own.rollback().await;
-        return Ok(Some(0));
+        return Ok(Some((0, false)));
     }
     let moved = owner::under(&database.transactions, tx, OwnerKind::Block, crate::core::columnar::store::move_group(&**target, tx, mover)).await;
     match moved {
-        Ok(0) => {
+        Ok((0, _)) => {
             own.rollback().await;
-            Ok(Some(0))
+            Ok(Some((0, false)))
         }
-        Ok(n) => match own.run("COMMIT").await {
-            Ok(()) => Ok(Some(n)),
+        Ok(found) => match own.run("COMMIT").await {
+            Ok(()) => Ok(Some(found)),
             Err(e) => {
                 own.rollback().await;
                 Err(e)

@@ -2446,20 +2446,20 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
         return Ok(0);
     }
     let _held = freeze_lock(&table.io_schema.get_name()).lock_owned().await;
-    move_rows(table, tx, false).await
+    Ok(move_rows(table, tx, false).await?.0)
 }
 
 /// [`move_waiting`] of the rows of one row group at most, the first by their
 /// ids: how the rows are moved while the table is held in SHARE, which every
 /// writer waits for to the move's commit. The caller is the table's one mover
-/// ([`rewrite::try_mover`]).
-pub async fn move_group<S: StorageIO>(table: &Table<S>, tx: u64, _mover: &tokio::sync::OwnedMutexGuard<()>) -> io::Result<u64> {
+/// ([`rewrite::try_mover`]). With it, whether `tx` sees more rows that wait.
+pub async fn move_group<S: StorageIO>(table: &Table<S>, tx: u64, _mover: &tokio::sync::OwnedMutexGuard<()>) -> io::Result<(u64, bool)> {
     if !table.schema.special.is_column_only() {
-        return Ok(0);
+        return Ok((0, false));
     }
     #[cfg(feature = "sharding_raft")]
     if crate::core::shard::capture::active() && !is_stage(&table.schema.name) {
-        return Ok(0);
+        return Ok((0, false));
     }
     move_rows(table, tx, true).await
 }
@@ -2493,13 +2493,14 @@ async fn waiting_order<S: StorageIO>(table: &Table<S>, visibility: &Visibility) 
     Ok(order)
 }
 
-/// The body of [`move_waiting`] and, when `one`, of [`move_group`].
-async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Result<u64> {
+/// The body of [`move_waiting`] and, when `one`, of [`move_group`]: how many
+/// rows were moved, and whether others are left.
+async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Result<(u64, bool)> {
     let visibility = table.visibility_for(tx);
     refuse_relaid(table, &visibility)?;
     let fields: Vec<SchemaField> = group_fields(&table.schema.fields).into_iter().map(|(f, _)| f).collect();
     if fields.is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
     let mut groups: Vec<Encoded> = Vec::new();
     let mut moved = 0u64;
@@ -2540,7 +2541,7 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Re
         }
     }
     if moved == 0 {
-        return Ok(0);
+        return Ok((0, false));
     }
     add(table, groups, tx, true).await?;
     // No row a reader sees comes or goes: a change stream is told nothing.
@@ -2556,7 +2557,7 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Re
             table.schema.name
         )));
     }
-    Ok(moved)
+    Ok((moved, among.is_some()))
 }
 
 /// Whether a query that finds unfrozen rows starts a background freeze
