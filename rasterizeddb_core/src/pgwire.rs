@@ -16189,7 +16189,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return "0A000";
     }
     // `extract`, `date_part` and `date_trunc` of a unit there is not.
-    if has(" not recognized for type ") {
+    // So with a length `varchar(n)`, `char(n)` or `bit(n)` cannot have.
+    if has(" not recognized for type ") || m.starts_with("length for type ") {
         return "22023";
     }
     // A regular-expression flag PostgreSQL refuses: invalid_parameter_value,
@@ -16455,7 +16456,12 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "42601"
     } else if has("already exists") {
         "42710"
-    } else if has("value too long for type character") || has("value too long for type bpchar") {
+    } else if has("bit string length") && has("does not match type bit") {
+        "22026"
+    } else if has("value too long for type character")
+        || has("value too long for type bpchar")
+        || has("bit string too long for type bit varying")
+    {
         // A value past a declared `character(n)` / `character varying(n)`
         // length (`type_modifier::TextTypmod::assign`).
         "22001"

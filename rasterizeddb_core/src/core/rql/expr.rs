@@ -209,6 +209,11 @@ pub enum CastTypmod {
     TimeTz(u32),
     /// `interval(p)`: its time part rounded to `p` fractional digits.
     Interval(u32),
+    /// `bit(n)`, cut or filled with zeros at the right, or `bit varying(n)`,
+    /// cut.
+    Bits(u32),
+    /// `bit(n)` of an integer, which the cast's value still is: its low bits.
+    IntegerBits(u32),
 }
 
 /// The modifier of the cast `target` names, when it has one this evaluator
@@ -221,6 +226,13 @@ fn cast_typmod(target: &str, db_type: &DbType) -> Result<Option<CastTypmod>, Str
             Some(Err(e)) => return Err(e),
             None => None,
         });
+    }
+    if matches!(db_type, DbType::BIT | DbType::VARBIT) {
+        return match crate::core::rql::type_modifier::parse_bit_typmod(target) {
+            Some(Ok(crate::core::rql::type_modifier::TextTypmod::Bits(n))) => Ok(Some(CastTypmod::Bits(n))),
+            Some(Err(e)) => Err(e),
+            _ => Ok(None),
+        };
     }
     if !matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL) {
         return Ok(None);
@@ -269,7 +281,15 @@ fn cast_typmod(target: &str, db_type: &DbType) -> Result<Option<CastTypmod>, Str
 /// `value`, the result of a cast, held to the cast's modifier.
 fn apply_cast_typmod(value: Value, typmod: CastTypmod) -> Result<Value, String> {
     let Value::Data { bytes, db_type } = value else { return Ok(Value::Null) };
+    if let CastTypmod::IntegerBits(n) = typmod {
+        let v = as_i64_bytes(&db_type, &bytes).ok_or_else(|| "an integer could not be read".to_string())?;
+        return Ok(Value::Data { bytes: crate::core::pg_types::bits_of_integer(v, n), db_type: DbType::BIT });
+    }
     let bytes = match typmod {
+        CastTypmod::Bits(n) => {
+            crate::core::pg_types::resize_bits(&bytes, n, db_type == DbType::BIT).unwrap_or(bytes)
+        }
+        CastTypmod::IntegerBits(_) => bytes,
         CastTypmod::Text(t) => match std::str::from_utf8(&bytes) {
             Ok(text) => t.cast(text).as_bytes().to_vec(),
             Err(_) => bytes,
@@ -794,7 +814,7 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "INTERVAL" => DbType::INTERVAL,
             "MACADDR" => DbType::MACADDR,
             "MACADDR8" => DbType::MACADDR8,
-            "BIT" => DbType::BIT,
+            "BIT" | "\"BIT\"" => DbType::BIT,
             "VARBIT" | "BIT VARYING" => DbType::VARBIT,
             "TIME" | "TIME WITHOUT TIME ZONE" => DbType::TIME,
             "TIMETZ" | "TIME WITH TIME ZONE" => DbType::TIMETZ,
@@ -921,6 +941,15 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
     }
     let db_type = cast_target(target)
         .ok_or_else(|| format!("cast to '{}' is not supported yet", target.trim()))?;
+    // `5::bit(8)` is 00000101, an integer's low bits; read as the text of a
+    // bit string, `1::bit(8)` was `1`. A bare `bit` is one bit here.
+    if db_type == DbType::BIT && matches!(static_type(&inner), DbType::I16 | DbType::I32 | DbType::I64) {
+        let n = match cast_typmod(target, &db_type)? {
+            Some(CastTypmod::Bits(n)) => n,
+            _ => 1,
+        };
+        return Ok(Expr::TypmodCast { value: Box::new(inner), typmod: CastTypmod::IntegerBits(n) });
+    }
     let cast = Expr::Cast(Box::new(inner), db_type.clone());
     if let Some(typmod) = cast_typmod(target, &db_type)? {
         return Ok(Expr::TypmodCast { value: Box::new(cast), typmod });
@@ -4561,6 +4590,7 @@ pub fn static_type(expr: &Expr) -> DbType {
         Expr::Cast(_, DbType::JSONTEXT) => DbType::STRING,
         Expr::Cast(_, db_type) => db_type.clone(),
         Expr::NumericCast { .. } => DbType::DECIMAL,
+        Expr::TypmodCast { typmod: CastTypmod::IntegerBits(_), .. } => DbType::BIT,
         Expr::TypmodCast { value, .. } => static_type(value),
         // Each side typed once: the guards asked up to three times a side,
         // recursively, and a chain of `||` grew as three to its length.
@@ -5925,6 +5955,8 @@ pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, S
                     Err(_) => bytes.len(),
                 },
                 (TextFunc::Length, _) if !matches!(db_type, DbType::BYTEA) => as_text(&args[0]).chars().count(),
+                // Without the count of bits stored before them.
+                (_, DbType::BIT | DbType::VARBIT) => bytes.len().saturating_sub(4),
                 _ => bytes.len(),
             };
             Value::Data {
@@ -8334,7 +8366,13 @@ pub(crate) fn held_to_text_length(value: Value, field: &SchemaField) -> Result<V
         }
         // A text value to a declared length, a time value to a declared
         // precision (`type_modifier::assign_bytes` checks the column's type).
-        Value::Data { bytes, db_type } if *db_type == field.db_type || *db_type == DbType::STRING => {
+        // (`bit` and `bit varying` are stored alike, and held alike.)
+        Value::Data { bytes, db_type }
+            if *db_type == field.db_type
+                || *db_type == DbType::STRING
+                || (*db_type == DbType::BIT && field.db_type == DbType::VARBIT)
+                || (*db_type == DbType::VARBIT && field.db_type == DbType::BIT) =>
+        {
             match crate::core::rql::type_modifier::assign_bytes(field, bytes)? {
                 Some(held) => Ok(Value::Data { bytes: held, db_type: db_type.clone() }),
                 None => Ok(value),

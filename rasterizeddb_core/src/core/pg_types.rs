@@ -648,6 +648,52 @@ fn encode_bits(bits: &[bool]) -> Vec<u8> {
     out
 }
 
+/// The number of bits a stored bit string holds; `None` for bytes that are
+/// not one.
+pub fn bit_count(bytes: &[u8]) -> Option<u32> {
+    let count = u32::try_from(be_i32(bytes, 0)?).ok()?;
+    (bytes.len() - 4 == (count as usize).div_ceil(8)).then_some(count)
+}
+
+/// A stored bit string cast to `bit(n)` (`fixed`: cut at the right, or
+/// zeros added there) or `bit varying(n)` (cut only). `None` when it is
+/// already as the type has it.
+pub fn resize_bits(bytes: &[u8], n: u32, fixed: bool) -> Option<Vec<u8>> {
+    let count = bit_count(bytes)?;
+    if count == n || (!fixed && count < n) {
+        return None;
+    }
+    let mut out = (n as i32).to_be_bytes().to_vec();
+    let size = (n as usize).div_ceil(8);
+    out.extend_from_slice(&bytes[4..][..size.min(bytes.len() - 4)]);
+    out.resize(4 + size, 0);
+    // The bits past the last one are zeros, as they are in every bit string.
+    if n % 8 != 0
+        && let Some(last) = out.last_mut()
+    {
+        *last &= 0xFFu8 << (8 - n % 8);
+    }
+    Some(out)
+}
+
+/// An integer cast to `bit(n)`: its low `n` bits, with its
+/// sign repeated above them when there are more.
+pub fn bits_of_integer(value: i64, n: u32) -> Vec<u8> {
+    let bits: Vec<bool> = (0..n).rev().map(|at| (value >> at.min(63)) & 1 == 1).collect();
+    encode_bits(&bits)
+}
+
+/// A stored bit string assigned to a column of `n` bits: refused when it is
+/// of another length than `bit(n)` (22026), or longer than `bit varying(n)`
+/// (22001). Zeros past the length are no exception, as spaces are for text.
+pub fn check_bit_length(bytes: &[u8], n: u32, fixed: bool) -> Result<(), String> {
+    match bit_count(bytes) {
+        Some(count) if fixed && count != n => Err(format!("bit string length {count} does not match type bit({n})")),
+        Some(count) if !fixed && count > n => Err(format!("bit string too long for type bit varying({n})")),
+        _ => Ok(()),
+    }
+}
+
 pub fn format_bit_string(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return Some(String::new());

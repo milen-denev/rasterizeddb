@@ -1,5 +1,6 @@
 //! Values in the types they have: integer keys of `mod`, empty byte strings,
-//! times of day and arrays. Every answer is PostgreSQL 18's.
+//! times of day, arrays, and bit strings of a declared length. Every answer is
+//! PostgreSQL 18's.
 
 use super::feature_round_tests::{db, ok, q};
 use super::owner_tests::{Session, session};
@@ -75,7 +76,86 @@ async fn expressions_answer_in_the_type_of_their_values() {
             (r#"SELECT id FROM v ORDER BY ARRAY[-k, id]"#, Ok(r#"3 / 2 / 1"#)),
             (r#"SELECT ARRAY[E'a\tb', E'c\nd', 'e f', 'g']::text"#, Ok(r#"{"a	b","c
 d","e f",g}"#)),
+            (r#"SELECT length(B'1010'), octet_length(B'101010101'), bit_length('101'::varbit)"#, Ok(r#"4|2|3"#)),
         ];
         all(&db, &mut s, using, &cases).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bit_string_is_held_to_its_declared_length() {
+    let db = db().await;
+    let mut s = session(&db);
+    for using in kinds() {
+        ok(&db, &mut s, "DROP TABLE IF EXISTS b").await;
+        let create = format!("CREATE TABLE b (id int PRIMARY KEY, e bit(3), f bit varying(3), g varbit, a bit(3)[]){using}");
+        ok(&db, &mut s, &create).await;
+        ok(
+            &db,
+            &mut s,
+            "INSERT INTO b VALUES (1, '101', '10', '10101', '{101,111}'), (2, NULL, NULL, NULL, NULL), (3, '000', '', '', '{}')",
+        )
+        .await;
+        let cases = [
+            (r#"INSERT INTO b (id, e) VALUES (4, '1010')"#, Err(r#"22026"#)),
+            (r#"INSERT INTO b (id, e) VALUES (4, '10')"#, Err(r#"22026"#)),
+            (r#"INSERT INTO b (id, e) VALUES (4, '')"#, Err(r#"22026"#)),
+            (r#"INSERT INTO b (id, f) VALUES (4, '1010')"#, Err(r#"22001"#)),
+            (r#"INSERT INTO b (id, f) VALUES (4, '1000')"#, Err(r#"22001"#)),
+            (r#"INSERT INTO b (id, a) VALUES (4, '{10}')"#, Err(r#"22026"#)),
+            (r#"INSERT INTO b (id, e) SELECT 4, g FROM b WHERE id = 1"#, Err(r#"22026"#)),
+            (r#"UPDATE b SET e = '1111' WHERE id = 1"#, Err(r#"22026"#)),
+            (r#"UPDATE b SET e = f WHERE id = 1"#, Err(r#"22026"#)),
+            (r#"UPDATE b SET f = g WHERE id = 1"#, Err(r#"22001"#)),
+            (r#"INSERT INTO b (id, e, f) VALUES (5, '1010'::bit(3), '1011'::varbit(3))"#, Ok(r#""#)),
+            (r#"UPDATE b SET f = e WHERE id = 5"#, Ok(r#""#)),
+            (r#"SELECT id, e, f, g, a FROM b ORDER BY id"#, Ok(r#"1|101|10|10101|{101,111} / 2|NULL|NULL|NULL|NULL / 3|000|||{} / 5|101|101|NULL|NULL"#)),
+            (r#"SELECT id FROM b WHERE e = '101' ORDER BY id"#, Ok(r#"1 / 5"#)),
+            (r#"SELECT '1010'::bit(3), '1010'::varbit(3), '10'::bit(4), '10'::varbit(4), '101010101'::bit(9), '111111111'::bit(8), B'11'::bit(10)"#, Ok(r#"101|101|1000|10|101010101|11111111|1100000000"#)),
+            (r#"SELECT 5::bit(8), (-5)::bit(4), 300::bit(4), 5::bigint::bit(66), (-5)::bigint::bit(66), 1::bit"#, Ok(r#"00000101|1011|1100|000000000000000000000000000000000000000000000000000000000000000101|111111111111111111111111111111111111111111111111111111111111111011|1"#)),
+            (r#"SELECT '{1010,1}'::bit(3)[], '{1010,1}'::varbit(3)[]"#, Ok(r#"{101,100}|{101,1}"#)),
+            (r#"SELECT CAST('1010' AS bit varying(2)), '101'::"bit""#, Ok(r#"10|101"#)),
+            (r#"SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'b'::regclass AND attnum > 1 AND attnum < 5 ORDER BY attnum"#, Ok(r#"bit(3) / bit varying(3) / bit varying"#)),
+            (r#"SELECT column_name, data_type, character_maximum_length, character_octet_length FROM information_schema.columns WHERE table_name = 'b' AND column_name IN ('e', 'f', 'g') ORDER BY ordinal_position"#, Ok(r#"e|bit|3|NULL / f|bit varying|3|NULL / g|bit varying|NULL|NULL"#)),
+            (r#"ALTER TABLE b ALTER COLUMN e TYPE bit(4)"#, Err(r#"22026"#)),
+            (r#"ALTER TABLE b ALTER COLUMN f TYPE bit varying(2)"#, Err(r#"22001"#)),
+            (r#"ALTER TABLE b ALTER COLUMN f TYPE bit varying(5)"#, Ok(r#""#)),
+            (r#"UPDATE b SET f = '10101' WHERE id = 1"#, Ok(r#""#)),
+            (r#"ALTER TABLE b ALTER COLUMN f TYPE bit varying"#, Ok(r#""#)),
+            (r#"UPDATE b SET f = '1010101' WHERE id = 1"#, Ok(r#""#)),
+            (r#"ALTER TABLE b ADD COLUMN h bit(2) DEFAULT '10'"#, Ok(r#""#)),
+            (r#"INSERT INTO b (id, h) VALUES (6, '1')"#, Err(r#"22026"#)),
+            (r#"SELECT id, f, h FROM b ORDER BY id"#, Ok(r#"1|1010101|10 / 2|NULL|10 / 3||10 / 5|101|10"#)),
+            (r#"CREATE TABLE bad (e bit(0))"#, Err(r#"22023"#)),
+            (r#"CREATE TABLE bad (e varbit(83886081))"#, Err(r#"22023"#)),
+            (r#"SELECT '1'::bit(0)"#, Err(r#"22023"#)),
+        ];
+        all(&db, &mut s, using, &cases).await;
+    }
+}
+
+/// A bare `bit` is what every dump of an older server says for `bit(n)`: it
+/// has no length, and a new dump of it says so in a way that PostgreSQL does
+/// not read as one bit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bit_column_without_a_length_takes_any() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE b (e bit, f \"bit\")").await;
+    ok(&db, &mut s, "INSERT INTO b VALUES ('1010', '101'), ('1', '')").await;
+    ok(&db, &mut s, "CREATE TABLE c (LIKE b)").await;
+    ok(&db, &mut s, "INSERT INTO c SELECT e, f FROM b").await;
+    let cases = [
+        ("SELECT e, f FROM c ORDER BY length(e)", Ok("1| / 1010|101")),
+        (
+            "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'c'::regclass AND attnum > 0 ORDER BY attnum",
+            Ok("\"bit\" / \"bit\""),
+        ),
+        // Given a length, it is held to it.
+        ("ALTER TABLE c ALTER COLUMN e TYPE bit(4)", Err("22026")),
+        ("DELETE FROM c WHERE length(e) = 1", Ok("")),
+        ("ALTER TABLE c ALTER COLUMN e TYPE bit(4)", Ok("")),
+        ("INSERT INTO c (e) VALUES ('1')", Err("22026")),
+    ];
+    all(&db, &mut s, "", &cases).await;
 }

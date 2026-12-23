@@ -1702,6 +1702,10 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
     if crate::core::rql::json_map::shadow_for(&field.name, &schema.json_columns).is_some() {
         return info("jsonb", "jsonb");
     }
+    let bits = match typmod {
+        Some(TextTypmod::Bits(n)) => Some(n),
+        _ => None,
+    };
     match field.literal_type() {
         DbType::BOOL => info("boolean", "bool"),
         DbType::I8 | DbType::I16 => ColumnInfo { numeric_scale: Some(0), ..binary("smallint", "int2", 16) },
@@ -1765,8 +1769,8 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::ARRAY => info("ARRAY", "_text"),
         DbType::MACADDR => info("macaddr", "macaddr"),
         DbType::MACADDR8 => info("macaddr8", "macaddr8"),
-        DbType::BIT => info("bit", "bit"),
-        DbType::VARBIT => info("bit varying", "varbit"),
+        DbType::BIT => ColumnInfo { character_maximum_length: bits, ..info("bit", "bit") },
+        DbType::VARBIT => ColumnInfo { character_maximum_length: bits, ..info("bit varying", "varbit") },
         DbType::POINT => info("point", "point"),
         DbType::LINE => info("line", "line"),
         DbType::LSEG => info("lseg", "lseg"),
@@ -1916,6 +1920,7 @@ fn with_system_columns(view: &str, system: SystemColumns, create: &mut String, i
 /// column, PostgreSQL's 1 GB bound for `text`, NULL for anything else.
 fn octet_length(info: &ColumnInfo) -> Option<i64> {
     match (info.character_maximum_length, info.udt_name) {
+        (_, "bit" | "varbit") => None,
         (Some(n), _) => Some(i64::from(n) * 4),
         (None, "text" | "varchar" | "bpchar") => Some(1_073_741_824),
         _ => None,
