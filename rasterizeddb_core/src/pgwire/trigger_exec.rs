@@ -1215,7 +1215,7 @@ fn own_transactions(words: &[String], text: &str) -> Option<String> {
 
 /// PostgreSQL's name of `text` when it is one of the index and partition
 /// statements it runs in transactions of its own, for their `CONCURRENTLY`.
-fn index_concurrently(text: &str) -> Option<&'static str> {
+pub(super) fn index_concurrently(text: &str) -> Option<&'static str> {
     if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"CONCURRENTLY") {
         return None;
     }

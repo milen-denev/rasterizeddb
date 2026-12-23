@@ -13120,8 +13120,10 @@ where
     }
     // An index built or dropped `CONCURRENTLY`, in a client's block or after
     // another statement of its implicit one. A body's is refused before
-    // (`trigger_exec::body_refusal`).
-    if state.transaction.as_ref().is_some_and(|t| !t.implicit || t.ran > 0)
+    // (`trigger_exec::body_refusal`). Not the engine's own for a partition,
+    // whose parent's kept statements may say it (1.2.9 took it for one).
+    if !state.partition_internal
+        && state.transaction.as_ref().is_some_and(|t| !t.implicit || t.ran > 0)
         && let Some(tag) = trigger_exec::refused_in_a_block(stmt)
     {
         return fail_statement(state, stream, "25001", &format!("{tag} cannot run inside a transaction block")).await;

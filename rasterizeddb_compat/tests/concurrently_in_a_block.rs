@@ -69,4 +69,18 @@ async fn concurrently_is_refused_in_a_transaction_block() {
     );
     c.batch_execute("DROP INDEX CONCURRENTLY ct_j").await.unwrap();
     c.batch_execute("REINDEX (CONCURRENTLY) INDEX ct_i").await.unwrap();
+
+    // A partitioned table's index has no such form.
+    c.batch_execute("CREATE TABLE cp (a int, b int) PARTITION BY RANGE (a)").await.unwrap();
+    c.batch_execute("CREATE TABLE cp1 PARTITION OF cp FOR VALUES FROM (0) TO (10)").await.unwrap();
+    assert_eq!(
+        refusal(&c, "CREATE INDEX CONCURRENTLY cp_i ON cp (b)").await,
+        refused("0A000", "cannot create index on partitioned table \"cp\" concurrently")
+    );
+    c.batch_execute("CREATE INDEX cp_i ON cp (b)").await.unwrap();
+    assert_eq!(
+        refusal(&c, "DROP INDEX CONCURRENTLY cp_i").await,
+        refused("0A000", "cannot drop partitioned index \"cp_i\" concurrently")
+    );
+    c.batch_execute("DROP INDEX cp_i").await.unwrap();
 }
