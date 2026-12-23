@@ -9615,7 +9615,10 @@ where
                     with_method = rewritten;
                     with_method.as_str()
                 }
-                None => stmt,
+                None => {
+                    crate::core::rql::declared_partitions::note_row_partitions(stmt, method.trim_matches(|c| c == '\'' || c == '"'));
+                    stmt
+                }
             }
         }
         _ => stmt,

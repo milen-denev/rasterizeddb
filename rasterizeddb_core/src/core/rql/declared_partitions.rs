@@ -1175,7 +1175,7 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
             Strategy::List
         } else {
             // HASH, or something the engine refuses in its own words.
-            return None;
+            return hash_method_refusal(&toks, &spans, sql, past).map(Err);
         };
         let Some((key, after)) = inside(sql, &toks, &spans, by + 3) else {
             return Some(Err(refusal("42601", "syntax error: expected (column) after PARTITION BY RANGE or LIST")));
@@ -1276,6 +1276,48 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
         }
     }
     None
+}
+
+/// The refusal of `PARTITION BY HASH … USING columnar`: the engine places a
+/// hash-partitioned table's rows itself, in row partitions. `None` when the
+/// statement names no method after its column list, or the row store's.
+fn hash_method_refusal(toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], sql: &str, past: usize) -> Option<Refusal> {
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let outside = |i: &usize| lock_set::depth_at(toks, *i) == 0;
+    (past..toks.len()).find(|&i| kw(i, "PARTITION") && kw(i + 1, "BY") && kw(i + 2, "HASH") && outside(&i))?;
+    let at = (past..toks.len()).find(|&i| kw(i, "USING") && matches!(toks.get(i + 1), Some(Tok::Word { .. })) && outside(&i))?;
+    if kw(at + 1, "heap") {
+        return None;
+    }
+    Some(refusal(
+        "0A000",
+        format!(
+            "a table partitioned by HASH cannot be stored USING {}: its partitions are row tables. For rows with a time use \
+             CREATE ANALYTICS TABLE … WITH (partition_by = '<column>', partitions = <n>), which spreads a column's values over \
+             columnar partitions",
+            sql.get(spans[at + 1].clone()).unwrap_or("columnar")
+        ),
+    ))
+}
+
+/// Says that `default_table_access_method` was not followed, for a `CREATE
+/// TABLE … PARTITION BY HASH` that names no method.
+pub fn note_row_partitions(sql: &str, method: &str) {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"PARTITION") {
+        return;
+    }
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let hash = kw(0, "CREATE")
+        && (0..toks.len()).any(|i| kw(i, "PARTITION") && kw(i + 1, "BY") && kw(i + 2, "HASH") && lock_set::depth_at(&toks, i) == 0)
+        && !(0..toks.len()).any(|i| kw(i, "USING") && lock_set::depth_at(&toks, i) == 0);
+    if hash {
+        crate::core::notice::push(
+            "NOTICE",
+            "00000",
+            format!("default_table_access_method = {method} is not followed: a table partitioned by HASH has row partitions"),
+        );
+    }
 }
 
 /// `statement`, written for the table `from`, as the same statement for the
@@ -2258,6 +2300,10 @@ mod tests {
             Statement::CreateParent { strategy: Strategy::List, if_not_exists: true, .. }
         ));
         assert!(parse_statement("CREATE TABLE t (a int) PARTITION BY HASH (a)").is_none());
+        assert!(parse_statement("CREATE TABLE t (a int) PARTITION BY HASH (a) PARTITIONS 4 USING heap").is_none());
+        for sql in ["CREATE TABLE t (a int) PARTITION BY HASH (a) PARTITIONS 4 USING columnar", "CREATE TABLE t (a int) PARTITION BY HASH (a) USING column_only"] {
+            assert!(matches!(parse_statement(sql), Some(Err(("0A000", m))) if m.contains("CREATE ANALYTICS TABLE")), "{sql}");
+        }
         assert!(parse_statement("CREATE TABLE t (a int)").is_none());
         assert!(matches!(
             ok("CREATE TABLE t (a int, \"B\" int) PARTITION BY RANGE (a, \"B\")"),
