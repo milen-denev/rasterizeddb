@@ -23,6 +23,7 @@
 - **Equal values are one group.** `GROUP BY`, `DISTINCT` and `count(DISTINCT …)` treat equal intervals, arrays and ranges as one value (`1 day` and `24 hours`), and `count(DISTINCT …)` equal JSON documents.
 - **Equal intervals and arrays are one key.** A `UNIQUE` column or key, `ON CONFLICT`, and `UNION`, `INTERSECT` and `EXCEPT` compared their stored bytes, so a `UNIQUE` interval column took `24 hours` beside `1 day`. The second is refused now (`23505`). Rows already stored stay and can be read; to find them, `SELECT iv, count(*) FROM t GROUP BY iv HAVING count(*) > 1`.
 - `key IN (CAST('1' AS integer), …)` uses the key's index, as `'1'::integer` did.
+- **A number under a cast is the number the cast gives, in an `IN` list and in a row comparison.** `id IN (3.6::integer)` found nothing where PostgreSQL finds 4, `id IN ('99999999999'::integer)` found nothing instead of failing with `22003`, and `s IN ('99999'::integer)` failed on a `smallint` column.
 - **`numrange`, `tsrange` and `tstzrange` compare with the kinds of their bounds**: `[1,2)` is not `(1,2)`.
 - `INSERT … SELECT` copies ranges, bit strings, geometric shapes and vectors.
 - **`RENAME COLUMN` rewrites the views that read the column**, and each view keeps the names of its own columns. It is refused (`0A000`) when a view's text does not say which table the column is of ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#ddl)).
