@@ -587,6 +587,9 @@ fn first_nested_with(sql: &str) -> Option<String> {
             t => [
                 "SELECT", "WHERE", "AND", "OR", "NOT", "EXISTS", "IN", "ANY", "SOME", "ARRAY", "THEN", "ELSE", "WHEN",
                 "CASE", "ON", "HAVING", "BETWEEN", "LIKE", "ILIKE", "BY", "LIMIT", "OFFSET", "RETURNING", "SET",
+                // Not a value, but run a row of the items before it at a time
+                // as one is.
+                "LATERAL",
             ]
             .iter()
             .any(|w| is_kw(t, w)),
@@ -634,19 +637,45 @@ pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
             .count()
     };
     const DRAWN: &[&[u8]] = &[b"random(", b"gen_random", b"uuid_generate", b"uuidv", b"clock_timestamp", b"nextval"];
+    let mut drawn: Vec<bool> = Vec::with_capacity(defs.len());
     for (i, d) in defs.iter().enumerate() {
-        if DRAWN.iter().any(|f| contains_ignore_ascii_case(&d.body, f)) {
+        // Its own, or by a definition it reads.
+        let draws = DRAWN.iter().any(|f| contains_ignore_ascii_case(&d.body, f))
+            || defs[..i].iter().zip(&drawn).any(|(e, drawn)| *drawn && refers(&d.body, e) > 0);
+        drawn.push(draws);
+        if draws {
             let uses = refers(&rest, d) + defs[i + 1..].iter().map(|l| refers(&l.body, d)).sum::<usize>();
             if uses > 1 {
                 return None;
             }
         }
     }
-    let derived = |k: usize| -> String {
+    // Each definition in a relation's place, an earlier one's among them. One
+    // that reads an earlier one is a WITH there, which runs each once; where
+    // the query reads a row around it, the earlier one stands in its own FROM
+    // list's place, since nothing gives a WITH there that row.
+    let around = crate::core::rql::cte::reads_around(query);
+    let mut in_place: Vec<String> = Vec::with_capacity(defs.len());
+    let with_earlier = |body: &str, earlier: &[String]| -> Option<String> {
+        let mut edits = Vec::new();
+        for r in relation_references(body) {
+            if body[r.span.clone()].contains('.') {
+                continue;
+            }
+            let Some(k) = defs[..earlier.len()].iter().position(|e| r.name.eq_ignore_ascii_case(&e.name)) else { continue };
+            let alias = if r.aliased { String::new() } else { format!(" {}", name_of(&defs[k])) };
+            edits.push((r.span.start, r.span.end, format!("{}{alias}", earlier[k])));
+        }
+        with_edits(body, edits)
+    };
+    let derived = |k: usize, earlier: &[String]| -> String {
         let d = &defs[k];
         let own = d.recursive && refers(&d.body, d) > 0;
-        if d.columns.is_none() && !own && !defs[..k].iter().any(|e| refers(&d.body, e) > 0) {
-            return format!("({})", d.body);
+        let plain = around || !defs[..k].iter().any(|e| refers(&d.body, e) > 0);
+        if d.columns.is_none() && !own && plain {
+            if let Some(body) = with_earlier(&d.body, earlier) {
+                return format!("({body})");
+            }
         }
         let items: Vec<String> = defs[..=k]
             .iter()
@@ -658,6 +687,14 @@ pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
         let recursive = if d.recursive { "RECURSIVE " } else { "" };
         format!("(WITH {recursive}{} SELECT * FROM {})", items.join(", "), name_of(d))
     };
+    for k in 0..defs.len() {
+        let text = derived(k, &in_place);
+        // Each reference holds a copy of what it reads.
+        if text.len() > 1 << 20 {
+            return None;
+        }
+        in_place.push(text);
+    }
     let mut edits = Vec::new();
     for r in relation_references(&rest) {
         if rest[r.span.clone()].contains('.') {
@@ -665,7 +702,7 @@ pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
         }
         let Some(k) = defs.iter().position(|d| r.name.eq_ignore_ascii_case(&d.name)) else { continue };
         let alias = if r.aliased { String::new() } else { format!(" {}", name_of(&defs[k])) };
-        edits.push((r.span.start, r.span.end, format!("{}{alias}", derived(k))));
+        edits.push((r.span.start, r.span.end, format!("{}{alias}", in_place[k])));
     }
     with_edits(rest.trim_end().trim_end_matches(';'), edits)
 }

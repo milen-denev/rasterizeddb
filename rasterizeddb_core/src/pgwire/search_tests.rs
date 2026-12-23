@@ -413,6 +413,15 @@ async fn a_vector_is_stored_beside_the_text_it_was_made_from() {
     ok(&db, &mut s, &store(1, "first text, edited")).await;
     ok(&db, &mut s, "UPDATE memo SET id = 10 WHERE id = 1").await;
     assert_eq!(ids(&db, &mut s, pending).await, ["2"]);
+    // The same text assigned again keeps its vector, by an UPDATE and by an
+    // upsert of every column.
+    ok(&db, &mut s, "UPDATE memo SET body = 'first text, edited' WHERE id = 10").await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["2"]);
+    ok(&db, &mut s, "INSERT INTO memo VALUES (10, 'first text, edited') ON CONFLICT (id) DO UPDATE SET body = excluded.body").await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["2"]);
+    ok(&db, &mut s, "INSERT INTO memo VALUES (10, 'another text') ON CONFLICT (id) DO UPDATE SET body = excluded.body").await;
+    assert_eq!(ids(&db, &mut s, pending).await, ["2", "10"]);
+    ok(&db, &mut s, "UPDATE memo SET body = 'first text, edited' WHERE id = 10").await;
     // A vector of another width, or any other value, is refused.
     q(&db, &mut s, "UPDATE memo SET __sv_body = __rdb_search_store('[1,2,3]') WHERE id = 2").await.expect_err("three numbers");
     q(&db, &mut s, "UPDATE memo SET __sv_body = '[1,2,3]' WHERE id = 2").await.expect_err("a generated column");

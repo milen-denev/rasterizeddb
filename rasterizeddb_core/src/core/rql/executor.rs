@@ -5054,6 +5054,12 @@ async fn apply_on_delete(
         })
         .collect();
     database.tables_for(&children, owner()).await?;
+    // An action below commits its writes as it returns, and a later key, or the
+    // parent's own write, can still refuse the statement: an overwrite in place
+    // keeps no version the abort could bring back.
+    if children.iter().any(|(_, mode)| *mode == TableMode::RowExclusive) {
+        database.transactions.forbid_in_place(tx);
+    }
 
     for (child_table, fk) in referencing {
         let Some(referenced) = keys.iter().find(|k| k.of(&fk)) else {
@@ -6025,6 +6031,12 @@ async fn apply_on_update(
         })
         .collect();
     database.tables_for(&children, owner()).await?;
+    // An action below commits its writes as it returns, and a later key, or the
+    // parent's own write, can still refuse the statement: an overwrite in place
+    // keeps no version the abort could bring back.
+    if children.iter().any(|(_, mode)| *mode == TableMode::RowExclusive) {
+        database.transactions.forbid_in_place(tx);
+    }
 
     for (child_table, fk) in referencing {
         let Some(change) = changes.columns.iter().find(|c| c.of(&fk)) else {
@@ -9400,10 +9412,12 @@ async fn execute_update_from(
     // (`correlated::rewrite_update`), which reads the target itself.
     let mut correlated_values: Option<&str> = None;
     let source_clause = if source_text.trim_start().starts_with('(') {
-        let Some(close) = source_text.rfind(')') else {
+        // Its own bracket: one of a join after it (`… x LEFT JOIN y ON (…)`)
+        // closes something else.
+        let Some(close) = crate::core::sql_scan::matching_close(source_text, 0) else {
             return ddl_error("unterminated subquery in the FROM clause");
         };
-        let inner = source_text[source_text.find('(').unwrap_or(0) + 1..close].trim();
+        let inner = source_text[1..close].trim();
         let alias = source_text[close + 1..]
             .trim()
             .trim_start_matches("AS ")
@@ -10029,10 +10043,10 @@ async fn execute_delete_using(
     // A derived source is materialised first, exactly as `UPDATE … FROM` does.
     let mut temps: Vec<String> = Vec::new();
     let source_clause = if source_text.trim_start().starts_with('(') {
-        let Some(close) = source_text.rfind(')') else {
+        let Some(close) = crate::core::sql_scan::matching_close(source_text, 0) else {
             return ddl_error("unterminated subquery in the USING clause");
         };
-        let inner = source_text[source_text.find('(').unwrap_or(0) + 1..close].trim();
+        let inner = source_text[1..close].trim();
         let alias = source_text[close + 1..]
             .trim()
             .trim_start_matches("AS ")
@@ -10083,19 +10097,25 @@ async fn delete_using_join(
     depth: usize,
     tx: TxId,
 ) -> Result<Vec<u8>, String> {
-    let condition = evenly_spaced(condition);
+    let names = crate::core::rql::join_write::Names::of(table, target_alias, source_clause, database);
+    let condition = names.qualified(&evenly_spaced(condition))?;
     let condition = condition.as_str();
+    let returning = returning.map(|r| names.returning(r.trim())).transpose()?;
+    let returning = returning.as_deref();
     // The target's key. Without one there is no way to name the row again.
     // Composite on every partitioned target, whose rows are written back
     // through the partitioned `DELETE`, each routed by the key to its one
     // partition (§1b).
+    let mut keyed = true;
     let key = {
         let table_ref = database.table_for(table, owner(), TableMode::RowExclusive).await?;
         let handle = table_ref
             .as_ref()
             .clone()
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
-        identifying_key(&handle.schema).or_else(|| crate::core::row::identifying_key::whole_row_key(&handle.schema)).ok_or_else(|| {
+        let named = identifying_key(&handle.schema);
+        keyed &= named.is_some();
+        named.or_else(|| crate::core::row::identifying_key::whole_row_key(&handle.schema)).ok_or_else(|| {
             format!(
                 "DELETE … USING needs a unique column on '{}' to name each row by",
                 table
@@ -10118,7 +10138,7 @@ async fn delete_using_join(
     };
     let target_columns: Vec<String> = target_fields.iter().map(|f| f.name.clone()).collect();
     let (terms, shared, as_joined) =
-        shared_terms(recheck_terms(condition, target_alias, &target_columns), table, target_alias, source_clause);
+        shared_terms(recheck_terms(condition, target_alias, &target_columns), keyed, table, target_alias, source_clause);
     let recheck = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
@@ -10256,6 +10276,7 @@ async fn update_from_join(
     // this is refused rather than guessed at. Composite on every partitioned
     // target, whose rows are written back through the partitioned `UPDATE`,
     // each routed by the key to its one partition (§1b).
+    let mut keyed = true;
     let key = {
         let table_ref = database.table_for(table, owner(), TableMode::RowExclusive).await?;
         let handle = table_ref
@@ -10263,7 +10284,9 @@ async fn update_from_join(
             .clone()
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
         // The guard is a shard read lock; it ends here, before any await.
-        identifying_key(&handle.schema).or_else(|| crate::core::row::identifying_key::whole_row_key(&handle.schema)).ok_or_else(|| {
+        let named = identifying_key(&handle.schema);
+        keyed &= named.is_some();
+        named.or_else(|| crate::core::row::identifying_key::whole_row_key(&handle.schema)).ok_or_else(|| {
             format!(
                 "UPDATE … FROM needs a unique column on '{}' to write each row back by",
                 table
@@ -10289,23 +10312,26 @@ async fn update_from_join(
     if assignments.is_empty() {
         return Err("UPDATE has no assignments".to_string());
     }
+    // A bare name of a source's column, with its source: a value written as
+    // `t.v + d` was worked out by the join, as nothing the target's own write
+    // could read, and beside a writer that did not pause it lost every race.
+    let names = crate::core::rql::join_write::Names::of(table, target_alias, source_clause, database);
+    for (_, value) in assignments.iter_mut() {
+        *value = names.qualified(value)?;
+    }
+    let returning = returning.map(|r| names.returning(r.trim())).transpose()?;
+    let returning = returning.as_deref();
 
     // A correlated subquery is pulled out of the join predicate: its value
     // depends on the candidate row, so it can only be decided once that row
     // exists.
-    let source_alias = source_clause
-        .split_whitespace()
-        .next_back()
-        .unwrap_or(source_clause)
-        .trim_matches('"')
-        .to_string();
-    let mut aliases = vec![target_alias.to_string(), source_alias];
+    let mut aliases = vec![target_alias.to_string()];
     for alias in source_aliases(source_clause) {
         if !aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias)) {
             aliases.push(alias);
         }
     }
-    let condition = evenly_spaced(condition);
+    let condition = names.qualified(&evenly_spaced(condition))?;
     let condition = condition.as_str();
     let (mut join_condition, correlated) = split_correlated_terms(condition, &aliases)?;
     if join_condition.trim().is_empty() {
@@ -10418,7 +10444,7 @@ async fn update_from_join(
     let recheck_at = projection.len();
     let target_columns: Vec<String> = target_schema.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
     let (terms, shared, unchecked) =
-        shared_terms(recheck_terms(&join_condition, target_alias, &target_columns), table, target_alias, source_clause);
+        shared_terms(recheck_terms(&join_condition, target_alias, &target_columns), keyed, table, target_alias, source_clause);
     as_joined |= unchecked;
     let recheck = terms
         .filter(|t| !t.is_empty())
@@ -10820,21 +10846,46 @@ impl JoinedWrite {
 /// `NOT EXISTS`, and the write passed them all over; the second saw what the
 /// batches before it wrote, and passed over the rows after the first 128.
 /// Both without an error.
+///
+/// So is a term that answers anew each time it is asked (`a.v = 5 OR
+/// random() < 0.5`): the join asked it of each row once, and asked again, the
+/// write kept half of what the join had chosen. And any subquery's, when
+/// `keyed` is false: the target has no key, and the recheck's own statement
+/// can answer no subquery that names its row.
+///
+/// `terms` is `None` for a condition that could not be cut into terms.
 fn shared_terms(
     terms: Option<Vec<String>>,
+    keyed: bool,
     table: &str,
     target_alias: &str,
     source_clause: &str,
 ) -> (Option<Vec<String>>, Option<String>, bool) {
-    let Some(terms) = terms else { return (None, None, false) };
+    // Nothing to recheck a changed row by, so none may have changed.
+    let Some(terms) = terms else { return (None, None, true) };
     let sources = source_aliases(source_clause);
+    let (anew, terms): (Vec<String>, Vec<String>) = terms.into_iter().partition(|term| answers_anew(term));
     let (queries, own): (Vec<String>, Vec<String>) = terms.into_iter().partition(|term| holds_query(term));
     let (unchecked, shared): (Vec<String>, Vec<String>) = queries.into_iter().partition(|term| {
-        names_relation(term, table) || sources.iter().any(|s| crate::core::rql::policies::reads_from_outside(term, s))
+        !keyed || names_relation(term, table) || sources.iter().any(|s| crate::core::rql::policies::reads_from_outside(term, s))
     });
     let shared: Vec<String> =
         shared.into_iter().map(|term| crate::core::rql::policies::renamed_outside(term, target_alias, table)).collect();
-    (Some(own), (!shared.is_empty()).then(|| shared.join(" AND ")), !unchecked.is_empty())
+    (Some(own), (!shared.is_empty()).then(|| shared.join(" AND ")), !unchecked.is_empty() || !anew.is_empty())
+}
+
+/// Whether `term` calls a function that answers anew at every call, or takes
+/// something at each: a sequence's next number.
+fn answers_anew(term: &str) -> bool {
+    use crate::core::rql::lock_set::{is_kw, tokens_spanned, Tok};
+    if crate::core::rql::replicated_values::calls_volatile(term) {
+        return true;
+    }
+    let tokens = tokens_spanned(term).0;
+    tokens
+        .iter()
+        .zip(tokens.iter().skip(1))
+        .any(|(t, next)| (is_kw(t, "nextval") || is_kw(t, "setval")) && *next == Tok::Punct('('))
 }
 
 /// Whether `condition` has the name of `table` anywhere but before a `.`,
@@ -10871,7 +10922,7 @@ struct JoinedReturning {
 
 impl JoinedReturning {
     /// `None` when the list reads no source column, or reads one this cannot
-    /// carry (a derived source's, an array): the statement is then answered
+    /// carry (a function's): the statement is then answered
     /// as before.
     fn of(returning: &str, source_clause: &str, database: &Database) -> Option<Self> {
         let refs = joined_returning_types(returning, source_clause, database)?;
@@ -10930,16 +10981,46 @@ impl JoinedReturning {
 /// the list is otherwise resolved against the target alone. `None` when the
 /// list reads no source column this can type.
 pub(crate) fn returning_described_over_join(sql: &str, database: &Database) -> Option<String> {
-    use crate::core::rql::join::find_keyword;
     let (body, returning) = crate::core::rql::lexer_ir::returning_split(sql)?;
-    let update = sql.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("UPDATE"));
-    let keyword = if update { "FROM" } else { "USING" };
-    let start = find_keyword(body, keyword, 0)? + keyword.len();
-    let end = find_keyword(body, "WHERE", start).unwrap_or(body.len());
-    let joined = JoinedReturning::of(returning.trim(), body[start..end].trim(), database)?;
-    let bindings: Vec<(String, String)> =
-        joined.refs.iter().map(|(reference, sql_type)| (reference.clone(), format!("CAST(NULL AS {sql_type})"))).collect();
-    Some(format!("{} RETURNING {}", body.trim_end(), substitute_outer_refs(&joined.list, &bindings)))
+    let write = crate::core::rql::policies::write_target(body)?;
+    let sources = write.joined?;
+    let table = crate::core::sql_scan::bare_name(write.text.split_whitespace().next()?);
+    let alias = crate::core::sql_scan::bare_name(&write.qualifier);
+    let returning = returning.trim().trim_end_matches(';').trim();
+    // One that is ambiguous is refused by the statement itself.
+    let listed = crate::core::rql::join_write::Names::of(&table, &alias, sources, database).returning(returning).ok()?;
+    let described = match JoinedReturning::of(&listed, sources, database) {
+        Some(joined) => {
+            let bindings: Vec<(String, String)> = joined
+                .refs
+                .iter()
+                .map(|(reference, sql_type)| (reference.clone(), format!("CAST(NULL AS {sql_type})")))
+                .collect();
+            substitute_outer_refs(&joined.list, &bindings)
+        }
+        None if listed != returning => listed,
+        None => return None,
+    };
+    Some(format!("{} RETURNING {described}", body.trim_end()))
+}
+
+/// The `RETURNING` list of a joined write as a query over the relations it
+/// names: `SELECT <list> FROM t, <sources>`. `None` for any other statement.
+pub(crate) fn joined_returning_select(sql: &str) -> Option<String> {
+    let (body, returning) = crate::core::rql::lexer_ir::returning_split(sql)?;
+    let write = crate::core::rql::policies::write_target(body)?;
+    let returning = returning.trim().trim_end_matches(';').trim();
+    Some(format!("SELECT {returning} FROM {}, {}", write.text, write.joined?))
+}
+
+/// `sql`, or what its `RETURNING` list is read from when it is a joined
+/// write's ([`returning_described_over_join`]): for every reader that takes
+/// the list as columns of the target alone.
+pub(crate) fn returning_as_described<'a>(sql: &'a str, database: &Database) -> std::borrow::Cow<'a, str> {
+    match returning_described_over_join(sql, database) {
+        Some(described) => std::borrow::Cow::Owned(described),
+        None => std::borrow::Cow::Borrowed(sql),
+    }
 }
 
 /// Each source column a `RETURNING` list reads, as written, with the SQL
@@ -10952,44 +11033,34 @@ pub(crate) fn joined_returning_types(
     database: &Database,
 ) -> Option<Vec<(String, String)>> {
     use crate::core::db_type::DbType;
-    // Each relation of the list as `name [AS] alias`.
-    let mut relations: Vec<(String, String)> = Vec::new();
-    for item in crate::core::rql::lexer_ct::split_definitions(source_clause) {
-        let words: Vec<&str> = item.split_whitespace().collect();
-        let (name, alias) = match words.as_slice() {
-            [name] => (*name, *name),
-            [name, alias] => (*name, *alias),
-            [name, as_word, alias] if as_word.eq_ignore_ascii_case("AS") => (*name, *alias),
-            _ => continue,
-        };
-        if name.starts_with('(') {
-            continue;
-        }
-        let name = name.trim_matches('"');
-        let name = name.strip_prefix("public.").unwrap_or(name);
-        relations.push((alias.trim_matches('"').to_string(), name.to_string()));
-    }
+    let relations = crate::core::rql::join_write::source_relations(source_clause);
     let aliases = source_aliases(source_clause);
     let mut typed = Vec::new();
     for reference in qualified_refs(returning, &aliases) {
         let span = qualified_ref_spans(&reference).into_iter().next()?;
-        let (_, relation) = relations.iter().find(|(alias, _)| alias.eq_ignore_ascii_case(&span.qualifier))?;
-        let table = database.schema_view(relation)?;
+        let relation = relations.iter().find(|r| r.label.eq_ignore_ascii_case(&span.qualifier))?;
+        let table = database.schema_view(relation.table.as_deref()?)?;
         let field = table
             .schema()
             .fields
             .iter()
             .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&span.column))?;
-        let sql_type = match &field.db_type {
+        let named = |ty: &DbType| crate::core::rql::cte::sql_type_name(ty).map(str::to_string);
+        let sql_type = match field.literal_type() {
             DbType::STRING => "TEXT".to_string(),
             DbType::DECIMAL => "NUMERIC".to_string(),
-            other => {
-                let named = crate::core::rql::table_functions::sql_type(other, None, field.without_time_zone);
-                if named == "TEXT" {
-                    return None;
-                }
-                named
+            // `BIT` alone is one bit.
+            DbType::BIT => "VARBIT".to_string(),
+            // By its declared element, so that `RETURNING *` over a source
+            // with an array is answered.
+            DbType::ARRAY => {
+                let Some(crate::core::rql::type_modifier::TextTypmod::Element(code)) = field.text_typmod() else { return None };
+                format!("{}[]", named(&crate::core::rql::type_modifier::element_db_type(code)?)?)
             }
+            other => match crate::core::rql::table_functions::sql_type(&other, None, field.without_time_zone) {
+                text if text == "TEXT" => named(&other)?,
+                known => known,
+            },
         };
         typed.push((reference, sql_type));
     }
@@ -11231,31 +11302,13 @@ fn batch_cast_type(
     )
 }
 
-/// The relation names a `USING` / `FROM` list makes visible: each comma-
-/// separated item's alias, or its table name when it has none.
 /// The qualifiers an `UPDATE … FROM` or `DELETE … USING` knows its
 /// relations by: the target's (its alias alone when it has one) and each
 /// source's, a derived one by its alias.
 fn join_write_qualifiers(target: &str, target_alias: Option<&str>, sources: &str) -> Vec<String> {
     let mut allowed = crate::core::sql_scan::relation_qualifiers(target, target_alias);
-    for item in crate::core::rql::lexer_ct::split_definitions(sources) {
-        let item = item.trim();
-        if item.starts_with('(') {
-            let Some(close) = crate::core::sql_scan::matching_close(item, 0) else { continue };
-            let alias = item[close + 1..].trim();
-            let alias = alias.strip_prefix("AS ").or_else(|| alias.strip_prefix("as ")).unwrap_or(alias).trim();
-            allowed.push(alias.trim_matches('"').to_string());
-            continue;
-        }
-        let words: Vec<&str> = item.split_whitespace().collect();
-        let alias = match words.as_slice() {
-            [_, kw, a] if kw.eq_ignore_ascii_case("AS") => Some(*a),
-            [_, a] => Some(*a),
-            _ => None,
-        };
-        if let Some(name) = words.first() {
-            allowed.extend(crate::core::sql_scan::relation_qualifiers(name, alias));
-        }
+    for source in crate::core::rql::join_write::source_relations(sources) {
+        allowed.extend(source.qualifiers);
     }
     allowed
 }
@@ -11293,14 +11346,11 @@ fn computed_beside_source(
     if refs.is_empty() {
         return None;
     }
-    let sources = crate::core::rql::lexer_ct::split_definitions(source_clause);
+    let sources = crate::core::rql::join_write::source_relations(source_clause);
     for reference in &refs {
         let span = qualified_ref_spans(reference).into_iter().next()?;
-        let item = sources.iter().find(|item| {
-            item.split_whitespace().next_back().is_some_and(|a| a.trim_matches('"').eq_ignore_ascii_case(&span.qualifier))
-        })?;
-        let relation = item.split_whitespace().next()?.trim_matches('"').to_string();
-        let view = database.schema_view(&relation)?;
+        let source = sources.iter().find(|s| s.label.eq_ignore_ascii_case(&span.qualifier))?;
+        let view = database.schema_view(source.table.as_deref()?)?;
         let plain = view.schema().fields.iter().any(|f| {
             !f.is_deleted
                 && f.name.eq_ignore_ascii_case(&span.column)
@@ -11353,12 +11403,10 @@ fn reads_target(text: &str, target: &[crate::core::row::schema::SchemaField], al
     false
 }
 
+/// The name each relation of a `USING` / `FROM` list is known by: its alias,
+/// or its table's when it has none.
 fn source_aliases(source_clause: &str) -> Vec<String> {
-    crate::core::rql::lexer_ct::split_definitions(source_clause)
-        .iter()
-        .filter_map(|item| item.split_whitespace().next_back())
-        .map(|name| name.trim_matches('"').to_string())
-        .collect()
+    crate::core::rql::join_write::source_relations(source_clause).into_iter().map(|s| s.label).filter(|l| !l.is_empty()).collect()
 }
 
 /// The `alias.column` references in `text` qualified by one of `aliases`,
@@ -11387,8 +11435,8 @@ fn qualified_refs(text: &str, aliases: &[String]) -> Vec<String> {
 /// joined value per row, and a value from a `character(n)` column is an
 /// untyped literal by then, which a varying column compares with exactly:
 /// `c.b = d.k` matched in the join and failed its recheck, writing nothing.
-/// The target is `table` under `target_alias`; the source the first relation
-/// of `source_clause` under its last word. Unchanged when neither table has
+/// The target is `table` under `target_alias`; the sources the relations of
+/// `source_clause`. Unchanged when neither side has
 /// both kinds of column, which is the common case and costs a schema look.
 fn pad_varying_beside_padded(
     terms: Vec<String>,
@@ -11409,11 +11457,12 @@ fn pad_varying_beside_padded(
         })
     };
     let target = fields_of(table);
-    let mut words = source_clause.split_whitespace();
-    let source_table = words.next().unwrap_or("").trim_matches('"').to_string();
-    let source_alias = source_clause.split_whitespace().next_back().unwrap_or("").trim_matches('"').to_string();
-    let source = if source_table.is_empty() { Vec::new() } else { fields_of(&source_table) };
-    if !kinded(&target) || !kinded(&source) {
+    let sources: Vec<(String, Vec<crate::core::row::schema::SchemaField>)> =
+        crate::core::rql::join_write::source_relations(source_clause)
+            .into_iter()
+            .map(|s| (s.label, s.table.map(|t| fields_of(&t)).unwrap_or_default()))
+            .collect();
+    if !kinded(&target) || !sources.iter().any(|(_, fields)| kinded(fields)) {
         return terms;
     }
     // `Some(true)` for a `character(n)` column, `Some(false)` for a varying one.
@@ -11426,8 +11475,7 @@ fn pad_varying_beside_padded(
         let fields = match qualifier {
             None => &target,
             Some(q) if q == target_alias || q == table => &target,
-            Some(q) if q == source_alias || q == source_table => &source,
-            Some(_) => return None,
+            Some(q) => &sources.iter().find(|(label, _)| label.eq_ignore_ascii_case(q))?.1,
         };
         let field = fields.iter().find(|f| !f.is_deleted && f.name == column)?;
         if field.db_type != crate::core::db_type::DbType::STRING {
@@ -13370,9 +13418,33 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         }
     }
     // Every table whose foreign key references one of these: truncated too
-    // (`CASCADE`), or the statement is refused.
+    // (`CASCADE`), or the statement is refused. A `PARTITION BY` table, named
+    // or reached, holds its rows in its partitions, which go with it.
+    let mut partitioned: Vec<String> = Vec::new();
+    let mut expanded = 0;
     let mut at = 0;
     while at < tables.len() {
+        while expanded < tables.len() {
+            let name = tables[expanded].clone();
+            expanded += 1;
+            let partitions = match crate::core::rql::declared_partitions::partition_names(database, &name, Some(tx)).await {
+                Ok(partitions) => partitions,
+                Err(e) => return ddl_error(&e),
+            };
+            if partitions.is_empty() {
+                continue;
+            }
+            if statement.only.iter().any(|only| database.resolve_key(only).as_deref() == Some(name.as_str())) {
+                return ddl_error("42809: cannot truncate only a partitioned table");
+            }
+            for partition in partitions {
+                let partition = database.resolve_key(&partition).unwrap_or(partition);
+                if !tables.contains(&partition) {
+                    tables.push(partition);
+                }
+            }
+            partitioned.push(name);
+        }
         let parent = tables[at].clone();
         for (child, fk) in database.referencing_keys(&parent) {
             if fk.is_deleted {
@@ -13465,7 +13537,7 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 let name = name.to_ascii_lowercase();
                 // A `PARTITION BY` table's numbers its partitions' rows too,
                 // which went before it (`declared_partition_statements`).
-                let parent = database.declared_partitions.contains(table)
+                let parent = (partitioned.contains(table) || database.declared_partitions.contains(table))
                     && crate::core::rql::sequence::explicit(database.id, &name).is_none();
                 if parent || name == crate::core::rql::sequence::sequence_name(table, &default.column) {
                     // On disk first, to take effect with `tx`: the counter
@@ -13790,6 +13862,12 @@ pub fn fold_where_constants_checked(sql: &str) -> Result<String, String> {
     }
 }
 
+/// What ends a condition as a `GROUP BY` does. Read as part of it, `id =
+/// CAST('5' AS integer) FOR UPDATE` was no constant: the lookup by key became
+/// a scan, and a `MERGE`, which locks its rows so, scanned once for each
+/// source row.
+const LOCKING_CLAUSES: &[&str] = &["FOR UPDATE", "FOR SHARE", "FOR NO KEY UPDATE", "FOR KEY SHARE"];
+
 fn fold_where_constants_into(sql: &str, refused: &mut Option<String>) -> String {
     // A join's `ON` is a predicate too, and reaches the same tokenizer:
     // `ON n.nspname = current_schema()` arrived there as the identifier
@@ -13814,6 +13892,7 @@ fn fold_where_constants_into(sql: &str, refused: &mut Option<String>) -> String 
         let body = &sql[body_start..];
         let clause_end = ["GROUP BY", "ORDER BY", "LIMIT", "OFFSET", "RETURNING", "FETCH"]
             .iter()
+            .chain(LOCKING_CLAUSES)
             .filter_map(|k| find_keyword(body, k, 0))
             .min()
             .unwrap_or(body.len());
@@ -13861,6 +13940,7 @@ fn fold_on_clauses(sql: &str, refused: &mut Option<String>) -> String {
             "EXCEPT",
         ]
         .iter()
+        .chain(LOCKING_CLAUSES)
         .filter_map(|k| find_keyword(rest, k, 0))
         .min()
         .unwrap_or(rest.len());
@@ -16448,6 +16528,19 @@ fn stored_type_name(field: &crate::core::row::schema::SchemaField) -> Option<Str
     })
 }
 
+/// What a client is told of a statement that panicked. The storage layer's
+/// constructors cannot answer an error, so a table that could not be opened
+/// for want of file handles arrives here; that is PostgreSQL's
+/// `insufficient_resources` (53000), which a client may try again.
+fn panic_answer(payload: &(dyn std::any::Any + Send)) -> &'static str {
+    let text = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("");
+    if text.contains("Too many open files") {
+        "insufficient resources: too many open files"
+    } else {
+        "internal error: the statement panicked and was rolled back"
+    }
+}
+
 /// Adds to an `UPDATE`'s plan the generated columns it has to recompute.
 ///
 /// PostgreSQL computes a generated column from the row as updated. The plan's
@@ -16530,7 +16623,21 @@ fn recompute_generated_in_update(
             continue;
         }
 
-        let substituted = substitute_columns(&g.expression, &inputs)?;
+        let mut substituted = substitute_columns(&g.expression, &inputs)?;
+        // The vector of a text that is assigned as it was (an upsert that
+        // writes every column) is kept: dropped, the row was out of reach of
+        // a search by meaning until it had been embedded again.
+        if let Some((base, crate::core::search::Kind::Vector(_))) = crate::core::search::companion_of(&g.column)
+            && crate::core::search::is_own_companion(&g.column, &g.expression)
+            && let Some((_, assigned)) = inputs.iter().find(|(name, _)| name.eq_ignore_ascii_case(base))
+        {
+            use crate::core::rql::views::quote_ident;
+            substituted = format!(
+                "CASE WHEN ({assigned}) IS NOT DISTINCT FROM {} THEN {} ELSE {substituted} END",
+                quote_ident(base),
+                quote_ident(&g.column)
+            );
+        }
         let expression = crate::core::rql::generated::parse_expression(&substituted, &fields)
             .map_err(|reason| {
                 format!(
@@ -18886,6 +18993,14 @@ fn finish_element(raw: &str, was_quoted: bool) -> Option<String> {
     })
 }
 
+/// PostgreSQL's 42P01 for a statement on a table the database does not have,
+/// logged as it is answered.
+fn no_such_relation(table: &str) -> String {
+    let message = format!("relation \"{table}\" does not exist");
+    error!("{message}");
+    message
+}
+
 /// A status-3 error frame carrying `message`.
 fn ddl_error(message: &str) -> Vec<u8> {
     let mut result = vec![3u8];
@@ -20190,7 +20305,22 @@ async fn raise_sequences(
         let key = database.lock_key(&table);
         let kept = owner.is_none_or(|o| locks.holds(o.owner, &key).contains(TableMode::AccessShare));
         if own.is_some() && owner.is_some_and(|o| !locks.try_acquire(o.owner, &key, TableMode::AccessShare)) {
-            log::warn!("the ids of \"{table}\" were not read for the sequence \"{name}\": the table is locked");
+            // What it recorded of its counters is at or above every id it
+            // holds, and is read without a lock: raised to that, the counter
+            // hands out none of them again. Marked as nothing, as above.
+            for name in names {
+                if sequence::explicit(database.id, name).is_some() || sequence::restarted_by(database.id, name, tx) {
+                    continue;
+                }
+                match crate::core::rql::sequence_catalog::implicit_floor(database, &table, name) {
+                    Some(floor) => {
+                        sequence::seed(database.id, name, floor);
+                    }
+                    None => log::warn!(
+                        "the ids of \"{table}\" were not read for the sequence \"{name}\": the table is locked"
+                    ),
+                }
+            }
             complete = false;
             continue;
         }
@@ -26890,9 +27020,9 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
             };
             let response = match caught {
                 Ok(response) => response,
-                Err(_) => {
+                Err(payload) => {
                     error!("statement panicked; its transaction {} is aborted", tx);
-                    ddl_error("internal error: the statement panicked and was rolled back")
+                    ddl_error(panic_answer(&*payload))
                 }
             };
             (response, blocker)
@@ -27846,7 +27976,7 @@ async fn execute_prepared_rows(
         };
     }
     let Some(crate::core::database::Relation::Plain(table)) = relation else {
-        return ddl_error("Table not found");
+        return ddl_error(&no_such_relation(&prepared.table_name));
     };
     let mut query_row = prepared.query_row;
     apply_subquery_need(&mut query_row, need);
@@ -27952,10 +28082,7 @@ async fn insert_row_resolved(
             (pt.shell().clone(), Some(pt))
         }
         None => {
-            error!("Table not found");
-            let mut result = vec![3u8];
-            result.extend_from_slice("Table not found".as_bytes());
-            return result;
+            return ddl_error(&no_such_relation(&table_name));
         }
     };
 
@@ -29331,10 +29458,7 @@ async fn execute_with_need_inner(
                     Err(e) => return ddl_error(&e),
                 };
                 let Some(entry) = entry else {
-                    error!("Table not found");
-                    let mut result = vec![3u8];
-                    result.extend_from_slice("Table not found".as_bytes());
-                    return result;
+                    return ddl_error(&no_such_relation(&table_name));
                 };
                 entry
             };
@@ -29937,13 +30061,7 @@ async fn execute_with_need_inner(
             let table = if let Some(table) = table_clone {
                 table
             } else {
-                error!("Table not found");
-                let mut result: [u8; 1] = [1u8; 1];
-                result[0] = 3;
-                let mut result = result.to_vec();
-                let error_message = "Table not found";
-                result.extend_from_slice(error_message.as_bytes());
-                return result;
+                return ddl_error(&no_such_relation(&table_name));
             };
 
             let schema_sv = table
@@ -30168,15 +30286,7 @@ async fn execute_with_need_inner(
             let table = if let Some(table) = table_clone {
                 table
             } else {
-                error!("Table not found");
-                let mut result: [u8; 1] = [1u8; 1];
-                result[0] = 3;
-                let mut result = result.to_vec();
-                let error_message = "Table not found";
-                let mut error_message_bytes = Vec::with_capacity(error_message.len());
-                error_message_bytes.extend_from_slice(error_message.as_bytes());
-                result.extend_from_slice(&mut error_message_bytes);
-                return result.to_vec();
+                return ddl_error(&no_such_relation(&table_name));
             };
             let schema = &table.schema;
 
@@ -32685,6 +32795,16 @@ mod predicate_folding_tests {
     fn a_column_reference_is_left_alone() {
         // Only what evaluates against an *empty* schema is constant; a column
         // fails to resolve there, which is what keeps it out of the folding.
+        // A locking clause ends the condition; read as part of it, nothing
+        // was folded and a lookup by key became a scan.
+        let plain = "SELECT id FROM t WHERE v < 0.1234 * 100";
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_ne!(fold_where_constants(plain), plain);
+        for clause in ["FOR UPDATE", "FOR SHARE", "FOR NO KEY UPDATE", "FOR KEY SHARE"] {
+            let locked = fold_where_constants(&format!("{plain} {clause}"));
+            assert_eq!(words(&locked), format!("{} {clause}", words(&fold_where_constants(plain))));
+        }
+
         let folded = fold_where_constants("UPDATE t SET a = 1 WHERE b < c");
         assert!(folded.contains("b < c"), "{}", folded);
     }
@@ -32940,6 +33060,22 @@ mod future_size_tests {
 
     async fn run_sql(database: &Arc<Database>, sql: &str) -> Vec<u8> {
         execute(recognize_query_purpose(sql).expect("parse"), database.clone()).await
+    }
+}
+
+#[cfg(test)]
+mod panic_answer_tests {
+    /// Breaks when a table that could not be opened for want of file handles
+    /// is an internal error again.
+    #[test]
+    fn running_out_of_files_is_said() {
+        let caught = std::panic::catch_unwind(|| panic!("could not open t.db: {}", std::io::Error::from_raw_os_error(24))).unwrap_err();
+        let answer = super::panic_answer(&*caught);
+        if cfg!(unix) {
+            assert_eq!(answer, "insufficient resources: too many open files");
+            assert_eq!(crate::pgwire::sqlstate_for(answer), "53000");
+        }
+        assert!(super::panic_answer(&"index out of bounds").starts_with("internal error"));
     }
 }
 

@@ -1899,6 +1899,18 @@ pub fn array_element_at_all(raw: &[u8], indexes: &[i64]) -> Option<Option<Vec<u8
     Some(elements.get(flat).copied().flatten().map(<[u8]>::to_vec))
 }
 
+/// The first element of a one-dimensional array, or the first array of an
+/// array of them, as text; `Some(None)` when it is NULL or there is none.
+pub fn array_first(raw: &[u8]) -> Option<Option<Vec<u8>>> {
+    let (oid, dims, elements) = decode_array_dims(raw)?;
+    if dims.len() < 2 {
+        return Some(elements.first().copied().flatten().map(<[u8]>::to_vec));
+    }
+    let each: usize = dims[1..].iter().product();
+    let first = build_array_dims(oid, &dims[1..], elements.iter().take(each).copied());
+    Some(Some(format_array(&first)?.into_bytes()))
+}
+
 /// `raw[lo:hi]`, clamped to the array, as PostgreSQL slices one: empty
 /// when nothing is left. Under the array's own element OID.
 pub fn array_slice(raw: &[u8], lo: i64, hi: i64) -> Option<Vec<u8>> {
@@ -2142,8 +2154,17 @@ fn element_order(typed: Option<&crate::core::db_type::DbType>, x: &[u8], y: &[u8
     x.cmp(y)
 }
 
-/// `a || b` over two stored arrays, PostgreSQL's `array_cat` for one
-/// dimension: the elements of `a`, then those of `b`. An empty side gives
+/// Refuses `raw` when an element cannot be added to it, as PostgreSQL's
+/// `array_append` does: an array of more than one dimension holds arrays.
+pub fn takes_an_element(raw: &[u8]) -> Result<(), String> {
+    match decode_array_dims(raw) {
+        Some((_, dims, _)) if dims.len() > 1 => Err("argument must be empty or one-dimensional array".to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// `a || b` over two stored arrays, PostgreSQL's `array_cat`: the
+/// elements of `a`, then those of `b`. An empty side gives
 /// the other. Elements of one type are spliced as they are stored; integer
 /// and floating types of different widths meet at the wider one (`int8[] ||
 /// numeric[]` is `numeric[]`), and a `text[]` side, which is also what an
@@ -2159,12 +2180,20 @@ pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
     if elements_b.is_empty() {
         return Ok(a.to_vec());
     }
-    if dims_a.len() > 1 || dims_b.len() > 1 {
-        return Err("|| over multidimensional arrays is not supported yet".to_string());
-    }
+    // Arrays of one shape past the first dimension are one longer array; an
+    // array of an element's shape is one more element, on its side.
+    let dims: Vec<usize> = if dims_a[1..] == dims_b[1..] {
+        std::iter::once(dims_a[0] + dims_b[0]).chain(dims_a[1..].iter().copied()).collect()
+    } else if dims_a[1..] == dims_b[..] {
+        std::iter::once(dims_a[0] + 1).chain(dims_b.iter().copied()).collect()
+    } else if dims_b[1..] == dims_a[..] {
+        std::iter::once(dims_b[0] + 1).chain(dims_a.iter().copied()).collect()
+    } else {
+        return Err("cannot concatenate incompatible arrays".to_string());
+    };
     let all_null = |e: &[Option<&[u8]>]| e.iter().all(Option::is_none);
     let splice = |oid: i32| {
-        build_array_dims(oid, &[elements_a.len() + elements_b.len()], elements_a.iter().chain(elements_b.iter()).copied())
+        build_array_dims(oid, &dims, elements_a.iter().chain(elements_b.iter()).copied())
     };
     if oid_a == oid_b || all_null(&elements_b) {
         return Ok(splice(oid_a));
@@ -2182,7 +2211,9 @@ pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
         _ => return Err(format!("operator does not exist: array of type {oid_a} || array of type {oid_b}")),
     };
     let (text_a, text_b) = (format_array(a).ok_or_else(unreadable)?, format_array(b).ok_or_else(unreadable)?);
-    let literal = format!("{{{},{}}}", &text_a[1..text_a.len() - 1], &text_b[1..text_b.len() - 1]);
+    // The side that is one element of the other keeps its braces.
+    let inside = |text: &str, sides: usize| if sides < dims.len() { text.to_string() } else { text[1..text.len() - 1].to_string() };
+    let literal = format!("{{{},{}}}", inside(&text_a, dims_a.len()), inside(&text_b, dims_b.len()));
     parse_array_literal_as(&literal, target).ok_or_else(|| format!("malformed array literal: \"{literal}\""))
 }
 
@@ -3998,6 +4029,42 @@ mod tests {
         for text in ["2026-01-01+", "2026-01-01+zz", "2026-01-01ZZ"] {
             assert_eq!(crate::core::pg_types::parse_date(text), None, "{text}");
         }
+    }
+
+    /// Each as PostgreSQL 18 reads it under `DateStyle = ISO, MDY`.
+    #[test]
+    fn a_date_is_read_in_its_written_spellings() {
+        use crate::core::pg_types::parse_date;
+        let second = parse_date("2024-01-02");
+        assert!(second.is_some());
+        for text in [
+            "Jan 2 2024", "2 January 2024", "January 2, 2024", "2024 Jan 2", "2024-Jan-02", "2-Jan-2024", "Jan-02-2024", "20240102",
+            "1/2/2024", "01-02-2024", "2024/1/2", "2024-002", "Jan 2 2024 10:00", "20240102 10:00",
+        ] {
+            assert_eq!(parse_date(text), second, "{text}");
+        }
+        assert_eq!(parse_date("2024-366"), parse_date("2024-12-31"));
+        assert_eq!(parse_date("Sept 2 2024"), parse_date("2024-09-02"));
+        for text in [
+            "13/2/2024", "Feb 30 2024", "20240230", "2024-000", "Janu 2 2024", "2024-1", "nope", "1 2 2024", "2/1/2024 25:00", "",
+        ] {
+            assert_eq!(parse_date(text), None, "{text}");
+        }
+    }
+
+    /// `||` over arrays of arrays, as PostgreSQL's `array_cat`.
+    #[test]
+    fn arrays_of_arrays_are_joined() {
+        let read = |text: &str| super::parse_array_literal_as(text, 23).expect("an array");
+        let joined = |a: &str, b: &str| super::array_cat(&read(a), &read(b)).map(|raw| super::format_array(&raw).expect("text"));
+        assert_eq!(joined("{{1,2}}", "{{3,4}}").unwrap(), "{{1,2},{3,4}}");
+        assert_eq!(joined("{{1,2}}", "{3,4}").unwrap(), "{{1,2},{3,4}}");
+        assert_eq!(joined("{1,2}", "{{3,4}}").unwrap(), "{{1,2},{3,4}}");
+        assert_eq!(joined("{}", "{{3}}").unwrap(), "{{3}}");
+        assert!(joined("{{1,2}}", "{{3}}").is_err());
+        assert!(joined("{{1,2}}", "{3}").is_err());
+        assert_eq!(super::array_first(&read("{{1,2},{3,4}}")), Some(Some(b"{1,2}".to_vec())));
+        assert_eq!(super::array_first(&read("{7,8}")), Some(Some(b"7".to_vec())));
     }
 
     /// Each against PostgreSQL 17: `INSERT INTO t (v text) VALUES (<raw>)`

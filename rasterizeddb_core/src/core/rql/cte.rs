@@ -535,6 +535,9 @@ async fn select_labels(query: &str, database: &Arc<Database>) -> Option<Vec<Stri
 /// `WITH x AS (INSERT … RETURNING id)` publishes `id` to the statement that
 /// follows, exactly as a SELECT publishes its select list.
 fn returning_labels(body: &str, database: &Database) -> Option<Vec<String>> {
+    // (A joined write's `*` is its source's columns too.)
+    let described = crate::core::rql::executor::returning_as_described(body, database);
+    let body: &str = &described;
     let (_, tail) = crate::core::rql::lexer_ir::returning_split(body)?;
     let mut labels = Vec::new();
     for item in crate::core::rql::lexer_ct::split_definitions(tail) {
@@ -1661,13 +1664,26 @@ async fn fill_keyed_relation(
         // for itself, and a grouped query or a batch that was stopped above
         // is not one to run a value at a time.
         crate::core::rql::join::cancel_reason()?;
-        let nested = Box::pin(materialize_derived(body, database, tx)).await?;
+        // A `WITH` inside that read the outer row (a recursion over it): its
+        // value is written in now, so it is built as any other one is. The
+        // recursion was read as a table ("Table not found").
+        let with = hoist_nested_with(body);
+        let body = with.as_deref().unwrap_or(body);
+        let built = Box::pin(materialize(body, database, tx)).await?;
+        let body: std::borrow::Cow<'_, str> = match built {
+            Some(m) => {
+                nested_temps.extend(m.temps);
+                std::borrow::Cow::Owned(m.rewritten)
+            }
+            None => std::borrow::Cow::Borrowed(body),
+        };
+        let nested = Box::pin(materialize_derived(&body, database, tx)).await?;
         let text = match nested {
             Some(m) => {
                 nested_temps.extend(m.temps);
                 m.rewritten
             }
-            None => body.clone(),
+            None => body.into_owned(),
         };
         let (mut got, got_scales) = crate::core::rql::executor::run_query_rows_scaled(&text, database, tx)
             .await
@@ -1859,10 +1875,26 @@ pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> St
                 && (qualifies || after_relation_keyword || relation_position)
             {
                 out.extend_from_slice(to.as_bytes());
+                // Its own name as its alias (`FROM w w`): `w.x` is `to`'s by
+                // now, which an alias would hide.
+                if !qualifies {
+                    let alias = sql[i..].trim_start();
+                    let alias = match alias.get(..3) {
+                        Some(word) if word.eq_ignore_ascii_case("AS ") => alias[3..].trim_start(),
+                        _ => alias,
+                    };
+                    let same = alias.get(..from.len()).is_some_and(|word| word.eq_ignore_ascii_case(from))
+                        && !alias[from.len()..].starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+                        // `FROM w w (a, b)` renames.
+                        && !alias[from.len()..].trim_start().starts_with('(');
+                    if same && alias.len() < sql.len() - i {
+                        i = sql.len() - alias.len() + from.len();
+                    }
+                }
             } else {
                 out.extend_from_slice(word.as_bytes());
             }
-            previous_word = upper[start..i].to_string();
+            previous_word = upper[start..start + word.len()].to_string();
 
             // A word consumes the relation position a comma opened.
             relation_position = false;
@@ -2053,7 +2085,7 @@ fn take_nested_with(
 
 /// Whether `group`, a parenthesised query, qualifies a column by a name none
 /// of its own relations has: a row of the query around it.
-fn reads_around(group: &str) -> bool {
+pub(crate) fn reads_around(group: &str) -> bool {
     use crate::core::rql::lock_set::{is_kw, relation_references, tokens_spanned, Tok};
     let references = relation_references(group);
     let (toks, spans) = tokens_spanned(group);
@@ -2144,6 +2176,15 @@ pub async fn materialize(
     }
 }
 
+/// `JOIN … USING` and `NATURAL JOIN` with what was a CTE: it is a relation
+/// now, with columns to read (`join_using`). It was "JOIN of 'c' is missing
+/// its ON condition".
+fn using_over_built(text: &str, database: &Arc<Database>) -> Result<Option<String>, String> {
+    crate::core::rql::join_using::rewrite_statement(text, &|name| relation_labels(name, database))
+        .transpose()
+        .map_err(|(_, message)| message)
+}
+
 async fn materialize_inner(
     sql: &str,
     database: &Arc<Database>,
@@ -2182,6 +2223,9 @@ async fn materialize_inner(
             rewritten = replace_relation_references(&rewritten, &def.name, &temp);
             published.push((def.name.clone(), temp));
             continue;
+        }
+        if let Some(text) = using_over_built(&body, database)? {
+            body = text;
         }
 
         // A CTE body may modify data — `WITH x AS (INSERT … RETURNING id)` —
@@ -2415,6 +2459,9 @@ async fn materialize_inner(
 
         rewritten = replace_relation_references(&rewritten, &def.name, &temp);
         published.push((def.name.clone(), temp));
+    }
+    if let Some(text) = using_over_built(&rewritten, database)? {
+        rewritten = text;
     }
 
     Ok(Some(Materialized {
@@ -2803,6 +2850,41 @@ fn source_relation_fields(query: &str, database: &Arc<Database>) -> Option<Vec<S
 /// expression, a relation with no schema here, a name two relations could
 /// own, a set operation.
 fn joined_collations(query: &str, labels: &[String], database: &Arc<Database>) -> Vec<Option<&'static str>> {
+    columns_behind(query, labels, database, |_, field, fields| {
+        let strength = crate::core::rql::collation::order_of(&field.name, fields);
+        (!strength.is_binary()).then(|| strength.name())
+    })
+}
+
+/// The enum or domain, by the name a statement writes, of each of `query`'s
+/// outputs that is a plain column of one ([`columns_behind`]). Such a column
+/// is stored as its base type under a constraint, which is all a description
+/// says of it. An enum's name is followed by whether it is one: a column may
+/// be an array of an enum.
+fn named_types(query: &str, labels: &[String], database: &Arc<Database>) -> Vec<Option<(String, bool)>> {
+    let enums = crate::core::rql::user_types::enum_columns(database).into_iter().map(|c| (c, true));
+    let domains = crate::core::rql::domains::domain_columns(database).into_iter().map(|c| (c, false));
+    let named: Vec<((String, String, String), bool)> = enums.chain(domains).collect();
+    if named.is_empty() {
+        return vec![None; labels.len()];
+    }
+    columns_behind(query, labels, database, |relation, field, _| {
+        named
+            .iter()
+            .find(|((table, column, _), _)| table.eq_ignore_ascii_case(relation) && column.eq_ignore_ascii_case(&field.name))
+            .map(|((_, _, ty), is_enum)| (crate::core::rql::user_types::display_name(ty), *is_enum))
+    })
+}
+
+/// What `of` (the relation's name, the column, the relation's columns) says
+/// of the column behind each of `query`'s outputs, found as
+/// [`joined_collations`] describes.
+fn columns_behind<T: Clone>(
+    query: &str,
+    labels: &[String],
+    database: &Arc<Database>,
+    of: impl Fn(&str, &SchemaField, &[SchemaField]) -> Option<T>,
+) -> Vec<Option<T>> {
     use crate::core::rql::join::find_keyword;
     let none = vec![None; labels.len()];
     if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|word| find_keyword(query, word, 0).is_some()) {
@@ -2830,7 +2912,7 @@ fn joined_collations(query: &str, labels: &[String], database: &Arc<Database>) -
         }
         count
     };
-    let relations: Vec<(String, Option<Vec<SchemaField>>)> = crate::core::rql::lateral::items_before(query, from_end)
+    let relations: Vec<(String, String, Option<Vec<SchemaField>>)> = crate::core::rql::lateral::items_before(query, from_end)
         .into_iter()
         .map(|(alias, relation)| {
             let name = relation.trim();
@@ -2838,55 +2920,51 @@ fn joined_collations(query: &str, labels: &[String], database: &Arc<Database>) -
                 .then(|| database.schema_view(name.trim_matches('"')))
                 .flatten()
                 .map(|view| view.schema().fields.to_vec());
-            (alias, fields)
+            (alias, name.trim_matches('"').to_string(), fields)
         })
         .collect();
-    let whole = relations.len() == expected && relations.iter().all(|(_, fields)| fields.is_some());
-    let collation_of = |field: &SchemaField, fields: &[SchemaField]| -> Option<&'static str> {
-        let strength = crate::core::rql::collation::order_of(&field.name, fields);
-        (!strength.is_binary()).then(|| strength.name())
-    };
-    let in_fields = |fields: &[SchemaField], column: &str| -> Option<Option<&'static str>> {
+    let whole = relations.len() == expected && relations.iter().all(|(_, _, fields)| fields.is_some());
+    let in_fields = |relation: &str, fields: &[SchemaField], column: &str| -> Option<Option<T>> {
         let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
-        Some(collation_of(field, fields))
+        Some(of(relation, field, fields))
     };
-    let owner = |qualifier: &str| -> Option<&[SchemaField]> {
-        let mut owners = relations.iter().filter(|(alias, _)| alias.eq_ignore_ascii_case(qualifier));
-        let (_, fields) = owners.next()?;
+    let owner = |qualifier: &str| -> Option<(&str, &[SchemaField])> {
+        let mut owners = relations.iter().filter(|(alias, _, _)| alias.eq_ignore_ascii_case(qualifier));
+        let (_, relation, fields) = owners.next()?;
         if owners.next().is_some() {
             return None;
         }
-        fields.as_deref()
+        Some((relation.as_str(), fields.as_deref()?))
     };
     // A star's columns: the relation's own, in its order, each under the
     // name the output has at that place (checked below).
-    let starred = |fields: &[SchemaField], out: &mut Vec<(Option<String>, Option<&'static str>)>| {
+    let starred = |relation: &str, fields: &[SchemaField], out: &mut Vec<(Option<String>, Option<T>)>| {
         let mut visible: Vec<&SchemaField> =
             fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)).collect();
         visible.sort_by_key(|f| f.write_order);
         for field in visible {
-            out.push((Some(field.name.clone()), collation_of(field, fields)));
+            out.push((Some(field.name.clone()), of(relation, field, fields)));
         }
     };
-    // Each output: the name a star's column must have there, and the
-    // collation.
-    let mut out: Vec<(Option<String>, Option<&'static str>)> = Vec::with_capacity(labels.len());
+    // Each output: the name a star's column must have there, and what is said
+    // of it.
+    let mut out: Vec<(Option<String>, Option<T>)> = Vec::with_capacity(labels.len());
     for (index, item) in items.iter().enumerate() {
         let item = item.trim();
         if item == "*" {
             if !whole {
                 return none;
             }
-            for (_, fields) in &relations {
-                starred(fields.as_deref().unwrap_or_default(), &mut out);
+            for (_, relation, fields) in &relations {
+                starred(relation, fields.as_deref().unwrap_or_default(), &mut out);
             }
             continue;
         }
         if let Some(qualifier) = item.strip_suffix(".*") {
-            let Some(fields) = plain_reference(qualifier.trim()).filter(|(q, _)| q.is_none()).and_then(|(_, name)| owner(&name)) else {
+            let Some((relation, fields)) = plain_reference(qualifier.trim()).filter(|(q, _)| q.is_none()).and_then(|(_, name)| owner(&name)) else {
                 return none;
             };
-            starred(fields, &mut out);
+            starred(relation, fields, &mut out);
             continue;
         }
         let (expr, _) = crate::core::rql::join::split_expr_alias(item);
@@ -2899,10 +2977,13 @@ fn joined_collations(query: &str, labels: &[String], database: &Arc<Database>) -
                 }
             }
         }
-        let collation = plain_reference(expr).and_then(|(qualifier, column)| match qualifier {
-            Some(qualifier) => in_fields(owner(&qualifier)?, &column)?,
+        let said = plain_reference(expr).and_then(|(qualifier, column)| match qualifier {
+            Some(qualifier) => {
+                let (relation, fields) = owner(&qualifier)?;
+                in_fields(relation, fields, &column)?
+            }
             None if whole => {
-                let mut found = relations.iter().filter_map(|(_, fields)| in_fields(fields.as_deref()?, &column));
+                let mut found = relations.iter().filter_map(|(_, relation, fields)| in_fields(relation, fields.as_deref()?, &column));
                 let only = found.next()?;
                 if found.next().is_some() {
                     return None;
@@ -2911,16 +2992,16 @@ fn joined_collations(query: &str, labels: &[String], database: &Arc<Database>) -
             }
             None => None,
         });
-        out.push((None, collation));
+        out.push((None, said));
     }
     if out.len() != labels.len() {
         return none;
     }
     out.into_iter()
         .zip(labels)
-        .map(|((name, collation), label)| match name {
+        .map(|((name, said), label)| match name {
             Some(name) if !name.eq_ignore_ascii_case(label) => None,
-            _ => collation,
+            _ => said,
         })
         .collect()
 }
@@ -3490,17 +3571,31 @@ async fn build_table_as(
                 names.get(index).copied().unwrap_or("?")
             )
         })?;
+    // A column of an enum or a domain stays one: as its base type the new
+    // table took any value, and sorted an enum by its letters.
+    let own_types = named_types(query, &labels, database);
     let definitions: Vec<String> = names
         .iter()
         .zip(columns.iter())
-        .map(|(name, column)| format!("{} {}", quote_ident(name), column.sql_type))
+        .zip(own_types.iter())
+        .map(|((name, column), own)| match own {
+            Some((own, true)) if column.declared == Some(DbType::ARRAY) || column.sql_type.ends_with("[]") => {
+                format!("{} {own}[]", quote_ident(name))
+            }
+            Some((own, _)) => format!("{} {own}", quote_ident(name)),
+            None => format!("{} {}", quote_ident(name), column.sql_type),
+        })
         .collect();
-    crate::core::rql::executor::run_statement(
-        &format!("CREATE TABLE {} ({})", statement.name, definitions.join(", ")),
-        database,
-        tx,
-    )
-    .await?;
+    let mut create = format!("CREATE TABLE {} ({})", statement.name, definitions.join(", "));
+    if own_types.iter().any(Option::is_some) {
+        // The types' stored forms and constraints, as the front ends write
+        // them into a `CREATE TABLE` that names one.
+        let stored = Box::pin(crate::core::rql::user_types::rewrite(database, &create, Some(tx))).await;
+        if let Some(stored) = stored.map_err(|(_, message)| message)? {
+            create = stored;
+        }
+    }
+    crate::core::rql::executor::run_statement(&create, database, tx).await?;
     if !statement.with_data {
         return Ok(None);
     }
@@ -3707,6 +3802,12 @@ mod tests {
         let sql = "INSERT INTO users (id, domain_id, name) \
                    SELECT domain_id.id, 'x' FROM domain_id";
         let out = replace_relation_references(sql, "domain_id", "__cte_d");
+        // Its own name as its alias hid the name its columns had become.
+        assert_eq!(
+            replace_relation_references("SELECT w.x FROM w AS w, b JOIN w w ON w.x = 1", "w", "__cte_w"),
+            "SELECT __cte_w.x FROM __cte_w, b JOIN __cte_w ON __cte_w.x = 1"
+        );
+        assert_eq!(replace_relation_references("SELECT a FROM w w (a)", "w", "__cte_w"), "SELECT a FROM __cte_w w (a)");
         assert!(
             out.contains("(id, domain_id, name)"),
             "column list changed: {}",

@@ -51,6 +51,7 @@ pub(crate) mod row_address;
 pub(crate) mod row_version;
 pub(crate) mod declared_indexes;
 pub(crate) mod join_using;
+pub(crate) mod join_write;
 pub(crate) mod grouping_sets;
 pub(crate) mod grouped_select;
 pub(crate) mod assignment;

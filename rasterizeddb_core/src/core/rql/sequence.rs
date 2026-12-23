@@ -879,12 +879,35 @@ pub mod session {
         pub last: Option<i64>,
     }
 
+    /// The calls, by function and sequence, that a statement's role may not
+    /// make: set when the statement computes a sequence's name, which is held
+    /// to that, and to being a sequence's, when called. The statement's own:
+    /// kept with the session's values, one that a trigger or a function ran
+    /// inside another would have undone the other's.
+    #[derive(Debug, Default)]
+    pub struct Computed(Mutex<Option<Arc<std::collections::HashSet<(&'static str, String)>>>>);
+
+    impl Computed {
+        fn get(&self) -> Option<Arc<std::collections::HashSet<(&'static str, String)>>> {
+            self.0.lock().ok().and_then(|denied| denied.clone())
+        }
+    }
+
+    impl Clone for Computed {
+        fn clone(&self) -> Self {
+            Computed(Mutex::new(self.get()))
+        }
+    }
+
     /// What a statement's expressions need of a sequence: the database's id
     /// and the session's values.
     #[derive(Debug, Clone)]
     pub struct Scope {
         pub database: u64,
         pub values: Arc<Mutex<SessionSequences>>,
+        /// Whether the transaction is read-only, which advances no sequence.
+        pub read_only: bool,
+        pub computed: Computed,
     }
 
     tokio::task_local! {
@@ -915,6 +938,37 @@ pub mod session {
     /// The scope's database, when a statement set one.
     pub fn database() -> Option<u64> {
         SCOPE.try_with(|s| s.database).ok()
+    }
+
+    /// Notes what the statement about to run may not call by a computed name
+    /// ([`Computed`]); `None` when it computes none.
+    pub fn note_computed(denied: Option<std::collections::HashSet<(&'static str, String)>>) {
+        let _ = SCOPE.try_with(|s| {
+            if let Ok(mut computed) = s.computed.0.lock() {
+                *computed = denied.map(Arc::new);
+            }
+        });
+    }
+
+    /// Whether the statement may call `function` (`nextval`, `currval`,
+    /// `setval`) of the sequence `name`.
+    pub fn may_call(function: &'static str, name: &str) -> Result<(), String> {
+        SCOPE
+            .try_with(|s| {
+                if let Some(denied) = s.computed.get() {
+                    if super::explicit(s.database, name).is_none() && super::current(s.database, name).is_none() {
+                        return Err(format!("relation \"{name}\" does not exist"));
+                    }
+                    if denied.contains(&(function, name.to_string())) {
+                        return Err(format!("permission denied for sequence {name}"));
+                    }
+                }
+                if s.read_only && function != "currval" {
+                    return Err(format!("cannot execute {function}() in a read-only transaction"));
+                }
+                Ok(())
+            })
+            .unwrap_or(Ok(()))
     }
 
     pub(super) fn record(name: &str, value: i64) {

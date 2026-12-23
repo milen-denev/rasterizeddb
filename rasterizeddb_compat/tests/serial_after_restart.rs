@@ -365,3 +365,31 @@ async fn a_table_without_a_record_learns_its_count_from_its_first_delete() {
     site.follows(next, 10, "rows of an older build deleted");
     site.end().await;
 }
+
+/// The first insert after a restart, while another session holds a sibling
+/// partition: the ids that partition has are not handed out again. It is
+/// passed over for its lock, and what it recorded of its ids is read instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locked_partition_still_says_which_ids_it_has() {
+    let mut site = Site::start("locked_sibling", Stop::Killed).await;
+    site.run(
+        "CREATE TABLE ls (id INT GENERATED ALWAYS AS IDENTITY, k INT) PARTITION BY LIST (k); \
+         CREATE TABLE ls_a PARTITION OF ls FOR VALUES IN (1); \
+         CREATE TABLE ls_b PARTITION OF ls FOR VALUES IN (2)",
+    )
+    .await;
+    site.run("INSERT INTO ls (k) VALUES (1), (1), (1)").await;
+    site.run("INSERT INTO ls (k) SELECT 2 FROM generate_series(1, 500)").await;
+    site.restart().await;
+    let mut other = site.pool().begin().await.expect("begin");
+    other.execute("LOCK TABLE ls_b IN ACCESS EXCLUSIVE MODE").await.expect("lock");
+    let mut last = 503;
+    for _ in 0..3 {
+        let id = site.number("INSERT INTO ls_a (k) VALUES (1) RETURNING id::bigint").await;
+        assert!(id > last, "{id} was handed out before (up to {last})");
+        last = id;
+    }
+    other.rollback().await.expect("rollback");
+    assert_eq!(site.number("SELECT count(*) - count(DISTINCT id) FROM ls").await, 0);
+    site.end().await;
+}

@@ -7287,6 +7287,9 @@ pub(crate) async fn describe_query(
                 *name = scratch;
             }
         }
+        if let Some(text) = using_over_described(database, &outer, &relations) {
+            outer = text;
+        }
         if let Some((fields, true)) = Box::pin(describe_resolved(database, &outer, &relations)).await? {
             return Ok(Some((widen_union_fields(database, &outer, &relations, fields).await?, true)));
         }
@@ -7629,6 +7632,16 @@ async fn scalar_subqueries_as_typed_nulls(
     Ok(changed.then_some(typed))
 }
 
+/// `text` with its `JOIN … USING` over the described `relations` as the ON
+/// joins they run as (`cte::materialize`).
+fn using_over_described(database: &Database, text: &str, relations: &[(String, ScratchFields)]) -> Option<String> {
+    let columns_of = |name: &str| match relations.iter().find(|(own, _)| own.eq_ignore_ascii_case(name)) {
+        Some((_, fields)) => Some(fields.iter().map(|f| f.name.clone()).collect()),
+        None => relation_column_names(database, name),
+    };
+    crate::core::rql::join_using::rewrite_statement(text, &columns_of)?.ok()
+}
+
 /// Each CTE of `defs` as a relation the statement after them can be described
 /// against: its body's columns, under its name and its column list. Nothing
 /// is materialised. They are accumulated in order so a later CTE may read an
@@ -7651,6 +7664,8 @@ async fn cte_relations(
             Some(Err(e)) => return Err(std::io::Error::other(e)),
             None => def.body.as_str(),
         };
+        let joined = using_over_described(database, body, &relations);
+        let body = joined.as_deref().unwrap_or(body);
         let mut described = match Box::pin(describe_resolved(database, body, &relations)).await? {
             Some(described) => Some(described),
             None => Box::pin(describe_over_derived(database, body, &relations)).await?,
@@ -8426,24 +8441,32 @@ async fn describe_resolved(
                 .unwrap_or("")
                 .trim_matches('"')
                 .to_string();
-            let Some(table) = database.schema_view(&name) else {
-                return Ok(Some((Vec::new(), false)));
-            };
-            // As the statement's own description reads it (`result_description`).
-            let over_join = crate::core::rql::executor::returning_described_over_join(sql, database);
-            let sql = over_join.as_deref().unwrap_or(sql);
-            match crate::core::rql::lexer_ir::returning_columns(sql, &table.schema().fields) {
-                Some(Ok(cols)) => {
-                    let fields = cols
-                        .iter()
-                        .map(|f| {
-                            let label: String = f.name.clone();
-                            (label, reported_type(f, table.schema()))
-                        })
-                        .collect();
-                    Ok(Some((fields, true)))
+            // (The table is let go of before anything is awaited.)
+            let fields: Option<Vec<(String, DbType)>> = {
+                let Some(table) = database.schema_view(&name) else {
+                    return Ok(Some((Vec::new(), false)));
+                };
+                // As the statement's own description reads it (`result_description`).
+                let described = crate::core::rql::executor::returning_as_described(sql, database);
+                match crate::core::rql::lexer_ir::returning_columns(&described, &table.schema().fields) {
+                    Some(Ok(cols)) => {
+                        Some(cols.iter().map(|f| (f.name.clone(), reported_type(f, table.schema()))).collect())
+                    }
+                    _ => None,
                 }
-                _ => Ok(Some((Vec::new(), false))),
+            };
+            if let Some(fields) = fields {
+                return Ok(Some((fields, true)));
+            }
+            // A list that reads a source with no schema yet (a query in
+            // brackets, a CTE) is described as a SELECT of it over the same
+            // relations: left as no columns, the rows were sent with no
+            // description before them.
+            match crate::core::rql::executor::joined_returning_select(sql) {
+                Some(select) => {
+                    Ok(Some(Box::pin(describe_resolved(database, &select, derived)).await?.unwrap_or((Vec::new(), false))))
+                }
+                None => Ok(Some((Vec::new(), false))),
             }
         }
         _ => Ok(Some((Vec::new(), false))),
@@ -11994,6 +12017,8 @@ where
     let scope = crate::core::rql::sequence::session::Scope {
         database: database.id,
         values: state.sequence_values.clone(),
+        read_only: state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only),
+        computed: Default::default(),
     };
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
@@ -12027,6 +12052,7 @@ where
     {
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
+        Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;
         // The policies that name a renamed column follow it. A temporary
         // table has none, and hides the table of its name.
         if let Some((table, from, to)) = renamed_column(database, stmt)
@@ -12724,9 +12750,12 @@ where
     // engine's own statement (a view's or a routine's expansion).
     let sequence_role = (!state.principal.may_administer() && state.role_rights()).then_some(state.principal.name.as_str());
     // A read-only transaction advances no sequence (25006). A write's own
-    // verb is refused further on, and EXPLAIN runs nothing.
+    // verb is refused further on, and EXPLAIN runs nothing. A call in a CASE
+    // may never be made: it is refused when it is, as one whose sequence is
+    // computed is (`sequence::session::may_call`).
     let advances = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only)
         && crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"val")
+        && !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"case")
         && {
             let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start().trim_start_matches('(').trim_start();
             ["SELECT", "WITH", "VALUES"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb))
@@ -15414,6 +15443,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if m.starts_with("javascript function ") || has(": javascript function ") {
         return "38000";
     }
+    // `nextval`/`setval` (`sequence::session::may_call`).
+    if has("cannot execute ") && has(" in a read-only transaction") {
+        return "25006";
+    }
     // Strict replication's refusal and shortfall, wrapped by a commit's
     // "could not commit: …".
     if has("25006: this node refuses writes") {
@@ -15482,7 +15515,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // A partition that could not be opened for lack of file descriptors
     // (`partition::table::out_of_resources`): `insufficient_resources`, as
     // PostgreSQL reports running out of them. Early, for the reason above.
-    if has("insufficient resources: partition") {
+    if has("insufficient resources: ") {
         return "53000";
     }
     // A collecting aggregate past PostgreSQL's size limit
@@ -15589,8 +15622,18 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return "0A000";
     }
     // `array_subscript_error`: inner arrays of different shapes.
-    if has("multidimensional arrays must have array expressions with matching dimensions") {
+    if has("multidimensional arrays must have array expressions with matching dimensions")
+        || has("cannot accumulate arrays of different dimensionality")
+        || has("cannot accumulate empty arrays")
+        || has("cannot concatenate incompatible arrays")
+    {
         return "2202E";
+    }
+    if has("cannot accumulate null arrays") {
+        return "22004";
+    }
+    if has("argument must be empty or one-dimensional array") {
+        return "22000";
     }
     // A RANGE offset over a type with no distance (PostgreSQL's 42883).
     if has("range with offset preceding/following is not supported for column type") {
@@ -20643,7 +20686,10 @@ pub(crate) fn purpose_returning_scales(
         QueryPurpose::UpdateRow(sql) | QueryPurpose::DeleteRow(sql) => {
             let skip = if matches!(purpose, QueryPurpose::UpdateRow(_)) { 1 } else { 2 };
             let name = sql.split_whitespace().nth(skip).unwrap_or("").trim_matches('"').to_string();
-            returning_scales(database, &name, sql)
+            // Of a joined write's list as it is described: read against the
+            // target alone, `t.price, s.w` had no scales, and 7.25 in a
+            // NUMERIC(12,2) column went out as 0.000000725.
+            returning_scales(database, &name, &crate::core::rql::executor::returning_as_described(sql, database))
         }
         QueryPurpose::InsertRow(ir) => returning_scales(database, &ir.table_name, &ir.query),
         _ => None,

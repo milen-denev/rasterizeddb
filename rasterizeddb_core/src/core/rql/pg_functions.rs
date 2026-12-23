@@ -2833,7 +2833,14 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 .iter()
                 .map(|a| crate::core::rql::expr::as_i64(a).ok_or_else(|| "array subscript must have type integer".to_string()))
                 .collect::<Result<Vec<_>, _>>()?;
-            let Some(element) = crate::core::value_codec::array_element_at_all(bytes, &indexes) else {
+            // `more_syntax`'s `arg_max`: the first value `array_agg` took,
+            // which is a row of the array when the values are arrays.
+            let element = if indexes == [FIRST_COLLECTED] {
+                crate::core::value_codec::array_first(bytes)
+            } else {
+                crate::core::value_codec::array_element_at_all(bytes, &indexes)
+            };
+            let Some(element) = element else {
                 return Err("cannot subscript a value that is not an array".to_string());
             };
             let Some(text) = element else { return Ok(Value::Null) };
@@ -3169,9 +3176,16 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             use crate::core::rql::sequence;
             let database = sequence::session::database()
                 .ok_or_else(|| "sequence functions are not available in this context".to_string())?;
+            let name = if func == LastVal { String::new() } else { sequence::sequence_name_of(&s(0)) };
+            match func {
+                NextVal => sequence::session::may_call("nextval", &name)?,
+                CurrVal => sequence::session::may_call("currval", &name)?,
+                SetVal => sequence::session::may_call("setval", &name)?,
+                _ => {}
+            }
             let value = match func {
-                NextVal => sequence::next_checked(database, &sequence::sequence_name_of(&s(0)))?,
-                CurrVal => sequence::session::current(&sequence::sequence_name_of(&s(0)))?,
+                NextVal => sequence::next_checked(database, &name)?,
+                CurrVal => sequence::session::current(&name)?,
                 LastVal => sequence::session::last()?,
                 _ => {
                     let is_called = match args.get(2) {
@@ -3179,7 +3193,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                         Some(other) => text_of(other).eq_ignore_ascii_case("true") || text_of(other) == "t",
                         None => true,
                     };
-                    sequence::set_value(database, &sequence::sequence_name_of(&s(0)), int_of(&args[1], "the value")?, is_called)?
+                    sequence::set_value(database, &name, int_of(&args[1], "the value")?, is_called)?
                 }
             };
             data(value.to_le_bytes().to_vec(), DbType::I64)
@@ -3218,6 +3232,11 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 ArrayPrepend => (Some(element(&args[0])?), array(&args[1])?),
                 _ => (array(&args[0])?, array(&args[1])?),
             };
+            match func {
+                ArrayAppend => a.as_deref().map_or(Ok(()), crate::core::value_codec::takes_an_element)?,
+                ArrayPrepend => b.as_deref().map_or(Ok(()), crate::core::value_codec::takes_an_element)?,
+                _ => {}
+            }
             match (a, b) {
                 (None, None) => Value::Null,
                 (Some(only), None) | (None, Some(only)) => data(only, DbType::ARRAY),
@@ -3577,6 +3596,11 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     })
 }
 
+/// The subscript that asks for the first value an `array_agg` collected,
+/// one array of it when they are arrays. PostgreSQL answers NULL for such a
+/// place in any array, so no written statement means it.
+pub(crate) const FIRST_COLLECTED: i64 = -i64::MAX;
+
 /// A JSON value's text for `v`, as `to_json` writes it.
 pub(crate) fn json_of(v: &Value) -> Result<String, String> {
     Ok(match v {
@@ -3597,6 +3621,7 @@ pub(crate) fn json_of(v: &Value) -> Result<String, String> {
                 if t.parse::<f64>().is_ok_and(f64::is_finite) { t } else { json_string(&t) }
             }
             DbType::DATETIME | DbType::TIMESTAMP => json_string(&text_of(v).replacen(' ', "T", 1)),
+            DbType::ARRAY => more::array_json(v)?,
             _ => json_string(&text_of(v)),
         },
     })

@@ -344,9 +344,9 @@ fn conflict_target(arbiter_text: &str) -> (Vec<String>, Option<String>) {
         })
     });
     let columns = match (arbiter_text.find('('), arbiter_close) {
-        (Some(open), Some(close)) if close > open => arbiter_text[open + 1..close]
-            .split(',')
-            .map(|c| c.trim().trim_matches('"').to_string())
+        (Some(open), Some(close)) if close > open => crate::core::sql_scan::split_top_level(&arbiter_text[open + 1..close], b',')
+            .into_iter()
+            .map(|c| c.trim_matches('"').to_string())
             .filter(|c| !c.is_empty())
             .collect(),
         _ => Vec::new(),

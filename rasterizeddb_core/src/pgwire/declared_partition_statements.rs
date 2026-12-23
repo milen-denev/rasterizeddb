@@ -1357,6 +1357,152 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
     }
 }
 
+/// After a parent's rename: the counters of its `SERIAL` and identity columns
+/// take its new name, as a plain table's do (`sequence::follow_rename`). The
+/// engine leaves them, since the partitions read them too, and a table made
+/// under the old name then numbered its rows from the same counter.
+pub(super) async fn counters_follow_rename(database: &Arc<Database>, state: &mut SessionState, ddl: &crate::core::rql::views::TableDdl) {
+    use crate::core::rql::{column_default, sequence, sequence_catalog};
+    let crate::core::rql::views::TableDdl::Alter { name: from, rename_to: Some(to) } = ddl else {
+        return;
+    };
+    if !database.has_table(dp::PART_TABLE) {
+        return;
+    }
+    let Ok(Some(loaded)) = load(database, state, to).await else {
+        return;
+    };
+    // A sequence made by CREATE SEQUENCE keeps its name.
+    if database.has_table(sequence_catalog::SEQUENCE_TABLE) && sequence_catalog::ensure_loaded(database).await.is_err() {
+        return;
+    }
+    let mut tables = vec![to.clone()];
+    tables.extend(loaded.partition_names());
+    let own: std::collections::HashSet<String> = sequence::named_by(&loaded.schema.defaults).collect();
+    let mut elsewhere: std::collections::HashSet<String> =
+        sequence::explicit_all(database.id).into_iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+    database.each_schema(|table, schema| {
+        let family = tables.iter().any(|t| t.eq_ignore_ascii_case(table));
+        elsewhere.extend(sequence::named_by(&schema.defaults).filter(|name| !family || !own.contains(name)));
+    });
+    let mut moves = sequence::follow_rename(from, to, &loaded.schema.defaults, &elsewhere);
+    // One is written as an identity's for a moment (`move_counter`), whose
+    // record holds a name this long.
+    moves.retain(|(entry, _, _)| entry.expression.len() <= column_default::MAX_IDENTITY_EXPRESSION_LEN);
+    if moves.is_empty() {
+        return;
+    }
+    let moved = move_counters(database, state, &tables, &moves).await;
+    let failed = match moved {
+        Ok(Ok(())) => return,
+        Ok(Err((_, message))) => message,
+        Err(e) => e.to_string(),
+    };
+    crate::core::notice::push(
+        "WARNING",
+        "01000",
+        format!("the sequences of \"{to}\" kept the names they had before its rename: {failed}"),
+    );
+}
+
+/// [`move_counter`] for each of `moves`, all of them or none.
+async fn move_counters(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    tables: &[String],
+    moves: &[(crate::core::rql::column_default::ColumnDefault, String, String)],
+) -> io::Result<Result<(), Failure>> {
+    let own_block = match begin_own(database, state).await? {
+        Ok(own) => own,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut result = Ok(());
+    for (entry, old, new) in moves {
+        result = move_counter(database, state, tables, entry, old, new).await?;
+        if result.is_err() {
+            break;
+        }
+    }
+    if own_block {
+        let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        if result.is_ok()
+            && let Err((code, message)) = ended
+        {
+            result = Err((code.to_string(), message));
+        }
+    }
+    Ok(result)
+}
+
+/// Has every table of `tables`, a parent and then its partitions, that
+/// numbers `entry`'s column from the counter `old` do so from `new`, and
+/// moves the counter there.
+async fn move_counter(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    tables: &[String],
+    entry: &crate::core::rql::column_default::ColumnDefault,
+    old: &str,
+    new: &str,
+) -> io::Result<Result<(), Failure>> {
+    use crate::core::rql::column_default::{expression_for, identity_of, IdentityKind};
+    use crate::core::rql::sequence;
+    // The tables that read it, each with the kind of its identity column.
+    let mut readers: Vec<(&String, Option<IdentityKind>)> = Vec::new();
+    for table in tables {
+        let Some(view) = database.schema_view(table) else { continue };
+        let theirs = &view.schema().defaults;
+        let read = expression_for(&entry.column, theirs).and_then(sequence::parse_nextval);
+        if read.is_some_and(|read| read.eq_ignore_ascii_case(old)) {
+            readers.push((table, identity_of(&entry.column, theirs)));
+        }
+    }
+    let alter = |table: &str, change: &str| {
+        format!("ALTER TABLE {} ALTER COLUMN {} {change}", quote_ident(table), quote_ident(&entry.column))
+    };
+    let mut statements: Vec<String> = Vec::new();
+    // `DEFAULT nextval('…')` takes only a sequence that some column reads, so
+    // the first column to read this one does so as an identity column, until
+    // the others do.
+    let identity = |kind: IdentityKind| {
+        let kind = if kind == IdentityKind::Always { "ALWAYS" } else { "BY DEFAULT" };
+        format!("SET GENERATED {kind} SEQUENCE NAME {}", quote_ident(new))
+    };
+    let mut plain: Vec<&String> = Vec::new();
+    for (table, kind) in &readers {
+        match kind {
+            Some(kind) => statements.push(alter(table, &identity(*kind))),
+            None => plain.push(*table),
+        }
+    }
+    if let Some((first, rest)) = plain.split_first() {
+        let default = format!("SET DEFAULT {}", entry.expression);
+        let seeded = !statements.is_empty();
+        if !seeded {
+            // Read by one table alone, it went with the rename.
+            if rest.is_empty() {
+                return Ok(Ok(()));
+            }
+            statements.push(alter(first, &identity(IdentityKind::ByDefault)));
+        }
+        statements.extend(rest.iter().map(|table| alter(table, &default)));
+        if !seeded {
+            statements.push(alter(first, "DROP IDENTITY"));
+        }
+        statements.push(alter(first, &default));
+    }
+    for sql in &statements {
+        if let Err(e) = run_plain(database, state, sql, true).await? {
+            return Ok(Err(e));
+        }
+    }
+    sequence::rename(database.id, old, new);
+    // Onto itself, which forgets which tables it was raised above: a
+    // statement here may have asked for it while only one of them read it.
+    sequence::rename(database.id, new, new);
+    Ok(Ok(()))
+}
+
 /// `ALTER TABLE t DROP PARTITIONS OLDER THAN '…'` as the `DROP TABLE` it
 /// runs as; `None` for any other statement.
 pub(super) async fn drop_older(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {

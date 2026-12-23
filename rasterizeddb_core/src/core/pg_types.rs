@@ -684,6 +684,92 @@ pub fn format_bit_string(bytes: &[u8]) -> Option<String> {
 /// ` BC` at the end is the era (`'0044-03-15 BC'`). It was dropped with the
 /// time of day, so 4713 BC was stored as the year 4713.
 pub fn parse_date(text: &str) -> Option<i32> {
+    parse_iso_date(text).or_else(|| parse_written_date(text))
+}
+
+/// A date in the other spellings PostgreSQL's `date_in` reads, under the
+/// `MDY` order every session here has: `Jan 2 2024`, `2 January 2024`,
+/// `January 2, 2024`, `2024-Jan-02`, `20240102`, `1/2/2024`, `2024/1/2` and
+/// `2024-002` (the day of the year). Years of four digits only: how a short
+/// one is filled up is not a guess to make here. A time after it is dropped,
+/// as [`parse_iso_date`] drops one.
+fn parse_written_date(text: &str) -> Option<i32> {
+    let text = text.trim();
+    if text.len() > 64 || !text.is_ascii() {
+        return None;
+    }
+    let number = |word: &str, most: usize| -> Option<i64> {
+        ((1..=most).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit())).then(|| word.parse().ok()).flatten()
+    };
+    let year = |word: &str| (word.len() == 4).then(|| number(word, 4)).flatten().filter(|y| *y > 0);
+    let month_named = |word: &str| -> Option<i64> {
+        const NAMES: [&str; 12] = [
+            "january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december",
+        ];
+        let word = word.to_ascii_lowercase();
+        if word == "sept" {
+            return Some(9);
+        }
+        NAMES.iter().position(|name| *name == word || (word.len() == 3 && name.starts_with(word.as_str()))).map(|at| at as i64 + 1)
+    };
+    let mut words: Vec<&str> = text.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|w| !w.is_empty()).collect();
+    // `10:00`, `3:04:05.5`: the time of day.
+    if words.len() > 1 && words[words.len() - 1].contains(':') {
+        let zone_free = strip_zone(words[words.len() - 1]).0;
+        let (micros, negative) = parse_clock(zone_free)?;
+        if negative || !(0..=86_400_000_000).contains(&micros) {
+            return None;
+        }
+        words.pop();
+    }
+    // Year, month, day; an order with a month's name says itself.
+    let named = |a: &str, b: &str, c: &str| -> Option<(i64, i64, i64)> {
+        if let Some(month) = month_named(b) {
+            return match year(a) {
+                Some(y) => Some((y, month, number(c, 2)?)),
+                None => Some((year(c)?, month, number(a, 2)?)),
+            };
+        }
+        Some((year(c)?, month_named(a)?, number(b, 2)?))
+    };
+    let (y, m, d) = match words.as_slice() {
+        [a, b, c] => named(a, b, c)?,
+        [one] if one.len() == 8 && one.bytes().all(|b| b.is_ascii_digit()) => {
+            (year(&one[..4])?, number(&one[4..6], 2)?, number(&one[6..], 2)?)
+        }
+        [one] => {
+            let parts: Vec<&str> = one.split(['-', '/']).collect();
+            match parts.as_slice() {
+                [a, b, c] => match named(a, b, c) {
+                    Some(found) => found,
+                    None => match year(a) {
+                        Some(y) => (y, number(b, 2)?, number(c, 2)?),
+                        None => (year(c)?, number(a, 2)?, number(b, 2)?),
+                    },
+                },
+                // The day of the year.
+                [a, b] if b.len() == 3 && one.contains('-') => {
+                    let (y, nth) = (year(a)?, number(b, 3)?);
+                    let first = days_from_civil(y, 1, 1);
+                    if nth < 1 || first + nth > days_from_civil(y + 1, 1, 1) {
+                        return None;
+                    }
+                    return i32::try_from(first + nth - 1 - PG_EPOCH_DAYS as i64).ok();
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let (m, d) = (u32::try_from(m).ok()?, u32::try_from(d).ok()?);
+    if !(1..=12).contains(&m) || d < 1 || d > crate::core::value_codec::days_in_month(y, m) {
+        return None;
+    }
+    i32::try_from(days_from_civil(y, m, d) - PG_EPOCH_DAYS as i64).ok()
+}
+
+/// [`parse_date`] for `YYYY-MM-DD`, the spelling nearly every date comes in.
+fn parse_iso_date(text: &str) -> Option<i32> {
     let (text, bc) = crate::core::value_codec::split_era(text.trim());
     let date_part = text.split([' ', 'T']).next()?;
     // A zone after it (`2026-01-01+02`, `2026-01-01Z`) is dropped too, once

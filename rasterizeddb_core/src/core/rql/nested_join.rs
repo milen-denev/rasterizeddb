@@ -125,6 +125,24 @@ pub(crate) fn unwrap_leading_group(sql: &str) -> Option<String> {
         text = format!("{} {} {}", &text[..open], inner.trim(), &text[close + 1..]);
         changed = true;
     }
+    // One further down the list, `FROM a, (b JOIN c ON …)`: a comma binds
+    // less than a join, so it needs no parentheses either.
+    for _ in 0..8 {
+        let end = CLAUSE_ENDS.iter().filter_map(|w| find_keyword(&text, w, from_at)).min().unwrap_or(text.len());
+        let group = crate::core::sql_scan::split_top_level(&text[from_at..end], b',').into_iter().find_map(|item| {
+            let whole = item.starts_with('(') && matching_paren(item, 0) == Some(item.len() - 1);
+            let inner = item.get(1..item.len().saturating_sub(1)).filter(|_| whole)?;
+            let query = ["SELECT", "VALUES", "WITH"].iter().any(|w| starts_with_word(inner.trim_start(), w));
+            if query || find_keyword(inner, "JOIN", 0).is_none() {
+                return None;
+            }
+            let at = item.as_ptr() as usize - text.as_ptr() as usize;
+            Some((at, item.len(), inner.trim().to_string()))
+        });
+        let Some((at, length, inner)) = group else { break };
+        text.replace_range(at..at + length, &inner);
+        changed = true;
+    }
     changed.then_some(text)
 }
 
@@ -551,6 +569,12 @@ mod tests {
         );
         assert_eq!(unwrap_leading_group("select * from (select 1) s join t on true"), None);
         assert_eq!(unwrap_leading_group("select * from (a join b on a.i = b.i) as j"), None);
+        // After a comma as well.
+        assert_eq!(
+            unwrap_leading_group("select * from a, (b join c using (id)) where a.id = 1").as_deref(),
+            Some("select * from a, b join c using (id) where a.id = 1")
+        );
+        assert_eq!(unwrap_leading_group("select * from a, (select 1 from b join c using (id)) x"), None);
     }
 
     #[test]

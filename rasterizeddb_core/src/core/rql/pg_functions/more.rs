@@ -1399,7 +1399,7 @@ fn element_json(oid: i32, e: &Option<&[u8]>) -> String {
 }
 
 /// An array as the JSON `array_to_json` writes.
-fn array_json(v: &Value) -> Result<String, String> {
+pub(crate) fn array_json(v: &Value) -> Result<String, String> {
     let (oid, dims, elements) = array_of(v)?;
     fn level(dims: &[usize], items: &[String], out: &mut String) {
         out.push('[');
@@ -1636,6 +1636,9 @@ fn record_json(a: &[Value]) -> Result<Value, String> {
 /// `(null key's error, unique, keys, values)`.
 fn object_agg(a: &[Value], binary: bool) -> Result<Value, String> {
     let unique = bool_argument(&a[1])?;
+    // The values are JSON already (`array_agg(to_json(v))`): an array of
+    // `json`, of arrays or of rows has no other way to say what it holds.
+    // Or booleans, which `more_syntax::json_value` leaves as they are.
     let ((_, _, keys), (oid, _, values)) = (array_of(&a[2])?, array_of(&a[3])?);
     let mut seen = std::collections::HashSet::new();
     let mut out = String::from("{");
@@ -1648,7 +1651,11 @@ fn object_agg(a: &[Value], binary: bool) -> Result<Value, String> {
         out.push_str(if i > 0 { ", " } else { " " });
         out.push_str(&json_string(&String::from_utf8_lossy(k)));
         out.push_str(" : ");
-        out.push_str(&element_json(oid, v));
+        if oid == 16 {
+            out.push_str(&element_json(oid, v));
+        } else {
+            out.push_str(&v.map_or(std::borrow::Cow::Borrowed("null"), String::from_utf8_lossy));
+        }
     }
     out.push_str(" }");
     Ok(if binary { data(jsonb::encode_text(&out)?, DbType::JSONB) } else { data(out.into_bytes(), DbType::JSONTEXT) })

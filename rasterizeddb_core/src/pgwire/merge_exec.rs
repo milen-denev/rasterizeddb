@@ -5,17 +5,18 @@
 //!
 //! 1. every source row is read, and for each the target rows its `ON`
 //!    condition matches; with `WHEN NOT MATCHED BY SOURCE` clauses, every
-//!    target row no source row matched. A target row matched by two source
-//!    rows is 21000, as PostgreSQL's "cannot affect row a second time". The
-//!    rows a clause may update or delete are read `FOR UPDATE`: what is
-//!    written to them is computed from what was read, and read without the
-//!    lock it overwrote a change another session committed in between.
+//!    target row no source row matched. The rows a clause may update or
+//!    delete are read `FOR UPDATE`: what is written to them is computed from
+//!    what was read, and read without the lock it overwrote a change another
+//!    session committed in between.
 //! 2. each pair, unmatched source row and unmatched target row takes the
 //!    first clause of its kind whose `AND` condition holds, and its action
 //!    is written as a statement of its own: by the target's primary key for
 //!    an `UPDATE` or `DELETE`, so the target's triggers fire as for any
-//!    write. `RETURNING` reports each written row, `merge_action()` as its
-//!    action.
+//!    write. A target row written twice, matched by two source rows, is
+//!    21000, as PostgreSQL's "cannot affect row a second time"; one matched
+//!    twice and written once is not. `RETURNING` reports each written row,
+//!    `merge_action()` as its action.
 
 use super::trigger_exec::{cast_of, cast_of_oid, ends_item, failure, field, key_match, literal, quote_ident, read_cast_of, visible_fields, Failure, Values};
 // Each statement below carries expressions of the client's.
@@ -26,6 +27,8 @@ use crate::core::rql::merge::{Action, Merge, WhenKind};
 /// What an expression of the `MERGE` can name: the source row and the
 /// target row, each by alias, and `merge_action()`.
 struct Scope<'a> {
+    /// Where the relations a subquery reads are looked up.
+    database: &'a Database,
     merge: &'a Merge,
     source_names: &'a [String],
     source_types: &'a [u32],
@@ -80,6 +83,14 @@ impl Scope<'_> {
     }
 }
 
+/// An open bracket of an expression.
+enum Open {
+    Bracket,
+    /// A query, with the names that mean something of its own
+    /// (`join_write::own_names`): `None` when they are not known.
+    Query(Option<Vec<String>>),
+}
+
 /// `text` with source and target references written as literals (see
 /// [`Scope`]), `merge_action()` as its action, and `s.*`/`t.*` as every
 /// column.
@@ -87,8 +98,7 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 32);
     let mut i = 0;
-    // For each open bracket, whether a query is in it.
-    let mut queries: Vec<bool> = Vec::new();
+    let mut queries: Vec<Open> = Vec::new();
     let read_word = |at: usize| -> (String, usize, bool) {
         if bytes[at] == b'"' {
             let end = crate::core::sql_scan::quoted_end(bytes, at, b'"');
@@ -103,7 +113,7 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
     };
     // Whether the reference written after `out` and ending at `end` is an
     // output of its own.
-    let shown = |out: &str, end: usize, brackets: &[bool]| {
+    let shown = |out: &str, end: usize, brackets: &[Open]| {
         let before = out.trim_end();
         scope.returning && brackets.is_empty() && (before.is_empty() || before.ends_with(',')) && ends_item(&text[end..])
     };
@@ -176,16 +186,27 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
                 i = end;
                 continue;
             }
+            // A column of a relation an open query reads is that query's, as
+            // is the name of the relation: `EXISTS (SELECT 1 FROM hold WHERE
+            // id = t.id)`.
+            let own = queries.iter().any(|open| matches!(open, Open::Query(Some(names)) if names.iter().any(|n| n.eq_ignore_ascii_case(&word))));
+            // `(SELECT max(v) AS n FROM h)`.
+            let label = !queries.is_empty() && last_word(&out).eq_ignore_ascii_case("AS");
+            if own || label {
+                out.push_str(&text[i..end]);
+                i = end;
+                continue;
+            }
             let in_source = scope.source_names.iter().any(|n| n.eq_ignore_ascii_case(&word));
             let in_target = field(scope.fields, &word).is_some();
             if in_source && in_target {
                 return Err(("42702".into(), format!("column reference \"{word}\" is ambiguous")));
             }
-            // In a query the name may be a column of what it reads, which is
-            // not known here. Taken for the row's, `EXISTS (SELECT 1 FROM h
+            // In a query the name may be a column of what it reads, where that
+            // is not known (`own_names`). Taken for the row's, `EXISTS (SELECT 1 FROM h
             // WHERE id = t.id)` held of every row, and a DELETE took them all.
             let in_query = || -> Result<(), Failure> {
-                if queries.contains(&true) {
+                if queries.iter().any(|open| matches!(open, Open::Query(None))) {
                     return Err((
                         "0A000".into(),
                         format!("column \"{word}\" in a subquery of MERGE needs the name of its table: write it as table.{word}"),
@@ -214,7 +235,13 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
         match ch {
             '(' => {
                 let inner = text[i + 1..].trim_start_matches(|c: char| c == '(' || c.is_whitespace());
-                queries.push(["SELECT", "WITH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(inner, w)));
+                let query = ["SELECT", "WITH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(inner, w));
+                queries.push(if query {
+                    let close = crate::core::sql_scan::matching_close(text, i).unwrap_or(text.len());
+                    Open::Query(crate::core::rql::join_write::own_names(&text[i + 1..close], scope.database))
+                } else {
+                    Open::Bracket
+                });
             }
             ')' => {
                 queries.pop();
@@ -225,6 +252,15 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
         i += ch.len_utf8();
     }
     Ok(out)
+}
+
+/// The word `text` ends with, or `""`.
+fn last_word(text: &str) -> &str {
+    let text = text.trim_end();
+    let start = text.rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map_or(0, |at| {
+        at + text[at..].chars().next().map_or(1, char::len_utf8)
+    });
+    &text[start..]
 }
 
 async fn holds(database: &Arc<Database>, state: &mut SessionState, condition: &str) -> io::Result<Result<bool, Failure>> {
@@ -354,7 +390,6 @@ async fn merge_rows(
         Ok(rows) => rows,
         Err(e) => return Ok(Err(failure(e))),
     };
-    let has_matched = merge.clauses.iter().any(|c| c.kind == WhenKind::Matched);
     let writes = |kind: WhenKind, delete: bool| {
         merge.clauses.iter().any(|c| c.kind == kind && if delete { c.action == Action::Delete } else { matches!(c.action, Action::Update(_)) })
     };
@@ -372,9 +407,10 @@ async fn merge_rows(
     let matched_lock = if lock_matched { " FOR UPDATE" } else { "" };
     let mut pairs: Vec<(usize, Values)> = Vec::new();
     let mut unmatched: Vec<usize> = Vec::new();
-    let mut matched_keys: Vec<String> = Vec::new();
+    let mut matched_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (at, row) in source.rows.iter().enumerate() {
         let scope = Scope {
+            database,
             merge,
             source_names: &source.names,
             source_types: &source.types,
@@ -400,14 +436,7 @@ async fn merge_rows(
         }
         for target_row in found.rows {
             let values: Values = fields.iter().map(|f| f.name.clone()).zip(target_row).collect();
-            let key = key_match(schema, &fields, &values);
-            if has_matched && matched_keys.contains(&key) {
-                return Ok(Err((
-                    "21000".into(),
-                    "MERGE command cannot affect row a second time: more than one source row matches one target row".into(),
-                )));
-            }
-            matched_keys.push(key);
+            matched_keys.insert(key_match(schema, &fields, &values));
             pairs.push((at, values));
         }
     }
@@ -432,6 +461,7 @@ async fn merge_rows(
     work.extend(by_source.into_iter().map(|values| (WhenKind::NotMatchedBySource, None, Some(values))));
     let mut count = 0u64;
     let mut described = false;
+    let mut written: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (kind, source_at, mut target_row) in work {
         // Only now: the read above took every row of the table, matched ones
         // and all. One that is gone by now has nothing to be done to it.
@@ -448,6 +478,7 @@ async fn merge_rows(
         let mut chosen = None;
         for clause in merge.clauses.iter().filter(|c| c.kind == kind) {
             let scope = Scope {
+                database,
                 merge,
                 source_names: &source.names,
                 source_types: &source.types,
@@ -478,7 +509,17 @@ async fn merge_rows(
             }
         }
         let Some(clause) = chosen else { continue };
+        if matches!(clause.action, Action::Update(_) | Action::Delete)
+            && let Some(row) = &target_row
+            && !written.insert(key_match(schema, &fields, row))
+        {
+            return Ok(Err((
+                "21000".into(),
+                "MERGE command cannot affect row a second time: more than one source row matches one target row".into(),
+            )));
+        }
         let scope = Scope {
+            database,
             merge,
             source_names: &source.names,
             source_types: &source.types,
@@ -538,6 +579,7 @@ async fn merge_rows(
             let Some(list) = &merge.returning else { continue };
             let after: Values = fields.iter().map(|f| f.name.clone()).zip(row).collect();
             let returned = Scope {
+                database,
                 merge,
                 source_names: &source.names,
                 source_types: &source.types,
@@ -580,6 +622,7 @@ pub(super) fn describe_text(database: &Database, merge: &Merge) -> Option<String
     let fields = visible_fields(view.schema());
     drop(view);
     let scope = Scope {
+        database,
         merge,
         source_names: &[],
         source_types: &[],

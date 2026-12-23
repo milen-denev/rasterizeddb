@@ -1784,6 +1784,9 @@ impl NativeSession {
         crate::core::rql::sequence::session::Scope {
             database: self.database.id,
             values: self.sequence_values.clone(),
+            // A session that is read-only runs its statements elsewhere.
+            read_only: false,
+            computed: Default::default(),
         }
     }
 
