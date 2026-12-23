@@ -1,13 +1,14 @@
-//! The lane of a large `COPY … FROM STDIN` into a columnar table.
+//! The lane of a large `COPY … FROM STDIN`.
 //!
 //! A COPY's first rows are written as the statements they stand for, which
 //! holds the session to everything an INSERT is held to (its privileges, the
 //! table's locks). When nothing about the rest depends on being a statement
 //! ([`Lane::open`]), they are read, encoded and checked on every core, a
 //! block of whole rows at a time, and each block is appended as one write
-//! (`row::table::load`). A block the lane cannot vouch for, down to a single
-//! value it would have to ask the statement path about, is handed back and
-//! written as statements: its error is theirs.
+//! (`row::table::load`), into a row table's reclaimed room first. A block the
+//! lane cannot vouch for, down to a single value it would have to ask the
+//! statement path about, is handed back and written as statements: its error
+//! is theirs.
 //!
 //! Off with `RDB_COPY_LANE=0`.
 
@@ -36,7 +37,10 @@ use crate::core::storage_providers::backend::DbStorageProvider;
 use crate::memory_pool::{MEMORY_POOL, MemoryBlock};
 
 /// What is gathered off the connection before it is written.
-pub(super) const GATHER: usize = 8 << 20;
+const GATHER: usize = 8 << 20;
+/// The same for a row table, which gains nothing from more rows at once: less
+/// of the load is in memory.
+const GATHER_ROWS: usize = 2 << 20;
 /// What one thread encodes, and one append writes, at a time.
 const BLOCK: usize = 256 << 10;
 
@@ -119,6 +123,10 @@ pub(super) struct Lane {
     loading: parking_lot::Mutex<Vec<(Target, Loading)>>,
     /// The node replicates by statements ([`Lane::sent_on`]).
     sent_on: bool,
+    /// Rows go to row tables ([`GATHER_ROWS`]).
+    row_table: bool,
+    /// The columns the copy leaves out: NULL, with no default to give them.
+    left_out: Vec<String>,
 }
 
 /// What became of a block: written, or its bytes for the statement path.
@@ -814,13 +822,16 @@ impl Lane {
         }
         let Relation::Plain(target) = database.relation(table)? else { return None };
         let schema = &target.schema;
-        let plain = schema.foreign_keys.is_empty()
-            && schema.json_columns.is_empty()
-            && schema.generated.is_empty()
-            && !schema.defaults.iter().any(|d| !d.is_deleted && d.identity.is_some());
-        if !plain {
+        let given = |column: &str| columns.iter().any(|(n, _)| n.eq_ignore_ascii_case(column));
+        if !plain(schema, given) {
             return None;
         }
+        let left_out = schema
+            .fields
+            .iter()
+            .filter(|f| !f.is_deleted && !nullable::is_hidden(&f.name) && !given(&f.name))
+            .map(|f| f.name.to_string())
+            .collect();
         if sent_on && !schema.special.is_column_only() {
             return None;
         }
@@ -840,7 +851,27 @@ impl Lane {
             }
             None
         };
-        Some(Lane { shape, table: table.to_string(), routes, loading: Default::default(), sent_on })
+        let row_table = match routes {
+            None => !schema.special.is_columnar(),
+            Some(_) => !columnar_parent(database, table).await,
+        };
+        Some(Lane { shape, table: table.to_string(), routes, loading: Default::default(), sent_on, row_table, left_out })
+    }
+
+    /// How many bytes of the copy are gathered before they are written.
+    pub(super) fn gather(&self) -> usize {
+        if self.row_table { GATHER_ROWS } else { GATHER }
+    }
+
+    /// What the rows of `buf` take in memory while they are written, about:
+    /// each one's columns, and its bytes as they are read, encoded, logged
+    /// and appended.
+    fn weight(&self, buf: &[u8]) -> u64 {
+        let rows = match self.shape.format.format {
+            Format::Binary => buf.len() / (2 + 4 * self.shape.columns.len()),
+            _ => memchr::memchr_iter(b'\n', buf).count() + 1,
+        };
+        (rows * std::mem::size_of::<RowWrite>() + 4 * buf.len()) as u64
     }
 
     /// The table whose rows the peers are sent as statements, on a
@@ -869,6 +900,17 @@ impl Lane {
                 span
             })
             .collect();
+        // Between two statements a COPY is asked whether it may go on; here
+        // between two blocks.
+        if let Err(e) = crate::core::cancel::step().await {
+            return Ok((vec![Loaded::Failed(e.as_str().to_string())], false));
+        }
+        // Without room for all these rows at once they are written as
+        // statements, a few hundred at a time.
+        let mut room = crate::core::large_memory::Growth::default();
+        if self.row_table && room.reach(self.weight(buf)).is_err() {
+            return Ok((spans.into_iter().map(Loaded::Statements).collect(), false));
+        }
         let final_end = if last { ends.last().copied() } else { None };
         let read = |lane: &Lane, spans: &[Range<usize>]| {
             let routes = lane.routes.as_ref().map(|(r, places)| (r, &places[..]));
@@ -907,6 +949,10 @@ impl Lane {
         let mut out = Vec::with_capacity(blocks.len());
         let mut blocks = blocks.into_iter().zip(spans);
         while let Some((block, span)) = blocks.next() {
+            if let Err(e) = crate::core::cancel::step().await {
+                out.push(Loaded::Failed(e.as_str().to_string()));
+                return Ok((out, false));
+            }
             let Ok(block) = block else {
                 // This one by the statements; those after it wait for it, as
                 // a row it refuses ends the copy.
@@ -948,10 +994,20 @@ impl Lane {
         for (name, rows) in block.rows {
             let found = Box::pin(database.relation_for(&name, owner::current(), TableMode::RowExclusive)).await;
             let Ok(Some(Relation::Plain(table))) = found else { return Ok(false) };
-            if !table.takes_batches() || !same_shape(&table.schema, &self.shape.schema) {
+            // (A partition partitioned itself holds no rows of its own.)
+            let parted = self.routes.is_some() && database.declared_partitions.contains(&name);
+            if parted || !table.takes_batches() || !same_shape(&table.schema, &self.shape.schema) {
                 return Ok(false);
             }
-            if self.routes.is_some() && crate::core::rql::triggers::may_have_triggers(database, &name).await {
+            // What a partition declares for itself: a default of a column the
+            // copy leaves out, a computed column.
+            if self.routes.is_some()
+                && (!plain(&table.schema, |column| !self.left_out.iter().any(|n| n.eq_ignore_ascii_case(column)))
+                    || table.schema.defaults.iter().any(|d| {
+                        !d.is_deleted && self.left_out.iter().any(|n| n.eq_ignore_ascii_case(&d.column))
+                    })
+                    || crate::core::rql::triggers::may_have_triggers(database, &name).await)
+            {
                 return Ok(false);
             }
             // The routes and the bound were read before this table's lock. A
@@ -1052,6 +1108,17 @@ async fn add_groups(loading: Vec<(Target, Loading)>, tx: TxId) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// Whether nothing the table declares makes more of a row than its columns
+/// hold, with `given` the copy's own columns: no key to look up elsewhere, no
+/// document kept in a table of its own, no column computed from others. An
+/// identity column's values are stored as given, like a `SERIAL` one's.
+fn plain(schema: &TableSchema, given: impl Fn(&str) -> bool) -> bool {
+    schema.foreign_keys.is_empty()
+        && schema.json_columns.is_empty()
+        && schema.generated.is_empty()
+        && !schema.defaults.iter().any(|d| !d.is_deleted && d.identity.is_some() && !given(&d.column))
 }
 
 /// Whether a partition stores its rows as its parent was read to.

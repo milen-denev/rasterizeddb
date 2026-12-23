@@ -5523,6 +5523,87 @@ mod tests {
         (t, wal)
     }
 
+    /// A row that goes into reclaimed room is written as an appended one is:
+    /// its statement's one sync covers it. Its commit synced the log each
+    /// time, once a row of an INSERT or a COPY.
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rows_in_reclaimed_room_wait_for_no_sync() {
+        use crate::core::db_type::DbType;
+        use crate::core::row::row::{ColumnWritePayload, RowWrite};
+        use crate::core::row::row_pointer::RowPointerIterator;
+        use crate::core::storage_providers::traits::StorageIO;
+        let dir = temp_dir();
+        let (t, wal) = logged_table(dir.path(), 200).await;
+        t.wait_filters_ready().await.unwrap();
+        t.delete_rows(
+            "id < 200",
+            {
+                let calc = crate::core::row::schema::SchemaCalculator;
+                let mut cols = smallvec::SmallVec::new();
+                for f in t.schema.fields.iter() {
+                    let (column_offset, schema_id) = calc.calculate_schema_offset(&f.name, &t.schema.fields);
+                    cols.push(crate::core::row::row::ColumnFetchingData {
+                        column_offset,
+                        column_type: f.db_type.clone(),
+                        size: f.size,
+                        schema_id,
+                    });
+                }
+                crate::core::row::row::RowFetch { columns_fetching_data: cols }
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(t.vacuum_now().await.unwrap().reclaimed_bytes > 0);
+
+        let row = |i: u64| {
+            let payload = |bytes: &[u8], write_order: u32, column_type: DbType| {
+                let mut mb = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
+                mb.into_slice_mut().copy_from_slice(bytes);
+                let size = column_type.get_size();
+                ColumnWritePayload { data: mb, write_order, column_type, size }
+            };
+            let mut rw = RowWrite { columns_writing_data: smallvec::SmallVec::new() };
+            rw.columns_writing_data.push(payload(&i.to_le_bytes(), 0, DbType::U64));
+            rw.columns_writing_data.push(payload(format!("label-{i:04}").as_bytes(), 1, DbType::STRING));
+            rw
+        };
+        let data = t.data().unwrap();
+        let (length, reused) = (data.io_rows.get_len().await, data.free_space.reused_rows());
+        let durable = wal.durable.load(Ordering::Acquire);
+        for i in 1000..1050 {
+            t.insert_row(row(i)).await.unwrap();
+        }
+        // And many at once: the first of them into the room, the rest after.
+        let batch = t.pack((2000..2400).map(row).collect()).unwrap();
+        let written = t.append_packed(&batch, crate::core::mvcc::transaction::FROZEN_TX).await.unwrap();
+        assert!(matches!(written, crate::core::row::table::load::Appended::Written));
+        assert_eq!(wal.durable.load(Ordering::Acquire), durable, "a row in reclaimed room took a sync of its own");
+        assert_eq!(wal.pending_transactions(), 0);
+        assert!(data.free_space.reused_rows() >= reused + 150, "{} rows went into the room", data.free_space.reused_rows() - reused);
+        assert!(data.io_rows.get_len().await > length, "the rows past the room are appended");
+
+        // Each row reads back whole, one written alone, one in a batch.
+        let mut it = RowPointerIterator::new(data.io_pointers.clone()).await.unwrap();
+        let mut found = 0;
+        while let Some((_, pointer)) = it.next_row_pointer_with_offset().await.unwrap() {
+            if pointer.deleted {
+                continue;
+            }
+            let mut stored = vec![0u8; pointer.length as usize];
+            let mut at = pointer.position;
+            data.io_rows.read_data_into_buffer(&mut at, &mut stored).await.unwrap();
+            let id = u64::from_le_bytes(stored[..8].try_into().unwrap());
+            let label = format!("label-{id:04}");
+            assert!(stored.ends_with(label.as_bytes()), "row {id} at {} is not whole", pointer.position);
+            found += 1;
+        }
+        assert_eq!(found, 450);
+        let _ = remove_for(&dir.path().to_string_lossy());
+    }
+
     /// A storage transaction opened inside a helper must be ended on every
     /// path. One left open after a failed commit kept the log's pending count
     /// raised, and no checkpoint could run again — how a deployed node's log

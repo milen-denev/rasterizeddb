@@ -229,7 +229,8 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
     /// spot. Only for an overwrite a power cut cannot tear and whose bytes
     /// mean nothing until their transaction's outcome is recorded: a row
     /// pointer's `xmax` stamp lying inside one disk sector
-    /// (`RowPointer::stamps_ahead`). Storage with no such path writes as
+    /// (`RowPointer::stamps_ahead`), or one of bytes nothing reads any more
+    /// (`RowPointer::fill_extent`). Storage with no such path writes as
     /// `write_data_txn` does.
     fn write_data_txn_ahead(
         &self,
