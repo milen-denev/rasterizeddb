@@ -137,6 +137,17 @@ examines and removes that file (the server logs it once per open, at the first
 compaction it holds off). `partition_maintenance_panics` counts panics the
 shared partition maintenance caught and survived.
 
+`open_transactions` is how many transactions run at that moment: open blocks,
+statements outside one, and prepared transactions. `oldest_transaction_seconds`
+is how long the oldest of a session has been open, and its `detail` names the
+session's `pid`, which `pg_stat_activity` and `SHOW SESSIONS` list and
+`pg_terminate_backend` ends. A block left open holds back what `VACUUM` can
+return, so an age that only grows is worth a look (1.2.10).
+
+In `SHOW COLUMNS`, `is_indexed` says whether an index has the column, as a key
+or in an expression. `filter_indexed` says whether the scan filters are built
+for it, which `SET FILTER` decides; until 1.2.10 `is_indexed` said that.
+
 ## What `SHOW DATABASE STATS` does not report
 
 Two kinds of row used to be there and are not.
