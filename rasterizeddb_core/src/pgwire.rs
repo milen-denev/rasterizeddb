@@ -5775,9 +5775,6 @@ fn take_temporaries(state: &mut SessionState, names: &std::collections::HashSet<
     taken
 }
 
-/// The table, the old and the new name of an `ALTER TABLE … RENAME COLUMN`,
-/// in a database with row-level security policies, whose text names columns,
-/// or with comments, which are kept by the column's name.
 /// Whether `stmt` is `ALTER TABLE [IF EXISTS] ONLY …`.
 fn alters_only_one_table(stmt: &str) -> bool {
     if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER") {
@@ -5793,6 +5790,10 @@ fn alters_only_one_table(stmt: &str) -> bool {
     }
 }
 
+/// The table, the old and the new name of an `ALTER TABLE … RENAME COLUMN`,
+/// in a database with row-level security policies or partial and expression
+/// indexes, whose text names columns, or with comments, which are kept by
+/// the column's name.
 fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, String)> {
     use crate::core::rql::lexer_alter::{parse_alter_table, AlterAction};
     if !(database.has_table(crate::core::rql::policies::POLICY_TABLE)
@@ -12481,17 +12482,18 @@ where
         && !state.statement_failed
         && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
     {
-        trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
-        declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
-        Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;
         // The policies that name a renamed column follow it. A temporary
-        // table has none, and hides the table of its name.
+        // table has none, and hides the table of its name. Before
+        // the hooks below, which drop an index over a column that is gone.
         if let Some((table, from, to)) = renamed_column(database, stmt)
             && !state.temp_tables.iter().any(|t| t.name == table)
             && let Err((_, e)) = crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), true).await
         {
             log::error!("the policies that name column {from} of {table}, now {to}, were not changed: {e}");
         }
+        trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
+        declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
+        Box::pin(declared_partition_statements::counters_follow_rename(database, state, &ddl)).await;
     }
     ran
 }
@@ -12654,6 +12656,9 @@ where
             use crate::core::rql::declared_indexes;
             let held = Box::pin(declared_indexes::load(database, state.current_tx())).await;
             if let Some(d) = declared_indexes::resolve(&held, &from) {
+                if state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only) {
+                    return fail_statement(state, stream, "25006", &read_only_message("ALTER INDEX")).await;
+                }
                 let as_the_tables = format!("ALTER TABLE {} RENAME INDEX {} TO {}", quote(&d.table), quote(&from), quote(&to));
                 let mut refusal = privilege_statements::check(database, state, &as_the_tables).await;
                 if refusal.is_none() {

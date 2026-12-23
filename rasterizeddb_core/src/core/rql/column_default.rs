@@ -308,7 +308,7 @@ pub fn strip_redundant_cast(text: &str) -> &str {
 /// PostgreSQL reads it (and as `pg_dump` and ORMs write a default). `(a) + (b)`
 /// is left alone: its first `(` closes before the end. Quotes are honoured, so
 /// a `)` inside a string literal closes nothing.
-fn peel_enclosing_parens(mut text: &str) -> &str {
+pub(crate) fn peel_enclosing_parens(mut text: &str) -> &str {
     loop {
         let t = text.trim();
         if !(t.starts_with('(') && t.ends_with(')')) {

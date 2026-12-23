@@ -88,7 +88,7 @@ pub fn parse_create(sql: &str) -> Option<Declared> {
     let items = text[open + 1..close].trim().to_string();
     let rest = text[close + 1..].trim();
     let predicate = match crate::core::rql::join::find_keyword(rest, "WHERE", 0) {
-        Some(at) => Some(rest[at + 5..].trim().trim_start_matches('(').trim_end_matches(')').trim().to_string()),
+        Some(at) => Some(crate::core::rql::column_default::peel_enclosing_parens(&rest[at + 5..]).to_string()),
         None => None,
     };
     let expression = items.contains('(');
@@ -128,6 +128,32 @@ pub fn parse_drop(sql: &str) -> Option<(Vec<String>, bool)> {
         .map(folded)
         .collect();
     (!names.is_empty()).then_some((names, if_exists))
+}
+
+/// `predicate` with the parentheses it lacks at its ends: `(a > 5) AND
+/// (b < 3)` and `a IN (1, 2)` were kept without their first and last ones.
+fn balanced(predicate: String) -> String {
+    use crate::core::sql_scan::{skip_comment, skip_quoted};
+    let bytes = predicate.as_bytes();
+    let (mut depth, mut lowest) = (0i32, 0i32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        lowest = lowest.min(depth);
+        i += 1;
+    }
+    if (depth, lowest) == (0, 0) {
+        return predicate;
+    }
+    format!("{}{predicate}{}", "(".repeat(-lowest as usize), ")".repeat((depth - lowest) as usize))
 }
 
 /// A word of an index's key list or predicate that may name a column: where
@@ -211,7 +237,10 @@ impl Declared {
         // Names an expression reads as a column that are none.
         const NO_COLUMNS: [&str; 6] = ["ctid", "xmin", "tableoid", "localtime", "localtimestamp", "user"];
         let mut out: Vec<String> = Vec::new();
+        // A column is a name the text writes, too: `year` of `extract(year
+        // FROM at)` and the like are left out by one reading or the other.
         let mut read = |text: String| {
+            let written = words(&text, false);
             let Ok(parsed) = expr::parse(&text, &[]) else { return };
             for field in expr::columns_of(&parsed) {
                 let name = field.name.trim_matches('"');
@@ -219,6 +248,7 @@ impl Declared {
                     && name.bytes().all(crate::core::sql_scan::is_identifier_byte)
                     && !name.to_ascii_lowercase().starts_with("current_")
                     && !NO_COLUMNS.iter().any(|w| w.eq_ignore_ascii_case(name))
+                    && written.iter().any(|w| w.is(name))
                 {
                     out.push(name.to_string());
                 }
@@ -336,13 +366,18 @@ pub(crate) fn after_table_ddl<'a>(
         if matches!(ddl, TableDdl::Create { .. }) || !database.has_table(DECL_TABLE) {
             return Ok(());
         }
-        let others = database.other_block_ddl_open(tx.map(|tx| database.transactions.top_level(tx)));
+        let root = tx.map(|tx| database.transactions.top_level(tx));
+        let others = database.other_block_ddl_open(root);
+        // A block's dropped table is there until its COMMIT.
+        let pending = root.map(|root| database.block_drops_pending(root)).unwrap_or_default();
         for d in all(database, tx).await? {
             let is = |name: &str| d.table.eq_ignore_ascii_case(name);
             match ddl {
                 // A dropped parent's partitions are not named by it; a table
                 // another block has dropped may still come back.
-                TableDdl::Drop { names, .. } if (!others || names.iter().any(|n| is(n))) && !database.has_table(&d.table) => {
+                TableDdl::Drop { names, .. }
+                    if pending.iter().any(|t| is(t)) || (!others || names.iter().any(|n| is(n))) && !database.has_table(&d.table) =>
+                {
                     delete(database, &d, tx).await?;
                 }
                 TableDdl::Alter { name, rename_to: Some(to) } if is(name) && !database.has_table(&d.table) => {
@@ -464,7 +499,7 @@ async fn all(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Declared>
                 name: text(0).unwrap_or_default(),
                 table: text(1)?,
                 items: text(2).map(shown).unwrap_or_default(),
-                predicate: text(3).map(shown),
+                predicate: text(3).map(shown).map(balanced),
                 if_not_exists: false,
             })
         })
@@ -612,7 +647,26 @@ mod tests {
         assert_eq!(with_column("q DESC, lower(q), q(x), x::q, 'q'", "q", "n").unwrap(), "n DESC, lower(n), q(x), x::q, 'q'");
         assert_eq!(with_column("t.q > 5 AND \"Q\" < 3", "q", "a b").unwrap(), "t.\"a b\" > 5 AND \"Q\" < 3");
         assert_eq!(with_column("x > 5", "q", "n"), None);
+        assert!(!columns("a", Some("extract(year FROM made) > 2000 AND kind = 'x'")).iter().any(|c| ["year", "x", "FROM"].contains(&c.as_str())));
         assert_eq!(replaced("t.q > 5", words("t.q > 5", true), "t", "u").unwrap(), "u.q > 5");
+    }
+
+    /// Only the parentheses around the whole predicate are left out, and one
+    /// kept without its ends is whole again.
+    #[test]
+    fn a_predicate_keeps_its_parentheses() {
+        let predicate = |sql: &str| parse_create(sql).unwrap().predicate.unwrap();
+        assert_eq!(predicate("CREATE INDEX i ON t (a) WHERE (a > 5)"), "a > 5");
+        assert_eq!(predicate("CREATE INDEX i ON t (a) WHERE (a > 5) AND (b < 3)"), "(a > 5) AND (b < 3)");
+        assert_eq!(predicate("CREATE INDEX i ON t (a) WHERE a IN (1, 2)"), "a IN (1, 2)");
+        for (kept, whole) in [
+            ("a > 5) AND (b < 3", "(a > 5) AND (b < 3)"),
+            ("a IN (1, 2", "a IN (1, 2)"),
+            ("a OR b) AND c", "(a OR b) AND c"),
+            ("a = '(' AND b", "a = '(' AND b"),
+        ] {
+            assert_eq!(balanced(kept.to_string()), whole);
+        }
     }
 
     #[test]

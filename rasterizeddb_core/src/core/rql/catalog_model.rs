@@ -2043,8 +2043,14 @@ pub(crate) async fn build_model(
         let keys: Vec<i64> = crate::core::rql::join::split_top_level_commas(&d.items)
             .iter()
             .map(|item| {
-                let word = item.split_whitespace().next().unwrap_or("").trim_matches('"');
-                rel.columns.iter().find(|c| c.name == word || c.name.eq_ignore_ascii_case(word)).map_or(0, |c| c.attnum)
+                // (A quoted name may hold a space.)
+                let item = item.trim();
+                let word = match item.strip_prefix('"') {
+                    Some(quoted) => quoted.split('"').next().unwrap_or(""),
+                    None => item.split_whitespace().next().unwrap_or(""),
+                };
+                let is = |c: &&Column| crate::core::sql_scan::shown_spaces(&c.name).eq_ignore_ascii_case(word);
+                rel.columns.iter().find(|c| c.name == word).or_else(|| rel.columns.iter().find(is)).map_or(0, |c| c.attnum)
             })
             .collect();
         rel.indexes.push(Index {
