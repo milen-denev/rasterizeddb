@@ -103,12 +103,12 @@ impl VarType {
         if strict {
             return Err(MyError::new(1264, "22003", format!("Out of range value for column '{name}' at row 1")));
         }
-        let (sign, digit) = match (read.negative, unsigned) {
-            (true, true) => ("", "0"),
-            (true, false) => ("-", "9"),
-            (false, _) => ("", "9"),
-        };
-        Ok(Value::Num(format!("{sign}{}", with_point(&digit.repeat(precision), scale))))
+        let most = with_point(&"9".repeat(precision), scale);
+        Ok(Value::Num(match (read.negative, unsigned) {
+            (true, true) => with_point("", scale),
+            (true, false) => format!("-{most}"),
+            (false, _) => most,
+        }))
     }
 }
 

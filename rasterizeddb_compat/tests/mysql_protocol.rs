@@ -2503,8 +2503,8 @@ async fn mysql_loops_leave_the_threads_to_the_others() {
 async fn mysql_decimals_of_a_procedure_are_numbers() {
     let s = start(MyAuth::Password);
     let mut c = mysql(&s).await;
-    c.execute("CREATE TABLE dc (id INT PRIMARY KEY, b DECIMAL(12,2))").await.unwrap();
-    c.execute("INSERT INTO dc VALUES (1, 100)").await.unwrap();
+    c.execute("CREATE TABLE dc (id INT PRIMARY KEY, b DECIMAL(12,2), f DOUBLE)").await.unwrap();
+    c.execute("INSERT INTO dc VALUES (1, 100, 100.5)").await.unwrap();
     for (name, body, expected) in [
         ("d_set", "DECLARE c DECIMAL(12,2); SET c = 100; IF c < 30 THEN SET @r = 'less'; ELSE SET @r = c; END IF;", "100.00"),
         (
@@ -2528,6 +2528,14 @@ async fn mysql_decimals_of_a_procedure_are_numbers() {
             "SELECT b INTO @held FROM dc WHERE id = 1; IF @held < 30 THEN SET @r = 'less'; ELSE SET @r = @held; END IF;",
             "100.00",
         ),
+        (
+            "d_double",
+            "DECLARE d DOUBLE; SELECT f INTO d FROM dc WHERE id = 1; IF d < 30 THEN SET @r = 'less'; ELSE SET @r = d; END IF;",
+            "100.5",
+        ),
+        // A function of text reads it as it is written.
+        ("d_text", "DECLARE c DECIMAL(6,2) DEFAULT 12.5; SET @r = CONCAT(LENGTH(c), ' ', UPPER(c), ' ', TRIM(c));", "5 12.50 12.50"),
+        ("d_text_user", "DECLARE c DECIMAL(6,2) DEFAULT 12.5; SET @held = c; SET @r = CONCAT(LENGTH(@held), ' ', LEFT(@held, 5));", "5 12.50"),
         ("d_round", "DECLARE c DECIMAL(6,1); SET c = -2.25; SET @r = c;", "-2.3"),
         (
             "d_past",

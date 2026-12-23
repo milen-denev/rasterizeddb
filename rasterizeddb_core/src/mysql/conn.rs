@@ -5058,6 +5058,8 @@ fn value_of_cell(oid: u32, text: Option<String>) -> Value {
             v.parse().map(Value::Int).unwrap_or(Value::Str(v))
         }
         Some(v) if oid == 16 => Value::Int((v == "t") as i64),
+        // A DOUBLE is compared as a number too (`IF d < 30`).
+        Some(v) if matches!(oid, 700 | 701) => Value::number(v),
         // A DECIMAL stays a number with its decimals.
         Some(v) if oid == 1700 => match Value::number(v) {
             Value::Int(n) => Value::Num(n.to_string()),
@@ -5644,7 +5646,7 @@ impl Session {
         let strict = self
             .system_variable("sql_mode")
             .and_then(|v| v.text())
-            .is_some_and(|m| m.to_ascii_uppercase().contains("STRICT_") || m.eq_ignore_ascii_case("TRADITIONAL"));
+            .is_some_and(|m| ["STRICT_", "TRADITIONAL"].iter().any(|s| m.to_ascii_uppercase().contains(s)));
         let mut scope = ProcScope::default();
         let mut outs = Vec::new();
         for (k, (p, arg)) in def.params.iter().zip(&args).enumerate() {
