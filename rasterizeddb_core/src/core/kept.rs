@@ -336,7 +336,10 @@ impl Kept {
                 Ok(()) => {}
                 Err(_) if self.statement && others < STEP => {
                     claim_first(&session.database, 0, now)?;
-                    counted.own -= was;
+                    // What it had of the total goes back now: when it is
+                    // dropped, nothing of it is there any more. To take less
+                    // never fails.
+                    let _ = counted.set_own(&session.database, own - now);
                     self.first = true;
                 }
                 Err(full) => return Err(full),
@@ -436,6 +439,24 @@ mod tests {
         drop((held, one));
         assert!(two.keep("kept_total", 3 << 20, true).is_ok());
         assert_eq!(of("kept_total"), 0);
+    }
+
+    /// Catches the place in the total of a statement that grew past it: it
+    /// was the database's for ever.
+    #[test]
+    fn a_first_statement_that_grows_past_the_total_leaves_nothing_in_it() {
+        let total = database_total() / STEP * STEP;
+        let mut one = Account { most: Some(u64::MAX), ..Default::default() };
+        let mut two = Account { most: Some(u64::MAX), ..Default::default() };
+        let mut grows = two.keep_statement("kept_grown", 300 << 10, true, None).unwrap().unwrap();
+        let held = one.keep("kept_grown", total - 2 * STEP, true).unwrap();
+        assert_eq!(of("kept_grown"), total);
+        grows.resize(800 << 10).unwrap();
+        assert_eq!(of("kept_grown"), total - 2 * STEP + (800 << 10));
+        drop((grows, two));
+        assert_eq!(of("kept_grown"), total - 2 * STEP);
+        drop((held, one));
+        assert_eq!(of("kept_grown"), 0);
     }
 
     /// What sessions that hold nothing are given past the total has an end
