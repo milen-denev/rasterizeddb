@@ -4600,7 +4600,8 @@ async fn materialize_derived_inner(
     let mut unknown_column = None;
     match crate::core::rql::count_over_derived::rewrite_known(&current, &columns_of) {
         Some(Ok(counted)) => {
-            current = counted;
+            // Its WHERE was the derived table's, not folded with this one's.
+            current = crate::core::rql::executor::fold_where_constants_checked(&counted)?;
             found_any = true;
         }
         Some(Err(column)) => unknown_column = Some(column),

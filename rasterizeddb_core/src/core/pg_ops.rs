@@ -418,6 +418,10 @@ fn element_key_of(element: &DbType, as_text: &DbType, actual: &DbType, bytes: &[
         DbType::U16 => u16::from_le_bytes(bytes.get(0..2)?.try_into().ok()?) as i128,
         DbType::U32 => u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as i128,
         DbType::U64 => u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?) as i128,
+        // A number of a `numrange` alone; one that says its own scale is
+        // brought to the bounds'.
+        DbType::DECIMAL if *element != DbType::DECIMAL => return None,
+        DbType::DECIMAL if bytes.len() == 17 => crate::core::value_codec::decimal_at_engine_scale(bytes)?,
         DbType::DECIMAL => i128::from_le_bytes(bytes.get(0..16)?.try_into().ok()?),
         DbType::DATETIME => i64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?) as i128,
         // `DATE` is one of the types stored in PostgreSQL's own layout, so its

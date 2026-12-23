@@ -342,6 +342,30 @@ pub(crate) fn comma_derived_tables(sql: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether `at` is directly inside the parentheses of a call whose syntax
+/// says `FROM`: `extract(year FROM …)`, `substring(s FROM …)`.
+fn in_a_from_call(sql: &str, at: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    for i in (0..at).rev() {
+        match bytes[i] {
+            // A doubled quote ends and opens again, from either side.
+            b'\'' => quoted = !quoted,
+            _ if quoted => {}
+            b')' => depth += 1,
+            b'(' if depth > 0 => depth -= 1,
+            b'(' => {
+                let head = sql[..i].trim_end();
+                let start = bytes[..head.len()].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(0, |p| p + 1);
+                return ["extract", "substring", "trim", "overlay"].iter().any(|f| bytes[start..head.len()].eq_ignore_ascii_case(f.as_bytes()));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
     if !may_hold(sql, b"SELECT") {
         return None;
@@ -396,8 +420,10 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
                 // `DELETE … USING (SELECT …) s` names a derived source the
                 // same way; read as a value, a source of two rows was refused
                 // as "returned 2 rows".
+                // Nor is the `FROM` of a call one: `extract(year FROM (SELECT …))`.
                 let derived_table = (matches!(previous_word.as_str(), "FROM" | "JOIN" | "USING")
-                    && word_before_previous != "DISTINCT")
+                    && word_before_previous != "DISTINCT"
+                    && !(previous_word == "FROM" && in_a_from_call(sql, open)))
                     || after_comma_in_from_list(sql, open);
                 // A parenthesised branch of a `UNION` is a query of its own,
                 // not a value: `(SELECT … LIMIT 2) UNION (SELECT …)`. Taken for
