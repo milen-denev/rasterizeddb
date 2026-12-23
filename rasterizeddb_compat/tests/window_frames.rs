@@ -66,7 +66,7 @@ async fn a_query_in_brackets_has_windows_of_its_own() {
     for (sql, want) in [
         ("SELECT max(s) FROM (SELECT sum(n) OVER w AS s FROM f WINDOW w AS (ORDER BY id)) x", "15"),
         ("WITH x AS (SELECT sum(n) OVER w AS s FROM f WINDOW w AS (ORDER BY id)) SELECT min(s) FROM x", "1"),
-        ("SELECT sum(s) OVER w FROM (SELECT sum(n) OVER w AS s FROM f WINDOW w AS (ORDER BY id DESC)) x WINDOW w AS (ORDER BY s) LIMIT 1", "5"),
+        ("SELECT sum(s) OVER w FROM (SELECT sum(n) OVER w AS s FROM f WINDOW w AS (ORDER BY id DESC)) x WINDOW w AS (ORDER BY s) ORDER BY 1 LIMIT 1", "5"),
     ] {
         assert_eq!(rows(&client, sql).await, [want], "{sql}");
     }

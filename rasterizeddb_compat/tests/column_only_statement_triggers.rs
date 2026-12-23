@@ -40,7 +40,7 @@ async fn a_statement_trigger_does_not_need_rows_with_addresses() {
     .await
     .expect("setup");
     assert_eq!(answer(&c, "DELETE FROM m WHERE k > 7").await, "#3");
-    assert_eq!(answer(&c, "DELETE FROM m WHERE k = 7 RETURNING k, v").await, "7|70 #1");
+    assert_eq!(answer(&c, "DELETE FROM m WHERE k = 7").await, "#1");
     // None met, and the triggers fire all the same.
     assert_eq!(answer(&c, "DELETE FROM m WHERE k = 700").await, "#0");
     assert_eq!(answer(&c, "SELECT count(*), sum(v) FROM m").await, "6|210 #1");

@@ -1129,7 +1129,8 @@ async fn end_in_body(database: &Arc<Database>, state: &mut SessionState, commit:
     if let Err((code, message)) = Box::pin(super::end_own_block(database, state, commit)).await {
         return Ok(Err((code.to_string(), message)));
     }
-    Ok(Box::pin(super::view_statements::run_internal(database, state, "BEGIN")).await?.map(|_| ()).map_err(failure))
+    crate::core::mvcc::owner::release_between(&database.row_locks);
+    Ok(Box::pin(super::view_statements::open_own_block(database, state)).await?.map_err(failure))
 }
 
 /// Whether every statement of a body may run inside a transaction block. One
@@ -1221,7 +1222,7 @@ pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, b
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     let own_block = state.transaction.is_none() && fits_a_block(&block.body);
-    if own_block && let Err(e) = Box::pin(super::view_statements::run_internal(database, state, "BEGIN")).await? {
+    if own_block && let Err(e) = Box::pin(super::view_statements::open_own_block(database, state)).await? {
         return Ok(Err(failure(e)));
     }
     let around = policy_paths::enter_body(state);
@@ -1426,7 +1427,7 @@ pub(super) async fn run_plpgsql_calls(
         None => {
             let own_block = state.transaction.is_none()
                 && calls.iter().all(|c| triggers::parse_plpgsql(&c.routine.body).is_ok_and(|b| fits_a_block(&b.body)));
-            if own_block && let Err(e) = Box::pin(super::view_statements::run_internal(database, state, "BEGIN")).await? {
+            if own_block && let Err(e) = Box::pin(super::view_statements::open_own_block(database, state)).await? {
                 return Ok(Err(failure(e)));
             }
             let mut values = Vec::with_capacity(calls.len());
@@ -1899,7 +1900,7 @@ where
     // One transaction for all of it.
     let own_block = state.transaction.is_none();
     if own_block {
-        if let Err(e) = super::view_statements::run_internal(database, state, "BEGIN").await? {
+        if let Err(e) = super::view_statements::open_own_block(database, state).await? {
             return send_error_response(stream, sqlstate_for(&e), &e).await;
         }
     }

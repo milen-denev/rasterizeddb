@@ -725,7 +725,7 @@ impl Database {
             // The block's own row locks on it would outlive the table, keyed
             // by a name the next table could take: refused now, as the drop
             // itself refuses it (55006), not at the commit.
-            if crate::core::mvcc::owner::current().is_some_and(|o| self.row_locks.txn_holds_rows_on(table, o.owner.id())) {
+            if self.row_locks.txn_holds_rows_on(table, root) {
                 return Err(format!(
                     "cannot DROP TABLE on \"{table}\" because it is being used by active queries in this session: the \
                      transaction holds row locks on the table, which this would orphan; end the transaction first"

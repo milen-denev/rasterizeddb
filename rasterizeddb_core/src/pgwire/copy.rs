@@ -844,7 +844,7 @@ where
     );
     let own_block = state.transaction.is_none();
     let mut failure: Option<Refusal> = None;
-    if own_block && let Err(e) = run_internal(database, state, "BEGIN").await? {
+    if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
         failure = Some((sqlstate_for(&e), e));
     }
     // The rows, every batch one statement of the block, under one scope of
@@ -1014,7 +1014,7 @@ where
     );
     let own_block = state.transaction.is_none();
     let mut result: Result<u64, Refusal> = Ok(0);
-    if own_block && let Err(e) = run_internal(database, state, "BEGIN").await? {
+    if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
         result = Err((sqlstate_for(&e), e));
     }
     if result.is_ok() {
