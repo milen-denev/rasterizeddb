@@ -13793,6 +13793,124 @@ enum AssignedValue {
     },
 }
 
+tokio::task_local! {
+    /// The keys of the rows a multi-row `INSERT … ON CONFLICT … DO UPDATE`
+    /// has written, each part as [`batch_key_part`] has it: a row that
+    /// conflicts with one of them is PostgreSQL's 21000.
+    static UPSERTED: std::cell::RefCell<std::collections::HashSet<Vec<Vec<u8>>>>;
+}
+
+/// Records the key of a row the statement wrote ([`UPSERTED`]).
+fn note_upserted(key: Option<Vec<Vec<u8>>>) {
+    if let Some(key) = key {
+        let _ = UPSERTED.try_with(|written| written.borrow_mut().insert(key));
+    }
+}
+
+/// The key a row of `values` has under the target `spec` names; `None` when
+/// it names none, when a part of the key equals nothing, or outside a
+/// statement of several rows, where nothing asks.
+fn upsert_key(
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+    values: &[(String, String)],
+) -> Option<Vec<Vec<u8>>> {
+    UPSERTED.try_with(|_| ()).ok()?;
+    upsert_key_columns(schema, table_name, spec)?
+        .iter()
+        .map(|column| {
+            let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
+            let written = values.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, l)| l.as_str());
+            let part = batch_key_part(written, field, &schema.defaults, &schema.generated)?;
+            // As the column's collation compares: `'A'` and `'a'` are one key
+            // of a case-insensitive one.
+            let strength = crate::core::rql::collation::of(&field.name, &schema.fields);
+            Some(match part.split_first() {
+                Some((1, text)) if !strength.is_binary() => {
+                    std::iter::once(1u8).chain(crate::core::rql::collation::key_bytes(text, strength)).collect()
+                }
+                _ => part,
+            })
+        })
+        .collect()
+}
+
+/// The columns of the one key `spec` names, by its columns or a constraint.
+fn upsert_key_columns(
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+) -> Option<Vec<String>> {
+    if spec.arbiter.is_empty() && spec.constraint.is_none() {
+        return None;
+    }
+    conflict_arbiters(schema, table_name, &spec.arbiter, spec.constraint.as_deref()).into_iter().next().map(|(columns, _)| columns)
+}
+
+/// Whether the `ON CONFLICT` clause `spec` has to be told what a proposed row
+/// takes by default in `column`: a part of the key it names, or an
+/// `EXCLUDED.<column>` whose default is no `constant`.
+fn conflict_update_reads(
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    column: &str,
+    constant: bool,
+) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    let named = |text: &str| contains_ignore_ascii_case(text, b"excluded") && contains_ignore_ascii_case(text, column.as_bytes());
+    match upsert_key_columns(schema, table_name, spec) {
+        None => return !constant,
+        Some(key) if key.iter().any(|c| c.eq_ignore_ascii_case(column)) => return true,
+        Some(_) => {}
+    }
+    // A generated column of the clause may read it in turn.
+    if constant {
+        return false;
+    }
+    !schema.generated.is_empty() || named(&spec.assignments) || spec.where_clause.as_deref().is_some_and(named)
+}
+
+/// The key the row `predicates` name has once `statement`, the `UPDATE` a
+/// conflict became, has run: another than `key` when its `SET` list assigns
+/// a part of it. Asked before the update, whose row it reads.
+async fn upserted_key_after(
+    database: &Arc<Database>,
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+    statement: &str,
+    predicates: &[String],
+    key: &Option<Vec<Vec<u8>>>,
+    tx: TxId,
+) -> Result<Option<Vec<Vec<u8>>>, String> {
+    let Some(columns) = upsert_key_columns(schema, table_name, spec).filter(|_| key.is_some()) else { return Ok(None) };
+    let assigned = crate::core::rql::lexer_ur::assignments_of_update(statement).unwrap_or_default();
+    let set = |column: &String| assigned.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, value)| value.trim());
+    if !columns.iter().any(|c| set(c).is_some()) {
+        return Ok(key.clone());
+    }
+    let items: Vec<String> = columns
+        .iter()
+        .map(|c| match set(c) {
+            Some(value) if value.eq_ignore_ascii_case("DEFAULT") => "NULL".to_string(),
+            Some(value) => value.to_string(),
+            None => crate::core::rql::ctas::quote_ident(c),
+        })
+        .collect();
+    let read = format!("SELECT {} FROM {} WHERE {}", items.join(", "), table_name, predicates.join(" AND "));
+    let rows = run_subquery(&read, database, tx).await?;
+    let Some(row) = rows.first() else { return Ok(key.clone()) };
+    let values: Vec<(String, String)> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !set(c).is_some_and(|value| value.eq_ignore_ascii_case("DEFAULT")))
+        .filter_map(|(at, c)| Some((c.clone(), joined_literal(row.columns.get(at)?, None, at)?)))
+        .collect();
+    Ok(upsert_key(schema, table_name, spec, &values))
+}
+
 /// Turns a conflicting `INSERT … ON CONFLICT … DO UPDATE` into the `UPDATE` it
 /// asks for.
 ///
@@ -13856,6 +13974,17 @@ async fn apply_conflict_update(
             .collect(),
         None => inserted,
     };
+
+    // The row it conflicts with may be one this statement wrote.
+    let proposed_key = target.as_ref().and_then(|t| upsert_key(&t.schema, table_name, spec, &inserted));
+    if let Some(key) = &proposed_key
+        && UPSERTED.try_with(|written| written.borrow().contains(key)).unwrap_or(false)
+    {
+        return ddl_error(
+            "ON CONFLICT DO UPDATE command cannot affect row a second time: ensure that no rows proposed for \
+             insertion within the same command have duplicate constrained values",
+        );
+    }
 
     let value_of = |column: &str| -> Option<String> {
         inserted
@@ -14130,12 +14259,33 @@ async fn apply_conflict_update(
     let Some(purpose) = recognize_query_purpose(&statement) else {
         return ddl_error(&format!("could not parse the rewritten {}", sql_literal(&statement)));
     };
+    let key_after = match target.as_ref() {
+        Some(entry) if proposed_key.is_some() => {
+            let after = Box::pin(upserted_key_after(
+                database, &entry.schema, table_name, spec, &statement, &predicates, &proposed_key, tx,
+            ));
+            match after.await {
+                Ok(key) => key,
+                Err(e) => return ddl_error(&e),
+            }
+        }
+        _ => None,
+    };
     // Marked at this depth, so a partitioned table refuses moving the row
     // (`execute_partitioned_update`), as PostgreSQL refuses it; statements
     // its foreign-key actions run, one level down, are not marked.
-    CONFLICT_UPDATE_DEPTH
+    let response = CONFLICT_UPDATE_DEPTH
         .scope(depth, execute_with_context_boxed(purpose, database.clone(), depth, tx))
-        .await
+        .await;
+    let wrote = match response.first() {
+        Some(0) => affected_by(&response).is_some_and(|n| n > 0),
+        Some(2) => response.len() > 1,
+        _ => false,
+    };
+    if wrote {
+        note_upserted(key_after);
+    }
+    response
 }
 
 /// A name in an `ON CONFLICT … DO UPDATE SET` that names nothing, found
@@ -17294,7 +17444,7 @@ fn insert_alias(insert_sql: &str) -> Option<String> {
 /// [`default_is_constant`] for a column's declared default: one that calls a
 /// `CREATE FUNCTION` function is what the function gives now, which its kept
 /// text does not say (`stored_calls`).
-fn constant_default(default: &crate::core::rql::column_default::ColumnDefault) -> bool {
+pub(crate) fn constant_default(default: &crate::core::rql::column_default::ColumnDefault) -> bool {
     default.written.is_none() && default_is_constant(&default.expression)
 }
 
@@ -19039,12 +19189,18 @@ async fn insert_values_batch(
     // full query per row. What it verifies the per-row check then skips.
     let verified =
         prevalidate_foreign_keys(database, &row_data.table_name, &statements, tx).await;
-    FK_VERIFIED
-        .scope(
-            std::cell::RefCell::new(verified),
-            insert_values_tuples(row_data, statements, database, depth, tx),
-        )
-        .await
+    let tuples = FK_VERIFIED.scope(
+        std::cell::RefCell::new(verified),
+        insert_values_tuples(row_data, statements, database, depth, tx),
+    );
+    // Two rows of one `INSERT … ON CONFLICT DO UPDATE` that meet one row would
+    // update it twice, the second time as the first had just written it.
+    // PostgreSQL refuses the statement (21000) rather than let the order of
+    // the VALUES list decide the outcome.
+    match row_data.on_conflict_update {
+        Some(_) => Box::pin(UPSERTED.scope(Default::default(), tuples)).await,
+        None => tuples.await,
+    }
 }
 
 /// The per-tuple half of [`insert_values_batch`].
@@ -19055,51 +19211,6 @@ async fn insert_values_tuples(
     depth: usize,
     tx: TxId,
 ) -> Option<Vec<u8>> {
-    // Two rows of one `INSERT … ON CONFLICT DO UPDATE` with the same arbiter
-    // key would update one row twice, the second time the row the first had
-    // just written. PostgreSQL refuses the statement (21000) rather than let
-    // the order of the VALUES list decide the outcome; checked before any row
-    // is written, each key as its column stores it (`stored_key_bytes`).
-    if let Some(spec) = row_data.on_conflict_update.as_ref().filter(|s| !s.arbiter.is_empty()) {
-        if statements.len() > 1 {
-            // Compared as the column stores each key (`stored_numeric_literal`):
-            // as written, `(0.995, …), (1.00, …)` into a NUMERIC(10,2) were two
-            // keys, and `(5.0, …), (5.00, …)` applied last-wins.
-            let schema = database.schema_view(&row_data.table_name).map(|v| {
-                let schema = v.schema();
-                (schema.fields.clone(), schema.defaults.clone(), schema.generated.clone())
-            });
-            let mut seen: std::collections::HashSet<Vec<Vec<u8>>> = std::collections::HashSet::new();
-            for stmt in &statements {
-                let values = crate::core::rql::lexer_ir::assignments_of_insert(stmt).unwrap_or_default();
-                // Every type, not only numbers: `'A0EE…'` and `'a0ee…'` are
-                // one UUID, `'2020-01-01'` and `'2020-01-01 00:00:00'` one
-                // timestamp, `true` and `'t'` one boolean, and each pair
-                // applied last-wins. A row whose key has a part that equals
-                // nothing (`batch_key_part`) is left out.
-                let key: Option<Vec<Vec<u8>>> = spec
-                    .arbiter
-                    .iter()
-                    .map(|column| {
-                        let (fields, defaults, generated) = schema.as_ref()?;
-                        let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
-                        let written = values.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, l)| l.as_str());
-                        batch_key_part(written, field, defaults, generated)
-                    })
-                    .collect();
-                if let Some(key) = key {
-                    if !seen.insert(key) {
-                        return Some(ddl_error(
-                            "ON CONFLICT DO UPDATE command cannot affect row a second time: \
-                             ensure that no rows proposed for insertion within the same command \
-                             have duplicate constrained values",
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
     // Each tuple is written by a statement of its own, and a conflicting
     // one's `DO UPDATE` may overwrite its row in place, which the abort of a
     // later tuple's failure could not undo (`forbid_in_place`).
@@ -31004,6 +31115,25 @@ async fn insert_row_resolved(
         },
         None => (row_data, query),
     };
+    // And of one an `ON CONFLICT … DO UPDATE` reads, by its target or as
+    // `EXCLUDED`.
+    let upsert_rewrite = match (&row_data.on_conflict_update, target.as_ref().map(|t| t.schema())) {
+        (Some(spec), Some(schema)) if !schema.defaults.is_empty() => {
+            let reads = |name: &str, constant: bool| conflict_update_reads(spec, schema, &row_data.table_name, name, constant);
+            match crate::core::rql::table_defaults::supply_computed(database.id, row_data, schema, &reads) {
+                Ok(data) => data.map(|data| Box::new(QueryPurpose::InsertRow(data))),
+                Err(e) => return ddl_error(&e),
+            }
+        }
+        _ => None,
+    };
+    let (row_data, query) = match upsert_rewrite.as_deref() {
+        Some(purpose) => match purpose {
+            QueryPurpose::InsertRow(data) => (data, purpose),
+            _ => (row_data, query),
+        },
+        None => (row_data, query),
+    };
     let generated_rewrite =
         match supply_generated_values(row_data, target.as_ref().map(|t| t.schema()), &database) {
             Some(Ok(data)) => Some(QueryPurpose::InsertRow(data)),
@@ -31284,6 +31414,9 @@ async fn insert_row_resolved(
             take_back_deferred(deferred_at);
         }
         if outcome.is_ok() {
+            if let Some(spec) = &row_data.on_conflict_update {
+                note_upserted(upsert_key(schema, table_name, spec, insert_assignments));
+            }
             // Recorded here, with the statement as it actually ran: by
             // this point a JSON rewrite has already happened and its
             // generated identifiers are literals in the text, so a

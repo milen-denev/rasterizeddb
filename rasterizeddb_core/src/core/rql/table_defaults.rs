@@ -398,6 +398,51 @@ pub(crate) fn supply<'a>(
     })
 }
 
+/// The one-row `INSERT … ON CONFLICT … DO UPDATE` `row_data` with the value
+/// of each column left to a default that `needed` says its clause reads,
+/// asked with whether the default is a constant: the row it conflicts with
+/// is found by the value the row took, and `EXCLUDED` is that value. One
+/// worked out again (`nextval`) would be another. `None` when there is none.
+pub(crate) fn supply_computed(
+    database: u64,
+    row_data: &InsertRowData,
+    schema: &TableSchema,
+    needed: &dyn Fn(&str, bool) -> bool,
+) -> Result<Option<InsertRowData>, String> {
+    let mut assignments: Option<Vec<(String, String)>> = None;
+    let mut supplied: Vec<(String, String)> = Vec::new();
+    for field in schema.fields.iter().filter(|f| !f.is_deleted) {
+        let Some(default) = declared_for(&field.name, &schema.defaults) else { continue };
+        if super::generated::expression_for(&field.name, &schema.generated).is_some()
+            || !needed(&field.name, super::executor::constant_default(default))
+        {
+            continue;
+        }
+        if assignments.is_none() {
+            assignments = super::lexer_ir::assignments_of_insert(&row_data.query);
+        }
+        let Some(assignments) = &assignments else { return Ok(None) };
+        let given = assignments
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case(&field.name) && !value.trim().eq_ignore_ascii_case("DEFAULT"));
+        if !given {
+            let literal = super::column_default::value_for_row(default, &field.db_type, database)?;
+            supplied.push((field.name.clone(), as_written(literal, &field.db_type)));
+        }
+    }
+    if supplied.is_empty() {
+        return Ok(None);
+    }
+    let Some(query) = super::lexer_ir::with_insert_values(&row_data.query, &supplied) else { return Ok(None) };
+    Ok(Some(InsertRowData {
+        table_name: row_data.table_name.clone(),
+        query,
+        on_conflict_do_nothing: row_data.on_conflict_do_nothing,
+        on_conflict_update: row_data.on_conflict_update.clone(),
+        on_conflict_target: row_data.on_conflict_target.clone(),
+    }))
+}
+
 /// The defaults of `schema` that read a table, each with its column.
 fn reading(database: u64, schema: &TableSchema) -> Vec<(&ColumnDefault, &SchemaField)> {
     schema
