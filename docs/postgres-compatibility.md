@@ -93,7 +93,7 @@ the filter index entirely.
 | `TIMESTAMPTZ` | `i64` microseconds from the Unix epoch | little-endian, so it compares as a signed integer |
 | `TIMESTAMP` | the same eight bytes, flagged in the field record | a literal's zone is discarded, not applied (below) |
 | `BYTEA` | variable width, same mechanism as `TEXT` | distinguished only so the wire reports `bytea` |
-| `TEXT[]` | Postgres' binary array form, variable width | the element OID lives in the value, so one type serves arrays of anything. A `json[]` or `jsonb[]` column is stored as `text[]` (below) |
+| `TEXT[]` | Postgres' binary array form, variable width | the element OID lives in the value, so one type serves arrays of anything. A `json[]` or `jsonb[]` column holds its documents this way too (below) |
 
 ### `timestamp` and `timestamptz`
 
@@ -174,10 +174,12 @@ wire layer, which reports the declared type, tells them apart. Neither is
 indexed: they share `STRING`'s storage but have no comparator, so indexing them
 would store values no query could match.
 
-**`json[]` and `jsonb[]` columns are stored as `text[]`.** The elements are kept
-as the text they were written with, so they are compared as text: `{"a": 1}`
-and `{"a": 1.0}` are one value in a `jsonb` column and two in a `jsonb[]` one.
-To compare documents by value, keep the list as one `jsonb` array.
+**`json[]` and `jsonb[]` columns.** Each element is a document: one that is not
+JSON is refused (22P02), and `to_json` of the array nests them. Arrays are
+compared by what is stored, so `{"a": 1}` and `{"a": 1.0}` are one value in a
+`jsonb` column and two in a `jsonb[]` one. To compare documents by value, keep
+the list as one `jsonb` array. A column declared before 1.2.10 holds `text[]`
+and still reads as that; declare the column again to have documents.
 
 ### `character(n)`, `character varying(n)` and cast modifiers
 
@@ -1601,10 +1603,14 @@ the native protocol, and the MySQL and SQL Server front ends.
     `PROCEDURE` and `ROUTINE`, with `WITH GRANT OPTION` and
     `REVOKE … CASCADE`. A REVOKE that would leave dependent grants is
     refused unless it says `CASCADE`.
-  - Column privileges (`GRANT SELECT (a, b) ON t`) are checked
-    conservatively. Any word naming a column of the table counts as a use
-    of it, and `*` needs the table-wide grant. An alias spelled like a
-    column can therefore refuse what PostgreSQL allows.
+  - Column privileges (`GRANT SELECT (a, b) ON t`) are checked by the
+    columns a statement reads, in a query and in what an INSERT, UPDATE or
+    DELETE reads (`WHERE`, a `SET` value, `ON CONFLICT`, `RETURNING`). A
+    role that may write a table but not read it needs SELECT on those
+    columns, as in PostgreSQL. `*` and a whole row (`to_jsonb(t)`) read
+    every column. `ON CONFLICT … DO UPDATE` needs UPDATE on what it sets.
+    `MERGE` needs SELECT on the whole target. Over the MySQL and SQL Server
+    protocols, what a write reads is not asked for.
   - `ALTER DEFAULT PRIVILEGES … ON TABLES|SEQUENCES|FUNCTIONS` applies to
     each new object of its kind.
   - A function runs with its caller's privileges, or its owner's when it
@@ -1894,9 +1900,13 @@ source) all run now and are no longer gaps. What is still missing:
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
   column change nothing. A whole row is a value only as JSON (`row_to_json(t)`,
-  `to_jsonb(t)`, `json_agg(x)`, `json_build_object('t', t)`): `SELECT t FROM t`,
-  `t::text` and `array_agg(t)` are not. Missing: `range_agg`, the XML functions,
-  `json_to_record` and `json_to_recordset` (the `jsonb_*` ones work),
+  `to_jsonb(t)`, `json_agg(x)`, `json_build_object('t', t)`), counted
+  (`count(t)`) and tested (`t IS NOT NULL`): `SELECT t FROM t`, `t::text`,
+  `array_agg(t)` and `json_agg(DISTINCT t)` are not (`jsonb_agg(DISTINCT t)`
+  is). So with `NEW`, `OLD` and `record` variables in PL/pgSQL: they are read
+  as JSON, compared (`OLD.* IS DISTINCT FROM NEW.*`), tested for NULL and
+  written out (`NEW.*`), and elsewhere refused as whole values (0A000).
+  Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
   `ts_stat`. Not PostgreSQL's, and answered here: `median`, `max_by`,

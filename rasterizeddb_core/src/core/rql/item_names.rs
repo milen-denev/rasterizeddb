@@ -1,8 +1,9 @@
 //! The names PostgreSQL gives unnamed select items that later passes write
 //! another way: `EXISTS (…)`, `x AT TIME ZONE z`, `ARRAY(SELECT …)`, `a[1]`,
 //! `trim(x)` and a cast of a subquery. Each is written with the name as its
-//! alias before they do; every other item is named where it is read
-//! (`join::pg_column_name`).
+//! alias before they do. So are a derived table's calls with `OVER`,
+//! `FILTER` or `WITHIN GROUP`, and its constants, which have no name; every
+//! other item is named where it is read (`join::pg_column_name`).
 
 use super::whole_rows::{Kind, Text, after_quantifier, with_edits};
 use crate::core::sql_scan::{contains_ignore_ascii_case, starts_with_keyword};
@@ -21,6 +22,21 @@ fn may_have_one(sql: &str) -> bool {
         || [&b"exists"[..], &b" zone "[..], &b"trim"[..], &b"array"[..]].iter().any(|w| contains_ignore_ascii_case(sql, w))
         || (sql.contains(")::") && contains_ignore_ascii_case(sql, b"(select"))
         || holds_two_subqueries(sql.as_bytes())
+        || starts_with_keyword(start, "CREATE")
+        || (!crate::core::statement_clock::front_end() && holds_named_query(sql.as_bytes()))
+}
+
+/// Whether the statement has a derived table or a `WITH` query: a `(SELECT`
+/// after `FROM`, `JOIN`, `LATERAL`, `USING`, `AS`, `MATERIALIZED` or a comma.
+fn holds_named_query(b: &[u8]) -> bool {
+    memchr::memchr_iter(b'(', b)
+        .filter(|&p| b[p + 1..].trim_ascii_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"select")))
+        .any(|p| {
+            let head = b[..p].trim_ascii_end();
+            let word = &head[head.iter().rposition(|c| !c.is_ascii_alphabetic()).map_or(0, |at| at + 1)..];
+            head.ends_with(b",")
+                || [&b"from"[..], b"join", b"lateral", b"using", b"as", b"materialized"].iter().any(|w| word.eq_ignore_ascii_case(w))
+        })
 }
 
 /// A derived table with a scalar subquery in its list has two `(SELECT`.
@@ -73,7 +89,9 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
             to -= 1;
         }
         let items = text.split(from, to);
-        let apart = if nested { names_apart(&text, &items) } else { Vec::new() };
+        // A view and a table made from a query hold its columns by name too.
+        let held = nested || (text.is(0, "CREATE") && !front_end);
+        let apart = if held { names_apart(&text, &items, (i, hi), !front_end) } else { Vec::new() };
         let mut given: Vec<String> = Vec::new();
         for (n, &(l, h)) in items.iter().enumerate() {
             let name = match apart.get(n) {
@@ -102,28 +120,151 @@ fn is_subquery(text: &Text<'_>, l: usize, h: usize) -> bool {
     text.paren(l) && text.is(l + 1, "SELECT") && text.t[l].mate == h - 1
 }
 
-/// The names that keep a derived table's columns apart: PostgreSQL lets one
-/// hold `ia[1]` beside `ia`, or `(SELECT max(a) …)` beside `(SELECT max(b)
-/// …)`, both of one name, and a relation here holds a name once. Such an
-/// item is `?column?`, numbered with the list's unnamed ones as
-/// `cte::select_labels` numbers them. Empty where nothing is named twice.
-fn names_apart(text: &Text<'_>, items: &[(usize, usize)]) -> Vec<Option<String>> {
+/// What of the query whose `SELECT` is at `at` is read by the names it gives.
+#[derive(Clone, Copy, PartialEq)]
+enum Held {
+    /// A value, not a relation.
+    Nothing,
+    /// A relation nothing reads whole, or whose columns a list names.
+    Calls,
+    All,
+}
+
+fn held(text: &Text<'_>, at: usize) -> Held {
+    let up = text.t[at].up;
+    if up == usize::MAX {
+        // `CREATE VIEW v (a, b) AS SELECT …`.
+        return if (0..at).any(|i| text.kind(i) == Some(Kind::Close)) { Held::Calls } else { Held::All };
+    }
+    // `c (n) AS (SELECT …)`.
+    let mut before = up;
+    while before > 0 && text.is_any(before - 1, &["AS", "MATERIALIZED", "NOT"]) {
+        before -= 1;
+    }
+    if before < up {
+        return if before > 0 && text.kind(before - 1) == Some(Kind::Close) { Held::Calls } else { Held::All };
+    }
+    // `(SELECT …) x (n)`.
+    let after = text.t[up].mate + 1;
+    let alias = if text.is(after, "AS") { after + 1 } else { after };
+    let named = matches!(text.kind(alias), Some(Kind::Word | Kind::Quoted)) && text.paren(alias + 1);
+    // Back to the list of the query it stands in: what that reads whole.
+    let (mut i, mut from, mut whole) = (up, false, false);
+    while i > 0 {
+        i -= 1;
+        if text.kind(i) == Some(Kind::Open) {
+            break;
+        }
+        if from {
+            whole |= text.kind(i) == Some(Kind::Star) || contains_ignore_ascii_case(text.text(i), b"json");
+        }
+        if text.is_any(i, &["FROM", "USING"]) {
+            from = true;
+        } else if text.is_any(i, &["SELECT", "WHERE", "VALUES", "SET", "GROUP", "HAVING", "ORDER", "WITH", "UPDATE", "DELETE", "MERGE"]) {
+            break;
+        } else if text.kind(i) == Some(Kind::Close) {
+            let open = text.t[i].mate;
+            // `count(*)` reads no column; `json_agg(x)` was met by its name.
+            whole |= from && (open..i).any(|k| contains_ignore_ascii_case(text.text(k), b"json"));
+            i = open;
+        }
+    }
+    match (from, whole && !named) {
+        (false, _) => Held::Nothing,
+        (true, false) => Held::Calls,
+        (true, true) => Held::All,
+    }
+}
+
+/// Whether the item in `l..h` is a number, `NULL`, `TRUE` or `FALSE`.
+fn is_constant(text: &Text<'_>, l: usize, h: usize) -> bool {
+    let item = text.span(l, h);
+    (h == l + 1 && text.is_any(l, &["NULL", "TRUE", "FALSE"]))
+        || (item.starts_with(|c: char| c.is_ascii_digit() || c == '.') && item.parse::<f64>().is_ok())
+}
+
+/// The name of the item in `l..h` when it is a call with `OVER`, `FILTER` or
+/// `WITHIN GROUP`, or a cast of one, and has no alias: the call's.
+fn clause_name(text: &Text<'_>, l: usize, h: usize) -> Option<String> {
+    let mut call = String::new();
+    let (mut from, mut i, mut found) = (l, l, false);
+    while i < h {
+        let within = text.is(i, "WITHIN") && text.is(i + 1, "GROUP");
+        let clause = i > l
+            && i + 1 < h
+            && text.kind(i - 1) == Some(Kind::Close)
+            && (within || (text.is(i, "FILTER") && text.paren(i + 1)) || text.is(i, "OVER"));
+        if !clause {
+            i = text.next(i);
+            continue;
+        }
+        call.push_str(text.span(from, i));
+        call.push(' ');
+        found = true;
+        i = text.next(if within { i + 2 } else { i + 1 });
+        from = i;
+    }
+    if !found || text.find(l, h, &["AS"]).is_some() {
+        return None;
+    }
+    // Only a cast follows the last clause: anything else is an alias, or
+    // makes it no call.
+    if from < h && (text.text(from) != ":" || crate::core::rql::cte::item_label(text.span(l, h)).is_some()) {
+        return None;
+    }
+    call.push_str(text.span(from, h));
+    Some(crate::core::rql::join::pg_column_name(&call)).filter(|name| name != "?column?")
+}
+
+/// The names a list has to be written with for a relation to hold its
+/// columns, one place for each item; empty where there are none.
+///
+/// PostgreSQL lets a derived table hold `ia[1]` beside `ia`, or `(SELECT
+/// max(a) …)` beside `(SELECT max(b) …)`, both of one name, and a relation
+/// here holds a name once. Such an item is `?column?`, numbered with the
+/// list's unnamed ones as `cte::select_labels` numbers them. With `own`, a
+/// call with a clause has its name ([`clause_name`]) and a constant none.
+/// `query` is the list's, from its `SELECT`.
+fn names_apart(text: &Text<'_>, items: &[(usize, usize)], query: (usize, usize), own: bool) -> Vec<Option<String>> {
     let is_star = |l: usize, h: usize| {
         h > l && text.t[h - 1].kind == Kind::Star && (h - l == 1 || text.t[h - 2].kind == Kind::Dot)
     };
     let zoned = |l: usize, h: usize| (l..h).any(|i| text.is(i, "AT") && text.is(i + 1, "TIME") && text.is(i + 2, "ZONE"));
     let may_yield = |l: usize, h: usize| h > l && (text.text(h - 1) == "]" || is_subquery(text, l, h) || zoned(l, h));
-    if !items.iter().any(|&(l, h)| may_yield(l, h)) {
+    let mut called: Vec<Option<String>> =
+        items.iter().map(|&(l, h)| if own && h > l { clause_name(text, l, h) } else { None }).collect();
+    let mut constant: Vec<bool> = items.iter().map(|&(l, h)| own && h > l && is_constant(text, l, h)).collect();
+    if constant.contains(&true) || called.iter().any(Option::is_some) {
+        let held = held(text, query.0);
+        if held != Held::All {
+            constant.fill(false);
+        }
+        if held == Held::Nothing {
+            called.fill(None);
+        }
+    }
+    let written = constant.contains(&true) || called.iter().any(Option::is_some);
+    if !written && !items.iter().any(|&(l, h)| may_yield(l, h)) {
         return Vec::new();
     }
     let starred = items.iter().any(|&(l, h)| is_star(l, h));
-    let labels: Vec<Option<String>> = items.iter().map(|&(l, h)| crate::core::rql::cte::item_label(text.span(l, h))).collect();
+    let labels: Vec<Option<String>> = items
+        .iter()
+        .enumerate()
+        .map(|(n, &(l, h))| match &called[n] {
+            Some(name) => Some(name.clone()),
+            None if constant[n] => None,
+            None => crate::core::rql::cte::item_label(text.span(l, h)),
+        })
+        .collect();
     // Without an alias, and not a column.
     let yields: Vec<bool> = items
         .iter()
         .zip(&labels)
-        .map(|(&(l, h), label)| {
-            may_yield(l, h) && label.as_deref().is_some_and(|name| name == crate::core::rql::join::pg_column_name(text.span(l, h)))
+        .enumerate()
+        .map(|(n, (&(l, h), label))| {
+            called[n].is_some()
+                || (may_yield(l, h) && label.as_deref().is_some_and(|name| name == crate::core::rql::join::pg_column_name(text.span(l, h))))
         })
         .collect();
     let twice: Vec<bool> = (0..items.len())
@@ -131,22 +272,32 @@ fn names_apart(text: &Text<'_>, items: &[(usize, usize)]) -> Vec<Option<String>>
             let Some(name) = labels[n].as_deref().filter(|_| yields[n]) else { return false };
             let (l, h) = items[n];
             // Beside a `*` a column's name may be one of its columns.
-            let columns_own = starred && !zoned(l, h) && !(is_subquery(text, l, h) && text.paren(l + 3));
+            const COLUMNS_TOO: &[&str] = &["count", "sum", "avg", "min", "max", "rank", "mode"];
+            let columns_own = starred
+                && if called[n].is_some() {
+                    COLUMNS_TOO.contains(&name)
+                } else {
+                    !zoned(l, h) && !(is_subquery(text, l, h) && text.paren(l + 3))
+                };
             columns_own
+                || (called[n].is_some() && is_taken(text, name, (l, h), query))
                 || labels.iter().enumerate().any(|(m, other)| {
                     m != n && (m < n || !yields[m]) && other.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(name))
                 })
         })
         .collect();
-    if !twice.contains(&true) {
+    if !written && !twice.contains(&true) {
         return Vec::new();
     }
     let mut unnamed = 0;
     (0..items.len())
         .map(|n| {
             let (l, h) = items[n];
-            if l >= h || is_star(l, h) || !(twice[n] || labels[n].is_none()) {
+            if l >= h || is_star(l, h) {
                 return None;
+            }
+            if !(twice[n] || labels[n].is_none()) {
+                return called[n].clone();
             }
             unnamed += 1;
             Some(if unnamed == 1 { "?column?".to_string() } else { format!("?column?{unnamed}") })
@@ -184,15 +335,20 @@ fn name_to_write(text: &Text<'_>, l: usize, h: usize, query: (usize, usize), nes
     crate::core::cancel::text_read(query.1.saturating_sub(query.0));
     // Not where something else of the query has the name: a clause would
     // then read the item for the column.
-    let taken = (query.0..query.1).any(|i| {
-        !(l..h).contains(&i)
+    (!is_taken(text, &name, (l, h), query)).then_some(name)
+}
+
+/// Whether something of the query in `query` but the item `item` is called
+/// `name`.
+fn is_taken(text: &Text<'_>, name: &str, item: (usize, usize), query: (usize, usize)) -> bool {
+    (query.0..query.1).any(|i| {
+        !(item.0..item.1).contains(&i)
             && match text.t[i].kind {
-                Kind::Word => text.text(i).eq_ignore_ascii_case(&name) && !text.is(i, "EXISTS") && !text.paren(i + 1) && text.text(i + 1) != "[",
+                Kind::Word => text.text(i).eq_ignore_ascii_case(name) && !text.is(i, "EXISTS") && !text.paren(i + 1) && text.text(i + 1) != "[",
                 Kind::Quoted => text.text(i).trim_matches('"') == name && text.text(i + 1) != "[",
                 _ => false,
             }
-    });
-    (!taken).then_some(name)
+    })
 }
 
 #[cfg(test)]
@@ -243,6 +399,40 @@ mod tests {
             "SELECT * FROM (SELECT o.*, (SELECT count(*) FROM b) FROM o) x",
             "SELECT * FROM (SELECT o.*, (SELECT count(*) FROM b) AS \"count\" FROM o) x",
         );
+    }
+
+    #[test]
+    fn calls_with_clauses_are_named_and_constants_are_not() {
+        check(
+            "SELECT * FROM (SELECT id, count(*) OVER (), sum(id) FILTER (WHERE id > 1)::int FROM a) x",
+            "SELECT * FROM (SELECT id, count(*) OVER () AS \"count\", sum(id) FILTER (WHERE id > 1)::int AS \"sum\" FROM a) x",
+        );
+        check(
+            "SELECT * FROM (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id), rank() OVER w FROM a WINDOW w AS (ORDER BY id)) x",
+            "SELECT * FROM (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) AS \"percentile_cont\", rank() OVER w AS \"rank\" \
+             FROM a WINDOW w AS (ORDER BY id)) x",
+        );
+        check("CREATE VIEW v AS SELECT count(*) OVER () FROM a", "CREATE VIEW v AS SELECT count(*) OVER () AS \"count\" FROM a");
+        // A name is held once.
+        check(
+            "SELECT * FROM (SELECT count(*) OVER (), count(*) FILTER (WHERE id > 1) FROM a) x",
+            "SELECT * FROM (SELECT count(*) OVER () AS \"count\", count(*) FILTER (WHERE id > 1) AS \"?column?\" FROM a) x",
+        );
+        check(
+            "SELECT * FROM (SELECT 1, id + 1, NULL, 2.5 AS k FROM a) x",
+            "SELECT * FROM (SELECT 1 AS \"?column?\", id + 1 AS \"?column?2\", NULL AS \"?column?3\", 2.5 AS k FROM a) x",
+        );
+        for sql in [
+            "SELECT count(*) FROM (SELECT 1 FROM a) x",
+            "SELECT id, (SELECT 1) FROM a",
+            "SELECT id, (SELECT count(*) FILTER (WHERE id > 1) FROM b) FROM a",
+            "SELECT * FROM (SELECT 1) x (k)",
+            "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT * FROM c",
+            "SELECT * FROM (SELECT count(*) OVER () n FROM a) x",
+            "SELECT * FROM (SELECT count(*) OVER () + 1 FROM a) x",
+        ] {
+            check(sql, "(as written)");
+        }
     }
 
     #[test]

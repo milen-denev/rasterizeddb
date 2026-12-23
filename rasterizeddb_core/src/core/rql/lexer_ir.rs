@@ -1259,7 +1259,8 @@ pub fn returning_items(
     // write (`UPDATE … FROM`, `DELETE … USING`) checks its own, across its
     // relations.
     let mut star = false;
-    if let Some(allowed) = write_target_qualifiers(head) {
+    let qualifiers = write_target_qualifiers(head);
+    if let Some(allowed) = &qualifiers {
         let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
         if let Some(q) = crate::core::sql_scan::unknown_qualifier(list, &allowed) {
             return Some(Err(crate::core::sql_scan::missing_from_entry(&q)));
@@ -1267,15 +1268,20 @@ pub fn returning_items(
         star = crate::core::sql_scan::is_qualified_star(list, &allowed);
     }
     if list == "*" || star {
-        let mut fields: Vec<SchemaField> = schema
-            .iter()
-            .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-            .cloned()
-            .collect();
-        fields.sort_by_key(|f| f.write_order);
-        return Some(Ok(fields.into_iter().map(ReturningItem::Column).collect()));
+        return Some(Ok(every_column(schema).collect()));
     }
-    Some(parse_items(list, schema))
+    Some(parse_items(list, schema, qualifiers.as_deref()))
+}
+
+/// The columns `*` gives, in their order.
+fn every_column(schema: &[SchemaField]) -> impl Iterator<Item = ReturningItem> {
+    let mut fields: Vec<SchemaField> = schema
+        .iter()
+        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+        .cloned()
+        .collect();
+    fields.sort_by_key(|f| f.write_order);
+    fields.into_iter().map(ReturningItem::Column)
 }
 
 /// The qualifiers the target of a one-relation `INSERT`, `UPDATE` or
@@ -1308,12 +1314,22 @@ fn write_target_qualifiers(head: &str) -> Option<Vec<String>> {
     Some(crate::core::sql_scan::relation_qualifiers(name, alias))
 }
 
-fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>, String> {
+/// `of` is what the one relation written is known by; `None` for a write that
+/// joins others.
+fn parse_items(list: &str, schema: &[SchemaField], of: Option<&[String]>) -> Result<Vec<ReturningItem>, String> {
     let mut out = Vec::new();
     // Top-level commas only: `(a - 1) AS x, COALESCE(b, 0)` holds commas of
     // its own.
     for item in crate::core::rql::join::split_top_level_commas(list) {
         let item = item.trim();
+        // `RETURNING t.*, id + 1`.
+        if item.ends_with('*')
+            && let Some(of) = of
+            && (item == "*" || crate::core::sql_scan::is_qualified_star(item, &of.iter().map(String::as_str).collect::<Vec<_>>()))
+        {
+            out.extend(every_column(schema));
+            continue;
+        }
         let (expr_text, alias) = crate::core::rql::lexer_query::split_alias(item);
         let expr_text = expr_text.trim();
 
@@ -1365,7 +1381,7 @@ fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>,
                 out.push(ReturningItem::Computed {
                     expr,
                     db_type,
-                    alias: alias.unwrap_or_else(|| "?column?".to_string()),
+                    alias: alias.unwrap_or_else(|| unaliased_name(expr_text)),
                 });
             }
             Err(_) => {
@@ -1374,6 +1390,17 @@ fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>,
         }
     }
     Ok(out)
+}
+
+/// The name of a computed item written without one: PostgreSQL's, which the
+/// other front ends do not give.
+fn unaliased_name(expr_text: &str) -> String {
+    if crate::core::statement_clock::front_end() {
+        return "?column?".to_string();
+    }
+    let name = crate::core::rql::join::pg_column_name(expr_text);
+    // A call this engine wrote for the item.
+    if name.starts_with("__") { "?column?".to_string() } else { name }
 }
 
 /// Splits a `VALUES` tuple's contents into its values, each trimmed and

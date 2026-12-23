@@ -2,7 +2,7 @@
 //! alias(cols)`, `generate_series(start, stop [, step])`, `unnest(array
 //! [, …])` and the jsonb ones (`jsonb_each[_text]`,
 //! `jsonb_array_elements[_text]`, `jsonb_object_keys`,
-//! `jsonb_to_record[set]`), `regexp_matches`, `regexp_split_to_table`,
+//! `json[b]_to_record[set]`), `regexp_matches`, `regexp_split_to_table`,
 //! `string_to_table`, `jsonb_path_query`, `JSON_TABLE` and `ROWS FROM (…)`,
 //! each optionally `WITH ORDINALITY`.
 //!
@@ -86,6 +86,29 @@ pub enum JsonbFn {
     JsonArrayElements,
     JsonArrayElementsText,
     JsonObjectKeys,
+    JsonToRecord,
+    JsonToRecordset,
+}
+
+impl JsonbFn {
+    /// Whether its columns are those of a column definition list.
+    fn gives_records(self) -> bool {
+        matches!(self, JsonbFn::ToRecord | JsonbFn::ToRecordset | JsonbFn::JsonToRecord | JsonbFn::JsonToRecordset)
+    }
+
+    /// Whether it reads the document's text as stored ([`json_rows`]).
+    fn reads_text(self) -> bool {
+        matches!(
+            self,
+            JsonbFn::JsonEach
+                | JsonbFn::JsonEachText
+                | JsonbFn::JsonArrayElements
+                | JsonbFn::JsonArrayElementsText
+                | JsonbFn::JsonObjectKeys
+                | JsonbFn::JsonToRecord
+                | JsonbFn::JsonToRecordset
+        )
+    }
 }
 
 /// Each jsonb function's name, longest first where one begins another.
@@ -102,6 +125,8 @@ const JSONB_FUNCTIONS: &[(&str, JsonbFn)] = &[
     ("JSON_EACH_TEXT", JsonbFn::JsonEachText),
     ("JSON_EACH", JsonbFn::JsonEach),
     ("JSON_OBJECT_KEYS", JsonbFn::JsonObjectKeys),
+    ("JSON_TO_RECORDSET", JsonbFn::JsonToRecordset),
+    ("JSON_TO_RECORD", JsonbFn::JsonToRecord),
 ];
 
 /// A computed relation: its column names and types, and its rows as SQL
@@ -505,7 +530,7 @@ fn finished(item: &Item, mut computed: Computed) -> Result<Computed, String> {
         ));
     }
     // A definition list (the record functions') has named them already.
-    if !matches!(item.kind, Kind::Jsonb(JsonbFn::ToRecord | JsonbFn::ToRecordset, _)) {
+    if !matches!(item.kind, Kind::Jsonb(f, _) if f.gives_records()) {
         for (column, name) in computed.columns.iter_mut().zip(&item.columns) {
             column.0 = name.clone();
         }
@@ -1042,7 +1067,7 @@ fn jsonb_rows(f: JsonbFn, args: &[String], definitions: &[String]) -> Result<Com
     };
     let columns = jsonb_columns(f, definitions)?;
     let value = constant(arg, &name)?;
-    if matches!(f, JsonbFn::JsonEach | JsonbFn::JsonEachText | JsonbFn::JsonArrayElements | JsonbFn::JsonArrayElementsText | JsonbFn::JsonObjectKeys) {
+    if f.reads_text() {
         return json_rows(f, &name, &value, columns);
     }
     let doc = match &value {
@@ -1081,7 +1106,13 @@ fn jsonb_rows(f: JsonbFn, args: &[String], definitions: &[String]) -> Result<Com
     let mut rows: Vec<Vec<String>> = Vec::new();
     match f {
         // Answered above (`json_rows`).
-        JsonbFn::JsonEach | JsonbFn::JsonEachText | JsonbFn::JsonArrayElements | JsonbFn::JsonArrayElementsText | JsonbFn::JsonObjectKeys => {}
+        JsonbFn::JsonEach
+        | JsonbFn::JsonEachText
+        | JsonbFn::JsonArrayElements
+        | JsonbFn::JsonArrayElementsText
+        | JsonbFn::JsonObjectKeys
+        | JsonbFn::JsonToRecord
+        | JsonbFn::JsonToRecordset => {}
         JsonbFn::Each | JsonbFn::EachText | JsonbFn::ObjectKeys => {
             let serde_json::Value::Object(map) = &doc else {
                 return Err(if f == JsonbFn::ObjectKeys {
@@ -1158,8 +1189,43 @@ fn json_rows(f: JsonbFn, name: &str, value: &Value, columns: Vec<(String, DbType
             None => "NULL".to_string(),
         })
     };
+    // An object's fields as a record's columns: of a key written twice the last.
+    let record = |members: Vec<(String, json_text::Span)>, object: &str| -> Result<Vec<String>, String> {
+        let mut row = Vec::with_capacity(columns.len());
+        for (column, _, sql_type) in &columns {
+            row.push(match members.iter().rev().find(|(key, _)| key == column) {
+                None => "NULL".to_string(),
+                Some((_, span)) => {
+                    let written = &object[span.clone()];
+                    let json = sql_type.eq_ignore_ascii_case("json") || sql_type.eq_ignore_ascii_case("jsonb");
+                    if json && written != "null" {
+                        quote(written)
+                    } else {
+                        json_text::as_text(object, span.clone())?.map_or_else(|| "NULL".to_string(), |t| quote(&t))
+                    }
+                }
+            });
+        }
+        Ok(row)
+    };
     let mut rows: Vec<Vec<String>> = Vec::new();
     match f {
+        JsonbFn::JsonToRecord => match json_text::object_members(&text)? {
+            Ok(members) => rows.push(record(members, &text)?),
+            Err(what) => return Err(format!("cannot call populate_composite on {what}")),
+        },
+        JsonbFn::JsonToRecordset => match json_text::array_elements(&text)? {
+            Ok(spans) => {
+                for span in spans {
+                    let object = &text[span];
+                    match json_text::object_members(object)? {
+                        Ok(members) => rows.push(record(members, object)?),
+                        Err(_) => return Err(format!("argument of {name} must be an array of objects")),
+                    }
+                }
+            }
+            Err(what) => return Err(format!("cannot call {name} on {what}")),
+        },
         JsonbFn::JsonArrayElements | JsonbFn::JsonArrayElementsText => match json_text::array_elements(&text)? {
             Ok(spans) => {
                 for span in spans {
@@ -1204,7 +1270,7 @@ fn jsonb_columns(f: JsonbFn, definitions: &[String]) -> Result<Vec<(String, DbTy
         JsonbFn::JsonArrayElements => vec![col("value", DbType::JSONTEXT, "JSON")],
         JsonbFn::JsonArrayElementsText => vec![col("value", DbType::STRING, "TEXT")],
         JsonbFn::JsonObjectKeys => vec![col("json_object_keys", DbType::STRING, "TEXT")],
-        JsonbFn::ToRecord | JsonbFn::ToRecordset => {
+        JsonbFn::ToRecord | JsonbFn::ToRecordset | JsonbFn::JsonToRecord | JsonbFn::JsonToRecordset => {
             if definitions.is_empty() {
                 return Err("a column definition list is required for functions returning \"record\"".to_string());
             }
@@ -1302,7 +1368,7 @@ fn common_type(types: &[DbType]) -> Result<DbType, String> {
 
 /// The SQL type a `VALUES` column, or one of `unnest`, of `ty` is declared
 /// with: [`sql_type`]'s, and the types it leaves to text.
-fn values_sql_type(ty: &DbType, scale: Option<u32>) -> String {
+pub(crate) fn values_sql_type(ty: &DbType, scale: Option<u32>) -> String {
     match ty {
         DbType::TIMETZ => "TIMETZ".into(),
         DbType::BIT => "BIT".into(),

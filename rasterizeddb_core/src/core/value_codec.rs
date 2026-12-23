@@ -2102,6 +2102,8 @@ pub(crate) fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbTy
         774 => DbType::MACADDR8,
         1560 => DbType::BIT,
         1562 => DbType::VARBIT,
+        114 => DbType::JSONTEXT,
+        3802 => DbType::JSONB,
         _ => return None,
     })
 }
@@ -2189,6 +2191,14 @@ pub fn encode_element(element: &crate::core::db_type::DbType, text: &str) -> Opt
     // held to a length).
     if *element == DbType::STRING {
         return Some(text.as_bytes().to_vec());
+    }
+    // A document's text is no literal: nothing of it is a type's name or a
+    // quote. `json` keeps it as it is.
+    if matches!(element, DbType::JSONB | DbType::JSON) {
+        return crate::core::jsonb::encode_text(text).ok();
+    }
+    if *element == DbType::JSONTEXT {
+        return check_json_text(text).is_ok().then(|| text.as_bytes().to_vec());
     }
     let t = text.trim_matches(|c: char| c.is_ascii_whitespace());
     fn integer(t: &str) -> Option<i128> {

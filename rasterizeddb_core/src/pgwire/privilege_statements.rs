@@ -861,7 +861,20 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     // What this session made for itself is its own, though the catalogue has
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
-    check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads, &own).await
+    let asks = Asks { asked: &state.policy_reads, own: &own, engines: !state.role_rights() };
+    check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &asks).await
+}
+
+/// What [`check_reading`] is told of a statement besides its text.
+struct Asks<'a> {
+    /// The relations a row security policy put in the statement, whose reads
+    /// were asked for when it did.
+    asked: &'a std::collections::HashSet<String>,
+    /// Tables that are the role's besides those the catalogue says are.
+    own: &'a [&'a str],
+    /// The text is the engine's own: what a write of it reads is not the
+    /// role's to be asked.
+    engines: bool,
 }
 
 /// The refusal of a `LOCK TABLE` of a table the role may not lock, as
@@ -1017,20 +1030,18 @@ pub(crate) async fn check_role(
     stmt: &str,
 ) -> Option<(&'static str, String)> {
     let none = std::collections::HashSet::new();
-    check_reading(database, me, tx, stmt, &none, &[]).await
+    check_reading(database, me, tx, stmt, &Asks { asked: &none, own: &[], engines: false }).await
 }
 
-/// [`check_role`], but for the reads of the relations in `asked`: those a
-/// row security policy put in the statement, asked for when it did. `me`
-/// owns the tables `own` besides those the catalogue says it does.
+/// [`check_role`], as `asks` says.
 async fn check_reading(
     database: &Arc<Database>,
     me: &str,
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
-    asked: &std::collections::HashSet<String>,
-    own: &[&str],
+    asks: &Asks<'_>,
 ) -> Option<(&'static str, String)> {
+    let Asks { asked, own, engines } = *asks;
     // A name the scan below reads otherwise than the parsers do (a space
     // that is not ASCII) would be asked about as no relation at all.
     if !stmt.is_ascii()
@@ -1152,9 +1163,21 @@ async fn check_reading(
             Ok(view) => view,
             Err(e) => return Some(crate::core::rql::privileges::unreadable("view", &e.to_string())),
         };
-        if !privileges::allows(&rows, me, &r.name, privilege)
-            && (view.is_some() || !columns_suffice(database, &rows, me, &r.name, privilege, stmt, r.span.end))
-        {
+        // Another front end's INSERT reads its row back for what that server
+        // tells its client (the last id): what a write reads is asked of a
+        // PostgreSQL client only.
+        let reads_asked = !engines && !asked.contains(&r.name) && !crate::core::statement_clock::front_end();
+        let refused = if privileges::allows(&rows, me, &r.name, privilege) {
+            privilege != "SELECT" && reads_asked && {
+                let after = stmt.get(r.span.end..).unwrap_or("");
+                (privilege == "INSERT" && !may_update_on_conflict(&rows, me, &r.name, after))
+                    || (!privileges::allows(&rows, me, &r.name, "SELECT")
+                        && !reads_suffice(database, &rows, tx, me, &r.name, stmt, privilege).await)
+            }
+        } else {
+            view.is_some() || !columns_suffice(database, &rows, tx, me, &r, privilege, stmt, reads_asked).await
+        };
+        if refused {
             let noun = if view.is_some() { "view" } else { "table" };
             return Some(("42501", format!("permission denied for {noun} {}", r.name)));
         }
@@ -1356,92 +1379,163 @@ fn column_exists(database: &Arc<Database>, table: &str, column: &str) -> bool {
         .is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name == column))
 }
 
-/// Whether `role`'s column grants on `table` cover what `stmt` does with it
-/// (R2), for a role without the table-wide `privilege`. Conservative: a
-/// word of the statement that names a column of the table counts as a use
-/// of it, wherever it stands, so an alias spelled as a column may refuse
-/// what PostgreSQL allows, never the other way. A `*` (other than
-/// `count(*)`) reads every column and needs the table-wide grant; an INSERT
-/// names its columns; an UPDATE's SET targets need UPDATE on each, what it
-/// reads SELECT or UPDATE; DELETE has no column form.
-fn columns_suffice(database: &Arc<Database>, rows: &[AclRow], role: &str, table: &str, privilege: &str, stmt: &str, after_ref: usize) -> bool {
+/// Whether `role`'s column grants on the table `r` names cover what `stmt`
+/// does with it (R2), for a role without the table-wide `privilege`: a read
+/// needs SELECT on each column it reads, and on one of them at least; an
+/// INSERT names its columns; an UPDATE's SET targets need UPDATE on each;
+/// DELETE has no column form. What a write reads needs SELECT too; where
+/// that is not asked (`reads_asked`), UPDATE or INSERT on a column is enough
+/// to read it.
+#[allow(clippy::too_many_arguments)]
+async fn columns_suffice(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    tx: Option<TxId>,
+    role: &str,
+    r: &crate::core::rql::lock_set::RelationRef,
+    privilege: &str,
+    stmt: &str,
+    reads_asked: bool,
+) -> bool {
+    let table = r.name.as_str();
     let granted = privileges::granted_columns(rows, role, table, privilege);
     if granted.is_empty() || privilege == "DELETE" {
         return false;
     }
-    let Some(view) = database.schema_view(table) else {
-        return false;
+    let after = stmt.get(r.span.end..).unwrap_or("");
+    let written = match privilege {
+        "SELECT" => Some(Vec::new()),
+        "INSERT" => insert_targets(database, table, after),
+        "UPDATE" => set_targets(to_its_end(after)),
+        _ => None,
     };
-    let columns: Vec<String> = view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
-    if star_outside_count(stmt) {
+    if !written.is_some_and(|w| w.iter().all(|c| granted.contains(c) || crate::core::rql::nullable::is_hidden(c))) {
         return false;
     }
-    let used: Vec<String> = crate::core::rql::lock_set::named_words(stmt)
-        .into_iter()
-        .filter(|w| !w.alias)
-        .map(|w| w.name)
-        .filter(|n| columns.contains(n))
-        .collect();
-    let selectable = privileges::granted_columns(rows, role, table, "SELECT");
-    let readable = |c: &String| granted.contains(c) || selectable.contains(c) || privileges::allows(rows, role, table, "SELECT");
-    match privilege {
-        "SELECT" => used.iter().all(|c| granted.contains(c)),
-        "INSERT" => {
-            // `INSERT INTO t (a, b) …`: the list is what is written.
-            let rest = stmt.get(after_ref..).unwrap_or("").trim_start();
-            let Some(list) = rest.strip_prefix('(') else {
-                return false;
-            };
-            let Some(close) = list.find(')') else {
-                return false;
-            };
-            let targets: Vec<String> = list[..close].split(',').map(|c| object_name(c.trim())).collect();
-            targets.iter().all(|c| granted.contains(c)) && used.iter().all(readable)
+    if privilege == "INSERT" && reads_asked && !may_update_on_conflict(rows, role, table, after) {
+        return false;
+    }
+    if privileges::allows(rows, role, table, "SELECT") {
+        return true;
+    }
+    match reads_of(database, tx, table, stmt).await {
+        Some(read) => {
+            let selectable = privileges::granted_columns(rows, role, table, "SELECT");
+            read.iter().all(|c| {
+                selectable.contains(c)
+                    || (privilege != "SELECT" && (crate::core::rql::nullable::is_hidden(c) || (!reads_asked && granted.contains(c))))
+            })
         }
-        "UPDATE" => {
-            let Some(targets) = set_targets(stmt) else {
-                return false;
-            };
-            targets.iter().all(|c| granted.contains(c)) && used.iter().all(readable)
-        }
-        _ => false,
+        None => false,
     }
 }
 
-/// Whether `stmt` has a `*` outside quotes and comments that is not
-/// `count(*)`'s.
-fn star_outside_count(stmt: &str) -> bool {
-    use crate::core::sql_scan::{skip_comment, skip_quoted};
-    let b = stmt.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if let Some(end) = skip_comment(b, i).or_else(|| skip_quoted(b, i)) {
-            i = end.max(i + 1);
-            continue;
-        }
-        if b[i] == b'*' {
-            let before = stmt[..i].trim_end();
-            let after = stmt[i + 1..].trim_start();
-            let counted = before.ends_with('(') && after.starts_with(')') && {
-                let head = before[..before.len() - 1].trim_end();
-                head.len() >= 5 && head[head.len() - 5..].eq_ignore_ascii_case("count")
-            };
-            // Multiplication, `a * b`, is no column list: a value on both
-            // sides, neither a keyword (`DISTINCT *`, `ON (a) * FROM`).
-            let last_word = before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("").to_ascii_uppercase();
-            let next_word = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("").to_ascii_uppercase();
-            let value_before = before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ')' || c == '"')
-                && !matches!(last_word.as_str(), "SELECT" | "DISTINCT" | "ALL" | "RETURNING" | "BY" | "ON");
-            let value_after = after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '(' || c == '"' || c == '\'')
-                && !matches!(next_word.as_str(), "FROM" | "WHERE" | "RETURNING" | "INTO" | "EXCEPT" | "UNION" | "INTERSECT");
-            let arithmetic = value_before && value_after && !before.ends_with(')') || (value_before && value_after && after.starts_with(|c: char| c.is_ascii_digit()));
-            if !counted && !arithmetic {
-                return true;
+/// Whether `role`, without SELECT on the whole of `table`, may read what
+/// `stmt` reads of it: every column by a grant of its own. A write that
+/// reads nothing of its table needs none; the hidden columns the engine
+/// keeps in it are not the role's to be asked.
+async fn reads_suffice(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    tx: Option<TxId>,
+    role: &str,
+    table: &str,
+    stmt: &str,
+    privilege: &str,
+) -> bool {
+    let Some(read) = reads_of(database, tx, table, stmt).await else {
+        return false;
+    };
+    if read.is_empty() && privilege != "SELECT" {
+        return true;
+    }
+    let granted = privileges::granted_columns(rows, role, table, "SELECT");
+    !(granted.is_empty() && privilege == "SELECT")
+        && read.iter().all(|c| granted.contains(c) || (privilege != "SELECT" && crate::core::rql::nullable::is_hidden(c)))
+}
+
+/// The columns `stmt` reads of `table` (`rql::column_reads`), every one of
+/// them where it names a whole row; `None` where the table's columns are not
+/// known.
+async fn reads_of(database: &Arc<Database>, tx: Option<TxId>, table: &str, stmt: &str) -> Option<Vec<String>> {
+    use crate::core::rql::column_reads::{Reads, reads};
+    use crate::core::rql::whole_rows::Column;
+    // A view's columns, which the catalogue keeps with its query.
+    let mut views: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    if database.has_table(crate::core::rql::views::VIEW_TABLE) {
+        for r in crate::core::rql::lock_set::relation_references(stmt) {
+            if !database.has_table(&r.name)
+                && !views.contains_key(&r.name)
+                && let Ok(Some(view)) = crate::core::rql::views::lookup(database, &r.name, tx).await
+            {
+                views.insert(r.name, view.columns);
             }
         }
-        i += 1;
     }
-    false
+    let columns_of = |name: &str| -> Option<Vec<Column>> {
+        if let Some(view) = database.schema_view(name) {
+            return Some(view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| Column::new(&f.name, false)).collect());
+        }
+        views.get(name).map(|columns| columns.iter().map(|c| Column::new(c, false)).collect())
+    };
+    match reads(stmt, table, &columns_of) {
+        Reads::Columns(columns) => Some(columns.into_iter().collect()),
+        Reads::All => {
+            if let Some(view) = database.schema_view(table) {
+                let fields = &view.schema().fields;
+                return Some(crate::core::rql::nullable::visible_fields(fields).into_iter().map(|f| f.name).collect());
+            }
+            views.remove(table)
+        }
+    }
+}
+
+/// Whether `role` may do what an `ON CONFLICT … DO UPDATE` in the INSERT
+/// into `table`, followed by `after`, does to a row that is there: UPDATE on
+/// the table, or on each column it sets.
+fn may_update_on_conflict(rows: &[AclRow], role: &str, table: &str, after: &str) -> bool {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(after, b"conflict") {
+        return true;
+    }
+    let after = to_its_end(after);
+    let Some(conflict) = crate::core::rql::join::find_keyword(after, "CONFLICT", 0) else {
+        return true;
+    };
+    // `DO NOTHING` has no SET.
+    let Some(targets) = set_targets(&after[conflict..]) else {
+        return true;
+    };
+    privileges::allows(rows, role, table, "UPDATE") || {
+        let granted = privileges::granted_columns(rows, role, table, "UPDATE");
+        targets.iter().all(|c| granted.contains(c) || crate::core::rql::nullable::is_hidden(c))
+    }
+}
+
+/// The columns an `INSERT INTO table` followed by `after` writes: those it
+/// names, or as many of the table's as its first `VALUES` row has. `None`
+/// when they cannot be told.
+fn insert_targets(database: &Arc<Database>, table: &str, after: &str) -> Option<Vec<String>> {
+    use crate::core::sql_scan::{after_leading_comments, matching_close, split_top_level, starts_with_keyword};
+    let mut rest = after_leading_comments(after);
+    if starts_with_keyword(rest, "AS") {
+        rest = after_leading_comments(&rest["AS".len()..]);
+        rest = after_leading_comments(&rest[rest.find(|c: char| c.is_whitespace() || c == '(')?..]);
+    }
+    if rest.starts_with('(') {
+        let list = &rest[1..matching_close(rest, 0)?];
+        return Some(split_top_level(list, b',').into_iter().map(|c| object_name(c.trim())).collect());
+    }
+    if !starts_with_keyword(rest, "VALUES") {
+        return None;
+    }
+    let row = after_leading_comments(&rest["VALUES".len()..]);
+    if !row.starts_with('(') {
+        return None;
+    }
+    let width = split_top_level(&row[1..matching_close(row, 0)?], b',').len();
+    let view = database.schema_view(table)?;
+    let fields = &view.schema().fields;
+    Some(crate::core::rql::nullable::visible_fields(fields).into_iter().map(|f| f.name).take(width).collect())
 }
 
 /// The columns an UPDATE's SET assigns, `None` when they cannot be read.
@@ -1697,7 +1791,9 @@ fn view_owner_refusal<'a>(
             if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                 continue;
             }
-            if !privileges::allows(rows, owner, &r.name, privilege) {
+            if !privileges::allows(rows, owner, &r.name, privilege)
+                && !(privilege == "SELECT" && reads_suffice(database, rows, tx, owner, &r.name, &view.definition, privilege).await)
+            {
                 return Some((
                     "42501",
                     format!("permission denied for table {}: the owner of view {} does not hold {privilege} on it", r.name, view.name),
@@ -1778,7 +1874,9 @@ pub(crate) async fn definer_refusal_of(
                 if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                     continue;
                 }
-                if !privileges::allows(&rows, owner, &r.name, "SELECT") {
+                if !privileges::allows(&rows, owner, &r.name, "SELECT")
+                    && !reads_suffice(database, &rows, tx, owner, &r.name, &body, "SELECT").await
+                {
                     return Some((
                         "42501",
                         format!("permission denied for table {}: the owner of SECURITY DEFINER function {name} does not hold SELECT on it", r.name),

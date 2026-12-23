@@ -268,6 +268,9 @@ pub(crate) fn stored_label(item: &str) -> Option<String> {
 /// a unit, `ZONE`). `None` for anything else.
 fn implicit_alias(expression: &str) -> Option<&str> {
     let t = expression.trim_end();
+    if crate::core::rql::lexer_query::ends_in_two_word_type(t) {
+        return None;
+    }
     // A name in quotes may hold a space: it starts at its own quote.
     let start = match t.strip_suffix('"') {
         Some(quoted) => quoted.rfind('"')?,
@@ -736,6 +739,8 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
             DbType::I64 => "BIGINT[]",
             DbType::BOOL => "BOOLEAN[]",
             DbType::STRING => "TEXT[]",
+            DbType::JSONTEXT => "JSON[]",
+            DbType::JSONB => "JSONB[]",
             _ => "ARRAY",
         },
         DbType::ARRAY => "ARRAY",

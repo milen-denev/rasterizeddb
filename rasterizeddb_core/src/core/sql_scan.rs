@@ -1043,10 +1043,15 @@ fn whole_row_json(sql: &str) -> Option<String> {
         if !alias.eq_ignore_ascii_case(row) {
             continue;
         }
+        // One row of the outer query's values, which `rql::whole_rows` writes
+        // without the derived table.
+        if find_keyword(&list[1..end], "FROM", 0).is_none() {
+            continue;
+        }
         let Some(columns) = crate::core::rql::join_using::derived_columns(&list[1..end]) else { continue };
         // A column by the row's name is that column, not the row.
         // (A column without a name, or two of one: `rql::whole_rows`.)
-        let unnamed = |c: &str| matches!(c, "?column?" | "true" | "false") || c.as_bytes().first().is_none_or(u8::is_ascii_digit);
+        let unnamed = |c: &str| matches!(c, "?column?" | "true" | "false" | "null") || c.as_bytes().first().is_none_or(u8::is_ascii_digit);
         if columns.iter().enumerate().any(|(n, c)| unnamed(c) || c.eq_ignore_ascii_case(row) || columns[..n].contains(c)) {
             continue;
         }
@@ -1055,13 +1060,17 @@ fn whole_row_json(sql: &str) -> Option<String> {
             .map(|c| {
                 let bare = c.bytes().all(|b| is_identifier_byte(b) && !b.is_ascii_uppercase()) && !c.as_bytes()[0].is_ascii_digit();
                 let name = if bare { c.clone() } else { crate::core::rql::views::quote_ident(c) };
-                format!("'{}', {row}.{name}", c.replace('\'', "''"))
+                format!("'{}', {row}.{name}", shown_spaces(c).replace('\'', "''"))
             })
             .collect();
         // A whole select item keeps the function's name.
         let before = sql[from..start].trim_end();
         let after = sql[close + 1..to].trim_start();
         let in_list = start < from + list_at && opens.last().map_or(from == 0, |&o| o + 1 == from);
+        // With its name after the cast (`rql::whole_rows`).
+        if from == 0 && in_list && after.starts_with("::") {
+            continue;
+        }
         let last_word = &before[before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1)..];
         let item = in_list
             && (before.ends_with(',') || last_word.eq_ignore_ascii_case("SELECT"))
@@ -1228,7 +1237,7 @@ fn from_less_condition(inner: &str) -> Option<Option<&str>> {
 }
 
 /// `ARRAY(SELECT x FROM … [ORDER BY o])`, the array constructor over a
-/// subquery, as `COALESCE((SELECT array_agg(x ORDER BY o) FROM …), '{}')`:
+/// subquery, as `COALESCE((SELECT array_agg(x ORDER BY o) FROM …), '{}'::text[])`:
 /// the same elements in the same order, and the empty array (not NULL) for
 /// no rows. A subquery with its own `LIMIT`, `OFFSET`, `DISTINCT`, grouping
 /// or set operation is aggregated over as a derived table instead. As a
@@ -1305,7 +1314,7 @@ fn array_aggregate(query: &str) -> Option<String> {
             }
             let (expr, _) = crate::core::rql::lexer_query::split_alias(items[0].trim());
             let aliased = format!("SELECT {} AS __arr_v {}", expr.trim(), &query[end..]);
-            return Some(format!("COALESCE((SELECT array_agg(__arr_v) FROM ({aliased}) __arr), '{{}}')"));
+            return Some(format!("COALESCE((SELECT array_agg(__arr_v) FROM ({aliased}) __arr), '{{}}'::text[])"));
         }
     };
     let list = query[6..from].trim();
@@ -1319,7 +1328,7 @@ fn array_aggregate(query: &str) -> Option<String> {
         .any(|k| find_keyword(query, k, 0).is_some());
     if complex {
         let aliased = format!("SELECT {} AS __arr_v {}", expr.trim(), &query[from..]);
-        return Some(format!("COALESCE((SELECT array_agg(__arr_v) FROM ({aliased}) __arr), '{{}}')"));
+        return Some(format!("COALESCE((SELECT array_agg(__arr_v) FROM ({aliased}) __arr), '{{}}'::text[])"));
     }
     let body = &query[from..];
     let (rest, order) = match find_keyword(body, "ORDER BY", 0) {
@@ -1346,7 +1355,7 @@ fn array_aggregate(query: &str) -> Option<String> {
         }
         None => format!("array_agg({})", expr.trim()),
     };
-    Some(format!("COALESCE((SELECT {aggregate} {}), '{{}}')", rest.trim()))
+    Some(format!("COALESCE((SELECT {aggregate} {}), '{{}}'::text[])", rest.trim()))
 }
 
 /// Whether `item` calls an aggregate (`max(…)`, `count(*)`, …) outside
@@ -6197,13 +6206,41 @@ pub(crate) fn spaced_identifiers(sql: &str) -> Option<String> {
 }
 
 /// A name, or a text holding names, as the client wrote them: each
-/// [`SPACE_IN_NAME`] a space again.
+/// [`SPACE_IN_NAME`] a space again, and each other [`stand_in`] its mark.
 pub(crate) fn shown_spaces(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains(SPACE_IN_NAME) {
-        std::borrow::Cow::Owned(text.replace(SPACE_IN_NAME, " "))
-    } else {
-        std::borrow::Cow::Borrowed(text)
+    if !text.contains("_0x2") {
+        return std::borrow::Cow::Borrowed(text);
     }
+    let mut out = text.replace(SPACE_IN_NAME, " ");
+    for mark in MARKS {
+        let written = stand_in(mark);
+        if out.contains(&written) {
+            out = out.replace(&written, mark.encode_utf8(&mut [0; 4]));
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The characters an alias is not kept with (`rql::alias_marks`).
+pub(crate) const MARKS: [char; 6] = ['.', '\'', ',', '(', ')', ';'];
+
+/// What `mark` is written as in an alias.
+fn stand_in(mark: char) -> String {
+    format!("_0x{:02x}_", mark as u32)
+}
+
+/// Whether a name holds one of [`MARKS`].
+pub(crate) fn is_marked(name: &str) -> bool {
+    name.contains(MARKS)
+}
+
+/// `name` with its [`MARKS`] stood in for.
+pub(crate) fn marked_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 8);
+    for c in name.chars() {
+        if MARKS.contains(&c) { out.push_str(&stand_in(c)) } else { out.push(c) }
+    }
+    out
 }
 
 
@@ -8169,11 +8206,11 @@ mod tests {
         use super::array_subqueries;
         assert_eq!(
             array_subqueries("SELECT id, ARRAY(SELECT w FROM sb WHERE sb.id <= sa.id ORDER BY w) FROM sa"),
-            "SELECT id, COALESCE((SELECT array_agg(w ORDER BY w) FROM sb WHERE sb.id <= sa.id), '{}') FROM sa"
+            "SELECT id, COALESCE((SELECT array_agg(w ORDER BY w) FROM sb WHERE sb.id <= sa.id), '{}'::text[]) FROM sa"
         );
         assert_eq!(
             array_subqueries("SELECT ARRAY(SELECT w FROM sb LIMIT 2)"),
-            "SELECT COALESCE((SELECT array_agg(__arr_v) FROM (SELECT w AS __arr_v FROM sb LIMIT 2) __arr), '{}')"
+            "SELECT COALESCE((SELECT array_agg(__arr_v) FROM (SELECT w AS __arr_v FROM sb LIMIT 2) __arr), '{}'::text[])"
         );
         // The constructor over elements, and a column named like it: untouched.
         assert_eq!(array_subqueries("SELECT ARRAY[1, 2], my_array(x), 'ARRAY(SELECT 1)'"), "SELECT ARRAY[1, 2], my_array(x), 'ARRAY(SELECT 1)'");

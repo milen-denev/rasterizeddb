@@ -1442,7 +1442,12 @@ fn subscript_element(base: &Expr) -> Option<DbType> {
             {
                 return Some(DbType::TIMESTAMP);
             }
-            if types.all(|t| t == first) { crate::core::value_codec::element_read_type(&first) } else { None }
+            if !types.all(|t| t == first) {
+                return None;
+            }
+            // (The widest of the integers.)
+            let widest = if first == DbType::I64 { constructed_element(elements.iter()).map(DbType::from_byte) } else { None };
+            crate::core::value_codec::element_read_type(&widest.unwrap_or(first))
         }
         Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCast), _) => typed_array_element(base)
             .map(DbType::from_byte)
@@ -1543,6 +1548,8 @@ fn constructed_element<'a>(args: impl Iterator<Item = &'a Expr>) -> Option<u8> {
             | DbType::DECIMAL
             | DbType::BOOL
             | DbType::UUID
+            | DbType::JSONB
+            | DbType::JSONTEXT
             | DbType::DATE
             | DbType::TIME
             | DbType::TIMETZ
@@ -1580,6 +1587,12 @@ fn array_constructor(mut args: Vec<Expr>) -> Expr {
     use crate::core::rql::pg_functions::PgFunc;
     let untyped = |e: &Expr| matches!(e, Expr::Literal { db_type: DbType::STRING, .. });
     let plain = |args: Vec<Expr>| Expr::Call(TextFunc::Pg(PgFunc::ArrayCtor), args);
+    // A `json` travels as its text: its value does not say what it is.
+    let mut typed = args.iter().filter(|a| !matches!(a, Expr::Null)).peekable();
+    if typed.peek().is_some() && typed.all(yields_json_text) {
+        let tag = Expr::Literal { bytes: vec![DbType::JSONTEXT.to_byte()], db_type: DbType::STRING };
+        return Expr::Call(TextFunc::Pg(PgFunc::ArrayCast), vec![plain(args), tag]);
+    }
     // `date`, `timestamp`, `timestamptz`: the later takes the earlier in.
     let stamp = |t: &DbType| match t {
         DbType::DATE => 1,
@@ -10988,8 +11001,10 @@ pub fn common_type<'a>(branches: impl Iterator<Item = &'a Expr>) -> (DbType, boo
             .expect("non-empty");
         return (widest, true);
     }
-    if known.iter().all(|t| *t == first) {
-        return (first, false);
+    // A `json` column is typed as the text it is kept as; beside a call that
+    // makes one, both are `json`.
+    if first == DbType::STRING && known.contains(&DbType::JSONTEXT) {
+        return (DbType::JSONTEXT, false);
     }
     (first, false)
 }
@@ -11028,7 +11043,9 @@ pub fn check_branch_types<'a>(
             other => other.clone(),
         }
     }
-    let mut first: Option<DbType> = None;
+    // The first typed branch: its type, whether it is `json`, and whether it
+    // was written as text.
+    let mut first: Option<(DbType, bool, bool)> = None;
     // The untyped literals, and the type they are read as once it is known.
     let mut literals: Vec<&[u8]> = Vec::new();
     let mut read_as: Option<DbType> = None;
@@ -11044,10 +11061,22 @@ pub fn check_branch_types<'a>(
         if read_as.is_none() && certain_type(e) {
             read_as = Some(literal_target(e));
         }
+        let json = ty == DbType::JSONTEXT || (ty == DbType::STRING && yields_json_text(e));
+        let text = ty == DbType::STRING && matches!(e, Expr::Cast(..) | Expr::TypmodCast { .. }) && !json;
         match &first {
-            None => first = Some(ty),
-            Some(f) if category(f) == category(&ty) => {}
-            Some(f) => {
+            None => first = Some((ty, json, text)),
+            Some((_, true, _)) if json => {}
+            Some((f, was_json, was_text)) if category(f) == category(&ty) => {
+                if (*was_json && text) || (json && *was_text) {
+                    let (one, other) = if json { ("text", "json") } else { ("json", "text") };
+                    if !crate::core::statement_clock::front_end() {
+                        return Err(format!("{construct} types {one} and {other} cannot be matched"));
+                    }
+                }
+            }
+            Some((DbType::JSONB, ..)) if json => return Err(format!("{construct} could not convert type json to jsonb")),
+            Some((_, true, _)) if ty == DbType::JSONB => return Err(format!("{construct} could not convert type jsonb to json")),
+            Some((f, ..)) => {
                 return Err(format!(
                     "{} types {} and {} cannot be matched",
                     construct,
@@ -11092,6 +11121,11 @@ fn to_common_type(expr: &Expr, value: Value) -> Result<Value, String> {
         ),
         _ => return Ok(value),
     };
+    if target == DbType::JSONTEXT
+        && let Value::Data { bytes, db_type: DbType::STRING } = value
+    {
+        return Ok(Value::Data { bytes, db_type: DbType::JSONTEXT });
+    }
     if !numeric || value.db_type() == Some(&target) {
         return Ok(value);
     }

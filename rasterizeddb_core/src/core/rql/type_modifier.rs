@@ -278,9 +278,9 @@ pub fn compression_of(column: &str, modifiers: &[TypeModifier]) -> Option<i32> {
 
 /// The element type `INTEGER[]`, `int4[]`, `boolean ARRAY` or
 /// `numeric(10,2)[]` declares, as a [`TextTypmod::Element`]; `None` for a type
-/// that is not an array, and for an array of text (`text[]`, `varchar(n)[]`),
-/// of `json`/`jsonb`, or of a type this cannot read, which stay the untyped
-/// array of text elements every array once was.
+/// that is not an array, and for an array of text (`text[]`, `varchar(n)[]`)
+/// or of a type this cannot read, which stay the untyped array of text
+/// elements every array once was.
 pub fn parse_array_element(declared: &str) -> Option<TextTypmod> {
     use crate::core::db_type::DbType;
     let upper = declared.trim().to_ascii_uppercase();
@@ -327,7 +327,8 @@ pub fn parse_array_element(declared: &str) -> Option<TextTypmod> {
         },
     };
     match db_type {
-        DbType::ARRAY | DbType::JSONTEXT | DbType::JSON | DbType::JSONB => None,
+        DbType::ARRAY => None,
+        DbType::JSON => element_typmod(DbType::JSONB.to_byte(), None),
         // Text elements are kept as written, the untyped array every array
         // once was, unless a length holds them (`varchar(5)[]`).
         DbType::STRING | DbType::CHAR => match modifier {
@@ -521,7 +522,12 @@ pub fn element_db_type(code: u32) -> Option<crate::core::db_type::DbType> {
 
 /// An element type's name as PostgreSQL writes it (`integer`), for errors.
 fn element_type_name(code: u32) -> &'static str {
-    element_db_type(code).map_or("unknown", |t| crate::core::value_codec::pg_input_type_name(&t))
+    match element_db_type(code) {
+        // (An input error calls either one `json`.)
+        Some(crate::core::db_type::DbType::JSONB) => "jsonb",
+        Some(t) => crate::core::value_codec::pg_input_type_name(&t),
+        None => "unknown",
+    }
 }
 
 /// The stored length of a bare `bpchar` column, which has none.
@@ -1317,6 +1323,8 @@ mod tests {
         assert_eq!(element("timestamp(0)[]").1, Some(ElementModifier::Precision(0)));
         assert_eq!(element("timestamp(3) with time zone[]"), (DbType::DATETIME, Some(ElementModifier::Precision(3))));
         assert_eq!(element("int[]"), (DbType::I32, None));
+        assert_eq!(element("jsonb[]"), (DbType::JSONB, None));
+        assert_eq!(element("json[]"), (DbType::JSONTEXT, None));
         // The code alone, as every array typed before modifiers were kept.
         assert!(matches!(parse_array_element("int[]"), Some(TextTypmod::Element(c)) if c == u32::from(DbType::I32.to_byte())));
         // Text with no length stays the untyped array.

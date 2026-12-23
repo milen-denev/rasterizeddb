@@ -1303,6 +1303,26 @@ fn distinct_as_grouping(sql: &str, select_end: usize, from_start: usize, clauses
     .to_string())
 }
 
+/// Whether `item` ends in a cast to a type of two words, `x::double
+/// precision` or `x::character varying`: the last is no alias.
+pub(crate) fn ends_in_two_word_type(item: &str) -> bool {
+    let t = item.trim_end();
+    let before = |word: &str| {
+        let at = t.len().checked_sub(word.len())?;
+        let head = t.get(..at)?;
+        (t[at..].eq_ignore_ascii_case(word) && head.ends_with(|c: char| c.is_whitespace())).then(|| head.trim_end())
+    };
+    let cast_to = |head: &str, word: &str| {
+        head.len().checked_sub(word.len()).is_some_and(|at| {
+            head.get(at..).is_some_and(|w| w.eq_ignore_ascii_case(word)) && head[..at].trim_end().ends_with("::")
+        })
+    };
+    if let Some(head) = before("precision") {
+        return cast_to(head, "double");
+    }
+    before("varying").is_some_and(|head| ["character", "char", "bit"].iter().any(|word| cast_to(head, word)))
+}
+
 /// A select item as its expression and its alias.
 pub(crate) fn split_alias(item: &str) -> (&str, Option<String>) {
     match split_written_alias(item) {
@@ -1378,6 +1398,9 @@ fn split_written_alias(item: &str) -> (&str, Option<String>) {
         if !expr.is_empty() && !alias.is_empty() {
             return (expr, Some(alias.to_string()));
         }
+    }
+    if ends_in_two_word_type(item) {
+        return (item.trim(), None);
     }
 
     // A whole `CASE … END` block with no alias is one expression. Without an
