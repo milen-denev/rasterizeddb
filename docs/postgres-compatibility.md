@@ -175,11 +175,10 @@ indexed: they share `STRING`'s storage but have no comparator, so indexing them
 would store values no query could match.
 
 **`json[]` and `jsonb[]` columns.** Each element is a document: one that is not
-JSON is refused (22P02), and `to_json` of the array nests them. Arrays are
-compared by what is stored, so `{"a": 1}` and `{"a": 1.0}` are one value in a
-`jsonb` column and two in a `jsonb[]` one. To compare documents by value, keep
-the list as one `jsonb` array. A column declared before 1.2.10 holds `text[]`
-and still reads as that; declare the column again to have documents.
+JSON is refused (22P02), and `to_json` of the array nests them. A `jsonb[]` is
+compared by its documents' values, as in PostgreSQL: `{"a": 1}` and
+`{"a": 1.0}` are one. A column declared before 1.2.10 holds `text[]`, compares
+as that and still reads as that; declare the column again to have documents.
 
 ### `character(n)`, `character varying(n)` and cast modifiers
 

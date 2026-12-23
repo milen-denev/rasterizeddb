@@ -33,6 +33,12 @@ enum Named {
     Row,
 }
 
+/// Whether the engine finds a column `name` by the word `written`: it reads
+/// one of another case too.
+fn is_named(name: &str, written: &str) -> bool {
+    name.eq_ignore_ascii_case(written) || (!name.is_ascii() && name.to_lowercase() == written.to_lowercase())
+}
+
 struct Statement<'a> {
     reader: Reader<'a>,
     table: &'a str,
@@ -46,11 +52,15 @@ impl Statement<'_> {
     /// `None`: all of them.
     fn reads(&self, columns_of: ColumnsOf<'_>) -> Option<BTreeSet<String>> {
         let r = &self.reader;
+        // More than one statement (a function's body) is not told apart.
+        if (0..r.t.len()).any(|i| r.text(i) == ";" && r.kind(i + 1).is_some()) {
+            return None;
+        }
         let own: Vec<String> = columns_of(self.table)?.into_iter().map(|c| c.name).collect();
-        // The words that may be a read: its columns, under the names a list
-        // gives them too, and what it is called.
-        let mut words: HashSet<String> = own.iter().cloned().collect();
-        words.insert(self.table.to_string());
+        // The words that may be a read, in lower case: its columns, under the
+        // names a list gives them too, and what it is called.
+        let mut words: HashSet<String> = own.iter().map(|c| c.to_lowercase()).collect();
+        words.insert(self.table.to_lowercase());
         for i in 0..r.t.len() {
             if !r.is_any(i, &["SELECT", "INSERT", "UPDATE", "DELETE"]) {
                 continue;
@@ -62,15 +72,18 @@ impl Statement<'_> {
             let (lo, hi, here) = r.levels(i)[0];
             met.extend(r.relations(lo, hi, here).unwrap_or_default());
             for relation in met.into_iter().filter(|m| self.is_table(m)) {
-                words.extend(relation.columns.into_iter().flatten().map(|c| c.name));
-                words.insert(relation.alias);
+                words.extend(relation.columns.into_iter().flatten().map(|c| c.name.to_lowercase()));
+                words.insert(relation.alias.to_lowercase());
             }
         }
-        // Every reference to the table is one of those met.
+        // Every reference to the table is one of those met, or a `WITH`
+        // query's of its name, outside that.
         let met = r.names.borrow().clone();
+        let stored = r.stored.borrow().clone();
         for reference in crate::core::rql::lock_set::relation_references(r.sql) {
             let token = r.t.iter().position(|t| (t.start..t.end).contains(&(reference.span.end - 1)));
-            if reference.name == self.table && !token.is_some_and(|t| met.contains(&t)) {
+            let told = |t: usize| stored.contains(&t) || (met.contains(&t) && !r.in_query_named(self.table, t));
+            if reference.name == self.table && !token.is_some_and(told) {
                 return None;
             }
         }
@@ -103,7 +116,7 @@ impl Statement<'_> {
                         continue;
                     }
                     if last == at {
-                        if !r.name(at).is_some_and(|n| words.contains(&n)) || self.names_no_value(at) || self.is_assigned(at, last) {
+                        if !r.name(at).is_some_and(|n| words.contains(&n.to_lowercase())) || self.names_no_value(at) || self.is_assigned(at, last) {
                             continue;
                         }
                         match self.bare(at)? {
@@ -130,10 +143,11 @@ impl Statement<'_> {
 
     /// The table's own name for its column `name` in `relation`.
     fn column(&self, relation: &Relation, name: &str) -> Option<String> {
-        let at = relation.columns.as_ref()?.iter().position(|c| c.name == name)?;
+        let columns = relation.columns.as_ref()?;
+        let at = columns.iter().position(|c| c.name == name).or_else(|| columns.iter().position(|c| is_named(&c.name, name)))?;
         Some(match relation.own.as_ref().and_then(|own| own.get(at)) {
             Some(own) => own.clone(),
-            None => name.to_string(),
+            None => columns[at].name.clone(),
         })
     }
 
@@ -154,11 +168,14 @@ impl Statement<'_> {
             let mut found = false;
             let mut columns = Vec::new();
             for relation in &relations {
-                if relation.columns.as_ref().is_some_and(|c| c.iter().any(|c| c.name == name)) {
-                    found = true;
-                    if self.is_table(relation) {
-                        columns.extend(self.column(relation, &name));
+                if self.is_table(relation) {
+                    relation.columns.as_ref()?;
+                    if let Some(column) = self.column(relation, &name) {
+                        found = true;
+                        columns.push(column);
                     }
+                } else if relation.columns.as_ref().is_some_and(|c| c.iter().any(|c| c.name == name)) {
+                    found = true;
                 }
             }
             if found {
@@ -200,8 +217,8 @@ impl Statement<'_> {
                 return None;
             }
             let name = r.name(last)?;
-            let known = self.columns_of_table().contains(&name);
-            return Some(if known { Named::Columns(vec![name]) } else { Named::Nothing });
+            let known = self.columns_of_table().into_iter().find(|c| is_named(c, &name));
+            return Some(known.map_or(Named::Nothing, |c| Named::Columns(vec![c])));
         };
         if !self.is_table(&relation) {
             return Some(Named::Nothing);
@@ -290,7 +307,17 @@ impl Statement<'_> {
         if r.is(at + 1, "FROM") && r.paren(before) && before > 0 && r.is(before - 1, "EXTRACT") {
             return true;
         }
-        self.is_bare_alias(at) || self.orders_by_alias(at)
+        self.is_bare_alias(at) || self.orders_by_alias(at) || self.is_locked(at)
+    }
+
+    /// `FOR UPDATE OF a, b`: a relation whose rows are locked, not read.
+    fn is_locked(&self, at: usize) -> bool {
+        let r = &self.reader;
+        let mut i = at;
+        while i >= 2 && r.kind(i - 1) == Some(Kind::Comma) && matches!(r.kind(i - 2), Some(Kind::Word | Kind::Quoted)) {
+            i -= 2;
+        }
+        i >= 3 && r.is(i - 1, "OF") && r.is_any(i - 2, &["UPDATE", "SHARE"]) && r.is_any(i - 3, &["FOR", "KEY"])
     }
 
     /// `count(*) n`, `1 n`, `t.id n`: an alias without its `AS`. A name that
@@ -301,7 +328,9 @@ impl Statement<'_> {
         // Words a column may be named that a value comes after.
         const NOT_AFTER: &[&str] = &[
             "ZONE", "BY", "ESCAPE", "BETWEEN", "ROWS", "RANGE", "GROUPS", "OPERATOR", "VALUES", "VALUE", "SET", "EXCLUDE", "FILTER",
-            "OVER", "OF", "RETURNING", "FIRST", "NEXT", "TO", "IN", "IS", "PLACING", "LIKE", "ILIKE", "SIMILAR",
+            "OVER", "OF", "RETURNING", "FIRST", "NEXT", "TO", "IN", "IS", "PLACING", "LIKE", "ILIKE", "SIMILAR", "SELECT",
+            "DISTINCT", "ALL", "ANY", "SOME", "WHERE", "HAVING", "ON", "AND", "OR", "NOT", "CASE", "WHEN", "THEN", "ELSE", "LIMIT",
+            "OFFSET", "OVERLAPS", "ARRAY", "ROW",
         ];
         let next = at + 1;
         let ends = next >= r.t.len() || matches!(r.t[next].kind, Kind::Comma | Kind::Close) || r.text(next) == ";" || r.is_any(next, AFTER);
@@ -316,7 +345,7 @@ impl Statement<'_> {
             Kind::Word => {
                 r.is_any(before, &["END", "NULL", "TRUE", "FALSE"])
                     || (before >= 2 && r.kind(before - 1) == Some(Kind::Dot))
-                    || (!r.is_any(before, NOT_AFTER) && r.name(before).is_some_and(|n| self.columns_of_table().contains(&n)))
+                    || (!r.is_any(before, NOT_AFTER) && r.name(before).is_some_and(|n| self.columns_of_table().iter().any(|c| is_named(c, &n))))
             }
             _ => false,
         }
@@ -357,19 +386,22 @@ impl Statement<'_> {
         item < r.t.len() && r.paren(item) && starts_item(item) && r.text(r.t[item].mate + 1) == "=" && self.in_set(item)
     }
 
-    /// Whether the token `at` is in a `SET` list, at its depth.
+    /// Whether the token `at` is in the `SET` list of an UPDATE or of an `ON
+    /// CONFLICT … DO UPDATE`, at its depth. An alias may be called `set` too.
     fn in_set(&self, at: usize) -> bool {
         let r = &self.reader;
-        let (lo, _, _) = r.levels(at)[0];
-        let mut clause = None;
-        let mut i = lo;
-        while i < at {
-            if r.is_any(i, &["SET", "SELECT", "FROM", "WHERE", "RETURNING", "VALUES", "ORDER", "GROUP"]) && !(i > 0 && r.is(i - 1, "DISTINCT")) {
-                clause = Some(i);
-            }
-            i = r.next(i);
-        }
-        clause.is_some_and(|c| r.is(c, "SET"))
+        let (lo, hi, _) = r.levels(at)[0];
+        let Some((_, main)) = r.main(lo, hi) else { return false };
+        let from = if r.is(main, "UPDATE") {
+            Some(main)
+        } else if r.is(main, "INSERT") {
+            r.conflict(main, hi)
+        } else {
+            None
+        };
+        let Some(set) = from.and_then(|from| r.find(from, hi, &["SET"])) else { return false };
+        let end = r.find(set + 1, hi, &["FROM", "WHERE", "RETURNING"]).unwrap_or(hi);
+        set < at && at < end
     }
 }
 
@@ -410,11 +442,25 @@ mod tests {
         check("SELECT c FROM emp AS x(a, b, c)", "salary");
         check("SELECT count(*) FROM emp NATURAL JOIN oth", "id salary");
         check("SELECT count(*) FROM emp JOIN oth USING (id)", "id");
+        check("SELECT e.id FROM (emp e JOIN oth o ON name = 'a')", "id name");
+        check("SELECT \"SALARY\", e.\"Name\" FROM emp e", "name salary");
+        check("SELECT 1 AS set, salary = 200 FROM emp", "salary");
+        check("SELECT id FROM emp e FOR UPDATE OF e", "id");
+        check("SELECT id FROM emp; SELECT salary FROM emp", "*");
         check("(SELECT id FROM emp) UNION SELECT salary FROM emp", "id salary");
         check("SELECT id FROM oth UNION SELECT name FROM emp", "name");
         check("SELECT v.id FROM v, LATERAL (SELECT salary FROM emp WHERE emp.id = v.id) l", "id salary");
         check("SELECT public.emp.salary FROM public.emp", "salary");
         check("SELECT id * salary FROM emp", "id salary");
+    }
+
+    #[test]
+    fn a_with_query_may_have_the_tables_name() {
+        check("WITH emp AS (SELECT * FROM emp) SELECT id FROM emp", "*");
+        check("WITH emp AS (SELECT id FROM emp) SELECT * FROM emp", "id");
+        check("WITH emp AS (SELECT id AS salary FROM oth) SELECT salary FROM emp", "");
+        check("WITH emp AS (SELECT 1 AS id, 2 AS salary) UPDATE emp SET name = salary WHERE id = 1", "id salary");
+        check("WITH RECURSIVE emp AS (SELECT id FROM emp UNION ALL SELECT id FROM emp) SELECT id FROM emp", "*");
     }
 
     #[test]
@@ -451,6 +497,8 @@ mod tests {
         check("INSERT INTO emp (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET name = excluded.name, salary = 5", "id name");
         check("INSERT INTO emp (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET name = 'a' WHERE emp.salary > 0", "id salary");
         check("INSERT INTO emp (id) VALUES (1) ON CONFLICT DO NOTHING RETURNING *", "*");
+        check("INSERT INTO oth SELECT e.id FROM emp e, v conflict WHERE salary > 100 ON CONFLICT DO NOTHING", "id salary");
+        check("UPDATE emp SET salary = 5 RETURNING 1 AS set, salary = 5", "salary");
         check("UPDATE emp SET salary = 5", "");
         check("UPDATE emp SET salary = salary + 1", "salary");
         check("UPDATE emp SET (name, salary) = ('a', 5) WHERE id = 1", "id");
