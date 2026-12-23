@@ -1002,7 +1002,7 @@ struct CastSite<'d> {
     /// Where the type's name is, with its `[]`.
     start: usize,
     end: usize,
-    /// The string literal a `::` casts to one value: where it is, and its text.
+    /// The string literal it casts to one value: where it is, and its text.
     label: Option<(usize, usize, String)>,
 }
 
@@ -1063,7 +1063,16 @@ fn cast_sites<'d>(sql: &str, defs: &'d [EnumType]) -> Vec<CastSite<'d>> {
                 if let Some((def, array, end)) = type_at(sql, at, defs)
                     && sql[end..].trim_start().starts_with(')')
                 {
-                    out.push(CastSite { def, array, start: at, end, label: None });
+                    // `CAST('ok' AS mood)`: the literal alone in it.
+                    let operand = sql[..i].trim_end();
+                    let mut label = None;
+                    if !array && operand.ends_with('\'') {
+                        let open = operand[..operand.len() - 1].rfind('\'').unwrap_or(0);
+                        label = literal(&operand[open..])
+                            .filter(|_| operand[..open].trim_end().ends_with('('))
+                            .map(|value| (open, operand.len(), value));
+                    }
+                    out.push(CastSite { def, array, start: at, end, label });
                     i = end;
                     continue;
                 }
