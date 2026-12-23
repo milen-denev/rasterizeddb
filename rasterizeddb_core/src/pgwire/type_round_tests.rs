@@ -1,0 +1,535 @@
+//! Enum types, domains, `bit`, `char(n)`, documents in arrays and booleans:
+//! what a value's type makes of it in a comparison, an order, a set operation
+//! or a description. Every answer is PostgreSQL 18's; a row's values are
+//! joined by `|`, the rows by ` / `, and an error is `!` and its code and
+//! message.
+
+use super::feature_round_tests::{Rows, db, ok, q};
+use super::owner_tests::{Session, session};
+use super::untyped_param_tests::{bound, kinds};
+use super::*;
+
+fn joined(rows: &Rows) -> String {
+    let row = |r: &Vec<Option<String>>| r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("|");
+    rows.iter().map(row).collect::<Vec<_>>().join(" / ")
+}
+
+fn said(answer: Result<Rows, String>) -> String {
+    match answer {
+        Ok(rows) => joined(&rows),
+        Err(e) => {
+            let field = |k: char| e.split('\0').find_map(|f| f.strip_prefix(k)).unwrap_or("").to_string();
+            format!("!{} {}", field('C'), field('M'))
+        }
+    }
+}
+
+/// Every storage a table of these tests is made in, and what follows its
+/// columns there.
+fn storages() -> Vec<&'static str> {
+    let mut out = kinds().to_vec();
+    if out.len() > 1 {
+        out.push(" USING column_only");
+    }
+    out
+}
+
+/// Runs `cases` over tables made by `setup` (`{u}` is the storage) in each of
+/// `storages`, by the simple and the extended protocol. All that differ are
+/// reported, not the first alone.
+async fn answers_in(storages: &[&str], setup: &[&str], cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for using in storages {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in setup {
+            ok(&db, &mut s, &sql.replace("{u}", using)).await;
+        }
+        for (sql, expected) in cases {
+            let simple = said(q(&db, &mut s, sql).await);
+            let extended = said(bound(&db, &mut s, sql, &[]).await);
+            for (how, got) in [("simple", simple), ("extended", extended)] {
+                if got != *expected {
+                    wrong.push(format!("[{how}{using}] {sql}\n  expected {expected}\n  got      {got}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+async fn answers(setup: &[&str], cases: &[(&str, &str)]) {
+    answers_in(&storages(), setup, cases).await;
+}
+
+const ENUMS: &[&str] = &[
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE TABLE ta (id int, e mood, a mood[]){u}",
+    "INSERT INTO ta VALUES (1, 'happy', '{happy,sad}'), (2, 'sad', '{sad,happy}'), (3, 'ok', '{ok}'), (4, NULL, NULL), (5, 'ok', '{sad}')",
+];
+
+/// An array of an enum goes by its labels' declared order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_array_of_an_enum_goes_by_the_labels_order() {
+    answers(ENUMS, &[
+        ("SELECT id FROM ta ORDER BY a, id", "5 / 2 / 3 / 1 / 4"),
+        ("SELECT id FROM ta ORDER BY a DESC, id", "4 / 1 / 3 / 2 / 5"),
+        ("SELECT min(a), max(a) FROM ta", "{sad}|{happy,sad}"),
+        ("SELECT id FROM ta WHERE a > '{ok}'", "1"),
+        ("SELECT id FROM ta WHERE a > ARRAY['ok']::mood[]", "1"),
+        ("SELECT id FROM ta WHERE a BETWEEN '{ok}' AND '{happy}'", "3"),
+        ("SELECT id FROM ta WHERE a NOT BETWEEN '{ok}' AND '{happy}' ORDER BY id", "1 / 2 / 5"),
+        ("SELECT id FROM ta WHERE 'ok' < ANY (a) ORDER BY id", "1 / 2"),
+        ("SELECT id FROM ta WHERE e > ANY (a) ORDER BY id", "1 / 5"),
+        ("SELECT id FROM ta WHERE a[1] < 'ok' ORDER BY id", "2 / 5"),
+        ("SELECT id FROM ta WHERE a[1] < a[2]", "2"),
+        ("SELECT ARRAY['ok']::mood[] < ARRAY['happy']::mood[]", "t"),
+        ("SELECT '{sad}'::mood[] < '{happy}'::mood[], 'sad'::mood < ANY ('{happy}'::mood[])", "t|t"),
+        ("SELECT greatest('{sad}'::mood[], '{happy}'::mood[])", "{happy}"),
+        ("SELECT id FROM ta WHERE a > ARRAY[e::text]::mood[] ORDER BY id", "1 / 2"),
+        ("SELECT id FROM ta WHERE 'sad' < ANY (ARRAY[e::text]::mood[]) ORDER BY id", "1 / 3 / 5"),
+        ("SELECT id FROM ta WHERE 'sad' < ALL (ARRAY[a, a]) AND id < 4", "3"),
+        ("SELECT a, count(*) FROM ta GROUP BY a ORDER BY a", "{sad}|1 / {sad,happy}|1 / {ok}|1 / {happy,sad}|1 / NULL|1"),
+        ("SELECT DISTINCT a FROM ta ORDER BY a", "{sad} / {sad,happy} / {ok} / {happy,sad} / NULL"),
+        ("SELECT unnest(a) u FROM ta ORDER BY u", "sad / sad / sad / ok / happy / happy"),
+        ("SELECT u FROM ta, unnest(a) u ORDER BY u, id", "sad / sad / sad / ok / happy / happy"),
+        ("SELECT id, rank() OVER (ORDER BY a) FROM ta ORDER BY id", "1|4 / 2|2 / 3|3 / 4|5 / 5|1"),
+        ("SELECT array_agg(a ORDER BY a) FROM ta WHERE id IN (3, 5)", "{{sad},{ok}}"),
+        ("SELECT id FROM ta WHERE a = '{ok}' OR a @> '{happy}' ORDER BY id", "1 / 2 / 3"),
+    ])
+    .await;
+}
+
+/// What `DISTINCT` gathers is sorted as the type sorts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_distinct_aggregate_of_an_enum_goes_by_its_order() {
+    answers(ENUMS, &[
+        ("SELECT array_agg(DISTINCT e) FROM ta", "{sad,ok,happy,NULL}"),
+        ("SELECT array_agg(DISTINCT e ORDER BY e DESC) FROM ta", "{NULL,happy,ok,sad}"),
+        ("SELECT array_agg(DISTINCT e) FILTER (WHERE id < 4) AS z FROM ta", "{sad,ok,happy}"),
+        ("SELECT jsonb_agg(DISTINCT e ORDER BY e DESC) FROM ta WHERE id < 4", "[\"happy\", \"ok\", \"sad\"]"),
+        ("SELECT json_agg(DISTINCT e) FROM ta WHERE id < 4", "[\"sad\", \"ok\", \"happy\"]"),
+        ("SELECT id % 2, array_agg(DISTINCT e) FROM ta WHERE id < 4 GROUP BY 1 ORDER BY 1", "0|{sad} / 1|{ok,happy}"),
+    ])
+    .await;
+}
+
+/// A constant that is no label of the enum it stands for is an error, not an
+/// answer of no rows; a value a column refuses is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_constant_that_is_no_label_is_refused() {
+    const NONE: &str = "!22P02 invalid input value for enum mood: \"nosuch\"";
+    answers(ENUMS, &[
+        ("SELECT id FROM ta WHERE e = ANY ('{nosuch}')", NONE),
+        ("SELECT id FROM ta WHERE e = ANY ('{ok,nosuch}')", NONE),
+        ("SELECT id FROM ta WHERE e IN ('ok', 'nosuch')", NONE),
+        ("SELECT id FROM ta WHERE e = 'nosuch'", NONE),
+        ("SELECT id FROM ta WHERE a = '{nosuch}'", NONE),
+        ("SELECT id FROM ta WHERE a @> '{nosuch}'", NONE),
+        ("SELECT id FROM ta WHERE e IS DISTINCT FROM 'nosuch'", NONE),
+        ("SELECT coalesce(e, 'nosuch') FROM ta", NONE),
+        ("SELECT CASE e WHEN 'nosuch' THEN 1 END FROM ta", NONE),
+        ("INSERT INTO ta VALUES (9, 'nosuch', NULL)", NONE),
+        ("INSERT INTO ta VALUES (9, 'ok', '{ok,nosuch}')", NONE),
+        ("SELECT id FROM ta WHERE e IN ('ok', 'sad') ORDER BY id", "2 / 3 / 5"),
+        ("SELECT id FROM ta WHERE e = ANY ('{happy}')", "1"),
+    ])
+    .await;
+}
+
+/// The same of a bound value, once the statement runs from a learned parse
+/// too, and of an `UPDATE`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_value_that_is_no_label_is_refused() {
+    const NONE: &str = "!22P02 invalid input value for enum mood: \"nosuch\"";
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in ENUMS {
+        ok(&db, &mut s, &sql.replace("{u}", "")).await;
+    }
+    ok(&db, &mut s, "PREPARE p AS SELECT id FROM ta WHERE e = $1 ORDER BY id").await;
+    for (label, ids) in [("ok", "3 / 5"), ("sad", "2"), ("happy", "1"), ("nosuch", NONE), ("ok", "3 / 5")] {
+        assert_eq!(said(q(&db, &mut s, &format!("EXECUTE p('{label}')")).await), ids, "{label}");
+        assert_eq!(said(bound(&db, &mut s, "SELECT id FROM ta WHERE e = $1 ORDER BY id", &[label]).await), ids, "{label}");
+        assert_eq!(said(q(&db, &mut s, &format!("SELECT id FROM ta WHERE e = '{label}' ORDER BY id")).await), ids, "{label}");
+    }
+    let sql = "SELECT id FROM ta WHERE e = ANY ($1) ORDER BY id";
+    assert_eq!(said(bound(&db, &mut s, sql, &["{ok}"]).await), "3 / 5");
+    assert_eq!(said(bound(&db, &mut s, sql, &["{nosuch}"]).await), NONE);
+    for sql in ["UPDATE ta SET e = $1 WHERE id = 1 RETURNING id", "INSERT INTO ta VALUES (10, $1, NULL) RETURNING id"] {
+        assert_eq!(said(bound(&db, &mut s, sql, &["nosuch"]).await), NONE, "{sql}");
+    }
+}
+
+/// A keyed write kept as a template asks for a label as its text does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_write_refuses_what_is_no_label() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')").await;
+    ok(&db, &mut s, "CREATE TABLE w (id int PRIMARY KEY, n int, e mood)").await;
+    ok(&db, &mut s, "INSERT INTO w VALUES (1, 0, 'ok'), (2, 0, 'sad'), (3, 0, 'happy'), (4, 0, 'ok')").await;
+    let sql = "UPDATE w SET n = $1 WHERE id = $2 AND e = $3";
+    for (n, id, e) in [("5", "1", "ok"), ("6", "2", "sad"), ("7", "3", "happy"), ("8", "4", "ok")] {
+        bound(&db, &mut s, sql, &[n, id, e]).await.unwrap();
+    }
+    assert_eq!(said(bound(&db, &mut s, sql, &["9", "1", "nosuch"]).await), "!22P02 invalid input value for enum mood: \"nosuch\"");
+    assert_eq!(said(q(&db, &mut s, "SELECT n FROM w ORDER BY id").await), "5 / 6 / 7 / 8");
+}
+
+const BOOLEANS: &[&str] = &[
+    "CREATE TABLE bt (id int, b boolean, t text){u}",
+    "INSERT INTO bt VALUES (1, true, 'yes'), (2, false, 'no'), (3, NULL, 't')",
+];
+
+/// A string constant beside a boolean, or where a condition stands, is the
+/// boolean it spells, by any beginning of its word; any other is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_string_constant_beside_a_boolean_is_one() {
+    const NONE: &str = "!22P02 invalid input syntax for type boolean: \"maybe\"";
+    answers(BOOLEANS, &[
+        ("SELECT count(*) FROM bt WHERE 'yes' = true", "3"),
+        ("SELECT count(*) FROM bt WHERE true = 'ye'", "3"),
+        ("SELECT count(*) FROM bt WHERE 'of' <> true", "3"),
+        ("SELECT count(*) FROM bt WHERE 'off' = true", "0"),
+        ("SELECT count(*) FROM bt WHERE id = 1 AND 'on' = true", "1"),
+        ("SELECT count(*) FROM bt WHERE 'yes' IS TRUE", "3"),
+        ("SELECT count(*) FROM bt WHERE 'no' IS NOT FALSE", "0"),
+        ("SELECT count(*) FROM bt WHERE NOT 'no'", "3"),
+        ("SELECT count(*) FROM bt WHERE id = 1 OR 'n'", "1"),
+        ("SELECT id FROM bt WHERE b = 'of'", "2"),
+        ("SELECT id FROM bt WHERE b IN ('tr', 'maybe')", NONE),
+        ("SELECT 'yes' IS TRUE, 'yes' AND true, NOT 'no'", "t|t|t"),
+        ("SELECT CASE WHEN 'yes' THEN 1 END", "1"),
+        ("SELECT 'of'::boolean, 'ye'::boolean, 'tr'::bool, 'fals'::bool", "f|t|t|f"),
+        ("SELECT count(*) FROM bt WHERE 'maybe' = true", NONE),
+        ("SELECT count(*) FROM bt WHERE true <> 'maybe'", NONE),
+        ("SELECT count(*) FROM bt WHERE 'maybe' IS TRUE", NONE),
+        ("SELECT count(*) FROM bt WHERE NOT 'maybe'", NONE),
+        ("SELECT count(*) FROM bt WHERE 'maybe'", NONE),
+        ("SELECT count(*) FROM bt WHERE id = 1 OR 'maybe'", NONE),
+        ("SELECT count(*) FROM bt WHERE '' = true", "!22P02 invalid input syntax for type boolean: \"\""),
+        ("SELECT count(*) FROM bt WHERE 'yes'::text = true", "!42883 operator does not exist: text = boolean"),
+        ("SELECT count(*) FROM bt WHERE t BETWEEN 'no' AND 'yes'", "3"),
+        ("INSERT INTO bt VALUES (4, 'of', 'x') RETURNING b", "f"),
+    ])
+    .await;
+}
+
+const BITS: &[&str] = &[
+    "CREATE TABLE bs (id int, v varbit, t text){u}",
+    "INSERT INTO bs VALUES (1, '101', '110'), (2, '011', '01'), (3, NULL, NULL)",
+    "CREATE FUNCTION whole(b bit) RETURNS varbit LANGUAGE sql AS 'SELECT b::varbit'",
+];
+
+/// A cast to a bare `bit` is one to `bit(1)`; `"bit"` keeps every bit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_bit_cast_keeps_one_bit() {
+    answers(BITS, &[
+        ("SELECT B'101'::bit, '101'::bit, CAST('110' AS bit), CAST(B'011' AS bit)", "1|1|1|0"),
+        ("SELECT id, v::bit, v::bit(2), t::bit, t::bit(2) FROM bs ORDER BY id", "1|1|10|1|11 / 2|0|01|0|01 / 3|NULL|NULL|NULL|NULL"),
+        ("SELECT '{101,011}'::bit[], ARRAY['101', '011']::bit[], ARRAY[B'101']::bit(2)[]", "{1,0}|{1,0}|{10}"),
+        ("SELECT '1011'::bit = B'1', '1011'::bit || '0', length('1011'::bit), 5::bit, 6::bit", "t|10|1|1|0"),
+        ("SELECT id FROM bs WHERE v::bit = '1'", "1"),
+        ("SELECT id FROM bs WHERE t::bit = '0'", "2"),
+        ("SELECT id FROM bs WHERE v::bit(2) = '10'", "1"),
+        ("SELECT id FROM bs WHERE v::varbit(2) = B'01' AND id < 3", "2"),
+        ("SELECT id FROM bs WHERE v::bit = '1011'::bit", "1"),
+        ("SELECT id FROM bs WHERE v = '1011'::bit", ""),
+        ("SELECT v::bit, count(*) FROM bs GROUP BY v::bit ORDER BY 1", "0|1 / 1|1 / NULL|1"),
+        ("SELECT bit '101', '101'::\"bit\", '{101}'::\"bit\"[]", "101|101|{101}"),
+        ("SELECT x FROM (VALUES (B'101'), (B'01')) q(x)", "101 / 01"),
+        ("SELECT l.b FROM bs, LATERAL (SELECT v || B'1') l(b) WHERE id = 1", "1011"),
+        ("SELECT whole(B'101')", "101"),
+    ])
+    .await;
+}
+
+const CHARS: &[&str] = &[
+    "CREATE TABLE ch (id int, c char(4), d char(6), v varchar(6), t text){u}",
+    "INSERT INTO ch VALUES (1, 'x', 'ab', 'ab', 'ab'), (2, 'y', 'cd', 'cd', 'cd'), (3, NULL, NULL, NULL, NULL)",
+    "CREATE TABLE ci (id int, c char(4), d char(6), v varchar(6), t text){u}",
+    "INSERT INTO ci VALUES (1, 'x', 'x', 'x', 'x  ')",
+];
+
+/// A `character(n)` value keeps its blanks where the column has no length of
+/// its own: beside one of another length, a text or a constant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_char_keeps_its_blanks_beside_another_length() {
+    answers(CHARS, &[
+        ("SELECT c FROM ch UNION SELECT c FROM ci ORDER BY 1", "x    / y    / NULL"),
+        ("SELECT c FROM ch UNION SELECT d FROM ch ORDER BY 1", "ab     / cd     / x    / y    / NULL"),
+        ("SELECT c FROM ch UNION ALL SELECT d FROM ci ORDER BY 1 DESC, 1", "NULL / y    / x    / x     "),
+        ("SELECT d FROM ch WHERE id = 1 UNION ALL SELECT c FROM ci", "ab     / x   "),
+        ("SELECT coalesce(c, 'zz') FROM ch UNION ALL SELECT c FROM ci", "x    / y    / zz / x   "),
+        ("SELECT c FROM ci UNION SELECT coalesce(c, 'zz') FROM ch ORDER BY c", "x    / y    / zz"),
+        ("SELECT coalesce(c, 'zz') FROM ch ORDER BY id", "x    / y    / zz"),
+        ("SELECT CASE WHEN id = 1 THEN c ELSE d END FROM ch ORDER BY id", "x    / cd     / NULL"),
+        ("SELECT greatest(c, 'a') AS g FROM ch ORDER BY id", "x    / y    / a"),
+        ("SELECT c FROM ci UNION ALL SELECT v FROM ci", "x    / x"),
+        ("SELECT v FROM ci UNION ALL SELECT c FROM ci", "x / x"),
+        ("SELECT c FROM ci UNION ALL SELECT t FROM ci", "x    / x  "),
+        ("SELECT c FROM ci UNION ALL SELECT 'q'", "x    / q"),
+        ("SELECT 'q' UNION ALL SELECT c FROM ci", "q / x   "),
+        ("SELECT c FROM ci UNION ALL SELECT 'q'::char(2)", "x    / q "),
+        ("SELECT c FROM ci INTERSECT SELECT d FROM ci", "x   "),
+        ("SELECT d FROM ch EXCEPT SELECT c FROM ci ORDER BY 1", "ab     / cd     / NULL"),
+        ("SELECT c FROM ci UNION ALL SELECT NULL", "x    / NULL"),
+        ("SELECT octet_length(coalesce(c, 'zz')), octet_length(coalesce(c, d)) FROM ch ORDER BY id", "4|4 / 4|4 / 2|NULL"),
+        ("SELECT 'ab  '::bpchar, coalesce(c, 'zz') || '|' FROM ci", "ab  |x|"),
+        ("SELECT id FROM ch WHERE coalesce(c, 'zz') = 'x'", "1"),
+        ("SELECT id FROM ch WHERE t IN (SELECT d FROM ch UNION SELECT c FROM ch) ORDER BY id", "1 / 2"),
+    ])
+    .await;
+}
+
+/// So it does as a group's value, and through a query in the `FROM` clause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_char_keeps_its_blanks_through_groups_and_queries() {
+    answers(CHARS, &[
+        ("SELECT coalesce(c, 'zz') AS x, count(*) FROM ch GROUP BY x ORDER BY x", "x   |1 / y   |1 / zz|1"),
+        ("SELECT coalesce(c, 'zz'), count(*) FROM ch GROUP BY 1 ORDER BY 1", "x   |1 / y   |1 / zz|1"),
+        ("SELECT CASE WHEN id = 1 THEN c ELSE d END AS k, max(id) FROM ch GROUP BY CASE WHEN id = 1 THEN c ELSE d END ORDER BY 2", "x   |1 / cd    |2 / NULL|3"),
+        ("SELECT DISTINCT coalesce(c, 'zz') AS x, 1 AS one FROM ch ORDER BY x DESC", "zz|1 / y   |1 / x   |1"),
+        ("SELECT DISTINCT id, greatest(c, 'a') FROM ch WHERE id > 1 ORDER BY id LIMIT 1", "2|y   "),
+        ("SELECT x FROM (SELECT coalesce(c, 'zz') AS x, id FROM ch) s ORDER BY id", "x    / y    / zz"),
+        ("SELECT * FROM (SELECT id, coalesce(c, 'zz') AS x FROM ch) s WHERE x = 'x' OR id = 3 ORDER BY id", "1|x    / 3|zz"),
+        ("SELECT s.*, s.x FROM (SELECT coalesce(c, 'zz') x FROM ci) s", "x   |x   "),
+        ("SELECT x || '|', x FROM (SELECT x FROM (SELECT coalesce(c, 'zz') AS x FROM ci) q) s", "x||x   "),
+        ("SELECT t.id, s.x FROM ch t LEFT JOIN (SELECT id, coalesce(d, 'zz') AS x FROM ci) s ON s.id = t.id ORDER BY 1", "1|x      / 2|NULL / 3|NULL"),
+        ("WITH w AS (SELECT id, coalesce(c, 'zz') AS x FROM ch) SELECT x FROM w WHERE id < 3 ORDER BY x", "x    / y   "),
+        ("WITH w AS (SELECT id, coalesce(c, 'zz') AS x FROM ch) SELECT * FROM w ORDER BY id", "1|x    / 2|y    / 3|zz"),
+    ])
+    .await;
+}
+
+/// So it does out of a prepared statement, a cursor, a `COPY` and a
+/// temporary table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_char_keeps_its_blanks_out_of_a_cursor_and_a_prepared_statement() {
+    once_in(&storages(), CHARS, &[
+        ("PREPARE p AS SELECT coalesce(c, 'zz') FROM ch WHERE id = $1", ""),
+        ("EXECUTE p(1)", "x   "),
+        ("BEGIN", ""),
+        ("DECLARE cu CURSOR FOR SELECT coalesce(c, 'zz') x FROM ch ORDER BY id", ""),
+        ("FETCH ALL FROM cu", "x    / y    / zz"),
+        ("COMMIT", ""),
+        ("CREATE TEMP TABLE te AS SELECT id, c, d FROM ch", ""),
+        ("SELECT CASE WHEN id = 1 THEN c ELSE d END FROM te ORDER BY id", "x    / cd     / NULL"),
+    ])
+    .await;
+}
+
+const DOCUMENTS: &[&str] = &[
+    "CREATE TABLE ja (id int, o text[], b jsonb[]){u}",
+    "INSERT INTO ja VALUES (1, ARRAY['{\"a\":1}'], ARRAY['{\"a\":1}']::jsonb[]), (2, ARRAY['{\"a\": 1.0}'], ARRAY['{\"a\":1.0}']::jsonb[]), \
+     (3, ARRAY['[2]'], ARRAY['[2]']::jsonb[])",
+    "CREATE TABLE jt (id int, o text[]){u}",
+    "INSERT INTO jt VALUES (1, ARRAY['{\"a\":1}']), (2, ARRAY['{\"a\": 1.0}']), (3, ARRAY['[2]'])",
+    "ALTER TABLE jt ALTER COLUMN o TYPE jsonb[] USING o::jsonb[]",
+];
+
+/// A `jsonb[]` goes by its documents' values, and a `text[]` column, as one
+/// declared `jsonb[]` before 1.2.10 is, is made one by `ALTER COLUMN … TYPE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_array_of_documents_goes_by_their_values() {
+    // (A table of the columnar store alone takes no such change.)
+    answers_in(kinds(), DOCUMENTS, &[
+        ("SELECT count(DISTINCT o), count(DISTINCT b) FROM ja", "3|2"),
+        ("SELECT id FROM ja WHERE b = ARRAY['{\"a\":1.00}']::jsonb[] ORDER BY id", "1 / 2"),
+        ("SELECT id FROM ja WHERE '{\"a\":1.00}' = ANY (b) ORDER BY id", "1 / 2"),
+        ("SELECT x.id, y.id FROM ja x JOIN ja y ON x.b = y.b ORDER BY 1, 2", "1|1 / 1|2 / 2|1 / 2|2 / 3|3"),
+        ("SELECT id FROM ja ORDER BY b DESC, id", "1 / 2 / 3"),
+        ("SELECT count(*) FROM (SELECT b FROM ja UNION SELECT b FROM ja) q", "2"),
+        ("SELECT pg_typeof(o) FROM jt WHERE id = 1", "jsonb[]"),
+        ("SELECT count(DISTINCT o) FROM jt", "2"),
+        ("SELECT id, o FROM jt ORDER BY id", "1|{\"{\\\"a\\\": 1}\"} / 2|{\"{\\\"a\\\": 1.0}\"} / 3|{[2]}"),
+        ("SELECT id FROM jt WHERE o = '{\"{\\\"a\\\":1}\"}' ORDER BY id", "1 / 2"),
+    ])
+    .await;
+}
+
+/// Runs `setup` and then `steps` once, in order, in each of `storages`.
+async fn once_in(storages: &[&str], setup: &[&str], steps: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for using in storages {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in setup {
+            ok(&db, &mut s, &sql.replace("{u}", using)).await;
+        }
+        for (sql, expected) in steps {
+            let got = said(q(&db, &mut s, sql).await);
+            // (What depends on a type, and a hint, stand behind the message.)
+            if got != *expected && !(expected.starts_with('!') && got.starts_with(expected)) {
+                wrong.push(format!("[{using}] {sql}\n  expected {expected}\n  got      {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const OWN_TYPES: &[&str] = &[
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+    "CREATE DOMAIN plain AS text",
+    "CREATE TABLE tt (id int, m mood, ms mood[], p pos, f plain, t text, n int){u}",
+    "INSERT INTO tt VALUES (1, 'happy', '{sad,ok}', 5, 'x', 'ok', 3), (2, 'sad', NULL, 6, 'y', 'sad', 4)",
+    "CREATE VIEW tv AS SELECT id, m, p, t::mood AS tm FROM tt",
+];
+
+/// A table made of a query has the enum types and domains of its columns,
+/// whatever computes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_made_of_a_query_keeps_enum_types_and_domains() {
+    once_in(&storages(), OWN_TYPES, &[
+        ("CREATE TABLE c1 AS SELECT id, coalesce(m, 'ok') AS m, max(m) OVER () AS mx, 'ok'::mood AS k, p + 1 AS q, n::pos AS d, \
+          coalesce(p, p) AS e, coalesce(p, 1) AS g, f FROM tt", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+          WHERE attrelid = 'c1'::regclass AND attnum > 0", "integer,mood,mood,mood,integer,pos,pos,integer,plain"),
+        ("CREATE TABLE c2 (a, b) AS SELECT * FROM tv", ""),
+        ("SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+          WHERE attrelid = 'c2'::regclass AND attnum > 0", "a integer,b mood,p pos,tm mood"),
+        ("CREATE TABLE c3 AS SELECT m FROM tt UNION SELECT 'ok'::mood", ""),
+        ("SELECT m, pg_typeof(m) FROM c3 ORDER BY m", "sad|mood / ok|mood / happy|mood"),
+        ("CREATE TABLE c4 (a) AS WITH w AS (SELECT m, ms FROM tt) SELECT m, ms FROM w ORDER BY m", ""),
+        ("SELECT a, ms, pg_typeof(a), pg_typeof(ms) FROM c4 ORDER BY a", "sad|NULL|mood|mood[] / happy|{sad,ok}|mood|mood[]"),
+        ("CREATE TABLE c5 AS SELECT s.m, CASE WHEN id = 1 THEN m ELSE 'sad' END AS c, array_agg(m) OVER () AS l FROM (SELECT * FROM tt) s", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+          WHERE attrelid = 'c5'::regclass AND attnum > 0", "mood,mood,mood[]"),
+        ("CREATE TEMP TABLE c6 AS SELECT 'ok'::mood AS k, 4::pos AS p WITH NO DATA", ""),
+        ("INSERT INTO c6 VALUES ('nosuch', 1)", "!22P02 invalid input value for enum mood: \"nosuch\""),
+        ("INSERT INTO c6 VALUES ('ok', 0)", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("INSERT INTO c1 (m) VALUES ('nosuch')", "!22P02 invalid input value for enum mood: \"nosuch\""),
+        ("INSERT INTO c1 (d) VALUES (-1)", "!23514 value for domain pos violates check constraint \"pos_check\""),
+    ])
+    .await;
+}
+
+/// `pg_typeof` names an enum and a domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_typeof_names_an_enum_and_a_domain() {
+    answers(OWN_TYPES, &[
+        ("SELECT pg_typeof(m), pg_typeof(ms), pg_typeof(p), pg_typeof(f), pg_typeof(p + 1), pg_typeof(m::text) FROM tt WHERE id = 1",
+            "mood|mood[]|pos|plain|integer|text"),
+        ("SELECT pg_typeof(5::pos), pg_typeof(CAST('a' AS plain)), pg_typeof('ok'::mood), pg_typeof(NULL::mood)", "pos|plain|mood|mood"),
+        ("SELECT pg_typeof(max(m)), pg_typeof(max(p)), pg_typeof(array_agg(m)), pg_typeof(array_agg(p)) FROM tt", "mood|integer|mood[]|pos[]"),
+        ("SELECT pg_typeof(coalesce(p, p)), pg_typeof(coalesce(p, NULL)), pg_typeof(coalesce(p, 1)), pg_typeof(coalesce(m, 'ok')) \
+          FROM tt WHERE id = 1", "pos|integer|integer|mood"),
+        ("SELECT pg_typeof(CASE WHEN true THEN p ELSE p END), pg_typeof(CASE WHEN true THEN p END) FROM tt WHERE id = 1", "pos|integer"),
+        ("SELECT DISTINCT pg_typeof(x) FROM (SELECT p AS x FROM tt UNION SELECT 3::pos) s", "pos"),
+        ("SELECT DISTINCT pg_typeof(x) FROM (SELECT p AS x FROM tt UNION SELECT 3) s", "integer"),
+        ("SELECT pg_typeof(m) AS z, count(*) FROM tt GROUP BY 1", "mood|2"),
+        ("SELECT id FROM tt WHERE pg_typeof(m) = 'mood'::regtype ORDER BY id", "1 / 2"),
+        ("SELECT pg_typeof(tm), pg_typeof(p), pg_typeof(id) FROM tv LIMIT 1", "mood|pos|integer"),
+    ])
+    .await;
+}
+
+/// `ALTER COLUMN … TYPE` to an enum or a domain, and away from one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_becomes_one_of_an_enum_or_a_domain() {
+    // (A table of the columnar store alone takes no such change.)
+    once_in(kinds(), OWN_TYPES, &[
+        ("DROP VIEW tv", ""),
+        ("ALTER TABLE tt ALTER COLUMN t TYPE mood", "!42804 column \"t\" cannot be cast automatically to type mood"),
+        ("ALTER TABLE tt ALTER COLUMN t TYPE mood USING t", "!42804 result of USING clause for column \"t\" cannot be cast automatically to type mood"),
+        ("ALTER TABLE tt ALTER COLUMN f TYPE mood USING f::mood", "!22P02 invalid input value for enum mood: \"x\""),
+        ("ALTER TABLE tt ALTER COLUMN t TYPE mood USING t::mood, ALTER t SET DEFAULT 'happy'", ""),
+        ("ALTER TABLE tt ALTER n SET DATA TYPE pos", ""),
+        ("INSERT INTO tt (id) VALUES (3)", ""),
+        ("SELECT id, t, pg_typeof(t), pg_typeof(n) FROM tt ORDER BY t, id", "2|sad|mood|pos / 1|ok|mood|pos / 3|happy|mood|pos"),
+        ("UPDATE tt SET t = 'zz'", "!22P02 invalid input value for enum mood: \"zz\""),
+        ("UPDATE tt SET n = -1 WHERE id = 1", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("ALTER TABLE tt ALTER t DROP DEFAULT", ""),
+        ("ALTER TABLE tt ALTER t TYPE text, ALTER n TYPE bigint", ""),
+        ("UPDATE tt SET t = 'a  b', n = -3 WHERE id = 1", ""),
+        ("SELECT t, n, pg_typeof(t), pg_typeof(n) FROM tt WHERE id = 1", "a  b|-3|text|bigint"),
+        ("ALTER TABLE tt ALTER n TYPE pos", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("ALTER TABLE tt ALTER t TYPE text USING 'c  d'", ""),
+        ("SELECT DISTINCT t, n FROM tt ORDER BY n", "c  d|-3 / c  d|4 / c  d|NULL"),
+    ])
+    .await;
+}
+
+/// `DROP TYPE` and `DROP DOMAIN` with `CASCADE` drop the columns of it, and
+/// what reads those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_type_is_dropped_with_its_columns() {
+    once_in(&storages(), OWN_TYPES, &[
+        ("DROP TYPE mood", "!2BP01 cannot drop type mood because other objects depend on it"),
+        ("DROP DOMAIN pos", "!2BP01 cannot drop type pos because other objects depend on it"),
+        ("DROP DOMAIN mood", "!42809 \"mood\" is not a domain"),
+        ("BEGIN", ""),
+        ("DROP TYPE mood CASCADE", ""),
+        ("SELECT * FROM tt ORDER BY id", "1|5|x|ok|3 / 2|6|y|sad|4"),
+        ("ROLLBACK", ""),
+        ("SELECT m FROM tv ORDER BY m", "sad / happy"),
+        ("DROP DOMAIN pos, plain CASCADE", ""),
+        ("SELECT * FROM tt ORDER BY m", "2|sad|NULL|sad|4 / 1|happy|{sad,ok}|ok|3"),
+        ("SELECT 5::pos", "!42704 type \"pos\" does not exist"),
+        ("DROP TYPE mood CASCADE", ""),
+        ("SELECT * FROM tt ORDER BY id", "1|ok|3 / 2|sad|4"),
+        ("SELECT 1 FROM tv", "!42P01 relation \"tv\" does not exist"),
+    ])
+    .await;
+}
+
+const JOINED_NAMES: &[&str] = &[
+    "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+    "CREATE DOMAIN p__q AS int CHECK (VALUE < 9)",
+    "CREATE TABLE ab (id int, a int, a__b pos, a__c p__q){u}",
+    "INSERT INTO ab VALUES (1, -7, 5, 6)",
+];
+
+/// A column whose name begins with another's and `__` is itself: a domain
+/// dropped, or a rename, took the other for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_of_a_domain_is_not_one_its_name_begins_with() {
+    once_in(kinds(), JOINED_NAMES, &[
+        ("SELECT pg_typeof(a), pg_typeof(a__b), pg_typeof(a__c) FROM ab", "integer|pos|p__q"),
+        ("ALTER TABLE ab ALTER a TYPE bigint", ""),
+        ("UPDATE ab SET a__b = -1", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("ALTER TABLE ab RENAME a__b TO a__d", ""),
+        ("SELECT pg_typeof(a), pg_typeof(a__d) FROM ab", "bigint|pos"),
+        ("ALTER TABLE ab ALTER a__d TYPE int", ""),
+        ("UPDATE ab SET a__d = -1", ""),
+        ("DROP DOMAIN pos", ""),
+        ("DROP DOMAIN p__q CASCADE", ""),
+        ("SELECT * FROM ab", "1|-7|-1"),
+    ])
+    .await;
+}
+
+/// A check added `NOT VALID` holds what is written, not what was stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_domains_check_may_be_validated_later() {
+    once_in(kinds(), OWN_TYPES, &[
+        ("ALTER DOMAIN pos ADD CONSTRAINT big CHECK (VALUE > 5)", "!23514 column \"p\" of table \"tt\" contains values that violate the new constraint"),
+        ("ALTER DOMAIN pos ADD CONSTRAINT big CHECK (VALUE > 5) NOT VALID", ""),
+        ("SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN ('big', 'pos_check') ORDER BY 1",
+            "big|f|CHECK ((VALUE > 5)) NOT VALID / pos_check|t|CHECK ((VALUE > 0))"),
+        ("SELECT 3::pos", "!23514 value for domain pos violates check constraint \"big\""),
+        ("INSERT INTO tt (id, p) VALUES (9, 3)", "!23514 value for domain pos violates check constraint \"big\""),
+        ("UPDATE tt SET t = 'changed' WHERE id = 1", ""),
+        ("ALTER DOMAIN pos VALIDATE CONSTRAINT big", "!23514 column \"p\" of table \"tt\" contains values that violate the new constraint"),
+        ("UPDATE tt SET p = 8 WHERE id = 1", ""),
+        ("ALTER DOMAIN pos VALIDATE CONSTRAINT big", ""),
+        ("SELECT convalidated FROM pg_constraint WHERE conname = 'big'", "t"),
+        ("SELECT id, p, t FROM tt ORDER BY id", "1|8|changed / 2|6|sad"),
+    ])
+    .await;
+}
+
+/// A value that is another each time is read once by a cast to a domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volatile_value_is_cast_to_a_domain_once() {
+    answers(OWN_TYPES, &[
+        ("SELECT (random() * 0 + 4)::pos", "4"),
+        ("SELECT (random() * 0 - 4)::pos", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("SELECT count(*) FROM (SELECT CAST(1 + floor(random() * 3) AS pos) AS x FROM generate_series(1, 200)) s WHERE x BETWEEN 1 AND 3", "200"),
+        ("SELECT id, (random() * 0 + id)::pos FROM tt ORDER BY id", "1|1 / 2|2"),
+        ("SELECT pg_typeof((random() + 4)::pos)", "pos"),
+    ])
+    .await;
+}

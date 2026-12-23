@@ -39,6 +39,7 @@ pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     let mut scope = Scope { values: Vec::new(), types: Vec::new() };
     for (name, ty, init) in &block.declarations {
         let name = name.to_ascii_lowercase();
+        let ty = &crate::core::rql::type_modifier::without_bit_length(ty).to_string();
         let value = match init {
             Some(e) => format!("CAST(({}) AS {ty})", substitute(e, &scope.values)),
             None => format!("CAST(NULL AS {ty})"),

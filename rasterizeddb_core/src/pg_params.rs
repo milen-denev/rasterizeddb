@@ -1513,10 +1513,12 @@ pub(crate) fn text_param_literal(oid: i32, text: &str) -> String {
 /// [`text_param_literal`], appended to `out`.
 fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
     match oid {
-        OID_BOOL => {
-            let t = matches!(text, "t" | "true" | "TRUE" | "1" | "y" | "yes" | "on");
-            out.push_str(if t { "1" } else { "0" });
-        }
+        OID_BOOL => match crate::core::value_codec::parse_bool(text) {
+            Some(value) => out.push_str(if value { "1" } else { "0" }),
+            // No boolean: its reader refuses it. It was false, silently, and
+            // so was `True`.
+            None => push_quoted_literal(out, text),
+        },
         // A float parameter is a float, as PostgreSQL types it: `'1.5'::float8`
         // (`::real` for a float4). Inlined as a bare number it was read as
         // the column's own type, so `t = $1` with $1 a float8 compared text

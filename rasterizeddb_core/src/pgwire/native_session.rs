@@ -1194,6 +1194,8 @@ impl NativeSession {
                 || crate::core::rql::functions::parse_routine_statement(stmt).is_some()
                 || crate::core::rql::triggers::parse_trigger_statement(stmt).is_some()
                 || crate::core::rql::merge::parse_merge(stmt).is_some()
+                || crate::core::rql::user_types::parse_type_statement(stmt).is_some()
+                || crate::core::rql::domains::parse_domain_statement(stmt).is_some()
                 || crate::core::rql::privileges::parse_privilege_statement(stmt).is_some()
                 // `COMMENT ON TABLE | COLUMN …`: stored by pgwire's path
                 // (`rql::comments`); the engine has no statement of that name.
@@ -1240,10 +1242,14 @@ impl NativeSession {
         let upper_head = stmt[..head_end].to_ascii_uppercase();
         // A table's row-level security policies are dropped with it and
         // follow its columns' names (`policies::rename_column`), and so do
-        // the views that read it and its partial and expression indexes.
+        // the views that read it and its partial and expression indexes. A
+        // column's change to or from an enum or a domain is several actions
+        // (`rql::type_changes`).
         if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
             && (database.has_table(crate::core::rql::policies::POLICY_TABLE)
                 || database.has_table(crate::core::rql::views::VIEW_TABLE)
+                || database.has_table(crate::core::rql::user_types::TYPE_TABLE)
+                || database.has_table(crate::core::rql::domains::DOMAIN_TABLE)
                 || database.has_table(crate::core::rql::declared_indexes::DECL_TABLE))
         {
             return true;
@@ -1580,7 +1586,7 @@ impl NativeSession {
             Ok(Some((fields, _))) if !fields.is_empty() => {
                 let mut answer = vec![SIMPLE_ANSWER];
                 // Into the answer's own bytes: a `Vec<u8>` takes every write whole.
-                if let Err(e) = describing(&self.database, query, send_row_description(&mut answer, &fields, &[])).await {
+                if let Err(e) = describing(&self.database, query, state.current_tx(), send_row_description(&mut answer, &fields, &[])).await {
                     return simple_error("XX000", &e.to_string(), status);
                 }
                 answer.push(b'Z');

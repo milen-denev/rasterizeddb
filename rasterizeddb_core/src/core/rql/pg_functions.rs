@@ -907,11 +907,8 @@ fn bool_argument(v: &Value) -> Result<bool, String> {
         Value::Data { bytes, db_type: DbType::BOOL } => Ok(bytes.first() == Some(&1)),
         other => {
             let text = text_of(other);
-            match text.trim().to_ascii_lowercase().as_str() {
-                "t" | "true" | "y" | "yes" | "on" | "1" => Ok(true),
-                "f" | "false" | "n" | "no" | "off" | "0" => Ok(false),
-                _ => Err(format!("invalid input syntax for type boolean: \"{text}\"")),
-            }
+            crate::core::value_codec::parse_bool(&text)
+                .ok_or_else(|| format!("invalid input syntax for type boolean: \"{text}\""))
         }
     }
 }
@@ -2041,6 +2038,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 let value = text_of(&args[0]);
                 if !text_of(&pair[1]).split('\n').any(|label| label == value) {
                     return Err(format!("invalid input value for enum {domain}: \"{value}\""));
+                }
+                continue;
+            }
+            if matches!(&pair[0], Value::Data { bytes, .. } if bytes.starts_with(crate::core::rql::domains::ONCE.as_bytes())) {
+                if let Some(broken) = crate::core::rql::domains::broken_by(&text_of(&pair[0]), &text_of(&pair[1]), &args[0])? {
+                    return Err(format!("value for domain {domain} violates check constraint \"{broken}\""));
                 }
                 continue;
             }

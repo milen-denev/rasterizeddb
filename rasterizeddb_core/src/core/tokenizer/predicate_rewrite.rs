@@ -4915,6 +4915,10 @@ fn evaluated_cast_after(after: &str) -> bool {
                 // and read the literal as one, answering the wrong rows.
                 | DbType::TIME
                 | DbType::TIMETZ
+                // `v::bit(2) = '10'` cuts or fills, which only the evaluator
+                // does; a length after the name was refused here.
+                | DbType::BIT
+                | DbType::VARBIT
         )
     )
 }
@@ -5566,7 +5570,7 @@ fn number_as_text(text: &str) -> bool {
 
 /// Whether `text` is a quoted literal under a cast that may change its value
 /// for a length or a precision: `'xyz'::varchar(1)`, `'10'::numeric(12,3)`,
-/// `'xyz'::char` (which is `char(1)`).
+/// `'xyz'::char` (which is `char(1)`), `'10'::bit` (which is `bit(1)`).
 pub(crate) fn literal_with_modifier(text: &str) -> bool {
     let text = text.trim();
     if !text.starts_with('\'') {
@@ -5583,7 +5587,7 @@ pub(crate) fn literal_with_modifier(text: &str) -> bool {
     let word = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
     let is = |names: &[&str]| names.iter().any(|n| word.eq_ignore_ascii_case(n));
     if word.len() == name.len() {
-        return is(&["char", "character"]);
+        return is(&["char", "character", "bit"]);
     }
     name.contains('(')
         // With a cast of the result after it too (`'1010'::bit(4)::int`).

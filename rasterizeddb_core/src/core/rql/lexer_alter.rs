@@ -189,6 +189,34 @@ fn token_at(s: &str, from: usize) -> Option<(&str, usize)> {
     Some((&s[start..end], end))
 }
 
+/// The words of `text` between its white space, a quoted run whole: cut at
+/// the spaces in it and joined again, `USING 'a  b'` gave every row `a b`.
+fn words_of(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut from = None;
+    let mut i = 0;
+    while let Some(c) = text.get(i..).and_then(|rest| rest.chars().next()) {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            from.get_or_insert(i);
+            i = end.max(i + 1);
+            continue;
+        }
+        if c.is_whitespace() {
+            if let Some(from) = from.take() {
+                out.push(&text[from..i]);
+            }
+        } else {
+            from.get_or_insert(i);
+        }
+        i += c.len_utf8();
+    }
+    if let Some(from) = from {
+        out.push(&text[from..]);
+    }
+    out
+}
+
 /// Parses an `ALTER TABLE` into one `AlterTable` per action.
 ///
 /// PostgreSQL allows a comma-separated action list in a single statement, and
@@ -514,7 +542,7 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
         return Err("not an ALTER TABLE statement".to_string());
     }
 
-    let mut tokens = sql[..].split_whitespace().skip(2).peekable();
+    let mut tokens = words_of(sql).into_iter().skip(2).peekable();
 
     // `ALTER TABLE [IF EXISTS] [ONLY] name`
     let mut table_token = tokens.next().ok_or("ALTER TABLE names no relation")?;
@@ -571,7 +599,7 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
     } else {
         crate::core::rql::column_default::split_clause(&remainder)
     };
-    let rest: Vec<&str> = remainder.split_whitespace().collect();
+    let rest: Vec<&str> = words_of(&remainder);
     if rest.is_empty() {
         return Err("ALTER TABLE has no action".to_string());
     }
@@ -1951,6 +1979,24 @@ mod tests {
         let actions =
             parse_alter_table_actions("ALTER TABLE t ADD COLUMN c TEXT DEFAULT 'a, b'").unwrap();
         assert_eq!(actions.len(), 1);
+    }
+
+    /// Breaks when the words of a literal are cut at the spaces in it.
+    #[test]
+    fn the_spaces_of_a_literal_are_kept() {
+        let actions = parse_alter_table_actions(
+            "ALTER TABLE t  ALTER s\n TYPE text USING replace(s, 'a  b',  'it''s\n\tc'), ALTER s SET DEFAULT 'x   y'",
+        )
+        .unwrap();
+        assert!(
+            matches!(&actions[0].action, AlterAction::AlterColumn { name, detail }
+                if name == "s" && detail == "TYPE text USING replace(s, 'a  b', 'it''s\n\tc')"),
+            "{actions:?}"
+        );
+        assert!(
+            matches!(&actions[1].action, AlterAction::SetDefault { expression: Some(e), .. } if e == "'x   y'"),
+            "{actions:?}"
+        );
     }
 
     #[test]

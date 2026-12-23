@@ -209,6 +209,10 @@ mod set_branch_tests;
 mod shape_repair_tests;
 #[cfg(test)]
 mod condition_round_tests;
+#[cfg(test)]
+mod type_round_tests;
+#[cfg(test)]
+mod wire_type_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -1920,20 +1924,38 @@ tokio::task_local! {
     /// "no table, no column", and `varchar(20)` was `text` with no length,
     /// so a driver could not say which table a column came from, whether it
     /// was a key or nullable, or how long it could be.
-    static DESCRIBED: (Arc<Database>, StdArc<str>);
+    static DESCRIBED: DescribedStatement;
+}
+
+/// See [`DESCRIBED`].
+struct DescribedStatement {
+    database: Arc<Database>,
+    sql: StdArc<str>,
+    /// The transaction the views it reads are looked up in.
+    tx: Option<TxId>,
+    /// The types the `RowDescription` it sent named past the engine's own
+    /// (`wire_types`), which the rows after it are written as.
+    sent: std::sync::Mutex<Option<Option<crate::core::rql::wire_types::Told>>>,
 }
 
 /// Runs `fut` with `sql` as the statement [`send_row_description`] reads
-/// column origins from, when it is a SELECT or a write with `RETURNING`.
-async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str, fut: F) -> F::Output {
+/// column origins from, when it is a query or a write with `RETURNING`.
+async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str, tx: Option<TxId>, fut: F) -> F::Output {
+    use crate::core::sql_scan::starts_with_keyword;
     let word = sql.trim_start().get(..6);
+    let query = || {
+        let head = crate::core::sql_scan::after_leading_comments(sql).trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+        ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|word| starts_with_keyword(head, word))
+    };
     let write = word.is_some_and(|w| {
         w.eq_ignore_ascii_case("INSERT") || w.eq_ignore_ascii_case("UPDATE") || w.eq_ignore_ascii_case("DELETE")
     });
     if word.is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
         || (write && crate::core::rql::join::find_keyword(sql, "RETURNING", 0).is_some())
+        || (!write && query())
     {
-        DESCRIBED.scope((database.clone(), StdArc::from(sql)), fut).await
+        let statement = DescribedStatement { database: database.clone(), sql: StdArc::from(sql), tx, sent: Default::default() };
+        DESCRIBED.scope(statement, fut).await
     } else {
         fut.await
     }
@@ -4965,6 +4987,10 @@ struct PreparedLearned {
     /// fraction in it is compared item by item at the wider type, which the
     /// text path decides from the values.
     listed: Vec<bool>,
+    /// Each value compared with an enum column, and the literals of its
+    /// labels: any other is the text path's to refuse. Empty for a statement
+    /// that compares none.
+    labels: Vec<(usize, Vec<String>)>,
     /// A run with exactly these literals made exactly this parse again: the
     /// same statement text, so its parse is the same function of the same
     /// schema, as a statement with no values at all is cached on. A
@@ -5089,6 +5115,9 @@ struct ToldShape {
     /// Interned (`statement_intern`): every session described with the same
     /// columns holds the same allocation.
     fields: statement_intern::Fields,
+    /// The types it was told past the engine's own (`wire_types`): the rows
+    /// go out as these.
+    wire: Option<crate::core::rql::wire_types::Told>,
 }
 
 /// One `Describe` answer, and everything it was computed from.
@@ -5846,6 +5875,13 @@ where
     // Try to produce RowDescription for SELECT; otherwise NoData.
     let unknown = description.is_none();
     if let Some((fields, true)) = description {
+        // A temporary table is read under its real name.
+        let named = temp_tables::rewrite(&state.temp_tables, &sql);
+        let read = named.as_deref().unwrap_or(&sql);
+        let wire = match may_have_wire_types(database, read, &fields, None) {
+            true => Box::pin(crate::core::rql::wire_types::told(database, read, state.current_tx(), &fields)).await,
+            false => None,
+        };
         if let Some(info) = state.statements.get_mut(&stmt_name) {
             // Remembered so a later `Execute` can tell whether the shape the
             // client cached is still the shape the table has.
@@ -5853,11 +5889,12 @@ where
                 epoch,
                 kind,
                 fields: fields.clone(),
+                wire,
             });
             info.shape_refused = false;
             info.undescribed = false;
         }
-        describing(database, &sql, send_row_description(stream, &fields, &result_formats)).await?;
+        describing(database, read, state.current_tx(), send_row_description(stream, &fields, &result_formats)).await?;
         return Ok(());
     }
 
@@ -7958,6 +7995,9 @@ async fn describe_query_text(
     }
     // Enum types in their stored form, as the statement runs (`user_types`).
     if let Ok(Some(text)) = crate::core::rql::user_types::rewrite(database, &shorthands, None).await {
+        shorthands = text;
+    }
+    if let Some(text) = crate::core::rql::char_blanks::rewrite_in(database, &shorthands, &|_| None) {
         shorthands = text;
     }
     if crate::core::sql_scan::contains_ignore_ascii_case(&shorthands, b"_description") {
@@ -11436,6 +11476,9 @@ fn express_plan<'p>(
     if literals.iter().zip(&l.classes).any(|(lit, class)| lit.is_empty() || pr::literal_class(lit) != Some(*class)) {
         return Why::Values.left();
     }
+    if crate::core::rql::user_types::breaks_a_label(&l.labels, literals) {
+        return Why::Values.left();
+    }
     let LearnedIndex::Ready(index) = &l.index else {
         return Why::NoIndex.left();
     };
@@ -11488,6 +11531,12 @@ fn watch_step(
             }) =>
         {
             // A tied value with another literal: its place is not known.
+            WatchStep::Text
+        }
+        PreparedSelect::Ready(l)
+            if literals.as_ref().is_some_and(|lits| crate::core::rql::user_types::breaks_a_label(&l.labels, lits)) =>
+        {
+            // No label of the enum it is compared with: refused as text.
             WatchStep::Text
         }
         PreparedSelect::Ready(l) => match (literals, classes) {
@@ -11674,10 +11723,15 @@ where
         let write = match state.statements.get_mut(*name) {
             Some(info) => {
                 let sql = info.sql.clone();
-                match info.write.step(&sql, generation, values) {
+                let write = match info.write.step(&sql, generation, values) {
                     learned_write::Step::Run(template) => Write::Run(template.kind(), template.render(values)),
                     learned_write::Step::Watch => Write::Watch,
                     learned_write::Step::Text => Write::Text,
+                };
+                match write {
+                    // The text path refuses it by its value.
+                    Write::Run(..) if info.write.breaks_a_label(database, &sql, generation, values) => Write::Text,
+                    write => write,
                 }
             }
             None => Write::Text,
@@ -11951,6 +12005,11 @@ fn learn_into(
                 pinned: Vec::new(),
                 tied: if tied.iter().any(|t| *t) { tied } else { Vec::new() },
                 listed: pr::listed_params(sql),
+                labels: columns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, c)| crate::core::rql::user_types::label_literals(table.schema(), c).map(|l| (at, l)))
+                    .collect(),
                 exact: false,
                 route: None,
                 index: LearnedIndex::None,
@@ -12804,6 +12863,14 @@ pub(crate) fn rewrite_statement_text<'a>(
         Ok(None) => {}
         Err(reason) => return Err((sqlstate_for(&reason), reason)),
     }
+    // `'yes' = true` as `TRUE = true` (`rql::boolean_constants`). The text
+    // may be a parameter's value. MySQL and SQL Server read a number there.
+    if !crate::core::statement_clock::front_end()
+        && let Some(text) = crate::core::rql::boolean_constants::rewrite(&stmt)?
+    {
+        crate::core::rql::prepared::note_rewritten();
+        stmt = Cow::Owned(text);
+    }
     // `search_text` (`core::search`): the type in a table's DDL, and
     // `search(...)` with its score, highlight and snippet in a query, before
     // anything below reads the statement.
@@ -13294,6 +13361,9 @@ where
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
     let who = (state.principal.name.clone(), state.principal.superuser);
+    // A temporary table is described under its real name.
+    let described = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, stmt) };
+    let tx = state.current_tx();
     let ran = crate::core::ledger_hooks::with_session(
         who.0,
         who.1,
@@ -13301,7 +13371,8 @@ where
             scope,
             describing(
                 database,
-                stmt,
+                described.as_deref().unwrap_or(stmt),
+                tx,
                 Box::pin(execute_single_statement_unscoped(database, state, stream, stmt, result_formats, omit_description)),
             ),
         ),
@@ -13818,6 +13889,20 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
     let stmt = with_session.as_deref().unwrap_or(stmt);
+    // A column given an enum type or a domain, or another type than one, as
+    // the actions that do it (`type_changes`).
+    let temporary: Vec<(String, String)> = match !resolved && crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER") {
+        true => state.temp_tables.iter().map(|t| (t.name.clone(), t.real.clone())).collect(),
+        false => Vec::new(),
+    };
+    match crate::core::rql::type_changes::rewrite(database, stmt, state.current_tx(), &temporary).await {
+        Ok(None) => {}
+        Ok(Some(text)) => {
+            state.names_resolved = resolved;
+            return Box::pin(type_statements::run_type_change(database, state, stream, &text, result_formats, omit_description)).await;
+        }
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    }
     // Enum types (`user_types`): a column, a cast and an `ORDER BY` of one
     // in their stored form, read in this statement's transaction so a type
     // the block created is seen.
@@ -13829,6 +13914,18 @@ where
         }
     };
     let stmt = with_types.as_deref().unwrap_or(stmt);
+    // The blanks of a `character(n)` in a column of no length, in the rows a
+    // client is sent (`rql::char_blanks`).
+    let with_blanks = match new_text {
+        true => None,
+        false => crate::core::rql::char_blanks::rewrite_in(database, stmt, &|name| {
+            state.temp_tables.iter().find(|t| !resolved && t.name == name).map(|t| t.real.clone())
+        }),
+    };
+    if with_blanks.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = with_blanks.as_deref().unwrap_or(stmt);
     // `obj_description` / `col_description` from the stored comments.
     let with_comments = if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"_description") {
         let comments = crate::core::rql::comments::load(database, state.current_tx()).await;
@@ -22024,6 +22121,7 @@ where
 
     // Each row is encoded straight into one reused frame — cells written in
     // place, lengths patched in after — and handed over as a single write.
+    let told = told_in_binary(result_formats);
     let mut frame: Vec<u8> = Vec::with_capacity(256);
     for row in rows {
         // Counted here as `send_data_row` counts the rows it sends.
@@ -22035,6 +22133,7 @@ where
         let count: i16 = row.columns.len().try_into().unwrap_or(i16::MAX);
         frame.extend_from_slice(&count.to_be_bytes());
         for (i, col) in row.columns.iter().enumerate() {
+            let at = frame.len();
             encode_result_cell(
                 &mut frame,
                 i,
@@ -22044,6 +22143,9 @@ where
                 scales,
                 result_formats,
             )?;
+            if let Some(told) = &told {
+                write_as_told(&mut frame, at, i, told, result_formats)?;
+            }
         }
         wire_out::finish_message(&mut frame, start)?;
         stream.write_all(&frame).await?;
@@ -22124,7 +22226,9 @@ fn encode_result_cell(
     // every other type's absent is a NULL or a width that holds no value.
     if !present && *db_type == DbType::JSONB && !data.is_empty() {
         let column = col_meta.get(i).map(|(name, _)| name.as_str()).unwrap_or("?");
-        return Err(io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(column.to_string())));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(format!(
+            "a stored jsonb value of column \"{column}\" could not be decoded: the value is damaged"
+        ))));
     }
     let len: i32 = if present {
         (frame.len() - len_at - 4).try_into().unwrap_or(i32::MAX)
@@ -22133,6 +22237,64 @@ fn encode_result_cell(
     };
     frame[len_at..len_at + 4].copy_from_slice(&len.to_be_bytes());
     Ok(())
+}
+
+/// The format, text (0) or binary (1), of the result column `i`.
+fn format_of(result_formats: &[i16], i: usize) -> i16 {
+    match result_formats {
+        [] => 0,
+        [all] => *all,
+        each => each.get(i).copied().unwrap_or(0),
+    }
+}
+
+/// The types the client was told for the rows about to be sent, where some
+/// column goes out in a binary form that is not the engine's own: an `oid` is
+/// four bytes and a `bigint` eight. As text they are the same.
+///
+/// By the `RowDescription` sent with the rows, or else by the `Describe` that
+/// this `Execute` follows.
+fn told_in_binary(result_formats: &[i16]) -> Option<crate::core::rql::wire_types::Told> {
+    if !result_formats.contains(&1) {
+        return None;
+    }
+    let sent = DESCRIBED.try_with(|d| d.sent.lock().ok().and_then(|sent| sent.clone())).ok().flatten();
+    let told = match sent {
+        Some(told) => told,
+        None => SHAPE_CHECK.try_with(|check| check.told.wire.clone()).ok().flatten(),
+    }?;
+    told.iter().flatten().any(|(oid, _)| crate::core::rql::wire_types::differs_in_binary(*oid)).then_some(told)
+}
+
+/// Makes the cell of the column `i`, written at `at` of `frame`, one of the
+/// type the client was told.
+fn write_as_told(
+    frame: &mut Vec<u8>,
+    at: usize,
+    i: usize,
+    told: &crate::core::rql::wire_types::Told,
+    result_formats: &[i16],
+) -> io::Result<()> {
+    let Some((oid, _)) = told.get(i).copied().flatten().filter(|_| format_of(result_formats, i) == 1) else {
+        return Ok(());
+    };
+    if crate::core::rql::wire_types::write_as(oid, frame, at) {
+        return Ok(());
+    }
+    let message = format!("a value of column {} is out of range for type oid", i + 1);
+    Err(io::Error::new(io::ErrorKind::InvalidData, CellDecodeError(message)))
+}
+
+/// Whether `sql` may give its columns `fields` types past the engine's own
+/// (`wire_types`). Never on a session of another protocol, whose front end
+/// maps the engine's types to its own.
+fn may_have_wire_types<N>(
+    database: &Database,
+    sql: &str,
+    fields: &[(N, DbType)],
+    origins: Option<&[Option<crate::core::rql::catalog_model::ColumnOrigin>]>,
+) -> bool {
+    crate::core::rql::wire_types::may_say_more(database, sql, fields, origins) && PROXIED_SESSION.try_with(|_| ()).is_err()
 }
 
 /// A stored value of a result column that could not be decoded for the wire
@@ -22144,7 +22306,7 @@ pub(crate) struct CellDecodeError(String);
 
 impl std::fmt::Display for CellDecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "a stored jsonb value of column \"{}\" could not be decoded: the value is damaged", self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -22285,9 +22447,11 @@ where
         return kept;
     }
     let invalid = |e: io::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
+    let told = told_in_binary(result_formats);
     // Planned from the first row; every row is still checked against it.
     let fixed_shape = crate::core::row::row::serialized_rows(rows_bytes)
         .next()
+        .filter(|_| told.is_none())
         .and_then(|first| first.ok())
         .and_then(|first| fixed_rows::FixedRowShape::plan(first, col_meta, result_formats));
 
@@ -22330,6 +22494,7 @@ where
             .enumerate()
         {
             let cell = cell.map_err(invalid)?;
+            let at = frame.len();
             encode_result_cell(
                 &mut frame,
                 i,
@@ -22339,6 +22504,9 @@ where
                 scales,
                 result_formats,
             )?;
+            if let Some(told) = &told {
+                write_as_told(&mut frame, at, i, told, result_formats)?;
+            }
             columns += 1;
         }
         let count: i16 = columns.try_into().unwrap_or(i16::MAX);
@@ -23948,20 +24116,6 @@ where
     send_message(stream, b'N', &payload).await
 }
 
-/// PostgreSQL's type of the column `name` of a driver's type lookup, where
-/// the driver takes no other. asyncpg asks `pg_type` for each type it does
-/// not know (`kind` beside `elemtype`) and has its own reading of `"char"`
-/// and `oid[]` alone: an `attrtypoids` said to be `int8[]` made it look up
-/// `int8[]` with the same question, without end, and a `kind` of `text` is
-/// never the byte it compares with, so no enum, domain or range was known.
-fn type_lookup_oid(is_lookup: bool, name: &str) -> Option<i32> {
-    match name {
-        "kind" if is_lookup => Some(18),
-        "attrtypoids" if is_lookup => Some(1028),
-        _ => None,
-    }
-}
-
 async fn send_row_description<S, N>(
     stream: &mut S,
     fields: &[(N, DbType)],
@@ -23993,7 +24147,7 @@ where
     // items are columns of its tables (`DESCRIBED`). Taken only where they
     // line up with the fields described.
     let origins = DESCRIBED
-        .try_with(|(database, sql)| {
+        .try_with(|DescribedStatement { database, sql, .. }| {
             let flat = crate::core::sql_scan::flatten_whitespace(sql);
             let reads = |word: &str| flat.trim_start().get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
             if reads("SELECT") || (reads("WITH") && crate::core::rql::statement_snapshot::is_read_only(&flat)) {
@@ -24013,8 +24167,23 @@ where
         .flatten()
         .filter(|o| o.len() == fields.len());
 
-    let named = |wanted: &str| fields.iter().any(|(name, _)| name.as_ref() == wanted);
-    let is_lookup = named("kind") && named("elemtype");
+    // The types of the other columns that the engine's own do not say.
+    let statement = DESCRIBED
+        .try_with(|d| {
+            may_have_wire_types(&d.database, &d.sql, fields, origins.as_deref())
+                .then(|| (d.database.clone(), d.sql.clone(), d.tx))
+        })
+        .ok()
+        .flatten();
+    let told = match &statement {
+        Some((database, sql, tx)) => Box::pin(crate::core::rql::wire_types::told(database, sql, *tx, fields)).await,
+        None => None,
+    };
+    let _ = DESCRIBED.try_with(|d| {
+        if let Ok(mut sent) = d.sent.lock() {
+            *sent = Some(told.clone());
+        }
+    });
 
     for (i, (name, db_type)) in fields.iter().enumerate() {
         // field name, a quoted name's spaces as the client wrote them
@@ -24034,7 +24203,8 @@ where
             Some(o) if oid == 25 && matches!(o.type_oid, 1043) => (o.type_oid, o.typmod),
             _ => (oid as i32, db_type.pg_typmod()),
         };
-        let type_oid = type_lookup_oid(is_lookup, name).unwrap_or(type_oid);
+        let told = told.as_ref().and_then(|t| t[i]).filter(|_| origin.is_none());
+        let (type_oid, typmod) = told.unwrap_or((type_oid, typmod));
         // An unsigned byte keeps its mark whatever the catalogue's column
         // says (`db_type::U8_TYPMOD`): a SQL Server client reads a tinyint.
         let typmod = if *db_type == DbType::U8 { crate::core::db_type::U8_TYPMOD } else { typmod };
@@ -24049,7 +24219,7 @@ where
         payload.extend_from_slice(&type_oid.to_be_bytes());
 
         // type_size
-        let size = db_type.pg_type_size();
+        let size = told.map_or(db_type.pg_type_size(), |(oid, _)| crate::core::rql::wire_types::size(oid, db_type));
         payload.extend_from_slice(&(size as i16).to_be_bytes());
 
         // type_modifier: a declared length, precision and scale or

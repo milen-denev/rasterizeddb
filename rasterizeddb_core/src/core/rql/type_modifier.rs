@@ -1018,6 +1018,20 @@ pub fn parse_bit_typmod(declared: &str) -> Option<Result<TextTypmod, String>> {
     })
 }
 
+/// The type `ty` as a cast that keeps every bit names it. PostgreSQL takes no
+/// length for a function's argument, result or variable from its type, and
+/// a cast to a bare `bit` is one to `bit(1)`.
+pub fn without_bit_length(ty: &str) -> &str {
+    let name = ty.trim();
+    if name.eq_ignore_ascii_case("bit") {
+        "\"bit\""
+    } else if name.eq_ignore_ascii_case("bit[]") {
+        "\"bit\"[]"
+    } else {
+        ty
+    }
+}
+
 /// `text` blank-padded to `n` characters (PostgreSQL counts characters, not
 /// bytes).
 pub fn pad_to(text: &str, n: u32) -> std::borrow::Cow<'_, str> {

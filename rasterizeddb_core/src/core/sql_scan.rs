@@ -157,13 +157,15 @@ pub fn string_literal_end(bytes: &[u8], start: usize, escapes: bool) -> usize {
 /// - `pg_table_is_visible(…)`, `pg_type_is_visible(…)` and their like
 ///   ([`VISIBLE`]) as TRUE: everything here is in `public`, which is on every
 ///   search path;
-/// - `::"char"` as `::text` and `::oid` as `::bigint`, the types those
-///   columns have here.
+/// - `::"char"` as `::text`, `::oid` as `::bigint` and `::name` as
+///   `::varchar(63)`, the types those columns have here, the longest name one
+///   holds; `CAST(x AS oid)` the same.
 ///
 /// Borrowed when the text holds none of them.
 fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
     let has = |needle: &[u8]| contains_ignore_ascii_case(sql, needle);
-    if !(has(b"pg_catalog.") || has(b"operator(") || has(b"collate") || has(b"_is_visible") || has(b"\"char\"") || has(b"::oid"))
+    if !(has(b"pg_catalog.") || has(b"operator(") || has(b"collate") || has(b"_is_visible") || has(b"\"char\"") || has(b"::oid")
+        || has(b"::name") || (has(b"cast") && (has(b" as oid") || has(b" as name"))))
     {
         return Cow::Borrowed(sql);
     }
@@ -175,14 +177,28 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
     // Whether the name at `i` starts a word: after a non-identifier byte, or
     // where a dropped qualifier ended.
     let mut word_start = true;
+    // Whether each bracket open here is a `CAST(`'s, the innermost last.
+    let mut brackets: Vec<bool> = Vec::new();
     while i < bytes.len() {
+        let boundary = word_start || (i > 0 && !ident(bytes[i - 1]) && bytes[i - 1] != b'.');
+        // The type that ends a `CAST(x AS type)`.
+        if boundary
+            && brackets.last() == Some(&true)
+            && let Some(ty) = catalogue_type(sql, i)
+            && bytes[i + ty.name.len()..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b')')
+            && after_as(&out)
+        {
+            out.push_str(ty.here);
+            i += ty.name.len();
+            word_start = false;
+            continue;
+        }
         if let Some(end) = skip_quoted(bytes, i) {
             out.push_str(&sql[i..end]);
             i = end.max(i + 1);
             word_start = false;
             continue;
         }
-        let boundary = word_start || (i > 0 && !ident(bytes[i - 1]) && bytes[i - 1] != b'.');
         if boundary && at(i, "pg_catalog.") && bytes.get(i + 11).is_some_and(|&b| ident(b) || b == b'"') {
             i += 11;
             word_start = true;
@@ -240,21 +256,30 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
             let rest = &sql[i + 2..];
             let mut ty_at = i + 2 + rest.len() - rest.trim_start().len();
             // `::pg_catalog.oid`, as psql's `\gdesc` writes it.
-            if at(ty_at, "pg_catalog.") && (at(ty_at + 11, "\"char\"") || (at(ty_at + 11, "oid") && !bytes.get(ty_at + 14).is_some_and(|&b| ident(b)))) {
+            if at(ty_at, "pg_catalog.") && catalogue_type(sql, ty_at + 11).is_some() {
                 ty_at += 11;
             }
-            if at(ty_at, "\"char\"") {
-                out.push_str("::text");
-                i = ty_at + 6;
+            if let Some(ty) = catalogue_type(sql, ty_at) {
+                out.push_str("::");
+                out.push_str(ty.here);
+                i = ty_at + ty.name.len();
                 word_start = false;
                 continue;
             }
-            if at(ty_at, "oid") && !bytes.get(ty_at + 3).is_some_and(|&b| ident(b)) {
-                out.push_str("::bigint");
-                i = ty_at + 3;
-                word_start = false;
-                continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                let word = out.trim_end();
+                let start = word.len().wrapping_sub(4);
+                brackets.push(
+                    word.as_bytes().get(start..).is_some_and(|w| w.eq_ignore_ascii_case(b"cast"))
+                        && !word.as_bytes()[..start].last().copied().is_some_and(is_identifier_byte),
+                );
             }
+            b')' => {
+                brackets.pop();
+            }
+            _ => {}
         }
         let ch = sql[i..].chars().next().expect("in bounds");
         word_start = !(ident(bytes[i]) || bytes[i] == b'.');
@@ -262,6 +287,38 @@ fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
         i += ch.len_utf8();
     }
     Cow::Owned(out)
+}
+
+/// A type of the catalogues' columns, and the one that stands for it here.
+#[derive(Clone, Copy)]
+struct CatalogueType {
+    name: &'static str,
+    here: &'static str,
+}
+
+/// The one of them named at `at`.
+fn catalogue_type(sql: &str, at: usize) -> Option<CatalogueType> {
+    const TYPES: [CatalogueType; 3] = [
+        CatalogueType { name: "\"char\"", here: "text" },
+        CatalogueType { name: "oid", here: "bigint" },
+        CatalogueType { name: "name", here: "varchar(63)" },
+    ];
+    let rest = sql.as_bytes().get(at..)?;
+    let goes_on = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    TYPES.into_iter().find(|ty| {
+        let n = ty.name.len();
+        rest.get(..n).is_some_and(|w| w.eq_ignore_ascii_case(ty.name.as_bytes()))
+            && (ty.name.starts_with('"') || !rest.get(n).copied().is_some_and(goes_on))
+    })
+}
+
+/// Whether `out`, the text before a name, ends in `AS` and a space.
+fn after_as(out: &str) -> bool {
+    let words = out.trim_end();
+    let before = words.len().wrapping_sub(2);
+    words.len() < out.len()
+        && words.as_bytes().get(before..).is_some_and(|w| w.eq_ignore_ascii_case(b"as"))
+        && !words.as_bytes()[..before].last().copied().is_some_and(is_identifier_byte)
 }
 
 /// The first pass over every statement's text: [`catalog_qualifiers`], then
@@ -8278,6 +8335,15 @@ mod tests {
         );
         assert_eq!(catalog_syntax("SELECT x COLLATE \"C\", y COLLATE \"de_DE\""), "SELECT x , y COLLATE \"de_DE\"");
         assert_eq!(catalog_syntax("SELECT 'r'::\"char\", c.oid::oid, t.oidx"), "SELECT 'r'::text, c.oid::bigint, t.oidx");
+        assert_eq!(catalog_syntax("SELECT 'a'::name, b::pg_catalog.name, c::names"), "SELECT 'a'::varchar(63), b::varchar(63), c::names");
+        assert_eq!(
+            catalog_syntax("SELECT CAST(CAST(a AS oid) AS pg_catalog.name ), cast (b AS \"char\"), CAST((c) AS\noid)"),
+            "SELECT CAST(CAST(a AS bigint) AS varchar(63) ), cast (b AS text), CAST((c) AS\nbigint)"
+        );
+        // A name is no type.
+        for sql in ["SELECT CAST(a AS text) AS name, (SELECT b AS oid)", "SELECT CAST((SELECT a AS name) AS int)", "SELECT broadcast(a AS name)"] {
+            assert_eq!(catalog_syntax(sql), sql);
+        }
         // Inside a string or a quoted identifier: untouched.
         assert_eq!(catalog_syntax("SELECT 'pg_catalog.x', \"pg_catalog.y\""), "SELECT 'pg_catalog.x', \"pg_catalog.y\"");
         // A column named like the qualifier's tail is not a qualifier.

@@ -214,6 +214,9 @@ pub enum CastTypmod {
     Bits(u32),
     /// `bit(n)` of an integer, which the cast's value still is: its low bits.
     IntegerBits(u32),
+    /// A `character` of no length with the blanks of the value it was made of
+    /// (`rql::char_blanks`), which the cast's value already has.
+    Shown,
 }
 
 /// The modifier of the cast `target` names, when it has one this evaluator
@@ -228,6 +231,11 @@ fn cast_typmod(target: &str, db_type: &DbType) -> Result<Option<CastTypmod>, Str
         });
     }
     if matches!(db_type, DbType::BIT | DbType::VARBIT) {
+        // A bare `bit` is `bit(1)`; quoted, `"bit"` is the type with no
+        // length, as the engine writes it where it keeps every bit.
+        if *db_type == DbType::BIT && target.trim().eq_ignore_ascii_case("bit") {
+            return Ok(Some(CastTypmod::Bits(1)));
+        }
         return match crate::core::rql::type_modifier::parse_bit_typmod(target) {
             Some(Ok(crate::core::rql::type_modifier::TextTypmod::Bits(n))) => Ok(Some(CastTypmod::Bits(n))),
             Some(Err(e)) => Err(e),
@@ -289,7 +297,7 @@ fn apply_cast_typmod(value: Value, typmod: CastTypmod) -> Result<Value, String> 
         CastTypmod::Bits(n) => {
             crate::core::pg_types::resize_bits(&bytes, n, db_type == DbType::BIT).unwrap_or(bytes)
         }
-        CastTypmod::IntegerBits(_) => bytes,
+        CastTypmod::IntegerBits(_) | CastTypmod::Shown => bytes,
         CastTypmod::Text(t) => match std::str::from_utf8(&bytes) {
             Ok(text) => t.cast(text).as_bytes().to_vec(),
             Err(_) => bytes,
@@ -354,7 +362,7 @@ pub fn yields_bpchar(expr: &Expr) -> bool {
             (matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_))) && f.db_type == DbType::STRING)
                 || f.db_type == DbType::CHAR
         }
-        Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Bpchar(_)), .. } => true,
+        Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Bpchar(_)) | CastTypmod::Shown, .. } => true,
         // `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` over
         // `character(n)` values and untyped strings are `bpchar`, as
         // PostgreSQL's common type of them is.
@@ -429,6 +437,7 @@ pub fn bpchar_width(expr: &Expr) -> Option<u32> {
             _ => None,
         },
         Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Bpchar(n)), .. } => Some(*n),
+        Expr::TypmodCast { typmod: CastTypmod::Shown, .. } => Some(0),
         // A common `bpchar` of branches of one length keeps it; with another
         // length or an untyped string among them it has none, as in
         // PostgreSQL, and is shown as stored.
@@ -438,6 +447,33 @@ pub fn bpchar_width(expr: &Expr) -> Option<u32> {
             let first = widths.next().flatten()?;
             Some(if !literal && widths.all(|w| w == Some(first)) { first } else { 0 })
         }
+    }
+}
+
+/// `expr`, which yields `character(n)`, as the value PostgreSQL has: each
+/// branch it may come from filled with the blanks of its own length. A value
+/// here is held without them, and only a length of the whole fills it.
+fn with_blanks(expr: &Expr) -> Expr {
+    crate::core::stack_limit::must();
+    use crate::core::rql::type_modifier::TextTypmod;
+    match (bpchar_width(expr), expr) {
+        (Some(n @ 1..), _) => Expr::Call(
+            TextFunc::Rpad,
+            vec![expr.clone(), Expr::Literal { bytes: (n as i32).to_le_bytes().to_vec(), db_type: DbType::I32 }],
+        ),
+        (Some(0), Expr::Coalesce(args)) => Expr::Coalesce(args.iter().map(with_blanks).collect()),
+        (Some(0), Expr::Least(args)) => Expr::Least(args.iter().map(with_blanks).collect()),
+        (Some(0), Expr::Greatest(args)) => Expr::Greatest(args.iter().map(with_blanks).collect()),
+        (Some(0), Expr::Case { whens, otherwise }) => Expr::Case {
+            whens: whens.iter().map(|(when, then)| (when.clone(), with_blanks(then))).collect(),
+            otherwise: otherwise.as_deref().map(|e| Box::new(with_blanks(e))),
+        },
+        // `x::bpchar`: `x` as it is, its own blanks kept.
+        (Some(0), Expr::TypmodCast { value, typmod: CastTypmod::Text(TextTypmod::Bpchar(_)) }) => match value.as_ref() {
+            Expr::Cast(inner, DbType::STRING) if static_type(inner) == DbType::STRING => with_blanks(inner),
+            _ => expr.clone(),
+        },
+        _ => expr.clone(),
     }
 }
 
@@ -904,6 +940,8 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
         if base.trim().eq_ignore_ascii_case("double") || cast_target(base).is_none() {
             return Err(format!("type \"{}[]\" does not exist", base.trim().to_ascii_lowercase()));
         }
+        // `bit[]` is `bit(1)[]`, as a bare `bit` is `bit(1)`.
+        let target = if base.trim().eq_ignore_ascii_case("bit") { "bit(1)[]" } else { target };
         // The tag: the element type's code, then the whole element value
         // when it holds a modifier (`'{1.234}'::numeric(5,2)[]` is {1.23},
         // `'{abcdef}'::varchar(3)[]` is {abc}); empty for text.
@@ -2553,6 +2591,13 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 unify_literal_types(&mut args);
             }
             return match upper_name.as_str() {
+                "__RDB_SHOWN" if args.len() == 1 => {
+                    let value = args.remove(0);
+                    Ok(match bpchar_width(&value) {
+                        Some(_) => Expr::TypmodCast { value: Box::new(with_blanks(&value)), typmod: CastTypmod::Shown },
+                        None => value,
+                    })
+                }
                 "COALESCE" => {
                     if args.is_empty() {
                         return Err("COALESCE needs at least one argument".to_string());
@@ -2659,6 +2704,11 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     } else {
                         TextFunc::Length
                     };
+                    // Of a `character` with no length of its own, the blanks
+                    // of the value it is.
+                    if func == TextFunc::OctetLength && bpchar_width(&args[0]) == Some(0) {
+                        args[0] = with_blanks(&args[0]);
+                    }
                     Ok(Expr::Call(func, args))
                 }
                 "CURRENT_SCHEMA" => {
@@ -2965,6 +3015,12 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     } else {
                         Ok(Expr::Arith(Box::new(a), ArithOp::Rem, Box::new(b)))
                     }
+                }
+                // The name of an enum or a domain, which the engine's types
+                // do not say (`rql::output_types`).
+                "PG_TYPEOF" if matches!(args.as_slice(), [_, Expr::Literal { bytes, .. }] if bytes.starts_with(crate::core::rql::output_types::NAMED.as_bytes())) => {
+                    let Some(Expr::Literal { bytes, .. }) = args.last() else { return Err("pg_typeof takes one argument".to_string()) };
+                    Ok(Expr::Literal { bytes: bytes[crate::core::rql::output_types::NAMED.len()..].to_vec(), db_type: DbType::STRING })
                 }
                 // `pg_typeof(x)`: the type `x` is, as PostgreSQL names it.
                 "PG_TYPEOF" if args.len() == 1 => {
@@ -4308,17 +4364,8 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
             }
         }
         DbType::BOOL => {
-            let lower = t.to_ascii_lowercase();
-            // PostgreSQL's `boolin`: a prefix of true/yes/false/no, on, off
-            // (or `of`), 1 or 0, any case; a lone `o` is ambiguous.
-            let prefix = |word: &str| !lower.is_empty() && word.starts_with(lower.as_str());
-            let truthy = lower == "1" || lower == "on" || prefix("true") || prefix("yes");
-            let falsy = lower == "0" || (lower.len() >= 2 && prefix("off")) || prefix("false") || prefix("no");
-            match (truthy, falsy) {
-                (true, false) => Expr::Literal { bytes: vec![1], db_type: DbType::BOOL },
-                (false, true) => Expr::Literal { bytes: vec![0], db_type: DbType::BOOL },
-                _ => return Err(refuse()),
-            }
+            let value = crate::core::value_codec::parse_bool(t).ok_or_else(refuse)?;
+            Expr::Literal { bytes: vec![u8::from(value)], db_type: DbType::BOOL }
         }
         // Read when it is compared; here only refused when it cannot be.
         // An infinity is the end of a date's or a timestamp's range; an
@@ -11567,11 +11614,7 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
             DbType::U64 => int_bytes(trimmed, 0, u64::MAX as i128, |v| (v as u64).to_le_bytes()),
             DbType::F32 => crate::core::value_codec::parse_float4(trimmed).map(|v| v.to_le_bytes().to_vec()),
             DbType::F64 => crate::core::value_codec::parse_float8(trimmed).map(|v| v.to_le_bytes().to_vec()),
-            DbType::BOOL => match trimmed.to_ascii_lowercase().as_str() {
-                "t" | "true" | "1" | "yes" | "on" => Some(vec![1u8]),
-                "f" | "false" | "0" | "no" | "off" => Some(vec![0u8]),
-                _ => None,
-            },
+            DbType::BOOL => crate::core::value_codec::parse_bool(trimmed).map(|b| vec![u8::from(b)]),
             _ => crate::core::value_codec::encode_literal(target, &text),
         };
         return match parsed {

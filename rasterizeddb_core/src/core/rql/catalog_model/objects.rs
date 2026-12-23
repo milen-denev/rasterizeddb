@@ -383,22 +383,27 @@ impl Sources<'_> {
     /// `text`.
     fn settle_enums(&self, view: &ViewDef, columns: &mut [Column], depth: usize) {
         let enums = &self.types.enums;
-        if enums.is_empty() || !columns.iter().any(|c| c.type_oid == 25) {
+        if enums.is_empty() || !columns.iter().any(|c| matches!(c.type_oid, 25 | 1009)) {
             return;
         }
+        use crate::core::rql::enum_order::ARRAY;
+        // An enum's array type is the one after it.
+        let of = |oid: i64| {
+            enums.iter().position(|e| e.oid() == oid).or_else(|| enums.iter().position(|e| e.oid() + 1 == oid).map(|at| at | ARRAY))
+        };
         let known = |name: &str| -> Option<crate::core::rql::enum_order::Columns> {
             let (_, columns) = self.columns(name, depth + 1)?;
-            Some(columns.into_iter().map(|c| (c.name, enums.iter().position(|e| e.oid() == c.type_oid))).collect())
+            Some(columns.into_iter().map(|c| (c.name, of(c.type_oid))).collect())
         };
         let Some(found) = crate::core::rql::enum_order::columns_of(&view.definition, enums, &known) else { return };
         if found.len() != columns.len() {
             return;
         }
         for (column, (_, ty)) in columns.iter_mut().zip(found) {
-            if column.type_oid == 25
-                && let Some(ty) = ty
+            if let Some(ty) = ty
+                && column.type_oid == if ty & ARRAY == 0 { 25 } else { 1009 }
             {
-                column.type_oid = enums[ty].oid();
+                column.type_oid = enums[ty & !ARRAY].oid() + i64::from(ty & ARRAY != 0);
                 column.typmod = -1;
                 (column.len, column.collation) = self.types.storage(column.type_oid);
             }

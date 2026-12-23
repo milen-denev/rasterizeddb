@@ -178,7 +178,29 @@ would store values no query could match.
 JSON is refused (22P02), and `to_json` of the array nests them. A `jsonb[]` is
 compared by its documents' values, as in PostgreSQL: `{"a": 1}` and
 `{"a": 1.0}` are one. A column declared before 1.2.10 holds `text[]`, compares
-as that and still reads as that; declare the column again to have documents.
+as that and still reads as that; `ALTER TABLE t ALTER COLUMN c TYPE jsonb[] USING
+c::jsonb[]` makes it one of documents.
+
+### The types a result is described with
+
+A `varchar(n)`, a `numeric(p,s)` and a `char(n)` are described with their
+length or precision, as in PostgreSQL, also when the column is read through a
+derived table, `LATERAL`, a `WITH`, a set operation, a view, a scalar subquery
+or a temporary table, or comes out of a cast, `coalesce`, `CASE` or an array.
+
+The catalogues' columns are `oid`, `name`, `"char"` and arrays of these on the
+wire, those of `information_schema` `name` and `varchar`; `x::oid`, `x::name`
+and `current_user` are described so too. A binary `oid` is four bytes. A typed
+driver reads them as from PostgreSQL: tokio-postgres takes a `u32` for an `oid`
+and an `i8` for a `"char"`, asyncpg gives a `"char"` as `bytes`. Underneath they
+are `bigint` and `text`, so:
+
+- a column that a user's table declares `oid` or `name` is `bigint` or `text`;
+- `(-1)::oid` prints `-1` in the text form, and `99999999999::oid` is not
+  refused there (in the binary form it is, XX001);
+- `x::oid` with no alias is a column named `int8`;
+- a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
+  results; an enum is `text`, below.
 
 ### `character(n)`, `character varying(n)` and cast modifiers
 
@@ -226,6 +248,13 @@ read blank-padded. A `character(n)` value keeps its type through a CTE, a
 derived table, `CASE`, `COALESCE`, `NULLIF`, `GREATEST`/`LEAST`, and a
 `UNION` whose first branch is `character(n)` and another text (PostgreSQL
 resolves that column to `bpchar`, so `'ab'` and `'ab  '` are one row).
+Where such a column has no length of its own (`COALESCE(c, 'zz')`, a `CASE`
+over two lengths, a `UNION` of `char(4)` and `char(6)`), each value a client
+is sent has the blanks of its own length, also out of a group, a derived
+table, a `WITH` query, a cursor or a `COPY`. Its blanks are lost where it was
+stored in a `bpchar` column without a length (`CREATE TABLE … AS` makes one of
+it), and where the list groups by it through a set operation, a `ROLLUP` or
+another derived table with a `DISTINCT` or a `GROUP BY` of its own.
 
 A `timestamp(p)`, `timestamptz(p)`, `time(p)`, `timetz(p)` or `interval(p)`
 column rounds what is written to it to `p` fractional digits, on every write
@@ -245,7 +274,8 @@ is kept to, and is not shown, as with every array.
 
 A cast applies its modifier as PostgreSQL's explicit
 cast does: `'abcd'::varchar(2)` is `ab`, `::char(n)` pads (and cuts),
-`::bit(n)` fills with zeros at the right (and cuts),
+`::bit(n)` fills with zeros at the right (and cuts), a bare `::bit` is
+`::bit(1)` (it kept every bit before 1.2.10; `::"bit"` keeps them),
 `::timestamp(p)`, `::timestamptz(p)`, `::time(p)`, `::timetz(p)` and
 `::interval(p)` round half away from zero (a timestamp on PostgreSQL's epoch,
 so `1999-12-31 23:59:59.5::timestamp(0)` is `23:59:59`). `WHERE tm::time(0) =
@@ -434,7 +464,9 @@ read as the left side's type either way); a derived table's column list,
 
 ### Enum types
 
-`CREATE TYPE name AS ENUM ('a', 'b')`, `DROP TYPE [IF EXISTS] … [RESTRICT]`,
+`CREATE TYPE name AS ENUM ('a', 'b')`, `DROP TYPE [IF EXISTS] … [CASCADE |
+RESTRICT]` (`CASCADE` drops the columns of the type and the views and domains
+that name it),
 `ALTER TYPE … ADD VALUE [IF NOT EXISTS] 'c' [BEFORE | AFTER 'b']`,
 `ALTER TYPE … RENAME VALUE 'a' TO 'z'` and `ALTER TYPE … RENAME TO`, in a
 transaction block as well (a type and a table using it in one migration).
@@ -444,36 +476,36 @@ type and its labels. Enum values order by the labels' declared order, as
 PostgreSQL orders them, wherever a statement orders them: `ORDER BY` at any
 depth, in a window and in an aggregate; `<`, `<=`, `>`, `>=` and `[NOT]
 BETWEEN` against a label, a parameter or another value of the type, `ANY` and
-`ALL` of a list of labels, and rows (`(m, a) < (n, b)`); `min`,
-`max`, `greatest`, `least`, `percentile_disc` and `mode`. A value keeps its
+`ALL` of a list of labels or of an array column, and rows (`(m, a) < (n, b)`);
+`min`, `max`, `greatest`, `least`, `percentile_disc` and `mode`;
+`array_agg(DISTINCT m ORDER BY m)`. An array of the type (`mood[]`) orders by
+its elements in the same way. A value keeps its
 type through a derived table, a `WITH` query, a view, `coalesce`, `CASE` and
-the like. `enum_first`, `enum_last` and `enum_range` (one
-or two arguments) answer from the labels. A parameter that is no label matches nothing,
-where PostgreSQL refuses it (22P02). A column holds the label as `text`, kept to the labels by a hidden
+the like, `CREATE TABLE … AS` makes its columns of the type its query gives
+them, and `pg_typeof` names it. `ALTER COLUMN … TYPE mood USING c::mood`
+changes a column to the type (not one of a table that is `USING
+column_only`), and `TYPE text` changes it back. `enum_first`, `enum_last` and `enum_range` (one
+or two arguments) answer from the labels. A constant or a parameter compared
+with a value of the type that is no label is refused, as is one written to a
+column (22P02, `invalid input value for enum mood: "glad"`). A column holds the label as `text`, kept to the labels by a hidden
 constraint the type's `ALTER`s replace.
 
 Where it differs from PostgreSQL:
 
 - The labels' text is compared, not their order, beside a text expression
-  (`m > note`, `m > $1::text`), between two arrays of labels, against the
-  elements of an array column (`'ok' < ANY(labels)`), and by an aggregate
-  with both `DISTINCT` and `ORDER BY`. A column that `CREATE TABLE … AS` makes from an enum is `text`.
-- `DROP TYPE` of an enum that a view's query names is refused (2BP01), and
-  with `CASCADE` too (0A000): drop the view first. A view made by 1.2.9 or
-  earlier says `text` where its query named the type, until it is dropped and
-  created again.
-- The 22P02 a column reports does not name the value (`invalid input value
-  for enum "Status"`); a cast's does.
-- A row's column is typed `text` on the wire and in `information_schema`.
-- `ALTER TABLE … ALTER COLUMN … TYPE <enum>` and `DROP TYPE … CASCADE` with
-  columns of the type are refused (0A000); type statements are refused over
-  the native protocol.
+  (`m > note`, `m > $1::text`). `SELECT unnest(labels) … ORDER BY 1, id` is
+  refused (0A000) where `id` is not in the select list.
+- A view made by 1.2.9 or earlier says `text` where its query named the type,
+  until it is dropped and created again.
+- A row's column is typed `text` on the wire.
+- The labels of a type a column has are kept in a constraint of at most 512
+  characters: a column of a type with more is refused.
 
 ### Domains
 
 `CREATE DOMAIN name [AS] base [COLLATE c] [DEFAULT expr] [NOT NULL | NULL]
 [[CONSTRAINT n] CHECK (expr over VALUE)]…` and `DROP DOMAIN [IF EXISTS] …
-[RESTRICT]`, in a transaction block as well. A column of a domain is its base
+[CASCADE | RESTRICT]` (`CASCADE` drops the columns of the domain), in a transaction block as well. A column of a domain is its base
 type with the domain's `NOT NULL`, its checks (named as PostgreSQL names them:
 `<domain>_check`, `<domain>_check1`, …, or the `CONSTRAINT` name) and its
 default where the column has none. A violated check is PostgreSQL's 23514,
@@ -481,31 +513,29 @@ default where the column has none. A violated check is PostgreSQL's 23514,
 a domain (`x::posint`, `CAST(x AS posint)`) is a cast to its base type
 checked against the domain's constraints, as PostgreSQL's: 23514 for a
 check, 23502 `domain d does not allow null values` for a NULL cast to a
-`NOT NULL` domain.
+`NOT NULL` domain. `pg_typeof` and `CREATE TABLE … AS` keep the domain of a
+value as PostgreSQL does: a cast, a column, a `coalesce` or a `CASE` of
+nothing else. `ALTER COLUMN … TYPE <domain>` tests the rows stored.
 
 `ALTER DOMAIN name` changes the domain and every column of it, in one
 statement that a failure (or a block's `ROLLBACK`) takes back whole: `ADD
-[CONSTRAINT n] CHECK (…)` and `SET NOT NULL` test every column's rows first
+[CONSTRAINT n] CHECK (…) [NOT VALID]` and `SET NOT NULL` test every column's rows first
 (23514 `column "c" of table "t" contains values that violate the new
-constraint`, 23502 `… contains null values`); `DROP CONSTRAINT [IF EXISTS]`,
-`RENAME CONSTRAINT a TO b`, `VALIDATE CONSTRAINT`, `DROP NOT NULL` (a
+constraint`, 23502 `… contains null values`; with `NOT VALID`, `VALIDATE
+CONSTRAINT` does); `DROP CONSTRAINT [IF EXISTS]`,
+`RENAME CONSTRAINT a TO b`, `DROP NOT NULL` (a
 column's own `NOT NULL`, and a primary key's, stay), `SET DEFAULT` / `DROP
 DEFAULT` (a column's own default stays), `RENAME TO`; `OWNER TO` and `SET
 SCHEMA public`, which `pg_dump` writes, change nothing.
 
 Where it differs from PostgreSQL:
 
-- A cast to a domain is typed as its base (`pg_typeof(5::posint)` is
-  `integer`), and one of an expression calling a volatile function
-  (`random()::posint`) is refused (0A000).
-- `ALTER DOMAIN … ADD CONSTRAINT … NOT VALID` and `SET SCHEMA` another
-  schema are refused (0A000); `DROP DOMAIN … CASCADE` with columns of the
-  domain is refused (0A000), as is `ALTER COLUMN … TYPE <domain>`. A column
+- An array of a domain is one of its base type in a column.
+- `ALTER DOMAIN … SET SCHEMA` another schema is refused (0A000). A column
   whose own default is written the same as the domain's follows `SET
   DEFAULT` as if it had none.
 - A domain's `NOT NULL` reports the column's 23502 message, not `domain d
   does not allow null values`.
-- Domain statements are refused over the native protocol.
 
 ### Cursors
 

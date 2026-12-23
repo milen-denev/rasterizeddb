@@ -465,6 +465,10 @@ pub fn format_type(oid: i64, typmod: Option<i64>) -> Option<String> {
     if oid == 1560 && typmod.is_some_and(|m| m < 0) {
         return Some("\"bit\"".to_string());
     }
+    // `character` alone would be one character too.
+    if oid == 1042 && typmod.is_some_and(|m| m < 0) {
+        return Some("bpchar".to_string());
+    }
     let typmod = typmod.filter(|m| *m >= 0);
     let Some(m) = typmod else {
         return Some(base);
@@ -922,6 +926,12 @@ impl Model {
         })
     }
 
+    /// Whether a domain's check has been tested against the rows stored
+    /// before it.
+    pub(crate) fn domain_check_is_valid(&self, domain: &str, name: &str) -> bool {
+        !self.types.domains.iter().any(|d| d.name == domain && d.not_valid.iter().any(|n| n == name))
+    }
+
     /// Whether `information_schema` shows the viewer what only the owner of
     /// the object kept under `key` sees.
     fn owned_by_viewer(&self, key: &str) -> bool {
@@ -1338,6 +1348,13 @@ pub(crate) fn column_types(database: &Database, name: &str) -> Option<Vec<(Strin
     let relation = database.relation(name)?;
     let schema = relation.schema();
     Some(origin_columns(&schema).into_iter().map(|c| (c.name, c.type_oid)).collect())
+}
+
+/// [`column_types`] with each type's modifier.
+pub(crate) fn typed_columns(database: &Database, name: &str) -> Option<Vec<(String, i32, i32)>> {
+    let relation = database.relation(name)?;
+    let schema = relation.schema();
+    Some(origin_columns(&schema).into_iter().map(|c| (c.name, c.type_oid as i32, c.typmod as i32)).collect())
 }
 
 /// Each result column of `sql`, a SELECT whose items are columns of the
@@ -2586,7 +2603,10 @@ pub fn constraint_definition(oid: i64) -> Option<String> {
     model
         .domain_checks()
         .find(|(domain, _, name, _)| domain_constraint_oid(domain, name) == oid)
-        .map(|(_, _, _, expression)| format!("CHECK (({}))", expression.trim()))
+        .map(|(domain, _, name, expression)| {
+            let not_valid = if model.domain_check_is_valid(domain, name) { "" } else { " NOT VALID" };
+            format!("CHECK (({})){not_valid}", expression.trim())
+        })
 }
 
 /// `pg_get_triggerdef(oid[, pretty])`.
@@ -3720,7 +3740,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     t("c"),
                     V::B(false),
                     V::B(false),
-                    V::B(true),
+                    V::B(model.domain_check_is_valid(domain, name)),
                     V::I(0),
                     V::I(oid),
                     V::I(0),
@@ -4364,6 +4384,7 @@ mod tests {
                     not_null: false,
                     default: None,
                     checks: vec![("email_check".to_string(), "VALUE LIKE '%@%'".to_string())],
+                    not_valid: Vec::new(),
                 }],
             },
             procs: vec![ProcRow {

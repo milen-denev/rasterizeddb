@@ -67,6 +67,8 @@ pub(crate) mod create_like;
 pub mod derived_pushdown;
 pub(crate) mod lateral;
 pub(crate) mod correlated;
+pub(crate) mod boolean_constants;
+pub(crate) mod char_blanks;
 pub(crate) mod enum_order;
 pub(crate) mod outer_columns;
 pub(crate) mod table_column_lists;
@@ -120,6 +122,9 @@ pub(crate) mod select_aliases;
 pub(crate) mod set_branches;
 pub mod statement_snapshot;
 pub mod subquery;
+pub(crate) mod output_types;
+pub(crate) mod type_changes;
+pub(crate) mod wire_types;
 pub mod type_modifier;
 /// Table-level and composite `UNIQUE` constraints.
 pub mod unique_key;

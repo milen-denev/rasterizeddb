@@ -1005,7 +1005,7 @@ pub(crate) async fn rename_column(
         // resolved from there (`stored_calls`).
         let written = c.written.as_deref().map(&rewrite);
         // An enum's or a domain's check names the column it types.
-        let typed = crate::core::rql::user_types::renamed_type_check(&c.name, &c.expression, from, to);
+        let typed = crate::core::rql::user_types::renamed_type_check(&c.name, &c.expression, &before, from, to);
         if expression == c.expression && written == c.written && typed.is_none() {
             continue;
         }
