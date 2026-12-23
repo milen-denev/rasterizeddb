@@ -598,6 +598,182 @@ pub fn outer_refs(inner_sql: &str) -> Vec<(String, String)> {
     found
 }
 
+/// Where a scalar subquery stands, which says whether its value may be
+/// written as a bare literal ([`value_place`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValuePlace {
+    /// In the select list of the SELECT around it, whatever statement that is
+    /// in (`CREATE TABLE … AS SELECT (…) AS x`).
+    Item,
+    /// Read by a function or an operator, or one of a CASE's values.
+    Inside,
+    /// An element of `ARRAY[…]`, or `quote_literal`'s argument.
+    Element,
+    /// Under a cast of its own, `(SELECT …)::text`.
+    Cast,
+    /// Compared with a constant, which gives a bare literal no type.
+    BesideConstant,
+    /// The whole compared, assigned or listed value: the other side, or the
+    /// column, types it.
+    Whole,
+}
+
+/// The [`ValuePlace`] of the subquery at `start..end` of `sql`, its
+/// parentheses included.
+pub(crate) fn value_place(sql: &str, start: usize, end: usize) -> ValuePlace {
+    use crate::core::sql_scan::{is_identifier_byte, skip_quoted};
+    #[derive(Clone, Copy, PartialEq)]
+    enum Open {
+        Group,
+        Call,
+        Literal,
+        Keyword,
+        Bracket,
+    }
+    // The words a parenthesis after which is not a call's.
+    const NOT_CALLS: &[&str] = &[
+        "IN", "ANY", "ALL", "SOME", "EXISTS", "VALUES", "AND", "OR", "NOT", "WHERE", "ON", "HAVING", "SELECT", "DISTINCT",
+        "SET", "THEN", "ELSE", "WHEN", "CASE", "BETWEEN", "LIKE", "ILIKE", "TO", "IS", "FROM", "JOIN", "BY", "LIMIT",
+        "OFFSET", "FETCH", "AS", "OVER", "FILTER", "ROW", "USING", "RETURNING", "UNION", "EXCEPT", "INTERSECT", "ESCAPE",
+        "DEFAULT", "LATERAL", "INTO", "END", "SYMMETRIC",
+    ];
+    // Of those, the ones whose parenthesis only groups what is in it.
+    const GROUPS: &[&str] = &[
+        "AND", "OR", "NOT", "WHERE", "ON", "HAVING", "SELECT", "DISTINCT", "THEN", "ELSE", "WHEN", "CASE", "BETWEEN", "LIKE",
+        "ILIKE", "BY", "LIMIT", "OFFSET", "RETURNING", "SYMMETRIC",
+    ];
+    let bytes = sql.as_bytes();
+    // Each parenthesis open at `start`: how it opened, and whether the last
+    // clause word in it is SELECT (`None`: there is none).
+    let mut opened: Vec<(Open, Option<bool>)> = Vec::new();
+    let mut top: Option<bool> = None;
+    // The word the text before `i` ends in, if it does.
+    let mut last: Option<&str> = None;
+    let mut i = 0usize;
+    while i < start {
+        if let Some(past) = skip_quoted(bytes, i) {
+            // A quoted name may be a function's.
+            last = (bytes[i] == b'"').then_some("\"");
+            i = past.max(i + 1);
+            continue;
+        }
+        let b = bytes[i];
+        if is_identifier_byte(b) {
+            let from = i;
+            while i < start && is_identifier_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &sql[from..i];
+            let is = |w: &str| word.eq_ignore_ascii_case(w);
+            let clause = if is("SELECT") {
+                Some(true)
+            } else if is("FROM") && last.is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) {
+                // `x IS DISTINCT FROM y`.
+                None
+            } else if ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "SET", "VALUES", "LIMIT", "OFFSET", "RETURNING", "WINDOW"].iter().any(|w| is(w)) {
+                Some(false)
+            } else {
+                None
+            };
+            if clause.is_some() {
+                match opened.last_mut() {
+                    // `extract(hour FROM x)`: a call's word opens no clause.
+                    Some((Open::Call | Open::Literal | Open::Bracket, None)) if clause == Some(false) => {}
+                    Some((_, within)) => *within = clause,
+                    None => top = clause,
+                }
+            }
+            last = Some(word);
+            continue;
+        }
+        match b {
+            b'(' => {
+                let how = match last {
+                    None => Open::Group,
+                    Some(w) if GROUPS.iter().any(|k| w.eq_ignore_ascii_case(k)) => Open::Group,
+                    Some(w) if NOT_CALLS.iter().any(|k| w.eq_ignore_ascii_case(k)) => Open::Keyword,
+                    Some(w) if w.eq_ignore_ascii_case("quote_literal") || w.eq_ignore_ascii_case("quote_nullable") => Open::Literal,
+                    Some(_) => Open::Call,
+                };
+                opened.push((how, None));
+            }
+            b'[' => opened.push((Open::Bracket, None)),
+            b')' | b']' => {
+                opened.pop();
+            }
+            _ => {}
+        }
+        if !b.is_ascii_whitespace() {
+            last = None;
+        }
+        i += 1;
+    }
+    // `((SELECT …))` stands where its outer parentheses do.
+    let (mut start, mut end) = (start, end);
+    while opened.last() == Some(&(Open::Group, None)) {
+        let before = sql[..start].trim_end();
+        let after = sql[end..].trim_start();
+        if !before.ends_with('(') || !after.starts_with(')') {
+            break;
+        }
+        start = before.len() - 1;
+        end = sql.len() - after.len() + 1;
+        opened.pop();
+    }
+    let before = sql[..start].trim_end();
+    let after = sql[end..].trim_start();
+    let operator = |b: &u8| b"+-*/%^|&#~@?!<>=".contains(b);
+    let compares = |op: &str| matches!(op, "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=");
+    let next = &after[..after.bytes().take_while(|b| operator(b)).count()];
+    let held = &before[before.len() - before.bytes().rev().take_while(|b| operator(b)).count()..];
+    let word_after = |w: &str| crate::core::sql_scan::starts_with_keyword(after, w);
+    if after.starts_with("::") {
+        return ValuePlace::Cast;
+    }
+    if after.starts_with('[')
+        || (!next.is_empty() && !compares(next))
+        || (!held.is_empty() && !compares(held) && held != "=>" && !before.ends_with(":="))
+        || (word_after("AT") && crate::core::sql_scan::starts_with_keyword(after[2..].trim_start(), "TIME"))
+    {
+        return ValuePlace::Inside;
+    }
+    if !next.is_empty() || compares(held) {
+        let constant = if next.is_empty() {
+            let operand = before[..before.len() - held.len()].trim_end();
+            // `'…'`, or `'…'::type`, as the first of two subqueries is by now.
+            // (A boolean one is `true::boolean`.)
+            operand.ends_with('\'')
+                || operand.rsplit_once("::").is_some_and(|(value, ty)| {
+                    (value.ends_with('\'') || ty.eq_ignore_ascii_case("boolean") && (value.ends_with("true") || value.ends_with("false")))
+                        && !ty.is_empty()
+                        && ty.bytes().all(|b| is_identifier_byte(b) || matches!(b, b'(' | b')' | b'[' | b']'))
+                })
+        } else {
+            let operand = after[next.len()..].trim_start();
+            operand.starts_with('\'')
+                || operand.strip_prefix('(').is_some_and(|o| crate::core::sql_scan::starts_with_keyword(o.trim_start(), "SELECT"))
+        };
+        return if constant { ValuePlace::BesideConstant } else { ValuePlace::Whole };
+    }
+    let word_before = |w: &str| {
+        let head = before.as_bytes();
+        head.len() > w.len()
+            && head[head.len() - w.len()..].eq_ignore_ascii_case(w.as_bytes())
+            && !is_identifier_byte(head[head.len() - w.len() - 1])
+    };
+    if ["THEN", "ELSE", "WHEN", "CASE"].iter().any(|w| word_before(w)) {
+        return ValuePlace::Inside;
+    }
+    match opened.last() {
+        Some((_, Some(select))) => if *select { ValuePlace::Item } else { ValuePlace::Whole },
+        Some((Open::Bracket, None)) => ValuePlace::Element,
+        Some((Open::Literal, None)) => ValuePlace::Element,
+        Some((Open::Call, None)) => ValuePlace::Inside,
+        Some(_) => ValuePlace::Whole,
+        None => if top == Some(true) { ValuePlace::Item } else { ValuePlace::Whole },
+    }
+}
+
 /// Renders the single value a scalar subquery returned.
 ///
 /// A subquery in value position must yield at most one row of one column;
@@ -1118,6 +1294,81 @@ pub fn exists_to_in_pinned(
     }
 }
 
+/// Whether the condition at `start..end` of `sql` only decides which rows are
+/// kept: a term of a `WHERE`, `ON` or `HAVING`, under nothing but
+/// `AND`, `OR` and parentheses, where UNKNOWN is as good as false. Under
+/// `NOT`, compared, or as a value (a select item) it is not.
+pub(crate) fn unknown_is_false(sql: &str, start: usize, end: usize) -> bool {
+    use crate::core::sql_scan::{is_identifier_byte, matching_close, skip_quoted, starts_with_keyword};
+    let bytes = sql.as_bytes();
+    // Each parenthesis open at `start`: where, whether it only groups a
+    // condition, and whether the last clause word in it opens a condition.
+    let mut opened: Vec<(usize, bool, Option<bool>)> = vec![(0, false, None)];
+    // Whether the text so far ends where a condition's term begins.
+    let mut term = false;
+    let mut i = 0usize;
+    while i < start {
+        if let Some(past) = skip_quoted(bytes, i) {
+            i = past.max(i + 1);
+            term = false;
+            continue;
+        }
+        let b = bytes[i];
+        if is_identifier_byte(b) {
+            let from = i;
+            while i < start && is_identifier_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &sql[from..i];
+            let among = |words: &[&str]| words.iter().any(|w| word.eq_ignore_ascii_case(w));
+            let opens = among(&["WHERE", "ON", "HAVING"]);
+            if (opens || among(&["SELECT", "FROM", "SET", "GROUP", "ORDER", "VALUES", "RETURNING", "CASE", "WHEN", "THEN", "ELSE", "END"]))
+                && let Some(frame) = opened.last_mut()
+            {
+                frame.2 = Some(opens);
+            }
+            term = opens || among(&["AND", "OR"]);
+            continue;
+        }
+        match b {
+            b'(' => {
+                opened.push((i, term, None));
+                term = true;
+            }
+            b')' => {
+                if opened.len() > 1 {
+                    opened.pop();
+                }
+                term = false;
+            }
+            _ if b.is_ascii_whitespace() => {}
+            _ => term = false,
+        }
+        i += 1;
+    }
+    // What may follow a term: nothing, the end of its group, or a word that
+    // does not read it as a value (`IS` and `IN` do, and an operator).
+    let ends = |at: usize| {
+        let after = sql[at..].trim_start();
+        after.is_empty()
+            || after.starts_with([')', ';'])
+            || after.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !["IS", "IN", "NOT", "BETWEEN"].iter().any(|w| starts_with_keyword(after, w))
+    };
+    if !term || !ends(end) {
+        return false;
+    }
+    for (open, groups, clause) in opened.iter().rev() {
+        if let Some(condition) = clause {
+            return *condition;
+        }
+        if !groups || !matching_close(sql, *open).is_some_and(|close| ends(close + 1)) {
+            return false;
+        }
+    }
+    false
+}
+
 /// Splits `<predicate> GROUP BY … HAVING …` at its first top-level `GROUP BY`
 /// or `HAVING`, returning `(predicate, grouping)`; `grouping` is empty when
 /// there is neither.
@@ -1438,6 +1689,7 @@ pub fn multi_exists_predicate(
     spec: &MultiCorrelatedExists,
     rows: &[Row],
     exact_text: &[bool],
+    two_valued: bool,
 ) -> Result<String, String> {
     let mut groups: Vec<String> = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1499,6 +1751,11 @@ pub fn multi_exists_predicate(
             nulls.join(" OR "),
             groups.join(joiner)
         ));
+    }
+    if two_valued {
+        // As in `NOT EXISTS`: an outer NULL matches nothing, which is false.
+        let known: Vec<String> = spec.outer_refs.iter().map(|outer| format!("{} IS NOT NULL", outer)).collect();
+        return Ok(format!("({} AND ({}))", known.join(" AND "), groups.join(joiner)));
     }
     Ok(format!("({})", groups.join(joiner)))
 }
@@ -2791,7 +3048,7 @@ mod tests {
             outer_refs: vec!["a.x".to_string(), "a.y".to_string()],
             negated: true,
         };
-        let predicate = multi_exists_predicate(&spec, &[row(1, 1)], &[]).unwrap();
+        let predicate = multi_exists_predicate(&spec, &[row(1, 1)], &[], false).unwrap();
         // De Morgan: "differs in at least one column", per inner row.
         assert_eq!(
             predicate,
@@ -2800,7 +3057,7 @@ mod tests {
 
         // The pair (1,1) must be excluded as a *pair*. A per-column rewrite
         // would also exclude (1,2) and (2,1), which is the bug this replaces.
-        let two = multi_exists_predicate(&spec, &[row(1, 1), row(2, 2)], &[]).unwrap();
+        let two = multi_exists_predicate(&spec, &[row(1, 1), row(2, 2)], &[], false).unwrap();
         assert_eq!(
             two,
             "(a.x IS NULL OR a.y IS NULL OR ((a.x != 1 OR a.y != 1) AND (a.x != 2 OR a.y != 2)))"
@@ -2811,12 +3068,17 @@ mod tests {
             ..spec
         };
         assert_eq!(
-            multi_exists_predicate(&positive, &[row(1, 1)], &[]).unwrap(),
+            multi_exists_predicate(&positive, &[row(1, 1)], &[], false).unwrap(),
             "((a.x = 1 AND a.y = 1))"
+        );
+        // As a value, an outer NULL is false and not unknown.
+        assert_eq!(
+            multi_exists_predicate(&positive, &[row(1, 1)], &[], true).unwrap(),
+            "(a.x IS NOT NULL AND a.y IS NOT NULL AND ((a.x = 1 AND a.y = 1)))"
         );
 
         // No inner rows: NOT EXISTS holds for everything, EXISTS for nothing.
-        assert_eq!(multi_exists_predicate(&positive, &[], &[]).unwrap(), "1 = 0");
+        assert_eq!(multi_exists_predicate(&positive, &[], &[], false).unwrap(), "1 = 0");
     }
 
     #[test]
@@ -3012,5 +3274,65 @@ mod pinned_exists_tests {
             exists_to_in(&clause, &outer).unwrap(),
             "b.id IN (SELECT bench_id FROM orders o WHERE bench_id IS NOT NULL AND (o.amount > 3))"
         );
+    }
+
+    #[test]
+    fn a_scalar_subquerys_place_is_read() {
+        use ValuePlace::*;
+        for (sql, want) in [
+            ("SELECT @", Item),
+            ("CREATE TABLE c AS SELECT @ AS x", Item),
+            ("INSERT INTO t (a) SELECT (@)", Item),
+            ("SELECT length(@)", Inside),
+            ("SELECT extract(hour FROM @)", Inside),
+            ("SELECT \"my f\"(1, @)", Inside),
+            ("SELECT 'a' || @", Inside),
+            ("SELECT @ + 1", Inside),
+            ("SELECT CASE WHEN a THEN @ END", Inside),
+            ("SELECT @ AT TIME ZONE 'UTC'", Inside),
+            ("INSERT INTO t VALUES (1, length(@))", Inside),
+            ("UPDATE t SET a = substr(@, 1, 2)", Inside),
+            ("SELECT ARRAY[1, @]", Element),
+            ("SELECT quote_literal(@)", Element),
+            ("SELECT * FROM t WHERE a = @::text", Cast),
+            ("SELECT * FROM t WHERE @ = '1'", BesideConstant),
+            ("SELECT * FROM t WHERE '1'::date = @", BesideConstant),
+            ("SELECT * FROM t WHERE true::boolean = @", BesideConstant),
+            ("SELECT * FROM t WHERE a = @", Whole),
+            ("SELECT * FROM t WHERE a = (@)", Whole),
+            ("SELECT * FROM t WHERE 'ü' <> b AND a IN (@)", Whole),
+            ("SELECT * FROM t WHERE a IS DISTINCT FROM @", Whole),
+            ("INSERT INTO t VALUES (1, @)", Whole),
+            ("UPDATE t SET a = @", Whole),
+            ("SELECT * FROM t LIMIT @", Whole),
+        ] {
+            let at = sql.find('@').unwrap();
+            let sql = sql.replace('@', "(SELECT 1)");
+            assert_eq!(value_place(&sql, at, at + "(SELECT 1)".len()), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_conditions_unknown_is_false_only_where_it_filters() {
+        for (sql, want) in [
+            ("SELECT * FROM t WHERE @", true),
+            ("SELECT * FROM t WHERE a = 1 AND (b OR @) ORDER BY a", true),
+            ("SELECT * FROM t JOIN u ON @ WHERE a", true),
+            ("SELECT * FROM t WHERE a IN (SELECT 1 FROM u WHERE @)", true),
+            ("SELECT * FROM t WHERE NOT @", false),
+            ("SELECT * FROM t WHERE NOT (a AND @)", false),
+            ("SELECT * FROM t WHERE (@) IS FALSE", false),
+            ("SELECT * FROM t WHERE @ = a", false),
+            ("SELECT * FROM t WHERE @ IN (false)", false),
+            ("SELECT * FROM t WHERE coalesce(@, a)", false),
+            ("SELECT * FROM t WHERE CASE WHEN @ THEN a END", false),
+            ("SELECT @ FROM t", false),
+            ("SELECT a AND @ FROM t", false),
+            ("SELECT * FROM t WHERE a ORDER BY @", false),
+        ] {
+            let at = sql.find('@').unwrap();
+            let sql = sql.replace('@', "EXISTS (SELECT 1)");
+            assert_eq!(unknown_is_false(&sql, at, at + "EXISTS (SELECT 1)".len()), want, "{sql}");
+        }
     }
 }

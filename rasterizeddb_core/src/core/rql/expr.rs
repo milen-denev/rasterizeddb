@@ -5898,6 +5898,8 @@ pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, S
                     Err(_) => bytes.len(),
                 },
                 (TextFunc::Length, _) if !matches!(db_type, DbType::BYTEA) => as_text(&args[0]).chars().count(),
+                // Past the count of bits a bit string is stored behind.
+                (_, DbType::BIT | DbType::VARBIT) => bytes.len().saturating_sub(4),
                 _ => bytes.len(),
             };
             Value::Data {

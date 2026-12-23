@@ -1358,9 +1358,10 @@ fn grouped_body(
 }
 
 /// [`grouped_body`] for an item over `relation`'s `columns`, when every
-/// outer column and the item's column it equals are integers or UUIDs of one
-/// type, whose text is one value's and no other's (the keys rows are
-/// matched by).
+/// outer column and the item's column it equals are integers, UUIDs, dates or
+/// timestamps of one type, whose text is one value's and no other's (the keys
+/// rows are matched by). Without dates, an item keyed on one read its table
+/// once for each date.
 fn grouped(
     body: &str,
     alias: &str,
@@ -1379,13 +1380,15 @@ fn grouped(
             .iter()
             .find(|f| !f.is_deleted && f.name == column)
             .or_else(|| fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))?;
-        Some(field.db_type.clone())
+        // As declared: a `timestamp`'s text is not a `timestamptz`'s.
+        Some(field.literal_type())
     };
     let (_, inner) = grouped_body(body, alias, columns, None, typed)?;
     let mut first: Option<DbType> = None;
     for (column, (inner_relation, inner_column)) in columns.iter().zip(&inner) {
         let outer = type_of(relation, column)?;
-        if !(is_integer(&outer) || outer == DbType::UUID) || type_of(inner_relation, inner_column)? != outer {
+        let one_text = is_integer(&outer) || matches!(outer, DbType::UUID | DbType::DATE | DbType::TIMESTAMP | DbType::DATETIME);
+        if !one_text || type_of(inner_relation, inner_column)? != outer {
             return None;
         }
         first.get_or_insert(outer);

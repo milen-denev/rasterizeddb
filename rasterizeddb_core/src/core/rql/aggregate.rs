@@ -1140,10 +1140,7 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem], position_of: &dyn 
     use crate::core::rql::lexer_query::{column_name, leading_word};
 
     // Two items can share a label (`sum(a), sum(b)`), which finds the first.
-    let key_of = |at: usize| {
-        let label = items[at].label();
-        if items.iter().filter(|i| i.label() == label).count() > 1 { output_position_key(at) } else { label.to_string() }
-    };
+    let key_of = |at: usize| output_key(at, items);
 
     let bare = column_name(token);
     // `b.k` of a join is its own column, not an item `a.k` named `k`.
@@ -5988,6 +5985,17 @@ const OUTPUT_POSITION: &str = "\u{1}#";
 /// The `order_by` key for the output column at `position` (zero-based).
 pub(crate) fn output_position_key(position: usize) -> String {
     format!("{OUTPUT_POSITION}{position}")
+}
+
+/// The `order_by` key for the item at `at` of `items`: its label, or its
+/// position where another item has the same label (`max(a), max(b)`).
+pub(crate) fn output_key(at: usize, items: &[SelectItem]) -> String {
+    let label = items[at].label();
+    if items.iter().filter(|i| i.label() == label).count() > 1 {
+        output_position_key(at)
+    } else {
+        label.to_string()
+    }
 }
 
 /// A plan's `ORDER BY`, as it compares two rows of the output. (See

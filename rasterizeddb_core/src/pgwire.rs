@@ -101,6 +101,8 @@ mod block_error_tests;
 mod feature_round_tests;
 #[cfg(test)]
 mod cursors_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod join_subquery_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
 #[cfg(all(test, feature = "vector"))]

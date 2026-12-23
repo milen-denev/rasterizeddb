@@ -667,6 +667,16 @@ fn aliased_select_item(sql: &str, start: usize, end: usize) -> bool {
     opens && after.len() > 3 && after[..2].eq_ignore_ascii_case(b"AS") && after[2].is_ascii_whitespace()
 }
 
+/// Whether the subquery at `start..end` is a condition by itself (`WHERE
+/// (SELECT flag …)`, `CASE WHEN (SELECT flag …) THEN`), compared with nothing.
+fn stands_as_condition(sql: &str, start: usize, end: usize) -> bool {
+    let before = sql[..start].trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+    let after = sql[end..].trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+    let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+    ["WHERE", "AND", "OR", "NOT", "ON", "HAVING", "WHEN"].iter().any(|w| word.eq_ignore_ascii_case(w))
+        && !after.starts_with(['=', '<', '>', '!', '+', '-', '*', '/', '%', '|', '&', '^', ':'])
+}
+
 /// Whether `start` lies in the select list of the `SELECT` that `sql` is:
 /// before its top-level `FROM`, or anywhere in one that has none.
 fn in_select_list(sql: &str, start: usize) -> bool {
@@ -734,6 +744,49 @@ fn own_type_name(cell: &crate::core::row::row::Column) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The type any other subquery value is written with where a function or an
+/// operator reads it ([`subquery::value_place`]), or where it is a column of a
+/// relation the statement makes: as bare text, `length(…)` of a `bytea` counted
+/// its hex, `… = '…'` compared spellings, and `CREATE TABLE … AS SELECT
+/// (SELECT u …) AS x` made a text column. `None` for text and for a type whose
+/// literal says it already (a number).
+///
+/// `declared`: the type of the subquery's item, for a cell that is reported as
+/// it is stored (a document is text).
+///
+/// [`subquery::value_place`]: crate::core::rql::subquery::value_place
+fn any_type_name(cell: &crate::core::row::row::Column, declared: Option<&crate::core::db_type::DbType>) -> Option<String> {
+    use crate::core::db_type::DbType;
+    if let Some(own) = own_type_name(cell) {
+        return Some(own);
+    }
+    let ty = match (&cell.column_type, declared) {
+        (DbType::STRING, Some(declared @ (DbType::JSONB | DbType::JSONTEXT | DbType::JSON | DbType::TSVECTOR))) => declared,
+        (DbType::JSON, Some(declared @ DbType::JSONTEXT)) => declared,
+        (ty, _) => ty,
+    };
+    Some(match ty {
+        DbType::JSONTEXT => "json".to_string(),
+        DbType::JSONB | DbType::JSON => "jsonb".to_string(),
+        // With its length: `bit` alone is one bit.
+        DbType::BIT => format!("bit({})", crate::core::pg_types::format_bit_string(cell.data.into_slice())?.len()),
+        DbType::VARBIT => "varbit".to_string(),
+        DbType::UUID
+        | DbType::INET
+        | DbType::MACADDR
+        | DbType::MACADDR8
+        | DbType::TSVECTOR
+        | DbType::POINT
+        | DbType::LINE
+        | DbType::LSEG
+        | DbType::BOX
+        | DbType::PATH
+        | DbType::POLYGON
+        | DbType::CIRCLE => crate::core::rql::cte::sql_type_name(ty)?.to_ascii_lowercase(),
+        _ => return None,
+    })
 }
 
 /// `item`, a computed `FROM` item (`unnest(ARRAY[(SELECT …), …]) AS v`), with
@@ -3348,7 +3401,12 @@ pub async fn substitute_in_subqueries(
                 .into_iter()
                 .map(|padded| !padded)
                 .collect();
-            let predicate = subquery::multi_exists_predicate(&spec, &rows, &exact)?;
+            let predicate = subquery::multi_exists_predicate(
+                &spec,
+                &rows,
+                &exact,
+                !subquery::unknown_is_false(&current, clause.start, clause.end),
+            )?;
             current = format!(
                 "{}{}{}",
                 &current[..clause.start],
@@ -3390,7 +3448,15 @@ pub async fn substitute_in_subqueries(
                 literal
             })
         };
-        let replacement = subquery::exists_to_in_pinned(&clause, &outer, &pin)?;
+        let mut replacement = subquery::exists_to_in_pinned(&clause, &outer, &pin)?;
+        // `EXISTS` is false for an outer NULL, where `NULL IN (…)` is
+        // unknown: kept so under NOT, or as a value, it lost the row or was
+        // NULL (`NOT (EXISTS (…))`, `SELECT EXISTS (…)`).
+        if !clause.negated && !subquery::unknown_is_false(&current, clause.start, clause.end)
+            && let Some((outer_ref, _)) = replacement.split_once(" IN (SELECT ")
+        {
+            replacement = format!("({outer_ref} IS NOT NULL AND {replacement})");
+        }
         current = format!(
             "{}{}{}",
             &current[..clause.start],
@@ -3444,6 +3510,25 @@ pub async fn substitute_in_subqueries(
                 .copied()
                 .flatten(),
         );
+        let listed = in_select_list(&current, found.start);
+        let place = subquery::value_place(&current, found.start, found.end);
+        // Under UTC a join's timestamp, or an expression's the reader above
+        // cannot parse, is of no known kind. Where its type is read it is
+        // asked for: `date_trunc('day', (SELECT a.ts FROM a JOIN b …))` of
+        // the bare text was NULL.
+        let zoned_item = if zoned_item.is_none()
+            && !matches!(place, subquery::ValuePlace::Whole | subquery::ValuePlace::Cast)
+            && !(listed && place == subquery::ValuePlace::Item)
+            && rows.first().and_then(|r| r.columns.first()).is_some_and(|c| c.column_type == crate::core::db_type::DbType::DATETIME)
+        {
+            match described_columns(&found.inner_sql, database).await.first().map(|(_, ty)| ty) {
+                Some(crate::core::db_type::DbType::TIMESTAMP) => Some(false),
+                Some(crate::core::db_type::DbType::DATETIME) => Some(true),
+                _ => None,
+            }
+        } else {
+            zoned_item
+        };
         // A `vector` column's value (`ORDER BY v <-> (SELECT v FROM t WHERE
         // id = 5)`): a scan reports the cell as text, as it does a document,
         // and its packed bytes were refused as a constant.
@@ -3468,13 +3553,18 @@ pub async fn substitute_in_subqueries(
         // search on a fresh install) failed "text = integer".
         // In a select list only (a lateral's `SELECT (…) AS __v` is one): in
         // a WHERE a typed JSONB NULL is a comparison the filter cannot make.
-        let literal = if rows.is_empty() && literal == "NULL" && in_select_list(&current, found.start) {
+        // And so a column of a relation the statement makes, from a row that
+        // holds a NULL as from none.
+        let made = !listed && place == subquery::ValuePlace::Item;
+        let literal = if literal == "NULL" && (listed && rows.is_empty() || made) {
             crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
                 .first()
                 .cloned()
                 .flatten()
                 // `ARRAY` alone names no type to cast to.
                 .filter(|t| *t != crate::core::db_type::DbType::ARRAY)
+                // A NULL of no type goes into any column, as it did.
+                .filter(|t| listed || *t != crate::core::db_type::DbType::STRING)
                 .and_then(|t| crate::core::rql::cte::sql_type_name(&t))
                 .map_or(literal, |name| format!("CAST(NULL AS {name})"))
         } else {
@@ -3505,15 +3595,69 @@ pub async fn substitute_in_subqueries(
         // text, `(SELECT now()) = now()` compared a string with a timestamp
         // and was false, `(SELECT current_date) + 1` was refused, and a
         // boolean was the number 1 (`(SELECT true) AND true` failed).
-        let literal = if in_select_list(&current, found.start) {
-            let cell = rows.first().and_then(|r| r.columns.first());
-            let own = cell.filter(|_| literal != "NULL").and_then(own_type_name);
+        // Everywhere else a function or an operator reads the value, it is
+        // written with its type too: `INSERT … SELECT substr((SELECT b …), 1,
+        // 2)` cut the hex text of a `bytea`, and stored that.
+        let cell = rows.first().and_then(|r| r.columns.first()).filter(|_| literal != "NULL");
+        let instant = cell.is_some_and(|c| c.column_type == crate::core::db_type::DbType::DATETIME);
+        // An instant's literal has its offset, which the element made of a
+        // typed one loses.
+        let as_text = place == subquery::ValuePlace::Element && instant && zoned_item == Some(true);
+        let read = match place {
+            subquery::ValuePlace::Inside | subquery::ValuePlace::Element | subquery::ValuePlace::BesideConstant => true,
+            subquery::ValuePlace::Item => !listed,
+            // The cast types the text as it would the value, bits aside
+            // (`'1010'::int` is a thousand and ten).
+            subquery::ValuePlace::Cast => cell.is_some_and(|c| {
+                matches!(c.column_type, crate::core::db_type::DbType::BIT | crate::core::db_type::DbType::VARBIT)
+            }),
+            subquery::ValuePlace::Whole => false,
+        };
+        let boolean = cell.is_some_and(|c| c.column_type == crate::core::db_type::DbType::BOOL);
+        // A MySQL or SQL Server session reads a flag as a number (`(SELECT
+        // flag …) + 1`, an integer column's value), but for a condition.
+        let number = boolean
+            && !listed
+            && place != subquery::ValuePlace::Item
+            && crate::core::statement_clock::front_end()
+            && !stands_as_condition(&current, found.start, found.end);
+        let literal = if as_text || number {
+            literal
+        } else if boolean && place == subquery::ValuePlace::BesideConstant {
+            // Under a cast: the filter compares a bare `true` with a string
+            // as no value (`(SELECT flag …) = 'true'` kept no row).
+            format!("{}::boolean", literal != "0")
+        } else if let Some(cell) = cell.filter(|_| listed || read) {
+            let own = if read {
+                let declared = if cell.column_type == crate::core::db_type::DbType::STRING
+                    || cell.column_type == crate::core::db_type::DbType::JSON
+                {
+                    match crate::core::rql::cte::declared_item_types(&found.inner_sql, database).into_iter().next().flatten() {
+                        Some(declared) => Some(declared),
+                        None => Box::pin(crate::core::rql::cte::first_item_type(&found.inner_sql, &rows, database)).await,
+                    }
+                } else {
+                    None
+                };
+                any_type_name(cell, declared.as_ref())
+            } else {
+                own_type_name(cell)
+            };
             match own {
                 // `(SELECT v …)[1]` reads an element of the value.
                 Some(name) if current[found.end..].trim_start().starts_with('[') => format!("({literal}::{name})"),
                 Some(name) => format!("{literal}::{name}"),
-                None => select_list_typed_literal(literal, cell.map(|c| &c.column_type), zoned_item),
+                None => select_list_typed_literal(literal, Some(&cell.column_type), zoned_item),
             }
+        } else if boolean
+            && !(place != subquery::ValuePlace::Cast
+                && current[..found.start].trim_end().ends_with(['=', '<', '>'])
+                && crate::pg_params::compared_in_a_where(&current[..found.start]))
+        {
+            // The number 1 is no condition (`WHERE (SELECT true)`), and was
+            // stored as `1` in a text column. One compared with a column
+            // stays a number: a MySQL flag may be compared with an integer.
+            if literal == "0" { "false".to_string() } else { "true".to_string() }
         } else if crate::pg_params::compared_in_a_where(&current[..found.start])
             && rows.first().and_then(|r| r.columns.first()).is_some_and(|c| {
                 matches!(c.column_type, crate::core::db_type::DbType::DATETIME | crate::core::db_type::DbType::TIMESTAMP)
@@ -3532,6 +3676,15 @@ pub async fn substitute_in_subqueries(
             // and matched the whole day, where PostgreSQL compares the
             // column's midnight with it.
             format!("{literal}::{}", if zoned_item == Some(true) { "timestamptz" } else { "timestamp" })
+        } else {
+            literal
+        };
+        // `5-(SELECT -1)` was `5--1`, a comment to the end of the statement,
+        // and `(SELECT -1)::text` the negation of a text.
+        let literal = if literal.starts_with('-')
+            && (current[..found.start].ends_with('-') || current[found.end..].trim_start().starts_with("::"))
+        {
+            format!("({literal})")
         } else {
             literal
         };
