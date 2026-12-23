@@ -1701,7 +1701,7 @@ pub(crate) async fn definer_refusal_of(
             Err(e) => return Some(crate::core::rql::privileges::unreadable("routine", &e.to_string())),
         };
         for routine in routines {
-            let body = match functions::inline_calls(database, &routine.body, tx, Some(owner), false).await {
+            let body = match functions::body_to_read(database, &routine.body, tx, owner).await {
                 Ok(text) => text.unwrap_or(routine.body.clone()),
                 Err((code, message)) => return Some((code, message)),
             };
