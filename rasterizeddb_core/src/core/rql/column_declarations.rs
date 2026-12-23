@@ -1036,6 +1036,11 @@ pub(crate) async fn rename_column(
                 decl.checks.put(at, entry);
                 decl.checks.retire(&name);
             }
+            None => {
+                decl.checks.replace(&name, entry);
+                // An older record of the old name is not to load again.
+                decl.checks.retire(&name);
+            }
             _ => decl.checks.replace(&name, entry),
         }
     }
