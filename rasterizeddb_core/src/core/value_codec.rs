@@ -1967,7 +1967,7 @@ pub fn array_slice(raw: &[u8], lo: i64, hi: i64) -> Option<Vec<u8>> {
 
 /// The element type an array's element OID names, for ordering its elements
 /// as that type; `None` for text, and for an OID no column type here has.
-fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbType> {
+pub(crate) fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbType> {
     use crate::core::db_type::DbType;
     Some(match oid {
         16 => DbType::BOOL,
@@ -3345,6 +3345,150 @@ pub fn canonical_float_cell(db_type: &crate::core::db_type::DbType, bytes: &[u8]
             }
         }
         _ => None,
+    }
+}
+
+/// Whether two values of `db_type` that `=` calls equal may be stored as
+/// different bytes, so that a key of them is [`equality_key`] and not the
+/// bytes.
+pub fn needs_equality_key(db_type: &crate::core::db_type::DbType) -> bool {
+    use crate::core::db_type::DbType;
+    matches!(db_type, DbType::JSONB | DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::CHAR)
+        || crate::core::pg_types::has_group_key(db_type)
+}
+
+/// What a stored value of one column is keyed by where equal values have to
+/// meet: the same bytes for two of them exactly when `=` calls them equal.
+/// The stored bytes themselves, borrowed, for every type
+/// [`needs_equality_key`] does not name.
+///
+/// For values of one type and one scale: a sixteen-byte NUMERIC does not say
+/// its scale, so it is its own key.
+pub fn equality_key<'a>(db_type: &crate::core::db_type::DbType, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    use crate::core::db_type::DbType;
+    use std::borrow::Cow;
+    let key = match db_type {
+        DbType::JSONB if !bytes.is_empty() => {
+            let mut key = Vec::with_capacity(bytes.len() + 8);
+            crate::core::jsonb::push_group_key(bytes, &mut key);
+            Some(key)
+        }
+        DbType::DECIMAL => canonical_numeric_cell(bytes),
+        DbType::F32 | DbType::F64 => canonical_float_cell(db_type, bytes),
+        DbType::CHAR => Some(legacy_char_canonical(bytes).to_vec()),
+        t if crate::core::pg_types::has_group_key(t) => return crate::core::pg_types::group_key(t, bytes),
+        _ => None,
+    };
+    key.map_or(Cow::Borrowed(bytes), Cow::Owned)
+}
+
+/// [`equality_key`] of a value an expression gave. A sixteen-byte NUMERIC is
+/// at the engine's scale there, and one expression may give it for one row
+/// and a cell carrying its own scale for the next.
+pub fn computed_equality_key<'a>(
+    db_type: &crate::core::db_type::DbType,
+    bytes: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    if *db_type == crate::core::db_type::DbType::DECIMAL
+        && let Ok(cell) = <[u8; 16]>::try_from(bytes)
+    {
+        // As `canonical_numeric_cell` has it.
+        let mut m = i128::from_le_bytes(cell);
+        let mut s = if m == 0 { 0 } else { DECIMAL_SCALE };
+        while s > 0 && m % 10 == 0 {
+            m /= 10;
+            s -= 1;
+        }
+        return std::borrow::Cow::Owned(decimal_cell_with_scale(m, s));
+    }
+    equality_key(db_type, bytes)
+}
+
+#[cfg(test)]
+mod equality_key_tests {
+    use super::{computed_equality_key, decimal_cell_with_scale, equality_key, needs_equality_key, parse_array_literal_as, DECIMAL_SCALE};
+    use crate::core::db_type::DbType;
+    use crate::core::pg_types::{encode_interval, parse_interval, parse_range};
+
+    /// Values in classes of `=`: one key within a class, another in each.
+    fn check(ty: DbType, classes: Vec<Vec<Vec<u8>>>) {
+        assert!(needs_equality_key(&ty), "{ty:?}");
+        let keys: Vec<Vec<Vec<u8>>> =
+            classes.iter().map(|c| c.iter().map(|v| equality_key(&ty, v).into_owned()).collect()).collect();
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate() {
+                for x in a {
+                    for y in b {
+                        assert_eq!(x == y, i == j, "{ty:?}: classes {i} and {j}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_values_have_one_key_and_others_have_others() {
+        check(
+            DbType::F64,
+            [vec![0.0f64, -0.0], vec![f64::NAN, -f64::NAN], vec![1.0], vec![-1.0], vec![f64::INFINITY]]
+                .into_iter()
+                .map(|c| c.into_iter().map(|v| v.to_le_bytes().to_vec()).collect())
+                .collect(),
+        );
+        check(
+            DbType::DECIMAL,
+            vec![
+                vec![decimal_cell_with_scale(10, 1), decimal_cell_with_scale(100, 2), decimal_cell_with_scale(1, 0)],
+                vec![decimal_cell_with_scale(0, 0), decimal_cell_with_scale(0, 3)],
+                vec![decimal_cell_with_scale(10, 0)],
+                vec![decimal_cell_with_scale(-1, 0)],
+            ],
+        );
+        let interval = |t: &str| encode_interval(parse_interval(t).expect(t));
+        check(
+            DbType::INTERVAL,
+            vec![vec![interval("1 mon"), interval("30 days"), interval("720 hours")], vec![interval("1 day"), interval("24:00:00")]],
+        );
+        let array = |t: &str| parse_array_literal_as(t, 1700).expect(t);
+        check(
+            DbType::ARRAY,
+            vec![
+                vec![array("{1.0,2}"), array("{1,2.00}")],
+                vec![array("{2,1}")],
+                vec![array("{{1,2}}")],
+                vec![array("{1,NULL}")],
+                vec![array("{}")],
+            ],
+        );
+        let range = |t: &str| parse_range(&DbType::NUMRANGE, t).expect(t);
+        check(
+            DbType::NUMRANGE,
+            vec![vec![range("[1.0,2)"), range("[1,2.00)")], vec![range("[1,2]")], vec![range("empty")], vec![range("[1,)")]],
+        );
+    }
+
+    /// A number from an expression, at the engine's scale or its own.
+    #[test]
+    fn a_computed_number_is_keyed_by_its_value() {
+        let engine = (15 * 10i128.pow(DECIMAL_SCALE - 1)).to_le_bytes();
+        let own = decimal_cell_with_scale(150, 2);
+        assert_eq!(computed_equality_key(&DbType::DECIMAL, &engine), computed_equality_key(&DbType::DECIMAL, &own));
+        assert_ne!(
+            computed_equality_key(&DbType::DECIMAL, &engine),
+            computed_equality_key(&DbType::DECIMAL, &decimal_cell_with_scale(151, 2))
+        );
+        assert_eq!(
+            computed_equality_key(&DbType::DECIMAL, &[0; 16]),
+            computed_equality_key(&DbType::DECIMAL, &decimal_cell_with_scale(0, 3))
+        );
+    }
+
+    #[test]
+    fn other_types_are_their_own_key() {
+        for ty in [DbType::I32, DbType::I64, DbType::STRING, DbType::UUID, DbType::DATETIME, DbType::DATE, DbType::BOOL] {
+            assert!(!needs_equality_key(&ty), "{ty:?}");
+            assert!(matches!(equality_key(&ty, &[1, 2, 3]), std::borrow::Cow::Borrowed(&[1, 2, 3])), "{ty:?}");
+        }
     }
 }
 

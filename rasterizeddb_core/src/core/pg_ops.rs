@@ -306,13 +306,13 @@ fn structural(
             _ => return None,
         }),
         DbType::ARRAY => {
-            let outer = crate::core::value_codec::format_array(left)?;
-            let inner = crate::core::value_codec::format_array(right)?;
-            let outer = array_elements(&outer);
-            let inner = array_elements(&inner);
+            // By what `=` compares an element by, and a NULL one is equal to
+            // nothing, a NULL included.
+            let (outer, inner) = pg_types::array_element_keys(left, right)?;
+            let held = |e: &Option<Vec<u8>>| e.is_some() && outer.contains(e);
             Some(match op {
-                PgOp::Contains => inner.iter().all(|e| outer.contains(e)),
-                PgOp::Overlaps => inner.iter().any(|e| outer.contains(e)),
+                PgOp::Contains => inner.iter().all(held),
+                PgOp::Overlaps => inner.iter().any(held),
                 _ => return None,
             })
         }
@@ -560,35 +560,6 @@ fn text_match(text: &[u8], query: &[u8]) -> bool {
     };
     let ts = |t| crate::core::text_search::to_tsvector("english", t);
     crate::core::text_search::matches(&ts(text), &crate::core::text_search::plainto_tsquery("english", query))
-}
-
-/// The elements of an array's text form, `{a,b,"c d"}`.
-fn array_elements(text: &str) -> Vec<String> {
-    let trimmed = text.trim();
-    let body = trimmed
-        .strip_prefix('{')
-        .and_then(|t| t.strip_suffix('}'))
-        .unwrap_or(trimmed);
-    let mut out = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => in_quotes = !in_quotes,
-            '\\' if in_quotes => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-            }
-            ',' if !in_quotes => out.push(std::mem::take(&mut current)),
-            _ => current.push(c),
-        }
-    }
-    if !current.is_empty() || !out.is_empty() {
-        out.push(current);
-    }
-    out.into_iter().map(|e| e.trim().to_string()).collect()
 }
 
 #[cfg(test)]
@@ -1226,6 +1197,49 @@ mod tests {
             ),
             Some(false)
         );
+    }
+
+    /// Elements are compared as `=` compares them, whatever their text, and a
+    /// NULL one equals nothing.
+    #[test]
+    fn an_arrays_elements_are_compared_by_value() {
+        let array = |text: &str, oid: i32| crate::core::value_codec::parse_array_literal_as(text, oid).unwrap();
+        let ask = |op: PgOp, a: &[u8], b: &[u8]| evaluate(op, &DbType::ARRAY, a, &DbType::ARRAY, b);
+        let numbers = array("{1.0,2}", 1700);
+        // The literal's elements have no type of their own (25, text).
+        assert_eq!(ask(PgOp::Contains, &numbers, &array("{1}", 25)), Some(true));
+        assert_eq!(ask(PgOp::ContainedBy, &numbers, &array("{2.0,1,7}", 25)), Some(true));
+        assert_eq!(ask(PgOp::Overlaps, &numbers, &array("{9,2.00}", 1700)), Some(true));
+        assert_eq!(ask(PgOp::Overlaps, &numbers, &array("{1.1}", 1700)), Some(false));
+        assert_eq!(ask(PgOp::Contains, &array("{-0}", 701), &array("{0}", 701)), Some(true));
+        assert_eq!(ask(PgOp::Contains, &array("{t}", 16), &array("{true}", 25)), Some(true));
+        // A literal's elements are read as the other side's type.
+        for (stored, oid, literal, held) in [
+            ("{t}", 16, "{yes}", true),
+            ("{t}", 16, "{1}", true),
+            ("{t}", 16, "{on}", true),
+            ("{f}", 16, "{off}", true),
+            ("{f}", 16, "{on}", false),
+            ("{1}", 23, "{01}", true),
+            ("{1}", 23, "{+1}", true),
+            ("{1}", 23, "{x}", false),
+            ("{2024-01-01}", 1082, "{2024-1-1}", true),
+            ("{550e8400-e29b-41d4-a716-446655440000}", 2950, "{550E8400-E29B-41D4-A716-446655440000}", true),
+            ("{10}", 1700, "{1e1}", true),
+            ("{10}", 1700, "{+10}", true),
+            ("{-0.5}", 1700, "{-5e-1}", true),
+            ("{10}", 1700, "{1e2}", false),
+        ] {
+            assert_eq!(ask(PgOp::Contains, &array(stored, oid), &array(literal, 25)), Some(held), "{stored} @> {literal}");
+            assert_eq!(ask(PgOp::Overlaps, &array(literal, 25), &array(stored, oid)), Some(held), "{literal} && {stored}");
+        }
+        // Text stays text.
+        assert_eq!(ask(PgOp::Contains, &array("{1.0}", 25), &array("{1}", 25)), Some(false));
+        let null = array("{NULL,a}", 25);
+        assert_eq!(ask(PgOp::Contains, &null, &array("{NULL}", 25)), Some(false));
+        assert_eq!(ask(PgOp::Overlaps, &null, &array("{NULL}", 25)), Some(false));
+        assert_eq!(ask(PgOp::Contains, &null, &array("{a}", 25)), Some(true));
+        assert_eq!(ask(PgOp::Contains, &null, &array("{}", 25)), Some(true));
     }
 
     #[test]

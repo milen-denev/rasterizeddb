@@ -1640,15 +1640,10 @@ pub fn group_key<'a>(db_type: &DbType, bytes: &'a [u8]) -> std::borrow::Cow<'a, 
     key.map_or(Cow::Borrowed(bytes), Cow::Owned)
 }
 
-/// [`group_key`] of an array: its dimensions and its elements' keys. `None`
-/// when its bytes are its key, as for elements whose text is one per value.
-fn array_group_key(bytes: &[u8]) -> Option<Vec<u8>> {
-    let (oid, dims, elements) = crate::core::value_codec::decode_array_dims(bytes)?;
-    // An empty array has several stored forms.
-    if elements.is_empty() {
-        return Some(Vec::new());
-    }
-    let element = match oid {
+/// The type of an array's elements, by OID, when equal ones may be written
+/// as different texts. An element is kept as its text.
+fn keyed_element(oid: i32) -> Option<DbType> {
+    Some(match oid {
         700 => DbType::F32,
         701 => DbType::F64,
         1186 => DbType::INTERVAL,
@@ -1661,7 +1656,67 @@ fn array_group_key(bytes: &[u8]) -> Option<Vec<u8>> {
         3910 => DbType::TSTZRANGE,
         3912 => DbType::DATERANGE,
         _ => return None,
+    })
+}
+
+/// The elements of two arrays, `None` for a NULL, each as what `=` compares
+/// it by: one key for `1` and `1.0` of a `numeric[]`. Either side may be a
+/// literal whose elements are as they were written; both are then read as
+/// the other's type (`{01}` holds the `1` of an `int[]`, `{yes}` the `t` of
+/// a `boolean[]`). `None` for bytes that are not an array.
+#[allow(clippy::type_complexity)]
+pub(crate) fn array_element_keys(a: &[u8], b: &[u8]) -> Option<(Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>)> {
+    use crate::core::value_codec::{decode_array_dims, element_type_of_oid, encode_element};
+    let ((oid_a, _, a), (oid_b, _, b)) = (decode_array_dims(a)?, decode_array_dims(b)?);
+    let ty = keyed_element(oid_a).or_else(|| keyed_element(oid_b));
+    // Two arrays of one type hold their elements in that type's one text,
+    // but for a boolean, which may be the word it was written as.
+    let read_as = if oid_a != oid_b || oid_a == 16 {
+        element_type_of_oid(oid_a).or_else(|| element_type_of_oid(oid_b))
+    } else {
+        None
     };
+    let keys = |elements: Vec<Option<&[u8]>>| -> Vec<Option<Vec<u8>>> {
+        elements
+            .into_iter()
+            .map(|e| {
+                e.map(|e| {
+                    let mut key = Vec::with_capacity(e.len() + 8);
+                    if let Some(ty) = &ty {
+                        push_element_key(ty, e, &mut key);
+                    } else if let Some(ty) = &read_as {
+                        // Tagged, so that a text the type refuses is never
+                        // taken for another value's bytes.
+                        match std::str::from_utf8(e).ok().and_then(|text| encode_element(ty, text)) {
+                            Some(cell) => {
+                                key.push(1);
+                                key.extend_from_slice(&cell);
+                            }
+                            None => {
+                                key.push(0);
+                                key.extend_from_slice(e);
+                            }
+                        }
+                    } else {
+                        key.extend_from_slice(e);
+                    }
+                    key
+                })
+            })
+            .collect()
+    };
+    Some((keys(a), keys(b)))
+}
+
+/// [`group_key`] of an array: its dimensions and its elements' keys. `None`
+/// when its bytes are its key, as for elements whose text is one per value.
+fn array_group_key(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (oid, dims, elements) = crate::core::value_codec::decode_array_dims(bytes)?;
+    // An empty array has several stored forms.
+    if elements.is_empty() {
+        return Some(Vec::new());
+    }
+    let element = keyed_element(oid)?;
     let mut out = Vec::with_capacity(bytes.len() + 16);
     out.push(dims.len() as u8);
     for d in &dims {
@@ -1689,13 +1744,23 @@ fn push_element_key(element: &DbType, raw: &[u8], out: &mut Vec<u8>) {
     };
     // A numeric's own digits: a cell of the engine's scale would round them.
     if *element == DbType::DECIMAL {
-        let (negative, digits) = match text.strip_prefix('-') {
-            Some(rest) => (true, rest),
-            None => (false, text),
-        };
-        let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-        if !plain {
-            return out.extend_from_slice(raw);
+        fn signed(text: &str) -> (bool, &str) {
+            match text.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, text),
+            }
+        }
+        let written: String;
+        let (mut negative, mut digits) = signed(text);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            // A literal's `1e1` or `+10`, as its plain digits.
+            let number = crate::core::value_codec::own_scale_cell_any(text)
+                .and_then(|cell| crate::core::rql::wide_numeric::read_cell(&cell, None));
+            let Some(number) = number else {
+                return out.extend_from_slice(raw);
+            };
+            written = number.to_text();
+            (negative, digits) = signed(&written);
         }
         let digits = digits.trim_start_matches('0');
         let digits = if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits };

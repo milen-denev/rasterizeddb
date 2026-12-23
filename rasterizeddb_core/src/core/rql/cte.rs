@@ -986,20 +986,56 @@ fn self_scaled_width(
     self_scaled.then(|| widest.min(most).min(38u32.saturating_sub(integer_digits)))
 }
 
-/// The literal one cell is written into a materialised relation as.
+/// The type one cell of a materialised relation is read as.
 ///
 /// A cell a scan reports as `STRING` is read as the column's declared type
 /// when that type is stored as a string: the bytes are a document, an array
 /// or a range, and quoting them as text wrote their encoding back.
-fn cell_literal(column: &RelationColumn, cell: &crate::core::row::row::Column) -> Option<String> {
-    let as_type = match &column.declared {
+fn cell_type(column: &RelationColumn, cell: &crate::core::row::row::Column) -> DbType {
+    match &column.declared {
         Some(declared)
             if cell.column_type == DbType::STRING && declared.physical() == DbType::STRING =>
         {
             declared.clone()
         }
         _ => cell.column_type.clone(),
-    };
+    }
+}
+
+/// What a cell of a recursive query's column is told apart by: one form for
+/// all the values `=` calls equal, a NULL's its own. `literal` is what
+/// [`cell_literal`] writes the cell as.
+fn cell_identity<'a>(
+    column: &RelationColumn,
+    cell: &'a crate::core::row::row::Column,
+    literal: &'a str,
+) -> std::borrow::Cow<'a, [u8]> {
+    use crate::core::value_codec;
+    // In a column of floats, as the float it is there: 1e+20 is 100000000000000000000.0.
+    if let Some(declared @ (DbType::F32 | DbType::F64)) = &column.declared
+        && let Ok(v) = literal.trim_matches('\'').parse::<f64>()
+    {
+        let v = if *declared == DbType::F32 { f64::from(v as f32) } else { v };
+        let v = if v == 0.0 { 0.0 } else if v.is_nan() { f64::NAN } else { v };
+        return std::borrow::Cow::Owned(v.to_bits().to_le_bytes().to_vec());
+    }
+    let ty = cell_type(column, cell);
+    match ty {
+        // As its digits, which an integer of the same column has too.
+        DbType::DECIMAL if literal.contains('.') && literal.bytes().all(|b| b.is_ascii_digit() || b == b'.' || b == b'-') => {
+            std::borrow::Cow::Borrowed(literal.trim_end_matches('0').trim_end_matches('.').as_bytes())
+        }
+        // -0 is 0.
+        DbType::F32 | DbType::F64 if literal.trim_matches('\'') == "-0" => std::borrow::Cow::Borrowed(b"0"),
+        DbType::F32 | DbType::F64 | DbType::DECIMAL => std::borrow::Cow::Borrowed(literal.as_bytes()),
+        ty if value_codec::needs_equality_key(&ty) => value_codec::equality_key(&ty, cell.data.into_slice()),
+        _ => std::borrow::Cow::Borrowed(literal.as_bytes()),
+    }
+}
+
+/// The literal one cell is written into a materialised relation as.
+fn cell_literal(column: &RelationColumn, cell: &crate::core::row::row::Column) -> Option<String> {
+    let as_type = cell_type(column, cell);
     // A decimal is written at the scale it arrived at. Its cells are not
     // brought to the engine scale first (see `run_query_rows_scaled`), so a
     // cell with no scale of its own is at its column's.
@@ -2803,8 +2839,7 @@ async fn materialize_recursive(
     let columns = relation_columns(anchor, &labels, &anchor_rows, scales.as_deref(), database)
         .await
         .map_err(|i| format!("{subject} returned a type that cannot be materialised in column '{}'", labels.get(i).map(String::as_str).unwrap_or("?")))?;
-    // A row as the literals it is stored back with: the identity UNION
-    // compares by, NULL equal to NULL as there.
+    // A row as the literals it is stored back with.
     let literals = |row: &crate::core::row::row::Row| -> Result<Vec<String>, String> {
         if row.columns.len() < labels.len() {
             return Err(format!("{subject} returned {} columns but names {}", row.columns.len(), labels.len()));
@@ -2820,12 +2855,23 @@ async fn materialize_recursive(
             })
             .collect()
     };
-    let mut seen: std::collections::HashSet<Vec<String>> = std::collections::HashSet::new();
+    // What UNION compares a row by: each cell's literal, or its value where
+    // equal values have several (`24:00:00` is `1 day`, 1.0 is 1.00).
+    let identity = |row: &crate::core::row::row::Row, literals: &[String]| -> Vec<u8> {
+        let mut key = Vec::new();
+        for ((cell, column), literal) in row.columns.iter().zip(columns.iter()).zip(literals) {
+            let value = cell_identity(column, cell, literal);
+            key.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            key.extend_from_slice(&value);
+        }
+        key
+    };
+    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut keep = |rows: Vec<crate::core::row::row::Row>| -> Result<Vec<(crate::core::row::row::Row, Vec<String>)>, String> {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let key = literals(&row)?;
-            if all || seen.insert(key.clone()) {
+            if all || seen.insert(identity(&row, &key)) {
                 out.push((row, key));
             }
         }

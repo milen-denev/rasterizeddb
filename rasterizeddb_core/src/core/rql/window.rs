@@ -1048,8 +1048,8 @@ pub type WindowValue = Option<Vec<u8>>;
 /// range`, `numeric field overflow`, the grouped aggregate's wording. It used
 /// to answer NULL, which a client cannot tell from an all-NULL frame.
 pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, String> {
-    // A document partitions by its value, as `=` compares it: `{"a":1}` and
-    // `{"a":1.0}` are one partition. A NULL is its own key (`None`), apart
+    // By value, as `=` compares: `{"a":1}` and `{"a":1.0}`, `1 day` and
+    // `24:00:00`, 0 and -0 are one partition each. A NULL is its own key (`None`), apart
     // from every value: its cell holds the type's zeroes (the NULL lives in
     // the column's companion, and the per-row retyping types the cell NULL),
     // so keyed by its bytes it shared a partition with 0, 0.00, '' or false.
@@ -1071,22 +1071,7 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                 key.extend_from_slice(&u64::MAX.to_le_bytes());
                 continue;
             };
-            let bytes = cell.data.into_slice();
-            if f.db_type == DbType::JSONB && !bytes.is_empty() {
-                let mut document = Vec::new();
-                crate::core::jsonb::push_group_key(bytes, &mut document);
-                push(key, &document);
-            } else if let Some(canonical) = (f.db_type == DbType::DECIMAL)
-                .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
-                .flatten()
-            {
-                push(key, &canonical);
-            } else if let Some(canonical) = crate::core::value_codec::canonical_float_cell(&f.db_type, bytes) {
-                // -0 partitions with 0, every NaN with NaN.
-                push(key, &canonical);
-            } else {
-                push(key, bytes);
-            }
+            push(key, &crate::core::value_codec::equality_key(&f.db_type, cell.data.into_slice()));
         }
     };
 

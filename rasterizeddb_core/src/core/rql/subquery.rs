@@ -2238,13 +2238,8 @@ pub fn quantified_predicate(
         } else {
             column.column_type.clone()
         };
-        let key = match (db_type == DbType::DECIMAL)
-            .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
-            .flatten()
-        {
-            Some(canonical) => canonical,
-            None => bytes.to_vec(),
-        };
+        // By value: `x = ALL` and `x <> ANY` ask whether two values differ.
+        let key = value_codec::equality_key(&db_type, bytes).into_owned();
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
@@ -2453,8 +2448,8 @@ pub fn rows_to_value_list_as(
     out.push('(');
     let mut had_null = false;
     let mut first = true;
-    // Keyed by type tag and stored bytes, so equal values of different types
-    // (a UNION can mix them) are never merged.
+    // Keyed by type tag and value, so equal values of different types (a
+    // UNION can mix them) are never merged.
     let mut seen: ahash::HashSet<(u8, std::borrow::Cow<[u8]>)> =
         ahash::HashSet::with_capacity_and_hasher(rows.len(), Default::default());
 
@@ -2476,18 +2471,7 @@ pub fn rows_to_value_list_as(
         } else {
             column.column_type.clone()
         };
-        let key = if db_type == DbType::JSONB {
-            let mut key = Vec::with_capacity(bytes.len() + 8);
-            crate::core::jsonb::push_group_key(bytes, &mut key);
-            std::borrow::Cow::Owned(key)
-        } else if let Some(canonical) = (db_type == DbType::DECIMAL)
-            .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
-            .flatten()
-        {
-            std::borrow::Cow::Owned(canonical)
-        } else {
-            std::borrow::Cow::Borrowed(bytes)
-        };
+        let key = value_codec::equality_key(&db_type, bytes);
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
@@ -2528,6 +2512,41 @@ pub fn rows_to_value_list_as(
 #[cfg(test)]
 mod correlation_tests {
     use super::*;
+
+    /// Two values `=` calls equal are one value to a quantifier and to a
+    /// list, whichever bytes hold them.
+    #[test]
+    fn equal_values_are_one_whatever_their_bytes() {
+        let row = |ty: DbType, bytes: &[u8]| {
+            let mut data = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
+            data.into_slice_mut().copy_from_slice(bytes);
+            let mut columns = crate::core::row::row::RowColumns::new();
+            columns.push(crate::core::row::row::Column { schema_id: 0, data, column_type: ty });
+            Row { position: 0, columns, length: 0 }
+        };
+        let interval = |t: &str| {
+            row(DbType::INTERVAL, &crate::core::pg_types::encode_interval(crate::core::pg_types::parse_interval(t).unwrap()))
+        };
+        let float = |f: f64| row(DbType::F64, &f.to_le_bytes());
+        for (equal, other) in [
+            ([interval("1 mon"), interval("30 days")], interval("1 day")),
+            ([float(0.0), float(-0.0)], float(1.0)),
+        ] {
+            let sql = |quantifier: &str| format!("SELECT 1 FROM t WHERE v {quantifier} (SELECT v FROM u)");
+            let predicate = |quantifier: &str, rows: &[Row]| {
+                let sql = sql(quantifier);
+                let found = crate::core::sql_scan::find_quantified_subquery(&sql).unwrap().unwrap();
+                quantified_predicate(&found, rows, false, true).unwrap()
+            };
+            assert!(predicate("= ALL", &equal).starts_with("(v = "), "{}", predicate("= ALL", &equal));
+            assert!(predicate("<> ANY", &equal).starts_with("(v <> "), "{}", predicate("<> ANY", &equal));
+            assert_eq!(rows_to_value_list(&equal, false, true).unwrap().0.matches(',').count(), 0);
+            let [first, _] = equal;
+            let two = [first, other];
+            assert!(predicate("<> ANY", &two).starts_with("(v IS NOT NULL"), "{}", predicate("<> ANY", &two));
+            assert_eq!(rows_to_value_list(&two, false, true).unwrap().0.matches(',').count(), 1);
+        }
+    }
 
     #[test]
     fn a_row_operand_is_told_from_a_single_one() {

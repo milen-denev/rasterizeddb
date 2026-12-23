@@ -59,6 +59,59 @@ pub(super) fn lock_key(cells: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// A [`lock_key`] with each cell as what `=` compares it by, the columns
+/// being of `types`; as it is when it cannot be read as one.
+fn lock_key_by_value(key: &[u8], types: &[crate::core::db_type::DbType]) -> Vec<u8> {
+    let read = || -> Option<Vec<Vec<u8>>> {
+        let (mut at, mut cells) = (0usize, Vec::with_capacity(types.len()));
+        for ty in types {
+            let len = u32::from_le_bytes(key.get(at..at + 4)?.try_into().ok()?) as usize;
+            at += 4;
+            cells.push(crate::core::value_codec::equality_key(ty, key.get(at..at + len)?).into_owned());
+            at += len;
+        }
+        (at == key.len()).then_some(cells)
+    };
+    read().map_or_else(|| key.to_vec(), |cells| lock_key(&cells))
+}
+
+/// Which of `change`'s old keys no row of `parent_table` holds the value of
+/// now. `present`: the keys as stored that its rows hold, of those asked
+/// for. A key spelled otherwise by its update (1.0 set to 1.00) is not gone.
+pub(super) fn values_gone(
+    database: &Arc<Database>,
+    parent_table: &str,
+    change: &KeyChange,
+    present: &std::collections::HashSet<Vec<u8>>,
+) -> Vec<bool> {
+    let single = change.columns.is_empty();
+    let names: Vec<&str> =
+        if single { vec![change.column.as_str()] } else { change.columns.iter().map(String::as_str).collect() };
+    let types: Option<Vec<crate::core::db_type::DbType>> = database.schema_view(parent_table).and_then(|view| {
+        let fields = &view.schema().fields;
+        names
+            .iter()
+            .map(|name| {
+                fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)).map(|f| f.db_type.clone())
+            })
+            .collect()
+    });
+    // Most keys have one form per value: their bytes answer it.
+    let types = types.filter(|types| types.iter().any(crate::core::value_codec::needs_equality_key));
+    let Some(types) = types else {
+        return change.old_stored.iter().map(|k| !present.contains(k)).collect();
+    };
+    let by_value = |key: &[u8]| -> Vec<u8> {
+        if single {
+            crate::core::value_codec::equality_key(&types[0], key).into_owned()
+        } else {
+            lock_key_by_value(key, &types)
+        }
+    };
+    let held: std::collections::HashSet<Vec<u8>> = present.iter().map(|k| by_value(k)).collect();
+    change.old_stored.iter().map(|k| !held.contains(&by_value(k))).collect()
+}
+
 /// `(a = 1 AND b = 2) OR (a = 3 AND b = 4)`: rows holding one of `tuples`
 /// in `columns`.
 pub(super) fn tuple_predicate(columns: &[String], tuples: &[Vec<String>]) -> String {
@@ -647,20 +700,22 @@ fn serialization_failure(parent_table: &str, fk: &ForeignKey, child_table: &str)
 
 /// The old tuples of `change` (a composite key's referenced columns moved by
 /// an `UPDATE`) no row of `parent_table` holds any more, as of now: what a
-/// child can no longer reference. Index into `change.old_tuples`.
+/// child can no longer reference. Indexes into `change.old_tuples`, and for
+/// each of `change`'s tuples whether its value is gone too ([`values_gone`]).
 async fn vanished_tuples_fut(
     database: &Arc<Database>,
     parent_table: &str,
     change: &KeyChange,
     tx: TxId,
-) -> Result<Vec<usize>, String> {
+) -> Result<(Vec<usize>, Vec<bool>), String> {
     let present: std::collections::HashSet<Vec<u8>> =
         tuples_now(database, parent_table, &change.columns, &change.old_tuples, tx, None, KeySide::Parent)
             .await?
             .iter()
             .map(|cells| lock_key(cells))
             .collect();
-    Ok((0..change.old_stored.len()).filter(|i| !present.contains(&change.old_stored[*i])).collect())
+    let gone = values_gone(database, parent_table, change, &present);
+    Ok(((0..change.old_stored.len()).filter(|i| !present.contains(&change.old_stored[*i])).collect(), gone))
 }
 
 /// `ON UPDATE` of composite key `fk` (on `child_table`) once the `UPDATE`
@@ -682,13 +737,19 @@ async fn on_update_fut(
 ) -> Result<(), String> {
     use crate::core::rql::foreign_key::ReferentialAction;
     let restrict_self = fk.on_update == ReferentialAction::Restrict && child_table.eq_ignore_ascii_case(parent_table);
-    let vanished: Vec<usize> = if restrict_self {
-        (0..change.old_stored.len()).collect()
+    let (mut vanished, gone): (Vec<usize>, Vec<bool>) = if restrict_self {
+        ((0..change.old_stored.len()).collect(), vec![true; change.old_stored.len()])
     } else {
         vanished_tuples(database, parent_table, change, tx).await.map_err(|e| {
             format!("foreign key \"{}\" could not be checked: {}", fk.name, e)
         })?
     };
+    // A tuple still held in another spelling (1.0 set to 1.00) leaves no
+    // child without a parent; an action still runs for it, as PostgreSQL's
+    // does.
+    if fk.on_update == ReferentialAction::NoAction {
+        vanished.retain(|i| gone[*i]);
+    }
     if vanished.is_empty() {
         return Ok(());
     }
@@ -703,7 +764,7 @@ async fn on_update_fut(
     if moved.is_empty() {
         return Ok(());
     }
-    let child_old: Vec<Vec<String>> = moved.iter().map(|(_, t)| t.clone()).collect();
+    let child_old: Vec<Vec<String>> = moved.iter().filter(|(i, _)| gone[*i]).map(|(_, t)| t.clone()).collect();
     if !fk.on_update.blocks() {
         for chunk in moved.chunks(chunk_for(fk.columns.len())) {
             let tuples: Vec<Vec<String>> = chunk.iter().map(|(_, t)| t.clone()).collect();
@@ -742,7 +803,7 @@ async fn on_update_fut(
             run_action(database, fk, child_table, &statement, depth, tx).await?;
         }
     }
-    if referenced_by_child(database, child_table, fk, &child_old, tx).await? {
+    if !child_old.is_empty() && referenced_by_child(database, child_table, fk, &child_old, tx).await? {
         return Err(match fk.on_update {
             ReferentialAction::Cascade | ReferentialAction::SetNull => {
                 serialization_failure(parent_table, fk, child_table)
@@ -943,7 +1004,7 @@ pub(super) fn vanished_tuples<'a>(
     parent_table: &'a str,
     change: &'a KeyChange,
     tx: TxId,
-) -> Boxed<'a, Result<Vec<usize>, String>> {
+) -> Boxed<'a, Result<(Vec<usize>, Vec<bool>), String>> {
     Box::pin(vanished_tuples_fut(database, parent_table, change, tx))
 }
 

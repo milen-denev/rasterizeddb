@@ -1989,37 +1989,8 @@ impl Acc {
                 }
                 return;
             }
-            // A document, an interval, an array or a range by its value too:
-            // `{"a": 1}` is `{"a": 1.0}`, and `1 day` is `24:00:00`.
-            if let Some(value) = bytes
-                && let Some(key) = distinct_key(own, value)
-            {
-                if keys.insert(key) {
-                    seen.insert(value.to_vec());
-                }
-                return;
-            }
             if let Some(value) = bytes {
-                // -0.0 and 0.0 are one value to `=`, and so to DISTINCT.
-                let zero = match own {
-                    DbType::F64 if value.len() == 8 && f64::from_le_bytes(value.try_into().unwrap()) == 0.0 => {
-                        Some(0f64.to_le_bytes().to_vec())
-                    }
-                    DbType::F32 if value.len() == 4 && f32::from_le_bytes(value.try_into().unwrap()) == 0.0 => {
-                        Some(0f32.to_le_bytes().to_vec())
-                    }
-                    // A legacy `CHAR`'s cells of one value are one value
-                    // (`value_codec::legacy_char_canonical`).
-                    DbType::CHAR => Some(crate::core::value_codec::legacy_char_canonical(value).to_vec()),
-                    // A NUMERIC carrying its own scale: 1.5 and 1.50 are one.
-                    DbType::DECIMAL => crate::core::value_codec::canonical_numeric_cell(value),
-                    _ => None,
-                };
-                match zero {
-                    Some(canonical) => seen.insert(canonical),
-                    None if !seen.contains(value) => seen.insert(value.to_vec()),
-                    None => false,
-                };
+                insert_distinct(seen, keys, own, value);
             }
             return;
         }
@@ -2291,18 +2262,24 @@ impl Acc {
         }
         if let (
             Acc::Distinct { seen, null, collation, keys, ty, .. },
-            Acc::Distinct { seen: theirs, null: their_null, .. },
+            Acc::Distinct { seen: theirs, null: their_null, keys: their_keys, .. },
         ) = (&mut *self, other)
         {
             match collation {
-                None if *ty == DbType::JSONB || crate::core::pg_types::has_group_key(ty) => {
+                // No value on either side is in other bytes than its key.
+                None if keys.is_empty()
+                    && their_keys.is_empty()
+                    && *ty != DbType::JSONB
+                    && !crate::core::pg_types::has_group_key(ty) =>
+                {
+                    seen.extend(theirs.iter().cloned())
+                }
+                None => {
                     // (In a fixed order here too.)
                     let mut theirs: Vec<&Vec<u8>> = theirs.iter().collect();
                     theirs.sort();
                     for value in theirs {
-                        if distinct_key(ty, value).is_none_or(|key| keys.insert(key)) {
-                            seen.insert(value.clone());
-                        }
+                        insert_distinct(seen, keys, ty, value);
                     }
                 }
                 Some(strength) => {
@@ -2316,7 +2293,6 @@ impl Acc {
                         }
                     }
                 }
-                None => seen.extend(theirs.iter().cloned()),
             }
             *null |= *their_null;
             return;
@@ -2610,11 +2586,19 @@ impl Acc {
             // values sort together); a tie goes to the run met first.
             AggFunc::Mode => {
                 let present: Vec<&Vec<u8>> = values.iter().filter_map(|(_, v)| v.as_ref()).collect();
+                let ty = elem.as_ref().map_or(DbType::UNKNOWN, |f| f.db_type.clone());
+                let by_value = crate::core::value_codec::needs_equality_key(&ty);
                 let mut best: Option<(&Vec<u8>, usize)> = None;
                 let mut i = 0;
                 while i < present.len() {
                     let mut j = i + 1;
-                    while j < present.len() && present[j] == present[i] {
+                    let key = by_value.then(|| crate::core::value_codec::computed_equality_key(&ty, present[i]));
+                    while j < present.len()
+                        && (present[j] == present[i]
+                            || key.as_ref().is_some_and(|key| {
+                                *key == crate::core::value_codec::computed_equality_key(&ty, present[j])
+                            }))
+                    {
                         j += 1;
                     }
                     if best.is_none_or(|(_, n)| j - i > n) {
@@ -5073,6 +5057,48 @@ fn distinct_key(ty: &DbType, value: &[u8]) -> Option<Vec<u8>> {
         return Some(key);
     }
     crate::core::pg_types::has_group_key(ty).then(|| crate::core::pg_types::group_key(ty, value).into_owned())
+}
+
+/// Adds `value` to a DISTINCT aggregate's `seen` unless a value equal to it
+/// is there: the first spelling met is the one that stays, so 1.0 before 1
+/// sums and shows as 1.0. `keys` holds the key of each value seen that is not
+/// its own key.
+pub(crate) fn insert_distinct(
+    seen: &mut std::collections::HashSet<Vec<u8>>,
+    keys: &mut std::collections::HashSet<Vec<u8>>,
+    ty: &DbType,
+    value: &[u8],
+) {
+    use crate::core::value_codec;
+    // A document, an interval, an array or a range: `{"a": 1}` is
+    // `{"a": 1.0}`, and `1 day` is `24:00:00`. The key is not a value of the
+    // type, so it is never looked for among them.
+    if let Some(key) = distinct_key(ty, value) {
+        if keys.insert(key) {
+            seen.insert(value.to_vec());
+        }
+        return;
+    }
+    // One of the equal values is the key here: 0 of -0, the one NaN, 1.5 of
+    // 1.50, a legacy `CHAR`'s one stored form.
+    let form = match ty {
+        DbType::F64 | DbType::F32 => value_codec::canonical_float_cell(ty, value),
+        DbType::DECIMAL => value_codec::canonical_numeric_cell(value),
+        DbType::CHAR => Some(value_codec::legacy_char_canonical(value).to_vec()),
+        _ => None,
+    };
+    match form {
+        Some(form) if form != value => {
+            if !seen.contains(&form) && keys.insert(form) {
+                seen.insert(value.to_vec());
+            }
+        }
+        _ => {
+            if !seen.contains(value) && (keys.is_empty() || !keys.contains(value)) {
+                seen.insert(value.to_vec());
+            }
+        }
+    }
 }
 
 /// Appends the part of a key of a value that is keyed by more than its bytes

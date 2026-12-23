@@ -6065,6 +6065,10 @@ async fn apply_on_update(
         .map_err(unchecked)?
         .into_iter()
         .collect();
+        // An old key whose value a row still holds, spelled otherwise (1.0 set
+        // to 1.00), leaves no child without a parent. An action still runs
+        // for it, as PostgreSQL's does.
+        let gone = fk_composite::values_gone(database, parent_table, change, &present);
         // Each old key at the child column's type (P4 round 3); one no child
         // value can equal references nothing, and is left out.
         let old_for_child = parent_literals_for_child(database, &child_table, &fk, &change.old_literals);
@@ -6074,7 +6078,14 @@ async fn apply_on_update(
         let restrict_self =
             fk.on_update == ReferentialAction::Restrict && child_table.eq_ignore_ascii_case(parent_table);
         let vanished: Vec<usize> = (0..change.old_stored.len())
-            .filter(|i| (restrict_self || !present.contains(&change.old_stored[*i])) && old_for_child[*i].is_some())
+            .filter(|&i| {
+                let moved = if fk.on_update == ReferentialAction::NoAction {
+                    gone[i]
+                } else {
+                    restrict_self || !present.contains(&change.old_stored[i])
+                };
+                moved && old_for_child[i].is_some()
+            })
             .collect();
         if vanished.is_empty() {
             continue;
@@ -6151,11 +6162,19 @@ async fn apply_on_update(
             }
         }
 
+        let gone_literals: Vec<String> = vanished
+            .iter()
+            .filter(|&&i| restrict_self || gone[i])
+            .filter_map(|&i| old_for_child[i].clone())
+            .collect();
+        if gone_literals.is_empty() {
+            continue;
+        }
         let left = referenced_values_now(
             database,
             &child_table,
             &fk_column,
-            &vanished_literals,
+            &gone_literals,
             tx,
             Some(1),
             KeySide::Child,
@@ -15254,6 +15273,23 @@ fn batch_key_part(
         }
     }
     match stored_key_bytes(&literal, field) {
+        // By value: `24:00:00` is `1 day`. A number written plainly is keyed
+        // so already; one past 38 digits or from an expression is not.
+        Some(bytes) if field.db_type == crate::core::db_type::DbType::JSONB
+            || crate::core::value_codec::keeps_own_scale(field)
+            || crate::core::pg_types::has_group_key(&field.db_type) =>
+        {
+            let key = crate::core::value_codec::computed_equality_key(&field.db_type, &bytes);
+            Some(std::iter::once(1u8).chain(key.iter().copied()).collect())
+        }
+        // -0 is 0, as the number written or as the float it evaluated to.
+        Some(bytes)
+            if matches!(field.db_type, crate::core::db_type::DbType::F32 | crate::core::db_type::DbType::F64)
+                && (std::str::from_utf8(&bytes).ok().and_then(|t| t.parse::<f64>().ok()) == Some(0.0)
+                    || crate::core::value_codec::equality_key(&field.db_type, &bytes).iter().all(|b| *b == 0)) =>
+        {
+            Some(vec![1, b'0'])
+        }
         Some(bytes) => Some(std::iter::once(1u8).chain(bytes).collect()),
         None => match crate::core::rql::expr::parse(&literal, &[]) {
             // NULL however written (`NULL::text`, `(NULL)`) equals nothing.
@@ -32559,19 +32595,15 @@ async fn execute_query_rows_body(
                                             &row,
                                             slot_schema,
                                         ) {
-                                            // (By its value where bytes do not say it.)
-                                            Ok(crate::core::rql::expr::Value::Data { bytes, db_type })
-                                                if crate::core::pg_types::has_group_key(&db_type) =>
-                                            {
-                                                let value = crate::core::pg_types::group_key(&db_type, &bytes);
+                                            // By value: 1.0 is 1.00, -0 is 0, `1 day` is `24:00:00`.
+                                            Ok(crate::core::rql::expr::Value::Data { bytes, db_type }) => {
+                                                let value =
+                                                    crate::core::value_codec::computed_equality_key(&db_type, &bytes);
                                                 key.push(1);
                                                 key.extend_from_slice(&(value.len() as u32).to_le_bytes());
                                                 key.extend_from_slice(&value);
                                             }
-                                            Ok(value) => {
-                                                key.extend_from_slice(format!("{value:?}").as_bytes());
-                                                key.push(0);
-                                            }
+                                            Ok(crate::core::rql::expr::Value::Null) => key.push(0),
                                             Err(e) => {
                                                 let mut result = vec![3u8];
                                                 result.extend_from_slice(e.as_bytes());
