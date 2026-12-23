@@ -2587,15 +2587,29 @@ fn parse_select_query(
             };
             t.trim_matches('"').to_string()
         };
-        // One by its position or its output name is the column it stands for:
-        // `DISTINCT ON (1) k … ORDER BY k`, `DISTINCT ON (k) k AS x … ORDER
-        // BY x`.
-        let meant = |t: &str| match output_item_named(t, &select_items) {
-            Some(i) => match &select_items[i] {
-                SelectItem::Column { field, .. } => norm(&field.name),
-                _ => format!("#{i}"),
-            },
-            None => norm(t),
+        // The items as written; none when a `*` stands for several.
+        let written: Vec<String> = crate::core::rql::lexer_ct::split_definitions(columns_part)
+            .iter()
+            .map(|item| crate::core::rql::distinct_on::norm(split_alias(item.trim()).0))
+            .collect();
+        // One by its position, its output name or its text is the item it
+        // stands for, and any other is what it computes: `DISTINCT ON (1) k …
+        // ORDER BY k`, `DISTINCT ON (abs(k)) abs(k) AS x … ORDER BY x`.
+        let meant = |t: &str| {
+            let item = output_item_named(t, &select_items).or_else(|| {
+                let text = crate::core::rql::distinct_on::norm(t);
+                (written.len() == select_items.len()).then(|| written.iter().position(|w| *w == text)).flatten()
+            });
+            let of_expr = |expr: &crate::core::rql::expr::Expr| match expr {
+                crate::core::rql::expr::Expr::Column(field) => norm(&field.name),
+                expr => format!("{expr:?}"),
+            };
+            match item.map(|i| (i, &select_items[i])) {
+                Some((_, SelectItem::Column { field, .. })) => norm(&field.name),
+                Some((_, SelectItem::RowExpr { expr, .. })) => of_expr(expr),
+                Some((i, _)) => format!("#{i}"),
+                None => crate::core::rql::expr::parse(t, schema).map_or_else(|_| norm(t), |expr| of_expr(&expr)),
+            }
         };
         if !order_terms.is_empty() {
             // PostgreSQL's rule: the sort starts with keys, in any order, and
