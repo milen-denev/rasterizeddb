@@ -5675,6 +5675,21 @@ fn lists_arithmetic(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         && expand_expression_in_lists(body, schema) == body
 }
 
+/// Whether `body` is an `IN` list or a `BETWEEN` with a function in it whose
+/// every call is another value (`nextval('s') IN (2, 4)`, `random() BETWEEN
+/// a AND b`): the evaluator computes it as often as PostgreSQL does. Spelled
+/// out as comparisons of the scan, it was computed for each of them.
+fn lists_what_answers_anew(body: &str) -> bool {
+    crate::core::rql::expr::answers_anew(body)
+        && comparison_operator(body).is_some_and(|(at, _, keyword)| {
+            let mut rest = body[at..].trim_start();
+            if rest.len() > 3 && rest.as_bytes()[..3].eq_ignore_ascii_case(b"NOT") {
+                rest = rest[3..].trim_start();
+            }
+            keyword && (crate::core::sql_scan::starts_with_keyword(rest, "IN") || crate::core::sql_scan::starts_with_keyword(rest, "BETWEEN"))
+        })
+}
+
 /// Whether the evaluator reads `body` as a condition.
 fn reads_as_condition(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
     crate::core::rql::expr::parse(&format!("CASE WHEN ({body}) THEN true WHEN NOT ({body}) THEN false END"), schema).is_ok()
@@ -6181,6 +6196,7 @@ fn lift_term(
         || nonfinite_beside_expression(body, schema)
         || inexact_beside_integers(body, schema)
         || (plain && lists_arithmetic(body, schema) && reads_as_condition(body, schema))
+        || (lists_what_answers_anew(body) && reads_as_condition(body, schema))
         || (plain && subtracts_quoted(body) && comparison_operator(body).is_some() && reads_as_condition(body, schema))
         || ((!plain || tests_arithmetic_for_null(body)) && tests_uncompared_for_null(body, schema))
     {
