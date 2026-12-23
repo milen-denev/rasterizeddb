@@ -308,6 +308,20 @@ async fn mysql_driver_end_to_end() {
     );
     assert_eq!(row.get::<i64, _>("d"), 3);
     assert_eq!(row.get::<String, _>("f"), "x");
+    // DIV has the rank of `*` and `/`, read from the left, and takes any
+    // operand. MySQL 8.4's answers.
+    let row = c
+        .fetch_one(
+            "SELECT (7) DIV 2 AS a, (5 + 4) DIV (2) AS b, 5 * 3 DIV 2 AS c, 1 + 9 DIV 2 * 3 AS d, \
+             ABS(-9) DIV 2 AS e, (90 DIV 4) DIV 5 AS f, '9' DIV '2' AS g, \
+             CASE WHEN 1 = 1 THEN 9 ELSE 4 END DIV 2 AS h, -9 DIV 2 AS i",
+        )
+        .await
+        .unwrap();
+    for (name, want) in [("a", 3i64), ("b", 4), ("c", 7), ("d", 13), ("e", 4), ("f", 4), ("g", 4), ("h", 4), ("i", -4)] {
+        let got = row.try_get::<i64, _>(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(got, want, "{name}");
+    }
     let names: Vec<String> = sqlx::query_scalar("SELECT Name FROM items ORDER BY id LIMIT 1, 2")
         .fetch_all(&mut c)
         .await
