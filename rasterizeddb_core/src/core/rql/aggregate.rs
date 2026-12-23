@@ -1062,7 +1062,7 @@ impl SelectItem {
             // `MIN`/`MAX` of a typed array column is that array type, as the
             // column is (`integer[]`), and its cells go out in that type's
             // binary form from this one type.
-            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg: Some(field), arg_expr: None, .. }
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc, arg: Some(field), arg_expr: None, .. }
                 if field.db_type == DbType::ARRAY && matches!(field.text_typmod(), Some(TextTypmod::Element(_))) =>
             {
                 match field.text_typmod() {
@@ -1075,7 +1075,7 @@ impl SelectItem {
             // `timestamp`, as the column is. Its result type is the column's
             // storage type, `timestamptz`'s; described from that, the value
             // was shown with a `+00` it does not have.
-            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg: Some(field), arg_expr: None, .. }
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc, arg: Some(field), arg_expr: None, .. }
                 if field.literal_type() == DbType::TIMESTAMP =>
             {
                 DbType::TIMESTAMP
@@ -1083,7 +1083,7 @@ impl SelectItem {
             // And of an expression that yields one: `max(greatest(ts, d))`,
             // `min(coalesce(ts, d))`, `max(ts + interval '1 day')` were
             // described and shown as `timestamptz`.
-            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg_expr: Some(arg), .. }
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc, arg_expr: Some(arg), .. }
                 if self.result_type() == DbType::DATETIME && crate::core::rql::expr::yields_timestamp(&arg.expr) =>
             {
                 DbType::TIMESTAMP

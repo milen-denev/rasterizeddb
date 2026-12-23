@@ -227,6 +227,11 @@ fn branch_sides(branch: &str, types: &[Option<DbType>]) -> Vec<Side> {
     {
         return sides;
     }
+    // A set operation in parentheses has the types it came to, not those of
+    // its first branch.
+    if crate::core::rql::join::union_branches(crate::core::sql_scan::without_outer_parentheses(branch)).is_some() {
+        return sides;
+    }
     for (at, item) in crate::core::rql::lexer_ct::split_definitions(list).iter().enumerate() {
         let item = item.trim();
         if item == "*" || item.ends_with(".*") {
