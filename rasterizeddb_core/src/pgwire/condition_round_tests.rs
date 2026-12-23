@@ -186,6 +186,11 @@ async fn a_subscript_and_a_path_in_a_condition() {
         ("SELECT j['k'] ->> 0 FROM v WHERE id = 1", "3"),
         ("SELECT id FROM v WHERE j['k'] ->> 0 = '3'", "1"),
         ("SELECT id FROM v WHERE j['k'][0] = '3'", "1"),
+        ("SELECT id FROM v WHERE j['k'][0] IN ('3', '4')", "1"),
+        ("SELECT id FROM v WHERE j['k'][0] BETWEEN '2' AND '4'", "1"),
+        ("SELECT id FROM v WHERE coalesce(j, j) = '{}'", "2"),
+        ("SELECT id FROM v WHERE coalesce(j, j) NOT IN ('{}')", "1"),
+        ("SELECT id FROM v WHERE coalesce(j, j) IS NULL", "3"),
         ("SELECT id FROM v WHERE (w)[2] = 'y'", "1"),
         ("SELECT id FROM v WHERE (j -> 'n')::int > 2", "1"),
     ])
@@ -202,6 +207,27 @@ async fn an_array_of_a_typed_value_and_a_constant() {
         ("SELECT ARRAY[id, 7], pg_typeof(ARRAY[id, 7]) FROM z ORDER BY id", "{1,7}|integer[] / {2,7}|integer[] / {3,7}|integer[]"),
     ])
     .await;
+}
+
+/// `~` before an operand is no match: the value stays an integer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bitwise_not_is_a_value() {
+    answers(&[
+        ("SELECT CASE WHEN id = 1 THEN 6 & ~4 END FROM a ORDER BY id", "2 / NULL"),
+        ("SELECT (6 & ~4), (id | ~ 1) FROM a ORDER BY id", "2|-1 / 2|-2"),
+    ])
+    .await;
+}
+
+/// `json` has no subscripts; `jsonb` has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_json_value_has_no_subscript() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE js (j json)").await;
+    ok(&db, &mut s, "INSERT INTO js VALUES ('{\"k\":1}')").await;
+    let refused = q(&db, &mut s, "SELECT 1 FROM js WHERE j['k'] = '1'").await.expect_err("json has no subscripts");
+    assert!(refused.contains("cannot subscript type json"), "{refused}");
 }
 
 /// A bound value with no type is read as the array's elements, or as the
