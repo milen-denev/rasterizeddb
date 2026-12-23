@@ -11675,16 +11675,19 @@ async fn update_from_join(
     // functions, and nothing that computes. The columns such an expression
     // reads are projected instead, and the expression is evaluated per row
     // once they are in hand.
-    let (target_schema, target_modifiers): (
+    let (target_schema, target_modifiers, default_reads_table): (
         Vec<crate::core::row::schema::SchemaField>,
         Vec<crate::core::rql::type_modifier::TypeModifier>,
+        bool,
     ) = {
         let entry = database.table_for(table, owner(), TableMode::RowExclusive).await?;
         let handle = entry
             .as_ref()
             .clone()
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
-        (handle.schema.fields.to_vec(), handle.schema.type_modifiers.clone())
+        let default_reads_table = assignments.iter().any(|(_, value)| value.eq_ignore_ascii_case("DEFAULT"))
+            && handle.schema.defaults.iter().any(|d| crate::core::rql::table_defaults::reads(database.id, d));
+        (handle.schema.fields.to_vec(), handle.schema.type_modifiers.clone(), default_reads_table)
     };
 
     let mut projection: Vec<String> = key.names().map(|k| format!("{}.{}", target_alias, k)).collect();
@@ -11709,6 +11712,10 @@ async fn update_from_join(
     });
 
     for (_, value) in &assignments {
+        if value.eq_ignore_ascii_case("DEFAULT") {
+            sources.push(AssignedValue::Default);
+            continue;
+        }
         let stripped = strip_qualifier(value, target_alias);
         let computed = if crate::core::rql::expr::needs_evaluation(&stripped)
             || crate::core::rql::lexer_query::looks_like_row_expression(&stripped)
@@ -11953,6 +11960,7 @@ async fn update_from_join(
         let mut values: Vec<String> = Vec::with_capacity(assignments.len());
         for source in &sources {
             let value = match source {
+                AssignedValue::Default => "DEFAULT".to_string(),
                 // A float is written as the float it is, so the assignment
                 // reads it as every other path does (`expr::from_engine_scale`,
                 // `pg_numeric::from_f64`): bare, its seventeen shortest digits
@@ -12033,7 +12041,9 @@ async fn update_from_join(
     // `RETURNING` keeps a statement per row, so its rows come back in the
     // join's order as they always have. So does any batch with a column
     // `batch_update_sql` cannot type (`batch_cast_type`).
-    let batching = returning.is_none() && !join_write_per_row_only(table);
+    // So does a `DEFAULT` that reads a table: it may be another value for
+    // each row.
+    let batching = returning.is_none() && !default_reads_table && !join_write_per_row_only(table);
     for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
         let batch = if batching && chunk.len() > 1 {
             batch_update_sql(table, &columns, chunk, shared.as_deref(), &key, &target_schema, &target_modifiers)
@@ -13762,6 +13772,9 @@ fn returning_can_fail(sql: &str) -> bool {
 
 /// Where one assigned value comes from once the join has run.
 enum AssignedValue {
+    /// The word `DEFAULT`: no value of the join's, but what the row's own
+    /// `UPDATE` gives the column.
+    Default,
     /// The join projected the value directly; this is its output slot.
     Slot(usize),
     /// The join could not compute it, so it is carried through as written and
