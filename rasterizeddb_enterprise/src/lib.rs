@@ -9,7 +9,6 @@
 //! [`install`] reads one configuration file and installs both, once, at
 //! start-up, before the first session.
 
-#[cfg(feature = "segregation_policies")]
 pub mod admission;
 pub mod placement;
 #[cfg(feature = "tenant_isolation")]
