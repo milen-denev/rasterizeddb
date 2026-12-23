@@ -23,6 +23,9 @@ Scenarios (one cluster per scenario, every server killed when it ends):
   crash-under-load  writers on every node while a random node is SIGKILLed
                  and restarted every few seconds: every acknowledged insert
                  is on every node exactly once, and the nodes agree.
+  planned-stop   writers on every node while each node in turn, the Raft
+                 leader first, is stopped with SIGTERM and started again:
+                 the writers on the other nodes see no error at all.
 
 Leader mode (a shard's Raft group, only the leader serving):
 
@@ -568,6 +571,85 @@ def crash_under_load(c, seconds=60, writers_per_node=2):
     print(f"     {len(acked)} acknowledged, {len(unknown)} in doubt ({len(present & unknown)} of them committed), {refused[0]} refused")
 
 
+def planned_stop(c):
+    """Every node restarted once, the Raft leader first each time. A writer
+    on a node that stays up must see no error: the leader hands over before
+    it stops, and a commit that finds no leader waits for one."""
+    a = c.nodes[0]
+    a.sql("CREATE TABLE planned (id BIGINT PRIMARY KEY, node INT NOT NULL);")
+    c.same("SELECT count(*) FROM planned;")
+    lock = threading.Lock()
+    done = threading.Event()
+    down = set()          # nodes being restarted: their writers stand aside
+    busy = {n.nid: 0 for n in c.nodes}
+    next_id, acked, errors, slowest = [0], set(), [], [0.0]
+
+    def writer(node):
+        s = None
+        while not done.is_set():
+            with lock:
+                off = node.nid in down
+                if not off:
+                    next_id[0] += 1
+                    i = next_id[0]
+                    busy[node.nid] += 1
+            if off:
+                if s:
+                    s.close()
+                    s = None
+                time.sleep(0.05)
+                continue
+            try:
+                s = s or node.session()
+                t = time.time()
+                _, e = s.run(f"INSERT INTO planned VALUES ({i}, {node.nid})", timeout=30)
+                with lock:
+                    slowest[0] = max(slowest[0], time.time() - t)
+                    if e is None:
+                        acked.add(i)
+                    else:
+                        errors.append(f"node {node.nid}: {e}")
+            except Exception as e:
+                with lock:
+                    errors.append(f"node {node.nid}: {e}")
+                s = None
+            finally:
+                with lock:
+                    busy[node.nid] -= 1
+            time.sleep(0.01)
+        if s:
+            s.close()
+
+    threads = [threading.Thread(target=writer, args=(n,)) for n in c.nodes for _ in range(2)]
+    for t in threads:
+        t.start()
+    try:
+        left = list(c.nodes)
+        while left:
+            time.sleep(2)
+            leading = [n for n in left if n.metric("rdb_raft_leader") == 1]
+            victim = (leading or left)[0]
+            left.remove(victim)
+            with lock:
+                down.add(victim.nid)
+            assert wait_for(lambda: busy[victim.nid] == 0, 30), f"node {victim.nid}'s writers did not stop"
+            victim.stop()
+            time.sleep(2)
+            victim.start()
+            assert wait_for(lambda: victim.ready() == 200, 60), f"node {victim.nid} is not ready"
+            with lock:
+                down.discard(victim.nid)
+        time.sleep(2)
+    finally:
+        done.set()
+        for t in threads:
+            t.join(60)
+    assert not errors, f"{len(errors)} errors, e.g. {errors[:3]}"
+    present = {int(x) for x in c.same("SELECT id FROM planned ORDER BY id;", timeout=60).split()}
+    assert present == acked, f"{len(acked - present)} lost, {len(present - acked)} never acknowledged"
+    print(f"     {len(acked)} commits, the slowest took {slowest[0]:.2f} s")
+
+
 def leader_replicates(c):
     """Leader mode (a shard's Raft group): writes on the leader reach every
     replica; a follower refuses a write (25006) and serves a read after the
@@ -833,7 +915,7 @@ CLUSTER_OPTIONS = {
 
 SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no_lost_update), ("doomed", doomed),
              ("parent-child", parent_child), ("serial", serial), ("restart", restart),
-             ("crash-under-load", crash_under_load),
+             ("crash-under-load", crash_under_load), ("planned-stop", planned_stop),
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
              ("leader-failover", leader_failover), ("leader-names", leader_names),
              ("witness-failover", witness_failover),

@@ -3068,7 +3068,21 @@ fn main() -> std::io::Result<()> {
                     let mut voters: Vec<u64> = std::iter::once(id).chain(net.peers.keys().copied()).collect();
                     voters.sort_unstable();
                     let slot = voters.iter().position(|v| *v == id).unwrap_or(0) as u64;
+                    rasterizeddb_core::core::shard::certified::set_leader_wait(args.shard.raft_leader_wait_ms);
                     rasterizeddb_core::core::shard::certified::activate(args.shard.raft_seq_stride, slot);
+                    // The other members commit through this one while it
+                    // leads. It hands leadership over as it begins to stop,
+                    // and again when it comes back (`--raft-preferred-leader`)
+                    // before the last session has ended.
+                    let leading = group.clone();
+                    rasterizeddb_core::shutdown::on_termination(move || {
+                        tokio::spawn(async move {
+                            loop {
+                                leading.step_down(RAFT_STEP_DOWN).await;
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                        });
+                    });
                     println!(
                         "Certified multi-primary replication: member {id} of {} (sequence class {slot} of {})",
                         voters.len(),
@@ -3848,6 +3862,14 @@ fn main() -> std::io::Result<()> {
                 log::warn!("{left} Redis or broker connection(s) still open at the end; they are cut");
             }
         }
+        // This member's own writes are done: another one leads from here on,
+        // rather than the group finding out by an election timeout.
+        #[cfg(feature = "sharding_raft")]
+        if let Some((group, _)) = rasterizeddb_core::core::shard::raft_apply::group()
+            && !group.step_down(RAFT_STEP_DOWN).await
+        {
+            log::warn!("no other voter took the raft group's leadership; the group elects a leader when it can");
+        }
         // Every listener has drained and ended its sessions: the shutdown
         // clean point (docs/persistent-indexes.md §3).
         rasterizeddb_core::shutdown::seal_all(&sealing).await;
@@ -3871,6 +3893,10 @@ fn main() -> std::io::Result<()> {
     rasterizeddb_core::handover::finish();
     Ok(())
 }
+
+/// How long a stop tries to hand the Raft group's leadership over.
+#[cfg(feature = "sharding_raft")]
+const RAFT_STEP_DOWN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How this server hands over on SIGUSR2, and what of its configuration
 /// cannot be: starting the same command line again must open the same

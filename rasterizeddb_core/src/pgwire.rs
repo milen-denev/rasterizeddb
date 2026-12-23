@@ -17030,6 +17030,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("25006: this node refuses writes") {
         return "25006";
     }
+    // A certified commit that found no leader (`certified::propose_commit`),
+    // wrapped the same way: nothing was sent, so it may be run again.
+    if has("40001: the replication group has no leader") {
+        return "40001";
+    }
     // A write in a body run in a read-only transaction (`read_only_message`).
     if m.starts_with("cannot execute ") && m.ends_with(" in a read-only transaction") {
         return "25006";
@@ -24946,6 +24951,11 @@ mod sqlstate_tests {
                 "42601",
             ),
             ("something nobody anticipated", "XX000"),
+            (
+                "could not commit: the rows written could not be made durable (40001: the replication \
+                 group has no leader to order this commit (last known: None); nothing was committed; retry)",
+                "40001",
+            ),
             (
                 "could not commit: the rows written could not be made durable (could not \
                  reserve transaction ids from 9 in /d/db_transactions.next (the disk is full): \

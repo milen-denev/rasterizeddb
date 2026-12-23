@@ -99,6 +99,13 @@ pub struct ShardArgs {
     #[arg(long = "raft-seq-stride", value_name = "N", default_value_t = 16)]
     pub raft_seq_stride: u64,
 
+    /// Certified mode: how long a COMMIT waits for a leader while the group
+    /// has none (one stops, the next is not elected yet) before it fails
+    /// with `40001`. A commit that was sent to a leader is never sent again:
+    /// one whose leader fails is reported as `08007`, as before. 0: no wait.
+    #[arg(long = "raft-leader-wait-ms", value_name = "MS", default_value_t = 5_000)]
+    pub raft_leader_wait_ms: u64,
+
     /// Whether the Raft log is synced before this node acknowledges an entry
     /// (default on). Off is faster on a slow disk; an acknowledged commit is
     /// then lost only if a majority of the nodes lose power at once.
