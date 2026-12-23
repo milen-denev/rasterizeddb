@@ -663,6 +663,8 @@ fn fields_of(
             (DbType::TIMESTAMP, _) => DbType::TIMESTAMP,
             // A `cidr` is stored as an `inet` and always shows its prefix.
             (DbType::CIDR, _) => DbType::CIDR,
+            // A `json` is stored as text, and neither compared nor sorted.
+            (DbType::JSONTEXT, _) => DbType::JSONTEXT,
             (DbType::STRING, Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(n))) => DbType::bpchar(n),
             _ => f.db_type.clone(),
         };

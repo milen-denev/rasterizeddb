@@ -3350,6 +3350,11 @@ pub fn sound(plan: &Plan) -> Result<(), String> {
         Plan::Agg { aggs, .. } if aggs.iter().any(|a| a.distinct && a.arg.as_ref().is_some_and(|e| e.db == DbType::JSONTEXT)) => {
             return held("a DISTINCT aggregate of");
         }
+        Plan::Agg { aggs, .. }
+            if aggs.iter().any(|a| matches!(a.f, AggF::Min | AggF::Max) && a.arg.as_ref().is_some_and(|e| e.db == DbType::JSONTEXT)) =>
+        {
+            return held("MIN or MAX of");
+        }
         Plan::Sort { keys, .. } if json_sorts(keys) => return held("ORDER BY"),
         Plan::Distinct { input } if input.shape().iter().any(|(_, db)| *db == DbType::JSONTEXT) => return held("DISTINCT of"),
         Plan::Union { all: false, .. } if plan.shape().iter().any(|(_, db)| *db == DbType::JSONTEXT) => return held("UNION of"),
