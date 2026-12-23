@@ -585,14 +585,13 @@ pub(super) fn parent_violation(parent_table: &str, fk: &ForeignKey, child_table:
     )
 }
 
-/// `ON DELETE` of composite key `fk` (on `child_table`) for the parent
-/// tuples `tuples` a `DELETE` from `parent_table` removes, already locked
-/// by the caller: `NO ACTION` and `RESTRICT` refuse while a child references
-/// one (a key onto the table itself is put in `deferred`, to be asked once
-/// the delete has run); `CASCADE` deletes the referencing rows; `SET NULL`
-/// and `SET DEFAULT` set the key's columns (or the ones the action lists).
-/// The actions run as statements in the delete's transaction, so a cascade
-/// that triggers another works by recursion; afterwards, anything still
+/// `ON DELETE` of composite key `fk` (on `child_table`) for the tuples a
+/// `DELETE` from `parent_table` removes, already locked by the caller
+/// (`child_tuples`, at the child's types): `NO ACTION` and `RESTRICT` refuse
+/// while a child references one; `CASCADE` deletes the referencing rows;
+/// `SET NULL` and `SET DEFAULT` set the key's columns (or the ones the action
+/// lists). The actions run as statements in the delete's transaction, and
+/// what they lead to joins the queue (`KeyAction`); afterwards, anything still
 /// referencing a deleted tuple as of now is refused, as the one-column path
 /// refuses it.
 #[allow(clippy::too_many_arguments)]
@@ -601,29 +600,15 @@ async fn on_delete_fut(
     parent_table: &str,
     child_table: &str,
     fk: &ForeignKey,
-    tuples: &[Vec<String>],
+    child_tuples: Vec<Vec<String>>,
     depth: usize,
     tx: TxId,
-    deferred: &mut Vec<SelfReference>,
 ) -> Result<(), String> {
     use crate::core::rql::foreign_key::ReferentialAction;
-    let child_tuples: Vec<Vec<String>> =
-        parent_tuples_for_child(database, child_table, fk, tuples).into_iter().flatten().collect();
     if child_tuples.is_empty() {
         return Ok(());
     }
     if fk.on_delete.blocks() {
-        // The table onto itself: its referencing rows may be deleted by this
-        // same statement, so asked once it has run.
-        if child_table.eq_ignore_ascii_case(parent_table) {
-            deferred.push(SelfReference {
-                fk_name: fk.name.clone(),
-                column: String::new(),
-                literals: Vec::new(),
-                composite: Some((fk.clone(), child_tuples)),
-            });
-            return Ok(());
-        }
         if referenced_by_child(database, child_table, fk, &child_tuples, tx).await? {
             return Err(parent_violation(parent_table, fk, child_table));
         }
@@ -681,7 +666,19 @@ async fn on_delete_fut(
             // The blocking actions returned above.
             _ => return Ok(()),
         };
-        run_action(database, fk, child_table, &statement, depth, tx).await?;
+        if let Err(e) = run_action(database, fk, child_table, &statement, depth, tx).await {
+            // The declared default is itself one of the deleted tuples, which
+            // the child's own check finds gone.
+            let default_gone = fk.on_delete == ReferentialAction::SetDefault
+                && fk.on_delete_set_columns().len() == fk.columns.len()
+                && child_tuples.iter().any(|tuple| {
+                    fk.columns.iter().zip(tuple).all(|(c, value)| {
+                        *value == default_literal_for(database, child_table, &crate::core::rql::collation::base_of_key(c))
+                    })
+                })
+                && e.contains("violates foreign key constraint");
+            return Err(if default_gone { parent_violation(parent_table, fk, child_table) } else { e });
+        }
     }
     // As of now, past this transaction's snapshot: a child committed while
     // the tuple's lock was waited for is refused, never left an orphan.
@@ -696,7 +693,7 @@ async fn on_delete_fut(
 }
 
 /// Runs a foreign key's action `statement` on `child_table` in `tx`, one
-/// level deeper (`MAX_CASCADE_DEPTH` bounds a cycle).
+/// level below the statement that led to it.
 async fn run_action(
     database: &Arc<Database>,
     fk: &ForeignKey,
@@ -746,6 +743,20 @@ async fn vanished_tuples_fut(
     Ok(((0..change.old_stored.len()).filter(|i| !present.contains(&change.old_stored[*i])).collect(), gone))
 }
 
+/// For each of the `moved` tuples of `change`, the place among them of the
+/// tuple it moves to (`cascade_order`).
+fn places_of_new(change: &KeyChange, moved: &[(usize, Vec<String>)]) -> Vec<Option<usize>> {
+    let places: std::collections::HashMap<&[String], usize> =
+        moved.iter().enumerate().map(|(at, (i, _))| (change.old_tuples[*i].as_slice(), at)).collect();
+    moved
+        .iter()
+        .map(|(i, _)| {
+            let new: Option<Vec<String>> = change.new_tuples[*i].iter().cloned().collect();
+            new.and_then(|new| places.get(new.as_slice()).copied())
+        })
+        .collect()
+}
+
 /// `ON UPDATE` of composite key `fk` (on `child_table`) once the `UPDATE`
 /// of `parent_table` has written, for the old tuples no parent row holds
 /// now: `NO ACTION` refuses while a child references one (`RESTRICT` of a
@@ -772,11 +783,15 @@ async fn on_update_fut(
             format!("foreign key \"{}\" could not be checked: {}", fk.name, e)
         })?
     };
-    // A tuple still held in another spelling (1.0 set to 1.00) leaves no
-    // child without a parent; an action still runs for it, as PostgreSQL's
-    // does.
-    if fk.on_update == ReferentialAction::NoAction {
-        vanished.retain(|i| gone[*i]);
+    match fk.on_update {
+        // A tuple still held in another spelling (1.0 set to 1.00) leaves no
+        // child without a parent.
+        ReferentialAction::NoAction => vanished.retain(|i| gone[*i]),
+        ReferentialAction::Restrict => {}
+        // An action still runs for it, as PostgreSQL's does, and for one
+        // another row of the parent has taken: the children follow the row
+        // they referenced.
+        _ => vanished = (0..change.old_stored.len()).collect(),
     }
     if vanished.is_empty() {
         return Ok(());
@@ -803,17 +818,36 @@ async fn on_update_fut(
         ))
         .await?
     {
-        if fk.on_update == ReferentialAction::Cascade
-            && let Some(refusal) = held_cascade_refusal(fk, child_table)
-        {
-            return Err(refusal);
-        }
         let (child, columns) = held_names(child_table, &fk.columns);
+        // As the one-column path: a CASE would compare a column with a
+        // case-insensitive collation by its bytes.
+        if fk.on_update == ReferentialAction::Cascade && fk.columns.iter().any(|c| keyed_by_companion(c)) {
+            let Some(order) = cascade_order(&places_of_new(change, &moved)) else {
+                return Err(keys_change_places(fk, child_table));
+            };
+            for (i, tuple) in order.into_iter().map(|at| &moved[at]) {
+                let set = columns
+                    .iter()
+                    .zip(&change.written[*i])
+                    .map(|(c, value)| format!("{c} = {}", value.as_deref().unwrap_or("NULL")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let predicate = tuple_predicate(&columns, std::slice::from_ref(tuple));
+                crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
+                    statement: format!("UPDATE {child} SET {set} WHERE {predicate}"),
+                    parent: parent_table.to_string(),
+                    child: child_table.to_string(),
+                    fk: fk.clone(),
+                    keys: if gone[*i] { vec![tuple.clone()] } else { Vec::new() },
+                });
+            }
+            return Ok(());
+        }
         for chunk in moved.chunks(chunk_for(fk.columns.len())) {
             let tuples: Vec<Vec<String>> = chunk.iter().map(|(_, t)| t.clone()).collect();
             let value = |at: usize| match fk.on_update {
                 ReferentialAction::Cascade => {
-                    let new_of = |i: usize| change.new_tuples[i][at].clone().unwrap_or_else(|| "NULL".to_string());
+                    let new_of = |i: usize| change.written[i][at].clone().unwrap_or_else(|| "NULL".to_string());
                     match chunk {
                         [(i, _)] => new_of(*i),
                         _ => {
@@ -843,6 +877,18 @@ async fn on_update_fut(
         return Ok(());
     }
     if !fk.on_update.blocks() {
+        let mut moved = moved;
+        // In several statements, a tuple moved by one is not to be moved
+        // again by the next.
+        if fk.on_update == ReferentialAction::Cascade && moved.len() > chunk_for(fk.columns.len()) {
+            let Some(order) = cascade_order(&places_of_new(change, &moved)) else {
+                return Err(format!(
+                    "ON UPDATE CASCADE of foreign key \"{}\" is not supported for this many keys that change places",
+                    fk.name
+                ));
+            };
+            moved = order.into_iter().map(|at| moved[at].clone()).collect();
+        }
         for chunk in moved.chunks(chunk_for(fk.columns.len())) {
             let tuples: Vec<Vec<String>> = chunk.iter().map(|(_, t)| t.clone()).collect();
             let predicate = tuple_predicate(&fk.columns, &tuples);
@@ -850,10 +896,12 @@ async fn on_update_fut(
                 .columns
                 .iter()
                 .enumerate()
-                .map(|(at, column)| {
+                .map(|(at, key)| {
+                    // Found by its key, written through the column itself.
+                    let column = &crate::core::rql::collation::base_of_key(key);
                     let value = match fk.on_update {
                         ReferentialAction::Cascade => {
-                            let new_of = |i: usize| change.new_tuples[i][at].clone().unwrap_or_else(|| "NULL".to_string());
+                            let new_of = |i: usize| change.written[i][at].clone().unwrap_or_else(|| "NULL".to_string());
                             match chunk {
                                 [(i, _)] => new_of(*i),
                                 _ => {
@@ -1065,12 +1113,11 @@ pub(super) fn on_delete<'a>(
     parent_table: &'a str,
     child_table: &'a str,
     fk: &'a ForeignKey,
-    tuples: &'a [Vec<String>],
+    child_tuples: Vec<Vec<String>>,
     depth: usize,
     tx: TxId,
-    deferred: &'a mut Vec<SelfReference>,
 ) -> Boxed<'a, Result<(), String>> {
-    Box::pin(on_delete_fut(database, parent_table, child_table, fk, tuples, depth, tx, deferred))
+    Box::pin(on_delete_fut(database, parent_table, child_table, fk, child_tuples, depth, tx))
 }
 
 /// [`vanished_tuples_fut`], boxed where it is made, so a caller's frame never holds

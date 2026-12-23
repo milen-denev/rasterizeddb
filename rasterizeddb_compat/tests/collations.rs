@@ -244,10 +244,7 @@ async fn keys_and_added_columns_follow_the_collation() {
     exec(&pool, "DELETE FROM users WHERE id = 'aBc'").await;
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM roles").fetch_one(&pool).await.unwrap();
     assert_eq!(n, 1);
-    assert_eq!(
-        code(&pool, "CREATE TABLE bad (uid text COLLATE rdb_ci REFERENCES users (id) ON DELETE SET NULL)").await,
-        "0A000"
-    );
+    exec(&pool, "CREATE TABLE kept (uid text COLLATE rdb_ci REFERENCES users (id) ON DELETE SET NULL)").await;
     exec(&pool, "CREATE TABLE notes (id int PRIMARY KEY, uid text COLLATE rdb_ci)").await;
     exec(&pool, "ALTER TABLE notes ADD CONSTRAINT notes_user FOREIGN KEY (uid) REFERENCES users (id)").await;
     exec(&pool, "INSERT INTO notes VALUES (1, 'DEF')").await;
