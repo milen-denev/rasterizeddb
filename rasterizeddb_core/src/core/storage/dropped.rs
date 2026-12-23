@@ -10,7 +10,8 @@
 //! - In a location for tables: those of the tables its pool file places there
 //!   and its catalogue has, and the partitions of its own tables, by the ids
 //!   in their names.
-//! - In a mirror: those that are called as a file of the database is.
+//! - In a mirror: those that are called as a file of the database is, or as
+//!   one of its tables may have: a mirror has some the primary has not.
 //!
 //! And none at all where another database may own one ([`not_ours`]): in a
 //! directory another database of the server names, or one that cannot be read
@@ -129,20 +130,29 @@ impl Leaving {
                     continue;
                 }
             };
-            let tables: Vec<&String> = place
-                .tables
-                .iter()
-                .filter(|table| operator_locations::has_table(&self.root, &place.dir, table))
-                .collect();
+            let tables: HashSet<String> = match place.role {
+                LocationRole::Primary => place
+                    .tables
+                    .iter()
+                    .filter(|table| operator_locations::has_table(&self.root, &place.dir, table))
+                    .cloned()
+                    .collect(),
+                LocationRole::Backup => {
+                    names.iter().filter_map(|name| name.strip_suffix("_schema.db")).map(str::to_string).collect()
+                }
+            };
             let mut own = Vec::new();
             for file in present {
                 let is_its = file.strip_suffix(".tmp").unwrap_or(&file) == COMPACTION_SCRATCH_FILE
                     || match place.role {
                         LocationRole::Primary => {
                             parse_name(&file).is_some_and(|part| uids.contains(&part.uid()))
-                                || tables.iter().any(|table| is_of_table(table, &file))
+                                || is_of_one(&tables, &file)
                         }
-                        LocationRole::Backup => names.contains(super::mirror::copied_name(&file)),
+                        LocationRole::Backup => {
+                            let copied = super::mirror::copied_name(&file);
+                            names.contains(copied) || is_of_one(&tables, copied)
+                        }
                     };
                 if is_its && !is_of_log(&file) && !file.chars().any(char::is_control) {
                     own.push(file);
@@ -385,6 +395,12 @@ fn is_of_table(table: &str, file: &str) -> bool {
     table_owns_file(table, file) || file.strip_prefix(table).is_some_and(|rest| rest == ".ixs" || rest == ".ixm")
 }
 
+/// Whether `file` is one of a table of `tables` ([`is_of_table`]). By the
+/// beginnings of its name: a database may have thousands of both.
+fn is_of_one(tables: &HashSet<String>, file: &str) -> bool {
+    file.char_indices().any(|(at, _)| tables.contains(&file[..at]) && is_of_table(&file[..at], file))
+}
+
 /// Whether `file` is the log of a location or belongs to it.
 fn is_of_log(file: &str) -> bool {
     file.starts_with(wal::DEFAULT_WAL_NAME) || file == "rasterized.ckpt"
@@ -503,6 +519,12 @@ mod tests {
         run(&shop, "CREATE TABLE orders (id UBIGINT, v VARCHAR);").await;
         run(&shop, "INSERT INTO orders (id, v) VALUES (1, 'a');").await;
         assert!(left(&mirror).iter().any(|f| f == "orders.db") && left(&mirror).iter().any(|f| f == "kept_schema.db"));
+
+        // What a move leaves in the mirror alone, and the mark of a copy that
+        // is behind.
+        for file in ["orders_schema_LEDGER.db", "orders_schema_ZD.db.tmp", "__mirror_behind.orders.db"] {
+            std::fs::write(Path::new(&mirror).join(file), b"").unwrap();
+        }
 
         // A partition of a table of its own, one of nobody's, a table's files
         // it does not name, and a file of somebody's.
