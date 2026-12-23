@@ -4768,8 +4768,8 @@ tokio::task_local! {
 /// `VALUES (2, 3), (3, 2)` two rows that are each other's. Each row's check
 /// ran before its row was written, so both were refused (23503). Only the
 /// references of a table onto itself wait, the rows a statement writes into
-/// the table it writes; a parent another table gets from the same statement
-/// (a writing CTE, a trigger) is still asked for at the row's own check.
+/// the table it writes. Where the wire runs one statement as several, all
+/// its checks wait for the last of them (`one_of_several_writes`).
 #[derive(Default)]
 pub(crate) struct DeferredSelfReferences {
     /// Each table a check waits on, with the schema its check reads.
@@ -14178,6 +14178,31 @@ fn upsert_key(
             })
         })
         .collect()
+}
+
+/// Whether `row` is outside the predicate of the partial index `spec` names:
+/// no other row conflicts with it there, whatever its key.
+fn outside_arbiter(
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+    row: &crate::core::row::row::RowWrite,
+) -> bool {
+    if UPSERTED.try_with(|_| ()).is_err() || schema.unique_keys.iter().all(|k| k.is_deleted || k.predicate.is_none()) {
+        return false;
+    }
+    let Some(columns) = upsert_key_columns(schema, table_name, spec) else { return false };
+    let Some(predicate) = arbiter_predicate(schema, &columns) else { return false };
+    schema
+        .unique_keys
+        .iter()
+        .find(|k| {
+            !k.is_deleted
+                && k.predicate.as_deref() == Some(predicate)
+                && k.columns.len() == columns.len()
+                && k.columns.iter().all(|c| columns.iter().any(|other| other.eq_ignore_ascii_case(c)))
+        })
+        .is_some_and(|k| matches!(crate::core::rql::unique_key::partial_check(k, &schema.fields, row), Ok(None)))
 }
 
 /// The columns of the one key `spec` names, by its columns or a constraint.
@@ -31739,6 +31764,8 @@ async fn insert_row_resolved(
         // it on first write; the partition's own unique check is exact
         // because every unique key holds every key column (§1b). Boxed:
         // routing adds a materialization to this arm's future.
+        let outside =
+            row_data.on_conflict_update.as_ref().is_some_and(|spec| outside_arbiter(schema, table_name, spec, &insert_row));
         let outcome = match (&partitioned, foreign_key_error) {
             (Some(pt), _) => Box::pin(pt.insert_row_in_txn(insert_row, tx)).await,
             (None, None) => table.insert_row_in_txn(insert_row, tx).await,
@@ -31761,7 +31788,7 @@ async fn insert_row_resolved(
             take_back_deferred(deferred_at);
         }
         if outcome.is_ok() {
-            if let Some(spec) = &row_data.on_conflict_update {
+            if let Some(spec) = row_data.on_conflict_update.as_ref().filter(|_| !outside) {
                 note_upserted(upsert_key(schema, table_name, spec, insert_assignments));
             }
             // Recorded here, with the statement as it actually ran: by

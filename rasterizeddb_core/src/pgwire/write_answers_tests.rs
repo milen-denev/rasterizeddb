@@ -141,6 +141,26 @@ async fn an_upsert_meets_a_row_once() {
     assert_eq!(cells(&db, &mut s, "SELECT * FROM mv ORDER BY id").await, ["1,b", "5,z", "7,x"]);
 }
 
+/// A row outside a partial index's predicate conflicts with none, and none
+/// with it, though it holds the same value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_over_a_partial_index() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE sd (id INT PRIMARY KEY, email TEXT, gone BOOLEAN)",
+        "CREATE UNIQUE INDEX sdu ON sd (email) WHERE NOT gone",
+        "INSERT INTO sd VALUES (1, 'a', false)",
+        "INSERT INTO sd VALUES (2, 'a', true), (3, 'a', false) ON CONFLICT (email) WHERE NOT gone DO UPDATE SET id = sd.id + 100",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT id, email FROM sd ORDER BY id").await, ["2,a", "101,a"]);
+    let twice = "INSERT INTO sd VALUES (4, 'b', true), (5, 'b', false), (6, 'b', false) \
+                 ON CONFLICT (email) WHERE NOT gone DO UPDATE SET id = sd.id + 100";
+    assert_eq!(refused(&db, &mut s, twice).await.0, "21000");
+}
+
 /// A NULL for a column of a `NOT NULL` domain is refused as the domain's, and
 /// for a column that is `NOT NULL` itself as the column's; the error's fields
 /// name what was violated.
