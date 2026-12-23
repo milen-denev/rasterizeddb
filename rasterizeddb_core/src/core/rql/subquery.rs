@@ -488,6 +488,12 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
             c if c.is_ascii_whitespace() => {
                 i += 1;
             }
+            // A comma ends what the word before it opened: `… AS "exists",
+            // (SELECT …)` is a value.
+            b',' => {
+                previous_word.clear();
+                i += 1;
+            }
             _ => {
                 // Punctuation such as `=` separates without naming anything, so
                 // the word in front of the parenthesis stays what it was.

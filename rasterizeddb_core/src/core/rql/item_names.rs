@@ -11,25 +11,41 @@ use crate::core::sql_scan::{contains_ignore_ascii_case, starts_with_keyword};
 fn may_have_one(sql: &str) -> bool {
     let start = sql.trim_start();
     if !["SELECT", "WITH", "CREATE"].iter().any(|w| starts_with_keyword(start, w)) {
-        return false;
+        // A write names only what its derived tables hold.
+        let writes = ["INSERT", "UPDATE", "DELETE", "MERGE", "EXPLAIN"].iter().any(|w| starts_with_keyword(start, w));
+        if !writes || !contains_ignore_ascii_case(sql, b"select") {
+            return false;
+        }
     }
     memchr::memchr(b']', sql.as_bytes()).is_some()
         || [&b"exists"[..], &b" zone "[..], &b"trim"[..], &b"array"[..]].iter().any(|w| contains_ignore_ascii_case(sql, w))
         || (sql.contains(")::") && contains_ignore_ascii_case(sql, b"(select"))
+        || holds_two_subqueries(sql.as_bytes())
 }
 
-/// The statement with those names written; `None` when it has none, or is
-/// another front end's, which names its columns by its own rules.
+/// A derived table with a scalar subquery in its list has two `(SELECT`.
+fn holds_two_subqueries(b: &[u8]) -> bool {
+    memchr::memchr_iter(b'(', b)
+        .filter(|&p| b[p + 1..].trim_ascii_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"select")))
+        .nth(1)
+        .is_some()
+}
+
+/// The statement with those names written; `None` when it has none. Another
+/// front end names its columns by its own rules: there only the names a
+/// relation would hold twice are kept apart.
 pub(crate) fn rewrite(sql: &str) -> Option<String> {
-    if !may_have_one(sql) || crate::core::statement_clock::front_end() {
+    if !may_have_one(sql) {
         return None;
     }
+    let front_end = crate::core::statement_clock::front_end();
     let text = Text::new(sql)?;
     if text.is(0, "CREATE") && !(1..5).any(|i| text.is(i, "TABLE") || text.is(i, "VIEW")) {
         return None;
     }
     let mut edits = Vec::new();
-    let mut first = true;
+    // Whether the statement's own list is still to come.
+    let mut first = !front_end && ["SELECT", "WITH", "CREATE"].iter().any(|w| text.is(0, w));
     for i in 0..text.t.len() {
         if !text.is(i, "SELECT") {
             continue;
@@ -41,7 +57,7 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
             let named = up + 1 == i
                 && up > 0
                 && (text.t[up - 1].kind == Kind::Comma
-                    || ["FROM", "JOIN", "LATERAL", "AS", "MATERIALIZED"].iter().any(|w| text.is(up - 1, w)));
+                    || ["FROM", "JOIN", "LATERAL", "USING", "AS", "MATERIALIZED"].iter().any(|w| text.is(up - 1, w)));
             if !named {
                 continue;
             }
@@ -56,14 +72,23 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         while to > from && text.text(to - 1) == ";" {
             to -= 1;
         }
+        let items = text.split(from, to);
+        let apart = if nested { names_apart(&text, &items) } else { Vec::new() };
         let mut given: Vec<String> = Vec::new();
-        for (l, h) in text.split(from, to) {
-            let query = if nested { (up + 1, hi) } else { (0, hi) };
-            let Some(name) = name_to_write(&text, l, h, query) else { continue };
-            // A relation has a name once.
-            if nested && given.contains(&name) {
-                continue;
-            }
+        for (n, &(l, h)) in items.iter().enumerate() {
+            let name = match apart.get(n) {
+                Some(Some(name)) => name.clone(),
+                _ if front_end => continue,
+                _ => {
+                    let query = if nested { (up + 1, hi) } else { (0, hi) };
+                    let Some(name) = name_to_write(&text, l, h, query, nested) else { continue };
+                    // A relation has a name once.
+                    if nested && given.contains(&name) {
+                        continue;
+                    }
+                    name
+                }
+            };
             let at = text.t[h - 1].end;
             edits.push((at, at, format!(" AS {}", crate::core::rql::views::quote_ident(&name))));
             given.push(name);
@@ -72,9 +97,66 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
     if edits.is_empty() { None } else { Some(with_edits(sql, edits)) }
 }
 
+/// Whether the item in `l..h` is a subquery and nothing more.
+fn is_subquery(text: &Text<'_>, l: usize, h: usize) -> bool {
+    text.paren(l) && text.is(l + 1, "SELECT") && text.t[l].mate == h - 1
+}
+
+/// The names that keep a derived table's columns apart: PostgreSQL lets one
+/// hold `ia[1]` beside `ia`, or `(SELECT max(a) …)` beside `(SELECT max(b)
+/// …)`, both of one name, and a relation here holds a name once. Such an
+/// item is `?column?`, numbered with the list's unnamed ones as
+/// `cte::select_labels` numbers them. Empty where nothing is named twice.
+fn names_apart(text: &Text<'_>, items: &[(usize, usize)]) -> Vec<Option<String>> {
+    let is_star = |l: usize, h: usize| {
+        h > l && text.t[h - 1].kind == Kind::Star && (h - l == 1 || text.t[h - 2].kind == Kind::Dot)
+    };
+    let zoned = |l: usize, h: usize| (l..h).any(|i| text.is(i, "AT") && text.is(i + 1, "TIME") && text.is(i + 2, "ZONE"));
+    let may_yield = |l: usize, h: usize| h > l && (text.text(h - 1) == "]" || is_subquery(text, l, h) || zoned(l, h));
+    if !items.iter().any(|&(l, h)| may_yield(l, h)) {
+        return Vec::new();
+    }
+    let starred = items.iter().any(|&(l, h)| is_star(l, h));
+    let labels: Vec<Option<String>> = items.iter().map(|&(l, h)| crate::core::rql::cte::item_label(text.span(l, h))).collect();
+    // Without an alias, and not a column.
+    let yields: Vec<bool> = items
+        .iter()
+        .zip(&labels)
+        .map(|(&(l, h), label)| {
+            may_yield(l, h) && label.as_deref().is_some_and(|name| name == crate::core::rql::join::pg_column_name(text.span(l, h)))
+        })
+        .collect();
+    let twice: Vec<bool> = (0..items.len())
+        .map(|n| {
+            let Some(name) = labels[n].as_deref().filter(|_| yields[n]) else { return false };
+            let (l, h) = items[n];
+            // Beside a `*` a column's name may be one of its columns.
+            let columns_own = starred && !zoned(l, h) && !(is_subquery(text, l, h) && text.paren(l + 3));
+            columns_own
+                || labels.iter().enumerate().any(|(m, other)| {
+                    m != n && (m < n || !yields[m]) && other.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(name))
+                })
+        })
+        .collect();
+    if !twice.contains(&true) {
+        return Vec::new();
+    }
+    let mut unnamed = 0;
+    (0..items.len())
+        .map(|n| {
+            let (l, h) = items[n];
+            if l >= h || is_star(l, h) || !(twice[n] || labels[n].is_none()) {
+                return None;
+            }
+            unnamed += 1;
+            Some(if unnamed == 1 { "?column?".to_string() } else { format!("?column?{unnamed}") })
+        })
+        .collect()
+}
+
 /// The name of the item in `l..h` of the query in `query`, when it is one of
 /// those and has none.
-fn name_to_write(text: &Text<'_>, l: usize, h: usize, query: (usize, usize)) -> Option<String> {
+fn name_to_write(text: &Text<'_>, l: usize, h: usize, query: (usize, usize), nested: bool) -> Option<String> {
     if l >= h {
         return None;
     }
@@ -83,12 +165,13 @@ fn name_to_write(text: &Text<'_>, l: usize, h: usize, query: (usize, usize)) -> 
     if text.t[l].kind == Kind::Word && text.paren(l + 1) && text.t[l + 1].mate == h - 1 && !own(l) {
         return None;
     }
-    let rewritten = (l..h).any(|i| {
-        own(i)
-            || (text.is(i, "AT") && text.is(i + 1, "TIME") && text.is(i + 2, "ZONE"))
-            || text.text(i) == "]"
-            || (text.paren(i) && text.is(i + 1, "SELECT") && text.text(text.t[i].mate + 1) == ":")
-    });
+    let rewritten = (nested && is_subquery(text, l, h))
+        || (l..h).any(|i| {
+            own(i)
+                || (text.is(i, "AT") && text.is(i + 1, "TIME") && text.is(i + 2, "ZONE"))
+                || text.text(i) == "]"
+                || (text.paren(i) && text.is(i + 1, "SELECT") && text.text(text.t[i].mate + 1) == ":")
+        });
     if !rewritten || text.find(l, h, &["AS"]).is_some() {
         return None;
     }
@@ -129,6 +212,34 @@ mod tests {
         check(
             "SELECT x.timezone FROM (SELECT ts AT TIME ZONE 'UTC' FROM a) x",
             "SELECT x.timezone FROM (SELECT ts AT TIME ZONE 'UTC' AS \"timezone\" FROM a) x",
+        );
+        check(
+            "SELECT x.max FROM (SELECT id, (SELECT max(id) FROM b) FROM a) x",
+            "SELECT x.max FROM (SELECT id, (SELECT max(id) FROM b) AS \"max\" FROM a) x",
+        );
+    }
+
+    #[test]
+    fn a_derived_table_holds_a_name_once() {
+        check(
+            "SELECT * FROM (SELECT ia[1], ia FROM o) x",
+            "SELECT * FROM (SELECT ia[1] AS \"?column?\", ia FROM o) x",
+        );
+        check(
+            "INSERT INTO t SELECT * FROM (SELECT ia[1], k + 1, ia[2] FROM o) x",
+            "INSERT INTO t SELECT * FROM (SELECT ia[1] AS \"ia\", k + 1 AS \"?column?\", ia[2] AS \"?column?2\" FROM o) x",
+        );
+        check(
+            "WITH c AS (SELECT (SELECT max(id) FROM b), (SELECT max(k) FROM b)) SELECT * FROM c",
+            "WITH c AS (SELECT (SELECT max(id) FROM b) AS \"max\", (SELECT max(k) FROM b) AS \"?column?\") SELECT * FROM c",
+        );
+        check(
+            "SELECT * FROM (SELECT o.*, ia[1] FROM o) x",
+            "SELECT * FROM (SELECT o.*, ia[1] AS \"?column?\" FROM o) x",
+        );
+        check(
+            "SELECT * FROM (SELECT o.*, (SELECT count(*) FROM b) FROM o) x",
+            "SELECT * FROM (SELECT o.*, (SELECT count(*) FROM b) AS \"count\" FROM o) x",
         );
     }
 
