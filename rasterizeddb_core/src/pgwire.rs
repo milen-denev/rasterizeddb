@@ -3326,6 +3326,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let tenant_timeout = tenant_timeout_cap(&database.name, principal.superuser);
+    if database.kept_names_unread() {
+        Box::pin(Database::read_kept_names(database)).await;
+    }
     let mut state = SessionState::new(catalog, database.name.clone(), auth, principal, limits);
     state.tenant_timeout_ms = tenant_timeout;
     state.backend_pid = backend_pid;
@@ -5199,6 +5202,9 @@ where
             Ok(std::borrow::Cow::Owned(text)) => (text, None),
             Err(e) => (query, Some(("22025", e))),
         };
+        // Quoted names as they are stored, so that every reader of the
+        // statement, the parameters' types among them, finds its columns.
+        let query = database.stored_names_in(&query).unwrap_or(query);
         let failed = failed
             .or_else(|| crate::core::stack_limit::refuse_nesting(query.as_bytes()))
             .or_else(|| crate::core::rql::privileges::hand_written_search(&query));
@@ -12922,6 +12928,11 @@ async fn execute_single_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // A client's text came with its quoted names as they are stored
+    // (`handle_parse`, `handle_simple_query`); one a routine's body or a
+    // trigger runs is as its author wrote it.
+    let stored = database.stored_names_in(stmt);
+    let stmt = stored.as_deref().unwrap_or(stmt);
     // Whether its names are tables' own already, for this statement alone:
     // one it runs is written by someone else.
     let resolved = std::mem::take(&mut state.names_resolved);
@@ -17446,7 +17457,12 @@ where
         match refused {
             Some(refused) => Err(refused),
             None => {
-                let statements = split_statements(&text);
+                // With their quoted names as they are stored
+                // (`sql_scan::stored_identifiers`).
+                let statements = split_statements(&text)
+                    .into_iter()
+                    .map(|stmt| database.stored_names_in(&stmt).unwrap_or(stmt))
+                    .collect::<Vec<_>>();
                 Ok((text, statements))
             }
         }

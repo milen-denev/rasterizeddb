@@ -3090,9 +3090,9 @@ fn ms(micros: f64) -> String {
 }
 
 fn escape(text: &str) -> String {
-    // A name stored with its spaces stood in for (`sql_scan::spaced_identifiers`)
-    // is listed as it was written.
-    crate::core::sql_scan::shown_spaces(text).replace('\'', "''")
+    // A name stored with stand-ins (`sql_scan::stored_identifiers`) is listed
+    // as it was written, alone or in a definition.
+    crate::core::sql_scan::shown_sql(text).replace('\'', "''")
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ use crate::core::database::Database;
 use crate::core::database::relation::Relation;
 use crate::core::db_type::DbType;
 use crate::core::row::schema::{SchemaField, TableSchema};
+use crate::core::sql_scan::same_stored_name;
 
 mod objects;
 mod relations;
@@ -75,8 +76,9 @@ impl V {
     fn literal(&self) -> String {
         match self {
             V::I(n) => n.to_string(),
-            // A name stored with its spaces stood in for, as it was written.
-            V::T(s) => crate::auth::quote(&crate::core::sql_scan::shown_spaces(s)),
+            // A name stored with its spaces and punctuation stood in for, as
+            // it was written: alone, or in a definition's text.
+            V::T(s) => crate::auth::quote(&crate::core::sql_scan::shown_sql(s)),
             V::B(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             V::A(items) => format!(
                 "'{{{}}}'",
@@ -90,7 +92,7 @@ impl V {
                 "{{{}}}",
                 items
                     .iter()
-                    .map(|i| format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\"")))
+                    .map(|i| format!("\"{}\"", crate::core::sql_scan::shown_sql(i).replace('\\', "\\\\").replace('"', "\\\"")))
                     .collect::<Vec<_>>()
                     .join(",")
             )),
@@ -1015,6 +1017,9 @@ pub fn regclass_oid(name: &str) -> i64 {
 }
 
 pub fn oid_of(name: &str) -> i64 {
+    // One oid for a name's two spellings: `'"a-b"'::regclass` is read
+    // without knowing how the database holds it (`Database::keeps_name`).
+    let name = crate::core::sql_scan::once_stored(name);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in name.as_bytes() {
         hash ^= *byte as u64;
@@ -2351,7 +2356,7 @@ pub fn relation_sizes(oid: Option<i64>, name: Option<&str>) -> Option<(i64, i64)
     model
         .rels
         .iter()
-        .find(|r| oid.is_some_and(|o| r.oid == o) || name.as_ref().is_some_and(|n| r.name.eq_ignore_ascii_case(n)))
+        .find(|r| oid.is_some_and(|o| r.oid == o) || name.as_ref().is_some_and(|n| r.name.eq_ignore_ascii_case(n) || same_stored_name(&r.name, n)))
         .map(|r| (r.bytes, r.index_bytes))
 }
 
@@ -2369,8 +2374,8 @@ fn relation_argument(text: &str) -> String {
 /// `None` when it names neither, or no model has been built.
 pub fn named_oid(name: &str) -> Option<i64> {
     let model = lookup()?;
-    let relation = model.rels.iter().find(|r| r.name == name).map(|r| r.oid);
-    relation.or_else(|| model.rels.iter().find_map(|r| r.indexes.iter().find(|i| i.name == name).map(|i| i.oid)))
+    let relation = model.rels.iter().find(|r| same_stored_name(&r.name, name)).map(|r| r.oid);
+    relation.or_else(|| model.rels.iter().find_map(|r| r.indexes.iter().find(|i| same_stored_name(&i.name, name)).map(|i| i.oid)))
 }
 
 /// `pg_database_size(db)`: the files of every relation of the current

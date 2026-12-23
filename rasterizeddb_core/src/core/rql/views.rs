@@ -508,7 +508,7 @@ fn strip_trailing_words<'t>(text: &'t str, words: &[&str]) -> Option<&'t str> {
 /// open and end an owner scope inside the statement that asked (the one
 /// reading a view), and that statement's CTE pass then adopted the ended
 /// transaction: its temporaries were invisible and it returned no rows.
-fn run(
+pub(crate) fn run(
     database: &Arc<Database>,
     sql: &str,
     tx: Option<TxId>,
@@ -636,7 +636,7 @@ pub async fn viewdef_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>
         return Ok(None);
     }
     let views = load(database, None, tx).await.map_err(|e| refusal("XX000", e))?;
-    let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    let literal = |text: &str| format!("'{}'", crate::core::sql_scan::shown_sql(text).replace('\'', "''"));
     let mut out = String::with_capacity(sql.len() + 64);
     let mut copied = 0usize;
     for (start, close) in calls {
@@ -660,7 +660,7 @@ pub async fn viewdef_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>
         } else if let Some(name) = name_form {
             let bare = name.rsplit('.').next().unwrap_or(name).trim();
             let folded = match bare.strip_prefix('"').and_then(|b| b.strip_suffix('"')) {
-                Some(quoted) => quoted.replace("\"\"", "\"").replace(' ', crate::core::sql_scan::SPACE_IN_NAME),
+                Some(quoted) => database.stored_name_of(&quoted.replace("\"\"", "\"")),
                 None => bare.to_ascii_lowercase(),
             };
             match views.iter().find(|v| v.name == folded) {

@@ -1744,7 +1744,7 @@ where
             .names
             .iter()
             .map(|n| {
-                copy.force_quote_all || copy.force_quote.iter().any(|f| f.eq_ignore_ascii_case(n))
+                copy.force_quote_all || copy.force_quote.iter().any(|f| crate::core::sql_scan::shown_spaces(f).eq_ignore_ascii_case(n))
             })
             .collect();
         if copy.header {

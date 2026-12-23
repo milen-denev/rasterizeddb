@@ -1084,12 +1084,12 @@ pub fn pgoutput_relation(rel: &RelationDesc) -> Vec<u8> {
     let mut b = vec![b'R'];
     b.extend_from_slice(&rel.id.to_be_bytes());
     put_str(&mut b, "public");
-    put_str(&mut b, &rel.name);
+    put_str(&mut b, &crate::core::sql_scan::shown_spaces(&rel.name));
     b.push(if rel.keyed { b'd' } else { b'f' });
     b.extend_from_slice(&(rel.columns.len() as i16).to_be_bytes());
     for c in &rel.columns {
         b.push(u8::from(c.key));
-        put_str(&mut b, &c.name);
+        put_str(&mut b, &crate::core::sql_scan::shown_spaces(&c.name));
         b.extend_from_slice(&c.type_oid.to_be_bytes());
         b.extend_from_slice(&c.typmod.to_be_bytes());
     }
@@ -1174,7 +1174,7 @@ fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) 
             continue;
         }
         out.push(' ');
-        out.push_str(&c.name);
+        out.push_str(&crate::core::rql::reg_casts::regclass_text(&c.name));
         out.push('[');
         match crate::core::rql::catalog_model::format_type(i64::from(c.type_oid), Some(i64::from(c.typmod))) {
             Some(name) => out.push_str(&name),
@@ -1196,7 +1196,7 @@ fn text_tuple(out: &mut String, rel: &RelationDesc, t: &Tuple, only_keys: bool) 
 /// A change as the `test_decoding` plugin prints it.
 pub fn text_change(change: &Change) -> String {
     let rel = change.rel();
-    let mut out = format!("table public.{}: ", rel.name);
+    let mut out = format!("table public.{}: ", crate::core::rql::reg_casts::regclass_text(&rel.name));
     match change {
         Change::Insert { new, .. } => {
             out.push_str("INSERT:");

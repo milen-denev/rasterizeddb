@@ -211,14 +211,11 @@ struct NameCache {
     tables: HashMap<u32, String>,
 }
 
-/// A name as the engine keeps it: a space in a quoted identifier is
-/// `SPACE_IN_NAME` there, where the recorded names hold the space itself.
+/// A name as the engine keeps it: a space and punctuation in a quoted
+/// identifier are stand-ins there (`sql_scan::stored_identifier`), where the
+/// recorded names hold the bytes themselves.
 fn engine_key(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.contains(' ') {
-        name.replace(' ', crate::core::sql_scan::SPACE_IN_NAME).into()
-    } else {
-        name.into()
-    }
+    crate::core::sql_scan::stored_identifier(name)
 }
 
 /// The engine type a column of `Forward::ticks` comes in: a COUNT(DISTINCT

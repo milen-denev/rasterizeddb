@@ -2276,7 +2276,7 @@ fn engine_column(name: &str) -> String {
 }
 
 /// The engine's name for a relation as a MySQL statement writes it: lower
-/// case, a space in the form the catalogue keeps.
+/// case, a space and punctuation in the form the catalogue keeps.
 pub(crate) fn stored_name(name: &str) -> String {
     stored_key(name).into_owned()
 }
@@ -2284,10 +2284,10 @@ pub(crate) fn stored_name(name: &str) -> String {
 /// [`stored_name`] without a copy when the name is that already, as most
 /// are: read for every relation of every statement.
 pub(crate) fn stored_key(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.bytes().all(|b| b.is_ascii() && b != b' ' && !b.is_ascii_uppercase()) {
-        return std::borrow::Cow::Borrowed(name);
+    if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return crate::core::sql_scan::stored_identifier(name);
     }
-    std::borrow::Cow::Owned(name.to_lowercase().replace(' ', crate::core::sql_scan::SPACE_IN_NAME))
+    std::borrow::Cow::Owned(crate::core::sql_scan::stored_identifier(&name.to_lowercase()).into_owned())
 }
 
 /// The table name a statement names at `tokens[i]` (`db.t` keeps `t`), and

@@ -857,7 +857,9 @@ fn ident(name: &str) -> String {
         "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "when",
         "where", "window", "with",
     ];
+    // One with a stand-in is shown with what that is for ([`s`]).
     let simple = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && matches!(crate::core::sql_scan::shown_spaces(name), std::borrow::Cow::Borrowed(_))
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'$');
     if simple && !RESERVED.contains(&name) {
         name.to_string()
@@ -1175,9 +1177,9 @@ fn partition_index(dm: &DumpModel, rel: &Rel) -> Option<(i64, String, String)> {
 type Cell = Option<String>;
 
 fn s(v: impl ToString) -> Cell {
-    // A name stored with its spaces stood in for (`sql_scan::spaced_identifiers`)
-    // is dumped as it was written, so the dump restores it.
-    Some(crate::core::sql_scan::shown_spaces(&v.to_string()).into_owned())
+    // A name stored with stand-ins (`sql_scan::stored_identifiers`) is
+    // dumped as it was written, so the dump restores it.
+    Some(crate::core::sql_scan::shown_sql(&v.to_string()).into_owned())
 }
 
 fn flag(v: bool) -> Cell {

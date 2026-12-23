@@ -61,8 +61,11 @@ static SEQUENCES: std::sync::LazyLock<DashMap<String, AtomicI64>> =
 /// and recreated under the same name gets a new id, and so fresh counters,
 /// without anything having to retire the old ones first. The separator cannot
 /// occur in an identifier, so no database and name pair can spell another's.
+///
+/// By the name as it is stored now: one from 1.2.9 or older may hold its
+/// punctuation as written (`sql_scan::stored_identifier`).
 fn key(database: u64, name: &str) -> String {
-    format!("{}\u{0}{}", database, name)
+    format!("{}\u{0}{}", database, crate::core::sql_scan::stored_identifier(name))
 }
 
 /// The tables that have raised a sequence to their floor in this process,
@@ -82,7 +85,7 @@ static FLOORED: std::sync::LazyLock<DashMap<String, ()>> = std::sync::LazyLock::
 /// RENAME, and a table later taking the name skipped raising its counters to
 /// its own rows.
 fn floor_key(database: u64, name: &str, table: &str) -> String {
-    format!("{}\u{0}{}\u{0}{}", database, name, table.to_ascii_lowercase())
+    format!("{}\u{0}{}", key(database, name), table.to_ascii_lowercase())
 }
 
 /// Drops every [`FLOORED`] entry of `database`'s sequence `name`.
@@ -93,11 +96,12 @@ fn forget_floors(database: u64, name: &str) {
 
 /// The name PostgreSQL gives the sequence behind `t.c`.
 pub fn sequence_name(table: &str, column: &str) -> String {
-    format!(
+    let name = format!(
         "{}_{}_seq",
         table.to_ascii_lowercase(),
         column.to_ascii_lowercase()
-    )
+    );
+    crate::core::sql_scan::stored_identifier(&name).into_owned()
 }
 
 /// The sequence a `nextval('…')` expression names, or `None` when the
@@ -114,16 +118,32 @@ pub fn parse_nextval(expression: &str) -> Option<String> {
     }
     let inner = trimmed[open + 1..close].trim();
     // `nextval('t_c_seq'::regclass)` is what a `pg_dump` emits.
-    let inner = inner.split("::").next().unwrap_or(inner).trim();
-    let inner = inner.trim_matches('\'');
+    let inner = without_cast(inner);
+    let inner = inner.trim_matches('\'').replace("''", "'");
     // And `nextval('public.t_c_seq'::regclass)`, schema-qualified, since a
     // dump runs with an empty `search_path`: the sequence is `t_c_seq`, the
     // one its `CREATE SEQUENCE public.t_c_seq` made, as the `nextval` and
     // `setval` calls read it (`sequence_name_of`). Kept whole, the column
     // counted on a second, empty sequence named `public.t_c_seq`, and the
     // first insert after a restore collided with a restored row.
-    let inner = crate::core::sql_scan::last_name_segment(inner);
-    Some(inner.trim_matches('"').to_string())
+    let inner = crate::core::sql_scan::last_name_segment(&inner);
+    let name = inner.trim_matches('"').replace("\"\"", "\"");
+    Some(crate::core::sql_scan::stored_identifier(&name).into_owned())
+}
+
+/// `argument` without the cast that follows it (`'s'::regclass`): cut at
+/// the first `::` outside a string and a quoted name.
+fn without_cast(argument: &str) -> &str {
+    let bytes = argument.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'"' | b'\'') => i = crate::core::sql_scan::quoted_end(bytes, i, quote).max(i + 1),
+            b':' if bytes.get(i + 1) == Some(&b':') => return argument[..i].trim(),
+            _ => i += 1,
+        }
+    }
+    argument.trim()
 }
 
 /// Whether a type name declares a serial column, and the integer type it means.
@@ -440,7 +460,8 @@ pub fn owned_by(
 /// The column part is whatever the column was called when the `SERIAL` was
 /// declared, which a later `RENAME COLUMN` does not change.
 fn serial_column_of<'a>(table: &str, name: &'a str) -> Option<&'a str> {
-    let rest = name.strip_prefix(table.to_ascii_lowercase().as_str())?;
+    let table = table.to_ascii_lowercase();
+    let rest = name.strip_prefix(&*crate::core::sql_scan::stored_identifier(&table))?;
     let column = rest.strip_prefix('_')?.strip_suffix("_seq")?;
     (!column.is_empty()).then_some(column)
 }
@@ -741,9 +762,10 @@ pub fn explicit_mentioned_in(database: u64, sql: &str) -> bool {
     }
     let prefix = key(database, "");
     EXPLICIT.iter().any(|e| {
-        e.key()
-            .strip_prefix(&prefix)
-            .is_some_and(|name| crate::core::sql_scan::contains_ignore_ascii_case(sql, name.as_bytes()))
+        e.key().strip_prefix(&prefix).is_some_and(|name| {
+            let holds = |name: &str| crate::core::sql_scan::contains_ignore_ascii_case(sql, name.as_bytes());
+            holds(name) || (name.contains("_0x") && holds(&crate::core::sql_scan::once_stored(name)))
+        })
     })
 }
 
@@ -1008,16 +1030,15 @@ pub mod session {
 /// The sequence a `nextval`/`currval`/`setval` argument names, as PostgreSQL
 /// reads a `regclass` from text: a `::regclass` cast dropped, a schema
 /// qualifier dropped, a quoted name kept as written and an unquoted one
-/// lowercased.
+/// lowercased. As it is stored (`sql_scan::stored_identifier`).
 pub fn sequence_name_of(argument: &str) -> String {
-    let text = argument.trim();
-    let text = text.split("::").next().unwrap_or(text).trim();
-    let last = crate::core::sql_scan::last_name_segment(text);
-    if last.starts_with('"') && last.ends_with('"') && last.len() >= 2 {
+    let last = crate::core::sql_scan::last_name_segment(without_cast(argument));
+    let name = if last.starts_with('"') && last.ends_with('"') && last.len() >= 2 {
         last[1..last.len() - 1].replace("\"\"", "\"")
     } else {
         last.to_ascii_lowercase()
-    }
+    };
+    crate::core::sql_scan::stored_identifier(&name).into_owned()
 }
 
 /// Reads a `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [ ( options ) ]`
@@ -1195,7 +1216,7 @@ mod tests {
         );
         assert_eq!(
             parse_nextval("nextval('public.\"T id\"'::regclass)").as_deref(),
-            Some("T id")
+            Some("T_0x20_id")
         );
         assert!(parse_nextval("CURRENT_TIMESTAMP").is_none());
         assert!(parse_nextval("gen_random_uuid()").is_none());

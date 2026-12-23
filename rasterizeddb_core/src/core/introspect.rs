@@ -531,8 +531,7 @@ fn relation_after(statement: &str, words: usize, what: &str) -> Result<String, S
 /// Consoles quote every identifier, so the name arrives as `"users"` or
 /// `"public"."users"` rather than `users`. A quoted name may hold a space
 /// or a dot: cut at either, `"Mixed Case"` was two names and `"a.b"` was
-/// `b"`. Its spaces are as a stored name has them
-/// (`sql_scan::SPACE_IN_NAME`).
+/// `b"`. It is as a stored name is (`sql_scan::stored_identifier`).
 ///
 /// After `FROM`, a view arrives as the query it is with its name for the
 /// alias (`rql::views::expand`): `(SELECT …) AS v`.
@@ -550,7 +549,7 @@ fn relation_name(text: &str) -> Option<String> {
             if end < at + 3 || end > text.len() || bytes[end - 1] != b'"' {
                 return None;
             }
-            (text[at + 1..end - 1].replace("\"\"", "\"").replace(' ', crate::core::sql_scan::SPACE_IN_NAME), end)
+            (crate::core::sql_scan::stored_identifier(&text[at + 1..end - 1].replace("\"\"", "\"")).into_owned(), end)
         } else {
             let end = at + text[at..].find(|c: char| c.is_whitespace() || matches!(c, '.' | '"' | '(' | ',' | ';')).unwrap_or(text.len() - at);
             if end == at {

@@ -23,6 +23,7 @@
 - **A `bit` cast to an integer is the number its bits write**: `B'1010'::int` is ten. It was one thousand and ten. A `bit varying` has no such cast (`42846`).
 - `date_trunc` of a `timetz`, a number or a text is refused (`42883`). It answered `NULL`.
 - `DISTINCT` inside a window function is refused (`0A000`).
+- **A quoted name with punctuation, `"a-b"`, `"a.b"`, `"a""b"`, is stored with `_0x2d_`, `_0x2e_`, `_0x22_` in its place**, as a space already is with `_0x20_`, and shown as you wrote it. The spelling `_0x`, two hexadecimal digits and `_` inside a name is therefore reserved. A database made with 1.2.9 or older keeps the names it has: they work, and fail, as before. To give an old column or table the new form, rename it to a plain name, restart the server, and rename it back; or dump and restore.
 
 ### Servers and gateways shared by several customers: read this before you update
 
@@ -47,6 +48,8 @@ This release keeps the databases of different customers on one server further ap
 
 ### Queries
 
+- **Quoted names may hold any punctuation** (`"a]b"`, `"a.b"`, `"a-b"`, `"a""b"`, `"a'b"`, `"a,b"`, `"a(b"`, `"9a"`, and `a$b` without quotes): columns, tables, indexes, constraints, views, functions, types, sequences. A condition on such a column was refused if the column may be NULL (`unknown identifier '__null_a'`), and some characters were refused everywhere.
+- A column name with letters outside ASCII works in a join's `WHERE`, and `RENAME COLUMN` accepts one as the new name.
 - **An `UPDATE` or `DELETE` of a partitioned table that reads the same table reads it as it was before the statement**, in every partition, as in PostgreSQL: `UPDATE p SET v = v + (SELECT sum(v) FROM p)` adds one sum to every row. In a conflict with another writer the statement is run again, up to four times, and then fails with 40001.
 - **A large result is sent while it is read.** A plain `SELECT` from one table over the PostgreSQL protocol starts sending once 4 MiB of rows are gathered, instead of after the last one: the first rows come sooner and the server does not hold the whole result. It applies to a read whose rows are each finished by themselves, computed columns included (no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window or row lock), from a table without partitions. When a client reads slowly, or a writer waits for the table, the rest is gathered in memory as before. **An error found late in the scan now comes after rows were sent**, as in PostgreSQL. `RDB_RESULT_STREAMING=0` in the server's environment turns it off.
 - **`NUMERIC` is computed as exactly in `WHERE`, `GROUP BY` and `HAVING` as in a select list.** Products, quotients and literals with more than nine decimal places were cut or refused in a `WHERE`, and a computed `GROUP BY` key merged values that differ after the ninth place. `HAVING` reads arithmetic, casts and calls over aggregates.

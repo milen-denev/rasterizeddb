@@ -260,7 +260,7 @@ impl Session {
             let shown_table = shown_spaces(&table).into_owned();
             for (attnum, name) in named {
                 let shown = shown_spaces(&name).into_owned();
-                let stored = shown.replace(' ', crate::core::sql_scan::SPACE_IN_NAME);
+                let stored = name.clone();
                 let mut flags = 0;
                 for r in keys.iter().filter(|r| r[4].as_deref() == Some(shown.as_str())) {
                     let key = r[2].as_deref().unwrap_or_default();

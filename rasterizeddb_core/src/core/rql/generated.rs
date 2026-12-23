@@ -548,7 +548,11 @@ pub(crate) fn moves_a_sequence(expression: &str) -> bool {
 pub fn validate(generated: &[GeneratedColumn], columns: &[&str]) -> Result<(), String> {
     for g in generated.iter().filter(|g| !g.is_deleted) {
         let words = words_of(&g.expression);
-        if words.iter().any(|(w, _)| w.eq_ignore_ascii_case("SELECT")) {
+        // `"select"` is a column of that name.
+        let unquoted = || g.expression.to_ascii_lowercase().replace("\"select\"", "\"\"");
+        if words.iter().any(|(w, _)| w.eq_ignore_ascii_case("SELECT"))
+            && words_of(&unquoted()).iter().any(|(w, _)| w == "select")
+        {
             return Err("cannot use subquery in column generation expression".to_string());
         }
         // PostgreSQL computes every generated column from the row's other

@@ -392,6 +392,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
                 }
             }
             let lit = |v: &str| format!("'{}'", v.replace('\'', "''"));
+            use crate::core::rql::reg_casts::regclass_text;
             let case = if pairs.is_empty() {
                 "CAST(NULL AS text)".to_string()
             } else {
@@ -400,11 +401,11 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
                     case.push_str(&format!(
                         " WHEN lower(({})::text) IN ({}, {}) AND lower(({})::text) = {} THEN {}",
                         raw[0],
-                        lit(&t.to_lowercase()),
-                        lit(&format!("public.{}", t.to_lowercase())),
+                        lit(&regclass_text(t).to_lowercase()),
+                        lit(&format!("public.{}", regclass_text(t).to_lowercase())),
                         raw[1],
-                        lit(&c.to_lowercase()),
-                        lit(&format!("public.{seq}"))
+                        lit(&crate::core::sql_scan::shown_spaces(&c.to_lowercase())),
+                        lit(&format!("public.{}", regclass_text(seq)))
                     ));
                 }
                 case.push_str(" END)");
@@ -428,19 +429,26 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
         };
         let table = sequence::sequence_name_of(table);
         let column = sequence::sequence_name_of(column);
+        // A table from 1.2.9 or older may hold its punctuation as written.
+        let same = |a: &str, b: &str| {
+            a.eq_ignore_ascii_case(b) || crate::core::sql_scan::same_stored_name(&a.to_ascii_lowercase(), &b.to_ascii_lowercase())
+        };
         let answer = sequence_catalog::owned_sequences(database)
             .into_iter()
-            .find(|(_, t, c)| t.eq_ignore_ascii_case(&table) && c.eq_ignore_ascii_case(&column))
+            .find(|(_, t, c)| same(t, &table) && same(c, &column))
             .map(|(s, _, _)| s)
             .or_else(|| {
                 explicit
                     .iter()
-                    .find(|d| d.owned_by.eq_ignore_ascii_case(&format!("{table}.{column}")))
+                    .find(|d| same(&d.owned_by, &format!("{table}.{column}")))
                     .map(|d| d.name.clone())
             });
         out.push_str(&stmt[cursor..at]);
         match answer {
-            Some(seq) => out.push_str(&format!("'public.{}'", seq.replace('\'', "''"))),
+            Some(seq) => {
+                let seq = crate::core::rql::reg_casts::regclass_text(&seq);
+                out.push_str(&format!("'public.{}'", seq.replace('\'', "''")))
+            }
             None => out.push_str("NULL"),
         }
         // The column is named for the function, as PostgreSQL's is.

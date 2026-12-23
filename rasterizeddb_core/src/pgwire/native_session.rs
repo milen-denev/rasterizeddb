@@ -1490,6 +1490,9 @@ impl NativeSession {
     /// connection's block, if one is open, is left exactly as it was.
     pub(crate) async fn describe(&self, query: &str) -> Vec<u8> {
         self.resolve_admin().await;
+        // As the statement runs (`run_in`).
+        let stored = self.database.stored_names_in(query);
+        let query = stored.as_deref().unwrap_or(query);
         if self.is(ENDED) {
             return simple_error("57P01", ENDED_MESSAGE, b'I');
         }
@@ -1702,6 +1705,7 @@ impl NativeSession {
         let read = reading(long_text_signal(state, query.len()), || {
             crate::core::sql_scan::normalize_string_literals(query)
                 .map(|text| split_statements(&text))
+                .map(|all| all.into_iter().map(|stmt| self.database.stored_names_in(&stmt).unwrap_or(stmt)).collect::<Vec<_>>())
                 .map_err(|e| ("22025", e))
         });
         let statements = match read.unwrap_or_else(|e| Err((sqlstate_for(&e), e))) {

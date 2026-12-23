@@ -504,8 +504,26 @@ impl Database {
         if let Some(found) = find(name) {
             return Some(found);
         }
-        let key = self.folded_key(name)?;
-        find(&key)
+        if let Some(key) = self.folded_key(name) {
+            return find(&key);
+        }
+        find(&self.other_spelling(name)?)
+    }
+
+    /// The other form of a name with punctuation in it: as stored
+    /// (`sql_scan::stored_identifier`) for one given as a client writes it,
+    /// and as written for a stored one, which finds a table 1.2.9 or older
+    /// made ([`Database::keeps_name`]). `None` for a name with none.
+    #[cold]
+    fn other_spelling(&self, name: &str) -> Option<String> {
+        if self.is_exact_key(name) {
+            return None;
+        }
+        if let std::borrow::Cow::Owned(stored) = crate::core::sql_scan::stored_identifier(name) {
+            return Some(stored);
+        }
+        let written = crate::core::sql_scan::once_stored(name);
+        (written != name).then(|| written.into_owned())
     }
 
     /// The registered key equal to `name` ignoring ASCII case, when exactly
@@ -556,7 +574,7 @@ impl Database {
     /// for another spelling); every other lookup by name goes through
     /// [`Self::resolve`].
     #[inline]
-    fn is_exact_key(&self, name: &str) -> bool {
+    pub(super) fn is_exact_key(&self, name: &str) -> bool {
         self.table_slots.contains_key(name) || self.partitioned_tables.contains_key(name)
     }
 
@@ -573,12 +591,21 @@ impl Database {
         })
     }
 
-    /// The key a table lock on `name` is taken under. The name itself,
+    /// The key a table lock on `name` is taken under. The name itself for all
+    /// but one with punctuation,
     /// borrowed (no allocation on the statement path): the lock managers
     /// fold it (`mvcc::fold_lock_name`), so two spellings that resolve to
     /// one table lock one entry.
     #[inline]
     pub(crate) fn lock_key<'n>(&self, name: &'n str) -> std::borrow::Cow<'n, str> {
+        // A name with punctuation has two spellings ([`Self::other_spelling`]):
+        // one lock for both.
+        if matches!(crate::core::sql_scan::stored_identifier(name), std::borrow::Cow::Owned(_))
+            && !self.is_exact_key(name)
+            && let Some(key) = self.other_spelling(name).filter(|key| self.is_exact_key(key))
+        {
+            return std::borrow::Cow::Owned(key);
+        }
         std::borrow::Cow::Borrowed(name)
     }
 

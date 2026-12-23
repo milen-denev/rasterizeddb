@@ -26,6 +26,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
+use crate::core::sql_scan::same_stored_name;
 
 /// The system table owners, grants, memberships and defaults are kept in.
 pub const ACL_TABLE: &str = "__rdb_acl";
@@ -1599,7 +1600,7 @@ pub fn has_admin_option(rows: &[AclRow], actor: &str, role: &str) -> bool {
 
 /// `relation`'s owner, `None` for one created before owners were recorded.
 pub fn owner_of<'a>(rows: &'a [AclRow], relation: &str) -> Option<&'a str> {
-    rows.iter().find(|r| r.privilege == "OWNER" && r.relation == relation).map(|r| r.grantee.as_str())
+    rows.iter().find(|r| r.privilege == "OWNER" && same_stored_name(&r.relation, relation)).map(|r| r.grantee.as_str())
 }
 
 /// [`owner_of`], and for the schema while no `ALTER SCHEMA … OWNER TO` gave
@@ -1634,8 +1635,8 @@ pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> b
         return true;
     }
     rows.iter().any(|r| {
-        r.relation == relation
-            && r.privilege == privilege
+        r.privilege == privilege
+            && same_stored_name(&r.relation, relation)
             && (r.grantee == "public" || acting.iter().any(|a| *a == r.grantee))
     })
 }

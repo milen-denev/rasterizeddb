@@ -1765,10 +1765,11 @@ pub(crate) fn lex(clause: &str) -> Result<Vec<Tok>, String> {
                 out.push(Tok::Sym((c as char).to_string()));
                 i += 1;
             }
-            _ if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$' => {
+            _ if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$' || c >= 0x80 => {
                 let start = i;
                 while i < bytes.len()
                     && (bytes[i].is_ascii_alphanumeric()
+                        || bytes[i] >= 0x80
                         || bytes[i] == b'_'
                         || bytes[i] == b'.'
                         || bytes[i] == b'$')
