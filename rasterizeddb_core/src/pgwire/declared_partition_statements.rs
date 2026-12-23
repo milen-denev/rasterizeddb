@@ -1490,7 +1490,7 @@ pub(super) async fn copy_of_parent(
     };
     // A column file is written from the table by its name, its partitions one
     // after another (`crdb::copy_out`).
-    if copy.from || copy.crdb {
+    if copy.from || copy.crdb.is_some() {
         return Ok(());
     }
     let columns = if copy.columns.is_empty() {

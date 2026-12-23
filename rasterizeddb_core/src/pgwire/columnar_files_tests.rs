@@ -353,3 +353,126 @@ async fn documents_travel_as_what_they_are_declared() {
         ok(&db, &mut s, "DROP TABLE got").await;
     }
 }
+
+/// `COPY … (FORMAT crdb)` takes what `EXPORT` and `IMPORT` take, and the
+/// columns to carry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_file_takes_options_and_columns() {
+    let db = memory().await;
+    let mut s = session(&db);
+    for (table, using) in [("heap", ""), ("only", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT NOT NULL, v TEXT, n INT){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (1, 'a', 10), (2, NULL, 20), (3, 'c', NULL)")).await;
+    }
+    for from in ["heap", "only"] {
+        // Its columns, in the order they are asked for in.
+        let some = answer(&db, &mut s, &format!("COPY {from} (n, id) TO STDOUT (FORMAT crdb)"), None).await;
+        assert_eq!(some.end.unwrap(), "COPY 3");
+        let all = answer(&db, &mut s, &format!("COPY {from} TO STDOUT (FORMAT crdb, META 'c0de', FILE_ID '000102030405060708090a0b0c0d0e0f')"), None).await;
+        assert_eq!(all.end.unwrap(), "COPY 3");
+        assert!(all.data.windows(2).any(|w| w == [0xc0, 0xde]));
+        for using in ["", " USING column_only"] {
+            ok(&db, &mut s, &format!("CREATE TABLE got (id INT, v TEXT, n INT){using}")).await;
+            assert_eq!(answer(&db, &mut s, "COPY got FROM STDIN (FORMAT crdb)", Some(&some.data)).await.end.unwrap(), "COPY 3");
+            let rows = pg_rows(&db, &mut s, "SELECT id, v, n FROM got ORDER BY id").await;
+            let row = |id: &str, n: Option<&str>| vec![Some(id.to_string()), None, n.map(str::to_string)];
+            assert_eq!(rows, [row("1", Some("10")), row("2", Some("20")), row("3", None)], "{from}{using}");
+            // Those of the file that the statement names, and no other.
+            assert_eq!(answer(&db, &mut s, "COPY got (v, id) FROM STDIN (FORMAT crdb, SET (n = 7), ONCE)", Some(&all.data)).await.end.unwrap(), "COPY 3");
+            let rows = pg_rows(&db, &mut s, "SELECT v FROM got WHERE n = 7 ORDER BY id").await;
+            assert_eq!(rows, [[Some("a".to_string())], [None], [Some("c".to_string())]], "{from}{using}");
+            let again = answer(&db, &mut s, "COPY got FROM STDIN (FORMAT crdb, ONCE)", Some(&all.data)).await;
+            assert_eq!(again.end.unwrap(), "COPY 0");
+            assert!(again.notices.iter().any(|n| n.contains("was imported into \"got\" before")), "{:?}", again.notices);
+            let e = answer(&db, &mut s, "COPY got (id, v) FROM STDIN (FORMAT crdb)", Some(&some.data)).await.end.unwrap_err();
+            assert!(e.contains("42703") && e.contains("\"v\""), "{e}");
+            assert_eq!(one(&db, &mut s, "SELECT count(*) FROM got").await, "6");
+            ok(&db, &mut s, "DROP TABLE got").await;
+        }
+    }
+    for (sql, code) in [
+        ("COPY heap (nope) TO STDOUT (FORMAT crdb)", "42703"),
+        ("COPY heap (id, id) TO STDOUT (FORMAT crdb)", "42701"),
+        ("COPY nope TO STDOUT (FORMAT crdb)", "42P01"),
+        ("COPY nope FROM STDIN (FORMAT crdb)", "42P01"),
+        ("COPY heap TO STDOUT (FORMAT crdb, DRAIN)", "25P01"),
+    ] {
+        let got = answer(&db, &mut s, sql, None).await;
+        assert!(got.end.as_ref().unwrap_err().contains(code), "{sql}: {:?}", got.end);
+        assert!(got.data.is_empty(), "{sql}");
+    }
+}
+
+/// A drain's rows go when the client commits, which it does with the file on
+/// its disk; and not when it goes away half way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_drain_takes_its_rows_at_the_commit() {
+    let db = memory().await;
+    for (table, using, grouped) in [("heap", "", false), ("waits", " USING column_only", false), ("only", " USING column_only", true)] {
+        let mut s = session(&db);
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT NOT NULL){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} SELECT i FROM generate_series(1, 300) i")).await;
+        if grouped {
+            super::declared_partition_statements::analytics::move_waiting(&db, table).await.unwrap();
+        }
+        let count = format!("SELECT count(*) FROM {table}");
+        let drain = format!("COPY {table} TO STDOUT (FORMAT crdb, DRAIN)");
+        ok(&db, &mut s, "BEGIN").await;
+        assert_eq!(answer(&db, &mut s, &drain, None).await.end.unwrap(), "COPY 300", "{table}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(one(&db, &mut s, &count).await, "300", "{table}");
+        // The client is gone: the statement ends with its connection.
+        let mut gone = session(&db);
+        ok(&db, &mut gone, "BEGIN").await;
+        let (server, client) = tokio::io::duplex(64);
+        drop(client);
+        gone.server = server;
+        let ended = Box::pin(execute_recorded(&db, &mut gone.state, &mut gone.server, &drain, &[], false, None)).await;
+        assert!(ended.is_err(), "{table}");
+        (gone.server, gone.client) = tokio::io::duplex(1 << 16);
+        ok(&db, &mut gone, "ROLLBACK").await;
+        assert_eq!(one(&db, &mut s, &count).await, "300", "{table}");
+        ok(&db, &mut s, "BEGIN").await;
+        let file = answer(&db, &mut s, &drain, None).await;
+        assert_eq!(file.end.unwrap(), "COPY 300", "{table}");
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(one(&db, &mut s, &count).await, "0", "{table}");
+        assert_eq!(answer(&db, &mut s, &format!("COPY {table} FROM STDIN (FORMAT crdb)"), Some(&file.data)).await.end.unwrap(), "COPY 300");
+        assert_eq!(one(&db, &mut s, &count).await, "300", "{table}");
+    }
+}
+
+/// The groups of a file go into the table as they arrive: one that ends
+/// early, or is not what its hash says, leaves none of them. And nothing is
+/// made beside a column-only table for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_file_that_is_not_whole_leaves_nothing() {
+    let db = memory().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE src (id BIGINT NOT NULL, v TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO src SELECT i, 'v' || i FROM generate_series(1, 2000) i").await;
+    let file = answer(&db, &mut s, "COPY src TO STDOUT (FORMAT crdb)", None).await.data;
+    let mut wrong = file.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    for using in ["", " USING column_only"] {
+        ok(&db, &mut s, &format!("CREATE TABLE got (id BIGINT NOT NULL, v TEXT){using}")).await;
+        for bad in [&file[..file.len() - 40], &file[..file.len() - 33], &file[..20], &wrong[..], &b"id,v\n1,a\n and more of it"[..]] {
+            let e = answer(&db, &mut s, "COPY got FROM STDIN (FORMAT crdb)", Some(bad)).await.end.unwrap_err();
+            assert!(e.contains("22P04"), "{using}: {e}");
+            assert_eq!(one(&db, &mut s, "SELECT count(*) FROM got").await, "0", "{using}");
+            assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0", "{using}");
+        }
+        assert!(s.state.own_tables.is_empty());
+        ok(&db, &mut s, "DROP TABLE got").await;
+    }
+    // In a block of the session's own, where a table made would be seen.
+    ok(&db, &mut s, "CREATE TABLE got (id BIGINT NOT NULL, v TEXT) USING column_only").await;
+    ok(&db, &mut s, "BEGIN").await;
+    answer(&db, &mut s, "COPY src TO STDOUT (FORMAT crdb)", None).await.end.unwrap();
+    assert_eq!(answer(&db, &mut s, "COPY got FROM STDIN (FORMAT crdb)", Some(&file)).await.end.unwrap(), "COPY 2000");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
+    assert!(s.state.own_tables.is_empty());
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM (SELECT * FROM got EXCEPT SELECT * FROM src) x").await, "0");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM got").await, "2000");
+}
