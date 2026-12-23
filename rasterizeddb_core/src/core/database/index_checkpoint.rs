@@ -17,7 +17,7 @@ use crate::core::mvcc::table_locks::TableMode;
 use crate::core::index_store::audit::{Findings, Outcome};
 use crate::core::index_store::gate_word::SealKind;
 use crate::core::index_store::seal::{self, SealOutcome};
-use crate::core::index_store::seal_queue::{Allowance, CANCEL_GRACE, SealCost};
+use crate::core::index_store::seal_queue::{self, Allowance, CANCEL_GRACE, SealCost};
 use crate::core::mvcc::owner::{self, OwnerKind, StatementOwner};
 use crate::core::mvcc::table_locks::LockOwner;
 use crate::core::mvcc::transaction::TxId;
@@ -331,12 +331,13 @@ impl Database {
         for peer in self.replication.peers() {
             peer.stop();
         }
-        self.open_targets("shutdown").await
+        self.open_targets("shutdown", None).await
     }
 
     /// Every file set of this database that is open now, by name; `who` asks,
-    /// for the log.
-    pub(crate) async fn open_targets(&self, who: &str) -> Vec<Target> {
+    /// for the log. With `patience`, a name whose lock a running DDL holds
+    /// longer than that is left out.
+    pub(crate) async fn open_targets(&self, who: &str, patience: Option<Duration>) -> Vec<Target> {
         let mut targets: Vec<Target> = Vec::new();
         let mut names = self.relation_names();
         names.sort();
@@ -352,7 +353,14 @@ impl Database {
                 owner: own,
                 kind: OwnerKind::Statement,
             };
-            let relation = self.relation_for(&name, Some(statement), TableMode::AccessShare).await;
+            let asked = self.relation_for(&name, Some(statement), TableMode::AccessShare);
+            let relation = match patience {
+                None => asked.await,
+                Some(limit) => match tokio::time::timeout(limit, asked).await {
+                    Ok(relation) => relation,
+                    Err(_) => Err("it is locked by another statement".to_string()),
+                },
+            };
             self.row_locks.release_owner(own);
             self.transactions.end_owner(own.id());
             match relation {
@@ -403,10 +411,30 @@ pub(crate) async fn seal_stopped(groups: Vec<Vec<Target>>, until: tokio::time::I
     }
     waiting.sort_by(|a, b| b.0.worth().total_cmp(&a.0.worth()));
 
-    let allowance = Allowance::now();
     let mut outcomes: Vec<Option<SealOutcome>> = waiting.iter().map(|_| None).collect();
     let mut running: tokio::task::JoinSet<(usize, Option<SealOutcome>)> = tokio::task::JoinSet::new();
+    // Those whose last snapshot stands, with a short tail for the next open
+    // to index, first: they write nothing but the rows still staged, so they
+    // count by number only.
+    if seal::settings::delta_stop() {
+        let allowance = Allowance::new(seal_queue::parallel(), 1);
+        for (i, (.., table)) in waiting.iter().enumerate() {
+            let Some(place) = allowance.admit_until(0, until).await else {
+                break;
+            };
+            let table = table.clone();
+            running.spawn(async move {
+                let _place = place;
+                (i, tokio::time::timeout_at(until, table.keep_snapshot_at_stop()).await.ok().flatten())
+            });
+        }
+        let _ = tokio::time::timeout_at(until, collect(&mut running, &mut outcomes)).await;
+    }
+    let allowance = Allowance::now();
     for (i, (cost, _, _, table)) in waiting.iter().enumerate() {
+        if outcomes[i].is_some() {
+            continue;
+        }
         let Some(place) = allowance.admit_until(cost.memory, until).await else {
             break;
         };

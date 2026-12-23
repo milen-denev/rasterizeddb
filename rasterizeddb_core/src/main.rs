@@ -741,6 +741,17 @@ struct Args {
     #[arg(long = "handover-drain-secs", value_name = "SECONDS", default_value_t = 30)]
     handover_drain_secs: u64,
 
+    /// How long this server may prepare a handover while it still serves, in
+    /// seconds: it writes the index snapshots and checkpoints the logs before
+    /// the sessions are told to go, so that closing the data directory takes
+    /// a moment. 0 leaves all of it to the close.
+    #[arg(
+        long = "handover-prepare-secs",
+        value_name = "SECONDS",
+        default_value_t = rasterizeddb_core::prepare::DEFAULT_SECS
+    )]
+    handover_prepare_secs: u64,
+
     /// How long the new server has to open the data directory. Past it, it
     /// is ended and this server's binary serves again.
     #[arg(long = "handover-open-secs", value_name = "SECONDS", default_value_t = 600)]
@@ -3800,6 +3811,8 @@ fn main() -> std::io::Result<()> {
         };
 
         rasterizeddb_core::handover::expect_listeners(native.is_some() as usize + pgwire.is_some() as usize);
+        rasterizeddb_core::prepare::set_handover_secs(args.handover_prepare_secs);
+        rasterizeddb_core::prepare::serve(catalog.clone());
         let sealing = catalog.clone();
         let native_catalog = catalog.clone();
         let native_side = async move {
@@ -3848,6 +3861,7 @@ fn main() -> std::io::Result<()> {
                 log::warn!("{left} Redis or broker connection(s) still open at the end; they are cut");
             }
         }
+        rasterizeddb_core::prepare::end(std::time::Duration::from_secs(3)).await;
         // Every listener has drained and ended its sessions: the shutdown
         // clean point (docs/persistent-indexes.md §3).
         rasterizeddb_core::shutdown::seal_all(&sealing).await;

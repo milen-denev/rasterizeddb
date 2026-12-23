@@ -13,6 +13,8 @@
 //!    (*new*) reads its configuration, then stops just before it touches the
 //!    data directory and says so ([`take_data`]). Until then nothing has
 //!    changed: any failure is reported and the old one serves on.
+//!    Then the old one does what it can of its stop while it still serves
+//!    (`crate::prepare`, `--handover-prepare-secs`).
 //! 2. The old one stops as it does on `SIGTERM`: it accepts nothing more,
 //!    idle sessions end, one in a transaction ends with it, and at the
 //!    deadline (`--handover-drain-secs`) the rest are closed. It seals and
@@ -333,6 +335,16 @@ mod unix {
                             offer.withdraw();
                             return;
                         }
+                        // The work of the stop, as far as it can be done
+                        // while this process still serves.
+                        let prepared = crate::prepare::for_handover().await;
+                        if crate::shutdown::is_stopping() {
+                            offer.withdraw();
+                            // Now, not before: the stop waits for it.
+                            drop(prepared);
+                            return;
+                        }
+                        prepared.keep();
                         say!("process {} is ready; closing (sessions have {:?} to end)", offer.child.id(), options.drain);
                         *offered() = Some(offer);
                         rastcp::handover::keep_socket_files();

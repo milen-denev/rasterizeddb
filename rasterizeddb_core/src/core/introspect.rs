@@ -4080,6 +4080,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
     },
     ConfigKey {
         section: "index_snapshot",
+        key: "delta_stop",
+        hot: true,
+        set_with: "SET CONFIG index_snapshot.delta_stop = on",
+        options: "on|off",
+        help: "on: a stop keeps a table's last snapshot when at most 10000 row versions, and at most 1% of the table, came after it, and the next open indexes those; off: a stop writes every changed table's snapshot",
+    },
+    ConfigKey {
+        section: "index_snapshot",
         key: "index_storage",
         hot: true,
         set_with: "SET CONFIG index_snapshot.index_storage = snapshot",
@@ -4279,6 +4287,9 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("index_snapshot", "writeback_mb") => crate::core::index_store::seal::settings::writeback_mb().to_string(),
             ("index_snapshot", "parallel_seals") => {
                 crate::core::index_store::seal::settings::parallel_seals().to_string()
+            }
+            ("index_snapshot", "delta_stop") => {
+                if crate::core::index_store::seal::settings::delta_stop() { "on" } else { "off" }.to_string()
             }
             ("index_snapshot", "index_storage") => {
                 crate::core::index_store::load::settings::index_storage().name().to_string()
@@ -5014,6 +5025,11 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     .ok_or_else(|| format!("`{}` is not rebuild or snapshot for {}", value, key))?;
                 set_index_storage(s);
                 return Ok(format!("{key} is now {}", s.name()));
+            }
+            if name == "delta_stop" {
+                let on = parse_bool(value.trim().trim_matches('\''))?;
+                settings::set_delta_stop(on);
+                return Ok(format!("{key} is now {}", if on { "on" } else { "off" }));
             }
             let n: u64 = value
                 .trim()

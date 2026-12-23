@@ -4757,9 +4757,15 @@ const CHECKPOINTS_AT_ONCE: usize = 8;
 /// that fails is logged and stops no other; the error returned is that of the
 /// first by path.
 pub fn checkpoint_all() -> io::Result<()> {
+    checkpoint_all_by(CHECKPOINTS_AT_ONCE)
+}
+
+/// [`checkpoint_all`], `at_once` logs at a time: fewer beside sessions that
+/// wait for the same disk.
+pub(crate) fn checkpoint_all_by(at_once: usize) -> io::Result<()> {
     let mut logs: Vec<Arc<Wal>> = wals().load().values().cloned().collect();
     logs.sort_by(|a, b| a.path().cmp(b.path()));
-    checkpoint_each(&logs, CHECKPOINTS_AT_ONCE)
+    checkpoint_each(&logs, at_once)
 }
 
 fn checkpoint_each(logs: &[Arc<Wal>], at_once: usize) -> io::Result<()> {

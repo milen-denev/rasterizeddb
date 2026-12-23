@@ -1079,6 +1079,26 @@ older release reads the file. What a seal holds is the filter's image, a hash
 index's keys while they are sorted, and one piece. A key/value table's
 snapshot is one value in its store and is still built whole.
 
+**A short tail (1.2.10).** A stop asks each changed file set first whether
+its last snapshot still stands (`index_store::seal::kept_base`): the word is
+`Dirty`, this instance loaded or published the snapshot, nothing was revoked,
+the marker log ends in the `CLEAN` a crash delta would extend, the files only
+grew since, and `.ixs` is the file that `CLEAN` names, with a section for
+every index. When at most 10,000 slots were added after it, and at most one in
+a hundred of the table's, the stop writes the staged rows out, makes the
+outcomes durable as a seal does, and leaves the snapshot as it is. The next
+open loads it and indexes the added slots from their rows, the same proof and
+the same code as after a crash, which 1.2.9 has too. The table is then not
+vouched and is sealed at its next clean point. Never for a key/value table,
+whose snapshot names the exact state of its files. `index_snapshot.delta_stop`
+(on) turns it off: a stop then writes every changed table's snapshot.
+
+An overwrite of a row in place unlinks the snapshot, so one integer `UPDATE`
+is enough to lose it. The prepare before a restart (`prepare.rs`,
+[zero-downtime.md](zero-downtime.md) "Preparing a restart") therefore writes
+the snapshots while the server serves and holds overwrites in place back until
+the stop; an update writes a new row version meanwhile.
+
 **As built (B13).** Seal and publish write FILTER-only snapshots; nothing
 loads them yet (B14). `index_store::seal` is the sequence, over a
 `SealTarget` the row layer implements per open instance
