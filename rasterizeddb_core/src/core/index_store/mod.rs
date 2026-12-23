@@ -57,6 +57,7 @@ pub mod marker;
 pub mod open_proof;
 pub mod seal;
 pub mod snapshot;
+pub mod versions;
 
 #[cfg(test)]
 mod gate_source_tests;

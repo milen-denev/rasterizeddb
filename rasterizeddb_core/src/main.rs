@@ -2040,9 +2040,25 @@ fn main() -> std::io::Result<()> {
     // `--supports handover`: exit 0 when this build can take over from a
     // running server (`rasterizeddb_core::handover`).
     if std::env::args().nth(1).as_deref() == Some("--supports") {
+        // `--supports snapshots=<versions>`: exit 0 when it loads the index
+        // snapshots of a build of those versions, and `--supports snapshots`
+        // prints its own (`index_store::versions`).
+        use rasterizeddb_core::core::index_store::versions;
         std::process::exit(match std::env::args().nth(2).as_deref() {
             Some("handover") if cfg!(unix) => 0,
-            _ => 1,
+            Some("snapshots") => {
+                println!("{}", versions::tuple());
+                0
+            }
+            Some(what) => match what.strip_prefix("snapshots=").map(versions::loads) {
+                Some(Ok(())) => 0,
+                Some(Err(why)) => {
+                    eprintln!("the index snapshots would be rebuilt: {why}");
+                    1
+                }
+                None => 1,
+            },
+            None => 1,
         });
     }
     // Before anything else is open: the sockets of the server this one
