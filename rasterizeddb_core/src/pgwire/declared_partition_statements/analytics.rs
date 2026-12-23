@@ -1176,9 +1176,21 @@ pub(crate) fn move_waiting_soon(database: Arc<Database>, table: String) {
     });
 }
 
-/// [`move_waiting_soon`], now: how many rows were moved.
+/// [`move_waiting_soon`], now: how many rows were moved. A move that meets
+/// another of the same rows is made again: it finds them moved.
 #[cfg(feature = "columnar")]
 pub(crate) async fn move_waiting(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
+    for wait in [5, 20, 60] {
+        match move_waiting_once(database, table).await {
+            Err((code, _)) if code == "40001" => tokio::time::sleep(std::time::Duration::from_millis(wait)).await,
+            done => return done,
+        }
+    }
+    move_waiting_once(database, table).await
+}
+
+#[cfg(feature = "columnar")]
+async fn move_waiting_once(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
     use crate::core::mvcc::owner::{self, OwnerKind};
     let mut own = Own::new(database, "rdb_analytics");
     own.run("BEGIN").await?;
