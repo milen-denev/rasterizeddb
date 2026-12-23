@@ -707,6 +707,17 @@ async fn a_continuous_view_counts_a_value_of_two_partitions_once() {
         }
         assert_eq!(lines(&db, &mut s, &read).await, after, "{t}");
         assert_eq!(one(&db, &mut s, &format!("SELECT n FROM {t}_one")).await, "5", "{t}");
+        // What is counted once follows a renamed column, also when a
+        // partition is counted again.
+        ok(&db, &mut s, &format!("ALTER TABLE {t} RENAME COLUMN v TO worth")).await;
+        assert_eq!(lines(&db, &mut s, &read).await, after, "{t}");
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ('2026-01-04 06:00+00',4,6,1.5,1.5,'a')")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT cv || ' ' || sv || ' ' || ct || ' ' || c FROM {t}_agg WHERE k = 4")).await, "1 6 1 2", "{t}");
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {t}_agg")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT cv || ' ' || sv || ' ' || ct || ' ' || c FROM {t}_agg WHERE k = 4")).await, "1 6 1 2", "{t}");
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {t}_one")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT n FROM {t}_one")).await, "5", "{t}");
+        let after = after.replace("4|1|6|6.0000000000000000|1|1.5|1.5|1|6|6|6|6|6|4", "4|1|6|6.0000000000000000|1|1.5|1.5|2|12|6|6|0|6|4");
         // The partitions go, and what the views have of them stays.
         ok(&db, &mut s, &format!("ALTER TABLE {t} SET (retention = '1 day')")).await;
         pass_now(&db).await;

@@ -870,3 +870,23 @@ async fn settled_rows_come_back() {
     s.state.principal = clerk;
     assert_eq!(tag(&db, &mut s, "UNSETTLE TABLE us WHERE (id = 2)").await, "UNSETTLE 1");
 }
+
+/// A view over a column-only table keeps its columns from a drop, and goes
+/// with CASCADE; the rows in groups are read without the column.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_column_of_a_column_only_table_takes_its_views() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cv (id INT, a INT, b INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO cv VALUES (1, 10, 100), (2, 20, 200)").await;
+    super::declared_partition_statements::analytics::move_waiting(&db, "cv").await.unwrap();
+    ok(&db, &mut s, "INSERT INTO cv VALUES (3, 30, 300)").await;
+    ok(&db, &mut s, "CREATE VIEW of_a AS SELECT id, a FROM cv").await;
+    ok(&db, &mut s, "CREATE VIEW of_b AS SELECT id, b FROM cv").await;
+    let e = failed(&db, &mut s, "ALTER TABLE cv DROP COLUMN a").await;
+    assert!(e.contains("2BP01"), "{e}");
+    ok(&db, &mut s, "ALTER TABLE cv DROP COLUMN a CASCADE").await;
+    assert!(failed(&db, &mut s, "SELECT * FROM of_a").await.contains("42P01"));
+    assert_eq!(column(&db, &mut s, "SELECT b FROM of_b ORDER BY id").await, ["100", "200", "300"]);
+    assert_eq!(column(&db, &mut s, "SELECT sum(b) FROM cv").await, ["600"]);
+}

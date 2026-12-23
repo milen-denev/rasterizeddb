@@ -838,7 +838,8 @@ pub async fn rename_column(
         if let Some(rollup) = changed.rollup.as_mut().filter(|r| tables.iter().any(|t| r.source.eq_ignore_ascii_case(t))) {
             // What it keeps is computed by expressions of its own.
             let (source, alias) = (rollup.source.clone(), rollup.alias.clone());
-            for expression in rollup.filter.iter_mut().chain(&mut rollup.keys).chain(&mut rollup.partials) {
+            let apart = rollup.distinct.iter_mut().flat_map(|d| std::iter::once(&mut d.value).chain(&mut d.filter));
+            for expression in rollup.filter.iter_mut().chain(&mut rollup.keys).chain(&mut rollup.partials).chain(apart) {
                 if let Some(renamed) = columns::rename_in_expression(expression, &source, &alias, &rename).map_err(untold)? {
                     *expression = renamed;
                     touched = true;

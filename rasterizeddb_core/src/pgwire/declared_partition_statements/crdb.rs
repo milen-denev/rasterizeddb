@@ -1052,16 +1052,14 @@ async fn export(database: &Arc<Database>, state: &mut SessionState, what: Export
         let staging = staging_name();
         // Each column's name, its type in the file, and the cast it is read
         // with. A document that is kept in a table of its own is declared as
-        // the id it is found by, and is read as the document. A server that
-        // makes such tables makes one for any JSON column it is asked for:
-        // there a document travels as its text, which every import takes.
+        // the id it is found by, and is read as the document. (A table
+        // of this name keeps a document whole on every server.)
         let typed: Vec<(String, String, &str)> = fields
             .iter()
             .map(|f| {
                 let apart = schema.json_columns.iter().any(|j| !j.is_deleted && j.column.eq_ignore_ascii_case(&f.name));
                 let declared = crate::core::introspect::declared_type(f, &schema);
                 let (ty, cast) = match apart || is_json(&declared) {
-                    true if crate::json_shadow_tables() => ("TEXT".to_string(), "::text"),
                     true if apart => ("JSONB".to_string(), "::jsonb"),
                     _ => (declared, ""),
                 };
