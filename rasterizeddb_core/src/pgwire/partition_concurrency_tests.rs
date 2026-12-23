@@ -719,6 +719,38 @@ async fn a_reader_of_a_view_sees_the_columns_of_after_its_wait() {
     }
 }
 
+/// Two renames of one table at the same time each wrote the view out from
+/// the text it had before either: the second one's named a column that was
+/// gone, and every read of the view failed from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_renames_at_once_leave_the_views_right() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE rn (a INT, b INT, c INT)",
+        "INSERT INTO rn VALUES (1, 2, 3)",
+        "CREATE VIEW rn_v AS SELECT a, c FROM rn",
+        "CREATE TABLE rp (a INT, b INT, c INT) PARTITION BY RANGE (b)",
+        "CREATE TABLE rp1 PARTITION OF rp FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO rp VALUES (1, 2, 3)",
+        "CREATE VIEW rp_v AS SELECT a, c FROM rp",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for t in ["rn", "rp"] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} RENAME COLUMN a TO a2")).await;
+        let second = spawn(&db, session(&db), &format!("ALTER TABLE {t} RENAME COLUMN c TO c2"));
+        tokio::time::sleep(SETTLE).await;
+        assert!(!second.is_finished(), "{t}: the second rename did not wait");
+        ok(&db, &mut s, "COMMIT").await;
+        within("the second rename", second).await.unwrap().1.unwrap();
+        let row = [[Some("1".to_string()), Some("3".to_string())]];
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT a::text, c::text FROM {t}_v")).await, row, "{t}");
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT a2::text, c2::text FROM {t}")).await, row, "{t}");
+    }
+}
+
 /// `REFRESH` in the block that wrote the source kept the rows from before
 /// the write as the view's, for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

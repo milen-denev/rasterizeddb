@@ -1266,7 +1266,10 @@ async fn change_parent(
     // The views that name a column it changes follow it, or refuse it.
     let mut views = ColumnChange::Unseen;
     if matches!(ddl, ParentDdl::Alter { .. }) {
-        views = column_change(database, stmt, &[table], None, state.current_tx()).await;
+        // (As the partitions are: a view made since a block's snapshot too.)
+        let tables = [table];
+        let change = column_change(database, stmt, &tables, None, state.current_tx());
+        views = crate::core::rql::statement_snapshot::under(as_of_now(database, state), change).await;
     }
     if let ColumnChange::Refused(code, message) = &views {
         return Ok(Err((code.to_string(), message.clone())));

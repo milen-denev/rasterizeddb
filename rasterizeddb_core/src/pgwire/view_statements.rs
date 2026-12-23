@@ -1085,7 +1085,7 @@ async fn alter_columns<S>(database: &Arc<Database>, state: &mut SessionState, st
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let change = column_change(database, stmt, &[table], None, state.current_tx()).await;
+    let mut change = column_change(database, stmt, &[table], None, state.current_tx()).await;
     match &change {
         ColumnChange::Unseen => return Ok(false),
         ColumnChange::Refused(code, message) => {
@@ -1115,7 +1115,27 @@ where
         return Ok(true);
     }
     let lost = |e: io::Error| Err(("XX000".to_string(), e.to_string()));
-    let mut result = before_columns_change(database, state, &change).await.unwrap_or_else(lost);
+    // The views as they are under the table's lock: another rename that this
+    // one waited for gave them a text, and the one read before it, stored
+    // over that, named a column that was gone for good.
+    let mut result = Ok(());
+    if matches!(change, ColumnChange::Renamed(_)) {
+        use crate::core::mvcc::table_locks::TableMode;
+        let locked = database.lock_table(table, crate::core::mvcc::owner::ensure(), TableMode::AccessExclusive).await;
+        result = locked.map_err(|e| (sqlstate_for(&e).to_string(), e));
+        if result.is_ok() {
+            let tx = state.current_tx();
+            let manager = &database.transactions;
+            let now = tx.map(|tx| crate::core::mvcc::Visibility::for_snapshot(manager.snapshot_now(tx), manager.clone()));
+            change = crate::core::rql::statement_snapshot::under(now, column_change(database, stmt, &[table], None, tx)).await;
+            if let ColumnChange::Refused(code, message) = &change {
+                result = Err((code.to_string(), message.clone()));
+            }
+        }
+    }
+    if result.is_ok() {
+        result = before_columns_change(database, state, &change).await.unwrap_or_else(lost);
+    }
     if result.is_ok() {
         // (Its names are the tables' own by now: a temporary table's is written.)
         result = match run_resolved_ddl(database, state, stmt).await {
