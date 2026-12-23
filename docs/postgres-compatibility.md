@@ -1883,9 +1883,10 @@ source) all run now and are no longer gaps. What is still missing:
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
   column change nothing. A whole row is a value only as JSON (`row_to_json(t)`,
-  `to_jsonb(t)`, `json_agg(x)`, `json_build_object('t', t)`): `SELECT t FROM t`,
-  `t::text` and `array_agg(t)` are not. Missing: `range_agg`, the XML functions,
-  `json_to_record` and `json_to_recordset` (the `jsonb_*` ones work),
+  `to_jsonb(t)`, `json_agg(x)`, `json_build_object('t', t)`), counted
+  (`count(t)`) and tested (`t IS NOT NULL`): `SELECT t FROM t`, `t::text`,
+  `array_agg(t)` and `json_agg(DISTINCT t)` are not (`jsonb_agg(DISTINCT t)`
+  is). Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
   `ts_stat`. Not PostgreSQL's, and answered here: `median`, `max_by`,
