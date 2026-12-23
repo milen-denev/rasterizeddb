@@ -29,33 +29,48 @@ fn leave(code: i32) -> ! {
     std::process::exit(code)
 }
 
-/// The pipes from and to the server, past the standard library's own buffer
-/// of standard output, which would write a frame with a newline in it in two.
+/// `file` for as long as the process lives. A `File` that is dropped closes
+/// its descriptor, and two threads use these.
+fn never_closed(file: File) -> &'static File {
+    Box::leak(Box::new(file))
+}
+
+/// The pipe from the server: standard input.
 #[cfg(unix)]
-fn pipes() -> (File, File) {
+fn input() -> &'static File {
     use std::os::fd::FromRawFd;
-    // SAFETY: the two standard descriptors, which this process was started
-    // with and which nothing else in it reads or writes.
-    unsafe { (File::from_raw_fd(0), File::from_raw_fd(1)) }
+    // SAFETY: the descriptor this process was started with, never closed.
+    never_closed(unsafe { File::from_raw_fd(0) })
+}
+
+/// The pipe to the server: standard output, past the standard library's own
+/// buffer of it, which would write a frame with a newline in it in two.
+#[cfg(unix)]
+fn output() -> &'static File {
+    use std::os::fd::FromRawFd;
+    // SAFETY: as above.
+    never_closed(unsafe { File::from_raw_fd(1) })
 }
 
 #[cfg(windows)]
-fn pipes() -> (File, File) {
+fn input() -> &'static File {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    // SAFETY: the handle this process was started with, never closed.
+    never_closed(unsafe { File::from_raw_handle(std::io::stdin().as_raw_handle()) })
+}
+
+#[cfg(windows)]
+fn output() -> &'static File {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     // SAFETY: as above.
-    unsafe {
-        (
-            File::from_raw_handle(std::io::stdin().as_raw_handle()),
-            File::from_raw_handle(std::io::stdout().as_raw_handle()),
-        )
-    }
+    never_closed(unsafe { File::from_raw_handle(std::io::stdout().as_raw_handle()) })
 }
 
 /// Is a worker until the server is gone.
 pub(super) fn serve() -> ! {
     let parent = settle_down();
-    let (input, mut output) = pipes();
-    let mut input = BufReader::with_capacity(64 * 1024, input);
+    let mut input = BufReader::with_capacity(64 * 1024, input());
+    let mut output = output();
 
     let mut frame = Vec::new();
     if wire::read_frame(&mut input, 64, &mut frame).is_err() {
@@ -73,7 +88,6 @@ pub(super) fn serve() -> ! {
     let made = std::thread::Builder::new().name("js".to_string()).stack_size(16 * 1024 * 1024).spawn(move || {
         let _ = up.send(());
         if may_go.recv().is_ok() {
-            let (_, output) = pipes();
             let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer_all(input, output, limit as usize)));
             leave(if ran.is_ok() { 0 } else { 101 });
         }
@@ -99,7 +113,7 @@ pub(super) fn serve() -> ! {
 }
 
 /// Answers requests until the pipe closes or the runtime is spent.
-fn answer_all(mut input: BufReader<File>, mut output: File, limit: usize) {
+fn answer_all(mut input: BufReader<&'static File>, mut output: &'static File, limit: usize) {
     let mut engine = Engine::new(limit);
     let mut request = Vec::new();
     let mut said = Vec::new();
@@ -125,10 +139,10 @@ fn answer_all(mut input: BufReader<File>, mut output: File, limit: usize) {
             _ => None,
         };
         // A frame the server does not write: the two are out of step.
-        let Some(Outcome { answer, spent }) = outcome else { return };
+        let Some(Outcome { answer, spent, stale }) = outcome else { return };
         said.clear();
         let framed = wire::frame(&mut said, wire::ANSWER, |out| {
-            out.push(if spent { wire::SPENT } else { 0 });
+            out.push(if spent { wire::SPENT } else { 0 } | if stale { wire::STALE } else { 0 });
             wire::put_answer(out, &answer);
         });
         if framed.is_err() || output.write_all(&said).is_err() || spent {

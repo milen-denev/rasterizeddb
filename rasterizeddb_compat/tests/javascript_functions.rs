@@ -663,7 +663,8 @@ async fn values_cross_whole_and_a_crash_is_one_statement() {
     assert_eq!(rows(&c, "SELECT spaced('after')").await, ["after"]);
     c.batch_execute("SET CONFIG js.timeout_ms = 0; SET statement_timeout = 200").await.expect("timeouts");
     let started = std::time::Instant::now();
-    let _ = error(&c, "SELECT forever()").await;
+    let (code, message) = error(&c, "SELECT forever()").await;
+    assert_eq!(code, "57014", "{message}");
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     c.batch_execute("SET statement_timeout = 0; SET CONFIG js.timeout_ms = 5000").await.expect("timeouts back");
 }

@@ -144,10 +144,14 @@ impl Fault {
     }
 }
 
-/// A function's answer, and whether its worker may answer another.
+/// A function's answer, and what is to become of its runtime.
 pub(super) struct Outcome {
     pub(super) answer: Answer,
+    /// The runtime is not trusted to be whole: its process ends.
     pub(super) spent: bool,
+    /// It is whole, but holds what is not the next call's: it is dropped
+    /// ([`Engine::reset`]) before another.
+    pub(super) stale: bool,
 }
 
 struct Compiled {
@@ -195,7 +199,7 @@ impl Engine {
         begin(call.timeout_ms);
         let Some(definition) = self.defined.get(&call.function).cloned() else {
             end();
-            return Outcome { answer: Err("a JavaScript call names no function".to_string()), spent: true };
+            return Outcome { answer: Err("a JavaScript call names no function".to_string()), spent: true, stale: false };
         };
         if !self.compiled.contains_key(&call.function) {
             match self.compile(&definition) {
@@ -209,8 +213,7 @@ impl Engine {
             }
         }
         let compiled = &self.compiled[&call.function];
-        // A runtime measures a call's depth from the stack where it was
-        // entered: `with` notes it, whatever the depth of the call before.
+        mark_stack(&compiled.context);
         let answer = compiled.context.with(|ctx| {
             run(&ctx, &compiled.function, call).map_err(|fault| fault.told(&definition.name))
         });
@@ -219,15 +222,15 @@ impl Engine {
 
     /// The clock stops, and what is left of the call decides about the
     /// runtime. One that was interrupted or ran out of memory is not trusted
-    /// to be whole. Nor is one with promise jobs left: they are the runtime's
+    /// to be whole. One with promise jobs left is, but they are the runtime's
     /// and not the function's, and the next function that awaits would run
     /// them.
     fn ended(&mut self, answer: Result<Arg, (String, bool)>) -> Outcome {
         let stopped = end();
-        let left = self.runtime.as_ref().is_some_and(Runtime::is_job_pending);
+        let stale = self.runtime.as_ref().is_some_and(Runtime::is_job_pending);
         match answer {
-            Ok(value) => Outcome { answer: Ok(value), spent: stopped || left },
-            Err((said, spent)) => Outcome { answer: Err(said), spent: spent || stopped || left },
+            Ok(value) => Outcome { answer: Ok(value), spent: stopped, stale },
+            Err((said, spent)) => Outcome { answer: Err(said), spent: spent || stopped, stale },
         }
     }
 
@@ -252,6 +255,7 @@ impl Engine {
         let context = Context::custom::<Intrinsics>(runtime);
         runtime.set_memory_limit(limit);
         let context = context.map_err(|_| Fault::Memory)?;
+        mark_stack(&context);
         let function = context.with(|ctx| {
             for name in BUILT_INS {
                 if !ctx.globals().contains_key(*name).unwrap_or(false) {
@@ -262,6 +266,16 @@ impl Engine {
         })?;
         Ok(Compiled { function, context })
     }
+}
+
+/// Notes this place on the stack as the one `context`'s runtime measures the
+/// depth of a call from. `rquickjs` does so itself only under its `parallel`
+/// feature; without this a call from a shallower place than the last was
+/// refused as too deep.
+fn mark_stack(context: &Context) {
+    // SAFETY: the context's live runtime, on the thread that owns it; the
+    // call only stores the stack pointer.
+    unsafe { rquickjs::qjs::JS_UpdateStackTop(context.get_runtime_ptr()) }
 }
 
 /// The function `definition` is, in `ctx`.

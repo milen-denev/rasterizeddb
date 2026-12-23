@@ -15406,6 +15406,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if m.starts_with("javascript function ") || has(": javascript function ") {
         return "38000";
     }
+    // `js::refusal`, met by a call or a trigger made while they were on.
+    if m.starts_with("javascript functions are ") || m.starts_with("javascript functions need ") {
+        return "0A000";
+    }
     // Strict replication's refusal and shortfall, wrapped by a commit's
     // "could not commit: …".
     if has("25006: this node refuses writes") {
@@ -15474,7 +15478,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // A partition that could not be opened for lack of file descriptors
     // (`partition::table::out_of_resources`): `insufficient_resources`, as
     // PostgreSQL reports running out of them. Early, for the reason above.
-    if has("insufficient resources: partition") {
+    // `core::js`: every worker process stayed busy.
+    if has("insufficient resources: partition") || has("insufficient resources: no javascript worker") {
         return "53000";
     }
     // A collecting aggregate past PostgreSQL's size limit

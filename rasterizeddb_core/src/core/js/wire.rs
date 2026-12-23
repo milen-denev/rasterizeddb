@@ -16,7 +16,7 @@
 //! | To the server | |
 //! |---|---|
 //! | [`READY`] | after [`MAGIC`]: protocol, then why the worker cannot run, or nothing |
-//! | [`ANSWER`] | flags ([`SPENT`]), then an [`Answer`] |
+//! | [`ANSWER`] | flags ([`SPENT`], [`STALE`]), then an [`Answer`] |
 //!
 //! The server reads an answer as if an attacker wrote it, as one may have:
 //! nothing is allocated for a length before the bytes arrive, and a value
@@ -39,12 +39,17 @@ pub(super) const CHECK: u8 = b'K';
 pub(super) const READY: u8 = b'R';
 pub(super) const ANSWER: u8 = b'A';
 
-/// The worker ends after this answer: its runtime was interrupted, ran out
-/// of memory or has jobs left, and is not trusted to be whole.
+/// The worker ends after this answer: its runtime was interrupted or ran out
+/// of memory, and is not trusted to be whole.
 pub(super) const SPENT: u8 = 1;
 
-/// The longest error text a worker sends.
-const LONGEST_ERROR: usize = 8 * 1024;
+/// The runtime is whole but has promise jobs left, which the next function
+/// that awaits would run: it is to be dropped ([`RESET`]) before the next
+/// call.
+pub(super) const STALE: u8 = 2;
+
+/// The longest error text a worker sends, and the server passes on.
+pub(super) const LONGEST_ERROR: usize = 8 * 1024;
 
 /// A value on its way in or out.
 #[derive(Debug, Clone, PartialEq)]
@@ -167,16 +172,21 @@ pub(super) fn put_arg(out: &mut Vec<u8>, arg: &Arg) {
     }
 }
 
+/// `said` as far as [`LONGEST_ERROR`], whole characters only.
+pub(super) fn cut(said: &str) -> &str {
+    let mut end = said.len().min(LONGEST_ERROR);
+    while !said.is_char_boundary(end) {
+        end -= 1;
+    }
+    &said[..end]
+}
+
 pub(super) fn put_answer(out: &mut Vec<u8>, answer: &Answer) {
     match answer {
         Ok(value) => put_arg(out, value),
         Err(said) => {
-            let mut end = said.len().min(LONGEST_ERROR);
-            while !said.is_char_boundary(end) {
-                end -= 1;
-            }
             out.push(8);
-            put_text(out, &said[..end]);
+            put_text(out, cut(said));
         }
     }
 }
@@ -294,7 +304,8 @@ pub(super) fn fits(letter: u8, value: &Arg) -> bool {
         (b'i', Arg::Int(v)) => i32::try_from(*v).is_ok(),
         (b'l', Arg::Int(_)) => true,
         (b'd', Arg::Float(_)) => true,
-        (b'j' | b'a' | b'r', Arg::Json(_)) => true,
+        // JSON writes a NUL as an escape: a raw one is no JSON.
+        (b'j' | b'a' | b'r', Arg::Json(text)) => !text.contains('\0'),
         (b'b' | b'i' | b'l' | b'd' | b'j' | b'a' | b'r', _) => false,
         (_, Arg::Text(text)) => !text.contains('\0'),
         _ => false,
@@ -373,6 +384,9 @@ mod tests {
         assert!(!fits(b't', &Arg::Int(1)) && !fits(b'a', &Arg::Null) && fits(b'j', &Arg::Null));
         assert!(fits(b'r', &Arg::Bool(false)) && !fits(b'r', &Arg::Bool(true)));
         assert!(fits(b'n', &Arg::Null) && !fits(b'n', &Arg::Int(1)));
+        for letter in [b'j', b'a', b'r'] {
+            assert!(fits(letter, &Arg::Json("[1]".into())) && !fits(letter, &Arg::Json("[\"a\0b\"]".into())));
+        }
     }
 
     #[test]

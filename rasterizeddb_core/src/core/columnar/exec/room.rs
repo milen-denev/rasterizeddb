@@ -87,7 +87,7 @@ fn process_left() -> u64 {
         now >= due && at.compare_exchange(due, now + every, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     };
     if turn(&NEXT, 10)
-        && let Some(own) = crate::core::memory_guard::own_bytes()
+        && let Some(own) = crate::core::memory_guard::held_bytes()
     {
         let most = memory() / 100 * 85;
         let mut left = most.saturating_sub(own);
@@ -95,7 +95,7 @@ fn process_left() -> u64 {
         // before anyone is told that there is little.
         if left < memory() / 4 && turn(&TRIM, 250) {
             crate::release_freed_memory();
-            left = most.saturating_sub(crate::core::memory_guard::own_bytes().unwrap_or(own));
+            left = most.saturating_sub(crate::core::memory_guard::held_bytes().unwrap_or(own));
         }
         LEFT.store(left, Ordering::Relaxed);
     }

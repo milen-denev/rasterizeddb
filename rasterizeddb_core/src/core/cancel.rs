@@ -484,7 +484,7 @@ pub fn inherit<F: std::future::Future>(f: F) -> impl std::future::Future<Output 
 
 /// The signal of the statement this task or thread works for: its own, or
 /// the one it was handed.
-fn working_for() -> Option<Arc<StatementCancel>> {
+pub(crate) fn working_for() -> Option<Arc<StatementCancel>> {
     current().or_else(|| WORKS_FOR.try_with(Clone::clone).ok().flatten())
 }
 

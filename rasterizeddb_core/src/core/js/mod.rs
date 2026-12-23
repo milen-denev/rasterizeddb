@@ -779,13 +779,7 @@ pub fn call_trigger_row(call: &TriggerCall<'_>) -> Result<TriggerRow, String> {
         };
         let answer = pool::call(&Source::Trigger { name: call.function, body: call.body }, &mut request)?;
         Ok(match answer {
-            Arg::Json(changed) => TriggerRow::Row(
-                serde_json::from_str::<Vec<(String, Option<String>, String, bool)>>(&changed)
-                    .map_err(|e| format!("javascript function {}: its row could not be read: {e}", call.function))?
-                    .into_iter()
-                    .map(|(name, text, json, same_as_old)| ChangedMember { name, text, json, same_as_old })
-                    .collect(),
-            ),
+            Arg::Json(changed) => TriggerRow::Row(changed_members(call.function, &changed)?),
             Arg::Bool(_) => TriggerRow::NotARow,
             _ if read => TriggerRow::Skip,
             _ => TriggerRow::Row(Vec::new()),
@@ -793,6 +787,21 @@ pub fn call_trigger_row(call: &TriggerCall<'_>) -> Result<TriggerRow, String> {
     }
     #[cfg(not(feature = "js_functions"))]
     Err(NOT_BUILT.to_string())
+}
+
+/// The members a worker answered for a trigger's row (`engine::trigger_row`).
+/// Read as if an attacker wrote them: what JSON escapes is a NUL once read,
+/// and no column holds one.
+#[cfg(feature = "js_functions")]
+fn changed_members(function: &str, changed: &str) -> Result<Vec<ChangedMember>, String> {
+    let unreadable = |why: &dyn std::fmt::Display| format!("javascript function {function}: its row could not be read: {why}");
+    let members =
+        serde_json::from_str::<Vec<(String, Option<String>, String, bool)>>(changed).map_err(|e| unreadable(&e))?;
+    let has_nul = |text: &str| text.contains('\0');
+    if members.iter().any(|(name, text, json, _)| has_nul(name) || text.as_deref().is_some_and(has_nul) || has_nul(json)) {
+        return Err(unreadable(&"it has a NUL character"));
+    }
+    Ok(members.into_iter().map(|(name, text, json, same_as_old)| ChangedMember { name, text, json, same_as_old }).collect())
 }
 
 /// [`call_trigger_row`] with the row as a JSON object of the changed members:
@@ -1274,7 +1283,8 @@ mod tests {
         let e = crate::core::cancel::STATEMENT_CANCEL
             .sync_scope(signal, || run("integer", &[], "for (;;) {}", &[]))
             .unwrap_err();
-        assert!(e.contains("stopped with its statement"), "{e}");
+        // The statement's own error, whose code is not a function's.
+        assert_eq!(e, "canceling statement due to statement timeout");
         set_timeout_ms(timeout);
         assert_eq!(run("integer", &[], "return 3", &[]).unwrap(), "3");
     }
@@ -1300,6 +1310,32 @@ mod tests {
         assert_eq!(pid_of(2, "a").1.len(), first.len() + 2);
     }
 
+    /// A promise job left behind costs a runtime and not a process.
+    #[test]
+    fn a_job_left_behind_keeps_the_process() {
+        let _knobs = ready();
+        stop();
+        in_a_statement(|| {
+            let mut pids = Vec::new();
+            for _ in 0..3 {
+                let body = "globalThis.n = (globalThis.n || 0) + 1; Promise.resolve().then(() => 1); return globalThis.n";
+                assert_eq!(run("text", &[], body, &[]).unwrap(), "1");
+                pids.push(worker_pids());
+            }
+            assert!(pids[0].len() == 1 && pids.iter().all(|p| *p == pids[0]), "{pids:?}");
+        });
+    }
+
+    #[test]
+    fn a_triggers_row_with_a_nul_is_none() {
+        let members = changed_members("trg", r#"[["v","a","\"a\"",false],["w",null,"null",true]]"#).unwrap();
+        assert!(members.len() == 2 && members[0].text.as_deref() == Some("a") && members[1].same_as_old);
+        for changed in [r#"[["v","a\u0000","1",false]]"#, r#"[["v",null,"\u0000",false]]"#, r#"[["v\u0000",null,"1",false]]"#, "[[1]]", "x"] {
+            let e = changed_members("trg", changed).unwrap_err();
+            assert!(e.starts_with("javascript function trg: its row could not be read"), "{changed}: {e}");
+        }
+    }
+
     #[test]
     fn a_failure_of_the_engine_is_told_from_a_thrown_word() {
         let mut engine = engine::Engine::new(16 << 20);
@@ -1316,9 +1352,11 @@ mod tests {
         // Once stopped it stays stopped, and says so.
         let outcome = ask("try { for (;;) {} } finally { for (;;) {} }", 30);
         assert!(outcome.spent && outcome.answer.unwrap_err().contains("js.timeout_ms"));
-        // Jobs left behind are nobody else's.
+        // Jobs left behind are nobody else's: the runtime goes, and not the
+        // process.
         let outcome = ask("Promise.resolve().then(() => 1); return 'x'", 0);
-        assert!(outcome.spent && outcome.answer.is_ok());
-        assert!(!ask("return 'x'", 0).spent);
+        assert!(outcome.stale && !outcome.spent && outcome.answer.is_ok());
+        let outcome = ask("return 'x'", 0);
+        assert!(!outcome.stale && !outcome.spent);
     }
 }

@@ -77,6 +77,19 @@ Everything the server's SQL has works here, through `rasterizeddb_client`'s call
 - **Verification**: `admin().verify_database()` reads every row back and checks every index (and row checksums with `data_checksums`).
 - **Change data capture**: `admin().create_publication`, `create_logical_slot` and `slot_changes` follow committed row changes from inside the application.
 
+### JavaScript functions (preview)
+
+`CREATE FUNCTION … LANGUAGE javascript` runs in worker processes: your own executable, started again. So it has to say first in `main` that it can be one; without this line JavaScript functions are refused.
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    rasterizeddb_embedded::js_worker();   // before anything else, and before an async runtime
+    tokio::runtime::Runtime::new()?.block_on(run())
+}
+```
+
+Started normally, the call returns at once; in a worker it never returns. Do not put it into a `#[tokio::main]` function, whose runtime exists by then. JavaScript is off until `.config("js.enabled", "on")` or `SET CONFIG js.enabled = on`. `js.workers` bounds the processes (0, the default: twice the cores, from 4 to 64), and each may hold three times `js.memory_limit_mb` and 32 MB. On Linux a worker can open no file and no connection; on macOS and Windows it contains a crash, an endless loop and memory, but not an attacker, so run only functions you trust there. If the application runs as a systemd service, set `OOMPolicy=continue`: by default systemd stops the whole service when the kernel ends any of its processes for memory.
+
 Memory the engine frees goes back to the operating system once it has been idle for a few seconds (`idle_trim`, on by default; glibc only). With it, glibc's mmap and trim thresholds are fixed at 32 and 4 MiB, so per-thread arenas do not keep their high-water marks (`RDB_BOUND_ALLOCATOR=0`, or glibc's own `MALLOC_MMAP_THRESHOLD_` / `MALLOC_TRIM_THRESHOLD_`, leave glibc as it is). The server also turns transparent huge pages off for its process, because the memory pool's allocator otherwise keeps every 2 MiB page it has touched; the embedded crate leaves that to the application, which can set `MIMALLOC_ALLOW_THP=0` in its environment to do the same.
 
 ## Platforms

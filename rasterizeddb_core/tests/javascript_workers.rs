@@ -183,7 +183,8 @@ fn a_hostile_body_ends_one_statement() {
     pg.query("SET CONFIG js.timeout_ms = 0").unwrap();
     pg.query("SET statement_timeout = 300").unwrap();
     let started = Instant::now();
-    pg.query("SELECT reverse()").unwrap_err();
+    let e = pg.query("SELECT reverse()").unwrap_err();
+    assert!(e.starts_with("57014"), "the statement's own error: {e}");
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
 
@@ -228,6 +229,105 @@ fn a_worker_has_no_rights_and_one_owner() {
         .collect();
     for t in threads {
         t.join().expect("every session was served");
+    }
+}
+
+/// What a process holds of its own, in bytes: without the executable, which
+/// the workers share with the server.
+fn own_bytes(pid: u32) -> u64 {
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
+    let mut pages = statm.split_whitespace().skip(1).map(|n| n.parse::<u64>().unwrap_or(0));
+    let (resident, shared) = (pages.next().unwrap_or(0), pages.next().unwrap_or(0));
+    // SAFETY: reads a constant of the system.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    resident.saturating_sub(shared) * page
+}
+
+/// Every worker one database may have computes, more sessions wait for one,
+/// and the server has two threads: the other sessions are answered as if
+/// nothing ran.
+#[test]
+fn other_sessions_are_answered_while_all_workers_compute() {
+    let h = start(&["--concurrent-threads", "2"]);
+    let mut pg = Pg::connect(h.port);
+    pg.query("CREATE FUNCTION spin() RETURNS int LANGUAGE javascript AS 'for (;;) {}'").unwrap();
+    pg.query("SET CONFIG js.timeout_ms = 0").unwrap();
+    // Four at work, half of them, and four waiting.
+    pg.query("SET CONFIG js.workers = 8").unwrap();
+    let port = h.port;
+    let busy: Vec<_> = (0..8)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let mut pg = Pg::connect(port);
+                pg.query("SET statement_timeout = 4000").unwrap();
+                pg.query("SELECT spin()").unwrap_err()
+            })
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while children(h.server.0.id()).len() < 4 {
+        assert!(Instant::now() < deadline, "the workers did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut took: Vec<Duration> = (0..60)
+        .map(|i| {
+            std::thread::sleep(Duration::from_millis(10));
+            let started = Instant::now();
+            // A new connection now and then: its login is served too.
+            if i % 20 == 0 {
+                pg = Pg::connect(port);
+            }
+            assert_eq!(one(&mut pg, "SELECT 1"), "1");
+            started.elapsed()
+        })
+        .collect();
+    took.sort();
+    // The middle one is the promise; the slowest only shows that none waited
+    // for a function, on a machine that may be busy with other things.
+    assert!(took[30] < Duration::from_millis(100), "{took:?}");
+    assert!(took[59] < Duration::from_secs(2), "{took:?}");
+    // Those that computed and those that waited end with their statement.
+    for thread in busy {
+        let e = thread.join().expect("a session");
+        assert!(e.starts_with("57014"), "{e}");
+    }
+}
+
+/// A result that does not fit as UTF-8 leaks its string in QuickJS (7 MB
+/// each): 500 of them took the server's memory to 2 GB when it ran in the
+/// server.
+#[test]
+fn what_a_call_leaks_is_gone_with_its_worker() {
+    let h = start(&[]);
+    let mut pg = Pg::connect(h.port);
+    pg.query("CREATE FUNCTION leaks() RETURNS text LANGUAGE javascript AS $$ return '\u{e9}'.repeat(7000000) $$").unwrap();
+    pg.query("SET CONFIG js.workers = 8").unwrap();
+    let port = h.port;
+    let calls = |each: usize| {
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut pg = Pg::connect(port);
+                    for _ in 0..each {
+                        let e = pg.query("SELECT leaks()").unwrap_err();
+                        assert!(e.starts_with("38000"), "{e}");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("every call failed as it should");
+        }
+    };
+    calls(5);
+    let before = own_bytes(h.server.0.id());
+    calls(125);
+    let after = own_bytes(h.server.0.id());
+    assert!(before > 0 && after < before + (128 << 20), "the server held {before} bytes and then {after}");
+    // Nor do the workers that are left hold it: 3 * 16 + 32 MB each at most.
+    for (pid, _) in children(h.server.0.id()) {
+        let held = own_bytes(pid);
+        assert!(held < 80 << 20, "worker {pid} holds {held} bytes");
     }
 }
 

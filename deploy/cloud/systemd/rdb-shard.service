@@ -16,6 +16,9 @@ EnvironmentFile=/etc/rasterizeddb/shard.env
 ExecStart=/usr/local/lib/rasterizeddb-cloud/shard.sh
 Restart=on-failure
 RestartSec=2
+# JavaScript functions run in worker processes, which the kernel ends first
+# when memory is short: that ends one statement and not the service.
+OOMPolicy=continue
 # A stop lets sessions finish and the log reach its last checkpoint.
 KillSignal=SIGTERM
 TimeoutStopSec=60

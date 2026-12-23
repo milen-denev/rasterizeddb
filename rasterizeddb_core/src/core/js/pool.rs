@@ -107,15 +107,25 @@ struct Who {
     signal: Option<Arc<StatementCancel>>,
 }
 
+impl Who {
+    /// The statement's own error, if it is to stop (its timeout, a cancel
+    /// request, a deadlock, the memory guard): the client reads that and not
+    /// that a function was running, and a driver acts on its code.
+    fn stopped(&self) -> Option<String> {
+        let reason = self.signal.as_ref()?.tripped()?;
+        Some(reason.eval_error().as_str().to_string())
+    }
+}
+
 /// Whose the call on this thread is. On a path that told nothing of itself
-/// (an expression index rebuilt at open) it is the function's own: what the
-/// runtime holds is then dropped before every call.
+/// (a plan's constants folded outside a statement) it is the function's own:
+/// what the runtime holds is then dropped before every call.
 fn who(key: &[u8]) -> Who {
     let statement = cancel::statement_id();
     if let Some(known) = statement.and_then(|id| STATEMENTS.get(&id)) {
         return Who { owner: known.owner, statement, signal: known.signal.upgrade() };
     }
-    Who { owner: (0, ROLES.hash_one(key)), statement, signal: cancel::current() }
+    Who { owner: (0, ROLES.hash_one(key)), statement, signal: cancel::working_for() }
 }
 
 // --- One worker -----------------------------------------------------------
@@ -219,8 +229,9 @@ enum Lost {
     /// The call was refused before it was sent; the worker is as it was.
     Refused(String),
     /// The process ended. Said without the function's name, whether that was
-    /// a crash, and whether the call may be made once more unseen.
-    Ended { said: String, crash: bool, again: bool },
+    /// a crash, whether the call may be made once more unseen, and whether it
+    /// was ended with its statement.
+    Ended { said: String, crash: bool, again: bool, stopped: bool },
 }
 
 impl Worker {
@@ -379,12 +390,13 @@ impl Worker {
                 return None;
             };
             let holds = answer.as_ref().map_or(true, |value| wire::fits(letter, value));
-            holds.then_some((answer, flags & wire::SPENT != 0))
+            holds.then_some((answer, flags))
         });
         match answer {
-            Some((answer, spent)) => {
+            Some((answer, flags)) => {
                 (self.answered, self.answered_since_reset) = (true, true);
-                Ok((answer, spent || killed != Killed::No))
+                self.reset |= flags & wire::STALE != 0;
+                Ok((answer, flags & wire::SPENT != 0 || killed != Killed::No))
             }
             None => {
                 // A worker that served before may end as its old runtime is
@@ -392,7 +404,7 @@ impl Worker {
                 // new one. A call has no effect outside its worker.
                 let again = killed == Killed::No && self.answered && !self.answered_since_reset;
                 let (said, crash) = self.last_words(killed);
-                Err(Lost::Ended { said, crash, again })
+                Err(Lost::Ended { said, crash, again, stopped: killed == Killed::Statement })
             }
         }
     }
@@ -505,6 +517,27 @@ impl Drop for Lease {
     }
 }
 
+/// SQLSTATE 53000, by its first words (`pgwire::sqlstate_for`).
+const NONE_FREE: &str = "insufficient resources: no JavaScript worker process became free (js.workers)";
+
+/// Why no worker was lent.
+enum NotLent {
+    /// The error as the client reads it: the pool is full, or the statement
+    /// was stopped while it waited.
+    Whole(String),
+    /// A worker did not start. Said without the function's name.
+    NotStarted(String),
+}
+
+impl NotLent {
+    fn told(self, name: &str) -> String {
+        match self {
+            NotLent::Whole(said) => said,
+            NotLent::NotStarted(said) => told(name, &said),
+        }
+    }
+}
+
 /// What [`Pool::lease`] found under its lock.
 enum Found {
     Idle(Worker),
@@ -542,8 +575,7 @@ impl State {
 
 impl Pool {
     /// A worker of `who`'s, waited for if need be. `fresh`: a new process.
-    fn lease(&self, who: &Who, fresh: bool) -> Result<Lease, String> {
-        const NONE_FREE: &str = "insufficient resources: no JavaScript worker process became free (js.workers)";
+    fn lease(&self, who: &Who, fresh: bool) -> Result<Lease, NotLent> {
         let give_up = Instant::now() + Duration::from_millis(super::timeout_ms()).max(START_TIME);
         let limit_mb = super::memory_limit_mb();
         let database = who.owner.0;
@@ -560,17 +592,17 @@ impl Pool {
             }
             if !waited {
                 if state.waiting >= WAITERS {
-                    break Err(NONE_FREE.to_string());
+                    break Err(NotLent::Whole(NONE_FREE.to_string()));
                 }
                 state.waiting += 1;
                 waited = true;
             }
             self.freed.wait_for(&mut state, Duration::from_millis(50));
-            if cancel::tripped_anywhere().is_some() {
-                break Err("was stopped with its statement".to_string());
+            if let Some(reason) = who.stopped() {
+                break Err(NotLent::Whole(reason));
             }
             if Instant::now() >= give_up {
-                break Err(NONE_FREE.to_string());
+                break Err(NotLent::Whole(NONE_FREE.to_string()));
             }
         };
         if waited {
@@ -595,7 +627,7 @@ impl Pool {
                     }
                 }
                 let _started = Started;
-                Worker::start(who.owner, who.statement, limit_mb)?
+                Worker::start(who.owner, who.statement, limit_mb).map_err(NotLent::NotStarted)?
             }
         };
         if who.statement.is_none() || worker.statement != who.statement {
@@ -628,12 +660,17 @@ fn off_runtime<R>(f: impl FnOnce() -> R) -> R {
 
 /// An error of the pool's as the client reads it.
 fn told(name: &str, said: &str) -> String {
-    if said.starts_with("insufficient resources") {
-        said.to_string()
-    } else {
-        let colon = if said.starts_with("its ") { ":" } else { "" };
-        format!("javascript function {name}{colon} {said}")
-    }
+    let colon = if said.starts_with("its ") { ":" } else { "" };
+    format!("javascript function {name}{colon} {said}")
+}
+
+/// An error a worker answered, as the client may read it. The worker may not
+/// be running the engine this server started, and an error's first words
+/// decide its SQLSTATE: it always begins with the function, has no NUL (the
+/// end of a field on the wire) and is no longer than the engine's own.
+fn error_of(name: &str, said: &str) -> String {
+    let said = wire::cut(said).replace('\0', "\u{fffd}");
+    if said.starts_with("javascript function ") { said } else { told(name, &format!("answered: {said}")) }
 }
 
 /// Runs `call` (its `function` is filled in here) of `source` in a worker.
@@ -643,18 +680,21 @@ pub(super) fn call(source: &Source<'_>, call: &mut Call) -> Result<Arg, String> 
     off_runtime(|| {
         let mut fresh = false;
         loop {
-            let mut lease = POOL.lease(&who, fresh).map_err(|e| told(&source.name(), &e))?;
+            let mut lease = POOL.lease(&who, fresh).map_err(|e| e.told(&source.name()))?;
             let worker = lease.worker.as_mut().expect("leased");
             match one_call(worker, &who, source, &key, call) {
                 Ok((answer, spent)) => {
                     lease.usable = !spent;
-                    return answer;
+                    return answer.map_err(|e| error_of(&source.name(), &e));
                 }
                 Err(Lost::Refused(said)) => {
                     lease.usable = true;
                     return Err(said);
                 }
-                Err(Lost::Ended { said, crash, again }) => {
+                Err(Lost::Ended { said, crash, again, stopped }) => {
+                    if stopped && let Some(reason) = who.stopped() {
+                        return Err(reason);
+                    }
                     if crash {
                         // The function and the database, never the arguments.
                         log::error!("{} (database {})", told(&source.name(), &said), who.owner.0);
@@ -726,7 +766,7 @@ pub(super) fn check(definition: &Definition) -> Result<(), String> {
     off_runtime(|| {
         let mut fresh = false;
         loop {
-            let mut lease = POOL.lease(&who, fresh).map_err(|e| told(&definition.name, &e))?;
+            let mut lease = POOL.lease(&who, fresh).map_err(|e| e.told(&definition.name))?;
             let worker = lease.worker.as_mut().expect("leased");
             let mut frames = Vec::new();
             wire::frame(&mut frames, wire::RESET, |_| {})?;
@@ -742,11 +782,14 @@ pub(super) fn check(definition: &Definition) -> Result<(), String> {
             match asked {
                 Ok((answer, spent)) => {
                     lease.usable = !spent;
-                    return answer.map(|_| ());
+                    return answer.map(|_| ()).map_err(|e| error_of(&definition.name, &e));
                 }
                 Err(Lost::Refused(said)) => return Err(said),
                 Err(Lost::Ended { again: true, .. }) if !fresh => fresh = true,
-                Err(Lost::Ended { said, .. }) => return Err(told(&definition.name, &said)),
+                Err(Lost::Ended { said, stopped, .. }) => {
+                    let reason = if stopped { who.stopped() } else { None };
+                    return Err(reason.unwrap_or_else(|| told(&definition.name, &said)));
+                }
             }
         }
     })
@@ -995,5 +1038,34 @@ mod job {
                 unsafe { CloseHandle(self.0) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_workers_words_choose_no_code() {
+        assert_eq!(error_of("f", "javascript function f: Error: no"), "javascript function f: Error: no");
+        for said in ["RDB02: stale shard map", "57P03: not ready", "canceling statement due to user request"] {
+            let told = error_of("f", said);
+            assert_eq!(told, format!("javascript function f answered: {said}"));
+            assert_eq!(crate::pgwire::sqlstate_for(&told), "38000");
+        }
+        assert_eq!(error_of("f", "javascript function f: a\0b"), "javascript function f: a\u{fffd}b");
+        assert!(error_of("f", &"\0".repeat(1 << 20)).len() < 4 * wire::LONGEST_ERROR);
+    }
+
+    #[test]
+    fn a_full_pool_and_a_stopped_statement_have_their_own_codes() {
+        use crate::core::cancel::CancelReason;
+        let signal = Arc::new(StatementCancel::new(None));
+        let who = Who { owner: (0, 0), statement: None, signal: Some(signal.clone()) };
+        assert_eq!(who.stopped(), None);
+        signal.flag(CancelReason::Deadlock);
+        assert_eq!(crate::pgwire::sqlstate_for(&who.stopped().unwrap()), "40P01");
+        let full = NotLent::Whole(NONE_FREE.to_string()).told("f");
+        assert_eq!(crate::pgwire::sqlstate_for(&full), "53000");
     }
 }

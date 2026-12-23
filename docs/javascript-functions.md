@@ -100,7 +100,17 @@ crash included, ends that process and is an error of the one statement
 
 Under systemd the service needs `OOMPolicy=continue`: by default systemd
 stops the whole service when the kernel ends any process of it for memory,
-and a worker is the first the kernel would choose.
+and a worker is the first the kernel would choose. The units this project
+ships have it; add it to one of your own.
+
+In Kubernetes (cgroup v2, 1.28 and later) the kernel ends every process of a
+container when it ends one for memory, unless the kubelet runs with
+`singleProcessOOMKill: true`. Give the container memory for the server and
+for `js.workers` times what a worker process may hold (80 MB with the
+defaults), or set a lower `js.workers`.
+
+With `--memory-limit` the workers count as the server's memory. Past the limit
+the idle ones are ended first, before any statement is.
 
 An application that embeds the server (`rasterizeddb_embedded`) is itself the
 executable that is started again, so it says so first in its `main`; without
@@ -112,6 +122,13 @@ fn main() {
     // the application
 }
 ```
+
+It goes before an async runtime is made, so not into a `#[tokio::main]`
+function: a worker keeps none of the runtime's descriptors.
+
+`/metrics` has `rdb_js_workers` (the processes there are now),
+`rdb_js_calls_total` and `rdb_js_workers_ended_total{why="…"}`: `time`
+(past `js.timeout_ms`), `statement` (with its statement), `memory`, `crash`.
 
 ## Attributes
 
@@ -205,6 +222,10 @@ name in the message, whether it ran in a query, a procedure or a trigger.
 So does a call stopped at a limit (`ran longer than js.timeout_ms`, `ran out
 of memory (js.memory_limit_mb)`) and one whose worker ended by itself (`ended
 its worker process (signal 11)`), which the server log notes as an error.
+
+A call stopped with its statement fails as the statement does, with its code:
+`57014` for `statement_timeout` and a cancel request, `40P01` for a deadlock,
+`53200` for the memory guard. No free worker is `53000`.
 
 ## Not yet
 
