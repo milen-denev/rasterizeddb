@@ -4105,11 +4105,13 @@ async fn build_table_as(
         return Err("too many column names were specified".to_string());
     }
     // The statement's list names the leading columns; the rest keep theirs.
-    let names: Vec<&str> = labels
+    // (A stand-in for a name's capitals is the query's alone, `case_marks`.)
+    let names: Vec<std::borrow::Cow<'_, str>> = labels
         .iter()
         .enumerate()
-        .map(|(index, label)| statement.columns.get(index).map_or(label.as_str(), String::as_str))
+        .map(|(index, label)| crate::core::sql_scan::shown_capitals(statement.columns.get(index).unwrap_or(label)))
         .collect();
+    let names: Vec<&str> = names.iter().map(|n| &**n).collect();
     for (index, name) in names.iter().enumerate() {
         if names[..index].contains(name) {
             return Err(format!("column \"{name}\" specified more than once"));

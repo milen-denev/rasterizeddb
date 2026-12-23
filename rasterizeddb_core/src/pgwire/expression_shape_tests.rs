@@ -281,11 +281,41 @@ const NAMES: &[Answer] = &[
     ("WITH c AS (SELECT 1 AS a, 2 AS b) SELECT A, B FROM c", "1|2"),
     (r#"SELECT "Id" FROM (SELECT id AS "Id" FROM t) s ORDER BY 1"#, "1 / 2 / 3 / 4"),
     (r#"WITH c AS (SELECT 1 AS "a", 2 AS "A") SELECT "A" FROM c"#, "2"),
+    (r#"SELECT s."ID" FROM (SELECT t.*, a AS "ID" FROM t) s ORDER BY 1"#, "10 / 10 / 20 / NULL"),
+    (r#"WITH c AS (SELECT * FROM t) SELECT s."ID", s.id FROM (SELECT *, a + 1 AS "ID" FROM c) s WHERE s.id = 2"#, "21|2"),
 ];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_names_that_differ_only_by_case_are_told_apart() {
     everywhere("expression_shape_case_names", NAMES, &[], &[]).await;
+}
+
+/// One of the two is a table's own column; and a table made of such a query
+/// keeps the names as they were written, or is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tables_own_column_is_told_from_one_of_its_name_in_another_case() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "", &[]).await;
+    ok(&db, &mut s, r#"CREATE TABLE x ("ID" int PRIMARY KEY, w text)"#).await;
+    ok(&db, &mut s, "INSERT INTO x VALUES (71, 'one'), (72, 'two')").await;
+    answers(
+        &db,
+        &mut s,
+        &[
+            (r#"SELECT s.id FROM (SELECT x."ID", one.n AS id FROM x JOIN one ON one.t = x.w) s ORDER BY 1"#, "1 / 2"),
+            (r#"SELECT s."ID" FROM (SELECT one.n AS id, x."ID" FROM x JOIN one ON one.t = x.w) s ORDER BY 1"#, "71 / 72"),
+            (
+                r#"SELECT s."ID", s.id, x.w FROM (SELECT one.n AS id, x."ID" FROM x JOIN one ON one.t = x.w) s JOIN x ON x."ID" = s."ID" ORDER BY 1"#,
+                "71|1|one / 72|2|two",
+            ),
+        ],
+    )
+    .await;
+    ok(&db, &mut s, r#"CREATE TABLE made AS SELECT "A" FROM (SELECT 1 AS "a", 2 AS "A") q"#).await;
+    answers(&db, &mut s, &[(r#"SELECT "A" FROM made"#, "2"), ("SELECT attname FROM pg_attribute WHERE attrelid = 'made'::regclass AND attnum = 1", "A")]).await;
+    let refused = send(&db, &mut s, r#"CREATE TABLE both_of_them AS SELECT 1 AS "a", 2 AS "A""#).await.expect_err("two of one name");
+    assert!(refused.contains("differ only in case"), "{refused}");
 }
 
 /// A view's two columns, which are one to a reader that takes a name in any
