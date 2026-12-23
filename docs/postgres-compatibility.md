@@ -1298,6 +1298,10 @@ hash is over the qualified name. The prefix keeps it out of the way of user
 tables, and the hash keeps two columns from colliding when their names truncate
 to the same thing.
 
+**Going back.** `ALTER TABLE t SET (json_storage = inline)` stores every such column of `t` in its rows
+again, as `JSONB`, and drops the shadow tables. The documents are what a query shows before it: what
+was widened to text stays text. It rewrites the table once.
+
 **Where documents may be assigned.** `INSERT`, `UPDATE` and `ALTER TABLE …
 ADD COLUMN … JSONB` all map documents the same way. The `UPDATE` path was added
 after it was found writing the document into the `UUID` column as raw text: the

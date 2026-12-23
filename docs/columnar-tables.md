@@ -78,8 +78,19 @@ What it refuses (SQLSTATE `0A000` unless given):
 
 `JSON` and `JSONB` columns are stored and read like the others. On a server that keeps JSON in
 shadow tables (`--json-shadow-tables`), column-only and analytics tables still store their documents
-whole. A table that already keeps a JSON column in a shadow table cannot become column-only: make a
-new table and copy the rows.
+whole. A table that already keeps a JSON column in a shadow table cannot become column-only until its
+documents are back in its rows:
+
+```sql
+ALTER TABLE events SET (json_storage = inline);
+ALTER TABLE events SET ACCESS METHOD column_only;
+```
+
+The first statement rewrites the table once, under `ACCESS EXCLUSIVE`, and drops the shadow tables. Each
+document is stored as a query of the column shows it before the statement, as `JSONB`, also when the
+column was declared `JSON`. If a document cannot be read back whole, the statement is refused (`55000`)
+and changes nothing. On a partitioned or analytics table, name the parent: its partitions follow. The
+statement does nothing to a table that has no such column, and there is no way back.
 
 A `NUMERIC` of more than 38 digits is stored whole and read back whole, in both kinds of table.
 Arithmetic, sums and comparisons on such values are done by the row executor (see
@@ -233,8 +244,9 @@ An analytics table may have a primary key; the key must include the time column,
 `partition_by` column if there is one. But a column-only table has no keys. So `column_only_after`
 is refused (`0A000`) on a table with a primary key, a unique constraint, an index or a foreign key,
 and adding one of these to a table that has `column_only_after` set is refused too. It is also refused
-on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`). Analytics tables made
-since 1.2.10 store their documents whole.
+on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`), until
+`ALTER TABLE … SET (json_storage = inline)`. Analytics tables made since 1.2.10 store their documents
+whole.
 `columnar_after` works with all of them.
 
 Leave the key out if the table is to become column-only.

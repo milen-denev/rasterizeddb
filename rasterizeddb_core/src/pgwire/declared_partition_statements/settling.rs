@@ -576,7 +576,13 @@ fn columns_of(database: &Database, name: &str) -> Result<Columns, Failure> {
             None
         };
         if let Some(refused) = refused {
-            return Err(refuse("0A000", format!("column \"{}\" of \"{name}\" {refused}: a settling table takes JSONB columns, not JSON", f.name)));
+            // (Taken apart, it is a JSONB column again once its documents are back.)
+            let what = if refused == "is JSON" {
+                "a settling table takes JSONB columns, not JSON".to_string()
+            } else {
+                format!("ALTER TABLE {} SET (json_storage = inline) brings its documents back into the rows", quote_ident(name))
+            };
+            return Err(refuse("0A000", format!("column \"{}\" of \"{name}\" {refused}: {what}", f.name)));
         }
         columns.declared.push(format!("{} {ty}", quote_ident(&f.name)));
         columns.names.push(quote_ident(&f.name));

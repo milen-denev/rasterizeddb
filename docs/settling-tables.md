@@ -167,7 +167,8 @@ replicates (`0A000`). Without replication the setting is not needed.
 - Keys are checked among the rows of `carts`. A new row may be given the id of a settled row;
   use a sequence or a UUID if ids must stay unique for good.
 - `JSONB` columns work, also when the server runs with `--json-shadow-tables`. A `JSON` column is refused
-  (`0A000`).
+  (`0A000`), and so is a column that is already kept in a shadow table, until
+  `ALTER TABLE carts SET (json_storage = inline)`.
 - `carts_settled` is an ordinary column-only table: it can be exported and drained with
   `EXPORT CRDB` (see [crdb-files.md](crdb-files.md)), moved to a store, or emptied with `TRUNCATE`.
 - `DROP TABLE carts` is refused, because the view needs it (`2BP01`). `DROP TABLE carts CASCADE` drops

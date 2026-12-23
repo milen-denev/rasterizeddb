@@ -3113,6 +3113,16 @@ impl Database {
         self.drop_table_to_depth(table_name, 0, true).await
     }
 
+    /// Whether a JSON column of a table there is keeps its documents in
+    /// `shadow`.
+    pub(crate) fn json_shadow_in_use(&self, shadow: &str) -> bool {
+        self.table_names().iter().any(|name| {
+            self.schema_view(name).is_some_and(|view| {
+                view.schema().json_columns.iter().any(|c| !c.is_deleted && c.shadow_table.eq_ignore_ascii_case(shadow))
+            })
+        })
+    }
+
     /// `drop_table`, tracking how far into a chain of JSON shadow tables it has
     /// recursed.
     ///
@@ -3310,6 +3320,12 @@ impl Database {
         if depth < crate::core::rql::json_map::MAX_NESTING_DEPTH {
             for json in &table.schema.json_columns {
                 if json.is_deleted {
+                    continue;
+                }
+                // A table renamed keeps its shadows' names, and one made
+                // under its old name since writes to the same ones.
+                if self.json_shadow_in_use(&json.shadow_table) {
+                    info!("Kept JSON shadow table {}: another table's documents are in it", json.shadow_table);
                     continue;
                 }
                 // A shadow can itself hold JSON columns, so this walks the chain.

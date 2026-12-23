@@ -126,6 +126,10 @@ pub enum AlterAction {
     /// stands now, with dictionaries trained from the values the table holds
     /// (`core::compression::train`).
     Recompress,
+    /// `SET (json_storage = inline)`: the JSON columns that
+    /// `--json-shadow-tables` keeps in tables of their own are stored in the
+    /// table's rows again.
+    InlineJson,
     /// Accepted and not acted on, with the reason.
     ///
     /// PostgreSQL storage tuning — `SET COMPRESSION`, `SET (autovacuum_…)` —
@@ -227,6 +231,7 @@ impl AlterAction {
             AlterAction::SetRowCompression { .. } => "SET COMPRESSION",
             AlterAction::SetAccessMethod { .. } => "SET ACCESS METHOD",
             AlterAction::Recompress => "RECOMPRESS",
+            AlterAction::InlineJson => "SET JSON STORAGE",
             AlterAction::NoOp { .. } => "NO-OP",
         }
     }
@@ -259,6 +264,8 @@ impl AlterAction {
                     _ => "ALTER COLUMN",
                 }
             }
+            // Its documents are in its row groups already.
+            AlterAction::InlineJson => "NO-OP",
             AlterAction::ConstraintClause { drop: true, .. } => "DROP CONSTRAINT",
             AlterAction::ConstraintClause { drop: false, description }
                 if crate::core::rql::unique_key::split_constraint_name(description)
@@ -269,6 +276,38 @@ impl AlterAction {
             _ => self.ledger_label(),
         }
     }
+}
+
+/// Whether the storage options `inner` are `json_storage = inline`; an error
+/// for another value, for `RESET`, and beside other options, which are acted
+/// on by themselves.
+fn asks_inline_json(inner: &str, set: bool) -> Result<bool, String> {
+    const NAME: &str = "json_storage";
+    if !crate::core::sql_scan::contains_ignore_ascii_case(inner, NAME.as_bytes()) {
+        return Ok(false);
+    }
+    let options = crate::core::rql::lexer_ct::split_definitions(inner);
+    let mut value = None;
+    for option in &options {
+        let (key, given) = match option.split_once('=') {
+            Some((key, given)) => (key, given.trim()),
+            None => (option.as_str(), ""),
+        };
+        if key.trim().trim_matches('"').eq_ignore_ascii_case(NAME) {
+            value = Some(given.trim_matches('\''));
+        }
+    }
+    let Some(value) = value else { return Ok(false) };
+    if !set {
+        return Err(format!("0A000: RESET ({NAME}) is not supported: a table's documents are not taken apart again"));
+    }
+    if !value.eq_ignore_ascii_case("inline") {
+        return Err(format!("22023: invalid value for parameter \"{NAME}\": \"{value}\" (the one value is inline)"));
+    }
+    if options.len() > 1 {
+        return Err(format!("0A000: {NAME} beside other options is not supported: write them in a SET (…) of their own"));
+    }
+    Ok(true)
 }
 
 pub fn parse_alter_table_actions(sql: &str) -> Result<Vec<AlterTable>, String> {
@@ -811,6 +850,9 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             let inner = inner.strip_prefix('(').and_then(|g| g.strip_suffix(')')).ok_or_else(|| {
                 format!("syntax error at or near \"{}\": a storage option list is parenthesised", rest[1])
             })?;
+            if asks_inline_json(inner, rest_upper[0] == "SET")? {
+                return Ok(AlterTable { table_name, action: AlterAction::InlineJson });
+            }
             match crate::core::compression::row_compression_option(inner)? {
                 Some(level) if rest_upper[0] == "SET" => AlterAction::SetRowCompression { level },
                 Some(_) => AlterAction::SetRowCompression { level: None },
