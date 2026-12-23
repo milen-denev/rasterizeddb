@@ -92,6 +92,9 @@ pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::
 /// Why this node should not be sent writes; empty when it should.
 pub fn readiness(catalog: &DatabaseCatalog) -> Vec<String> {
     let mut problems = Vec::new();
+    if crate::shutdown::leaving() {
+        problems.push("stopping: this server was told to stop".to_string());
+    }
     if crate::core::write_floor::disk_is_low() {
         let refusal = crate::core::write_floor::refusal();
         problems.push(refusal.trim_start_matches("53100: ").to_string());

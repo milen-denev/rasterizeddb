@@ -746,6 +746,13 @@ struct Args {
     #[arg(long = "handover-open-secs", value_name = "SECONDS", default_value_t = 600)]
     handover_open_secs: u64,
 
+    /// After the stop signal, how many seconds the server still serves while
+    /// `/readyz` (`--ops-listen`) answers 503, so that a load balancer sends
+    /// its clients elsewhere first. Must be below the service manager's stop
+    /// timeout. 0: it stops at once.
+    #[arg(long = "stop-delay-secs", value_name = "SECONDS", default_value_t = 0)]
+    stop_delay_secs: u64,
+
     // --- native (rastcp) protocol authentication --------------------------
     /// How native connections authenticate: `scram-sha-256` (default) or
     /// `trust`.
@@ -2067,6 +2074,7 @@ fn main() -> std::io::Result<()> {
         }
         return Ok(());
     }
+    rasterizeddb_core::shutdown::set_stop_delay(args.stop_delay_secs);
     // The clone split this shard came from, if it came from one.
     #[cfg(feature = "sharding_raft")]
     let mut raft_split_off = None;
