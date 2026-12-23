@@ -559,3 +559,41 @@ async fn a_condition_in_brackets_has_a_truth_to_test() {
     )
     .await;
 }
+
+/// `CREATE TABLE … AS` and `SELECT INTO` of a computed enum: an aggregate, a
+/// cast, a set operation's, one read through `WITH`. Mutation: the columns
+/// not said to the statement that makes the table, each is `text`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computed_column_of_a_new_table_keeps_its_enum() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+        "CREATE TABLE en (id INT, m mood)",
+        "INSERT INTO en VALUES (1, 'happy'), (2, 'sad'), (3, 'ok')",
+        "CREATE TABLE c1 AS SELECT 'ok'::mood AS a, max(m) AS b, m::text AS c, coalesce(min(m), 'sad') AS d FROM en GROUP BY m",
+        "CREATE TABLE c2 (x, y) AS WITH w AS (SELECT id, m FROM en) SELECT id, m FROM w UNION ALL SELECT id, m FROM en",
+        "SELECT max(m) AS top INTO c3 FROM en",
+        "CREATE TABLE c4 AS SELECT CASE WHEN id > 1 THEN m END AS k, id FROM en WITH NO DATA",
+        "CREATE TEMP TABLE c5 ON COMMIT PRESERVE ROWS AS SELECT least(m, 'ok') AS l FROM en",
+        "CREATE TABLE c6 AS WITH w AS (SELECT m FROM en) SELECT max(m) AS m FROM w",
+    ] {
+        run(&c, sql).await;
+    }
+    answers(
+        &c,
+        &[
+            (
+                "SELECT table_name, column_name, udt_name FROM information_schema.columns WHERE table_name IN ('c1', 'c2', 'c3', 'c4', 'c6') ORDER BY 1, ordinal_position",
+                &["c1|a|mood", "c1|b|mood", "c1|c|text", "c1|d|mood", "c2|x|int4", "c2|y|mood", "c3|top|mood", "c4|k|mood", "c4|id|int4", "c6|m|mood"],
+            ),
+            ("SELECT a, b, c, d FROM c1 ORDER BY b", &["ok|sad|sad|sad", "ok|ok|ok|ok", "ok|happy|happy|happy"]),
+            ("SELECT y FROM c2 ORDER BY y, x", &["sad", "sad", "ok", "ok", "happy", "happy"]),
+            ("SELECT top FROM c3", &["happy"]),
+            ("SELECT m FROM c6", &["happy"]),
+            ("SELECT l FROM c5 ORDER BY l", &["sad", "ok", "ok"]),
+        ],
+    )
+    .await;
+    assert_eq!(code(&c, "INSERT INTO c4 VALUES ('nope', 1)").await, "22P02");
+}
