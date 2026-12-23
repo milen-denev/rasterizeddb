@@ -668,8 +668,8 @@ fn writing(database: u64) -> std::sync::Arc<tokio::sync::RwLock<()>> {
     WRITING.entry(database).or_default().clone()
 }
 
-/// How long a stop waits for [`record_exact`]. What it leaves resumes at its
-/// reservation, a gap.
+/// How long a stop waits for one database's [`record_exact`]. What it leaves
+/// resumes at its reservation, a gap.
 const EXACT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The clean stop's write: each sequence's row at exactly the value it has
@@ -679,8 +679,13 @@ const EXACT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 ///
 /// Not on a node that replicates, whose peers would be given the lower value
 /// for sequences they take values of too.
-pub async fn record_exact(database: &Arc<Database>) {
-    if !database.has_table(SEQUENCE_TABLE)
+///
+/// `until`: when the stop goes on without it, all databases together. One
+/// whose rows cannot be written must not hold up every database's stop.
+pub async fn record_exact(database: &Arc<Database>, until: tokio::time::Instant) {
+    let wait = EXACT_WAIT.min(until.saturating_duration_since(tokio::time::Instant::now()));
+    if wait.is_zero()
+        || !database.has_table(SEQUENCE_TABLE)
         || sequence::explicit_all(database.id).is_empty()
         || database.replication.is_active()
     {
@@ -697,11 +702,11 @@ pub async fn record_exact(database: &Arc<Database>) {
         let _alone = writing(own.id).write_owned().await;
         record_exact_alone(&own).await
     });
-    match tokio::time::timeout(EXACT_WAIT, recording).await {
+    match tokio::time::timeout(wait, recording).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(e))) => log::warn!("the exact values of the sequences were not recorded: {e}"),
         Ok(Err(e)) => log::warn!("the exact values of the sequences were not recorded: {e}"),
-        Err(_) => log::warn!("the exact values of the sequences were not recorded within {EXACT_WAIT:?}"),
+        Err(_) => log::warn!("the exact values of the sequences were not recorded within {wait:?}"),
     }
 }
 
@@ -735,10 +740,15 @@ async fn record_exact_alone(database: &Arc<Database>) -> Result<(), String> {
 fn exact_value(row: &SequenceDef, s: &ExplicitSequence) -> Option<(i64, bool)> {
     let at = s.last.load(Ordering::SeqCst);
     // A definition other than the committed one: an ALTER that did not
-    // commit. And a row further off than a reservation reaches: a `setval`
+    // commit. And a row further on than a reservation reaches: a `setval`
     // back, or such an ALTER. Left as they are, past what was handed out.
+    // Not one that began again at its other end (`CYCLE`), nor a row that is
+    // behind, whose reservation could not be written: values just handed out
+    // would be again.
     let reach = (s.increment as i128).abs() * sequence::RESERVE_AHEAD as i128;
-    if row.increment != s.increment || (row.last_value as i128 - at as i128).abs() > reach {
+    let behind = if s.increment > 0 { row.last_value < at } else { row.last_value > at };
+    let far = (row.last_value as i128 - at as i128).abs() > reach;
+    if row.increment != s.increment || (far && !behind && !s.cycle) {
         return None;
     }
     if row.last_value == at && row.is_called == s.called.load(Ordering::SeqCst) {
@@ -1122,6 +1132,12 @@ mod tests {
             assert_eq!(exact_value(&r, &c), None);
             assert_eq!(c.reserved.load(Ordering::SeqCst), reserved);
         }
+        // Not one the row is behind, by however much, nor one that began
+        // again at its other end.
+        assert_eq!(exact_value(&row(1, 33, true), &counter(1, 900, true, 33)), Some((900, true)));
+        assert_eq!(exact_value(&row(-1, -33, true), &counter(-1, -900, true, -33)), Some((-900, true)));
+        let again = ExplicitSequence { cycle: true, ..counter(1, 3, true, 1000) };
+        assert_eq!(exact_value(&row(1, 1000, true), &again), Some((3, true)));
         // The ends of the range do not overflow.
         assert_eq!(exact_value(&row(i64::MAX, i64::MAX, true), &counter(i64::MAX, i64::MIN, true, 0)), Some((i64::MIN, true)));
     }
