@@ -512,7 +512,18 @@ pub(crate) fn build_call(
         }
         // The fraction, a constant between 0 and 1, kept as its text.
         (AggFunc::PercentileCont | AggFunc::PercentileDisc, Some(text)) => {
-            let fraction: f64 = text
+            // `0.5::float8`, as a bound value is written: the number alone.
+            let number = match text.rsplit_once("::") {
+                Some((number, ty))
+                    if ["float8", "double precision", "float", "numeric", "decimal", "real", "float4"]
+                        .iter()
+                        .any(|t| ty.trim().eq_ignore_ascii_case(t)) =>
+                {
+                    number
+                }
+                _ => text,
+            };
+            let fraction: f64 = number
                 .trim()
                 .trim_matches('\'')
                 .parse()
