@@ -6,7 +6,6 @@ use super::correlated_subquery_tests::pg_named;
 use super::feature_round_tests::{Rows, db, ok, q};
 use super::owner_tests::session;
 use super::untyped_param_tests::{bound, kinds};
-use super::*;
 
 /// The tables of [`answers`]; `{u}` is the storage they are made with.
 const TABLES: &[&str] = &[
