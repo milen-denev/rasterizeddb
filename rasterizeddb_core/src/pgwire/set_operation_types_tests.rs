@@ -9,12 +9,14 @@ use super::*;
 
 const O: &str = "CREATE TABLE o (k int, l bigint, n numeric, ts timestamp, d date, t text, vb bit varying, ia int[], na numeric[], ta text[], j jsonb, js json, r real, si smallint, rg int4range)";
 const O_ROWS: &str = r#"INSERT INTO o VALUES (1, 9007199254740992, 1.5, '2024-02-01 10:00', '2024-02-01', 'a', '101', '{1,2}', '{1.0}', '{a,b}', '{"a": 1}', '{"a":1}', 2.2, 1, '[1,5)'), (2, 9007199254740993, 2.5, '2024-03-01 10:00', '2024-03-01', '10', '1', '{1}', '{1}', '{c}', '{}', '[]', 3.5, 2, '[5,9)'), (3, 7, 10, NULL, NULL, '9', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"#;
-const P: [&str; 2] = [
+const P: [&str; 4] = [
     "CREATE TABLE p (k int, g int, n numeric)",
     "INSERT INTO p VALUES (1, 1, 2.4), (2, 2, 10), (3, 3, 2.1), (4, 4, 9.5)",
+    "CREATE TABLE pk (id int PRIMARY KEY, js json)",
+    r#"INSERT INTO pk VALUES (1, '{"a":1}'), (2, '[]')"#,
 ];
 
-const UNIONS: [(&str, &str); 26] = [
+const UNIONS: [(&str, &str); 29] = [
     (
         "SELECT '{1.0}' UNION SELECT na FROM o WHERE k = 2",
         "{1.0}",
@@ -119,9 +121,21 @@ const UNIONS: [(&str, &str); 26] = [
         "SELECT NULL AS a, 'q' AS b UNION ALL SELECT k, t FROM o ORDER BY 1",
         "1|a / 2|10 / 3|9 / NULL|q",
     ),
+    (
+        "(SELECT NULL UNION SELECT k FROM o) UNION SELECT 4 ORDER BY 1",
+        "1 / 2 / 3 / 4 / NULL",
+    ),
+    (
+        "(SELECT '1' UNION SELECT 'b') UNION SELECT t FROM o ORDER BY 1",
+        "1 / 10 / 9 / a / b",
+    ),
+    (
+        "SELECT ts FROM o WHERE k = 1 UNION ALL SELECT any_value(ts) FROM o WHERE k = 1",
+        "2024-02-01 10:00:00 / 2024-02-01 10:00:00",
+    ),
 ];
 
-const GROUPED: [(&str, &str); 16] = [
+const GROUPED: [(&str, &str); 23] = [
     (
         "SELECT max(n)::text FROM p GROUP BY k ORDER BY max(n)",
         "2.1 / 2.4 / 9.5 / 10",
@@ -186,6 +200,34 @@ const GROUPED: [(&str, &str); 16] = [
         "SELECT DISTINCT ON (k % 2) k % 2 AS m, k FROM o ORDER BY m, k DESC",
         "0|2 / 1|3",
     ),
+    (
+        "SELECT DISTINCT ON (k > 1) k FROM o ORDER BY k > 1, k",
+        "1 / 2",
+    ),
+    (
+        "SELECT DISTINCT ON (k > 1) k > 1 AS z, k FROM o ORDER BY z, k",
+        "f|1 / t|2",
+    ),
+    (
+        "SELECT k FROM o GROUP BY k HAVING sum(n) > 2.46::numeric(10,1) ORDER BY k",
+        "3",
+    ),
+    (
+        "SELECT k FROM o GROUP BY k HAVING sum(n) = 2.50::numeric(10,2) ORDER BY k",
+        "2",
+    ),
+    (
+        "SELECT k FROM o GROUP BY k HAVING sum(n) >= 2.5::int ORDER BY k",
+        "3",
+    ),
+    (
+        "SELECT o.k FROM o JOIN p ON o.k = p.k GROUP BY o.k HAVING sum(o.n) > 2.46::numeric(10,1) ORDER BY 1",
+        "3",
+    ),
+    (
+        "SELECT o.k FROM o JOIN p ON o.k = p.k GROUP BY o.k HAVING sum(o.n) = 2.50::numeric(10,2) ORDER BY 1",
+        "2",
+    ),
 ];
 
 const WINDOWS: [(&str, &str); 12] = [
@@ -239,7 +281,7 @@ const WINDOWS: [(&str, &str); 12] = [
     ),
 ];
 
-const REFUSED: [(&str, &str, &str); 19] = [
+const REFUSED: [(&str, &str, &str); 21] = [
     (
         "SELECT js FROM o UNION SELECT js FROM o",
         "42883",
@@ -335,9 +377,19 @@ const REFUSED: [(&str, &str, &str); 19] = [
         "42846",
         "UNION could not convert type date[] to integer[]",
     ),
+    (
+        "SELECT a.js, count(*) FROM pk a JOIN p b ON b.k = a.id GROUP BY a.id, a.js",
+        "42883",
+        "could not identify an equality operator for type json",
+    ),
+    (
+        "(SELECT 'x' UNION SELECT 'y') UNION SELECT k FROM o",
+        "42804",
+        "UNION types text and integer cannot be matched",
+    ),
 ];
 
-const JSON: [(&str, &str); 6] = [
+const JSON: [(&str, &str); 9] = [
     (
         "SELECT js FROM o WHERE k < 3 UNION ALL SELECT js FROM o WHERE k = 1",
         r#"{"a":1} / [] / {"a":1}"#,
@@ -361,6 +413,18 @@ const JSON: [(&str, &str); 6] = [
     (
         "SELECT j, count(*) FROM o WHERE k = 1 GROUP BY j",
         r#"{"a": 1}|1"#,
+    ),
+    (
+        "SELECT js::text, count(*) FROM o GROUP BY js::text ORDER BY 1",
+        r#"[]|1 / {"a":1}|1 / NULL|1"#,
+    ),
+    (
+        "SELECT js, count(*) FROM pk GROUP BY id ORDER BY id",
+        r#"{"a":1}|1 / []|1"#,
+    ),
+    (
+        "SELECT a.js, count(*) FROM pk a JOIN p b ON b.k = a.id GROUP BY a.id ORDER BY a.id",
+        r#"{"a":1}|1 / []|1"#,
     ),
 ];
 
