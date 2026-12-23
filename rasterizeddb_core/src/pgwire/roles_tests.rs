@@ -755,3 +755,46 @@ async fn a_file_is_carried_with_the_rights_on_the_table_it_names() {
     let e = refused(&db, &mut s, "SELECT * FROM secret").await;
     assert!(e.contains("42501"), "{e}");
 }
+
+/// The table a `SELECT … INTO` makes is its maker's however it is written
+/// and whoever runs it for the role, and nobody else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_table_of_a_select_into_is_its_makers() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE src (id INT)").await;
+    ok(&db, &mut s, "INSERT INTO src VALUES (1), (2)").await;
+    for (made, sql) in [
+        ("i1", "SELECT id INTO i1 FROM src"),
+        ("i2", "/* a note */ select id into unlogged table public.i2 from src"),
+        ("i3", "WITH x AS (SELECT id FROM src) SELECT id INTO i3 FROM x"),
+        ("i4", "DO $$ BEGIN EXECUTE 'SELECT id INTO i4 FROM src'; END $$"),
+        ("i5", "EXPLAIN ANALYZE SELECT id INTO i5 FROM src"),
+    ] {
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, sql).await;
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) FROM {made}")).await.as_deref(), Some("2"), "{sql}");
+        let rows = crate::core::rql::privileges::load(&db, None).await.unwrap();
+        assert_eq!(crate::core::rql::privileges::owner_of(&rows, made), Some("alice"), "{sql}");
+        act_as(&mut s, Some("bob"));
+        refused(&db, &mut s, &format!("SELECT * FROM {made}")).await;
+        refused(&db, &mut s, &format!("SELECT id INTO by_bob FROM {made}")).await;
+        act_as(&mut s, Some("alice"));
+        ok(&db, &mut s, &format!("DROP TABLE {made}")).await;
+    }
+    assert!(!db.has_table("by_bob"));
+    // A role that may not create a table does not make one so.
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT SELECT ON src TO bob").await;
+    ok(&db, &mut s, "REVOKE CREATE ON SCHEMA public FROM PUBLIC").await;
+    act_as(&mut s, Some("bob"));
+    let e = refused(&db, &mut s, "SELECT id INTO by_bob FROM src").await;
+    assert!(e.contains("42501"), "{e}");
+    assert!(!db.has_table("by_bob"));
+    // Every front end reads its statement so, before it asks what it is: in
+    // a block, one that makes a table is undone with it.
+    assert_eq!(db.stored_names_in("SELECT 1 a INTO t").as_deref(), Some("CREATE TABLE t AS SELECT 1 a"));
+}

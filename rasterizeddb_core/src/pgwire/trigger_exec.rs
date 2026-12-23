@@ -1135,7 +1135,8 @@ async fn run_statements(
                             if let Some(refusal) = dynamic_refusal(&sql) {
                                 return Ok(Err(refusal));
                             }
-                            text = sql;
+                            // Its `INTO` names a table, not a variable.
+                            text = crate::core::sql_scan::select_into(&sql).unwrap_or(sql);
                             dynamic = true;
                         }
                         Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),

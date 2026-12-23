@@ -137,7 +137,8 @@ pub(crate) fn parse_explain(sql: &str) -> Option<Result<Explain, (&'static str, 
     if rest.is_empty() {
         return Some(Err(("42601", "EXPLAIN needs a statement".to_string())));
     }
-    explain.statement = rest.to_string();
+    // A `SELECT … INTO t` makes a table, and is run as what does.
+    explain.statement = crate::core::sql_scan::select_into(rest).unwrap_or_else(|| rest.to_string());
     Some(Ok(explain))
 }
 
