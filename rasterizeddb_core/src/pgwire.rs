@@ -13536,6 +13536,11 @@ where
         };
         let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let rename = format!("ALTER TABLE {} RENAME INDEX {} TO {}", quote(&table), quote(&from), quote(&to));
+        // The table's owner's, as the statement it is run as is: that one is
+        // the engine's, and is asked for nothing.
+        if state.role_rights() && Box::pin(privilege_statements::check(database, state, &rename)).await.is_some() {
+            return fail_statement(state, stream, "42501", &format!("must be owner of index {from}")).await;
+        }
         return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
             Ok(_) => send_command_complete(stream, "ALTER INDEX").await,
             Err(message) => {
@@ -13617,11 +13622,21 @@ where
     // defaulting to it (`lexer_alter::serial_add_column`). Both as the
     // block's own DDL, so a ROLLBACK takes them back together.
     if let Some((sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
+        if let Some((code, message)) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
+        let made = Box::pin(privilege_statements::about_to_create(database, state, &sequence)).await;
         for sql in [sequence.as_str(), alter.as_str()] {
             if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
                 let code = sqlstate_for(&message);
                 return fail_statement(state, stream, code, &message).await;
             }
+        }
+        // A sequence with no owner is nobody's to call.
+        if let Some(made) = made
+            && let Some(crate::core::rql::views::TableDdl::Alter { name, .. }) = crate::core::rql::views::table_ddl(stmt)
+        {
+            Box::pin(privilege_statements::own_with_table(database, state, &made, &name)).await;
         }
         return send_command_complete(stream, "ALTER TABLE").await;
     }
@@ -13629,6 +13644,9 @@ where
     // constraint over the unique index's columns, the index it supersedes
     // dropped first, both as the block's own DDL.
     if let Some((table, others, constraints)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
+        if let Some((code, message)) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
         let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
         // Every index named, read before anything runs: a missing one fails
         // the statement before any of its actions is applied.

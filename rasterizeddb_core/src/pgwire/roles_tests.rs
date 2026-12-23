@@ -894,3 +894,53 @@ async fn a_sequence_is_read_by_who_was_granted_it() {
     refused(&db, &mut s, "SELECT nextval('mm_id_seq')").await;
     refused(&db, &mut s, &read("mm_id_seq")).await;
 }
+
+/// An index is changed by its table's owner alone, and so is a table by the
+/// `ALTER`s that are run as statements the engine writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_index_is_its_tables_owners_to_change() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    for sql in [
+        "CREATE TABLE kk (id INT PRIMARY KEY, v INT NOT NULL)",
+        "CREATE INDEX kk_v ON kk (v)",
+        "CREATE UNIQUE INDEX kk_u ON kk (v)",
+        "CREATE TABLE pp (id INT, v INT) PARTITION BY LIST (id)",
+        "CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (1)",
+        "CREATE INDEX pp_v ON pp (v)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("bob"));
+    for sql in [
+        "DROP INDEX kk_v",
+        "DROP INDEX IF EXISTS public.kk_v",
+        "DROP INDEX pp_v",
+        "ALTER INDEX kk_v RENAME TO mine",
+        "DO $$ BEGIN DROP INDEX kk_v; END $$",
+        "ALTER TABLE kk ADD COLUMN c BIGSERIAL",
+        "ALTER TABLE kk ADD CONSTRAINT kk_c UNIQUE USING INDEX kk_u",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501") && e.contains("must be owner of"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "DROP INDEX IF EXISTS not_there").await;
+    ok(&db, &mut s, "CREATE TEMP TABLE tmp (a INT)").await;
+    ok(&db, &mut s, "CREATE INDEX tmp_a ON tmp (a)").await;
+    ok(&db, &mut s, "DROP INDEX tmp_a").await;
+    act_as(&mut s, Some("alice"));
+    for sql in [
+        "ALTER INDEX kk_v RENAME TO kk_w",
+        "DROP INDEX kk_w",
+        "DROP INDEX pp_v",
+        "ALTER TABLE kk ADD CONSTRAINT kk_c UNIQUE USING INDEX kk_u",
+        "ALTER TABLE kk ADD COLUMN c BIGSERIAL",
+        // Made for its column, the sequence is the table's owner's.
+        "SELECT nextval('kk_c_seq')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+}

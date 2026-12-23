@@ -886,6 +886,16 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads, &own).await
 }
 
+/// [`check`] of the client's table DDL that is run as statements the engine
+/// writes for it, which are asked for nothing: before the first of them.
+pub(super) async fn rewritten_ddl_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    if state.principal.may_administer() || !state.role_rights() {
+        return None;
+    }
+    let renamed = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
+    check(database, state, renamed.as_deref().unwrap_or(stmt)).await
+}
+
 /// The refusal of a `LOCK TABLE` of a table the role may not lock, as
 /// PostgreSQL asks it: every mode is for the table's owner and a role that
 /// may MAINTAIN, UPDATE, DELETE or TRUNCATE it, those an INSERT takes and weaker ones
@@ -1539,6 +1549,61 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
     refusal.or_else(|| create_refusal(database, &rows, &state.principal.name, stmt))
 }
 
+/// The table index `name` is on: a parent's for one made on it, whatever its
+/// partitions call theirs, then the table that has it, then one only declared
+/// (`declared_indexes`). `None` when there is none, the engine's to report.
+async fn table_of_index(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<String>, String> {
+    use crate::core::rql::{declared_indexes, declared_partitions as dp};
+    if database.has_table(dp::PART_TABLE) {
+        for row in dp::rows(database, &format!("SELECT name, recipe FROM {} WHERE parent = ''", dp::PART_TABLE), tx).await? {
+            let [table, recipe] = row.as_slice() else { continue };
+            let made: Vec<String> = serde_json::from_str(recipe).unwrap_or_default();
+            if made.iter().any(|step| dp::created_index(step).is_some_and(|i| i.eq_ignore_ascii_case(name))) {
+                return Ok(Some(table.clone()));
+            }
+        }
+    }
+    if let Some(table) = alter_objects::table_of_index(database, name) {
+        return Ok(Some(table));
+    }
+    let declared = declared_indexes::try_load(database, tx).await?;
+    Ok(declared_indexes::resolve(&declared, name).map(|d| d.table.clone()))
+}
+
+/// The refusal of a `DROP INDEX` or an `ALTER INDEX` of one on a table that
+/// is not `me`'s, as PostgreSQL gives it.
+async fn index_refusal(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    me: &str,
+    names: Vec<String>,
+    tx: Option<TxId>,
+) -> Option<(&'static str, String)> {
+    for name in names {
+        match table_of_index(database, &name, tx).await {
+            Ok(Some(table)) if !privileges::owns(rows, me, &table) => {
+                return Some(("42501", format!("must be owner of index {name}")));
+            }
+            Ok(_) => {}
+            Err(e) => return Some(crate::core::rql::privileges::unreadable("index", &e)),
+        }
+    }
+    None
+}
+
+/// Makes `sequence`, which the engine made for a column of `table`, that
+/// table's owner's.
+pub(super) async fn own_with_table(database: &Arc<Database>, state: &SessionState, sequence: &str, table: &str) {
+    let tx = state.current_tx();
+    let rows = privileges::load_shared(database, tx).await.unwrap_or_default();
+    let me = state.principal.name.clone();
+    let owner = privileges::owner_of(&rows, table).unwrap_or(&me).to_string();
+    let row = AclRow { relation: sequence.to_string(), grantee: owner, privilege: "OWNER".into(), grantor: me, grantable: false };
+    if let Err(e) = privileges::put(database, &row, tx).await {
+        log::warn!("the owner of \"{sequence}\" could not be recorded: {e}");
+    }
+}
+
 async fn object_ddl_refusal(
     database: &Arc<Database>,
     rows: &[privileges::AclRow],
@@ -1574,6 +1639,15 @@ async fn object_ddl_refusal(
             return Some(("42501", format!("must be owner of table {t}")));
         }
         return None;
+    }
+    if first == "DROP" && second == "INDEX" {
+        let names = crate::core::rql::declared_partitions::dropped_indexes(stmt).unwrap_or_default();
+        return Box::pin(index_refusal(database, rows, me, names, tx)).await;
+    }
+    if first == "ALTER" && second == "INDEX" {
+        let at = if third == "IF" { 4 } else { 2 };
+        let names = words.get(at).map(|w| object_name(w)).into_iter().collect();
+        return Box::pin(index_refusal(database, rows, me, names, tx)).await;
     }
     let trigger = second == "TRIGGER" || (second == "OR" && third == "REPLACE" && up.get(3).is_some_and(|w| w == "TRIGGER"));
     if first == "CREATE" && trigger {

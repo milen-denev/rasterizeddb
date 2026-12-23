@@ -352,7 +352,7 @@ async fn rename_trigger(database: &Arc<Database>, state: &SessionState, name: &s
 
 /// The table `index` is on: one `CREATE INDEX` made, a unique constraint's,
 /// or a primary key's, which is listed as `<table>_pkey`.
-fn table_of_index(database: &Arc<Database>, index: &str) -> Option<String> {
+pub(super) fn table_of_index(database: &Arc<Database>, index: &str) -> Option<String> {
     database
         .index_owner(index)
         .or_else(|| {
