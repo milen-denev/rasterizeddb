@@ -2794,6 +2794,96 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
     changed.then_some(current)
 }
 
+/// `sql` with each `x op ALL (SELECT v FROM … WHERE w)` and `x op ANY (…)`
+/// whose subquery reads the outer row written as what it asks of each of the
+/// subquery's rows; `None` when it has none. `= ANY` and `<> ALL` are `IN`
+/// and `NOT IN` by now (`sql_scan::quantified_subqueries`).
+///
+/// - `ANY` is `EXISTS (SELECT 1 FROM … WHERE (w) AND (x op (v)))`, and `ALL`
+///   that no row's comparison is false or unknown, where a condition alone
+///   is asked (`decides_the_where`);
+/// - anywhere else a value of three: for `ALL` false when a row's is, NULL
+///   when one is unknown, else true, and `ANY` the other way round.
+///
+/// Read as one value, the subquery failed for its second row (21000). An
+/// aggregate with no groups is one value, and compared as that. A subquery
+/// that groups, limits or combines is left as written.
+pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
+    use crate::core::rql::join::{find_keyword, find_phrase};
+    use crate::core::rql::subquery;
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    let after = sql.get(6..)?;
+    if !contains_ignore_ascii_case(after, b"select")
+        || ![&b"all"[..], b"any", b"some"].iter().any(|w| contains_ignore_ascii_case(after, w))
+    {
+        return None;
+    }
+    let mut current = sql.to_string();
+    let mut changed = false;
+    let mut from = 0usize;
+    for _ in 0..64 {
+        let Some(Ok(mut found)) = current.get(from..).and_then(crate::core::sql_scan::find_quantified_subquery) else { break };
+        found.start += from;
+        found.end += from;
+        from = found.end;
+        if inside_a_subquery(&current, found.start) {
+            continue;
+        }
+        let inner = found.inner_sql.trim();
+        let outer = outer_relation_names_at(&current, found.start);
+        let reads_outer = subquery::outer_refs(inner)
+            .iter()
+            .any(|(qualifier, _)| outer.iter().any(|o| o.eq_ignore_ascii_case(qualifier)))
+            || subquery::from_list_reads_outer(inner, &outer);
+        if !reads_outer || !crate::core::sql_scan::starts_with_keyword(inner, "SELECT") {
+            continue;
+        }
+        let Some(from_at) = find_keyword(inner, "FROM", 0) else { continue };
+        if find_phrase(inner, &["GROUP", "BY"], 0).is_some()
+            || ["HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW"]
+                .iter()
+                .any(|k| find_keyword(inner, k, 0).is_some())
+        {
+            continue;
+        }
+        let inner = &inner[..find_phrase(inner, &["ORDER", "BY"], from_at).unwrap_or(inner.len())];
+        let items = inner["SELECT".len()..from_at].trim();
+        let items = crate::core::rql::lexer_query::leading_word(items, "DISTINCT").unwrap_or(items).trim();
+        if items.is_empty() || items.ends_with('*') || crate::core::sql_scan::split_top_level(items, b',').len() != 1 {
+            continue;
+        }
+        let replacement = if !crate::core::rql::lexer_query::find_aggregate_calls(items).is_empty() {
+            format!("{} {} ({inner})", found.operand, found.op)
+        } else {
+            let (item, _) = crate::core::rql::lexer_query::split_alias(items);
+            let Some(operand) = qualify_bare_columns(&found.operand, || single_outer_alias(&current)) else { continue };
+            let test = format!("({operand} {} ({item}))", found.op);
+            let (rest, filter) = match find_keyword(inner, "WHERE", from_at) {
+                Some(at) => (inner[from_at..at].trim_end(), format!("({})", inner[at + "WHERE".len()..].trim())),
+                None => (inner[from_at..].trim_end(), String::new()),
+            };
+            let and = if filter.is_empty() { "" } else { " AND " };
+            match (decides_the_where(&current, found.start), found.all) {
+                (true, true) => format!("NOT EXISTS (SELECT 1 {rest} WHERE {filter}{and}({test} IS NOT TRUE))"),
+                (true, false) => format!("EXISTS (SELECT 1 {rest} WHERE {filter}{and}{test})"),
+                (false, all) => {
+                    let (decided, not, others) = if all { ("false", "NOT ", "true") } else { ("true", "", "false") };
+                    let filter = if filter.is_empty() { String::new() } else { format!(" WHERE {filter}") };
+                    format!(
+                        "(SELECT CASE WHEN count(CASE WHEN {not}{test} THEN 1 END) > 0 THEN {decided} \
+                         WHEN count(CASE WHEN {test} IS NULL THEN 1 END) > 0 THEN NULL ELSE {others} END AS \"?column?\" \
+                         {rest}{filter})"
+                    )
+                }
+            }
+        };
+        current = format!("{}{}{}", &current[..found.start], replacement, &current[found.end..]);
+        from = found.start + replacement.len();
+        changed = true;
+    }
+    changed.then_some(current)
+}
+
 /// Where the operand ending `text` begins: back over names, numbers,
 /// arithmetic and balanced parentheses to the nearest `WHERE`, `AND`, `OR`,
 /// `NOT`, `ON`, `,` or unbalanced `(`. `None` when what is there is not such
@@ -3339,6 +3429,8 @@ fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool) -> 
     let split = exists_over_set_operation(sql);
     let sql = split.as_deref().unwrap_or(sql);
     let as_exists = correlated_in_as_exists(sql).or(split.clone());
+    let sql = as_exists.as_deref().unwrap_or(sql);
+    let as_exists = correlated_quantified(sql).or_else(|| as_exists.clone());
     let sql = as_exists.as_deref().unwrap_or(sql);
     let counted = exists_as_counts(sql);
     let counted_sql = counted.as_deref().unwrap_or(sql);
@@ -34674,6 +34766,11 @@ async fn execute_query_rows_body(
                                     let is_null = c.column_type
                                         == crate::core::db_type::DbType::NULL;
                                     key.push(is_null as u8);
+                                    // A stored NULL holds its column's
+                                    // zeroes, a computed one no bytes.
+                                    if is_null {
+                                        continue;
+                                    }
                                     let document = !is_null
                                         && (c.column_type
                                             == crate::core::db_type::DbType::JSONB

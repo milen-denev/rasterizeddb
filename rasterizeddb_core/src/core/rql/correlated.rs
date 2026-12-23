@@ -105,10 +105,12 @@ pub(crate) fn rewrite_select(sql: &str) -> Option<Result<String, String>> {
     let sql = split.as_deref().unwrap_or(sql);
     let as_exists = crate::core::rql::executor::correlated_in_as_exists(sql).or_else(|| split.clone());
     let sql = as_exists.as_deref().unwrap_or(sql);
+    let quantified = crate::core::rql::executor::correlated_quantified(sql);
+    let sql = quantified.as_deref().unwrap_or(sql);
     // An EXISTS the `IN` form cannot say, as the count it asks about: a
     // correlated scalar subquery, placed with the rest below.
     let counted = crate::core::rql::executor::exists_as_counts(sql);
-    let changed = counted.is_some() || as_exists.is_some() || qualified.is_some();
+    let changed = counted.is_some() || as_exists.is_some() || quantified.is_some() || qualified.is_some();
     let sql = counted.as_deref().unwrap_or(sql);
     if outside_from(sql).is_none() {
         return changed.then(|| Ok(sql.to_string()));

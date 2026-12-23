@@ -1622,16 +1622,27 @@ pub(crate) async fn null_body_over(
 /// condition alone when it reads nothing outside.
 pub(crate) fn rewrite(sql: &str, item: &Item, relation: &str, outer_alias: Option<&str>, outer_columns: &[String]) -> String {
     let keyed: Vec<(&str, &str)> = outer_columns.iter().map(|c| (outer_alias.unwrap_or_default(), c.as_str())).collect();
-    rewrite_keyed(sql, item, relation, &keyed)
+    rewrite_keyed(sql, item, relation, &keyed, &|_| false)
 }
 
 /// [`rewrite`] with each key's outer item named beside its column: the keys
 /// of an item that reads several outer items are columns of each.
-fn rewrite_keyed(sql: &str, item: &Item, relation: &str, keyed: &[(&str, &str)]) -> String {
+///
+/// `padded` says of an outer item whether its columns may be the NULLs of a
+/// row that matched nothing. Its key is computed in a copy of the item, which
+/// has no such row: there the NULL is asked of the joined row.
+fn rewrite_keyed(sql: &str, item: &Item, relation: &str, keyed: &[(&str, &str)], padded: &dyn Fn(&str) -> bool) -> String {
     let keys: Vec<String> = keyed
         .iter()
         .enumerate()
-        .map(|(n, (o, c))| format!("{a}.__lat_k{} = coalesce('v' || {o}.{c}::text, 'n')", n + 1, a = item.alias))
+        .map(|(n, (o, c))| {
+            let key = format!("{}.__lat_k{}", item.alias, n + 1);
+            if padded(o) {
+                format!("({key} = 'v' || {o}.{c}::text OR ({key} = 'n' AND {o}.{c} IS NULL))")
+            } else {
+                format!("{key} = coalesce('v' || {o}.{c}::text, 'n')")
+            }
+        })
         .collect();
     let keys = keys.join(" AND ");
     let (end, joined) = match (&item.form, &item.on) {
@@ -1655,6 +1666,29 @@ fn rewrite_keyed(sql: &str, item: &Item, relation: &str, keyed: &[(&str, &str)])
         (_, None) => (item.end, String::new()),
     };
     format!("{}{}{}", &sql[..item.start], joined, &sql[end..])
+}
+
+/// Whether the item `alias` before `upto` may stand in a joined row as NULLs,
+/// matched by nothing: it is `LEFT` joined, or a `RIGHT` or `FULL` join is
+/// among the items.
+fn may_be_padded(sql: &str, upto: usize, alias: &str) -> bool {
+    let Some(from) = find_keyword(&sql[..upto], "FROM", 0) else {
+        return false;
+    };
+    let source = &sql[..upto];
+    if ["RIGHT", "FULL"].iter().any(|w| find_keyword(source, w, from).is_some()) {
+        return true;
+    }
+    let mut items: Option<Vec<(String, String)>> = None;
+    let mut at = from + "FROM".len();
+    while let Some(left) = find_keyword(source, "LEFT", at) {
+        at = left + "LEFT".len();
+        let items = items.get_or_insert_with(|| items_before(sql, upto));
+        if items.get(items_before(sql, left).len()).is_some_and(|(name, _)| same_name(name, alias)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether an `ON` condition is `true`, which arrives as `(1=1)`
@@ -2041,6 +2075,32 @@ pub(crate) async fn materialize(
                     ));
                 }
                 let types = probes.types(database, alias, relation, columns).await?;
+                // A row whose outer item matched nothing in a join before
+                // this one has its NULLs, which no row of the item's
+                // relation gives: joined back on the keys it finds no row,
+                // which is right only where the item over NULLs has none, or
+                // is a NULL a `LEFT` join gives as well. `count(*)` is 0.
+                let padded = may_be_padded(&current, item.start, alias);
+                let mut tuples = tuples;
+                let null_matches = padded && {
+                    let body = null_body(database, &item, outer).await?;
+                    let built = crate::core::rql::cte::materialize_query(&body, &item.alias, &current, database, tx).await?;
+                    temps.push(built.clone());
+                    let labels = crate::core::rql::cte::relation_labels(&built, database).unwrap_or_default();
+                    let kept = item.form == Form::Left && item.on.as_ref().is_some_and(|(on, _)| trivial_condition(on));
+                    let rows = row_count(&built, database, tx).await?;
+                    let nulls = kept && rows == 1 && !labels.is_empty() && {
+                        let given: Vec<String> =
+                            labels.iter().map(|l| format!("\"{}\" IS NOT NULL", l.trim_matches('"').replace('"', "\"\""))).collect();
+                        let query = format!("SELECT * FROM {built} WHERE {}", given.join(" OR "));
+                        crate::core::rql::executor::run_query_rows_scaled(&query, database, tx).await?.0.is_empty()
+                    };
+                    rows > 0 && !nulls
+                };
+                if null_matches && !tuples.iter().any(|tuple| tuple.iter().all(Option::is_none)) {
+                    tuples.push(vec![None; columns.len()]);
+                }
+                let tuples = tuples;
                 // One distinct tuple of the outer values it reads: every
                 // outer row the statement can keep has it, so the item is
                 // the same rows for each: a constant, built once and joined
@@ -2049,7 +2109,9 @@ pub(crate) async fn materialize(
                 // the outer item to carry one: a point lookup with a
                 // select-list subquery paid 4 ms for those, where the
                 // lookup and the subquery take 0.14 ms each.
-                if let [tuple] = tuples.as_slice() {
+                if let [tuple] = tuples.as_slice()
+                    && (!padded || tuple.iter().all(Option::is_none))
+                {
                     let constants: Vec<String> = tuple
                         .iter()
                         .zip(&types)
@@ -2162,7 +2224,8 @@ pub(crate) async fn materialize(
                         }
                     }
                 }
-                current = rewrite(&current, &item, &temp, Some(alias), columns);
+                let keyed: Vec<(&str, &str)> = columns.iter().map(|c| (alias.as_str(), c.as_str())).collect();
+                current = rewrite_keyed(&current, &item, &temp, &keyed, &|_| null_matches);
                 // The keys are expressions over the outer item, which a join
                 // takes as a derived column (`join_on`). The executor's own
                 // pass ran before this relation existed.
@@ -2310,7 +2373,14 @@ async fn over_several(
             return Err("more than one row returned by a subquery used as an expression".to_string());
         }
     }
-    let mut current = rewrite_keyed(current, item, &temp, &keyed);
+    // The NULLs of a row that matched nothing are among the tuples, where
+    // there is one: only then does the join look for them.
+    let null_of = |alias: &str| {
+        let own: Vec<usize> = (0..keyed.len()).filter(|&n| keyed[n].0 == alias).collect();
+        tuples.iter().any(|tuple| own.iter().all(|&n| tuple.get(n).is_some_and(Option::is_none)))
+    };
+    let padded = |alias: &str| null_of(alias) && may_be_padded(current, item.start, alias);
+    let mut current = rewrite_keyed(current, item, &temp, &keyed, &padded);
     // The keys are expressions over the outer items, which a join takes as
     // derived columns (`join_on`), each materialised as the join reads
     // relations only.
