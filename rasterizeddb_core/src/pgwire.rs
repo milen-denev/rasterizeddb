@@ -16992,7 +16992,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return "08007";
     }
     // `inet - inet` between the two families.
-    if has("cannot subtract inet values") {
+    if has("cannot subtract inet values")
+        || has("cannot and inet values of different sizes")
+        || has("cannot or inet values of different sizes")
+    {
         return "22023";
     }
     // `cannot_coerce`: a lock call's answer cast to a type it has no cast to

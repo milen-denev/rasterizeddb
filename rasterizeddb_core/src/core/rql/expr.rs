@@ -1920,8 +1920,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 t @ (DbType::I16 | DbType::I32 | DbType::I64 | DbType::BIT | DbType::VARBIT) => t,
                 // `'[1,2)' << r`, left of a range.
                 t if crate::core::rql::pg_functions::is_range(&t) => t,
-                // `ip << '10.0.0.0/8'`, contained by a network.
-                DbType::INET | DbType::CIDR if matches!(op, "<<" | ">>") => DbType::INET,
+                // `ip << '10.0.0.0/8'`, contained by a network, and `ip &
+                // '255.0.0.0'`.
+                DbType::INET | DbType::CIDR => DbType::INET,
                 _ => return,
             };
             *literal = Expr::Cast(Box::new(std::mem::replace(literal, Expr::Null)), target);

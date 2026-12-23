@@ -150,7 +150,7 @@ impl PgOp {
                     | DbType::TSRANGE
                     | DbType::TSTZRANGE
                     | DbType::DATERANGE
-            ),
+            ) || (matches!(self, PgOp::Overlaps) && matches!(db_type, DbType::INET | DbType::CIDR)),
         }
     }
 }
@@ -193,6 +193,10 @@ pub fn evaluate(
         PgOp::NetContainedByOrEq => inet_relation(left, right, false, true),
         PgOp::NetContains => inet_relation(right, left, false, false),
         PgOp::NetContainsOrEq => inet_relation(right, left, false, true),
+        // Two networks have an address in common when one holds the other.
+        PgOp::Overlaps if matches!(left_type, DbType::INET | DbType::CIDR) => {
+            Some(inet_relation(left, right, false, true)? || inet_relation(right, left, false, true)?)
+        }
         PgOp::TextMatch => Some(text_match(left, right)),
         PgOp::KeyExists | PgOp::KeyExistsAny | PgOp::KeyExistsAll => {
             let _ = (left_type, right_type);

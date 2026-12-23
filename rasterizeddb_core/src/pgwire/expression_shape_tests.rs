@@ -134,3 +134,53 @@ const CONSTANT_TYPES: &[Types] = &[
 async fn an_integer_constant_over_a_table_is_an_integer() {
     everywhere("expression_shape_constants", CONSTANT_WINDOWS, &[], CONSTANT_TYPES).await;
 }
+
+const NETWORKS: &[Answer] = &[
+    ("SELECT inet '10.0.0.0/8' && inet '10.1.0.0/16'", "t"),
+    ("SELECT '10.0.0.0/8'::inet << '10.0.0.0/8'::inet, '10.1.0.0/16'::inet << '10.0.0.0/8'::inet, '10.1.0.0/16'::inet <<= '10.0.0.0/8'::inet", "f|t|t"),
+    ("SELECT '10.0.0.0/8'::inet >> '10.1.0.0/16'::inet, '10.0.0.0/8'::inet >>= '10.0.0.0/8'::inet", "t|t"),
+    ("SELECT ~inet '192.168.1.6/24'", "63.87.254.249/24"),
+    ("SELECT ip & inet '255.0.0.0' FROM t WHERE id < 3 ORDER BY id", "10.0.0.0 / 192.0.0.0"),
+    ("SELECT ip | inet '0.0.0.255' FROM t WHERE id < 3 ORDER BY id", "10.0.0.255 / 192.168.1.255"),
+    ("SELECT ~ip FROM t ORDER BY id", "245.255.255.254/8 / 63.87.254.255/24 / NULL / ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"),
+    ("SELECT ~ ip FROM t ORDER BY id", "245.255.255.254/8 / 63.87.254.255/24 / NULL / ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"),
+    ("SELECT ip + 5, ip - 1 FROM t ORDER BY id", "10.0.0.6/8|10.0.0.0/8 / 192.168.1.5/24|192.168.0.255/24 / NULL|NULL / ::6|::"),
+    ("SELECT ip - inet '10.0.0.0' FROM t WHERE id = 1", "1"),
+    ("SELECT 5 + ip FROM t ORDER BY id", "10.0.0.6/8 / 192.168.1.5/24 / NULL / ::6"),
+    ("SELECT ip && '10.0.0.0/8' FROM t ORDER BY id", "t / f / NULL / f"),
+    ("SELECT ip << '10.0.0.0/7' FROM t ORDER BY id", "t / f / NULL / f"),
+    ("SELECT id FROM t WHERE ip && '10.0.0.0/8'", "1"),
+    ("SELECT id FROM t WHERE ip && inet '10.0.0.0/8'", "1"),
+    ("SELECT id FROM t WHERE ip << '10.0.0.0/7'", "1"),
+    ("SELECT id FROM t WHERE ip <<= '10.0.0.0/8'", "1"),
+    ("SELECT id FROM t WHERE ip >> '192.168.1.5'", "2"),
+    ("SELECT id FROM t WHERE ip >>= '192.168.1.5'::inet", "2"),
+    ("SELECT id FROM t WHERE '10.0.0.0/7' >> ip", "1"),
+    ("SELECT id FROM t WHERE inet '10.0.0.0/7' >>= ip", "1"),
+    ("SELECT id FROM t WHERE NOT ip && '10.0.0.0/8' ORDER BY 1", "2 / 4"),
+    ("SELECT id FROM t WHERE host(~ip) = '245.255.255.254'", "1"),
+    ("SELECT id FROM t WHERE ~ip = '245.255.255.254/8'", "1"),
+    ("SELECT x.id, y.id FROM t x JOIN t y ON x.ip && y.ip ORDER BY 1, 2", "1|1 / 2|2 / 4|4"),
+    ("SELECT x.id, y.id FROM t x JOIN u y ON y.tid = x.id WHERE x.ip << inet '10.0.0.0/7' ORDER BY 1, 2", "1|1 / 1|2"),
+    ("SELECT x.id, x.ip && inet '10.0.0.0/7' FROM t x JOIN u y ON y.tid = x.id ORDER BY 1, 2", "1|t / 1|t / 2|f"),
+    ("SELECT CASE WHEN ip && '10.0.0.0/8' THEN 1 ELSE 0 END FROM t ORDER BY id", "1 / 0 / 0 / 0"),
+    ("SELECT ip && '10.0.0.0/8', count(*) FROM t GROUP BY 1 ORDER BY 1", "f|2 / t|1 / NULL|1"),
+    ("SELECT id FROM t ORDER BY ip << '10.0.0.0/7', id", "2 / 4 / 1 / 3"),
+    ("SELECT cidr '10.0.0.0/8' && cidr '10.1.0.0/16', cidr '10.0.0.0/8' >> inet '10.1.1.1'", "t|t"),
+    ("SELECT id FROM t WHERE network(ip) && '10.0.0.0/8' ORDER BY 1", "1"),
+    ("SELECT id FROM t WHERE '10.0.0.0/7' >> ip OR id = 3 ORDER BY 1", "1 / 3"),
+    ("SELECT id FROM t WHERE NOT '10.0.0.0/7' >> ip ORDER BY 1", "2 / 4"),
+    ("SELECT ~ inet '192.168.1.6'", "63.87.254.249"),
+];
+const NETWORKS_REFUSED: &[Refusal] = &[
+    ("SELECT id FROM t WHERE (ip & '255.0.0.0') = '10.0.0.0/8'", "22023", "cannot AND inet values of different sizes"),
+    ("SELECT id FROM t WHERE ip & '255.0.0.0' = '10.0.0.0/8'", "22023", "cannot AND inet values of different sizes"),
+    ("SELECT inet '10.0.0.1' & inet '::1'", "22023", "cannot AND inet values of different sizes"),
+    ("SELECT id FROM t WHERE ip && 'nonsense'", "22P02", r#"invalid input syntax for type inet: "nonsense""#),
+    ("SELECT id FROM t WHERE ip << 'nonsense'", "22P02", r#"invalid input syntax for type inet: "nonsense""#),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn operators_of_networks_answer_in_every_place() {
+    everywhere("expression_shape_networks", NETWORKS, NETWORKS_REFUSED, &[]).await;
+}
