@@ -221,6 +221,8 @@ pub enum PgFunc {
     /// `pg_get_constraintdef`, `pg_get_function_result`,
     /// `pg_get_function_arguments`, `pg_get_expr`, `pg_encoding_to_char`.
     PgGetUserById,
+    /// `acldefault(type, owner)`: the grants an object has before any.
+    AclDefault,
     FormatType,
     PgGetIndexDef,
     PgGetConstraintDef,
@@ -640,6 +642,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "SETVAL" => (SetVal, &[2, 3]),
         "LASTVAL" => (LastVal, &[0]),
         "PG_GET_USERBYID" => (PgGetUserById, &[1]),
+        "ACLDEFAULT" => (AclDefault, &[2]),
         "FORMAT_TYPE" => (FormatType, &[2]),
         "PG_GET_INDEXDEF" => (PgGetIndexDef, &[1, 3]),
         "PG_GET_CONSTRAINTDEF" => (PgGetConstraintDef, &[1, 2]),
@@ -836,7 +839,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         Overlay if first() == DbType::BYTEA => DbType::BYTEA,
         Substr if first() == DbType::BYTEA => DbType::BYTEA,
         JsonBuildObjectText | JsonBuildArrayText | ToJsonText => DbType::JSONTEXT,
-        StringToArray | ArrayCtor | ArraySlice | ArrayCast | ArrayAppend | ArrayPrepend | ArrayCat => DbType::ARRAY,
+        AclDefault | StringToArray | ArrayCtor | ArraySlice | ArrayCast | ArrayAppend | ArrayPrepend | ArrayCat => DbType::ARRAY,
         BitAnd | BitOr | BitXor | ShiftLeft | ShiftRight | BitNot => bitwise_type(func, args),
         StructOp => DbType::BOOL,
         QuantifiedCmp => DbType::BOOL,
@@ -3095,6 +3098,15 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         }
         JsonbStripNulls => data(crate::core::jsonb::strip_nulls(&jsonb_of(&args[0])?)?, DbType::JSONB),
         PgGetUserById => text_value(crate::core::rql::catalog_model::user_by_id(int_of(&args[0], "the role's oid")?)),
+        AclDefault => {
+            let owner = crate::core::rql::catalog_model::user_by_id(int_of(&args[1], "the owner's oid")?);
+            let literal = crate::core::rql::catalog_model::default_grants(&s(0), &owner)
+                .ok_or_else(|| format!("unrecognized object type abbreviation: {}", s(0)))?;
+            data(
+                crate::core::value_codec::parse_array_literal(&literal).ok_or_else(|| format!("could not build the array {literal}"))?,
+                DbType::ARRAY,
+            )
+        }
         // Not strict: a NULL modifier is none (`format_type(23, NULL)` is
         // `integer`), and only a NULL type is NULL.
         FormatType if args[0].is_null() => Value::Null,

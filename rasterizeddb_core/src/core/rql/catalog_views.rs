@@ -640,6 +640,7 @@ const READS_MODEL: &[&str] = &[
     "pg_get_function_identity_arguments",
     "pg_get_partkeydef",
     "pg_get_userbyid",
+    "acldefault",
     "pg_relation_is_publishable",
     "pg_tablespace_size",
     "pg_stat_get_live_tuples",

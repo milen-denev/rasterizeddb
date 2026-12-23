@@ -2489,6 +2489,39 @@ pub fn user_by_id(oid: i64) -> String {
         })
 }
 
+/// `acldefault(kind, owner)`: the grants an object of `kind`, PostgreSQL's
+/// letter for it, has before any is made, as an array literal: `owner`'s
+/// own, after those of PUBLIC where there are any. `None` for another letter.
+pub fn default_grants(kind: &str, owner: &str) -> Option<String> {
+    let (public, own) = match kind {
+        "c" => return Some("{}".to_string()),
+        "r" => ("", "arwdDxtm"),
+        "s" => ("", "rwU"),
+        "d" => ("Tc", "CTc"),
+        "f" => ("X", "X"),
+        "l" | "T" => ("U", "U"),
+        "L" => ("", "rw"),
+        "n" => ("", "UC"),
+        "t" => ("", "C"),
+        "F" | "S" => ("", "U"),
+        "p" => ("", "sA"),
+        _ => return None,
+    };
+    let plain = !owner.is_empty() && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80);
+    let role = if plain { owner.to_string() } else { format!("\"{}\"", owner.replace('"', "\"\"")) };
+    let mut grants = Vec::new();
+    if !public.is_empty() {
+        grants.push(format!("={public}/{role}"));
+    }
+    grants.push(format!("{role}={own}/{role}"));
+    // As an element of an array: one with a quote in it is quoted again.
+    let elements: Vec<String> = grants
+        .into_iter()
+        .map(|g| if plain { g } else { format!("\"{}\"", g.replace('\\', "\\\\").replace('"', "\\\"")) })
+        .collect();
+    Some(format!("{{{}}}", elements.join(",")))
+}
+
 /// `pg_get_indexdef(oid[, column, pretty])`: the index's `CREATE INDEX`, or
 /// with a column number, that key column's name or expression. `None` (NULL)
 /// for an oid that names no index.
