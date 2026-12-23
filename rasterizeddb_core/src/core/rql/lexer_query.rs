@@ -3086,10 +3086,17 @@ fn parse_select_query(
                     }
                     // `NULLS FIRST`/`LAST` is carried through: the fold's
                     // sort reads NULL-ness from each output cell's type.
-                    let label =
-                        resolve_output_label(&term.token, &select_items).ok_or_else(|| {
-                            format!("ORDER BY term '{}' is not in the SELECT list", term.token)
-                        })?;
+                    let label = match resolve_output_label(&term.token, &select_items) {
+                        Some(label) => label,
+                        // No GROUP BY: one row, which no aggregate reorders.
+                        None if group_by.is_empty()
+                            && computed_group_keys.is_empty()
+                            && crate::core::rql::distinct_on::calls_an_aggregate(&term.token) =>
+                        {
+                            continue;
+                        }
+                        None => return Err(format!("ORDER BY term '{}' is not in the SELECT list", term.token)),
+                    };
                     keys.push((label, term.descending, term.nulls_first));
                 }
                 keys

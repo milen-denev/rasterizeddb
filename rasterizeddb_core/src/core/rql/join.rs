@@ -7921,10 +7921,15 @@ fn build_aggregate_stage(
                 .filter(|at| *at < fold_items.len())
                 .map(|at| crate::core::rql::aggregate::output_key(at, &fold_items))
                 .ok_or_else(|| format!("ORDER BY position {} is not in the select list, which has {} item(s)", n, fold_items.len()))?,
-            None => item_read(&term.token)
+            None => match item_read(&term.token)
                 .map(|at| crate::core::rql::aggregate::output_key(at, &fold_items))
                 .or_else(|| crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items))
-                .ok_or_else(|| format!("ORDER BY term '{}' is not in the SELECT list", term.token))?,
+            {
+                Some(label) => label,
+                // No GROUP BY: one row, which no aggregate reorders.
+                None if group_by.is_empty() && crate::core::rql::distinct_on::calls_an_aggregate(&term.token) => continue,
+                None => return Err(format!("ORDER BY term '{}' is not in the SELECT list", term.token)),
+            },
         };
         fold_order.push((label, term.descending, term.nulls_first));
     }
