@@ -37,3 +37,24 @@ async fn a_catalogue_table_is_present_exactly_while_it_exists() {
     let db = Database::new_named(&path, false, "dispatchtests").await;
     assert!(db.has_table(VIEW_TABLE), "reopened, and not seen");
 }
+
+/// A table made with a capital is found by any spelling, one without by a
+/// capitalised one: also after the walk was skipped while no name had one,
+/// and after a reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_is_found_in_any_case_whenever_the_first_capital_came() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = relation_dispatch_tests::path_str(dir.path());
+    {
+        let db = Arc::new(relation_dispatch_tests::open(dir.path()).await);
+        run(&db, "CREATE TABLE plain (id INT PRIMARY KEY)").await;
+        assert!(db.has_table("plain") && db.has_table("PLAIN"));
+        assert!(!db.has_table("mixed"));
+        run(&db, "CREATE TABLE \"Mixed\" (id INT PRIMARY KEY)").await;
+        assert!(db.has_table("mixed") && db.has_table("Mixed") && db.has_table("MIXED"));
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("a statement still holds the database"));
+        relation_dispatch_tests::close(db, dir.path());
+    }
+    let db = Database::new_named(&path, false, "dispatchtests").await;
+    assert!(db.has_table("mixed") && db.has_table("PLAIN"));
+}

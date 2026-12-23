@@ -1550,6 +1550,9 @@ pub struct Database {
     /// Which engine catalogue tables are registered, one bit each
     /// (`slots::ENGINE_CATALOGUE_TABLES`); see `Database::has_table`.
     catalogue_present: std::sync::atomic::AtomicU32,
+    /// Whether a name with an ASCII capital was ever registered; see
+    /// `Database::folded_key`.
+    cased_names: std::sync::atomic::AtomicBool,
     /// Serialises the recomputation of `catalogue_present`.
     catalogue_noting: parking_lot::Mutex<()>,
     /// Hash-partitioned tables by logical name. Each one's schema-only shell
@@ -2240,6 +2243,7 @@ impl Database {
             id,
             name: name.to_string(),
             catalogue_present: std::sync::atomic::AtomicU32::new(slots::catalogue_bits(&table_slots)),
+            cased_names: std::sync::atomic::AtomicBool::new(slots::any_cased(&table_slots)),
             catalogue_noting: parking_lot::Mutex::new(()),
             table_slots,
             partitioned_tables: DashMap::with_hasher(ahash::RandomState::new()),
