@@ -238,6 +238,8 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         ended: Default::default(),
         proven: Default::default(),
         logins: Default::default(),
+        #[cfg(feature = "native")]
+        native_port: Default::default(),
         #[cfg(feature = "tls")]
         tls,
         cfg,
@@ -835,6 +837,8 @@ fn probe_shared(cfg: Config) -> Shared {
         ended: Default::default(),
         proven: Default::default(),
         logins: Default::default(),
+        #[cfg(feature = "native")]
+        native_port: Default::default(),
         #[cfg(feature = "tls")]
         tls: None,
         cfg,

@@ -522,7 +522,7 @@ impl LoggingIn {
         Silent(self)
     }
 
-    fn set_silent(&self, silent: bool) {
+    pub(crate) fn set_silent(&self, silent: bool) {
         let mut g = self.of.logins.unfinished.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = g.places.get_mut(&self.id) {
             p.silent = silent;
@@ -741,6 +741,9 @@ pub struct Shared {
     pub ended: Ended,
     pub proven: Proven,
     pub logins: Logins,
+    /// The sessions of the native front end.
+    #[cfg(feature = "native")]
+    pub native_port: Arc<crate::limits::Port>,
     #[cfg(feature = "tls")]
     pub tls: Option<ClientTls>,
 }

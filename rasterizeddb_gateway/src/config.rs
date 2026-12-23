@@ -723,10 +723,18 @@ impl Config {
     /// Whether `role` may log in to `database` here, as far as the
     /// operator's own role goes (`operator_logins`).
     pub fn hides_operator(&self, database: &str, role: &str) -> bool {
-        self.user_routing == UserRoutingMode::Require
-            && !self.operator_logins
-            && (role == self.api_shard_role || self.also_operator_role.as_deref() == Some(role))
-            && database != self.api_shard_database
+        self.user_routing == UserRoutingMode::Require && !self.operator_logins && self.operators_role(role) && database != self.api_shard_database
+    }
+
+    fn operators_role(&self, role: &str) -> bool {
+        role == self.api_shard_role || self.also_operator_role.as_deref() == Some(role)
+    }
+
+    /// Whether a login of `role` to `database` is the operator's: in its own
+    /// database, and in the others where it logs in to those.
+    #[cfg(feature = "native")]
+    pub(crate) fn is_operator(&self, database: &str, role: &str) -> bool {
+        self.operators_role(role) && (self.operator_logins || database == self.api_shard_database)
     }
 
     /// Worker threads: the configured count, or one per available core.

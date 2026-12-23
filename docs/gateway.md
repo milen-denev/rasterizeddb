@@ -55,7 +55,7 @@ the file. A dash in a key means the same as an underscore.
 | `listener_queue_memory` | 8 MiB | The most that waits of notifications for one session that takes none, because it is in a transaction or its client does not read. Past it the waiting ones are dropped and the session ends with `54000` once its transaction is over. |
 | `message_stall_secs` | `60` | How long a message whose first byte has arrived may go without another byte before its connection is ended (`0`: for ever). A large message must also keep a pace of 32 KiB a second, and each MiB of it has this time and 32 seconds. Between messages a client may be quiet for as long as it likes. Holds for PostgreSQL and Redis clients. |
 | `login_timeout_secs` | `30` | How long a PostgreSQL connection may take from its accept to the end of its login (`0`: no limit). A wait of the gateway's own for a shard does not count. On a gateway with `user_routing` the Redis front end has the same limit. |
-| `max_logins` | `10000` | PostgreSQL connections that have not logged in yet, in all (`0`: no limit). They are counted apart from `max_sessions`. When all are taken, the connection that has been silent and is oldest ends and makes room, for an address with fewer than 16 unfinished logins. Any other new connection gets `53300`. |
+| `max_logins` | `10000` | PostgreSQL and native connections that have not logged in yet, in all (`0`: no limit). They are counted apart from `max_sessions`. When all are taken, the connection that has been silent and is oldest ends and makes room, for an address with fewer than 16 unfinished logins. Any other new connection gets `53300`, or at `native_listen` is closed. |
 | `max_logins_kept` | `2500` | How many of `max_logins` only addresses with fewer than 16 unfinished logins may use, at most half of them. |
 | `max_logins_per_address` | `1000` | The same for one client address, or one IPv6 /64 (`0`: no limit). A port forward counts the connections of its last 10 seconds instead: at most this many of one address and never more than 256, and at most 1024 on one forward. Raise it, or turn it off, where many clients reach the gateway through one proxy or NAT and connect at the same moment. |
 | `login_salt_secret_file` | — | A file of at least 16 bytes that keys the salt an unknown role is answered with (Authentication, below). Give every gateway of a cluster the same file (`openssl rand -hex 32`). Without it the salt is keyed by the token in `api_token_file`, when `api_listen` is set and the token has at least 32 characters; that is enough where every gateway has the same token, as the cloud kit gives them. Without either it is keyed by the cluster's id, which is no secret, and a gateway with `user_routing` warns about it at start. Changing what keys the salt changes the salts of unknown roles only, so do it rarely. A file that is named and cannot be read stops the start. |
@@ -575,10 +575,12 @@ routed by the `route=` option among its `\x01SIMPLE:` options:
 
 A request without the option goes to the home shard.
 
-Limits in this version:
-- `auth = trust` only, running as `native_role` in `native_database`.
-- Every request is its own autocommit statement.
-- Native transactions still go directly to a shard.
+It takes `max_sessions` sessions, and no more than half of the connections
+that the gateway's open-file limit allows (two files each). With
+`user_routing` on, one database has at most three quarters of them, the last
+fifth is for databases with fewer than 5 sessions there, and the last two are
+for the operator (`api_shard_role`). A login past that, or past
+`database_max_sessions`, is refused with `53300`.
 
 ## Observability
 

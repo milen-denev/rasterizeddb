@@ -231,6 +231,83 @@ pub fn too_many_sessions(database: &str) -> String {
     format!("too many connections for database \"{database}\"")
 }
 
+/// The sessions at a port of the gateway's that has no other number for them
+/// (the native one), counted over all cores: as a shard counts those at its
+/// own ports (`core::tenant_limits`), so that no customer, and no two of
+/// them, shut the others out.
+#[cfg(feature = "native")]
+#[derive(Default)]
+pub struct Port(Mutex<AtPort>);
+
+#[cfg(feature = "native")]
+#[derive(Default)]
+struct AtPort {
+    /// All of them, the operator's too.
+    sessions: usize,
+    /// The customers'. None is kept at zero.
+    by_database: HashMap<String, usize>,
+}
+
+/// A database that holds fewer sessions at a port than this may have one of
+/// its last places.
+#[cfg(feature = "native")]
+const FEW: usize = 5;
+
+#[cfg(feature = "native")]
+impl Port {
+    /// A place for a session of `customer`'s, a database, or of the operator
+    /// (`None`), at a port that takes `takes`; or why there is none. A
+    /// customer has three quarters of them at most. The last fifth is for
+    /// databases with few there, and the very last two are the operator's.
+    pub fn seat(self: &Arc<Self>, takes: usize, customer: Option<&str>) -> Result<Seat, String> {
+        let mut at = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let most = match customer {
+            None => takes,
+            Some(database) => {
+                let held = at.by_database.get(database).copied().unwrap_or(0);
+                let max = (takes - takes / 4).max(1);
+                if held >= max {
+                    return Err(format!("too many connections for database \"{database}\" (its limit is {max})"));
+                }
+                let few = takes - [0, 1, 2][usize::from(takes > 3) + usize::from(takes > 9)];
+                if held < FEW { few } else { few.min(takes - takes / 5) }
+            }
+        };
+        // Said as a full server says it: not who fills it.
+        if at.sessions >= most {
+            return Err("sorry, too many clients already".to_string());
+        }
+        at.sessions += 1;
+        if let Some(database) = customer {
+            *at.by_database.entry(database.to_string()).or_default() += 1;
+        }
+        Ok(Seat { port: self.clone(), database: customer.map(str::to_string) })
+    }
+}
+
+/// One of a [`Port`]'s sessions; given back when dropped.
+#[cfg(feature = "native")]
+pub struct Seat {
+    port: Arc<Port>,
+    database: Option<String>,
+}
+
+#[cfg(feature = "native")]
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let mut at = self.port.0.lock().unwrap_or_else(|e| e.into_inner());
+        at.sessions -= 1;
+        if let Some(database) = &self.database
+            && let Some(n) = at.by_database.get_mut(database)
+        {
+            *n -= 1;
+            if *n == 0 {
+                at.by_database.remove(database);
+            }
+        }
+    }
+}
+
 /// A session's place in its database's count; released when dropped.
 pub struct SessionSlot(Arc<DbLimit>);
 
