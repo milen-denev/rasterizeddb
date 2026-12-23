@@ -457,6 +457,8 @@ pub struct Session {
     pub(crate) core: Rc<Core>,
     /// Whether the client is still there.
     pub(crate) watch: ClientWatch,
+    /// An answer is partly written: nothing else can be said to the client.
+    pub(crate) writing: bool,
     pub(crate) login: Login,
     pub(crate) route_key: Option<OwnedKey>,
     pub(crate) local_key: Option<OwnedKey>,
@@ -516,6 +518,8 @@ pub struct Session {
     /// With `shard_hold`: the count of busy sessions this one belongs to
     /// (`state::Holds`), and whether it is in it now.
     hold_busy: std::cell::RefCell<Option<crate::state::Busy>>,
+    /// ...and what a hold shows of its work, and may end.
+    work: Option<crate::state::Working>,
     /// The channels this session listens on, once it has (B4.3).
     pub(crate) listener: Option<crate::notify::Listener>,
     /// Set by `decide_extended` when the batch's statement fans out: how it
@@ -694,9 +698,14 @@ impl Session {
         let unrouted = core.shared.cfg.unrouted;
         let schema = core.shared.schemas.of(&login.database);
         let kept = pg::Held::new(&core.shared.large).sharing(login.slot.limit().kept()).lasting();
+        let cfg = &core.shared.cfg;
+        let work = cfg
+            .shard_hold
+            .then(|| core.shared.holds.work(&login.database, &login.role, login.pinned.or(cfg.fixed_shard), Some(login.cancel.clone())));
         Session {
             core,
             watch: ClientWatch::default(),
+            writing: false,
             login,
             route_key: None,
             local_key: None,
@@ -735,6 +744,7 @@ impl Session {
             unasked_parse: false,
             route_busy: false,
             hold_busy: std::cell::RefCell::new(None),
+            work,
             listener: None,
             pending_fanout: None,
             pending_gather: None,
@@ -892,7 +902,9 @@ impl Session {
             {
                 self.stmt_error = Some(pg::error_sqlstate(m).unwrap_or("XX000").to_string());
             }
+            self.writing = true;
             pg::write_all(conn, &self.out).await?;
+            self.writing = false;
             self.out.clear();
             if self.out.capacity() > 256 << 10 {
                 self.out.shrink_to(8 << 10);
@@ -947,6 +959,9 @@ impl Session {
         if self.core.shared.cfg.shard_hold && self.hold_busy.borrow().is_none() {
             let busy = self.core.shared.holds.enter(self.login.pinned.or(self.core.shared.cfg.fixed_shard)).await;
             *self.hold_busy.borrow_mut() = Some(busy);
+            if let Some(w) = &self.work {
+                w.start();
+            }
         }
         self.login.slot.limit().statement().await
     }
@@ -1220,6 +1235,7 @@ impl Session {
         // shards' sessions are closed and the observer is told.
         let result = self.serve_loop(conn, reader, shutdown).await;
         self.hold_busy.borrow_mut().take();
+        self.work = None;
         if let Some(w) = &watch {
             if self.route_busy {
                 w.transaction(false);
@@ -1296,7 +1312,20 @@ impl Session {
             }
             // Back to idle: no longer what a held shard waits for.
             if idle {
-                self.hold_busy.get_mut().take();
+                if self.hold_busy.get_mut().take().is_some()
+                    && let Some(w) = &self.work
+                {
+                    w.stop();
+                }
+            } else if self.work.as_ref().is_some_and(|w| w.is_ended()) {
+                // The operator ended what is open, for the shard's restart
+                // (`state::Holds::end`): it is rolled back as the session's
+                // shard sessions are closed.
+                log::info!("database {}: a transaction of role {} is ended for a restart of its shard", self.login.database, self.login.role);
+                pg::error(&mut self.out, "FATAL", "57P01", crate::state::ENDED_FOR_RESTART);
+                // It may not be reading at all.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.flush(conn)).await;
+                break Ok(());
             }
             let listening = self.listener.is_some();
             // What the session watches, checked here (each a load of a
@@ -1304,7 +1333,7 @@ impl Session {
             // core's `wake` below. Nothing runs on this core between these
             // checks and the wait's registration (no await between them), so
             // a change cannot slip past.
-            if idle && shutdown.has_changed().unwrap_or(false) {
+            if idle && (shutdown.has_changed().unwrap_or(false) || self.core.shared.drain.leaves(self.client.session as u64)) {
                 pg::error(&mut self.out, "FATAL", "57P01", "terminating connection: the gateway is shutting down");
                 let _ = self.flush(conn).await;
                 break Ok(());

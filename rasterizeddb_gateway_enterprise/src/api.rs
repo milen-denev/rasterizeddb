@@ -52,6 +52,7 @@ use std::sync::Arc;
 
 use rasterizeddb_gateway::api::{ApiContext, ApiExtension, BoxFuture, Reply, sql_text};
 use rasterizeddb_gateway::hooks::Pin;
+use rasterizeddb_gateway::linger::{self, Old};
 use serde_json::{Value, json};
 
 use crate::Routes;
@@ -776,7 +777,7 @@ impl EnterpriseApi {
         if primary_up.is_ok() {
             match self.put_route(ctx, name, "*", Pin::Paused(from)).await {
                 Ok(()) => {
-                    let state = self.route_state(name, "*", Some(std::time::Duration::from_secs(drain))).await;
+                    let state = self.route_state(ctx, name, "*", Some(std::time::Duration::from_secs(drain))).await;
                     let drained = state.get("drained").and_then(Value::as_bool).unwrap_or(false);
                     if !drained && !force {
                         // A session left open could commit after the log is
@@ -1004,23 +1005,44 @@ impl EnterpriseApi {
         }
     }
 
-    /// The route's live counts, waiting up to `drain` for its sessions to
-    /// end (an idle one ends at once, one in a transaction at its end).
-    async fn route_state(&self, database: &str, role: &str, drain: Option<std::time::Duration>) -> Value {
-        let Some(w) = self.routes.watch_of(database, role) else {
-            return json!({ "sessions": 0, "in_transaction": 0, "drained": true });
-        };
+    /// The route's counts here and on the process this one took over from,
+    /// while that one lives. When it does not answer (`old`) it may have
+    /// sessions on the route: one more is counted for it, and the route is not
+    /// drained until it is gone.
+    fn route_counts_with(&self, database: &str, role: &str, old: &Old) -> (bool, Value) {
+        let here = self.routes.watch_of(database, role).map_or((0, 0, 0), |w| (w.sessions(), w.in_transaction(), w.pooled()));
+        let there = old.on_route(database, role);
+        let (s, t, p) = there.unwrap_or((1, 0, 0));
+        let (sessions, in_transaction, pooled) = (here.0 + s, here.1 + t, here.2 + p);
         // Drained: no client session left, and no pooled shard session
         // holding the database open (the pool's sweep closes those within
         // a second of the edit).
-        let drained = |w: &rasterizeddb_gateway::hooks::RouteWatch| w.sessions() == 0 && w.pooled() == 0;
-        if let Some(d) = drain {
-            let until = std::time::Instant::now() + d;
-            while !drained(&w) && std::time::Instant::now() < until {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
+        let drained = sessions == 0 && pooled == 0;
+        let mut state = json!({ "sessions": sessions, "in_transaction": in_transaction, "pooled": pooled, "drained": drained });
+        if let Some(old) = old.shown(there.is_some()) {
+            state["old_process"] = old;
         }
-        json!({ "sessions": w.sessions(), "in_transaction": w.in_transaction(), "pooled": w.pooled(), "drained": drained(&w) })
+        (drained, state)
+    }
+
+    /// The route's live counts, waiting up to `drain` for its sessions to
+    /// end (an idle one ends at once, one in a transaction at its end). What
+    /// was changed before this is in force on both processes when it counts.
+    async fn route_state(&self, ctx: &ApiContext, database: &str, role: &str, drain: Option<std::time::Duration>) -> Value {
+        if drain.is_some() {
+            // Not left to the end of the request: what follows a drained
+            // route (a failover) relies on it.
+            linger::confirm(&ctx.shared, false).await;
+        }
+        let until = std::time::Instant::now() + drain.unwrap_or_default();
+        loop {
+            let old = linger::ask(&ctx.shared, linger::Ask::default(), linger::ANSWER).await;
+            let (drained, state) = self.route_counts_with(database, role, &old);
+            if drained || std::time::Instant::now() >= until {
+                return state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -1075,9 +1097,12 @@ impl ApiExtension for EnterpriseApi {
         }
         #[cfg(feature = "client_stats_embedded")]
         if let (Some(stats), Some((flush, retention))) = (&self.stats, self.history) {
-            let h = crate::stats::History::start_on(store.clone(), &rt, flush, retention, Arc::downgrade(stats));
-            if stats.set_history(h) {
-                log::info!("client statistics history kept in the configuration store, an interval every {} s", flush.as_secs());
+            // Opened again (a handover that failed): the history goes on.
+            if !stats.history_store(&store) {
+                let h = crate::stats::History::start_on(store.clone(), &rt, flush, retention, Arc::downgrade(stats));
+                if stats.set_history(h) {
+                    log::info!("client statistics history kept in the configuration store, an interval every {} s", flush.as_secs());
+                }
             }
         }
         let _ = (store, rt);
@@ -1095,15 +1120,22 @@ impl ApiExtension for EnterpriseApi {
         })
     }
 
-    // At a handover the store is the new process's: what this one counted
-    // while it drained goes to that one, which stores it at its next flush.
+    // At a handover the store is the new process's: what this one counts from
+    // then on goes to that one, which stores it at its next flush. Lines: the
+    // ledger's, then the client statistics' intervals.
     fn handover_export(&self) -> BoxFuture<'_, Vec<u8>> {
         Box::pin(async move {
+            #[allow(unused_mut)]
+            let mut state = Vec::new();
             #[cfg(feature = "traffic_ledger")]
             if let Some(l) = &self.traffic {
-                return l.export();
+                state = l.export();
             }
-            Vec::new()
+            #[cfg(feature = "client_stats_embedded")]
+            if let Some(stats) = &self.stats {
+                state.extend(stats.export_history());
+            }
+            state
         })
     }
 
@@ -1112,10 +1144,61 @@ impl ApiExtension for EnterpriseApi {
             #[cfg(feature = "traffic_ledger")]
             if let Some(l) = &self.traffic {
                 let rows = l.import(&state);
-                log::info!("traffic ledger: {rows} row(s) taken over from the gateway that handed over");
+                log::debug!("traffic ledger: {rows} row(s) taken over from the gateway that handed over");
+            }
+            #[cfg(feature = "client_stats_embedded")]
+            if let Some(stats) = &self.stats {
+                stats.import_history(&state);
             }
             let _ = state;
         })
+    }
+
+    fn handed_over(&self) {
+        #[cfg(feature = "traffic_ledger")]
+        if let Some(l) = &self.traffic {
+            l.handed_over();
+        }
+        #[cfg(feature = "client_stats_embedded")]
+        if let Some(stats) = &self.stats {
+            stats.hand_over_history();
+        }
+    }
+
+    fn routes(&self) -> Option<std::collections::BTreeMap<(String, String), String>> {
+        (!self.routes.from_file()).then(|| self.routes.entries().into_iter().map(|(route, pin)| (route, target_of(&pin))).collect())
+    }
+
+    fn follow_routes(&self, routes: &std::collections::BTreeMap<(String, String), String>) {
+        // A file both processes read is followed by each.
+        if self.routes.from_file() {
+            return;
+        }
+        for ((db, role), _) in self.routes.entries().iter().filter(|(route, _)| !routes.contains_key(route)) {
+            self.routes.set(db, role, None);
+        }
+        for ((db, role), target) in routes {
+            self.routes.set(db, role, Some(pin_of_target(target, db, role)));
+        }
+    }
+
+    fn route_counts(&self) -> Vec<(String, String, usize, usize, usize)> {
+        self.routes.counts()
+    }
+
+    fn clients(&self) -> Vec<Value> {
+        #[cfg(feature = "client_stats")]
+        if let Some(stats) = &self.stats {
+            return stats.snapshot().iter().map(|(k, a)| client_json(k, a)).collect();
+        }
+        Vec::new()
+    }
+
+    fn database_ended(&self, _database: &str) {
+        #[cfg(feature = "client_stats")]
+        if let Some(stats) = &self.stats {
+            stats.forget_database(_database);
+        }
     }
 
     fn load<'a>(&'a self, store: &'a rasterizeddb_client::Client) -> BoxFuture<'a, Result<(), String>> {
@@ -1239,22 +1322,27 @@ impl ApiExtension for EnterpriseApi {
                         Ok(rows) => Value::from(rasterizeddb_gateway::api::rows_json(&rows)),
                         Err(e) => json!({ "error": e }),
                     };
+                    let old = linger::ask(&ctx.shared, linger::Ask { shard: None, clients: true }, linger::ANSWER).await;
                     let mut routes = Vec::new();
                     for ((d, r), p) in self.routes.entries().into_iter().filter(|((d, _), _)| *d == name) {
                         let mut v = json!({ "role": r });
                         if let (Value::Object(m), Value::Object(p)) = (&mut v, pin_json(&p)) {
                             m.extend(p);
                         }
+                        let (s, t, p) = old.on_route(&d, &r).unwrap_or_default();
                         if let (Value::Object(m), Some(w)) = (&mut v, self.routes.watch_of(&d, &r)) {
-                            m.insert("sessions".into(), w.sessions().into());
-                            m.insert("in_transaction".into(), w.in_transaction().into());
-                            m.insert("pooled".into(), w.pooled().into());
+                            m.insert("sessions".into(), (w.sessions() + s).into());
+                            m.insert("in_transaction".into(), (w.in_transaction() + t).into());
+                            m.insert("pooled".into(), (w.pooled() + p).into());
                         }
                         routes.push(v);
                     }
                     #[cfg(feature = "client_stats")]
                     let clients: Value = match &self.stats {
-                        Some(st) => Value::from(st.snapshot().iter().filter(|(k, _)| k.database == name).map(|(k, a)| client_json(k, a)).collect::<Vec<_>>()),
+                        Some(st) => {
+                            let here = st.snapshot().into_iter().filter(|(k, _)| k.database == name).map(|(k, a)| client_json(&k, &a));
+                            Value::from(here.chain(old.clients().into_iter().filter(|c| c["database"] == name.as_str())).collect::<Vec<_>>())
+                        }
                         None => Value::Null,
                     };
                     #[cfg(not(feature = "client_stats"))]
@@ -1442,12 +1530,13 @@ impl ApiExtension for EnterpriseApi {
                         Err(r) => return r,
                     };
                     let mut list = Vec::new();
+                    let old = linger::ask(&ctx.shared, linger::Ask::default(), linger::ANSWER).await;
                     for ((db, role), pin) in self.routes.entries() {
                         if shard_of_pin(&pin) != Some(shard) {
                             continue;
                         }
                         let mut v = json!({ "database": db, "role": role });
-                        if let (Value::Object(m), Value::Object(p), Value::Object(n)) = (&mut v, pin_json(&pin), self.route_state(&db, &role, None).await) {
+                        if let (Value::Object(m), Value::Object(p), Value::Object(n)) = (&mut v, pin_json(&pin), self.route_counts_with(&db, &role, &old).1) {
                             m.extend(p);
                             m.extend(n);
                         }
@@ -1492,7 +1581,7 @@ impl ApiExtension for EnterpriseApi {
                         return (500, json!({ "error": e }));
                     }
                     let mut v = json!({ "database": db, "role": role });
-                    if let (Value::Object(m), Value::Object(p), Value::Object(n)) = (&mut v, pin_json(&pin), self.route_state(&db, &role, drain).await) {
+                    if let (Value::Object(m), Value::Object(p), Value::Object(n)) = (&mut v, pin_json(&pin), self.route_state(ctx, &db, &role, drain).await) {
                         m.extend(p);
                         m.extend(n);
                     }
@@ -1595,7 +1684,10 @@ impl ApiExtension for EnterpriseApi {
                 let Some(stats) = &self.stats else {
                     return (404, json!({ "error": "client statistics are off (--client-stats off)" }));
                 };
-                let list: Vec<Value> = stats.snapshot().iter().map(|(k, a)| client_json(k, a)).collect();
+                let mut list: Vec<Value> = stats.snapshot().iter().map(|(k, a)| client_json(k, a)).collect();
+                // Those of the process this one took over from, while it stays:
+                // a client with sessions on both is there twice.
+                list.extend(linger::ask(&ctx.shared, linger::Ask { shard: None, clients: true }, linger::ANSWER).await.clients());
                 (200, json!({ "clients": list }))
             }),
             _ => return None,

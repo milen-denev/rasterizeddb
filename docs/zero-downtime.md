@@ -13,7 +13,7 @@ How to upgrade a deployment, change its configuration or restart part of it with
 
 ## Handing a gateway over to a new binary
 
-On Unix, a running gateway given `SIGUSR2` starts the program it was started as, with its own arguments, and passes it the listening sockets of every `listen` address. They are the same kernel sockets, so a connection that arrives during the handover waits in the queue and is accepted by the new process: none is refused or reset.
+On Unix, a running gateway given `SIGUSR2` starts the program it was started as, with its own arguments, and passes it every TCP socket it listens on (since 1.2.10; before, those of the `listen` addresses alone). They are the same kernel sockets, so a connection that arrives during the handover waits in the queue and is accepted by the new process: none is refused or reset.
 
 ```
 install -m 0755 rasterizeddb_gateway.new /usr/local/bin/rasterizeddb_gateway   # replace the file (a rename, not a write in place)
@@ -22,14 +22,17 @@ kill -USR2 <gateway pid>
 systemctl kill -s SIGUSR2 --kill-whom=main rdb-gateway.service
 ```
 
-Once the new process serves, the old one stops accepting and drains: each idle session closes with `57P01`, each session inside a transaction closes when its transaction ends, and whatever is still open after `drain_secs` is closed. Then it exits 0.
+Once the new process serves, the old one stops accepting and, since 1.2.10, **goes on serving the sessions it has** for `handover_linger_secs` (3600): a client that stays connected notices nothing. What the operator changes on the new process meanwhile holds for those sessions too. After that time, or when `POST /v1/handover/drain` tells it to, the old process closes its idle sessions a few at a time. See [Sessions that stay](gateway.md#sessions-that-stay-handover_linger_secs-since-1210).
+
+With `handover_linger_secs = 0`, or with 1.2.9 or earlier on either side, the old process drains at once: each idle session closes with `57P01`, each session inside a transaction closes when its transaction ends, and whatever is still open after `drain_secs` is closed with `57P01`. Then it exits 0. `SIGTERM` during the drain ends it within 2 seconds.
 
 - **Ask the running binary first.** `rasterizeddb_gateway --supports handover` exits 0 on a build that has it. A gateway older than 1.2.7 is ended by `SIGUSR2`, so the first upgrade to 1.2.7 is the side-by-side one below.
 - **Under systemd** the old process names the new one as the unit's main process. The unit needs `NotifyAccess=main`; without it the handover is refused and the old process keeps serving.
-- **The configuration store** is closed by the old process and opened by the new one during the handover. The configuration API takes no connections for that moment; SQL sessions are not affected.
-- **If the new binary does not come up**, the old process keeps serving and logs why.
+- **The configuration store** is closed by the old process and opened by the new one during the handover. Connections to the configuration API wait for that moment; SQL sessions are not affected.
+- **Check the configuration first** with the new binary: `rasterizeddb_gateway --check-config <the same arguments>` reads the map, the certificates and the token and salt files and exits 0 or 1. The new process does the same before the running one gives anything up.
+- **If the new process fails**, the old one keeps serving and logs why. Since 1.2.10 that holds after the configuration store was closed for it too: the old one opens it again. If the new process dies while the old one drains, the old one closes what is left and exits with an error, for the service manager to start the service.
 - **Fixed in 1.2.8: a handover could fail by timing.** In 1.2.7 a message between the two processes could be read without its line ending, so the handover failed, the gateway exited and its service manager restarted it: connections were refused for a few seconds. The fix is on the receiving side, so the handover from a 1.2.7 gateway to 1.2.8 is safe. A handover between two 1.2.7 processes (a configuration change on 1.2.7) can still fail this way.
-- **Not passed:** the admin, API, key/value and native listeners and forwarded ports are bound again by the new process, so those refuse connections for a moment. A relay gateway takes no handover.
+- **To or from 1.2.9 and earlier** only the SQL listeners are passed: the admin, API, key/value and native listeners and forwarded ports are bound again by the new process, so those refuse connections for a moment. A relay gateway takes no handover.
 
 ### Two gateways side by side
 
@@ -45,7 +48,7 @@ A shard that gets the stop signal refuses new requests before they take effect (
 
 ```
 PUT    /v1/shards/{id}/hold   {"secs": 30}    # work that would start on the shard waits (120 s at most)
-GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting"}
+GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting", "oldest", "forwarded"}
 DELETE /v1/shards/{id}/hold                   # release
 ```
 
@@ -56,6 +59,8 @@ DELETE /v1/shards/{id}/hold                   # release
 
 A hold ends by itself, 120 s at most, so a forgotten one cannot keep a shard's clients waiting.
 
+Since 1.2.10 step 4 is not needed: a hold placed with `{"secs": 60, "until_restarted": true}` ends when the restarted shard answers, and one that takes longer is extended with `{"secs": 60, "renew": true}`. `POST /v1/shards/{id}/prepare-stop` before step 1 does the slow part of the stop while the shard serves. When a transaction does not end, `oldest` in the status says whose it is, and `POST /v1/shards/{id}/end-transactions {"older_than_secs": 60}` ends those as old as that, if you decide so. See [the gateway's page](gateway.md).
+
 Both settings cover SQL over the PostgreSQL protocol, the gateway's native front end and `POST /v1/sql`. Since 1.2.8 they also cover the gateway's forwarded ports (the broker, Kafka, AMQP, MQTT, Redis, MySQL and SQL Server ports a shard is reached on): a new connection waits while the shard is held, and while it restarts for up to `shard_down_wait_secs`, where it was refused. A connection already open on such a port still ends when the shard stops, and its client reconnects; open forwarded connections are not counted in `busy`, so a long-lived consumer does not keep a hold from reaching 0. Only the PostgreSQL protocol path is tested end to end across a restart; a native session counts as busy on every shard, and an open native block stays counted until it ends.
 
 Measured on one machine with one shard:
@@ -65,7 +70,7 @@ Measured on one machine with one shard:
 
 What is left without a hold: a gateway connection that sent nothing during the whole stop is closed after 0.4 s, and a request that crosses that close comes back as `08007` (outcome unknown) though nothing of it ran.
 
-A stopping shard waits for its gateways to learn of the stop, so its stop takes up to about 0.4 s longer than before.
+A stopping shard waits for its gateways to learn of the stop, so its stop takes up to about 0.4 s longer than before. Under a hold on every gateway (1.2.10 on both sides) they have said that they are at rest, and it does not wait.
 
 **Upgrade the gateways before the shards.** A 1.2.6 gateway in front of a 1.2.7 shard passes the shard's `57P01` refusal to the client as an error during a stop, where it reported a lost connection before.
 
@@ -119,9 +124,9 @@ A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, w
 
 - The handover is for Unix. On Windows a gateway or a server is upgraded by a restart: there is no `SIGUSR2`, and `--supports handover` exits 1.
 - A single server's handover is a pause for new connections, not two servers at once: it lasts as long as the old sessions take to end and the data directory to close and open.
-- The gateway's handover passes its SQL listeners only; its other listeners refuse connections for a moment.
+- A gateway's handover to or from 1.2.9 and earlier passes its SQL listeners only; its other listeners refuse connections for a moment.
 - A connection open on a forwarded port ends when its shard stops; only new connections wait.
-- Sessions open on the old gateway process still close at their next idle point, and their clients reconnect to the new one.
+- Sessions open on the old gateway process stay there for `handover_linger_secs` and then close at an idle point; with `handover_linger_secs = 0`, or with 1.2.9 or earlier on either side, they close at their next idle point. Their clients reconnect to the new one.
 - Under systemd the unit needs `NotifyAccess=main`. A host installed before 1.2.7 (a gateway) or 1.2.10 (a server) gets it when its unit file is installed again; until then its update is a restart.
 - A hold lasts 120 s at most, and is set on each gateway separately.
 - A transaction open on a shard is kept across its restart only with a hold placed before it; `shard_down_wait_secs` alone loses it.

@@ -61,6 +61,9 @@ pub struct Defaults {
 pub struct DbLimit {
     max_sessions: AtomicUsize,
     sessions: AtomicUsize,
+    /// Its sessions on the process this one took over from
+    /// ([`Limits::set_elsewhere`]): they take their places in the cap.
+    elsewhere: AtomicUsize,
     max_in_flight: AtomicUsize,
     wait_ms: AtomicU64,
     /// Waiting statements, in order. Its capacity follows `max_in_flight`
@@ -97,6 +100,7 @@ impl DbLimit {
         let l = DbLimit {
             max_sessions: AtomicUsize::new(0),
             sessions: AtomicUsize::new(0),
+            elsewhere: AtomicUsize::new(0),
             max_in_flight: AtomicUsize::new(0),
             wait_ms: AtomicU64::new(0),
             sem: Arc::new(Semaphore::new(0)),
@@ -152,7 +156,7 @@ impl DbLimit {
     pub fn session(self: &Arc<Self>) -> Result<SessionSlot, ()> {
         let max = self.max_sessions.load(Ordering::Relaxed);
         let before = self.sessions.fetch_add(1, Ordering::AcqRel);
-        if max > 0 && before >= max {
+        if max > 0 && before.saturating_add(self.elsewhere.load(Ordering::Relaxed)) >= max {
             self.sessions.fetch_sub(1, Ordering::AcqRel);
             self.refused_logins.fetch_add(1, Ordering::Relaxed);
             return Err(());
@@ -200,6 +204,17 @@ impl DbLimit {
 
     pub fn sessions(&self) -> usize {
         self.sessions.load(Ordering::Relaxed)
+    }
+
+    /// Whether the cap is reached, and would not be without the sessions
+    /// elsewhere.
+    pub fn is_full_with_others(&self) -> bool {
+        let others = self.elsewhere.load(Ordering::Relaxed);
+        if others == 0 {
+            return false;
+        }
+        let max = self.max_sessions.load(Ordering::Relaxed);
+        max > 0 && self.sessions() < max && self.sessions() + others >= max
     }
 
     /// Statements holding a turn now.
@@ -353,6 +368,8 @@ pub struct Limits {
     defaults: RwLock<Defaults>,
     by_db: RwLock<HashMap<String, Arc<DbLimit>>>,
     overrides: RwLock<HashMap<String, Override>>,
+    /// Sessions on another process of this gateway, by database.
+    elsewhere: RwLock<HashMap<String, usize>>,
     /// Each database's shares of the memory for large messages
     /// (`Config::database_large_share` and its neighbours).
     shares: RwLock<Shares>,
@@ -360,7 +377,7 @@ pub struct Limits {
 
 impl Limits {
     pub fn new(defaults: Defaults) -> Limits {
-        Limits { defaults: RwLock::new(defaults), by_db: RwLock::new(HashMap::new()), overrides: RwLock::new(HashMap::new()), shares: RwLock::new(Shares { messages: usize::MAX, replies: usize::MAX, kept: usize::MAX }) }
+        Limits { defaults: RwLock::new(defaults), by_db: RwLock::new(HashMap::new()), overrides: RwLock::new(HashMap::new()), elsewhere: RwLock::default(), shares: RwLock::new(Shares { messages: usize::MAX, replies: usize::MAX, kept: usize::MAX }) }
     }
 
     /// Each database's shares of the memory for large messages (at start).
@@ -396,7 +413,37 @@ impl Limits {
         let mut g = self.by_db.write().unwrap_or_else(|e| e.into_inner());
         let d = self.defaults();
         let shares = *self.shares.read().unwrap_or_else(|e| e.into_inner());
-        g.entry(database.to_string()).or_insert_with(|| Arc::new(DbLimit::new(d, o, shares))).clone()
+        // Read under the table's lock, which `set_elsewhere` takes after it has
+        // written this: one of the two reaches the new entry.
+        let others = self.elsewhere.read().unwrap_or_else(|e| e.into_inner()).get(database).copied().unwrap_or(0);
+        g.entry(database.to_string())
+            .or_insert_with(|| {
+                let l = DbLimit::new(d, o, shares);
+                l.elsewhere.store(others, Ordering::Relaxed);
+                Arc::new(l)
+            })
+            .clone()
+    }
+
+    /// The sessions each database has on the process this one took over from,
+    /// all of them (none for a database not named).
+    pub fn set_elsewhere(&self, sessions: HashMap<String, usize>) {
+        {
+            let mut g = self.elsewhere.write().unwrap_or_else(|e| e.into_inner());
+            if *g == sessions {
+                return;
+            }
+            *g = sessions.clone();
+        }
+        for (db, l) in self.by_db.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            l.elsewhere.store(sessions.get(db).copied().unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+
+    /// The sessions here of each database that has any.
+    pub fn sessions(&self) -> HashMap<String, usize> {
+        let g = self.by_db.read().unwrap_or_else(|e| e.into_inner());
+        g.iter().map(|(db, l)| (db.clone(), l.sessions())).filter(|(_, n)| *n > 0).collect()
     }
 
     /// `database` was dropped: its own values and its counts go, and the
@@ -456,7 +503,7 @@ impl Limits {
             max_in_flight: eff.max_in_flight.unwrap_or(d.max_in_flight),
             wait_ms: eff.wait_ms.unwrap_or(d.wait_ms),
             own,
-            sessions: n(|l| l.sessions() as u64),
+            sessions: n(|l| (l.sessions() + l.elsewhere.load(Ordering::Relaxed)) as u64),
             in_flight: n(|l| l.in_flight() as u64),
             waited: n(|l| l.waited.load(Ordering::Relaxed)),
             refused_statements: n(|l| l.refused.load(Ordering::Relaxed)),
@@ -522,6 +569,22 @@ mod tests {
         assert_eq!(limits.of("a").sessions(), 0);
         drop(other);
         assert_eq!(limits.of("b").sessions(), 0);
+    }
+
+    #[test]
+    fn sessions_elsewhere_take_their_places() {
+        let limits = Limits::new(d(3, 0, 0));
+        let a = limits.of("a");
+        limits.set_elsewhere([("a".to_string(), 2), ("b".to_string(), 3)].into());
+        assert!(!a.is_full_with_others());
+        let one = a.session().unwrap();
+        assert!(a.session().is_err() && a.is_full_with_others());
+        assert!(limits.of("b").session().is_err(), "an entry made later has them too");
+        assert_eq!((limits.report("a").sessions, limits.sessions()), (3, [("a".to_string(), 1)].into()));
+        limits.set_elsewhere(HashMap::new());
+        let _more = (a.session().unwrap(), a.session().unwrap());
+        assert!(a.session().is_err() && !a.is_full_with_others(), "full by itself");
+        drop(one);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

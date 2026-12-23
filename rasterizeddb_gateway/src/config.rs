@@ -208,7 +208,23 @@ pub struct Config {
     pub deadlock_check_ms: u64,
     pub native_role: String,
     pub native_database: String,
+    /// How long a stopping gateway waits for what is still open
+    /// (`drain_secs`): then it is closed with `57P01`.
     pub drain: Duration,
+    /// How long a new process started by a running gateway waits for that
+    /// one to close the configuration store, counted from its last sign of
+    /// life (`handover_store_wait_secs`).
+    pub handover_store_wait: Duration,
+    /// How long the process a new one took over from keeps the sessions it
+    /// has (`handover_linger_secs`, [`crate::linger`]); zero: it drains at
+    /// once. The new process's value counts.
+    pub handover_linger: Duration,
+    /// Over how long it closes its idle sessions after that
+    /// (`handover_linger_spread_secs`).
+    pub handover_linger_spread: Duration,
+    /// `--check-config`: what this configuration names is read, as at a
+    /// start, and the process ends ([`crate::check_config`]).
+    pub check_only: bool,
     pub shard_timeout: Option<Duration>,
     /// How long one statement waits for its shard's answer before the
     /// gateway cancels it there and frees its turn under the database's
@@ -336,6 +352,10 @@ impl Default for Config {
             native_role: String::new(),
             native_database: String::new(),
             drain: Duration::from_secs(30),
+            handover_store_wait: Duration::from_secs(120),
+            handover_linger: Duration::from_secs(3600),
+            handover_linger_spread: Duration::from_secs(300),
+            check_only: false,
             shard_timeout: None,
             shard_statement_timeout: Some(Duration::from_secs(900)),
             server_version: "17.0".to_string(),
@@ -370,8 +390,14 @@ impl Config {
         let mut pairs: Vec<(String, String)> = Vec::new();
         let mut file: Option<String> = None;
         let mut i = 0;
+        let mut check_only = false;
         while i < args.len() {
             let a = &args[i];
+            if a == "--check-config" {
+                check_only = true;
+                i += 1;
+                continue;
+            }
             if a == "--help" || a == "-h" {
                 return Err(USAGE.to_string());
             }
@@ -416,6 +442,7 @@ impl Config {
             c.set(k, v).map_err(|e| format!("{k}: {e}"))?;
         }
         c.validate()?;
+        c.check_only = check_only;
         Ok(c)
     }
 
@@ -570,6 +597,10 @@ impl Config {
             "native_role" => self.native_role = v.to_string(),
             "native_database" => self.native_database = v.to_string(),
             "drain_secs" => self.drain = Duration::from_secs(num(v)?),
+            // A month at most: what is added to a time must not overflow it.
+            "handover_linger_secs" => self.handover_linger = Duration::from_secs(num(v)?.min(30 * 86_400)),
+            "handover_linger_spread_secs" => self.handover_linger_spread = Duration::from_secs(num(v)?.min(86_400)),
+            "handover_store_wait_secs" => self.handover_store_wait = Duration::from_secs(num(v)?.max(1)),
             "shard_timeout_ms" => {
                 let ms = num(v)?;
                 self.shard_timeout = (ms > 0).then(|| Duration::from_millis(ms));

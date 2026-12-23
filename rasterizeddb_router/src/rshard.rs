@@ -51,6 +51,8 @@
 //! | 0x1A | Pg, checked | as 0x05, refused with [`SCHEMA_MOVED`] before effect when the schema is not the one the session pinned (PinSchema). Sent only on a session that has pinned one |
 //! | 0x1B | Pg, routed and checked | as 0x15 and 0x1A |
 //! | 0x1C | PinSchema | session u64 |
+//! | 0x20 | ShardRun | none: the number this run of the shard drew at its start, answered by Run. A shard that predates it refuses it |
+//! | 0x21 | Held | none: the gateway holds this shard (`shard_hold`), nothing of its runs there and nothing will start, so a stop need not wait to tell this connection. Any later request takes that back. Answered Done; a shard that predates it refuses it |
 //! | 0x18 | NativeOpen | session u64, database str, role str, pinned u8, multiplexed u8 |
 //!
 //! | kind | response | body |
@@ -66,6 +68,7 @@
 //! | 0x89 | Done | none |
 //! | 0x8A | NativeReply | map_epoch u64, in_block u8 (the session holds an open transaction block), bytes (the native-protocol response) |
 //! | 0x8E | Schema | version u64 |
+//! | 0x90 | Run | run u64 |
 //! | 0xFF | Refused | sqlstate [5], before_effect u8, map_epoch u64, message str |
 //!
 //! # Semantics
@@ -331,6 +334,16 @@ pub enum Request {
     /// refused `53300`, as its first message would (an older shard waits for
     /// that).
     Reserve { session: u64, bytes: u64 },
+    /// Which run of the shard answers ([`Response::Run`]): how a gateway
+    /// that holds a shard for its restart knows that the restart is over,
+    /// and not merely a connection lost. Refused ([`PROTOCOL`]) by a shard
+    /// that does not know the request.
+    ShardRun,
+    /// The gateway holds this shard, and nothing of its runs there: this
+    /// connection counts as told when the shard stops, until another request
+    /// comes on it. Answered `Done`, or refused ([`PROTOCOL`]) by a shard
+    /// that does not know the request.
+    Held,
 }
 
 /// A [`Request::Pg`] from this size on is announced by a
@@ -399,6 +412,8 @@ pub enum Response {
     Notifications { next: u64, lost: bool, notes: Vec<(i32, String, String)> },
     /// Answers `PinSchema`: the version of the schema now pinned.
     Schema { version: u64 },
+    /// Answers `ShardRun`: drawn at the shard's start, never 0.
+    Run { run: u64 },
 }
 
 /// What SCRAM-SHA-256 needs to verify a role's proof (G9).
@@ -712,6 +727,8 @@ impl Request {
             Request::Coordinate { .. } => 0x13,
             Request::Compression { .. } => 0x14,
             Request::Reserve { .. } => 0x19,
+            Request::ShardRun => 0x20,
+            Request::Held => 0x21,
         }
     }
 
@@ -789,6 +806,7 @@ impl Request {
             Request::Reserve { session, bytes } => {
                 w.u64(*session).u64(*bytes);
             }
+            Request::ShardRun | Request::Held => {}
         }
         w.buf
     }
@@ -900,6 +918,8 @@ impl Request {
             }
             0x14 => Request::Compression { codec: r.u8()?, level: r.u32()? as i32, min_bytes: r.u32()? },
             0x19 => Request::Reserve { session: r.u64()?, bytes: r.u64()? },
+            0x20 => Request::ShardRun,
+            0x21 => Request::Held,
             k => return Err(format!("rshard request kind {k:#04x} is unknown")),
         };
         r.end()?;
@@ -978,6 +998,7 @@ impl Response {
             Response::Waits { .. } => 0x8C,
             Response::Notifications { .. } => 0x8D,
             Response::Schema { .. } => 0x8E,
+            Response::Run { .. } => 0x90,
         }
     }
 
@@ -1054,6 +1075,9 @@ impl Response {
             }
             Response::Schema { version } => {
                 w.u64(*version);
+            }
+            Response::Run { run } => {
+                w.u64(*run);
             }
             Response::Refused(r) => {
                 w.raw(&r.sqlstate).u8(r.before_effect as u8).u64(r.map_epoch).str(&r.message);
@@ -1150,6 +1174,7 @@ impl Response {
                 Response::Notifications { next, lost, notes }
             }
             0x8E => Response::Schema { version: r.u64()? },
+            0x90 => Response::Run { run: r.u64()? },
             0xFF => Response::Refused(Refusal {
                 sqlstate: r.array()?,
                 before_effect: r.bool()?,
@@ -1287,6 +1312,16 @@ mod compression_tests {
             let r = Response::NativeReply { map_epoch: 4, in_block, bytes: vec![2, 1] };
             assert_eq!(Response::decode(&r.encode()).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn a_holds_requests_round_trip() {
+        for r in [Request::ShardRun, Request::Held] {
+            assert_eq!(Request::decode(&r.encode()).unwrap(), r);
+        }
+        let run = Response::Run { run: u64::MAX - 3 };
+        assert_eq!(Response::decode(&run.encode()).unwrap(), run);
+        assert_eq!(run.map_epoch(), None);
     }
 
     #[test]

@@ -224,7 +224,16 @@ pub struct ClientStats {
     /// configuration store opens (the history is kept there then).
     #[cfg(feature = "client_stats_embedded")]
     history: std::sync::OnceLock<History>,
+    /// After a handover: the statements that would have written the intervals,
+    /// for the process that has the store now.
+    #[cfg(feature = "client_stats_embedded")]
+    handed: Mutex<Option<Vec<String>>>,
 }
+
+/// The intervals' statements kept for the other process, at most: it takes
+/// them every minute.
+#[cfg(feature = "client_stats_embedded")]
+const HANDED: usize = 10_000;
 
 const SHARDS: usize = 16;
 
@@ -237,7 +246,50 @@ impl ClientStats {
             settings,
             #[cfg(feature = "client_stats_embedded")]
             history: std::sync::OnceLock::new(),
+            #[cfg(feature = "client_stats_embedded")]
+            handed: Mutex::new(None),
         }
+    }
+
+    /// The store the history is kept in is another process's from here on:
+    /// the intervals go to it ([`Self::export_history`]). A history with an
+    /// engine of its own stays as it is.
+    #[cfg(feature = "client_stats_embedded")]
+    pub fn hand_over_history(&self) {
+        if self.history.get().is_some_and(|h| h.store.is_some()) {
+            self.handed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default();
+        }
+    }
+
+    /// The intervals since the last call, a line each: `H ` and the statement
+    /// as JSON (a client's names may hold anything).
+    #[cfg(feature = "client_stats_embedded")]
+    pub fn export_history(&self) -> Vec<u8> {
+        let taken = self.handed.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(std::mem::take).unwrap_or_default();
+        taken.into_iter().map(|sql| format!("H {}\n", serde_json::Value::from(sql))).collect::<String>().into_bytes()
+    }
+
+    /// Writes what [`Self::export_history`] of the other process gave, on a
+    /// task of its own. Lines that are not the history's are passed over.
+    #[cfg(feature = "client_stats_embedded")]
+    pub fn import_history(&self, state: &[u8]) {
+        let Some(store) = self.history.get().and_then(|h| h.store.as_ref()) else { return };
+        let statements: Vec<String> = String::from_utf8_lossy(state)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<String>(l.strip_prefix("H ")?).ok())
+            .filter(|sql| sql.starts_with(INTERVAL))
+            .collect();
+        if statements.is_empty() {
+            return;
+        }
+        let store = store.read().unwrap_or_else(|e| e.into_inner()).clone();
+        tokio::spawn(async move {
+            for sql in statements {
+                if let Err(e) = store.run(&sql).await {
+                    log::warn!("client statistics history: an interval of the gateway that handed over: {e}");
+                }
+            }
+        });
     }
 
     /// Keeps intervals in `history` from now on.
@@ -251,6 +303,15 @@ impl ClientStats {
     #[cfg(feature = "client_stats_embedded")]
     pub fn set_history(&self, history: History) -> bool {
         self.history.set(history).is_ok()
+    }
+
+    /// The store the history is kept in was closed and opened again: `store`
+    /// from now on. Whether a history is kept in one.
+    #[cfg(feature = "client_stats_embedded")]
+    pub fn history_store(&self, store: &std::sync::Arc<rasterizeddb_client::Client>) -> bool {
+        let Some(kept) = self.history.get().and_then(|h| h.store.as_ref()) else { return false };
+        *kept.write().unwrap_or_else(|e| e.into_inner()) = store.clone();
+        true
     }
 
     fn shard_of(key: &Key) -> usize {
@@ -545,7 +606,13 @@ impl Observer for ClientStats {
 #[cfg(feature = "client_stats_embedded")]
 pub struct History {
     ask: tokio::sync::mpsc::UnboundedSender<(u64, tokio::sync::oneshot::Sender<Answer>)>,
+    /// The gateway's configuration store, where it is kept there.
+    store: Option<Store>,
 }
+
+/// A store that may be closed and opened again: its connection now.
+#[cfg(feature = "client_stats_embedded")]
+type Store = std::sync::Arc<std::sync::RwLock<std::sync::Arc<rasterizeddb_client::Client>>>;
 
 #[cfg(feature = "client_stats_embedded")]
 pub const HISTORY_COLUMNS: [&str; 17] = [
@@ -623,13 +690,14 @@ impl History {
                         return;
                     }
                     let _ = ready_tx.send(Ok(()));
-                    keep_history(&client, &mut ask_rx, flush, retention, &stats).await;
+                    let client = std::sync::Arc::new(client);
+                    keep_history(|| client.clone(), &mut ask_rx, flush, retention, &stats).await;
                     let _ = db.shutdown().await;
                 });
             })
             .map_err(|e| e.to_string())?;
         ready_rx.recv().map_err(|_| "the history thread ended".to_string())??;
-        Ok(History { ask: ask_tx })
+        Ok(History { ask: ask_tx, store: None })
     }
 
     /// The history kept in a store already open (the gateway's
@@ -643,14 +711,18 @@ impl History {
         stats: std::sync::Weak<ClientStats>,
     ) -> History {
         let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, tokio::sync::oneshot::Sender<Answer>)>();
+        let kept = Store::new(std::sync::RwLock::new(store.clone()));
+        let current = kept.clone();
         rt.spawn(async move {
             if let Err(e) = store.run(HISTORY_TABLE).await {
                 log::error!("client statistics history not kept in the configuration store: {e}");
                 return;
             }
-            keep_history(&store, &mut ask_rx, flush, retention, &stats).await;
+            drop(store);
+            let client = || current.read().unwrap_or_else(|e| e.into_inner()).clone();
+            keep_history(client, &mut ask_rx, flush, retention, &stats).await;
         });
-        History { ask: ask_tx }
+        History { ask: ask_tx, store: Some(kept) }
     }
 
     async fn read(&self, minutes: u64) -> Answer {
@@ -670,7 +742,7 @@ const HISTORY_TABLE: &str = "CREATE TABLE IF NOT EXISTS client_stats (at BIGINT 
 /// aggregate or every asker is gone.
 #[cfg(feature = "client_stats_embedded")]
 async fn keep_history(
-    client: &rasterizeddb_client::Client,
+    client: impl Fn() -> std::sync::Arc<rasterizeddb_client::Client>,
     ask_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(u64, tokio::sync::oneshot::Sender<Answer>)>,
     flush: std::time::Duration,
     retention: std::time::Duration,
@@ -683,17 +755,21 @@ async fn keep_history(
         tokio::select! {
             _ = tick.tick() => {
                 let Some(stats) = stats.upgrade() else { break };
-                if let Err(e) = flush_interval(client, &stats, &mut last, retention).await {
+                if let Err(e) = flush_interval(&client(), &stats, &mut last, retention).await {
                     log::warn!("client statistics history: {e}");
                 }
             }
             asked = ask_rx.recv() => {
                 let Some((minutes, reply)) = asked else { break };
-                let _ = reply.send(read_history(client, minutes).await);
+                let _ = reply.send(read_history(&client(), minutes).await);
             }
         }
     }
 }
+
+/// How a statement that writes intervals begins.
+#[cfg(feature = "client_stats_embedded")]
+const INTERVAL: &str = "INSERT INTO client_stats (";
 
 #[cfg(feature = "client_stats_embedded")]
 fn sql_text(s: &str) -> String {
@@ -742,11 +818,26 @@ async fn flush_interval(
     }
     for chunk in values.chunks(200) {
         let sql = format!(
-            "INSERT INTO client_stats (at, database, role, client, application, statements, errors, p50_us, p95_us, p99_us, \
+            "{INTERVAL}at, database, role, client, application, statements, errors, p50_us, p95_us, p99_us, \
              client_bytes_in, client_bytes_out, shard_calls, shard_bytes_out, shard_bytes_out_wire, shard_bytes_in, shard_bytes_in_wire) VALUES {}",
             chunk.join(", ")
         );
+        let sql = {
+            let mut handed = stats.handed.lock().unwrap_or_else(|e| e.into_inner());
+            match handed.as_mut() {
+                Some(kept) => {
+                    if kept.len() < HANDED {
+                        kept.push(sql);
+                    }
+                    continue;
+                }
+                None => sql,
+            }
+        };
         client.run(&sql).await.map_err(|e| e.to_string())?;
+    }
+    if stats.handed.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Ok(());
     }
     let cutoff = at.saturating_sub(retention.as_secs());
     client.run(&format!("DELETE FROM client_stats WHERE at < {cutoff}")).await.map_err(|e| e.to_string())?;
