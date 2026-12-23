@@ -464,7 +464,8 @@ struct State {
     starting: usize,
     /// Calls being answered, by database.
     busy: HashMap<u64, usize>,
-    waiting: usize,
+    /// Calls that wait for a worker, by database.
+    waiting: HashMap<u64, usize>,
 }
 
 struct Pool {
@@ -591,10 +592,15 @@ impl Pool {
                 break Ok(found);
             }
             if !waited {
-                if state.waiting >= WAITERS {
+                // On a shared server one database waits in half of the places
+                // at most, as it computes in half of the workers: else its
+                // calls turned away every other's.
+                let own = state.waiting.get(&database).copied().unwrap_or(0);
+                let most = if crate::core::policy_hooks::installed() { WAITERS / 2 } else { WAITERS };
+                if own >= most || state.waiting.values().sum::<usize>() >= WAITERS {
                     break Err(NotLent::Whole(NONE_FREE.to_string()));
                 }
-                state.waiting += 1;
+                *state.waiting.entry(database).or_default() += 1;
                 waited = true;
             }
             self.freed.wait_for(&mut state, Duration::from_millis(50));
@@ -605,8 +611,11 @@ impl Pool {
                 break Err(NotLent::Whole(NONE_FREE.to_string()));
             }
         };
-        if waited {
-            state.waiting -= 1;
+        if waited && let Some(count) = state.waiting.get_mut(&database) {
+            *count -= 1;
+            if *count == 0 {
+                state.waiting.remove(&database);
+            }
         }
         let found = found?;
         *state.busy.entry(database).or_default() += 1;

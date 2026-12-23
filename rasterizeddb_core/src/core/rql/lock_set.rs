@@ -55,6 +55,7 @@ fn tokens(sql: &str) -> Vec<Tok<'_>> {
 
 /// [`tokens`], with each token's byte range in `sql` beside it.
 pub(crate) fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<usize>>) {
+    crate::core::cancel::text_read(sql.len());
     let b = sql.as_bytes();
     let mut out = Vec::with_capacity(sql.len() / 4 + 4);
     let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(sql.len() / 4 + 4);
@@ -969,6 +970,7 @@ pub(crate) fn find_at_depth(
     range: std::ops::Range<usize>,
     wanted: impl Fn(usize) -> bool,
 ) -> Option<usize> {
+    crate::core::cancel::text_read(range.len());
     let mut depth = 0usize;
     for i in range {
         match toks.get(i)? {

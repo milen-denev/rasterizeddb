@@ -50,6 +50,7 @@ async fn errors_point_where_postgresql_points() {
         // client sent, past the statements before.
         ("SELECT 'é', nosuch FROM ep", "42703", "column \"nosuch\" does not exist", 13),
         ("SELECT 1; SELECT nosuch FROM ep", "42703", "column \"nosuch\" does not exist", 18),
+        ("SELECT 'é'; SELECT 1; SELECT nosuch FROM ep", "42703", "column \"nosuch\" does not exist", 30),
     ];
     for (sql, code, message, position) in cases {
         assert_eq!(error(&c, sql).await, (code.to_string(), message.to_string(), Some(*position)), "{sql}");

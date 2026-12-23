@@ -298,6 +298,7 @@ pub(crate) fn rewrite_statement(
     sql: &str,
     columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> Option<Result<String, Refusal>> {
+    crate::core::stack_limit::must();
     let has = |w: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, w);
     if !(has(b"using") || has(b"natural")) {
         return None;
@@ -517,6 +518,10 @@ fn known_derived_columns(inner: &str, columns_of: &dyn Fn(&str) -> Option<Vec<St
     };
     let mut out = Vec::new();
     for item in crate::core::sql_scan::split_top_level(crate::core::rql::cte::without_set_quantifier(&inner[6..from]), b',') {
+        // (`SELECT *, *, *, …` over a wide table.)
+        if out.len() > super::whole_rows::MOST_COLUMNS {
+            return None;
+        }
         match item.strip_suffix('*').map(str::trim_end) {
             Some("") => out.extend(columns_in(None)?),
             Some(qualifier) if qualifier.ends_with('.') => {
@@ -792,6 +797,7 @@ fn rewrite_top(
         // refuses it if the column is really missing.
         let mut done = rewrite_top(&text, &named)?.ok()?;
         for h in &hidden {
+            crate::core::cancel::text_read(done.len());
             done = done.replacen(&format!("{} {}", h.name, h.label), &h.text, 1);
         }
         return Some(Ok(done));

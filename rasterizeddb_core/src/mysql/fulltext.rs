@@ -168,6 +168,7 @@ pub(crate) fn tsquery(search: &str, mode: Mode) -> Option<String> {
 
 /// One `( … )` group of a boolean-mode string, or the whole of it.
 fn boolean_group(s: &[char], at: &mut usize, nested: bool) -> Option<String> {
+    crate::core::stack_limit::must();
     let (mut required, mut optional, mut excluded) = (Vec::new(), Vec::new(), Vec::new());
     loop {
         while *at < s.len() && s[*at].is_whitespace() {

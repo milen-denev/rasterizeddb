@@ -328,7 +328,7 @@ impl Session {
         plain.extend(tokens[at..].iter().cloned());
         self.load_columns_view(&plain).await;
         self.load_system_views(&plain).await?;
-        let forward = translate::translate(sql, plain, self, false)?;
+        let forward = self.translated(sql, plain, false)?;
         let mut statement = forward.statements.first().cloned().unwrap_or_default();
         if analyze {
             statement = statement.replacen("EXPLAIN ", "EXPLAIN ANALYZE ", 1);

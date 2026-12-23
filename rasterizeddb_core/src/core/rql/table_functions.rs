@@ -24,6 +24,8 @@ use crate::core::rql::pg_numeric::PgNum;
 /// The most rows one item may compute. A statement temporary is held in
 /// memory, so a series past this is refused rather than allowed to exhaust it.
 pub const MAX_ROWS: usize = 1_000_000;
+/// What one row of one short value takes while the rows are made.
+const ROW_BYTES: u64 = 96;
 
 /// One computed `FROM` item found in a statement.
 #[derive(Debug, Clone)]
@@ -571,11 +573,13 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
         let wide = [&start_t, &stop_t].into_iter().chain(values.get(2).map(|_| &start_t)).any(|t| *t == DbType::I64)
             || values.iter().any(|v| ty(v) == DbType::I64);
         let mut rows = Vec::new();
+        let mut room = crate::core::large_memory::Growth::default();
         let mut v = start;
         while (step > 0 && v <= stop) || (step < 0 && v >= stop) {
             if rows.len() == MAX_ROWS {
                 return Err(too_many());
             }
+            room.reach(rows.len() as u64 * ROW_BYTES)?;
             rows.push(vec![v.to_string()]);
             match v.checked_add(step) {
                 Some(next) => v = next,
@@ -608,6 +612,8 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
         let scale = start.scale().max(stop.scale()).max(step.scale());
         let up = !step.is_negative();
         let mut rows = Vec::new();
+        let mut room = crate::core::large_memory::Growth::default();
+        let mut bytes = 0u64;
         let mut v = start;
         let mut wide = false;
         loop {
@@ -620,7 +626,10 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             }
             let shown = v.round_to(scale);
             wide |= matches!(shown, AnyNum::W(_));
-            rows.push(vec![shown.to_text()]);
+            let text = shown.to_text();
+            bytes += ROW_BYTES + text.len() as u64;
+            room.reach(bytes)?;
+            rows.push(vec![text]);
             v = v.add(&step)?;
         }
         if wide || scale > 38 {
@@ -657,6 +666,7 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
         // `timestamptz`): what the column is declared as.
         let without_zone = !args[0].to_ascii_lowercase().contains("tz") && start_t != DbType::DATE && !args[0].to_ascii_lowercase().contains("with time zone");
         let mut rows = Vec::new();
+        let mut room = crate::core::large_memory::Growth::default();
         loop {
             let ord = crate::core::rql::expr::compare(&v, &stop).ok_or("timestamps could not be compared")?;
             if (forward && ord == std::cmp::Ordering::Greater) || (!forward && ord == std::cmp::Ordering::Less) {
@@ -672,6 +682,7 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             } else {
                 crate::core::value_codec::show_timestamptz_us(us)
             };
+            room.reach(rows.len() as u64 * ROW_BYTES)?;
             rows.push(vec![format!("'{text}'")]);
             v = if without_zone || zone.is_utc() {
                 crate::core::rql::expr::arith(&v, ArithOp::Add, step)?

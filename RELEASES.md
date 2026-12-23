@@ -14,6 +14,27 @@
 - **Older versions refuse to open a data directory** that has an analytics table with a `time_unit`, or a continuous materialized view with `count`, `sum` or `avg` of `DISTINCT` values. Both are new here, so this matters only once you use one and want to go back.
 - Table names made of `crdb_stage_`, an optional `p_` and 16 lower-case hexadecimal digits are reserved for the server (`42939`).
 
+### Servers and gateways shared by several customers: read this before you update
+
+This release keeps the databases of different customers on one server further apart. Nothing in this section changes a server without a tenancy policy (`tenant_mode strict` in the enterprise configuration), except where it is said.
+
+**Before the update**
+
+- **Name the key providers of existing vaults.** On a server with a tenancy policy, a vault's key provider and a ledger's anchor are the operator's to name, and those from before the update need the operator's approval. Until it is given, statements on such a vault, and on columns encrypted with it, are refused (42501). To have no gap, put a line `vault_key <name> <provider URI>` into the enterprise configuration for each provider you trust, before the update: 1.2.9 reads the line and does nothing with it. Or run `VAULT v ROTATE KEY` as the operator afterwards. `SHOW LEDGER` shows the provider a vault names: read it before you approve it.
+- **Look at your connection limits.** A tenant's `connections` limit counts its MySQL, SQL Server, Redis and broker connections too, together with its PostgreSQL ones. Raise it for a tenant that is near it.
+- **Reset passwords whose stored form has more than 100,000 SCRAM iterations**, on a server with a tenancy policy. Such a role can no longer log in through a gateway or with the password sent as text, and a statement that sets one is refused (22023). RasterizedDB's own have far fewer; one brought from elsewhere (`PASSWORD 'SCRAM-SHA-256$…'`) may have more.
+- **Give a password to roles that have none.** A role without a password can no longer log in over the MySQL and SQL Server ports. This holds on every server.
+
+**The update**
+
+- **Update the gateways first and the shards last.** Gateways and shards of 1.2.9 and 1.2.10 work together in either combination, and open sessions stay open across a shard's restart as before. See [Gateways and shards of different versions](docs/gateway.md#gateways-and-shards-of-different-versions).
+
+**After the update**
+
+- **Take a snapshot of every server.** A customer's `CREATE BRANCH … AS OF` takes only backups made since the update; the operator can still use the older ones.
+- **Set new passwords for roles whose password was set over the MySQL port** (`CREATE USER`, `ALTER USER`, `SET PASSWORD`), on a server that several customers share.
+- **Approve existing ledger anchors.** Run `ALTER LEDGER TABLE t ADD ANCHOR '<sink>'` again as the operator, with the same sink. Until then the ledger goes on without that anchor, and `SHOW LEDGER` says so. Sinks named by `ledger_anchor` in the configuration are written as before.
+
 ### Queries
 
 - **An `UPDATE` or `DELETE` of a partitioned table that reads the same table reads it as it was before the statement**, in every partition, as in PostgreSQL: `UPDATE p SET v = v + (SELECT sum(v) FROM p)` adds one sum to every row. In a conflict with another writer the statement is run again, up to four times, and then fails with 40001.
@@ -174,6 +195,15 @@ All of these are off unless set.
 ### Gateway
 
 - **A statement never runs by a route from an older schema.** A shard whose schema changed since the statement was routed refuses it before running it, and the gateway routes it again. `schema_moves` in `SHOW GATEWAY` counts these; `schema_check = off` turns it off. Both ends need 1.2.10 ([docs/gateway.md](docs/gateway.md#after-a-schema-change)).
+- **New settings**, each with a default that needs no action: `login_timeout_secs` (30), `max_logins` (10000), `max_logins_per_address` (1000), `message_stall_secs` (60), `database_large_message_memory`, `login_salt_secret_file` and `operator_logins`. They are described in [docs/gateway.md](docs/gateway.md). Where many clients come through one proxy or NAT, look at `max_logins_per_address`.
+- **The operator's role does not log in to customers' databases through a gateway with `user_routing = require`.** Set `operator_logins = on` where you need it. The configuration API works as before.
+- **An address that a database's firewall rule refuses is answered as a wrong password**, not with 28000 (`401` instead of `403` from `POST /v1/sql`). Monitoring that looks for 28000 has to change. `GET /v1/firewall/{database}` counts the refusals.
+- **Sessions end with their database.** When a tenant is dropped or a database loses its last route, its open sessions end with 57P01. A session whose role was given a new password goes on until it needs a new session on the shard, then ends with 57P01 and has to log in again.
+- **Port forwards bound their new connections.** Those of the last 10 seconds are at most 256 for one client address (or `max_logins_per_address`, when that is less; 0 turns both limits off) and 1024 for one forward.
+- **A statement ends when its client disconnects**, behind the gateway too.
+- **The gateway raises its limit on open files** to the hard limit at the start: a client needs two of them now.
+- **A route can be created without replacing one**: `PUT` of a route with `If-None-Match: *` answers 412 when the database has a route.
+- **A large message or a login that stops arriving ends its connection**, and one database's clients can hold only their share of `large_message_memory`.
 
 ### Studio
 
@@ -191,7 +221,33 @@ All of these are off unless set.
 
 ### Tenants
 
-- **A tenant's storage limit is enforced.** A database at its limit (`CREATE TENANT … LIMITS (storage = '20GB')`, enterprise) has its writes refused with `53100`; reads, `DELETE`, `TRUNCATE`, `DROP` and `VACUUM` go on. **Limits that were set before were not enforced until now: check `SHOW TENANTS` (`used_bytes`, `over_quota`) before updating.** `SHOW DATABASE QUOTA` answers for one database. `--tenant-quotas off` turns it off.
+- **A tenant's storage limit is enforced.** A database at its limit (`CREATE TENANT … LIMITS (storage = '20GB')`, enterprise) has its writes refused with `53100`. `COPY` and `IMPORT CRDB` are refused too, while reads, `DELETE`, `TRUNCATE`, `DROP` and `VACUUM` go on. What a database holds is its files, less what a `VACUUM` freed in them for new rows, so `DELETE` and then `VACUUM` let it write again; `VACUUM FULL` makes the files smaller. The operator's sessions are not held to it. **Limits that were set before were not enforced until now: check `SHOW TENANTS` (`used_bytes`, `over_quota`) before updating.** `SHOW DATABASE QUOTA` answers for one database. `--tenant-quotas off` turns it off.
+- **`RESTORE TENANT` takes no point from before the tenant was made**, and no LSN for a tenant made by this release or a later one. `SHOW TENANTS` has a new column, `created_at`.
+- **A MySQL or SQL Server session cannot go from one customer's database to another's with `USE`**, also where the role and the password are the same: connect to the other database.
+- **A tenant's statement timeout is an upper limit.** No statement sets `statement_timeout` above it, 0 included, and `SHOW` prints the limit in force. A `pg_dump`, which sets it to 0, ends at the limit too: raise the limit for a tenant whose dumps take longer. The operator's sessions are not held to it.
+- **A tenant's limits hold on every port.** Connections over the native protocol, MySQL, SQL Server, Redis and the broker ports count towards its `connections` (53300 past it). A tenant with no such limit may hold three quarters of what the PostgreSQL, the MySQL and the SQL Server port each take, with the clients that connect to it directly.
+- **One tenant's long computation no longer holds up the others.** Logins and cancel requests are answered while statements use every worker. `RDB_RUNTIME_PULSE=0` in the server's environment turns this off; `RDB_RUNTIME_PULSE=1` turns it on for a server without a policy.
+- **When memory runs out, the tenant that holds the most loses its statements first.**
+- **A statement may nest 1,000 levels and 100 subqueries**, and 64 function calls and trigger firings together (54001). The operators of one expression count as levels, so a generated `a || b || …` of more than 1,000 parts is refused. Lists, and conditions joined by `AND` or `OR`, are not affected.
+- **A client that leaves loses its statement**, also one that sends it and closes at once, or closes its sending side while it waits for the answer. PostgreSQL runs such a statement to its end.
+- **Connections that have not logged in are counted by address**: 256 at a time, with 10 seconds to log in. They no longer use up the server's connections.
+- **How long a login takes does not say whether a database exists.** Passwords are checked a few at a time for each database name and client address.
+- **Redis**: a value may have 64 MB, a command or a reply of several values 128 MB. A subscriber that falls 32 MB behind is disconnected, and the stores of all tenants together have a limit.
+- **`pg_current_wal_lsn()` answers a tenant from its own database's replication slots**, `0/1` when it has none.
+- **The engine's internal search functions (`__rdb_search_…`) are refused in a tenant's SQL** (42501).
+- **A login to a database that does not exist, or is still being imported, is refused as a wrong password** (28P01).
+- **Table names with control characters are refused.**
+- **The operator's deny list and the features turned off for a database hold inside `DO` blocks and function bodies too.**
+- **A backup is restored only as the database it was made of.** Each database has an identity of its own from now on, so a backup of an earlier database of the same name is refused, for the operator too. A backup from before the update has none: only the operator can restore it, and must check that the point is not from before the tenant was made. See [docs/s3-backup.md](docs/s3-backup.md).
+
+### Every server
+
+- **A rename that cannot record where the table is stored is an error.** It was only logged.
+- **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end. Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.
+- **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. `10 ^ 100000` is answered at once.
+- **A result that is too large is an error, not the end of the server.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets and collecting aggregates (`array_agg`, `string_agg`) ask for their memory before they grow, and fail with 53200 when there is none. With a tenancy policy so do large commands while they are received (a MySQL or SQL Server statement waits up to 30 seconds first), and large Redis replies.
+- **`IMPORT CRDB` refuses a row group of more than 122,880 rows**, which the format does not allow, and counts the memory it unpacks to.
+- **Password checks run off the network threads**, a few at a time.
 
 ### Updating a replicated shard
 
@@ -219,6 +275,8 @@ All of these are off unless set.
 The same happens, whatever its length, to a `DEFAULT` whose function reads a table.
 
 Before you go back, drop declarations that call a function with a long body, or make the function short, and drop each `DEFAULT` whose function reads a table. Set again on 1.2.9, such a default has the value of that moment.
+
+**A 1.2.9 gateway does not start with a setting it does not know**: take the new ones out of its configuration file and its stored settings first.
 
 ## 1.2.9 (2026-12-22)
 

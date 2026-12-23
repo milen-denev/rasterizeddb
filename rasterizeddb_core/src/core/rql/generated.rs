@@ -684,6 +684,7 @@ enum Predicate {
 impl Predicate {
     /// The two-valued condition that holds exactly when this one is true.
     fn holds(&self) -> crate::core::rql::expr::Cond {
+        crate::core::stack_limit::must();
         use crate::core::rql::expr::{Cmp, Cond, Condition};
         match self {
             Predicate::Leaf(c) => Cond::Cmp(c.clone()),
@@ -704,6 +705,7 @@ impl Predicate {
     /// Negation is pushed down to the comparisons rather than applied to
     /// `holds`: "not true" includes NULL, and "false" must not.
     fn fails(&self) -> crate::core::rql::expr::Cond {
+        crate::core::stack_limit::must();
         use crate::core::rql::expr::{Cmp, Cond, Condition};
         match self {
             Predicate::Leaf(c) => {
@@ -762,6 +764,7 @@ fn parse_predicate(
     text: &str,
     schema: &[crate::core::row::schema::SchemaField],
 ) -> Result<Predicate, String> {
+    crate::core::stack_limit::check()?;
     let text = text.trim();
     if text.is_empty() {
         return Err("empty condition".to_string());

@@ -615,6 +615,7 @@ fn depth_split<'a>(toks: &'a [Tok], at_word: &dyn Fn(&Tok, &[Tok], usize) -> boo
 
 /// A boolean condition: its `AND`/`OR` terms, each rewritten.
 fn condition(toks: &[Tok], schema: &dyn Columns, touched: &Cell<bool>) -> Result<Vec<String>, String> {
+    crate::core::stack_limit::check()?;
     // The `AND` of a `BETWEEN … AND …` is not a connective.
     let mut between_open = vec![false; toks.len()];
     {

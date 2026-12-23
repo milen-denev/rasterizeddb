@@ -37,6 +37,8 @@ use super::translate::{self, Env, Forward, Kind, ParamSlot, Stmt, TsqlError, Val
 use super::{MsAuth, MsTls, Shared};
 
 const SERVER_NAME: &str = "rasterizeddb";
+const TOO_MANY_CONNECTIONS: &str =
+    "Could not connect because the maximum number of user connections has already been reached.";
 const STATEMENT_SAVEPOINT: &str = "rdb_tds_statement";
 
 /// Whether a batch's errors end it as SQL Server's do (`BatchEnd`), and a
@@ -657,6 +659,8 @@ pub(crate) async fn serve_connection(
     peer: String,
     shared: StdArc<Shared>,
     over_limit: bool,
+    // Held until it has.
+    logging_in: (crate::pgwire::proxied::LoggingIn, crate::core::arrivals::Arrival),
 ) -> io::Result<()> {
     #[cfg(unix)]
     let watch = {
@@ -669,20 +673,46 @@ pub(crate) async fn serve_connection(
     #[cfg(not(unix))]
     let watch = None;
     let mut wire = Wire::new(TdsStream::Plain(tds::Shim::new(base, Vec::new())));
-    let deadline = shared.config.limits.handshake_timeout;
-    let started = tokio::time::timeout(deadline, handshake(&mut wire, &shared, over_limit)).await;
+    let deadline = crate::core::arrivals::login_time(shared.config.limits.handshake_timeout);
+    let login = crate::core::arrivals::FROM
+        .scope(crate::core::arrivals::address_of(&peer), handshake(&mut wire, &shared, over_limit));
+    let started = tokio::time::timeout(deadline, login).await;
     let (login_packet, login) = match started {
         Ok(Ok(Some(done))) => done,
         Ok(Ok(None)) => return Ok(()),
         Ok(Err(e)) => return Err(e),
         Err(_) => return Ok(()),
     };
+    // Logged in: counted with the others that are, which may have filled the
+    // listener since this one was accepted. Without a policy the count at
+    // accept was of every connection, and `over_limit` was the whole answer.
+    drop(logging_in);
+    if crate::core::policy_hooks::installed()
+        && shared.active.load(Ordering::Acquire).saturating_sub(shared.logging_in.load(Ordering::Acquire))
+            > shared.config.limits.max_connections
+    {
+        let out = wire.reply();
+        tds::message(out, true, 17809, 1, 14, TOO_MANY_CONNECTIONS, SERVER_NAME, 1);
+        tds::done(out, tds::TOKEN_DONE, tds::DONE_ERROR, 0, 0);
+        return wire.send(tds::PT_REPLY).await;
+    }
     // The database a recovered session was in, else the login's.
     let asked = login_packet
         .recovery
         .as_ref()
         .and_then(|r| r.database.clone())
-        .filter(|d| shared.catalog.get(&resolve_database(&shared, d)).is_some())
+        .filter(|d| {
+            // One the login may not see is passed over as one that is gone.
+            let ctx = crate::core::policy_hooks::SessionContext {
+                role: &login.user,
+                database: &login.database,
+                protocol: "tds",
+                superuser: login.superuser,
+            };
+            let name = resolve_database(&shared, d);
+            shared.catalog.get(&name).is_some()
+                && crate::core::policy_hooks::tenancy().may_see_database(&ctx, &name)
+        })
         .unwrap_or_else(|| login_packet.database.clone());
     let database = resolve_database(&shared, &asked).to_string();
     let shown = if asked.is_empty() { database.clone() } else { asked.clone() };
@@ -903,7 +933,7 @@ async fn handshake(
         refuse(
             wire,
             17809,
-            "Could not connect because the maximum number of user connections has already been reached.",
+            TOO_MANY_CONNECTIONS,
         );
         wire.send(tds::PT_REPLY).await?;
         return Ok(None);
@@ -927,7 +957,18 @@ async fn handshake(
         return Ok(None);
     }
     let database_name = resolve_database(shared, &login.database).to_string();
-    let Some(database) = shared.catalog.get(&database_name) else {
+    // Under a tenancy policy an unknown database is refused as a wrong
+    // password is, after the same work: before login nobody is told which
+    // customers this server has. The role is then looked up in the default
+    // database and whatever that finds is not taken. (A front-end node
+    // checks no password itself, so it has no such answer to give.)
+    let quiet = crate::core::policy_hooks::installed() && crate::pgwire::proxied::upstream().is_none();
+    let found = shared.catalog.get(&database_name);
+    let exists = found.is_some();
+    let looked_in = found.or_else(|| {
+        if quiet { shared.catalog.get(shared.catalog.default_name()) } else { None }
+    });
+    let Some(database) = looked_in else {
         refuse(
             wire,
             4060,
@@ -951,7 +992,7 @@ async fn handshake(
     let principal = match method {
         // As the named role, with its attributes (`auth::trust_login`).
         MsAuth::Trust => match crate::auth::trust_login(&database, &login.user, Some(&shared.config.bootstrap_user)).await {
-            Ok(superuser) => ProxiedLogin {
+            Ok(superuser) if exists => ProxiedLogin {
                 user: login.user.clone(),
                 superuser,
                 authenticated: false,
@@ -960,7 +1001,7 @@ async fn handshake(
                 bootstrap_user: Some(shared.config.bootstrap_user.clone()),
                 upstream_password: None,
             },
-            Err(_) => {
+            _ => {
                 refuse(wire, 18456, &format!("Login failed for user '{}'.", login.user));
                 wire.send(tds::PT_REPLY).await?;
                 return Ok(None);
@@ -978,13 +1019,17 @@ async fn handshake(
             upstream_password: Some(crate::pgwire::proxied::Secret(login.password.clone())),
         },
         MsAuth::Password => {
-            let role = crate::auth::lookup_role(&database, &login.user).await;
-            let verifier = role
-                .as_ref()
-                .and_then(|r| r.verifier.clone())
-                .unwrap_or(crate::auth::Verifier::Plain(String::new()));
+            let role = crate::auth::lookup_role(&database, &login.user).await.filter(|_| exists);
+            let verifier = role.as_ref().and_then(|r| r.verifier.clone());
             let may = role.as_ref().is_some_and(|r| r.can_login);
-            if !may || !crate::auth::verify_password(&verifier, &login.user, &login.password) {
+            // The password first, whatever the role is: a refusal that
+            // skipped it came back sooner. A role with no password is not
+            // one with an empty password: nothing logs in as it.
+            let blocking = tokio::runtime::Handle::current();
+            let proven =
+                crate::auth::check_password(&blocking, &database_name, verifier.clone(), &login.user, &login.password)
+                    .await;
+            if !proven || !may {
                 refuse(
                     wire,
                     18456,
@@ -994,7 +1039,7 @@ async fn handshake(
                 return Ok(None);
             }
             // RD3: an md5 verifier's login is warned about.
-            crate::auth::warn_if_md5_login(Some(&verifier), &login.user, &database_name, "tds");
+            crate::auth::warn_if_md5_login(verifier.as_ref(), &login.user, &database_name, "tds");
             ProxiedLogin {
                 user: login.user.clone(),
                 superuser: role.as_ref().map(|r| r.is_superuser).unwrap_or(false),
@@ -1073,7 +1118,9 @@ impl Env for Scope<'_> {
     fn databases(&self) -> Vec<String> {
         let ctx = crate::core::policy_hooks::SessionContext {
             role: &self.s.login.user,
-            database: self.database_name(),
+            // The catalogue's name for it, not the one it was declared with
+            // (`database_name`), which the policy does not know.
+            database: &self.s.bridge.as_ref().unwrap().database_name,
             protocol: "tds",
             superuser: self.s.login.superuser,
         };
@@ -1236,6 +1283,7 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "40001" | "40P01" => (1205, 13),
         "55P03" => (1222, 16),
         "57014" => (3980, 16),
+        "54001" => (191, 15),
         "22001" => (2628, 16),
         "22003" => (8115, 16),
         "22012" => (8134, 16),
@@ -1411,6 +1459,39 @@ impl Session {
         self.bridge.as_mut().expect("an open session has a bridge")
     }
 
+    /// Runs `read`, a pass over about `bytes` bytes of a client's text, as
+    /// the statement it is part of ([`PgBridge::reading`]).
+    fn reading<T>(&self, bytes: usize, read: impl FnOnce() -> Result<T, TsqlError>) -> Result<T, TsqlError> {
+        match &self.bridge {
+            Some(b) => b.reading(bytes, read).map_err(|n| error_from_engine(&n))?,
+            None => read(),
+        }
+    }
+
+    /// `pass` over `tokens` under the statement's signal, with what the
+    /// session knows.
+    fn translated<T>(
+        &self,
+        tokens: Vec<Token>,
+        params: Option<&ParamCtx>,
+        pass: impl FnOnce(Vec<Token>, &dyn Env) -> Result<T, TsqlError>,
+    ) -> Result<T, TsqlError> {
+        self.reading(tokens.len() * 4, || pass(tokens, &Scope { s: self, params }))
+    }
+
+    /// The tokens of a client's batch, refused when it nests too deep.
+    fn tokens_of(&self, text: &str) -> Result<Vec<Token>, TsqlError> {
+        self.reading(text.len(), || match lex::refuse_nesting(text) {
+            Some((_, message)) => Err(TsqlError::new(191, message)),
+            None => lex::lex(text).map_err(|e| TsqlError::syntax(e.0)),
+        })
+    }
+
+    /// The statements of a batch ([`translate::parse_batch`]).
+    fn statements_of(&self, tokens: &[Token]) -> Result<Vec<Stmt>, TsqlError> {
+        self.reading(tokens.len() * 4, || translate::parse_batch(tokens))
+    }
+
     fn bridge_options(&self, database: &str) -> BridgeOptions {
         let mut parameters = HashMap::new();
         parameters.insert("database".to_string(), database.to_string());
@@ -1422,6 +1503,7 @@ impl Session {
             lenient_booleans: false,
             implicit_assignment: true,
             room_given: false,
+            port: Some("tds"),
         }
     }
 
@@ -1519,6 +1601,7 @@ impl Session {
                 // What this database made of the login (its own role's
                 // attributes), for this front end's own checks.
                 self.login = b.login.clone();
+                self.wire.receiving.of(database);
                 if let Some(old) = self.bridge.replace(b) {
                     old.terminate().await;
                 }
@@ -1544,6 +1627,10 @@ impl Session {
                     self.login.user
                 ),
             )),
+            // Its database's or its role's connection limit.
+            Err(OpenRefused::Io(e)) if e.kind() == io::ErrorKind::ResourceBusy => {
+                Err(TsqlError::new(17809, format!("{TOO_MANY_CONNECTIONS} ({e})")))
+            }
             Err(OpenRefused::Io(e)) => Err(TsqlError::new(50000, e.to_string())),
         }
     }
@@ -1571,6 +1658,17 @@ impl Session {
                 tds::env_change_bytes(self.wire.reply(), 18, &[], &[]);
             }
             match message.kind {
+                // Read off unseen, for want of memory: the statement fails,
+                // and the session and its transaction go on.
+                kind if let Some(why) = message.refused => {
+                    self.in_rpc = false;
+                    if kind == tds::PT_BULK {
+                        self.bulk_target = None;
+                    }
+                    self.error_token(&TsqlError::new(701, why));
+                    self.statement_done(tds::DONE_ERROR, 0, 0);
+                    self.final_done();
+                }
                 tds::PT_SQL_BATCH => self.sql_batch(&message).await?,
                 tds::PT_RPC => self.rpc(&message).await?,
                 tds::PT_TM => self.transaction_manager(&message).await?,
@@ -1783,11 +1881,14 @@ impl Session {
         let mut error = None;
         let mut tag = String::new();
         loop {
-            let frame = b.next().await.map_err(|e| PgNotice {
-                code: "08006".into(),
-                message: e.to_string(),
-                ..Default::default()
-            })?;
+            let frame = match b.next().await {
+                Ok(f) => f,
+                // The session ended after its error, which says why.
+                Err(_) if error.is_some() => break,
+                Err(e) => {
+                    return Err(PgNotice { code: "08006".into(), message: e.to_string(), ..Default::default() });
+                }
+            };
             match frame.tag {
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                 b'C' => {
@@ -1871,11 +1972,14 @@ impl Session {
             } else {
                 next_frame(b, Some(&mut self.wire), &mut self.attention, None).await
             };
-            let frame = frame.map_err(|e| PgNotice {
-                code: "08006".into(),
-                message: e.to_string(),
-                ..Default::default()
-            })?;
+            let frame = match frame {
+                Ok(f) => f,
+                // The session ended after its error, which says why.
+                Err(_) if error.is_some() => break,
+                Err(e) => {
+                    return Err(PgNotice { code: "08006".into(), message: e.to_string(), ..Default::default() });
+                }
+            };
             match frame.tag {
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                 b'T' => fields = parse_row_description(frame.body).unwrap_or_default(),
@@ -1972,9 +2076,17 @@ impl Session {
         let retyped = params.iter().map(|p| p.2).ne(oids.iter().copied());
         let mut parsed = false;
         let target = self.bridge.as_ref().map_or((0, 0), |b| (b.pid, b.key));
+        // The session ended after its error: nothing runs in it again.
+        let mut ended = false;
         loop {
             let b = self.bridge.as_mut().unwrap();
-            let frame = next_frame(b, Some(&mut self.wire), &mut self.attention, None).await?;
+            let frame = match next_frame(b, Some(&mut self.wire), &mut self.attention, None).await {
+                Err(_) if error.is_some() => {
+                    ended = true;
+                    break;
+                }
+                read => read?,
+            };
             match frame.tag {
                 b'1' => parsed = true,
                 b'T' => {
@@ -2130,7 +2242,7 @@ impl Session {
                 _ => {}
             }
         }
-        if retyped && !parsed && error.is_some() && !self.attention {
+        if retyped && !parsed && error.is_some() && !self.attention && !ended {
             // The numbers' types refused at Parse: nothing ran, and the
             // statement runs with its values untyped, as before.
             let numbers = std::mem::take(&mut self.bound_numbers);
@@ -2146,11 +2258,14 @@ impl Session {
             // a plain read, no volatile call. Logged, as each such shape is
             // a describe gap to close.
             let rerun = is_plain_select(sql) && !calls_volatile(sql);
+            let shown = crate::core::redact::in_database(&self.bridge.as_ref().unwrap().database_name, || {
+                crate::core::redact::for_log(sql)
+            });
             if let Some(text) = rerun.then(|| inline_params(sql, params, &self.bound_numbers)).flatten() {
-                log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {}", crate::core::redact::for_log(&sql));
+                log::warn!("SQL Server session: a bound SELECT was described as rowless and runs again with its values inlined: {}", shown);
                 return Box::pin(self.exchange(&text, &[], capture, extra)).await;
             }
-            log::warn!("SQL Server session: a bound statement was described as rowless and returned rows: {}", crate::core::redact::for_log(&sql));
+            log::warn!("SQL Server session: a bound statement was described as rowless and returned rows: {}", shown);
             return Ok(Outcome::Failed(
                 PgNotice {
                     code: "0A000".into(),
@@ -2640,10 +2755,9 @@ impl Session {
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
         self.current_text.clear();
         self.current_text.push_str(text);
-        let mut tokens = match lex::lex(text) {
+        let mut tokens = match self.tokens_of(text) {
             Ok(t) => t,
             Err(e) => {
-                let e = TsqlError::syntax(e.0);
                 self.error_token(&e);
                 self.statement_done(tds::DONE_ERROR, 0, 0);
                 return Ok(Flow::Abort);
@@ -2673,7 +2787,7 @@ impl Session {
                 }
             });
         }
-        let stmts = match translate::parse_batch(&tokens) {
+        let stmts = match self.statements_of(&tokens) {
             Ok(s) => s,
             Err(e) => {
                 self.error_token(&e);
@@ -2981,7 +3095,7 @@ impl Session {
         if let Some(p) = params {
             p.used.lock().clear();
         }
-        let sql = translate::condition_query(tokens.to_vec(), &Scope { s: self, params })?;
+        let sql = self.translated(tokens.to_vec(), params, |t, env| translate::condition_query(t, env))?;
         let bound = bound_values(params);
         let (_, rows) = self
             .fetch(&sql, &bound)
@@ -3042,7 +3156,7 @@ impl Session {
         if let Some(p) = params {
             p.used.lock().clear();
         }
-        let sql = translate::value_query(tokens.to_vec(), &Scope { s: self, params })?;
+        let sql = self.translated(tokens.to_vec(), params, |t, env| translate::value_query(t, env))?;
         let bound = bound_values(params);
         let (oids, rows) = self
             .fetch(&sql, &bound)
@@ -3365,7 +3479,7 @@ impl Session {
                 self.current_text.clear();
                 self.current_text.push_str(text);
                 let translated =
-                    translate::translate(text, tokens.to_vec(), &Scope { s: self, params });
+                    self.translated(tokens.to_vec(), params, |t, env| translate::translate(text, t, env));
                 match &translated {
                     Ok(f) => log::debug!(
                         "T-SQL {:?} -> {:?}",
@@ -3508,7 +3622,7 @@ impl Session {
             p.used.lock().clear();
         }
         let Some((sql, names, accumulates)) =
-            translate::assignment_select(text, tokens, &Scope { s: self, params })?
+            self.translated(tokens.to_vec(), params, |t, env| translate::assignment_select(text, &t, env))?
         else {
             return Err(TsqlError::syntax("an assignment SELECT was expected"));
         };
@@ -3626,11 +3740,23 @@ impl Session {
                 "USE inside a transaction is not supported: COMMIT or ROLLBACK first.",
             ));
         }
-        if self.shared.catalog.get(db).is_none() {
+        // One the policy hides is answered as one that is not there, under the
+        // name the client gave: `master` is the operator's database, and
+        // another spelling of a customer's name would come back as it is.
+        let visible = {
+            let ctx = crate::core::policy_hooks::SessionContext {
+                role: &self.login.user,
+                database: &self.login.database,
+                protocol: "tds",
+                superuser: self.login.superuser,
+            };
+            crate::core::policy_hooks::tenancy().may_see_database(&ctx, db)
+        };
+        if !visible || self.shared.catalog.get(db).is_none() {
             return Err(TsqlError::new(
                 911,
                 format!(
-                    "Database '{db}' does not exist. Make sure that the name is entered correctly."
+                    "Database '{shown}' does not exist. Make sure that the name is entered correctly."
                 ),
             ));
         }
@@ -3754,8 +3880,8 @@ impl Session {
     async fn help_text(&mut self, object: &str) -> Result<Flow, TsqlError> {
         self.refresh_routines_for("sys.sql_modules").await;
         let query = format!("SELECT OBJECT_DEFINITION(OBJECT_ID(N'{}')) AS d", object.replace('\'', "''"));
-        let tokens = lex::lex(&query).map_err(|e| TsqlError::syntax(e.0))?;
-        let forward = translate::translate(&query, tokens, &Scope { s: self, params: None })?;
+        let tokens = self.tokens_of(&query)?;
+        let forward = self.translated(tokens, None, |t, env| translate::translate(&query, t, env))?;
         let sql = forward.statements.last().cloned().unwrap_or_default();
         let (_, rows) = self.read_guarded(&sql, false).await.map_err(|e| self.engine_error(&e))?;
         let Some(text) = rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()) else {
@@ -3838,10 +3964,10 @@ impl Session {
         let decls = parse_declarations(declarations)?;
         let values = vec![ParamValue::Null; decls.len()];
         let ctx = ParamCtx { decls, values, used: parking_lot::Mutex::new(Vec::new()) };
-        let tokens = lex::lex(sql).map_err(|e| TsqlError::syntax(e.0))?;
+        let tokens = self.tokens_of(sql)?;
         self.refresh_routines_for(sql).await;
-        let Some(tokens) = first_query(&translate::parse_batch(&tokens)?).map(<[Token]>::to_vec) else { return Ok(Vec::new()) };
-        let forward = translate::translate(sql, tokens, &Scope { s: self, params: Some(&ctx) })?;
+        let Some(tokens) = first_query(&self.statements_of(&tokens)?).map(<[Token]>::to_vec) else { return Ok(Vec::new()) };
+        let forward = self.translated(tokens, Some(&ctx), |t, env| translate::translate(sql, t, env))?;
         if forward.kind != Kind::Query {
             return Err(TsqlError::unsupported("describing a statement that writes"));
         }
@@ -3999,8 +4125,8 @@ impl Session {
     /// cursor (handle 0), as SQL Server does.
     async fn open_api_cursor(&mut self, sql: &str, decls: Vec<Decl>, values: Vec<ParamValue>) -> Result<(i64, i64), TsqlError> {
         let ctx = ParamCtx { decls, values, used: parking_lot::Mutex::new(Vec::new()) };
-        let tokens = lex::lex(sql).map_err(|e| TsqlError::syntax(e.0))?;
-        let stmts = translate::parse_batch(&tokens)?;
+        let tokens = self.tokens_of(sql)?;
+        let stmts = self.statements_of(&tokens)?;
         let query = match &stmts[..] {
             [Stmt::Simple(t)] if (kw(t, 0, "SELECT") || kw(t, 0, "WITH")) && find_top(t, 0, &["INTO"]).is_none() => Some(t.clone()),
             _ => None,
@@ -4011,7 +4137,7 @@ impl Session {
         };
         self.refresh_routines_for(sql).await;
         let query = self.bind_names(&query).unwrap_or(query);
-        let forward = translate::translate(sql, query, &Scope { s: self, params: Some(&ctx) })?;
+        let forward = self.translated(query, Some(&ctx), |t, env| translate::translate(sql, t, env))?;
         if forward.kind != Kind::Query || forward.statements.len() != 1 {
             return Err(TsqlError::unsupported("an API cursor over a statement that writes"));
         }
@@ -4299,7 +4425,10 @@ impl Session {
                     .or_else(|| named.iter().find(|(n, _)| n.as_deref() == Some("script")).map(|(_, v)| v))
                     .and_then(|v| v.text())
                     .unwrap_or_default();
-                let statements = translate::names_from_script(&script, &Scope { s: self, params: None })?;
+                let statements = {
+                    let me = &*self;
+                    me.reading(script.len(), || translate::names_from_script(&script, &Scope { s: me, params: None }))?
+                };
                 for sql in &statements {
                     self.silent_as(sql, true).await.map_err(|e| self.engine_error(&e))?;
                 }
@@ -4461,7 +4590,7 @@ impl Session {
         sql: &str,
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
-        let mut tokens = lex::lex(sql).map_err(|e| TsqlError::syntax(e.0))?;
+        let mut tokens = self.tokens_of(sql)?;
         if let Some(held) = self.held_back(sql, &mut tokens) {
             return held;
         }
@@ -4471,7 +4600,7 @@ impl Session {
             self.statement_done(0, 0, 0);
             return Ok(Flow::Next);
         }
-        let stmts = translate::parse_batch(&tokens)?;
+        let stmts = self.statements_of(&tokens)?;
         let owned = sql.to_string();
         self.scopes.push(LocalScope {
             owns_temps: true,
@@ -4748,9 +4877,9 @@ impl Session {
             values,
             used: parking_lot::Mutex::new(Vec::new()),
         };
-        let mut tokens = match lex::lex(sql) {
+        let mut tokens = match self.tokens_of(sql) {
             Ok(t) => t,
-            Err(e) => return Ok(Err(TsqlError::syntax(e.0))),
+            Err(e) => return Ok(Err(e)),
         };
         if let Some(held) = self.held_back(sql, &mut tokens) {
             return Ok(held.map(|_| ()));
@@ -4762,7 +4891,7 @@ impl Session {
             }
             return Ok(r);
         }
-        let stmts = match translate::parse_batch(&tokens) {
+        let stmts = match self.statements_of(&tokens) {
             Ok(s) => s,
             Err(e) => return Ok(Err(e)),
         };
@@ -4970,14 +5099,7 @@ impl Session {
 
     /// Translates T-SQL and runs it without answering the client.
     async fn run_quietly(&mut self, tokens: Vec<Token>) -> Result<(), TsqlError> {
-        let forward = translate::translate(
-            "",
-            tokens,
-            &Scope {
-                s: self,
-                params: None,
-            },
-        )?;
+        let forward = self.translated(tokens, None, |t, env| translate::translate("", t, env))?;
         for sql in forward.statements {
             self.silent_guarded(&sql)
                 .await
@@ -5182,7 +5304,7 @@ impl Session {
                 if let Some(p) = params {
                     p.used.lock().clear();
                 }
-                let forward = translate::translate("", select, &Scope { s: self, params })?;
+                let forward = self.translated(select, params, |t, env| translate::translate("", t, env))?;
                 let sql = forward
                     .statements
                     .last()
@@ -5635,7 +5757,7 @@ impl Session {
         def: ProcDef,
     ) -> Result<(), TsqlError> {
         // A body that does not parse is refused now, as SQL Server does.
-        translate::parse_batch(&tokens[def.body_start..])?;
+        self.statements_of(&tokens[def.body_start..])?;
         // Kept as CREATE PROCEDURE …, however it was made.
         let proc_at = match def.mode {
             routines::Mode::Create => 1,
@@ -5858,7 +5980,7 @@ impl Session {
                     owns_temps: true,
                     ..Default::default()
                 });
-                let r = match translate::parse_batch(&tokens[def.body_start..]) {
+                let r = match self.statements_of(&tokens[def.body_start..]) {
                     Ok(stmts) => {
                         let options = (self.rowcount_limit, self.noexec);
                         let r = self.run_list(&definition, &stmts, None).await;
@@ -5917,7 +6039,7 @@ impl Session {
         if let Some(p) = params {
             p.used.lock().clear();
         }
-        let forward = translate::translate("", tokens, &Scope { s: self, params })?;
+        let forward = self.translated(tokens, params, |t, env| translate::translate("", t, env))?;
         let bound = bound_values(params);
         let mut last = (Vec::new(), Vec::new(), 0);
         for sql in forward.statements {
@@ -6456,10 +6578,10 @@ impl Session {
                         tokens.drain(..k);
                     }
                     // Its syntax alone. An ON makes the whole batch wait.
-                    None => return Some(translate::parse_batch(tokens).map(|_| Flow::Next)),
+                    None => return Some(self.statements_of(tokens).map(|_| Flow::Next)),
                 }
             }
-            None if self.parseonly => return Some(translate::parse_batch(tokens).map(|_| Flow::Next)),
+            None if self.parseonly => return Some(self.statements_of(tokens).map(|_| Flow::Next)),
             None => {}
         }
         match plan::showplan(tokens) {
@@ -6472,7 +6594,7 @@ impl Session {
             None => {}
         }
         if self.plan != plan::PlanMode::Off {
-            let stmts = match translate::parse_batch(tokens) {
+            let stmts = match self.statements_of(tokens) {
                 Ok(s) => s,
                 Err(e) => return Some(Err(e)),
             };

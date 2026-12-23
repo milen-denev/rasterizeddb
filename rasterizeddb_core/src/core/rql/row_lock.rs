@@ -167,6 +167,7 @@ pub fn split_locking_clause(sql: &str) -> Result<(String, Option<RowLock>), Stri
 /// `FOR UPDATE` in one waited for a row the client's own block held, and a
 /// block that waits for itself waits for ever.
 pub(crate) fn without_subquery_locks(sql: &str) -> Option<String> {
+    crate::core::stack_limit::must();
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"for") {
         return None;
     }

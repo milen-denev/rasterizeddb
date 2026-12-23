@@ -185,7 +185,16 @@ pub struct Lexeme {
 
 /// Reduces a document to its lexemes.
 pub fn to_tsvector(configuration: &str, document: &str) -> String {
-    let lexemes = lexemes(configuration, document);
+    print_lexemes(&lexemes(configuration, document))
+}
+
+/// [`to_tsvector`] in a statement, which a cancel or its time ends.
+pub fn to_tsvector_asking(configuration: &str, document: &str) -> Result<String, String> {
+    crate::core::cancel::long_work(document.len())?;
+    Ok(print_lexemes(&lexemes_asking(config(configuration), document, crate::core::cancel::go_on)?))
+}
+
+fn print_lexemes(lexemes: &[Lexeme]) -> String {
     lexemes
         .iter()
         .map(|l| {
@@ -254,6 +263,13 @@ pub fn lexemes(configuration: &str, document: &str) -> Vec<Lexeme> {
 
 /// [`lexemes`], of a configuration already read.
 pub fn lexemes_in(config: Config, document: &str) -> Vec<Lexeme> {
+    let Ok(lexemes) = lexemes_asking(config, document, || Ok::<(), std::convert::Infallible>(()));
+    lexemes
+}
+
+/// [`lexemes_in`], ended by the error of `go_on`, which is asked every few
+/// thousand words.
+fn lexemes_asking<E>(config: Config, document: &str, go_on: impl Fn() -> Result<(), E>) -> Result<Vec<Lexeme>, E> {
     let mut lexemes: Vec<Lexeme> = Vec::new();
     // Where each lexeme sits in `lexemes`; finding it was a linear search per
     // word, quadratic in a document's vocabulary.
@@ -262,6 +278,9 @@ pub fn lexemes_in(config: Config, document: &str) -> Vec<Lexeme> {
 
     for word in words(config, document) {
         position += 1;
+        if position.is_multiple_of(4096) {
+            go_on()?;
+        }
         // `simple` has no stop words: `to_tsvector('simple', 'the fox')`
         // keeps `the`.
         let Some(text) = config.lexeme(&word) else { continue };
@@ -279,7 +298,7 @@ pub fn lexemes_in(config: Config, document: &str) -> Vec<Lexeme> {
 
     // PostgreSQL prints a tsvector with its lexemes in sorted order.
     lexemes.sort_by(|a, b| a.text.cmp(&b.text));
-    lexemes
+    Ok(lexemes)
 }
 
 /// What an inverted index can use of a query: the lexemes a matching
@@ -304,6 +323,7 @@ pub enum IndexTerms {
 /// is [`IndexTerms::Opaque`]: the index declines it and the scan answers.
 pub fn index_terms(query: &str) -> IndexTerms {
     fn of(node: &Node) -> IndexTerms {
+        crate::core::stack_limit::must();
         match node {
             Node::Term(t) => IndexTerms::Lexeme(t.clone()),
             Node::Prefix(_) | Node::Not(_) => IndexTerms::Opaque,
@@ -359,6 +379,7 @@ fn normalised_words(configuration: &str, text: &str) -> Vec<Option<String>> {
 /// `plainto_tsquery`: every word, `AND`ed, with no operator syntax.
 pub fn plainto_tsquery(configuration: &str, text: &str) -> String {
     let terms: Vec<Node> = normalised_words(configuration, text).into_iter().flatten().map(Node::Term).collect();
+    crate::core::stack_limit::must_spare(terms.len());
     terms.into_iter().reduce(|a, b| Node::And(Box::new(a), Box::new(b))).map(|n| render(&n)).unwrap_or_default()
 }
 
@@ -381,7 +402,8 @@ fn phrase_of(words: Vec<Option<String>>) -> Option<Node> {
 fn phrase_of_nodes(words: impl IntoIterator<Item = Option<Node>>) -> Option<Node> {
     let mut out: Option<Node> = None;
     let mut gap = 0u16;
-    for word in words {
+    for (n, word) in words.into_iter().enumerate() {
+        crate::core::stack_limit::must_spare(n);
         match word {
             None => gap = gap.saturating_add(1),
             Some(node) => {
@@ -443,6 +465,7 @@ pub fn websearch_to_tsquery(configuration: &str, text: &str) -> String {
     let mut alternatives: Vec<Node> = Vec::new();
     let mut current: Option<Node> = None;
     let mut pending_or = false;
+    crate::core::stack_limit::must_spare(pieces.len());
     for piece in pieces {
         match piece {
             Piece::Or => pending_or = current.is_some(),
@@ -508,6 +531,7 @@ pub fn ts_rank(weights: [f32; 4], vector: &str, query: &str, method: i32) -> f32
     // The query's operands, sorted bytewise and each once (`SortAndUniqItems`).
     let mut items: Vec<(String, bool)> = Vec::new();
     fn collect(node: &Node, out: &mut Vec<(String, bool)>) {
+        crate::core::stack_limit::must();
         match node {
             Node::Term(t) => out.push((t.clone(), false)),
             Node::Prefix(t) => out.push((t.clone(), true)),
@@ -545,6 +569,9 @@ pub fn ts_rank(weights: [f32; 4], vector: &str, query: &str, method: i32) -> f32
         let mut res: f32 = -1.0;
         let mut pos: Vec<Option<&Vec<(i32, u8)>>> = vec![None; items.len()];
         for i in 0..items.len() {
+            if i % 16 == 15 {
+                crate::core::cancel::must_go_on();
+            }
             for entry in found(&items[i]) {
                 pos[i] = Some(entry);
                 for k in 0..i {
@@ -565,7 +592,10 @@ pub fn ts_rank(weights: [f32; 4], vector: &str, query: &str, method: i32) -> f32
     } else {
         // `calc_rank_or`.
         let mut res: f32 = 0.0;
-        for item in &items {
+        for (i, item) in items.iter().enumerate() {
+            if i % 16 == 15 {
+                crate::core::cancel::must_go_on();
+            }
             for entry in found(item) {
                 let (mut resj, mut wjm, mut jm): (f32, f32, i32) = (0.0, -1.0, 0);
                 for (j, &(_, w)) in entry.iter().enumerate() {
@@ -632,6 +662,7 @@ enum CNode {
 impl CompiledQuery {
     fn compile(node: &Node) -> CompiledQuery {
         fn walk(node: &Node, terms: &mut Vec<(String, bool)>) -> CNode {
+            crate::core::stack_limit::must();
             let mut term = |t: &String, prefix: bool| match terms.iter().position(|(x, p)| x == t && *p == prefix) {
                 Some(at) => CNode::Term(at),
                 None => {
@@ -683,6 +714,7 @@ impl CompiledQuery {
     }
 
     fn evaluate(&self, node: &CNode, found: &[smallvec::SmallVec<[u32; 4]>]) -> bool {
+        crate::core::stack_limit::must();
         match node {
             CNode::Term(at) => !found[*at].is_empty(),
             CNode::Not(inner) => !self.evaluate(inner, found),
@@ -698,6 +730,7 @@ impl CompiledQuery {
     }
 
     fn both_present(&self, node: &CNode, found: &[smallvec::SmallVec<[u32; 4]>]) -> bool {
+        crate::core::stack_limit::must();
         match node {
             CNode::Followed(a, b, _) => self.evaluate(a, found) && self.evaluate(b, found),
             other => self.evaluate(other, found),
@@ -707,6 +740,7 @@ impl CompiledQuery {
     /// The (first, last) positions where `node` occurs, for a phrase: `None`
     /// for a node this does not place (`&`, `!`).
     fn spans(&self, node: &CNode, found: &[smallvec::SmallVec<[u32; 4]>]) -> Option<Vec<(u32, u32)>> {
+        crate::core::stack_limit::must();
         Some(match node {
             CNode::Term(at) => found[*at].iter().filter(|&&p| p > 0).map(|&p| (p, p)).collect(),
             CNode::Or(a, b) => {
@@ -798,6 +832,7 @@ fn evaluate(node: &Node, present: &[String]) -> bool {
 /// phrase operators, `&`, `|`), and a phrase on a phrase's right, which
 /// does not regroup.
 fn render(node: &Node) -> String {
+    crate::core::stack_limit::must();
     fn priority(node: &Node) -> u8 {
         match node {
             Node::Term(_) | Node::Prefix(_) => 5,
@@ -902,6 +937,7 @@ struct Simplified {
 const STOP: &str = "\u{0}stop";
 
 fn simplify(node: Node) -> Simplified {
+    crate::core::stack_limit::must();
     let some = |node: Node| Simplified { node: Some(node), lead: 0, trail: 0 };
     let none = |span: u16| Simplified { node: None, lead: span, trail: span };
     match node {
@@ -1016,6 +1052,7 @@ impl Parser<'_> {
     }
 
     fn parse_or(&mut self) -> Result<Node, String> {
+        crate::core::stack_limit::check()?;
         let mut left = self.parse_and()?;
         while self.peek() == Some("|") {
             self.at += 1;
@@ -1047,6 +1084,7 @@ impl Parser<'_> {
     }
 
     fn parse_not(&mut self) -> Result<Node, String> {
+        crate::core::stack_limit::check()?;
         if self.peek() == Some("!") {
             self.at += 1;
             return Ok(Node::Not(Box::new(self.parse_not()?)));
@@ -1055,6 +1093,8 @@ impl Parser<'_> {
     }
 
     fn parse_atom(&mut self) -> Result<Node, String> {
+        // `a & b & …` is a tree as deep as it has terms.
+        crate::core::stack_limit::spare(self.at)?;
         match self.peek() {
             Some("(") => {
                 self.at += 1;
@@ -1454,6 +1494,20 @@ mod tests {
     #[test]
     fn a_repeated_word_collects_its_positions() {
         assert_eq!(to_tsvector("english", "cat dog cat"), "'cat':1,3 'dog':2");
+    }
+
+    /// A long document's lexemes end with their statement, and are the
+    /// same when nobody stops it.
+    #[tokio::test]
+    async fn a_long_document_is_left_when_its_statement_is_cancelled() {
+        use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel};
+        let document = "urgent delivery please ".repeat(5000);
+        let vector = to_tsvector_asking("english", &document).unwrap();
+        assert_eq!(vector, to_tsvector("english", &document));
+        let signal = std::sync::Arc::new(StatementCancel::new(None));
+        signal.flag(CancelReason::UserRequest);
+        let ended = STATEMENT_CANCEL.scope(signal, async { to_tsvector_asking("english", &document) }).await;
+        assert!(ended.unwrap_err().contains("cancel"));
     }
 
     #[test]

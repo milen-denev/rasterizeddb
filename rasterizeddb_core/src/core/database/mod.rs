@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod identity;
 pub mod generation;
 pub mod incompat;
 pub mod index_checkpoint;
@@ -604,7 +605,17 @@ fn table_name_refusal(name: &str) -> Option<String> {
             block_ddl::COPY_PREFIX
         ));
     }
+    // The files a table is recorded in hold a name per line, and so does the
+    // log. A statement's own relations are in none of them, and carry the name
+    // a query gave them.
+    if crate::core::policy_hooks::installed() && !is_statement_scoped(name) && holds_control(name) {
+        return Some(format!("table name {name:?} cannot hold a control character"));
+    }
     table_stem_refusal(name)
+}
+
+fn holds_control(name: &str) -> bool {
+    name.chars().any(char::is_control)
 }
 
 /// The part of [`table_name_refusal`] that is about finding the files again:
@@ -1446,8 +1457,19 @@ fn pool_spec_of(_pool: &StoragePool, _table_name: &str) -> Option<String> {
 }
 
 /// Carries a placement across a rename, which does not move a table.
-#[cfg(feature = "storage_pools")]
+///
+/// A new name that cannot be recorded keeps no placement: its files go to the
+/// database's own directory and are looked for there. A caller whose table
+/// has to be found after a restart asks [`try_pool_rename`].
 fn pool_rename(pool: &StoragePool, old_name: &str, new_name: &str) {
+    if let Err(e) = try_pool_rename(pool, old_name, new_name) {
+        warn!("the placement of {old_name:?} was not carried to {new_name:?}: {e}");
+    }
+}
+
+/// [`pool_rename`], saying when the placement could not be recorded.
+#[cfg(feature = "storage_pools")]
+fn try_pool_rename(pool: &StoragePool, old_name: &str, new_name: &str) -> Result<(), String> {
     // Recorded before the copy rather than after it, so that a crash midway
     // leaves the new name pointing at the directory its half-written files are
     // actually in. The other order strands them somewhere nothing looks.
@@ -1455,12 +1477,45 @@ fn pool_rename(pool: &StoragePool, old_name: &str, new_name: &str) {
     // and losing its placement here would have the renamed table resolve to the
     // database directory and open empty.
     if let Some(spec) = pool.spec_of(old_name) {
-        let _ = pool.pin_backend(new_name, &crate::core::storage::TableBackend::parse(&spec));
+        pool.pin_backend(new_name, &crate::core::storage::TableBackend::parse(&spec))?;
     }
+    Ok(())
 }
 
 #[cfg(not(feature = "storage_pools"))]
-fn pool_rename(_pool: &StoragePool, _old_name: &str, _new_name: &str) {}
+fn try_pool_rename(_pool: &StoragePool, _old_name: &str, _new_name: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod table_name_line_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_a_control_character_is_known() {
+        for bad in ["a\nb", "a\rb", "tab\there", "nul\0", "escape\u{1b}", "\u{85}"] {
+            assert!(holds_control(bad), "{bad:?}");
+        }
+        for good in ["orders", "Mixed Case", "caf\u{e9}", "a\"b", "a-b"] {
+            assert!(!holds_control(good), "{good:?}");
+        }
+    }
+
+    /// A placement that cannot be written under the new name is an error to
+    /// the rename: kept silent, the table opened empty after a restart.
+    #[cfg(feature = "storage_pools")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_placement_that_cannot_be_recorded_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new_named(&dir.path().to_string_lossy(), false, "placementtests").await;
+        db.storage.pin_backend("held", &crate::core::storage::TableBackend::Memory).expect("pin");
+        assert!(try_pool_rename(&db.storage, "held", "held\nelsewhere").is_err());
+        assert_eq!(db.storage.spec_of("held\nelsewhere"), None);
+        assert_eq!(try_pool_rename(&db.storage, "held", "moved"), Ok(()));
+        assert_eq!(db.storage.spec_of("moved"), db.storage.spec_of("held"));
+        assert_eq!(try_pool_rename(&db.storage, "not_placed", "other\nname"), Ok(()), "nothing to record");
+    }
+}
 
 /// Every directory this database writes into, root first.
 #[cfg(feature = "storage_pools")]
@@ -3548,6 +3603,7 @@ impl Database {
         // check below, which a concurrent rename's failure could otherwise
         // change between it and this rename's intent.
         let _serial = self.rename_serial.lock().await;
+        let _unbroken = crate::core::cancel::unbroken();
         // A rename whose old files are kept still has its intent on disk, and
         // the next open finishes it from there; a new intent would replace it.
         if let Some(held) = self.held_names.lock().first() {
@@ -3572,7 +3628,13 @@ impl Database {
         // copy, so every path below — the copy's destination, the cleanup of a
         // failed one, and the recovery sweep after a crash — resolves the new
         // name to the directory its files are actually in.
-        pool_rename(&self.storage, old_name, new_name);
+        // One that cannot be recorded ends the rename here, before a file is
+        // copied: the table would be looked for in the wrong directory after a
+        // restart, and open empty.
+        if let Err(e) = try_pool_rename(&self.storage, old_name, new_name) {
+            self.abandon_copy(old_name, new_name).await;
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
+        }
         discard_orphan_definition(&self.storage, &self.seeds, new_name);
 
         // The instance is retired first so its maintenance stops before the
@@ -4444,6 +4506,9 @@ impl Database {
             }
         }
 
+        // Where the server keeps its files is not a customer's to know.
+        let paths_shown =
+            crate::core::policy_hooks::session_may_use(&self.name, crate::core::policy_hooks::ProcessSurface::StoragePaths);
         let mut directories = pool_table_paths(&self.storage);
         if let Some(root) = self.db_io_pointers.get_location() {
             directories.push(root);
@@ -4457,6 +4522,7 @@ impl Database {
             for file in table_file_names(name) {
                 for candidate in [file.clone(), format!("{}.tmp", file)] {
                     let path = directory.join(&candidate);
+                    let shown = if paths_shown { path.display().to_string() } else { candidate.clone() };
                     // `symlink_metadata`: a dangling link is still a name taken.
                     //
                     // A drop's unlinks reach the disk only with a later
@@ -4476,7 +4542,7 @@ impl Database {
                                  belongs to no table (left by a dropped or failed one?); move \
                                  it aside if it is not needed",
                                 name,
-                                path.display()
+                                shown
                             ));
                         }
                         // Not "absent": a name the filesystem cannot even look up
@@ -4485,7 +4551,7 @@ impl Database {
                             return Some(format!(
                                 "table \"{}\" cannot be checked for leftover files at {}: {}",
                                 name,
-                                path.display(),
+                                shown,
                                 e
                             ));
                         }
@@ -7100,6 +7166,12 @@ fn error_response(message: &str) -> Vec<u8> {
     result
 }
 
+impl crate::core::stack_limit::Unwinds for Vec<u8> {
+    fn unwound(message: String) -> Self {
+        error_response(&message)
+    }
+}
+
 /// Serves the native protocol on `server` for `database`, as the listeners
 /// [`Database::start_db_with_auth_on`] binds do: each connection with a
 /// session of its own, so a `rastcp/1` connection can hold a transaction
@@ -7185,9 +7257,10 @@ pub(crate) struct NativeConnection {
     /// Its admission, decided at its first statement in its database and
     /// held for the connection's life: the role's place under its
     /// CONNECTION LIMIT and VALID UNTIL (R2), and the tenancy policy's
-    /// admit (T7), as a pgwire login is admitted. A refusal is kept and
-    /// answers every request.
-    admission: tokio::sync::OnceCell<Result<crate::auth::RoleSlot, String>>,
+    /// admit (T7) with one of the database's connections, as a pgwire login
+    /// is admitted. A refusal is kept and answers every request, except of a
+    /// full database.
+    admission: tokio::sync::OnceCell<Result<(crate::auth::RoleSlot, crate::core::tenant_limits::Place), String>>,
     /// Its row in `pg_stat_activity`, registered with its session, as a
     /// pgwire session's is; dropped (and the row gone) with the connection.
     activity: std::sync::OnceLock<crate::core::cancel::CancelRegistration>,
@@ -7377,7 +7450,7 @@ impl NativeConnection {
     pub(crate) fn stop_running(&self) -> bool {
         self.activity
             .get()
-            .is_some_and(|a| a.session.flag_current(crate::core::cancel::CancelReason::ClientWentAway))
+            .is_some_and(|a| crate::core::cancel::stop_connection(&a.session, crate::core::cancel::CancelReason::ClientWentAway))
     }
 
     /// Whether the connection's session holds an open transaction block.
@@ -7664,6 +7737,35 @@ fn native_session_in(
     }
 }
 
+/// Whether the role a native connection runs as may open one in `database`:
+/// its place under its CONNECTION LIMIT, or why not.
+async fn admit_native(
+    context: &NativeContext,
+    database: &Arc<Database>,
+    principal: &rastcp::session::Principal,
+) -> Result<crate::auth::RoleSlot, String> {
+    // Only a password proves a credential here; a listener without
+    // authentication is held to the limit but not to VALID UNTIL.
+    let slot = crate::auth::admit_role_login(
+        database,
+        &principal.user,
+        principal.superuser,
+        context.authentication_required,
+    )
+    .await
+    .map_err(|(_, message)| message)?;
+    let ctx = crate::core::policy_hooks::SessionContext {
+        role: &principal.user,
+        database: &database.name,
+        protocol: "native",
+        superuser: principal.superuser,
+    };
+    crate::core::policy_hooks::tenancy()
+        .admit(&ctx)
+        .map_err(|e| e.trim_start_matches("28000: ").to_string())?;
+    Ok(slot)
+}
+
 /// One request on a connection: a database selection, or a request run in
 /// the connection's session, in the connection's database.
 async fn serve_native_request(
@@ -7710,32 +7812,22 @@ async fn serve_native_request(
     };
     let admitted = connection
         .admission
-        .get_or_init(|| async {
+        .get_or_try_init(|| async {
             let database = session.database();
-            // Only a password proves a credential here; a listener without
-            // authentication is held to the limit but not to VALID UNTIL.
-            let slot = crate::auth::admit_role_login(
-                database,
-                &principal.user,
-                principal.superuser,
-                context.authentication_required,
-            )
-            .await
-            .map_err(|(_, message)| message)?;
-            let ctx = crate::core::policy_hooks::SessionContext {
-                role: &principal.user,
-                database: &database.name,
-                protocol: "native",
-                superuser: principal.superuser,
-            };
-            crate::core::policy_hooks::tenancy()
-                .admit(&ctx)
-                .map_err(|e| e.trim_start_matches("28000: ").to_string())?;
-            Ok(slot)
+            // One of the database's connections (T7), as a pgwire login takes
+            // one. A full database is not kept as the connection's answer:
+            // drivers go on using one that answered an error, and it is let
+            // in once there is room.
+            let place = crate::core::tenant_limits::place_soon(database, principal.superuser)
+                .await
+                .map_err(|refused| format!("{} (SQLSTATE {})", refused.message, refused.code))?;
+            Ok::<_, String>(admit_native(&context, database, &principal).await.map(|slot| (slot, place)))
         })
         .await;
-    if let Err(message) = admitted {
-        return error_response(message);
+    match admitted {
+        Ok(Ok(_)) => {}
+        Ok(Err(message)) => return error_response(message),
+        Err(message) => return error_response(&message),
     }
     // Everything below reads the database from the context.
     let context = if Arc::ptr_eq(session.database(), &context.database) {
@@ -7883,7 +7975,7 @@ async fn process_native_request_for(
             Ok(parts) => parts,
             Err(e) => return error_response(&format!("{e} (SQLSTATE 22023)")),
         };
-        let Some(registration) = crate::core::cancel::register_token(&principal.user, token) else {
+        let Some(registration) = crate::core::cancel::register_token(context.database.id, &principal.user, token) else {
             return error_response(
                 "another statement of this user is still running under the same cancel token: \
                  choose a fresh token for each statement (SQLSTATE 08P01)",
@@ -8002,7 +8094,7 @@ async fn process_native_request_plain(
     // CANCEL of one. Ahead of the one-statement rule below, because a simple
     // query may hold several.
     if request_vec.first() == Some(&crate::pgwire::NATIVE_MARK) {
-        return Box::pin(crate::pgwire::native_answer_marked(session, &principal.user, &request_vec)).await;
+        return Box::pin(crate::pgwire::native_answer_marked(session, context.database.id, &principal.user, &request_vec)).await;
     }
 
     // Valid UTF-8 (every request a client sends) is borrowed after the fast
@@ -8037,6 +8129,11 @@ async fn process_native_request_plain(
     }
 
     if ready.is_none() {
+    if let Some((_, message)) = crate::core::stack_limit::refuse_nesting(query.as_bytes())
+        .or_else(|| crate::core::rql::privileges::hand_written_search(&query))
+    {
+        return error_response(&message);
+    }
     // What no data statement can be (`pgwire::native_begins_with_data_verb`):
     // a role statement. Asked once, for the checks below.
     let data_verb = crate::pgwire::native_begins_with_data_verb(&query);
@@ -8111,7 +8208,7 @@ async fn process_native_request_plain(
     info!(
         "Received query from {}: {}",
         principal,
-        crate::core::redact::statement(&query)
+        crate::core::redact::in_database(&context.database.name, || crate::core::redact::statement(&query))
     );
 
     // The operator's deny-list and the features off for this database, as
@@ -8164,7 +8261,15 @@ async fn process_native_request_plain(
             protocol: "native",
             superuser: principal.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::check_show(&ctx, &query) {
+        // As the parser will read it: a comment ahead of the SHOW, or the
+        // `;` that ends it, hid its words from the check.
+        let shown = if data_verb {
+            std::borrow::Cow::Borrowed(&*query)
+        } else {
+            std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(&query))
+        };
+        let shown = shown.trim_matches(|c: char| c == ';' || c.is_whitespace());
+        if let Err(e) = crate::core::policy_hooks::check_show(&ctx, shown) {
             return error_response(&e);
         }
     }
@@ -8448,7 +8553,13 @@ async fn run_native_query_in(
                 session.sequence_scope(),
                 crate::core::cancel::STATEMENT_CANCEL.scope(
                     signal.clone(),
-                    Box::pin(run_native_query_learning(query, database.clone(), session, template, ready)),
+                    crate::core::stack_limit::answered(Box::pin(run_native_query_learning(
+                        query,
+                        database.clone(),
+                        session,
+                        template,
+                        ready,
+                    ))),
                 ),
             )
             .await;
@@ -8459,7 +8570,7 @@ async fn run_native_query_in(
                 response
             }
         }
-        None => run_native_query(query, database.clone()).await,
+        None => crate::core::stack_limit::answered(run_native_query(query, database.clone())).await,
     };
     crate::core::rql::sequence_catalog::flush(&database).await;
     response

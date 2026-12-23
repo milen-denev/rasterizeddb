@@ -461,6 +461,7 @@ impl Reader<'_> {
     }
 
     fn select(&self, start: usize, end: usize, outer: &[&Scope]) -> Result<(), Stop> {
+        crate::core::stack_limit::must();
         let toks = self.toks;
         // A set operation: each branch on its own; the trailing ORDER BY
         // names the result's columns, which this does not read.
@@ -818,6 +819,7 @@ impl Reader<'_> {
     /// Every name read in `start..end`, in order; a subquery in the scope
     /// of `scopes`.
     fn expression(&self, start: usize, end: usize, scopes: &[&Scope], alias_ok: bool) -> Result<(), Stop> {
+        crate::core::stack_limit::must();
         let toks = self.toks;
         let mut i = start;
         while i < end {

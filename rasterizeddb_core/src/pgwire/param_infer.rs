@@ -242,6 +242,7 @@ pub(super) fn literal_types(database: &Database, sql: &str, count: usize) -> Box
     let mut certain: Vec<Option<Certain>> = vec![None; count];
     for (i, t) in toks.iter().enumerate() {
         let Tok::Param(n) = t else { continue };
+        crate::core::cancel::text_read(toks.len());
         // `$1 IS NULL` takes any type: `r = $1 OR $1 IS NULL`.
         if is_null_test(&toks, i) {
             continue;

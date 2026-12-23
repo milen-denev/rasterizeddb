@@ -2652,6 +2652,9 @@ fn main() -> std::io::Result<()> {
         // for a few seconds (`idle_trim`); `RDB_IDLE_TRIM=0` turns it off.
         rasterizeddb_core::idle_trim::server_runtime();
         rasterizeddb_core::idle_trim::spawn();
+        // With a tenancy policy, a statement that computes holds up no
+        // other connection; `RDB_RUNTIME_PULSE` (0 or 1) decides it.
+        rasterizeddb_core::core::pulse::start();
 
         {
             let cpu = rasterizeddb_core::simds::cpu::features();
@@ -3124,11 +3127,13 @@ fn main() -> std::io::Result<()> {
         // switched on or not: see `Database::open_replication_storage`. Before
         // the configuration below, which does not change what they hold.
         rasterizeddb_core::core::database::catalog::register_served(catalog.clone());
+        // Databases held to a number of bytes by a tenancy policy.
         match args.tenant_quotas.to_ascii_lowercase().as_str() {
             "on" | "true" | "1" => {
                 if rasterizeddb_core::core::policy_hooks::installed() {
                     tokio::spawn(rasterizeddb_core::core::tenant_quota::run(catalog.clone()));
                 }
+                rasterizeddb_core::core::tenant_limits::start(catalog.clone());
             }
             "off" | "false" | "0" => rasterizeddb_core::core::tenant_quota::set_enabled(false),
             other => {

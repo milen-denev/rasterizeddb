@@ -97,6 +97,11 @@ pub fn sample() {
 
 /// The refusal's text, led by `53100`; counts the refusal.
 pub fn refusal() -> String {
+    if !disk_is_low()
+        && let Some(why) = crate::core::tenant_limits::refused_here()
+    {
+        return why;
+    }
     REFUSALS.fetch_add(1, Ordering::Relaxed);
     let path = PATHS
         .get()
@@ -112,9 +117,17 @@ pub fn refusal() -> String {
     )
 }
 
-/// Whether writes are being refused now. One atomic load.
+/// Whether the running session's writes are being refused now: the disk is
+/// below the floor, or the session's database is past its own limit
+/// (`core::tenant_limits`). An atomic load each.
 #[inline]
 pub fn is_low() -> bool {
+    disk_is_low() || (crate::core::tenant_limits::any_over() && crate::core::tenant_limits::refused_here().is_some())
+}
+
+/// Whether the disk is below the floor, for this whole node.
+#[inline]
+pub fn disk_is_low() -> bool {
     LOW.load(Ordering::Relaxed)
 }
 

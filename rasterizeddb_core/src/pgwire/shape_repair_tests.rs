@@ -924,3 +924,108 @@ async fn the_prepared_hot_path_takes_one_id_and_registers_nothing() {
     a.close().await;
     close(db, dir.path());
 }
+
+// ---------------------------------------------------------------------------
+// A description that is asked to stop.
+// ---------------------------------------------------------------------------
+
+/// A description its session's time runs out for is an error, each time it is
+/// asked for, however the long text is reached: never NoData, which rows
+/// would follow, and never "the columns changed".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_description_that_is_stopped_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "desc_stop").await;
+    let mut b = Client::connect(&db);
+    b.ok("CREATE TABLE ds (id INT, a TEXT)").await;
+    b.ok("INSERT INTO ds (id, a) VALUES (1, 'x')").await;
+    // Passes enough over it that a millisecond has gone in any build.
+    let list = (0..1500).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
+    let long = format!("SELECT * FROM ds WHERE id IN ({list})");
+    let counted = format!("SELECT id, (SELECT count(*) FROM ds) AS n FROM ds WHERE id IN ({list}) AND id >= $1");
+    let derived = format!("SELECT q.id FROM (SELECT id FROM ds WHERE id IN ({list})) q WHERE q.id >= $1");
+    b.ok(&format!("CREATE VIEW ds_v AS {long}")).await;
+    let texts = ["EXECUTE p", "SELECT * FROM ds_v", long.as_str(), counted.as_str(), derived.as_str()];
+
+    let mut a = Client::connect_default(&db);
+    a.ok(&format!("PREPARE p AS {long}")).await;
+    for text in texts {
+        let told = a.prepare("s", text).await;
+        assert!(description(&told).is_some(), "{}: {told:?}", &text[..9]);
+    }
+    a.prepare("told", &long).await;
+    a.close().await;
+
+    let mut a = Client::connect_default(&db);
+    a.ok(&format!("PREPARE p AS {long}")).await;
+    a.prepare("told", &long).await;
+    a.ok("SET statement_timeout = 1").await;
+    for text in texts {
+        for described in [a.prepare("s", text).await, a.describe("s").await] {
+            assert_eq!(error(&described).map(|(code, _)| code).as_deref(), Some("57014"), "{}: {described:?}", &text[..9]);
+            assert!(!described.iter().any(|m| matches!(m, Msg::N | Msg::T(_))), "{}: {described:?}", &text[..9]);
+        }
+    }
+    // Bind describes afresh once the columns may have changed.
+    b.ok("ALTER TABLE ds ADD COLUMN c INT").await;
+    let bound = a.run("told", &[]).await;
+    assert_eq!(error(&bound).map(|(code, _)| code).as_deref(), Some("57014"), "{bound:?}");
+
+    a.close().await;
+    b.close().await;
+    close(db, dir.path());
+}
+
+/// The signal a description runs under has the session's own memory budget,
+/// holds nothing an earlier statement was given, and bounds no lock wait; one
+/// is made only where something is left to work out.
+#[tokio::test]
+async fn a_descriptions_signal_is_the_sessions() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut st = default_state(&db);
+    (st.statement_memory, st.text_room, st.lock_timeout_ms) = (Some(12_345), 999, Some(50));
+    let signal = text_signal(&st).expect("no statement runs");
+    assert_eq!((signal.memory_budget(), signal.holding()), (12_345, 0));
+    assert!(matches!(signal.lock_timeout(), crate::core::mvcc::table_locks::LockTimeout::Unbounded));
+    // Inside a statement its own signal holds.
+    crate::core::cancel::STATEMENT_CANCEL.sync_scope(signal, || assert!(text_signal(&st).is_none()));
+
+    let mut out: Vec<u8> = Vec::new();
+    for (sql, first, again) in [
+        ("SELECT 1 AS one", true, false),
+        ("INSERT INTO t (id) VALUES ($1)", false, false),
+    ] {
+        let mut parse = Vec::new();
+        cstr(&mut parse, "");
+        cstr(&mut parse, sql);
+        parse.extend_from_slice(&0i16.to_be_bytes());
+        handle_parse(&db, &mut st, &mut out, &parse).await.unwrap();
+        assert_eq!(describe_signal(&db, &st, b"S\0").is_some(), first, "{sql}");
+        handle_describe(&db, &mut st, &mut out, b"S\0").await.unwrap();
+        assert_eq!(describe_signal(&db, &st, b"S\0").is_some(), again, "{sql}");
+        st.statements.clear();
+    }
+}
+
+/// What Parse, Bind and the simple query's split read of a long text ends
+/// with the statement's time, as an error the session goes on after.
+#[tokio::test]
+async fn reading_a_long_text_before_it_runs_ends_with_its_time() {
+    use crate::core::cancel::{StatementCancel, text_read};
+    let db = crate::replication::test_support::in_memory_database().await;
+    let st = default_state(&db);
+    assert!(long_text_signal(&st, LONG_TEXT - 1).is_none());
+    assert!(long_text_signal(&st, LONG_TEXT).is_some());
+    let much = || (0..600).for_each(|_| text_read(1 << 20));
+    let ended = reading(Some(StdArc::new(StatementCancel::new(Some(std::time::Instant::now())))), much);
+    assert_eq!(ended.map_err(|e| sqlstate_for(&e)), Err("57014"));
+    assert_eq!(reading(long_text_signal(&st, LONG_TEXT), much), Ok(()));
+    assert_eq!(reading(None, || 7), Ok(7));
+    // A cancel that comes while a text is read is heard, however short the
+    // reading; its time alone does not refuse one that was read whole.
+    let cancelled = || crate::core::cancel::current().unwrap().flag(crate::core::cancel::CancelReason::UserRequest);
+    let ended = reading(long_text_signal(&st, LONG_TEXT), cancelled);
+    assert_eq!(ended.map_err(|e| sqlstate_for(&e)), Err("57014"));
+    let late = StdArc::new(StatementCancel::new(Some(std::time::Instant::now())));
+    assert_eq!(reading(Some(late), || 7), Ok(7));
+}

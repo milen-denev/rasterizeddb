@@ -122,9 +122,15 @@ const ONE_COLUMN: &[&str] = &[
     "generate_subscripts",
 ];
 
+/// The most columns a query is taken to answer: `SELECT x.*, x.*` over one
+/// like it doubles them at each level, and a short text asked for more than
+/// there is memory. The columns of a query with more are not known.
+pub(super) const MOST_COLUMNS: usize = 1 << 16;
+
 impl<'a> Text<'a> {
     /// The tokens of `sql`; `None` when its parentheses do not pair up.
     pub(super) fn new(sql: &'a str) -> Option<Self> {
+        crate::core::cancel::text_read(sql.len());
         let b = sql.as_bytes();
         let mut t: Vec<Token> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
@@ -286,6 +292,8 @@ impl<'a> Text<'a> {
     /// The `WITH` queries of the query in `lo..hi`, and where its main
     /// statement starts. `None` where there is no query.
     fn main(&self, lo: usize, hi: usize) -> Option<(Vec<With>, usize)> {
+        // Asked again for each row and each name in the text.
+        crate::core::cancel::text_read(hi.saturating_sub(lo));
         let mut i = lo;
         if !self.opens_query(i) {
             // `CREATE TABLE … AS SELECT`, `EXPLAIN SELECT`.
@@ -418,7 +426,7 @@ impl<'a> Reader<'a> {
         let mut out: Vec<Column> = Vec::new();
         let mut unnamed = 0;
         for (l, h) in self.split(from, to) {
-            if l >= h {
+            if l >= h || out.len() > MOST_COLUMNS {
                 return None;
             }
             if self.kind(h - 1) == Some(Kind::Star) && (h - l == 1 || self.kind(h - 2) == Some(Kind::Dot)) {
@@ -429,6 +437,9 @@ impl<'a> Reader<'a> {
                     }
                     for r in &relations {
                         out.extend(starred(r)?);
+                        if out.len() > MOST_COLUMNS {
+                            return None;
+                        }
                     }
                 } else {
                     if self.kind(h.checked_sub(3)?) == Some(Kind::Close) {
@@ -732,7 +743,8 @@ impl<'a> Reader<'a> {
     fn row_of(&self, r: &Relation) -> Option<Row> {
         let columns = r.columns.as_ref().filter(|c| !c.is_empty())?;
         // Two columns of one name have no reference that tells them apart.
-        if columns.iter().enumerate().any(|(i, c)| columns[..i].iter().any(|d| d.name == c.name)) {
+        let mut names = std::collections::HashSet::with_capacity(columns.len());
+        if !columns.iter().all(|c| names.insert(c.name.as_str())) {
             return None;
         }
         let relation = identifier(&r.alias);
@@ -896,7 +908,13 @@ impl<'a> Reader<'a> {
 
     fn edits(&self) -> Vec<Edit> {
         let mut edits: Vec<Edit> = Vec::new();
+        // A name of a few letters becomes every column of its table.
+        let most = crate::core::stack_limit::most_text(self.sql.len());
+        let (mut written, mut counted) = (0usize, 0usize);
         for i in 0..self.t.len() {
+            written += edits[counted..].iter().map(|e| e.2.len()).sum::<usize>();
+            counted = edits.len();
+            crate::core::stack_limit::must_fit_text(most, written);
             if self.kind(i) != Some(Kind::Word) || !self.paren(i + 1) || (i > 0 && self.kind(i - 1) == Some(Kind::Dot)) {
                 continue;
             }

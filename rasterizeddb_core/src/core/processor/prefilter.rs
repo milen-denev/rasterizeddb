@@ -1099,6 +1099,7 @@ impl BatchPrefilter {
         pool: &mut Vec<Vec<u64>>,
         out: &mut [u64],
     ) {
+        crate::core::stack_limit::must();
         match node {
             Node::All => {
                 out.iter_mut().for_each(|w| *w = u64::MAX);
@@ -1398,6 +1399,7 @@ fn compile(
     exact: &mut bool,
     also: &mut Also,
 ) -> Node {
+    crate::core::stack_limit::must();
     match e {
         MaskExpr::All => {
             *exact = false;

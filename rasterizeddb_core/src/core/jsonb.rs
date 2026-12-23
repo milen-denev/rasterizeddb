@@ -124,6 +124,7 @@ pub fn encode(value: &Value) -> Vec<u8> {
 }
 
 fn write_value(out: &mut Vec<u8>, value: &Value) {
+    crate::core::stack_limit::must();
     match value {
         Value::Null => out.push(TAG_NULL),
         Value::Bool(false) => out.push(TAG_FALSE),
@@ -950,6 +951,7 @@ pub fn decode(bytes: &[u8]) -> Result<Value, String> {
 }
 
 fn read_value(bytes: &[u8]) -> Result<(Value, usize), String> {
+    crate::core::stack_limit::check()?;
     let tag = *bytes
         .first()
         .ok_or("a document ended where a value was expected")?;
@@ -1323,6 +1325,7 @@ impl Composite {
 /// Containment between two values below the top level, or two top-level
 /// containers.
 fn nested_contains(outer: &[u8], inner: &[u8]) -> Option<bool> {
+    crate::core::stack_limit::must();
     let (o, i) = (*outer.first()?, *inner.first()?);
     match (o, i) {
         (TAG_OBJ, TAG_OBJ) => object_contains(outer, inner),
@@ -1582,6 +1585,7 @@ fn numbers_equal(a: &[u8], b: &[u8]) -> bool {
 /// `None` means a document is malformed, or is not an encoded document at
 /// all.
 pub fn values_equal(a: &[u8], b: &[u8]) -> Option<bool> {
+    crate::core::stack_limit::must();
     let (ta, tb) = (*a.first()?, *b.first()?);
     if ta > TAG_OBJ || tb > TAG_OBJ {
         return None;
@@ -1630,6 +1634,7 @@ pub fn values_equal(a: &[u8], b: &[u8]) -> Option<bool> {
 ///
 /// `None` when the document is malformed.
 pub fn canonical_key(bytes: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    crate::core::stack_limit::must();
     let tag = *bytes.first()?;
     match tag {
         TAG_NULL | TAG_FALSE | TAG_TRUE => out.push(tag),
@@ -1841,6 +1846,7 @@ fn order_top(a: &[u8], b: &[u8], clean: &mut bool) -> std::cmp::Ordering {
 }
 
 fn order_nested(a: &[u8], b: &[u8], clean: &mut bool) -> std::cmp::Ordering {
+    crate::core::stack_limit::must();
     order_kinds(Kind::of(a), Kind::of(b), clean)
 }
 
@@ -2127,6 +2133,7 @@ pub fn set_path(doc: &[u8], path: &[String], value: &[u8], create_missing: bool)
 }
 
 fn set_at(doc: &[u8], path: &[String], at: usize, value: &[u8], create: bool) -> Result<Vec<u8>, String> {
+    crate::core::stack_limit::check()?;
     use std::borrow::Cow;
     let step = &path[at];
     let last = at + 1 == path.len();
@@ -2197,6 +2204,7 @@ pub fn insert_path(doc: &[u8], path: &[String], value: &[u8], after: bool) -> Re
 }
 
 fn insert_at(doc: &[u8], path: &[String], at: usize, value: &[u8], after: bool) -> Result<Vec<u8>, String> {
+    crate::core::stack_limit::check()?;
     use std::borrow::Cow;
     let step = &path[at];
     let last = at + 1 == path.len();
@@ -2312,6 +2320,7 @@ pub fn pretty(doc: &[u8]) -> Result<String, String> {
 /// removed, at any depth; a `null` array element stays, as PostgreSQL keeps
 /// it. Members are copied as stored, as [`set_path`] copies them.
 pub fn strip_nulls(doc: &[u8]) -> Result<Vec<u8>, String> {
+    crate::core::stack_limit::check()?;
     use std::borrow::Cow;
     match doc.first() {
         Some(&TAG_OBJ) => {
@@ -2603,6 +2612,7 @@ fn gin_walk<'a>(
     top: bool,
     out: &mut Vec<u64>,
 ) -> Option<()> {
+    crate::core::stack_limit::must();
     match *bytes.first()? {
         TAG_OBJ => {
             let o = Composite::of(bytes, OBJ_ENTRY)?;
@@ -2697,6 +2707,7 @@ pub fn render_text_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
 /// document is bad. `order` is scratch for the objects' printing order, a
 /// stack each object pushes its entries onto and truncates back off.
 fn render_value(bytes: &[u8], out: &mut Vec<u8>, order: &mut Vec<u32>) -> Result<(), ()> {
+    crate::core::stack_limit::must();
     match *bytes.first().ok_or(())? {
         TAG_NULL => out.extend_from_slice(b"null"),
         TAG_FALSE => out.extend_from_slice(b"false"),

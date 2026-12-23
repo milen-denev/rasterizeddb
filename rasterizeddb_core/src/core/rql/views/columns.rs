@@ -136,6 +136,7 @@ impl<'t> Text<'t> {
 
     /// The tokens of `range` outside any parentheses of its own.
     fn shallow(&self, range: Range<usize>) -> Vec<usize> {
+        crate::core::cancel::text_read(range.len());
         let mut depth = 0usize;
         let mut out = Vec::new();
         for i in range {
@@ -284,6 +285,8 @@ impl<'t> Text<'t> {
 
     /// The innermost `SELECT` token `i` is in.
     fn block_of(&self, i: usize) -> Option<usize> {
+        // Asked for each token of the text.
+        crate::core::cancel::text_read(self.blocks.len());
         self.blocks
             .iter()
             .enumerate()
@@ -316,24 +319,35 @@ impl<'t> Text<'t> {
     /// Whether the subquery opened at `open` in the FROM list `from` is read
     /// as a relation is: not one in a join's condition.
     fn stands_as_an_item(&self, open: usize, from: &Range<usize>) -> bool {
-        let Some(p) = open.checked_sub(1) else { return false };
-        if one_of(&self.toks[p], &["FROM", "JOIN", "LATERAL"]) {
-            return true;
-        }
-        if !(self.punct(p, ',') || self.punct(p, '(')) {
-            return false;
-        }
-        // By the parentheses around it: a join's, or a function's.
-        let mut depth = 0usize;
-        for i in (from.start..=p).rev() {
-            match self.toks[i] {
-                Tok::Punct(')') => depth += 1,
-                Tok::Punct('(') if depth == 0 => return self.stands_as_an_item(i, from),
-                Tok::Punct('(') => depth -= 1,
-                _ => {}
+        crate::core::cancel::text_read(open.saturating_sub(from.start));
+        let mut open = open;
+        loop {
+            let Some(p) = open.checked_sub(1) else { return false };
+            if one_of(&self.toks[p], &["FROM", "JOIN", "LATERAL"]) {
+                return true;
+            }
+            if !(self.punct(p, ',') || self.punct(p, '(')) {
+                return false;
+            }
+            // By the parentheses around it: a join's, or a function's.
+            let mut depth = 0usize;
+            let around = (from.start..=p).rev().find(|&i| match self.toks[i] {
+                Tok::Punct(')') => {
+                    depth += 1;
+                    false
+                }
+                Tok::Punct('(') if depth == 0 => true,
+                Tok::Punct('(') => {
+                    depth -= 1;
+                    false
+                }
+                _ => false,
+            });
+            match around {
+                Some(i) => open = i,
+                None => return true,
             }
         }
-        true
     }
 }
 

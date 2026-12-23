@@ -180,6 +180,8 @@ fn name_to_write(text: &Text<'_>, l: usize, h: usize, query: (usize, usize), nes
     if name == "?column?" || crate::core::rql::cte::item_label(item).as_deref() != Some(name.as_str()) {
         return None;
     }
+    // Asked for each item, over the whole query.
+    crate::core::cancel::text_read(query.1.saturating_sub(query.0));
     // Not where something else of the query has the name: a clause would
     // then read the item for the column.
     let taken = (query.0..query.1).any(|i| {

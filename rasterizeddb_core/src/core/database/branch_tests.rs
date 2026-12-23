@@ -280,3 +280,32 @@ fn ddl_merged_survives_the_metadata_round_trip_and_defaults_to_zero() {
     std::fs::write(dir.path().join(META_FILE), old).unwrap();
     assert_eq!(BranchMeta::read(dir.path()).unwrap().ddl_merged, 0);
 }
+
+/// A backup of an earlier database of the name is nobody's, the
+/// administrator's included; one that does not say is the administrator's.
+#[test]
+fn a_backup_is_of_the_database_with_its_identity() {
+    let (a, b) = ([1u8; 16], [2u8; 16]);
+    for admin in [false, true] {
+        assert!(same_database(&a, Some(&a), admin));
+        assert!(!same_database(&a, Some(&b), admin), "admin {admin}");
+    }
+    assert!(!same_database(&a, None, false));
+    assert!(same_database(&a, None, true));
+}
+
+/// A branch copies its parent's identity file with the rest, and keeps the
+/// identity through the swap a PROMOTE makes.
+#[test]
+fn a_branch_copies_its_parents_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = identity::ensure(dir.path()).unwrap();
+    let files = files_of(dir.path()).unwrap();
+    assert!(files.iter().any(|(name, _)| name == identity::IDENTITY_FILE), "{files:?}");
+    let copy = dir.path().join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    for (name, path) in files {
+        std::fs::copy(path, copy.join(name)).unwrap();
+    }
+    assert_eq!(identity::read(&copy).unwrap(), Some(id));
+}

@@ -721,6 +721,7 @@ impl<'a, 'b> QueryParser<'a, 'b> {
         &mut self,
         cols: &SmallVec<[(Cow<'c, str>, MemoryBlock); 20]>,
     ) -> Result<(), String> {
+        crate::core::stack_limit::check()?;
         self.parse_and(cols)?;
         while let Some(Next::Or) = self.peek_logic() {
             self.set_last_comparison_next_op(Some(Next::Or));
@@ -1600,6 +1601,7 @@ impl<'a, 'b> QueryParser<'a, 'b> {
         &mut self,
         cols: &SmallVec<[(Cow<'c, str>, MemoryBlock); 20]>,
     ) -> Result<(ComparisonOperand, DbType), String> {
+        crate::core::stack_limit::check()?;
         let (mut lhs_op, mut lhs_type) = self.parse_term(cols)?;
         while let Some(op_str) = self.peek_op(&["+", "-"]) {
             self.next(); // consume op
@@ -1727,6 +1729,7 @@ impl<'a, 'b> QueryParser<'a, 'b> {
         &mut self,
         cols: &SmallVec<[(Cow<'c, str>, MemoryBlock); 20]>,
     ) -> Result<(ComparisonOperand, DbType), String> {
+        crate::core::stack_limit::check()?;
         let token = self
             .next()
             .ok_or_else(|| "Unexpected end of token stream".to_string())?;

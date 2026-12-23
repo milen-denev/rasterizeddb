@@ -461,6 +461,8 @@ struct Kept {
     /// Bytes written to `file`, and how many may be.
     written: u64,
     most: u64,
+    /// Those bytes among its database's, on a shared server.
+    on_disk: Option<OnDisk>,
     /// The block of the file read last: small fetches read it many times.
     last: Option<(usize, StdArc<Vec<u8>>)>,
 }
@@ -556,9 +558,85 @@ fn columns_at(description: &[u8]) -> Vec<usize> {
     out
 }
 
+/// How many cursors one session of a shared server has open. PostgreSQL has
+/// no number; here a cursor's rows are kept whole.
+const MOST_OPEN_SHARED: usize = 100;
+/// How many of a database's cursors have a file there: each is a descriptor,
+/// of which the server has one number for everybody.
+const MOST_FILES_SHARED: u64 = 256;
+
+/// The files, and their bytes, the cursors of each database hold on a shared
+/// server, by its id. They have no names, so no measure of a database's
+/// directory sees them (`core::tenant_limits`), and one that outlives its
+/// block (`WITH HOLD`) stays as long as its session: without a count one
+/// customer's cursors filled the disk for all.
+static ON_DISK: Mutex<BTreeMap<u64, (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+/// One cursor's part of [`ON_DISK`], given back when dropped.
+struct OnDisk {
+    database: u64,
+    bytes: u64,
+}
+
+impl OnDisk {
+    /// A place for one more file of `database`.
+    fn open(database: u64) -> Result<OnDisk, String> {
+        let mut all = ON_DISK.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = all.entry(database).or_default();
+        if held.0 >= MOST_FILES_SHARED {
+            return Err(format!("53400: the cursors of this database have {MOST_FILES_SHARED} temporary files open: close some"));
+        }
+        held.0 += 1;
+        Ok(OnDisk { database, bytes: 0 })
+    }
+
+    /// Bytes the cursors of `database` hold.
+    fn held(database: u64) -> u64 {
+        ON_DISK.lock().unwrap_or_else(PoisonError::into_inner).get(&database).map_or(0, |held| held.1)
+    }
+
+    /// `bytes` more, of `most` for the whole database.
+    fn grow(&mut self, bytes: u64, most: u64) -> Result<(), String> {
+        let mut all = ON_DISK.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = all.entry(self.database).or_default();
+        if held.1.saturating_add(bytes) > most {
+            return Err(format!(
+                "53400: the cursors of this database would hold more than {} MB in temporary files: close some, or read fewer rows",
+                most >> 20
+            ));
+        }
+        held.1 += bytes;
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for OnDisk {
+    fn drop(&mut self) {
+        let mut all = ON_DISK.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(held) = all.get_mut(&self.database) {
+            held.0 = held.0.saturating_sub(1);
+            held.1 = held.1.saturating_sub(self.bytes);
+            if *held == (0, 0) {
+                all.remove(&self.database);
+            }
+        }
+    }
+}
+
+/// A customer's database on a shared server.
+struct Shared {
+    database: u64,
+    /// Bytes all its cursors may hold in files: its storage limit, and no
+    /// more than a quarter of the disk (worked out with the first file).
+    most: u64,
+}
+
 /// What the rows of the `DECLARE` running now go to.
 #[derive(Default)]
 struct Fill {
+    /// `None` on a server of one's own, and for the operator.
+    shared: Option<Shared>,
     kept: Kept,
     waiting: Vec<u8>,
     rows: u64,
@@ -609,6 +687,12 @@ impl Fill {
             if kept.file.is_none() {
                 let dir = files_in(self.dir.as_deref());
                 kept.most = files_most(&dir);
+                if let Some(shared) = &mut self.shared {
+                    kept.on_disk = Some(OnDisk::open(shared.database)?);
+                    if let Some(free) = crate::core::write_floor::available_bytes(&dir.to_string_lossy()) {
+                        shared.most = shared.most.min(free.saturating_add(OnDisk::held(shared.database)) / 4);
+                    }
+                }
                 kept.file = Some(nameless(&dir).map_err(failed)?);
             }
             let at = kept.written;
@@ -617,6 +701,9 @@ impl Fill {
                     "53400: temporary files of this statement would hold more than {} MB (RDB_COLUMNAR_TEMP_BYTES)",
                     kept.most >> 20
                 ));
+            }
+            if let (Some(shared), Some(on_disk)) = (&self.shared, &mut kept.on_disk) {
+                on_disk.grow(len as u64, shared.most)?;
             }
             if let Some(file) = &kept.file {
                 write_at(file, &bytes, at).map_err(failed)?;
@@ -1000,6 +1087,14 @@ where
     if state.cursors.open.contains_key(&what.name) {
         return fail_statement(state, stream, "42P03", &format!("cursor \"{}\" already exists", what.name)).await;
     }
+    let shared = (crate::core::policy_hooks::installed() && !state.principal.may_administer()).then(|| Shared {
+        database: database.id,
+        most: crate::core::policy_hooks::tenancy().limits(&database.name).max_bytes.unwrap_or(u64::MAX),
+    });
+    if shared.is_some() && state.cursors.open.len() >= MOST_OPEN_SHARED {
+        let message = format!("a session may have {MOST_OPEN_SHARED} cursors open on this server: close some");
+        return fail_statement(state, stream, "53400", &message).await;
+    }
     // The statement's text passed this as a `DECLARE`, which it does not read.
     if let Err(e) = crate::core::column_crypto::guard(database, what.query) {
         let code = sqlstate_for(&e);
@@ -1009,6 +1104,7 @@ where
     let fill = StdArc::new(Mutex::new(Fill {
         room: state.cursors.room(),
         dir: database.location.as_ref().map(PathBuf::from),
+        shared,
         ..Fill::default()
     }));
     // An error's position is found in the query, and counted from the start

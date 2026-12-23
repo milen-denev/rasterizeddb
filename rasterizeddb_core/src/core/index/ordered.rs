@@ -371,6 +371,7 @@ fn bounds_of_disjunctions(expr: &MaskExpr, column: u32, ty: &DbType) -> Vec<Sarg
     }
     // A branch's own predicates on the column: itself, or its conjuncts.
     fn own<'e>(branch: &'e MaskExpr, column: u32, out: &mut Vec<&'e SargPredicate>) {
+        crate::core::stack_limit::must();
         match branch {
             MaskExpr::Pred(p) if p.write_order == column => out.push(p),
             MaskExpr::And(children) => children.iter().for_each(|c| own(c, column, out)),

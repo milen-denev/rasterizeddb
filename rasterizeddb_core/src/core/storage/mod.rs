@@ -240,9 +240,7 @@ impl TableBackend {
         }
         // Case-insensitive on the scheme but not on the store's name, which is
         // an identifier the operator chose.
-        if trimmed.len() > KV_SPEC_PREFIX.len()
-            && trimmed[..KV_SPEC_PREFIX.len()].eq_ignore_ascii_case(KV_SPEC_PREFIX)
-        {
+        if trimmed.get(..KV_SPEC_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(KV_SPEC_PREFIX)) {
             let name = trimmed[KV_SPEC_PREFIX.len()..].trim();
             if !name.is_empty() {
                 return TableBackend::KeyValue(name.to_string());
@@ -390,7 +388,8 @@ impl StorageManager {
                 };
                 warn_if_written_elsewhere(&text, &root, &path);
                 let mut state = manager.state.write();
-                if let Err(e) = parse_into(&text, &root, &mut state) {
+                let guarded = crate::core::policy_hooks::installed();
+                let left_out = parse_pool(&text, &root, &mut state, guarded).unwrap_or_else(|e| {
                     error!(
                         "{} is not a storage pool configuration ({}); \
                          treating this database as single-directory",
@@ -404,6 +403,14 @@ impl StorageManager {
                         placements: HashMap::new(),
                         aliases: Vec::new(),
                     };
+                    false
+                });
+                drop(state);
+                // The backup and the branch copy read the file themselves
+                // ([`data_locations`]), so a line not followed here is taken
+                // out of it before they do.
+                if left_out {
+                    manager.persist();
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -560,6 +567,7 @@ impl StorageManager {
         if self.root.is_none() {
             return Err("this database is in memory".to_string());
         }
+        refuse_unrecordable(table_name)?;
         self.state
             .write()
             .placements
@@ -577,6 +585,11 @@ impl StorageManager {
     /// the table would be looked for in a directory it was never created in.
     pub fn place(&self, table_name: &str) -> Option<String> {
         let root = self.root.as_deref()?;
+        // No line of the file can hold such a name, so its table goes where a
+        // table with no line is looked for.
+        if refuse_unrecordable(table_name).is_err() {
+            return Some(root.to_string());
+        }
 
         let chosen = {
             let mut state = self.state.write();
@@ -611,6 +624,7 @@ impl StorageManager {
     /// table exists.
     pub fn pin(&self, table_name: &str, path: &str) -> Result<(), String> {
         let root = self.root.as_deref().ok_or("this database is in memory")?;
+        refuse_unrecordable(table_name)?;
         let path = normalize(path);
 
         {
@@ -684,6 +698,9 @@ impl StorageManager {
 
         if path.is_empty() {
             return Err("a storage location needs a path".to_string());
+        }
+        if path.chars().any(char::is_control) {
+            return Err("a storage location's path cannot hold a control character".to_string());
         }
         if !Path::new(&path).is_absolute() {
             return Err(format!(
@@ -1171,11 +1188,47 @@ impl StorageManager {
         let mut placements: Vec<(&String, &String)> = state.placements.iter().collect();
         placements.sort_unstable();
         for (table, at) in placements {
+            // A line break in the name would make the rest of it lines of
+            // their own, read back as locations and other tables' placements.
+            if refuse_unrecordable(table).is_err() {
+                error!("the placement of table {table:?} cannot be written to {POOL_FILE}: its name holds a line break");
+                continue;
+            }
             out.push_str(&format!("table\t{}\t{}\n", at, table));
         }
 
         out
     }
+}
+
+/// Refuses a table name `db_storage.cfg` cannot hold: the file is one line a
+/// table. (A tab only makes the name the rest of its line.)
+fn refuse_unrecordable(table: &str) -> Result<(), String> {
+    if table.contains(['\n', '\r']) {
+        return Err(format!("table name {table:?} cannot hold a line break"));
+    }
+    Ok(())
+}
+
+/// Why a storage statement does not take `name` for a table, or `None` when it
+/// does. The names a file cannot carry or that lead out of the directory;
+/// `creating` adds those no `CREATE TABLE` accepts, for a placement recorded
+/// ahead of its table.
+pub(crate) fn table_name_refusal(name: &str, creating: bool) -> Option<String> {
+    let why = if name.is_empty() {
+        "it is empty"
+    } else if name.chars().any(char::is_control) {
+        "it holds a control character"
+    } else if name.contains(['/', '\\']) {
+        "it holds a path separator"
+    } else if creating && name.contains(".db") {
+        "it holds \".db\""
+    } else if creating && name.starts_with(crate::core::database::PARTITION_FILE_PREFIX) {
+        "its prefix is reserved for the files of partitioned tables"
+    } else {
+        return None;
+    };
+    Some(format!("{name:?} cannot be a table's name: {why}"))
 }
 
 /// Rewrites a restored `db_storage.cfg` so it describes the directory it was
@@ -1691,6 +1744,21 @@ fn first_location(text: &str) -> Option<String> {
 /// recovering a database onto different mount points, and this is a dozen lines
 /// of parsing against a dependency and a derive.
 fn parse_into(text: &str, root: &str, state: &mut PoolState) -> Result<(), String> {
+    parse_pool(text, root, state, false).map(|_| ())
+}
+
+/// [`parse_into`]; and, `guarded`, following no line that sends this database
+/// into another's files. Returns whether one was left out.
+///
+/// `guarded` where customers share the server (a tenancy policy). A table's
+/// name was once written unescaped, so a name with a line break in it wrote
+/// lines of its choosing into this file, and a file with such lines may be on
+/// disk. What the server writes tells them apart: every location comes before
+/// the first table, and every table is on one of the locations. A location
+/// that is some other database's directory is not followed wherever it stands.
+fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> Result<bool, String> {
+    let mut left_out = false;
+    let mut tables_began = false;
     let mut locations: Vec<StorageLocation> = vec![StorageLocation::root(root.to_string())];
     let mut placements: HashMap<String, String> = HashMap::new();
     let mut aliases: Vec<(String, String)> = Vec::new();
@@ -1706,6 +1774,16 @@ fn parse_into(text: &str, root: &str, state: &mut PoolState) -> Result<(), Strin
         let mut fields = line.split('\t');
         let keyword = fields.next().unwrap_or("");
         let at = |what: &str| format!("line {}: {} is malformed", number + 1, what);
+
+        if guarded && tables_began && !matches!(keyword, "table") {
+            error!(
+                "{POOL_FILE} in {root}, line {}: {keyword:?} after the first table is not something this server \
+                 writes, so the line is not followed; put it before the tables if it is an operator's",
+                number + 1
+            );
+            left_out = true;
+            continue;
+        }
 
         match keyword {
             "version" => {
@@ -1747,6 +1825,15 @@ fn parse_into(text: &str, root: &str, state: &mut PoolState) -> Result<(), Strin
                     locations[0].enabled = enabled.trim() != "disabled";
                     continue;
                 }
+                if guarded && in_another_database(root, &path, role) {
+                    error!(
+                        "{POOL_FILE} in {root}, line {}: {path:?} is another database's directory, so it is not \
+                         a storage location of this one",
+                        number + 1
+                    );
+                    left_out = true;
+                    continue;
+                }
                 locations.push(StorageLocation {
                     path,
                     role,
@@ -1762,6 +1849,7 @@ fn parse_into(text: &str, root: &str, state: &mut PoolState) -> Result<(), Strin
                 aliases.push((from, normalize(to)));
             }
             "table" => {
+                tables_began = true;
                 let at_path = fields.next().ok_or_else(|| at("table"))?;
                 // The name is the rest of the line, so a table name containing
                 // a tab — which nothing can create, but a corrupted file may
@@ -1770,7 +1858,17 @@ fn parse_into(text: &str, root: &str, state: &mut PoolState) -> Result<(), Strin
                 if name.is_empty() {
                     return Err(at("table"));
                 }
-                placements.insert(name, TableBackend::parse(at_path).as_spec());
+                let backend = TableBackend::parse(at_path);
+                if guarded && backend.directory().is_some_and(|dir| !locations.iter().any(|l| l.path == dir)) {
+                    error!(
+                        "{POOL_FILE} in {root}, line {}: table {name:?} is placed in a directory that is not a \
+                         storage location of this database, so the line is not followed",
+                        number + 1
+                    );
+                    left_out = true;
+                    continue;
+                }
+                placements.insert(name, backend.as_spec());
             }
             other => {
                 warn!(
@@ -1808,7 +1906,44 @@ fn parse_into(text: &str, root: &str, state: &mut PoolState) -> Result<(), Strin
     state.locations = locations;
     state.placements = placements;
     state.aliases = aliases;
-    Ok(())
+    Ok(left_out)
+}
+
+/// The file every database's directory holds (`catalog::DATABASE_MARKER_FILE`).
+const DATABASE_MARKER_FILE: &str = "db_data_schema.db";
+
+/// Whether `path`, named as a location of the database at `root`, is or lies
+/// in another database's directory, or holds this one's.
+///
+/// Databases are directories side by side in the default database's own
+/// (`<data>/<name>`). A mirror (`BACKUP` role) elsewhere looks like a database
+/// too, being a copy of this one, so only a location for tables is held to
+/// that there.
+fn in_another_database(root: &str, path: &str, role: LocationRole) -> bool {
+    let is_database = |dir: &Path| dir.join(DATABASE_MARKER_FILE).exists();
+    if Path::new(path).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return true;
+    }
+    // As the file system has them, so a link is no way in.
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    let (root, path) = (real(root), real(path));
+    if path == root {
+        return false;
+    }
+    if root.starts_with(&path) {
+        return true;
+    }
+    let mut data = vec![root.as_path()];
+    data.extend(root.parent().filter(|p| is_database(*p)));
+    for data in data {
+        // The directory of `data` that `path` is in.
+        if let Ok(rest) = path.strip_prefix(data) {
+            let Some(first) = rest.components().next() else { return true };
+            let child = data.join(first);
+            return child != root && is_database(&child);
+        }
+    }
+    role == LocationRole::Primary && is_database(&path)
 }
 
 /// Picks a directory for a new table.

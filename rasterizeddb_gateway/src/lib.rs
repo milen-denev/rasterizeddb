@@ -92,6 +92,13 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     let mut cfg = cfg;
     // Hybrid ML-KEM-768 key exchange first (RDB_TLS_KEY_EXCHANGE).
     rastcp::tls::install_default_provider();
+    // A client holds two descriptors (the connection, and the handle that
+    // tells whether it is still there), and a stock unit's soft limit is 1,024.
+    if let Some((before, after)) = rastcp::peer::raise_descriptor_limit()
+        && before != after
+    {
+        log::info!("descriptors: soft limit raised from {before} to {after}");
+    }
     // The admin endpoint, the configuration API, the native front end and
     // the signal watcher share one small runtime of their own, off the
     // cores' paths.
@@ -197,6 +204,8 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[cfg(feature = "tls")]
     let tls = client_tls(&cfg)?;
     hooks.limits.set_defaults(cfg.database_limits());
+    hooks.limits.set_large_share(cfg.database_large_share());
+    let salt_secret = scram::salt_secret(cfg.login_salt_secret_file.as_deref(), map.cluster_id())?;
     let shared = Arc::new(Shared {
         map: MapHolder::new(map, epoch_file)?,
         templates: SharedTemplates::new(cfg.template_cache_shared),
@@ -212,6 +221,10 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         large: pg::LargeMemory::new(cfg.large_message_memory, cfg.large_message_wait),
         tagged_txns: AtomicUsize::new(0),
         secret: scram::random_bytes::<32>(),
+        salt_secret,
+        ended: Default::default(),
+        proven: Default::default(),
+        logins: Default::default(),
         #[cfg(feature = "tls")]
         tls,
         cfg,
@@ -780,6 +793,10 @@ fn probe_shared(cfg: Config) -> Shared {
         large: pg::LargeMemory::new(cfg.large_message_memory, cfg.large_message_wait),
         tagged_txns: AtomicUsize::new(0),
         secret: [0; 32],
+        salt_secret: [0; 32],
+        ended: Default::default(),
+        proven: Default::default(),
+        logins: Default::default(),
         #[cfg(feature = "tls")]
         tls: None,
         cfg,

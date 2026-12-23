@@ -286,6 +286,7 @@ impl Database {
             .ok_or_else(|| io::Error::other("a partitioned table needs a database directory"))?;
         super::rewrite::write_intent(&intent, &encode_rename(uid, old_name, new_name))?;
         point(self, "rename_after_intent");
+        let _unbroken = crate::core::cancel::unbroken();
         // Nothing writes the partitions now (ACCESS EXCLUSIVE), and none
         // runs maintenance through the instances about to be replaced.
         old.retire_partitions().await;

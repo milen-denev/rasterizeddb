@@ -124,6 +124,7 @@ fn decimal(bytes: &[u8], declared: Option<u32>) -> Option<PgNum> {
 }
 
 fn draft(expr: &Expr, schema: &[SchemaField], out: &mut Vec<Draft>) -> Option<()> {
+    crate::core::stack_limit::must();
     match expr {
         Expr::Literal { bytes, db_type: DbType::DECIMAL } => out.push(Draft::Const(decimal(bytes, None)?)),
         Expr::Literal { bytes, db_type } if integer(db_type) => {

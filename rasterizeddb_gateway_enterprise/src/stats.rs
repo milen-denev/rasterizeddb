@@ -345,6 +345,18 @@ impl ClientStats {
         self.tracked.store(kept, Ordering::Relaxed);
     }
 
+    /// Forgets `database`'s clients: it was dropped, and what they did is
+    /// not the next owner's of the name to read. A session still ending goes
+    /// on counting in the slot it holds, which nothing reads any more.
+    pub fn forget_database(&self, database: &str) {
+        for s in &self.shards {
+            let mut s = s.lock().unwrap_or_else(|e| e.into_inner());
+            let before = s.len();
+            s.retain(|k, _| k.database != database);
+            self.tracked.fetch_sub(before - s.len(), Ordering::Relaxed);
+        }
+    }
+
     fn may_read(&self, client: &ClientInfo) -> Result<(), String> {
         if self.settings.roles.iter().any(|r| *r == client.role) {
             return Ok(());
@@ -834,6 +846,29 @@ mod tests {
         s.reset();
         s.statement(&c, &stmt(10, false));
         assert_eq!(s.snapshot().iter().find(|(k, _)| k.role == "carol").map(|(_, a)| a.statements), Some(1));
+    }
+
+    #[test]
+    fn a_dropped_databases_clients_are_not_the_next_ones() {
+        let s = ClientStats::new(Settings { max_clients: 2, roles: vec![] });
+        let old = client("alice", 5000);
+        s.session_opened(&old);
+        s.statement(&old, &stmt(10, false));
+        let other = ClientInfo { session: 2, database: "other".into(), ..client("bob", 5001) };
+        s.statement(&other, &stmt(10, false));
+        s.forget_database("app");
+        // Its session, still ending, brings nothing back.
+        s.statement(&old, &stmt(10, false));
+        let snap = s.snapshot();
+        assert_eq!(snap.iter().map(|(k, _)| k.database.as_str()).collect::<Vec<_>>(), ["other"]);
+        // The next database of the name starts from nothing, and there is
+        // room to track it.
+        let new = ClientInfo { session: 3, ..client("alice", 5002) };
+        s.session_opened(&new);
+        s.statement(&new, &stmt(10, false));
+        let snap = s.snapshot();
+        let (_, agg) = snap.iter().find(|(k, _)| k.database == "app").expect("tracked apart");
+        assert_eq!((agg.sessions, agg.statements), (1, 1));
     }
 
     #[test]

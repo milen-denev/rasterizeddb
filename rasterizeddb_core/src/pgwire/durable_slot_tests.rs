@@ -69,9 +69,9 @@ async fn a_durable_slot_survives_a_restart_at_its_confirmed_position() {
 
     let db = open(&path).await;
     let mut s = session(&db);
-    let slot = crate::core::cdc::slot("cdc_durable_slot").expect("the slot is open again");
+    let slot = crate::core::cdc::slot(db.id, "cdc_durable_slot").expect("the slot is open again");
     assert_eq!(slot.database, db.id);
-    assert!(crate::core::cdc::slot("cdc_durable_tmp").is_none());
+    assert!(crate::core::cdc::slot(db.id, "cdc_durable_tmp").is_none());
     let after = ok(&db, &mut s, "SELECT * FROM pg_logical_slot_peek_changes('cdc_durable_slot', NULL, NULL)").await;
     assert_eq!(
         changes(&after),
@@ -189,7 +189,7 @@ async fn a_copied_directory_does_not_open_the_originals_slots() {
     let copy_str = copy.to_string_lossy().into_owned();
     let other = Arc::new(Database::new_named(&copy_str, false, "cdc_copy").await);
     assert!(!copy.join("rdb_cdc").exists(), "the copy's slot files are removed");
-    let slot = crate::core::cdc::slot("cdc_durable_orig").expect("the original keeps its slot");
+    let slot = crate::core::cdc::slot(db.id, "cdc_durable_orig").expect("the original keeps its slot");
     assert_eq!(slot.database, db.id);
     ok(&db, &mut s, "SELECT pg_drop_replication_slot('cdc_durable_orig')").await;
     drop(other);

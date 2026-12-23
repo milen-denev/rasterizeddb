@@ -1772,6 +1772,7 @@ pub fn parse_nested_array(text: &str) -> Option<NestedArray> {
 }
 
 fn parse_level(chars: &[char], at: &mut usize) -> Option<Level> {
+    crate::core::stack_limit::must();
     while *at < chars.len() && chars[*at].is_whitespace() {
         *at += 1;
     }
@@ -1860,6 +1861,7 @@ fn parse_scalar(chars: &[char], at: &mut usize) -> Option<Option<String>> {
 /// Flattens `level` at `depth`, recording each depth's length the first
 /// time and checking every later sub-array against it.
 fn flatten_level(level: &Level, depth: usize, dims: &mut Vec<usize>, out: &mut Vec<Option<String>>) -> bool {
+    crate::core::stack_limit::must();
     let len = match level {
         Level::Arrays(a) => a.len(),
         Level::Elements(e) => e.len(),
@@ -2449,6 +2451,7 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
 
 /// `{…}` for the first dimension of `dims` over `items`, nesting the rest.
 fn write_nested(dims: &[usize], items: &[String], out: &mut String) {
+    crate::core::stack_limit::must();
     out.push('{');
     if dims.len() <= 1 {
         out.push_str(&items.join(","));

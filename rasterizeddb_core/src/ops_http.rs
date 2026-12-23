@@ -92,7 +92,7 @@ pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::
 /// Why this node should not be sent writes; empty when it should.
 pub fn readiness(catalog: &DatabaseCatalog) -> Vec<String> {
     let mut problems = Vec::new();
-    if crate::core::write_floor::is_low() {
+    if crate::core::write_floor::disk_is_low() {
         let refusal = crate::core::write_floor::refusal();
         problems.push(refusal.trim_start_matches("53100: ").to_string());
     }
@@ -361,7 +361,7 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         for q in &quotas {
             let _ = writeln!(out, "rdb_database_quota_bytes{{database=\"{}\"}} {}", label(&q.database), q.limit);
         }
-        family(&mut out, "rdb_database_quota_used_bytes", "gauge", "what the limited database holds, as pg_database_size");
+        family(&mut out, "rdb_database_quota_used_bytes", "gauge", "what the limited database holds, less what VACUUM freed for new rows");
         for q in &quotas {
             let _ = writeln!(out, "rdb_database_quota_used_bytes{{database=\"{}\"}} {}", label(&q.database), q.used);
         }
@@ -376,7 +376,7 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         family(&mut out, "rdb_write_floor_free_bytes", "gauge", "free bytes on the fullest watched data directory");
         let _ = writeln!(out, "rdb_write_floor_free_bytes {}", if free == u64::MAX { 0 } else { free });
         family(&mut out, "rdb_write_floor_low", "gauge", "1 while writes are refused for lack of disk");
-        let _ = writeln!(out, "rdb_write_floor_low {}", crate::core::write_floor::is_low() as u8);
+        let _ = writeln!(out, "rdb_write_floor_low {}", crate::core::write_floor::disk_is_low() as u8);
         family(&mut out, "rdb_write_floor_refusals_total", "counter", "writes refused by the write floor");
         let _ = writeln!(out, "rdb_write_floor_refusals_total {refused}");
     }

@@ -49,9 +49,9 @@ async fn a_restore_at_a_mark_holds_the_commits_before_it() {
         let (done, open) = (db.transactions.begin(), db.transactions.begin());
         write(done, 10).await;
         write(open, 11).await;
-        db.prepare_transaction(done, "rdb2pc:gw:done").unwrap();
-        db.finish_prepared("rdb2pc:gw:done", true, None).unwrap();
-        db.prepare_transaction(open, "rdb2pc:gw:open").unwrap();
+        db.prepare_transaction(done, "rdb2pc:gw:done", || Ok(())).unwrap();
+        db.finish_prepared("rdb2pc:gw:done", true, None, || {}).unwrap();
+        db.prepare_transaction(open, "rdb2pc:gw:open", || Ok(())).unwrap();
         open
     };
     #[cfg(not(feature = "sharding_2pc"))]
@@ -61,7 +61,7 @@ async fn a_restore_at_a_mark_holds_the_commits_before_it() {
     assert!(service.take_mark("m'1", None).await.unwrap_err().to_string().starts_with("42710"), "one name, one point");
     ok(&db, "INSERT INTO t (id, note) VALUES (3, 'after')").await;
     #[cfg(feature = "sharding_2pc")]
-    db.finish_prepared("rdb2pc:gw:open", true, None).unwrap();
+    db.finish_prepared("rdb2pc:gw:open", true, None, || {}).unwrap();
     assert_eq!(service.marks().await.unwrap(), vec![(mark.clone(), false, false)], "waiting for a flush");
     service.archive_wal_barrier().await.expect("archive");
     let all = service.marks().await.unwrap();
@@ -76,7 +76,7 @@ async fn a_restore_at_a_mark_holds_the_commits_before_it() {
     {
         assert_eq!(ids(&copy).await, [1, 2, 10], "the undecided one is not visible");
         assert_eq!(copy.prepared().unwrap().into_iter().collect::<Vec<_>>(), [("rdb2pc:gw:open".to_string(), undecided)]);
-        copy.finish_prepared("rdb2pc:gw:open", false, None).unwrap();
+        copy.finish_prepared("rdb2pc:gw:open", false, None, || {}).unwrap();
         assert!(copy.prepared().unwrap().is_empty());
     }
     #[cfg(not(feature = "sharding_2pc"))]

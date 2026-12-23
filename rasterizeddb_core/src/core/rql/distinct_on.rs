@@ -35,6 +35,7 @@
 //! a row lock, an ambiguous output name, an ordinal out of range.
 
 use crate::core::rql::join::{find_keyword, find_phrase, pg_column_name};
+use std::collections::HashMap;
 
 /// The rewritten statement, or `None` when `sql` is not a `DISTINCT ON` that
 /// needs it (a single-table one without aggregates or windows is answered
@@ -502,19 +503,41 @@ struct Item {
 
 struct Columns {
     items: Vec<Item>,
-    /// Keys and sort terms that are no select item: `(norm, text)`.
-    extra: Vec<(String, String)>,
+    /// Keys and sort terms that are no select item.
+    extra: Vec<String>,
+    /// Each of `extra` by its [`norm`].
+    extra_at: HashMap<String, usize>,
+    /// The first item with an expression, by its [`norm`]; made when a term
+    /// that is no plain name is first looked for.
+    item_at: Option<HashMap<String, usize>>,
+    /// The first item that casts an expression to a wide number, by the
+    /// expression's.
+    cast_at: Option<HashMap<String, usize>>,
+}
+
+/// The first place of each key.
+fn first_of(keys: impl Iterator<Item = (usize, String)>) -> HashMap<String, usize> {
+    let mut out = HashMap::new();
+    for (i, key) in keys {
+        out.entry(key).or_insert(i);
+    }
+    out
 }
 
 impl Columns {
+    fn item_of(&mut self, key: &str) -> Option<usize> {
+        let items = &self.items;
+        self.item_at.get_or_insert_with(|| first_of(items.iter().enumerate().map(|(i, item)| (i, norm(&item.expr))))).get(key).copied()
+    }
+
     /// The select item that is the aggregate call `term` under a cast alone
     /// (`CAST(sum(x) AS bigint)`, `sum(x)::bigint`), when no item is the
     /// call itself. Of a sum or a count to a wide number, which sorts as it
     /// does: by `sum(x)::text`, 10 was before 9, and `sum(x)::bigint` is as
     /// `sum(x)` only where `x` is whole.
-    fn cast_of(&self, term: &str, is_whole: &dyn Fn(&str) -> bool) -> Option<usize> {
+    fn cast_of(&mut self, term: &str, is_whole: &dyn Fn(&str) -> bool) -> Option<usize> {
         let key = norm(term);
-        if self.items.iter().any(|item| norm(&item.expr) == key) {
+        if self.item_of(&key).is_some() {
             return None;
         }
         let open = key.find('(')?;
@@ -529,10 +552,17 @@ impl Columns {
             let text = text.trim_end_matches(')');
             types.iter().any(|ty| text.strip_suffix(*ty).is_some_and(|before| before.ends_with([' ', ':'])))
         };
-        let at = self.items.iter().position(|item| {
-            cast_operand(&item.expr).is_some_and(|inner| norm(inner) == key)
-                && casts_to(&item.expr, &["bigint", "int8", "numeric", "decimal", "double precision", "float8"])
-        })?;
+        let items = &self.items;
+        let at = *self
+            .cast_at
+            .get_or_insert_with(|| {
+                let wide = |expr: &str| casts_to(expr, &["bigint", "int8", "numeric", "decimal", "double precision", "float8"]);
+                first_of(items.iter().enumerate().filter_map(|(i, item)| {
+                    let inner = norm(cast_operand(&item.expr)?);
+                    wide(&item.expr).then_some((i, inner))
+                }))
+            })
+            .get(&key)?;
         if key[..open].trim() == "sum" && casts_to(&self.items[at].expr, &["bigint", "int8"]) {
             // The argument as written: a quoted name keeps its case.
             let written = term.trim().trim_start_matches('(').trim_end_matches(')');
@@ -555,6 +585,7 @@ impl Columns {
             return (1..=self.items.len()).contains(&n).then(|| format!("__don_c{}", n - 1));
         }
         if let Some((ident, quoted)) = as_identifier(t) {
+            crate::core::cancel::text_read(self.items.len().saturating_mul(16));
             let hits: Vec<usize> = (0..self.items.len())
                 .filter(|&i| {
                     let item = &self.items[i];
@@ -568,13 +599,14 @@ impl Columns {
             }
         }
         let key = norm(t);
-        if let Some(i) = self.items.iter().position(|item| norm(&item.expr) == key) {
+        if let Some(i) = self.item_of(&key) {
             return Some(format!("__don_c{i}"));
         }
-        if let Some(j) = self.extra.iter().position(|(n, _)| *n == key) {
+        if let Some(j) = self.extra_at.get(&key) {
             return Some(format!("__don_k{j}"));
         }
-        self.extra.push((key, t.to_string()));
+        self.extra_at.insert(key, self.extra.len());
+        self.extra.push(t.to_string());
         Some(format!("__don_k{}", self.extra.len() - 1))
     }
 }
@@ -725,7 +757,7 @@ fn rewrite_select(sql: &str) -> Option<String> {
 
 /// The select list's items, each with its output name; `None` for a `*`.
 fn select_columns(list: &str) -> Option<Columns> {
-    let mut columns = Columns { items: Vec::new(), extra: Vec::new() };
+    let mut columns = Columns { items: Vec::new(), extra: Vec::new(), extra_at: HashMap::new(), item_at: None, cast_at: None };
     for raw in crate::core::rql::lexer_ct::split_definitions(list) {
         let raw = raw.trim();
         if raw.is_empty() || raw == "*" || raw.ends_with(".*") {
@@ -752,7 +784,7 @@ fn select_columns(list: &str) -> Option<Columns> {
 fn assemble(inner_head: &str, outer_head: &str, columns: &Columns, body: &str, order: &[String], tail: &str) -> String {
     let mut inner: Vec<String> =
         columns.items.iter().enumerate().map(|(i, item)| format!("{} AS __don_c{i}", item.expr)).collect();
-    inner.extend(columns.extra.iter().enumerate().map(|(j, (_, text))| format!("{text} AS __don_k{j}")));
+    inner.extend(columns.extra.iter().enumerate().map(|(j, text)| format!("{text} AS __don_k{j}")));
     let outer: Vec<String> =
         columns.items.iter().enumerate().map(|(i, item)| format!("__don_c{i} AS {}", item.label)).collect();
     let mut out =
@@ -777,6 +809,17 @@ mod tests {
         assert_eq!(rw("SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b DESC"), None);
         assert_eq!(rw("SELECT DISTINCT a FROM t JOIN u ON t.id = u.id"), None);
         assert_eq!(rw("SELECT a FROM t"), None);
+    }
+
+    #[test]
+    fn a_term_is_the_first_item_or_term_with_its_expression() {
+        let sql = "SELECT DISTINCT ON (a) a, b+1, b + 1 AS z FROM t, u ORDER BY a, (b + 1), c+1, c + 1 DESC, d+1";
+        let out = rw(sql).unwrap();
+        assert!(out.ends_with(" ORDER BY __don_c0, __don_c1, __don_k0, __don_k0 DESC, __don_k1"), "{out}");
+        assert!(out.contains(", c+1 AS __don_k0, d+1 AS __don_k1 FROM"), "{out}");
+        let grouped = "SELECT k, sum(x)::bigint AS s, CAST(sum(x) AS int) AS i FROM t GROUP BY k ORDER BY sum(x), max(y)";
+        let out = super::rewrite_grouped_order(grouped).unwrap();
+        assert!(out.ends_with(" ORDER BY __don_c1, __don_k0"), "{out}");
     }
 
     #[test]

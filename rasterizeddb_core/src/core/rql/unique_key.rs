@@ -231,6 +231,7 @@ impl UniqueKey {
         &self,
         fields: &smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]>,
     ) -> Result<Option<&crate::core::rql::expr::Cond>, String> {
+        crate::core::stack_limit::check()?;
         let Some(text) = self.predicate.as_deref() else {
             return Ok(None);
         };

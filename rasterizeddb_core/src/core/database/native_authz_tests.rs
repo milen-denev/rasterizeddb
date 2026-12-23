@@ -27,6 +27,39 @@ fn text_of(response: &[u8]) -> String {
     String::from_utf8_lossy(&response[1..]).to_string()
 }
 
+/// What administers the server is refused however its words are written: the
+/// KV reader takes a command in quotes, in hex and after `BINARY`, and the
+/// parser drops a comment, so each of these ran for any role.
+#[cfg(feature = "kv_cache")]
+#[tokio::test]
+async fn an_ordinary_user_cannot_hide_an_administrative_statement() {
+    let context = NativeContext {
+        database: in_memory_db().await,
+        authentication_required: true,
+        catalog: None,
+        statement_timeout: None,
+    };
+    let send = |sql: &str| {
+        process_incoming_queries(context.clone(), StdArc::new(Principal::new("bob", false)), sql.as_bytes().to_vec())
+    };
+    // A setting that does not exist, so that a gate that lets it through
+    // changes nothing for the other tests of this process.
+    for sql in [
+        "KV CONFIG SET no-such-setting 1",
+        "KV 'CONFIG' SET no-such-setting 1",
+        "KV x'434f4e464947' SET no-such-setting 1",
+        "KV BINARY CONFIG SET no-such-setting 1",
+        "/* c */ KV CONFIG SET no-such-setting 1",
+        "KV 'FLUSHALL';",
+    ] {
+        let response = send(sql).await;
+        assert_eq!(response.first(), Some(&3), "{sql}");
+        assert!(text_of(&response).contains("requires superuser"), "{sql}: {}", text_of(&response));
+    }
+    let response = send("KV 'SET' CONFIG 1").await;
+    assert!(!text_of(&response).contains("requires superuser"), "an ordinary command: {}", text_of(&response));
+}
+
 #[tokio::test]
 async fn an_ordinary_user_cannot_create_a_role() {
     let context = NativeContext {

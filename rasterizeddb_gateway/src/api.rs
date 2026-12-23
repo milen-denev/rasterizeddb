@@ -241,6 +241,7 @@ pub async fn serve(
                 404 => "Not Found",
                 405 => "Method Not Allowed",
                 409 => "Conflict",
+                412 => "Precondition Failed",
                 413 => "Payload Too Large",
                 _ => "Error",
             };
@@ -265,6 +266,10 @@ pub struct Request {
     /// a console), for the audit log. The token alone authorises; this
     /// only names.
     pub actor: Option<String>,
+    /// `If-None-Match: *`: a PUT that makes a thing and must not change one
+    /// that is there. An extension's path reads it as `only_new=1` in the
+    /// query.
+    pub only_new: bool,
     pub body: Vec<u8>,
 }
 
@@ -296,6 +301,7 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
         let mut length = 0usize;
         let mut token = None;
         let mut actor = None;
+        let mut only_new = false;
         for l in lines {
             let Some((k, v)) = l.split_once(':') else { continue };
             match k.trim().to_ascii_lowercase().as_str() {
@@ -306,6 +312,7 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
                     let a: String = v.trim().chars().filter(|c| !c.is_control()).take(64).collect();
                     actor = Some(a).filter(|a| !a.is_empty());
                 }
+                "if-none-match" => only_new = v.trim() == "*",
                 _ => {}
             }
         }
@@ -321,7 +328,7 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
             body.extend_from_slice(&chunk[..n]);
         }
         body.truncate(length);
-        Ok(Request { method, path, query, token, actor, body })
+        Ok(Request { method, path, query, token, actor, only_new, body })
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), read).await.map_err(|_| (400, "the request took too long".to_string()))?
 }
@@ -357,6 +364,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
         }
     };
     let path = req.path.trim_end_matches('/');
+    let query = if req.only_new { format!("{}&only_new=1", req.query) } else { req.query.clone() };
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     #[cfg(feature = "firewall")]
     if let ["v1", "firewall", rest @ ..] = segs.as_slice() {
@@ -568,7 +576,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                 Err(e) => (500, json!({ "error": e.to_string() })),
             }
         }
-        (method, _) => match ext.and_then(|x| x.handle(ctx, method, path, &req.query, &body)) {
+        (method, _) => match ext.and_then(|x| x.handle(ctx, method, path, &query, &body)) {
             Some(f) => f.await,
             None => (404, json!({ "error": format!("no {method} {path}") })),
         },

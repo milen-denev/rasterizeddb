@@ -125,6 +125,10 @@ impl Known {
 fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option<String>, String> {
     let mut text = text.to_string();
     let mut changed = false;
+    // A body that calls another twice, that another twice, doubles at each
+    // level: as `functions::inline_calls`, by what its functions say.
+    let bodies = routines.values().flatten().map(|r| r.body.len()).fold(0usize, usize::saturating_add);
+    let most = crate::core::stack_limit::most_text(text.len()).saturating_add(bodies.saturating_mul(16));
     for _ in 0..MAX_DEPTH {
         let calls = functions::outermost_calls(&text, &|name: &str| routines.contains_key(name));
         if calls.is_empty() {
@@ -132,13 +136,18 @@ fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option
         }
         let mut put: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let names = super::call_scope::Text::new(&text);
+        let mut written = text.len();
         for call in calls.iter().rev() {
             let named = &routines[&call.name];
             let routine = named.iter().find(|r| r.arg_types.len() == call.args.len()).or_else(|| named.first());
             let Some(routine) = routine else { continue };
-            put.push((call.span.clone(), functions::stored_call_text(&names, call, routine).map_err(|(_, e)| e)?));
+            let value = functions::stored_call_text(&names, call, routine).map_err(|(_, e)| e)?;
+            written = written.saturating_add(value.len());
+            crate::core::stack_limit::fits_text(most, written).map_err(|(_, e)| e)?;
+            put.push((call.span.clone(), value));
         }
         for (span, value) in put {
+            crate::core::cancel::text_read(text.len());
             text.replace_range(span, &value);
         }
         changed = true;

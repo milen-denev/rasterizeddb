@@ -132,6 +132,7 @@ fn in_their_places(sql: &str) -> Option<String> {
     // From the last: what a call holds is written before the call is.
     for (start, open) in calls.into_iter().rev() {
         let text = out.as_deref().unwrap_or(sql);
+        crate::core::cancel::text_read(text.len());
         let Some(close) = matching_close(text, open) else { continue };
         let args = split_top_level(&text[open + 1..close], b',');
         let Some(first) = args.iter().position(|a| named(a).is_some()) else { continue };

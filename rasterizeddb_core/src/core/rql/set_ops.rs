@@ -858,6 +858,7 @@ pub(crate) fn type_display(t: &DbType) -> String {
 /// for text (it is one already) and for a type no constant is written for
 /// here.
 fn constant_cast(t: &DbType) -> Option<String> {
+    crate::core::stack_limit::must();
     Some(
         match t {
             DbType::I8 | DbType::I16 => "smallint",

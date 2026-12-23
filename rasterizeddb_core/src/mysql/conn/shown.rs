@@ -358,7 +358,7 @@ impl Session {
         ];
         self.load_columns_view(&tokens).await;
         self.load_system_views(&tokens).await?;
-        let forward = translate::translate(b"", tokens, self, false)?;
+        let forward = self.translated(b"", tokens, false)?;
         let sql = forward.statements.first().cloned().unwrap_or_default();
         self.query_columns(&sql).await
     }

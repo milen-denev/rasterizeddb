@@ -24,9 +24,9 @@ use crate::core::cancel::{CancelReason, StatementCancel};
 /// A message from this size on asks for room.
 pub const LARGE: usize = 1 << 20;
 /// How long a message waits for others to finish.
-const WAIT: Duration = Duration::from_secs(30);
+pub(crate) const WAIT: Duration = Duration::from_secs(30);
 /// And with no other large message to wait for.
-const WAIT_ALONE: Duration = Duration::from_secs(3);
+pub(crate) const WAIT_ALONE: Duration = Duration::from_secs(3);
 /// How often a waiting message looks again, besides each time one finishes.
 const LOOK: Duration = Duration::from_millis(100);
 
@@ -48,7 +48,9 @@ pub const PER_TEXT_BYTE: u64 = 16;
 #[derive(Default)]
 struct Ledger {
     reserved: u64,
-    /// What the server held for itself when nothing was reserved last.
+    /// Given to values and sets as statements make them ([`Growth`]).
+    values: u64,
+    /// What the server held for itself when nothing was given out last.
     at_rest: u64,
 }
 
@@ -61,20 +63,41 @@ impl Ledger {
     /// at rest, or `held` less everything reserved when that is more; and
     /// never more than `held`, when what was held at rest was let go of since.
     fn take(&mut self, need: u64, held: u64, limit: u64) -> bool {
-        if self.reserved == 0 {
-            self.at_rest = held;
-        }
-        self.at_rest = self.at_rest.min(held);
-        let own = self.at_rest.max(held.saturating_sub(self.reserved));
-        let fits = own.saturating_add(self.reserved).saturating_add(need) <= limit;
+        let given = self.rest(held);
+        let own = self.at_rest.max(held.saturating_sub(given));
+        let fits = own.saturating_add(given).saturating_add(need) <= limit;
         if fits {
             self.reserved += need;
         }
         fits
     }
+
+    /// The same for a value a statement makes as it runs, which cannot wait:
+    /// judged by what is held, and not by what others reserved and may never
+    /// take. (Nor by the statement's own reservation, which was measured
+    /// with such values in it.) Values not made yet do count, so that many
+    /// at once do not all find the same room.
+    fn take_value(&mut self, need: u64, held: u64, limit: u64) -> bool {
+        self.rest(held);
+        let fits = held.max(self.at_rest.saturating_add(self.values)).saturating_add(need) <= limit;
+        if fits {
+            self.values += need;
+        }
+        fits
+    }
+
+    /// Notes what the server holds at rest; what is given out.
+    fn rest(&mut self, held: u64) -> u64 {
+        let given = self.reserved + self.values;
+        if given == 0 {
+            self.at_rest = held;
+        }
+        self.at_rest = self.at_rest.min(held);
+        given
+    }
 }
 
-static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { reserved: 0, at_rest: 0 });
+static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { reserved: 0, values: 0, at_rest: 0 });
 
 fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
     LEDGER.lock().unwrap_or_else(PoisonError::into_inner)
@@ -89,9 +112,15 @@ fn freed() -> &'static tokio::sync::Notify {
 #[derive(Debug)]
 pub struct Room {
     bytes: u64,
+    /// Counted in [`Ledger::values`].
+    value: bool,
 }
 
 impl Room {
+    fn uncounted() -> Self {
+        Room { bytes: 0, value: false }
+    }
+
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -100,7 +129,13 @@ impl Room {
 impl Drop for Room {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            ledger().reserved -= self.bytes;
+            let mut l = ledger();
+            if self.value {
+                l.values -= self.bytes;
+            } else {
+                l.reserved -= self.bytes;
+            }
+            drop(l);
             freed().notify_waiters();
         }
     }
@@ -112,7 +147,7 @@ pub const NO_ROOM: &str = "out of memory: the server has no room for a statement
 
 /// The most that may be given out, or `None` when nothing is counted: off, or
 /// this system does not say what the process holds.
-fn limit() -> Option<u64> {
+pub(crate) fn limit() -> Option<u64> {
     static OFF: OnceLock<bool> = OnceLock::new();
     static DEFAULT: OnceLock<Option<u64>> = OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("RDB_LARGE_MESSAGE_ROOM").is_ok_and(|v| v == "0")) {
@@ -175,6 +210,129 @@ async fn room_for(statement: &std::sync::Arc<StatementCancel>, need: u64) -> std
     }
 }
 
+/// Memory for `bytes` bytes as they are, if there is room now: for what a
+/// client is still sending, which waits in its socket and not here. One look:
+/// it is asked on the ports' I/O threads, which have others to serve.
+pub(crate) fn take_now(bytes: u64) -> Option<Room> {
+    let Some(limit) = limit() else { return Some(Room::uncounted()) };
+    if bytes > limit {
+        return None;
+    }
+    let Some(held) = crate::core::memory_guard::held_bytes() else { return Some(Room::uncounted()) };
+    // Made only when it was taken: a dropped one gives its bytes back.
+    let taken = ledger().take(bytes, held, limit);
+    taken.then(|| Room { bytes, value: false })
+}
+
+/// Memory for `bytes` bytes a statement makes as it runs, if the server has
+/// them ([`Ledger::take_value`]).
+fn take_value_now(bytes: u64) -> Option<Room> {
+    let Some(limit) = limit() else { return Some(Room::uncounted()) };
+    if bytes > limit {
+        return None;
+    }
+    let mut looked = 0;
+    loop {
+        let Some(held) = crate::core::memory_guard::held_bytes() else { return Some(Room::uncounted()) };
+        if ledger().take_value(bytes, held, limit) {
+            return Some(Room { bytes, value: true });
+        }
+        // Freed memory the allocator keeps is room too, and then the cache.
+        match looked {
+            0 => {}
+            1 if crate::cache::query_cache::cached_bytes() > 0 => crate::cache::query_cache::clear(),
+            _ => return None,
+        }
+        crate::release_freed_memory();
+        looked += 1;
+    }
+}
+
+/// What large messages have reserved now.
+pub(crate) fn reserved() -> u64 {
+    ledger().reserved
+}
+
+/// Until something is given back, or it is time to look again.
+pub(crate) async fn next_look() {
+    let _ = tokio::time::timeout(LOOK, freed().notified()).await;
+}
+
+/// The most one value a function makes may take: PostgreSQL's 1 GB, or an
+/// eighth of the server's memory where customers share it.
+pub(crate) fn most_per_value() -> u64 {
+    const MOST: u64 = (1 << 30) - 1;
+    match limit() {
+        Some(limit) if crate::core::policy_hooks::installed() => (limit / 8).clamp(16 << 20, MOST),
+        _ => MOST,
+    }
+}
+
+/// The error for a value past [`most_per_value`] (`54000`).
+pub(crate) const TOO_LONG: &str = "requested length too large";
+
+/// Asked before a function makes a value of `value` bytes with `work` bytes
+/// beside it (the pieces a text is split into): keeps the memory while the
+/// value is made. Nothing is asked for a small one. There is no waiting
+/// inside a function, so without room the statement fails with `53200`.
+#[inline]
+pub(crate) fn room_for_value(value: u64, work: u64) -> Result<Option<Room>, String> {
+    if value.saturating_add(work) < LARGE as u64 { Ok(None) } else { room_for_large_value(value, work) }
+}
+
+#[cold]
+#[inline(never)]
+fn room_for_large_value(value: u64, work: u64) -> Result<Option<Room>, String> {
+    if value > most_per_value() {
+        return Err(TOO_LONG.to_string());
+    }
+    crate::core::cancel::go_on()?;
+    // The value, and the copy its caller makes of it.
+    take_value_now(value.saturating_mul(2).saturating_add(work)).map(Some).ok_or_else(|| NO_ROOM.to_string())
+}
+
+/// Memory that grows while something is collected (a DISTINCT set, a list of
+/// rows), taken in steps ahead of it and given back when dropped.
+#[derive(Default, Debug)]
+pub(crate) struct Growth {
+    rooms: Vec<Room>,
+    have: u64,
+}
+
+impl Growth {
+    /// Asked with what is held now, before it grows further.
+    #[inline]
+    pub(crate) fn reach(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes < self.have || bytes < LARGE as u64 { Ok(()) } else { self.more(bytes) }
+    }
+
+    /// [`Self::reach`] for one value being made, which may not pass
+    /// [`most_per_value`].
+    #[inline]
+    pub(crate) fn reach_value(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes >= LARGE as u64 && bytes > most_per_value() {
+            return Err(TOO_LONG.to_string());
+        }
+        self.reach(bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn more(&mut self, bytes: u64) -> Result<(), String> {
+        const STEP: u64 = 8 << 20;
+        crate::core::cancel::go_on()?;
+        let short = bytes - self.have;
+        // Half as much again, so a large set asks seldom; near the limit
+        // only the next step.
+        let room = take_value_now(short + STEP.max(bytes / 2))
+            .or_else(|| take_value_now(short + STEP))
+            .ok_or_else(|| NO_ROOM.to_string())?;
+        self.have += if room.bytes == 0 { short + STEP } else { room.bytes };
+        self.rooms.push(room);
+        Ok(())
+    }
+}
+
 /// `mine`: what the statement holds already, which no wait gives back.
 async fn wait(
     need: u64,
@@ -182,7 +340,7 @@ async fn wait(
     queue: Option<&tokio::sync::Mutex<()>>,
     statement: Option<&std::sync::Arc<StatementCancel>>,
 ) -> Result<Room, &'static str> {
-    let Some(limit) = limit() else { return Ok(Room { bytes: 0 }) };
+    let Some(limit) = limit() else { return Ok(Room::uncounted()) };
     if need.saturating_add(mine) > limit {
         return Err(NO_ROOM);
     }
@@ -202,11 +360,11 @@ async fn wait(
         }
         // Made before the look, so one that finishes in between is not missed.
         let next = freed().notified();
-        let Some(held) = crate::core::memory_guard::held_bytes() else { return Ok(Room { bytes: 0 }) };
+        let Some(held) = crate::core::memory_guard::held_bytes() else { return Ok(Room::uncounted()) };
         let alone = {
             let mut l = ledger();
             if l.take(need, held, limit) {
-                return Ok(Room { bytes: need });
+                return Ok(Room { bytes: need, value: false });
             }
             l.reserved <= mine
         };
@@ -268,6 +426,22 @@ mod tests {
         assert!(l.take(300 * MB, 100 * MB, 500 * MB));
     }
 
+    /// What another statement reserved and has not taken refuses no value; a
+    /// value that is to be made does, and is waited for by messages.
+    #[test]
+    fn a_value_is_judged_by_what_is_held() {
+        let mut l = Ledger::default();
+        assert!(l.take(1300 * MB, 200 * MB, 1600 * MB));
+        assert!(!l.take(300 * MB, 250 * MB, 1600 * MB), "a message waits");
+        assert!(l.take_value(300 * MB, 250 * MB, 1600 * MB));
+        assert_eq!((l.reserved, l.values), (1300 * MB, 300 * MB));
+        assert!(!l.take_value(1200 * MB, 250 * MB, 1600 * MB), "the first is not made yet");
+        assert!(!l.take_value(200 * MB, 1500 * MB, 1600 * MB), "the memory is really in use");
+        l.reserved = 0;
+        assert!(!l.take(1200 * MB, 250 * MB, 1600 * MB));
+        assert!(l.take(1000 * MB, 250 * MB, 1600 * MB));
+    }
+
     #[tokio::test]
     async fn one_that_can_never_fit_is_refused_at_once() {
         let began = Instant::now();
@@ -277,5 +451,23 @@ mod tests {
         assert!(wait(limit().unwrap_or(u64::MAX / 2), 1 << 20, None, None).await.is_err() || limit().is_none());
         let small = room(LARGE as u64).await.expect("room for a megabyte");
         drop(small);
+        assert!(take_now(LARGE as u64).is_some());
+        assert!(take_now(u64::MAX / 2).is_none() || limit().is_none());
+    }
+
+    #[test]
+    fn a_value_is_refused_past_its_limit_and_a_growing_set_without_room() {
+        assert!(room_for_value(100, 100).expect("small").is_none());
+        assert!(room_for_value(LARGE as u64, 0).expect("room for a megabyte").is_some());
+        assert_eq!(room_for_value(1 << 30, 0).unwrap_err(), TOO_LONG);
+        let mut growth = Growth::default();
+        growth.reach(1000).expect("nothing asked");
+        assert_eq!(growth.have, 0);
+        growth.reach(LARGE as u64).expect("room for a megabyte");
+        assert!(growth.have > LARGE as u64);
+        assert!(growth.reach(growth.have - 1).is_ok());
+        if limit().is_some() {
+            assert_eq!(growth.reach(u64::MAX / 4).unwrap_err(), NO_ROOM);
+        }
     }
 }

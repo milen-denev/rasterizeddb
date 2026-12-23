@@ -43,6 +43,7 @@ use super::acl::{self, Access, Kind, Need};
 use super::{Broker, DdlPolicy, ddl_policy};
 use crate::core::database::Database;
 use crate::core::listen::{self, Listeners, Sock, SocketSpec};
+use crate::core::receive::Receiving;
 
 const HDR_PROPS: &[u8] = b"amqp-p";
 const HDR_EXCHANGE: &[u8] = b"amqp-x";
@@ -59,6 +60,7 @@ const CHANNEL_ERROR: u16 = 504;
 const NOT_IMPLEMENTED: u16 = 540;
 const INTERNAL_ERROR: u16 = 541;
 const FRAME_ERROR: u16 = 501;
+const RESOURCE_ERROR: u16 = 506;
 /// Channels a connection may open (proposed in connection.tune).
 const CHANNEL_MAX: u16 = 2047;
 
@@ -222,7 +224,7 @@ struct Conn {
     /// one's until `connection.open` picks another.
     database: rclite::Arc<Database>,
     broker: Arc<Broker>,
-    _session: Option<crate::core::database::catalog::SessionGuard>,
+    _session: listen::Attached,
     /// The credentials of `connection.start-ok`, checked at
     /// `connection.open`, once the virtual host says which database's roles
     /// they are.
@@ -250,6 +252,10 @@ struct Conn {
     group: Option<Group>,
     parked: Vec<Parked>,
     last_input: Instant,
+    /// Room for the frame being received, and for the bodies of the
+    /// messages its channels have begun.
+    receiving: Receiving,
+    bodies: Receiving,
 }
 
 type Flow = Result<(), ()>;
@@ -261,7 +267,7 @@ impl Conn {
         Conn {
             database: shared.served.default.clone(),
             broker: shared.broker.clone(),
-            _session: None,
+            _session: listen::Attached::default(),
             creds: None,
             shared,
             stage: Stage::Start,
@@ -280,6 +286,8 @@ impl Conn {
             group: None,
             parked: Vec::new(),
             last_input: Instant::now(),
+            receiving: Receiving::default(),
+            bodies: Receiving::default(),
         }
     }
 
@@ -287,7 +295,7 @@ impl Conn {
         // Until it has logged in, a connection has a deadline, as an MQTT
         // one has for its CONNECT.
         let opened = Instant::now();
-        let login = Duration::from_secs(30);
+        let login = listen::login_time();
         let mut head = [0u8; 8];
         match tokio::time::timeout(login, sock.read_exact(&mut head)).await {
             Ok(r) => r?,
@@ -328,6 +336,7 @@ impl Conn {
                 }
             }
             buf.drain(..at);
+            self.receiving.shrink(&mut buf, 64 * 1024);
             self.flush_group(&mut out);
             self.release_parked(&mut out);
             while let Ok(f) = self.push_rx.try_recv() {
@@ -341,20 +350,21 @@ impl Conn {
             if stop || self.stage == Stage::Closing && self.channels.is_empty() {
                 return Ok(());
             }
+            let mut more = if buf.capacity() - buf.len() < 16 * 1024 { 64 * 1024 } else { 0 };
             if let Some(need) = codec::frame_need(&buf) {
                 if need > buf.capacity() {
-                    buf.reserve(need - buf.len());
+                    more = more.max(need - buf.len());
                 }
             }
-            if buf.capacity() - buf.len() < 16 * 1024 {
-                buf.reserve(64 * 1024);
-            }
+            self.receiving
+                .reserve_in(&self.database.name, &mut buf, more)
+                .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
             if self.stage != Stage::Running && self.stage != Stage::Closing && opened.elapsed() > login {
                 return Ok(());
             }
             let wait = self.park_wait();
             tokio::select! {
-                r = sock.read_buf(&mut buf) => {
+                r = self.bodies.wait(self.receiving.wait(sock.read_buf(&mut buf))) => {
                     if r? == 0 {
                         return Ok(());
                     }
@@ -591,6 +601,11 @@ impl Conn {
                     self.connection_close(out, FRAME_ERROR, "more than 1 GiB of unfinished messages on this connection", 0, 0);
                     return Err(());
                 }
+                self.bodies.of(&self.database.name);
+                if let Err(e) = self.bodies.hold(pending + payload.len()) {
+                    self.connection_close(out, RESOURCE_ERROR, e, 0, 0);
+                    return Err(());
+                }
                 let Some(c) = self.channels.get_mut(&ch) else { return Ok(()) };
                 if c.closing {
                     return Ok(());
@@ -606,6 +621,9 @@ impl Conn {
                 }
                 if inc.body.len() as u64 == inc.size {
                     self.message_complete(ch, out);
+                    // What the other channels hold is counted again with
+                    // their next frame.
+                    self.bodies.let_go();
                 }
                 Ok(())
             }
@@ -648,7 +666,10 @@ impl Conn {
                     _ => None,
                 };
                 match &self.shared.config.auth {
-                    AmqpAuth::Trust => self.access = Access::unrestricted(""),
+                    AmqpAuth::Trust => {
+                        listen::logged_in();
+                        self.access = Access::unrestricted("");
+                    }
                     AmqpAuth::Roles => {
                         let Some(creds) = creds else {
                             self.connection_close(out, ACCESS_REFUSED, "unsupported mechanism or malformed credentials", 10, 11);
@@ -1033,6 +1054,7 @@ impl Conn {
                 if !exchange.is_empty() && broker.exchange_kind(&exchange).is_some() || exchange.is_empty() && broker.topic(&key).is_some() {
                     self.publish_ok(&exchange, &key)?;
                 }
+                broker.takes_messages().map_err(|e| (RESOURCE_ERROR, e.message))?;
                 let c = self.channels.get_mut(&ch).expect("open");
                 c.incoming = Some(Incoming { exchange, key, mandatory, props: Vec::new(), size: 0, body: Vec::new(), have_header: false });
             }

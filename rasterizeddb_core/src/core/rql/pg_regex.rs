@@ -51,6 +51,8 @@ pub enum PgRegexError {
     BadOption(String),
     /// Outside the verified subset: what it uses.
     Unsupported(String),
+    /// Groups nested past the stack: SQLSTATE 54001.
+    TooDeep,
 }
 
 impl PgRegexError {
@@ -59,6 +61,7 @@ impl PgRegexError {
         match self {
             PgRegexError::Invalid(m) => format!("invalid regular expression: {m}"),
             PgRegexError::BadOption(m) => m.clone(),
+            PgRegexError::TooDeep => crate::core::stack_limit::MESSAGE.to_string(),
             PgRegexError::Unsupported(m) => format!("a regular expression using {m} is not supported"),
         }
     }
@@ -86,6 +89,8 @@ impl PgRegex {
         if self.ascii_only && !text.is_ascii() {
             return None;
         }
+        // What stops the statement is found by its next look.
+        let _ = crate::core::cancel::long_work(text.len());
         Some(self.re.is_match(text))
     }
 
@@ -97,12 +102,21 @@ impl PgRegex {
         if self.ascii_only && !text.is_ascii() {
             return None;
         }
-        Some(
-            self.re
-                .captures_iter(&text[from..])
-                .map(|caps| caps.iter().map(|g| g.map(|m| (from + m.start(), from + m.end()))).collect())
-                .collect(),
-        )
+        let _ = crate::core::cancel::long_work(text.len());
+        let mut out: Vec<Vec<Option<(usize, usize)>>> = Vec::new();
+        let mut growth = crate::core::large_memory::Growth::default();
+        for caps in self.re.captures_iter(&text[from..]) {
+            // A match may be one character of a text of millions, and is
+            // some ninety bytes here.
+            if out.len() % 4096 == 4095 {
+                crate::core::cancel::must_go_on();
+                if let Err(e) = growth.reach(out.len() as u64 * (48 + 24 * caps.len() as u64)) {
+                    crate::core::stack_limit::unwind_with(e);
+                }
+            }
+            out.push(caps.iter().map(|g| g.map(|m| (from + m.start(), from + m.end()))).collect());
+        }
+        Some(out)
     }
 
     /// `regexp_replace`: the first match (every one when `global`)
@@ -111,15 +125,24 @@ impl PgRegex {
     /// `None` when the answer cannot be vouched for (as [`Self::matches`]).
     /// The caller keeps to patterns whose match boundaries are PostgreSQL's
     /// (`pg_functions::regexp_replace`).
-    pub fn replace(&self, text: &str, replacement: &str, global: bool) -> Option<String> {
+    ///
+    /// The replacement may be the longer part, a group in it taken any
+    /// number of times: what is made is measured as it grows.
+    pub fn replace(&self, text: &str, replacement: &str, global: bool) -> Result<Option<String>, String> {
         if self.ascii_only && !text.is_ascii() {
-            return None;
+            return Ok(None);
         }
+        crate::core::cancel::long_work(text.len())?;
+        let mut growth = crate::core::large_memory::Growth::default();
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
-        for caps in self.re.captures_iter(text) {
+        for (n, caps) in self.re.captures_iter(text).enumerate() {
+            if n % 4096 == 4095 {
+                crate::core::cancel::go_on()?;
+            }
             let whole = caps.get(0).expect("group 0 always matches");
             out.push_str(&text[last..whole.start()]);
+            growth.reach_value(out.len() as u64)?;
             let mut chars = replacement.chars().peekable();
             while let Some(c) = chars.next() {
                 if c != '\\' {
@@ -131,11 +154,13 @@ impl PgRegex {
                         chars.next();
                         if let Some(group) = caps.get(d as usize - '0' as usize) {
                             out.push_str(group.as_str());
+                            growth.reach_value(out.len() as u64)?;
                         }
                     }
                     Some('&') => {
                         chars.next();
                         out.push_str(whole.as_str());
+                        growth.reach_value(out.len() as u64)?;
                     }
                     Some('\\') => {
                         chars.next();
@@ -144,13 +169,14 @@ impl PgRegex {
                     _ => out.push('\\'),
                 }
             }
+            growth.reach_value(out.len() as u64)?;
             last = whole.end();
             if !global {
                 break;
             }
         }
         out.push_str(&text[last..]);
-        Some(out)
+        Ok(Some(out))
     }
 }
 
@@ -321,6 +347,10 @@ impl<'a> Parser<'a> {
     }
 
     fn alt(&mut self) -> Result<String, PgRegexError> {
+        // The engine compiles 250 levels, and each one copies what is in it.
+        if self.depth > 1000 || crate::core::stack_limit::low() {
+            return Err(PgRegexError::TooDeep);
+        }
         let mut s = self.concat()?;
         while self.peek() == Some('|') {
             self.i += 1;
@@ -793,6 +823,21 @@ pub fn similar_to_escape(pattern: &str, escape: Option<char>) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_nested_past_the_stack_are_refused() {
+        for p in ["(".repeat(100_000), format!("{}a{}", "(".repeat(100_000), ")".repeat(100_000))] {
+            assert_eq!(compile(&p, "").err().map(|e| e.message()), Some(crate::core::stack_limit::MESSAGE.to_string()));
+        }
+        assert_eq!(m(&format!("{}a{}", "(".repeat(50), ")".repeat(50)), "", "a"), Some(true));
+    }
+
+    #[test]
+    fn a_replacement_is_measured_as_it_grows() {
+        let re = compile("(a+)", "").unwrap();
+        assert_eq!(re.replace(&"a".repeat(2 << 20), &"\\1".repeat(3), true).unwrap().unwrap().len(), 6 << 20);
+        assert_eq!(re.replace("xaay", "<\\1>", true), Ok(Some("x<aa>y".to_string())));
+    }
 
     fn m(p: &str, f: &str, s: &str) -> Option<bool> {
         compile(p, f).unwrap_or_else(|e| panic!("{p:?}: {e:?}")).matches(s)

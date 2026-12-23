@@ -288,7 +288,7 @@ struct Conn {
     /// The database the connection works on: the default one's until a
     /// SASL login names another.
     t: Arc<Tenant>,
-    _session: Option<crate::core::database::catalog::SessionGuard>,
+    _session: listen::Attached,
     authed: bool,
     /// Who the connection is and what it may use (`acl`).
     access: Access,
@@ -302,12 +302,15 @@ struct Conn {
 
 async fn connection(mut sock: Sock, shared: Arc<Shared>, host: String) -> io::Result<()> {
     let trust = matches!(shared.config.auth, KafkaAuth::Trust);
+    if trust {
+        listen::logged_in();
+    }
     let mut conn = Conn {
         authed: trust,
         access: if trust { Access::unrestricted("") } else { Access::new("", false) },
         acl_effects: Vec::new(),
         t: shared.default.clone(),
-        _session: None,
+        _session: listen::Attached::default(),
         shared,
         host,
         raw_sasl: false,
@@ -315,7 +318,8 @@ async fn connection(mut sock: Sock, shared: Arc<Shared>, host: String) -> io::Re
     };
     let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
-    let login_by = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut receiving = crate::core::receive::Receiving::default();
+    let login_by = tokio::time::Instant::now() + listen::login_time();
     loop {
         while buf.len() < 4 {
             // Until it has logged in, a connection has a deadline: one that
@@ -338,14 +342,19 @@ async fn connection(mut sock: Sock, shared: Arc<Shared>, host: String) -> io::Re
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("request of {size} bytes")));
         }
         let total = 4 + size as usize;
-        if buf.capacity() < total {
-            buf.reserve(total - buf.len());
-        }
         while buf.len() < total {
+            // A step at a time: the size is the client's claim until its
+            // bytes arrive.
+            let left = total - buf.len();
+            if buf.capacity() - buf.len() < left.min(64 * 1024) {
+                receiving
+                    .reserve_in(&conn.t.database.name, &mut buf, left.min(8 << 20))
+                    .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+            }
             // Until it has logged in, a connection has a deadline: one that
             // sends nothing, or a byte at a time, does not hold its slot.
             let n = if conn.authed {
-                sock.read_buf(&mut buf).await?
+                receiving.wait(sock.read_buf(&mut buf)).await?
             } else {
                 match tokio::time::timeout_at(login_by, sock.read_buf(&mut buf)).await {
                     Ok(r) => r?,
@@ -359,6 +368,7 @@ async fn connection(mut sock: Sock, shared: Arc<Shared>, host: String) -> io::Re
         out.clear();
         let keep_going = conn.request(&buf[4..total], &mut out).await;
         buf.drain(..total);
+        receiving.shrink(&mut buf, 64 * 1024);
         if !out.is_empty() {
             sock.write_all(&out).await?;
         }
@@ -872,6 +882,7 @@ impl Conn {
             let name = r.str()?.to_string();
             let parts = r.array()?;
             let topic = self.topic_or_create(&name).and_then(|t| self.check_topic(&name, Need::Produce).map(|()| t));
+            let topic = topic.and_then(|t| self.t.broker.takes_messages().map(|()| t));
             let mut outs = Vec::with_capacity(parts.min(1024));
             for _ in 0..parts {
                 let index = r.i32()?;

@@ -301,13 +301,14 @@ measured.
 
 The limit is the tenant's: `CREATE TENANT … LIMITS (storage = '20GB')`, or
 `limit <database> max_bytes <n>` in the enterprise configuration. What counts
-is what `pg_database_size` reports, indexes and dead rows included, and not the
-write-ahead log. At the limit, INSERT, UPDATE, COPY FROM, CREATE TABLE, CREATE
+is what `pg_database_size` reports, indexes and dead rows included, less what a
+VACUUM freed in the files for new rows, and the broker's topics; not the
+write-ahead log. So DELETE and then VACUUM let a full tenant write again. At the limit, INSERT, UPDATE, COPY FROM, CREATE TABLE, CREATE
 INDEX and ADD COLUMN fail with `53100`; reads, DELETE, TRUNCATE, DROP and
 VACUUM go on. Sizes are measured about once a second, so a tenant can pass its
 limit by what it writes in that time, or in one statement. On a sharded cluster
-the limit holds on each shard. Tables on a key/value store and the broker's own
-storage are not counted.
+the limit holds on each shard. Tables on a key/value store are not counted. The
+operator's sessions are not held to it.
 
 `--tenant-quotas off` turns measuring and refusing off. `/metrics` has
 `rdb_database_quota_bytes`, `rdb_database_quota_used_bytes` and

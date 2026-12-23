@@ -657,7 +657,9 @@ fn drop_prepared(catalog: &crate::core::database::catalog::DatabaseCatalog) -> R
     #[cfg(feature = "sharding_2pc")]
     for db in catalog.all() {
         for gid in db.prepared()?.into_keys() {
-            db.finish_prepared(&gid, false, None).map_err(|e| format!("database {}: {gid}: {e}", db.name))?;
+            // The notifications kept for it are dropped with it.
+            let ended = || drop(crate::pgwire::prepared_notes::take(&db, &gid));
+            db.finish_prepared(&gid, false, None, ended).map_err(|e| format!("database {}: {gid}: {e}", db.name))?;
         }
     }
     let _ = catalog;

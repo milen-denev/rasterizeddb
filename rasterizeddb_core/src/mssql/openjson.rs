@@ -83,6 +83,7 @@ fn is_call(tokens: &[Token], at: usize) -> bool {
 
 /// Every `OPENJSON` of `tokens` as the rows it reads.
 pub(crate) fn pass(tokens: Vec<Token>, env: &dyn Env) -> Result<Vec<Token>, TsqlError> {
+    crate::core::stack_limit::must();
     if !(0..tokens.len()).any(|i| is_call(&tokens, i)) {
         return Ok(tokens);
     }

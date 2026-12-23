@@ -1808,6 +1808,7 @@ impl Acc {
     /// The function's own accumulator over the distinct values, for a
     /// [`Acc::Distinct`]; `None` for every other kind.
     fn resolve(&self) -> Option<Acc> {
+        crate::core::stack_limit::must();
         let Acc::Distinct { seen, template, ty, null, collation, numeric_text, .. } = self else {
             return None;
         };
@@ -2168,12 +2169,21 @@ impl Acc {
             if let (Some(value), Some(strength)) = (bytes, *collation) {
                 // One value per key: the first seen stands for the others.
                 if keys.insert(crate::core::rql::collation::key_bytes(value, strength)) {
+                    note_kept(2 * value.len() + 64);
                     seen.insert(value.to_vec());
                 }
                 return;
             }
             if let Some(value) = bytes {
+                let had = (seen.len(), keys.len());
                 insert_distinct(seen, keys, own, value);
+                // The value, and the key of one that is not its own.
+                if seen.len() > had.0 {
+                    note_kept(value.len());
+                }
+                if keys.len() > had.1 {
+                    note_kept(value.len());
+                }
             }
             return;
         }
@@ -2448,6 +2458,7 @@ impl Acc {
             Acc::Distinct { seen: theirs, null: their_null, keys: their_keys, .. },
         ) = (&mut *self, other)
         {
+            theirs.iter().for_each(|v| note_kept(v.len()));
             match collation {
                 // No value on either side is in other bytes than its key.
                 None if keys.is_empty()
@@ -2487,6 +2498,7 @@ impl Acc {
                     *values = Vec::new();
                     *held = usize::MAX;
                 } else {
+                    note_kept(*their_held + 64 * theirs.len());
                     values.extend(theirs.iter().cloned());
                     *held = total;
                 }
@@ -2723,6 +2735,8 @@ impl Acc {
         if *held == usize::MAX {
             return Err(collect_too_large(*limit));
         }
+        // The list as text, made beside the values.
+        let _room = crate::core::large_memory::room_for_value(*held as u64, 0)?;
         let mut values: Vec<&(Vec<Option<(Vec<u8>, DbType)>>, Option<Vec<u8>>)> = values.iter().collect();
         if !order.is_empty() {
             values.sort_by(|a, b| {
@@ -4084,6 +4098,25 @@ pub struct Folder<'p> {
     /// Bytes of groups made since the last charge, charged every
     /// [`CHARGE_EVERY_GROUPS`] groups.
     uncharged: u64,
+    /// Bytes of values the accumulators keep (a DISTINCT set, a collecting
+    /// aggregate), and the memory taken for them.
+    kept: u64,
+    room: crate::core::large_memory::Growth,
+}
+
+thread_local! {
+    /// Bytes the accumulators of this thread kept since their folder last
+    /// asked ([`Folder::settle`]): keeping a value cannot fail, its folder
+    /// can. Begun again with every row, chunk and merge: an accumulator
+    /// without a folder (a window's) keeps values too, and nobody asks.
+    static KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A value of `bytes` bytes was kept: with it goes its vector, its place in
+/// the table, and what the allocator adds.
+#[inline]
+fn note_kept(bytes: usize) {
+    KEPT.set(KEPT.get() + bytes as u64 + 64);
 }
 
 /// How many new groups are charged at once: one atomic add per this many.
@@ -4329,7 +4362,27 @@ impl<'p> Folder<'p> {
             state: ahash::RandomState::new(),
             cancel: crate::core::cancel::current(),
             uncharged: 0,
+            kept: 0,
+            room: Default::default(),
         }
+    }
+
+    /// Takes memory for the values the accumulators kept since the last
+    /// call, and charges the statement for them.
+    #[inline]
+    pub(crate) fn settle(&mut self) -> Result<(), String> {
+        if KEPT.get() == 0 {
+            return Ok(());
+        }
+        let bytes = KEPT.replace(0);
+        self.kept += bytes;
+        self.uncharged += bytes;
+        if self.uncharged >= 1 << 20
+            && let Some(cancel) = self.cancel.as_ref()
+        {
+            cancel.charge(std::mem::take(&mut self.uncharged));
+        }
+        self.room.reach(self.kept)
     }
 
     /// This folder, its groups charged to `cancel`'s statement: for one made
@@ -4401,6 +4454,7 @@ impl<'p> Folder<'p> {
     /// Folds one row into its group.
     pub fn push(&mut self, row: &Row) -> Result<(), String> {
         let at = self.group_of_row(row)?;
+        KEPT.set(0);
         let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
         accumulate_row(
             self.plan,
@@ -4412,7 +4466,8 @@ impl<'p> Folder<'p> {
             &self.computed_at,
             self.n_items,
             run,
-        )
+        )?;
+        self.settle()
     }
 
     /// Merges group `g` of `other`, a folder of the same aggregates under
@@ -4420,11 +4475,12 @@ impl<'p> Folder<'p> {
     pub fn absorb(&mut self, row: &Row, other: &Folder<'_>, g: usize) -> Result<(), String> {
         debug_assert_eq!(self.stride, other.stride);
         let at = self.group_of_row(row)?;
+        KEPT.set(0);
         let ours = &mut self.accs[at * self.stride..(at + 1) * self.stride];
         for (acc, their) in ours.iter_mut().zip(&other.accs[g * other.stride..(g + 1) * other.stride]) {
             acc.merge(their);
         }
-        Ok(())
+        self.settle()
     }
 
     /// Group `g`'s key, a part for each grouping column, `None` for a NULL.
@@ -4532,11 +4588,13 @@ impl<'p> Folder<'p> {
         if sources.slots.len() != self.positions.wanted.len() {
             return Err("a cell fold was given another plan's columns".to_string());
         }
+        KEPT.set(0);
         // Out of `self` while the accumulators are written.
         let mut cellwise = std::mem::take(&mut self.cellwise);
         let folded = cellwise.begin(sources, chunk).and_then(|()| self.push_chunk_with(&mut cellwise, sources, chunk));
         self.cellwise = cellwise;
         folded?;
+        self.settle()?;
         // No scan batch follows to notice that the groups made here passed
         // the statement's budget, or that it was told to stop.
         if let Some(cancel) = self.cancel.as_ref() {
@@ -4923,6 +4981,7 @@ impl<'p> Folder<'p> {
     /// accumulator by accumulator; one only `other` has is appended after this
     /// folder's groups.
     pub fn merge(&mut self, other: Folder<'_>) {
+        KEPT.set(0);
         for (g, key) in other.keys.iter().enumerate() {
             self.key.clear();
             self.key.extend_from_slice(key);
@@ -4968,6 +5027,7 @@ impl<'p> Folder<'p> {
     #[cfg(feature = "sharding")]
     pub fn merge_partial(&mut self, partial: &[u8]) -> Result<(), String> {
         use crate::core::shard::merge::{PARTIAL_V1, Reader, decode_acc};
+        KEPT.set(0);
         let mut r = Reader::new(partial);
         if r.u8()? != PARTIAL_V1 {
             return Err("XX000: a shard's partial aggregate has a layout this build does not know".to_string());
@@ -4998,6 +5058,7 @@ impl<'p> Folder<'p> {
             for (acc, their) in ours.iter_mut().zip(&theirs) {
                 acc.merge(their);
             }
+            self.settle()?;
         }
         if !r.done() {
             return Err("XX000: a shard's partial aggregate has trailing bytes".to_string());
@@ -5859,13 +5920,15 @@ fn json_string(text: &str) -> String {
 
 /// The most a collecting aggregate keeps, and its name. PostgreSQL's own
 /// limits: a jsonb array's elements 268435455 bytes, any other value 1 GB.
+/// Where customers share the server, no more than any value may be.
 fn collect_limit(func: AggFunc) -> (usize, &'static str) {
-    match func {
+    let (most, name) = match func {
         AggFunc::JsonAgg => (268_435_455, "json_agg"),
         AggFunc::JsonbAgg => (268_435_455, "jsonb_agg"),
         AggFunc::ArrayAgg => (1_073_741_823, "array_agg"),
         _ => (1_073_741_823, "string_agg"),
-    }
+    };
+    (most.min(crate::core::large_memory::most_per_value() as usize), name)
 }
 
 /// SQLSTATE 54000 (`program_limit_exceeded`) through `sqlstate_for`.
@@ -5902,6 +5965,7 @@ fn collect_value(
         *held = usize::MAX;
         return Err(collect_too_large(limit));
     }
+    note_kept(size + 32 * keys.len());
     values.push((keys, bytes.map(<[u8]>::to_vec)));
     Ok(())
 }

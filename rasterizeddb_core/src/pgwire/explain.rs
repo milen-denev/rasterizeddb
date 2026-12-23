@@ -611,6 +611,7 @@ fn json_text(text: &str) -> String {
 
 /// `node` as a JSON object, its lines after the first indented by `at`.
 fn json_node(node: &Node, at: usize) -> String {
+    crate::core::stack_limit::must();
     let pad = " ".repeat(at + 2);
     let mut parts: Vec<String> = node
         .about
@@ -636,6 +637,7 @@ fn xml_text(text: &str) -> String {
 }
 
 fn xml_node(node: &Node, at: usize, out: &mut String) {
+    crate::core::stack_limit::must();
     let pad = " ".repeat(at);
     out.push_str(&format!("{pad}<Plan>\n"));
     for (name, value) in &node.about {

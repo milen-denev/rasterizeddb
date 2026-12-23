@@ -33,7 +33,7 @@ fn main() {
     let mut stats_roles: Vec<String> = Vec::new();
     let mut max_clients: usize = 4096;
     let mut stats_dir: Option<String> = None;
-    let mut shard_role = "rasterized".to_string();
+    let mut shard_role: Option<String> = None;
     let mut operator_database = "postgres".to_string();
     let mut flush_secs: u64 = 60;
     let mut retention_hours: u64 = 168;
@@ -75,14 +75,17 @@ fn main() {
             }
             "--traffic-flush-secs" => traffic_flush_secs = num("--traffic-flush-secs", args.next()).max(1),
             "--api-operator-database" => operator_database = args.next().unwrap_or_else(|| fail("--api-operator-database takes a name".into())),
-            "--api-shard-role" => shard_role = args.next().unwrap_or_else(|| fail("--api-shard-role takes a role".into())),
+            "--api-shard-role" => shard_role = Some(args.next().unwrap_or_else(|| fail("--api-shard-role takes a role".into()))),
             _ => rest.push(a),
         }
     }
-    let cfg = match rasterizeddb_gateway::config::Config::from_args(rest.into_iter()) {
+    let mut cfg = match rasterizeddb_gateway::config::Config::from_args(rest.into_iter()) {
         Ok(c) => c,
         Err(e) => fail(e.to_string()),
     };
+    // The operator's role is hidden from strangers whichever way it is named.
+    let shard_role = shard_role.unwrap_or_else(|| "rasterized".to_string());
+    cfg.also_operator_role = Some(shard_role.clone());
     let mut hooks = rasterizeddb_gateway::hooks::Hooks::default();
     // Per-user routes: from a file, or kept by the configuration API in the
     // local store (config_dir).

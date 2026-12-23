@@ -550,6 +550,8 @@ impl<'a> Text<'a> {
     /// What is in scope at the token `at`: the relations of each query around
     /// it, the innermost first.
     fn scopes(&self, at: usize) -> Vec<(&Part, Vec<&Item>)> {
+        // Asked for every name in the text.
+        crate::core::cancel::text_read(self.toks.len());
         let mut around: Vec<&Query> = self.queries.iter().filter(|q| q.range.contains(&at)).collect();
         around.sort_by_key(|q| q.range.len());
         let mut inner = at;
@@ -628,6 +630,7 @@ impl<'a> Text<'a> {
 
     /// The names of the columns the query `range` answers.
     fn query_columns(&self, range: &Range<usize>, columns: Columns<'_>, depth: usize) -> Known {
+        crate::core::cancel::text_read((range.len() + self.queries.len()).max(crate::core::cancel::COUNTED_TEXT));
         let mut out = Known { names: Vec::new(), all: true };
         // `((SELECT …) UNION …)`: named by the first.
         if depth <= MAX_DEPTH && self.punct(range.start, '(') {
@@ -658,6 +661,12 @@ impl<'a> Text<'a> {
             if self.punct(last, '*') && (piece.len() == 1 || (piece.len() == 3 && self.punct(last - 1, '.'))) {
                 let of = if piece.len() == 3 { self.key(piece.start) } else { None };
                 for item in part.items.iter().filter(|i| of.as_ref().is_none_or(|of| i.label == *of)) {
+                    // (`SELECT x.*, x.*` over one like it doubles them at
+                    // each level, and is read as often.)
+                    if out.names.len() > super::whole_rows::MOST_COLUMNS {
+                        out.all = false;
+                        return out;
+                    }
                     let known = self.columns_of(item, columns, depth + 1);
                     out.names.extend(known.names);
                     out.all &= known.all;
@@ -896,6 +905,7 @@ impl<'a> Text<'a> {
     /// Whether the word at `at`, with no `.` beside it, stands where a value
     /// is read: a column or a row, not a type, a function or an alias.
     fn reads_a_value(&self, at: usize) -> bool {
+        crate::core::cancel::text_read(self.toks.len());
         let Some(Tok::Word { quoted, .. }) = self.toks.get(at) else { return false };
         if (!quoted && any_kw(&self.toks[at], NEVER_A_COLUMN)) || self.lists.iter().any(|l| l.contains(&at)) {
             return false;
@@ -966,6 +976,7 @@ impl<'a> Text<'a> {
     /// keys `at` is among: the token before the first key, and whether it is
     /// a `GROUP BY`.
     fn keys_around(&self, query: &Query, at: usize) -> Option<(usize, bool)> {
+        crate::core::cancel::text_read(at.saturating_sub(query.range.start));
         let mut found = None;
         let mut i = query.range.start;
         while i < at {
@@ -1506,6 +1517,7 @@ fn edited(text: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     edits.sort_by_key(|(span, _)| std::cmp::Reverse((span.start, span.end)));
     edits.dedup();
     for (span, value) in edits {
+        crate::core::cancel::text_read(out.len());
         out.replace_range(span, &value);
     }
     out

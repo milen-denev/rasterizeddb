@@ -54,6 +54,17 @@ impl HashAlg {
     }
 }
 
+/// The line that marks a record an operator's session wrote for the ledger
+/// `id`, under a tenancy policy (`crate::server_names`). A comment, so a build
+/// that does not know it reads the record as before. No client can write
+/// one: a quoted name in a ledger statement holds no line break.
+const OPERATOR_MARK: &str = "# operator ";
+
+/// See [`OPERATOR_MARK`].
+pub(crate) fn operator_mark(id: u128) -> String {
+    format!("{OPERATOR_MARK}{id:032x}\n")
+}
+
 /// The folded policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LedgerPolicy {
@@ -77,6 +88,9 @@ pub struct LedgerPolicy {
     /// A vault's key provider (`file:…`, `pkcs11:…`). Fixed at creation;
     /// rotating the key wraps the same data keys under a new one.
     pub key_provider: Option<String>,
+    /// The anchors and key providers named by records an operator's session
+    /// wrote (`OPERATOR_MARK`): the only ones used under a tenancy policy.
+    pub vouched: Vec<String>,
 }
 
 impl LedgerPolicy {
@@ -92,6 +106,7 @@ impl LedgerPolicy {
             holds: BTreeMap::new(),
             key_provider: None,
             versioned: false,
+            vouched: Vec::new(),
         }
     }
 
@@ -120,6 +135,9 @@ impl LedgerPolicy {
             p.push_str("key_provider ");
             p.push_str(k);
             p.push('\n');
+        }
+        if !self.vouched.is_empty() {
+            p.push_str(&operator_mark(self.id));
         }
         p
     }
@@ -185,6 +203,10 @@ pub fn fold(bytes: &[u8], kind: SpecialTable) -> Result<LedgerPolicy, String> {
             return Err(format!("ledger policy record {i} is in a format this build does not know"));
         }
         let bad = |line: &str| format!("ledger policy record {i}: cannot read {line:?}");
+        let marked = payload
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(OPERATOR_MARK))
+            .and_then(|id| u128::from_str_radix(id, 16).ok());
         for line in lines {
             let w: Vec<&str> = line.split_whitespace().collect();
             match (w.as_slice(), policy.as_mut()) {
@@ -221,10 +243,18 @@ pub fn fold(bytes: &[u8], kind: SpecialTable) -> Result<LedgerPolicy, String> {
                     if !p.anchors.iter().any(|x| x == a) {
                         p.anchors.push(a.to_string());
                     }
+                    if marked == Some(p.id) {
+                        p.vouched.push(a.to_string());
+                    }
                 }
                 // Set at creation; a later record moves the vault to another
                 // provider (`VAULT … ROTATE KEY TO`), never to none.
-                (["key_provider", k], Some(p)) => p.key_provider = Some(k.to_string()),
+                (["key_provider", k], Some(p)) => {
+                    p.key_provider = Some(k.to_string());
+                    if marked == Some(p.id) {
+                        p.vouched.push(k.to_string());
+                    }
+                }
                 (["mode", "versioned"], Some(p)) if i == 0 => p.versioned = true,
                 (["hold", name, "set", at], Some(p)) => {
                     let at: i64 = at.parse().map_err(|_| bad(line))?;
@@ -259,6 +289,24 @@ mod tests {
         assert!(fold(&loosened, SpecialTable::Ledger).unwrap_err().contains("tampering"));
         bytes.extend(record("v1\nhold h release 9\n"));
         assert!(fold(&bytes, SpecialTable::Ledger).unwrap().holds.is_empty());
+    }
+
+    #[test]
+    fn only_a_marked_record_vouches_for_what_it_names() {
+        let mut p = LedgerPolicy::new(SpecialTable::Ledger, 1, 1);
+        p.anchors = vec!["dir:/planted".to_string()];
+        let mut bytes = record(&p.creation_payload());
+        assert!(fold(&bytes, SpecialTable::Ledger).unwrap().vouched.is_empty(), "a record from before the mark");
+        // Another ledger's mark is not this one's.
+        bytes.extend(record(&format!("v1\nanchor dir:/other\n{}", operator_mark(p.id ^ 1))));
+        assert!(fold(&bytes, SpecialTable::Ledger).unwrap().vouched.is_empty());
+        bytes.extend(record(&format!("v1\nanchor dir:/worm\n{}", operator_mark(p.id))));
+        let f = fold(&bytes, SpecialTable::Ledger).unwrap();
+        assert_eq!(f.vouched, vec!["dir:/worm".to_string()]);
+        assert_eq!(f.anchors.len(), 3, "nothing recorded is lost");
+        // At creation, and through a round trip.
+        p.vouched = p.anchors.clone();
+        assert_eq!(fold(&record(&p.creation_payload()), SpecialTable::Ledger).unwrap(), p);
     }
 
     #[test]

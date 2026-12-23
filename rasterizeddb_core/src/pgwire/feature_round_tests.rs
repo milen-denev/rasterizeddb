@@ -752,7 +752,7 @@ async fn pgoutput_streams_a_publication() {
     tokio::join!(serve, consume);
 
     // Confirmed: the slot holds nothing more.
-    let slot = crate::core::cdc::slot("frt_out_slot").expect("the slot");
+    let slot = crate::core::cdc::slot(db.id, "frt_out_slot").expect("the slot");
     assert!(slot.pending(0, 10).unwrap().is_empty());
     assert!(!slot.streaming.load(Ordering::Relaxed));
     ok(&db, &mut s, "DROP_REPLICATION_SLOT frt_out_slot").await;

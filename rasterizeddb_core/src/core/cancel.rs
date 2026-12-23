@@ -134,6 +134,13 @@ pub struct StatementCancel {
     overrun_logged: std::sync::atomic::AtomicBool,
     /// What the statement keeps until it ends ([`Self::hold`]).
     held: parking_lot::Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// What its passes read of long texts ([`text_read`]).
+    text_read: AtomicU64,
+    /// Steps under way that [`text_read`] may not end ([`unbroken`]).
+    unbroken: std::sync::atomic::AtomicU32,
+    /// Relations made for this statement alone and not dropped yet
+    /// ([`note_temporary`]).
+    temporaries: parking_lot::Mutex<Vec<Temporary>>,
     /// Bytes of large rows among its results, and the room asked for to read
     /// large rows (`large_memory::room_to_read`).
     large_results: AtomicU64,
@@ -141,6 +148,15 @@ pub struct StatementCancel {
     /// The statement this one runs in, when the server runs it for that one
     /// ([`Self::within`]).
     within: Option<Arc<StatementCancel>>,
+    /// Every worker is held by a statement: this one is to hand its worker's
+    /// queue to another thread at its next look ([`ask_to_step_aside`]), and
+    /// has done so (counted in [`STEPPED_ASIDE`]).
+    step_aside: std::sync::atomic::AtomicBool,
+    stepped_aside: std::sync::atomic::AtomicBool,
+    /// When it last did (milliseconds since it began, and one), and on which
+    /// thread ([`this_thread`]).
+    aside_at: AtomicU64,
+    aside_on: std::sync::atomic::AtomicUsize,
 }
 
 /// What a statement over its `statement_memory` budget fails with.
@@ -207,9 +223,16 @@ impl StatementCancel {
             budget: DEFAULT_BUDGET.load(Ordering::Relaxed),
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
             held: parking_lot::Mutex::new(Vec::new()),
+            text_read: AtomicU64::new(0),
+            unbroken: std::sync::atomic::AtomicU32::new(0),
+            temporaries: parking_lot::Mutex::new(Vec::new()),
             large_results: AtomicU64::new(0),
             large_room: AtomicU64::new(0),
             within: None,
+            step_aside: std::sync::atomic::AtomicBool::new(false),
+            stepped_aside: std::sync::atomic::AtomicBool::new(false),
+            aside_at: AtomicU64::new(0),
+            aside_on: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -415,6 +438,9 @@ impl StatementCancel {
             6 => return Some(CancelReason::MemoryBudget),
             _ => {}
         }
+        if self.step_aside.load(Ordering::Relaxed) {
+            self.hand_worker_over();
+        }
         if let Some(at) = self.deadline {
             if Instant::now() >= at {
                 return Some(CancelReason::Timeout);
@@ -425,6 +451,125 @@ impl StatementCancel {
                 Some(CancelReason::ClientWentAway)
             }
             _ => self.within.as_ref().and_then(|outer| outer.tripped()),
+        }
+    }
+}
+
+impl StatementCancel {
+    /// Gives the runtime worker this statement computes on back to the
+    /// others: its queue goes to another thread, and the statement goes on
+    /// here. The short wait lets that thread take the queue, which is handed
+    /// back to this one otherwise.
+    #[cold]
+    fn hand_worker_over(&self) {
+        // Only where it can be: elsewhere (a scan's own thread, the memory
+        // guard, a runtime of one thread) the request stays for the
+        // statement's own task to find.
+        if !matches!(tokio::runtime::Handle::try_current(), Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            || !self.step_aside.swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        if !self.stepped_aside.swap(true, Ordering::AcqRel)
+            && STEPPED_ASIDE.fetch_add(1, Ordering::AcqRel) >= MAX_STEPPED_ASIDE
+        {
+            STEPPED_ASIDE.fetch_sub(1, Ordering::AcqRel);
+            self.stepped_aside.store(false, Ordering::Release);
+            return;
+        }
+        tokio::task::block_in_place(|| std::thread::sleep(std::time::Duration::from_micros(200)));
+        self.aside_at.store(self.ran_ms() + 1, Ordering::Relaxed);
+        self.aside_on.store(this_thread(), Ordering::Relaxed);
+    }
+
+    fn ran_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Whether it gave its worker away on this thread within the last
+    /// [`ASIDE_AGAIN`] milliseconds: most likely it still computes on a
+    /// thread that is nobody's worker, and giving way costs a sleep.
+    fn is_aside(&self) -> bool {
+        let at = self.aside_at.load(Ordering::Relaxed);
+        at != 0 && self.ran_ms() < at + ASIDE_AGAIN && self.aside_on.load(Ordering::Relaxed) == this_thread()
+    }
+}
+
+/// How long one hand-over does for the next large values a statement
+/// computes on: a cheap function over ten thousand documents slept longer
+/// than it worked.
+const ASIDE_AGAIN: u64 = 10;
+
+/// A number for the running thread, while it lives.
+fn this_thread() -> usize {
+    thread_local! {
+        static HERE: u8 = const { 0 };
+    }
+    HERE.with(|here| std::ptr::from_ref(here) as usize)
+}
+
+impl Drop for StatementCancel {
+    fn drop(&mut self) {
+        if *self.stepped_aside.get_mut() {
+            STEPPED_ASIDE.fetch_sub(1, Ordering::AcqRel);
+        }
+        let left = std::mem::take(self.temporaries.get_mut());
+        if !left.is_empty() {
+            drop_left(left);
+        }
+    }
+}
+
+/// A relation made for one statement (a CTE's, a derived table's, a
+/// catalogue view's).
+struct Temporary {
+    database: rclite::Arc<crate::core::database::Database>,
+    name: String,
+    /// Where it can be dropped: the last holder of the signal may be a thread
+    /// of no runtime.
+    runtime: tokio::runtime::Handle,
+}
+
+/// The running statement is about to make the relation `name` for itself.
+/// What it has not dropped when it ends, an unwind included, is dropped then.
+pub(crate) fn note_temporary(database: &rclite::Arc<crate::core::database::Database>, name: &str) {
+    let _ = STATEMENT_CANCEL.try_with(|c| {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            c.temporaries.lock().push(Temporary { database: database.clone(), name: name.to_string(), runtime });
+        }
+    });
+}
+
+/// The relation `name` ([`note_temporary`]) is gone.
+pub(crate) fn temporary_dropped(name: &str) {
+    let _ = STATEMENT_CANCEL.try_with(|c| c.temporaries.lock().retain(|t| t.name != name));
+}
+
+#[cold]
+fn drop_left(left: Vec<Temporary>) {
+    let Some(runtime) = left.first().map(|t| t.runtime.clone()) else { return };
+    runtime.spawn(async move {
+        for t in left {
+            let sql = format!("DROP TABLE IF EXISTS {}", t.name);
+            let tx = crate::core::mvcc::transaction::FROZEN_TX;
+            if let Err(e) = crate::core::rql::executor::run_statement(&sql, &t.database, tx).await {
+                log::warn!("could not drop the temporary table {} of a statement that ended: {}", t.name, e);
+            }
+        }
+    });
+}
+
+/// Statements running now that gave their worker away: each keeps a thread
+/// of the blocking pool (512) as a worker, so only so many may.
+static STEPPED_ASIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_STEPPED_ASIDE: usize = 128;
+
+/// Asks every statement that has run for `age` to give its runtime worker
+/// away: all of them are held (`core::pulse`).
+pub(crate) fn ask_to_step_aside(age: std::time::Duration) {
+    for statement in running_statements() {
+        if statement.started.elapsed() >= age {
+            statement.step_aside.store(true, Ordering::Release);
         }
     }
 }
@@ -537,6 +682,185 @@ pub fn tripped_anywhere() -> Option<CancelReason> {
 /// Why the current statement should stop, if there is a signal and it tripped.
 pub fn tripped() -> Option<CancelReason> {
     STATEMENT_CANCEL.try_with(|c| c.tripped()).ok().flatten()
+}
+
+/// Between two parts of a statement that reads no table there (the turns of
+/// a PL/pgSQL loop, one nested query and the next): the reason's error when
+/// it was asked to stop, and now and then the other tasks of this worker
+/// get their turn. Work that never waits is never put aside otherwise, and
+/// kept its worker, the sockets it was to look after with it.
+pub async fn step() -> Result<(), EvalError> {
+    if let Some(reason) = tripped() {
+        return Err(reason.eval_error());
+    }
+    tokio::task::consume_budget().await;
+    Ok(())
+}
+
+/// The same from inside one long computation of a value (a power of a
+/// thousand digits), which cannot give way: asked every so many turns.
+pub fn go_on() -> Result<(), String> {
+    match tripped() {
+        Some(reason) => Err(reason.eval_error().as_str().to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Before one computation over `bytes` bytes that asks nothing until it ends
+/// (a search with a regular expression, a document's lexemes). Where
+/// customers share the server a statement gives its worker away for a large
+/// one rather than when it is asked: it would not hear.
+#[inline]
+pub fn long_work(bytes: usize) -> Result<(), String> {
+    if bytes < crate::core::large_memory::LARGE { Ok(()) } else { give_way_and_go_on() }
+}
+
+#[cold]
+#[inline(never)]
+fn give_way_and_go_on() -> Result<(), String> {
+    if crate::core::policy_hooks::installed() {
+        let _ = STATEMENT_CANCEL.try_with(|c| {
+            if !c.is_aside() {
+                c.step_aside.store(true, Ordering::Release);
+            }
+        });
+    }
+    go_on()
+}
+
+/// [`go_on`] for a computation that has no way to fail
+/// (`stack_limit::unwind_with`).
+pub fn must_go_on() {
+    if let Err(message) = go_on() {
+        crate::core::stack_limit::unwind_with(message);
+    }
+}
+
+/// A text shorter than this is not counted by [`text_read`]: every point
+/// statement, and what a pass over one costs.
+pub(crate) const COUNTED_TEXT: usize = 512;
+/// What one thread reads of long texts between two looks at the statement.
+const READ_STEP: usize = 1 << 20;
+/// What a statement may read of its own text, over all passes, before it is
+/// asked whether it may go on. No pass over a text ends a statement that has
+/// read less, so one is not ended between two steps of its work for the few
+/// passes every statement makes.
+const READ_FREELY: u64 = 256 << 20;
+
+/// A pass read `bytes` bytes of a statement's text. Readers that go over a
+/// text once for each of its parts take time that grows with the square of
+/// its length, wait for nothing and cannot fail: `statement_timeout`, a
+/// `CancelRequest` and a client that left all went unheard for as long as
+/// they took. Called by the readers the others are made of; past
+/// [`READ_FREELY`] a statement that is to stop ends there ([`must_go_on`]),
+/// and one asked to step aside does.
+#[inline]
+pub fn text_read(bytes: usize) {
+    if bytes >= COUNTED_TEXT {
+        count_text(bytes);
+    }
+}
+
+#[inline(never)]
+fn count_text(bytes: usize) {
+    thread_local! {
+        static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    #[cfg(test)]
+    unwind_tests::read();
+    let read = READ.with(|r| {
+        let read = r.get().saturating_add(bytes);
+        r.set(if read < READ_STEP { read } else { 0 });
+        read
+    });
+    if read < READ_STEP {
+        return;
+    }
+    let far = STATEMENT_CANCEL
+        .try_with(|c| {
+            c.text_read.fetch_add(read as u64, Ordering::Relaxed).saturating_add(read as u64) > READ_FREELY
+                && c.unbroken.load(Ordering::Relaxed) == 0
+        })
+        .unwrap_or(false);
+    if far {
+        must_go_on();
+    }
+}
+
+/// While it lives, [`text_read`] does not end the statement: one that is to
+/// stop does so at its next ordinary check, as an error.
+#[must_use]
+pub(crate) struct Unbroken(Option<Arc<StatementCancel>>);
+
+/// Held over a step that is finished or undone by hand (a table's files
+/// replaced, a commit): an unwind out of it skipped the undoing.
+pub(crate) fn unbroken() -> Unbroken {
+    let statement = current();
+    if let Some(s) = &statement {
+        s.unbroken.fetch_add(1, Ordering::Relaxed);
+    }
+    Unbroken(statement)
+}
+
+impl Drop for Unbroken {
+    fn drop(&mut self) {
+        if let Some(s) = &self.0 {
+            s.unbroken.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Asks a statement to stop at a chosen read of its text, so a test need not
+/// read 256 MB first: it unwinds there, or goes on to its next ordinary
+/// check where nothing may break it.
+#[cfg(test)]
+pub(crate) mod unwind_tests {
+    use super::*;
+
+    tokio::task_local! {
+        /// Counted reads still to come before the statement ends; 0 is never.
+        static LEFT: Arc<AtomicU64>;
+    }
+
+    pub(super) fn read() {
+        let Some(statement) = current() else { return };
+        let ends = LEFT
+            .try_with(|left| {
+                let n = left.load(Ordering::Relaxed);
+                left.store(n.saturating_sub(1), Ordering::Relaxed);
+                n == 1
+            })
+            .unwrap_or(false);
+        if ends {
+            statement.flag(CancelReason::Timeout);
+            if statement.unbroken.load(Ordering::Relaxed) == 0 {
+                must_go_on();
+            }
+        }
+    }
+
+    /// `work`, its statement asked to stop at the `at`th counted read (from
+    /// 1); whether it got that far.
+    pub(crate) async fn ending_at<F: std::future::Future>(at: u64, work: F) -> (F::Output, bool) {
+        let left = Arc::new(AtomicU64::new(at));
+        let out = LEFT.scope(left.clone(), work).await;
+        (out, left.load(Ordering::Relaxed) == 0)
+    }
+
+    /// A step that must finish is not ended by its reads, and the statement
+    /// is once the step is over.
+    #[test]
+    fn an_unbroken_step_is_not_ended() {
+        let signal = Arc::new(StatementCancel::new(None));
+        STATEMENT_CANCEL.sync_scope(signal.clone(), || {
+            signal.flag(CancelReason::UserRequest);
+            let step = unbroken();
+            text_read(300 << 20);
+            drop(step);
+            let ended = std::panic::catch_unwind(|| text_read(300 << 20)).unwrap_err();
+            assert!(crate::core::stack_limit::said(&*ended).is_some());
+        });
+    }
 }
 
 /// The error of a statement the memory guard ended, if this one was. Asked
@@ -807,8 +1131,17 @@ impl SessionCancel {
             return outer.statement_started(text);
         }
         let now = std::time::SystemTime::now();
+        // Its own database's encrypted columns alone decide what is cut: cut
+        // by every database's, the text told one customer of another's.
+        // Outside the lock, since that looks the database up.
+        let query = if crate::core::column_crypto::any() {
+            let database = self.activity.lock().unwrap_or_else(|e| e.into_inner()).database.clone();
+            crate::core::redact::in_database(&database, || crate::core::redact::statement(text))
+        } else {
+            crate::core::redact::statement(text)
+        };
         let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
-        a.query = crate::core::redact::statement(text);
+        a.query = query;
         a.query_start = Some(now);
         a.state = "active";
         a.state_change = now;
@@ -1045,20 +1378,44 @@ pub fn session_by_pid(pid: i32) -> Option<Arc<SessionCancel>> {
 /// chooses among. Internal work (replication and Raft apply, vacuum) is not
 /// here and is never chosen.
 pub fn running_statements() -> Vec<Arc<StatementCancel>> {
+    running_by_database().into_iter().map(|(_, statement)| statement).collect()
+}
+
+/// [`running_statements`], each with the database it runs in.
+pub(crate) fn running_by_database() -> Vec<(String, Arc<StatementCancel>)> {
+    let running = |session: &SessionCancel| session.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut out = Vec::new();
-    let mut take = |session: &Arc<SessionCancel>| {
-        if let Some(s) = session.current.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            out.push(s.clone());
-        }
+    let mut take = |session: &SessionCancel, statement| {
+        out.push((session.activity.lock().unwrap_or_else(|e| e.into_inner()).database.clone(), statement));
     };
     for session in registry().lock().unwrap_or_else(|e| e.into_inner()).values() {
-        take(session);
+        if let Some(statement) = running(session) {
+            take(session, statement);
+        }
     }
-    // One that runs for a registered connection is that connection's above.
-    for session in tokens().lock().unwrap_or_else(|e| e.into_inner()).values().filter(|s| s.outer.is_none()) {
-        take(session);
+    for session in tokens().lock().unwrap_or_else(|e| e.into_inner()).values() {
+        let Some(statement) = running(session) else { continue };
+        // The last one a registered connection began is that connection's
+        // above; another it runs under a second token is not.
+        let outer = session.outer.as_deref();
+        let above = outer.is_some_and(|o| o.pid != 0 && running(o).is_some_and(|s| Arc::ptr_eq(&s, &statement)));
+        if !above {
+            take(session, statement);
+        }
     }
     out
+}
+
+/// Stops whatever the connection of `session` is running, under a token too
+/// ([`register_token`]). Whether anything was.
+pub(crate) fn stop_connection(session: &Arc<SessionCancel>, reason: CancelReason) -> bool {
+    let mut stopped = session.flag_current(reason);
+    for inner in tokens().lock().unwrap_or_else(|e| e.into_inner()).values() {
+        if inner.outer.as_ref().is_some_and(|o| Arc::ptr_eq(o, session)) {
+            stopped |= inner.flag_current(reason);
+        }
+    }
+    stopped
 }
 
 fn registry() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<SessionCancel>>> {
@@ -1073,21 +1430,35 @@ fn registry() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<Se
 /// open a connection and every other session's running statement.
 pub fn register_session(key: [u8; 4]) -> CancelRegistration {
     start_overrun_watch();
-    static NEXT_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-    let pid = loop {
-        // Positive and nonzero, and not one a live session already holds.
-        let candidate = NEXT_PID.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff;
-        if candidate != 0 && !map.contains_key(&candidate) {
-            break candidate;
-        }
-    };
+    let pid = fresh_pid(crate::core::policy_hooks::installed(), |pid| map.contains_key(&pid));
     let session = Arc::new(SessionCancel::new(key, pid, None));
     map.insert(pid, session.clone());
     CancelRegistration {
         pid,
         key: i32::from_be_bytes(key),
         session,
+    }
+}
+
+/// A process id for a new session: positive, and not one `taken` says a live
+/// session holds. Counted up, or drawn at random (`unordered`) where customers
+/// share the process: the gap between two of one's own sessions counted the
+/// sessions everybody else opened in between.
+fn fresh_pid(unordered: bool, taken: impl Fn(i32) -> bool) -> i32 {
+    static NEXT_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+    loop {
+        let next = if unordered {
+            let mut bytes = [0u8; 4];
+            crate::auth::fill_random(&mut bytes);
+            i32::from_be_bytes(bytes)
+        } else {
+            NEXT_PID.fetch_add(1, Ordering::Relaxed)
+        };
+        let candidate = next & 0x7fff_ffff;
+        if candidate != 0 && !taken(candidate) {
+            return candidate;
+        }
     }
 }
 
@@ -1140,13 +1511,15 @@ fn keys_match(a: &[u8; 4], b: &[u8; 4]) -> bool {
 ///
 /// The native protocol has no `BackendKeyData` to hand a key out in before
 /// the statement runs, so the client picks the key itself. Tokens are scoped
-/// by the user that registered them, so two users choosing the same token
-/// never meet, and a cancel can only ever stop its own user's statement.
+/// by the database and the user that registered them, so two users choosing
+/// the same token never meet, and a cancel can only ever stop its own user's
+/// statement. The database is part of the user: roles are per database, and
+/// `app` of one is not `app` of another.
 /// While the token is registered the slot behaves exactly as a pgwire
 /// session's does (see [`SessionCancel`]): each statement of the query
 /// publishes itself in turn, and a cancel flags the one running.
 pub struct TokenRegistration {
-    key: (String, String),
+    key: TokenKey,
     session: Arc<SessionCancel>,
 }
 
@@ -1169,38 +1542,49 @@ impl Drop for TokenRegistration {
     }
 }
 
-type TokenMap = std::collections::HashMap<(String, String), Arc<SessionCancel>>;
+/// The database's id (`Database::id`, never its name, which can be used
+/// again), the user and the token.
+type TokenKey = (u64, String, String);
+
+type TokenMap = std::collections::HashMap<TokenKey, Arc<SessionCancel>>;
 
 fn tokens() -> &'static std::sync::Mutex<TokenMap> {
     static TOKENS: std::sync::OnceLock<std::sync::Mutex<TokenMap>> = std::sync::OnceLock::new();
     TOKENS.get_or_init(Default::default)
 }
 
-/// Registers `token` for `user` until the returned guard is dropped; `None`
-/// when that user already has a query running under it (a client reusing a
-/// token it is still waiting on).
-pub fn register_token(user: &str, token: &str) -> Option<TokenRegistration> {
-    let key = (user.to_string(), token.to_string());
+/// Registers `token` for `user` of the database whose id is `database` until
+/// the returned guard is dropped; `None` when that user already has a query
+/// running under it (a client reusing a token it is still waiting on).
+pub fn register_token(database: u64, user: &str, token: &str) -> Option<TokenRegistration> {
+    let key = (database, user.to_string(), token.to_string());
     let mut map = tokens().lock().unwrap_or_else(|e| e.into_inner());
     if map.contains_key(&key) {
         return None;
     }
     // The connection's session when the request came over one, so that the
-    // statement shows and can be stopped under its process id too.
+    // statement shows and can be stopped under its process id too, and its
+    // database, limits and end of the connection hold for it.
     let outer = crate::pgwire::current_session_cancel().map(|s| s.outer.clone().unwrap_or(s));
-    let session = Arc::new(SessionCancel::new([0; 4], 0, outer));
+    let activity = outer.as_ref().map(|o| o.activity.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    let session = SessionCancel::new([0; 4], 0, outer);
+    if let Some(activity) = activity {
+        *session.activity.lock().unwrap_or_else(|e| e.into_inner()) = activity;
+    }
+    let session = Arc::new(session);
     map.insert(key.clone(), session.clone());
     Some(TokenRegistration { key, session })
 }
 
 /// Answers a native `CANCEL`: stops the statement `user`'s query registered
-/// under `token` is running. Returns whether one was flagged; `false` when no
-/// query holds the token, or one does but is between two statements.
-pub fn cancel_token(user: &str, token: &str) -> bool {
+/// under `token` in database `database` is running. Returns whether one was
+/// flagged; `false` when no query holds the token, or one does but is between
+/// two statements.
+pub fn cancel_token(database: u64, user: &str, token: &str) -> bool {
     let session = tokens()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&(user.to_string(), token.to_string()))
+        .get(&(database, user.to_string(), token.to_string()))
         .cloned();
     let Some(session) = session else {
         return false;
@@ -1266,6 +1650,28 @@ mod peer_ask_tests {
         let from = cancel.ask_gone_from.expect("watching sets the moment");
         assert!(from >= before + PEER_ASK_AFTER);
         assert!(from <= Instant::now() + PEER_ASK_AFTER);
+    }
+}
+
+#[cfg(test)]
+mod step_aside_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_hand_over_does_for_the_next_values() {
+        let c = StatementCancel::new(None);
+        assert!(!c.is_aside());
+        c.step_aside.store(true, Ordering::Release);
+        assert_eq!(c.tripped(), None);
+        assert_ne!(c.aside_at.load(Ordering::Relaxed), 0, "it gave its worker away");
+        // As if that were this moment, whatever the machine is busy with.
+        c.aside_at.store(60_000, Ordering::Relaxed);
+        assert!(c.is_aside());
+        let elsewhere = std::thread::scope(|s| s.spawn(|| c.is_aside()).join().unwrap());
+        assert!(!elsewhere, "another thread is another worker");
+        c.aside_at.store(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(2 * ASIDE_AGAIN));
+        assert!(!c.is_aside(), "only for a while");
     }
 }
 
@@ -1355,6 +1761,74 @@ mod cancel_request_tests {
         let key = a.key;
         drop(a);
         assert!(!cancel_request(pid, key));
+    }
+
+    /// Where customers share the process a pid says nothing of how many
+    /// sessions the others opened: consecutive ones are not neighbours.
+    #[test]
+    fn unordered_pids_do_not_count_sessions() {
+        let pids: Vec<i32> = (0..8).map(|_| fresh_pid(true, |_| false)).collect();
+        assert!(pids.iter().all(|p| *p > 0), "{pids:?}");
+        assert!(pids.windows(2).any(|w| (i64::from(w[1]) - i64::from(w[0])).abs() > 1000), "{pids:?}");
+        // One a live session holds is never given out again.
+        let first = std::cell::Cell::new(None);
+        let pid = fresh_pid(true, |p| {
+            let refused = first.get().is_none();
+            if refused {
+                first.set(Some(p));
+            }
+            refused
+        });
+        assert_ne!(Some(pid), first.get());
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    /// A role of the same name in another database neither stops a statement
+    /// by its token, nor finds the token taken, nor learns that it is in use.
+    #[test]
+    fn a_token_belongs_to_its_database() {
+        let (a, b) = (0xCA9C_0001u64, 0xCA9C_0002u64);
+        let victim = register_token(a, "app", "job-1").expect("free");
+        let statement = Arc::new(StatementCancel::new(None));
+        let published = victim.session().publish(statement.clone());
+
+        assert!(!cancel_token(b, "app", "job-1"), "another database's role stopped it");
+        assert_eq!(statement.tripped(), None);
+        let other = register_token(b, "app", "job-1").expect("the token is free in another database");
+        assert!(register_token(a, "app", "job-1").is_none(), "taken in its own");
+        drop(other);
+
+        assert!(cancel_token(a, "app", "job-1"));
+        assert_eq!(statement.tripped(), Some(CancelReason::UserRequest));
+        drop(published);
+        drop(victim);
+        assert!(register_token(a, "app", "job-1").is_some(), "free again");
+    }
+
+    /// A statement under a token is its connection's: counted in the same
+    /// database, and stopped with the connection. A gateway that closed one
+    /// left the statement running.
+    #[tokio::test]
+    async fn a_statement_under_a_token_ends_with_its_connection() {
+        let connection = register_session([7; 4]);
+        connection.session.activity.lock().unwrap().database = "token_shop".to_string();
+        let other = register_session([8; 4]);
+        crate::pgwire::with_session_cancel(connection.session.clone(), async {
+            let token = register_token(0xCA9C_0003, "app", "job-2").expect("free");
+            let statement = Arc::new(StatementCancel::new(None));
+            let _published = token.session().publish(statement.clone());
+            let running = running_by_database();
+            assert!(running.iter().any(|(db, s)| db == "token_shop" && Arc::ptr_eq(s, &statement)));
+            assert!(!stop_connection(&other.session, CancelReason::ClientWentAway), "another connection's");
+            assert_eq!(statement.tripped(), None);
+            assert!(stop_connection(&connection.session, CancelReason::ClientWentAway));
+            assert_eq!(statement.tripped(), Some(CancelReason::ClientWentAway));
+        })
+        .await;
     }
 }
 

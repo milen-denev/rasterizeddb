@@ -461,7 +461,7 @@ impl Session {
                 out
             }
             "schemata" => self
-                .all_databases()
+                .databases_shown()
                 .into_iter()
                 .map(|n| vec![def(), Some(n), some("utf8mb4"), some("utf8mb4_bin"), None, some("NO")])
                 .collect(),
@@ -523,7 +523,7 @@ impl Session {
                 }
                 out
             }
-            "processlist" => self.process_rows(),
+            "processlist" => self.connections_shown(),
             "user_privileges" => {
                 let mut out = Vec::new();
                 for role in self.visible_roles().await? {
@@ -620,39 +620,6 @@ impl Session {
                 (superuser || name == self.user).then(|| Role { superuser: is(1), login: is(2), creates_roles: is(3), name })
             })
             .collect())
-    }
-
-    /// The databases of the server, MySQL's `information_schema` among them.
-    pub(super) fn all_databases(&self) -> Vec<String> {
-        let mut names = self.shared.catalog.names();
-        names.push("information_schema".into());
-        names.sort();
-        names.dedup();
-        names
-    }
-
-    /// The connections of this protocol; a plain role's own only.
-    pub(super) fn process_rows(&self) -> Vec<Row> {
-        let mut rows: Vec<Row> = crate::mysql::registry()
-            .lock()
-            .iter()
-            .filter(|(_, r)| self.login.superuser || r.user == self.user)
-            .map(|(id, r)| {
-                let query = r.query.lock().clone();
-                vec![
-                    Some(id.to_string()),
-                    Some(r.user.clone()),
-                    Some(r.host.clone()),
-                    Some(r.database.lock().clone()),
-                    some(if query.is_some() { "Query" } else { "Sleep" }),
-                    Some(r.since.elapsed().as_secs().to_string()),
-                    some(""),
-                    query,
-                ]
-            })
-            .collect();
-        rows.sort_by_key(|r| r[0].as_deref().and_then(|v| v.parse::<u32>().ok()));
-        rows
     }
 
     /// The database's tables and views the role may see; with `figures`, each table's rows,

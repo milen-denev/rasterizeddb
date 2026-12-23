@@ -275,6 +275,12 @@ async fn signal(
         }
     };
     if !allowed {
+        // Another customer's session is not there for this one: a refusal
+        // would tell its pid.
+        if of != database.name && crate::core::policy_hooks::installed() {
+            crate::core::notice::push("WARNING", "01000", format!("PID {pid} is not a PostgreSQL server process"));
+            return Ok(false);
+        }
         let what = if terminate { "terminate process" } else { "cancel query" };
         return Err(("42501".to_string(), format!("permission denied to {what}")));
     }

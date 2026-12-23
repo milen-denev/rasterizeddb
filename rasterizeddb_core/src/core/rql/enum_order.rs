@@ -403,6 +403,10 @@ impl<'a> Pass<'a> {
         if lo >= hi || self.depth >= MAX_DEPTH {
             return Err(Stop::Unread);
         }
+        // The first part of a recursive `WITH` query is read twice, and what
+        // is nested in it twice as often at each level: a few hundred bytes
+        // take for ever. Counted as a long text is, for it to end.
+        crate::core::cancel::text_read((hi - lo).max(crate::core::cancel::COUNTED_TEXT));
         self.depth += 1;
         let read = self.statement_at(lo, hi, scope);
         self.depth -= 1;
@@ -1155,7 +1159,8 @@ impl<'a> Pass<'a> {
     fn select_list(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Outputs> {
         let mut outputs = Outputs::default();
         for (a, b) in self.commas(lo, hi) {
-            if a >= b {
+            // (`SELECT x.*, x.*` over one like it doubles them at each level.)
+            if a >= b || outputs.list.len() > super::whole_rows::MOST_COLUMNS {
                 return Err(Stop::Unread);
             }
             if self.punct(b - 1, '*') && (b == a + 1 || self.punct(b - 2, '.')) {

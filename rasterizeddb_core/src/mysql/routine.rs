@@ -473,6 +473,7 @@ fn to_semicolon(tokens: &[Token], i: usize) -> usize {
 }
 
 fn parse_stmt(tokens: &[Token], i: usize) -> Result<(S, usize), MyError> {
+    crate::core::stack_limit::must();
     // `label:` before BEGIN / WHILE / REPEAT / LOOP.
     let (label, i) = if tokens.get(i).is_some_and(|t| t.ident().is_some())
         && tokens.get(i + 1).is_some_and(|t| t.is_op(":"))

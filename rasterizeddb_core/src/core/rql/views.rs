@@ -1310,6 +1310,9 @@ pub async fn expand(
     let mut text = sql.to_string();
     let mut cache: std::collections::HashMap<String, Option<ViewDef>> = std::collections::HashMap::new();
     let mut changed = false;
+    // A view that reads another twice, read twice by the next …: a short text
+    // doubles at each level. What the views hold themselves is theirs.
+    let mut most = crate::core::stack_limit::most_text(sql.len());
     for _ in 0..MAX_DEPTH {
         let ctes = cte_names(&text);
         let refs: Vec<RelationRef> = crate::core::rql::lock_set::relation_references(&text)
@@ -1326,10 +1329,12 @@ pub async fn expand(
             let found = load(database, Some(&missing), tx).await.map_err(|e| refusal("XX000", e))?;
             for name in missing {
                 let def = found.iter().find(|v| v.name == name).cloned();
+                most = most.saturating_add(def.as_ref().map_or(0, |v| v.definition.len().saturating_mul(16)));
                 cache.insert(name, def);
             }
         }
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let mut written = text.len();
         for r in &refs {
             let Some(Some(view)) = cache.get(&r.name) else {
                 continue;
@@ -1387,6 +1392,8 @@ pub async fn expand(
                     } else {
                         format!("({query}) AS {}", quote_ident(&r.name))
                     };
+                    written = written.saturating_add(derived.len());
+                    crate::core::stack_limit::fits_text(most, written)?;
                     replaced.push((r.span.clone(), derived));
                 }
             }
@@ -1396,6 +1403,7 @@ pub async fn expand(
         }
         replaced.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
         for (span, derived) in replaced {
+            crate::core::cancel::text_read(text.len());
             text.replace_range(span, &derived);
         }
         changed = true;

@@ -992,6 +992,7 @@ pub fn called_routines(database: &Database, sql: &str) -> Vec<String> {
 }
 
 fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
+    crate::core::cancel::text_read(sql.len());
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -1067,6 +1068,9 @@ fn substitute(body: &str, routine: &Routine, args: &[String]) -> Result<String, 
         .map(|(arg, ty)| cast_as(routine, arg, ty))
         .collect::<Result<Vec<String>, Refusal>>()?;
     let bytes = body.as_bytes();
+    crate::core::cancel::text_read(bytes.len());
+    // An argument is written wherever its parameter stands.
+    let most = crate::core::stack_limit::most_text(body.len() + args.iter().map(String::len).sum::<usize>());
     let mut out = String::with_capacity(body.len() + 16);
     let mut i = 0;
     while i < bytes.len() {
@@ -1090,7 +1094,10 @@ fn substitute(body: &str, routine: &Routine, args: &[String]) -> Result<String, 
             }
             let n: usize = body[i + 1..j].parse().unwrap_or(0);
             match typed.get(n.wrapping_sub(1)) {
-                Some(arg) => out.push_str(arg),
+                Some(arg) => {
+                    crate::core::stack_limit::fits_text(most, out.len() + arg.len())?;
+                    out.push_str(arg);
+                }
                 None => out.push_str(&body[i..j]),
             }
             i = j;
@@ -1105,7 +1112,10 @@ fn substitute(body: &str, routine: &Routine, args: &[String]) -> Result<String, 
             let after_dot = i > 0 && bytes[i - 1] == b'.';
             let before_dot = bytes.get(j) == Some(&b'.');
             match routine.arg_names.iter().position(|n| !n.is_empty() && *n == word) {
-                Some(at) if !after_dot && !before_dot => out.push_str(&typed[at]),
+                Some(at) if !after_dot && !before_dot => {
+                    crate::core::stack_limit::fits_text(most, out.len() + typed[at].len())?;
+                    out.push_str(&typed[at]);
+                }
                 _ => out.push_str(&body[i..j]),
             }
             i = j;
@@ -1145,11 +1155,7 @@ pub async fn plpgsql_calls_to_run(
         return Ok(Vec::new());
     }
     let known = |n: &str| database.functions.names.contains_key(n);
-    let found = calls_in(sql, &known);
-    let outermost: Vec<&Call> = found
-        .iter()
-        .filter(|c| !found.iter().any(|o| o.span != c.span && o.span.start <= c.span.start && c.span.end <= o.span.end))
-        .collect();
+    let outermost = outermost_calls(sql, &known);
     let mut out = Vec::new();
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
     for call in outermost {
@@ -1788,17 +1794,16 @@ async fn inline_calls_of(
     let named = if sql.contains("=>") { Box::pin(named_calls(database, sql, tx)).await? } else { None };
     let mut changed = named.is_some();
     let mut text = named.unwrap_or_else(|| sql.to_string());
+    // Two calls in a body of a function whose body has two calls …: a short
+    // text doubles at each level. What the bodies hold themselves is theirs.
+    let mut most = crate::core::stack_limit::most_text(sql.len());
+    let mut of_its_own = 32usize << 20;
     let mut views = ViewColumns::new();
     'pass: for _ in 0..MAX_DEPTH {
         let known = |n: &str| database.functions.names.contains_key(n);
-        let found = calls_in(&text, &known);
         // The outermost calls this pass: one inside another's arguments is
         // put into that body and inlined by the next.
-        let calls: Vec<Call> = found
-            .iter()
-            .filter(|c| !found.iter().any(|o| o.span != c.span && o.span.start <= c.span.start && c.span.end <= o.span.end))
-            .map(|c| Call { span: c.span.clone(), name: c.name.clone(), args: c.args.clone() })
-            .collect();
+        let calls: Vec<Call> = outermost_calls(&text, &known);
         if calls.is_empty() {
             return Ok(changed.then_some(text));
         }
@@ -1808,11 +1813,13 @@ async fn inline_calls_of(
             .map(|r| (r.span.start, r.aliased))
             .collect();
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let mut written = text.len();
         let names = call_scope::Text::new(&text);
         read_view_columns(database, names.relations(), tx, &mut views).await;
         for call in &calls {
             if !cache.contains_key(&call.name) {
                 let found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+                most = most.saturating_add(found.iter().map(|r| r.body.len().saturating_mul(16)).sum());
                 cache.insert(call.name.clone(), found);
             }
             let routines = &cache[&call.name];
@@ -1899,6 +1906,16 @@ async fn inline_calls_of(
                 None if bare_select_item(&text, &call.span) => format!("{text_for} AS {}", crate::core::rql::views::quote_ident(&call.name)),
                 _ => text_for,
             };
+            // The calls the statement itself writes have a body each (a long
+            // `VALUES` list of a JavaScript function's), up to a bound: what
+            // multiplies is the calls inside the bodies.
+            if !changed {
+                let more = text_for.len().min(of_its_own);
+                of_its_own -= more;
+                most = most.saturating_add(more);
+            }
+            written = written.saturating_add(text_for.len());
+            crate::core::stack_limit::fits_text(most, written)?;
             replaced.push((call.span.clone(), text_for));
         }
         if replaced.is_empty() {
@@ -1906,6 +1923,7 @@ async fn inline_calls_of(
         }
         replaced.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
         for (span, value) in replaced {
+            crate::core::cancel::text_read(text.len());
             text.replace_range(span, &value);
         }
         changed = true;

@@ -806,6 +806,12 @@ pub(crate) fn checked(value: &str, d: &Domain) -> Result<String, Refusal> {
     if d.reads_again() {
         refuse_volatile(value, d)?;
     }
+    // Each check holds the value once for every `VALUE`, and a domain over a
+    // domain what that one made of it.
+    let uses = |expr: &str| expr.to_ascii_lowercase().matches("value").count();
+    let copies = 1 + d.checks.iter().map(|(_, expr)| uses(expr)).sum::<usize>();
+    let most = crate::core::stack_limit::most_text(d.checks.iter().map(|(_, expr)| expr.len()).sum());
+    crate::core::stack_limit::fits_text(most.max(value.len().saturating_mul(2)), value.len().saturating_mul(copies))?;
     Ok(check_call(value, d))
 }
 

@@ -202,14 +202,9 @@ impl Spent {
             return Err("tenants_file is not set, so approvals cannot be recorded".to_string());
         };
         let text: String = nonces.iter().map(|(n, e)| format!("{n} {e}\n")).collect();
-        let tmp = path.with_extension("approvals.tmp");
-        let written = std::fs::write(&tmp, text)
-            // Opened for writing: Windows refuses to flush a read-only handle.
-            .and_then(|()| std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all()))
-            .and_then(|()| std::fs::rename(&tmp, path));
-        if let Err(e) = written {
+        if let Err(e) = crate::replace_file(path, text.as_bytes()) {
             nonces.remove(nonce);
-            return Err(format!("{}: {e}", path.display()));
+            return Err(e);
         }
         Ok(())
     }

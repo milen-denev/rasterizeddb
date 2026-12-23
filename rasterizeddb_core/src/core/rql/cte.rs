@@ -1359,6 +1359,9 @@ tokio::task_local! {
 
 /// Runs `create`, a `CREATE TABLE` of a temporary this module named.
 async fn create_temporary(create: &str, database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId) -> Result<(), String> {
+    if let Some(name) = create.strip_prefix("CREATE TABLE ").and_then(|rest| rest.split([' ', '(']).next()) {
+        crate::core::cancel::note_temporary(database, name);
+    }
     CREATING_TEMPORARY
         .scope((), crate::core::rql::executor::run_statement(create, database, tx))
         .await
@@ -2298,6 +2301,7 @@ fn plain_item_names(sql: &str) -> Option<String> {
         }
         let new = loop {
             count += 1;
+            crate::core::cancel::text_read(lower.len());
             let candidate = format!("rdb_with_{}_{count}", bare_stem(&name));
             if !lower.contains(&candidate) {
                 break candidate;
@@ -2358,6 +2362,7 @@ pub(crate) fn hoist_nested_with(sql: &str) -> Option<String> {
     let mut count = 0usize;
     let mut fresh = |name: &str| loop {
         count += 1;
+        crate::core::cancel::text_read(lower.len());
         let candidate = format!("{}_{count}", bare_stem(name));
         if !lower.contains(&candidate) {
             return candidate;
@@ -2435,6 +2440,7 @@ pub(crate) fn hoist_own_with(sql: &str) -> Option<String> {
     let mut count = 0usize;
     let mut fresh = |name: &str| loop {
         count += 1;
+        crate::core::cancel::text_read(lower.len());
         let candidate = format!("{}_{count}", bare_stem(name));
         if !lower.contains(&candidate) {
             return candidate;
@@ -2508,6 +2514,8 @@ fn take_nested_with(
     within_recursion: Option<&str>,
     fresh: &mut impl FnMut(&str) -> String,
 ) -> Option<Vec<CteDef>> {
+    // The whole text again for each one taken.
+    crate::core::cancel::text_read(text.len());
     let mut opens: Vec<usize> = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -3830,6 +3838,8 @@ async fn materialize_query_inner(
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<String, String> {
+    crate::core::stack_limit::check()?;
+    crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
     // A derived table may hold derived tables of its own, to any depth. Those
     // are materialised first, so the query that runs here reads relations
     // only. Without this the inner query reached the scan with `FROM (SELECT`
@@ -4090,6 +4100,8 @@ async fn build_table_as(
             create = stored;
         }
     }
+    // From here a failure has a table to drop.
+    let _unbroken = crate::core::cancel::unbroken();
     crate::core::rql::executor::run_statement(&create, database, tx).await?;
     if !statement.with_data {
         return Ok(None);
@@ -4139,8 +4151,9 @@ pub async fn drop_temps(
     for temp in temps {
         crate::owner_probe!(crate::core::mvcc::owner::probe::Site::DropTemps, tx, database);
         let sql = format!("DROP TABLE {}", temp);
-        if let Err(e) = crate::core::rql::executor::run_statement(&sql, database, tx).await {
-            log::warn!("could not drop the temporary table {}: {}", temp, e);
+        match crate::core::rql::executor::run_statement(&sql, database, tx).await {
+            Ok(()) => crate::core::cancel::temporary_dropped(temp),
+            Err(e) => log::warn!("could not drop the temporary table {}: {}", temp, e),
         }
     }
 }
@@ -4165,6 +4178,31 @@ mod tests {
         let item = "CASE oid WHEN 5 THEN 'SELECT a AS b FROM t WHERE (a' END AS d";
         assert_eq!(split_alias(item), ("CASE oid WHEN 5 THEN 'SELECT a AS b FROM t WHERE (a' END", Some("d")));
         assert_eq!(split_alias("CASE 1 WHEN 1 THEN 'x AS y' END").1, None);
+    }
+
+    /// A statement that ends without dropping its temporary tables, as one
+    /// that unwinds does, leaves none behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_that_unwinds_leaves_no_temporary_table() {
+        use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let statement = std::sync::Arc::new(StatementCancel::new(None));
+        let temps = STATEMENT_CANCEL
+            .scope(statement, async {
+                let sql = "WITH a AS MATERIALIZED (SELECT 1 AS x) SELECT a.x, b.x FROM a JOIN a b ON a.x = b.x";
+                let tx = crate::core::mvcc::transaction::FROZEN_TX;
+                let made = Box::pin(materialize(sql, &db, tx)).await.unwrap().expect("a CTE");
+                assert!(!made.temps.is_empty() && made.temps.iter().all(|t| db.has_table(t)), "{:?}", made.temps);
+                made.temps
+            })
+            .await;
+        for _ in 0..200 {
+            if !temps.iter().any(|t| db.has_table(t)) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{temps:?} were left");
     }
 
     /// An alias without `AS` names the item; an expression's last keyword

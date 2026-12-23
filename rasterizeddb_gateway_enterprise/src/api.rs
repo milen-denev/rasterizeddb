@@ -6,11 +6,11 @@
 //! | GET | `/v1/shards/{id}/tenants[/{name}]` | the shard's tenants (`SHOW TENANTS`): owner, limits, features in force |
 //! | POST | `/v1/shards/{id}/tenants` | `{"name", "owner", "password", "limits"?, "features"?}`: `CREATE TENANT` |
 //! | PATCH | `/v1/shards/{id}/tenants/{name}` | `{"features"?: {"kv": false, "roles": null}, "limits"?: {…}}`: `ALTER TENANT`; `null` is the shard's default, `limits` replaces them all; live at the tenant's next statement |
-//! | DELETE | `/v1/shards/{id}/tenants/{name}` | `DROP TENANT`: the database and its data |
+//! | DELETE | `/v1/shards/{id}/tenants/{name}` | `DROP TENANT`: the database and its data. Its sessions here end, and its limits, statistics and cached logins here are forgotten, unless it is routed to another shard (the old copy a failover left) |
 //! | PUT, DELETE | `/v1/shards/{id}/hosted/{database}/{role}` | `SHARD HOST` / `UNHOST ROLE`: whether the shard admits that login's pinned sessions (`*`: every role of the database) |
 //! | GET | `/v1/shards/{id}/routes` | the routes to this shard: state, sessions, sessions in a transaction |
-//! | PUT | `/v1/shards/{id}/routes/{database}/{role}` | `{"state": "open" \| "paused", "drain_secs"?: N}`: the route to this shard (from wherever it was) |
-//! | DELETE | `/v1/shards/{id}/routes/{database}/{role}` | removes it |
+//! | PUT | `/v1/shards/{id}/routes/{database}/{role}` | `{"state": "open" \| "paused", "drain_secs"?: N}`: the route to this shard (from wherever it was). With `If-None-Match: *` only a database without a route gets one: 412 when it has any |
+//! | DELETE | `/v1/shards/{id}/routes/{database}/{role}` | removes it; with the database's last route, its sessions here end at once |
 //! | GET | `/v1/shards/{id}/tenants/{name}/stats` | one customer at a glance: its limits and features, its database's statistics (`SHOW DATABASE STATS`, size included), its route (state, sessions, sessions in a transaction, pooled shard sessions), its clients' latency, errors and traffic (`client_stats`), and its latest statements (the shard's `SHOW QUERIES`, this database's, newest first, at most 50) |
 //! | POST | `/v1/shards/{id}/tenants/{name}/restore` | `{"name", "at"?: "2026-11-28T10:00:00Z" \| "lsn"?: N \| "snapshot"?: "snap-…"}`: `RESTORE TENANT` — a new tenant `name` on the same shard holding this one as it was then (now, when no point is named; a past point comes out of the shard's backup), with its owner, limits, features, roles and passwords. Not yet routed: host it and put its route as for a new tenant |
 //! | POST | `/v1/shards/{id}/tenants/{name}/password` | `{"password", "role"?}`: a new password for the tenant's owner (or `role`, a role of that database); its sessions stay, its next login needs the new one |
@@ -321,6 +321,26 @@ pub(crate) fn shard_of_pin(p: &Pin) -> Option<u32> {
     }
 }
 
+/// Whether a statement that began at `started_at` ran in the tenant made at
+/// `created_at`, both UTC as the shard prints them. A shard that does not
+/// say when it was made (an older build, or a tenant made under one) leaves
+/// every statement in.
+fn is_of_tenant(started_at: Option<&str>, created_at: Option<&str>) -> bool {
+    let plain = |t: &str| t.replace('T', " ").trim_end_matches('Z').to_string();
+    match (started_at, created_at) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(s), Some(c)) => plain(s) >= plain(c),
+    }
+}
+
+/// Whether a dropped copy of `database` on `shard` was the one its clients
+/// use: not when a route of it goes to another shard, where a failover or a
+/// move took it.
+fn was_in_use(entries: &[((String, String), Pin)], database: &str, shard: u32) -> bool {
+    !entries.iter().any(|((d, _), p)| d == database && shard_of_pin(p).is_some_and(|s| s != shard))
+}
+
 /// A name a customer's database or role may have: letters, digits and `_`,
 /// starting with a letter, at most 63 bytes. Anything else would need
 /// quoting rules on every protocol; refusing it is simpler and safe.
@@ -490,6 +510,8 @@ impl EnterpriseApi {
         if let Err(e) = self.tenant_statements(ctx, shard, &[create]).await {
             return (409, json!({ "error": e }));
         }
+        // Keys kept for an earlier database of the name are not this one's.
+        ctx.shared.auth.forget_database(&name);
         match self.show_tenant(ctx, shard, &name).await {
             Ok(Some(t)) => (201, t),
             _ => (201, json!({ "database": name, "owner": owner, "shard": shard })),
@@ -517,6 +539,13 @@ impl EnterpriseApi {
             (None, None, Some(Value::String(s))) if plain_point(s) => format!(" AT SNAPSHOT '{s}'"),
             _ => return (400, json!({ "error": format!("{usage}: one point at most, a timestamp, a whole LSN or a snapshot id") })),
         };
+        // Asked first: what follows a failed restore below drops `name`, which
+        // must never be a tenant that was there before.
+        match self.show_tenant(ctx, shard, name).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return (409, json!({ "error": format!("tenant \"{name}\" already exists") })),
+            Err(e) => return (502, json!({ "error": e })),
+        }
         let restore = format!("RESTORE TENANT {src} AS {name}{point}");
         if let Err(e) = self.tenant_statements(ctx, shard, &[restore]).await {
             // The directory took the record before the branch ran: take it
@@ -529,6 +558,7 @@ impl EnterpriseApi {
             let status = if e.contains("does not exist") && !e.contains(name) { 404 } else { 409 };
             return (status, json!({ "error": e }));
         }
+        ctx.shared.auth.forget_database(name);
         match self.show_tenant(ctx, shard, name).await {
             Ok(Some(t)) => (201, t),
             _ => (201, json!({ "database": name, "shard": shard, "restored_from": src })),
@@ -599,6 +629,7 @@ impl EnterpriseApi {
         if let Err(e) = self.tenant_statements(ctx, shard, &[adopt]).await {
             return (409, json!({ "error": e }));
         }
+        ctx.shared.auth.forget_database(name);
         match self.show_tenant(ctx, shard, name).await {
             Ok(Some(t)) => (201, t),
             _ => (201, json!({ "database": name, "shard": shard, "adopted": true })),
@@ -913,7 +944,43 @@ impl EnterpriseApi {
         );
         ctx.store.run(&sql).await.map_err(|e| e.to_string())?;
         self.routes.set(database, role, Some(pin));
+        ctx.shared.auth.forget_database(database);
         Ok(())
+    }
+
+    /// The first route of a database made here: `Err` with 412 when it has
+    /// any already, on whichever shard, and nothing is changed. The answer
+    /// does not say where that route goes.
+    async fn put_new_route(&self, ctx: &ApiContext, database: &str, role: &str, pin: Pin) -> Result<(), Reply> {
+        let taken = || (412, json!({ "error": format!("{database} has a route already") }));
+        if self.routes.entries().iter().any(|((d, _), _)| d == database) {
+            return Err(taken());
+        }
+        // A plain INSERT: of two creates at once, the store's key lets one in.
+        let sql = format!(
+            "INSERT INTO user_routes (route, database, role, target) VALUES ({}, {}, {}, {})",
+            sql_text(&route_key(database, role)),
+            sql_text(database),
+            sql_text(role),
+            sql_text(&target_of(&pin))
+        );
+        if let Err(e) = ctx.store.run(&sql).await {
+            let e = e.to_string();
+            return Err(if e.contains("duplicate key") { taken() } else { (500, json!({ "error": e })) });
+        }
+        self.routes.set(database, role, Some(pin));
+        ctx.shared.auth.forget_database(database);
+        Ok(())
+    }
+
+    /// `database` is gone from this gateway: its sessions end, and nothing
+    /// kept under its name is left for the next database of it.
+    fn end_database(&self, ctx: &ApiContext, database: &str) {
+        ctx.shared.end_database(database);
+        #[cfg(feature = "client_stats")]
+        if let Some(stats) = &self.stats {
+            stats.forget_database(database);
+        }
     }
 
     /// The route's live counts, waiting up to `drain` for its sessions to
@@ -1172,12 +1239,15 @@ impl ApiExtension for EnterpriseApi {
                     #[cfg(not(feature = "client_stats"))]
                     let clients = Value::Null;
                     // Its recent statements: the shard's ring holds every
-                    // database's; this one's are kept.
+                    // database's; this one's are kept, and not those of an
+                    // earlier database of the name.
+                    let created = tenant.get("created_at").and_then(Value::as_str).map(str::to_string);
                     let recent = match rasterizeddb_gateway::api::shard_query(&ctx.shared, shard, &self.operator_database, &self.shard_role, &["SHOW QUERIES 500".to_string()]).await {
                         Ok(rows) => Value::from(
                             rasterizeddb_gateway::api::rows_json(&rows)
                                 .into_iter()
                                 .filter(|r| r.get("database").and_then(Value::as_str) == Some(name.as_str()))
+                                .filter(|r| is_of_tenant(r.get("started_at").and_then(Value::as_str), created.as_deref()))
                                 .take(50)
                                 .collect::<Vec<_>>(),
                         ),
@@ -1306,7 +1376,17 @@ impl ApiExtension for EnterpriseApi {
                         return (400, json!({ "error": format!("{name:?} is not a tenant name") }));
                     }
                     match self.tenant_statements(ctx, shard, &[format!("DROP TENANT {name}")]).await {
-                        Ok(_) => (200, json!({ "database": name, "shard": shard, "removed": true })),
+                        Ok(_) => {
+                            if was_in_use(&self.routes.entries(), &name, shard) {
+                                self.end_database(ctx, &name);
+                                let sql = format!("DELETE FROM database_limits WHERE database = {}", sql_text(&name));
+                                if let Err(e) = ctx.store.run(&sql).await {
+                                    log::error!("database {name:?} is dropped, but its limits stay in the configuration store: {e}");
+                                }
+                                self.limits.forget(&name);
+                            }
+                            (200, json!({ "database": name, "shard": shard, "removed": true }))
+                        }
                         Err(e) if e.contains("does not exist") => (404, json!({ "error": e })),
                         Err(e) => (409, json!({ "error": e })),
                     }
@@ -1380,7 +1460,11 @@ impl ApiExtension for EnterpriseApi {
                             _ => return (400, json!({ "error": "drain_secs is 0 to 600" })),
                         },
                     };
-                    if let Err(e) = self.put_route(ctx, &db, &role, pin.clone()).await {
+                    if rasterizeddb_gateway::api::query_param(query, "only_new") == Some("1") {
+                        if let Err(r) = self.put_new_route(ctx, &db, &role, pin.clone()).await {
+                            return r;
+                        }
+                    } else if let Err(e) = self.put_route(ctx, &db, &role, pin.clone()).await {
                         return (500, json!({ "error": e }));
                     }
                     let mut v = json!({ "database": db, "role": role });
@@ -1409,6 +1493,14 @@ impl ApiExtension for EnterpriseApi {
                     match ctx.store.run(&sql).await {
                         Ok(_) => {
                             self.routes.set(&db, &role, None);
+                            // The last route gone: the database is no longer
+                            // served here (a gateway that did not run the DROP
+                            // learns of it by this).
+                            if self.routes.entries().iter().any(|((d, _), _)| *d == db) {
+                                ctx.shared.auth.forget_database(&db);
+                            } else {
+                                self.end_database(ctx, &db);
+                            }
                             (200, json!({ "database": db, "role": role, "shard": shard, "removed": true }))
                         }
                         Err(e) => (500, json!({ "error": e.to_string() })),
@@ -1494,6 +1586,27 @@ mod tests {
     use rasterizeddb_gateway::state::LinkCompression;
 
     #[test]
+    fn an_earlier_databases_statements_are_not_the_tenants() {
+        let made = Some("2026-12-20 10:00:00.5");
+        assert!(!is_of_tenant(Some("2026-12-20 10:00:00.25"), made));
+        assert!(!is_of_tenant(Some("2026-12-19T23:00:00Z"), made));
+        assert!(!is_of_tenant(None, made), "a statement without a time is not shown");
+        assert!(is_of_tenant(Some("2026-12-20 10:00:00.75"), made));
+        assert!(is_of_tenant(Some("2026-12-20T10:00:01Z"), made));
+        assert!(is_of_tenant(Some("2026-12-19 23:00:00"), None), "an older shard does not say");
+    }
+
+    #[test]
+    fn dropping_a_failovers_old_copy_ends_no_session() {
+        let route = |d: &str, r: &str, p: Pin| ((d.to_string(), r.to_string()), p);
+        let entries = [route("acme", "*", Pin::Shard(2)), route("globex", "*", Pin::Paused(1))];
+        assert!(!was_in_use(&entries, "acme", 1), "its clients are on shard 2");
+        assert!(was_in_use(&entries, "acme", 2));
+        assert!(was_in_use(&entries, "globex", 1));
+        assert!(was_in_use(&entries, "unrouted", 1));
+    }
+
+    #[test]
     fn compression_level_parses_and_validates() {
         assert_eq!(compression_level(&json!({ "level": 9 })), Ok(9));
         assert_eq!(compression_level(&json!({ "level": 1 })), Ok(1));
@@ -1547,6 +1660,13 @@ mod tests {
         let store = db.connect().await.unwrap();
         store.run(crate::traffic::TRAFFIC_TABLE).await.unwrap();
         store.run(COMPRESSION_TABLE).await.unwrap();
+        // Two creates of one route: the key lets one in, and the refusal
+        // reads as `put_new_route` expects.
+        store.run(ROUTES_TABLE).await.unwrap();
+        let make = |to: u32| format!("INSERT INTO user_routes (route, database, role, target) VALUES ({}, 'acme', '*', '{to}')", sql_text(&route_key("acme", "*")));
+        store.run(&make(1)).await.unwrap();
+        let e = store.run(&make(2)).await.unwrap_err().to_string();
+        assert!(e.contains("duplicate key"), "{e}");
         let run = |sql: String| {
             let store = &store;
             async move { store.run(&sql).await.map(|_| ()).map_err(|e| e.to_string()) }

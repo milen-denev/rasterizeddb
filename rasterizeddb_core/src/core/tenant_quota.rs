@@ -8,9 +8,13 @@
 //! A server with no such policy installed measures nothing, and a database
 //! without a limit is never measured nor refused.
 //!
-//! **What counts** is what `pg_database_size` reports: every file of every
-//! relation of the database, dead row versions and indexes included. Not
-//! the write-ahead log, which the server sizes and cuts itself.
+//! **What counts** is one measure with the other limits'
+//! ([`crate::core::tenant_limits::stored_bytes`]): every file of every
+//! relation of the database, dead row versions and indexes included, less
+//! what a VACUUM freed in them for new rows (files do not shrink, so DELETE
+//! and then VACUUM would otherwise never let a tenant write again), and its
+//! broker's topics. Not the write-ahead log, which the server sizes and cuts
+//! itself.
 //!
 //! **The check on the write path is one atomic load** while no database is
 //! over its limit. Sizes are sampled in the background ([`run`]), once a
@@ -86,10 +90,14 @@ pub fn usage_of(database: &str) -> Option<Usage> {
     USAGE.read().unwrap().get(database).cloned()
 }
 
-/// Whether `database` is over its limit. One atomic load while none is.
+/// Whether `database` is over its limit, for the running session: a
+/// superuser there is the operator, who set the limit and is not held to it
+/// (`tenant_limits::refused_here`). One atomic load while none is.
 #[inline]
 pub fn is_over(database: &Database) -> bool {
-    OVER.load(Ordering::Relaxed) != 0 && over_now(&database.name)
+    OVER.load(Ordering::Relaxed) != 0
+        && !crate::core::cancel::viewer().is_some_and(|v| v.superuser)
+        && over_now(&database.name)
 }
 
 #[cold]
@@ -127,8 +135,8 @@ pub fn refusal(database: &Database) -> String {
         None => (0, 0),
     };
     format!(
-        "53100: database \"{}\" is over its storage limit: {} of {} used; reads continue, and DELETE, DROP TABLE, \
-         TRUNCATE and VACUUM still run to give space back",
+        "53100: database \"{}\" is over its storage limit: {} of {} used; reads continue. DELETE and then VACUUM \
+         make room for new rows, and DROP TABLE, TRUNCATE and VACUUM FULL give space back",
         database.name,
         crate::core::write_floor::human(used),
         crate::core::write_floor::human(limit)
@@ -159,6 +167,19 @@ pub fn exempt_update(sql: &str) -> bool {
         w => w,
     };
     target.is_some_and(exempt_table)
+}
+
+/// Whether `query` writes a table that goes on over the limit
+/// ([`exempt_table`]). Asked too where the other measure of the same limit
+/// refuses (`tenant_limits`, through the write floor), but not below the
+/// disk's floor, which holds for every table.
+pub fn exempt_write(query: &crate::core::rql::lexer_s1::QueryPurpose) -> bool {
+    use crate::core::rql::lexer_s1::QueryPurpose;
+    match query {
+        QueryPurpose::InsertRow(d) => exempt_table(&d.table_name),
+        QueryPurpose::UpdateRow(sql) => exempt_update(sql),
+        _ => false,
+    }
 }
 
 /// Records one measurement; returns whether the database went over or came
@@ -192,7 +213,7 @@ pub async fn measure(catalog: &DatabaseCatalog) {
         // Held only while it is measured: a database being dropped must not
         // wait on this.
         let Some(database) = catalog.get(&name) else { continue };
-        let used = crate::core::rql::catalog_views::database_bytes(&database).await;
+        let used = crate::core::tenant_limits::stored_bytes(&database).await;
         drop(database);
         record(&name, used, limit);
         limited.push(name);

@@ -112,7 +112,17 @@ impl Database {
     /// Prepares block transaction `tx` under global id `gid` (module docs).
     /// Answers the shard's clock (`shard::clock`), 0 where commits are not
     /// stamped.
-    pub fn prepare_transaction(&self, tx: TxId, gid: &str) -> Result<u64, String> {
+    ///
+    /// `keep` writes down what else waits for the outcome under `gid` (the
+    /// block's notifications). It runs once `gid` is known to be this
+    /// transaction's and before its line is written, under the file's lock:
+    /// never over what a transaction already prepared under `gid` keeps.
+    pub fn prepare_transaction(
+        &self,
+        tx: TxId,
+        gid: &str,
+        keep: impl FnOnce() -> Result<(), String>,
+    ) -> Result<u64, String> {
         if gid.is_empty() || gid.len() > 200 || gid.chars().any(|c| c.is_control() || c == '\n') {
             return Err("42601: a transaction identifier is 1 to 200 printable characters".to_string());
         }
@@ -137,6 +147,7 @@ impl Database {
         if all.contains_key(gid) {
             return Err(in_use());
         }
+        keep()?;
         all.insert(gid.to_string(), tx);
         self.save_prepared(&all)?;
         Ok(crate::core::shard::clock::note_prepared(self.id, tx))
@@ -144,8 +155,15 @@ impl Database {
 
     /// `COMMIT PREPARED 'gid' [AT '<timestamp>']` (`commit`, with the
     /// transaction's commit timestamp, `shard::clock`) or `ROLLBACK PREPARED
-    /// 'gid'`: the transaction it ended.
-    pub fn finish_prepared(&self, gid: &str, commit: bool, at: Option<u64>) -> Result<TxId, String> {
+    /// 'gid'`: the transaction it ended. `ended` takes what was kept under
+    /// `gid`, before another transaction can be prepared under it.
+    pub fn finish_prepared(
+        &self,
+        gid: &str,
+        commit: bool,
+        at: Option<u64>,
+        ended: impl FnOnce(),
+    ) -> Result<TxId, String> {
         let missing = || format!("42704: prepared transaction with identifier \"{gid}\" does not exist");
         let _claim = Finishing::claim(format!("{}\0{gid}", self.prepared_path()?.display()))
             .ok_or_else(|| format!("55000: prepared transaction \"{gid}\" is being finished by another session"))?;
@@ -171,6 +189,7 @@ impl Database {
         let mut all = self.prepared()?;
         all.remove(gid);
         self.save_prepared(&all)?;
+        ended();
         Ok(tx)
     }
 }

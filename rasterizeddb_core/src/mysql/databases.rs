@@ -223,6 +223,17 @@ fn relations(tokens: &[Token]) -> Vec<Named> {
 /// The names a `WITH` defines, which are no tables.
 fn defined(tokens: &[Token]) -> Vec<String> {
     let mut out = Vec::new();
+    // Where each `)` was opened: looked for from the `)` back, a long text
+    // of them was read once for each.
+    let mut opened = std::collections::HashMap::new();
+    let mut open = Vec::new();
+    for (k, t) in tokens.iter().enumerate() {
+        if t.is_op("(") {
+            open.push(k);
+        } else if t.is_op(")") && let Some(o) = open.pop() {
+            opened.insert(k, o);
+        }
+    }
     for k in 0..tokens.len() {
         let named = tokens[k].is_word("AS") && tokens.get(k + 1).is_some_and(|p| p.is_op("(")) && k > 0;
         if !named {
@@ -231,7 +242,7 @@ fn defined(tokens: &[Token]) -> Vec<String> {
         // `x AS (`, `x (a, b) AS (`.
         let mut at = k - 1;
         if tokens[at].is_op(")") {
-            let Some(open) = (0..at).rev().find(|&o| tokens[o].is_op("(") && matching_paren(tokens, o) == Some(at)) else { continue };
+            let Some(&open) = opened.get(&at) else { continue };
             if open == 0 {
                 continue;
             }

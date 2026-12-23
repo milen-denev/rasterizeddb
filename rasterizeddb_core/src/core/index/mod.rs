@@ -2133,6 +2133,7 @@ impl TableIndexes {
     }
 
     fn eval(&self, expr: &MaskExpr, fields: &[SchemaField], cap: usize) -> Option<Vec<u64>> {
+        crate::core::stack_limit::must();
         match expr {
             MaskExpr::All => None,
             MaskExpr::Pred(p) => self.eval_conjunction(&[p], fields, cap),

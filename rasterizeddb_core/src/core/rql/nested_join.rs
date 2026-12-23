@@ -33,6 +33,7 @@ const JOIN_WORDS: &[&str] = &["LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS"
 
 /// The rewritten statement, or `None` when it has no nested join to rewrite.
 pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    crate::core::stack_limit::must();
     let top = match unwrap_leading_group(sql) {
         Some(unwrapped) => Some(nested(&unwrapped, columns_of).unwrap_or(unwrapped)),
         None => nested(sql, columns_of),
@@ -283,6 +284,7 @@ impl Parser<'_> {
 
     /// `item { JOIN right ON cond }`, left to right.
     fn tree(&mut self) -> Option<Node> {
+        crate::core::stack_limit::must();
         let mut left = self.item()?;
         while let Some(Element::Join(s, e)) = self.elements.get(self.at).copied() {
             self.at += 1;
@@ -297,6 +299,7 @@ impl Parser<'_> {
     /// A JOIN's right side: an item, and the joins that follow it before
     /// this JOIN's own `ON` (the nested group).
     fn right(&mut self) -> Option<Node> {
+        crate::core::stack_limit::must();
         let mut right = self.item()?;
         while let Some(Element::Join(s, e)) = self.elements.get(self.at).copied() {
             self.at += 1;
@@ -326,6 +329,7 @@ fn render(
     groups: &mut Vec<Grouped>,
     inside: bool,
 ) -> Option<String> {
+    crate::core::stack_limit::must();
     match node {
         Node::Item(s, e) => {
             let text = source[*s..*e].trim();
@@ -368,6 +372,7 @@ fn group(
     columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
     groups: &mut Vec<Grouped>,
 ) -> Option<String> {
+    crate::core::stack_limit::must();
     let mut nested = Vec::new();
     let flat = render(node, source, columns_of, &mut nested, true)?;
     let relations = parse_from_clause(&flat).ok()?;

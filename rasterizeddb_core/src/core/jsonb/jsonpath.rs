@@ -329,6 +329,7 @@ impl Parser<'_> {
     }
 
     fn or(&mut self) -> Result<Cond, String> {
+        crate::core::stack_limit::check()?;
         let mut left = self.and()?;
         while self.eat("||") {
             left = Cond::Or(Box::new(left), Box::new(self.and()?));
@@ -345,6 +346,7 @@ impl Parser<'_> {
     }
 
     fn test(&mut self) -> Result<Cond, String> {
+        crate::core::stack_limit::spare(self.at)?;
         if self.eat("!") {
             return self.nested(|p| {
                 if p.word("exists") {
@@ -459,6 +461,7 @@ impl Parser<'_> {
     }
 
     fn signed(&mut self) -> Result<Expr, String> {
+        crate::core::stack_limit::spare(self.at)?;
         if self.eat("-") {
             return self.nested(|p| Ok(Expr::Sign(true, Box::new(p.signed()?))));
         }
@@ -764,6 +767,7 @@ impl<'a> Walk<'a> {
     where
         'a: 'i,
     {
+        crate::core::stack_limit::check()?;
         Ok(match expr {
             Expr::Root => vec![Cow::Borrowed(self.root)],
             Expr::Current => vec![Cow::Borrowed(here.current)],
@@ -950,6 +954,7 @@ impl<'a> Walk<'a> {
     }
 
     fn descend<'x>(&self, doc: &'x [u8], level: u32, from: u32, to: u32, out: &mut Vec<Item<'x>>) -> Result<(), String> {
+        crate::core::stack_limit::check()?;
         let below: Vec<&[u8]> = match doc.first() {
             Some(&TAG_ARR) => elements(doc)?,
             Some(&TAG_OBJ) => members(doc)?.into_iter().map(|(_, v)| v).collect(),

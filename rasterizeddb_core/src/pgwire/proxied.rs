@@ -20,6 +20,7 @@
 #![cfg_attr(not(any(feature = "mysql_wire", feature = "mssql_wire")), allow(dead_code))]
 
 use super::*;
+use crate::core::tenant_limits;
 
 /// Who a front end authenticated: the session's principal.
 #[derive(Clone, Debug)]
@@ -69,6 +70,33 @@ pub(crate) fn set_upstream(gateway: String) -> Result<(), String> {
 /// [`set_upstream`]'s gateway, when this is a front-end node.
 pub(crate) fn upstream() -> Option<&'static str> {
     UPSTREAM.get().map(String::as_str)
+}
+
+/// A connection that has not logged in yet, counted apart from the ones
+/// that have. Dropped when it logs in, or when it ends without.
+pub(crate) struct LoggingIn(StdArc<std::sync::atomic::AtomicUsize>);
+
+impl LoggingIn {
+    /// Counts the connection; with it, how many were logging in before it.
+    pub(crate) fn enter(count: &StdArc<std::sync::atomic::AtomicUsize>) -> (Self, usize) {
+        let before = count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        (LoggingIn(count.clone()), before)
+    }
+}
+
+impl Drop for LoggingIn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether a front end's listener takes no more connections: `active` are
+/// open, `logging_in` of them not logged in yet. With `apart` (a tenancy
+/// policy is installed) sockets that never log in do not use up the places
+/// of customers who did, and are held to a number of their own that is not
+/// `max`, which a few addresses would fill.
+pub(crate) fn listener_is_full(active: usize, logging_in: usize, max: usize, apart: bool) -> bool {
+    if apart { active.saturating_sub(logging_in) >= max || logging_in >= max.max(crate::core::arrivals::ALL) } else { active >= max }
 }
 
 /// Cancels the statement of the session `(pid, key)` a bridge runs: here,
@@ -171,6 +199,7 @@ pub(crate) fn peer_watch_of(fd: std::os::fd::BorrowedFd<'_>) -> Option<StdArc<Pe
 
 /// Runs the session on the server end of the pipe until the client end is
 /// closed or the session ends itself (an idle timeout, shutdown).
+#[allow(clippy::too_many_arguments)]
 async fn serve_proxied<S>(
     catalog: Arc<DatabaseCatalog>,
     guard: crate::core::database::catalog::SessionGuard,
@@ -178,6 +207,10 @@ async fn serve_proxied<S>(
     limits: ConnectionLimits,
     stream: S,
     parameters: HashMap<String, String>,
+    // The front end's, for a MySQL or SQL Server client's own session;
+    // `None` for a gateway's.
+    port: Option<&'static str>,
+    told: StdArc<std::sync::OnceLock<SessionTold>>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -199,18 +232,23 @@ where
             return Ok(());
         }
     };
-    {
-        let ctx = crate::core::policy_hooks::SessionContext {
-            role: &login.user,
-            database: &database.name,
-            protocol: "proxied",
-            superuser: login.superuser,
-        };
-        if let Err(e) = crate::core::policy_hooks::tenancy().admit(&ctx) {
-            send_fatal_error_response(&mut conn, "28000", e.trim_start_matches("28000: ")).await?;
+    // The database's own limits (T7). A gateway's session has its place
+    // from the shard's side of the link (`core::shard::rshard`), which keeps
+    // sessions between two clients.
+    let opened = if let Some(name) = port {
+        let port = tenant_limits::Port { name, takes: limits.max_connections };
+        tenant_limits::open(&database, &login.user, "proxied", login.superuser, Some(port))
+    } else {
+        tenant_limits::admit(&database, &login.user, "proxied", login.superuser)
+    };
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(refused) => {
+            send_fatal_error_response(&mut conn, refused.code, &refused.message).await?;
             return Ok(());
         }
-    }
+    };
+    let tenant_timeout = opened.statement_timeout_ms;
     let mut key = [0u8; 4];
     crate::auth::fill_random(&mut key);
     let registration = crate::core::cancel::register_session(key);
@@ -225,15 +263,17 @@ where
     // `authenticate` sends AuthenticationOk for a pgwire client; the front
     // end reads the same sequence, so the bridge's startup has one shape.
     send_auth_ok(&mut conn).await?;
-    send_startup_responses(&mut conn, registration.pid, registration.key).await?;
     let parameters = with_role_settings(&database, &login.user, &parameters).await.into_owned();
     let startup = (
-        startup_statement_timeout(&parameters),
+        bounded_timeout(startup_statement_timeout(&parameters), tenant_timeout),
         startup_lock_timeout(&parameters),
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
         startup_zone(&parameters).ok().flatten(),
     );
+    // Before the front end hears that the session is open.
+    let _ = told.set(SessionTold { cancel: registration.session.clone(), limit_ms: startup.0 });
+    send_startup_responses(&mut conn, registration.pid, registration.key).await?;
     let principal = Principal {
         name: login.user,
         superuser: login.superuser,
@@ -266,6 +306,14 @@ where
     result
 }
 
+/// What a session tells the bridge that opened it, for the statements' text
+/// the front end reads itself ([`PgBridge::reading`]).
+struct SessionTold {
+    cancel: StdArc<crate::core::cancel::SessionCancel>,
+    /// The `statement_timeout` it starts with.
+    limit_ms: Option<u64>,
+}
+
 /// What a front end asked for when it opened a session.
 pub(crate) struct BridgeOptions {
     pub(crate) login: ProxiedLogin,
@@ -283,6 +331,9 @@ pub(crate) struct BridgeOptions {
     /// The front end asks for a large message's memory itself, before the
     /// message reaches it (`core::large_memory`): the session does not.
     pub(crate) room_given: bool,
+    /// The port the client came to (`mysql`, `tds`); `None` for a gateway's
+    /// session.
+    pub(crate) port: Option<&'static str>,
 }
 
 /// Why a session could not be opened.
@@ -432,6 +483,12 @@ pub(crate) struct PgBridge {
     /// The login as this database admits it ([`login_for`]): what the front
     /// end's own checks (KILL, SHOW GRANTS) read after a `USE`.
     pub(crate) login: ProxiedLogin,
+    /// The client's socket, as the session watches it.
+    watch: Option<StdArc<PeerWatch>>,
+    told: StdArc<std::sync::OnceLock<SessionTold>>,
+    /// The `statement_timeout` the front end set since
+    /// ([`Self::limit_statements`]).
+    limit_ms: Option<u64>,
 }
 
 const BRIDGE_PIPE: usize = 256 * 1024;
@@ -459,21 +516,26 @@ impl PgBridge {
             lenient_booleans,
             implicit_assignment,
             room_given,
+            port,
         } = options;
         // A front-end node (B4.7): the session runs on the cluster, and this
         // node's database is the copy of its schema the front end reads.
         if let Some(gateway) = upstream() {
-            let _ = (limits, watch, parameters, lenient_booleans, implicit_assignment, room_given);
+            let _ = (limits, parameters, lenient_booleans, implicit_assignment, room_given, port);
             drop(guard);
-            return Self::open_remote(gateway, database, database_name, login).await;
+            let mut bridge = Self::open_remote(gateway, database, database_name, login).await?;
+            bridge.watch = watch;
+            return Ok(bridge);
         }
         // A database other than the one the login was checked against
         // checks it again, before any session exists there.
         let login = login_for(&database, database_name, &login).await.map_err(OpenRefused::Denied)?;
         let effective = login.clone();
         let (client, server) = tokio::io::duplex(BRIDGE_PIPE);
+        let told = StdArc::new(std::sync::OnceLock::new());
+        let (tell, watched) = (told.clone(), watch.clone());
         let session = async move {
-            if let Err(e) = serve_proxied(catalog, guard, login, limits, server, parameters).await {
+            if let Err(e) = serve_proxied(catalog, guard, login, limits, server, parameters, port, tell).await {
                 log::debug!("proxied session ended: {e}");
             }
         };
@@ -498,6 +560,9 @@ impl PgBridge {
             database,
             database_name: database_name.to_string(),
             login: effective,
+            watch: watched,
+            told,
+            limit_ms: None,
         };
         loop {
             let frame = bridge.next().await.map_err(OpenRefused::Io)?;
@@ -511,12 +576,56 @@ impl PgBridge {
                 b'Z' => break,
                 b'E' => {
                     let notice = PgNotice::parse(frame.body);
-                    return Err(OpenRefused::Io(io::Error::other(notice.message)));
+                    // Its own kind, so a front end can answer it with its
+                    // protocol's "too many connections".
+                    let limited = notice.code == "53300" && crate::core::policy_hooks::installed();
+                    let kind = if limited { io::ErrorKind::ResourceBusy } else { io::ErrorKind::Other };
+                    return Err(OpenRefused::Io(io::Error::new(kind, notice.message)));
                 }
                 _ => {}
             }
         }
         Ok(bridge)
+    }
+
+    /// The front end has set the session's `statement_timeout`, or (`None`)
+    /// put it back to what the session started with.
+    pub(crate) fn limit_statements(&mut self, ms: Option<u64>) {
+        self.limit_ms = ms;
+    }
+
+    /// Runs `read`, a pass of the front end's own over about `bytes` bytes
+    /// of a client's text (its lexer, its translation). A long one runs
+    /// under a signal as its statement will: the session's time limit, its
+    /// cancel and the client leaving end it (`cancel::text_read`). What ends
+    /// a pass by unwinding is the statement's error; the session goes on.
+    pub(crate) fn reading<T>(&self, bytes: usize, read: impl FnOnce() -> T) -> Result<T, PgNotice> {
+        use crate::core::cancel::{COUNTED_TEXT, STATEMENT_CANCEL, StatementCancel};
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        let done = if bytes < COUNTED_TEXT {
+            catch_unwind(AssertUnwindSafe(read))
+        } else {
+            let told = self.told.get();
+            let deadline = self
+                .limit_ms
+                .or_else(|| told.and_then(|t| t.limit_ms))
+                .filter(|ms| *ms > 0)
+                .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+            let signal = StatementCancel::new(deadline);
+            let signal = StdArc::new(match self.watch.clone() {
+                Some(watch) => signal.watching(Box::new(move || watch.gone())),
+                None => signal,
+            });
+            let _published = told.map(|t| t.cancel.publish(signal.clone()));
+            catch_unwind(AssertUnwindSafe(|| STATEMENT_CANCEL.sync_scope(signal, read)))
+        };
+        done.or_else(|payload| {
+            let Some(message) = crate::core::stack_limit::said(&*payload).map(str::to_string) else {
+                resume_unwind(payload)
+            };
+            let code = sqlstate_for(&message).to_string();
+            Err(PgNotice { severity: "ERROR".into(), code, message, ..Default::default() })
+        })
     }
 
     fn message(&mut self, tag: u8, body: impl FnOnce(&mut Vec<u8>)) {
@@ -780,6 +889,9 @@ impl PgBridge {
             database,
             database_name: database_name.to_string(),
             login: login.clone(),
+            watch: None,
+            told: Default::default(),
+            limit_ms: None,
         };
         // StartupMessage: protocol 3.0, user, database.
         let mut startup = 196608i32.to_be_bytes().to_vec();
@@ -906,4 +1018,107 @@ pub(crate) fn tls_acceptor_with_alpn(
     // point would reach a client expecting the other framing.
     config.send_tls13_tickets = 0;
     Ok(TlsAcceptor::from(StdArc::new(config)))
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+    use crate::core::cancel::{CancelReason, text_read};
+
+    /// A front end's long pass ends with the session's time or a cancel, a
+    /// walk that ran out of stack is an error too, and the session answers
+    /// after each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_front_ends_pass_ends_with_its_statement() {
+        let catalog = DatabaseCatalog::open(None, "app").await.unwrap();
+        let login = ProxiedLogin {
+            user: "root".into(),
+            superuser: true,
+            authenticated: false,
+            database: "app".into(),
+            verifier: None,
+            bootstrap_user: None,
+            upstream_password: None,
+        };
+        let options = BridgeOptions {
+            login,
+            limits: ConnectionLimits::default(),
+            watch: None,
+            parameters: HashMap::from([("statement_timeout".to_string(), "50".to_string())]),
+            lenient_booleans: true,
+            implicit_assignment: true,
+            room_given: false,
+            port: None,
+        };
+        let mut bridge = PgBridge::open(catalog, "app", options).await.unwrap();
+        // More than any statement reads before it is asked.
+        let long = || (0..1_000).for_each(|_| text_read(1 << 20));
+        let slow = || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            long();
+        };
+        assert_eq!(bridge.reading(1 << 20, slow).unwrap_err().code, "57014", "the limit it started with");
+        assert!(bridge.reading(100, slow).is_ok(), "a short text is not counted");
+        bridge.limit_statements(Some(0));
+        assert!(bridge.reading(1 << 20, slow).is_ok(), "no limit");
+        let session = bridge.told.get().unwrap().cancel.clone();
+        let cancelled = || {
+            assert!(session.flag_current(CancelReason::UserRequest));
+            long();
+        };
+        assert_eq!(bridge.reading(1 << 20, cancelled).unwrap_err().code, "57014", "a cancel finds it");
+        assert!(!session.flag_current(CancelReason::UserRequest), "and nothing once it ended");
+        let deep = || -> usize { crate::core::stack_limit::unwind_with(crate::core::stack_limit::MESSAGE.to_string()) };
+        assert_eq!(bridge.reading(10, deep).unwrap_err().code, "54001");
+        // The session's own limit is still the 50 ms.
+        bridge.query("SET statement_timeout = 0");
+        while bridge.next().await.unwrap().tag != b'Z' {}
+        bridge.query("SELECT 7");
+        let mut rows = 0;
+        loop {
+            match bridge.next().await.unwrap().tag {
+                b'D' => rows += 1,
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        assert_eq!(rows, 1);
+        bridge.terminate().await;
+    }
+}
+
+#[cfg(test)]
+mod tenant_limit_tests {
+    use super::*;
+    use crate::auth::password_matches;
+
+    /// Sockets that never log in fill their own share, not the logged-in
+    /// customers'; without a policy every connection counts alike.
+    #[test]
+    fn sockets_that_never_log_in_do_not_fill_the_listener() {
+        assert!(!listener_is_full(20, 15, 10, true), "5 logged in of 10");
+        assert!(listener_is_full(15, 5, 10, true), "10 logged in");
+        assert!(!listener_is_full(10, 10, 10, true), "10 silent sockets keep nobody out");
+        let all = crate::core::arrivals::ALL;
+        assert!(listener_is_full(all, all, 10, true), "all there may be logging in");
+        assert!(!listener_is_full(9, 9, 10, false));
+        assert!(listener_is_full(10, 9, 10, false));
+        let count = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (one, before) = LoggingIn::enter(&count);
+        assert_eq!(before, 0);
+        assert_eq!(LoggingIn::enter(&count).1, 1, "and gone again with its guard");
+        drop(one);
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    /// A role with no password took the empty one (over TDS, and over MySQL
+    /// for a client that sent it by full authentication).
+    #[test]
+    fn a_role_without_a_password_matches_none() {
+        let real = crate::auth::build_scram_verifier("right");
+        assert!(password_matches(Some(&real), "u", "right"));
+        assert!(!password_matches(Some(&real), "u", "wrong"));
+        assert!(!password_matches(None, "u", ""));
+        assert!(!password_matches(None, "u", "stand-in"));
+    }
 }
