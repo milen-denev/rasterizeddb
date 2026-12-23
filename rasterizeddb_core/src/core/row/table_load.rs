@@ -149,7 +149,7 @@ impl<S: StorageIO> Table<S> {
             let _ids = d.ids.reserve_insert_ids(count as u64).await;
             // A columnar table's row groups name slot ranges and its rows are
             // appended alone, as `insert_row_in_txn` does.
-            let free_space = (!self.schema.special.is_columnar()).then_some(&d.free_space);
+            let free_space = (!self.schema.special.is_columnar()).then_some(&*d.free_space);
             RowPointer::append_rows(&*d.io_pointers, &*d.io_rows, &d.ids.last_row_id, &d.len, free_space, &batch.bytes, &batch.lengths, &batch.crcs, written_by)
                 .await
                 .map_err(|e| {
