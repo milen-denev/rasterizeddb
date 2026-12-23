@@ -198,7 +198,7 @@ const VALUE_CASES: [Case; 23] = [
     ("SELECT date_trunc('day', (SELECT f.ts FROM jt f JOIN jt g ON f.id = g.id WHERE f.id = 1))", "2026-01-02 00:00:00"),
 ];
 
-const WHERE_CASES: [Case; 28] = [
+const WHERE_CASES: [Case; 44] = [
     ("SELECT id FROM sv WHERE length((SELECT b FROM sv WHERE id = 1)) = 3", "1"),
     ("SELECT id FROM sv WHERE b = (SELECT b FROM sv WHERE id = 1)", "1"),
     ("SELECT id FROM sv WHERE ar = (SELECT ar FROM sv WHERE id = 1)", "1"),
@@ -227,6 +227,23 @@ const WHERE_CASES: [Case; 28] = [
     ("SELECT id FROM sv WHERE bo::text = (SELECT bo FROM sv WHERE id = 1)::text", "1"),
     ("SELECT id FROM sv WHERE (SELECT bo FROM sv WHERE id = 1) = bo", "1"),
     ("SELECT id FROM jt WHERE date_trunc('day', ts) = date_trunc('day', (SELECT f.ts FROM jt f JOIN jt g ON f.id = g.id WHERE f.id = 1))", "1"),
+    ("SELECT id FROM sv WHERE (SELECT bo FROM sv WHERE id = 1) AND id = 1", "1"),
+    ("SELECT id FROM sv WHERE (SELECT NOT bo FROM sv WHERE id = 1) OR id = 1", "1"),
+    ("SELECT count(*) FROM ja WHERE (SELECT bo FROM sv WHERE id = 1)", "3"),
+    ("SELECT f.id FROM ja f JOIN jt g ON f.id = g.id WHERE (SELECT bo FROM sv WHERE id = 1) ORDER BY 1", "1 / 2 / 3"),
+    ("SELECT f.id FROM ja f JOIN jt g ON f.id = g.id AND (SELECT bo FROM sv WHERE id = 1) ORDER BY 1", "1 / 2 / 3"),
+    ("SELECT bo, count(*) FROM ja GROUP BY bo HAVING (SELECT bo FROM sv WHERE id = 1)", "t|3"),
+    ("SELECT id FROM sv WHERE (SELECT bo FROM sv WHERE id = 1)::text = 'true'", "1"),
+    ("SELECT id FROM sv WHERE (SELECT id FROM sv)::text = '1'", "1"),
+    ("SELECT id FROM ja WHERE k::text = (SELECT id FROM sv)::text", "1"),
+    // The constant itself, with its type and beside a string.
+    ("SELECT id FROM sv WHERE true::boolean", "1"),
+    ("SELECT id FROM sv WHERE NOT true::boolean", ""),
+    ("SELECT id FROM sv WHERE id = 1 AND true::boolean IS TRUE", "1"),
+    ("SELECT id FROM sv WHERE true = 'true'", "1"),
+    ("SELECT id FROM sv WHERE 't' = true", "1"),
+    ("SELECT id FROM sv WHERE 'f' = true", ""),
+    ("SELECT id FROM sv WHERE true <> 'f'", "1"),
 ];
 
 /// A subquery's value is read with its type.
@@ -383,4 +400,77 @@ async fn a_joins_aggregates_are_described_as_one_tables_are() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const HAVING_TABLES: [&str; 2] = [
+    "CREATE TABLE hx (id INT, k INT, t TEXT, bo BOOL, u UUID, n NUMERIC(10,2), ts TIMESTAMP, c CHAR(4), a INT, d DATE, js JSONB){using}",
+    r#"INSERT INTO hx VALUES (1, 1, 'a', true, '11111111-2222-3333-4444-555555555555', 1.50, '2026-01-01 10:00', 'ab', 10, '2026-01-01', '{"a":1}'), (2, 1, 'a', true, '11111111-2222-3333-4444-555555555555', 1.50, '2026-01-01 10:00', 'ab', 20, '2026-01-01', '{"a":1}'), (3, 2, 'b', false, NULL, 2, '2026-01-02', 'cd', 5, '2026-01-02', NULL), (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"#,
+];
+
+/// `max(f.a)` of the groups of a self-join: the keys, the HAVING, the rows.
+const HAVING_CASES: [(&str, &str, &str); 25] = [
+    ("f.k", "f.k = 1", "20"),
+    ("f.k", "f.k = 1 AND count(*) > 1", "20"),
+    ("f.k", "f.k = 2 OR count(*) > 1", "5 / 20"),
+    ("f.k", "f.k IS NULL", "NULL"),
+    ("f.k", "f.k IS NOT NULL AND f.k IN (1, 2)", "5 / 20"),
+    ("f.k", "f.k BETWEEN 2 AND 3", "5"),
+    ("f.k", "f.k = (SELECT 1)", "20"),
+    ("f.k", "(f.k = 1) IS TRUE", "20"),
+    ("f.k", "1 = 0", ""),
+    ("f.bo", "f.bo", "20"),
+    ("f.bo", "NOT f.bo", "5"),
+    ("f.bo", "f.bo OR count(*) > 5", "20"),
+    ("f.u", "f.u = '11111111-2222-3333-4444-555555555555'", "20"),
+    ("f.n", "f.n = 1.5", "20"),
+    ("f.ts", "f.ts > '2026-01-01 12:00'", "5"),
+    ("f.c", "f.c = 'ab'", "20"),
+    ("f.t", "f.t LIKE 'a%'", "20"),
+    ("f.d", "f.d = date '2026-01-01'", "20"),
+    ("f.js", r#"f.js = '{"a":1}'"#, "20"),
+    ("f.k, g.t", "f.k = 1 AND g.t = 'a'", "20"),
+    ("f.k + 1", "f.k + 1 = 2", "20"),
+    ("upper(f.t)", "upper(f.t) = 'A' AND max(f.a) > 1", "20"),
+    ("upper(f.t)", "upper(f.t) = 'B' OR max(f.a) > 100", "5"),
+    ("f.k", "f.a = 1", "error"),
+    ("f.k", "f.a = 1 OR count(*) > 1", "error"),
+];
+
+const HAVING_STATEMENTS: [Case; 7] = [
+    ("SELECT f.k AS y, max(f.a) FROM hx f LEFT JOIN hx g ON f.id = g.id GROUP BY y HAVING f.k = 1", "1|20"),
+    ("SELECT f.k + 1 AS y, max(f.a) FROM hx f LEFT JOIN hx g ON f.id = g.id GROUP BY 1 HAVING f.k + 1 = 2", "2|20"),
+    // The rows an outer join fills with NULL are of the NULL group.
+    ("SELECT max(g.a) FROM hx f RIGHT JOIN hx g ON f.k = g.id GROUP BY f.k HAVING f.k IS NULL", "5"),
+    ("SELECT max(g.a) FROM hx f RIGHT JOIN hx g ON f.k = g.id WHERE g.id < 4 OR g.id = 9 GROUP BY f.k HAVING f.k IS NULL", "5"),
+    ("SELECT f.k, sum(g.a) FROM hx f JOIN hx g ON f.k = g.k GROUP BY f.k HAVING sum(g.a) > f.k * 20 ORDER BY 1", "1|60"),
+    ("SELECT count(*) FROM hx f JOIN hx g USING (k) GROUP BY k HAVING k = 1", "4"),
+    ("SELECT max(f.a) FROM hx f, hx g WHERE f.id = g.id GROUP BY f.k HAVING f.k = 1", "20"),
+];
+
+/// A join's HAVING reads its grouping keys, as one table's does: it was
+/// refused unless every term tested an aggregate alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joins_having_reads_its_grouping_keys() {
+    let kinds: &[&str] = if cfg!(feature = "columnar") { &["", " USING columnar"] } else { &[""] };
+    for using in kinds {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in HAVING_TABLES {
+            ok(&db, &mut s, &sql.replace("{using}", using)).await;
+        }
+        let mut wrong = Vec::new();
+        for (keys, having, want) in HAVING_CASES {
+            let sql = format!("SELECT max(f.a) FROM hx f LEFT JOIN hx g ON f.id = g.id GROUP BY {keys} HAVING {having} ORDER BY 1");
+            let got = match q(&db, &mut s, &sql).await {
+                Ok(rows) => shown(rows),
+                Err(e) if e.contains("must appear in the GROUP BY clause") => "error".to_string(),
+                Err(e) => format!("error: {}", e.replace('\0', " ")),
+            };
+            if got != want {
+                wrong.push(format!("{using}: {sql}\n  got  {got}\n  want {want}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        check(&db, &mut s, &HAVING_STATEMENTS).await;
+    }
 }

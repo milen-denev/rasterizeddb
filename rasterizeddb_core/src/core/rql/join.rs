@@ -4059,7 +4059,14 @@ pub fn split_union(sql: &str) -> Option<Result<UnionParts, String>> {
 /// only from a split that succeeded said `int` for a column the rows were
 /// sent as `bigint`.
 pub fn union_branches(sql: &str) -> Option<Vec<String>> {
-    union_pieces(sql).map(|(branches, _, _, _)| branches)
+    union_operands(sql).map(|(branches, _)| branches)
+}
+
+/// [`union_branches`] with the operator between each two: an `INTERSECT` is
+/// taken first, so which branches a constant takes its type from depends on
+/// them.
+pub fn union_operands(sql: &str) -> Option<(Vec<String>, Vec<SetOp>)> {
+    union_pieces(sql).map(|(branches, _, _, ops)| (branches, ops))
 }
 
 /// The first branch of a set operation, which describes its columns as in
@@ -5432,6 +5439,21 @@ pub fn plan(
             }
         }
     };
+
+    // A HAVING term over grouping keys alone keeps or drops a group's rows
+    // together, so it filters them before they are grouped, as over one table.
+    let (keyed_where, keyed_having) = match (group_by_clause, having_clause) {
+        (Some(keys), Some(having)) => {
+            let unquoted = unquote_labels(having, relations.iter().map(|r| r.label.as_str()));
+            let having = unquoted.as_deref().unwrap_or(having);
+            let (moved, kept) = having_by_keys(select_list, keys, having, &resolve, &schemas)?;
+            let written = Some(where_clause.trim()).filter(|w| !w.is_empty()).map(str::to_string);
+            let filter: Vec<String> = written.into_iter().chain(moved).collect();
+            (all_of(&filter), Some(kept.join(" AND ")).filter(|kept| !kept.is_empty()))
+        }
+        _ => (where_clause.to_string(), having_clause.map(str::to_string)),
+    };
+    let (where_clause, having_clause) = (keyed_where.as_str(), keyed_having.as_deref());
 
     // --- select list ---------------------------------------------------
     // `(position in `items`, the expression, its alias)` for each select-list
@@ -7930,12 +7952,16 @@ fn build_aggregate_stage(
                 })
             };
             let split = crate::core::rql::having::parse(text, &mut resolve_call)?;
-            // A term that reads no aggregate would have to move into `WHERE`,
-            // which is already split per relation by the time HAVING is seen.
-            // Refused rather than dropped: dropping it widens the result.
-            if let Some(column) = split.key_columns.first() {
+            // Terms over grouping keys are in the `WHERE` by now, and a column
+            // beside an aggregate is a key (`having_by_keys`); with no GROUP BY
+            // there is none. Refused rather than dropped: dropping a term
+            // widens the result.
+            let read = split.row_terms.iter().flat_map(|t| &t.columns).filter(|c| resolve(c).is_ok());
+            if group_by_clause.is_none()
+                && let Some(column) = split.key_columns.iter().chain(read).next()
+            {
                 return Err(format!(
-                    "HAVING over a join tests the column '{column}' together with an aggregate (not supported)"
+                    "column \"{column}\" must appear in the GROUP BY clause or be used in an aggregate function"
                 ));
             }
             if let Some(term) = split.row_terms.first() {
@@ -8099,6 +8125,46 @@ fn split_top_level(list: &str) -> Vec<String> {
         out.push(rest.to_string());
     }
     out
+}
+
+/// The terms of a join's `HAVING` that read its grouping keys and no
+/// aggregate, and the others. Refused when one reads a column that is no key
+/// beside them.
+fn having_by_keys(
+    select_list: &str,
+    group_by: &str,
+    having: &str,
+    resolve: &dyn Fn(&str) -> Result<(usize, SchemaField), String>,
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut plain: Vec<(usize, u64)> = Vec::new();
+    // As `build_aggregate_stage` has it: grouped by its key, a relation has
+    // one row in a group.
+    let mut determined = vec![false; schemas.len()];
+    let mut computed: Vec<String> = Vec::new();
+    for raw in split_top_level(group_by) {
+        let key = select_item_for_group_key(select_list, raw.trim(), |name| resolve(name).is_ok())?;
+        match resolve(key.trim()) {
+            Ok((rel, field)) => {
+                determined[rel] |= crate::core::rql::lexer_query::determines_its_relation(&field, &schemas[rel]);
+                plain.push((rel, field.write_order));
+            }
+            Err(_) => computed.push(key),
+        }
+    }
+    let (mut moved, mut kept) = (Vec::new(), Vec::new());
+    for term in crate::core::rql::having::terms(having, &computed)? {
+        let ungrouped = |name: &String| {
+            resolve(name).is_ok_and(|(rel, field)| !determined[rel] && !plain.contains(&(rel, field.write_order)))
+        };
+        if let Some(name) = term.columns.iter().find(|name| ungrouped(name)) {
+            return Err(format!(
+                "column \"{name}\" must appear in the GROUP BY clause or be used in an aggregate function"
+            ));
+        }
+        if term.aggregate { kept.push(term.text) } else { moved.push(term.text) }
+    }
+    Ok((moved, kept))
 }
 
 /// The text a `GROUP BY` key of a join stands for: a position (`1`) names

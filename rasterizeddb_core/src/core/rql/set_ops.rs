@@ -154,8 +154,8 @@ pub fn branch_types(
 ) -> Vec<Option<DbType>> {
     // A branch that is a set operation of its own.
     let whole = crate::core::sql_scan::without_outer_parentheses(branch);
-    if let Some(inner) = crate::core::rql::join::union_branches(whole) {
-        return resolved_types(&inner, database, relations);
+    if let Some((inner, ops)) = crate::core::rql::join::union_operands(whole) {
+        return resolved_types(&inner, &ops, database, relations);
     }
     if let Some(constants) = constant_branch(branch) {
         return constants.into_iter().map(|(t, _)| t).collect();
@@ -363,10 +363,45 @@ fn combine_sides(a: Operand, b: Operand, op: &str, typed: &mut dyn FnMut(usize, 
     })
 }
 
-/// The type of each output column of a set operation over `branches`; a
-/// refusal of the types is left to the statement's run.
+/// The whole column at `at` of a set operation whose branches give it `sides`,
+/// `ops` between them: the `INTERSECT`s first, then from the left. `typed` as
+/// for [`combine_sides`].
+fn combine_column(
+    sides: &[Vec<Side>],
+    ops: &[crate::core::rql::join::SetOp],
+    at: usize,
+    typed: &mut dyn FnMut(usize, &DbType),
+) -> Result<Operand, String> {
+    use crate::core::rql::join::SetKind;
+    let leaf = |branch: usize| -> Operand {
+        let side = sides.get(branch).and_then(|s| s.get(at)).cloned().unwrap_or(Side::Open);
+        let waiting = if side == Side::Constant { vec![branch] } else { Vec::new() };
+        (side, waiting)
+    };
+    let mut terms = vec![leaf(0)];
+    let mut between = Vec::new();
+    for (n, op) in ops.iter().enumerate() {
+        if op.kind == SetKind::Intersect {
+            let left = terms.pop().unwrap_or((Side::Open, Vec::new()));
+            terms.push(combine_sides(left, leaf(n + 1), "INTERSECT", typed)?);
+        } else {
+            between.push(if op.kind == SetKind::Except { "EXCEPT" } else { "UNION" });
+            terms.push(leaf(n + 1));
+        }
+    }
+    let mut terms = terms.into_iter();
+    let mut whole = terms.next().unwrap_or((Side::Open, Vec::new()));
+    for (name, term) in between.into_iter().zip(terms) {
+        whole = combine_sides(whole, term, name, typed)?;
+    }
+    Ok(whole)
+}
+
+/// The type of each output column of a set operation over `branches`, `ops`
+/// between them; a refusal of the types is left to the statement's run.
 fn resolved_types(
     branches: &[String],
+    ops: &[crate::core::rql::join::SetOp],
     database: &Arc<Database>,
     relations: &[(String, crate::core::rql::cte::ScratchFields)],
 ) -> Vec<Option<DbType>> {
@@ -374,18 +409,14 @@ fn resolved_types(
         branches.iter().enumerate().map(|(at, b)| branch_types(b, database, relations, at > 0)).collect();
     let sides: Vec<Vec<Side>> = branches.iter().zip(&types).map(|(b, t)| branch_sides(b, t)).collect();
     let width = sides.iter().map(Vec::len).max().unwrap_or(0);
-    (0..width).map(|at| resolved_type(&sides, at)).collect()
+    (0..width).map(|at| resolved_type(&sides, ops, at)).collect()
 }
 
-/// The type of the column at `at`, its branches taken from the left.
-fn resolved_type(sides: &[Vec<Side>], at: usize) -> Option<DbType> {
-    let side = |branch: &Vec<Side>| (branch.get(at).cloned().unwrap_or(Side::Open), Vec::new());
-    let mut branches = sides.iter();
-    let mut held = side(branches.next()?);
-    for branch in branches {
-        held = combine_sides(held, side(branch), "UNION", &mut |_, _| {}).ok()?;
-    }
-    match held.0 {
+/// The type of the column at `at`, its branches taken as the statement's run
+/// takes them: `'1' UNION '2' INTERSECT SELECT k` is of `k`'s type, which its
+/// rows were sent as under a description as text.
+fn resolved_type(sides: &[Vec<Side>], ops: &[crate::core::rql::join::SetOp], at: usize) -> Option<DbType> {
+    match combine_column(sides, ops, at, &mut |_, _| {}).ok()?.0 {
         Side::Of(t) => Some(t),
         Side::Null | Side::Constant | Side::Text => Some(DbType::STRING),
         Side::Open => None,
@@ -402,7 +433,7 @@ fn resolved_type(sides: &[Vec<Side>], at: usize) -> Option<DbType> {
 /// The executor widens the rows by this and the wire layer the description,
 /// so both read it from here.
 pub fn widened_integers(parts: &UnionParts, database: &Arc<Database>) -> Vec<Option<DbType>> {
-    widened_branch_integers(&parts.branches, database, &[])
+    widened_branch_integers(&parts.branches, &parts.ops, database, &[])
 }
 
 /// [`widened_integers`] over the branches alone, where a branch may also read
@@ -411,6 +442,7 @@ pub fn widened_integers(parts: &UnionParts, database: &Arc<Database>) -> Vec<Opt
 /// so the describe has to type them the same way to reach the same answer.
 pub fn widened_branch_integers(
     branches: &[String],
+    ops: &[crate::core::rql::join::SetOp],
     database: &Arc<Database>,
     relations: &[(String, crate::core::rql::cte::ScratchFields)],
 ) -> Vec<Option<DbType>> {
@@ -420,13 +452,14 @@ pub fn widened_branch_integers(
     // rendered empty.
     let declared: Vec<Vec<Option<DbType>>> =
         branches.iter().map(|branch| branch_types(branch, database, relations, false)).collect();
-    widened_told_types(branches, database, declared)
+    widened_told_types(branches, ops, database, declared)
 }
 
 /// [`widened_branch_integers`] of branches whose [`branch_types`] are
 /// `declared`.
 pub(crate) fn widened_told_types(
     branches: &[String],
+    ops: &[crate::core::rql::join::SetOp],
     database: &Arc<Database>,
     declared: Vec<Vec<Option<DbType>>>,
 ) -> Vec<Option<DbType>> {
@@ -437,7 +470,7 @@ pub(crate) fn widened_told_types(
     // another (a `timestamp` beside a `timestamptz`, a date, an array).
     let told = |at: usize| -> Option<DbType> {
         let own = sides.first()?.get(at)?;
-        let whole = resolved_type(&sides, at).filter(|t| !matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_)))?;
+        let whole = resolved_type(&sides, ops, at).filter(|t| !matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_)))?;
         match own {
             Side::Null | Side::Constant => Some(whole),
             Side::Of(own) if *own != whole && matches!(whole, DbType::TIMESTAMP | DbType::DATETIME | DbType::ARRAYOF(_)) => Some(whole),
@@ -946,42 +979,14 @@ fn constant_cast(t: &DbType) -> Option<String> {
 /// alias, or gets the name it had. Returns the positions where a constant
 /// stands beside a branch this cannot type, whose rows decide.
 pub fn type_string_constants(parts: &mut UnionParts, database: &Arc<Database>) -> Result<Vec<usize>, String> {
-    use crate::core::rql::join::SetKind;
     let types: Vec<Vec<Option<DbType>>> =
         parts.branches.iter().enumerate().map(|(at, b)| branch_types(b, database, &[], at > 0)).collect();
     let sides: Vec<Vec<Side>> = parts.branches.iter().zip(&types).map(|(b, t)| branch_sides(b, t)).collect();
     let width = sides.iter().map(Vec::len).max().unwrap_or(0);
     let mut open = Vec::new();
     let mut casts: Vec<Vec<(usize, DbType)>> = vec![Vec::new(); parts.branches.len()];
-    let name = |kind: SetKind| match kind {
-        SetKind::Union => "UNION",
-        SetKind::Intersect => "INTERSECT",
-        SetKind::Except => "EXCEPT",
-    };
     for at in 0..width {
-        let leaf = |branch: usize| -> Operand {
-            let side = sides[branch].get(at).cloned().unwrap_or(Side::Open);
-            let waiting = if side == Side::Constant { vec![branch] } else { Vec::new() };
-            (side, waiting)
-        };
-        let mut typed = |branch: usize, t: &DbType| casts[branch].push((at, t.clone()));
-        // The `INTERSECT`s first, then from the left.
-        let mut terms = vec![leaf(0)];
-        let mut between = Vec::new();
-        for (n, op) in parts.ops.iter().enumerate() {
-            if op.kind == SetKind::Intersect {
-                let left = terms.pop().unwrap_or((Side::Open, Vec::new()));
-                terms.push(combine_sides(left, leaf(n + 1), "INTERSECT", &mut typed)?);
-            } else {
-                between.push(op.kind);
-                terms.push(leaf(n + 1));
-            }
-        }
-        let mut terms = terms.into_iter();
-        let mut whole = terms.next().unwrap_or((Side::Open, Vec::new()));
-        for (kind, term) in between.into_iter().zip(terms) {
-            whole = combine_sides(whole, term, name(kind), &mut typed)?;
-        }
+        let whole = combine_column(&sides, &parts.ops, at, &mut |branch, t| casts[branch].push((at, t.clone())))?;
         if !whole.1.is_empty() {
             open.push(at);
         }

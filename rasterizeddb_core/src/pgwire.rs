@@ -8639,7 +8639,7 @@ async fn widen_union_fields(
         text = crate::core::rql::cte::with_relation_at(&text, start, end, &name, &alias);
         relations.push((name, scratch_fields(&columns)));
     }
-    let Some(branches) = crate::core::rql::join::union_branches(&text) else {
+    let Some((branches, ops)) = crate::core::rql::join::union_operands(&text) else {
         return Ok(fields);
     };
     let mut fields = fields;
@@ -8693,7 +8693,7 @@ async fn widen_union_fields(
         &branches,
         crate::core::rql::join::find_keyword(&text, "UNION", 0).is_none(),
         database,
-        widen_fields_by(crate::core::rql::set_ops::widened_told_types(&branches, database, told), fields),
+        widen_fields_by(crate::core::rql::set_ops::widened_told_types(&branches, &ops, database, told), fields),
     ))
 }
 
@@ -15995,15 +15995,15 @@ pub(crate) fn result_description(
     // widened here as `describe_query` widens them, so they match the rows.
     let select_fields = match purpose {
         QueryPurpose::QueryRows(qr) => {
-            select_fields.map(|fields| match crate::core::rql::join::union_branches(&qr.query) {
+            select_fields.map(|fields| match crate::core::rql::join::union_operands(&qr.query) {
                 // The statement runs as it is here, its CTEs and derived
                 // tables already materialised into real relations.
-                Some(branches) => union_bpchar_fields(
+                Some((branches, ops)) => union_bpchar_fields(
                     &branches,
                     crate::core::rql::join::find_keyword(&qr.query, "UNION", 0).is_none(),
                     database,
                     widen_fields_by(
-                        crate::core::rql::set_ops::widened_branch_integers(&branches, database, &[]),
+                        crate::core::rql::set_ops::widened_branch_integers(&branches, &ops, database, &[]),
                         fields,
                     ),
                 ),
@@ -25401,8 +25401,8 @@ mod union_widening_tests {
             vec![Some(DbType::I32)],
             "the items before the `*` are where they say",
         );
-        let branches: Vec<String> =
-            crate::core::rql::join::union_branches("SELECT *, n FROM t32 UNION ALL SELECT a, b, c, d FROM t64")
+        let (branches, ops) =
+            crate::core::rql::join::union_operands("SELECT *, n FROM t32 UNION ALL SELECT a, b, c, d FROM t64")
                 .expect("a UNION");
         // The items after the `*` are typed slot for slot now that the
         // engine reads `*` beside other items: `name`, the text column, is
@@ -25410,7 +25410,7 @@ mod union_widening_tests {
         // The statement itself is refused when its rows meet, as text and
         // bigint (`set_ops::Combined::same_families`; compat
         // `set_operation_type_families`).
-        let widened = crate::core::rql::set_ops::widened_branch_integers(&branches, &db, &[]);
+        let widened = crate::core::rql::set_ops::widened_branch_integers(&branches, &ops, &db, &[]);
         assert_eq!(widened, vec![Some(DbType::I64), None, Some(DbType::I64), Some(DbType::I64)]);
     }
 }
