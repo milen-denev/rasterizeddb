@@ -254,6 +254,14 @@ pub(crate) fn item_label(item: &str) -> Option<String> {
     }
 }
 
+/// [`item_label`] as the relation holding the item's column calls it: in
+/// lowercase, unless the name is one in quotes.
+pub(crate) fn stored_label(item: &str) -> Option<String> {
+    let name = item_label(item)?;
+    let quoted = item.trim_end().ends_with('"') || item.contains(&format!("\"{name}\""));
+    Some(if quoted { name } else { name.to_ascii_lowercase() })
+}
+
 /// The alias of an item written `expression name`, without `AS`: a last word
 /// that is a plain or quoted identifier, after a `)`, a closing quote or a
 /// word, and not a keyword an expression can end with (`END`, `NULL`, `TRUE`,

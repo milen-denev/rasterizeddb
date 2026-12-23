@@ -961,7 +961,9 @@ fn whole_row_json(sql: &str) -> Option<String> {
         }
         let Some(columns) = crate::core::rql::join_using::derived_columns(&list[1..end]) else { continue };
         // A column by the row's name is that column, not the row.
-        if columns.iter().any(|c| c == "?column?" || c.eq_ignore_ascii_case(row)) {
+        // (A column without a name, or two of one: `rql::whole_rows`.)
+        let unnamed = |c: &str| matches!(c, "?column?" | "true" | "false") || c.as_bytes().first().is_none_or(u8::is_ascii_digit);
+        if columns.iter().enumerate().any(|(n, c)| unnamed(c) || c.eq_ignore_ascii_case(row) || columns[..n].contains(c)) {
             continue;
         }
         let fields: Vec<String> = columns

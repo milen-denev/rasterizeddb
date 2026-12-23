@@ -93,6 +93,9 @@ async fn a_whole_row_is_a_json_object() {
             (r#"SELECT row_to_json(v) FROM (VALUES (1, 'a'), (2, 'b')) v(k, t) ORDER BY k"#, Ok(r#"{"k":1,"t":"a"} / {"k":2,"t":"b"}"#)),
             (r#"SELECT row_to_json(q) FROM b q WHERE q.id = 1"#, Ok(r#"{"id":1,"a_id":1,"label":"one"}"#)),
             (r#"SELECT row_to_json(x), row_to_json(y) FROM b x JOIN b y ON x.id = y.id WHERE x.id = 2"#, Ok(r#"{"id":2,"a_id":1,"label":"two"}|{"id":2,"a_id":1,"label":"two"}"#)),
+            (r#"SELECT json_agg(CASE WHEN id <> 2 THEN ia END ORDER BY id) FROM a"#, Ok("[[1,null], null, \n []]")),
+            (r#"SELECT json_agg(b ORDER BY a.id, b.id) FROM a LEFT JOIN b ON b.a_id = a.id AND b.id <> 2"#, Ok("[{\"id\":1,\"a_id\":1,\"label\":\"one\"}, \n {\"id\":3,\"a_id\":2,\"label\":null}, null]")),
+            (r#"SELECT row_to_json(x) FROM (SELECT 1 AS a, 2) x"#, Ok(r#"{"a":1,"?column?":2}"#)),
             (r#"SELECT to_json(ch), json_build_array(ch) FROM a WHERE id = 1"#, Ok(r#""ab  "|["ab  "]"#)),
             (r#"SELECT json_agg(ch) FROM a WHERE id = 1"#, Ok(r#"["ab  "]"#)),
         ];
@@ -143,7 +146,7 @@ async fn rows_of_views_partitions_and_temporary_tables() {
         (r#"SELECT jsonb_agg(v ORDER BY v.id) FROM vb v WHERE v.id < 3"#, Ok(r#"[{"id": 1, "label": "one"}, {"id": 2, "label": "two"}]"#)),
         (r#"SELECT j FROM vj WHERE id = 3"#, Ok(r#"{"id":3,"a_id":2,"label":null}"#)),
         (r#"SELECT row_to_json(p) FROM p ORDER BY id"#, Ok(r#"{"id":1,"k":5} / {"id":11,"k":6}"#)),
-        (r#"SELECT jsonb_agg(p ORDER BY id) FROM p"#, Ok(r#"[{"id": 1, "k": 5}, {"id": 11, "k": 6}]"#)),
+        (r#"SELECT jsonb_agg(p ORDER BY id) FROM p"#, Ok(r#"[{"k": 5, "id": 1}, {"k": 6, "id": 11}]"#)),
         (r#"SELECT row_to_json(sm) FROM sm"#, Ok(r#"{"x":4,"y":"temp"}"#)),
     ];
     all(&db, &mut s, "", &cases).await;
@@ -231,6 +234,21 @@ async fn unnamed_columns_have_postgresqls_names() {
         let sql = format!("SELECT {item} FROM a");
         assert_eq!(described(&db, &sql).await[0].0, name, "{sql}");
     }
+    // Names a relation would hold twice, a comma after an item called
+    // `exists`, and the outer query reading such a name.
+    let cases = [
+        ("SELECT * FROM (SELECT ia[1], ia FROM a WHERE id = 1) x", Ok("1|{1,NULL}")),
+        ("WITH c AS (SELECT ia[1], ia[2] FROM a WHERE id = 1) SELECT * FROM c", Ok("1|NULL")),
+        ("SELECT * FROM (SELECT a.*, ia[1] FROM a WHERE id = 3) x WHERE x.id = 1", Ok("")),
+        ("SELECT * FROM (SELECT id, (SELECT max(id) FROM b), (SELECT max(a_id) FROM b) FROM a) x WHERE x.id = 1", Ok("1|3|2")),
+        ("SELECT x.max FROM (SELECT id, (SELECT max(id) FROM b) FROM a) x WHERE x.id = 1", Ok("3")),
+        (
+            "SELECT EXISTS (SELECT 1 FROM b WHERE a_id = a.id), (SELECT count(*) FROM b WHERE a_id = a.id) FROM a ORDER BY a.id",
+            Ok("t|2 / t|1 / f|0"),
+        ),
+        ("SELECT id AS \"exists\", (SELECT count(*) FROM b) FROM a ORDER BY id", Ok("1|3 / 2|3 / 3|3")),
+    ];
+    all(&db, &mut s, "", &cases).await;
     // A derived table's column has the name too.
     let sql = "SELECT x.\"exists\", x.timezone IS NULL FROM (SELECT EXISTS (SELECT 1 FROM b), ts AT TIME ZONE 'UTC' FROM a WHERE id = 1) x";
     assert_eq!(answer(&db, &mut s, sql).await.as_deref(), Ok("t|f"));

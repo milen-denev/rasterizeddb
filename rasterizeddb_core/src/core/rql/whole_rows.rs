@@ -238,6 +238,9 @@ impl<'a> Text<'a> {
                 && !(i > lo && self.kind(i - 1) == Some(Kind::Dot))
                 // `IS DISTINCT FROM`.
                 && !(i > lo && self.is(i, "FROM") && self.is(i - 1, "DISTINCT"))
+                // `WITHIN GROUP (…)`, and an alias (`AS limit`).
+                && !(i > lo && self.is(i, "GROUP") && self.is(i - 1, "WITHIN"))
+                && !(i > lo && self.is(i - 1, "AS"))
             {
                 return Some(i);
             }
@@ -336,8 +339,11 @@ impl<'a> Text<'a> {
 struct Reader<'a> {
     text: Text<'a>,
     columns_of: ColumnsOf<'a>,
-    /// How deep the query being named is: a `WITH` query may name itself.
+    /// How deep the query being named is.
     depth: std::cell::Cell<u32>,
+    /// The queries named so far, by their bounds: each is asked for wherever
+    /// its name is read. One being named holds `None`, for it may name itself.
+    known: std::cell::RefCell<std::collections::HashMap<(usize, usize), Option<Vec<Column>>>>,
 }
 
 impl<'a> std::ops::Deref for Reader<'a> {
@@ -373,12 +379,17 @@ impl<'a> Reader<'a> {
 
     /// What the query in `lo..hi` calls its columns.
     fn query_columns(&self, lo: usize, hi: usize) -> Option<Vec<Column>> {
-        if self.depth.get() > 16 {
+        if self.depth.get() > 32 {
             return None;
         }
+        if let Some(known) = self.known.borrow().get(&(lo, hi)) {
+            return known.clone();
+        }
+        self.known.borrow_mut().insert((lo, hi), None);
         self.depth.set(self.depth.get() + 1);
         let out = self.query_columns_now(lo, hi);
         self.depth.set(self.depth.get() - 1);
+        self.known.borrow_mut().insert((lo, hi), out.clone());
         out
     }
 
@@ -429,11 +440,12 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let item = self.span(l, h);
-            match crate::core::rql::cte::item_label(item).filter(|n| n != "?column?") {
-                Some(name) => {
-                    let name = if item.ends_with('"') { name } else { name.to_ascii_lowercase() };
-                    out.push(Column::new(&name, false));
+            match crate::core::rql::cte::stored_label(item).filter(|n| n != "?column?") {
+                // A constant's column is called `1` here, which has no name.
+                Some(name) if name.eq_ignore_ascii_case(item) && crate::core::rql::join::pg_column_name(item) == "?column?" => {
+                    out.push(Column { key: "?column?".to_string(), ..Column::new(&name, false) });
                 }
+                Some(name) => out.push(Column::new(&name, false)),
                 // As `cte::select_labels` numbers them.
                 None => {
                     unnamed += 1;
@@ -457,6 +469,10 @@ impl<'a> Reader<'a> {
         if !self.is(main, "SELECT")
             || self.find(main, hi, &["GROUP", "HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]).is_some()
         {
+            return false;
+        }
+        // `unnest(…)` answers as many as it has.
+        if (main..hi).any(|i| self.is_any(i, ONE_COLUMN) && self.paren(i + 1)) {
             return false;
         }
         let Some(from) = self.find(main, hi, &["FROM"]) else { return self.find(main, hi, &["WHERE"]).is_none() };
@@ -753,7 +769,7 @@ impl<'a> Reader<'a> {
         if let Some(r) = self.starred_relation(lo, hi) {
             return self.row_of(&r);
         }
-        if hi - lo == 1 {
+        if hi - lo == 1 && !self.is_any(lo, &["NULL", "TRUE", "FALSE"]) {
             return self.row_of(&self.relation(&self.name(lo)?, lo, true)?);
         }
         None
@@ -809,6 +825,10 @@ impl<'a> Reader<'a> {
         if self.is_any(first, &["DISTINCT", "ALL"]) || self.find(first, mate, CLAUSES).is_some() {
             return None;
         }
+        // `count(*)` counts the one row there, and would count the statement's.
+        if (first..mate).any(|i| self.paren(i) && self.kind(i + 1) == Some(Kind::Star) && self.t[i].mate == i + 2) {
+            return None;
+        }
         let mut fields: Vec<String> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         for (l, h) in self.split(first, mate) {
@@ -821,8 +841,7 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let item = self.span(l, h);
-            let name = crate::core::rql::cte::item_label(item).unwrap_or_else(|| "?column?".to_string());
-            let name = if item.ends_with('"') { name } else { name.to_ascii_lowercase() };
+            let name = crate::core::rql::cte::stored_label(item).unwrap_or_else(|| "?column?".to_string());
             fields.push(format!("{}, {}", key(&name), self.unaliased(l, h)));
             names.push(name);
         }
@@ -1057,15 +1076,20 @@ fn value_call(row: &Row, lines: bool) -> String {
     match &row.present {
         None if !lines => format!("__rdb_record_json({})", row.fields),
         present => {
-            format!("__rdb_record_json_of({}, {}, {})", u8::from(lines), present.as_deref().unwrap_or("1"), row.fields)
+            format!("__rdb_record_json_of({}, {}{})", u8::from(lines), present.as_deref().unwrap_or("1"), after_comma(&row.fields))
         }
     }
+}
+
+/// The fields as further arguments; `ROW()` has none.
+fn after_comma(fields: &str) -> String {
+    if fields.is_empty() { String::new() } else { format!(", {fields}") }
 }
 
 /// The row as an element of `json_agg`, which starts a line for each
 /// (`aggregate::finish_collected`).
 fn element_call(row: &Row) -> String {
-    format!("__rdb_row_json({}, {})", row.present.as_deref().unwrap_or("1"), row.fields)
+    format!("__rdb_row_json({}{})", row.present.as_deref().unwrap_or("1"), after_comma(&row.fields))
 }
 
 /// `sql` with the edits made; one inside another waits for the next round.
@@ -1116,7 +1140,7 @@ pub(crate) fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Option<String> {
                     i += 1;
                 }
             }
-            let reader = Reader { text, columns_of, depth: std::cell::Cell::new(0) };
+            let reader = Reader { text, columns_of, depth: Default::default(), known: Default::default() };
             let edits = reader.edits();
             if edits.is_empty() {
                 break;
@@ -1157,9 +1181,8 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
         let fields = &view.schema().fields;
         let columnar = view.schema().special.is_columnar();
         Some(
-            fields
+            crate::core::rql::nullable::visible_fields(fields)
                 .iter()
-                .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
                 .map(|f| Column {
                     json: columnar && f.json_text,
                     ..Column::new(&f.name, !crate::core::rql::nullable::is_nullable(&f.name, fields))
@@ -1228,6 +1251,11 @@ mod tests {
             "SELECT row_to_json(v) FROM (VALUES (1, 'a')) v(k, t)",
             "SELECT __rdb_record_json('k', v.k, 't', v.t) AS row_to_json FROM (VALUES (1, 'a')) v(k, t)",
         );
+        check(
+            "SELECT json_agg(x) FROM (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) AS p, 1 FROM a) x",
+            "SELECT json_agg(__rdb_row_json(1, 'p', x.p, '?column?', x.\"1\")) \
+             FROM (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) AS p, 1 FROM a) x",
+        );
         // Two columns of one name.
         check("SELECT json_agg(x) FROM (SELECT a.id, b.id FROM a, b) x", "(as written)");
     }
@@ -1243,6 +1271,11 @@ mod tests {
             "SELECT __rdb_record_json('m', l.m) AS to_json FROM a \
              LEFT JOIN LATERAL (SELECT max(b.id) AS m FROM b WHERE b.a_id = a.id) l ON true",
         );
+        check(
+            "SELECT to_json(l) FROM a LEFT JOIN LATERAL (SELECT unnest(a.ia) AS m) l ON true",
+            "SELECT __rdb_record_json_of(0, num_nonnulls(l.m), 'm', l.m) AS to_json FROM a \
+             LEFT JOIN LATERAL (SELECT unnest(a.ia) AS m) l ON true",
+        );
     }
 
     #[test]
@@ -1255,6 +1288,11 @@ mod tests {
             "SELECT json_agg(row_to_json((SELECT d FROM (SELECT a.id, a.name AS n) d))) FROM a",
             "SELECT json_agg(__rdb_record_json('id', a.id, 'n', a.name)) FROM a",
         );
+        // Its `count(*)` stays in the subquery, whose row it counts.
+        check(
+            "SELECT row_to_json((SELECT d FROM (SELECT a.id, count(*) AS n) d)) FROM a",
+            "SELECT to_json((SELECT __rdb_record_json('id', d.id, 'n', d.n) FROM (SELECT a.id, count(*) AS n) d)) AS row_to_json FROM a",
+        );
         check(
             "SELECT json_build_object('a', a, 'k', 1) FROM a",
             "SELECT json_build_object('a', __rdb_record_json('id', a.id, 'name', a.name), 'k', 1) FROM a",
@@ -1266,6 +1304,7 @@ mod tests {
         check("SELECT row_to_json(ROW(1, 'a'))", "SELECT __rdb_record_json('f1', 1, 'f2', 'a') AS row_to_json");
         check("SELECT to_json((1, ROW(2)))", "SELECT __rdb_record_json('f1', 1, 'f2', __rdb_record_json('f1', 2)) AS to_json");
         check("SELECT to_json((1))", "(as written)");
+        check("SELECT json_agg(ROW()) FROM a", "SELECT json_agg(__rdb_row_json(1)) FROM a");
         check(
             "SELECT array_to_json(array_agg(a)) FROM a",
             "SELECT ('[' || string_agg(coalesce(__rdb_record_json('id', a.id, 'name', a.name)::text, 'null'), ',' )  || ']')::json \

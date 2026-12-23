@@ -2849,8 +2849,9 @@ impl Acc {
                 let mut text = String::from("[");
                 for (i, (_, v)) in values.iter().enumerate() {
                     if i > 0 {
-                        // `json_agg` starts a line for each array and row.
-                        text.push_str(if array || row { ", \n " } else { ", " });
+                        // `json_agg` starts a line for each array and row
+                        // that is there.
+                        text.push_str(if v.is_some() && (array || row) { ", \n " } else { ", " });
                     }
                     match v {
                         None => text.push_str("null"),

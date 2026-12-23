@@ -475,8 +475,7 @@ pub(crate) fn derived_columns(inner: &str) -> Option<Vec<String>> {
             if item == "*" || item.ends_with(".*") {
                 return None;
             }
-            let name = crate::core::rql::cte::item_label(item).unwrap_or_else(|| "?column?".to_string());
-            Some(if item.ends_with('"') { name } else { name.to_ascii_lowercase() })
+            Some(crate::core::rql::cte::stored_label(item).unwrap_or_else(|| "?column?".to_string()))
         })
         .collect()
 }
