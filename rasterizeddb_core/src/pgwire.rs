@@ -10681,6 +10681,19 @@ where
                             // A read-only block refuses the statement (25006)
                             // before it runs: nothing to keep aside or lock.
                             let read_only = state.transaction.as_ref().is_some_and(|t| t.read_only);
+                            // A table an open cursor reads is not dropped: asked
+                            // before a CASCADE takes the views the cursor
+                            // reads it through, and refused after what
+                            // depends on it is looked at, as PostgreSQL does.
+                            let mut in_use = None;
+                            if ddl.is_some()
+                                && !read_only
+                                && !state.view_internal
+                                && !state.cursors.is_empty()
+                                && let Some(change) = cursors::table_change(state, stmt)
+                            {
+                                in_use = Box::pin(cursors::in_use(database, change)).await;
+                            }
                             // A DROP TABLE runs at the block's commit, so a
                             // ROLLBACK keeps the table (`deferred_drops`).
                             if ddl.is_some() && !read_only && !state.view_internal {
@@ -10703,6 +10716,9 @@ where
                                 match deferred_drops(database, root, stmt) {
                                     Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
                                     Some(Ok(drops)) => {
+                                        if let Some((code, message)) = in_use {
+                                            return fail_statement(state, stream, code, &message).await;
+                                        }
                                         if let Err(e) = database.block_drop_defer(root, drops).await {
                                             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
                                         }

@@ -1060,6 +1060,9 @@ pub(super) struct TableChange {
     tables: Vec<String>,
     /// The queries of the block's cursors.
     queries: Vec<String>,
+    /// The session's temporary tables: their real names, as `tables` and
+    /// `queries` have them, and those they are called by.
+    temporary: Vec<(String, String)>,
     tx: Option<TxId>,
 }
 
@@ -1107,13 +1110,25 @@ pub(super) fn table_change(state: &SessionState, stmt: &str) -> Option<TableChan
     } else {
         statement_lock_set(text).into_iter().map(|(name, _)| name).collect()
     };
-    let queries: Vec<String> =
-        state.cursors.open.values().filter(|c| c.block == Some(block)).map(|c| query_of(&c.statement).to_string()).collect();
-    (!tables.is_empty() && !queries.is_empty()).then(|| TableChange { what, tables, queries, tx: state.current_tx() })
+    let queries: Vec<String> = state
+        .cursors
+        .open
+        .values()
+        .filter(|c| c.block == Some(block))
+        .map(|c| {
+            let query = query_of(&c.statement);
+            temp_tables::rewrite(&state.temp_tables, query).unwrap_or_else(|| query.to_string())
+        })
+        .collect();
+    if tables.is_empty() || queries.is_empty() {
+        return None;
+    }
+    let temporary = state.temp_tables.iter().map(|t| (t.real.clone(), t.name.clone())).collect();
+    Some(TableChange { what, tables, queries, temporary, tx: state.current_tx() })
 }
 
 /// Why `change` is refused: a cursor's query reads one of its tables, itself
-/// or through a view.
+/// through a view or as a partition.
 pub(super) async fn in_use(database: &Arc<Database>, change: TableChange) -> Option<Refusal> {
     use crate::core::rql::lock_set::{cte_at, cte_items, relation_references, tokens_spanned};
     let mut read: Vec<String> = Vec::new();
@@ -1134,6 +1149,13 @@ pub(super) async fn in_use(database: &Arc<Database>, change: TableChange) -> Opt
         let name = read[at].clone();
         at += 1;
         if database.has_table(&name) {
+            // A partitioned table's rows are its partitions'.
+            let partitions = crate::core::rql::declared_partitions::partition_names(database, &name, change.tx).await;
+            for partition in partitions.unwrap_or_default() {
+                if !read.contains(&partition) {
+                    read.push(partition);
+                }
+            }
             continue;
         }
         if let Ok(Some(view)) = crate::core::rql::views::lookup(database, &name, change.tx).await {
@@ -1145,6 +1167,7 @@ pub(super) async fn in_use(database: &Arc<Database>, change: TableChange) -> Opt
         }
     }
     let table = change.tables.iter().find(|t| read.iter().any(|r| r == *t || (r.eq_ignore_ascii_case(t) && !database.has_table(r))))?;
+    let table = change.temporary.iter().find(|(real, _)| real == table).map_or(table, |(_, name)| name);
     Some(("55006", format!("cannot {} \"{table}\" because it is being used by active queries in this session", change.what)))
 }
 
