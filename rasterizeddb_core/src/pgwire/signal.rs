@@ -135,6 +135,11 @@ fn selects(stmt: &str, toks: &[Tok<'_>], spans: &[Range<usize>], calls: Vec<(Ran
         let query = lock_set::query_around(toks, at);
         if query.start == 0 { main..end } else { query }
     };
+    // What is read for the calls is read again with the statement, and would
+    // be written twice.
+    if (1..main).any(|i| toks[i - 1] == Tok::Punct('(') && ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| is(i, w))) {
+        return Err(refusal("beside a WITH that writes"));
+    }
     let query = around(calls[0].0.start);
     if calls.iter().any(|(at, _)| around(at.start) != query || at.start < query.start) {
         return Err(refusal("in more than one query of a statement"));
@@ -654,6 +659,8 @@ mod tests {
             "SELECT * FROM (SELECT pid, pg_cancel_backend(pid) FROM a) x WHERE pid = 5",
             "SELECT * FROM (SELECT pg_cancel_backend(pid) FROM a) x, b",
             "WITH v AS (SELECT pg_cancel_backend(pid) FROM a) SELECT 1",
+            "WITH d AS (DELETE FROM a RETURNING pid) SELECT pg_cancel_backend(pid) FROM d",
+            "WITH d AS (DELETE FROM a), v AS (SELECT pg_cancel_backend(pid) FROM b) SELECT * FROM v",
             "WITH v AS (SELECT pg_cancel_backend(pid) FROM a) SELECT * FROM v LIMIT 1",
         ] {
             assert!(matches!(read(sql), Some(Err(_))), "{sql}");
