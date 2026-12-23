@@ -154,7 +154,25 @@ impl Routine {
     fn table_columns(&self) -> Result<Option<Vec<(String, String)>>, Refusal> {
         let Some(list) = self.return_type.strip_prefix("table(").filter(|_| self.returns_set) else { return Ok(None) };
         let (names, types, _) = parameters(list.strip_suffix(')').unwrap_or(list))?;
-        Ok(Some(names.into_iter().zip(types).collect()))
+        let kept = |ty: String| if self.keeps_modifiers() { ty } else { without_modifier(&ty) };
+        Ok(Some(names.into_iter().zip(types.into_iter().map(kept)).collect()))
+    }
+
+    /// Whether the lengths and precisions of its types hold: a JavaScript
+    /// function's say how its numbers are rounded.
+    fn keeps_modifiers(&self) -> bool {
+        self.language == crate::core::js::LANGUAGE
+    }
+
+    /// Its types as PostgreSQL keeps them ([`without_modifier`]); the columns
+    /// of a `RETURNS TABLE` as they are read ([`Self::table_columns`]).
+    fn of_plain_types(mut self) -> Self {
+        if !self.keeps_modifiers() {
+            for ty in self.arg_types.iter_mut().chain(std::iter::once(&mut self.return_type)) {
+                *ty = without_modifier(ty);
+            }
+        }
+        self
     }
 
     /// The key a routine is stored under: its name and argument count.
@@ -293,6 +311,25 @@ fn type_text(text: &str) -> String {
         i = end;
     }
     out
+}
+
+/// `ty`, a parameter's or a result's, without its length or precision:
+/// PostgreSQL keeps none of them, and a `varchar(2)` parameter takes any text.
+/// `character` alone is one character long as a cast, so it is `bpchar` here.
+fn without_modifier(ty: &str) -> String {
+    let (base, after) = match (ty.find('('), ty.find(')')) {
+        (Some(open), Some(close)) if open < close => (ty[..open].trim_end(), &ty[close + 1..]),
+        _ => (ty, ""),
+    };
+    let whole = format!("{base}{after}");
+    let (name, dimensions) = whole.split_at(whole.find('[').unwrap_or(whole.len()));
+    match name.trim_end() {
+        "char" | "character" if dimensions.is_empty() => "bpchar".to_string(),
+        "varchar" | "character varying" | "char varying" | "bpchar" | "numeric" | "decimal" | "dec" | "interval" | "time"
+        | "time without time zone" | "time with time zone" | "timetz" | "timestamp" | "timestamp without time zone"
+        | "timestamp with time zone" | "timestamptz" => whole,
+        _ => ty.to_string(),
+    }
 }
 
 /// The words a parameter may open with that are not its name.
@@ -584,7 +621,8 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         strict,
         volatility,
         types: std::sync::Arc::default(),
-    };
+    }
+    .of_plain_types();
     Ok(RoutineStatement::Create { routine, or_replace, security_definer })
 }
 
@@ -700,6 +738,7 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 body: text(7),
                 types: std::sync::Arc::default(),
             }
+            .of_plain_types()
         })
         .collect();
     read_types(database, &mut routines, tx).await?;
@@ -2197,6 +2236,20 @@ mod tests {
         let refused = |sql: &str| parse_routine_statement(sql).unwrap().unwrap_err().0;
         assert_eq!(refused("CREATE FUNCTION f(OUT a int) LANGUAGE sql AS 'SELECT 1'"), "0A000");
         assert_eq!(refused("CREATE PROCEDURE p(VARIADIC a int[]) LANGUAGE sql AS 'SELECT 1'"), "0A000");
+    }
+
+    #[test]
+    fn a_length_or_a_precision_is_not_kept() {
+        let f = create(
+            "CREATE FUNCTION f(a varchar(2), b char, c numeric(4,1), d varchar(2)[], e bit(3), g timestamp(3) with time zone, h \"char\") \
+             RETURNS numeric(10, 2) LANGUAGE sql AS 'SELECT 1'",
+        );
+        assert_eq!(f.arg_types, ["varchar", "bpchar", "numeric", "varchar[]", "bit(3)", "timestamp with time zone", "\"char\""]);
+        assert_eq!(f.return_type, "numeric");
+        let f = create("CREATE FUNCTION f() RETURNS TABLE(a char(2), b numeric(4,1)) LANGUAGE sql AS 'SELECT 1, 2'");
+        assert_eq!(f.table_columns().unwrap().unwrap(), [("a".to_string(), "bpchar".to_string()), ("b".to_string(), "numeric".to_string())]);
+        let js = create("CREATE FUNCTION f(a int) RETURNS numeric(12,2) LANGUAGE javascript AS 'return a'");
+        assert_eq!(js.return_type, "numeric(12,2)");
     }
 
     #[test]
