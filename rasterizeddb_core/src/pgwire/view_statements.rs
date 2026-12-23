@@ -797,6 +797,7 @@ where
     if let Err(e) = crate::core::rql::privileges::rename(database, from, to, tx).await {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
+    #[cfg(feature = "columnar")]
     if let Err(e) = super::declared_partition_statements::settling::view_renamed(database, tx, from, to).await {
         return fail_statement(state, stream, sqlstate_for(&e), &e).await;
     }
