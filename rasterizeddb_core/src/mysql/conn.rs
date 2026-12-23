@@ -217,6 +217,8 @@ pub(crate) struct Session {
     next_read_only: Option<bool>,
     deferred_fks: Vec<String>,
     registered: StdArc<Registered>,
+    /// Its database's questions counter (`Shared::questions_of`).
+    questions: StdArc<std::sync::atomic::AtomicU64>,
     peer_watch: Option<StdArc<crate::pgwire::PeerWatch>>,
 }
 
@@ -226,6 +228,7 @@ pub(crate) async fn serve_connection(
     peer_uid: Option<u32>,
     shared: StdArc<Shared>,
     over_limit: bool,
+    logging_in: crate::pgwire::proxied::LoggingIn,
 ) -> io::Result<()> {
     let _ = peer_uid;
     #[cfg(unix)]
@@ -247,7 +250,7 @@ pub(crate) async fn serve_connection(
         n
     };
 
-    let deadline = shared.config.limits.handshake_timeout;
+    let deadline = crate::pgwire::proxied::login_time(shared.config.limits.handshake_timeout);
     let login = tokio::time::timeout(
         deadline,
         handshake(&mut io, &shared, conn_id, &nonce, over_limit),
@@ -264,6 +267,17 @@ pub(crate) async fn serve_connection(
             return Ok(());
         }
     };
+    // Logged in: counted with the others that are, which may have filled the
+    // listener since this one was accepted. Without a policy the count at
+    // accept was of every connection, and `over_limit` was the whole answer.
+    drop(logging_in);
+    if crate::core::policy_hooks::installed()
+        && shared.active.load(Ordering::Acquire).saturating_sub(shared.logging_in.load(Ordering::Acquire))
+            > shared.config.limits.max_connections
+    {
+        results::write_err(&mut io, &MyError::new(1040, "08004", "Too many connections"));
+        return io.flush().await;
+    }
 
     let registered = StdArc::new(Registered {
         user: user.clone(),
@@ -314,6 +328,7 @@ pub(crate) async fn serve_connection(
         next_read_only: None,
         deferred_fks: Vec::new(),
         registered,
+        questions: Default::default(),
         peer_watch: watch,
     };
     let result = match session.open(&database).await {
@@ -470,7 +485,19 @@ async fn handshake(
     if database.is_empty() {
         database = shared.catalog.default_name().to_string();
     }
-    let Some(db) = shared.catalog.get(&database) else {
+    // Under a tenancy policy an unknown database is refused as a wrong
+    // password is, after the same exchange and the same work: before login
+    // nobody is told which customers this server has. The role is then
+    // looked up in the default database and whatever that finds is not taken.
+    // (A front-end node checks no password itself, so it has no such answer
+    // to give.)
+    let quiet = crate::core::policy_hooks::installed() && crate::pgwire::proxied::upstream().is_none();
+    let found = shared.catalog.get(&database);
+    let exists = found.is_some();
+    let looked_in = found.or_else(|| {
+        if quiet { shared.catalog.get(shared.catalog.default_name()) } else { None }
+    });
+    let Some(db) = looked_in else {
         refuse(
             io,
             MyError::new(1049, "42000", format!("Unknown database '{database}'")),
@@ -492,7 +519,7 @@ async fn handshake(
     let login = match method {
         // As the named role, with its attributes (`auth::trust_login`).
         MyAuth::Trust => match crate::auth::trust_login(&db, &user, Some(&shared.config.bootstrap_user)).await {
-            Ok(superuser) => ProxiedLogin {
+            Ok(superuser) if exists => ProxiedLogin {
                 user: user.clone(),
                 superuser,
                 authenticated: false,
@@ -501,7 +528,7 @@ async fn handshake(
                 bootstrap_user: Some(shared.config.bootstrap_user.clone()),
                 upstream_password: None,
             },
-            Err(_) => {
+            _ => {
                 refuse(
                     io,
                     MyError::new(1045, "28000", format!("Access denied for user '{user}' (using password: NO)")),
@@ -511,7 +538,7 @@ async fn handshake(
             }
         },
         MyAuth::Password => {
-            match authenticate(io, &db, &user, &database, auth_response, &plugin, nonce).await? {
+            match authenticate(io, &db, exists, &user, &database, auth_response, &plugin, nonce).await? {
                 Some(login) => login,
                 None => {
                     refuse(
@@ -554,17 +581,21 @@ fn rsa_key() -> Option<&'static (aws_lc_rs::rsa::OaepPrivateDecryptingKey, Strin
     .as_ref()
 }
 
-/// `caching_sha2_password`. `None` for a refused login.
+/// `caching_sha2_password`. `None` for a refused login. `exists` is false
+/// when `database` only stands in for one that is not there: the exchange is
+/// the same and no role is found.
+#[allow(clippy::too_many_arguments)]
 async fn authenticate(
     io: &mut Packets,
     database: &Arc<Database>,
+    exists: bool,
     user: &str,
     database_name: &str,
     mut response: Vec<u8>,
     plugin: &str,
     nonce: &[u8; 20],
 ) -> io::Result<Option<ProxiedLogin>> {
-    use crate::auth::Verifier;
+    use crate::pgwire::proxied::password_matches;
     if plugin != PLUGIN {
         // AuthSwitchRequest to ours.
         let mut p = vec![0xfe];
@@ -600,7 +631,7 @@ async fn authenticate(
             upstream_password: Some(crate::pgwire::proxied::Secret(password)),
         }));
     }
-    let role = crate::auth::lookup_role(database, user).await;
+    let role = crate::auth::lookup_role(database, user).await.filter(|_| exists);
     let verifier = role.as_ref().and_then(|r| r.verifier.clone());
     let may_login = role.as_ref().map(|r| r.can_login).unwrap_or(false);
     let superuser = role.as_ref().map(|r| r.is_superuser).unwrap_or(false);
@@ -635,11 +666,8 @@ async fn authenticate(
     }
     // Empty password.
     if response.is_empty() {
-        let ok = may_login
-            && verifier
-                .as_ref()
-                .is_some_and(|v| crate::auth::verify_password(v, user, ""));
-        return Ok(ok.then_some(login));
+        let proven = password_matches(verifier.as_ref(), user, "");
+        return Ok((proven && may_login).then_some(login));
     }
     // Full authentication: the password itself, over TLS or the socket.
     io.packet(&[0x01, 0x04]);
@@ -680,12 +708,14 @@ async fn authenticate(
         let password = answer.strip_suffix(&[0]).unwrap_or(&answer);
         String::from_utf8_lossy(password).into_owned()
     };
-    let verifier = verifier.unwrap_or(Verifier::Plain(String::new()));
-    if !may_login || !crate::auth::verify_password(&verifier, user, &password) {
+    // The password first, whatever the role is: a refusal that skipped it
+    // came back sooner, which told a missing role from a wrong password.
+    let proven = password_matches(verifier.as_ref(), user, &password);
+    if !proven || !may_login {
         return Ok(None);
     }
     // RD3: an md5 verifier's login is warned about.
-    crate::auth::warn_if_md5_login(Some(&verifier), user, database_name, "mysql");
+    crate::auth::warn_if_md5_login(verifier.as_ref(), user, database_name, "mysql");
     let h1 = sha256(&[password.as_bytes()]);
     let h2 = sha256(&[&h1]);
     fast_auth_cache().lock().insert(key, (fingerprint, h2));
@@ -757,7 +787,78 @@ impl Env for Session {
     }
 }
 
+/// The database a SHOW may name that is no customer's: MySQL's own.
+fn is_system_schema(name: &str) -> bool {
+    ["information_schema", "mysql", "performance_schema", "sys"].iter().any(|s| s.eq_ignore_ascii_case(name))
+}
+
+/// A running statement as the process list shows it: its first 256
+/// characters, cut where a secret starts. MySQL's own password clause
+/// (`IDENTIFIED BY 'x'`) is one that `core::redact` does not know.
+fn process_info(text: &str) -> String {
+    let mut shown = crate::core::redact::statement_bounded(text, 256);
+    const CLAUSE: &str = "IDENTIFIED";
+    if let Some(at) = shown.to_ascii_uppercase().find(CLAUSE) {
+        shown.truncate(at + CLAUSE.len());
+        shown.push_str(" <redacted>");
+    }
+    shown
+}
+
+fn unknown_database(name: &str) -> MyError {
+    MyError::new(1049, "42000", format!("Unknown database '{name}'"))
+}
+
 impl Session {
+    /// This session, as the tenancy policy is asked about it.
+    fn context(&self) -> crate::core::policy_hooks::SessionContext<'_> {
+        crate::core::policy_hooks::SessionContext {
+            role: &self.user,
+            database: self.database_name(),
+            protocol: "mysql",
+            superuser: self.login.superuser,
+        }
+    }
+
+    /// Whether database `name` exists as far as this session is told: one
+    /// the policy hides is answered as one that is not there.
+    fn knows_database(&self, name: &str) -> bool {
+        crate::core::policy_hooks::tenancy().may_see_database(&self.context(), name)
+            && self.shared.catalog.get(name).is_some()
+    }
+
+    /// Whether this session may see and end every connection: a superuser,
+    /// unless strict tenant mode reserves that to the operator.
+    fn administers_sessions(&self) -> bool {
+        self.login.superuser
+            && crate::core::policy_hooks::tenancy()
+                .may_use(&self.context(), crate::core::policy_hooks::ProcessSurface::Cancel)
+                .is_ok()
+    }
+
+    /// Whether `other` is this session's account. A role of one name in two
+    /// databases is two accounts (T5): the same user in the same database.
+    fn same_account(&self, other: &Registered) -> bool {
+        other.user == self.user && other.database.lock().as_str() == self.database_name()
+    }
+
+    /// Threads connected and questions asked: the server's, or under a
+    /// tenancy policy its own database's for a session that does not
+    /// administer the server (the others' are how busy other customers are).
+    fn activity(&self) -> (u64, u64) {
+        if !crate::core::policy_hooks::installed()
+            || crate::core::policy_hooks::tenancy().is_process_admin(&self.context())
+        {
+            return (
+                self.shared.active.load(Ordering::Relaxed) as u64,
+                self.shared.questions.load(Ordering::Relaxed),
+            );
+        }
+        let mine = self.database_name();
+        let threads = super::registry().lock().values().filter(|r| r.database.lock().as_str() == mine).count();
+        (threads as u64, self.questions.load(Ordering::Relaxed))
+    }
+
     fn deprecate_eof(&self) -> bool {
         self.caps & CLIENT_DEPRECATE_EOF != 0
     }
@@ -816,6 +917,7 @@ impl Session {
                 let b = self.bridge.as_ref().unwrap();
                 *self.registered.cancel.lock() = Some((b.pid, b.key));
                 *self.registered.database.lock() = database.to_string();
+                self.questions = self.shared.questions_of(database);
                 // Session settings carried over to the new session.
                 let mut replay = Vec::new();
                 if let Some(Value::Str(level)) = self.vars.get("transaction_isolation") {
@@ -851,6 +953,10 @@ impl Session {
                 "42000",
                 format!("Access denied for user '{}' to database '{database}': {why}", self.user),
             )),
+            // Its database's or its role's connection limit.
+            Err(OpenRefused::Io(e)) if e.kind() == io::ErrorKind::ResourceBusy => {
+                Err(MyError::new(1040, "08004", format!("Too many connections: {e}")))
+            }
             Err(OpenRefused::Io(e)) => Err(MyError::new(1105, "HY000", e.to_string())),
         }
     }
@@ -873,6 +979,7 @@ impl Session {
             };
             let body = &packet[1..];
             self.shared.questions.fetch_add(1, Ordering::Relaxed);
+            self.questions.fetch_add(1, Ordering::Relaxed);
             match command {
                 0x01 => return Ok(()),
                 0x02 => {
@@ -880,8 +987,10 @@ impl Session {
                     self.use_database(&db).await;
                 }
                 0x03 => {
+                    // More than SHOW PROCESSLIST shows, so what decides its
+                    // masking (`process_info`) is there to be read.
                     *self.registered.query.lock() =
-                        Some(String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned());
+                        Some(String::from_utf8_lossy(&body[..body.len().min(1024)]).into_owned());
                     self.com_query(body).await?;
                     *self.registered.query.lock() = None;
                 }
@@ -890,11 +999,12 @@ impl Session {
                     self.end_of_rows(false);
                 }
                 0x09 => {
+                    let (threads, questions) = self.activity();
                     let text = format!(
                         "Uptime: {}  Threads: {}  Questions: {}  Slow queries: 0  Opens: 0  Flush tables: 0  Open tables: 0  Queries per second avg: 0.000",
                         self.shared.started.elapsed().as_secs(),
-                        self.shared.active.load(Ordering::Relaxed),
-                        self.shared.questions.load(Ordering::Relaxed)
+                        threads,
+                        questions
                     );
                     self.io.packet(text.as_bytes());
                 }
@@ -1054,12 +1164,8 @@ impl Session {
             ));
             return;
         }
-        if self.shared.catalog.get(db).is_none() {
-            self.err(&MyError::new(
-                1049,
-                "42000",
-                format!("Unknown database '{db}'"),
-            ));
+        if !self.knows_database(db) {
+            self.err(&unknown_database(db));
             return;
         }
         if self.bridge.as_ref().is_some_and(|b| b.database_name == db) {
@@ -1083,23 +1189,18 @@ impl Session {
                 format!("Unknown thread id: {id}"),
             ));
         };
-        // A role of one name in two databases is two accounts (T5): the
-        // owner is the same user in the same database. A superuser may kill
-        // others' threads, unless strict tenant mode reserves that to the
-        // operator.
-        let mine = self.database_name().to_string();
-        let same_account = target.user == self.user && *target.database.lock() == mine;
-        let ctx = crate::core::policy_hooks::SessionContext {
-            role: &self.user,
-            database: &mine,
-            protocol: "mysql",
-            superuser: self.login.superuser,
-        };
-        let admin = self.login.superuser
-            && crate::core::policy_hooks::tenancy()
-                .may_use(&ctx, crate::core::policy_hooks::ProcessSurface::Cancel)
-                .is_ok();
-        if !same_account && !admin {
+        if !self.same_account(&target) && !self.administers_sessions() {
+            // A thread of a database this session is not told of is no
+            // thread: "not owner" said that another customer has it.
+            let hidden = !crate::core::policy_hooks::tenancy()
+                .may_see_database(&self.context(), target.database.lock().as_str());
+            if hidden {
+                return Err(MyError::new(
+                    1094,
+                    "HY000",
+                    format!("Unknown thread id: {id}"),
+                ));
+            }
             return Err(MyError::new(
                 1095,
                 "HY000",
@@ -2244,6 +2345,12 @@ impl Session {
                             .text()
                             .and_then(|t| t.parse::<u64>().ok())
                             .ok_or_else(|| wrong_value(&name, &value))?;
+                        // Not past the database's own limit, 0 (none)
+                        // included.
+                        let cap = crate::core::policy_hooks::tenancy()
+                            .limits(self.database_name())
+                            .statement_timeout_ms;
+                        let ms = crate::pgwire::proxied::bounded_timeout(Some(ms), cap).unwrap_or(ms);
                         self.silent(&format!("SET statement_timeout = {ms}"))
                             .await
                             .map_err(engine_error)?;
@@ -2412,12 +2519,23 @@ impl Session {
     ) -> io::Result<bool> {
         let t = MyColumn::text;
         let db = self.database_name().to_string();
+        // `SHOW TABLE STATUS FROM other`, `SHOW COLUMNS FROM t FROM other`
+        // answer this session's own tables whatever they name. Where other
+        // databases are hidden, one that is not this session's is unknown,
+        // whether or not it is there, rather than answered as if it were.
+        if let Some(name) = &filter.database
+            && crate::core::policy_hooks::installed()
+            && !name.eq_ignore_ascii_case(&db)
+            && !is_system_schema(name)
+            && !self.knows_database(name)
+        {
+            let error = unknown_database(name);
+            self.err(&error);
+            return Ok(false);
+        }
         match show {
             Show::Databases => {
-                let rows = self
-                    .shared
-                    .catalog
-                    .names()
+                let rows = crate::core::policy_hooks::visible_databases(&self.context(), self.shared.catalog.names())
                     .into_iter()
                     .map(|n| vec![Some(n)])
                     .collect();
@@ -2545,12 +2663,8 @@ impl Session {
                 .await
             }
             Show::CreateDatabase { name } => {
-                if self.shared.catalog.get(&name).is_none() {
-                    self.err(&MyError::new(
-                        1049,
-                        "42000",
-                        format!("Unknown database '{name}'"),
-                    ));
+                if !self.knows_database(&name) {
+                    self.err(&unknown_database(&name));
                     return Ok(false);
                 }
                 let text = format!(
@@ -2586,6 +2700,7 @@ impl Session {
                 .await
             }
             Show::Status => {
+                let (threads, questions) = self.activity();
                 let rows = vec![
                     vec![
                         Some("Uptime".into()),
@@ -2593,11 +2708,11 @@ impl Session {
                     ],
                     vec![
                         Some("Threads_connected".into()),
-                        Some(self.shared.active.load(Ordering::Relaxed).to_string()),
+                        Some(threads.to_string()),
                     ],
                     vec![
                         Some("Questions".into()),
-                        Some(self.shared.questions.load(Ordering::Relaxed).to_string()),
+                        Some(questions.to_string()),
                     ],
                     vec![
                         Some("Ssl_cipher".into()),
@@ -2746,11 +2861,16 @@ impl Session {
                 .await
             }
             Show::Processlist => {
+                // The connections this session could KILL, as MySQL shows
+                // them without the PROCESS privilege: a statement's text
+                // holds its values, and every customer's are in here.
+                let all = self.administers_sessions();
                 let mut rows: Vec<Vec<Option<String>>> = super::registry()
                     .lock()
                     .iter()
+                    .filter(|(_, r)| all || self.same_account(r))
                     .map(|(id, r)| {
-                        let query = r.query.lock().clone();
+                        let query = r.query.lock().as_deref().map(process_info);
                         vec![
                             Some(id.to_string()),
                             Some(r.user.clone()),
@@ -2881,6 +3001,9 @@ impl Session {
         database: &str,
         sql: &str,
     ) -> Result<Result<(Vec<PgField>, Vec<Vec<Option<String>>>), PgNotice>, MyError> {
+        if !self.knows_database(database) {
+            return Err(unknown_database(database));
+        }
         let options = BridgeOptions {
             login: self.login.clone(),
             limits: self.shared.config.limits,
@@ -4618,6 +4741,7 @@ impl Session {
         let filter = Filter {
             like: None,
             condition: filter.condition,
+            database: None,
         };
         self.send_rows(columns, rows, filter, more, rows_mode).await
     }
@@ -5811,6 +5935,27 @@ fn insert_id_of(kind: &Kind, returned: Option<u64>) -> Option<u64> {
     match kind {
         Kind::Insert { auto: Some(_), .. } => returned,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod process_info_tests {
+    use super::process_info;
+
+    #[test]
+    fn a_password_is_cut_from_the_process_list() {
+        for sql in [
+            "create user 'b9'@'%' identified by 'SECRETMARK'",
+            "ALTER USER b9 IDENTIFIED WITH caching_sha2_password BY 'SECRETMARK'",
+            "SET PASSWORD FOR b9 = 'SECRETMARK'",
+            "CREATE ROLE b9 LOGIN PASSWORD 'SECRETMARK'",
+        ] {
+            let shown = process_info(sql);
+            assert!(!shown.contains("SECRETMARK"), "{shown}");
+            assert!(shown.ends_with("<redacted>"), "{shown}");
+        }
+        assert_eq!(process_info("SELECT 1"), "SELECT 1");
+        assert_eq!(process_info(&"x".repeat(900)).chars().filter(|c| *c == 'x').count(), 256);
     }
 }
 

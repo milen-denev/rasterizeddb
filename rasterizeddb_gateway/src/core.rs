@@ -393,6 +393,10 @@ pub struct SessionKey {
     pub role: String,
     pub pinned: bool,
     pub params: Vec<(String, String)>,
+    /// The `role_epoch` of the keys the login was proven against
+    /// (`Shared::checks_identity`): the role of the same name in the database
+    /// that has the name now is another role, and is never handed it.
+    pub epoch: Option<u64>,
 }
 
 /// A shard session no client holds, reset and kept for the next one
@@ -406,6 +410,9 @@ pub struct IdleSession {
     /// The route its client was pinned by: once that route is edited the
     /// session is never handed out again, and the sweep closes it.
     route: Option<IdleRoute>,
+    /// [`crate::state::Ended::now`] at its client's login: likewise once its
+    /// database was dropped since.
+    login: u64,
 }
 
 /// A pooled session's route, as its client's login saw it.
@@ -529,7 +536,8 @@ impl Core {
     }
 
     /// Relays the gateway-wide channels a waiting session watches (its
-    /// shutdown, the firewall's rules) to [`Core::wake`], once per core.
+    /// shutdown, dropped databases, the firewall's rules) to [`Core::wake`],
+    /// once per core.
     pub fn ensure_relays(self: &Rc<Self>, shutdown: &tokio::sync::watch::Receiver<bool>) {
         if self.relays.replace(true) {
             return;
@@ -537,6 +545,12 @@ impl Core {
         let (core, mut stop) = (self.clone(), shutdown.clone());
         tokio::task::spawn_local(async move {
             while stop.changed().await.is_ok() {
+                core.wake.notify_waiters();
+            }
+        });
+        let (core, mut ended) = (self.clone(), self.shared.ended.subscribe());
+        tokio::task::spawn_local(async move {
+            while ended.changed().await.is_ok() {
                 core.wake.notify_waiters();
             }
         });
@@ -679,10 +693,11 @@ impl Core {
         let mut idle = self.idle.borrow_mut();
         let list = idle.get_mut(key)?;
         let mut found = None;
-        // An edited route's sessions stay for the sweep to close.
+        // An edited route's sessions, and a dropped database's, stay for the
+        // sweep to close.
         let mut edited = Vec::new();
         while let Some(s) = list.pop() {
-            if stale(&s.route) {
+            if stale(&s.route) || self.shared.ended.is_over(&key.database, s.login) {
                 edited.push(s);
                 continue;
             }
@@ -703,21 +718,22 @@ impl Core {
     }
 
     /// Keeps a reset session for the next client; `false` when the pool is
-    /// full (the caller closes it).
-    pub fn keep_idle(&self, key: SessionKey, id: u64, connection: u64, backend_key: u64, route: Option<IdleRoute>) -> bool {
-        if self.idle_count.get() >= self.shared.cfg.session_pool || stale(&route) {
+    /// full, or its database was dropped after its client's `login`
+    /// (`Ended::now` then): the caller closes it.
+    pub fn keep_idle(&self, key: SessionKey, id: u64, connection: u64, backend_key: u64, route: Option<IdleRoute>, login: u64) -> bool {
+        if self.idle_count.get() >= self.shared.cfg.session_pool || stale(&route) || self.shared.ended.is_over(&key.database, login) {
             return false;
         }
         if let Some((w, _)) = &route {
             w.pool(true);
         }
-        self.idle.borrow_mut().entry(key).or_default().push(IdleSession { id, connection, backend_key, since: Instant::now(), route });
+        self.idle.borrow_mut().entry(key).or_default().push(IdleSession { id, connection, backend_key, since: Instant::now(), route, login });
         self.idle_count.set(self.idle_count.get() + 1);
         true
     }
 
     /// The idle sessions kept past `session_pool_idle`, and those of a route
-    /// edited since, taken out: the caller closes them on their shards, then
+    /// edited or a database dropped since, taken out: the caller closes them on their shards, then
     /// tells the route (`RouteWatch::pool`).
     pub fn expired_idle(&self) -> Vec<(u32, u64, Option<std::sync::Arc<crate::hooks::RouteWatch>>)> {
         if self.idle_count.get() == 0 {
@@ -727,7 +743,7 @@ impl Core {
         let mut out = Vec::new();
         self.idle.borrow_mut().retain(|key, list| {
             list.retain(|s| {
-                let keep = s.since.elapsed() < ttl && !stale(&s.route);
+                let keep = s.since.elapsed() < ttl && !stale(&s.route) && !self.shared.ended.is_over(&key.database, s.login);
                 if !keep {
                     out.push((key.shard, s.id, s.route.as_ref().map(|(w, _)| w.clone())));
                 }
@@ -816,5 +832,35 @@ fn unpack(frame: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
     {
         let _ = (codec, len, body);
         Err("a compressed reply, and this gateway was built without shard_compression".to_string())
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn key(database: &str, epoch: u64) -> SessionKey {
+        SessionKey { shard: 0, database: database.into(), role: "owner".into(), pinned: true, params: Vec::new(), epoch: Some(epoch) }
+    }
+
+    #[test]
+    fn a_dropped_databases_pooled_sessions_are_nobodys() {
+        let mut cfg = Config::default();
+        cfg.session_pool = 8;
+        let core = Core::new(0, Arc::new(crate::probe_shared(cfg)));
+        let login = core.shared.ended.now();
+        assert!(core.keep_idle(key("shop", 1), 7, 1, 70, None, login));
+        assert!(core.keep_idle(key("other", 1), 8, 1, 80, None, login));
+        assert!(core.take_idle(&key("shop", 2), 1).is_none(), "the role of that name with other keys is another role");
+        core.shared.end_database("shop");
+        assert!(core.take_idle(&key("shop", 1), 1).is_none(), "its database is gone");
+        assert!(!core.keep_idle(key("shop", 1), 9, 1, 90, None, login), "nor kept by a session that ends after the drop");
+        assert_eq!(core.expired_idle().iter().map(|(_, id, _)| *id).collect::<Vec<_>>(), [7], "closed by the sweep");
+        assert_eq!(core.take_idle(&key("other", 1), 1).map(|s| s.id), Some(8), "another database's is kept");
+        // The name's next owner pools its own.
+        let login = core.shared.ended.now();
+        assert!(core.keep_idle(key("shop", 2), 10, 1, 100, None, login));
+        assert_eq!(core.take_idle(&key("shop", 2), 1).map(|s| s.id), Some(10));
     }
 }

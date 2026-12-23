@@ -147,7 +147,11 @@ pub fn admit_writes(store_key: &str) -> Result<(), String> {
     let why = format!(
         "the ledger head (entry {seq}) has not been anchored for {} s{}",
         since.elapsed().as_secs(),
-        st.last_error.as_ref().map_or_else(String::new, |e| format!(": {e}"))
+        // It names the sink and the file: not for a tenant.
+        st.last_error
+            .as_ref()
+            .filter(|_| !crate::server_names::held())
+            .map_or_else(String::new, |e| format!(": {e}"))
     );
     if refuse_on_failure() {
         Err(format!("55000: {why}; ledger writes stop until an anchor succeeds"))
@@ -388,8 +392,14 @@ pub fn verify_lines(store_key: &str, read: &store::ChainRead) -> Vec<String> {
         return lines;
     }
     let acknowledged = acknowledged_heads(read);
-    for sink in sinks {
-        match read_sink(&sink, store_key) {
+    // A sink is a path or a bucket of the operator's: a tenant sees which
+    // one by its number.
+    let held = crate::server_names::held();
+    for (n, sink) in sinks.into_iter().enumerate() {
+        let found = read_sink(&sink, store_key);
+        let sink = if held { (n + 1).to_string() } else { sink };
+        match found {
+            Err(_) if held => lines.push(format!("UNKNOWN   anchor {sink}: could not be read")),
             Err(e) => lines.push(format!("UNKNOWN   anchor {sink}: could not be read: {e}")),
             Ok(anchors) => {
                 let Some(newest) = anchors.iter().max_by_key(|a| (a.2, a.0)) else {
@@ -522,6 +532,7 @@ pub fn show_lines(store_key: &str) -> Vec<String> {
     if sinks.is_empty() {
         return vec!["anchors: none".to_string()];
     }
+    let held = crate::server_names::held();
     let s = states().lock();
     let st = s.get(store_key);
     // The verify key on a line of its own: 3,904 hex characters.
@@ -532,7 +543,7 @@ pub fn show_lines(store_key: &str) -> Vec<String> {
     let signed = if key.is_some() { ", signed ML-DSA-65" } else { ", unsigned" };
     let mut lines = vec![format!(
         "anchors: {} ({}{signed}), unanchored: {}",
-        sinks.join(" "),
+        if held { sinks.len().to_string() } else { sinks.join(" ") },
         if sync_mode() { "sync" } else { "async" },
         st.and_then(|st| st.pending).map_or_else(
             || "none".to_string(),
@@ -543,7 +554,7 @@ pub fn show_lines(store_key: &str) -> Vec<String> {
         lines.push(format!("anchor verify key: {k}"));
     }
     if let Some(e) = st.and_then(|st| st.last_error.as_ref()) {
-        lines.push(format!("last anchor error: {e}"));
+        lines.push(if held { "last anchor failed".to_string() } else { format!("last anchor error: {e}") });
     }
     lines
 }

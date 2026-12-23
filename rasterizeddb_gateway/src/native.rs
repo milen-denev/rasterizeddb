@@ -35,7 +35,7 @@ use rasterizeddb_router::{KeyFamily, KeyValue};
 use crate::config::{AuthMode, UserRoutingMode};
 use crate::hooks::{Pin, RouteWatch};
 use crate::scram;
-use crate::state::Shared;
+use crate::state::{Identity, Shared};
 
 /// The native error frame: `3 ‖ message` (`core::database::error_response`).
 fn error(message: &str) -> Vec<u8> {
@@ -285,20 +285,24 @@ impl NativeScram {
             return Err(Self::refuse(channel, &user).await);
         }
         let database = named.unwrap_or_else(|| self.default_database.clone());
-        // The firewall, as soon as the hello names the database: before any
-        // key is fetched or SCRAM begins (firewall.rs).
+        // Before the keys are read: a drop of the database from here on ends
+        // the connection.
+        let since = self.shared.ended.now();
+        // The firewall. Only a database with a rule refuses anyone, so a
+        // refusal said here would tell that it exists: the exchange goes on,
+        // and fails as with a wrong password whatever the client proves.
         #[cfg(feature = "firewall")]
-        if !crate::firewall::global().admit(&database, channel.peer().socket_addr().map(|a| a.ip()), "native") {
-            return Err(Self::say_no(channel, &format!("28000: {}", crate::firewall::refusal(&database))).await);
-        }
+        let admitted = crate::firewall::global().admit(&database, channel.peer().socket_addr().map(|a| a.ip()), "native");
+        #[cfg(not(feature = "firewall"))]
+        let admitted = true;
         let keys = match self.keys(&database, &user).await {
             Ok(k) => k,
             Err(e) => return Err(Self::say_no(channel, &format!("08006: the shard cannot be reached to authenticate: {e}")).await),
         };
-        let verifier = if keys.found && keys.can_login {
-            scram::Verifier { iterations: keys.iterations, salt: keys.salt.clone(), stored_key: keys.stored_key, server_key: keys.server_key, real: true }
+        let verifier = if keys.found && keys.can_login && !self.shared.cfg.hides_operator(&database, &user) {
+            scram::Verifier { iterations: keys.iterations, salt: keys.salt.clone(), stored_key: keys.stored_key, server_key: keys.server_key, real: admitted }
         } else {
-            scram::Verifier::fake(&user, &self.shared.secret)
+            scram::Verifier::fake(&database, &user, &self.shared.salt_secret)
         };
         channel.send(&[S_SASL]).await?;
         let binding: [u8; 32] = *channel.channel_binding();
@@ -316,6 +320,10 @@ impl NativeScram {
             self.shared.auth.forget(&database, &user);
             return Err(Self::refuse(channel, &user).await);
         };
+        // For the session, which rastcp opens with the principal alone.
+        if let Some(client) = channel.peer().socket_addr() {
+            self.shared.proven.keep(client, Identity { role_epoch: keys.role_epoch, since });
+        }
         let mut m = vec![S_OK];
         m.extend_from_slice(server_final.as_bytes());
         channel.send(&m).await?;
@@ -386,6 +394,11 @@ struct Inner {
     watched: AtomicBool,
     /// Closes the client's connection (a drained route).
     closer: rastcp::server::ConnectionCloser,
+    /// The `role_epoch` of the keys the login was proven against, where its
+    /// shard is asked for it again (`Shared::checks_identity`).
+    epoch: Option<u64>,
+    /// Ends the watch for a drop of the database.
+    drop_stop: Arc<tokio::sync::Notify>,
     /// Ends the firewall's watch of this connection.
     #[cfg(feature = "firewall")]
     fw_stop: Arc<tokio::sync::Notify>,
@@ -402,6 +415,7 @@ impl Drop for NativeConn {
         // rastcp drops a session only once its last request has finished.
         let inner = self.0.clone();
         inner.gone.store(true, Ordering::Release);
+        inner.drop_stop.notify_one();
         #[cfg(feature = "firewall")]
         inner.fw_stop.notify_one();
         if inner.watched.load(Ordering::Acquire) {
@@ -515,14 +529,52 @@ impl Inner {
             let Some(me) = weak.upgrade() else { return };
             let who = ip.map(|i| crate::firewall::normalise(i).to_string()).unwrap_or_default();
             log::info!("firewall: closed a native connection of database {database:?} from {who}: a rule changed");
-            let message = format!("28000: terminating connection: {}", crate::firewall::refusal(&database));
-            let sessions = match std::mem::replace(&mut *me.phase.lock().await, Phase::Closed(message)) {
-                Phase::Open { sessions, .. } => sessions,
-                _ => HashMap::new(),
-            };
-            me.close_sessions(sessions).await;
-            me.closer.close();
+            me.cut(format!("28000: terminating connection: {}", crate::firewall::refusal(&database))).await;
         });
+    }
+
+    /// Until the database is dropped after the login (`since`), which ends
+    /// the connection at once: the name may be another customer's next.
+    fn watch_drop(this: &Arc<Self>, since: u64) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            // No runtime to watch on: closed rather than left unwatched.
+            this.closer.close();
+            return;
+        };
+        let (weak, stop, shared, database) = (Arc::downgrade(this), this.drop_stop.clone(), this.shared.clone(), this.database.clone());
+        rt.spawn(async move {
+            tokio::select! {
+                _ = shared.ended.until_over(&database, since) => {}
+                _ = stop.notified() => return,
+            }
+            if let Some(me) = weak.upgrade() {
+                me.cut(format!("57P01: {}", crate::state::ended_message(&database))).await;
+            }
+        });
+    }
+
+    /// Ends the connection now, an open block rolled back with its sessions;
+    /// a request that still comes is answered `message`.
+    async fn cut(&self, message: String) {
+        let sessions = match std::mem::replace(&mut *self.phase.lock().await, Phase::Closed(message)) {
+            Phase::Open { sessions, .. } => sessions,
+            _ => HashMap::new(),
+        };
+        self.close_sessions(sessions).await;
+        self.closer.close();
+    }
+
+    /// Whether the role on `shard`, where a session was just opened (which
+    /// keeps its database from being dropped), still has the keys the login
+    /// was proven against. In a database dropped and made again the role of
+    /// the same name has others.
+    async fn login_stands(&self, shard: u32, epoch: u64) -> Result<bool, String> {
+        let req = Request::AuthFetch { database: self.database.clone(), role: self.role.clone() }.encode();
+        match self.links.call(&self.shared, shard, &req, None).await? {
+            Response::AuthKeys(k) => Ok(k.found && k.can_login && k.role_epoch == epoch),
+            Response::Refused(r) => Err(format!("{}: {}", r.sqlstate_str(), r.message)),
+            _ => Err("XX000: unexpected reply from the shard".to_string()),
+        }
     }
 
     async fn close_sessions(&self, sessions: HashMap<u32, u64>) {
@@ -642,6 +694,31 @@ impl Inner {
                         Err(e) => return Ok(error(&e)),
                     }
                     sessions.insert(shard, id);
+                    // Checked on the shard whose keys they were.
+                    if let Some(epoch) = self.epoch
+                        && shard == pinned.unwrap_or_else(|| self.shared.home(&self.shared.map.local()))
+                    {
+                        let refused = match self.login_stands(shard, epoch).await {
+                            Ok(true) => None,
+                            Ok(false) => Some(format!("57P01: {}", crate::state::ended_message(&self.database))),
+                            // Not known: no session, and the next request
+                            // asks again.
+                            Err(e) => {
+                                sessions.remove(&shard);
+                                self.close_sessions(HashMap::from([(shard, id)])).await;
+                                return Ok(error(&e));
+                            }
+                        };
+                        if let Some(message) = refused {
+                            self.shared.auth.forget(&self.database, &self.role);
+                            let open = std::mem::take(sessions);
+                            *phase = Phase::Closed(message.clone());
+                            drop(phase);
+                            self.close_sessions(open).await;
+                            self.closer.close();
+                            return Ok(error(&message));
+                        }
+                    }
                     id
                 }
             };
@@ -773,6 +850,11 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
             let slot = shared.hooks.limits.of(&database).session().ok();
             let over = slot.is_none();
             let phase = if over { Phase::Closed(format!("53300: {}", crate::limits::too_many_sessions(&database))) } else { phase };
+            // Whose keys the login was proven against. Under trust, nobody's.
+            let who = if scram { info.peer.socket_addr().and_then(|a| shared.proven.take(a)) } else { None };
+            let checks = shared.checks_identity();
+            let phase = if checks && who.is_none() { Phase::Closed("28000: this login is no longer valid; reconnect".to_string()) } else { phase };
+            let since = who.map_or_else(|| shared.ended.now(), |w| w.since);
             let inner = Arc::new(Inner {
                 shared: shared.clone(),
                 links: links.clone(),
@@ -789,6 +871,8 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
                 gone_notify: tokio::sync::Notify::new(),
                 watched: AtomicBool::new(false),
                 closer,
+                epoch: who.filter(|_| checks).map(|w| w.role_epoch),
+                drop_stop: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(feature = "firewall")]
                 fw_stop: Arc::new(tokio::sync::Notify::new()),
                 slot,
@@ -799,6 +883,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
             } else {
                 Inner::watch_firewall(&inner, ip, fw_rx);
             }
+            Inner::watch_drop(&inner, since);
             NativeConn(inner)
         }
     };

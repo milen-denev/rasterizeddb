@@ -93,8 +93,18 @@ impl LedgerGuard {
         if policy.anchors.is_empty() {
             return;
         }
-        if self.anchors_of.read().get(&policy.id) != Some(&policy.anchors) {
-            self.anchors_of.write().insert(policy.id, policy.anchors.clone());
+        // Under a tenancy policy only what the operator named: a sink a
+        // customer named in an earlier build is not written any more.
+        let sinks = crate::server_names::sinks(policy);
+        if self.anchors_of.read().get(&policy.id).map(Vec::as_slice) != Some(&*sinks) {
+            if sinks.len() < policy.anchors.len() {
+                log::warn!(
+                    "ledger {:032x} names {} anchor(s) the operator has not approved: they are not written",
+                    policy.id,
+                    policy.anchors.len() - sinks.len()
+                );
+            }
+            self.anchors_of.write().insert(policy.id, sinks.into_owned());
         }
     }
 
@@ -246,7 +256,22 @@ impl LedgerHooks for LedgerGuard {
     }
 
     fn create_policy(&self, kind: SpecialTable, clauses: &str) -> Result<Vec<u8>, String> {
-        let policy = clauses::parse(kind, clauses).map_err(|e| format!("42601: {e}"))?;
+        let mut policy = clauses::parse(kind, clauses).map_err(|e| format!("42601: {e}"))?;
+        // Under a tenancy policy a sink or a provider is the operator's to
+        // name (`crate::server_names`): refused before anything named is
+        // looked at. Applied from another server, it is recorded unmarked
+        // and nothing is done with it here.
+        let mut opens = true;
+        let named: Vec<String> = policy.anchors.iter().chain(policy.key_provider.iter()).cloned().collect();
+        if !named.is_empty() && crate::server_names::tenancy() {
+            match crate::server_names::asker() {
+                crate::server_names::Asker::Operator => policy.vouched = named,
+                crate::server_names::Asker::Customer => return Err(crate::server_names::REFUSED.to_string()),
+                crate::server_names::Asker::Unknown => opens = false,
+            }
+        }
+        #[cfg(not(feature = "vault"))]
+        let _ = opens;
         // A vault's key provider is opened now, before the vault exists: a
         // missing PIN, key file directory or token otherwise surfaced only
         // at its first use, past a CREATE VAULT that had succeeded and
@@ -256,6 +281,7 @@ impl LedgerHooks for LedgerGuard {
         // halt its whole stream.
         #[cfg(feature = "vault")]
         if let Some(uri) = policy.key_provider.as_deref()
+            && opens
             && !rasterizeddb_core::core::mvcc::owner::current()
                 .is_some_and(|o| o.kind == rasterizeddb_core::core::mvcc::owner::OwnerKind::Replication)
         {
@@ -323,7 +349,7 @@ impl LedgerHooks for LedgerGuard {
             // In force in this process from now (the open table's schema
             // holds the bytes it was opened with).
             self.overlay.write().entry(ledger).or_default().extend_from_slice(record);
-            let chain = store::chain(store_key)?;
+            let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
             let hash = chain.lock().append(0, &items).map_err(|e| format!("55000: the policy change is recorded but could not be chained ({e})"))?;
             anchor::note_append(store_key, &chain, hash);
         }
@@ -399,7 +425,7 @@ impl LedgerHooks for LedgerGuard {
             items.push(crate::vault::audit_line(store_key, *vault, line)?);
         }
         let top = members.iter().map(|(id, _)| *id).min().unwrap_or(0);
-        let chain = store::chain(store_key)?;
+        let chain = store::chain(store_key).map_err(|e| crate::server_names::without_paths(store_key, e))?;
         let hash = chain.lock().append(top, &items)?;
         anchor::note_append(store_key, &chain, hash);
         Ok(())
@@ -416,7 +442,7 @@ impl LedgerHooks for LedgerGuard {
     }
 
     fn statement(&self, store_key: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String> {
-        statements::run(self, store_key, request)
+        statements::run(self, store_key, request).map_err(|e| crate::server_names::without_paths(store_key, e))
     }
 
     fn highest_chained_tx(&self, store_key: &str) -> Option<u64> {
@@ -507,6 +533,42 @@ mod tests {
             WriteKind::Other("anything new"),
         ] {
             assert!(g.admit(&t, refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_customer_names_no_anchor_under_a_tenancy_policy() {
+        use crate::server_names::{Asker, REFUSED, run_as};
+        let g = LedgerGuard::new();
+        let create = |clauses: &str| g.create_policy(SpecialTable::Ledger, clauses);
+        let plain = "NO DELETE UNTIL 0 SECONDS AFTER INSERT";
+        let anchored = "NO DELETE UNTIL 0 SECONDS AFTER INSERT ANCHOR TO 'dir:/tmp/planted'";
+        assert!(run_as(Asker::Customer, || create(plain)).is_ok());
+        assert_eq!(run_as(Asker::Customer, || create(anchored)).unwrap_err(), REFUSED);
+        // The operator's is written; one a replica applies is only recorded.
+        for (asker, written) in [(Asker::Operator, 1), (Asker::Unknown, 0)] {
+            let record = run_as(asker, || create(anchored)).unwrap();
+            let policy = policy::fold(&record, SpecialTable::Ledger).unwrap();
+            assert_eq!((policy.anchors.len(), policy.vouched.len()), (1, written), "{asker:?}");
+            run_as(Asker::Customer, || g.note_anchors(&policy));
+            assert_eq!(g.anchors_of.read().get(&policy.id).unwrap().len(), written, "{asker:?}");
+        }
+        // Without a tenancy policy nothing is marked or held back.
+        let policy = policy::fold(&create(anchored).unwrap(), SpecialTable::Ledger).unwrap();
+        assert!(policy.vouched.is_empty());
+        g.note_anchors(&policy);
+        assert_eq!(g.anchors_of.read().get(&policy.id).unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "vault")]
+    #[test]
+    fn a_customers_key_provider_is_refused_before_it_is_looked_at() {
+        use crate::server_names::{Asker, REFUSED, run_as};
+        let g = LedgerGuard::new();
+        // One that is there, one that is not, a host: the same answer.
+        for uri in ["mlkem:/etc/passwd", "mlkem:/nonexistent", "kms+http://127.0.0.1:1/v1/keys?key=k&token-file=/etc/passwd"] {
+            let clauses = format!("KEY PROVIDER '{uri}'");
+            assert_eq!(run_as(Asker::Customer, || g.create_policy(SpecialTable::Vault, &clauses)).unwrap_err(), REFUSED, "{uri}");
         }
     }
 

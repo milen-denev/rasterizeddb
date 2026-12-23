@@ -584,6 +584,28 @@ fn set(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, Strin
     }
 }
 
+/// `text` with this database's directories named as a customer may name them:
+/// its own is `disk` (see [`own_directory`]), another is `location <n>`.
+pub(crate) fn without_paths(text: &str, database: &Arc<Database>) -> String {
+    match pool(database) {
+        Ok(pool) => masked(text, &pool.all_paths()),
+        Err(_) => text.to_string(),
+    }
+}
+
+/// [`without_paths`] over `paths`, the database's own first.
+fn masked(text: &str, paths: &[String]) -> String {
+    let mut paths: Vec<(usize, &String)> = paths.iter().enumerate().filter(|(_, p)| !p.is_empty()).collect();
+    // The longest first: one may begin another.
+    paths.sort_by_key(|(_, p)| std::cmp::Reverse(p.len()));
+    let mut out = text.to_string();
+    for (n, path) in paths {
+        let name = if n == 0 { "disk".to_string() } else { format!("location {n}") };
+        out = out.replace(path.as_str(), &name);
+    }
+    out
+}
+
 /// `STORAGE PLACE TABLE <name> AT '<path>'`
 /// `disk` (or `file:`, `default`): this database's own directory, by name
 /// rather than by path (a tenant never sees the server's paths). Anything
@@ -601,6 +623,9 @@ fn own_directory(target: String, database: &Arc<Database>) -> String {
 
 fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let (table, target) = table_and_path(tokens, "AT")?;
+    if let Some(why) = super::table_name_refusal(&table, true) {
+        return Err(why);
+    }
     let target = own_directory(target, database);
     let pool = pool(database)?;
     let backend = super::TableBackend::parse(&target);
@@ -709,6 +734,9 @@ async fn move_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<S
             .to_string());
     }
     let (table, target) = table_and_path(tokens, "TO")?;
+    if let Some(why) = super::table_name_refusal(&table, false) {
+        return Err(why);
+    }
     let target = own_directory(target, database);
     let destination = super::TableBackend::parse(&target);
     database
@@ -1177,16 +1205,22 @@ fn location_rows(pool: &StorageManager, database: &Arc<Database>) -> Vec<Row> {
 /// on it.
 #[cfg(feature = "kv_storage")]
 fn store_rows(database: &Arc<Database>) -> Vec<Row> {
+    // A directory store's endpoint is a path of the server.
+    let paths = crate::core::policy_hooks::session_may_use(
+        &database.name,
+        crate::core::policy_hooks::ProcessSurface::StoragePaths,
+    );
     database
         .kv
         .list()
         .into_iter()
         .map(|store| {
             let tables = super::kv_sql::tables_on(database, &store.name).len() as u64;
+            let endpoint = if !paths && store.kind == "dir" { String::new() } else { store.endpoint };
             structured_row(&[
                 Cell::Text(store.name),
                 Cell::Text(store.kind),
-                Cell::Text(store.endpoint),
+                Cell::Text(endpoint),
                 Cell::Text(store.region),
                 Cell::Text(store.bucket),
                 Cell::Text(store.prefix),

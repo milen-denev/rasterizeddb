@@ -17,7 +17,9 @@
 //! **What a client login meets, this meets too:**
 //! - the database's firewall rule (feature `firewall`), against `client_ip`:
 //!   the address of whoever the caller speaks for. A database with a rule
-//!   refuses a request that names none;
+//!   refuses a request that names none. The answer is a wrong password's
+//!   `401`, after the same work: another one would tell that the database
+//!   exists;
 //! - the role's route (`user_routing`): its shard, `503` while the route is
 //!   paused, `403` when it is refused;
 //! - the database's caps (`database_max_sessions`, `database_max_in_flight`).
@@ -361,11 +363,13 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
     if shared.draining.load(std::sync::atomic::Ordering::Relaxed) {
         return refuse(503, "57P03", "the gateway is shutting down");
     }
-    // The firewall first, as a login meets it: before any key is read.
+    // As a login meets it: refused below, as a wrong password is.
     #[cfg(feature = "firewall")]
-    if !crate::firewall::global().admit(&req.database, req.client_ip, "SQL API") {
-        return refuse(403, "28000", crate::firewall::refusal(&req.database));
-    }
+    let admitted = crate::firewall::global().admit(&req.database, req.client_ip, "SQL API");
+    #[cfg(not(feature = "firewall"))]
+    let admitted = true;
+    // Before the keys are read: a database dropped after this is not run in.
+    let since = shared.ended.now();
 
     // Where the role's keys are, as a PostgreSQL login looks for them.
     let map = shared.map.get();
@@ -384,20 +388,20 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
     };
     // An unknown role, or one that may not log in, takes the same path with
     // keys of its own making: the same work, the same answer.
-    let usable = keys.found && keys.can_login && keys.iterations <= MAX_ITERATIONS;
+    let usable = keys.found && keys.can_login && keys.iterations <= MAX_ITERATIONS && !shared.cfg.hides_operator(&req.database, &req.role);
     let check = if usable {
         keys.clone()
     } else {
-        let fake = scram::Verifier::fake(&req.role, &shared.secret);
+        let fake = scram::Verifier::fake(&req.database, &req.role, &shared.salt_secret);
         AuthKeys { role_epoch: 0, found: false, can_login: false, iterations: fake.iterations, salt: fake.salt, stored_key: fake.stored_key, server_key: fake.server_key }
     };
     let tag = scram::hmac(&shared.secret, req.password.as_bytes());
     let ttl = Duration::from_secs(shared.cfg.auth_cache_secs.max(1));
-    let proven = usable && PROVEN.holds(&req.database, &req.role, &check.stored_key, &tag, ttl);
+    let proven = usable && admitted && PROVEN.holds(&req.database, &req.role, &check.stored_key, &tag, ttl);
     if !proven {
         let (password, k) = (req.password.clone(), check.clone());
         let ok = tokio::task::spawn_blocking(move || password_matches(&password, &k)).await.unwrap_or(false);
-        if !(ok && usable) {
+        if !(ok && usable && admitted) {
             return refuse(401, "28P01", format!("password authentication failed for role \"{}\"", req.role));
         }
         PROVEN.keep(&req.database, &req.role, check.stored_key, tag);
@@ -432,8 +436,13 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
     // A shard that cannot be reached is waited for (`shard_down_wait_secs`)
     // while nothing of the statement was sent.
     let deadline = std::time::Instant::now() + shared.cfg.shard_down_wait;
+    // The keys the password was checked against, for the shard to check them.
+    let epoch = shared.checks_identity().then_some(keys.role_epoch);
     loop {
-        match run(shared, shard, &addr, &req).await {
+        if shared.ended.is_over(&req.database, since) {
+            return refuse(403, "57P01", crate::state::ended_message(&req.database));
+        }
+        match run(shared, shard, &addr, &req, epoch).await {
             Ok(reply) => return reply,
             Err(down) if std::time::Instant::now() >= deadline => return refuse(502, "08006", down),
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -443,7 +452,7 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
 
 /// The statement's answer, or `Err` when the shard could not be reached or
 /// is stopping and nothing of the statement was sent.
-async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest) -> Result<Reply, String> {
+async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest, epoch: Option<u64>) -> Result<Reply, String> {
     let client = crate::core::build_client(shared, addr)?;
     if let Err(e) = client.connect().await {
         return Err(format!("shard {shard}: {e}"));
@@ -470,14 +479,19 @@ async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest) -> Resul
         session,
         database: req.database.clone(),
         role: req.role.clone(),
-        params: vec![("application_name".to_string(), "rdb-sql-api".to_string())],
+        params: crate::session::with_epoch(&[("application_name".to_string(), "rdb-sql-api".to_string())], epoch),
         gateway: shared.cfg.gateway_name.clone(),
         pinned: false,
     };
     let backend_key = match call(open.encode()).await {
         Ok(Response::SessionOpened { backend_key, .. }) => backend_key,
         Ok(Response::Refused(r)) if r.before_effect && r.sqlstate == rasterizeddb_router::rshard::STOPPING => return Err(format!("shard {shard} is restarting")),
-        Ok(Response::Refused(r)) => return Ok(refuse(403, &r.sqlstate_str().to_string(), r.message)),
+        Ok(Response::Refused(r)) => {
+            // The role may have other keys than the cached ones: the next
+            // request reads them afresh.
+            shared.auth.forget(&req.database, &req.role);
+            return Ok(refuse(403, r.sqlstate_str(), r.message.clone()));
+        }
         Ok(other) => return Ok(refuse(502, "08006", format!("shard {shard} answered OpenSession with kind {:#04x}", other.kind()))),
         Err(e) => return Err(e),
     };

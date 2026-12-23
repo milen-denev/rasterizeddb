@@ -22,6 +22,12 @@
 //! [features [mode]]` line per tenant; a file without the features column
 //! reads as none set, one without the mode as managed) is rewritten
 //! atomically on every change, and its limits take effect at once.
+//!
+//! When each tenant was made is kept beside it (`….created`, a `name
+//! microseconds` line each), apart so that an earlier build still reads the
+//! directory. A name dropped and made again is another customer's: `RESTORE
+//! TENANT` gives nothing from before the tenant was made. A tenant without
+//! a line (made by an earlier build) has no such bound.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -32,6 +38,7 @@ use crate::gate::Overrides;
 use crate::privacy::{Permit, Permits, Privacy, Spent};
 
 use rasterizeddb_core::core::policy_hooks::TenantLimits;
+use rasterizeddb_core::core::value_codec::parse_timestamp_us;
 
 #[derive(Clone, Debug)]
 pub struct Tenant {
@@ -43,9 +50,94 @@ pub struct Tenant {
     pub privacy: Privacy,
 }
 
+/// When each tenant was made here (or adopted), in microseconds since 1970.
+struct Created {
+    path: Option<PathBuf>,
+    at: BTreeMap<String, i64>,
+}
+
+fn now_us() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0)
+}
+
+impl Created {
+    /// The file's lines for the tenants of `known`: a line without a tenant
+    /// is of one that is gone.
+    fn open(path: Option<PathBuf>, known: &BTreeMap<String, Tenant>) -> Result<Created, String> {
+        let mut at = BTreeMap::new();
+        if let Some(p) = &path {
+            match std::fs::read_to_string(p) {
+                Ok(text) => {
+                    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                        let entry = line.split_once(' ').and_then(|(n, us)| Some((n, us.trim().parse::<i64>().ok()?)));
+                        let (name, us) = entry.ok_or_else(|| format!("{}: a malformed line {line:?}", p.display()))?;
+                        if known.contains_key(name) {
+                            at.insert(name.to_string(), us);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", p.display())),
+            }
+        }
+        Ok(Created { path, at })
+    }
+
+    /// Records `name` as made at `us` (`None`: no longer here).
+    fn set(&mut self, name: &str, us: Option<i64>) -> Result<(), String> {
+        let before = self.at.get(name).copied();
+        if before == us {
+            return Ok(());
+        }
+        match us {
+            Some(us) => self.at.insert(name.to_string(), us),
+            None => self.at.remove(name),
+        };
+        let done = self.save();
+        if done.is_err() {
+            match before {
+                Some(b) => self.at.insert(name.to_string(), b),
+                None => self.at.remove(name),
+            };
+        }
+        done
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(path) = &self.path else { return Ok(()) };
+        let text: String = self.at.iter().map(|(n, us)| format!("{n} {us}\n")).collect();
+        let tmp = path.with_extension("created-tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
+/// The start of the second `time` is in, in microseconds since 1970: what a
+/// restore to it is resolved to (the engine drops the fraction). `None` for
+/// what is not written as a time.
+fn restore_time(time: &str) -> Option<i64> {
+    if !time.contains('-') || time.starts_with('-') {
+        return None;
+    }
+    parse_timestamp_us(time).map(|us| us.div_euclid(1_000_000) * 1_000_000)
+}
+
+/// The second a snapshot was begun in, from its id
+/// (`snap-20261128T100000Z-1a2b3c4d`), as [`restore_time`] gives one.
+fn snapshot_time(id: &str) -> Option<i64> {
+    let t = id.strip_prefix("snap-")?.split('-').next()?;
+    if t.len() != 16 || !t.is_ascii() {
+        return None;
+    }
+    restore_time(&format!("{}-{}-{}T{}:{}:{}", &t[..4], &t[4..6], &t[6..8], &t[9..11], &t[11..13], &t[13..]))
+}
+
 pub struct Directory {
     path: Option<PathBuf>,
     tenants: RwLock<BTreeMap<String, Tenant>>,
+    /// Locked after `tenants`, whoever holds both.
+    created: std::sync::Mutex<Created>,
     /// Whether any tenant sets a feature: the statement gate stays off the
     /// path while none does and the shard has no deny-list.
     overrides: AtomicBool,
@@ -59,7 +151,7 @@ pub struct Directory {
     /// The records `DROP TENANT` took out, by name, until its `DROP
     /// DATABASE` has run: put back when it fails, so a database that is
     /// still here keeps its limits and features.
-    dropping: std::sync::Mutex<BTreeMap<String, Tenant>>,
+    dropping: std::sync::Mutex<BTreeMap<String, (Tenant, Option<i64>)>>,
 }
 
 fn opt(v: Option<u64>) -> String {
@@ -106,10 +198,12 @@ impl Directory {
             }
         }
         let overrides = AtomicBool::new(tenants.values().any(|t| !t.features.is_empty()));
+        let created = Created::open(path.as_ref().map(|p| p.with_extension("created")), &tenants)?;
         let spent = Spent::open(path.as_ref().map(|p| p.with_extension("approvals")))?;
         Ok(Directory {
             path,
             tenants: RwLock::new(tenants),
+            created: std::sync::Mutex::new(created),
             overrides,
             defaults: std::sync::atomic::AtomicU32::new(crate::gate::ALL),
             permits: Permits::default(),
@@ -149,6 +243,32 @@ impl Directory {
 
     pub fn limits(&self, database: &str) -> Option<TenantLimits> {
         self.tenants.read().unwrap().get(database).map(|t| t.limits.clone())
+    }
+
+    fn created(&self) -> std::sync::MutexGuard<'_, Created> {
+        self.created.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Saves the directory with `name` new in it, made now. The time goes
+    /// first: a tenant recorded without one would be let into an earlier
+    /// tenant's backup. On an error neither is kept.
+    fn save_new(&self, tenants: &mut BTreeMap<String, Tenant>, name: &str) -> Result<(), String> {
+        let done = if self.path.is_none() { Ok(()) } else { self.created().set(name, Some(now_us())) };
+        if let Err(e) = done.and_then(|()| self.save(tenants)) {
+            tenants.remove(name);
+            self.forget_created(name);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// `name` is not a tenant any more. A time left behind by a failed write
+    /// is dropped at the next start, and replaced when the name is made
+    /// again.
+    fn forget_created(&self, name: &str) {
+        if let Err(e) = self.created().set(name, None) {
+            log::warn!("when tenant {name} was made could not be forgotten: {e}");
+        }
     }
 
     fn save(&self, tenants: &BTreeMap<String, Tenant>) -> Result<(), String> {
@@ -272,10 +392,7 @@ impl Directory {
             Privacy::Customer { provider, .. } => format!(" ENCRYPTION KEY {}", crate::privacy::quote(provider)),
         };
         tenants.insert(name.clone(), Tenant { owner: owner.clone(), limits, features, privacy });
-        if let Err(e) = self.save(&tenants) {
-            tenants.remove(&name);
-            return Err(e);
-        }
+        self.save_new(&mut tenants, &name)?;
         self.note_overrides(&tenants);
         Ok(vec![
             // CREATEROLE: the owner manages the roles of its own database
@@ -316,10 +433,9 @@ impl Directory {
         }
         Self::fits(&tenants, &name, &limits, true)?;
         tenants.insert(name.clone(), Tenant { owner, limits, features, privacy: Privacy::Managed });
-        if let Err(e) = self.save(&tenants) {
-            tenants.remove(&name);
-            return Err(e);
-        }
+        // Its time is that of its adoption: what this shard's backup holds
+        // from before it is not known to be this database's.
+        self.save_new(&mut tenants, &name)?;
         self.note_overrides(&tenants);
         Ok(vec![format!("SELECT 'tenant {name} adopted' AS result")])
     }
@@ -486,7 +602,9 @@ impl Directory {
             return Err(e);
         }
         self.note_overrides(&tenants);
-        self.dropping.lock().unwrap().insert(name.clone(), record);
+        let made = self.created().at.get(&name).copied();
+        self.forget_created(&name);
+        self.dropping.lock().unwrap().insert(name.clone(), (record, made));
         // IF EXISTS: a record whose database is gone already (one left by
         // a failure before the directory took such records back) is
         // dropped too, never put back by a DROP DATABASE that found nothing.
@@ -497,7 +615,9 @@ impl Directory {
     /// a new tenant `dst` holding `src` as it was at that point (now, when
     /// none is named), a branch without a merge base on this shard. It
     /// takes `src`'s owner, limits and features; its roles and passwords are
-    /// those `src` had then. A past point comes out of this shard's backup.
+    /// those `src` had then. A past point comes out of this shard's backup,
+    /// and is refused when it is from before `src` was made: the backup may
+    /// hold an earlier database of that name, another customer's.
     fn restore(&self, t: &str, words: &[&str], up: &[&str]) -> Result<Vec<String>, String> {
         let usage = "the statement is `RESTORE TENANT src AS dst [AT '<RFC 3339 time>' | AT LSN n | AT SNAPSHOT '<id>']`";
         if up.get(3) != Some(&"AS") {
@@ -505,9 +625,15 @@ impl Directory {
         }
         let src = ident(words.get(2).ok_or(usage)?)?;
         let dst = ident(words.get(4).ok_or(usage)?)?;
+        // The second the point is in, when it says one.
+        let mut begins: Option<i64> = None;
         let point = match up.get(5..).unwrap_or(&[]) {
             [] => String::new(),
-            ["AT", "LSN", n] if n.bytes().all(|b| b.is_ascii_digit()) => format!(" AS OF LSN {n}"),
+            ["AT", "LSN", n] if n.bytes().all(|b| b.is_ascii_digit()) => {
+                // The log's positions carry no time to check here.
+                begins = None;
+                format!(" AS OF LSN {n}")
+            }
             // A time is the bare literal: `TIME '…'` is SQL's typed literal,
             // which the engine turns into a cast before this sees it.
             ["AT", first, ..] if first.starts_with('\'') || matches!(*first, "TIME" | "TIMESTAMP" | "SNAPSHOT") => {
@@ -517,6 +643,8 @@ impl Directory {
                     return Err(usage.to_string());
                 }
                 let kind = if *first == "SNAPSHOT" { "SNAPSHOT" } else { "TIMESTAMP" };
+                let value = t[at + 1..end - 1].trim();
+                begins = if kind == "SNAPSHOT" { snapshot_time(value) } else { restore_time(value) };
                 format!(" AS OF {kind} {}", &t[at..end])
             }
             _ => return Err(usage.to_string()),
@@ -525,6 +653,11 @@ impl Directory {
             return Err(crate::admission::refusal(&dst));
         }
         let mut tenants = self.tenants.write().unwrap();
+        // Before the other refusals: a caller that cleans up after one of
+        // those by dropping `dst` must not drop a tenant that was there.
+        if tenants.contains_key(&dst) {
+            return Err(format!("tenant \"{dst}\" already exists"));
+        }
         let Some(from) = tenants.get(&src).cloned() else {
             return Err(format!("tenant \"{src}\" does not exist"));
         };
@@ -545,16 +678,23 @@ impl Directory {
                  only a copy of now (RESTORE TENANT {src} AS {dst}) can be made"
             ));
         }
-        if tenants.contains_key(&dst) {
-            return Err(format!("tenant \"{dst}\" already exists"));
+        // One answer whether or not an earlier database had the name. A
+        // point is the start of its second, so one in the second the tenant
+        // was made in is from before it; one that names no time is refused.
+        let made = self.created().at.get(&src).copied();
+        if let Some(made) = made
+            && !point.is_empty()
+            && begins.is_none_or(|b| b < made)
+        {
+            return Err(format!(
+                "tenant \"{src}\" was made at {} UTC: it can be restored to a time, or a snapshot, from after that",
+                rasterizeddb_core::pg_params::format_timestamp_us(made)
+            ));
         }
         // A copy reserves what the original does.
         Self::fits(&tenants, &dst, &from.limits, true)?;
         tenants.insert(dst.clone(), from);
-        if let Err(e) = self.save(&tenants) {
-            tenants.remove(&dst);
-            return Err(e);
-        }
+        self.save_new(&mut tenants, &dst)?;
         self.note_overrides(&tenants);
         Ok(vec![format!("CREATE BRANCH \"{dst}\" FROM \"{src}\"{point} WITHOUT BASE")])
     }
@@ -582,11 +722,14 @@ impl Directory {
                 let if_exists = upw.get(2) == Some(&"IF") && upw.get(3) == Some(&"EXISTS");
                 let Some(name) = name_at(if if_exists { 4 } else { 2 }) else { return Vec::new() };
                 let record = self.dropping.lock().unwrap().remove(&name);
-                if let (Some(record), Some(0)) = (record, failed_at) {
+                if let (Some((record, made)), Some(0)) = (record, failed_at) {
                     let mut tenants = self.tenants.write().unwrap();
                     // A CREATE TENANT of the name in between made its own.
                     if !tenants.contains_key(&name) {
                         tenants.insert(name.clone(), record);
+                        if let Err(e) = self.created().set(&name, made) {
+                            log::error!("DROP TENANT {name} failed and when it was made could not be put back: {e}");
+                        }
                         if let Err(e) = self.save(&tenants) {
                             log::error!("DROP TENANT {name} failed and its record could not be put back: {e}");
                         }
@@ -620,6 +763,7 @@ impl Directory {
         if tenants.remove(name).is_none() {
             return Ok(false);
         }
+        self.forget_created(name);
         self.save(&tenants)?;
         self.note_overrides(&tenants);
         Ok(true)
@@ -653,17 +797,23 @@ impl Directory {
         if tenants.is_empty() {
             return "SELECT CAST(NULL AS TEXT) AS tenant, CAST(NULL AS TEXT) AS owner, CAST(NULL AS BIGINT) AS connections, \
                     CAST(NULL AS BIGINT) AS max_bytes, CAST(NULL AS BIGINT) AS statement_timeout_ms, \
-                    CAST(NULL AS TEXT) AS features, CAST(NULL AS TEXT) AS mode, CAST(NULL AS TEXT) AS key_provider WHERE 1 = 0"
+                    CAST(NULL AS TEXT) AS features, CAST(NULL AS TEXT) AS mode, CAST(NULL AS TEXT) AS key_provider, \
+                    CAST(NULL AS TEXT) AS created_at WHERE 1 = 0"
                 .to_string();
         }
         let n = |v: Option<u64>| v.map_or("CAST(NULL AS BIGINT)".to_string(), |v| v.to_string());
         let defaults = self.defaults.load(Ordering::Relaxed);
+        let created = self.created();
+        let made = |name: &str| match created.at.get(name) {
+            Some(us) => format!("'{}'", rasterizeddb_core::pg_params::format_timestamp_us(*us)),
+            None => "CAST(NULL AS TEXT)".to_string(),
+        };
         tenants
             .iter()
             .map(|(name, t)| {
                 format!(
                     "SELECT '{}' AS tenant, '{}' AS owner, {} AS connections, {} AS max_bytes, {} AS statement_timeout_ms, '{}' AS features, \
-                     '{}' AS mode, '{}' AS key_provider",
+                     '{}' AS mode, '{}' AS key_provider, {} AS created_at",
                     name.replace('\'', "''"),
                     t.owner.replace('\'', "''"),
                     n(t.limits.max_connections.map(u64::from)),
@@ -671,7 +821,8 @@ impl Directory {
                     n(t.limits.statement_timeout_ms),
                     crate::gate::names(t.features.apply(defaults)),
                     t.privacy.name(),
-                    t.privacy.shown_provider().replace('\'', "''")
+                    t.privacy.shown_provider().replace('\'', "''"),
+                    made(name)
                 )
             })
             .collect::<Vec<_>>()
@@ -971,6 +1122,7 @@ mod tests {
         d.rewrite(sql).unwrap().unwrap();
         assert!(d.finished(sql, Some(2)).is_empty());
         assert_eq!(tenants(&d), vec!["c"]);
+        made_at(&d, "c", "2026-11-01T00:00:00Z");
         // A refused restore leaves no copy behind; a made one stays.
         let sql = "RESTORE TENANT c AS c_r AT '2026-11-28T10:00:00Z'";
         d.rewrite(sql).unwrap().unwrap();
@@ -998,10 +1150,71 @@ mod tests {
         assert_eq!(tenants(&again), vec!["c_r"], "what was taken back is saved");
     }
 
+    /// Records `name` as made at `time`.
+    fn made_at(d: &Directory, name: &str, time: &str) {
+        d.created().set(name, Some(parse_timestamp_us(time).unwrap())).unwrap();
+    }
+
+    #[test]
+    fn a_restore_gives_nothing_from_before_the_tenant_was_made() {
+        let (t, d) = dir();
+        d.rewrite("CREATE TENANT acme OWNER first PASSWORD 'p'").unwrap().unwrap();
+        made_at(&d, "acme", "2026-11-01T00:00:00Z");
+        assert!(d.rewrite("RESTORE TENANT acme AS r0 AT '2026-11-10T00:00:00Z'").unwrap().is_ok());
+        d.rewrite("DROP TENANT acme").unwrap().unwrap();
+        d.finished("DROP TENANT acme", None);
+        // Another customer takes the name.
+        d.rewrite("CREATE TENANT acme OWNER second PASSWORD 'p'").unwrap().unwrap();
+        assert!(d.rewrite("RESTORE TENANT acme AS r1 AT '2026-11-10T00:00:00Z'").unwrap().is_err(), "the first one's data");
+        made_at(&d, "acme", "2026-11-20T12:00:00.5Z");
+        let again = Directory::open(Some(t.path().join("tenants"))).unwrap();
+        for d in [&d, &again] {
+            for (i, before) in [
+                "'2026-11-20T11:59:59Z'",
+                "'2026-11-20T12:00:00.9Z'", // resolved to 12:00:00
+                "'99999999999999999'",
+                "'2026-11-20T12:30:00+01:00'",
+                "SNAPSHOT 'snap-20261119T000000Z-1a2b3c4d'",
+                "SNAPSHOT 'snap-1'",
+                "LSN 42",
+                "'yesterday'",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let e = d.rewrite(&format!("RESTORE TENANT acme AS b{i} AT {before}")).unwrap().unwrap_err();
+                assert!(e.contains("2026-11-20 12:00:00"), "{before}: {e}");
+                assert!(d.limits(&format!("b{i}")).is_none(), "a refused restore leaves no record");
+            }
+        }
+        assert!(again.rewrite("RESTORE TENANT acme AS a1 AT '2026-11-20T12:00:01Z'").unwrap().is_ok());
+        assert!(again.rewrite("RESTORE TENANT acme AS a2 AT SNAPSHOT 'snap-20261121T000000Z-1a2b3c4d'").unwrap().is_ok());
+        assert!(again.rewrite("RESTORE TENANT acme AS a3").unwrap().is_ok(), "now is always its own");
+        let shown = again.rewrite("SHOW TENANTS").unwrap().unwrap()[0].clone();
+        assert!(shown.contains("'2026-11-20 12:00:00.5' AS created_at"), "{shown}");
+        // The directory itself reads as before the times were kept.
+        let text = std::fs::read_to_string(t.path().join("tenants")).unwrap();
+        assert!(text.lines().all(|l| l.split_whitespace().count() == 6), "{text}");
+    }
+
+    #[test]
+    fn a_failed_drop_keeps_when_the_tenant_was_made() {
+        let (_t, d) = dir();
+        d.rewrite("CREATE TENANT acme OWNER o PASSWORD 'p'").unwrap().unwrap();
+        made_at(&d, "acme", "2026-11-20T12:00:00Z");
+        d.rewrite("DROP TENANT acme").unwrap().unwrap();
+        assert!(d.created().at.is_empty());
+        d.finished("DROP TENANT acme", Some(0));
+        assert!(d.rewrite("RESTORE TENANT acme AS b AT '2026-11-10T00:00:00Z'").unwrap().is_err());
+        assert!(d.rewrite("RESTORE TENANT acme AS b AT '2026-11-21T00:00:00Z'").unwrap().is_ok());
+    }
+
     #[test]
     fn gate_restore_tenant_copies_the_record_and_branches() {
         let (t, d) = dir();
         d.rewrite("CREATE TENANT acme OWNER acme_admin PASSWORD 'p' LIMITS (connections = 5) FEATURES (kv = off)").unwrap().unwrap();
+        // As a tenant made by an earlier build: any point may be asked for.
+        d.created().set("acme", None).unwrap();
         let out = d.rewrite("RESTORE TENANT acme AS acme_r AT '2026-11-28T10:00:00Z'").unwrap().unwrap();
         assert_eq!(out, vec!["CREATE BRANCH \"acme_r\" FROM \"acme\" AS OF TIMESTAMP '2026-11-28T10:00:00Z' WITHOUT BASE".to_string()]);
         assert_eq!(d.limits("acme_r").unwrap().max_connections, Some(5));

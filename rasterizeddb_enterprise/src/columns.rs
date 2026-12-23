@@ -152,13 +152,27 @@ fn cols(store: &str) -> Result<Vec<Col>, String> {
     let mut map = all.lock();
     let s = map.entry(store.to_string()).or_default();
     if !s.loaded {
-        s.cols = read_sidecar(store)?;
+        s.cols = read_sidecar(store).map_err(|e| crate::server_names::without_paths(store, e))?;
         s.loaded = true;
         if !s.cols.is_empty() {
             ANY.store(true, Ordering::Release);
         }
     }
     Ok(s.cols.clone())
+}
+
+/// Whether `sql` names a table with an encrypted column: one of `store`'s
+/// when the caller said whose statement it is, else of any store read in
+/// this process. Another database's columns decided how a statement of this
+/// one was kept, and its owner could read that back (`pg_stat_activity`).
+/// Unknown for a store that cannot be read, so its statements are cut.
+fn named_in(store: Option<&str>, sql: &str) -> bool {
+    let low = sql.to_ascii_lowercase();
+    let any = |cols: &[Col]| cols.iter().any(|c| low.contains(&c.table.to_ascii_lowercase()));
+    match store {
+        Some(store) => cols(store).map_or(true, |c| any(&c)),
+        None => STORES.get().is_some_and(|all| all.lock().values().any(|s| any(&s.cols))),
+    }
 }
 
 /// Serialises every change to a registry: each reads it, edits and writes
@@ -1071,11 +1085,10 @@ impl ColumnCrypto for Cipher {
         if !ANY.load(Ordering::Acquire) {
             return false;
         }
-        let low = sql.to_ascii_lowercase();
-        let Some(all) = STORES.get() else { return false };
-        all.lock()
-            .values()
-            .any(|s| s.cols.iter().any(|c| low.contains(&c.table.to_ascii_lowercase())))
+        let store = rasterizeddb_core::core::redact::current_database()
+            .and_then(|name| rasterizeddb_core::core::database::catalog::served()?.get(&name))
+            .map(|database| database.ledger_store());
+        named_in(store.as_deref(), sql)
     }
 
     fn rename_table(&self, store: &str, from: &str, to: &str) {
@@ -1150,6 +1163,16 @@ mod tests {
 
     fn check(sql: &str) -> Result<(), String> {
         analyze(&[col("patients", "ssn")], sql, Mode::Raw, None).map(drop)
+    }
+
+    #[test]
+    fn a_statement_is_judged_by_its_own_databases_columns() {
+        set_cols("memory:named-a", vec![col("salaries_of_a", "pay")]).unwrap();
+        set_cols("memory:named-b", vec![col("salaries_of_b", "pay")]).unwrap();
+        let sql = "SELECT 'x' FROM Salaries_of_A";
+        assert!(named_in(Some("memory:named-a"), sql));
+        assert!(!named_in(Some("memory:named-b"), sql), "another database's column");
+        assert!(named_in(None, sql), "nobody said whose it is: cut");
     }
 
     #[test]

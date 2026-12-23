@@ -14,7 +14,8 @@
 //!   past comments, string literals, dollar quotes and punctuation, and
 //!   through `EXPLAIN [options]` and `PREPARE name [(types)] AS`, so neither
 //!   wraps a refused statement past the list. A quoted identifier is never
-//!   a keyword.
+//!   a keyword. The words after `KV` are the exception: its reader takes a
+//!   command in quotes or in hex, so there they are read as it reads them.
 //! - **`feature NAME on|off`** is this shard's default for a feature
 //!   ([`FEATURES`]); a tenant's own setting (`CREATE TENANT … FEATURES
 //!   (…)`, `ALTER TENANT … SET FEATURES (…)`) overrides it for that
@@ -166,6 +167,8 @@ impl DenyRule {
 
     pub fn matches(&self, stmt: &str) -> bool {
         glob(&self.words, statement_words(stmt))
+            || self.words.first().is_some_and(|w| w == "KV" || w == "*")
+                && kv_words(stmt).is_some_and(|w| glob(&self.words, w.iter().map(String::as_str)))
     }
 
     pub fn text(&self) -> String {
@@ -196,6 +199,89 @@ fn glob<'a>(pattern: &[String], mut words: impl Iterator<Item = &'a str> + Clone
         Some(w) if w.eq_ignore_ascii_case(first) => glob(rest, words),
         _ => false,
     }
+}
+
+/// The words of a `KV …` statement as the key/value store reads them
+/// (`kv_cache::sql::tokenize`): `'CONFIG'` and `x'434f4e464947'` are the
+/// command CONFIG, and `BINARY` before a command is not one. `None` for any
+/// other statement. Text the store would refuse reads as whatever words it
+/// gives.
+fn kv_words(stmt: &str) -> Option<Vec<String>> {
+    let mut after = statement_words(stmt);
+    if !after.next()?.eq_ignore_ascii_case("KV") {
+        return None;
+    }
+    let s = &after.s[after.i..];
+    let mut out = vec!["KV".to_string()];
+    let mut i = 0;
+    while i < s.len() {
+        if s[i].is_ascii_whitespace() || s[i] == b';' {
+            i += 1;
+            continue;
+        }
+        if let Some(end) = comment_end(s, i) {
+            i = end;
+            continue;
+        }
+        let hex = matches!(s[i], b'x' | b'X') && s.get(i + 1) == Some(&b'\'');
+        let mut word = Vec::new();
+        if hex || s[i] == b'\'' {
+            i += if hex { 2 } else { 1 };
+            while i < s.len() {
+                if s[i] != b'\'' {
+                    word.push(s[i]);
+                    i += 1;
+                } else if !hex && s.get(i + 1) == Some(&b'\'') {
+                    word.push(b'\'');
+                    i += 2;
+                } else {
+                    i += 1;
+                    break;
+                }
+            }
+            if hex {
+                let digit = |b: u8| (b as char).to_digit(16).unwrap_or(0) as u8;
+                word = word.chunks(2).map(|p| digit(p[0]) << 4 | p.get(1).map_or(0, |b| digit(*b))).collect();
+            }
+        } else {
+            while i < s.len() && !s[i].is_ascii_whitespace() && s[i] != b';' && comment_end(s, i).is_none() {
+                word.push(s[i]);
+                i += 1;
+            }
+        }
+        out.push(String::from_utf8_lossy(&word).into_owned());
+    }
+    if out.get(1).is_some_and(|w| w.eq_ignore_ascii_case("BINARY")) {
+        out.remove(1);
+    }
+    Some(out)
+}
+
+/// Where the comment starting at `i` ends, when one does: `-- …` to the end
+/// of its line, `/* … */` nested as PostgreSQL's are.
+fn comment_end(s: &[u8], mut i: usize) -> Option<usize> {
+    if s[i..].starts_with(b"--") {
+        return Some(s[i..].iter().position(|&b| b == b'\n').map_or(s.len(), |p| i + p));
+    }
+    if !s[i..].starts_with(b"/*") {
+        return None;
+    }
+    let mut depth = 0usize;
+    while i < s.len() {
+        if s[i..].starts_with(b"/*") {
+            depth += 1;
+            i += 2;
+        } else if s[i..].starts_with(b"*/") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Some(i)
 }
 
 /// The words of a statement, past what a wrapper adds (module docs).
@@ -476,6 +562,27 @@ mod tests {
         assert!(rule("KV *").matches("KV GET a"));
         assert!(DenyRule::parse(&["*"]).is_err());
         assert!(DenyRule::parse(&["DROP;"]).is_err());
+    }
+
+    #[test]
+    fn gate_deny_rules_read_a_kv_command_as_the_store_does() {
+        let config = rule("KV CONFIG");
+        for refused in [
+            "KV CONFIG SET maxmemory 1",
+            "KV 'CONFIG' SET maxmemory 1",
+            "KV x'434f4e464947' SET maxmemory 1",
+            "KV BINARY config SET maxmemory 1",
+            "kv 'binary' /* a */ 'Config' SET maxmemory 1",
+            "KV -- a\n 'CONFIG' GET maxmemory;",
+            "EXPLAIN KV 'CONFIG' GET maxmemory",
+        ] {
+            assert!(config.matches(refused), "{refused}");
+        }
+        assert!(rule("KV CONFIG SET").matches("KV 'CONFIG' 'SET' maxmemory 1"));
+        assert!(rule("KV FLUSHALL").matches("KV 'FLUSHALL';"));
+        for allowed in ["KV GET 'CONFIG'", "KV SET k 'KV CONFIG'", "SELECT 'KV', 'CONFIG'", "KV", "KV x'", "KV x'4'"] {
+            assert!(!config.matches(allowed), "{allowed}");
+        }
     }
 
     #[test]

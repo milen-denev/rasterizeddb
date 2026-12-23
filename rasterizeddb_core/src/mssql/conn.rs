@@ -34,6 +34,8 @@ use super::translate::{self, Env, Forward, Kind, ParamSlot, Stmt, TsqlError, Val
 use super::{MsAuth, MsTls, Shared};
 
 const SERVER_NAME: &str = "rasterizeddb";
+const TOO_MANY_CONNECTIONS: &str =
+    "Could not connect because the maximum number of user connections has already been reached.";
 const STATEMENT_SAVEPOINT: &str = "rdb_tds_statement";
 
 /// Whether a batch's errors end it as SQL Server's do (`BatchEnd`), and a
@@ -425,6 +427,7 @@ pub(crate) async fn serve_connection(
     peer: String,
     shared: StdArc<Shared>,
     over_limit: bool,
+    logging_in: crate::pgwire::proxied::LoggingIn,
 ) -> io::Result<()> {
     #[cfg(unix)]
     let watch = {
@@ -437,7 +440,7 @@ pub(crate) async fn serve_connection(
     #[cfg(not(unix))]
     let watch = None;
     let mut wire = Wire::new(TdsStream::Plain(tds::Shim::new(base, Vec::new())));
-    let deadline = shared.config.limits.handshake_timeout;
+    let deadline = crate::pgwire::proxied::login_time(shared.config.limits.handshake_timeout);
     let started = tokio::time::timeout(deadline, handshake(&mut wire, &shared, over_limit)).await;
     let (login_packet, login) = match started {
         Ok(Ok(Some(done))) => done,
@@ -445,12 +448,36 @@ pub(crate) async fn serve_connection(
         Ok(Err(e)) => return Err(e),
         Err(_) => return Ok(()),
     };
+    // Logged in: counted with the others that are, which may have filled the
+    // listener since this one was accepted. Without a policy the count at
+    // accept was of every connection, and `over_limit` was the whole answer.
+    drop(logging_in);
+    if crate::core::policy_hooks::installed()
+        && shared.active.load(Ordering::Acquire).saturating_sub(shared.logging_in.load(Ordering::Acquire))
+            > shared.config.limits.max_connections
+    {
+        let out = wire.reply();
+        tds::message(out, true, 17809, 1, 14, TOO_MANY_CONNECTIONS, SERVER_NAME, 1);
+        tds::done(out, tds::TOKEN_DONE, tds::DONE_ERROR, 0, 0);
+        return wire.send(tds::PT_REPLY).await;
+    }
     // The database a recovered session was in, else the login's.
     let asked = login_packet
         .recovery
         .as_ref()
         .and_then(|r| r.database.clone())
-        .filter(|d| shared.catalog.get(&resolve_database(&shared, d)).is_some())
+        .filter(|d| {
+            // One the login may not see is passed over as one that is gone.
+            let ctx = crate::core::policy_hooks::SessionContext {
+                role: &login.user,
+                database: &login.database,
+                protocol: "tds",
+                superuser: login.superuser,
+            };
+            let name = resolve_database(&shared, d);
+            shared.catalog.get(&name).is_some()
+                && crate::core::policy_hooks::tenancy().may_see_database(&ctx, &name)
+        })
         .unwrap_or_else(|| login_packet.database.clone());
     let database = resolve_database(&shared, &asked).to_string();
     let shown = if asked.is_empty() { database.clone() } else { asked.clone() };
@@ -657,7 +684,7 @@ async fn handshake(
         refuse(
             wire,
             17809,
-            "Could not connect because the maximum number of user connections has already been reached.",
+            TOO_MANY_CONNECTIONS,
         );
         wire.send(tds::PT_REPLY).await?;
         return Ok(None);
@@ -681,7 +708,18 @@ async fn handshake(
         return Ok(None);
     }
     let database_name = resolve_database(shared, &login.database).to_string();
-    let Some(database) = shared.catalog.get(&database_name) else {
+    // Under a tenancy policy an unknown database is refused as a wrong
+    // password is, after the same work: before login nobody is told which
+    // customers this server has. The role is then looked up in the default
+    // database and whatever that finds is not taken. (A front-end node
+    // checks no password itself, so it has no such answer to give.)
+    let quiet = crate::core::policy_hooks::installed() && crate::pgwire::proxied::upstream().is_none();
+    let found = shared.catalog.get(&database_name);
+    let exists = found.is_some();
+    let looked_in = found.or_else(|| {
+        if quiet { shared.catalog.get(shared.catalog.default_name()) } else { None }
+    });
+    let Some(database) = looked_in else {
         refuse(
             wire,
             4060,
@@ -705,7 +743,7 @@ async fn handshake(
     let principal = match method {
         // As the named role, with its attributes (`auth::trust_login`).
         MsAuth::Trust => match crate::auth::trust_login(&database, &login.user, Some(&shared.config.bootstrap_user)).await {
-            Ok(superuser) => ProxiedLogin {
+            Ok(superuser) if exists => ProxiedLogin {
                 user: login.user.clone(),
                 superuser,
                 authenticated: false,
@@ -714,7 +752,7 @@ async fn handshake(
                 bootstrap_user: Some(shared.config.bootstrap_user.clone()),
                 upstream_password: None,
             },
-            Err(_) => {
+            _ => {
                 refuse(wire, 18456, &format!("Login failed for user '{}'.", login.user));
                 wire.send(tds::PT_REPLY).await?;
                 return Ok(None);
@@ -732,13 +770,14 @@ async fn handshake(
             upstream_password: Some(crate::pgwire::proxied::Secret(login.password.clone())),
         },
         MsAuth::Password => {
-            let role = crate::auth::lookup_role(&database, &login.user).await;
-            let verifier = role
-                .as_ref()
-                .and_then(|r| r.verifier.clone())
-                .unwrap_or(crate::auth::Verifier::Plain(String::new()));
+            let role = crate::auth::lookup_role(&database, &login.user).await.filter(|_| exists);
+            let verifier = role.as_ref().and_then(|r| r.verifier.clone());
             let may = role.as_ref().is_some_and(|r| r.can_login);
-            if !may || !crate::auth::verify_password(&verifier, &login.user, &login.password) {
+            // The password first, whatever the role is: a refusal that
+            // skipped it came back sooner. A role with no password is not
+            // one with an empty password: nothing logs in as it.
+            let proven = crate::pgwire::proxied::password_matches(verifier.as_ref(), &login.user, &login.password);
+            if !proven || !may {
                 refuse(
                     wire,
                     18456,
@@ -748,7 +787,7 @@ async fn handshake(
                 return Ok(None);
             }
             // RD3: an md5 verifier's login is warned about.
-            crate::auth::warn_if_md5_login(Some(&verifier), &login.user, &database_name, "tds");
+            crate::auth::warn_if_md5_login(verifier.as_ref(), &login.user, &database_name, "tds");
             ProxiedLogin {
                 user: login.user.clone(),
                 superuser: role.as_ref().map(|r| r.is_superuser).unwrap_or(false),
@@ -827,7 +866,9 @@ impl Env for Scope<'_> {
     fn databases(&self) -> Vec<String> {
         let ctx = crate::core::policy_hooks::SessionContext {
             role: &self.s.login.user,
-            database: self.database_name(),
+            // The catalogue's name for it, not the one it was declared with
+            // (`database_name`), which the policy does not know.
+            database: &self.s.bridge.as_ref().unwrap().database_name,
             protocol: "tds",
             superuser: self.s.login.superuser,
         };
@@ -1268,6 +1309,10 @@ impl Session {
                     self.login.user
                 ),
             )),
+            // Its database's or its role's connection limit.
+            Err(OpenRefused::Io(e)) if e.kind() == io::ErrorKind::ResourceBusy => {
+                Err(TsqlError::new(17809, format!("{TOO_MANY_CONNECTIONS} ({e})")))
+            }
             Err(OpenRefused::Io(e)) => Err(TsqlError::new(50000, e.to_string())),
         }
     }
@@ -3123,11 +3168,23 @@ impl Session {
                 "USE inside a transaction is not supported: COMMIT or ROLLBACK first.",
             ));
         }
-        if self.shared.catalog.get(db).is_none() {
+        // One the policy hides is answered as one that is not there, under the
+        // name the client gave: `master` is the operator's database, and
+        // another spelling of a customer's name would come back as it is.
+        let visible = {
+            let ctx = crate::core::policy_hooks::SessionContext {
+                role: &self.login.user,
+                database: &self.login.database,
+                protocol: "tds",
+                superuser: self.login.superuser,
+            };
+            crate::core::policy_hooks::tenancy().may_see_database(&ctx, db)
+        };
+        if !visible || self.shared.catalog.get(db).is_none() {
             return Err(TsqlError::new(
                 911,
                 format!(
-                    "Database '{db}' does not exist. Make sure that the name is entered correctly."
+                    "Database '{shown}' does not exist. Make sure that the name is entered correctly."
                 ),
             ));
         }

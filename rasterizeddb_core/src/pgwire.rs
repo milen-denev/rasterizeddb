@@ -2807,7 +2807,67 @@ impl Principal {
 /// forgotten. The `SHOW` forms are deliberately absent: reading the state is
 /// not administering it. `SHOW BRANCH` and `SHOW STANDBY` are the exceptions,
 /// each for the reason given at its line.
+///
+/// Read as the parser reads it: without its comments, and without the `;`
+/// around it. A caller may ask before the text is cleaned (the native
+/// protocol's does), and a comment ahead of the first word hid it.
 pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
+    let trimmed = stmt.trim_matches(|c: char| c == ';' || c.is_whitespace());
+    // A data statement, which may be long, is none of these.
+    let first = trimmed.split_whitespace().next()?;
+    if ["SELECT", "INSERT", "UPDATE", "DELETE", "WITH"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return None;
+    }
+    if trimmed.contains("--") || trimmed.contains("/*") {
+        return privileged_words(crate::core::rql::lexer_s1::strip_sql_comments(trimmed).trim());
+    }
+    privileged_words(trimmed)
+}
+
+/// [`privileged_statement`] for a `KV …` statement: the commands that change
+/// the process's settings, write files, or empty every database at once.
+/// Reading the settings (`KV CONFIG GET`) is not administering them.
+///
+/// Decided on the words the KV reader makes of the text
+/// (`kv_cache::sql::tokenize`): it takes a command in quotes, as `x'…'`, and
+/// after `BINARY`, so the words as written say something else.
+#[cfg(feature = "kv_cache")]
+fn privileged_kv(stmt: &str) -> Option<&'static str> {
+    if !crate::core::kv_cache::sql::is_kv_statement(stmt) {
+        return None;
+    }
+    fn verb<'a>(mut words: impl Iterator<Item = &'a [u8]>) -> Option<&'static str> {
+        let mut command = words.next()?;
+        if command.eq_ignore_ascii_case(b"BINARY") {
+            command = words.next()?;
+        }
+        let is = |name: &str| command.eq_ignore_ascii_case(name.as_bytes());
+        if is("FLUSHALL") {
+            Some("KV FLUSHALL")
+        } else if is("SAVE") || is("BGSAVE") {
+            Some("KV SAVE")
+        } else if is("CONFIG") {
+            (!words.next().is_some_and(|w| w.eq_ignore_ascii_case(b"GET"))).then_some("KV CONFIG")
+        } else if command.iter().all(u8::is_ascii_alphabetic) {
+            None
+        } else {
+            // No command is spelt so. A later pass over the text may still
+            // make one of it, so it is held to the administrator's gate.
+            Some("KV CONFIG")
+        }
+    }
+    // The words as written, which are the reader's own unless one is quoted:
+    // an ordinary command's values are not copied to find that out.
+    let written = stmt.as_bytes()[2..].split(u8::is_ascii_whitespace).filter(|w| !w.is_empty());
+    let plain = verb(written)?;
+    match crate::core::kv_cache::sql::tokenize(stmt) {
+        Ok(args) => verb(args.iter().map(Vec::as_slice)),
+        Err(_) => Some(plain),
+    }
+}
+
+/// [`privileged_statement`] for a text with no comments and no `;` around it.
+fn privileged_words(stmt: &str) -> Option<&'static str> {
     // Only the leading words decide, so only they are upper-cased, each into
     // a buffer on the stack: the whole text was copied to the heap for this
     // on every statement of every protocol. A word too long for the buffer
@@ -2825,7 +2885,7 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
     }
     let trimmed = stmt.trim();
     let mut words = trimmed.split_whitespace();
-    let (mut b1, mut b2, mut b3) = ([0u8; 16], [0u8; 16], [0u8; 16]);
+    let (mut b1, mut b2) = ([0u8; 16], [0u8; 16]);
     let first = upper(Some(words.next()?), &mut b1);
     let second = upper(words.next(), &mut b2);
     match (first, second) {
@@ -2880,15 +2940,9 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         ("STORAGE", "PLACE") | ("STORAGE", "MOVE") | ("STORAGE", "SET") | ("STORAGE", "REBALANCE") => Some("STORAGE PLACE"),
         ("STORAGE", _) => Some("STORAGE"),
         ("REPLICATION", _) => Some("REPLICATION"),
-        // The key/value store's server-level commands: they change the
-        // process's settings, write files, or empty every database at once.
-        // Reading the settings (`KV CONFIG GET`) is not administering them.
-        ("KV", "FLUSHALL") => Some("KV FLUSHALL"),
-        ("KV", "SAVE") | ("KV", "BGSAVE") => Some("KV SAVE"),
-        ("KV", "CONFIG") => match upper(words.next(), &mut b3) {
-            "GET" => None,
-            _ => Some("KV CONFIG"),
-        },
+        // The key/value store's server-level commands.
+        #[cfg(feature = "kv_cache")]
+        ("KV", _) => privileged_kv(trimmed),
         // A shard's side of a move (sharding-plan.md B2): it changes which
         // rows this server answers for.
         ("SHARD", _) => Some("SHARD"),
@@ -16745,21 +16799,15 @@ where
         // PREPARED, dropped by ROLLBACK PREPARED. (PostgreSQL refuses a
         // NOTIFY in a prepared transaction; a gateway prepares every
         // transaction that reached two shards, so here it is kept.) Written
-        // down before the prepare, so a part still prepared across a
-        // restart keeps them.
-        if !notifies.is_empty()
-            && let Err(e) = prepared_notes::save(database, &gid, state.backend_pid, &notifies)
-        {
-            state.undo_block_settings(&t);
-            database.block_ddl_abort(t.id).await;
-            database.abort_transaction(t.id);
-            t.owner.release();
-            advisory::prepared::release(database, t.id);
-            send_error_response(stream, "58030", &format!("the transaction's notifications could not be kept for its outcome: {e}")).await?;
-            return Ok(Some(true));
-        }
-        if let Err(e) = database.prepare_transaction(t.id, &gid) {
-            prepared_notes::take(database, &gid);
+        // down before the transaction's id is, so a part still prepared
+        // across a restart keeps them, and only once the id is known to be
+        // free: a second PREPARE of an id in use replaced, and then dropped,
+        // the notifications of the transaction that holds it.
+        let keep = || {
+            prepared_notes::keep(database, &gid, state.backend_pid, &notifies)
+                .map_err(|e| format!("58030: the transaction's notifications could not be kept for its outcome: {e}"))
+        };
+        if let Err(e) = database.prepare_transaction(t.id, &gid, keep) {
             state.undo_block_settings(&t);
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
@@ -16779,10 +16827,11 @@ where
         fail_statement(state, stream, "25001", &format!("{verb} cannot run inside a transaction block")).await?;
         return Ok(Some(true));
     }
-    match database.finish_prepared(&gid, kind == 1) {
+    let mut held = None;
+    let finished = database.finish_prepared(&gid, kind == 1, || held = prepared_notes::take(database, &gid));
+    match finished {
         Ok(tx) => {
             advisory::prepared::release(database, tx);
-            let held = prepared_notes::take(database, &gid);
             if kind == 1
                 && let Some((pid, notes)) = held
             {
@@ -16814,8 +16863,12 @@ pub(crate) mod prepared_notes {
 
     type Notes = Vec<(String, String)>;
 
-    fn held() -> &'static std::sync::Mutex<HashMap<String, (i32, Notes)>> {
-        static HELD: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (i32, Notes)>>> = std::sync::OnceLock::new();
+    /// By database (its id) and global id: each database has global ids of
+    /// its own, and two of them may choose the same one.
+    type Held = HashMap<(u64, String), (i32, Notes)>;
+
+    fn held() -> &'static std::sync::Mutex<Held> {
+        static HELD: std::sync::OnceLock<std::sync::Mutex<Held>> = std::sync::OnceLock::new();
         HELD.get_or_init(Default::default)
     }
 
@@ -16828,9 +16881,25 @@ pub(crate) mod prepared_notes {
         dir(database).map(|d| d.join(name))
     }
 
+    /// Keeps `notes` for `gid`, whose transaction is being prepared. With
+    /// none, what a crash left under `gid` is removed instead: it would be
+    /// sent as this transaction's.
+    pub fn keep(database: &Database, gid: &str, pid: i32, notes: &[(String, String)]) -> std::io::Result<()> {
+        if !notes.is_empty() {
+            return save(database, gid, pid, notes);
+        }
+        held().lock().unwrap_or_else(|e| e.into_inner()).remove(&(database.id, gid.to_string()));
+        let Some(path) = file(database, gid) else { return Ok(()) };
+        match std::fs::remove_file(&path) {
+            Ok(()) => crate::core::sync_path::sync_dir(path.parent().expect("a file in a directory")).map(|_| ()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Keeps `notes` for `gid`: in memory, and synced to disk where the
     /// database has a directory.
-    pub fn save(database: &Database, gid: &str, pid: i32, notes: &[(String, String)]) -> std::io::Result<()> {
+    fn save(database: &Database, gid: &str, pid: i32, notes: &[(String, String)]) -> std::io::Result<()> {
         if let Some(path) = file(database, gid) {
             let dir = path.parent().expect("a file in a directory");
             std::fs::create_dir_all(dir)?;
@@ -16849,14 +16918,14 @@ pub(crate) mod prepared_notes {
             std::fs::rename(&tmp, &path)?;
             std::fs::File::open(dir)?.sync_all()?;
         }
-        held().lock().unwrap_or_else(|e| e.into_inner()).insert(gid.to_string(), (pid, notes.to_vec()));
+        held().lock().unwrap_or_else(|e| e.into_inner()).insert((database.id, gid.to_string()), (pid, notes.to_vec()));
         Ok(())
     }
 
     /// The notes kept for `gid` (from memory, or from disk after a
     /// restart), forgotten in both.
     pub fn take(database: &Database, gid: &str) -> Option<(i32, Notes)> {
-        let mem = held().lock().unwrap_or_else(|e| e.into_inner()).remove(gid);
+        let mem = held().lock().unwrap_or_else(|e| e.into_inner()).remove(&(database.id, gid.to_string()));
         let path = file(database, gid);
         let disk = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| decode(&b));
         if let Some(p) = path {
@@ -16892,11 +16961,67 @@ pub(crate) mod prepared_notes {
             let notes = vec![("jobs".to_string(), "it's done".to_string()), ("audit".to_string(), String::new())];
             save(&db, "rdb2pc:gw:1", 77, &notes).unwrap();
             // A restart: memory gone, the file left.
-            held().lock().unwrap().clear();
+            held().lock().unwrap().retain(|(id, _), _| *id != db.id);
             assert_eq!(take(&db, "rdb2pc:gw:1"), Some((77, notes)));
             // Taken once: the outcome sends them once.
             assert_eq!(take(&db, "rdb2pc:gw:1"), None);
             assert!(std::fs::read_dir(dir.path().join("prepared_notifies")).unwrap().next().is_none());
+            drop(db);
+            crate::core::wal::remove_for(&dir.path().to_string_lossy());
+        }
+
+        /// One global id in two databases is two transactions: neither takes
+        /// or replaces what the other keeps.
+        #[tokio::test]
+        async fn a_global_id_is_one_databases() {
+            let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = Database::new_named(&one.path().to_string_lossy(), false, "notes_a").await;
+            let b = Database::new_named(&two.path().to_string_lossy(), false, "notes_b").await;
+            let note = |text: &str| vec![("jobs".to_string(), text.to_string())];
+            save(&a, "order-1", 1, &note("a's")).unwrap();
+            assert_eq!(take(&b, "order-1"), None, "another database read it");
+            save(&b, "order-1", 2, &note("b's")).unwrap();
+            assert_eq!(take(&a, "order-1"), Some((1, note("a's"))), "another database replaced it");
+            assert_eq!(take(&b, "order-1"), Some((2, note("b's"))));
+            // A transaction with nothing to send clears what a crash left.
+            save(&a, "order-2", 1, &note("stale")).unwrap();
+            keep(&a, "order-2", 1, &[]).unwrap();
+            assert_eq!(take(&a, "order-2"), None);
+            drop((a, b));
+            crate::core::wal::remove_for(&one.path().to_string_lossy());
+            crate::core::wal::remove_for(&two.path().to_string_lossy());
+        }
+
+        /// A PREPARE refused because its global id is in use leaves the
+        /// notifications of the transaction prepared under it alone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_prepare_leaves_the_live_ones_notes() {
+            use crate::pgwire::owner_tests::{ok, send, session};
+            let dir = tempfile::tempdir().unwrap();
+            let _ = crate::MAX_PERMITS_THREADS.set(4);
+            let _ = crate::BATCH_SIZE.set(512);
+            let db = rclite::Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "notes_2pc").await);
+            let mut s = session(&db);
+            ok(&db, &mut s, "CREATE TABLE t (id INT PRIMARY KEY)").await;
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, "INSERT INTO t (id) VALUES (1)").await;
+            ok(&db, &mut s, "NOTIFY jobs, 'real'").await;
+            ok(&db, &mut s, "PREPARE TRANSACTION 'order-1'").await;
+            for notify in [true, false] {
+                let mut other = session(&db);
+                ok(&db, &mut other, "BEGIN").await;
+                ok(&db, &mut other, &format!("INSERT INTO t (id) VALUES ({})", 2 + i32::from(notify))).await;
+                if notify {
+                    ok(&db, &mut other, "NOTIFY jobs, 'forged'").await;
+                }
+                let e = send(&db, &mut other, "PREPARE TRANSACTION 'order-1'").await.expect_err("the id is in use");
+                assert!(e.contains("42710"), "{e}");
+            }
+            let kept = held().lock().unwrap().get(&(db.id, "order-1".to_string())).map(|(_, notes)| notes.clone());
+            assert_eq!(kept, Some(vec![("jobs".to_string(), "real".to_string())]));
+            ok(&db, &mut s, "COMMIT PREPARED 'order-1'").await;
+            assert_eq!(take(&db, "order-1"), None, "sent, and forgotten");
+            drop(s);
             drop(db);
             crate::core::wal::remove_for(&dir.path().to_string_lossy());
         }
@@ -22471,6 +22596,23 @@ mod authorization_tests {
             ("KV BGSAVE", "KV SAVE"),
             ("KV CONFIG SET maxmemory 1gb", "KV CONFIG"),
             ("KV CONFIG RESETSTAT", "KV CONFIG"),
+            // As the KV reader takes them: quoted, in hex, after BINARY.
+            ("KV 'CONFIG' SET maxmemory 1", "KV CONFIG"),
+            ("KV x'434f4e464947' SET maxmemory 1", "KV CONFIG"),
+            ("KV BINARY CONFIG SET maxmemory 1", "KV CONFIG"),
+            ("KV 'binary' 'config' SET maxmemory 1", "KV CONFIG"),
+            ("KV CONFIG 'SET' maxmemory 1", "KV CONFIG"),
+            ("KV E'CONFIG' SET maxmemory 1", "KV CONFIG"),
+            ("KV 'FLUSHALL'", "KV FLUSHALL"),
+            ("KV BINARY x'464c555348414c4c'", "KV FLUSHALL"),
+            ("KV FLUSHALL;", "KV FLUSHALL"),
+            ("KV 'save';", "KV SAVE"),
+            // As the parser takes them: comments are blanks, `;` ends one.
+            ("/* c */ KV CONFIG SET maxmemory 1", "KV CONFIG"),
+            ("KV/**/CONFIG SET maxmemory 1", "KV CONFIG"),
+            ("-- c\nSET CONFIG filter.max_f = 14", "SET CONFIG"),
+            ("/* c */ BACKUP DATABASE", "BACKUP"),
+            ("BACKUP;", "BACKUP"),
         ] {
             assert_eq!(privileged_statement(sql), Some(verb), "{sql:?}");
         }
@@ -22485,7 +22627,11 @@ mod authorization_tests {
             "SHOW CONFIG",
             "SHOW FILTER",
             "KV CONFIG GET maxmemory",
+            "KV BINARY 'CONFIG' 'get' maxmemory",
             "KV GET session:1",
+            "KV 'GET' 'CONFIG'",
+            "KV SET CONFIG 'SET -- /* it''s */'",
+            "SELECT 1 /* KV FLUSHALL */",
             "KV FLUSHDB",
             "SET search_path TO public",
             "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",

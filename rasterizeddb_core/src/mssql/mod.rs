@@ -123,6 +123,8 @@ pub(crate) struct Shared {
     pub(crate) catalog: Arc<DatabaseCatalog>,
     pub(crate) acceptor: Option<tokio_rustls::TlsAcceptor>,
     pub(crate) active: AtomicUsize,
+    /// Those of `active` that have not logged in yet.
+    pub(crate) logging_in: StdArc<AtomicUsize>,
     pub(crate) stopping: tokio::sync::watch::Sender<bool>,
     /// Databases' names as CREATE DATABASE declared them, by the engine's
     /// (folded) name: read once from the default database's
@@ -240,6 +242,7 @@ pub async fn serve(listener: MsListener, catalog: Arc<DatabaseCatalog>) -> io::R
         catalog,
         acceptor,
         active: AtomicUsize::new(0),
+        logging_in: Default::default(),
         stopping,
         database_names: parking_lot::Mutex::new(None),
     });
@@ -311,12 +314,18 @@ async fn accept_loop(listener: MsListener, shared: StdArc<Shared>) {
             Ok((base, peer)) => {
                 backoff = Duration::from_millis(50);
                 let shared = shared.clone();
-                let over = shared.active.fetch_add(1, Ordering::AcqRel)
-                    >= shared.config.limits.max_connections;
+                let before = shared.active.fetch_add(1, Ordering::AcqRel);
+                let (logging_in, waiting) = crate::pgwire::proxied::LoggingIn::enter(&shared.logging_in);
+                let over = crate::pgwire::proxied::listener_is_full(
+                    before,
+                    waiting,
+                    shared.config.limits.max_connections,
+                    crate::core::policy_hooks::installed(),
+                );
                 tokio::spawn(async move {
                     let slot = Slot(shared.clone());
                     let result =
-                        conn::serve_connection(base, peer.clone(), shared.clone(), over).await;
+                        conn::serve_connection(base, peer.clone(), shared.clone(), over, logging_in).await;
                     drop(slot);
                     if let Err(e) = result {
                         log::debug!("SQL Server connection from {peer} ended: {e}");

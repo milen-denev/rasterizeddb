@@ -75,10 +75,12 @@ pub struct DbLimit {
     waited: AtomicU64,
     refused: AtomicU64,
     refused_logins: AtomicU64,
+    /// What its clients' messages take of this gateway's memory (pg.rs).
+    large: Arc<crate::pg::Share>,
 }
 
 impl DbLimit {
-    fn new(d: Defaults, o: Override) -> DbLimit {
+    fn new(d: Defaults, o: Override, large_share: usize) -> DbLimit {
         let l = DbLimit {
             max_sessions: AtomicUsize::new(0),
             sessions: AtomicUsize::new(0),
@@ -90,6 +92,7 @@ impl DbLimit {
             waited: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             refused_logins: AtomicU64::new(0),
+            large: Arc::new(crate::pg::Share::new(large_share)),
         };
         l.apply(d, o);
         l
@@ -163,6 +166,11 @@ impl DbLimit {
                 Err(Refused { wait })
             }
         }
+    }
+
+    /// The database's share of the memory for large messages.
+    pub fn large(&self) -> &Arc<crate::pg::Share> {
+        &self.large
     }
 
     pub fn sessions(&self) -> usize {
@@ -243,11 +251,22 @@ pub struct Limits {
     defaults: RwLock<Defaults>,
     by_db: RwLock<HashMap<String, Arc<DbLimit>>>,
     overrides: RwLock<HashMap<String, Override>>,
+    /// Each database's share of the memory for large messages
+    /// (`Config::database_large_share`).
+    large_share: AtomicUsize,
 }
 
 impl Limits {
     pub fn new(defaults: Defaults) -> Limits {
-        Limits { defaults: RwLock::new(defaults), by_db: RwLock::new(HashMap::new()), overrides: RwLock::new(HashMap::new()) }
+        Limits { defaults: RwLock::new(defaults), by_db: RwLock::new(HashMap::new()), overrides: RwLock::new(HashMap::new()), large_share: AtomicUsize::new(usize::MAX) }
+    }
+
+    /// Each database's share of the memory for large messages (at start).
+    pub fn set_large_share(&self, bytes: usize) {
+        self.large_share.store(bytes, Ordering::Relaxed);
+        for l in self.by_db.read().unwrap_or_else(|e| e.into_inner()).values() {
+            l.large.set_limit(bytes);
+        }
     }
 
     pub fn defaults(&self) -> Defaults {
@@ -272,7 +291,15 @@ impl Limits {
         let o = self.overrides.read().unwrap_or_else(|e| e.into_inner()).get(database).copied().unwrap_or_default();
         let mut g = self.by_db.write().unwrap_or_else(|e| e.into_inner());
         let d = self.defaults();
-        g.entry(database.to_string()).or_insert_with(|| Arc::new(DbLimit::new(d, o))).clone()
+        g.entry(database.to_string()).or_insert_with(|| Arc::new(DbLimit::new(d, o, self.large_share.load(Ordering::Relaxed)))).clone()
+    }
+
+    /// `database` was dropped: its own values and its counts go, and the
+    /// next database of the name starts with the defaults and none.
+    /// Sessions still ending keep the old counts.
+    pub fn forget(&self, database: &str) {
+        self.overrides.write().unwrap_or_else(|e| e.into_inner()).remove(database);
+        self.by_db.write().unwrap_or_else(|e| e.into_inner()).remove(database);
     }
 
     /// `database`'s own values (`None`: back to the defaults).
@@ -514,6 +541,20 @@ mod tests {
         assert!(l.statement().await.is_err());
         drop(held);
         assert_eq!(l.in_flight(), 0);
+    }
+
+    #[test]
+    fn a_dropped_databases_limits_and_counts_are_not_the_next_ones() {
+        let limits = Limits::new(d(1, 0, 0));
+        limits.set("shop", Some(Override { max_sessions: Some(5), ..Default::default() }));
+        let old = limits.of("shop").session().unwrap();
+        limits.forget("shop");
+        assert_eq!(limits.override_of("shop"), None);
+        assert_eq!((limits.report("shop").max_sessions, limits.report("shop").sessions), (1, 0));
+        let new = limits.of("shop").session().expect("the old session holds none of its slots");
+        drop(old);
+        assert_eq!(limits.of("shop").sessions(), 1, "nor gives one back");
+        drop(new);
     }
 
     #[test]

@@ -265,13 +265,10 @@ impl AuthCache {
 
     pub fn put(&self, database: &str, role: &str, k: AuthKeys) {
         if let Ok(mut g) = self.inner.lock() {
-            // A key of an older role epoch never replaces a newer one.
+            // The latest answer stands. A role epoch is a digest of the
+            // role's credentials (`rshard`'s `role_epoch`), so which of two
+            // is newer cannot be read from them.
             let key = (database.to_string(), role.to_string());
-            if let Some((old, _)) = g.get(&key)
-                && old.role_epoch > k.role_epoch
-            {
-                return;
-            }
             if g.len() > 100_000 {
                 g.clear();
             }
@@ -285,11 +282,178 @@ impl AuthCache {
         }
     }
 
+    /// Every key of `database`: it was dropped, or its name was given to
+    /// another, whose roles of the same names have passwords of their own.
+    pub fn forget_database(&self, database: &str) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.retain(|(d, _), _| d != database);
+        }
+    }
+
     /// Every cached key: a role statement changed some role's credentials
     /// or attributes, and the next login of each reads them afresh.
     pub fn clear(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.clear();
+        }
+    }
+}
+
+/// The databases dropped (or unrouted) while this gateway ran, and when,
+/// counted in changes: a session whose login began before its database's
+/// drop is of the database that is gone, and ends, whoever has the name now.
+/// Sessions watch the count as they watch the firewall's.
+pub struct Ended {
+    version: tokio::sync::watch::Sender<u64>,
+    at: RwLock<HashMap<String, u64>>,
+}
+
+impl Default for Ended {
+    fn default() -> Ended {
+        Ended { version: tokio::sync::watch::Sender::new(0), at: RwLock::default() }
+    }
+}
+
+impl Ended {
+    /// The count now: what a login keeps, taken before its keys are read.
+    pub fn now(&self) -> u64 {
+        *self.version.borrow()
+    }
+
+    /// Every login of `database` up to now is of a database that is gone.
+    pub fn end(&self, database: &str) {
+        let mut at = self.at.write().unwrap_or_else(|e| e.into_inner());
+        // Written before the count moves, both under the lock: a session
+        // that sees the new count finds its database here.
+        self.version.send_modify(|v| {
+            *v += 1;
+            at.insert(database.to_string(), *v);
+        });
+    }
+
+    /// Whether `database` was dropped after the login that kept `since`.
+    pub fn is_over(&self, database: &str, since: u64) -> bool {
+        // Nothing dropped since: the names are not looked at.
+        self.now() > since && self.at.read().unwrap_or_else(|e| e.into_inner()).get(database).is_some_and(|at| *at > since)
+    }
+
+    /// Moves at every drop.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.version.subscribe()
+    }
+
+    /// Until `database` is dropped after the login that kept `since`.
+    pub async fn until_over(&self, database: &str, since: u64) {
+        let mut rx = self.subscribe();
+        while !self.is_over(database, since) {
+            if rx.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+}
+
+/// What a session of a database that is gone is told.
+pub fn ended_message(database: &str) -> String {
+    format!("terminating connection: database \"{database}\" was removed or its credentials changed; reconnect")
+}
+
+/// How the native login's proof reaches its session, which rastcp opens
+/// with the principal alone: by the client's address, taken once.
+#[derive(Default)]
+pub struct Proven {
+    inner: Mutex<HashMap<std::net::SocketAddr, (Identity, Instant)>>,
+}
+
+/// Whose keys a login was proven against: the role's epoch then, and
+/// [`Ended::now`] before they were read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub role_epoch: u64,
+    pub since: u64,
+}
+
+impl Proven {
+    pub fn keep(&self, client: std::net::SocketAddr, who: Identity) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Left by a client that went between its proof and its session.
+        if g.len() > 1024 {
+            g.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(60));
+        }
+        g.insert(client, (who, Instant::now()));
+    }
+
+    pub fn take(&self, client: std::net::SocketAddr) -> Option<Identity> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).remove(&client).map(|(who, _)| who)
+    }
+}
+
+/// The connections that have not logged in yet, in all and by address.
+/// They are counted apart from the sessions, so a flood of connections that
+/// never log in keeps out other logins at most, and never a customer who
+/// is logged in.
+#[derive(Default)]
+pub struct Logins {
+    all: AtomicUsize,
+    by_address: Mutex<HashMap<std::net::IpAddr, usize>>,
+}
+
+/// A connection's place among them ([`Logins::enter`]), given back when
+/// dropped: at the end of the login, or of the connection.
+pub struct LoggingIn {
+    of: Arc<Shared>,
+    address: Option<std::net::IpAddr>,
+}
+
+impl Logins {
+    pub fn count(&self) -> usize {
+        self.all.load(Ordering::Acquire)
+    }
+
+    /// An address as it is counted: an IPv6 client owns a /64 of them.
+    fn counted(ip: std::net::IpAddr) -> std::net::IpAddr {
+        match ip {
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => v4.into(),
+                None => std::net::Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64)).into(),
+            },
+            v4 => v4,
+        }
+    }
+
+    /// A place, or `None` when all (`max_logins`) or the address's
+    /// (`max_logins_per_address`) are taken.
+    pub fn enter(shared: &Arc<Shared>, ip: Option<std::net::IpAddr>) -> Option<LoggingIn> {
+        let (max, each) = (shared.cfg.max_logins, shared.cfg.max_logins_per_address);
+        let logins = &shared.logins;
+        let address = ip.map(Self::counted);
+        if let Some(a) = address {
+            let mut g = logins.by_address.lock().unwrap_or_else(|e| e.into_inner());
+            let n = g.entry(a).or_default();
+            if each > 0 && *n >= each {
+                return None;
+            }
+            *n += 1;
+        }
+        // From here on the guard gives back whatever was taken.
+        let before = logins.all.fetch_add(1, Ordering::AcqRel);
+        let place = LoggingIn { of: shared.clone(), address };
+        (max == 0 || before < max).then_some(place)
+    }
+}
+
+impl Drop for LoggingIn {
+    fn drop(&mut self) {
+        let logins = &self.of.logins;
+        logins.all.fetch_sub(1, Ordering::AcqRel);
+        if let Some(a) = self.address {
+            let mut g = logins.by_address.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = g.get_mut(&a) {
+                *n -= 1;
+                if *n == 0 {
+                    g.remove(&a);
+                }
+            }
         }
     }
 }
@@ -471,8 +635,15 @@ pub struct Shared {
     /// ones the deadlock detector can follow, so it asks the shards
     /// nothing while there are none.
     pub tagged_txns: AtomicUsize,
-    /// Keys the fake SCRAM salts of unknown roles.
+    /// This process's own: what a proven password is remembered under.
     pub secret: [u8; 32],
+    /// Keys the stand-in SCRAM salts of unknown roles: the same on every
+    /// gateway of the cluster (`scram::salt_secret`).
+    pub salt_secret: [u8; 32],
+    /// The databases dropped since the start.
+    pub ended: Ended,
+    pub proven: Proven,
+    pub logins: Logins,
     #[cfg(feature = "tls")]
     pub tls: Option<ClientTls>,
 }
@@ -481,6 +652,24 @@ impl Shared {
     /// The home shard: configured, or the lowest id in the map.
     pub fn home(&self, map: &ShardMap) -> u32 {
         self.cfg.home_shard.unwrap_or_else(|| map.shards().first().map_or(0, |s| s.id))
+    }
+
+    /// `database` was dropped, or lost its route: every session of it here
+    /// ends, its pooled shard sessions are not handed out again, and its
+    /// roles' keys are read afresh. The name may be another customer's next.
+    pub fn end_database(&self, database: &str) {
+        // The keys first, and again after: a login that read them in
+        // between began before the count moved, so it ends.
+        self.auth.forget_database(database);
+        self.ended.end(database);
+        self.auth.forget_database(database);
+    }
+
+    /// Whether a login's keys are checked again when it opens a session on a
+    /// shard: on a gateway that serves many owners' databases (its logins
+    /// are routed), where a name can pass from one to another.
+    pub fn checks_identity(&self) -> bool {
+        self.cfg.user_routing != crate::config::UserRoutingMode::Off && self.cfg.auth == crate::config::AuthMode::Scram
     }
 
     pub fn note_schema_epoch(&self, e: u64) {
@@ -551,5 +740,62 @@ mod hold_tests {
         assert!(started.elapsed() >= Duration::from_millis(35) && h.until(Some(1)).is_none());
         h.hold(1, Duration::from_secs(100_000));
         assert!(h.status(1).0.unwrap() <= Holds::MAX);
+    }
+}
+
+#[cfg(test)]
+mod ended_tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn keys(role_epoch: u64) -> AuthKeys {
+        AuthKeys { role_epoch, found: true, can_login: true, iterations: 4096, salt: vec![1; 16], stored_key: [0; 32], server_key: [0; 32] }
+    }
+
+    #[test]
+    fn a_dropped_database_ends_the_logins_before_it_and_no_others() {
+        let s = crate::probe_shared(Config::default());
+        s.auth.put("shop", "ana", keys(9));
+        s.auth.put("other", "ana", keys(9));
+        let before = s.ended.now();
+        s.end_database("shop");
+        assert!(s.ended.is_over("shop", before) && !s.ended.is_over("other", before));
+        assert!(s.auth.get("shop", "ana").is_none(), "its keys are read afresh");
+        assert!(s.auth.get("other", "ana").is_some());
+        // The name's next owner logs in after the drop.
+        let after = s.ended.now();
+        assert!(!s.ended.is_over("shop", after));
+        s.end_database("other");
+        assert!(!s.ended.is_over("shop", after), "another database's drop");
+    }
+
+    #[test]
+    fn a_re_created_roles_keys_replace_the_cached_ones_whatever_their_epoch() {
+        let c = AuthCache::new(Duration::from_secs(60));
+        c.put("shop", "ana", keys(u64::MAX));
+        c.put("shop", "ana", keys(1));
+        assert_eq!(c.get("shop", "ana").unwrap().role_epoch, 1);
+    }
+
+    #[test]
+    fn logins_are_bounded_in_all_and_by_address() {
+        let mut cfg = Config::default();
+        (cfg.max_logins, cfg.max_logins_per_address) = (3, 2);
+        let s = Arc::new(crate::probe_shared(cfg));
+        let ip = |t: &str| Some(t.parse::<std::net::IpAddr>().unwrap());
+        let a = Logins::enter(&s, ip("192.0.2.1")).unwrap();
+        let b = Logins::enter(&s, ip("::ffff:192.0.2.1")).unwrap();
+        assert!(Logins::enter(&s, ip("192.0.2.1")).is_none(), "two of one address");
+        let c = Logins::enter(&s, ip("2001:db8::1")).unwrap();
+        assert!(Logins::enter(&s, ip("192.0.2.9")).is_none(), "three in all");
+        assert_eq!(s.logins.count(), 3, "a refused one is not counted");
+        drop((a, c));
+        let _d = Logins::enter(&s, ip("2001:db8::2")).unwrap();
+        let _e = Logins::enter(&s, ip("192.0.2.1")).unwrap();
+        drop(b);
+        assert_eq!(s.logins.count(), 2);
+        assert!(!s.logins.by_address.lock().unwrap().is_empty());
+        drop((_d, _e));
+        assert!(s.logins.by_address.lock().unwrap().is_empty(), "nothing is kept of an address that left");
     }
 }

@@ -350,10 +350,12 @@ pub(crate) fn parse_simple(request: &[u8]) -> Option<Result<(SimpleOptions, &[u8
 }
 
 /// Answers a request starting with [`MARK`]: a simple query (with or without
-/// a header), or a cancel. `user` is who the connection authenticated as;
-/// `session` is the connection's, which a simple query needs.
+/// a header), or a cancel. `user` is who the connection authenticated as, in
+/// the database whose id is `database`; `session` is the connection's, which a
+/// simple query needs.
 pub(crate) async fn answer_marked(
     session: Option<&NativeSession>,
+    database: u64,
     user: &str,
     request: &[u8],
 ) -> Vec<u8> {
@@ -375,7 +377,7 @@ pub(crate) async fn answer_marked(
                 b'I',
             );
         }
-        let stopped = crate::core::cancel::cancel_token(user, &token);
+        let stopped = crate::core::cancel::cancel_token(database, user, &token);
         log::debug!("native CANCEL for a query of {user}: {stopped}");
         return simple_complete(if stopped { "CANCEL 1" } else { "CANCEL 0" });
     }
@@ -1361,7 +1363,7 @@ impl NativeSession {
         // Held to the end of the query, so a CANCEL finds it for exactly that
         // long.
         let registration = match &options.cancel {
-            Some(token) => match crate::core::cancel::register_token(&self.user, token) {
+            Some(token) => match crate::core::cancel::register_token(self.database.id, &self.user, token) {
                 Some(registration) => Some(registration),
                 None => {
                     return simple_error(

@@ -73,6 +73,32 @@ pub fn statement(sql: &str) -> String {
     }
 }
 
+thread_local! {
+    /// The database whose statement is being cut ([`in_database`]).
+    static DATABASE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f`, which cuts or judges statement text, for a statement of the
+/// database `name`: only that database's encrypted columns decide then.
+/// Outside of it every database's do, which keeps a value out of the log but
+/// lets one database's text depend on another's tables.
+pub fn in_database<R>(name: &str, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<String>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            DATABASE.with(|d| *d.borrow_mut() = before);
+        }
+    }
+    let _back = Back(DATABASE.with(|d| d.borrow_mut().replace(name.to_string())));
+    f()
+}
+
+/// The database [`in_database`] said, if a caller did.
+pub fn current_database() -> Option<String> {
+    DATABASE.with(|d| d.borrow().clone())
+}
+
 static LOG_VALUES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether the server log keeps the values written into a statement's text
@@ -461,6 +487,16 @@ const fn is_ident_byte(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_database_of_a_statement_is_known_only_while_it_is_cut() {
+        assert_eq!(super::current_database(), None);
+        super::in_database("a", || {
+            assert_eq!(super::in_database("b", super::current_database).as_deref(), Some("b"));
+            assert_eq!(super::current_database().as_deref(), Some("a"));
+        });
+        assert_eq!(super::current_database(), None);
+    }
 
     #[test]
     fn the_log_keeps_no_values_when_told_not_to() {

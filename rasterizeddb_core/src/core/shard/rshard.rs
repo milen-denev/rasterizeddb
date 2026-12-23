@@ -828,6 +828,44 @@ pub(crate) fn decide(gid: &str, commit: bool) -> Result<(), String> {
     with_decisions(|log, _| log.decide(gid, commit))
 }
 
+/// A digest of a role's credentials and attributes: another after any change
+/// to them. It tells a role of a dropped database from the role of the same
+/// name in the database that has the name now, since each verifier is made
+/// with a random salt of its own; and it is the same after a restart, on a
+/// standby and in a restored copy. 0 without a SCRAM verifier.
+fn role_epoch(r: &crate::auth::Role) -> u64 {
+    let Some(crate::auth::Verifier::Scram { iterations, salt, stored_key, server_key }) = &r.verifier else {
+        return 0;
+    };
+    let mut feed = Vec::new();
+    feed.extend_from_slice(stored_key);
+    feed.extend_from_slice(server_key);
+    feed.extend_from_slice(salt);
+    feed.extend_from_slice(&iterations.to_le_bytes());
+    feed.push(r.can_login as u8);
+    feed.push(r.is_superuser as u8);
+    rasterizeddb_router::xxh64::xxh64(&feed, 0x5244_4252_4F4C_4501)
+}
+
+/// The startup parameter an `OpenSession` carries the login's `role_epoch`
+/// in, as 16 hex digits: the one of the keys the client's proof was checked
+/// against. A gateway that does not send it is served as before.
+const LOGIN_EPOCH: &str = "rdb.login_epoch";
+
+/// Takes every [`LOGIN_EPOCH`] out of `params`; whether each names the role
+/// as it is now. Not when one does not read as an epoch.
+fn login_stands(params: &mut Vec<(String, String)>, now: u64) -> bool {
+    let mut stands = true;
+    params.retain(|(name, value)| {
+        let named = name.eq_ignore_ascii_case(LOGIN_EPOCH);
+        if named {
+            stands &= value.len() == 16 && u64::from_str_radix(value, 16) == Ok(now);
+        }
+        !named
+    });
+    stands
+}
+
 /// What SCRAM needs, from `role` in `database`; never a password. An
 /// unknown role or a non-SCRAM verifier answers `found = false`.
 async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
@@ -855,15 +893,7 @@ async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
     else {
         return not_found();
     };
-    // Rises with any change to the credentials or attributes.
-    let mut feed = Vec::new();
-    feed.extend_from_slice(&stored);
-    feed.extend_from_slice(&server);
-    feed.extend_from_slice(&salt);
-    feed.extend_from_slice(&iterations.to_le_bytes());
-    feed.push(r.can_login as u8);
-    feed.push(r.is_superuser as u8);
-    let role_epoch = rasterizeddb_router::xxh64::xxh64(&feed, 0x5244_4252_4F4C_4501);
+    let role_epoch = role_epoch(&r);
     Response::AuthKeys(AuthKeys {
         role_epoch,
         found: true,
@@ -898,7 +928,7 @@ async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, mult
     Response::Done
 }
 
-async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, params: Vec<(String, String)>, whole: bool) -> Response {
+async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut params: Vec<(String, String)>, whole: bool) -> Response {
     use crate::pgwire::proxied::{BridgeOptions, OpenRefused, PgBridge, ProxiedLogin};
     let Some(guard) = conn.catalog.connect(database) else {
         return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
@@ -910,6 +940,11 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
     };
     if !r.can_login {
         return refuse(*b"28000", true, format!("role \"{role}\" is not permitted to log in"));
+    }
+    // The proof was made to the keys of a role by this name. A database
+    // dropped and made again since has another customer's.
+    if !login_stands(&mut params, role_epoch(&r)) {
+        return refuse(*b"28000", true, "this login is no longer valid; reconnect".to_string());
     }
     let ctx = crate::core::policy_hooks::SessionContext {
         role: &r.name,
@@ -924,6 +959,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
     if let Err(e) = super::raft_apply::serving() {
         return refuse(FENCED, true, e);
     }
+    let checked = guard.database().id;
     drop(guard);
     let options = BridgeOptions {
         login: ProxiedLogin {
@@ -951,6 +987,12 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
         Err(OpenRefused::Io(e)) => return refuse(*b"08006", true, e.to_string()),
         Err(OpenRefused::Denied(e)) => return refuse(*b"28000", true, e),
     };
+    // The bridge found the database by its name again, and holds it open from
+    // then on: the name is still that database's, so this compares the one it
+    // is in with the one the role was looked up in.
+    if conn.catalog.get(database).is_none_or(|now| now.id != checked) {
+        return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
+    }
     let backend_key = ((bridge.pid as u32 as u64) << 32) | bridge.key as u32 as u64;
     let previous = conn.sessions.lock().unwrap().insert(
         session,
@@ -2102,6 +2144,47 @@ mod commit_hold {
             wait().await;
             assert!(start.elapsed() < Duration::from_secs(1), "an expired hold ends the wait");
         }
+    }
+}
+
+#[cfg(test)]
+mod login_epoch_tests {
+    use super::*;
+
+    fn role(salt: u8, superuser: bool) -> crate::auth::Role {
+        crate::auth::Role {
+            name: "owner".to_string(),
+            verifier: Some(crate::auth::Verifier::Scram {
+                iterations: 4096,
+                salt: vec![salt; 16],
+                stored_key: vec![7; 32],
+                server_key: vec![8; 32],
+            }),
+            can_login: true,
+            is_superuser: superuser,
+        }
+    }
+
+    #[test]
+    fn a_login_stands_only_for_the_role_it_was_proven_to() {
+        let was = role_epoch(&role(1, false));
+        assert_eq!(was, role_epoch(&role(1, false)), "the same after a restart");
+        let open = |sent: &[(&str, String)], now: u64| {
+            let mut params: Vec<(String, String)> = sent.iter().map(|(n, v)| (n.to_string(), v.clone())).collect();
+            let stands = login_stands(&mut params, now);
+            assert!(params.iter().all(|(n, _)| !n.eq_ignore_ascii_case(LOGIN_EPOCH)), "it is no setting of the session");
+            (stands, params.len())
+        };
+        let sent = [("application_name", "a".to_string()), (LOGIN_EPOCH, format!("{was:016x}"))];
+        assert_eq!(open(&sent, was), (true, 1));
+        // The name's next database: the same role name, a verifier of its own.
+        assert_eq!(open(&sent, role_epoch(&role(2, false))), (false, 1));
+        assert_eq!(open(&sent, role_epoch(&role(1, true))), (false, 1));
+        // A gateway that sends none is served; one that sends no epoch, or
+        // two of which one is wrong, is not.
+        assert_eq!(open(&sent[..1], was), (true, 1));
+        assert!(!open(&[(LOGIN_EPOCH, "x".to_string())], was).0);
+        assert!(!open(&[(LOGIN_EPOCH, format!("{:016x}", was ^ 1)), sent[1].clone()], was).0);
     }
 }
 

@@ -236,6 +236,20 @@ fn query_value(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The longest bearer token read, in bytes.
+const TOKEN_MAX: u64 = 64 * 1024;
+
+/// The bearer token in `raw`: one line. Anything else (a key file, a list of
+/// passwords, an endless device named by mistake or on purpose) is not sent
+/// to the key service, and a line break would write headers of its own.
+fn bearer(raw: Zeroizing<String>) -> Result<Zeroizing<String>, KekError> {
+    let token = raw.trim();
+    if raw.len() as u64 > TOKEN_MAX || token.is_empty() || token.chars().any(char::is_control) {
+        return Err(KekError::Invalid("the key service's token is not one line of text".into()));
+    }
+    Ok(Zeroizing::new(token.to_string()))
+}
+
 impl HttpKek {
     fn parse(uri: &str) -> Result<Self, String> {
         let okms = uri.starts_with("okms+https://");
@@ -352,12 +366,17 @@ impl HttpKek {
     fn token(&self) -> Result<Option<Zeroizing<String>>, KekError> {
         match &self.token {
             None => Ok(None),
-            Some(TokenSource::Env(var)) => std::env::var(var)
-                .map(|t| Some(Zeroizing::new(t.trim().to_string())))
-                .map_err(|_| KekError::Invalid(format!("the token variable {var} is not set"))),
-            Some(TokenSource::File(path)) => std::fs::read_to_string(path)
-                .map(|t| Some(Zeroizing::new(t.trim().to_string())))
-                .map_err(|e| KekError::Invalid(format!("the token file {}: {e}", path.display()))),
+            Some(TokenSource::Env(var)) => {
+                let raw = std::env::var(var).map_err(|_| KekError::Invalid(format!("the token variable {var} is not set")))?;
+                bearer(Zeroizing::new(raw)).map(Some)
+            }
+            Some(TokenSource::File(path)) => {
+                let mut raw = Zeroizing::new(String::new());
+                std::fs::File::open(path)
+                    .and_then(|f| f.take(TOKEN_MAX + 1).read_to_string(&mut raw))
+                    .map_err(|e| KekError::Invalid(format!("the token file {}: {e}", path.display())))?;
+                bearer(raw).map(Some)
+            }
         }
     }
 
@@ -698,6 +717,21 @@ impl Kek for HttpKek {
         let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&plain);
         Ok(key)
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_line_is_a_bearer_token() {
+        let token = |s: &str| bearer(Zeroizing::new(s.to_string()));
+        assert_eq!(token(" tok-1\r\n").unwrap().as_str(), "tok-1");
+        for bad in ["", "root:x:0:0\nbin:x:1:1", "a\r\nX-Admin: 1", "a\0b"] {
+            assert!(matches!(token(bad), Err(KekError::Invalid(_))), "{bad:?}");
+        }
+        assert!(token(&"a".repeat(TOKEN_MAX as usize + 1)).is_err());
     }
 }
 

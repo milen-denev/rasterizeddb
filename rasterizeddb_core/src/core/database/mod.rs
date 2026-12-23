@@ -7749,7 +7749,7 @@ async fn process_native_request_for(
             Ok(parts) => parts,
             Err(e) => return error_response(&format!("{e} (SQLSTATE 22023)")),
         };
-        let Some(registration) = crate::core::cancel::register_token(&principal.user, token) else {
+        let Some(registration) = crate::core::cancel::register_token(context.database.id, &principal.user, token) else {
             return error_response(
                 "another statement of this user is still running under the same cancel token: \
                  choose a fresh token for each statement (SQLSTATE 08P01)",
@@ -7865,7 +7865,7 @@ async fn process_native_request_plain(
     // CANCEL of one. Ahead of the one-statement rule below, because a simple
     // query may hold several.
     if request_vec.first() == Some(&crate::pgwire::NATIVE_MARK) {
-        return Box::pin(crate::pgwire::native_answer_marked(session, &principal.user, &request_vec)).await;
+        return Box::pin(crate::pgwire::native_answer_marked(session, context.database.id, &principal.user, &request_vec)).await;
     }
 
     // Valid UTF-8 (every request a client sends) is borrowed after the fast
@@ -8027,7 +8027,15 @@ async fn process_native_request_plain(
             protocol: "native",
             superuser: principal.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::check_show(&ctx, &query) {
+        // As the parser will read it: a comment ahead of the SHOW, or the
+        // `;` that ends it, hid its words from the check.
+        let shown = if data_verb {
+            std::borrow::Cow::Borrowed(&*query)
+        } else {
+            std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(&query))
+        };
+        let shown = shown.trim_matches(|c: char| c == ';' || c.is_whitespace());
+        if let Err(e) = crate::core::policy_hooks::check_show(&ctx, shown) {
             return error_response(&e);
         }
     }

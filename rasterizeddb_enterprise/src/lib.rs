@@ -21,6 +21,8 @@ pub mod gate;
 
 #[cfg(feature = "ledger")]
 pub mod ledger;
+#[cfg(feature = "ledger")]
+mod server_names;
 #[cfg(feature = "encryption")]
 pub mod crypto;
 #[cfg(feature = "vault")]
@@ -66,6 +68,9 @@ pub fn install(path: &std::path::Path) -> Result<(), String> {
         }
         for sink in &cfg.ledger_anchors {
             ledger::anchor::add_global_sink(sink.clone());
+        }
+        for (_, uri) in &cfg.vault_keys {
+            server_names::configure_provider(uri.clone());
         }
     }
     #[cfg(feature = "segregation_policies")]

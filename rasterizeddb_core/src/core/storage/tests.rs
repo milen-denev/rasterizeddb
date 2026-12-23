@@ -886,3 +886,116 @@ fn a_symlinked_path_to_the_same_directory_is_not_a_copy() {
     assert_eq!(std::fs::read_to_string(Path::new(&orig).join(POOL_FILE)).unwrap(), before);
     let _ = std::fs::remove_file(&link);
 }
+
+/// A name with a line break in it wrote lines of its own into the file: a
+/// location and another table's placement, believed at the next open.
+#[test]
+fn a_table_name_cannot_write_lines_of_the_pool_file() {
+    let root = temp_root("inject");
+    let other = temp_root("inject_other");
+    let name = format!("zz\nlocation\tprimary\t1\tenabled\t{other}\ntable\t{other}\tsecret");
+
+    let pool = StorageManager::open(&root);
+    assert!(pool.pin_backend(&name, &TableBackend::Memory).is_err());
+    assert!(pool.pin(&name, &root).is_err());
+    // Its files go where a table with no line is looked for.
+    assert_eq!(pool.place(&name).as_deref(), Some(root.as_str()));
+    pool.place("kept").unwrap();
+    // A rename has no way to refuse; the file still does not take the name.
+    pool.rename("kept", &name);
+    pool.place("after").unwrap();
+    assert!(pool.add_location(&format!("{other}\nalias\ta\tb"), LocationRole::Primary, 1, true).is_err());
+
+    let text = std::fs::read_to_string(Path::new(&root).join(POOL_FILE)).unwrap();
+    assert!(!text.contains(&other), "{text}");
+    let reopened = StorageManager::open(&root);
+    assert_eq!(reopened.locations().len(), 1);
+    assert!(reopened.spec_of("secret").is_none());
+    assert_eq!(reopened.location_of("after").as_deref(), Some(root.as_str()));
+}
+
+#[test]
+fn storage_statements_take_only_names_a_table_can_have() {
+    for name in ["", "a\nb", "a\tb", "a\rb", "a\0b", "../c2/x", "a\\b", "x.db", "__pt_1"] {
+        assert!(table_name_refusal(name, true).is_some(), "{name:?}");
+    }
+    for name in ["a\nb", "a\tb", "../c2/x"] {
+        assert!(table_name_refusal(name, false).is_some(), "{name:?}");
+    }
+    for name in ["users", "Ünï çode", "public.t", "a\"b"] {
+        assert_eq!(table_name_refusal(name, true), None, "{name:?}");
+    }
+    // A spec whose third byte is inside a character is a path like any other.
+    assert_eq!(TableBackend::parse("aé/b"), TableBackend::Directory("aé/b".to_string()));
+}
+
+/// A file that already holds such lines: where customers share the server
+/// none of them is followed.
+#[test]
+fn a_guarded_pool_file_leads_into_no_other_database() {
+    let data = temp_root("guarded");
+    let database = |name: &str| {
+        let dir = Path::new(&data).join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(DATABASE_MARKER_FILE), b"").unwrap();
+        dir.to_string_lossy().into_owned()
+    };
+    std::fs::write(Path::new(&data).join(DATABASE_MARKER_FILE), b"").unwrap();
+    let (mine, theirs) = (database("c1"), database("c2"));
+    let disk = temp_root("guarded_disk");
+    let inside = format!("{mine}/moved");
+
+    let read = |text: &str, guarded: bool| {
+        let mut state = PoolState {
+            policy: PlacementPolicy::Primary,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            locations: Vec::new(),
+            placements: HashMap::new(),
+            aliases: Vec::new(),
+        };
+        let left_out = parse_pool(text, &mine, &mut state, guarded).unwrap();
+        let locations: Vec<String> = state.locations.iter().map(|l| l.path.clone()).collect();
+        (left_out, locations, state.placements)
+    };
+    let own = format!(
+        "version\t1\nlocation\tprimary\t1\tenabled\t{mine}\nlocation\tprimary\t1\tenabled\t{disk}\n\
+         location\tprimary\t1\tenabled\t{inside}\ntable\t{disk}\tfar\ntable\t{mine}\tnear\n"
+    );
+
+    // What the server wrote is followed as it was.
+    let (left_out, locations, placements) = read(&own, true);
+    assert!(!left_out);
+    assert_eq!(locations, [mine.clone(), disk.clone(), inside.clone()]);
+    assert_eq!(placements["far"], disk);
+    assert_eq!(placements["near"], mine);
+
+    // As an injected name left it: after the first table.
+    let injected = format!("{own}location\tprimary\t1\tenabled\t{theirs}\ntable\t{theirs}\tnear\n");
+    let (left_out, locations, placements) = read(&injected, true);
+    assert!(left_out);
+    assert_eq!(locations, [mine.clone(), disk.clone(), inside]);
+    assert_eq!(placements["near"], mine, "the table's own line stands");
+    // As a server that believed it wrote it back: among the locations.
+    for bad in [theirs.clone(), format!("{theirs}/deep"), data.clone(), format!("{mine}/../c2")] {
+        let settled = format!("version\t1\nlocation\tbackup\t1\tenabled\t{bad}\ntable\t{bad}\tnear\n");
+        let (left_out, locations, placements) = read(&settled, true);
+        assert!(left_out, "{bad}");
+        assert_eq!(locations, [mine.clone()], "{bad}");
+        assert!(placements.is_empty(), "{bad}");
+    }
+    // Without a policy the file is the operator's, and is read as before.
+    let (left_out, locations, placements) = read(&injected, false);
+    assert!(!left_out);
+    assert_eq!(locations.len(), 4);
+    assert_eq!(placements["near"], theirs);
+}
+
+#[test]
+fn a_storage_answer_names_no_path_to_a_customer() {
+    let paths = ["/srv/data/c1".to_string(), "/srv/data/c1x".to_string(), "/mnt/fast".to_string()];
+    let said = super::sql::masked(
+        "t moved from /srv/data/c1 to /mnt/fast; /srv/data/c1x/t.db: No such file or directory",
+        &paths,
+    );
+    assert_eq!(said, "t moved from disk to location 2; location 1/t.db: No such file or directory");
+}

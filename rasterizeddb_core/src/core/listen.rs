@@ -472,13 +472,29 @@ impl std::fmt::Debug for LoggedIn {
     }
 }
 
+/// Whether `password` is the one `verifier` was made from. A role that does
+/// not exist or has no password (`None`) matches nothing and costs the same
+/// key derivation as one that has: how long a refusal takes must not say
+/// which roles and databases there are. (`pgwire::proxied` has the same for
+/// the MySQL and SQL Server ports, which are built without this module.)
+fn password_matches(verifier: Option<&crate::auth::Verifier>, user: &str, password: &str) -> bool {
+    use crate::auth::Verifier;
+    static STAND_IN: std::sync::OnceLock<Verifier> = std::sync::OnceLock::new();
+    if !matches!(verifier, Some(Verifier::Scram { .. })) {
+        let stand_in = STAND_IN.get_or_init(|| crate::auth::build_scram_verifier("stand-in"));
+        std::hint::black_box(crate::auth::verify_password(stand_in, user, password));
+    }
+    verifier.is_some_and(|v| crate::auth::verify_password(v, user, password))
+}
+
 /// Checks a login against the roles of the database it names (see
 /// [`Served::resolve`]), the ones the PostgreSQL port authenticates, then
 /// asks the tenancy policy to admit the session on `protocol` in that
 /// database. A database that does not exist fails as a wrong password does:
-/// one answer, so a client cannot learn which databases a server holds. The
-/// role lookup runs SQL through the engine, so it is sent to `main` (the
-/// server's runtime) rather than run on the caller's I/O thread.
+/// one answer, after the same work, so a client cannot learn which databases
+/// and roles a server holds. The role lookup runs SQL through the engine, so
+/// it is sent to `main` (the server's runtime) rather than run on the
+/// caller's I/O thread.
 pub async fn login(
     served: &Served,
     main: &tokio::runtime::Handle,
@@ -487,26 +503,40 @@ pub async fn login(
     protocol: &str,
     explicit: Option<&str>,
 ) -> Result<LoggedIn, LoginError> {
-    let Some((role_name, database, session)) = served.resolve(login, explicit) else {
-        return Err(LoginError::Denied);
-    };
+    // A database that is not there is looked for in the default one, and
+    // whatever role that finds is not taken.
+    let resolved = served.resolve(login, explicit);
+    let exists = resolved.is_some();
+    let (role_name, database, session) = resolved.unwrap_or_else(|| (login.to_string(), served.default.clone(), None));
     let (db, name) = (database.clone(), role_name.clone());
     let role = main
         .spawn(async move { crate::auth::lookup_role(&db, &name).await })
         .await
         .ok()
-        .flatten();
+        .flatten()
+        .filter(|_| exists);
+    // Before anything is refused, so that every refusal has paid for it.
+    let proven = password_matches(role.as_ref().and_then(|r| r.verifier.as_ref()), &role_name, password);
     let superuser = match role {
-        Some(role)
-            if role.can_login
-                && role.verifier.as_ref().is_some_and(|v| crate::auth::verify_password(v, &role_name, password)) =>
-        {
-            role.is_superuser
-        }
+        Some(role) if proven && role.can_login => role.is_superuser,
         _ => return Err(LoginError::Denied),
     };
     let ctx = crate::core::policy_hooks::SessionContext { role: &role_name, database: &database.name, protocol, superuser };
-    crate::core::policy_hooks::tenancy().admit(&ctx).map_err(LoginError::NotAdmitted)?;
+    let policy = crate::core::policy_hooks::tenancy();
+    policy.admit(&ctx).map_err(LoginError::NotAdmitted)?;
+    // The database's connection limit, counted with its SQL sessions as the
+    // PostgreSQL port does (`session` above is this connection's own).
+    if let Some(max) = policy.limits(&database.name).max_connections
+        && let Some(catalog) = served.catalog.as_ref()
+    {
+        let sessions = catalog.listing().iter().find(|e| e.name == database.name).map_or(0, |e| e.sessions);
+        if sessions > max as u64 {
+            return Err(LoginError::NotAdmitted(format!(
+                "too many connections for database \"{}\" (its limit is {max})",
+                database.name
+            )));
+        }
+    }
     let process_admin = superuser
         && rclite::Arc::ptr_eq(&database, &served.default)
         && crate::core::policy_hooks::tenancy().is_process_admin(&ctx);
@@ -582,4 +612,51 @@ pub(crate) async fn test_served() -> Served {
     let response = executor::execute_as(crate::core::mvcc::owner::OwnerKind::Auth, purpose, acme.clone()).await;
     assert_ne!(response.first(), Some(&3), "clerk: {}", String::from_utf8_lossy(&response[1..]));
     Served::new(default, Some(catalog))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The quickest of several runs: what the call costs with nothing else
+    /// in its way.
+    fn cost(verifier: Option<&crate::auth::Verifier>) -> std::time::Duration {
+        (0..15)
+            .map(|_| {
+                let at = std::time::Instant::now();
+                assert!(!password_matches(verifier, "u", "wrong"));
+                at.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    /// A refusal for a role that is not there came back in a quarter of the
+    /// time a wrong password took.
+    #[test]
+    fn a_missing_role_costs_what_a_wrong_password_does() {
+        let real = crate::auth::build_scram_verifier("right");
+        let (missing, wrong) = (cost(None), cost(Some(&real)));
+        assert!(missing * 2 > wrong, "missing role {missing:?}, wrong password {wrong:?}");
+        assert!(!password_matches(None, "u", ""), "no role has the empty password");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_failed_login_is_denied_alike() {
+        let served = test_served().await;
+        let main = tokio::runtime::Handle::current();
+        for (user, password, explicit) in [
+            ("clerk@acme", "wrong", None),
+            ("nobody@acme", "clerkpw", None),
+            ("clerk@nosuch", "clerkpw", None),
+            // `root` is a role of the default database, which stands in for
+            // the missing one: it must not let this in.
+            ("root", "rootpw", Some("nosuch")),
+        ] {
+            let got = login(&served, &main, user, password, "test", explicit).await;
+            assert_eq!(got.err(), Some(LoginError::Denied), "{user} {explicit:?}");
+        }
+        assert!(login(&served, &main, "clerk@acme", "clerkpw", "test", None).await.is_ok());
+        assert!(login(&served, &main, "root", "rootpw", "test", Some("acme")).await.is_ok());
+    }
 }

@@ -73,11 +73,34 @@ pub struct Verifier {
 }
 
 impl Verifier {
-    /// A stand-in for an unknown role: a salt derived from the name and a
-    /// gateway secret, so repeated attempts see the same salt.
-    pub fn fake(role: &str, secret: &[u8; 32]) -> Verifier {
-        let salt = hmac(secret, role.as_bytes())[..16].to_vec();
+    /// A stand-in for an unknown role: a salt of the length and with the
+    /// iterations the engine gives a real one, derived from the database, the
+    /// role and `secret`. Of the database too, or one role tried in two
+    /// databases tells which of them has it; and of a secret every gateway
+    /// shares ([`salt_secret`]), or two gateways' answers tell the same.
+    pub fn fake(database: &str, role: &str, secret: &[u8; 32]) -> Verifier {
+        // A NUL cannot be in either name, so no two pairs read the same.
+        let salt = hmac(secret, format!("{database}\0{role}").as_bytes())[..16].to_vec();
         Verifier { iterations: 4096, salt, stored_key: [0; 32], server_key: [0; 32], real: false }
+    }
+}
+
+/// The secret of the stand-in salts: from `file`'s contents when the
+/// configuration names one, else from the cluster's id. Both are the same on
+/// every gateway of the cluster and after a restart: a salt that changed
+/// with either would mark the roles that do not exist.
+pub fn salt_secret(file: Option<&str>, cluster_id: u128) -> Result<[u8; 32], String> {
+    const FOR: &[u8] = b"rasterizeddb gateway stand-in salt";
+    match file {
+        Some(f) => {
+            let bytes = std::fs::read(f).map_err(|e| format!("login_salt_secret_file {f}: {e}"))?;
+            let text = bytes.trim_ascii();
+            if text.len() < 16 {
+                return Err(format!("login_salt_secret_file {f}: at least 16 bytes are needed"));
+            }
+            Ok(hmac(text, FOR))
+        }
+        None => Ok(hmac(&cluster_id.to_le_bytes(), FOR)),
     }
 }
 
@@ -230,4 +253,36 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     aws_lc_rs::rand::fill(&mut out).expect("AWS-LC's random generator failed");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stand_in_salt_is_the_databases_and_the_roles_own() {
+        let s = salt_secret(None, 7).unwrap();
+        let salt = |d: &str, r: &str| Verifier::fake(d, r, &s).salt;
+        assert_ne!(salt("shop", "ana"), salt("other", "ana"), "one role in two databases");
+        assert_ne!(salt("shop", "ana"), salt("shop", "bob"));
+        assert_ne!(salt("ab", "c"), salt("a", "bc"));
+        assert_eq!(salt("shop", "ana"), salt("shop", "ana"));
+        let v = Verifier::fake("shop", "ana", &s);
+        assert_eq!((v.salt.len(), v.iterations, v.real), (16, 4096, false), "as the engine makes them");
+    }
+
+    #[test]
+    fn every_gateway_of_a_cluster_has_the_same_salt_secret() {
+        assert_eq!(salt_secret(None, 7), salt_secret(None, 7));
+        assert_ne!(salt_secret(None, 7), salt_secret(None, 8));
+        let f = std::env::temp_dir().join(format!("rdb-gw-salt-{}", std::process::id()));
+        std::fs::write(&f, "a secret of enough bytes\n").unwrap();
+        let named = salt_secret(f.to_str(), 7);
+        assert_eq!(named, salt_secret(f.to_str(), 8), "the file's, whatever the cluster");
+        assert_ne!(named, salt_secret(None, 7));
+        std::fs::write(&f, "short").unwrap();
+        assert!(salt_secret(f.to_str(), 7).is_err());
+        std::fs::remove_file(&f).unwrap();
+        assert!(salt_secret(f.to_str(), 7).is_err(), "a missing file is an error, not another salt");
+    }
 }

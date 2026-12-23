@@ -182,6 +182,9 @@ pub struct DatabaseCatalog {
     /// Each branch's merge base, once opened: `(generation, database)`.
     #[cfg(feature = "db_branching")]
     bases: DashMap<String, (u64, Arc<Database>), ahash::RandomState>,
+    /// When a database of each name was last dropped, for a login made before
+    /// that ([`DatabaseCatalog::dropped_since_login`]). Of this process only.
+    dropped: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Held for the catalogue's life; `None` in memory and for a catalogue
     /// over databases another one opened.
     _lock: Option<LocationLock>,
@@ -293,6 +296,7 @@ impl DatabaseCatalog {
             fixed: false,
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
+            dropped: Default::default(),
             _lock: lock,
         });
         if let Some(root) = root {
@@ -346,6 +350,7 @@ impl DatabaseCatalog {
             fixed: false,
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
+            dropped: Default::default(),
             _lock: None,
         })
     }
@@ -367,6 +372,7 @@ impl DatabaseCatalog {
             fixed: true,
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
+            dropped: Default::default(),
             _lock: None,
         })
     }
@@ -631,6 +637,19 @@ impl DatabaseCatalog {
                 Err(e)
             }
         }
+    }
+
+    /// Whether a database called `name` was dropped after a login made
+    /// `login_age` ago. That login was checked against the roles of the
+    /// database that is gone: whatever has the name now is another, perhaps
+    /// another customer's, and is not opened for it. A gateway keeps its
+    /// clients across the drop, and knows a database by its name only.
+    pub fn dropped_since_login(&self, name: &str, login_age: std::time::Duration) -> bool {
+        self.dropped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(name)
+            .is_some_and(|at| at.elapsed() <= login_age)
     }
 
     /// Whether catalogue changes replicate: the default database replicates,
@@ -965,6 +984,12 @@ impl DatabaseCatalog {
         // Out of the map first: a session that resolves the name after this
         // point must not be handed files that are about to be unlinked.
         self.databases.remove(name);
+        // Before a CREATE can use the name again: a login older than this is
+        // not one to that database.
+        self.dropped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), std::time::Instant::now());
         // Its sequences' counters. A recreated database has a new id and would
         // never read them, so this only releases them.
         crate::core::rql::sequence::forget_database(database_id);
@@ -2186,6 +2211,29 @@ mod role_seeding_tests {
             .await
             .expect("in-memory catalogue");
         assert!(catalog.create("no_roles_here").await.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod reused_name_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A login made before a database was dropped is not one to the database
+    /// created again under its name; one made since is.
+    #[tokio::test]
+    async fn a_login_older_than_the_drop_is_known() {
+        let catalog = DatabaseCatalog::open(None, "postgres").await.expect("in-memory catalogue");
+        let hour = Duration::from_secs(3600);
+        catalog.create("tenant_again").await.expect("create");
+        assert!(!catalog.dropped_since_login("tenant_again", hour), "never dropped");
+        catalog.drop_database("tenant_again", "postgres").await.expect("drop");
+        assert!(catalog.dropped_since_login("tenant_again", hour));
+        catalog.create("tenant_again").await.expect("create again");
+        assert!(catalog.dropped_since_login("tenant_again", hour), "the old login reaches the new database");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!catalog.dropped_since_login("tenant_again", Duration::from_millis(1)), "a new login is refused");
+        assert!(!catalog.dropped_since_login("postgres", hour), "another database is affected");
     }
 }
 

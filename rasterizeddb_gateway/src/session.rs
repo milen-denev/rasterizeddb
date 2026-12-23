@@ -142,6 +142,64 @@ pub struct Login {
     /// The session's place in its database's count (limits.rs), and the
     /// database's statement cap.
     pub slot: crate::limits::SessionSlot,
+    /// [`crate::state::Ended::now`] before the login's keys were read: a
+    /// drop of the database since ends the session.
+    pub since: u64,
+    /// The `role_epoch` of the keys the login was proven against, where its
+    /// shard checks it again (`Shared::checks_identity`).
+    pub epoch: Option<u64>,
+}
+
+/// The startup parameter that tells a shard which keys the login was proven
+/// against (its `role_epoch`, 16 hex digits). The shard refuses the session
+/// when the role of that name has others now, as it does in a database that
+/// was dropped and made again; an older shard takes it for a setting nobody
+/// reads.
+pub(crate) const LOGIN_EPOCH: &str = "rdb.login_epoch";
+
+/// `params` with the login's `epoch`. What a client put under that name is
+/// not passed on.
+pub(crate) fn with_epoch(params: &[(String, String)], epoch: Option<u64>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = params.iter().filter(|(n, _)| !n.eq_ignore_ascii_case(LOGIN_EPOCH)).cloned().collect();
+    if let Some(e) = epoch {
+        out.push((LOGIN_EPOCH.to_string(), format!("{e:016x}")));
+    }
+    out
+}
+
+/// The names a batch has parsed so far, each with the text of its latest
+/// Parse: what a later Bind of the name means. A batch can hold hundreds of
+/// thousands of messages, so past a few names they are found by hash.
+#[derive(Default)]
+struct Parses<'a> {
+    few: Vec<(&'a str, &'a str)>,
+    many: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> Parses<'a> {
+    const FEW: usize = 16;
+
+    fn put(&mut self, name: &'a str, text: &'a str) {
+        if self.many.is_empty() {
+            if let Some(known) = self.few.iter_mut().find(|(n, _)| *n == name) {
+                known.1 = text;
+                return;
+            }
+            if self.few.len() < Self::FEW {
+                self.few.push((name, text));
+                return;
+            }
+            self.many = self.few.drain(..).collect();
+        }
+        self.many.insert(name, text);
+    }
+
+    fn get(&self, name: &str) -> Option<&'a str> {
+        if self.many.is_empty() {
+            return self.few.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
+        }
+        self.many.get(name).copied()
+    }
 }
 
 /// What of a client's was too large to take.
@@ -282,6 +340,9 @@ pub struct Session {
     /// a shard refuted its template (`refuted_before_effect`): a second
     /// refusal is the client's to see, never another round.
     pub(crate) stale_retried: bool,
+    /// A shard refused the login itself: its role is gone, or has other
+    /// keys than it was proven against. The session ends after the answer.
+    login_over: bool,
     /// Who this session is, for an observer (`hooks::Observer`).
     pub client: crate::hooks::ClientInfo,
     /// Bytes written to the client so far, and the first error's SQLSTATE
@@ -451,6 +512,7 @@ impl Session {
             pending_gather: None,
             pending_broadcast: None,
             stale_retried: false,
+            login_over: false,
             client: crate::hooks::ClientInfo {
                 session: 0,
                 database: String::new(),
@@ -674,7 +736,9 @@ impl Session {
     ) -> io::Result<()> {
         let mut batch: Vec<u8> = self.core.buffer();
         reader.logged_in(self.core.shared.cfg.max_message_bytes, &self.core.shared.large);
-        let mut batch_held = pg::Held::new(&self.core.shared.large);
+        let share = self.login.slot.limit().large().clone();
+        reader.bounded_by(&share, self.core.shared.cfg.message_stall);
+        let mut batch_held = pg::Held::new(&self.core.shared.large).sharing(&share);
         // Part of the batch being collected already went to a shard, for a
         // Flush: it can no longer be refused whole.
         let mut part_sent = false;
@@ -716,6 +780,15 @@ impl Session {
             // a change cannot slip past.
             if idle && shutdown.has_changed().unwrap_or(false) {
                 pg::error(&mut self.out, "FATAL", "57P01", "terminating connection: the gateway is shutting down");
+                let _ = self.flush(conn).await;
+                break Ok(());
+            }
+            // Its database was dropped, or its login no longer stands: ended
+            // at once, whatever is open. The name may be another customer's
+            // by now, and the next statement would open a session there.
+            if self.login_over || self.core.shared.ended.is_over(&self.login.database, self.login.since) {
+                self.core.shared.auth.forget(&self.login.database, &self.login.role);
+                pg::error(&mut self.out, "FATAL", "57P01", &crate::state::ended_message(&self.login.database));
                 let _ = self.flush(conn).await;
                 break Ok(());
             }
@@ -773,7 +846,7 @@ impl Session {
                             // back once this copy is made.
                             batch_held.take_over(len);
                             None
-                        } else if len > pg::LARGE_MESSAGE && !batch_held.hold(len) {
+                        } else if len > pg::COUNTED && !batch_held.hold(len.next_multiple_of(pg::COUNTED)) {
                             Some(TooLarge::Memory)
                         } else {
                             None
@@ -804,7 +877,9 @@ impl Session {
                         None => std::future::pending().await,
                     }
                 }, if idle && listening => {
-                    if let Some(note) = note {
+                    if self.listener.as_ref().is_some_and(|l| l.over()) {
+                        self.login_over = true;
+                    } else if let Some(note) = note {
                         crate::notify::message(&mut self.out, &note);
                         self.flush(conn).await?;
                     }
@@ -909,6 +984,7 @@ impl Session {
                             // ran: as an error in an extended batch, the
                             // rest up to Sync is discarded.
                             batch.clear();
+                            batch_held.hold(0);
                             batch_started = None;
                             let message = refused.message(&self.login.database);
                             if t == b'S' {
@@ -944,11 +1020,11 @@ impl Session {
                     if b.capacity() > 256 << 10 {
                         drop(b);
                         batch = self.core.buffer();
-                        batch_held.hold(0);
                     } else {
                         batch = b;
                         batch.clear();
                     }
+                    batch_held.hold(0);
                     r?
                 }
                 b'd' | b'c' | b'f' => {
@@ -1032,8 +1108,11 @@ impl Session {
         // A session whose route was edited is not pooled: its database may
         // be about to move or go.
         let route_kept = self.login.route.as_ref().is_none_or(|(_, rx)| !rx.has_changed().unwrap_or(true));
+        // Nor one whose login no longer stands, or whose database was
+        // dropped (`Core::keep_idle` looks at that).
         let pool = self.core.shared.cfg.session_pool > 0
             && route_kept
+            && !self.login_over
             && self.txn.status == b'I'
             && self.copy_shard.is_none()
             && self.copy_split.is_none();
@@ -1043,7 +1122,7 @@ impl Session {
             if pool
                 && vs.connection == link.connection.get()
                 && matches!(link.call(&self.core, &Request::ResetSession { session: vs.id }.encode()).await, Ok(Response::Done))
-                && self.core.keep_idle(self.session_key(shard), vs.id, vs.connection, vs.backend_key, self.login.route.clone())
+                && self.core.keep_idle(self.session_key(shard), vs.id, vs.connection, vs.backend_key, self.login.route.clone(), self.login.since)
             {
                 continue;
             }
@@ -1059,7 +1138,14 @@ impl Session {
             role: self.login.role.clone(),
             pinned: self.login.pinned.is_some(),
             params: self.login.params.clone(),
+            epoch: self.login.epoch,
         }
+    }
+
+    /// The shard whose keys the login was proven against: the one that can
+    /// tell whether they are still the role's.
+    fn login_shard(&self) -> u32 {
+        self.login.pinned.unwrap_or_else(|| self.core.shared.home(&self.core.map()))
     }
 
     // ------------------------------------------------------------ simple
@@ -1300,7 +1386,8 @@ impl Session {
             }
             Local::Listen(channel) => {
                 let database = self.login.database.clone();
-                self.listener.get_or_insert_with(|| crate::notify::Listener::new(&database)).listen(&channel);
+                let who = self.login.epoch.map(|epoch| crate::notify::Who { role: self.login.role.clone(), shard: self.login_shard(), epoch });
+                self.listener.get_or_insert_with(|| crate::notify::Listener::new(&database, who)).listen(&channel);
                 pg::command_complete(&mut self.out, "LISTEN");
                 let status = self.txn.status;
                 pg::ready(&mut self.out, status);
@@ -1632,11 +1719,12 @@ impl Session {
             return Ok(idle.id);
         }
         let id = self.core.session_id();
+        let epoch = self.login.epoch.filter(|_| self.login_shard() == shard);
         let req = Request::OpenSession {
             session: id,
             database: self.login.database.clone(),
             role: self.login.role.clone(),
-            params: self.login.params.clone(),
+            params: with_epoch(&self.login.params, epoch),
             gateway: self.core.shared.cfg.gateway_name.clone(),
             pinned: self.login.pinned.is_some(),
         }
@@ -1656,7 +1744,12 @@ impl Session {
                 }
                 Ok(id)
             }
-            Ok(Response::Refused(r)) => Err((r.sqlstate_str().to_string(), r.message)),
+            Ok(Response::Refused(r)) => {
+                // Every statement after this one would be refused the same:
+                // the client connects again, with its password.
+                self.login_over |= epoch.is_some() && r.sqlstate == *b"28000";
+                Err((r.sqlstate_str().to_string(), r.message))
+            }
             Ok(other) => Err(("XX000".into(), format!("unexpected reply kind {:#04x} to OpenSession", other.kind()))),
             Err(CallError::Down(e)) => {
                 self.core.counters.borrow_mut().down_08006 += 1;
@@ -1812,6 +1905,9 @@ impl Session {
         }
         let mut parsed_now: Vec<(String, u64)> = Vec::new();
         if let Some(vs) = self.vs.get(&shard) {
+            // Each re-Parse once, however often the batch names it: the text
+            // sent again for each would be the batch's length squared.
+            let mut said = std::collections::HashSet::new();
             for (name, client_parses_it) in &needs {
                 if *client_parses_it {
                     // The client's own Parse of a name this backend still
@@ -1824,7 +1920,7 @@ impl Session {
                     continue;
                 }
                 let Some(stmt) = self.statements.get(name) else { continue };
-                if vs.parsed.get(name) == Some(&stmt.generation) {
+                if vs.parsed.get(name) == Some(&stmt.generation) || !said.insert(name.as_str()) {
                     continue;
                 }
                 if !name.is_empty() && vs.parsed.contains_key(name) {
@@ -2353,22 +2449,27 @@ impl Session {
     ) -> Result<(u32, Vec<(String, bool)>, Option<Rc<str>>), (&'static str, String)> {
         // Statement texts as of each point in the batch: the last Parse of
         // a name is the one a later Bind means.
-        let mut in_batch: Vec<(&str, &str)> = Vec::new();
+        let mut in_batch = Parses::default();
         let mut needs: Vec<(String, bool)> = Vec::new();
         let mut routes: Vec<(u32, BatchText)> = Vec::new();
         let known = self.target_known();
         let home = self.core.shared.home(map);
-        for (t, m) in pg::messages(batch) {
+        for (n, (t, m)) in pg::messages(batch).enumerate() {
+            // A batch of many small messages leaves the core to the other
+            // sessions on it now and then.
+            if n % 1024 == 1023 {
+                tokio::task::yield_now().await;
+            }
             match t {
                 b'P' => {
                     let (name, text) = pg::parse_parse(m).ok_or(("08P01", "malformed Parse message".to_string()))?;
                     needs.push((name.to_string(), true));
-                    in_batch.push((name, text));
+                    in_batch.put(name, text);
                 }
                 b'B' => {
                     let bind = pg::parse_bind(m).ok_or(("08P01", "malformed Bind message".to_string()))?;
                     let name = bind.statement;
-                    let parsed = in_batch.iter().rev().find(|(n, _)| *n == name).map(|(_, t)| *t);
+                    let parsed = in_batch.get(name);
                     if parsed.is_none() {
                         needs.push((name.to_string(), false));
                         if !self.statements.contains_key(name) {
@@ -2430,7 +2531,7 @@ impl Session {
                     let b = pg::body(m);
                     if b.first() == Some(&b'S')
                         && let Some((name, _)) = pg::cstr(&b[1..])
-                        && !in_batch.iter().any(|(n, _)| *n == name)
+                        && in_batch.get(name).is_none()
                         && t == b'D'
                     {
                         needs.push((name.to_string(), false));
@@ -2672,6 +2773,44 @@ fn push_close(out: &mut Vec<u8>, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batchs_latest_parse_of_a_name_is_the_one_meant() {
+        let names: Vec<String> = (0..200).map(|i| format!("s{i}")).collect();
+        for n in [3, Parses::FEW, Parses::FEW + 1, 200] {
+            let mut p = Parses::default();
+            assert_eq!(p.get(""), None);
+            p.put("", "unnamed");
+            for name in &names[..n] {
+                p.put(name, "first");
+            }
+            assert_eq!((p.get(""), p.get("s0"), p.get("s200")), (Some("unnamed"), Some("first"), None), "{n} names");
+            p.put("s0", "again");
+            p.put("", "unnamed again");
+            assert_eq!((p.get(""), p.get("s0"), p.get("s1")), (Some("unnamed again"), Some("again"), Some("first")), "{n} names");
+        }
+    }
+
+    #[test]
+    fn a_batch_of_very_many_parses_is_read_in_time() {
+        let names: Vec<String> = (0..300_000).map(|i| format!("statement_{i}")).collect();
+        let began = std::time::Instant::now();
+        let mut p = Parses::default();
+        for name in &names {
+            p.put(name, "x");
+            assert!(p.get("never parsed").is_none());
+        }
+        // Looking through all of them each time took minutes.
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn a_login_tells_its_shard_whose_keys_it_was_proven_against() {
+        let own = |n: &str, v: &str| (n.to_string(), v.to_string());
+        let params = [own("application_name", "a"), own("RDB.Login_Epoch", "ffffffffffffffff")];
+        assert_eq!(with_epoch(&params, Some(0x2a)), [own("application_name", "a"), own(LOGIN_EPOCH, "000000000000002a")], "the client's own is not passed on");
+        assert_eq!(with_epoch(&params, None), [own("application_name", "a")]);
+    }
 
     #[test]
     fn reads_and_table_statements_are_told_apart() {

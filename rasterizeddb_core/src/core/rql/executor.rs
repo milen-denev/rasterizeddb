@@ -16825,14 +16825,20 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
             }
         }
     };
+    // Said without the server's paths to a session that may not name them.
+    let paths = crate::core::policy_hooks::session_may_use(
+        &database.name,
+        crate::core::policy_hooks::ProcessSurface::StoragePaths,
+    );
+    let said = |text: String| if paths { text } else { crate::core::storage::sql::without_paths(&text, database) };
     // `STORAGE MOVE PARTITION`: a reshape (docs/partitioning.md §6.2), local
     // to this node like every STORAGE statement.
     if let Some(parsed) = crate::core::partition::reshape::parse_move(sql) {
         return match Box::pin(run_reshape(parsed, database)).await {
-            Ok(summary) => crate::core::storage::sql::text_result(&[summary]),
+            Ok(summary) => crate::core::storage::sql::text_result(&[said(summary)]),
             Err(e) => {
                 error!("storage statement failed: {}", e);
-                ddl_error(&e)
+                ddl_error(&said(e))
             }
         };
     }
@@ -16843,18 +16849,18 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
             Ok(rows) => rows,
             Err(e) => {
                 error!("storage statement failed: {}", e);
-                ddl_error(&e)
+                ddl_error(&said(e))
             }
         };
     }
     match crate::core::storage::sql::execute(sql, database).await {
         Ok(lines) => {
             info!("storage: {}", lines.join("; "));
-            crate::core::storage::sql::text_result(&lines)
+            crate::core::storage::sql::text_result(&lines.into_iter().map(said).collect::<Vec<_>>())
         }
         Err(e) => {
             error!("storage statement failed: {}", e);
-            ddl_error(&e)
+            ddl_error(&said(e))
         }
     }
 }
@@ -28340,7 +28346,8 @@ async fn execute_with_need_inner(
         // against the store, which has its own per-key atomicity.
         #[cfg(feature = "kv_cache")]
         QueryPurpose::KvCache(sql) => {
-            return crate::core::kv_cache::sql::execute(sql, &database.kv_cache).await;
+            let admin = crate::core::policy_hooks::session_is_process_admin(&database.name);
+            return crate::core::kv_cache::sql::execute(sql, &database.kv_cache, admin).await;
         }
         // The broker: no table, no transaction. Who may run its DDL was
         // decided by the session's guard (`pgwire::catalogue_guard`).

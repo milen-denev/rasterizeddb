@@ -80,6 +80,31 @@ pub struct Config {
     pub large_message_memory: usize,
     /// How long a large message waits for that memory before it is refused.
     pub large_message_wait: std::time::Duration,
+    /// The most one database's clients hold of `large_message_memory`, so
+    /// one customer cannot keep the others' large statements out. 0, the
+    /// default: a quarter of it, or what one message of
+    /// `max_message_bytes` needs when that is more.
+    pub database_large_message_memory: usize,
+    /// How long a message whose first byte arrived may go without another
+    /// one before its connection is ended (`message_stall_secs`, 0 = never).
+    /// Between messages a client may stay quiet for as long as it likes.
+    pub message_stall: Duration,
+    /// How long a connection may take from its accept to the end of its
+    /// login (`login_timeout_secs`, 0 = no limit), and how many may be
+    /// logging in at once: in all, and from one address (0 = no limit).
+    /// They are counted apart from `max_sessions`.
+    pub login_timeout: Duration,
+    pub max_logins: usize,
+    pub max_logins_per_address: usize,
+    /// A file whose contents key the salt an unknown role is answered with.
+    /// Give every gateway of a cluster the same one. Without it the salt is
+    /// keyed by the cluster's id, which they share too.
+    pub login_salt_secret_file: Option<String>,
+    /// Whether the operator's role (`api_shard_role`) may log in to a
+    /// customer's database through a gateway with `user_routing = require`.
+    /// Off: it is answered as a role that does not exist, since the same
+    /// verifier in every database would tell which databases there are.
+    pub operator_logins: bool,
     pub gather_max_bytes: usize,
     /// The most a join's global tables may hold to be copied to every shard
     /// (`RouteTemplate::Broadcast`) rather than its sharded table gathered
@@ -219,6 +244,13 @@ impl Default for Config {
             max_batch_bytes: 256 << 20,
             large_message_memory: 1 << 30,
             large_message_wait: std::time::Duration::from_secs(30),
+            database_large_message_memory: 0,
+            message_stall: Duration::from_secs(60),
+            login_timeout: Duration::from_secs(30),
+            max_logins: 10_000,
+            max_logins_per_address: 1_000,
+            login_salt_secret_file: None,
+            operator_logins: false,
             gather_max_bytes: 256 << 20,
             broadcast_max_bytes: 16 << 20,
             template_cache_per_core: 4096,
@@ -405,6 +437,19 @@ impl Config {
             "max_batch_bytes" => self.max_batch_bytes = num(v)? as usize,
             "large_message_memory" => self.large_message_memory = num(v)? as usize,
             "large_message_wait_secs" => self.large_message_wait = std::time::Duration::from_secs(num(v)?),
+            "database_large_message_memory" => self.database_large_message_memory = num(v)? as usize,
+            "message_stall_secs" => self.message_stall = Duration::from_secs(num(v)?),
+            "login_timeout_secs" => self.login_timeout = Duration::from_secs(num(v)?),
+            "max_logins" => self.max_logins = num(v)? as usize,
+            "max_logins_per_address" => self.max_logins_per_address = num(v)? as usize,
+            "login_salt_secret_file" => self.login_salt_secret_file = opt(v),
+            "operator_logins" => {
+                self.operator_logins = match v.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err("on or off".into()),
+                }
+            }
             "gather_max_bytes" => self.gather_max_bytes = num(v)? as usize,
             "broadcast_max_bytes" => self.broadcast_max_bytes = num(v)? as usize,
             "template_cache_per_core" => self.template_cache_per_core = num(v)?.max(16) as usize,
@@ -547,6 +592,28 @@ impl Config {
         Ok(())
     }
 
+    /// What one database's clients may hold of the memory for large
+    /// messages. Never under what one message of the largest size needs
+    /// (twice it: the message and the batch it is copied to), or a database
+    /// alone on the gateway could not send it.
+    pub fn database_large_share(&self) -> usize {
+        // Messages under 1 MiB count in it too and are always to be had,
+        // however little the gateway holds of larger ones.
+        const LEAST: usize = 16 << 20;
+        let whole = self.large_message_memory;
+        match self.database_large_message_memory {
+            0 => (whole / 4).max(self.max_message_bytes.saturating_add(5).saturating_mul(2)).min(whole),
+            n => n.min(whole),
+        }
+        .max(LEAST)
+    }
+
+    /// Whether `role` may log in to `database` here, as far as the
+    /// operator's own role goes (`operator_logins`).
+    pub fn hides_operator(&self, database: &str, role: &str) -> bool {
+        self.user_routing == UserRoutingMode::Require && !self.operator_logins && role == self.api_shard_role && database != self.api_shard_database
+    }
+
     /// Worker threads: the configured count, or one per available core.
     /// The per-database defaults (limits.rs).
     pub fn database_limits(&self) -> crate::limits::Defaults {
@@ -569,7 +636,30 @@ impl Config {
 mod tests {
     use std::time::Duration;
 
-    use super::Config;
+    use super::{Config, UserRoutingMode};
+
+    #[test]
+    fn one_database_has_a_part_of_the_large_message_memory_that_fits_its_largest_message() {
+        let mut c = Config::default();
+        assert_eq!(c.database_large_share(), 2 * ((256 << 20) + 5), "the largest message still fits");
+        c.set("max_message_bytes", "1048576").unwrap();
+        assert_eq!(c.database_large_share(), 256 << 20, "a quarter of 1 GiB");
+        c.set("database_large_message_memory", "90000000").unwrap();
+        assert_eq!(c.database_large_share(), 90_000_000);
+        c.set("large_message_memory", "1000").unwrap();
+        assert_eq!(c.database_large_share(), 16 << 20, "statements of ordinary size always fit");
+    }
+
+    #[test]
+    fn the_operators_role_is_hidden_in_customers_databases_only() {
+        let mut c = Config::default();
+        assert!(!c.hides_operator("shop", "rasterized"), "one owner: nothing to hide");
+        c.user_routing = UserRoutingMode::Require;
+        assert!(c.hides_operator("shop", "rasterized"));
+        assert!(!c.hides_operator("postgres", "rasterized") && !c.hides_operator("shop", "ana"));
+        c.set("operator_logins", "on").unwrap();
+        assert!(!c.hides_operator("shop", "rasterized"));
+    }
 
     #[test]
     fn a_statement_waits_fifteen_minutes_for_its_shard_by_default_and_zero_means_no_limit() {

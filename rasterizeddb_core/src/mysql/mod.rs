@@ -129,11 +129,32 @@ pub(crate) struct Shared {
     pub(crate) catalog: Arc<DatabaseCatalog>,
     pub(crate) acceptor: Option<tokio_rustls::TlsAcceptor>,
     pub(crate) active: AtomicUsize,
+    /// Those of `active` that have not logged in yet.
+    pub(crate) logging_in: StdArc<AtomicUsize>,
     /// Set when the server is stopping: connections close at their next
     /// idle moment.
     pub(crate) stopping: tokio::sync::watch::Sender<bool>,
     pub(crate) started: Instant,
     pub(crate) questions: std::sync::atomic::AtomicU64,
+    /// `questions` of each database, for sessions that are not told the
+    /// server's. Held by the database's sessions: the count starts again
+    /// once the last has gone, so a later database of the same name does not
+    /// go on from it.
+    database_questions: parking_lot::Mutex<HashMap<String, std::sync::Weak<std::sync::atomic::AtomicU64>>>,
+}
+
+impl Shared {
+    /// The questions counter of `database`, shared by its sessions here.
+    pub(crate) fn questions_of(&self, database: &str) -> StdArc<std::sync::atomic::AtomicU64> {
+        let mut counters = self.database_questions.lock();
+        if let Some(counter) = counters.get(database).and_then(|c| c.upgrade()) {
+            return counter;
+        }
+        counters.retain(|_, c| c.strong_count() > 0);
+        let counter = StdArc::new(std::sync::atomic::AtomicU64::new(0));
+        counters.insert(database.to_string(), StdArc::downgrade(&counter));
+        counter
+    }
 }
 
 /// A live connection, for `KILL` and `SHOW PROCESSLIST`.
@@ -157,7 +178,15 @@ pub(crate) fn registry() -> &'static parking_lot::Mutex<HashMap<u32, StdArc<Regi
 pub(crate) fn next_connection_id() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     loop {
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        // Under a tenancy policy a random one: a counter would tell each
+        // customer how many connections the others open.
+        let id = if crate::core::policy_hooks::installed() {
+            let mut bytes = [0u8; 4];
+            crate::auth::fill_random(&mut bytes);
+            u32::from_le_bytes(bytes) & 0x7fff_ffff
+        } else {
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
         if id != 0 && !registry().lock().contains_key(&id) {
             return id;
         }
@@ -279,9 +308,11 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
         catalog,
         acceptor,
         active: AtomicUsize::new(0),
+        logging_in: Default::default(),
         stopping,
         started: Instant::now(),
         questions: std::sync::atomic::AtomicU64::new(0),
+        database_questions: Default::default(),
     });
     let serving = shared.clone();
     let task = tokio::spawn(async move { accept_loop(listener, serving).await });
@@ -359,12 +390,18 @@ async fn accept_loop(listener: MyListener, shared: StdArc<Shared>) {
             Ok((stream, peer, uid)) => {
                 backoff = Duration::from_millis(50);
                 let shared = shared.clone();
-                let over = shared.active.fetch_add(1, Ordering::AcqRel)
-                    >= shared.config.limits.max_connections;
+                let before = shared.active.fetch_add(1, Ordering::AcqRel);
+                let (logging_in, waiting) = crate::pgwire::proxied::LoggingIn::enter(&shared.logging_in);
+                let over = crate::pgwire::proxied::listener_is_full(
+                    before,
+                    waiting,
+                    shared.config.limits.max_connections,
+                    crate::core::policy_hooks::installed(),
+                );
                 tokio::spawn(async move {
                     let slot = Slot(shared.clone());
                     let result =
-                        conn::serve_connection(stream, peer.clone(), uid, shared.clone(), over)
+                        conn::serve_connection(stream, peer.clone(), uid, shared.clone(), over, logging_in)
                             .await;
                     drop(slot);
                     if let Err(e) = result {

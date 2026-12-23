@@ -79,6 +79,22 @@ const TRIM_WORTH: u64 = 32 << 20;
 /// the rest are ended at once instead of after GRACE.
 const ESCALATE_GROWTH: u64 = 20;
 
+/// The share of the limit, in tenths, past which [`near_limit`] says so.
+const NEAR_TENTHS: u64 = 9;
+
+/// Whether `need` more bytes would leave the server within a tenth of its
+/// limit or past it, by the size the guard last read. For memory that no
+/// statement holds and the guard cannot take back (the key/value stores): it
+/// must stop growing before the guard starts to end statements for it.
+/// Never without a guard.
+pub fn near_limit(need: usize) -> bool {
+    near(LIMIT.load(Ordering::Relaxed), RSS.load(Ordering::Relaxed), need as u64)
+}
+
+fn near(limit: u64, resident: u64, need: u64) -> bool {
+    limit != 0 && resident.saturating_add(need) > limit / 10 * NEAR_TENTHS
+}
+
 /// Starts the guard at `limit` bytes; 0 does nothing.
 pub fn start(limit: u64) {
     if limit == 0 {
@@ -357,6 +373,15 @@ fn human(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn near_the_limit_is_within_a_tenth_of_it() {
+        assert!(!super::near(0, u64::MAX, 1), "no guard");
+        assert!(!super::near(1000, 800, 100));
+        assert!(super::near(1000, 800, 101));
+        assert!(super::near(1000, 1200, 0));
+        assert!(super::near(1000, 10, u64::MAX));
+    }
+
     #[test]
     fn caches_are_dropped_before_a_statement_is_ended() {
         let mut dropped = false;

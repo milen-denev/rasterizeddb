@@ -1082,6 +1082,40 @@ async fn tables(database: &Arc<Database>) -> Result<Vec<Row>, String> {
 /// included. That is what the disk actually holds, and a size that left them
 /// out would be wrong in the direction that matters.
 async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
+    database_stats_for(database, sees_the_server(database)).await
+}
+
+/// Whether the session may be told the server's paths and process-wide
+/// counters: anyone without a tenancy policy, and with one its operator.
+fn sees_the_server(database: &Database) -> bool {
+    crate::core::policy_hooks::session_may_use(
+        &database.name,
+        crate::core::policy_hooks::ProcessSurface::StoragePaths,
+    )
+}
+
+/// The statistics that say where the server keeps its files, or count what
+/// every database of the process does: one customer's activity to another.
+/// The texts among them name files by path.
+fn of_the_server(metric: &str) -> bool {
+    matches!(
+        metric,
+        "location"
+            | "storage_location"
+            | "kv_store"
+            | "wal_poison_reason"
+            | "wal_last_checkpoint_error"
+            | "data_flush_failure"
+            | "statements_recorded"
+            | "query_cache_hits"
+            | "query_cache_misses"
+            | "query_cache_entries"
+            | "auto_compactions"
+            | "auto_compactions_skipped_busy"
+    ) || metric.starts_with("wal_location:")
+}
+
+async fn database_stats_for(database: &Arc<Database>, operator: bool) -> Result<Vec<Row>, String> {
     let mut names: Vec<String> = table_names(database);
     names.sort();
 
@@ -1146,6 +1180,9 @@ async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
 
     let mut out = Vec::new();
     let mut push = |metric: &str, value: String, detail: &str| {
+        if !operator && of_the_server(metric) {
+            return;
+        }
         out.push(row(&[
             Cell::Text(metric.to_string()),
             Cell::Text(value),
@@ -1340,7 +1377,10 @@ async fn database_stats(database: &Arc<Database>) -> Result<Vec<Row>, String> {
 
     #[cfg(feature = "query_stats")]
     {
-        let (recorded, shapes) = crate::core::query_stats::counts();
+        let (recorded, mut shapes) = crate::core::query_stats::counts();
+        if !operator {
+            shapes = crate::core::query_stats::aggregated_in(&database.name).len();
+        }
         push(
             "statements_recorded",
             recorded.to_string(),
@@ -1531,6 +1571,10 @@ fn durability_metrics(locations: &[String]) -> Vec<(String, String, String)> {
 }
 
 async fn table_stats(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
+    table_stats_for(database, name, sees_the_server(database)).await
+}
+
+async fn table_stats_for(database: &Arc<Database>, name: &str, operator: bool) -> Result<Vec<Row>, String> {
     let relation = database
         .relation(name)
         .ok_or_else(|| format!("relation `{}` does not exist", name))?;
@@ -1547,6 +1591,9 @@ async fn table_stats(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, S
 
     let mut out = Vec::new();
     let mut push = |metric: &str, value: String, detail: &str| {
+        if !operator && of_the_server(metric) {
+            return;
+        }
         out.push(row(&[
             Cell::Text(metric.to_string()),
             Cell::Text(value),
@@ -2235,6 +2282,7 @@ async fn partitions(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, St
         Some(Relation::Partitioned(table)) => table,
     };
     let infos = table.partitions().await.map_err(|e| e.to_string())?;
+    let paths = sees_the_server(database);
     Ok(infos
         .into_iter()
         .map(|p| {
@@ -2242,7 +2290,7 @@ async fn partitions(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, St
                 Cell::Number(p.pid as u64),
                 Cell::Text(format!("{:#018x}", p.lo)),
                 Cell::Text(format!("{:#018x}", p.hi)),
-                Cell::Text(p.location.unwrap_or_default()),
+                Cell::Text(p.location.filter(|_| paths).unwrap_or_default()),
                 Cell::Text(p.state.to_string()),
                 Cell::Number(p.slots),
                 Cell::Number(p.bytes),
@@ -4953,6 +5001,39 @@ mod tests {
             "a single-directory database grew per-location rows: {:?}",
             metrics
         );
+    }
+
+    /// What a customer of a shared server is told: its database's figures,
+    /// and nothing of the server's directories or of the other databases.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_customers_statistics_name_no_path_and_count_no_one_else() {
+        let _ = crate::MAX_PERMITS_THREADS.get_or_init(|| 8);
+        let _ = crate::BATCH_SIZE.get_or_init(|| 1024 * 8);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("a UTF-8 path").to_string();
+        let database = Arc::new(Database::new(&path).await);
+        crate::core::rql::executor::execute(
+            crate::core::rql::lexer_s1::recognize_query_purpose("CREATE TABLE stats_mine (id BIGINT)").expect("a statement"),
+            database.clone(),
+        )
+        .await;
+        let told = |rows: Vec<Row>| -> Vec<(String, String)> {
+            let text = |r: &Row, i: usize| String::from_utf8_lossy(r.columns[i].data.into_slice()).into_owned();
+            rows.iter().map(|r| (text(r, 0), text(r, 1))).collect()
+        };
+
+        let whole = told(database_stats_for(&database, true).await.expect("stats"));
+        assert!(whole.iter().any(|(m, v)| m == "location" && *v == path), "{whole:?}");
+        let mut customer = told(database_stats_for(&database, false).await.expect("stats"));
+        customer.extend(told(table_stats_for(&database, "stats_mine", false).await.expect("table stats")));
+        for (metric, value) in &customer {
+            assert!(!value.contains(&path) && !metric.contains(&path), "{metric} = {value}");
+            assert!(!metric.starts_with("query_cache") && metric != "statements_recorded", "{metric}");
+        }
+        for kept in ["name", "tables", "total_bytes", "wal_poisoned", "row_slots"] {
+            assert!(customer.iter().any(|(m, _)| m == kept), "`{kept}` went missing");
+        }
     }
 
     /// The count has to be the set `SHOW TABLES` lists, or a console's front

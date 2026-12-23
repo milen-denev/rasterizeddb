@@ -71,6 +71,67 @@ pub(crate) fn upstream() -> Option<&'static str> {
     UPSTREAM.get().map(String::as_str)
 }
 
+/// The longest a client has to log in to a front end while a tenancy policy
+/// is installed: the listener is every customer's, and a socket that never
+/// logs in belongs to none of them.
+const TENANT_LOGIN_TIME: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long a connection has to finish its handshake: what the listener is
+/// configured with, and no more than [`TENANT_LOGIN_TIME`] under a policy.
+pub(crate) fn login_time(configured: std::time::Duration) -> std::time::Duration {
+    if crate::core::policy_hooks::installed() { configured.min(TENANT_LOGIN_TIME) } else { configured }
+}
+
+/// A connection that has not logged in yet, counted apart from the ones
+/// that have. Dropped when it logs in, or when it ends without.
+pub(crate) struct LoggingIn(StdArc<std::sync::atomic::AtomicUsize>);
+
+impl LoggingIn {
+    /// Counts the connection; with it, how many were logging in before it.
+    pub(crate) fn enter(count: &StdArc<std::sync::atomic::AtomicUsize>) -> (Self, usize) {
+        let before = count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        (LoggingIn(count.clone()), before)
+    }
+}
+
+impl Drop for LoggingIn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether a front end's listener takes no more connections: `active` are
+/// open, `logging_in` of them not logged in yet. With `apart` (a tenancy
+/// policy is installed) sockets that never log in do not use up the places
+/// of customers who did: each kind has `max` of its own.
+pub(crate) fn listener_is_full(active: usize, logging_in: usize, max: usize, apart: bool) -> bool {
+    if apart { active.saturating_sub(logging_in) >= max || logging_in >= max } else { active >= max }
+}
+
+/// The statement timeout a session runs under, in milliseconds: the one it
+/// asked for, never more than its tenant's `cap` (0 asks for none).
+pub(crate) fn bounded_timeout(asked: Option<u64>, cap: Option<u64>) -> Option<u64> {
+    match (asked, cap) {
+        (Some(asked), Some(cap)) if asked > 0 => Some(asked.min(cap)),
+        (_, Some(cap)) => Some(cap),
+        (asked, None) => asked,
+    }
+}
+
+/// Whether `password` is the one `verifier` was made from. A role that does
+/// not exist or has no password (`None`) matches nothing, the empty password
+/// included, and costs the same key derivation as one that has: how long a
+/// refusal takes must not say which roles and databases there are.
+pub(crate) fn password_matches(verifier: Option<&crate::auth::Verifier>, user: &str, password: &str) -> bool {
+    use crate::auth::Verifier;
+    static STAND_IN: std::sync::OnceLock<Verifier> = std::sync::OnceLock::new();
+    if !matches!(verifier, Some(Verifier::Scram { .. })) {
+        let stand_in = STAND_IN.get_or_init(|| crate::auth::build_scram_verifier("stand-in"));
+        std::hint::black_box(crate::auth::verify_password(stand_in, user, password));
+    }
+    verifier.is_some_and(|v| crate::auth::verify_password(v, user, password))
+}
+
 /// Cancels the statement of the session `(pid, key)` a bridge runs: here,
 /// or on a front-end node by a CancelRequest to its gateway.
 pub(crate) fn cancel(pid: i32, key: i32) {
@@ -178,6 +239,8 @@ async fn serve_proxied<S>(
     limits: ConnectionLimits,
     stream: S,
     parameters: HashMap<String, String>,
+    // A MySQL or SQL Server client's own session, not a gateway's.
+    front_end: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -199,18 +262,40 @@ where
             return Ok(());
         }
     };
-    {
+    let tenant_timeout = {
         let ctx = crate::core::policy_hooks::SessionContext {
             role: &login.user,
             database: &database.name,
             protocol: "proxied",
             superuser: login.superuser,
         };
-        if let Err(e) = crate::core::policy_hooks::tenancy().admit(&ctx) {
+        let policy = crate::core::policy_hooks::tenancy();
+        if let Err(e) = policy.admit(&ctx) {
             send_fatal_error_response(&mut conn, "28000", e.trim_start_matches("28000: ")).await?;
             return Ok(());
         }
-    }
+        // The database's own limits (T7), as a pgwire login is held to them.
+        // A gateway's sessions are left to the gateway: one client there may
+        // hold several.
+        if front_end {
+            let tenant = policy.limits(&database.name);
+            if let Some(max) = tenant.max_connections {
+                let sessions = catalog.listing().iter().find(|e| e.name == database.name).map_or(0, |e| e.sessions);
+                if sessions > max as u64 {
+                    send_fatal_error_response(
+                        &mut conn,
+                        "53300",
+                        &format!("too many connections for database \"{}\" (its limit is {max})", database.name),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+            tenant.statement_timeout_ms
+        } else {
+            None
+        }
+    };
     let mut key = [0u8; 4];
     crate::auth::fill_random(&mut key);
     let registration = crate::core::cancel::register_session(key);
@@ -228,7 +313,7 @@ where
     send_startup_responses(&mut conn, registration.pid, registration.key).await?;
     let parameters = with_role_settings(&database, &login.user, &parameters).await.into_owned();
     let startup = (
-        startup_statement_timeout(&parameters),
+        bounded_timeout(startup_statement_timeout(&parameters), tenant_timeout),
         startup_lock_timeout(&parameters),
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
@@ -472,7 +557,7 @@ impl PgBridge {
         let effective = login.clone();
         let (client, server) = tokio::io::duplex(BRIDGE_PIPE);
         let session = async move {
-            if let Err(e) = serve_proxied(catalog, guard, login, limits, server, parameters).await {
+            if let Err(e) = serve_proxied(catalog, guard, login, limits, server, parameters, implicit_assignment).await {
                 log::debug!("proxied session ended: {e}");
             }
         };
@@ -510,7 +595,11 @@ impl PgBridge {
                 b'Z' => break,
                 b'E' => {
                     let notice = PgNotice::parse(frame.body);
-                    return Err(OpenRefused::Io(io::Error::other(notice.message)));
+                    // Its own kind, so a front end can answer it with its
+                    // protocol's "too many connections".
+                    let limited = notice.code == "53300" && crate::core::policy_hooks::installed();
+                    let kind = if limited { io::ErrorKind::ResourceBusy } else { io::ErrorKind::Other };
+                    return Err(OpenRefused::Io(io::Error::new(kind, notice.message)));
                 }
                 _ => {}
             }
@@ -905,4 +994,47 @@ pub(crate) fn tls_acceptor_with_alpn(
     // point would reach a client expecting the other framing.
     config.send_tls13_tickets = 0;
     Ok(TlsAcceptor::from(StdArc::new(config)))
+}
+
+#[cfg(test)]
+mod tenant_limit_tests {
+    use super::*;
+
+    /// Sockets that never log in fill their own share, not the logged-in
+    /// customers'; without a policy every connection counts alike.
+    #[test]
+    fn sockets_that_never_log_in_do_not_fill_the_listener() {
+        assert!(!listener_is_full(20, 15, 10, true), "5 logged in of 10");
+        assert!(listener_is_full(15, 5, 10, true), "10 logged in");
+        assert!(listener_is_full(10, 10, 10, true), "10 logging in");
+        assert!(!listener_is_full(9, 9, 10, false));
+        assert!(listener_is_full(10, 9, 10, false));
+        let count = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (one, before) = LoggingIn::enter(&count);
+        assert_eq!(before, 0);
+        assert_eq!(LoggingIn::enter(&count).1, 1, "and gone again with its guard");
+        drop(one);
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_session_cannot_ask_for_more_time_than_its_tenant_has() {
+        assert_eq!(bounded_timeout(Some(500), Some(1000)), Some(500));
+        assert_eq!(bounded_timeout(Some(5000), Some(1000)), Some(1000));
+        assert_eq!(bounded_timeout(Some(0), Some(1000)), Some(1000), "0 asks for none");
+        assert_eq!(bounded_timeout(None, Some(1000)), Some(1000));
+        assert_eq!(bounded_timeout(Some(0), None), Some(0));
+        assert_eq!(bounded_timeout(None, None), None);
+    }
+
+    /// A role with no password took the empty one (over TDS, and over MySQL
+    /// for a client that sent it by full authentication).
+    #[test]
+    fn a_role_without_a_password_matches_none() {
+        let real = crate::auth::build_scram_verifier("right");
+        assert!(password_matches(Some(&real), "u", "right"));
+        assert!(!password_matches(Some(&real), "u", "wrong"));
+        assert!(!password_matches(None, "u", ""));
+        assert!(!password_matches(None, "u", "stand-in"));
+    }
 }

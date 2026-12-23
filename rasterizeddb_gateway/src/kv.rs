@@ -22,13 +22,20 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use rasterizeddb_router::key::{KeyFamily, level_hash};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
+use crate::pg;
 use crate::state::Shared;
 
-/// The longest command the gateway relays (64 MiB).
-const MAX_COMMAND: usize = 64 << 20;
+/// The longest argument the gateway relays (64 MiB).
+const MAX_ARGUMENT: usize = 64 << 20;
+
+/// The longest command, all of its arguments together.
+const MAX_COMMAND: usize = 256 << 20;
+
+/// The longest line: a length, a number, a simple string or an error.
+const MAX_LINE: usize = 1 << 20;
 
 /// Which arguments of a command are keys: `(first, step, last)`, `last`
 /// negative counting from the end (Redis's own key specs, simplified).
@@ -64,59 +71,109 @@ fn shard_of_key(shared: &Shared, key: &[u8]) -> Result<u32, String> {
     Ok(shared.map.local().shard_of_block(h >> 16))
 }
 
-/// Reads one RESP value's bytes from `r` into `out` (whole, nested).
-fn read_value<'a, R: tokio::io::AsyncBufRead + Unpin + Send + 'a>(
-    r: &'a mut R,
-    out: &'a mut Vec<u8>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>> {
-    Box::pin(async move {
-        use tokio::io::AsyncBufReadExt;
-        let start = out.len();
-        let n = r.read_until(b'\n', out).await?;
-        if n == 0 {
+/// What a value may take while it is read: from a client all three, from a
+/// shard none (its replies are its own).
+struct Bounds<'a> {
+    total: usize,
+    /// The longest wait for its next bytes.
+    stall: Option<std::time::Duration>,
+    /// Counts what was read of it.
+    held: Option<&'a mut pg::Held>,
+}
+
+impl Bounds<'_> {
+    fn none() -> Bounds<'static> {
+        Bounds { total: usize::MAX, stall: None, held: None }
+    }
+
+    /// `bytes` of the value are here.
+    fn room(&mut self, bytes: usize) -> std::io::Result<()> {
+        if bytes > self.total {
+            return Err(invalid("a RESP value past the limit"));
+        }
+        match &mut self.held {
+            Some(h) if bytes > pg::COUNTED && !h.hold(bytes.next_multiple_of(pg::COUNTED)) => {
+                Err(invalid("the gateway's memory for large messages is in use by other sessions"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Moves what has arrived to `out`, `most` bytes of it at most and none
+    /// after a line's end when `line`; whether that end came. Memory is taken
+    /// for what is here, never for what a length announces.
+    async fn some<R: AsyncBufRead + Unpin>(&mut self, r: &mut R, out: &mut Vec<u8>, most: usize, line: bool) -> std::io::Result<bool> {
+        let came = r.fill_buf();
+        let buf = match self.stall {
+            None => came.await?,
+            Some(limit) => tokio::time::timeout(limit, came)
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "a command stopped arriving before its end"))??,
+        };
+        if buf.is_empty() {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        let buf = &buf[..buf.len().min(most)];
+        let end = if line { buf.iter().position(|&b| b == b'\n') } else { None };
+        let n = end.map_or(buf.len(), |i| i + 1);
+        out.extend_from_slice(&buf[..n]);
+        r.consume(n);
+        self.room(out.len())?;
+        Ok(end.is_some())
+    }
+}
+
+fn invalid(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, what)
+}
+
+/// Reads one RESP value's bytes from `r` into `out` (whole, nested).
+async fn read_value<R: AsyncBufRead + Unpin>(r: &mut R, out: &mut Vec<u8>, bounds: &mut Bounds<'_>) -> std::io::Result<()> {
+    // The values still to come. What is nested in what does not matter to
+    // where the outermost one ends, so nothing is kept of it.
+    let mut items = 1i64;
+    while items > 0 {
+        items -= 1;
+        let start = out.len();
+        while !bounds.some(r, out, usize::MAX, true).await? {
+            if out.len() - start > MAX_LINE {
+                return Err(invalid("a RESP line past the limit"));
+            }
         }
         let line = &out[start..];
         if line.len() < 3 || !line.ends_with(b"\r\n") {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a malformed RESP line"));
+            return Err(invalid("a malformed RESP line"));
         }
         let tag = line[0];
         let num = || -> std::io::Result<i64> {
-            std::str::from_utf8(&line[1..line.len() - 2])
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "a malformed RESP length"))
+            std::str::from_utf8(&line[1..line.len() - 2]).ok().and_then(|s| s.parse().ok()).ok_or_else(|| invalid("a malformed RESP length"))
         };
         match tag {
-            b'+' | b'-' | b':' | b'_' | b'#' | b',' | b'(' => Ok(()),
+            b'+' | b'-' | b':' | b'_' | b'#' | b',' | b'(' => {}
             b'$' | b'!' | b'=' => {
                 let len = num()?;
                 if len < 0 {
-                    return Ok(());
+                    continue;
                 }
                 let len = len as usize;
-                if len > MAX_COMMAND {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a RESP string past the limit"));
+                if len > MAX_ARGUMENT {
+                    return Err(invalid("a RESP string past the limit"));
                 }
-                let at = out.len();
-                out.resize(at + len + 2, 0);
-                r.read_exact(&mut out[at..]).await?;
-                Ok(())
+                let end = out.len() + len + 2;
+                while out.len() < end {
+                    let most = end - out.len();
+                    bounds.some(r, out, most, false).await?;
+                }
             }
             b'*' | b'~' | b'>' | b'%' | b'|' => {
-                let n = num()?;
-                if n < 0 {
-                    return Ok(());
-                }
-                let items = if tag == b'%' || tag == b'|' { 2 * n } else { n };
-                for _ in 0..items {
-                    read_value(r, out).await?;
-                }
-                Ok(())
+                let n = num()?.max(0);
+                let n = if tag == b'%' || tag == b'|' { n.checked_mul(2) } else { Some(n) };
+                items = n.and_then(|n| items.checked_add(n)).ok_or_else(|| invalid("a RESP array past the limit"))?;
             }
-            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "an unknown RESP type")),
+            _ => return Err(invalid("an unknown RESP type")),
         }
-    })
+    }
+    Ok(())
 }
 
 /// A command's arguments, from its RESP array bytes.
@@ -149,6 +206,9 @@ pub async fn serve(shared: Arc<Shared>, addr: SocketAddr, shards: BTreeMap<u32, 
     };
     log::info!("kv (Redis protocol) listening on {addr}");
     let shards = Arc::new(shards);
+    // Every Redis client together: many send their first commands before any
+    // login, so there is no database to count one of them in.
+    let share = Arc::new(pg::Share::new(shared.cfg.database_large_share()));
     loop {
         let Ok((sock, from)) = listener.accept().await else {
             continue;
@@ -163,9 +223,9 @@ pub async fn serve(shared: Arc<Shared>, addr: SocketAddr, shards: BTreeMap<u32, 
         }
         #[cfg(not(feature = "firewall"))]
         let _ = from;
-        let (shared, shards) = (shared.clone(), shards.clone());
+        let (shared, shards, share) = (shared.clone(), shards.clone(), share.clone());
         tokio::spawn(async move {
-            if let Err(e) = client(shared, shards, sock, from.ip()).await {
+            if let Err(e) = client(shared, shards, share, sock, from.ip()).await {
                 log::debug!("kv client ended: {e}");
             }
         });
@@ -177,7 +237,6 @@ struct Upstream {
     w: tokio::net::tcp::OwnedWriteHalf,
 }
 
-#[cfg(any(feature = "firewall", test))]
 /// The database a Redis login name picks, as the shard reads it
 /// (`listen::Served::resolve`): `role@database`, else the default one. A
 /// suffix that names no database there is a default-database role, so
@@ -190,7 +249,6 @@ fn login_database<'a>(user: &'a [u8], default: &'a str) -> std::borrow::Cow<'a, 
     }
 }
 
-#[cfg(any(feature = "firewall", test))]
 /// The login name an `AUTH` or `HELLO … AUTH user pass` carries, if any.
 fn login_user<'a>(name: &str, args: &[&'a [u8]]) -> Option<&'a [u8]> {
     match name {
@@ -200,45 +258,92 @@ fn login_user<'a>(name: &str, args: &[&'a [u8]]) -> Option<&'a [u8]> {
     }
 }
 
-async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: TcpStream, ip: std::net::IpAddr) -> std::io::Result<()> {
+/// The `AUTH` or `HELLO … AUTH user pass` in `args` with a password nobody
+/// has, for a login the firewall refuses: the shard answers it as it answers
+/// a wrong password, in its own words and time. An answer of the gateway's
+/// own would tell that the database exists and has a rule.
+#[cfg(any(feature = "firewall", test))]
+fn with_wrong_password(name: &str, args: &[&[u8]]) -> Vec<u8> {
+    let at = match name {
+        "AUTH" => Some(2),
+        _ => args.iter().position(|a| a.eq_ignore_ascii_case(b"AUTH")).map(|i| i + 2),
+    };
+    let wrong: String = crate::scram::random_bytes::<16>().iter().map(|b| format!("{b:02x}")).collect();
+    let mut out = format!("*{}\r\n", args.len()).into_bytes();
+    for (i, a) in args.iter().enumerate() {
+        out.extend_from_slice(&bulk(if Some(i) == at { wrong.as_bytes() } else { a }));
+    }
+    out
+}
+
+async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, share: Arc<pg::Share>, sock: TcpStream, ip: std::net::IpAddr) -> std::io::Result<()> {
     let (rd, mut wr) = sock.into_split();
     let mut rd = BufReader::new(rd);
     let mut ups: BTreeMap<u32, Upstream> = BTreeMap::new();
     // Session commands replayed on each new upstream, in order.
     let mut replay: Vec<Vec<u8>> = Vec::new();
-    // The databases this connection has logged in to (the default first):
-    // a rule change that refuses any of them closes it.
+    // The databases this connection has logged in to (the default first),
+    // and `Ended::now` before each login: a rule change that refuses any of
+    // them closes it, and so does a drop of one, whose name may be another
+    // customer's next.
+    let mut databases: Vec<(String, u64)> = vec![(shared.cfg.api_shard_database.clone(), shared.ended.now())];
+    let mut ended_rx = shared.ended.subscribe();
     #[cfg(feature = "firewall")]
     let mut fw_rx = crate::firewall::global().subscribe();
-    #[cfg(feature = "firewall")]
-    let mut databases: Vec<String> = vec![shared.cfg.api_shard_database.clone()];
     #[cfg(not(feature = "firewall"))]
     let _ = ip;
+    let mut held = pg::Held::new(&shared.large).sharing(&share);
+    let stall = (!shared.cfg.message_stall.is_zero()).then_some(shared.cfg.message_stall);
     loop {
+        held.hold(0);
         let mut cmd = Vec::new();
-        #[cfg(feature = "firewall")]
         let read = {
+            // What the client is told when it is over.
+            #[cfg(feature = "firewall")]
             let refused = async {
                 loop {
                     if fw_rx.changed().await.is_err() {
                         std::future::pending::<()>().await;
                     }
-                    if let Some(d) = databases.iter().find(|d| !crate::firewall::global().allows(d, Some(ip))) {
-                        return d.clone();
+                    if let Some((d, _)) = databases.iter().find(|(d, _)| !crate::firewall::global().allows(d, Some(ip))) {
+                        log::info!("firewall: closed a Redis connection of database {d:?} from {}: a rule changed", crate::firewall::normalise(ip));
+                        return crate::firewall::refusal(d);
                     }
                 }
             };
-            tokio::select! {
-                r = read_value(&mut rd, &mut cmd) => r,
-                d = refused => {
-                    log::info!("firewall: closed a Redis connection of database {d:?} from {}: a rule changed", crate::firewall::normalise(ip));
-                    let _ = wr.write_all(format!("-ERR {}\r\n", crate::firewall::refusal(&d)).as_bytes()).await;
+            #[cfg(not(feature = "firewall"))]
+            let refused = std::future::pending::<String>();
+            let dropped = async {
+                loop {
+                    if let Some((d, _)) = databases.iter().find(|(d, since)| shared.ended.is_over(d, *since)) {
+                        return crate::state::ended_message(d);
+                    }
+                    if ended_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            let next = async {
+                // Between commands a client may be quiet for as long as it
+                // likes.
+                if rd.fill_buf().await?.is_empty() {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                read_value(&mut rd, &mut cmd, &mut Bounds { total: MAX_COMMAND, stall, held: Some(&mut held) }).await
+            };
+            let over = tokio::select! {
+                r = next => Ok(r),
+                m = refused => Err(m),
+                m = dropped => Err(m),
+            };
+            match over {
+                Ok(r) => r,
+                Err(message) => {
+                    let _ = wr.write_all(format!("-ERR {message}\r\n").as_bytes()).await;
                     return Ok(());
                 }
             }
         };
-        #[cfg(not(feature = "firewall"))]
-        let read = read_value(&mut rd, &mut cmd).await;
         match read {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -266,17 +371,16 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
             continue;
         }
         if session(&name) {
+            // The login's database, if it names one, and before it is made.
+            let login = login_user(&name, &args).map(|u| (login_database(u, &shared.cfg.api_shard_database).into_owned(), shared.ended.now()));
             #[cfg(feature = "firewall")]
-            if let Some(user) = login_user(&name, &args) {
-                let database = login_database(user, &shared.cfg.api_shard_database).into_owned();
-                if !crate::firewall::global().admit(&database, Some(ip), "Redis") {
-                    wr.write_all(format!("-ERR {}\r\n", crate::firewall::refusal(&database)).as_bytes()).await?;
-                    return Ok(());
-                }
-                if !databases.contains(&database) {
-                    databases.push(database);
-                }
-            }
+            let wrong = match &login {
+                Some((database, _)) if !crate::firewall::global().admit(database, Some(ip), "Redis") => Some(with_wrong_password(&name, &args)),
+                _ => None,
+            };
+            #[cfg(not(feature = "firewall"))]
+            let wrong: Option<Vec<u8>> = None;
+            let sent = wrong.as_ref().unwrap_or(&cmd);
             // Checked by the first shard it reaches; replayed on the others.
             let target = match ups.keys().next().copied().or_else(|| shards.keys().next().copied()) {
                 Some(s) => s,
@@ -285,11 +389,22 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
                     continue;
                 }
             };
-            let reply = match relay(&mut ups, &shards, &replay, target, &cmd).await {
+            let mut reply = match relay(&mut ups, &shards, &replay, target, sent).await {
                 Ok(r) => r,
                 Err(e) => format!("-ERR shard {target}: {e}\r\n").into_bytes(),
             };
+            // A server that asks for no password took this one: it is refused
+            // here, and the connection that is logged in there now is not kept.
+            if wrong.is_some() && !reply.starts_with(b"-") {
+                ups.remove(&target);
+                reply = b"-WRONGPASS invalid username-password pair or user is disabled.\r\n".to_vec();
+            }
             if !reply.starts_with(b"-") {
+                if let Some(login) = login
+                    && !databases.iter().any(|(d, _)| *d == login.0)
+                {
+                    databases.push(login);
+                }
                 replay.push(cmd.clone());
                 // The connections already open get it too.
                 for id in ups.clone_keys() {
@@ -378,14 +493,14 @@ async fn relay(
         for c in replay {
             up.w.write_all(c).await?;
             let mut ignored = Vec::new();
-            read_value(&mut up.r, &mut ignored).await?;
+            read_value(&mut up.r, &mut ignored, &mut Bounds::none()).await?;
         }
         ups.insert(id, up);
     }
     let up = ups.get_mut(&id).expect("inserted above");
     up.w.write_all(cmd).await?;
     let mut reply = Vec::new();
-    read_value(&mut up.r, &mut reply).await?;
+    read_value(&mut up.r, &mut reply, &mut Bounds::none()).await?;
     Ok(reply)
 }
 
@@ -405,6 +520,66 @@ mod tests {
         assert_eq!(login_database(b"a@b@acme", "postgres"), "acme");
         assert_eq!(login_database(b"bob", "postgres"), "postgres");
         assert_eq!(login_database(b"@acme", "postgres"), "postgres", "no role before the @: a default-database role");
+    }
+
+    #[test]
+    fn a_refused_login_reaches_the_shard_with_a_password_nobody_has() {
+        let auth: Vec<&[u8]> = vec![b"AUTH", b"bob@acme", b"right"];
+        let sent = with_wrong_password("AUTH", &auth);
+        let args = args_of(&sent).unwrap();
+        assert_eq!((args[0], args[1], args.len()), (&b"AUTH"[..], &b"bob@acme"[..], 3));
+        assert!(args[2] != b"right" && args[2].len() == 32);
+        let hello: Vec<&[u8]> = vec![b"HELLO", b"3", b"auth", b"eve@shop", b"right", b"SETNAME", b"x"];
+        let sent = with_wrong_password("HELLO", &hello);
+        let args = args_of(&sent).unwrap();
+        assert!(args[4] != b"right");
+        assert_eq!((&args[..4], &args[5..]), (&hello[..4], &hello[5..]), "the rest as the client sent it");
+    }
+
+    #[tokio::test]
+    async fn kv_values_are_read_as_they_arrive() {
+        async fn read(bytes: &[u8]) -> std::io::Result<usize> {
+            let mut out = Vec::new();
+            read_value(&mut &*bytes, &mut out, &mut Bounds::none()).await?;
+            assert_eq!(out, bytes[..out.len()]);
+            Ok(out.len())
+        }
+        for whole in [&b"+OK\r\n"[..], b"$2\r\nhi\r\n", b"$-1\r\n", b"*-1\r\n", b"*0\r\n", b"*2\r\n*1\r\n:1\r\n$3\r\na\r\n\r\n", b"%1\r\n+a\r\n*2\r\n:1\r\n:2\r\n"] {
+            let mut more = whole.to_vec();
+            more.extend_from_slice(b"+NEXT\r\n");
+            assert_eq!(read(&more).await.unwrap(), whole.len(), "one value, not the next");
+        }
+        // Any depth: nothing is kept for each level.
+        let mut deep = b"*1\r\n".repeat(200_000);
+        deep.extend_from_slice(b":1\r\n");
+        assert_eq!(read(&deep).await.unwrap(), deep.len());
+        for bad in [&b"*9223372036854775807\r\n%9223372036854775807\r\n"[..], b"$999999999999\r\n", b"?\r\n", b"$x\r\n"] {
+            assert_eq!(read(bad).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
+        assert_eq!(read(b"$5\r\nhi").await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn a_kv_length_takes_no_memory_and_what_arrives_is_counted() {
+        let memory = pg::LargeMemory::new(1 << 30, std::time::Duration::ZERO);
+        let share = Arc::new(pg::Share::new(1 << 20));
+        let mut held = pg::Held::new(&memory).sharing(&share);
+        let stall = Some(std::time::Duration::from_millis(50));
+        let (mut client, server) = tokio::io::duplex(8 << 20);
+        let mut r = BufReader::new(server);
+        client.write_all(b"*1\r\n$67108864\r\nabc").await.unwrap();
+        let mut out = Vec::new();
+        let e = read_value(&mut r, &mut out, &mut Bounds { total: MAX_COMMAND, stall, held: Some(&mut held) }).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "it stopped arriving");
+        assert!(out.capacity() <= pg::COUNTED && share.used() == 0, "{} bytes for a length", out.capacity());
+        // Two megabytes of an argument, where all Redis clients have one.
+        let mut big = b"$2097152\r\n".to_vec();
+        big.resize(big.len() + (2 << 20), b'x');
+        let e = read_value(&mut BufReader::new(&big[..]), &mut Vec::new(), &mut Bounds { total: MAX_COMMAND, stall, held: Some(&mut held) }).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert!(share.used() > 0);
+        drop(held);
+        assert_eq!(share.used(), 0);
     }
 
     #[test]

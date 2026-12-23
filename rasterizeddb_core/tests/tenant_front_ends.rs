@@ -1,0 +1,332 @@
+//! The MySQL and SQL Server ports of a server many customers share (a
+//! tenancy policy is installed): neither says, before a login or after it,
+//! which other customers there are, what they run, or how busy they are.
+//!
+//! In a file of its own because a policy is installed once per process. The
+//! clients are written out here: what is checked is what the server puts on
+//! the wire, code and words.
+
+#![cfg(all(unix, feature = "mysql_wire", feature = "mssql_wire"))]
+
+use std::path::Path;
+use std::time::Duration;
+
+use rasterizeddb_core::auth::{AuthMethod, Role, build_scram_verifier, ensure_role_catalogue};
+use rasterizeddb_core::core::database::catalog::DatabaseCatalog;
+use rasterizeddb_core::core::policy_hooks::{ProcessSurface, SessionContext, TenancyPolicy, TenantLimits, install_tenancy};
+use rasterizeddb_core::core::rql::{executor, lexer_s1::recognize_query_purpose};
+use rasterizeddb_core::{mssql, mysql, pgwire::ConnectionLimits};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+/// As the strict policy of the licensed crate rules on these points.
+struct Strict;
+
+impl TenancyPolicy for Strict {
+    fn is_process_admin(&self, ctx: &SessionContext<'_>) -> bool {
+        ctx.superuser && ctx.database == "postgres"
+    }
+    fn may_see_database(&self, ctx: &SessionContext<'_>, name: &str) -> bool {
+        name == ctx.database || self.is_process_admin(ctx)
+    }
+    fn may_use(&self, ctx: &SessionContext<'_>, _surface: ProcessSurface) -> Result<(), String> {
+        if self.is_process_admin(ctx) { Ok(()) } else { Err("42501: the operator's".to_string()) }
+    }
+    fn limits(&self, database: &str) -> TenantLimits {
+        TenantLimits { max_connections: (database == "small").then_some(1), ..TenantLimits::default() }
+    }
+}
+
+type Answer = Result<Vec<Vec<Option<String>>>, (u16, String)>;
+
+struct MySql {
+    sock: UnixStream,
+    id: u32,
+}
+
+impl MySql {
+    async fn packet(sock: &mut UnixStream) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 4];
+        sock.read_exact(&mut head).await.expect("a packet");
+        let mut body = vec![0; u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize];
+        sock.read_exact(&mut body).await.expect("a whole packet");
+        (head[3], body)
+    }
+
+    async fn send(sock: &mut UnixStream, seq: u8, body: &[u8]) {
+        let mut out = (body.len() as u32).to_le_bytes()[..3].to_vec();
+        out.push(seq);
+        out.extend_from_slice(body);
+        sock.write_all(&out).await.unwrap();
+    }
+
+    /// `ff code(2) '#' state(5) message`.
+    fn error(body: &[u8]) -> (u16, String) {
+        assert_eq!(body[0], 0xff, "an error packet: {body:?}");
+        (u16::from_le_bytes([body[1], body[2]]), String::from_utf8_lossy(&body[9..]).into_owned())
+    }
+
+    async fn login(path: &Path, user: &str, password: &str, database: &str) -> Result<MySql, (u16, String)> {
+        let mut sock = UnixStream::connect(path).await.unwrap();
+        let (_, greeting) = Self::packet(&mut sock).await;
+        let at = 1 + greeting[1..].iter().position(|b| *b == 0).unwrap() + 1;
+        let id = u32::from_le_bytes(greeting[at..at + 4].try_into().unwrap());
+        // PROTOCOL_41, CONNECT_WITH_DB, SECURE_CONNECTION, PLUGIN_AUTH.
+        let mut p = (512u32 | 8 | 32768 | 1 << 19).to_le_bytes().to_vec();
+        p.extend_from_slice(&(1u32 << 24).to_le_bytes());
+        p.push(46);
+        p.extend_from_slice(&[0; 23]);
+        p.extend_from_slice(user.as_bytes());
+        p.push(0);
+        // No scramble the server could know: it asks for the password.
+        p.push(32);
+        p.extend_from_slice(&[7; 32]);
+        p.extend_from_slice(database.as_bytes());
+        p.push(0);
+        p.extend_from_slice(b"caching_sha2_password\0");
+        Self::send(&mut sock, 1, &p).await;
+        let (seq, asked) = Self::packet(&mut sock).await;
+        if asked[0] == 0xff {
+            return Err(Self::error(&asked));
+        }
+        assert_eq!(asked, [0x01, 0x04], "full authentication");
+        Self::send(&mut sock, seq + 1, &[password.as_bytes(), &[0u8][..]].concat()).await;
+        let (_, answer) = Self::packet(&mut sock).await;
+        if answer[0] == 0xff { Err(Self::error(&answer)) } else { Ok(MySql { sock, id }) }
+    }
+
+    async fn query(&mut self, sql: &str) -> Answer {
+        Self::send(&mut self.sock, 0, &[&[0x03u8][..], sql.as_bytes()].concat()).await;
+        let (_, first) = Self::packet(&mut self.sock).await;
+        match first[0] {
+            0xff => return Err(Self::error(&first)),
+            0x00 => return Ok(Vec::new()),
+            _ => {}
+        }
+        let end = |p: &[u8]| p[0] == 0xfe && p.len() < 9;
+        while !end(&Self::packet(&mut self.sock).await.1) {}
+        let mut rows = Vec::new();
+        loop {
+            let (_, p) = Self::packet(&mut self.sock).await;
+            if end(&p) {
+                return Ok(rows);
+            }
+            let (mut row, mut i) = (Vec::new(), 0);
+            while i < p.len() {
+                let (len, used) = match p[i] {
+                    0xfb => {
+                        row.push(None);
+                        i += 1;
+                        continue;
+                    }
+                    0xfc => (u16::from_le_bytes([p[i + 1], p[i + 2]]) as usize, 3),
+                    n => (n as usize, 1),
+                };
+                i += used;
+                row.push(Some(String::from_utf8_lossy(&p[i..i + len]).into_owned()));
+                i += len;
+            }
+            rows.push(row);
+        }
+    }
+
+    async fn refusal(&mut self, sql: &str) -> (u16, String) {
+        self.query(sql).await.expect_err(sql)
+    }
+
+    /// One figure of SHOW STATUS.
+    async fn status(&mut self, name: &str) -> u64 {
+        let rows = self.query(&format!("SHOW STATUS LIKE '{name}'")).await.unwrap();
+        rows[0][1].as_deref().unwrap().parse().unwrap()
+    }
+}
+
+/// The error a SQL Server login is refused with; `None` when it is let in.
+async fn tds_refusal(path: &Path, user: &str, password: &str, database: &str) -> Option<(i32, String)> {
+    async fn message(sock: &mut UnixStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut head = [0u8; 8];
+            sock.read_exact(&mut head).await.expect("a TDS packet");
+            let mut body = vec![0; u16::from_be_bytes([head[2], head[3]]) as usize - 8];
+            sock.read_exact(&mut body).await.unwrap();
+            out.extend(body);
+            if head[1] & 1 != 0 {
+                return out;
+            }
+        }
+    }
+    async fn send(sock: &mut UnixStream, kind: u8, body: &[u8]) {
+        let mut out = vec![kind, 1];
+        out.extend_from_slice(&(body.len() as u16 + 8).to_be_bytes());
+        out.extend_from_slice(&[0, 0, 1, 0]);
+        out.extend_from_slice(body);
+        sock.write_all(&out).await.unwrap();
+    }
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let mut sock = UnixStream::connect(path).await.unwrap();
+    // PRELOGIN with one option, ENCRYPTION: not supported.
+    send(&mut sock, 0x12, &[1, 0, 6, 0, 1, 0xff, 2]).await;
+    message(&mut sock).await;
+    // LOGIN7: 94 bytes of fixed header, then the texts it points at.
+    let mut p = vec![0u8; 94];
+    p[4..8].copy_from_slice(&0x7400_0004u32.to_le_bytes());
+    let password: Vec<u8> = utf16(password).iter().map(|b| b.rotate_left(4) ^ 0xa5).collect();
+    for (at, text) in [(36, utf16("h")), (40, utf16(user)), (44, password), (48, utf16("t")), (52, utf16("s")), (68, utf16(database))] {
+        let offset = p.len() as u16;
+        p[at..at + 2].copy_from_slice(&offset.to_le_bytes());
+        p[at + 2..at + 4].copy_from_slice(&(text.len() as u16 / 2).to_le_bytes());
+        p.extend(text);
+    }
+    let len = p.len() as u32;
+    p[..4].copy_from_slice(&len.to_le_bytes());
+    send(&mut sock, 0x10, &p).await;
+    let answer = message(&mut sock).await;
+    // ERROR: token, length(2), number(4), state, class, characters(2), text.
+    (answer[0] == 0xaa).then(|| {
+        let chars = u16::from_le_bytes([answer[9], answer[10]]) as usize;
+        let text: Vec<u16> = answer[11..11 + chars * 2].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        (i32::from_le_bytes(answer[3..7].try_into().unwrap()), String::from_utf16_lossy(&text))
+    })
+}
+
+async fn scenario(dir: &Path) {
+    let catalog = DatabaseCatalog::open(None, "postgres").await.expect("a catalogue");
+    let default = catalog.get("postgres").unwrap();
+    ensure_role_catalogue(&default, "root", Some("rootpw"), AuthMethod::ScramSha256).await.unwrap();
+    // `clerk` is a role of acme and of small; `open` has no password.
+    for (database, roles) in [("acme", &["clerk", "open"][..]), ("globex", &["boss"][..]), ("small", &["clerk"][..])] {
+        let database = catalog.create(database).await.unwrap();
+        for name in roles {
+            let role = Role {
+                name: name.to_string(),
+                verifier: (*name != "open").then(|| build_scram_verifier("pw")),
+                can_login: true,
+                is_superuser: false,
+            };
+            let answer = executor::execute(recognize_query_purpose(&role.insert_statement()).unwrap(), database.clone()).await;
+            assert_ne!(answer.first(), Some(&3), "{name}: {}", String::from_utf8_lossy(&answer));
+        }
+    }
+    let (my, ms) = (dir.join("my.sock"), dir.join("ms.sock"));
+    let listener = mysql::bind(mysql::MyConfig {
+        tcp: None,
+        socket: Some(mysql::MySocket { path: my.clone(), mode: 0o600, group: None, auth: None }),
+        auth: mysql::MyAuth::Password,
+        tls: mysql::MyTls::Disable,
+        cert_path: None,
+        key_path: None,
+        bootstrap_user: "root".into(),
+        bootstrap_password: Some("rootpw".into()),
+        limits: ConnectionLimits::default(),
+    })
+    .await
+    .unwrap();
+    let _my = mysql::serve(listener, catalog.clone()).await.unwrap();
+    let listener = mssql::bind(mssql::MsConfig {
+        tcp: None,
+        socket: Some(mssql::MsSocket { path: ms.clone(), mode: 0o600, group: None, auth: None }),
+        auth: mssql::MsAuth::Password,
+        tls: mssql::MsTls::Disable,
+        cert_path: None,
+        key_path: None,
+        bootstrap_user: "root".into(),
+        bootstrap_password: Some("rootpw".into()),
+        limits: ConnectionLimits::default(),
+        case_insensitive: false,
+        unique_index_error: 2601,
+        guid_order: false,
+    })
+    .await
+    .unwrap();
+    let _ms = mssql::serve(listener, catalog.clone()).await.unwrap();
+
+    // Before login: a wrong password, no such role, no such database, and
+    // the default database's own superuser in a database that is not there.
+    let wrong = MySql::login(&my, "clerk", "no", "acme").await.err().expect("a wrong password");
+    assert_eq!(wrong.0, 1045, "{wrong:?}");
+    assert_eq!(MySql::login(&my, "clerk", "pw", "globex").await.err(), Some(wrong.clone()), "no such role");
+    assert_eq!(MySql::login(&my, "clerk", "pw", "nosuch").await.err(), Some(wrong), "no such database");
+    assert_eq!(MySql::login(&my, "root", "rootpw", "nosuch").await.err().map(|e| e.0), Some(1045));
+    assert_eq!(MySql::login(&my, "open", "", "acme").await.err().map(|e| e.0), Some(1045), "no password is not an empty one");
+    let wrong = tds_refusal(&ms, "clerk", "no", "acme").await.expect("a wrong password");
+    assert_eq!(wrong.0, 18456, "{wrong:?}");
+    assert_eq!(tds_refusal(&ms, "clerk", "pw", "globex").await.as_ref(), Some(&wrong), "no such role");
+    assert_eq!(tds_refusal(&ms, "clerk", "pw", "nosuch").await.as_ref(), Some(&wrong), "no such database");
+    assert_eq!(tds_refusal(&ms, "root", "rootpw", "nosuch").await.map(|e| e.0), Some(18456));
+    assert_eq!(tds_refusal(&ms, "open", "", "acme").await.map(|e| e.0), Some(18456), "no password is not an empty one");
+    assert_eq!(tds_refusal(&ms, "clerk", "pw", "acme").await, None, "the right one is let in");
+
+    // After it: another customer's database is no database.
+    let mut boss = MySql::login(&my, "boss", "pw", "globex").await.ok().expect("globex's own login");
+    let mut clerk = MySql::login(&my, "clerk", "pw", "acme").await.ok().expect("acme's own login");
+    assert_eq!(clerk.query("SHOW DATABASES").await.unwrap(), [[Some("acme".to_string())]]);
+    assert!(clerk.query("SHOW CREATE DATABASE acme").await.is_ok());
+    assert!(clerk.query("SHOW TABLE STATUS FROM acme").await.is_ok());
+    for sql in [
+        "USE {}",
+        "SHOW CREATE DATABASE {}",
+        "SHOW TABLES FROM {}",
+        "SHOW TABLE STATUS FROM {}",
+        "SHOW COLUMNS FROM t FROM {}",
+        "SHOW INDEX FROM t FROM {}",
+    ] {
+        for database in ["globex", "postgres", "nosuch"] {
+            let got = clerk.refusal(&sql.replace("{}", database)).await;
+            assert_eq!(got, (1049, format!("Unknown database '{database}'")), "{sql}");
+        }
+    }
+
+    // Its connections are none of this one's business either.
+    let mine = |rows: Vec<Vec<Option<String>>>| rows.into_iter().map(|r| r[0].clone().unwrap()).collect::<Vec<_>>();
+    assert_eq!(mine(clerk.query("SHOW FULL PROCESSLIST").await.unwrap()), [clerk.id.to_string()]);
+    let got = clerk.refusal(&format!("KILL {}", boss.id)).await;
+    assert_eq!(got, (1094, format!("Unknown thread id: {}", boss.id)));
+    assert_eq!(clerk.status("Threads_connected").await, 1);
+    let before = clerk.status("Questions").await;
+    for _ in 0..50 {
+        boss.query("SELECT 1").await.unwrap();
+    }
+    assert_eq!(clerk.status("Questions").await, before + 1, "its own statement alone");
+
+    // The operator sees them all.
+    let mut root = MySql::login(&my, "root", "rootpw", "postgres").await.ok().expect("the operator");
+    let all = mine(root.query("SHOW PROCESSLIST").await.unwrap());
+    for id in [clerk.id, boss.id, root.id] {
+        assert!(all.contains(&id.to_string()), "{id} in {all:?}");
+    }
+    assert!(root.query("SHOW DATABASES").await.unwrap().len() >= 4);
+    assert!(root.status("Threads_connected").await >= 3);
+
+    // A customer's connection limit holds on these ports.
+    let held = MySql::login(&my, "clerk", "pw", "small").await.ok().expect("the one it may have");
+    assert_eq!(MySql::login(&my, "clerk", "pw", "small").await.err().map(|e| e.0), Some(1040));
+    assert_eq!(tds_refusal(&ms, "clerk", "pw", "small").await.map(|e| e.0), Some(17809));
+    drop(held);
+}
+
+#[test]
+fn a_customer_learns_nothing_of_the_others_over_mysql_or_tds() {
+    let _ = rasterizeddb_core::MAX_PERMITS_THREADS.set(4);
+    let _ = rasterizeddb_core::BATCH_SIZE.set(1024);
+    install_tenancy(Box::new(Strict)).expect("the only policy of this process");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(32 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(120), scenario(&path)).await.expect("the test wedged")
+            });
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

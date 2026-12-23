@@ -856,7 +856,6 @@ fn registry() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<Se
 /// open a connection and every other session's running statement.
 pub fn register_session(key: [u8; 4]) -> CancelRegistration {
     start_overrun_watch();
-    static NEXT_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
     let session = Arc::new(SessionCancel {
         key,
         current: std::sync::Mutex::new(None),
@@ -869,18 +868,33 @@ pub fn register_session(key: [u8; 4]) -> CancelRegistration {
         part_owned: std::sync::Mutex::new(None),
     });
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-    let pid = loop {
-        // Positive and nonzero, and not one a live session already holds.
-        let candidate = NEXT_PID.fetch_add(1, Ordering::Relaxed) & 0x7fff_ffff;
-        if candidate != 0 && !map.contains_key(&candidate) {
-            break candidate;
-        }
-    };
+    let pid = fresh_pid(crate::core::policy_hooks::installed(), |pid| map.contains_key(&pid));
     map.insert(pid, session.clone());
     CancelRegistration {
         pid,
         key: i32::from_be_bytes(key),
         session,
+    }
+}
+
+/// A process id for a new session: positive, and not one `taken` says a live
+/// session holds. Counted up, or drawn at random (`unordered`) where customers
+/// share the process: the gap between two of one's own sessions counted the
+/// sessions everybody else opened in between.
+fn fresh_pid(unordered: bool, taken: impl Fn(i32) -> bool) -> i32 {
+    static NEXT_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+    loop {
+        let next = if unordered {
+            let mut bytes = [0u8; 4];
+            crate::auth::fill_random(&mut bytes);
+            i32::from_be_bytes(bytes)
+        } else {
+            NEXT_PID.fetch_add(1, Ordering::Relaxed)
+        };
+        let candidate = next & 0x7fff_ffff;
+        if candidate != 0 && !taken(candidate) {
+            return candidate;
+        }
     }
 }
 
@@ -933,13 +947,15 @@ fn keys_match(a: &[u8; 4], b: &[u8; 4]) -> bool {
 ///
 /// The native protocol has no `BackendKeyData` to hand a key out in before
 /// the statement runs, so the client picks the key itself. Tokens are scoped
-/// by the user that registered them, so two users choosing the same token
-/// never meet, and a cancel can only ever stop its own user's statement.
+/// by the database and the user that registered them, so two users choosing
+/// the same token never meet, and a cancel can only ever stop its own user's
+/// statement. The database is part of the user: roles are per database, and
+/// `app` of one is not `app` of another.
 /// While the token is registered the slot behaves exactly as a pgwire
 /// session's does (see [`SessionCancel`]): each statement of the query
 /// publishes itself in turn, and a cancel flags the one running.
 pub struct TokenRegistration {
-    key: (String, String),
+    key: TokenKey,
     session: Arc<SessionCancel>,
 }
 
@@ -962,18 +978,22 @@ impl Drop for TokenRegistration {
     }
 }
 
-type TokenMap = std::collections::HashMap<(String, String), Arc<SessionCancel>>;
+/// The database's id (`Database::id`, never its name, which can be used
+/// again), the user and the token.
+type TokenKey = (u64, String, String);
+
+type TokenMap = std::collections::HashMap<TokenKey, Arc<SessionCancel>>;
 
 fn tokens() -> &'static std::sync::Mutex<TokenMap> {
     static TOKENS: std::sync::OnceLock<std::sync::Mutex<TokenMap>> = std::sync::OnceLock::new();
     TOKENS.get_or_init(Default::default)
 }
 
-/// Registers `token` for `user` until the returned guard is dropped; `None`
-/// when that user already has a query running under it (a client reusing a
-/// token it is still waiting on).
-pub fn register_token(user: &str, token: &str) -> Option<TokenRegistration> {
-    let key = (user.to_string(), token.to_string());
+/// Registers `token` for `user` of the database whose id is `database` until
+/// the returned guard is dropped; `None` when that user already has a query
+/// running under it (a client reusing a token it is still waiting on).
+pub fn register_token(database: u64, user: &str, token: &str) -> Option<TokenRegistration> {
+    let key = (database, user.to_string(), token.to_string());
     let mut map = tokens().lock().unwrap_or_else(|e| e.into_inner());
     if map.contains_key(&key) {
         return None;
@@ -994,13 +1014,14 @@ pub fn register_token(user: &str, token: &str) -> Option<TokenRegistration> {
 }
 
 /// Answers a native `CANCEL`: stops the statement `user`'s query registered
-/// under `token` is running. Returns whether one was flagged; `false` when no
-/// query holds the token, or one does but is between two statements.
-pub fn cancel_token(user: &str, token: &str) -> bool {
+/// under `token` in database `database` is running. Returns whether one was
+/// flagged; `false` when no query holds the token, or one does but is between
+/// two statements.
+pub fn cancel_token(database: u64, user: &str, token: &str) -> bool {
     let session = tokens()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&(user.to_string(), token.to_string()))
+        .get(&(database, user.to_string(), token.to_string()))
         .cloned();
     let Some(session) = session else {
         return false;
@@ -1118,6 +1139,52 @@ mod cancel_request_tests {
         let key = a.key;
         drop(a);
         assert!(!cancel_request(pid, key));
+    }
+
+    /// Where customers share the process a pid says nothing of how many
+    /// sessions the others opened: consecutive ones are not neighbours.
+    #[test]
+    fn unordered_pids_do_not_count_sessions() {
+        let pids: Vec<i32> = (0..8).map(|_| fresh_pid(true, |_| false)).collect();
+        assert!(pids.iter().all(|p| *p > 0), "{pids:?}");
+        assert!(pids.windows(2).any(|w| (i64::from(w[1]) - i64::from(w[0])).abs() > 1000), "{pids:?}");
+        // One a live session holds is never given out again.
+        let first = std::cell::Cell::new(None);
+        let pid = fresh_pid(true, |p| {
+            let refused = first.get().is_none();
+            if refused {
+                first.set(Some(p));
+            }
+            refused
+        });
+        assert_ne!(Some(pid), first.get());
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    /// A role of the same name in another database neither stops a statement
+    /// by its token, nor finds the token taken, nor learns that it is in use.
+    #[test]
+    fn a_token_belongs_to_its_database() {
+        let (a, b) = (0xCA9C_0001u64, 0xCA9C_0002u64);
+        let victim = register_token(a, "app", "job-1").expect("free");
+        let statement = Arc::new(StatementCancel::new(None));
+        let published = victim.session().publish(statement.clone());
+
+        assert!(!cancel_token(b, "app", "job-1"), "another database's role stopped it");
+        assert_eq!(statement.tripped(), None);
+        let other = register_token(b, "app", "job-1").expect("the token is free in another database");
+        assert!(register_token(a, "app", "job-1").is_none(), "taken in its own");
+        drop(other);
+
+        assert!(cancel_token(a, "app", "job-1"));
+        assert_eq!(statement.tripped(), Some(CancelReason::UserRequest));
+        drop(published);
+        drop(victim);
+        assert!(register_token(a, "app", "job-1").is_some(), "free again");
     }
 }
 
