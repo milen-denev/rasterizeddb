@@ -9,20 +9,22 @@
 
 use super::{epoch_log, identity, index_section, marker, snapshot};
 use crate::core::filter::persist;
-use crate::core::index::{gin, key};
-use crate::core::{jsonb, text_search, vector};
+use crate::core::index::{gin, key, paged};
+use crate::core::{jsonb, text_search, vector, vector_graph};
 
 /// The versions 1.2.9 writes by. A release that changes one rebuilds every
 /// index at its first start: `RELEASES.md` has to say so.
 pub const RELEASE_1_2_9: &str = "snapshot:1,identity:1,section:2,marker:1,epochs:1,keys:1,json_text:1,\
                                  gin_items:2,gin_hash:2,filters:1,filter_section:6,lexemes:1,languages:1,\
-                                 elements:1,trigrams:1,vectors:2";
+                                 elements:1,trigrams:1,vectors:2,graphs:1,runs:1";
 
 /// Each part of the tuple, with this build's version of it and the oldest it
 /// still reads.
-fn parts() -> [(&'static str, u32, u32); 16] {
+fn parts() -> [(&'static str, u32, u32); 18] {
     // Trusted only when equal (`identity::VersionTuple`, and the shape hash,
-    // which holds the last five).
+    // which holds the five from `lexemes`). The last two are files of their
+    // own beside the snapshot: a vector index's graph and a paged index's
+    // runs, each built again when its version is another.
     let same = |name, version| (name, version, version);
     [
         same("snapshot", snapshot::SNAPSHOT_FORMAT_VER),
@@ -41,6 +43,8 @@ fn parts() -> [(&'static str, u32, u32); 16] {
         same("elements", jsonb::ELEMENT_DERIVE_VERSION),
         same("trigrams", jsonb::TRIGRAM_DERIVE_VERSION),
         same("vectors", vector::ANN_DERIVE_VERSION),
+        same("graphs", vector_graph::SAVED_VERSION),
+        same("runs", paged::RUN_VERSION),
     ]
 }
 
@@ -53,7 +57,7 @@ pub fn tuple() -> String {
 /// wrote, or why it would rebuild them.
 pub fn loads(theirs: &str) -> Result<(), String> {
     let ours = parts();
-    let mut seen = [false; 16];
+    let mut seen = [false; 18];
     for part in theirs.trim().split(',') {
         let (name, version) = part.trim().split_once(':').ok_or_else(|| format!("\"{part}\" is not name:version"))?;
         let version: u32 = version.parse().map_err(|_| format!("\"{part}\" has no version number"))?;
