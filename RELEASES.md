@@ -53,6 +53,7 @@
 - **A parameter sent without a type is read as the type of the column it is compared with.** `WHERE r = $1` on a `real` column finds its row.
 - **A subquery's value keeps its type** when a function or an operator reads it, and in `CREATE TABLE … AS SELECT (SELECT …)`. `length((SELECT b …))` of a `bytea` counted the characters of its text.
 - **`EXISTS (…)` is false, not `NULL`,** for a row whose compared column is `NULL`, so `NOT (EXISTS (…))` keeps that row.
+- **An expression over aggregates of a join has PostgreSQL's column name**: `SELECT coalesce(max(b.x), 0) FROM a JOIN b …` names its column `coalesce`, as it does over one table; it was `?column?`. Code that reads such a column by the old name needs an alias. `max` and `min` of a `timestamp` over a join are shown without `+00`.
 - **A grouped join sorts by the column that `ORDER BY` names**, also when two columns or two calls have one name (`f.k, g.k`; `max(a), max(b)`), so a `LIMIT` keeps the right rows. A `RIGHT` or `FULL JOIN` with a constant false `WHERE` returns no rows.
 - **`UNION`, `INTERSECT` and `EXCEPT` match a stored value with an equal computed one** for arrays, `bytea`, bit strings, ranges, `tsvector`, `timestamp` and `cidr`, and sort them as PostgreSQL does.
 - **`ROLLUP`, `CUBE` and `GROUPING SETS`** take `boolean` and `jsonb` keys, show a computed key beside its own column, and can be filtered with `HAVING GROUPING(k) = 1`. `GROUP BY mod(a, b)` shows its keys.

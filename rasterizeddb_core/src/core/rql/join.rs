@@ -7714,7 +7714,9 @@ fn build_aggregate_stage(
                 expr: parsed,
                 inputs,
                 db_type,
-                label: alias.unwrap_or_else(|| "?column?".to_string()),
+                // PostgreSQL's name for it, as one table's has:
+                // `coalesce(max(b.x), 0)` is `coalesce`.
+                label: alias.unwrap_or_else(|| pg_column_name(expr)),
             });
             continue;
         }

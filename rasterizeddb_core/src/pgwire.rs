@@ -20841,18 +20841,14 @@ fn join_output_columns(
                     ..
                 } => match advertised_at(field.write_order as usize, ty.clone()) {
                     bpchar @ DbType::BPCHAR(_) => (name, bpchar),
-                    // A `timestamp`'s, which another zone than UTC tells
-                    // from a `timestamptz`'s.
-                    DbType::TIMESTAMP if !crate::core::session_zone::current().is_utc() => (name, DbType::TIMESTAMP),
-                    _ => (name, ty),
+                    // A `timestamp`'s has no zone, in a session of any.
+                    DbType::TIMESTAMP => (name, DbType::TIMESTAMP),
+                    _ => (name, item.reported_type()),
                 },
-                // `coalesce(json_agg(x), '[]')` is `json`.
-                crate::core::rql::aggregate::SelectItem::Computed { expr, .. }
-                    if ty == DbType::STRING && crate::core::rql::expr::yields_json_text(expr) =>
-                {
-                    (name, DbType::JSONTEXT)
-                }
-                _ => (name, ty),
+                // As one table's aggregates are (`select_list_fields`):
+                // `coalesce(json_agg(x), '[]')` is `json`,
+                // `max(coalesce(a.ts, b.ts))` a `timestamp`.
+                _ => (name, item.reported_type()),
             })
             .collect(),
     }

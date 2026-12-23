@@ -657,7 +657,7 @@ fn the_rows_a_limit_keeps_are_the_outer_item_s_to_decide() {
 }
 
 /// [`pg_rows`], with the names of the columns.
-async fn pg_named(db: &Arc<Database>, s: &mut Session, sql: &str) -> (Vec<String>, Vec<Vec<Option<String>>>) {
+pub(super) async fn pg_named(db: &Arc<Database>, s: &mut Session, sql: &str) -> (Vec<String>, Vec<Vec<Option<String>>>) {
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None))
         .await
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
