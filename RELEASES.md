@@ -5,6 +5,7 @@
 ### Changed behaviour: check before you update
 
 - **An export that drains a table no longer replaces a file** (Rust, C# and JavaScript clients). A program that drains to one fixed path now gets an error when the file from the last time is still there, and no rows are deleted. That file may be the only copy of the rows drained into it. Give each file a new name, or set `replace` (`Export::replace`, `Replace`, `{ replace: true }`) to overwrite as before. An export without `drain` still replaces the file.
+- **A session's time zone takes effect.** `SET TIME ZONE`, `SET TimeZone`, the zone a client sends when it connects, and `time_zone` over the MySQL protocol were accepted and ignored, and every session was in UTC. Now a `TIMESTAMPTZ` written without an offset is read in the session's zone and shown in it, and `::date`, `date_trunc`, `extract` and the casts between `TIMESTAMP` and `TIMESTAMPTZ` use it, as in PostgreSQL. **Many drivers send the zone of the machine they run on (the PostgreSQL JDBC driver does)**: such a program now writes and reads other instants than before for times without an offset. Rows already stored do not change. To stay as you were, have the client send `UTC`, or write the offset. An unknown zone at login ends the connection (`22023`). What a table declares (a `DEFAULT`, a `CHECK`, a generated column) reads a time without an offset as UTC in every session.
 - **An error message no longer begins with its SQLSTATE.** Some did: `0A000: …`. A client that looked for the code in the text must read the code field. The sharding codes `RDB02` and `RDB03` stay in the message.
 - **A row outside a partition's bound is refused with `23514`**, as in PostgreSQL, when an `INSERT`, `COPY` or `UPDATE` names the partition itself. Write through the parent to have rows placed ([docs/declarative-partitioning.md](docs/declarative-partitioning.md#writing-to-a-partition-by-name)).
 - **A generated column cannot be a partition key** (`42P17`), as in PostgreSQL. A table made with one earlier keeps working, and every query reads all its partitions.
@@ -30,6 +31,11 @@
 - **`RENAME COLUMN` rewrites the views that read the column**, and each view keeps the names of its own columns. It is refused (`0A000`) when a view's text does not say which table the column is of ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#ddl)).
 - In `WITH k AS (…) DELETE FROM k`, or an `UPDATE` or `INSERT` of `k`, the table written is the table `k`. A table or a `WITH` item may have the name of another table's column or alias.
 - A dump taken with `pg_dump` 16 has no `SET STATISTICS 0` for every column.
+
+- **An `UPDATE … FROM` or `DELETE … USING` beside a writer that never pauses gets its turn.** It could lose the same row at every attempt and end in `40001`. It now locks the rows it lost before it tries again.
+- **`'today'`, `'now'`, `'epoch'`, `AM`/`PM` and zone names are read in dates and timestamps**, as in PostgreSQL. `'infinity'` can be compared and shown; storing it is refused.
+- `UPDATE ONLY`, `DELETE FROM ONLY`, a column list after the alias of a joined write's source, and `HAVING (c) IS [NOT] TRUE`, `FALSE` or `UNKNOWN` work.
+- `coalesce(d, '')` of a date is an error (`22007`) over the PostgreSQL protocol, as there. MySQL's `IFNULL(d, '')` and SQL Server's `ISNULL(d, '')` keep working.
 
 ### Functions a table calls
 
@@ -60,6 +66,7 @@
 ### Functions and values
 
 - **Enum types, domains, `oid` and `name` work as a function's parameter and result types.** The call failed. The value is held to the type's labels (22P02) and the domain's checks (23514).
+- **A function's argument names the caller's column.** When the function's body read the same table, or an alias of the same name, as the statement that called it, `f(id)` took the body's `id`: every row got one row's answer, and `UPDATE s SET v = f(id)` stored it. **If you have such an `UPDATE`, run it again.** A call whose argument cannot be told apart is refused, and so is an aggregate or a window call as the argument of a function that reads a table.
 - **`CALL` takes named arguments**: `CALL p(1, b => 'x')`. A `CALL` that fits no procedure names the argument types it was given, as PostgreSQL does.
 - **`'x' || value` writes the value's text for `time`, `timetz`, `interval`, `inet`, `cidr`, `macaddr`, bit strings, geometric types, vectors, ranges and arrays.** It wrote the stored bytes. The same goes for `concat()` and `format()`.
 - **`inet::text` has the netmask of a single host**: `10.0.0.1/32`, as in PostgreSQL, also when an `inet` is stored in a text column. The value itself still prints as `10.0.0.1`. A comparison such as `ip::text = '10.0.0.1'` no longer matches: use `host(ip)` or `ip = '10.0.0.1'`. A generated column or an index over `ip::text` keeps the old text for rows already there until they are written again: `UPDATE t SET ip = ip`.

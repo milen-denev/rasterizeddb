@@ -102,9 +102,11 @@ PostgreSQL's `timestamp`: a wall-clock time. A zone written in a literal is read
 and **discarded**, as `timestamp_in` discards it, so
 `'2024-01-01 10:00:00+02'` stores 10:00. `TIMESTAMPTZ` (and `TIMESTAMP WITH TIME
 ZONE`, and this engine's own `DATETIME`) is an instant: the same literal stores
-08:00 UTC. The session time zone is always UTC, so both hold the same
-microseconds for a literal with no zone, and `ALTER COLUMN … TYPE timestamp` /
-`TYPE timestamptz` rewrites no row. Every path a literal reaches a column by
+08:00 UTC. A `TIMESTAMPTZ` literal with no zone is read in the session's
+`TimeZone`, and the value is shown in it. The zone is UTC until the client sends
+one when it connects or runs `SET TIME ZONE`. What a table declares (a
+`DEFAULT`, a `CHECK`, a generated column) reads a literal with no zone as UTC in
+every session. Every path a literal reaches a column by
 reads it this way: `INSERT` (single- and multi-row, `DEFAULT`, `ON CONFLICT DO
 UPDATE`), `UPDATE`, a backfilled `ADD COLUMN … DEFAULT`, and every predicate
 compared with the column (the scan, `IN`, `BETWEEN`, the filter and secondary
@@ -112,7 +114,7 @@ indexes, a prepared statement's bound text, a `CASE` condition).
 
 On the wire a `timestamp` column is described as `timestamp` (OID 1114) and
 shown with no offset, `2021-01-01 00:00:00`; a `timestamptz` keeps OID 1184 and
-its `+00`. The description and the value are formatted from one type
+its offset, `+00` in a UTC session. The description and the value are formatted from one type
 (`DbType::TIMESTAMP`), on every path that describes a column: a plain select, a
 join, `MIN`/`MAX`, a CTE or derived table, `RETURNING`, a window,
 `information_schema.columns` (`timestamp without time zone`), and a parameter
