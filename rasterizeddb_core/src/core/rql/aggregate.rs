@@ -1069,12 +1069,10 @@ impl SelectItem {
             {
                 DbType::TIMESTAMP
             }
-            // `lag(p) OVER (…)`, in a session whose zone is not UTC: shown as
-            // an instant there, the value itself was another.
+            // `lag(p) OVER (…)`: described and shown as `timestamptz`, and in
+            // a session whose zone is not UTC as another time.
             SelectItem::Window { spec, .. }
-                if !crate::core::session_zone::current().is_utc()
-                    && self.result_type() == DbType::DATETIME
-                    && spec.yields_timestamp() =>
+                if self.result_type() == DbType::DATETIME && spec.yields_timestamp() =>
             {
                 DbType::TIMESTAMP
             }
