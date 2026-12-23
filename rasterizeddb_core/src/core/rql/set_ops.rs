@@ -402,6 +402,16 @@ pub fn widened_branch_integers(
     // rendered empty.
     let declared: Vec<Vec<Option<DbType>>> =
         branches.iter().map(|branch| branch_types(branch, database, relations, false)).collect();
+    widened_told_types(branches, database, declared)
+}
+
+/// [`widened_branch_integers`] of branches whose [`branch_types`] are
+/// `declared`.
+pub(crate) fn widened_told_types(
+    branches: &[String],
+    database: &Arc<Database>,
+    declared: Vec<Vec<Option<DbType>>>,
+) -> Vec<Option<DbType>> {
     let width = declared.iter().map(Vec::len).min().unwrap_or(0);
     let sides: Vec<Vec<Side>> = branches.iter().zip(&declared).map(|(b, t)| branch_sides(b, t)).collect();
     // The column's type where the first branch, which describes it, has none

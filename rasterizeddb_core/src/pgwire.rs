@@ -7222,6 +7222,9 @@ pub(crate) async fn describe_query(
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::plain_branch_parentheses(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::set_branches::values_as_selects(&catalog) {
+        catalog = text;
+    }
     // `doc #>> ARRAY[…]`, as `rewrite_statement_text` reads it: with a
     // placeholder's stand-in in it (`describe_for_wire`), a constant path.
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::json_path_arrays(&catalog) {
@@ -7264,7 +7267,7 @@ pub(crate) async fn describe_query(
         crate::core::rql::named_arguments::rewrite,
         crate::core::sql_scan::timezone_calls,
         crate::core::sql_scan::computed_reg_casts,
-        crate::core::sql_scan::bare_select_aliases,
+        crate::core::rql::select_aliases::written,
         crate::core::sql_scan::constant_order_terms,
         crate::core::sql_scan::expand_array_calls,
         crate::core::sql_scan::vector_subscripts,
@@ -7470,15 +7473,19 @@ pub(crate) async fn describe_query(
         _ => None,
     };
     let stmt = grouping_sets.as_deref().unwrap_or(stmt);
-    let window_join = crate::core::rql::window_join::rewrite_statement(stmt, &|name| relation_column_names(database, name));
+    use crate::core::rql::set_branches::each;
+    let window_join =
+        each(stmt, &|sql| crate::core::rql::window_join::rewrite_statement(sql, &|name| relation_column_names(database, name)));
     let stmt = window_join.as_deref().unwrap_or(stmt);
-    let nested_join = crate::core::rql::nested_join::rewrite_statement(stmt, &|name| relation_column_names(database, name));
+    let nested_join =
+        each(stmt, &|sql| crate::core::rql::nested_join::rewrite_statement(sql, &|name| relation_column_names(database, name)));
     let stmt = nested_join.as_deref().unwrap_or(stmt);
-    let join_on = crate::core::rql::join_on::rewrite_statement(stmt, &|name| relation_column_names_carried(database, name));
+    let join_on =
+        each(stmt, &|sql| crate::core::rql::join_on::rewrite_statement(sql, &|name| relation_column_names_carried(database, name)));
     let stmt = join_on.as_deref().unwrap_or(stmt);
-    let distinct_on = crate::core::rql::distinct_on::rewrite_statement(stmt);
+    let distinct_on = each(stmt, &crate::core::rql::distinct_on::rewrite_statement);
     let stmt = distinct_on.as_deref().unwrap_or(stmt);
-    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order_in(stmt, database);
+    let grouped_order = each(stmt, &|sql| crate::core::rql::distinct_on::rewrite_grouped_order_in(sql, database));
     let stmt = grouped_order.as_deref().unwrap_or(stmt);
     // A `WITH` prefix is stripped and the statement it introduces is described
     // instead — but the outer query usually reads a CTE *as its source
@@ -8084,16 +8091,45 @@ async fn widen_union_fields(
             }
         }
     }
+    // A branch whose text does not tell a column's type (a window over a
+    // join, a derived table's expression) runs as a relation of its rows
+    // (`set_branches::materialize`): its description tells it.
+    let mut told: Vec<Vec<Option<DbType>>> = Vec::with_capacity(branches.len());
+    for branch in &branches {
+        let own = crate::core::rql::set_ops::branch_types(branch, database, &relations, false);
+        if own.len() == fields.len() && own.iter().all(Option::is_some) {
+            told.push(own);
+            continue;
+        }
+        let whole = crate::core::sql_scan::without_outer_parentheses(branch);
+        let described = match Box::pin(describe_resolved(database, whole, &relations)).await? {
+            Some((columns, _)) => Some(columns),
+            None => Box::pin(describe_query(database, whole)).await?.map(|(columns, _)| columns),
+        };
+        let mut types = own;
+        if let Some(columns) = described.filter(|c| c.len() == fields.len()) {
+            types.resize(columns.len(), None);
+            for (held, (_, t)) in types.iter_mut().zip(columns) {
+                if held.is_none() {
+                    *held = Some(t);
+                }
+            }
+        }
+        told.push(types);
+    }
     Ok(union_bpchar_fields(
         &branches,
+        crate::core::rql::join::find_keyword(&text, "UNION", 0).is_none(),
         database,
-        widen_fields_by(crate::core::rql::set_ops::widened_branch_integers(&branches, database, &relations), fields),
+        widen_fields_by(crate::core::rql::set_ops::widened_told_types(&branches, database, told), fields),
     ))
 }
 
 /// A `UNION` column described from its first branch as `character(n)`
 /// (`DbType::BPCHAR`) is padded to `n` only when every branch yields
-/// `character(n)` of that length there. Otherwise it is PostgreSQL's
+/// `character(n)` of that length there, or nothing but NULLs, or when no
+/// other branch's rows come out (`EXCEPT`, `INTERSECT`: `first_alone`).
+/// Otherwise it is PostgreSQL's
 /// `bpchar` with no length (the first branch's type wins where each casts
 /// to the other, as `character` and `text` do): shown as stored, which is
 /// right for a text branch's value and leaves a `character(n)` branch's
@@ -8101,6 +8137,7 @@ async fn widen_union_fields(
 /// another length.
 fn union_bpchar_fields(
     branches: &[String],
+    first_alone: bool,
     database: &Arc<Database>,
     mut fields: Vec<(String, DbType)>,
 ) -> Vec<(String, DbType)> {
@@ -8112,13 +8149,22 @@ fn union_bpchar_fields(
         .iter()
         .map(|branch| crate::core::rql::set_ops::branch_bpchar_widths(branch, database))
         .collect();
+    let width_of = |branch: usize, at: usize| widths[branch].get(at).copied().flatten();
+    let only_nulls = |branch: usize, at: usize| {
+        crate::core::rql::set_ops::branch_types(&branches[branch], database, &[], false).get(at) == Some(&Some(DbType::NULL))
+    };
     for (at, (_, ty)) in fields.iter_mut().enumerate() {
-        let DbType::BPCHAR(n) = *ty else { continue };
-        let each: Vec<Option<u32>> = widths.iter().map(|w| w.get(at).copied().flatten()).collect();
-        *ty = if each.iter().all(|w| *w == Some(u32::from(n))) {
-            DbType::BPCHAR(n)
-        } else {
-            DbType::BPCHAR(0)
+        if !matches!(ty, DbType::BPCHAR(_)) {
+            continue;
+        }
+        *ty = match (0..branches.len()).find_map(|branch| width_of(branch, at)) {
+            Some(n)
+                if (first_alone && width_of(0, at) == Some(n))
+                    || (0..branches.len()).all(|branch| width_of(branch, at) == Some(n) || only_nulls(branch, at)) =>
+            {
+                DbType::bpchar(n)
+            }
+            _ => DbType::BPCHAR(0),
         };
     }
     fields
@@ -12001,6 +12047,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(text) = crate::core::sql_scan::nested_branch_parentheses(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `SELECT a FROM t UNION VALUES (6)`: the list as the SELECT it means
+    // (`rql::set_branches::values_as_selects`).
+    if let Some(text) = crate::core::rql::set_branches::values_as_selects(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `INSERT INTO t (SELECT …)` and `CREATE TABLE t AS (SELECT …)`: the
     // query in parentheses, the same way (`sql_scan::source_query_parentheses`).
     if let Cow::Owned(text) = crate::core::sql_scan::source_query_parentheses(&stmt) {
@@ -12032,8 +12083,8 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::computed_reg_casts(&stmt) {
         stmt = Cow::Owned(text);
     }
-    // `v > 0 applied`: a bare alias after an expression (`sql_scan::bare_select_aliases`).
-    if let Some(text) = crate::core::sql_scan::bare_select_aliases(&stmt) {
+    // `v > 0 applied`: a bare alias after an expression (`rql::select_aliases`).
+    if let Some(text) = crate::core::rql::select_aliases::written(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `UPDATE ONLY t` (`join_write::without_only`).
@@ -12256,6 +12307,7 @@ pub(crate) fn rewrite_statement_text<'a>(
 /// over joins, nested joins, `DISTINCT ON` and grouped orders, each as plain
 /// queries over derived tables. `None` when there is nothing to rewrite.
 fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>, (&'static str, String)> {
+    use crate::core::rql::set_branches::each;
     use std::borrow::Cow;
     let mut stmt = Cow::Borrowed(sql);
     fn take(stmt: &mut Cow<'_, str>, text: Option<String>) {
@@ -12271,26 +12323,30 @@ fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>,
         Some(Err(refusal)) => return Err(refusal),
         None => {}
     }
+    // Each of a set operation's branches alone, here and below
+    // (`core::rql::set_branches`).
     let window_join =
-        crate::core::rql::window_join::rewrite_statement(&stmt, &|name| relation_column_names(database, name));
+        each(&stmt, &|sql| crate::core::rql::window_join::rewrite_statement(sql, &|name| relation_column_names(database, name)));
     take(&mut stmt, window_join);
     // A join operand that is an expression (`ON a.g = b.id::text`), computed
     // by a derived table standing in for its relation (`core::rql::join_on`).
     // After the window rewrite, whose inner query may hold the join.
     // A JOIN whose right side is a join (`LEFT JOIN a x INNER JOIN b y ON …
     // ON …`, NPoco's): the group as a derived table (`core::rql::nested_join`).
-    let nested_join = crate::core::rql::nested_join::rewrite_statement(&stmt, &|name| relation_column_names(database, name));
+    let nested_join =
+        each(&stmt, &|sql| crate::core::rql::nested_join::rewrite_statement(sql, &|name| relation_column_names(database, name)));
     take(&mut stmt, nested_join);
-    let join_on = crate::core::rql::join_on::rewrite_statement(&stmt, &|name| relation_column_names_carried(database, name));
+    let join_on =
+        each(&stmt, &|sql| crate::core::rql::join_on::rewrite_statement(sql, &|name| relation_column_names_carried(database, name)));
     take(&mut stmt, join_on);
     // `DISTINCT ON` over a join or with an aggregate or a window: the same
     // statement over a derived table, before anything reads its table set
     // (`core::rql::distinct_on`).
-    let distinct_on = crate::core::rql::distinct_on::rewrite_statement(&stmt);
+    let distinct_on = each(&stmt, &crate::core::rql::distinct_on::rewrite_statement);
     take(&mut stmt, distinct_on);
     // A grouped query sorted by an aggregate or a key that is no select
     // item, over a derived table that computes it (same module).
-    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order_in(&stmt, database);
+    let grouped_order = each(&stmt, &|sql| crate::core::rql::distinct_on::rewrite_grouped_order_in(sql, database));
     take(&mut stmt, grouped_order);
     Ok(match stmt {
         Cow::Owned(text) => Some(text),
@@ -14958,7 +15014,7 @@ pub(crate) fn result_description(
         QueryPurpose::QueryRows(qr) if from_less_first_branch(&qr.query).is_some() => {
             from_less_first_branch(&qr.query)
         }
-        QueryPurpose::QueryRows(qr) if crate::core::rql::join::statement_has_join(&qr.query) => {
+        QueryPurpose::QueryRows(qr) if crate::core::rql::join::statement_has_join(&qr.query) || opens_with_bracketed_join(&qr.query) => {
             let schema_of = |name: &str| database.schema_view(name).map(|t| t.schema().fields.clone());
             match crate::core::rql::join::plan_statement(&crate::core::rql::join::first_branch(&qr.query), &schema_of) {
                 Ok(plan) => Some(join_output_columns(&plan, database)),
@@ -15157,6 +15213,7 @@ pub(crate) fn result_description(
                 // tables already materialised into real relations.
                 Some(branches) => union_bpchar_fields(
                     &branches,
+                    crate::core::rql::join::find_keyword(&qr.query, "UNION", 0).is_none(),
                     database,
                     widen_fields_by(
                         crate::core::rql::set_ops::widened_branch_integers(&branches, database, &[]),
@@ -16692,7 +16749,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "2203F"
     } else if has("invalid regular expression") {
         "2201B"
-    } else if has("statement too complex") {
+    } else if has("statement too complex") || has("stack depth limit exceeded") {
         "54001"
     } else if has("invalid hexadecimal") {
         // `byteain`'s hex errors are `invalid_parameter_value`.
@@ -21051,6 +21108,12 @@ fn validate_serialized_rows(rows_bytes: &[u8]) -> io::Result<usize> {
         count += 1;
     }
     Ok(count)
+}
+
+/// Whether the first branch of a set operation is a join in brackets, `(SELECT
+/// … FROM a JOIN b … LIMIT 2) UNION …`, which no look at the whole finds.
+fn opens_with_bracketed_join(query: &str) -> bool {
+    query.trim_start().starts_with('(') && crate::core::rql::join::statement_has_join(&crate::core::rql::join::first_branch(query))
 }
 
 /// The columns of a set operation's first branch when it has no `FROM`

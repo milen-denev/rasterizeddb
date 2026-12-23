@@ -4564,6 +4564,12 @@ async fn materialize_derived_inner(
         found_any = true;
     }
 
+    // The branches of a set operation, each through all of this alone.
+    if let Some(rewritten) = crate::core::rql::set_branches::materialize(&current, database, temps, tx).await? {
+        current = rewritten;
+        found_any = true;
+    }
+
     // A window over a join, as the window over the join's derived table
     // (`rql::window_join`). The top level rewrites its own here too, and a
     // derived table's or a CTE's body never passed there either: EF Core's

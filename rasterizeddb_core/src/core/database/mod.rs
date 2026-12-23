@@ -8765,7 +8765,11 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     // pgwire opens, commits or replays around them, and a native statement
     // has no such transaction to hand them. The reads share the statement's
     // one snapshot (`run_native_query`), the bodies' included.
-    if crate::core::rql::cte::has_with_clause(stmt) || crate::core::rql::cte::next_derived_table(stmt).is_some() {
+    // A set operation too, whose branches may each hold one or a `LATERAL`
+    // item (`rql::set_branches`).
+    let set_operation =
+        crate::core::rql::set_branches::may_be_one(stmt) && crate::core::rql::statement_snapshot::is_read_only(stmt);
+    if set_operation || crate::core::rql::cte::has_with_clause(stmt) || crate::core::rql::cte::next_derived_table(stmt).is_some() {
         if !crate::core::rql::statement_snapshot::is_read_only(stmt) {
             return error_response(
                 "a write with WITH (a CTE) or FROM (SELECT …) (a derived table) is not supported over the native \

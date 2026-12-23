@@ -1150,6 +1150,7 @@ async fn run_subquery_scaled(
         || crate::core::rql::table_functions::next_item(sql).is_some()
         || crate::core::rql::lateral::next_item(sql).is_some()
         || crate::core::rql::subquery::find_correlated_scalar_subquery(sql).is_some()
+        || crate::core::rql::set_branches::may_be_one(sql)
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
             let result =
@@ -1312,6 +1313,22 @@ pub(crate) fn of_select_list<T>(branch: &str, read: impl Fn(&QueryPurpose) -> Op
         .and_then(recognize_query_purpose)
         .and_then(|p| read(&p))
         .or_else(|| recognize_query_purpose(branch).and_then(|p| read(&p)))
+        // Nor does a `HAVING`, which may hold a subquery too.
+        .or_else(|| without_having(branch).as_deref().and_then(recognize_query_purpose).and_then(|p| read(&p)))
+}
+
+/// `sql` without its `WHERE` and its `HAVING`; `None` when it has no
+/// `HAVING`.
+fn without_having(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let at = find_keyword(sql, "HAVING", 0)?;
+    let end = ["WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+        .iter()
+        .filter_map(|k| find_keyword(sql, k, at))
+        .min()
+        .unwrap_or(sql.len());
+    let text = format!("{} {}", sql[..at].trim_end(), &sql[end..]).trim_end().to_string();
+    Some(crate::pgwire::without_where(&text).unwrap_or(text))
 }
 
 /// The scale each output column's `DECIMAL` bytes are stored at, slot for
@@ -9795,7 +9812,7 @@ async fn execute_union(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8>
     // at a scale this cannot tell"). Such a branch is run into a relation
     // first, `SELECT * FROM (branch) alias` materialised, whose columns carry
     // the type and scale its rows were made at; the statement runs over it.
-    let untyped = branches_without_numeric_types(sql, database);
+    let untyped = branches_of_unknown_type(sql, database, false);
     if !untyped.is_empty() {
         let mut wrapped = sql.to_string();
         for (n, (start, end)) in untyped.into_iter().rev() {
@@ -9816,8 +9833,11 @@ async fn execute_union(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8>
 
 /// The branches of a set operation `sql`, by index with their byte range in
 /// `sql`, whose type or scale at a NUMERIC output column the branch text
-/// cannot give (`set_ops::union_decimal_scales` refuses those).
-fn branches_without_numeric_types(sql: &str, database: &Arc<Database>) -> Vec<(usize, (usize, usize))> {
+/// cannot give (`set_ops::union_decimal_scales` refuses those). With `every`
+/// also those of no known type beside an integer, a float or a timestamp of
+/// another branch, which the column's values are converted to.
+pub(crate) fn branches_of_unknown_type(sql: &str, database: &Arc<Database>, every: bool) -> Vec<(usize, (usize, usize))> {
+    use crate::core::db_type::DbType;
     let Some(Ok(parts)) = crate::core::rql::join::split_union(sql) else { return Vec::new() };
     let declared: Vec<Vec<Option<crate::core::db_type::DbType>>> = parts
         .branches
@@ -9828,7 +9848,18 @@ fn branches_without_numeric_types(sql: &str, database: &Arc<Database>) -> Vec<(u
     let decimal = |t: Option<&Option<crate::core::db_type::DbType>>| t == Some(&Some(crate::core::db_type::DbType::DECIMAL));
     let width = declared.iter().map(Vec::len).max().unwrap_or(0);
     let numeric: Vec<usize> = (0..width).filter(|&at| declared.iter().any(|d| decimal(d.get(at)))).collect();
-    if numeric.is_empty() {
+    let converted = |t: &DbType| {
+        matches!(
+            t,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::DATE | DbType::TIMESTAMP | DbType::DATETIME
+        )
+    };
+    let typed: Vec<usize> = if every {
+        (0..width).filter(|&at| declared.iter().any(|d| d.get(at).is_some_and(|t| t.as_ref().is_some_and(converted)))).collect()
+    } else {
+        Vec::new()
+    };
+    if numeric.is_empty() && typed.is_empty() {
         return Vec::new();
     }
     let spans = set_op_branch_spans(sql);
@@ -9845,7 +9876,7 @@ fn branches_without_numeric_types(sql: &str, database: &Arc<Database>) -> Vec<(u
             None | Some(None) => true,
             Some(Some(crate::core::db_type::DbType::DECIMAL)) => scales().and_then(|s| s.get(at).copied()).is_none(),
             Some(Some(_)) => false,
-        });
+        }) || typed.iter().any(|&at| matches!(declared[n].get(at), None | Some(None)));
         if unknown {
             out.push((n, spans[n]));
         }
@@ -30165,6 +30196,44 @@ pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: Tx
     .await
 }
 
+/// A statement run again with its subqueries replaced. One inside another
+/// past [`MOST_ENTERED`] deep is an error (54001): the stack they are polled
+/// on is the server's, and running out of it ends every session.
+struct EnteredAgain(std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>>);
+
+/// More than a statement nests: each run has replaced the subqueries of its
+/// text, so a second one inside it is rare.
+const MOST_ENTERED: usize = 64;
+
+thread_local! {
+    /// How many [`EnteredAgain`] are being polled on this thread, one inside
+    /// the other.
+    static ENTERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl std::future::Future for EnteredAgain {
+    type Output = Vec<u8>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Vec<u8>> {
+        /// Counted down on an unwind too.
+        struct Leave;
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                ENTERED.with(|e| e.set(e.get() - 1));
+            }
+        }
+        let inside = ENTERED.with(|e| {
+            e.set(e.get() + 1);
+            e.get()
+        });
+        let _leave = Leave;
+        if inside > MOST_ENTERED {
+            return std::task::Poll::Ready(ddl_error("stack depth limit exceeded"));
+        }
+        self.0.as_mut().poll(cx)
+    }
+}
+
 async fn execute_in_txn_inner(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Vec<u8> {
     if !defers_kv_commits(&query) {
         return execute_in_txn_boxed(query, database, tx).await;
@@ -32880,6 +32949,11 @@ async fn execute_with_need_inner(
             {
                 match substitute_in_subqueries(&query_rows.query, &database, tx).await {
                     Ok(flattened) => {
+                        // A subquery that was found and could not be replaced
+                        // would be found again, without end.
+                        if flattened == query_rows.query {
+                            return ddl_error("a subquery nested in this one is not supported here; write it as a join");
+                        }
                         let Some(purpose) = recognize_query_purpose(&flattened) else {
                             let mut result = vec![3u8];
                             result.extend_from_slice(
@@ -32887,7 +32961,7 @@ async fn execute_with_need_inner(
                             );
                             return result;
                         };
-                        return Box::pin(execute_in_txn(purpose, database.clone(), tx)).await;
+                        return EnteredAgain(Box::pin(execute_in_txn(purpose, database.clone(), tx))).await;
                     }
                     Err(e) => {
                         error!("Cannot run subquery: {}", e);

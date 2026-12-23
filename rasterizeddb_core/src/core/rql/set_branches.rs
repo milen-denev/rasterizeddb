@@ -1,0 +1,263 @@
+//! The branches of a set operation, taken one at a time.
+//!
+//! The passes that make a query one the engine runs (a window over a join, a
+//! `LATERAL` item, a derived table) read one `SELECT`: they look for its
+//! `FROM`, its `WHERE`, its `ORDER BY`. Over the whole of `a UNION b` they
+//! took the next branch's clause for this one's, or did not look into a
+//! branch in parentheses. Here each branch goes through them as the query it
+//! is, and the text is put together again.
+
+use rclite::Arc;
+
+use crate::core::database::Database;
+use crate::core::rql::executor::{branches_of_unknown_type, set_op_branch_spans};
+use crate::core::rql::join::{find_keyword, find_phrase};
+use crate::core::sql_scan::{is_identifier_byte, matching_paren_at, skip_quoted, starts_with_keyword};
+
+const OPERATORS: [&str; 3] = ["UNION", "INTERSECT", "EXCEPT"];
+
+/// Whether a set operator's word is in `sql`, in a text or a bracket too:
+/// one look over its bytes, asked of every statement.
+pub(crate) fn may_be_one(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 1usize;
+    while i + 5 < bytes.len() {
+        let word: &[u8] = match (bytes[i] | 0x20, bytes[i + 1] | 0x20) {
+            (b'u', b'n') => b"union",
+            (b'i', b'n') => b"intersect",
+            (b'e', b'x') => b"except",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let end = i + word.len();
+        if end < bytes.len()
+            && bytes[i..end].eq_ignore_ascii_case(word)
+            && !is_identifier_byte(bytes[i - 1])
+            && !is_identifier_byte(bytes[end])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Where the set operation is in `sql`: all of a query, and in an `INSERT`
+/// the query it stores. `None` when there is none at the top level.
+fn range(sql: &str) -> Option<(usize, usize)> {
+    if !may_be_one(sql) {
+        return None;
+    }
+    let first = OPERATORS.iter().filter_map(|kw| find_keyword(sql, kw, 0)).min()?;
+    let lead = sql.len() - sql.trim_start().len();
+    let head = &sql[lead..];
+    if head.starts_with('(') || starts_with_keyword(head, "SELECT") || starts_with_keyword(head, "VALUES") {
+        return Some((lead, sql.len()));
+    }
+    if !starts_with_keyword(head, "INSERT") {
+        return None;
+    }
+    let before = &sql[..first];
+    let start = match ["SELECT", "VALUES"].iter().filter_map(|kw| find_keyword(before, kw, 0)).min() {
+        Some(at) => at,
+        // `INSERT INTO t (a) (SELECT …) UNION …`: its last bracket.
+        None => last_bracket(before)?,
+    };
+    let end = [find_keyword(sql, "RETURNING", first), find_phrase(sql, &["ON", "CONFLICT"], first)]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(sql.len());
+    Some((start, end))
+}
+
+/// Where the last bracket of `text` opens, when `text` ends with it.
+fn last_bracket(text: &str) -> Option<usize> {
+    let text = text.trim_end();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            let close = matching_paren_at(bytes, i)?;
+            if close + 1 == bytes.len() {
+                return Some(i);
+            }
+            i = close;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `query` with the text of each branch at `spans` replaced by the one in
+/// `texts`, in brackets where it has clauses that the whole would take.
+fn spliced(query: &str, spans: &[(usize, usize)], texts: &[Option<String>]) -> String {
+    let mut out = String::with_capacity(query.len() + texts.iter().flatten().map(String::len).sum::<usize>());
+    let mut copied = 0usize;
+    for (&(start, end), text) in spans.iter().zip(texts) {
+        let Some(text) = text else { continue };
+        out.push_str(&query[copied..start]);
+        let bracketed = query[..start].trim_end().ends_with('(') && query[end..].trim_start().starts_with(')');
+        let own_clauses = || {
+            OPERATORS.iter().chain(&["ORDER", "LIMIT", "OFFSET", "FETCH"]).any(|kw| find_keyword(text, kw, 0).is_some())
+        };
+        if !bracketed && own_clauses() {
+            out.push('(');
+            out.push_str(text);
+            out.push(')');
+        } else {
+            out.push_str(text);
+        }
+        copied = end;
+    }
+    out.push_str(&query[copied..]);
+    out
+}
+
+/// `rewrite` of each branch of the set operation `sql` is, or holds as an
+/// `INSERT`'s query; of `sql` whole when it is none, or when no branch
+/// changes.
+pub(crate) fn each(sql: &str, rewrite: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let Some((start, end)) = range(sql) else { return rewrite(sql) };
+    let query = &sql[start..end];
+    let spans = set_op_branch_spans(query);
+    let texts: Vec<Option<String>> = spans.iter().map(|&(a, b)| each(&query[a..b], rewrite)).collect();
+    if texts.iter().all(Option::is_none) {
+        return rewrite(sql);
+    }
+    Some(format!("{}{}{}", &sql[..start], spliced(query, &spans, &texts), &sql[end..]))
+}
+
+/// A `VALUES` list that is a branch, as the `SELECT` it means: the engine's
+/// readers of a branch's types and rows know a `SELECT` alone. More than one
+/// row is a derived table of them, as a group of branches in brackets is
+/// written (`sql_scan::plain_branch_parentheses`).
+pub(crate) fn values_as_selects(sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"values") {
+        return None;
+    }
+    let (start, end) = range(sql)?;
+    let query = &sql[start..end];
+    let spans = set_op_branch_spans(query);
+    let texts: Vec<Option<String>> =
+        spans.iter().enumerate().map(|(n, &(a, b))| values_as_select(&query[a..b], n)).collect();
+    if texts.iter().all(Option::is_none) {
+        return None;
+    }
+    Some(format!("{}{}{}", &sql[..start], spliced(query, &spans, &texts), &sql[end..]))
+}
+
+fn values_as_select(branch: &str, number: usize) -> Option<String> {
+    if !starts_with_keyword(branch, "VALUES") {
+        return None;
+    }
+    let select = crate::core::rql::cte::values_as_select(branch)?;
+    Some(if find_keyword(&select, "UNION", 0).is_some() {
+        format!("SELECT * FROM ({select}) __values{number}")
+    } else {
+        select
+    })
+}
+
+/// Each branch of the set operation `sql` is, or holds, with its derived
+/// tables, `LATERAL` items and computed windows made into relations, named in
+/// `temps`; and then each whose column is of a type its text does not tell,
+/// where another branch has a number or a timestamp, as a relation of its
+/// rows. The columns of the whole are described and converted by those types:
+/// unknown, a `bigint` went out under an `int4` description as NULL.
+/// `None` when nothing changes.
+pub(crate) async fn materialize(
+    sql: &str,
+    database: &Arc<Database>,
+    temps: &mut Vec<String>,
+    tx: crate::core::mvcc::transaction::TxId,
+) -> Result<Option<String>, String> {
+    use crate::core::rql::cte;
+
+    let Some((start, end)) = range(sql) else { return Ok(None) };
+    let mut query = sql[start..end].to_string();
+    let spans = set_op_branch_spans(&query);
+    let mut changed = false;
+    let mut texts: Vec<Option<String>> = Vec::with_capacity(spans.len());
+    for (n, &(a, b)) in spans.iter().enumerate() {
+        let values = values_as_select(&query[a..b], n);
+        let made = Box::pin(cte::materialize_derived(values.as_deref().unwrap_or(&query[a..b]), database, tx)).await?;
+        let text = match made {
+            Some(made) => {
+                temps.extend(made.temps);
+                Some(made.rewritten)
+            }
+            None => values,
+        };
+        changed |= text.is_some();
+        texts.push(text);
+    }
+    if changed {
+        query = spliced(&query, &spans, &texts);
+    }
+    // From the last one, so the places of those before it stay.
+    for (n, (a, b)) in branches_of_unknown_type(&query, database, true).into_iter().rev() {
+        let alias = format!("__ub{n}");
+        match Box::pin(cte::materialize_query(&query[a..b], &alias, sql, database, tx)).await {
+            Ok(temp) => {
+                query = format!("{}SELECT * FROM {temp} {alias}{}", &query[..a], &query[b..]);
+                temps.push(temp);
+                changed = true;
+            }
+            // The statement says what is wrong with it when it runs.
+            Err(e) => log::debug!("a branch of a set operation was left as it is: {e}"),
+        }
+    }
+    Ok(changed.then(|| format!("{}{}{}", &sql[..start], query, &sql[end..])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_set_operators_word_is_seen() {
+        for yes in ["SELECT 1 UNION SELECT 2", "(SELECT 1) except (SELECT 2)", "SELECT 1 Intersect SELECT 1"] {
+            assert!(may_be_one(yes), "{yes}");
+        }
+        for no in ["SELECT unions FROM t", "SELECT a FROM t WHERE x_union = 1", "UNION", "SELECT exception FROM t"] {
+            assert!(!may_be_one(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn each_branch_is_rewritten_alone() {
+        let mark = |text: &str| (!text.contains("keep")).then(|| format!("{} LIMIT 1", text.trim()));
+        assert_eq!(
+            each("SELECT a FROM t UNION ALL SELECT keep FROM u ORDER BY 1", &mark).as_deref(),
+            Some("(SELECT a FROM t LIMIT 1) UNION ALL SELECT keep FROM u ORDER BY 1")
+        );
+        assert_eq!(
+            each("INSERT INTO x (a) (SELECT a FROM t) UNION SELECT b FROM u ON CONFLICT DO NOTHING", &mark).as_deref(),
+            Some("INSERT INTO x (a) (SELECT a FROM t LIMIT 1) UNION (SELECT b FROM u LIMIT 1) ON CONFLICT DO NOTHING")
+        );
+        assert_eq!(each("SELECT keep FROM t UNION SELECT keep FROM u", &mark), None);
+        assert_eq!(each("SELECT a", &mark).as_deref(), Some("SELECT a LIMIT 1"));
+    }
+
+    #[test]
+    fn values_are_selects() {
+        assert_eq!(
+            values_as_selects("SELECT b FROM t UNION VALUES (6) ORDER BY 1").as_deref(),
+            Some("SELECT b FROM t UNION SELECT 6 AS column1 ORDER BY 1")
+        );
+        assert_eq!(
+            values_as_selects("VALUES (1, 'a'), (2, 'b') UNION ALL SELECT a, b FROM t").as_deref(),
+            Some("SELECT * FROM (SELECT 1 AS column1, 'a' AS column2 UNION ALL SELECT 2, 'b') __values0 UNION ALL SELECT a, b FROM t")
+        );
+        for same in ["INSERT INTO t VALUES (1)", "SELECT 'VALUES (1)' UNION SELECT 'b'", "INSERT INTO t VALUES (' union ')"] {
+            assert_eq!(values_as_selects(same), None, "{same}");
+        }
+    }
+}
