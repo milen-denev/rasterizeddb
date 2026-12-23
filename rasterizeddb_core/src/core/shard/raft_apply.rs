@@ -349,6 +349,61 @@ async fn confirm_read(group: &super::raft_group::Group) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether this node is a replica of a Raft group, whose statements go
+/// through [`statement_barrier`].
+pub fn replicated() -> bool {
+    RAFT.get().is_some()
+}
+
+/// What a statement asks of a replica.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asks {
+    /// To write. Only a leader does.
+    Write,
+    /// The rows as they are, locked: a leader's too, which must lead still.
+    Lock,
+    /// The rows as they are.
+    Read,
+    /// Nothing of the tables (SET, SHOW, BEGIN, …).
+    Nothing,
+}
+
+/// What `stmt` asks for, by its first word: past the comments and the
+/// parentheses it opens with, which hid a `/* note */ SELECT` and a
+/// `(SELECT …) UNION …` from the check. The word is given too.
+fn asks(stmt: &str) -> (String, Asks) {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case};
+    const WRITES: &[&str] = &[
+        "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "VACUUM",
+        "REINDEX", "CLUSTER", "REFRESH", "IMPORT", "CALL", "DO", "COMMENT", "LOCK", "NOTIFY", "PREPARE",
+    ];
+    const READS: &[&str] = &["SELECT", "WITH", "TABLE", "VALUES", "EXECUTE", "EXPLAIN", "FETCH", "DECLARE"];
+    let mut text = after_leading_comments(stmt);
+    while let Some(inside) = text.strip_prefix('(') {
+        text = after_leading_comments(inside);
+    }
+    let end = text.bytes().position(|b| !b.is_ascii_alphabetic()).unwrap_or(text.len());
+    let head = text[..end].to_ascii_uppercase();
+    let asked = if head == "COPY" {
+        // `COPY (query) TO` and `COPY t TO` read; `COPY t FROM` writes.
+        let rest = after_leading_comments(&text[end..]);
+        let way = rest.split_whitespace().find(|w| w.eq_ignore_ascii_case("TO") || w.eq_ignore_ascii_case("FROM"));
+        if rest.starts_with('(') || way.is_some_and(|w| w.eq_ignore_ascii_case("TO")) { Asks::Read } else { Asks::Write }
+    } else if WRITES.contains(&head.as_str()) {
+        Asks::Write
+    } else if !READS.contains(&head.as_str()) {
+        Asks::Nothing
+    } else if [" FOR UPDATE", " FOR NO KEY UPDATE", " FOR SHARE", " FOR KEY SHARE"]
+        .iter()
+        .any(|lock| contains_ignore_ascii_case(stmt, lock.as_bytes()))
+    {
+        Asks::Lock
+    } else {
+        Asks::Read
+    };
+    (head, asked)
+}
+
 /// Before a statement on a session of this replica (B4.1). On the leader:
 /// a read waits until this node is known to lead still ([`ReadMode`]). On a
 /// follower: a write is refused (25006, with the leader to go to), and a
@@ -368,13 +423,8 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
         return Ok(());
     }
     let s = group.status();
-    let head = stmt.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_uppercase();
-    const WRITES: &[&str] = &[
-        "INSERT", "UPDATE", "DELETE", "MERGE", "COPY", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE",
-        "VACUUM", "REINDEX", "CLUSTER", "REFRESH", "IMPORT", "CALL", "DO", "COMMENT", "LOCK", "NOTIFY", "PREPARE",
-    ];
-    let writes = WRITES.contains(&head.as_str()) || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b" FOR UPDATE");
-    if s.serves && writes {
+    let (head, asked) = asks(stmt);
+    if s.serves && asked == Asks::Write {
         // Its commit asks the quorum. A leader just elected may still be
         // applying what the last one committed, though, rows and fences
         // alike: a write reads them first.
@@ -387,13 +437,13 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    if writes {
+    if asked == Asks::Write || (asked == Asks::Lock && !s.serves) {
         return Err(format!(
             "25006: cannot run {head} on a follower of this shard's Raft group (leader: {}); connect to the leader",
             s.leader.map_or("unknown".to_string(), |l| l.to_string())
         ));
     }
-    if !matches!(head.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES" | "EXECUTE" | "EXPLAIN" | "FETCH") {
+    if asked == Asks::Nothing {
         return Ok(());
     }
     confirm_read(group).await
@@ -1001,5 +1051,39 @@ impl StateMachine for ShardMachine {
             self.checkpoints.push_back((meta.index, point));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod asks_tests {
+    use super::{Asks, asks};
+
+    /// Breaks when a read with a comment or a parenthesis ahead of it is
+    /// served without asking whether this replica may.
+    #[test]
+    fn what_a_statement_asks_of_a_replica() {
+        for (stmt, asked) in [
+            ("SELECT 1", Asks::Read),
+            ("  -- a note\n /* and more */ select * from t", Asks::Read),
+            ("(SELECT 1) UNION (SELECT 2)", Asks::Read),
+            ("( /* x */ ((VALUES(1))))", Asks::Read),
+            ("SELECT*FROM t", Asks::Read),
+            ("WITH a AS (SELECT 1) TABLE a", Asks::Read),
+            ("DECLARE c CURSOR FOR SELECT * FROM t", Asks::Read),
+            ("COPY t TO STDOUT", Asks::Read),
+            ("COPY (SELECT * FROM t) TO STDOUT", Asks::Read),
+            ("COPY t (a, b) FROM STDIN", Asks::Write),
+            ("SELECT * FROM t FOR UPDATE", Asks::Lock),
+            ("SELECT * FROM t for no key update", Asks::Lock),
+            ("/* x */ INSERT INTO t VALUES (1)", Asks::Write),
+            ("CREATE TABLE t (a INT)", Asks::Write),
+            ("SET x = 1", Asks::Nothing),
+            ("BEGIN", Asks::Nothing),
+            ("", Asks::Nothing),
+            ("/* only a note", Asks::Nothing),
+        ] {
+            assert_eq!(asks(stmt).1, asked, "{stmt}");
+        }
+        assert_eq!(asks("/* x */ insert into t values (1)").0, "INSERT");
     }
 }

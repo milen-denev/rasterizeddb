@@ -8391,6 +8391,16 @@ async fn process_native_request_plain(
     }
     }
 
+    // On a replica of a Raft group, as on pgwire: a follower refuses a
+    // write, and a read waits until this replica may serve it. Read here
+    // unasked, a follower answered from what it had applied so far.
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::replicated()
+        && let Err(e) = Box::pin(crate::core::shard::raft_apply::statement_barrier(&query)).await
+    {
+        return error_response(&e);
+    }
+
     let statement_timeout = context.statement_timeout;
     // Who reads, for a database with encrypted columns: the executor
     // decrypts a ciphertext cell for a role holding its vault's SELECT, and
