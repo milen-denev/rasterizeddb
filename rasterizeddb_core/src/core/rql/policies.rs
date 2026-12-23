@@ -1355,8 +1355,8 @@ fn rewrite_within(
             return Err((
                 "0A000",
                 format!(
-                    "a write to table {} with row-level security here is supported only as the statement itself or as an item of its WITH, \
-                     without a WITH before it there",
+                    "a write to table {} with row-level security is supported as the statement itself or an item of its WITH, \
+                     not under a WITH of that item's own",
                     r.name
                 ),
             ));
