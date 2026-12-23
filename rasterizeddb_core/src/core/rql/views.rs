@@ -1545,6 +1545,7 @@ mod tests {
             "SELECT a FROM t ORDER BY a",
             "SELECT b IS NULL OR a FROM t",
             "SELECT id FROM t ORDER BY a",
+            "SELECT id OPERATOR(pg_catalog.+) a FROM t",
         ] {
             assert!(names(query), "{query}");
         }

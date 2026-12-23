@@ -162,10 +162,29 @@ impl<'t> Text<'t> {
     /// Whether `t` ends an operand, so that a name after it is no operand.
     fn ends_an_operand(&self, i: usize) -> bool {
         match &self.toks[i] {
-            Tok::Other | Tok::Punct(')' | ']') | Tok::Word { quoted: true, .. } => true,
+            Tok::Punct(')') => !self.ends_an_operator(i),
+            Tok::Other | Tok::Punct(']') | Tok::Word { quoted: true, .. } => true,
             t @ Tok::Word { .. } => !one_of(t, BEFORE_AN_OPERAND) && !is_kw(t, "IS"),
             Tok::Punct(_) => false,
         }
+    }
+
+    /// Whether the `)` at `i` is that of `a OPERATOR(pg_catalog.+) b`.
+    fn ends_an_operator(&self, i: usize) -> bool {
+        let mut depth = 0usize;
+        for at in (0..=i).rev() {
+            match self.toks[at] {
+                Tok::Punct(')') => depth += 1,
+                Tok::Punct('(') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return at > 0 && self.kw(at - 1, "OPERATOR");
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn read(sql: &'t str) -> Self {
@@ -702,6 +721,7 @@ mod tests {
             ("SELECT id, sum(a) total FROM t GROUP BY id HAVING sum(a) > 1", "SELECT id, sum(\"b\") total FROM t GROUP BY id HAVING sum(\"b\") > 1"),
             ("SELECT a::numeric(10,2), a AS n FROM t", "SELECT \"b\"::numeric(10,2) AS \"a\", \"b\" AS n FROM t"),
             ("SELECT a::text shown FROM t", "SELECT \"b\"::text shown FROM t"),
+            ("SELECT c OPERATOR(pg_catalog.+) a FROM t", "SELECT c OPERATOR(pg_catalog.+) \"b\" FROM t"),
             // What is sorted by is what is shown under the name.
             ("SELECT a FROM t ORDER BY a DESC LIMIT 3", "SELECT \"b\" AS \"a\" FROM t ORDER BY a DESC LIMIT 3"),
             ("SELECT id FROM t ORDER BY a, a + 1", "SELECT id FROM t ORDER BY \"b\", \"b\" + 1"),
