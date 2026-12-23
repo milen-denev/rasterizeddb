@@ -9696,6 +9696,8 @@ pub(crate) mod table_seal;
 
 #[path = "table_audit.rs"]
 pub(crate) mod table_audit;
+#[path = "table_counts.rs"]
+pub mod counts;
 #[path = "table_checksums.rs"]
 pub(crate) mod table_checksums;
 #[path = "table_serials.rs"]

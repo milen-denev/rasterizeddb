@@ -9486,62 +9486,90 @@ pub async fn scan_legacy_char_keys<S: crate::core::storage_providers::traits::St
         }
     }
     let fetch = crate::core::rql::join::fetch_for(&fetch_fields, &schema.fields);
-    let empty = crate::core::rql::join::fetch_for(&[], &schema.fields);
-    let rows = match table.query_row("", &schema.fields.to_vec(), empty, fetch, None, None).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            error!("could not check table \"{}\" for legacy CHAR duplicates: {}", schema.name, e);
-            return LegacyCharScan::default();
+    // A row's key with every legacy cell in its one stored form, and whether
+    // one was not; `None` for a key a NULL takes out of the comparison.
+    let key_of = |row: &crate::core::row::row::Row, fields: &[crate::core::row::schema::SchemaField]| {
+        let (mut key, mut whole, mut respelled) = (Vec::new(), true, false);
+        for f in fields {
+            let flag = crate::core::rql::nullable::flag_field(&f.name, &schema.fields);
+            let null = flag.is_some_and(|flag| {
+                row.columns
+                    .iter()
+                    .find(|c| u64::from(c.schema_id) == flag.write_order)
+                    .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
+            });
+            let cell = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order);
+            let Some(cell) = cell.filter(|c| !null && c.column_type != DbType::NULL) else {
+                whole = false;
+                break;
+            };
+            let bytes = cell.data.into_slice();
+            if f.db_type == DbType::CHAR {
+                let canonical = crate::core::value_codec::legacy_char_canonical(bytes);
+                respelled |= canonical.as_slice() != bytes;
+                key.extend_from_slice(&canonical);
+            } else {
+                key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                key.extend_from_slice(bytes);
+            }
         }
+        (whole.then_some(key), respelled)
     };
     let mut scan = LegacyCharScan { duplicates: Vec::new(), canonical: !partial };
-    for (described, fields) in &keys {
-        let mut seen: ahash::HashMap<Vec<u8>, usize> = ahash::HashMap::default();
-        let mut shown: Vec<String> = Vec::new();
-        'rows: for row in &rows {
-            let mut key = Vec::new();
-            for f in fields {
-                let flag = crate::core::rql::nullable::flag_field(&f.name, &schema.fields);
-                let null = flag.is_some_and(|flag| {
-                    row.columns
-                        .iter()
-                        .find(|c| u64::from(c.schema_id) == flag.write_order)
-                        .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
-                });
-                let Some(cell) = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order) else {
-                    continue 'rows;
-                };
-                if null || cell.column_type == DbType::NULL {
-                    continue 'rows;
-                }
-                let bytes = cell.data.into_slice();
-                if f.db_type == DbType::CHAR {
-                    let canonical = crate::core::value_codec::legacy_char_canonical(bytes);
-                    if canonical.as_slice() != bytes {
-                        scan.canonical = false;
+    // Read twice at most, a row at a time: this runs at every open, and it
+    // held every row of the table at once. Two rows the key took for
+    // different values and that now read as one are not both in the stored
+    // form, so the first pass keeps the keys that are not (none, nearly
+    // always), and the second counts the rows of those.
+    let mut suspects: Vec<ahash::HashMap<Vec<u8>, usize>> = vec![Default::default(); keys.len()];
+    let first = table
+        .for_each_row(&fetch, |row| {
+            for ((_, fields), suspects) in keys.iter().zip(suspects.iter_mut()) {
+                let (key, respelled) = key_of(row, fields);
+                if respelled {
+                    scan.canonical = false;
+                    if let Some(key) = key {
+                        suspects.insert(key, 0);
                     }
-                    key.extend_from_slice(&canonical);
-                } else {
-                    key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    key.extend_from_slice(bytes);
                 }
             }
-            let count = seen.entry(key).or_insert(0);
-            *count += 1;
-            if *count == 2 && shown.len() < 5 {
-                let value: Vec<String> = fields
-                    .iter()
-                    .map(|f| {
-                        let cell = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order);
-                        let text = cell
-                            .and_then(|c| crate::core::rql::subquery::value_to_literal(&f.db_type, c.data.into_slice()))
-                            .unwrap_or_default();
-                        format!("{} = {}", f.name, text)
-                    })
-                    .collect();
-                shown.push(value.join(", "));
-            }
+        })
+        .await;
+    let mut shown_of: Vec<Vec<String>> = vec![Vec::new(); keys.len()];
+    let read = match first {
+        Ok(()) if suspects.iter().any(|s| !s.is_empty()) => {
+            table
+                .for_each_row(&fetch, |row| {
+                    for (((_, fields), suspects), shown) in keys.iter().zip(suspects.iter_mut()).zip(shown_of.iter_mut()) {
+                        let Some(key) = key_of(row, fields).0 else { continue };
+                        let Some(count) = suspects.get_mut(&key) else { continue };
+                        *count += 1;
+                        if *count == 2 && shown.len() < 5 {
+                            let value: Vec<String> = fields
+                                .iter()
+                                .map(|f| {
+                                    let cell = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order);
+                                    let text = cell
+                                        .and_then(|c| {
+                                            crate::core::rql::subquery::value_to_literal(&f.db_type, c.data.into_slice())
+                                        })
+                                        .unwrap_or_default();
+                                    format!("{} = {}", f.name, text)
+                                })
+                                .collect();
+                            shown.push(value.join(", "));
+                        }
+                    }
+                })
+                .await
         }
+        other => other,
+    };
+    if let Err(e) = read {
+        error!("could not check table \"{}\" for legacy CHAR duplicates: {}", schema.name, e);
+        return LegacyCharScan::default();
+    }
+    for ((described, _), shown) in keys.iter().zip(shown_of) {
         if !shown.is_empty() {
             let message = format!(
                 "table \"{}\": {} holds rows an older build stored as different values that now read as one \
@@ -22393,8 +22421,15 @@ async fn raise_sequences(
             || sequence::explicit(database.id, &name).is_some()
             || sequence::is_floored(database.id, &name, &table)
             || sequence::restarted_by(database.id, &name, tx)
-            || !read.insert(table.clone())
         {
+            continue;
+        }
+        // Read before, by a statement that had to pass over another table.
+        if sequence::is_read(database.id, &name, &table) {
+            done.push((name, table));
+            continue;
+        }
+        if !read.insert(table.clone()) {
             continue;
         }
         // Locked only while it is read: kept to the end of the transaction,
@@ -22504,15 +22539,49 @@ async fn seed_from(
         return Ok(done);
     }
 
-    let schema = &table.schema.fields;
-    let fetch_fields: Vec<crate::core::row::schema::SchemaField> =
-        wanted.iter().map(|(_, f)| f.clone()).collect();
-    let fetch = crate::core::rql::join::fetch_for(&fetch_fields, schema);
-    let empty = crate::core::rql::join::fetch_for(&[], schema);
+    // One reader of the table at a time, now that its lock is held
+    // (`sequence::Reading`); what the one before read is not read again.
+    let _reading = crate::core::rql::sequence::Reading::of(database.id, table_name).await?;
+    wanted.retain(|(name, _)| {
+        let read = crate::core::rql::sequence::is_read(database.id, name, table_name);
+        if read {
+            done.push((name.clone(), table_name.to_string()));
+        }
+        !read
+    });
+    if wanted.is_empty() {
+        return Ok(done);
+    }
+    let seeded = Box::pin(seed_from_rows(database, table_name, &table, partitioned, wanted, tx)).await?;
+    for (name, table) in &seeded {
+        crate::core::rql::sequence::mark_read(database.id, name, table);
+    }
+    done.extend(seeded);
+    Ok(done)
+}
+
+/// [`seed_from`] once it is this statement's turn to read the table: the
+/// counters of the columns `wanted`, each raised to the largest value its
+/// column holds. The table is read a batch of rows at a time, keeping one
+/// number for each column (`Table::largest_counts`): gathered first, the rows
+/// took about 900 bytes each, 1.8 GB for a table of two million and that
+/// again for every session whose first insert came at the same time.
+async fn seed_from_rows(
+    database: &Arc<Database>,
+    table_name: &str,
+    table: &Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    partitioned: Option<Arc<crate::core::partition::table::PartitionedTable>>,
+    wanted: Vec<(String, crate::core::row::schema::SchemaField)>,
+    tx: TxId,
+) -> Result<Vec<(String, String)>, String> {
+    // The columnar reads look at what `tx` itself wrote.
+    #[cfg(not(feature = "columnar"))]
+    let _ = tx;
+    let mut done: Vec<(String, String)> = Vec::new();
     #[cfg(feature = "columnar")]
     if partitioned.is_none() && table.schema.special.is_column_only() {
         for (name, field) in wanted {
-            let last = crate::core::columnar::store::largest(&table, &field, tx)
+            let last = crate::core::columnar::store::largest(table, &field, tx)
                 .await
                 .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?
                 .unwrap_or(0)
@@ -22543,21 +22612,17 @@ async fn seed_from(
             return Ok(done);
         }
         let wanted = unseeded;
-        let fetch_fields: Vec<crate::core::row::schema::SchemaField> =
-            wanted.iter().map(|(_, f)| f.clone()).collect();
-        let fetch = crate::core::rql::join::fetch_for(&fetch_fields, schema);
-        let mut rows = Vec::new();
+        let fields: Vec<crate::core::row::schema::SchemaField> = wanted.iter().map(|(_, f)| f.clone()).collect();
         let partitions = match pt.epoch() {
             Ok(epoch) => pt.materialized(&epoch, &crate::core::partition::Route::All).await,
             Err(e) => Err(e),
         }
         .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?;
-        #[cfg_attr(not(feature = "columnar"), allow(unused_mut))]
-        let mut in_groups: Vec<Option<i64>> = vec![None; wanted.len()];
+        let mut largest: Vec<Option<i64>> = vec![None; wanted.len()];
         for (pid, partition) in partitions {
             #[cfg(feature = "columnar")]
             if partition.schema.special.is_column_only() {
-                for ((_, field), most) in wanted.iter().zip(&mut in_groups) {
+                for ((_, field), most) in wanted.iter().zip(&mut largest) {
                     let held = crate::core::columnar::store::largest(&partition, field, tx).await.map_err(|e| {
                         format!("could not read partition {} of '{}' to seed its sequences: {}", pid, table_name, e)
                     })?;
@@ -22565,22 +22630,15 @@ async fn seed_from(
                 }
                 continue;
             }
-            let found = partition
-                .query_row("", &schema.to_vec(), empty.clone(), fetch.clone(), None, None)
-                .await
-                .map_err(|e| {
-                    format!(
-                        "could not read partition {} of '{}' to seed its sequences: {}",
-                        pid, table_name, e
-                    )
-                })?;
-            rows.extend(found);
+            let found = partition.largest_counts(&fields).await.map_err(|e| {
+                format!("could not read partition {} of '{}' to seed its sequences: {}", pid, table_name, e)
+            })?;
+            for (most, found) in largest.iter_mut().zip(found) {
+                *most = (*most).max(found);
+            }
         }
-        for ((name, field), in_groups) in wanted.into_iter().zip(in_groups) {
-            let last =
-                crate::core::rql::sequence::max_of_column(&rows, field.write_order, &field.db_type)
-                    .max(in_groups)
-                    .unwrap_or(0);
+        for ((name, _), largest) in wanted.into_iter().zip(largest) {
+            let last = largest.unwrap_or(0);
             crate::core::rql::sequence::seed(database.id, &name, last);
             // The counter is at or above `last` now, whoever seeded it.
             pt.track_serial(&name, last, true)
@@ -22589,12 +22647,15 @@ async fn seed_from(
         }
         return Ok(done);
     }
-    let rows = match table
-        .query_row("", &schema.to_vec(), empty, fetch, None, None)
-        .await
-    {
-        Ok(rows) => rows,
+    let fields: Vec<crate::core::row::schema::SchemaField> = wanted.iter().map(|(_, f)| f.clone()).collect();
+    let largest = match table.largest_counts(&fields).await {
+        Ok(largest) => largest,
         Err(e) => {
+            // Asked to stop: the statement ends here. Gone on, it could write
+            // a row whose id was counted from 1.
+            if let Some(reason) = crate::core::cancel::tripped() {
+                return Err(reason.eval_error().to_string());
+            }
             // Seeding at zero would hand out a key the table may already hold,
             // so the failure is reported rather than papered over. The insert
             // itself then fails on the duplicate, which names the real problem.
@@ -22613,11 +22674,8 @@ async fn seed_from(
         }
     };
 
-    for (name, field) in wanted {
-        let last =
-            crate::core::rql::sequence::max_of_column(&rows, field.write_order, &field.db_type)
-                .unwrap_or(0)
-                .max(table.serial_floor(&name).unwrap_or(0));
+    for ((name, _), largest) in wanted.into_iter().zip(largest) {
+        let last = largest.unwrap_or(0).max(table.serial_floor(&name).unwrap_or(0));
         crate::core::rql::sequence::seed(database.id, &name, last);
         done.push((name, table_name.to_string()));
     }

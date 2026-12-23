@@ -272,7 +272,7 @@ async fn prepare_calls(
     crate::core::rql::executor::settle_restarts(database);
     for (func, name) in sequence_catalog::calls_in(stmt) {
         if func != "currval" {
-            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| ("XX000", e))?;
+            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| (sqlstate_for(&e), e))?;
         }
     }
     // `'s'::regclass`, as pg_dump and ORMs write a sequence argument: the
@@ -288,7 +288,7 @@ async fn prepare_calls(
     if computed {
         let mut names: Vec<String> = sequence::explicit_all(database.id).into_iter().map(|(name, _)| name).collect();
         for (name, _, _) in sequence_catalog::owned_sequences(database) {
-            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| ("XX000", e))?;
+            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| (sqlstate_for(&e), e))?;
             names.push(name);
         }
         if let Some(role) = role {
