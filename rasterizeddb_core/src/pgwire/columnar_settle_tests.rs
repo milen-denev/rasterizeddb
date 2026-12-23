@@ -642,3 +642,142 @@ async fn a_partitioned_tables_views_follow_a_renamed_column() {
     assert_eq!(rolled(&db, &mut s).await, ["2551", "2500"]);
     assert_eq!(one(&db, &mut s, "SELECT total FROM per").await, "5051");
 }
+
+/// The options a dump of `db` gives table `name`, as `pg_dump` reads them.
+async fn dumped_options(db: &Arc<Database>, name: &str) -> String {
+    let mut s = session(db);
+    ok(db, &mut s, "SET synchronize_seqscans TO off").await;
+    let asked = "SELECT c.relname, c.relkind, c.relpersistence, c.reloptions FROM pg_class c WHERE c.relkind IN ('r', 'S', 'v')\nORDER BY c.oid";
+    let rows = pg_rows(db, &mut s, asked).await;
+    let row = rows.into_iter().find(|row| row[0].as_deref() == Some(name)).expect(name);
+    row[3].clone().unwrap_or_default()
+}
+
+/// A dump carries the rule. The restored table settles nothing until its
+/// owner says so: its foreign keys come after its rows, and found the rows
+/// that they reference gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dump_carries_the_rule_and_the_restored_table_waits() {
+    const RULE: &str = "note = 'it''s \"done\"' OR made < now() - INTERVAL '1 day'";
+    const OPTION: &str = r#"{"settle_when=note = 'it''s \"done\"' OR made < now() - INTERVAL '1 day'"}"#;
+    const ROWS: &str = "INSERT INTO carts VALUES (1, 'it''s \"done\"', now()), (2, 'open', now()), (3, NULL, now() - INTERVAL '3 days')";
+    let first = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&first);
+    ok(&first, &mut s, &format!("CREATE SETTLING TABLE carts (id INT PRIMARY KEY, note TEXT, made TIMESTAMPTZ) SETTLE WHEN ({RULE})")).await;
+    ok(&first, &mut s, ROWS).await;
+    let shown = "SELECT table_name, rule, settled_table, whole_view, rows_settled, held FROM pg_rdb_settling_tables";
+    let texts = |row: &[&str]| vec![row.iter().map(|v| Some(v.to_string())).collect::<Vec<_>>()];
+    assert_eq!(pg_rows(&first, &mut s, shown).await, texts(&["carts", RULE, "carts_settled", "carts_all", "0", "f"]));
+    assert_eq!(dumped_options(&first, "carts").await, OPTION);
+    assert_eq!(dumped_options(&first, "carts_settled").await, "");
+
+    // In a dump's order: the tables, their view, the rows, the keys.
+    let again = crate::replication::test_support::in_memory_database().await;
+    let mut r = session(&again);
+    let quoted = RULE.replace('\'', "''");
+    for sql in [
+        format!("CREATE TABLE public.carts (\n    id integer NOT NULL,\n    note text,\n    made timestamp with time zone\n)\nWITH (settle_when='{quoted}');").as_str(),
+        "CREATE TABLE public.carts_settled (\n    id integer NOT NULL,\n    note text,\n    made timestamp with time zone\n) USING column_only;",
+        "CREATE VIEW public.carts_all AS\n SELECT id, note, made FROM public.carts UNION ALL SELECT id, note, made FROM public.carts_settled;",
+        "CREATE TABLE public.items (\n    id integer NOT NULL,\n    cart integer\n);",
+        ROWS,
+        "INSERT INTO carts_settled VALUES (9, 'gone', now())",
+        "INSERT INTO items VALUES (1, 1), (2, 2)",
+        "ALTER TABLE ONLY public.carts ADD CONSTRAINT carts_pkey PRIMARY KEY (id);",
+    ] {
+        ok(&again, &mut r, sql).await;
+    }
+    move_waiting(&again, "carts_settled").await.unwrap();
+    pass_now(&again).await;
+    assert_eq!(one(&again, &mut r, "SELECT count(*) FROM carts").await, "3");
+    ok(&again, &mut r, "ALTER TABLE ONLY public.items ADD CONSTRAINT items_cart_fkey FOREIGN KEY (cart) REFERENCES public.carts(id);").await;
+    assert_eq!(pg_rows(&again, &mut r, shown).await, texts(&["carts", RULE, "carts_settled", "carts_all", "1", "t"]));
+    assert_eq!(dumped_options(&again, "carts").await, OPTION);
+
+    // Rolled back, it is held as it was.
+    ok(&again, &mut r, "BEGIN").await;
+    assert_eq!(tag(&again, &mut r, "SETTLE TABLE carts").await, "SETTLE 1");
+    ok(&again, &mut r, "ROLLBACK").await;
+    assert_eq!(one(&again, &mut r, "SELECT held FROM pg_rdb_settling_tables").await, "t");
+    // The rows that settle in the first one, but for the one that is
+    // referenced.
+    assert_eq!(tag(&again, &mut r, "SETTLE TABLE carts").await, "SETTLE 1");
+    assert_eq!(column(&again, &mut r, "SELECT id FROM carts_all ORDER BY id").await, ["1", "2", "3", "9"]);
+    assert_eq!(one(&again, &mut r, "SELECT held FROM pg_rdb_settling_tables").await, "f");
+    ok(&again, &mut r, "DELETE FROM items WHERE cart = 1").await;
+    pass_now(&again).await;
+    assert_eq!(column(&again, &mut r, "SELECT id FROM carts").await, ["2"]);
+    assert_eq!(tag(&first, &mut s, "SETTLE TABLE carts").await, "SETTLE 2");
+    assert_eq!(column(&first, &mut s, "SELECT id FROM carts").await, ["2"]);
+}
+
+/// What a dump's rule says is looked at when the table's owner lets it
+/// settle, and only then does it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_table_is_let_go_by_its_owner() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE ROLE maker LOGIN PASSWORD 'pw'",
+        "CREATE ROLE other LOGIN PASSWORD 'pw'",
+        "CREATE TABLE t (id INT PRIMARY KEY, done BOOLEAN) WITH (settle_when = done, settled_table = past, whole_view = t_both)",
+        "INSERT INTO t VALUES (1, true), (2, false)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    // Without its other side it stays a table as any other.
+    let e = failed(&db, &mut s, "SETTLE TABLE t").await;
+    assert!(e.contains("55000") && e.contains("\"past\""), "{e}");
+    ok(&db, &mut s, "ALTER TABLE t ADD COLUMN note TEXT").await;
+    for sql in [
+        "CREATE TABLE past (id INT, done BOOLEAN) USING column_only",
+        "CREATE VIEW t_both AS SELECT id, done FROM t UNION ALL SELECT id, done FROM past",
+        "ALTER TABLE t OWNER TO maker",
+        "GRANT SELECT, DELETE ON t TO other",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(dumped_options(&db, "t").await, r#"{"settle_when=done","settled_table=past","whole_view=t_both"}"#);
+    let superuser = s.state.principal.clone();
+    let as_role = |name: &str| Principal { name: name.to_string(), superuser: false, authenticated: true };
+    // By another role, or over what another role owns: not.
+    s.state.principal = as_role("other");
+    assert!(failed(&db, &mut s, "SETTLE TABLE t").await.contains("42501"));
+    s.state.principal = as_role("maker");
+    for sql in ["SETTLE TABLE t", "ALTER SETTLING TABLE t SETTLE WHEN (true)", "DROP SETTLING TABLE t"] {
+        assert!(failed(&db, &mut s, sql).await.contains("42501"), "{sql}");
+    }
+    s.state.principal = superuser.clone();
+    for sql in ["ALTER TABLE past OWNER TO maker", "ALTER VIEW t_both OWNER TO maker"] {
+        ok(&db, &mut s, sql).await;
+    }
+    s.state.principal = as_role("maker");
+    assert_eq!(tag(&db, &mut s, "SETTLE TABLE t").await, "SETTLE 1");
+    assert_eq!(column(&db, &mut s, "SELECT id FROM t_both ORDER BY id").await, ["1", "2"]);
+    // A column of before is on the other side too by now.
+    assert_eq!(column(&db, &mut s, "SELECT id FROM past WHERE note IS NULL").await, ["1"]);
+    s.state.principal = superuser;
+
+    // A rule that does not fit the table is told of, and another taken.
+    for sql in [
+        "CREATE TABLE u (id INT) WITH (settle_when = 'no_such_column')",
+        "CREATE TABLE u_settled (id INT) USING column_only",
+        "CREATE VIEW u_all AS SELECT id FROM u UNION ALL SELECT id FROM u_settled",
+        "INSERT INTO u VALUES (1), (2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert!(failed(&db, &mut s, "SETTLE TABLE u").await.contains("no_such_column"));
+    assert_eq!(one(&db, &mut s, "SELECT held FROM pg_rdb_settling_tables WHERE table_name = 'u'").await, "t");
+    ok(&db, &mut s, "ALTER SETTLING TABLE u SETTLE WHEN (id = 1)").await;
+    pass_now(&db).await;
+    assert_eq!(column(&db, &mut s, "SELECT id FROM u").await, ["2"]);
+
+    // What takes no rule refuses it, and none is left of a dropped table.
+    assert!(failed(&db, &mut s, "CREATE TABLE v (id INT) WITH (settle_when = 'id = 1) OR (true')").await.contains("22023"));
+    ok(&db, &mut s, "CREATE TABLE v (id INT) WITH (settle_when = 'id = 1')").await;
+    ok(&db, &mut s, "ALTER TABLE v RENAME TO w").await;
+    assert_eq!(one(&db, &mut s, "SELECT rule FROM pg_rdb_settling_tables WHERE table_name = 'w'").await, "id = 1");
+    ok(&db, &mut s, "DROP TABLE w").await;
+    assert_eq!(column(&db, &mut s, "SELECT table_name FROM pg_rdb_settling_tables").await, ["t", "u"]);
+}

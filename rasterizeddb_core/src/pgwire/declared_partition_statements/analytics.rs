@@ -777,6 +777,18 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, crate::c
             ("last_error", STRING),
             ("next_run", STRING),
         ],
+        // The settling tables. A held one came with a dump, and settles
+        // nothing until its owner says so.
+        "pg_rdb_settling_tables" => &[
+            ("table_name", STRING),
+            ("rule", STRING),
+            ("settled_table", STRING),
+            ("whole_view", STRING),
+            ("rows_settled", I64),
+            ("held", crate::core::db_type::DbType::BOOL),
+            ("last_run", STRING),
+            ("last_error", STRING),
+        ],
         // Every partition of a partitioned table, and every columnar table
         // as its own one.
         "pg_rdb_columnar_partitions" => &[
@@ -804,20 +816,20 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, crate::c
 }
 
 /// A relation as the views count it.
-struct Counted {
+pub(super) struct Counted {
     /// `row`, `columnar` or `column_only`.
     storage: &'static str,
     groups: u64,
-    rows: u64,
+    pub(super) rows: u64,
     /// The rows no row group has: a column-only table's that wait. A
     /// columnar table's are the row versions past its last group, dead ones too.
-    outside: u64,
+    pub(super) outside: u64,
     columnar_bytes: u64,
     total_bytes: u64,
     columns: Vec<(String, String, u64, u64)>,
 }
 
-async fn counted(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Counted, String> {
+pub(super) async fn counted(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Counted, String> {
     let (total_bytes, live, _) = crate::core::rql::catalog_views::relation_size(database, name).await?;
     let mut out = Counted { storage: "row", groups: 0, rows: 0, outside: live.max(0) as u64, columnar_bytes: 0, total_bytes, columns: Vec::new() };
     #[cfg(feature = "columnar")]
@@ -915,6 +927,10 @@ pub(crate) async fn rows_of(
                     n(total),
                 ]);
             }
+        }
+        "pg_rdb_settling_tables" => {
+            #[cfg(feature = "columnar")]
+            out.extend(settling::shown(database, tx).await?);
         }
         "pg_rdb_analytics_jobs" => {
             let every = JOB_SECS.load(Ordering::Relaxed);

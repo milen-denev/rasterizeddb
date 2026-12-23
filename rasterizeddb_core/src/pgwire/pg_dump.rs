@@ -497,6 +497,8 @@ pub(super) struct DumpModel {
     parents: HashMap<i64, (String, Vec<String>)>,
     /// A declared partition's parent and bound, by oid.
     attached: HashMap<i64, (i64, String)>,
+    /// A settling table's rule as an option of its `CREATE TABLE`, by oid.
+    settling: HashMap<i64, Vec<String>>,
     /// The database's name.
     database: String,
     /// What this database holds that a dump from here leaves out: its
@@ -623,6 +625,14 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             }
         }
     }
+    #[allow(unused_mut)]
+    let mut settling = HashMap::new();
+    #[cfg(feature = "columnar")]
+    for (name, options) in super::declared_partition_statements::settling::dumped(database, view_tx).await? {
+        if let Some(rel) = model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(&name)) {
+            settling.insert(rel.oid, options);
+        }
+    }
     let mut not_dumped: Vec<String> = Vec::new();
     for a in acl {
         // `DEFINER` marks a function's SECURITY DEFINER, and the last two a
@@ -636,7 +646,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             not_dumped.push(format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee));
         }
     }
-    Ok(DumpModel { model, sequences, views: view_map, partitions, parents, attached, database: database.name.clone(), not_dumped })
+    Ok(DumpModel { model, sequences, views: view_map, partitions, parents, attached, settling, database: database.name.clone(), not_dumped })
 }
 
 /// The model this session's transaction sees, built once per transaction:
@@ -1167,7 +1177,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 // view more than a materialized one.
                 let options = match parent {
                     Some((_, settings)) => Some(settings),
-                    None => (rel.kind == "m").then_some(&rel.options),
+                    None => (rel.kind == "m").then_some(&rel.options).or_else(|| dm.settling.get(&rel.oid)),
                 };
                 let options = options.filter(|o| !o.is_empty()).map(|o| {
                     let quoted: Vec<String> = o.iter().map(|o| format!("\"{}\"", o.replace('\\', "\\\\").replace('"', "\\\""))).collect();

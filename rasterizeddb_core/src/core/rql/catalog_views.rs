@@ -63,6 +63,7 @@ const VIEWS: &[&str] = &[
     "pg_rdb_search_columns",
     "pg_rdb_analytics_tables",
     "pg_rdb_analytics_jobs",
+    "pg_rdb_settling_tables",
     "pg_rdb_columnar_partitions",
     "pg_rdb_columnar_columns",
     "pg_am",
