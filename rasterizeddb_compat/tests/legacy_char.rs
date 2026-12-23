@@ -703,6 +703,19 @@ async fn a_key_over_a_legacy_char_column_judges_the_value_each_cell_shows() {
                 legacy: &["c"],
                 inserts: vec![format!("INSERT INTO lpkd VALUES ({}, 1), ({}, 2)", cell(Some("x")), cell(Some("x ")))],
             },
+            // The same under a key of two columns, beside a row that shares one.
+            LegacyTable {
+                name: "lcompd",
+                create: "CREATE TABLE lcompd (a INT, c UINT4, UNIQUE (a, c))",
+                legacy: &["c"],
+                inserts: vec![format!(
+                    "INSERT INTO lcompd VALUES (1, {}), (2, {}), (2, {}), (3, {})",
+                    cell(Some("x ")),
+                    cell(Some("x")),
+                    cell(Some("x ")),
+                    cell(Some("x"))
+                )],
+            },
             LegacyTable {
                 name: "lfree",
                 create: "CREATE TABLE lfree (id INT, c UINT4)",
@@ -724,7 +737,8 @@ async fn a_key_over_a_legacy_char_column_judges_the_value_each_cell_shows() {
             .filter(|r| r.contains("[duplicates]"))
             .collect();
         assert!(
-            listed.len() == 2
+            listed.len() == 3
+                && listed.iter().any(|r| r.starts_with("[lcompd]|[UNIQUE (a, c)]|[duplicates]|") && r.contains("(a = 2, c = 'x')"))
                 && listed.iter().any(|r| r.starts_with("[ldup]|[UNIQUE (c)]|[duplicates]|") && r.contains("character(1)"))
                 && listed.iter().any(|r| r.starts_with("[lpkd]|[PRIMARY KEY (c)]|[duplicates]|")),
             "{listed:#?}"

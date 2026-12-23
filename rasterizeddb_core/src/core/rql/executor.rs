@@ -9485,62 +9485,90 @@ pub async fn scan_legacy_char_keys<S: crate::core::storage_providers::traits::St
         }
     }
     let fetch = crate::core::rql::join::fetch_for(&fetch_fields, &schema.fields);
-    let empty = crate::core::rql::join::fetch_for(&[], &schema.fields);
-    let rows = match table.query_row("", &schema.fields.to_vec(), empty, fetch, None, None).await {
-        Ok(rows) => rows,
-        Err(e) => {
-            error!("could not check table \"{}\" for legacy CHAR duplicates: {}", schema.name, e);
-            return LegacyCharScan::default();
+    // A row's key with every legacy cell in its one stored form, and whether
+    // one was not; `None` for a key a NULL takes out of the comparison.
+    let key_of = |row: &crate::core::row::row::Row, fields: &[crate::core::row::schema::SchemaField]| {
+        let (mut key, mut whole, mut respelled) = (Vec::new(), true, false);
+        for f in fields {
+            let flag = crate::core::rql::nullable::flag_field(&f.name, &schema.fields);
+            let null = flag.is_some_and(|flag| {
+                row.columns
+                    .iter()
+                    .find(|c| u64::from(c.schema_id) == flag.write_order)
+                    .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
+            });
+            let cell = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order);
+            let Some(cell) = cell.filter(|c| !null && c.column_type != DbType::NULL) else {
+                whole = false;
+                break;
+            };
+            let bytes = cell.data.into_slice();
+            if f.db_type == DbType::CHAR {
+                let canonical = crate::core::value_codec::legacy_char_canonical(bytes);
+                respelled |= canonical.as_slice() != bytes;
+                key.extend_from_slice(&canonical);
+            } else {
+                key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                key.extend_from_slice(bytes);
+            }
         }
+        (whole.then_some(key), respelled)
     };
     let mut scan = LegacyCharScan { duplicates: Vec::new(), canonical: !partial };
-    for (described, fields) in &keys {
-        let mut seen: ahash::HashMap<Vec<u8>, usize> = ahash::HashMap::default();
-        let mut shown: Vec<String> = Vec::new();
-        'rows: for row in &rows {
-            let mut key = Vec::new();
-            for f in fields {
-                let flag = crate::core::rql::nullable::flag_field(&f.name, &schema.fields);
-                let null = flag.is_some_and(|flag| {
-                    row.columns
-                        .iter()
-                        .find(|c| u64::from(c.schema_id) == flag.write_order)
-                        .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()))
-                });
-                let Some(cell) = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order) else {
-                    continue 'rows;
-                };
-                if null || cell.column_type == DbType::NULL {
-                    continue 'rows;
-                }
-                let bytes = cell.data.into_slice();
-                if f.db_type == DbType::CHAR {
-                    let canonical = crate::core::value_codec::legacy_char_canonical(bytes);
-                    if canonical.as_slice() != bytes {
-                        scan.canonical = false;
+    // Read twice at most, a row at a time: this runs at every open, and it
+    // held every row of the table at once. Two rows the key took for
+    // different values and that now read as one are not both in the stored
+    // form, so the first pass keeps the keys that are not (none, nearly
+    // always), and the second counts the rows of those.
+    let mut suspects: Vec<ahash::HashMap<Vec<u8>, usize>> = vec![Default::default(); keys.len()];
+    let first = table
+        .for_each_row(&fetch, |row| {
+            for ((_, fields), suspects) in keys.iter().zip(suspects.iter_mut()) {
+                let (key, respelled) = key_of(row, fields);
+                if respelled {
+                    scan.canonical = false;
+                    if let Some(key) = key {
+                        suspects.insert(key, 0);
                     }
-                    key.extend_from_slice(&canonical);
-                } else {
-                    key.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    key.extend_from_slice(bytes);
                 }
             }
-            let count = seen.entry(key).or_insert(0);
-            *count += 1;
-            if *count == 2 && shown.len() < 5 {
-                let value: Vec<String> = fields
-                    .iter()
-                    .map(|f| {
-                        let cell = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order);
-                        let text = cell
-                            .and_then(|c| crate::core::rql::subquery::value_to_literal(&f.db_type, c.data.into_slice()))
-                            .unwrap_or_default();
-                        format!("{} = {}", f.name, text)
-                    })
-                    .collect();
-                shown.push(value.join(", "));
-            }
+        })
+        .await;
+    let mut shown_of: Vec<Vec<String>> = vec![Vec::new(); keys.len()];
+    let read = match first {
+        Ok(()) if suspects.iter().any(|s| !s.is_empty()) => {
+            table
+                .for_each_row(&fetch, |row| {
+                    for (((_, fields), suspects), shown) in keys.iter().zip(suspects.iter_mut()).zip(shown_of.iter_mut()) {
+                        let Some(key) = key_of(row, fields).0 else { continue };
+                        let Some(count) = suspects.get_mut(&key) else { continue };
+                        *count += 1;
+                        if *count == 2 && shown.len() < 5 {
+                            let value: Vec<String> = fields
+                                .iter()
+                                .map(|f| {
+                                    let cell = row.columns.iter().find(|c| u64::from(c.schema_id) == f.write_order);
+                                    let text = cell
+                                        .and_then(|c| {
+                                            crate::core::rql::subquery::value_to_literal(&f.db_type, c.data.into_slice())
+                                        })
+                                        .unwrap_or_default();
+                                    format!("{} = {}", f.name, text)
+                                })
+                                .collect();
+                            shown.push(value.join(", "));
+                        }
+                    }
+                })
+                .await
         }
+        other => other,
+    };
+    if let Err(e) = read {
+        error!("could not check table \"{}\" for legacy CHAR duplicates: {}", schema.name, e);
+        return LegacyCharScan::default();
+    }
+    for ((described, _), shown) in keys.iter().zip(shown_of) {
         if !shown.is_empty() {
             let message = format!(
                 "table \"{}\": {} holds rows an older build stored as different values that now read as one \

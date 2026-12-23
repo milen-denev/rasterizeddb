@@ -203,6 +203,40 @@ impl<S: StorageIO> Table<S> {
             tokio::task::yield_now().await;
         }
     }
+
+    /// Hands `each` every committed row, one at a time and `fetch`'s columns
+    /// of it, for a question about the whole table whose answer is small. A
+    /// row that cannot be read is logged and left out, as a scan leaves it.
+    pub(crate) async fn for_each_row(&self, fetch: &RowFetch, mut each: impl FnMut(&Row) + Send) -> Result<()> {
+        self.row_reads()?;
+        let d = self.data()?;
+        let _gate = self.compaction_gate.read().await;
+        let _read = d.read_guard();
+        let visibility = self.visibility_now_for(FROZEN_TX);
+        let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone()).await?;
+        iterator.set_batch_limit(BATCH);
+        let mut pointers: Vec<RowPointer> = Vec::with_capacity(iterator.expected_records().clamp(1, BATCH as u64) as usize);
+        let mut row = Row::default();
+        loop {
+            iterator.next_row_pointers_into(&mut pointers).await?;
+            if pointers.is_empty() {
+                return Ok(());
+            }
+            if let Some(reason) = crate::core::cancel::tripped() {
+                return Err(reason.eval_error().into());
+            }
+            for p in &pointers {
+                if !visibility.visible(p.deleted, p.xmin, p.xmax) {
+                    continue;
+                }
+                match p.fetch_row_reuse_async(&*d.io_rows, fetch, &mut row).await {
+                    Ok(()) => each(&row),
+                    Err(e) => error!("{}: the row at {} could not be read: {e}", self.schema.name, p.position),
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
 }
 
 /// The whole number an index holds as `key`: big-endian, the sign flipped so
