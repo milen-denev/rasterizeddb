@@ -392,6 +392,14 @@ async fn tables_are_joined_by_the_names_of_their_columns() {
             assert!(engine_takes(&db, sql).await, "not the engine's: {sql}");
         }
         assert!(!engine_takes(&db, "SELECT x FROM a WHERE (k, m) NOT IN (SELECT k, m FROM b)").await);
+        // The one column of an `int` and a `bigint` is a `bigint`: not the
+        // left side's.
+        ok(&db, &mut s, "CREATE TABLE c (k bigint, z int) USING columnar").await;
+        for sql in ["SELECT k, z FROM a JOIN c USING (k)", "SELECT * FROM a NATURAL LEFT JOIN c"] {
+            assert!(!engine_takes(&db, sql).await, "{sql}");
+        }
+        assert!(engine_takes(&db, "SELECT a.k, z FROM a JOIN c ON a.k = c.k").await);
+        ok(&db, &mut s, "DROP TABLE c").await;
         ok(&db, &mut s, "DROP TABLE a").await;
         ok(&db, &mut s, "DROP TABLE b").await;
     }

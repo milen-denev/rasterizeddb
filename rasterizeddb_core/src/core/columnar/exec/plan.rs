@@ -1222,14 +1222,15 @@ impl<'a> Planner<'a> {
         if name != crate::core::columnar::sql::parser::BY_NAMES {
             return Ok(None);
         }
-        let side = |t: &TableRef| -> Result<(Ident, Vec<String>), String> {
+        let side = |t: &TableRef| -> Result<(Ident, Vec<String>, Vec<DbType>), String> {
             let TableRef::Table { name, alias } = t else { return Err("a join by names of more than two tables".into()) };
             let table = name.folded();
             let meta = self.catalog.get(&table).filter(|_| !ctes.iter().any(|c| c.name.folded() == table) && self.wanted.is_none());
             let meta = meta.ok_or("a join by names of something else than a table")?;
-            Ok((alias.as_ref().unwrap_or(name).clone(), meta.fields.iter().map(|f| f.name.clone()).collect()))
+            let (names, types) = meta.fields.iter().map(|f| (f.name.clone(), f.db.clone())).unzip();
+            Ok((alias.as_ref().unwrap_or(name).clone(), names, types))
         };
-        let ((l, l_names), (r, r_names)) = (side(left)?, side(right)?);
+        let ((l, l_names, l_types), (r, r_names, r_types)) = (side(left)?, side(right)?);
         let common: Vec<String> = if args.is_empty() {
             l_names.iter().filter(|n| r_names.contains(n)).cloned().collect()
         } else {
@@ -1241,6 +1242,12 @@ impl<'a> Planner<'a> {
         };
         if common.iter().any(|n| !l_names.contains(n) || !r_names.contains(n)) {
             return Err("a column in USING that is not in both tables".into());
+        }
+        // (The one column of an `int` and a `bigint` is a `bigint`, whichever
+        // side it is read from.)
+        let type_in = |names: &[String], types: &[DbType], n: &String| names.iter().position(|m| m == n).map(|i| types[i].clone());
+        if common.iter().any(|n| type_in(&l_names, &l_types, n) != type_in(&r_names, &r_types, n)) {
+            return Err("a join by names of columns of two types".into());
         }
         let main = match kind {
             JoinKind_::Inner | JoinKind_::Left => &l,
