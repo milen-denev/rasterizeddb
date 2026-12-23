@@ -126,6 +126,8 @@ mod grouping_and_windows_tests;
 #[cfg(test)]
 mod where_constants_tests;
 #[cfg(test)]
+mod where_conditions_tests;
+#[cfg(test)]
 mod direct_fill_tests;
 #[cfg(test)]
 mod cross_join_order_tests;
