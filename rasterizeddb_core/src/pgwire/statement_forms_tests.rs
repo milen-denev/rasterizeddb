@@ -157,3 +157,49 @@ async fn a_type_of_several_words_ends_where_postgresql_ends_it() {
     ok(&db, &mut s, "CREATE VIEW vv AS SELECT w::double precision d, w::character varying(2) c FROM tv").await;
     assert_eq!(said(&db, &mut s, "SELECT d, c FROM vv").await, "1.5|1.");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_value_is_counted_by_its_fields() {
+    let db = db().await;
+    let mut s = session(&db);
+    let columns = "(id int, a int, b text, n numeric, f float8, g int, iv interval)";
+    ok(&db, &mut s, &format!("CREATE TABLE parted {columns} PARTITION BY RANGE (id)")).await;
+    ok(&db, &mut s, "CREATE TABLE parted1 PARTITION OF parted FOR VALUES FROM (0) TO (4)").await;
+    ok(&db, &mut s, "CREATE TABLE parted2 PARTITION OF parted FOR VALUES FROM (4) TO (100)").await;
+    ok(&db, &mut s, &format!("CREATE TABLE heap {columns}")).await;
+    let mut tables = vec!["parted", "heap"];
+    #[cfg(feature = "columnar")]
+    for (table, stored) in [("beside", "columnar"), ("alone", "column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} {columns} USING {stored}")).await;
+        tables.push(table);
+    }
+    for table in tables {
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "INSERT INTO {table} VALUES (1, 1, 'x', 1.0, 0.0, 1, '1 day'), (2, 1, 'x', 1.00, '-0', 1, '24:00:00'), \
+                 (3, 1, NULL, 2, 'nan', 2, NULL), (4, NULL, NULL, NULL, NULL, 2, NULL), (5, NULL, NULL, 2.0, 'nan', 1, NULL), \
+                 (6, 2, 'x', 3, 1, 2, '2 days')"
+            ),
+        )
+        .await;
+        for (sql, answer) in [
+            ("SELECT count(DISTINCT (a, b)) FROM t", "4"),
+            ("SELECT count(DISTINCT (n, a)), count(DISTINCT (f, 1)), count(DISTINCT (iv, 1)) FROM t", "5|4|3"),
+            ("SELECT count(DISTINCT (n::text, n)) FROM t", "6"),
+            ("SELECT g, count(DISTINCT (a, b)) FILTER (WHERE id <> 3) c, count(*) FROM t GROUP BY g ORDER BY g", "1|2|3;2|2|3"),
+            ("SELECT count(DISTINCT (a, b)) FILTER (WHERE a IS NOT NULL) FROM t", "3"),
+            ("SELECT count(DISTINCT ROW(a)), count(DISTINCT ROW(a, b)), count(DISTINCT (a, (b, g))) FROM t", "3|4|5"),
+            ("SELECT count((a, b)), count(ROW(a)), count(a) FROM t", "6|6|4"),
+            ("SELECT count(DISTINCT (a, b)), g FROM t GROUP BY g HAVING count(DISTINCT (a, b)) > 1 ORDER BY 2", "2|1;3|2"),
+            ("SELECT count(DISTINCT (a, b)) FROM t WHERE false", "0"),
+        ] {
+            let sql = sql.replace("FROM t", &format!("FROM {table}"));
+            assert_eq!(said(&db, &mut s, &sql).await, answer, "{sql}");
+        }
+    }
+    // A comma or a quote in a field's text does not make it two fields.
+    let sql = "SELECT count(DISTINCT (a, b)) FROM (VALUES ('x,y', 'z'), ('x', 'y,z'), ('null', NULL), (NULL, 'null')) v(a, b)";
+    assert_eq!(said(&db, &mut s, sql).await, "4");
+}
