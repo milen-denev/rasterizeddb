@@ -172,11 +172,49 @@ pub(super) async fn run_client_statement(
         }
         creating = privilege_statements::about_to_create(database, state, sql).await;
     }
-    let ran = view_statements::run_as_caller(database, state, sql).await?;
+    let ran = match state.transaction.as_ref().map(|t| t.id) {
+        Some(root) if super::schema_verb(sql) || first_word_is(sql, "TRUNCATE") => {
+            Box::pin(run_schema_change_in_block(database, state, root, sql)).await?
+        }
+        _ => view_statements::run_as_caller(database, state, sql).await?,
+    };
     if let Some(name) = creating
         && ran.is_ok()
     {
         privilege_statements::record_owner(database, state, &name).await;
+    }
+    Ok(ran)
+}
+
+fn first_word_is(sql: &str, word: &str) -> bool {
+    sql.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case(word))
+}
+
+/// A body's schema change in the transaction `root`: that transaction's to
+/// undo, as one its client sends in a block is. Run as any other statement,
+/// the table a `DO` block made stayed when the block failed or its
+/// transaction was rolled back.
+async fn run_schema_change_in_block(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    root: crate::core::mvcc::TxId,
+    sql: &str,
+) -> io::Result<Result<String, String>> {
+    // Its names are looked up before the statement path folds them.
+    let folded = crate::core::sql_scan::fold_core_statement(sql);
+    let sql = folded.as_ref();
+    // A table this transaction dropped and now makes again.
+    if let Some(name) = super::created_over_pending_drop(database, root, sql)
+        && let Err(e) = Box::pin(crate::core::database::block_ddl::set_aside(database, root, &name)).await
+    {
+        return Ok(Err(e));
+    }
+    let mark = database.block_ddl_len(root);
+    let ran = view_statements::run_ddl_as_caller(database, state, sql).await?;
+    if let Err(message) = &ran {
+        // A handler may take the error, and its savepoint must not drop a
+        // table this statement did not make.
+        database.block_ddl_unmade(root, mark, super::sqlstate_for(message));
     }
     Ok(ran)
 }

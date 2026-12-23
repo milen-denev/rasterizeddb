@@ -669,7 +669,9 @@ async fn a_rename_in_a_block_rolls_back_recovers_and_commits() {
         assert!(db.relation(kept).is_some() && db.relation(gone).is_none(), "{end:?}: {kept} should be the table");
         assert_eq!(ids(&db, kept).await, 3, "{end:?}: the rows");
         exec(&db, &format!("INSERT INTO {kept} (parent, name) VALUES (2, 'd')")).await.expect("insert");
-        assert_eq!(count(&db, &format!("SELECT id FROM {kept} WHERE id = 4")).await, 1, "{end:?}: the SERIAL went on from the rows");
+        // (A crash may skip the ids recorded ahead of use.)
+        let next = if end == End::Crash { "id >= 4" } else { "id = 4" };
+        assert_eq!(count(&db, &format!("SELECT id FROM {kept} WHERE {next}")).await, 1, "{end:?}: the SERIAL went on from the rows");
         assert!(
             exec(&db, &format!("INSERT INTO {kept} (parent, name) VALUES (99, 'x')")).await.is_err(),
             "{end:?}: the self-reference is not enforced"
@@ -724,7 +726,9 @@ async fn a_table_dropped_and_created_again_in_a_block_rolls_back_recovers_and_co
                 assert_eq!(columns(&db, "t"), vec!["id".to_string(), "name".to_string(), "parent".to_string()], "{end:?}: the old table");
                 assert_eq!(ids(&db, "t").await, 3, "{end:?}: its rows");
                 exec(&db, "INSERT INTO t (name) VALUES ('d')").await.expect("insert");
-                assert_eq!(count(&db, "SELECT id FROM t WHERE id = 4").await, 1, "{end:?}: its counter went on from its rows");
+                // (A crash may skip the ids recorded ahead of use.)
+                let next = if end == End::Crash { "id >= 4" } else { "id = 4" };
+                assert_eq!(count(&db, &format!("SELECT id FROM t WHERE {next}")).await, 1, "{end:?}: its counter went on from its rows");
                 assert!(exec(&db, "INSERT INTO t (name, parent) VALUES ('z', 99)").await.is_err(), "{end:?}: its own key is back");
                 assert!(exec(&db, "INSERT INTO c (id, t_id) VALUES (2, 999)").await.is_err(), "{end:?}: the child's key is back");
             }

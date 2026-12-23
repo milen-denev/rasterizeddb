@@ -136,3 +136,29 @@ async fn a_do_block_makes_partitions() {
     assert_eq!(ask(&client, "SELECT count(*) FROM p").await, ["2"]);
     client.batch_execute("DO $$ BEGIN VACUUM h; END $$").await.expect("a vacuum");
 }
+
+/// Tables a body makes, drops and makes again are its transaction's to undo.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bodys_tables_follow_its_transaction() {
+    let (_server, client) = started().await;
+    let there = "SELECT to_regclass('t1') IS NOT NULL, to_regclass('t2') IS NOT NULL";
+    client.batch_execute("BEGIN; DO $$ BEGIN CREATE TABLE t1 (a INT); END $$; ROLLBACK").await.expect("rolled back");
+    assert_eq!(ask(&client, there).await, ["f|f"]);
+    client.batch_execute("CREATE TABLE t1 (a INT); INSERT INTO t1 VALUES (7)").await.expect("a table");
+    // Dropped and made again, then failed: the first one is there still.
+    let again = "DO $$ BEGIN DROP TABLE t1; CREATE TABLE t1 (b TEXT); INSERT INTO t1 VALUES ('x'); RAISE EXCEPTION 'x'; END $$";
+    assert_eq!(ask(&client, again).await, ["ERROR P0001"]);
+    assert_eq!(ask(&client, "SELECT a FROM t1").await, ["7"]);
+    client.batch_execute(&again.replace("RAISE EXCEPTION 'x'; ", "")).await.expect("made again");
+    assert_eq!(ask(&client, "SELECT b FROM t1").await, ["x"]);
+    // A handler takes back what its block made, not a table that was there.
+    client
+        .batch_execute(
+            "DO $$ BEGIN BEGIN CREATE TABLE T2 (a INT); CREATE TABLE t1 (a INT); \
+             EXCEPTION WHEN duplicate_table THEN NULL; END; END $$",
+        )
+        .await
+        .expect("handled");
+    assert_eq!(ask(&client, there).await, ["t|f"]);
+    assert_eq!(ask(&client, "SELECT b FROM t1").await, ["x"]);
+}

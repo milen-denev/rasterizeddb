@@ -107,6 +107,18 @@ pub(super) async fn run_resolved_ddl(database: &Arc<Database>, state: &mut Sessi
     ran
 }
 
+/// Opens the block of a statement that runs as several, outside a client's
+/// block: its waits are the statement's (`owner::adopt_block`).
+pub(super) async fn open_own_block(database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), String>> {
+    if let Err(e) = run_internal(database, state, "BEGIN").await? {
+        return Ok(Err(e));
+    }
+    if let Some(t) = &state.transaction {
+        crate::core::mvcc::owner::adopt_block(&database.row_locks, t.id);
+    }
+    Ok(Ok(()))
+}
+
 /// [`run_internal`] for table DDL: inside a block, made undoable as the
 /// block's own DDL is (`execute_recorded`): a `DROP TABLE` deferred to the
 /// block's commit, and any other kept aside by `block_ddl_prepare`, so a
@@ -683,7 +695,7 @@ where
     // reader sees the view emptied between them.
     let own_block = state.transaction.is_none();
     if own_block {
-        if let Err(e) = run_internal(database, state, "BEGIN").await? {
+        if let Err(e) = open_own_block(database, state).await? {
             return report_run_failure(stream, &e).await;
         }
     }

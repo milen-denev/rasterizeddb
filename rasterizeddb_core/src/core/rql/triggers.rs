@@ -1086,7 +1086,18 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             };
             PlStmt::Leave { exit: first == "EXIT", when }
         }
-        "GET" | "OPEN" | "FETCH" | "CLOSE" | "COMMIT" | "ROLLBACK" | "CALL" | "ASSERT" => {
+        // The transaction's end, where the body may end it (`trigger_exec`);
+        // `ROLLBACK TO` and `COMMIT PREPARED` are not PL/pgSQL.
+        "COMMIT" | "ROLLBACK" => {
+            let rest = item[first.len()..].split_whitespace();
+            for word in rest {
+                if !["WORK", "TRANSACTION", "AND", "NO", "CHAIN"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+                    return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
+                }
+            }
+            PlStmt::Sql(item.to_string())
+        }
+        "GET" | "OPEN" | "FETCH" | "CLOSE" | "CALL" | "ASSERT" => {
             return Err(unsupported(&first));
         }
         _ => {
