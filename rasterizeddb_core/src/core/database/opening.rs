@@ -57,6 +57,16 @@ pub(crate) fn open_parallel() -> usize {
     }
 }
 
+/// How many key services are asked at once: they are waited for, not worked
+/// for, so neither cores nor memory limit them.
+#[cfg(feature = "tde")]
+pub(crate) fn keys_at_once() -> usize {
+    match AT_ONCE.load(Ordering::Relaxed) {
+        0 => MOST,
+        n => n,
+    }
+}
+
 /// Two at least: an open waits for the disk most of its time.
 fn automatic(workers: usize, memory: Option<u64>) -> usize {
     let by_memory = memory.map_or(MOST, |m| usize::try_from(m / MEMORY_EACH).unwrap_or(MOST));
