@@ -465,6 +465,10 @@ pub fn format_type(oid: i64, typmod: Option<i64>) -> Option<String> {
     if oid == 1560 && typmod.is_some_and(|m| m < 0) {
         return Some("\"bit\"".to_string());
     }
+    // `character` alone would be one character too.
+    if oid == 1042 && typmod.is_some_and(|m| m < 0) {
+        return Some("bpchar".to_string());
+    }
     let typmod = typmod.filter(|m| *m >= 0);
     let Some(m) = typmod else {
         return Some(base);

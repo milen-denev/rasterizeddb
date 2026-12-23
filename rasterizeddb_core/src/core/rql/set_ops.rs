@@ -496,6 +496,12 @@ pub(crate) fn widened_told_types(
                 if text_beside {
                     return Some(DbType::bpchar(0));
                 }
+                // Of no length in every branch: the values, not the column,
+                // may have their blanks (`char_blanks`), which tell no two
+                // apart.
+                if first == 0 && others.iter().all(|w| *w == Some(0)) {
+                    return Some(DbType::bpchar(0));
+                }
                 // Lengths that differ: a `bpchar` of none, as PostgreSQL
                 // resolves them, its values one with or without blanks.
                 if others.iter().all(Option::is_some) && others.iter().any(|w| *w != Some(first)) {
@@ -566,6 +572,9 @@ pub(crate) fn widened_told_types(
     (0..whole).map(|at| (at < width).then(|| widened(at)).flatten().or_else(|| told(at))).collect()
 }
 
+/// The call [`crate::core::rql::char_blanks`] writes around an item.
+const SHOWN: &str = "__rdb_shown(";
+
 /// The `character(n)` length of each output column of `branch`, a `SELECT`
 /// of one relation, where the column yields `character(n)` (`0` for a bare
 /// `bpchar`): a column declared so, a cast to it, `MIN`/`MAX` of one. Empty
@@ -573,15 +582,23 @@ pub(crate) fn widened_told_types(
 pub fn branch_bpchar_widths(branch: &str, database: &Arc<Database>) -> Vec<Option<u32>> {
     use crate::core::rql::aggregate::{AggFunc, SelectItem};
     use crate::core::rql::type_modifier::TextTypmod;
+    // Of a branch not read below, the items `char_blanks` wrote.
+    let shown = || -> Vec<Option<u32>> {
+        if !branch.contains(SHOWN) {
+            return Vec::new();
+        }
+        let Some((_, list, _)) = branch_list(branch) else { return Vec::new() };
+        crate::core::sql_scan::split_top_level(list, b',').iter().map(|item| item.trim_start().starts_with(SHOWN).then_some(0)).collect()
+    };
     let Some(purpose) = crate::core::rql::lexer_s1::recognize_query_purpose(branch) else { return Vec::new() };
     let crate::core::rql::lexer_s1::QueryPurpose::QueryRows(qr) = &purpose else { return Vec::new() };
     if crate::core::rql::join::statement_has_join(&qr.query) {
-        return Vec::new();
+        return shown();
     }
-    let Some(view) = database.schema_view(&qr.table_name) else { return Vec::new() };
+    let Some(view) = database.schema_view(&qr.table_name) else { return shown() };
     let schema = view.schema();
     let Ok(parsed) = crate::core::rql::lexer_query::row_fetch_from_select_query(&purpose, &schema.fields) else {
-        return Vec::new();
+        return shown();
     };
     let of_field = |f: &crate::core::row::schema::SchemaField| match (f.db_type == DbType::STRING, f.text_typmod()) {
         (true, Some(TextTypmod::Bpchar(n))) => Some(n),
@@ -745,6 +762,7 @@ fn push_widened(
     row: &[u8],
     widen: &[Option<DbType>],
     rescale: Option<&[Option<u32>]>,
+    blanks: bool,
     out: &mut Vec<u8>,
 ) -> std::io::Result<()> {
     let start = out.len();
@@ -765,8 +783,9 @@ fn push_widened(
             Some((DbType::DECIMAL, crate::core::value_codec::decimal_cell_with_scale(m, scale)))
         });
         // A text cell of a column resolved to `bpchar` (`widened_branch_integers`)
-        // is read as one: without its trailing spaces.
-        if matches!(widen.get(position), Some(Some(DbType::BPCHAR(_)))) && cell.column_type == DbType::STRING {
+        // is read as one: without its trailing spaces, but for the rows a
+        // client is sent, whose blanks are its own (`blanks`).
+        if !blanks && matches!(widen.get(position), Some(Some(DbType::BPCHAR(_)))) && cell.column_type == DbType::STRING {
             let end = cell.data.iter().rposition(|b| *b != b' ').map_or(0, |at| at + 1);
             let data = &cell.data[..end];
             out.extend_from_slice(&(data.len() as u64).to_le_bytes());
@@ -1087,6 +1106,9 @@ pub struct Combined {
     kinds: Vec<Option<DbType>>,
     /// The integer type each output column is widened to, if any.
     widen: Vec<Option<DbType>>,
+    /// Whether the branches' `bpchar` values have their blanks, which the
+    /// rows keep and no comparison counts ([`SHOWN`]).
+    blanks: bool,
     /// Per branch, the scale each rescaled column's cells are at
     /// ([`union_decimal_scales`]).
     rescale: Option<Vec<Vec<Option<u32>>>>,
@@ -1155,6 +1177,7 @@ impl Combined {
             collations: Vec::new(),
             kinds: Vec::new(),
             widen,
+            blanks: parts.branches.iter().any(|b| b.contains(SHOWN)),
             rescale: None,
             sort,
             limit: parts.limit,
@@ -1285,7 +1308,7 @@ impl Combined {
             }
             self.starts.push(self.out.len());
             if self.widen.iter().any(Option::is_some) || rescale.is_some() {
-                push_widened(row, &self.widen, rescale, &mut self.out)
+                push_widened(row, &self.widen, rescale, self.blanks, &mut self.out)
                     .map_err(|e| format!("a UNION branch's rows could not be read: {}", e))?;
             } else {
                 self.out.extend_from_slice(row);
@@ -1358,7 +1381,7 @@ impl Combined {
         let rescale: Option<Vec<Option<u32>>> = self.rescale.as_ref().and_then(|r| r.get(branch)).cloned();
         self.starts.push(self.out.len());
         if self.widen.iter().any(Option::is_some) || rescale.is_some() {
-            push_widened(row, &self.widen, rescale.as_deref(), &mut self.out)
+            push_widened(row, &self.widen, rescale.as_deref(), self.blanks, &mut self.out)
                 .map_err(|e| format!("a set operation's rows could not be read: {}", e))?;
         } else {
             self.out.extend_from_slice(row);
@@ -1380,9 +1403,16 @@ impl Combined {
             let mut cells: Vec<Vec<Option<(DbType, &[u8])>>> = Vec::with_capacity(order.len());
             for i in 0..self.starts.len() {
                 let mut row: Vec<Option<(DbType, &[u8])>> = Vec::new();
-                for cell in serialized_cells(row_at(i)).map_err(|e| e.to_string())? {
+                for (position, cell) in serialized_cells(row_at(i)).map_err(|e| e.to_string())?.enumerate() {
                     let cell = cell.map_err(|e| e.to_string())?;
-                    row.push(Some((cell.column_type, cell.data)));
+                    // A `bpchar` sorts without its blanks.
+                    let data = match self.widen.get(position) {
+                        Some(Some(DbType::BPCHAR(_))) if self.blanks && cell.column_type == DbType::STRING => {
+                            &cell.data[..cell.data.iter().rposition(|b| *b != b' ').map_or(0, |at| at + 1)]
+                        }
+                        _ => cell.data,
+                    };
+                    row.push(Some((cell.column_type, data)));
                 }
                 if let Some(key) = self.sort.iter().find(|k| k.position >= row.len()) {
                     return Err(format!(
@@ -2195,7 +2225,7 @@ mod tests {
             cell(2, DbType::NULL, b""),
         ]);
         let mut out = vec![2u8];
-        push_widened(&row, &[Some(DbType::I64), None, Some(DbType::I64)], None, &mut out).unwrap();
+        push_widened(&row, &[Some(DbType::I64), None, Some(DbType::I64)], None, false, &mut out).unwrap();
         let back = Row::decode(&out[1..]).unwrap();
         assert_eq!(back.columns.len(), 3);
         assert_eq!(back.columns[0].column_type, DbType::I64);

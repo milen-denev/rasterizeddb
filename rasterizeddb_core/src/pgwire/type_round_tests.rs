@@ -241,3 +241,41 @@ async fn a_bare_bit_cast_keeps_one_bit() {
     ])
     .await;
 }
+
+const CHARS: &[&str] = &[
+    "CREATE TABLE ch (id int, c char(4), d char(6), v varchar(6), t text){u}",
+    "INSERT INTO ch VALUES (1, 'x', 'ab', 'ab', 'ab'), (2, 'y', 'cd', 'cd', 'cd'), (3, NULL, NULL, NULL, NULL)",
+    "CREATE TABLE ci (id int, c char(4), d char(6), v varchar(6), t text){u}",
+    "INSERT INTO ci VALUES (1, 'x', 'x', 'x', 'x  ')",
+];
+
+/// A `character(n)` value keeps its blanks where the column has no length of
+/// its own: beside one of another length, a text or a constant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_char_keeps_its_blanks_beside_another_length() {
+    answers(CHARS, &[
+        ("SELECT c FROM ch UNION SELECT c FROM ci ORDER BY 1", "x    / y    / NULL"),
+        ("SELECT c FROM ch UNION SELECT d FROM ch ORDER BY 1", "ab     / cd     / x    / y    / NULL"),
+        ("SELECT c FROM ch UNION ALL SELECT d FROM ci ORDER BY 1 DESC, 1", "NULL / y    / x    / x     "),
+        ("SELECT d FROM ch WHERE id = 1 UNION ALL SELECT c FROM ci", "ab     / x   "),
+        ("SELECT coalesce(c, 'zz') FROM ch UNION ALL SELECT c FROM ci", "x    / y    / zz / x   "),
+        ("SELECT c FROM ci UNION SELECT coalesce(c, 'zz') FROM ch ORDER BY c", "x    / y    / zz"),
+        ("SELECT coalesce(c, 'zz') FROM ch ORDER BY id", "x    / y    / zz"),
+        ("SELECT CASE WHEN id = 1 THEN c ELSE d END FROM ch ORDER BY id", "x    / cd     / NULL"),
+        ("SELECT greatest(c, 'a') AS g FROM ch ORDER BY id", "x    / y    / a"),
+        ("SELECT c FROM ci UNION ALL SELECT v FROM ci", "x    / x"),
+        ("SELECT v FROM ci UNION ALL SELECT c FROM ci", "x / x"),
+        ("SELECT c FROM ci UNION ALL SELECT t FROM ci", "x    / x  "),
+        ("SELECT c FROM ci UNION ALL SELECT 'q'", "x    / q"),
+        ("SELECT 'q' UNION ALL SELECT c FROM ci", "q / x   "),
+        ("SELECT c FROM ci UNION ALL SELECT 'q'::char(2)", "x    / q "),
+        ("SELECT c FROM ci INTERSECT SELECT d FROM ci", "x   "),
+        ("SELECT d FROM ch EXCEPT SELECT c FROM ci ORDER BY 1", "ab     / cd     / NULL"),
+        ("SELECT c FROM ci UNION ALL SELECT NULL", "x    / NULL"),
+        ("SELECT octet_length(coalesce(c, 'zz')), octet_length(coalesce(c, d)) FROM ch ORDER BY id", "4|4 / 4|4 / 2|NULL"),
+        ("SELECT 'ab  '::bpchar, coalesce(c, 'zz') || '|' FROM ci", "ab  |x|"),
+        ("SELECT id FROM ch WHERE coalesce(c, 'zz') = 'x'", "1"),
+        ("SELECT id FROM ch WHERE t IN (SELECT d FROM ch UNION SELECT c FROM ch) ORDER BY id", "1 / 2"),
+    ])
+    .await;
+}

@@ -173,6 +173,9 @@ pub static MORE: &[More] = &[
     f("__RDB_LABELS_AT", (3, 3), array_, labels_at),
     // The labels at an array's places in them: the labels, the array.
     f("__RDB_LABELS_OF", (2, 2), array_, labels_of),
+    // A `character(n)` value with its blanks (`rql::char_blanks`), which the
+    // expression reader makes a cast of its own: any other argument is itself.
+    f("__RDB_SHOWN", (1, 1), as_first, |a| Ok(a[0].clone())),
     f("ARRAY_REVERSE", (1, 1), array_, array_reverse),
     f("ARRAY_SORT", (1, 3), array_, array_sort),
     f("ARRAY_TO_JSON", (1, 2), json_, |a| Ok(data(array_json(&a[0])?.into_bytes(), DbType::JSONTEXT))),

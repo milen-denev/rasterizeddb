@@ -214,6 +214,9 @@ pub enum CastTypmod {
     Bits(u32),
     /// `bit(n)` of an integer, which the cast's value still is: its low bits.
     IntegerBits(u32),
+    /// A `character` of no length with the blanks of the value it was made of
+    /// (`rql::char_blanks`), which the cast's value already has.
+    Shown,
 }
 
 /// The modifier of the cast `target` names, when it has one this evaluator
@@ -294,7 +297,7 @@ fn apply_cast_typmod(value: Value, typmod: CastTypmod) -> Result<Value, String> 
         CastTypmod::Bits(n) => {
             crate::core::pg_types::resize_bits(&bytes, n, db_type == DbType::BIT).unwrap_or(bytes)
         }
-        CastTypmod::IntegerBits(_) => bytes,
+        CastTypmod::IntegerBits(_) | CastTypmod::Shown => bytes,
         CastTypmod::Text(t) => match std::str::from_utf8(&bytes) {
             Ok(text) => t.cast(text).as_bytes().to_vec(),
             Err(_) => bytes,
@@ -359,7 +362,7 @@ pub fn yields_bpchar(expr: &Expr) -> bool {
             (matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_))) && f.db_type == DbType::STRING)
                 || f.db_type == DbType::CHAR
         }
-        Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Bpchar(_)), .. } => true,
+        Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Bpchar(_)) | CastTypmod::Shown, .. } => true,
         // `CASE`, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST` over
         // `character(n)` values and untyped strings are `bpchar`, as
         // PostgreSQL's common type of them is.
@@ -434,6 +437,7 @@ pub fn bpchar_width(expr: &Expr) -> Option<u32> {
             _ => None,
         },
         Expr::TypmodCast { typmod: CastTypmod::Text(TextTypmod::Bpchar(n)), .. } => Some(*n),
+        Expr::TypmodCast { typmod: CastTypmod::Shown, .. } => Some(0),
         // A common `bpchar` of branches of one length keeps it; with another
         // length or an untyped string among them it has none, as in
         // PostgreSQL, and is shown as stored.
@@ -443,6 +447,33 @@ pub fn bpchar_width(expr: &Expr) -> Option<u32> {
             let first = widths.next().flatten()?;
             Some(if !literal && widths.all(|w| w == Some(first)) { first } else { 0 })
         }
+    }
+}
+
+/// `expr`, which yields `character(n)`, as the value PostgreSQL has: each
+/// branch it may come from filled with the blanks of its own length. A value
+/// here is held without them, and only a length of the whole fills it.
+fn with_blanks(expr: &Expr) -> Expr {
+    crate::core::stack_limit::must();
+    use crate::core::rql::type_modifier::TextTypmod;
+    match (bpchar_width(expr), expr) {
+        (Some(n @ 1..), _) => Expr::Call(
+            TextFunc::Rpad,
+            vec![expr.clone(), Expr::Literal { bytes: (n as i32).to_le_bytes().to_vec(), db_type: DbType::I32 }],
+        ),
+        (Some(0), Expr::Coalesce(args)) => Expr::Coalesce(args.iter().map(with_blanks).collect()),
+        (Some(0), Expr::Least(args)) => Expr::Least(args.iter().map(with_blanks).collect()),
+        (Some(0), Expr::Greatest(args)) => Expr::Greatest(args.iter().map(with_blanks).collect()),
+        (Some(0), Expr::Case { whens, otherwise }) => Expr::Case {
+            whens: whens.iter().map(|(when, then)| (when.clone(), with_blanks(then))).collect(),
+            otherwise: otherwise.as_deref().map(|e| Box::new(with_blanks(e))),
+        },
+        // `x::bpchar`: `x` as it is, its own blanks kept.
+        (Some(0), Expr::TypmodCast { value, typmod: CastTypmod::Text(TextTypmod::Bpchar(_)) }) => match value.as_ref() {
+            Expr::Cast(inner, DbType::STRING) if static_type(inner) == DbType::STRING => with_blanks(inner),
+            _ => expr.clone(),
+        },
+        _ => expr.clone(),
     }
 }
 
@@ -2560,6 +2591,13 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 unify_literal_types(&mut args);
             }
             return match upper_name.as_str() {
+                "__RDB_SHOWN" if args.len() == 1 => {
+                    let value = args.remove(0);
+                    Ok(match bpchar_width(&value) {
+                        Some(_) => Expr::TypmodCast { value: Box::new(with_blanks(&value)), typmod: CastTypmod::Shown },
+                        None => value,
+                    })
+                }
                 "COALESCE" => {
                     if args.is_empty() {
                         return Err("COALESCE needs at least one argument".to_string());
@@ -2666,6 +2704,11 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     } else {
                         TextFunc::Length
                     };
+                    // Of a `character` with no length of its own, the blanks
+                    // of the value it is.
+                    if func == TextFunc::OctetLength && bpchar_width(&args[0]) == Some(0) {
+                        args[0] = with_blanks(&args[0]);
+                    }
                     Ok(Expr::Call(func, args))
                 }
                 "CURRENT_SCHEMA" => {

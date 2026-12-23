@@ -7885,6 +7885,9 @@ async fn describe_query_text(
     if let Ok(Some(text)) = crate::core::rql::user_types::rewrite(database, &shorthands, None).await {
         shorthands = text;
     }
+    if let Some(text) = crate::core::rql::char_blanks::rewrite_in(database, &shorthands) {
+        shorthands = text;
+    }
     if crate::core::sql_scan::contains_ignore_ascii_case(&shorthands, b"_description") {
         let comments = crate::core::rql::comments::load(database, None).await;
         if let Some(text) = crate::core::rql::comments::rewrite_calls(&shorthands, database, &comments) {
@@ -13779,6 +13782,16 @@ where
         }
     };
     let stmt = with_types.as_deref().unwrap_or(stmt);
+    // The blanks of a `character(n)` in a column of no length, in the rows a
+    // client is sent (`rql::char_blanks`).
+    let with_blanks = match new_text {
+        true => None,
+        false => crate::core::rql::char_blanks::rewrite_in(database, stmt),
+    };
+    if with_blanks.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = with_blanks.as_deref().unwrap_or(stmt);
     // `obj_description` / `col_description` from the stored comments.
     let with_comments = if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"_description") {
         let comments = crate::core::rql::comments::load(database, state.current_tx()).await;
