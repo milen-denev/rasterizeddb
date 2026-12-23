@@ -1049,3 +1049,16 @@ async fn an_added_columns_sequence_without_an_owner_is_its_tables() {
     privileges::assign_owners(&db, "rasterized").await.unwrap();
     assert_eq!(privileges::owner_of(&privileges::load(&db, None).await.unwrap(), "kk_c_seq"), Some("alice"));
 }
+
+/// A PL/pgSQL body's `INTO` names variables behind a `WITH` too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bodys_select_into_behind_a_with_makes_no_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE src (id INT)").await;
+    ok(&db, &mut s, "INSERT INTO src VALUES (1), (2)").await;
+    let body = "DO $$ DECLARE r INT; BEGIN WITH x AS (SELECT id FROM src) SELECT max(id) INTO r FROM x; INSERT INTO src VALUES (r + 10); END $$";
+    ok(&db, &mut s, body).await;
+    assert!(!db.has_table("r"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT max(id) FROM src").await.as_deref(), Some("12"));
+}
