@@ -187,7 +187,9 @@ seen. A gateway restarted with an older map refuses to start.
 
 #### Gateways and shards of different versions
 
-Update the gateways first and the shards last, one at a time. A gateway
+For 1.2.10, update the shards first and the gateways last, one at a time:
+a 1.2.9 shard refuses a batch that ends in a Flush, which a 1.2.10 gateway
+passes on. A gateway
 from 1.2.10 on tells the shard which credentials a login was checked
 against, and the shard checks that they are still the role's:
 

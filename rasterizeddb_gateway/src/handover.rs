@@ -43,6 +43,10 @@ use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAnci
 pub const ENV: &str = "RDB_GATEWAY_HANDOVER";
 /// How long each step of the exchange may take.
 const STEP: Duration = Duration::from_secs(20);
+/// How long the old process may take to close its configuration store: on a
+/// busy disk its last syncs took more than half a minute, and it serves its
+/// sessions meanwhile. Giving up then would leave neither process serving.
+const STORE_CLOSES: Duration = Duration::from_secs(120);
 /// The largest extension state taken over, a guard against a bad length.
 const MAX_STATE: usize = 64 << 20;
 
@@ -111,7 +115,10 @@ impl Incoming {
     /// it has.
     pub fn take_store(&mut self) -> Result<(), String> {
         send_line(&mut self.link, "S")?;
-        match read_line(&mut self.link)?.as_str() {
+        self.link.set_read_timeout(Some(STORE_CLOSES)).map_err(other)?;
+        let answer = read_line(&mut self.link)?;
+        self.link.set_read_timeout(Some(STEP)).map_err(other)?;
+        match answer.as_str() {
             "k" => Ok(()),
             line => Err(format!("handover: the running gateway did not release its configuration store: {line}")),
         }

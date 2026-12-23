@@ -15,7 +15,7 @@ This release keeps the databases of different customers on one server further ap
 
 **The update**
 
-- **Update the gateways first and the shards last.** Gateways and shards of 1.2.9 and 1.2.10 work together in either combination, and open sessions stay open across a shard's restart as before. See [Gateways and shards of different versions](docs/gateway.md#gateways-and-shards-of-different-versions).
+- **Update the shards first and the gateways last.** This is the reverse of the usual order: a 1.2.9 shard refuses a batch that ends in a Flush, which a 1.2.10 gateway passes on. Gateways and shards of 1.2.9 and 1.2.10 otherwise work together in either combination, and open sessions stay open across a shard's restart as before. See [Gateways and shards of different versions](docs/gateway.md#gateways-and-shards-of-different-versions).
 
 **After the update**
 
