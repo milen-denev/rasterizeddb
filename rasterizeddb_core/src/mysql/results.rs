@@ -595,6 +595,9 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
         "28P01" | "28000" => (1045, "28000"),
         "53300" => (1040, "08004"),
         "57P01" | "57P05" => (1053, "08S01"),
+        // ER_MAX_PREPARED_STMT_COUNT_REACHED: the engine's session has its
+        // own count of what is prepared through it.
+        crate::core::kept::Full::SQLSTATE if notice.message.contains("prepared statements") => (1461, "42000"),
         "25P03" => (1205, "HY000"),
         _ => (1105, "HY000"),
     };
@@ -612,6 +615,23 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_statement_store_has_mysqls_number() {
+        let of = |message: &str| {
+            let notice = PgNotice {
+                code: crate::core::kept::Full::SQLSTATE.into(),
+                message: message.into(),
+                ..PgNotice::default()
+            };
+            let e = error_from_engine(&notice);
+            (e.code, e.state)
+        };
+        for full in [crate::core::kept::Full::Session, crate::core::kept::Full::Database] {
+            assert_eq!(of(full.message()), (1461, "42000"), "{full:?}");
+        }
+        assert_eq!(of("another limit is reached").0, 1105);
+    }
 
     #[test]
     fn text_values() {

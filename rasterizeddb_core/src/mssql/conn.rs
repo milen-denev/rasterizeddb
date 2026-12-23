@@ -1295,6 +1295,8 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "22007" | "22008" => (241, 16),
         "0A000" => (40000, 16),
         "25P02" | "25P03" => (3998, 16),
+        // What is prepared through a session may take no more memory.
+        crate::core::kept::Full::SQLSTATE if n.message.contains("prepared statements") => (701, 17),
         _ => (50000, 16),
     };
     // A NOT NULL column added with no DEFAULT to a table with rows: SQL
