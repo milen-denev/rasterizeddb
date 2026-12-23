@@ -163,11 +163,11 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
-    fn cost(name: &str, msg: &[u8]) -> usize {
+    pub(crate) fn cost(name: &str, msg: &[u8]) -> usize {
         name.len() + msg.len() + KEPT_COST
     }
 
-    fn put(&mut self, name: String, msg: &[u8]) {
+    pub(crate) fn put(&mut self, name: String, msg: &[u8]) {
         self.next += 1;
         self.bytes += Self::cost(&name, msg);
         let len = name.len();
@@ -185,14 +185,14 @@ impl Settings {
         self.by_name.get(name).is_some_and(|(_, m)| m == msg)
     }
 
-    fn remove(&mut self, name: &str) {
+    pub(crate) fn remove(&mut self, name: &str) {
         if let Some((_, old)) = self.by_name.remove(name) {
             self.bytes = self.bytes.saturating_sub(Self::cost(name, &old));
         }
     }
 
     /// Forgets those `gone` names.
-    fn forget(&mut self, gone: impl Fn(&str) -> bool) {
+    pub(crate) fn forget(&mut self, gone: impl Fn(&str) -> bool) {
         let names: Vec<String> = self.by_name.keys().filter(|n| gone(n)).cloned().collect();
         for name in names {
             self.remove(&name);
@@ -203,8 +203,13 @@ impl Settings {
         self.by_name.is_empty()
     }
 
+    /// What keeping them takes.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// The messages, to be said to a session that opens now.
-    fn messages(&self) -> Vec<u8> {
+    pub(crate) fn messages(&self) -> Vec<u8> {
         let mut all: Vec<&(u64, Vec<u8>)> = self.by_name.values().collect();
         all.sort_by_key(|(at, _)| *at);
         all.iter().flat_map(|(_, m)| m.iter().copied()).collect()
@@ -231,7 +236,7 @@ fn setting_name(text: &str) -> String {
 /// Whether a `SET` recorded as `name` is one of the setting its shard calls
 /// `setting`, which is back to its default: `SET SESSION CHARACTERISTICS` and
 /// `SET SESSION AUTHORIZATION` go under other names.
-fn says_setting(name: &str, setting: &str) -> bool {
+pub(crate) fn says_setting(name: &str, setting: &str) -> bool {
     name == setting
         || match setting {
             "role" => matches!(name, "authorization" | "session_authorization"),
@@ -243,7 +248,7 @@ fn says_setting(name: &str, setting: &str) -> bool {
 /// The Query message that gives a new shard session the setting `report`
 /// names (`name=value`, [`rshard::SESSION_SET`]), and its name; `Err` with the
 /// name of one that is back to its default.
-fn reported_setting(report: &str) -> Option<Result<(&str, Vec<u8>), &str>> {
+pub(crate) fn reported_setting(report: &str) -> Option<Result<(&str, Vec<u8>), &str>> {
     let (name, value) = report.split_once('=').map_or((report, None), |(n, v)| (n, Some(v)));
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
         return None;
@@ -846,7 +851,7 @@ impl Session {
     fn kept_bytes(&self) -> usize {
         self.statement_bytes
             + self.session_sets.bytes
-            + self.sql_prepared.values().map(|s| s.bytes).sum::<usize>()
+            + self.sql_prepared.values().map(|s| s.bytes()).sum::<usize>()
             + self.txn.pending.len()
             + self.txn.opening.len()
             + self.listener.as_ref().map_or(0, |l| l.bytes())

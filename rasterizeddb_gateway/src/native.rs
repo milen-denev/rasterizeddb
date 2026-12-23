@@ -18,6 +18,12 @@
 //! route now says; a paused route's new connections wait for it. A connection without a route is sent where each
 //! request's `route=` option says (the home shard without one), with a
 //! session per shard it reaches; a block there stays on one shard.
+//!
+//! **A shard's restart** is what it is for a PostgreSQL session (`session`,
+//! `session_state_lost`): a new native session is given the settings and the
+//! `PREPARE`d statements the client's had, and a connection whose temporary
+//! tables, advisory locks or cursors are gone is ended (`57P01`), at once also
+//! when idle: closed, as this protocol says nothing between two requests.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -30,6 +36,7 @@ use rastcp::server::TcpServerBuilder;
 use rastcp::session::{AuthChannel, AuthFuture, Principal, ServerAuthenticator};
 use rasterizeddb_router::key::shard_block;
 use rasterizeddb_router::rshard::{self, AuthKeys, Request, Response};
+use rasterizeddb_router::shard_map::ShardMap;
 use rasterizeddb_router::{KeyFamily, KeyValue};
 
 use crate::config::{AuthMode, UserRoutingMode};
@@ -37,6 +44,7 @@ use crate::hooks::{Pin, RouteWatch};
 use crate::login_keys::{self, KeysFrom};
 use crate::pg;
 use crate::scram;
+use crate::session::{STATE_LOST, Settings, reported_setting, says_setting};
 use crate::state::{Identity, Shared};
 
 /// The native error frame: `3 ‖ message` (`core::database::error_response`).
@@ -192,43 +200,59 @@ impl Links {
             self.1.lock().unwrap_or_else(|e| e.into_inner()).insert(shard);
             e
         };
-        if !client.is_connected() {
-            let hello = Request::Hello {
-                cluster_id: map.cluster_id(),
-                gateway: shared.cfg.gateway_name.clone(),
-                map_epoch: map.epoch(),
-                map_digest: map.digest(),
+        let mut greet = !client.is_connected();
+        let (mut calls, mut in_bytes, mut out_bytes) = (0, 0, 0);
+        let answer = loop {
+            if greet {
+                self.hello(shared, &map, shard, &client).await.map_err(|(stopping, e)| if stopping { told((true, e)) } else { (true, e) })?;
             }
-            .encode();
-            let b = client.send(&hello).await.map_err(|e| (true, format!("08006: shard {shard}: {e}")))?;
-            crate::meter::record_unmetered(hello.len(), hello.len(), b.len(), b.len());
-            if let Ok(Response::Refused(r)) = Response::decode(&b)
-                && r.before_effect
-                && r.sqlstate == rasterizeddb_router::rshard::STOPPING
-            {
-                return Err(told((true, format!("08006: shard {shard} is restarting"))));
+            let bytes = client.send(req).await.map_err(|e| (false, format!("08006: shard {shard}: {e}")))?;
+            (calls, out_bytes, in_bytes) = (calls + 1, out_bytes + req.len() as u64, in_bytes + bytes.len() as u64);
+            match Response::decode(&bytes) {
+                // The connection was made anew under this request, and has
+                // had no Hello: refused before effect, and sent once more.
+                Ok(Response::Refused(r)) if r.before_effect && r.sqlstate == rshard::HELLO_FIRST && !greet => greet = true,
+                answer => break answer,
             }
-        }
-        let bytes = client.send(req).await.map_err(|e| (false, format!("08006: shard {shard}: {e}")))?;
+        };
         // This front end's links are not compressed: plain is wire.
         match (on, &shared.hooks.observer) {
             (Some((database, statements)), Some(o)) => o.shard_traffic(
                 database,
-                &crate::meter::Traffic {
-                    calls: 1,
-                    statements,
-                    out_plain: req.len() as u64,
-                    out_wire: req.len() as u64,
-                    in_plain: bytes.len() as u64,
-                    in_wire: bytes.len() as u64,
-                },
+                &crate::meter::Traffic { calls, statements, out_plain: out_bytes, out_wire: out_bytes, in_plain: in_bytes, in_wire: in_bytes },
             ),
-            _ => crate::meter::record_unmetered(req.len(), req.len(), bytes.len(), bytes.len()),
+            _ => crate::meter::record_unmetered(out_bytes as usize, out_bytes as usize, in_bytes as usize, in_bytes as usize),
         }
-        match Response::decode(&bytes).map_err(|e| (false, format!("08P01: shard {shard}: {e}")))? {
-            Response::Refused(r) if r.before_effect && r.sqlstate == rasterizeddb_router::rshard::STOPPING => Err(told((true, format!("08006: shard {shard} is restarting")))),
+        match answer.map_err(|e| (false, format!("08P01: shard {shard}: {e}")))? {
+            Response::Refused(r) if r.before_effect && r.sqlstate == rshard::STOPPING => Err(told((true, format!("08006: shard {shard} is restarting")))),
             other => Ok(other),
         }
+    }
+
+    /// Greets the shard on a connection that has had no Hello; `Err((true,
+    /// _))` when it says that it is stopping.
+    async fn hello(&self, shared: &Shared, map: &ShardMap, shard: u32, client: &MuxClient) -> Result<(), (bool, String)> {
+        let hello = Request::Hello {
+            cluster_id: map.cluster_id(),
+            gateway: shared.cfg.gateway_name.clone(),
+            map_epoch: map.epoch(),
+            map_digest: map.digest(),
+        }
+        .encode();
+        let b = client.send(&hello).await.map_err(|e| (false, format!("08006: shard {shard}: {e}")))?;
+        crate::meter::record_unmetered(hello.len(), hello.len(), b.len(), b.len());
+        match Response::decode(&b) {
+            Ok(Response::Refused(r)) if r.before_effect && r.sqlstate == rshard::STOPPING => Err((true, format!("08006: shard {shard} is restarting"))),
+            _ => Ok(()),
+        }
+    }
+
+    /// The connection to `shard` that is open now: the address it is to, and
+    /// its number there.
+    fn connection(&self, shard: u32) -> Option<(String, u64)> {
+        let links = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (addr, client) = links.get(&shard)?;
+        Some((addr.clone(), client.connection()?))
     }
 }
 
@@ -425,6 +449,88 @@ enum Phase {
     Closed(String),
 }
 
+/// What the connection's shard sessions hold, as the shards last said
+/// (`rshard`, "What a session holds"): the same as a PostgreSQL session keeps
+/// (`session::Session`). The values are never logged.
+#[derive(Default)]
+struct Kept {
+    settings: Settings,
+    /// Each shard's `PREPARE`d statements.
+    prepared: HashMap<u32, Settings>,
+    /// The sessions no other can stand in for, and the connection each is on.
+    bound: HashMap<u32, (u64, Option<(String, u64)>)>,
+    been_on: std::collections::HashSet<u32>,
+    /// There was no memory for some of it.
+    kept_back: bool,
+    /// Some of what the client had is gone.
+    lost: bool,
+    /// [`Inner::watch_state`] runs.
+    watched: bool,
+}
+
+impl Kept {
+    fn bytes(&self) -> usize {
+        self.settings.bytes() + self.prepared.values().map(Settings::bytes).sum::<usize>()
+    }
+
+    /// Takes in what a shard said of `session`; `room` says whether so many
+    /// bytes may be kept in all.
+    fn take(&mut self, shard: u32, session: u64, at: Option<(String, u64)>, reports: Vec<(String, String)>, mut room: impl FnMut(usize) -> bool) {
+        for (name, value) in reports {
+            match name.as_str() {
+                rshard::SESSION_STATE if value.is_empty() && !self.kept_back => {
+                    self.bound.remove(&shard);
+                }
+                rshard::SESSION_STATE => {
+                    self.bound.insert(shard, (session, at.clone()));
+                }
+                rshard::SESSION_SET => match reported_setting(&value) {
+                    Some(Ok((name, msg))) => {
+                        if room(self.bytes() + Settings::cost(name, &msg)) {
+                            self.settings.put(name.to_string(), &msg);
+                        } else {
+                            self.settings.remove(name);
+                            self.kept_back = true;
+                        }
+                    }
+                    Some(Err(name)) => self.settings.forget(|n| says_setting(n, name)),
+                    None => {}
+                },
+                rshard::SESSION_PREPARED => {
+                    let Some((name, text)) = rshard::read_prepared_report(&value) else { continue };
+                    let msg = crate::fanout::query_message(text);
+                    if !text.is_empty() && room(self.bytes() + Settings::cost(name, &msg)) {
+                        self.prepared.entry(shard).or_default().put(name.to_string(), &msg);
+                    } else {
+                        self.kept_back |= !text.is_empty();
+                        if let Some(p) = self.prepared.get_mut(&shard) {
+                            p.remove(name);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.kept_back {
+            self.bound.insert(shard, (session, at));
+        }
+        room(self.bytes());
+    }
+
+    /// The statements that give a new session on `shard` what the client's
+    /// had there.
+    fn texts(&self, shard: u32) -> Vec<String> {
+        let mut msgs = self.settings.messages();
+        if let Some(p) = self.prepared.get(&shard) {
+            msgs.extend_from_slice(&p.messages());
+        }
+        pg::messages(&msgs).filter_map(|(_, m)| pg::parse_query(m)).map(str::to_string).collect()
+    }
+}
+
+/// How soon a connection whose state is gone is closed.
+const STATE_LOOKED_AT: Duration = Duration::from_millis(250);
+
 struct Inner {
     shared: Arc<Shared>,
     links: Links,
@@ -461,6 +567,8 @@ struct Inner {
     slot: Option<crate::limits::SessionSlot>,
     /// Its answers the client has not read.
     unread: Arc<Unread>,
+    /// What its sessions hold, and the count of its memory.
+    kept: Mutex<(Kept, pg::Held)>,
 }
 
 /// One client connection (rastcp's `run_with_session`).
@@ -620,6 +728,111 @@ impl Inner {
         self.closer.close();
     }
 
+    /// Takes in what `shard` said of `session`.
+    fn keep(self: &Arc<Self>, shard: u32, session: u64, reports: Vec<(String, String)>) {
+        let at = self.links.connection(shard);
+        let most = self.shared.cfg.session_memory;
+        let mut g = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let (kept, held) = &mut *g;
+        kept.take(shard, session, at, reports, |bytes| (most == 0 || bytes <= most) && held.hold(bytes));
+        if !kept.bound.is_empty() && !std::mem::replace(&mut kept.watched, true) {
+            self.watch_state();
+        }
+    }
+
+    /// `session` on `shard` is gone, whatever its connection does: with it
+    /// what no other session can be given.
+    fn session_gone(&self, shard: u32, session: u64) {
+        let mut g = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.bound.get(&shard).is_some_and(|(s, _)| *s == session) {
+            g.0.lost = true;
+        }
+    }
+
+    /// Whether something of the client's is gone that it has to be told of
+    /// (`session::Session::state_lost`).
+    fn state_lost(&self) -> bool {
+        let g = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.lost || g.0.bound.iter().any(|(shard, (_, at))| at.is_none() || self.links.connection(*shard) != *at)
+    }
+
+    /// While the connection holds what goes with a shard's restart: ends it
+    /// soon after one, once nothing runs on it (a request that runs is
+    /// answered, with this if it comes to that).
+    fn watch_state(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(STATE_LOOKED_AT).await;
+                let Some(me) = weak.upgrade() else { return };
+                if me.gone.load(Ordering::Acquire) {
+                    return;
+                }
+                {
+                    let mut g = me.kept.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.0.bound.is_empty() && !g.0.lost {
+                        g.0.watched = false;
+                        return;
+                    }
+                }
+                if me.inflight.load(Ordering::Acquire) == 0 && me.state_lost() {
+                    return me.end_state_lost().await;
+                }
+            }
+        });
+    }
+
+    /// Ends the connection for [`Self::state_lost`]: a request that still
+    /// comes is answered why. Only shards that are there are told; the others
+    /// have nothing of it left.
+    async fn end_state_lost(&self) {
+        let sessions = match std::mem::replace(&mut *self.phase.lock().await, Phase::Closed(format!("57P01: {STATE_LOST}"))) {
+            Phase::Open { sessions, .. } => sessions,
+            _ => HashMap::new(),
+        };
+        self.closer.close();
+        for (shard, id) in sessions {
+            if self.links.connection(shard).is_some() {
+                self.close_in_time(shard, id).await;
+            }
+        }
+    }
+
+    /// Asks `shard` to say what the session just opened there holds, and
+    /// gives it what the client's had: its settings, and the statements it
+    /// had `PREPARE`d on that shard. `Err`, for the client, when it could not
+    /// be given back: the session is not used.
+    async fn give_again(self: &Arc<Self>, shard: u32, session: u64) -> Result<(), String> {
+        // An older shard does not know the request, and says nothing.
+        self.links.call(&self.shared, shard, &Request::ReportNative { session }.encode(), None).await?;
+        let (again, texts) = {
+            let mut g = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            (!g.0.been_on.insert(shard), g.0.texts(shard))
+        };
+        for text in texts {
+            let req = Request::Native { session, map_epoch: self.shared.map.epoch(), bytes: format!("\x01SIMPLE;{text}").into_bytes() }.encode();
+            let bytes = match self.links.call(&self.shared, shard, &req, Some((&self.database, 0))).await? {
+                Response::NativeReply { bytes, .. } => bytes,
+                Response::NativeReported { reports, bytes, .. } => {
+                    self.keep(shard, session, reports);
+                    bytes
+                }
+                Response::Refused(r) => return Err(format!("{}: {}", r.sqlstate_str(), r.message)),
+                _ => return Err("XX000: unexpected reply from the shard".to_string()),
+            };
+            if bytes.first() == Some(&3) {
+                log::warn!("database {}: a native session's settings and prepared statements could not be replayed on shard {shard}", self.database);
+                // It goes on nowhere without what it had, as under another
+                // role or tenant setting.
+                if again {
+                    self.kept.lock().unwrap_or_else(|e| e.into_inner()).0.lost = true;
+                    return Err(format!("57P01: {STATE_LOST}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the role on `shard`, where a session was just opened (which
     /// keeps its database from being dropped), still has the keys the login
     /// was proven against. In a database dropped and made again the role of
@@ -716,6 +929,10 @@ impl Inner {
             },
             _ => None,
         };
+        if self.state_lost() {
+            self.end_state_lost().await;
+            return Ok(error(&format!("57P01: {STATE_LOST}")));
+        }
         let (shard, session) = {
             let mut phase = self.phase.lock().await;
             if let Phase::New = *phase {
@@ -787,6 +1004,17 @@ impl Inner {
                             return Ok(error(&message));
                         }
                     }
+                    if self.shared.cfg.end_lost_sessions
+                        && let Err(message) = self.give_again(shard, id).await
+                    {
+                        sessions.remove(&shard);
+                        drop(phase);
+                        self.close_in_time(shard, id).await;
+                        if self.state_lost() {
+                            self.end_state_lost().await;
+                        }
+                        return Ok(error(&message));
+                    }
                     id
                 }
             };
@@ -833,6 +1061,7 @@ impl Inner {
             {
                 sessions.remove(&shard);
             }
+            self.session_gone(shard, session);
             if self.in_block.swap(false, Ordering::AcqRel)
                 && let Some(w) = self.route.get()
             {
@@ -850,6 +1079,19 @@ impl Inner {
                 return Ok(error("57014: canceling statement because the client closed the connection"));
             }
             return Ok(error(&format!("57014: canceling statement: shard {shard} gave no answer within {limit} s (shard_statement_timeout_secs); a write in it may still take effect")));
+        };
+        let answered = match answered {
+            Ok(Response::NativeReported { map_epoch, in_block, reports, bytes }) => {
+                self.keep(shard, session, reports);
+                Ok(Response::NativeReply { map_epoch, in_block, bytes })
+            }
+            Ok(Response::Refused(r)) => {
+                if r.sqlstate == rshard::SESSION_GONE {
+                    self.session_gone(shard, session);
+                }
+                Ok(Response::Refused(r))
+            }
+            other => other,
         };
         let answer = match answered {
             Ok(Response::NativeReply { bytes, in_block, .. }) => {
@@ -968,6 +1210,11 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
                 Some(slot) => unread.sharing(slot.limit().replies()),
                 None => unread,
             };
+            let kept = pg::Held::new(&shared.large).lasting();
+            let kept = match &slot {
+                Some(slot) => kept.sharing(slot.limit().kept()),
+                None => kept,
+            };
             let inner = Arc::new(Inner {
                 shared: shared.clone(),
                 links: links.clone(),
@@ -990,6 +1237,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
                 fw_stop: Arc::new(tokio::sync::Notify::new()),
                 slot,
                 unread: Unread::new(unread),
+                kept: Mutex::new((Kept::default(), kept)),
             });
             #[cfg(feature = "firewall")]
             if refused {
@@ -1019,6 +1267,27 @@ mod tests {
         assert_eq!(statement_text(b"\x02binary"), None);
         assert_eq!(statement_text(b"\x01SIMPLE"), None, "no statement after the options");
         assert!(matches!(crate::session::local_of("show gateway;"), crate::session::Local::ShowGateway));
+    }
+
+    /// The same of a native session is kept as of a PostgreSQL one.
+    #[test]
+    fn what_a_native_session_holds_is_kept() {
+        let mut k = Kept::default();
+        let set = |v: &str| (rshard::SESSION_SET.to_string(), v.to_string());
+        let state = |v: &str| (rshard::SESSION_STATE.to_string(), v.to_string());
+        let prepared = |name: &str, text: &str| (rshard::SESSION_PREPARED.to_string(), rshard::prepared_report(name, text));
+        let at = || Some(("a:1".to_string(), 3));
+        k.take(0, 9, at(), vec![set("app.org=7"), prepared("q", "PREPARE \"q\" AS SELECT 1")], |_| true);
+        assert_eq!(k.texts(0), ["SET app.org = '7'", "PREPARE \"q\" AS SELECT 1"]);
+        assert_eq!(k.texts(1), ["SET app.org = '7'"], "a statement is on its shard alone");
+        assert!(k.bound.is_empty(), "both can be given again");
+        k.take(0, 9, at(), vec![state("l"), set("app.org")], |_| true);
+        assert_eq!(k.bound[&0], (9, at()));
+        k.take(0, 9, at(), vec![state(""), prepared("q", "")], |_| true);
+        assert!(k.bound.is_empty() && k.texts(0).is_empty() && k.bytes() == 0);
+        // One there is no memory for: no other session can stand in.
+        k.take(0, 9, at(), vec![set("app.org=8")], |_| false);
+        assert!(k.bound.contains_key(&0) && k.texts(0).is_empty());
     }
 
     /// Answers count from when they are here until they are dropped, a
