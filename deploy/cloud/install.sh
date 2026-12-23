@@ -30,10 +30,16 @@
 #
 # Run again, it updates the binary, the script and the unit, and keeps the
 # config, the certificates and the data (--force-config rewrites the config).
+# The running service is then replaced by a hand-over, which refuses no
+# connection, where both versions can do it and only the binary changed;
+# otherwise it is restarted (--restart always does). A hand-over that fails
+# leaves the old process serving, and this script says so and exits 1.
 #
 # Options for both: --kit DIR (default: this script's directory), --root DIR
 # (install under DIR instead of /, nothing started: for building an image or
-# checking the layout), --no-start (install, enable, do not start).
+# checking the layout), --no-start (install, enable, do not start),
+# --restart (never a hand-over), --allow-older (go back to an older version
+# although the installed one cannot tell whether it can open the data).
 # A shard: --private-addr (what its rshard port 7700 binds and the gateways
 # dial: its public IPv6 address, by default the one in its bundle), --s3-* (backups; without them it has none),
 # --snapshot-secs, --wal-flush-secs, --retain. A gateway: --public-cert,
@@ -55,6 +61,8 @@ root=/
 bundle=""
 start=1
 force_config=0
+restart=0
+allow_older=0
 private_addr=""
 ledger_bucket=""
 s3_endpoint="" s3_bucket="" s3_region="us-east-1" s3_ak="" s3_sk="" s3_path_style=0
@@ -68,6 +76,8 @@ while [ $# -gt 0 ]; do
     --bundle) bundle=$2; shift 2 ;;
     --no-start) start=0; shift ;;
     --force-config) force_config=1; shift ;;
+    --restart) restart=1; shift ;;
+    --allow-older) allow_older=1; shift ;;
     --private-addr) private_addr=$2; shift 2 ;;
     --s3-endpoint) s3_endpoint=$2; shift 2 ;;
     --s3-bucket) s3_bucket=$2; shift 2 ;;
@@ -99,6 +109,26 @@ unitdir=$R/etc/systemd/system
 user=rasterizeddb
 if [ "$role" = shard ]; then data=$R/var/lib/rasterizeddb; bin=rasterizeddb_core_enterprise; else data=$R/var/lib/rdb-gateway; bin=rasterizeddb_gateway_enterprise; fi
 [ -x "$kit/bin/$bin" ] || die "the kit has no bin/$bin"
+installed=$R/usr/local/bin/$bin
+
+# Going back to an older server: only when it can open what the newer one
+# wrote, which only the newer one knows. Asked before anything is replaced.
+# (A gateway's store is made again from what the portal and the shards have.)
+version_of() { "$1" --version 2>/dev/null </dev/null | awk 'NR == 1 {print $NF}' || true; }
+older() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }
+if [ "$role" = shard ] && [ "$root" = / ] && [ -x "$installed" ] && [ -e "$data/data/db_data_schema.db" ]; then
+  to=$(version_of "$kit/bin/$bin"); from=$(version_of "$installed")
+  if [ -n "$to" ] && [ -n "$from" ] && older "$to" "$from"; then
+    if oldest=$("$installed" --data-dir-oldest "$data/data" </dev/null) && [ -n "$oldest" ]; then
+      ! older "$to" "$oldest" || die "the data uses what only version $oldest and later can open, so $to would not start; nothing was changed"
+      echo "install.sh: going back from $from to $to, which can open the data (it needs $oldest)"
+    elif [ "$allow_older" = 1 ]; then
+      echo "install.sh: going back from $from to $to unchecked (--allow-older)" >&2
+    else
+      die "$from cannot tell whether $to can open the data; nothing was changed (--allow-older goes on)"
+    fi
+  fi
+fi
 
 # What customers will be shown, checked before anything is installed: a
 # certificate of the wrong kind works with lenient clients and is refused by
@@ -128,8 +158,11 @@ owner() { if [ "$root" = / ]; then chown -R "$user:$user" "$@"; fi; }
 install -d -m 0755 "$R/usr/local/bin" "$lib" "$unitdir"
 install -d -m 0750 "$etc"
 install -d -m 0700 "$etc/tls" "$etc/secrets" "$data"
-install -m 0755 "$kit/bin/$bin" "$R/usr/local/bin/$bin"
-install -m 0755 "$kit/scripts/$role.sh" "$lib/$role.sh"
+# What the running process was started with: a hand-over starts the new one
+# with the old one's arguments and environment, so a change of these needs a
+# restart.
+started_with() { { cat "$lib/$role.sh" "$etc/$role.env" 2>/dev/null || true; } | cksum; }
+before=$(started_with)
 
 # This host's certificates and secrets, and nothing of any other host's.
 install -m 0644 "$bundle/ca.pem" "$etc/tls/ca.pem"
@@ -226,6 +259,21 @@ RUST_LOG=warn
 EOF
 fi
 chmod 0640 "$etc/$role.env"
+# The new gateway reads this host's config, certificates and token before the
+# old one is replaced: a fault is found while customers are still served.
+# (A gateway that knows handover-link has --check-config; an older one would
+# take it for a key.)
+if [ "$role" = gateway ] && [ "$root" = / ] && [ -x "$installed" ] && "$kit/bin/$bin" --supports handover-link >/dev/null 2>&1; then
+  ( set -a; . "$etc/gateway.env"; set +a
+    PATH="$kit/bin:$PATH" timeout 60 bash "$kit/scripts/gateway.sh" --check-config ) ||
+    die "the new gateway does not accept this host's configuration (above); the old one was not replaced"
+fi
+# Renamed into place: the running process keeps its own file, and the one
+# before stays beside it (.prev) for a hand-over that fails.
+install -m 0755 "$kit/bin/$bin" "$installed.new"
+[ ! -f "$installed" ] || ln -f "$installed" "$installed.prev"
+mv -f "$installed.new" "$installed"
+install -m 0755 "$kit/scripts/$role.sh" "$lib/$role.sh"
 install -m 0644 "$kit/systemd/rdb-$role.service" "$unitdir/rdb-$role.service"
 # Kernel networking for many clients: packet processing spread over every
 # core (one-queue cloud NICs put it all on one or two), a deeper backlog.
@@ -248,8 +296,58 @@ systemctl daemon-reload
 systemctl enable "rdb-$role.service" >/dev/null
 sysctl -q -p /etc/sysctl.d/90-rdb-net.conf || echo "install.sh: could not apply 90-rdb-net.conf now (applied at the next boot)" >&2
 systemctl enable --now rdb-net-rps.service >/dev/null || echo "install.sh: rdb-net-rps.service did not start" >&2
+
+# hand_over: replaces the running service without refusing a connection.
+# 0: the new version serves. 1: only a restart can do it. 2: it failed.
+unit=rdb-$role.service
+prop() { systemctl show -p "$1" --value "$unit"; }
+hand_over() {
+  local pid now code
+  systemctl is-active --quiet "$unit" || return 1
+  pid=$(prop MainPID)
+  [ "${pid:-0}" != 0 ] || return 1
+  if [ "$before" != "$(started_with)" ]; then
+    echo "install.sh: the start script or $role.env changed: a restart"
+    return 1
+  fi
+  [ "$(prop NotifyAccess)" = main ] || return 1
+  # The program that runs, not the file: SIGUSR2 ends one that does not know
+  # it. An update cut short leaves the two different.
+  timeout 10 "/proc/$pid/exe" --supports handover >/dev/null 2>&1 </dev/null || return 1
+  if [ "$role" = shard ]; then
+    # Not grep -q: it would end the pipe early, which pipefail takes for a no.
+    "$installed" --help 2>/dev/null </dev/null | grep -- --update-running >/dev/null || return 1
+    code=0
+    "$installed" --update-running "$unit" </dev/null || code=$?
+    case $code in 0) return 0 ;; 3) return 1 ;; *) return 2 ;; esac
+  fi
+  systemctl kill -s SIGUSR2 --kill-whom=main "$unit" || return 1
+  echo "install.sh: process $pid hands over (up to 180 s)"
+  for _ in $(seq 180); do
+    sleep 1
+    systemctl is-active --quiet "$unit" || return 1
+    now=$(prop MainPID)
+    [ "${now:-0}" = 0 ] || [ "$now" = "$pid" ] || { echo "install.sh: process $now serves; $pid finishes its sessions"; return 0; }
+  done
+  return 2
+}
 if [ "$start" = 1 ]; then
-  systemctl restart "rdb-$role.service"
+  outcome=1
+  if [ "$restart" = 0 ]; then
+    outcome=0
+    hand_over || outcome=$?
+  fi
+  if [ "$outcome" = 2 ] && systemctl is-active --quiet "$unit"; then
+    journalctl --no-pager -n 20 -u "$unit" >&2 || true
+    # A crash before the next try must start what served until now.
+    mv -f "$installed.prev" "$installed"
+    die "the hand-over failed; the old version serves on and is the installed one again (its log is above). With --restart this script stops it and starts the new one instead"
+  fi
+  if [ "$outcome" != 0 ]; then
+    # Starts that failed before do not count against this one.
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    systemctl restart "$unit"
+  fi
   sleep 2
   systemctl --no-pager --lines=5 status "rdb-$role.service" || true
 fi
