@@ -1784,8 +1784,10 @@ async fn inline_calls_of(
     }
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
     let mut cache: std::collections::HashMap<String, Vec<Routine>> = std::collections::HashMap::new();
-    let mut text = sql.to_string();
-    let mut changed = false;
+    // (Boxed: few statements have one, and all would carry its state.)
+    let named = if sql.contains("=>") { Box::pin(named_calls(database, sql, tx)).await? } else { None };
+    let mut changed = named.is_some();
+    let mut text = named.unwrap_or_else(|| sql.to_string());
     let mut views = ViewColumns::new();
     'pass: for _ in 0..MAX_DEPTH {
         let known = |n: &str| database.functions.names.contains_key(n);
@@ -1970,10 +1972,52 @@ fn argument_type(arg: &str) -> String {
     .to_string()
 }
 
+/// `sql` with the arguments its calls of functions give by name (`f(b => 2,
+/// a => 1)`) in the order of the parameters; `None` when it has none. `CALL`
+/// orders its procedure's own ([`called_procedure`]).
+pub async fn named_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    if !sql.contains("=>") || !may_call_a_routine(database, sql).await {
+        return Ok(None);
+    }
+    let known = |n: &str| database.functions.names.contains_key(n);
+    let mut text: Option<String> = None;
+    // From the last, so that a call among another's arguments comes first: a
+    // call written anew leaves those before it where they were.
+    let mut left = calls_in(sql, &known).len();
+    while left > 0 {
+        left -= 1;
+        let now = text.as_deref().unwrap_or(sql);
+        let Some(call) = calls_in(now, &known).into_iter().nth(left) else { break };
+        if !call.args.iter().any(|a| named_argument(a).is_some()) {
+            continue;
+        }
+        let found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+        if !found.iter().any(|r| r.kind == RoutineKind::Function) {
+            continue;
+        }
+        let (_, ordered) = called(RoutineKind::Function, &call.name, &found, &call.args)?;
+        let Some(open) = now[call.span.clone()]
+            .match_indices('(')
+            .map(|(at, _)| call.span.start + at)
+            .find(|open| crate::core::sql_scan::matching_close(now, *open) == Some(call.span.end - 1))
+        else {
+            continue;
+        };
+        let written = format!("{}{}{}", &now[..open + 1], ordered.join(", "), &now[call.span.end - 1..]);
+        text = Some(written);
+    }
+    Ok(text)
+}
+
 /// The procedure `CALL name(args)` means among `found`, and the arguments in
 /// the order of its parameters: those written `name => value` go to the
 /// parameter of that name, after the ones given by place.
 pub fn called_procedure(name: &str, found: &[Routine], args: &[String]) -> Result<(Routine, Vec<String>), Refusal> {
+    called(RoutineKind::Procedure, name, found, args)
+}
+
+/// [`called_procedure`], for a routine of `kind`.
+fn called(kind: RoutineKind, name: &str, found: &[Routine], args: &[String]) -> Result<(Routine, Vec<String>), Refusal> {
     let mut by_place: Vec<&str> = Vec::new();
     let mut by_name: Vec<(String, &str)> = Vec::new();
     for arg in args {
@@ -1988,7 +2032,7 @@ pub fn called_procedure(name: &str, found: &[Routine], args: &[String]) -> Resul
             None => by_place.push(arg),
         }
     }
-    for routine in found.iter().filter(|r| r.kind == RoutineKind::Procedure && r.arg_types.len() == args.len()) {
+    for routine in found.iter().filter(|r| r.kind == kind && r.arg_types.len() == args.len()) {
         let mut ordered = by_place.clone();
         for parameter in routine.arg_names.iter().skip(by_place.len()) {
             match by_name.iter().find(|(n, _)| n == parameter) {
@@ -2007,7 +2051,7 @@ pub fn called_procedure(name: &str, found: &[Routine], args: &[String]) -> Resul
             format!("{} => {}", crate::core::rql::user_types::display_name(name), argument_type(value))
         }))
         .collect();
-    Err(("42883", format!("procedure {name}({}) does not exist", types.join(", "))))
+    Err(("42883", format!("{} {name}({}) does not exist", kind.noun(), types.join(", "))))
 }
 
 /// A procedure's statements with `args` put in for its parameters, for

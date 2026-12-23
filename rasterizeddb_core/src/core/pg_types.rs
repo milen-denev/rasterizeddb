@@ -745,9 +745,10 @@ pub fn parse_date(text: &str) -> Option<i32> {
 
 /// A date in the other spellings PostgreSQL's `date_in` reads, under the
 /// `MDY` order every session here has: `Jan 2 2024`, `2 January 2024`,
-/// `January 2, 2024`, `2024-Jan-02`, `20240102`, `1/2/2024`, `2024/1/2` and
-/// `2024-002` (the day of the year). Years of four digits only: how a short
-/// one is filled up is not a guess to make here. A time after it is dropped,
+/// `January 2, 2024`, `2024-Jan-02`, `20240102`, `240102`, `1/2/2024`,
+/// `2024/1/2` and `2024-002` (the day of the year). A year between marks has
+/// four digits: how a short one is filled up is not a guess to make here. A
+/// time after it is dropped,
 /// as [`parse_iso_date`] drops one.
 pub(crate) fn parse_written_date(text: &str) -> Option<i32> {
     let text = text.trim();
@@ -790,8 +791,21 @@ pub(crate) fn parse_written_date(text: &str) -> Option<i32> {
     };
     let (y, m, d) = match words.as_slice() {
         [a, b, c] => named(a, b, c)?,
-        [one] if one.len() == 8 && one.bytes().all(|b| b.is_ascii_digit()) => {
-            (year(&one[..4])?, number(&one[4..6], 2)?, number(&one[6..], 2)?)
+        // The month and the day are the last four digits, whatever the year
+        // has: two of them are 1970 to 2069. The MySQL and SQL Server
+        // protocols fill a short year by rules of their own.
+        [one] if (6..=14).contains(&one.len()) && one.bytes().all(|b| b.is_ascii_digit()) => {
+            if one.len() != 8 && crate::core::statement_clock::front_end() {
+                return None;
+            }
+            let (years, rest) = one.split_at(one.len() - 4);
+            let y = match number(years, 10)? {
+                short if years.len() == 2 => short + if short < 70 { 2000 } else { 1900 },
+                // PostgreSQL's last date is in 5874897.
+                full if (1..=5_874_897).contains(&full) => full,
+                _ => return None,
+            };
+            (y, number(&rest[..2], 2)?, number(&rest[2..], 2)?)
         }
         [one] => {
             let parts: Vec<&str> = one.split(['-', '/']).collect();
@@ -887,12 +901,13 @@ pub fn parse_time(text: &str) -> Option<i64> {
     } else {
         text
     };
-    let clock = strip_zone(clock).0;
-    let (micros, negative) = parse_clock(clock)?;
-    if negative || !(0..86_400_000_000).contains(&micros) {
-        return None;
-    }
-    Some(micros)
+    let micros = match parse_clock(strip_zone(clock).0) {
+        Some((_, true)) => return None,
+        Some((micros, false)) => micros,
+        // `1000`, `100000`, `10:00 PM`.
+        None => crate::core::date_input::read_clock(text)?.0,
+    };
+    (0..86_400_000_000).contains(&micros).then_some(micros)
 }
 
 pub fn format_time(bytes: &[u8]) -> Option<String> {
@@ -927,6 +942,11 @@ fn strip_zone(text: &str) -> (&str, Option<i32>) {
             let (body, zone) = text.split_at(i);
             let sign = if zone.starts_with('-') { -1 } else { 1 };
             let zone = &zone[1..];
+            // `+0530`.
+            if zone.len() == 4 && zone.bytes().all(|b| b.is_ascii_digit()) {
+                let of = |at: usize| zone[at..at + 2].parse::<i32>().unwrap_or(0);
+                return (body, Some(sign * (of(0) * 3600 + of(2) * 60)));
+            }
             let mut parts = zone.split(':');
             let hours: i32 = match parts.next().and_then(|h| h.parse().ok()) {
                 Some(h) => h,
@@ -968,8 +988,16 @@ pub fn parse_timetz(text: &str) -> Option<Vec<u8>> {
         text
     };
     let (body, zone) = strip_zone(clock);
-    let (micros, negative) = parse_clock(body)?;
-    if negative || !(0..=86_400_000_000).contains(&micros) {
+    let (micros, zone) = match parse_clock(body) {
+        Some((_, true)) => return None,
+        // A zone may be a word of its own (`2024-07-01 10:00 Europe/Sofia`).
+        Some((micros, false)) if zone.is_some() || text.split_ascii_whitespace().count() < 3 => (micros, zone),
+        _ => {
+            let (micros, east) = crate::core::date_input::read_clock(text)?;
+            (micros, east.and_then(|east| i32::try_from(east).ok()))
+        }
+    };
+    if !(0..=86_400_000_000).contains(&micros) {
         return None;
     }
     let offset_east = match zone {

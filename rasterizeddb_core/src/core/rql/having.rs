@@ -1534,12 +1534,19 @@ fn coerce_constant(text: &str, quoted: bool, ty: &DbType, scale: u32) -> Result<
         }
         Category::Other => {
             let _ = scale;
-            crate::core::value_codec::coerce_literal(text.as_bytes(), &DbType::STRING, ty)
-                .map(|bytes| HValue::Bytes {
-                    bytes,
-                    db_type: ty.clone(),
-                })
-                .ok_or_else(refused)
+            let dated = matches!(ty, DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::DATETIME | DbType::TIMESTAMP);
+            // A number is a count of microseconds, digits in quotes a date.
+            let bytes = if quoted {
+                crate::core::value_codec::coerce_literal(text.as_bytes(), &DbType::STRING, ty)
+            } else {
+                match crate::core::value_codec::written_epoch_us(text.trim()) {
+                    Some(us) if matches!(ty, DbType::DATETIME | DbType::TIMESTAMP) => Some(us.to_le_bytes().to_vec()),
+                    _ => crate::core::value_codec::coerce_literal(text.as_bytes(), &DbType::STRING, ty),
+                }
+            };
+            bytes.map(|bytes| HValue::Bytes { bytes, db_type: ty.clone() }).ok_or_else(|| {
+                if quoted && dated { crate::core::value_codec::refusal_message(ty, text) } else { refused() }
+            })
         }
     }
 }

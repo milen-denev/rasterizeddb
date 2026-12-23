@@ -73,6 +73,7 @@ pub(crate) mod domains;
 pub mod user_types;
 pub mod truncate;
 pub mod more_syntax;
+pub mod named_arguments;
 pub mod pg_functions;
 pub mod table_functions;
 pub(crate) mod window_join;

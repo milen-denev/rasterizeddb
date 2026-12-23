@@ -320,8 +320,9 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         // what they accept. An unparsable literal yields an empty block rather
         // than a plausible-looking zero value.
         // `TIMESTAMP` is a `timestamp` column's literal: its zone is discarded.
+        // Without quotes a number is a count of microseconds.
         DbType::DATETIME | DbType::TIMESTAMP | DbType::UUID | DbType::INET | DbType::CIDR | DbType::DECIMAL => {
-            match crate::core::value_codec::encode_literal(db_type, value_str) {
+            match crate::core::value_codec::encode_written_literal(db_type, value_str) {
                 Some(bytes) => {
                     let mut mb = MEMORY_POOL.acquire(bytes.len());
                     mb.into_slice_mut().copy_from_slice(&bytes);

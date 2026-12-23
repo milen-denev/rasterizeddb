@@ -77,11 +77,9 @@ fn relative_now() -> Option<i64> {
 
 /// Whether the text is a day, and maybe a time, that names no zone: what it
 /// means as a `timestamptz` is then the session's to say. Not so a word that
-/// is relative to now, nor a bare number, which is no date to every reader.
+/// is relative to now.
 pub(crate) fn is_wall_clock(text: &str) -> bool {
-    !text.trim().bytes().all(|b| b.is_ascii_digit())
-        && !may_say_today(&format!("'{text}'"))
-        && matches!(read(text), Some(Moment::Wall { zone: None, .. }))
+    !may_say_today(&format!("'{text}'")) && matches!(read(text), Some(Moment::Wall { zone: None, .. }))
 }
 
 /// How many days from today a word names.
@@ -135,6 +133,39 @@ fn clock_time(text: &str) -> Option<(i64, i64)> {
     }
     let of_hour = (minute * 60 + second) * 1_000_000 + micros;
     (hour < 24 || (hour == 24 && of_hour == 0)).then_some((hour, of_hour))
+}
+
+/// `hhmm` or `hhmmss[.ffffff]` at the start of `text`, as [`clock_time`] gives
+/// a time, and what is written after it. A `60` in either place is the next
+/// minute or hour, as PostgreSQL counts it.
+///
+/// Not for the MySQL and SQL Server protocols, whose own rules differ (MySQL
+/// reads `'1000'` as ten minutes).
+fn compact_clock(text: &str) -> Option<((i64, i64), &str)> {
+    if statement_clock::front_end() {
+        return None;
+    }
+    let count = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let width = count(text);
+    if width != 4 && width != 6 {
+        return None;
+    }
+    let pair = |at: usize| text[at..at + 2].parse::<i64>().ok();
+    let (hour, minute, second) = (pair(0)?, pair(2)?, if width == 6 { pair(4)? } else { 0 });
+    let mut rest = &text[width..];
+    let mut micros = 0;
+    if let Some(after) = rest.strip_prefix('.') {
+        let places = count(after);
+        let fraction: f64 = format!("0.{}0", &after[..places]).parse().ok()?;
+        micros = (fraction * 1_000_000.0).round_ties_even() as i64;
+        rest = &after[places..];
+    }
+    // What follows is a zone or a half, not more of a date.
+    if rest.starts_with(['/', '.', ':']) || rest.matches('-').count() > 1 || minute > 60 || second > 60 {
+        return None;
+    }
+    let of_hour = (minute * 60 + second) * 1_000_000 + micros;
+    (hour * 3_600_000_000 + of_hour <= DAY_US).then_some(((hour, of_hour), rest))
 }
 
 /// `±hh`, `±hhmm` or `±hh:mm`, in seconds east of UTC.
@@ -202,8 +233,160 @@ fn named_zone(word: &str) -> Option<Zone> {
     Some(Zone::Fixed(east))
 }
 
-/// Reads the words of `text` in any order, as PostgreSQL's `ParseDateTime`
-/// does. Each part at most once, and a day there must be.
+/// The words of a text, apart: each at most once.
+struct Parts<'a> {
+    date: Vec<&'a str>,
+    /// Days from today, of a word that says so.
+    day: Option<i64>,
+    clock: Option<(i64, i64)>,
+    /// `AM` (false) or `PM`.
+    half: Option<bool>,
+    fixed: Option<i64>,
+    named: Option<&'a str>,
+}
+
+impl Parts<'_> {
+    /// The time of day in microseconds; midnight when none is written.
+    fn time(&self) -> Option<i64> {
+        match (self.clock, self.half) {
+            (None, None) => Some(0),
+            (Some((hour, of_hour)), None) => Some(hour * 3_600_000_000 + of_hour),
+            // Twelve hours a half: `0:04 pm` is `12:04 pm`, `13:04 pm` nothing.
+            (Some((hour, of_hour)), Some(pm)) if hour <= 12 => {
+                Some((hour % 12 + if pm { 12 } else { 0 }) * 3_600_000_000 + of_hour)
+            }
+            _ => None,
+        }
+    }
+
+    /// The zone, `Some(None)` when none is written. A name that is no zone is
+    /// searched for on the disk, so it is asked for last.
+    fn zone(&self) -> Option<Option<Zone>> {
+        match (self.fixed, self.named) {
+            (None, None) => Some(None),
+            (Some(east), None) => Some(Some(Zone::Fixed(east))),
+            (None, Some(name)) => named_zone(name).map(Some),
+            _ => None,
+        }
+    }
+}
+
+/// A time of day in the spellings `pg_types::parse_time` does not read:
+/// `1000`, `100000.5`, `T1000`, `10:00 PM`, `1000+02`. In microseconds, with
+/// its offset east of UTC in seconds when it names one: a zone whose offset
+/// changes is refused without a day, as PostgreSQL refuses it.
+pub(crate) fn read_clock(text: &str) -> Option<(i64, Option<i64>)> {
+    if text.len() > 128 || !text.is_ascii() {
+        return None;
+    }
+    let text = text.trim().to_ascii_lowercase();
+    let parts = take_apart(&text, true)?;
+    parts.clock?;
+    if parts.day.is_some() || !(parts.date.is_empty() || whole_date(&parts.date)) {
+        return None;
+    }
+    let us = parts.time()?;
+    let east = match parts.zone()? {
+        None => None,
+        Some(Zone::Fixed(east)) => Some(east),
+        Some(zone) => {
+            if parts.date.is_empty() {
+                return None;
+            }
+            let day = crate::core::pg_types::parse_written_date(&parts.date.join(" "))?;
+            let days = i64::from(day) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS);
+            let wall = days.checked_mul(DAY_US)?.checked_add(us)?;
+            Some((wall - shift_zone(wall, &zone, false).ok()?) / 1_000_000)
+        }
+    };
+    Some((us, east))
+}
+
+/// Whether the words are a date with nothing missing: a number after them is
+/// the time of day.
+fn whole_date(words: &[&str]) -> bool {
+    !words.is_empty() && crate::core::pg_types::parse_written_date(&words.join(" ")).is_some()
+}
+
+/// The words of `text` (in lower case) in any order, as PostgreSQL's
+/// `ParseDateTime` takes them. `alone` for a time of day, which needs no date
+/// before it to be a number.
+fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
+    let mut parts = Parts { date: Vec::new(), day: None, clock: None, half: None, fixed: None, named: None };
+    for word in text.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|w| !w.is_empty()) {
+        // `2024-01-01t10:00`: the date, and the rest is a word of its own.
+        let mut rest = word;
+        if let Some(at) = word.find('t')
+            && word[..at].len() >= 6
+            && word[..at].bytes().all(|b| b.is_ascii_digit() || b"-/".contains(&b))
+            && word[at + 1..].starts_with(|c: char| c.is_ascii_digit())
+        {
+            parts.date.push(&word[..at]);
+            rest = &word[at + 1..];
+        } else if let Some(after) = word.strip_prefix('t')
+            && after.starts_with(|c: char| c.is_ascii_digit())
+        {
+            rest = after;
+        }
+        if rest.starts_with(|c: char| c.is_ascii_digit()) {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            // `'20240101 101500'` is no `time`: there the digits stand alone.
+            let dated = |parts: &Parts<'_>| {
+                if alone { parts.day.is_none() && parts.date.is_empty() } else { parts.day.is_some() || whole_date(&parts.date) }
+            };
+            if rest.contains(':') && !matches!(rest.as_bytes().get(digits), Some(b'+' | b'-')) {
+                // A time of day, with what is written against it (`3:04pm`,
+                // `10:00+02`).
+                let end = rest.find(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.')).unwrap_or(rest.len());
+                if parts.clock.replace(clock_time(&rest[..end])?).is_some() {
+                    return None;
+                }
+                rest = &rest[end..];
+            } else if parts.clock.is_none()
+                && (digits == 4 || digits == 6)
+                && dated(&parts)
+                && let Some((clock, after)) = compact_clock(rest)
+            {
+                parts.clock = Some(clock);
+                rest = after;
+            } else if digits >= 6 && rest[digits..].starts_with(|c: char| c == '+' || c.is_ascii_alphabetic()) {
+                // `20240101+02`, `20240101z`.
+                parts.date.push(&rest[..digits]);
+                rest = &rest[digits..];
+            } else {
+                parts.date.push(rest);
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("am").or_else(|| rest.strip_prefix("pm"))
+            && !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '/')
+        {
+            if parts.half.replace(rest.starts_with("pm")).is_some() {
+                return None;
+            }
+            rest = after;
+        }
+        if rest.is_empty() || is_weekday(rest) {
+            continue;
+        }
+        if let Some(offset_of_today) = day_word(rest) {
+            if parts.day.replace(offset_of_today).is_some() {
+                return None;
+            }
+        } else if is_month(rest) {
+            parts.date.push(rest);
+        } else if rest.starts_with(['+', '-']) {
+            if parts.fixed.replace(offset(rest)?).is_some() {
+                return None;
+            }
+        } else if parts.named.replace(rest).is_some() {
+            return None;
+        }
+    }
+    Some(parts)
+}
+
+/// Reads `text`, whose words may stand in any order. A day there must be.
 fn read(text: &str) -> Option<Moment> {
     let text = text.trim();
     if text.is_empty() || text.len() > 128 || !text.is_ascii() {
@@ -216,81 +399,17 @@ fn read(text: &str) -> Option<Moment> {
         _ => {}
     }
 
-    let mut date: Vec<&str> = Vec::new();
-    let mut day: Option<i64> = None;
-    let mut clock: Option<(i64, i64)> = None;
-    let mut half: Option<bool> = None;
-    let mut fixed: Option<i64> = None;
-    let mut named: Option<&str> = None;
-    for word in text.split(|c: char| c.is_ascii_whitespace() || c == ',').filter(|w| !w.is_empty()) {
-        // `2024-01-01t10:00`: the date, and the rest is a word of its own.
-        let mut rest = word;
-        if let Some(at) = word.find('t')
-            && word[..at].len() >= 8
-            && word[..at].bytes().all(|b| b.is_ascii_digit() || b"-/".contains(&b))
-            && word[at + 1..].starts_with(|c: char| c.is_ascii_digit())
-        {
-            date.push(&word[..at]);
-            rest = &word[at + 1..];
-        }
-        // A time of day, with what is written against it (`3:04pm`, `10:00+02`).
-        if rest.starts_with(|c: char| c.is_ascii_digit()) && rest.contains(':') {
-            let end = rest.find(|c: char| !(c.is_ascii_digit() || c == ':' || c == '.')).unwrap_or(rest.len());
-            if clock.replace(clock_time(&rest[..end])?).is_some() {
-                return None;
-            }
-            rest = &rest[end..];
-        } else if rest.starts_with(|c: char| c.is_ascii_digit()) {
-            date.push(rest);
-            continue;
-        }
-        if let Some(after) = rest.strip_prefix("am").or_else(|| rest.strip_prefix("pm"))
-            && !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '/')
-        {
-            if half.replace(rest.starts_with("pm")).is_some() {
-                return None;
-            }
-            rest = after;
-        }
-        if rest.is_empty() || is_weekday(rest) {
-            continue;
-        }
-        if let Some(offset_of_today) = day_word(rest) {
-            if day.replace(offset_of_today).is_some() {
-                return None;
-            }
-        } else if is_month(rest) {
-            date.push(rest);
-        } else if rest.starts_with(['+', '-']) {
-            if fixed.replace(offset(rest)?).is_some() {
-                return None;
-            }
-        } else if named.replace(rest).is_some() {
-            return None;
-        }
-    }
-
-    let days = match (day, date.is_empty()) {
+    let parts = take_apart(&text, false)?;
+    let days = match (parts.day, parts.date.is_empty()) {
         (Some(from_today), true) => wall_of(relative_now()?).div_euclid(DAY_US) + from_today,
         (None, false) => {
-            i64::from(crate::core::pg_types::parse_written_date(&date.join(" "))?) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS)
+            i64::from(crate::core::pg_types::parse_written_date(&parts.date.join(" "))?)
+                + i64::from(crate::core::pg_types::PG_EPOCH_DAYS)
         }
         _ => return None,
     };
-    let clock = match (clock, half) {
-        (None, None) => 0,
-        (Some((hour, of_hour)), None) => hour * 3_600_000_000 + of_hour,
-        // Twelve hours a half: `0:04 pm` is `12:04 pm`, `13:04 pm` nothing.
-        (Some((hour, of_hour)), Some(pm)) if hour <= 12 => (hour % 12 + if pm { 12 } else { 0 }) * 3_600_000_000 + of_hour,
-        _ => return None,
-    };
-    // Looked up last: a name that is no zone is searched for on the disk.
-    let zone = match (fixed, named) {
-        (None, None) => None,
-        (Some(east), None) => Some(Zone::Fixed(east)),
-        (None, Some(name)) => Some(named_zone(name)?),
-        _ => return None,
-    };
+    let clock = parts.time()?;
+    let zone = parts.zone()?;
     Some(Moment::Wall { days, clock, zone })
 }
 

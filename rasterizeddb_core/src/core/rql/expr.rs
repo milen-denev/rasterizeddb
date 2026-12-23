@@ -2479,6 +2479,10 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     if args.len() != 2 {
                         return Err("date_trunc takes a unit and a timestamp".to_string());
                     }
+                    let source = static_type(&args[1]);
+                    if source == DbType::TIMETZ || (integer_typed(&args[1]) && certain_type(&args[1])) {
+                        return Err(no_date_trunc(&source));
+                    }
                     Ok(Expr::Call(TextFunc::DateTrunc, args))
                 }
                 "DATE_PART" => {
@@ -2666,6 +2670,11 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         let literal = args.remove(0);
                         args.insert(0, Expr::Cast(Box::new(literal), DbType::DECIMAL));
                     }
+                    // And its places an integer, `round(n, '1')`.
+                    if matches!(args.get(1), Some(Expr::Literal { db_type: DbType::STRING, .. })) {
+                        let places = args.remove(1);
+                        args.insert(1, Expr::Cast(Box::new(places), DbType::I32));
+                    }
                     let ty = static_type(&args[0]);
                     let pg_name = |t: &DbType| match t {
                         DbType::F32 | DbType::F64 => "double precision".to_string(),
@@ -2752,6 +2761,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     let mut it = args.into_iter();
                     let (a, b) = (it.next().expect("checked"), it.next().expect("checked"));
+                    // `mod(k, '2')`: the constant is of the other's type.
+                    let a = untyped_operand(a, ArithOp::Rem, &b)?;
+                    let b = untyped_operand(b, ArithOp::Rem, &a)?;
                     // Over a NUMERIC or a float it is the `%` operator's
                     // remainder, which carries the scale: the integer node
                     // refused `mod(price, 3)` ("MOD needs integer arguments")
@@ -3877,6 +3889,15 @@ fn text_against_number(left: &Expr, op: &str, right: &Expr) -> Result<(), String
     Ok(())
 }
 
+/// PostgreSQL's words for `date_trunc` of a type it has none for.
+fn no_date_trunc(source: &DbType) -> String {
+    let name = match source {
+        DbType::TIMETZ => "time with time zone",
+        other => crate::core::value_codec::pg_input_type_name(other),
+    };
+    format!("function date_trunc(unknown, {name}) does not exist")
+}
+
 /// Whether `message` is a value's input error: a constant that is not a value
 /// of the type it is read as (22P02), or one past its range (22003).
 pub(crate) fn is_input_error(message: &str) -> bool {
@@ -4771,6 +4792,11 @@ pub fn static_type(expr: &Expr) -> DbType {
             if ty(lhs) == DbType::HALFVEC || ty(rhs) == DbType::HALFVEC {
                 return DbType::HALFVEC;
             }
+            // An address moved is an address; two are a number apart.
+            let address = |e: &Expr| matches!(ty(e), DbType::INET | DbType::CIDR);
+            if address(lhs) || address(rhs) {
+                return if address(lhs) && address(rhs) { DbType::I64 } else { DbType::INET };
+            }
             let timestamp = |e: &Expr| matches!(ty(e), DbType::DATETIME);
             // The same ranks as `wider_integer`, unsigned types one up.
             let rank = |e: &Expr| match ty(e) {
@@ -5047,6 +5073,10 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
 
     if let Some(answer) = infinite_arith(a, op, b) {
         return answer;
+    }
+    let is_address = |v: &Value| matches!(v.db_type(), Some(DbType::INET | DbType::CIDR));
+    if is_address(a) || is_address(b) {
+        return address_arith(a, op, b);
     }
     if matches!(a.db_type(), Some(DbType::DATE)) || matches!(b.db_type(), Some(DbType::DATE)) {
         return date_arith(a, op, b);
@@ -5794,6 +5824,11 @@ pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, S
             };
             if matches!(db_type, DbType::INTERVAL | DbType::TIME) {
                 return truncate_interval(&unit, db_type, bytes);
+            }
+            // Text is no time here, nor is a `timetz` whose expression did not
+            // say so before.
+            if *db_type == DbType::TIMETZ || (*db_type == DbType::STRING && !crate::core::statement_clock::front_end()) {
+                return Err(no_date_trunc(db_type));
             }
             // A date is truncated as its midnight, the timestamp PostgreSQL
             // casts it to. Only eight bytes were read, so every date —
@@ -8631,6 +8666,10 @@ fn untyped_operand(expr: Expr, op: ArithOp, other: &Expr) -> Result<Expr, String
         }
         DbType::INTERVAL if matches!(op, ArithOp::Add | ArithOp::Sub) => "interval",
         DbType::INTERVAL if matches!(op, ArithOp::Mul | ArithOp::Div) => "double precision",
+        DbType::TIME if matches!(op, ArithOp::Add) => "interval",
+        DbType::TIME if matches!(op, ArithOp::Sub) => "time",
+        DbType::INET | DbType::CIDR if matches!(op, ArithOp::Add) => "bigint",
+        DbType::INET | DbType::CIDR if matches!(op, ArithOp::Sub) => "inet",
         _ => return Ok(expr),
     };
     cast_to(expr, target)
@@ -8678,6 +8717,35 @@ fn infinite_arith(a: &Value, op: ArithOp, b: &Value) -> Option<Result<Value, Str
     }
     let bytes = crate::core::date_input::infinite_value(&target, last)?;
     Some(Ok(Value::Data { bytes, db_type: target }))
+}
+
+/// `inet + n`, `n + inet`, `inet - n` and `inet - inet`, PostgreSQL's
+/// arithmetic of addresses. An address moved is an `inet`, also from a `cidr`.
+fn address_arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
+    let address = |v: &Value| match v {
+        Value::Data { bytes, db_type: DbType::INET | DbType::CIDR } => Some(bytes.clone()),
+        _ => None,
+    };
+    let number = |v: &Value| match v.db_type() {
+        Some(DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32) => as_i64(v).map(i128::from),
+        _ => None,
+    };
+    let moved = |from: Vec<u8>, by: i128| {
+        crate::core::value_codec::inet_moved(&from, by)
+            .map(|to| Value::Data { bytes: to.to_vec(), db_type: DbType::INET })
+            .ok_or_else(|| "result is out of range".to_string())
+    };
+    match (address(a), address(b), number(a), number(b), op) {
+        (Some(x), Some(y), _, _, ArithOp::Sub) => crate::core::value_codec::inet_distance(&x, &y)
+            .map(|n| Value::Data { bytes: n.to_le_bytes().to_vec(), db_type: DbType::I64 }),
+        (Some(x), None, _, Some(n), ArithOp::Add) => moved(x, n),
+        (Some(x), None, _, Some(n), ArithOp::Sub) => moved(x, -n),
+        (None, Some(y), Some(n), _, ArithOp::Add) => moved(y, n),
+        _ => {
+            let name = |v: &Value| v.db_type().map_or("unknown", crate::core::value_codec::pg_input_type_name);
+            Err(format!("operator does not exist: {} {} {}", name(a), op.symbol(), name(b)))
+        }
+    }
 }
 
 fn date_operand(expr: Expr) -> Expr {
@@ -11008,6 +11076,17 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
         let bytes = if width == 32 { (value as i32).to_le_bytes().to_vec() } else { value.to_le_bytes().to_vec() };
         return Ok(Value::Data { bytes, db_type: target.clone() });
     }
+    // Those two are the only numbers a `bit` is cast to, and a `bit varying`
+    // has none: its digits were read as a decimal number.
+    if matches!(db_type, DbType::BIT | DbType::VARBIT)
+        && matches!(
+            target,
+            DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::BOOL
+        )
+    {
+        let name = crate::core::value_codec::pg_input_type_name;
+        return Err(format!("cannot cast type {} to {}", name(&db_type), name(target)));
+    }
     // An infinite date is an infinite timestamp, and the other way round.
     if matches!(target, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
         && let Some(last) = crate::core::date_input::infinity_of(&db_type, &bytes)
@@ -11092,7 +11171,7 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
             let text = String::from_utf8_lossy(&bytes).to_string();
             return crate::core::value_codec::encode_literal(&DbType::TIMESTAMP, text.trim())
                 .map(|bytes| Value::Data { bytes, db_type: DbType::DATETIME })
-                .ok_or_else(|| format!("invalid input syntax for type timestamp: \"{}\"", text.trim()));
+                .ok_or_else(|| crate::core::value_codec::refusal_message(&DbType::TIMESTAMP, text.trim()));
         }
         // A date's midnight is a wall clock, whatever the session's zone.
         return crate::core::session_zone::in_utc(|| cast(Value::Data { bytes, db_type }, &DbType::DATETIME));

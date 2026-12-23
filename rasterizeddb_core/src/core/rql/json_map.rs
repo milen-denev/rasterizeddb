@@ -230,8 +230,7 @@ pub fn infer(value: &Value) -> Inferred {
 /// Whether a string is a timestamp rather than merely text.
 ///
 /// Requires the shape of a date — digits separated by `-` — so that a bare
-/// number, which `parse_timestamp_us` accepts as an epoch, is not mistaken for
-/// one.
+/// number, which PostgreSQL reads as `YYYYMMDD`, is not mistaken for one.
 fn looks_like_timestamp(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.len() < 8 {
@@ -524,10 +523,10 @@ mod tests {
         }
     }
 
-    /// `parse_timestamp_us` accepts a bare integer as an epoch, so a numeric
-    /// string would otherwise become a timestamp.
+    /// `'20240101'` is a date where one is asked for; in a document it is text.
     #[test]
     fn a_numeric_string_is_text_not_a_date() {
+        assert_eq!(scalar(json!("20240101")).0, DbType::STRING);
         assert_eq!(scalar(json!("12345")).0, DbType::STRING);
         assert_eq!(scalar(json!("2026")).0, DbType::STRING);
         assert_eq!(scalar(json!("not a date")).0, DbType::STRING);

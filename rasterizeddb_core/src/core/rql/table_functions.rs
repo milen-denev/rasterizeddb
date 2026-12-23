@@ -330,23 +330,28 @@ fn is_keyword(word: &str) -> bool {
 /// A constant argument's value. One reading a column has no value here: a
 /// lateral reference.
 fn constant(text: &str, what: &str) -> Result<Value, String> {
+    // In another zone than UTC a wall clock says that it is one.
+    evaluated(text, what, !crate::core::session_zone::current().is_utc()).map(|(value, _)| value)
+}
+
+/// [`constant`]'s value and the expression it came from; with `walls` a
+/// `timestamp` is told from a `timestamptz` as `DbType::TIMESTAMP`.
+fn evaluated(text: &str, what: &str, walls: bool) -> Result<(Value, crate::core::rql::expr::Expr), String> {
     let expr = crate::core::rql::expr::parse(text, &[]).map_err(|_| {
         format!("{what} over another relation's column ('{text}', a LATERAL reference) is not supported yet")
     })?;
     let value = crate::core::rql::expr::eval_aggregate_argument(&expr, &crate::core::row::row::Row::default(), &[])?;
-    // In another zone than UTC a wall clock says that it is one.
     let value = match value {
-        Value::Data { bytes, db_type: DbType::DATETIME }
-            if !crate::core::session_zone::current().is_utc() && crate::core::rql::zoned::is_wall(&expr) =>
-        {
+        Value::Data { bytes, db_type: DbType::DATETIME } if walls && crate::core::rql::zoned::is_wall(&expr) => {
             Value::Data { bytes, db_type: DbType::TIMESTAMP }
         }
         value => value,
     };
-    match crate::core::rql::expr::display_scale(&expr) {
-        Some(scale) => Ok(crate::core::rql::pg_functions::shown_at(value, scale)),
-        None => Ok(value),
-    }
+    let value = match crate::core::rql::expr::display_scale(&expr) {
+        Some(scale) => crate::core::rql::pg_functions::shown_at(value, scale),
+        None => value,
+    };
+    Ok((value, expr))
 }
 
 /// Values of one column: the `timestamp`s among `timestamptz`s as the instants
@@ -1209,11 +1214,190 @@ fn jsonb_columns(f: JsonbFn, definitions: &[String]) -> Result<Vec<(String, DbTy
     })
 }
 
+/// One written value of a `VALUES` list.
+struct Written {
+    value: Value,
+    /// A bare `'…'`, which takes its column's type.
+    untyped: bool,
+    /// The type the value gives its column, a cast NULL's too (not `text`,
+    /// which any other type goes before).
+    gives: Option<DbType>,
+}
+
+fn written(text: &str) -> Result<Written, String> {
+    let text = text.trim();
+    let untyped = text.starts_with('\'') && crate::core::sql_scan::string_literal_end(text.as_bytes(), 0, false) == text.len();
+    let (value, expr) = match evaluated(text, "VALUES", true) {
+        Ok(read) => read,
+        // A condition (`a > b`, `x IS NULL`) is a boolean; one that cannot be
+        // read as such either keeps the first refusal.
+        Err(e) => {
+            let condition = format!("CASE WHEN ({text}) THEN true WHEN NOT ({text}) THEN false END");
+            return match evaluated(&condition, "VALUES", true) {
+                Ok((value, _)) => Ok(Written { value, untyped: false, gives: Some(DbType::BOOL) }),
+                Err(_) => Err(e),
+            };
+        }
+    };
+    let gives = match (&value, &expr) {
+        _ if untyped => None,
+        (Value::Data { bytes, db_type: DbType::ARRAY }, _) => Some(
+            crate::core::value_codec::array_element_type(bytes)
+                .or_else(|| cast_array_element(text))
+                .map_or(DbType::ARRAY, |element| DbType::ARRAYOF(element.to_byte())),
+        ),
+        (Value::Data { db_type, .. }, _) => Some(db_type.clone()),
+        (Value::Null, crate::core::rql::expr::Expr::Cast(_, to)) if !matches!(to, DbType::STRING | DbType::ARRAY | DbType::ARRAYOF(_)) => Some(to.clone()),
+        (Value::Null, crate::core::rql::expr::Expr::NumericCast { .. }) => Some(DbType::DECIMAL),
+        (Value::Null, _) => None,
+    };
+    Ok(Written { value, untyped, gives: gives.filter(|t| *t != DbType::NULL) })
+}
+
+/// The type of a `VALUES` column whose typed values are of `types`, as
+/// PostgreSQL resolves it; two that share none are refused. Types this engine
+/// holds as text are not judged, and make a column of text.
+fn common_type(types: &[DbType]) -> Result<DbType, String> {
+    let family = |t: &DbType| match t {
+        DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64 => Some(1u8),
+        DbType::BOOL => Some(2),
+        DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP => Some(3),
+        DbType::TIME | DbType::TIMETZ => Some(4),
+        DbType::INTERVAL => Some(5),
+        DbType::UUID => Some(6),
+        DbType::INET | DbType::CIDR => Some(7),
+        DbType::JSONB => Some(8),
+        DbType::BYTEA => Some(9),
+        _ => None,
+    };
+    if let Some((first, held)) = types.iter().find_map(|t| family(t).map(|f| (t, f)))
+        && let Some(other) = types.iter().find(|t| family(t).is_some_and(|f| f != held))
+    {
+        let name = crate::core::rql::set_ops::type_display;
+        return Err(format!("VALUES types {} and {} cannot be matched", name(first), name(other)));
+    }
+    let Some(first) = types.first() else { return Ok(DbType::STRING) };
+    if types.iter().all(|t| t == first) {
+        return Ok(first.clone());
+    }
+    Ok(match types.iter().map(family).collect::<Option<Vec<u8>>>().and_then(|f| f.first().copied()) {
+        Some(3) if types.contains(&DbType::DATETIME) => DbType::DATETIME,
+        Some(3) => DbType::TIMESTAMP,
+        Some(7) => DbType::INET,
+        _ => unify(types),
+    })
+}
+
+/// The SQL type a `VALUES` column of `ty` is declared with: [`sql_type`]'s,
+/// and the types it leaves to text.
+fn values_sql_type(ty: &DbType, scale: Option<u32>) -> String {
+    match ty {
+        DbType::TIMETZ => "TIMETZ".into(),
+        DbType::BIT => "BIT".into(),
+        DbType::VARBIT => "VARBIT".into(),
+        DbType::MACADDR => "MACADDR".into(),
+        DbType::MACADDR8 => "MACADDR8".into(),
+        DbType::ARRAYOF(code) => format!("{}[]", values_sql_type(&DbType::from_byte(*code), None)),
+        other => sql_type(other, scale, false),
+    }
+}
+
 fn values(rows: &[Vec<String>]) -> Result<Computed, String> {
     let width = rows.first().map_or(0, Vec::len);
     if rows.iter().any(|r| r.len() != width) {
         return Err("VALUES lists must all be the same length".to_string());
     }
+    // MySQL's and SQL Server's lists follow their own rules.
+    if crate::core::statement_clock::front_end() {
+        return values_of_front_end(rows, width);
+    }
+    let mut evaluated: Vec<Vec<Written>> =
+        rows.iter().map(|r| r.iter().map(|v| written(v)).collect::<Result<Vec<_>, _>>()).collect::<Result<_, _>>()?;
+    let mut columns = Vec::new();
+    for c in 0..width {
+        let types: Vec<DbType> = evaluated.iter().filter_map(|r| r[c].gives.clone()).collect();
+        // A type with no name here is a text column.
+        let ty = match common_type(&types)? {
+            ty if values_sql_type(&ty, None) == "TEXT" => DbType::STRING,
+            ty => ty,
+        };
+        for r in evaluated.iter_mut() {
+            fit(&mut r[c], &ty)?;
+        }
+        let sql = values_sql_type(&ty, one_scale(evaluated.iter().map(|r| &r[c]))?);
+        columns.push((format!("column{}", c + 1), ty, sql));
+    }
+    let rows = evaluated
+        .iter()
+        .map(|r| r.iter().map(|w| literal_of(&w.value)).collect::<Result<Vec<_>, _>>())
+        .collect::<Result<_, _>>()?;
+    Ok(Computed { columns, rows })
+}
+
+/// Makes one value the `ty` its column has, where its literal would not be
+/// read as that by the column it goes into.
+fn fit(written: &mut Written, ty: &DbType) -> Result<(), String> {
+    use crate::core::rql::expr::cast;
+    let Some(from) = written.value.db_type().cloned() else { return Ok(()) };
+    match ty {
+        // An array's text is read by its column.
+        DbType::STRING | DbType::ARRAY | DbType::ARRAYOF(_) => {}
+        // Checked, and kept as written: its digits say its scale.
+        DbType::DECIMAL if written.untyped => {
+            cast(written.value.clone(), ty)?;
+        }
+        // A `real` is widened as a value: read back from its text, 0.1 was
+        // 0.1 and not 0.10000000149011612. A `cidr`'s literal says it is one.
+        _ if written.untyped
+            || (from == DbType::F32 && *ty == DbType::F64)
+            || (from == DbType::CIDR && *ty == DbType::INET)
+            || (from == DbType::DATE && matches!(ty, DbType::DATETIME | DbType::TIMESTAMP)) =>
+        {
+            let mut value = cast(std::mem::replace(&mut written.value, Value::Null), ty)?;
+            // The cast's value does not say that it is a wall clock.
+            if let Value::Data { db_type, .. } = &mut value
+                && *ty == DbType::TIMESTAMP
+            {
+                *db_type = DbType::TIMESTAMP;
+            }
+            written.value = value;
+        }
+        // A wall clock beside instants is the one it names in the session's
+        // zone.
+        DbType::DATETIME if from == DbType::TIMESTAMP => {
+            if let Value::Data { bytes, db_type } = &mut written.value
+                && let Ok(wall) = <[u8; 8]>::try_from(bytes.as_slice())
+            {
+                *bytes = crate::core::session_zone::current().to_utc(i64::from_le_bytes(wall)).to_le_bytes().to_vec();
+                *db_type = DbType::DATETIME;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The scale all of a column's numbers have; `None` when they differ, and
+/// each is shown with its own (`1.50` over `2`).
+fn one_scale<'a>(column: impl Iterator<Item = &'a Written>) -> Result<Option<u32>, String> {
+    let mut held: Option<u32> = None;
+    for written in column {
+        let scale = match &written.value {
+            Value::Data { bytes, db_type: DbType::DECIMAL } => crate::core::rql::expr::decimal_value_as_pgnum(bytes)?.s,
+            Value::Data { db_type: DbType::I16 | DbType::I32 | DbType::I64, .. } => 0,
+            Value::Null => continue,
+            _ => return Ok(None),
+        };
+        if held.is_some_and(|h| h != scale) {
+            return Ok(None);
+        }
+        held = Some(scale);
+    }
+    Ok(held)
+}
+
+/// [`values`] for the MySQL and SQL Server front ends.
+fn values_of_front_end(rows: &[Vec<String>], width: usize) -> Result<Computed, String> {
     let mut evaluated: Vec<Vec<Value>> = rows
         .iter()
         .map(|r| r.iter().map(|v| constant(v, "VALUES")).collect::<Result<Vec<_>, _>>())
@@ -1347,5 +1531,18 @@ mod tests {
         assert_eq!(rows("SELECT * FROM generate_series(1, 3) WITH ORDINALITY AS g"), ["1|1", "2|2", "3|3"]);
         assert!(compute(&next_item("SELECT * FROM generate_series(1, 5, 0) g").unwrap()).is_err());
         assert!(compute(&next_item("SELECT * FROM generate_series(1, t.n) g").unwrap()).unwrap_err().contains("LATERAL"));
+    }
+
+    #[test]
+    fn a_values_column_is_declared_as_its_typed_values() {
+        let types = |sql: &str| compute(&next_item(sql).unwrap()).map(|c| c.columns.into_iter().map(|(_, _, sql)| sql).collect::<Vec<_>>().join("|"));
+        let of = |list: &str| types(&format!("SELECT * FROM (VALUES {list}) v")).unwrap();
+        assert_eq!(of("('2026-01-01 10:00+02'::timestamptz), ('2026-01-02 10:00')"), "TIMESTAMPTZ");
+        assert_eq!(of("('2026-01-02 10:00'), ('2026-01-01 10:00'::timestamp)"), "TIMESTAMP");
+        assert_eq!(of("('2026-01-01'::date, 1, 'x'), ('2026-01-01 10:00'::timestamp, '2', NULL)"), "TIMESTAMP|INTEGER|TEXT");
+        assert_eq!(of("(1.50, 1.50, 1), (2.25, 2, 3000000000)"), "NUMERIC(38,2)|NUMERIC|BIGINT");
+        assert_eq!(of("('{1,2}'::int[]), ('{3}')"), "INTEGER[]");
+        assert!(types("SELECT * FROM (VALUES (1), (true)) v").unwrap_err().ends_with("cannot be matched"));
+        assert!(types("SELECT * FROM (VALUES (1), (t.a)) v").unwrap_err().contains("LATERAL"));
     }
 }

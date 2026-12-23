@@ -850,7 +850,7 @@ pub fn refuse_mismatched_columns(parts: &UnionParts, database: &Arc<Database>) -
 }
 
 /// A type's name as PostgreSQL writes it in "types … cannot be matched".
-fn type_display(t: &DbType) -> String {
+pub(crate) fn type_display(t: &DbType) -> String {
     crate::core::rql::catalog_model::format_type(i64::from(t.pg_oid()), None).unwrap_or_else(|| format!("{t}"))
 }
 

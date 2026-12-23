@@ -7401,11 +7401,15 @@ fn rewrite_payload(
                         }
                     }
                     // `literal_type`: a `timestamp` column's default keeps
-                    // its wall-clock time, as an INSERT's would.
-                    crate::core::value_codec::encode_literal(
+                    // its wall-clock time, as an INSERT's would, and a number
+                    // without quotes is a count of microseconds.
+                    crate::core::value_codec::written_epoch_us(literal)
+                        .filter(|_| field.db_type == crate::core::db_type::DbType::DATETIME)
+                        .map(|us| us.to_le_bytes().to_vec())
+                    .or_else(|| crate::core::value_codec::encode_literal(
                         &field.literal_type(),
                         literal.trim_matches('\''),
-                    )
+                    ))
                     .or_else(|| {
                         crate::core::value_codec::coerce_literal(
                             literal.trim_matches('\'').as_bytes(),
@@ -17389,7 +17393,8 @@ fn supply_generated_values(
     // column's type, as PostgreSQL computes it.
     for (name, literal) in values.iter_mut() {
         if let Some(field) = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)) {
-            *literal = crate::core::rql::generated::as_stored(literal, field);
+            *literal = crate::core::value_codec::written_epoch_literal(&field.literal_type(), literal)
+                .unwrap_or_else(|| crate::core::rql::generated::as_stored(literal, field));
         }
     }
 
