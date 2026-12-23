@@ -219,6 +219,28 @@ pub fn take_family(database: u64, members: &[(TxId, bool)]) -> Vec<Op> {
     all.into_iter().map(|(_, op)| op).collect()
 }
 
+/// What [`take_family`] would take, left where it is.
+pub fn ops_of(database: u64, members: &[(TxId, bool)]) -> Vec<Op> {
+    let mut all: Vec<(u64, Op)> = Vec::new();
+    for &(tx, survived) in members {
+        if survived && let Some(ops) = BUFFER.get(&(database, tx)) {
+            all.extend(ops.iter().cloned());
+        }
+    }
+    all.sort_by_key(|(seq, _)| *seq);
+    all.into_iter().map(|(_, op)| op).collect()
+}
+
+/// Gives `tx` the ops `ops`, in their order: a prepared transaction's whose
+/// commit was not proposed, or which a restart took from memory.
+pub fn put_back(database: u64, tx: TxId, ops: Vec<Op>) {
+    if ops.is_empty() {
+        return;
+    }
+    let stamped = ops.into_iter().map(|op| (SEQ.fetch_add(1, Ordering::Relaxed), op)).collect();
+    BUFFER.insert((database, tx), stamped);
+}
+
 /// Drops what `tx` captured, keeping its snapshot note: a local-only write
 /// inside a transaction that may write replicated rows later.
 pub fn drop_ops(database: u64, tx: TxId) {

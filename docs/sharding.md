@@ -991,6 +991,15 @@ A prepared transaction keeps its locks until `COMMIT PREPARED` or `ROLLBACK
 PREPARED`, also over a restart of the shard: an `ALTER TABLE` of a table it
 wrote waits for it, as in PostgreSQL.
 
+In a Raft group a transaction is prepared on the leader alone; the other
+members get its rows when it commits. So `COMMIT PREPARED` runs on that member
+while it leads, or leads again: elsewhere it is refused (`25006`) and the
+transaction stays prepared. What it changed is kept with it over a restart. If
+the group has meanwhile committed a change that the prepared transaction stands
+in the way of (a row it changed, or an `ALTER TABLE` of its table), the member
+rolls it back, for that change is every member's already. `COMMIT PREPARED`
+then fails with `40001`, and `ROLLBACK PREPARED` removes the identifier.
+
 A two-phase transaction has **one** timestamp on all its shards. Each part
 answers `PREPARE TRANSACTION 'gid' WITH CLOCK` with its clock, the gateway
 takes the highest, and `COMMIT PREPARED 'gid' AT '<timestamp>'` gives it to

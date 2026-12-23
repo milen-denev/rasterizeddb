@@ -55,7 +55,7 @@ mod copy;
 pub(crate) mod notify;
 #[cfg(feature = "broker")]
 pub mod broker_outbox;
-mod explain;
+pub(crate) mod explain;
 mod table_oids;
 mod temp_tables;
 mod session_values;
@@ -82,6 +82,8 @@ pub use learned_write::RUNS as LEARNED_WRITE_RUNS;
 mod startup_tests;
 #[cfg(test)]
 mod quiet_login_tests;
+#[cfg(all(test, feature = "sharding_2pc", feature = "sharding_raft"))]
+mod prepared_ahead_tests;
 #[cfg(test)]
 mod owner_tests;
 #[cfg(all(test, feature = "sharding_2pc", not(feature = "enable_long_row")))]
@@ -19457,6 +19459,16 @@ where
         fail_statement(state, stream, "25001", &format!("{verb} cannot run inside a transaction block")).await?;
         return Ok(Some(true));
     }
+    // Its changes go to the shard's Raft group, which its leader alone can
+    // tell, and only one that has applied all before them.
+    #[cfg(feature = "sharding_raft")]
+    if kind == 1
+        && let Err(e) = crate::core::shard::raft_apply::may_commit_prepared().await
+    {
+        let (code, message) = fail(e);
+        fail_statement(state, stream, &code, &message).await?;
+        return Ok(Some(true));
+    }
     let mut held = None;
     let finished = database.finish_prepared(&gid, kind == 1, decided_at, || held = prepared_notes::take(database, &gid));
     match finished {
@@ -19482,6 +19494,13 @@ where
         }
     }
     Ok(Some(true))
+}
+
+/// The prepared transaction `tx` was ended by its Raft group's log: its
+/// advisory locks go with it.
+#[cfg(all(feature = "sharding_2pc", feature = "sharding_raft"))]
+pub(crate) fn prepared_advisory_ended(database: &Database, tx: TxId) {
+    advisory::prepared::release(database, tx);
 }
 
 /// The notifications of prepared transactions, by global id: in memory, and
