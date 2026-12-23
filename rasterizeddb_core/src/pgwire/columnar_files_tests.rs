@@ -297,3 +297,59 @@ async fn a_file_goes_into_row_groups_on_a_replicating_node() {
     assert_eq!(one(&second, &mut t, "SELECT count(*) FROM got").await, "1200");
     assert_eq!(one(&second, &mut t, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
 }
+
+/// A row table's documents left it as text, and a column-only table that
+/// took the file had to read each one again.
+#[tokio::test(flavor = "multi_thread")]
+async fn documents_travel_as_what_they_are_declared() {
+    let db = memory().await;
+    let mut s = session(&db);
+    let columns = "id INT NOT NULL, b JSONB, t JSON";
+    let kinds = [("heap", ""), ("both", " USING columnar"), ("only", " USING column_only")];
+    let rows = "(1, '{\"b\": 1.50, \"a\": [1, null, \"it''s\"]}', '{\"b\":  1.50, \"b\": 2}'), (2, NULL, 'null'), (3, 'null', NULL), \
+                (4, '[]', '[ ]'), (5, '\"\\u00e9\"', '\"\\u00e9\"'), (6, '{\"a\": \"x\"}', '{\"a\":\"x\"}')";
+    for (kind, using) in kinds {
+        ok(&db, &mut s, &format!("CREATE TABLE {kind} ({columns}){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {kind} VALUES {rows}")).await;
+    }
+    let read = |table: &str| format!("SELECT id, b::text, t::text, b->>'a' FROM {table} ORDER BY id");
+    let want = pg_rows(&db, &mut s, &read("heap")).await;
+    // (PostgreSQL's.)
+    assert_eq!(want[0][1].as_deref(), Some(r#"{"a": [1, null, "it's"], "b": 1.50}"#));
+    assert_eq!(want[0][2].as_deref(), Some(r#"{"b":  1.50, "b": 2}"#));
+    for grouped in [false, true] {
+        if grouped {
+            super::declared_partition_statements::analytics::move_waiting(&db, "only").await.unwrap();
+        }
+        for (from, _) in kinds {
+            let file = answer(&db, &mut s, &format!("COPY {from} TO STDOUT (FORMAT crdb)"), None).await;
+            assert_eq!(file.end.unwrap(), "COPY 6", "{from}");
+            for (to, using) in kinds {
+                let what = format!("{from} to {to}, in groups: {grouped}");
+                ok(&db, &mut s, &format!("CREATE TABLE got ({columns}){using}")).await;
+                assert_eq!(answer(&db, &mut s, "COPY got FROM STDIN (FORMAT crdb)", Some(&file.data)).await.end.unwrap(), "COPY 6", "{what}");
+                assert_eq!(pg_rows(&db, &mut s, &read("got")).await, want, "{what}");
+                ok(&db, &mut s, "DROP TABLE got").await;
+            }
+            // Into columns that keep them otherwise.
+            for using in ["", " USING column_only"] {
+                ok(&db, &mut s, &format!("CREATE TABLE got (id INT NOT NULL, b TEXT, t JSONB){using}")).await;
+                assert_eq!(answer(&db, &mut s, "COPY got FROM STDIN (FORMAT crdb)", Some(&file.data)).await.end.unwrap(), "COPY 6", "{from}{using}");
+                let got = pg_rows(&db, &mut s, "SELECT b, t::text FROM got WHERE id IN (1, 3) ORDER BY id").await;
+                assert_eq!(got[0], [want[0][1].clone(), Some(r#"{"b": 2}"#.to_string())], "{from}{using}");
+                assert_eq!(got[1], [Some("null".to_string()), None], "{from}{using}");
+                ok(&db, &mut s, "DROP TABLE got").await;
+            }
+        }
+    }
+    // A file of 1.2.9 has a row table's documents as text.
+    ok(&db, &mut s, "CREATE TABLE old (id INT NOT NULL, b TEXT, t TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO old SELECT id, b::text, t::text FROM heap").await;
+    let file = answer(&db, &mut s, "COPY old TO STDOUT (FORMAT crdb)", None).await.data;
+    for (_, using) in kinds {
+        ok(&db, &mut s, &format!("CREATE TABLE got ({columns}){using}")).await;
+        assert_eq!(answer(&db, &mut s, "COPY got FROM STDIN (FORMAT crdb)", Some(&file)).await.end.unwrap(), "COPY 6", "{using}");
+        assert_eq!(pg_rows(&db, &mut s, &read("got")).await, want, "{using}");
+        ok(&db, &mut s, "DROP TABLE got").await;
+    }
+}

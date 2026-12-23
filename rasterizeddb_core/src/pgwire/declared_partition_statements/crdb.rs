@@ -438,6 +438,11 @@ async fn plain(database: &Arc<Database>, tx: TxId, name: &str, mode: TableMode) 
     .await
 }
 
+/// Whether a column declared `ty` holds JSON documents.
+fn is_json(ty: &str) -> bool {
+    ty.eq_ignore_ascii_case("JSON") || ty.eq_ignore_ascii_case("JSONB")
+}
+
 fn staging_name() -> String {
     // (Not one of the engine's own `__rdb_` names: it is made, filled and
     // dropped by statements, as the session's.)
@@ -915,30 +920,31 @@ async fn export(
     } else {
         let fields = visible_fields(&schema);
         let staging = staging_name();
-        // A JSON document travels as its text: a column file holds no
-        // documents, and the table that takes the file reads the text back.
-        let typed: Vec<(String, String)> = fields
+        // Each column's name, its type in the file, and the cast it is read
+        // with. A document that is kept in a table of its own is declared as
+        // the id it is found by, and is read as the document. A server that
+        // makes such tables makes one for any JSON column it is asked for:
+        // there a document travels as its text, which every import takes.
+        let typed: Vec<(String, String, &str)> = fields
             .iter()
             .map(|f| {
+                let apart = schema.json_columns.iter().any(|j| !j.is_deleted && j.column.eq_ignore_ascii_case(&f.name));
                 let declared = crate::core::introspect::declared_type(f, &schema);
-                let json = declared.to_ascii_uppercase().starts_with("JSON");
-                (quote_ident(&f.name), if json { "TEXT".to_string() } else { declared })
+                let (ty, cast) = match apart || is_json(&declared) {
+                    true if crate::json_shadow_tables() => ("TEXT".to_string(), "::text"),
+                    true if apart => ("JSONB".to_string(), "::jsonb"),
+                    _ => (declared, ""),
+                };
+                (quote_ident(&f.name), ty, cast)
             })
             .collect();
-        let columns: Vec<String> = typed.iter().map(|(name, ty)| format!("{name} {ty}")).collect();
+        let columns: Vec<String> = typed.iter().map(|(name, ty, _)| format!("{name} {ty}")).collect();
         let create = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&staging), columns.join(", "));
         state.own_tables.push(staging.clone());
         tri!(run_own(database, state, &staging, &create, true).await?);
-        let names: Vec<String> = typed.iter().map(|(name, _)| name.clone()).collect();
+        let names: Vec<&str> = typed.iter().map(|(name, _, _)| name.as_str()).collect();
         let names = names.join(", ");
-        let read: Vec<String> = fields
-            .iter()
-            .zip(&typed)
-            .map(|(f, (name, ty))| {
-                let declared = crate::core::introspect::declared_type(f, &schema);
-                if *ty == declared { name.clone() } else { format!("{name}::text") }
-            })
-            .collect();
+        let read: Vec<String> = typed.iter().map(|(name, _, cast)| format!("{name}{cast}")).collect();
         let fill = format!("INSERT INTO {} ({names}) SELECT {} FROM {}", quote_ident(&staging), read.join(", "), quote_ident(table));
         let filled = if stays_here(&staging) {
             crate::replication::Replication::local_only(run_internal(database, state, &fill)).await?
@@ -1764,10 +1770,13 @@ async fn plan_for(
     }
     let mut targets = Vec::new();
     let mut values = Vec::new();
-    for c in &header.columns {
+    for (c, f) in header.columns.iter().zip(&taken) {
         if !is_set(&c.name) {
             targets.push(quote_ident(&c.name));
-            values.push(quote_ident(&c.name));
+            // A document goes into a column that keeps it otherwise as the
+            // text it is, as one from a file that has it as text does.
+            let as_text = is_json(&c.sql_type) && !crate::core::introspect::declared_type(f, &schema).eq_ignore_ascii_case(&c.sql_type);
+            values.push(format!("{}{}", quote_ident(&c.name), if as_text { "::text" } else { "" }));
         }
     }
     for (column, value) in set {
