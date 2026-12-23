@@ -737,6 +737,32 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             let mut x = bind(expr, env)?;
             let items = list;
             let list = items.iter().map(|item| bind(item, env)).collect::<Result<Vec<_>, _>>()?;
+            // An untyped string takes the type of the list's values: `'yes'
+            // IN (b, true)` is `'yes' = b OR 'yes' = true`.
+            let untyped = |e: &Expr| matches!(e, Expr::Literal(Literal::Str(_)));
+            let typed = list.iter().find(|b| b.ty != Ty::Str && !matches!(b.k, K::Lit(Scalar::Null))).cloned();
+            if untyped(expr)
+                && let Some(typed) = typed
+            {
+                let mut any = Vec::with_capacity(list.len());
+                for (item, b) in items.iter().zip(list) {
+                    // (Another string beside them is of that type too.)
+                    let own = if untyped(item) { cast(x.clone(), typed.ty)? } else { x.clone() };
+                    any.push(compare(Cmp::Eq, own, b)?);
+                }
+                let any = BE::new(K::Or(any), Ty::Bool);
+                return Ok(if *negated { BE::new(K::Not(Box::new(any)), Ty::Bool) } else { any });
+            }
+            // A date beside timestamps is one at its midnight.
+            if x.ty == Ty::Date && list.iter().any(|b| b.ty == Ty::Ts) {
+                let mut any = Vec::with_capacity(list.len());
+                for b in list {
+                    let b = if b.ty == Ty::Str { cast(b, Ty::Ts)? } else { b };
+                    any.push(compare(Cmp::Eq, x.clone(), b)?);
+                }
+                let any = BE::new(K::Or(any), Ty::Bool);
+                return Ok(if *negated { BE::new(K::Not(Box::new(any)), Ty::Bool) } else { any });
+            }
             // Each value compared as `=` compares the two: also dates and
             // times in a zone other than UTC, where a `timestamp` beside a
             // `timestamptz` is another number (`in_one_zone`).
@@ -1280,6 +1306,10 @@ fn means(name: &str, args: &[Expr], env: &mut dyn Env) -> Result<Option<Expr>, S
                     let says = |s: &str| Expr::Literal(Literal::Str(s.into()));
                     let not = Expr::Unary { op: UnOp::Not, expr: a.clone().boxed() };
                     Expr::Case { operand: None, whens: vec![(a.clone(), says("t")), (not, says("f"))], otherwise: None }
+                } else if b.ty == Ty::Raw(Raw::Inet) {
+                    // As it is shown: only its text has a host's netmask.
+                    let args = vec![Expr::Literal(Literal::Str(String::new())), a.clone()];
+                    Expr::Function { name: "CONCAT_WS".into(), args, distinct: false, star: false }
                 } else {
                     Expr::Cast { expr: a.clone().boxed(), ty: TypeName { name: "TEXT".into(), modifiers: Vec::new() } }
                 };
@@ -2070,8 +2100,13 @@ pub fn compare(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
             let exact = t.rem_euclid(DAY_US) == 0;
             let (c, bound) = match c {
                 Cmp::Lt | Cmp::Ge if !exact => (c, day + 1),
-                Cmp::Eq if !exact => return Ok(BE::lit(Scalar::Bool(false), Ty::Bool)),
-                Cmp::Ne if !exact => return Ok(BE::lit(Scalar::Bool(true), Ty::Bool)),
+                // Never equal, and unknown for a NULL date.
+                Cmp::Eq | Cmp::Ne if !exact => {
+                    let day = BE::lit(Scalar::Int(day), Ty::Date);
+                    let on = |c: Cmp| BE::new(K::Cmp(c, Box::new(l.clone()), Box::new(day.clone())), Ty::Bool);
+                    let both = vec![on(Cmp::Eq), on(Cmp::Ne)];
+                    return Ok(BE::new(if c == Cmp::Eq { K::And(both) } else { K::Or(both) }, Ty::Bool));
+                }
                 c => (c, day),
             };
             let r = BE::lit(Scalar::Int(bound), Ty::Date);

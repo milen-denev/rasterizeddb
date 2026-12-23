@@ -1303,7 +1303,70 @@ fn distinct_as_grouping(sql: &str, select_end: usize, from_start: usize, clauses
     .to_string())
 }
 
+/// A select item as its expression and its alias.
 pub(crate) fn split_alias(item: &str) -> (&str, Option<String>) {
+    match split_written_alias(item) {
+        (expr, None) => match name_after_an_expression(expr) {
+            Some((expr, name)) => (expr, Some(name)),
+            None => (expr, None),
+        },
+        split => split,
+    }
+}
+
+/// `'x' || a v`, `n + n v`, `a = b "V x"`: an expression that ends in a name
+/// or a constant, and after a blank a name, which is its alias. `None` where
+/// the last word is the expression's own: after an operator or an operator
+/// word, the end of a type's name, a word that is no alias without `AS`.
+fn name_after_an_expression(item: &str) -> Option<(&str, String)> {
+    let t = item.trim();
+    // One word has no alias after it.
+    let blank = t.bytes().rposition(|b| b.is_ascii_whitespace())?;
+    let at = if t.ends_with('"') { t[..t.len() - 1].rfind('"')? } else { blank + 1 };
+    let (before, name) = (t[..at].trim_end(), &t[at..]);
+    if before.len() == at || before.is_empty() {
+        return None;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let last = before.as_bytes()[before.len() - 1];
+    if !word(last) && !matches!(last, b')' | b']' | b'\'' | b'"') {
+        return None;
+    }
+    // A blank inside a string or a call's arguments separates nothing.
+    if !crate::core::rql::expr::Nesting::of(t).top_level(at - 1) {
+        return None;
+    }
+    // Words an operand follows.
+    const BEFORE_AN_OPERAND: &[&str] = &[
+        "ALL", "AND", "ANY", "AT", "BETWEEN", "BINARY", "CASE", "COLLATE", "DISTINCT", "DIV", "ELSE", "ESCAPE", "FROM", "ILIKE",
+        "IN", "IS", "JSON", "LIKE", "MOD", "NOT", "OR", "OVER", "OVERLAPS", "REGEXP", "RLIKE", "SIMILAR", "SOME", "SYMMETRIC",
+        "THEN", "TO", "WHEN", "XOR", "ZONE",
+    ];
+    let previous = &before[before.bytes().rposition(|b| !word(b)).map_or(0, |p| p + 1)..];
+    if BEFORE_AN_OPERAND.iter().any(|k| previous.eq_ignore_ascii_case(k)) {
+        return None;
+    }
+    // Two names after an operand are no alias.
+    if name_after_an_expression(before).is_some() {
+        return None;
+    }
+    if name.starts_with('"') {
+        return (name.len() > 2).then(|| (before, name[1..name.len() - 1].to_string()));
+    }
+    // Words that end an expression, and those PostgreSQL takes as a label
+    // only after `AS`.
+    const NO_ALIAS: &[&str] = &[
+        "ARRAY", "ASC", "CHAR", "CHARACTER", "DAY", "DESC", "END", "FALSE", "FILTER", "HOUR", "ISNULL", "LOCAL", "MINUTE",
+        "MONTH", "NORMALIZED", "NOTNULL", "NULL", "OVER", "PRECISION", "SECOND", "TRUE", "UNKNOWN", "VARYING", "WITHIN", "YEAR",
+        "ZONE",
+    ];
+    (is_identifier(name) && !is_operator_keyword(name) && !NO_ALIAS.iter().any(|k| name.eq_ignore_ascii_case(k)))
+        .then(|| (before, name.to_string()))
+}
+
+/// [`split_alias`] of an item whose alias follows `AS`, a call, a constant or
+/// one word.
+fn split_written_alias(item: &str) -> (&str, Option<String>) {
     // An explicit `AS` is unambiguous wherever it appears, so it is honoured
     // before any heuristic. Without this, an expression carrying a top-level
     // operator after its parentheses — `COALESCE(MAX(x), 0) + 1 AS next` — fell
@@ -4106,6 +4169,34 @@ mod tests {
         let (expr, alias) = split_alias("(a + 1)::bigint total");
         assert_eq!(expr, "(a + 1)::bigint");
         assert_eq!(alias.as_deref(), Some("total"));
+    }
+
+    #[test]
+    fn a_name_after_an_expression_is_its_alias() {
+        for (item, expr, alias) in [
+            ("'x'||a v", "'x'||a", "v"),
+            ("'x' || a v", "'x' || a", "v"),
+            ("n + n v", "n + n", "v"),
+            ("n + n \"V x\"", "n + n", "V x"),
+            ("n + n::double precision v", "n + n::double precision", "v"),
+            ("upper(a) || a v", "upper(a) || a", "v"),
+            ("a.n = b.n v", "a.n = b.n", "v"),
+            ("'a b' || 'c d' v", "'a b' || 'c d'", "v"),
+        ] {
+            assert_eq!(split_alias(item), (expr, Some(alias.to_string())), "{item}");
+        }
+        for item in [
+            "n + n",
+            "n + n::double precision",
+            "'x' || a::character varying",
+            "a || b COLLATE \"C\"",
+            "ts AT TIME ZONE z",
+            "count(*) OVER w",
+            "n + n IS NULL",
+            "'x' || 'a b'",
+        ] {
+            assert_eq!(split_alias(item), (item, None), "{item}");
+        }
     }
 
     #[test]

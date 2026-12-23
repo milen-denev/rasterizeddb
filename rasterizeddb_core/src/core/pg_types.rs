@@ -743,6 +743,12 @@ pub fn parse_date(text: &str) -> Option<i32> {
     parse_iso_date(text).or_else(|| parse_written_date(text)).or_else(|| crate::core::date_input::read_date(text))
 }
 
+/// The day a quoted constant under `::date` is, as text: `'2024-01-02
+/// 10:15'::date` is the 2nd at midnight wherever a timestamp meets it.
+pub(crate) fn day_text(text: &str) -> Option<String> {
+    format_date(&parse_date(text)?.to_be_bytes())
+}
+
 /// A date in the other spellings PostgreSQL's `date_in` reads, under the
 /// `MDY` order every session here has: `Jan 2 2024`, `2 January 2024`,
 /// `January 2, 2024`, `2024-Jan-02`, `20240102`, `240102`, `1/2/2024`,
@@ -1776,6 +1782,35 @@ pub fn range_contains_key(db_type: &DbType, bytes: &[u8], key: i128) -> Option<b
         let bound = range_element_key(&element, upper)?;
         if key > bound || (key == bound && !range.upper_inclusive) {
             return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Whether a `numrange` contains the number in `cell`, a NUMERIC cell that
+/// says its own scale: compared by value, at every place both have.
+pub fn numrange_contains_cell(bytes: &[u8], cell: &[u8]) -> Option<bool> {
+    use std::cmp::Ordering;
+    let range = decode_range(&DbType::NUMRANGE, bytes)?;
+    if range.empty {
+        return Some(false);
+    }
+    let against = |bound: &[u8]| -> Option<Ordering> {
+        let bound = crate::core::value_codec::own_scale_cell_any(&decode_pg_numeric(bound)?)?;
+        crate::core::value_codec::numeric_cell_cmp(cell, &bound)
+    };
+    if let Some(lower) = &range.lower {
+        match against(lower)? {
+            Ordering::Less => return Some(false),
+            Ordering::Equal if !range.lower_inclusive => return Some(false),
+            _ => {}
+        }
+    }
+    if let Some(upper) = &range.upper {
+        match against(upper)? {
+            Ordering::Greater => return Some(false),
+            Ordering::Equal if !range.upper_inclusive => return Some(false),
+            _ => {}
         }
     }
     Some(true)

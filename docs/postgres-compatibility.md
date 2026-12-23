@@ -442,7 +442,8 @@ otherwise, as a cast of a non-label does); `pg_type` and `pg_enum` list the
 type and its labels. Enum values order by the labels' declared order, as
 PostgreSQL orders them, wherever a statement orders them: `ORDER BY` at any
 depth, in a window and in an aggregate; `<`, `<=`, `>`, `>=` and `[NOT]
-BETWEEN` against a label, a parameter or another value of the type; `min`,
+BETWEEN` against a label, a parameter or another value of the type, `ANY` and
+`ALL` of a list of labels, and rows (`(m, a) < (n, b)`); `min`,
 `max`, `greatest`, `least`, `percentile_disc` and `mode`. A value keeps its
 type through a derived table, a `WITH` query, a view, `coalesce`, `CASE` and
 the like. `enum_first`, `enum_last` and `enum_range` (one
@@ -453,9 +454,9 @@ constraint the type's `ALTER`s replace.
 Where it differs from PostgreSQL:
 
 - The labels' text is compared, not their order, beside a text expression
-  (`m > note`, `m > $1::text`), inside an array (`m < ANY(array)`) or a row
-  (`(m, a) < (n, b)`), and by an aggregate with both `DISTINCT` and
-  `ORDER BY`. A column that `CREATE TABLE … AS` makes from an enum is `text`.
+  (`m > note`, `m > $1::text`), between two arrays of labels, against the
+  elements of an array column (`'ok' < ANY(labels)`), and by an aggregate
+  with both `DISTINCT` and `ORDER BY`. A column that `CREATE TABLE … AS` makes from an enum is `text`.
 - `DROP TYPE` of an enum that a view's query names is refused (2BP01), and
   with `CASCADE` too (0A000): drop the view first. A view made by 1.2.9 or
   earlier says `text` where its query named the type, until it is dropped and

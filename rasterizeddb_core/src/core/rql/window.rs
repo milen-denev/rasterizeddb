@@ -2113,22 +2113,10 @@ fn split_alias(item: &str) -> (&str, Option<String>) {
     }
 }
 
+/// The parenthesis closing the one at `open`; one inside quotes counts for
+/// nothing.
 fn matching_paren(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0i32;
-    for (i, b) in bytes.iter().enumerate().skip(open) {
-        match b {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    crate::core::rql::expr::matching_paren(text, open)
 }
 
 /// Finds a keyword phrase, tolerating any whitespace between its words.

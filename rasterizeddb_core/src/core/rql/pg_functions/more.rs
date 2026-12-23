@@ -168,6 +168,9 @@ pub static MORE: &[More] = &[
     f("DATE_DIFF", (3, 3), i64_, date_diff),
     // Arrays.
     nullable("ARRAY_POSITIONS", (2, 2), array_, array_positions),
+    // The places in an enum's labels of an array's elements
+    // (`rql::enum_order`): the type's name, its labels, the array.
+    f("__RDB_LABELS_AT", (3, 3), array_, labels_at),
     f("ARRAY_REVERSE", (1, 1), array_, array_reverse),
     f("ARRAY_SORT", (1, 3), array_, array_sort),
     f("ARRAY_TO_JSON", (1, 2), json_, |a| Ok(data(array_json(&a[0])?.into_bytes(), DbType::JSONTEXT))),
@@ -1350,6 +1353,31 @@ fn array_of(v: &Value) -> Result<Parts<'_>, String> {
         Value::Data { bytes, db_type: DbType::ARRAY } => codec::decode_array_dims(bytes).ok_or("could not read the array".to_string()),
         _ => Err("the first argument must be an array".to_string()),
     }
+}
+
+fn labels_at(a: &[Value]) -> Result<Value, String> {
+    let (_, _, labels) = array_of(&a[1])?;
+    let (_, dims, elements) = array_of(&a[2])?;
+    let mut found: Vec<Option<String>> = Vec::with_capacity(elements.len());
+    for element in &elements {
+        found.push(match element {
+            None => None,
+            Some(value) => match labels.iter().position(|l| *l == Some(*value)) {
+                Some(at) => Some((at + 1).to_string()),
+                None => {
+                    return Err(format!(
+                        "invalid input value for enum {}: \"{}\"",
+                        text_of(&a[0]),
+                        String::from_utf8_lossy(value)
+                    ));
+                }
+            },
+        });
+    }
+    Ok(data(
+        codec::build_array_dims(23, if found.is_empty() { &[] } else { &dims }, found.iter().map(|f| f.as_ref().map(|f| f.as_bytes()))),
+        DbType::ARRAY,
+    ))
 }
 
 fn array_positions(a: &[Value]) -> Result<Value, String> {

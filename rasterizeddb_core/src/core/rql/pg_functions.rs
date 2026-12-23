@@ -1331,11 +1331,14 @@ fn structural(args: &[Value]) -> Result<Value, String> {
     // right is at the left's (`'[1,6)' @> r`, `'{1,2}' && tags`).
     if *left_type == DbType::STRING
         && !op.takes_text_operand()
-        && (is_range(right_type) || *right_type == DbType::ARRAY)
+        && (is_range(right_type) || matches!(right_type, DbType::ARRAY | DbType::INET | DbType::CIDR))
         && op.applies_to(right_type)
     {
         let text = String::from_utf8_lossy(left);
         let Some(bytes) = crate::core::value_codec::encode_literal(right_type, &text) else {
+            if matches!(right_type, DbType::INET | DbType::CIDR) {
+                return Err(format!("invalid input syntax for type inet: \"{text}\""));
+            }
             let kind = if *right_type == DbType::ARRAY { "array" } else { "range" };
             return Err(format!("malformed {kind} literal: \"{text}\""));
         };
@@ -3340,9 +3343,30 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     _ => Err(format!("{name}: could not make an array of the element")),
                 }
             };
+            // A timestamp under the array's own kind of it: a value does not
+            // say in a session under UTC which of the two it is.
+            let held = |array: &Option<Vec<u8>>, one: Vec<u8>| -> Result<Vec<u8>, String> {
+                use crate::core::value_codec::{array_element_type, hold_array_elements};
+                match (array.as_deref().and_then(array_element_type), array_element_type(&one)) {
+                    (Some(kind @ (DbType::TIMESTAMP | DbType::DATETIME)), Some(DbType::DATETIME))
+                        if crate::core::session_zone::current().is_utc() =>
+                    {
+                        Ok(hold_array_elements(&one, &kind)?.unwrap_or(one))
+                    }
+                    _ => Ok(one),
+                }
+            };
             let (a, b) = match func {
-                ArrayAppend => (array(&args[0])?, Some(element(&args[1])?)),
-                ArrayPrepend => (Some(element(&args[0])?), array(&args[1])?),
+                ArrayAppend => {
+                    let array = array(&args[0])?;
+                    let one = held(&array, element(&args[1])?)?;
+                    (array, Some(one))
+                }
+                ArrayPrepend => {
+                    let array = array(&args[1])?;
+                    let one = held(&array, element(&args[0])?)?;
+                    (Some(one), array)
+                }
                 _ => (array(&args[0])?, array(&args[1])?),
             };
             match func {

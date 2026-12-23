@@ -11533,9 +11533,14 @@ async fn update_from_join(
                 let source_refs = qualified_refs(&stripped, &from_aliases);
                 let source_at = projection.len();
                 projection.extend(source_refs.iter().cloned());
+                let source_types = source_refs
+                    .iter()
+                    .map(|r| joined_returning_types(r, source_clause, database).and_then(|t| t.into_iter().next()).map(|(_, t)| t))
+                    .collect();
                 sources.push(AssignedValue::Computed {
                     text: stripped.clone(),
                     source_refs,
+                    source_types,
                     source_at,
                 });
             }
@@ -11760,12 +11765,13 @@ async fn update_from_join(
                 // directly and gets this right; the parse above is kept only to
                 // decide that the value *is* an expression and to learn which
                 // columns it reads.
-                AssignedValue::Computed { text, source_refs, source_at } => {
+                AssignedValue::Computed { text, source_refs, source_types, source_at } => {
                     let mut bindings: Vec<(String, String)> = Vec::with_capacity(source_refs.len());
-                    for (offset, reference) in source_refs.iter().enumerate() {
+                    for (offset, (reference, sql_type)) in source_refs.iter().zip(source_types).enumerate() {
                         let at = source_at + offset;
                         let literal = assigned_literal(&row.columns[at], scales.as_deref(), at)
                             .ok_or_else(|| "a joined value cannot be written".to_string())?;
+                        let literal = as_the_columns_type(literal, sql_type.as_deref(), &row.columns[at].column_type);
                         bindings.push((reference.clone(), literal));
                     }
                     substitute_outer_refs(text, &bindings)
@@ -13350,6 +13356,30 @@ fn assigned_literal(cell: &crate::core::row::row::Column, scales: Option<&[u32]>
     Some(if typed { format!("CAST({literal} AS NUMERIC(38, {scale}))") } else { literal })
 }
 
+/// `literal`, a value an assigned expression reads, under the type of its
+/// column when it is written in quotes: `s.d + 1` over a date was a text plus
+/// a number. `sql_type` as the source's schema names it, else what the join
+/// `carried` it as; which kind an unnamed timestamp is that does not tell.
+fn as_the_columns_type(literal: String, sql_type: Option<&str>, carried: &crate::core::db_type::DbType) -> String {
+    use crate::core::db_type::DbType;
+    if !(literal.starts_with('\'') && literal.ends_with('\'')) {
+        return literal;
+    }
+    let own = match (sql_type, carried) {
+        (Some(_), _) => None,
+        (None, DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL | DbType::UUID | DbType::INET) => {
+            crate::core::rql::cte::sql_type_name(carried)
+        }
+        _ => None,
+    };
+    match sql_type.or(own) {
+        Some(t) if !["TEXT", "VARCHAR", "CHAR", "BPCHAR"].iter().any(|s| t.get(..s.len()).is_some_and(|h| h.eq_ignore_ascii_case(s)) && !t.ends_with(']')) => {
+            format!("{literal}::{t}")
+        }
+        _ => literal,
+    }
+}
+
 /// Whether a per-row write's error ends `run_per_row_write` rather than
 /// letting it retry by key alone without the join's recheck. The fallback is
 /// for a recheck the single-relation `UPDATE`/`DELETE` cannot evaluate; every
@@ -13535,6 +13565,8 @@ enum AssignedValue {
     Computed {
         text: String,
         source_refs: Vec<String>,
+        /// The SQL type of each, when a table's or a function's column.
+        source_types: Vec<Option<String>>,
         source_at: usize,
     },
 }
@@ -18404,6 +18436,8 @@ fn recompute_generated_in_update(
                     let typed = crate::core::rql::generated::as_stored(&value, f);
                     (name, typed)
                 }
+                // A date, a document, an address too says its type.
+                Some(f) if quoted && let Some(typed) = crate::core::rql::generated::typed_constant(value.trim(), f) => (name, typed),
                 // A number goes in as its column stores it, as PostgreSQL
                 // computes a generated column from the stored row: `SET n2 =
                 // 8.345` on a NUMERIC(5,2) is 8.35 to `n2 * 1` and to

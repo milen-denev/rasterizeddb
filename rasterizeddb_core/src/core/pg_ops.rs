@@ -325,6 +325,14 @@ fn structural(
                 if op != PgOp::Contains {
                     return None;
                 }
+                // A number that says its own scale may have more places than a
+                // key keeps.
+                if element == DbType::DECIMAL
+                    && *right_type == DbType::DECIMAL
+                    && crate::core::value_codec::is_numeric_cell_with_scale(right)
+                {
+                    return pg_types::numrange_contains_cell(left, right);
+                }
                 // A `tsrange`'s element is a `timestamp`, whose text drops an
                 // offset.
                 let as_text = if *t == DbType::TSRANGE { DbType::TIMESTAMP } else { element.clone() };

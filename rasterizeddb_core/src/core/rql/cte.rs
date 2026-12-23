@@ -4085,6 +4085,8 @@ async fn build_table_as(
     if !query.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
         return Err("CREATE TABLE … AS over anything but a SELECT or TABLE is not supported; write it as a SELECT".to_string());
     }
+    let named = crate::core::rql::ctas::subquery_items_named(query);
+    let query = named.as_deref().unwrap_or(query);
     // The query's own error, as it would be on its own: not the subquery
     // runner's prefix.
     let (rows, scales) = crate::core::rql::statement_snapshot::of_source(crate::core::rql::executor::run_query_rows_scaled(query, database, tx))

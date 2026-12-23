@@ -776,6 +776,7 @@ pub fn parse(
             aggregate: &mut *aggregate,
             aggregates: &mut aggregates,
             agg_texts: &mut agg_texts,
+            stamp: false,
         };
         let read = p.or().and_then(|cond| {
             if p.pos != part.len() {
@@ -912,6 +913,8 @@ struct Parser<'a, 'f> {
     aggregate: &'f mut dyn FnMut(&str) -> Result<SelectItem, String>,
     aggregates: &'f mut Vec<SelectItem>,
     agg_texts: &'f mut Vec<String>,
+    /// A timestamp constant that is not a UTC midnight was read.
+    stamp: bool,
 }
 
 impl Parser<'_, '_> {
@@ -1307,6 +1310,16 @@ impl Parser<'_, '_> {
                     };
                     Raw::Lit { text: rounded(&text, Some(precision), places)?, quoted }
                 }
+                // Its day, whatever time of day it names.
+                Raw::Lit { text, quoted: true } if name == "date" => {
+                    Raw::Lit { text: crate::core::pg_types::day_text(&text).unwrap_or(text), quoted: true }
+                }
+                Raw::Lit { text, quoted: true } if name.starts_with("timestamp") => {
+                    let day = crate::core::value_codec::parse_timestamp_us(&text)
+                        .is_some_and(|us| us.rem_euclid(86_400_000_000) == 0);
+                    self.stamp |= !day || !crate::core::session_zone::current().is_utc();
+                    Raw::Lit { text, quoted: true }
+                }
                 raw => raw,
             };
             // In another zone than UTC the constant keeps which timestamp it is.
@@ -1358,6 +1371,13 @@ impl Parser<'_, '_> {
     }
 
     fn compare(&mut self, left: Raw, op: HavingOp, right: Raw) -> Result<HavingCond, String> {
+        if self.stamp
+            && let (Raw::Agg(at), Raw::Lit { .. }) | (Raw::Lit { .. }, Raw::Agg(at)) = (&left, &right)
+            && self.result_of(*at).0 == DbType::DATE
+        {
+            // Read as a date the constant would lose its time of day.
+            return Err("the expression evaluator compares a date with a timestamp".to_string());
+        }
         Ok(match (left, right) {
             (Raw::Null, _) | (_, Raw::Null) => HavingCond::Const(None),
             (Raw::Agg(a), Raw::Agg(b)) => {
