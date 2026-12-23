@@ -68,6 +68,30 @@ volumes:
   rasterizeddb:
 ```
 
+Replacing this container, for a new version or a changed flag, ends every connection, and new ones are refused until the new server is up. A container cannot pass its sockets to another, so the hand-over of [zero-downtime.md](zero-downtime.md#one-server) does not apply here. Put a gateway in front instead.
+
+### With a gateway in front
+
+[`docker/gateway/`](../docker/gateway/compose.yaml) is a compose file with one server and one [gateway](gateway.md). Clients connect to the gateway on the same two ports. When the server's container is replaced, they stay connected and their statements wait for the new server.
+
+```sh
+cd docker/gateway
+mkdir -p bin/amd64                      # arm64 on ARM
+cp <rasterizeddb-gateway archive>/rasterizeddb-gateway bin/amd64/
+export RASTERIZEDDB_PG_PASSWORD=change-me
+docker compose up -d --build
+
+# later, a new version of the server:
+RASTERIZEDDB_VERSION=1.2.10 docker compose up -d --no-deps server
+```
+
+- **What waits.** A statement outside a transaction, and a new login, for up to `shard_down_wait_secs` (30 in `gateway.conf`). The time counts from the server's stop. Raise it when your server takes longer to stop and start.
+- **What does not.** A transaction that is open when the server stops is rolled back, and its next statement fails. Run it again.
+- **Measured** with the 1.2.8 server image and the 1.2.9 gateway on one machine: a session that wrote a row every 50 ms saw no error while the server's container was replaced, all 600 rows were there, and the longest wait was 0.9 s on a small database.
+- **The gateway's own update** replaces its container, which ends the connections to it and refuses new ones for a moment. Do that when it suits, or run the gateway [on the host](zero-downtime.md#handing-a-gateway-over-to-a-new-binary), where it hands over.
+- **Start with it.** A data directory that was opened as a shard is marked as one (`shard_v1`), so keep the `--role shard` flags. To move an existing database here, use `pg_dump` and `psql`.
+- **Certificates.** `init` makes a private CA for the link between the two, once. Clients see a certificate of that CA; for clients that verify, name your own files in `gateway.conf` (`tls_cert`, `tls_key`).
+
 ## RustFS: backups and S3 tables in one container
 
 The `rustfs` image is built on the official [RustFS](https://github.com/rustfs/rustfs) image (S3-compatible object storage, Apache-2.0) and runs the server beside it:
