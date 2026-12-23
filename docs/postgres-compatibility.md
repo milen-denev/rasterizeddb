@@ -1916,9 +1916,10 @@ source) all run now and are no longer gaps. What is still missing:
   needs no key. Rows without a key are named by all their values and cannot be
   locked: when another session writes one while the `MERGE` runs, the `MERGE`
   fails with `40001`, to be run again, where PostgreSQL would wait and go on.
-  Refused: a view as the target, `SET (a, b) = (SELECT …)`, and a `WITH` item
-  named as the target that a condition or a value reads. `MERGE` after `WITH
-  RECURSIVE` runs, where PostgreSQL refuses it.
+  Refused: a view as the target, `SET (a, b) = (SELECT …)`, a `WITH` item
+  named as the target that a condition or a value reads, `SELECT INTO` after a
+  `WITH` that has a `MERGE`, and an `UPDATE` or `DELETE` of a table without a
+  key that has a case-insensitive column.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
@@ -2042,7 +2043,7 @@ Refused by name rather than run in part:
   nobody is signalled, where it is not known which rows they are evaluated
   for: in a `CASE`, a `COALESCE`, a `FILTER` or beside an `OR`, in a `WHERE`
   beside a `LIMIT`, in an `ORDER BY` or a join's condition, and in a subquery
-  that is not read whole. In a `WHERE` they reach only rows the other
+  that is not read whole or stands beside a `WITH` that writes. In a `WHERE` they reach only rows the other
   conditions take, whatever the order they are written in.
 - **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
   prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,

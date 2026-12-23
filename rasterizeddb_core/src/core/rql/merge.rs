@@ -140,6 +140,13 @@ pub fn split_with_merge(sql: &str) -> Option<WithMerge> {
     }
     let (defs, rest) = crate::core::rql::cte::split_with(sql).ok()??;
     let rest = after_leading_comments(rest.trim()).trim_end().trim_end_matches(';').trim_end().to_string();
+    // Only a query or a write follows a WITH.
+    let follows = rest.starts_with('(')
+        || is_merge(&rest)
+        || ["SELECT", "INSERT", "UPDATE", "DELETE", "VALUES", "TABLE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(&rest, w));
+    if !follows {
+        return None;
+    }
     let merges = is_merge(&rest) || defs.iter().any(|d| is_merge(after_leading_comments(d.body.trim())));
     merges.then_some(WithMerge { defs, rest })
 }
@@ -364,6 +371,8 @@ mod tests {
         assert_eq!(targets(&format!("WITH s AS (SELECT 1 AS id) {merge}")), ["t"]);
         assert_eq!(targets(&format!("WITH m AS ({merge} RETURNING t.id) SELECT * FROM m")), ["t"]);
         assert!(split_with_merge("WITH merge AS (SELECT 1) SELECT * FROM merge").is_none());
+        assert!(split_with_merge(&format!("WITH m AS ({merge}) DROP TABLE t")).is_none());
+        assert!(split_with_merge(&format!("WITH m AS ({merge}) CREATE TABLE u AS SELECT 1")).is_none());
         assert!(parse_merge("MERGE BRANCH dev").is_none());
         assert!(parse_merge("merge branch dev INTO main").is_none());
         // A word of several-byte characters after MERGE is no INTO, and no panic.

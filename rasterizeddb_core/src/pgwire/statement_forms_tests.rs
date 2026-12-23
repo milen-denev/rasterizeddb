@@ -202,6 +202,9 @@ async fn a_row_value_is_counted_by_its_fields() {
     // A comma or a quote in a field's text does not make it two fields.
     let sql = "SELECT count(DISTINCT (a, b)) FROM (VALUES ('x,y', 'z'), ('x', 'y,z'), ('null', NULL), (NULL, 'null')) v(a, b)";
     assert_eq!(said(&db, &mut s, sql).await, "4");
+    // A query in parentheses is one value, whatever its commas.
+    let sql = "SELECT count(DISTINCT (SELECT max(x.id) FROM heap x, parted y)), count((SELECT max(x.id) FROM heap x, parted y)) FROM heap";
+    assert_eq!(said(&db, &mut s, sql).await, "1|6");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -371,9 +374,51 @@ async fn a_merge_after_a_with_and_into_a_table_without_a_key() {
     for (sql, answer) in [
         ("WITH t2 AS (SELECT 1 AS id) MERGE INTO t2 USING s ON t2.id = s.id WHEN MATCHED THEN DELETE", "42P01 relation \"t2\" does not exist"),
         ("MERGE INTO m0 USING m0 ON m0.id = m0.id WHEN MATCHED THEN DELETE", "42712 name \"m0\" specified more than once"),
+        (
+            "WITH RECURSIVE q AS (SELECT 1 AS id) MERGE INTO m0 USING q ON m0.id = q.id WHEN MATCHED THEN DELETE",
+            "42601 WITH RECURSIVE is not supported for MERGE statement",
+        ),
     ] {
         assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
     }
+}
+
+/// Rows a trigger's function keeps as they are, and what is refused before
+/// anything is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_without_a_key_beside_triggers_and_collations() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE a (id int, v int)",
+        "CREATE TABLE b (id int)",
+        "INSERT INTO a VALUES (1, 10), (2, 20), (2, 20)",
+        "INSERT INTO b VALUES (1), (2)",
+        "CREATE FUNCTION keeps() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF OLD.v = 20 THEN RETURN NULL; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER keeps BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION keeps()",
+        "CREATE TABLE ci (id int, n text COLLATE rdb_ci)",
+        "INSERT INTO ci VALUES (1, 'x'), (1, 'X')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let sql = "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN UPDATE SET v = a.v + 1 RETURNING a.id, a.v";
+    assert_eq!(said(&db, &mut s, sql).await, "1|11");
+    assert_eq!(said(&db, &mut s, "SELECT id, v FROM a ORDER BY id").await, "1|11;2|20;2|20");
+
+    let merge = "MERGE INTO a USING b ON a.id = b.id WHEN MATCHED THEN DELETE";
+    for sql in [
+        "MERGE INTO ci USING b ON ci.id = b.id WHEN MATCHED THEN DELETE".to_string(),
+        format!("WITH m AS ({merge} RETURNING a.id) SELECT id INTO made FROM m"),
+    ] {
+        let said = said(&db, &mut s, &sql).await;
+        assert!(said.starts_with("0A000 "), "{sql}: {said}");
+    }
+    // Neither is run.
+    ok(&db, &mut s, "CREATE TABLE stays (id int)").await;
+    let _ = said(&db, &mut s, &format!("WITH m AS ({merge}) DROP TABLE stays")).await;
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM stays").await, "0");
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM a").await, "3");
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM ci").await, "2");
 }
 
 /// A table that takes no UPDATE yet still takes the other actions.

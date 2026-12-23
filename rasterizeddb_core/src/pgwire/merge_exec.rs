@@ -498,9 +498,18 @@ where
 {
     let WithMerge { defs, rest } = statement;
     match parse_merge(&rest) {
+        Some(Ok(_)) if defs.iter().any(|d| d.recursive) => {
+            return fail_statement(state, stream, "42601", "WITH RECURSIVE is not supported for MERGE statement").await;
+        }
         Some(Ok(merge)) => return Box::pin(run_merge(database, state, stream, merge, defs, result_formats, omit_description)).await,
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
         None => {}
+    }
+    // It would make a table, which is not what is run here.
+    if !crate::core::sql_scan::starts_with_keyword(&rest, "INSERT")
+        && crate::core::rql::lock_set::tokens_spanned(&rest).0.iter().any(|t| crate::core::rql::lock_set::is_kw(t, "INTO"))
+    {
+        return fail_statement(state, stream, "0A000", "SELECT INTO is not supported after a WITH that has a MERGE").await;
     }
     let own_block = state.transaction.is_none();
     if own_block {
@@ -923,8 +932,14 @@ impl Run<'_> {
         };
         // Not locked when they were read: written by another session since,
         // or joined by a row of the same values.
-        if !keyed && !matches!(chosen.clause.action, Action::Insert { .. }) && stored.len() != chosen.copies {
-            return Ok(Err(changed_since()));
+        if !keyed && let (false, Some(row)) = (matches!(chosen.clause.action, Action::Insert { .. }), &chosen.target) && stored.len() != chosen.copies {
+            let left = match Box::pin(self.left_by_a_trigger(state, row)).await? {
+                Ok(left) => left,
+                Err(e) => return Ok(Err(e)),
+            };
+            if stored.len() + left != chosen.copies {
+                return Ok(Err(changed_since()));
+            }
         }
         for row in stored {
             // A default or a trigger may have given it the values of another,
@@ -940,6 +955,20 @@ impl Run<'_> {
             }
         }
         Ok(Ok(()))
+    }
+
+    /// How many rows still hold `row`'s values after they were to be written:
+    /// a trigger's function that gives NULL leaves a row as it is, and it is
+    /// not counted, as in PostgreSQL. None where the table has no trigger.
+    async fn left_by_a_trigger(&self, state: &mut SessionState, row: &Values) -> io::Result<Result<usize, Failure>> {
+        if !crate::core::rql::triggers::may_have_triggers(self.database, &self.merge.target).await {
+            return Ok(Ok(0));
+        }
+        let text = format!("SELECT count(*) FROM {} WHERE {}", self.target, self.named(row));
+        Ok(match query(self.database, state, &text).await? {
+            Ok(rows) => Ok(rows.rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse().ok()).unwrap_or(0)),
+            Err(e) => Err(failure(e)),
+        })
     }
 
     /// A `DELETE` from a table that takes none with a `RETURNING`: the rows
@@ -1136,6 +1165,13 @@ async fn merge_rows(
     };
     let columns_list = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
     let keyed = crate::core::rql::triggers::key_columns(schema).is_some();
+    // Its values do not name a row where `=` takes other spellings for equal.
+    if !keyed
+        && merge.clauses.iter().any(|c| matches!(c.action, Action::Update(_) | Action::Delete))
+        && fields.iter().any(|f| !crate::core::rql::collation::of(&f.name, &schema.fields).is_binary())
+    {
+        return Ok(Err(needs_a_key(merge)));
+    }
 
     // Phase 1: the source, and what each source row matches.
     let source = match query(database, state, &with_before(&with.source, &format!("SELECT * FROM {}", merge.source))).await? {
@@ -1197,6 +1233,20 @@ async fn merge_rows(
     let mut pairs: Vec<(usize, Values, String, usize)> = Vec::new();
     let mut unmatched: Vec<usize> = Vec::new();
     let mut matched: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Read before the matching: a row another session adds in between is then
+    // in neither, where read after it would be one that no source row matches.
+    let mut every: Vec<(Values, String, usize)> = Vec::new();
+    if merge.clauses.iter().any(|c| c.kind == WhenKind::NotMatchedBySource) {
+        let all = match query(database, state, &format!("SELECT {columns_list} FROM {target}")).await? {
+            Ok(rows) => rows,
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        every = entries(&run, all.rows);
+        bytes += every.iter().map(|(values, _, _)| size(values)).sum::<u64>();
+        if let Err(e) = room.reach(bytes) {
+            return Ok(Err(failure(e)));
+        }
+    }
     for at in 0..source.rows.len() {
         let scope = Scope { target_null: false, ..run.scope(Some(at), None, "") };
         let on = match substitute(&merge.on, &scope) {
@@ -1221,22 +1271,8 @@ async fn merge_rows(
             pairs.push((at, values, name, copies));
         }
     }
-    let mut by_source: Vec<(Values, String, usize)> = Vec::new();
-    if merge.clauses.iter().any(|c| c.kind == WhenKind::NotMatchedBySource) {
-        let all = match query(database, state, &format!("SELECT {columns_list} FROM {target}")).await? {
-            Ok(rows) => rows,
-            Err(e) => return Ok(Err(failure(e))),
-        };
-        for entry in entries(&run, all.rows) {
-            if !matched.contains(&entry.1) {
-                bytes += size(&entry.0);
-                if let Err(e) = room.reach(bytes) {
-                    return Ok(Err(failure(e)));
-                }
-                by_source.push(entry);
-            }
-        }
-    }
+    let mut by_source = every;
+    by_source.retain(|(_, name, _)| !matched.contains(name));
 
     // Phase 2: each row's first clause that holds, all of them before a row
     // is written, so that a condition reads the tables as they were.
