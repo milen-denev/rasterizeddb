@@ -62,7 +62,8 @@ impl<A: Array> SmallVecExtensions<A> for SmallVec<A> {
         // Calculate new length and reserve space if needed
         let new_len = len - actual_delete_count + insert_count;
         if new_len > self.capacity() {
-            self.reserve(new_len - self.capacity());
+            // `reserve` counts from the length, not from the capacity.
+            self.reserve(new_len - len);
         }
 
         unsafe {
@@ -175,6 +176,15 @@ mod tests {
         // Replace [2,3] with [8,9,10]
         sv.splice(1, 2, [8, 9, 10]);
         assert_eq!(sv.as_slice(), &[1, 8, 9, 10, 4, 5]);
+    }
+
+    /// Room is left before the insert, but not enough for it.
+    #[test]
+    fn splice_past_the_capacity_with_room_left_grows() {
+        let mut sv: SmallVec<[i32; 8]> = SmallVec::from_slice(&[1, 2, 3, 4, 5]);
+        sv.splice(1, 0, [9, 9, 9, 9]);
+        assert!(sv.capacity() >= 9);
+        assert_eq!(sv.as_slice(), &[1, 9, 9, 9, 9, 2, 3, 4, 5]);
     }
 
     #[test]
