@@ -4943,6 +4943,7 @@ pub fn lift_evaluated_operands(
         && !null_tests_arithmetic(clause)
         && !mentions_nonfinite_float(clause)
         && !mentions_long_decimal(clause)
+        && !mentions_cast_path(clause)
     {
         return Ok(clause.to_string());
     }
@@ -5675,6 +5676,56 @@ fn lists_arithmetic(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         && expand_expression_in_lists(body, schema) == body
 }
 
+/// Whether `text` may cast what a path reached: only the gate;
+/// [`compares_a_cast_path`] decides each term.
+fn mentions_cast_path(text: &str) -> bool {
+    text.contains("::") && (text.contains("->") || text.contains("#>"))
+}
+
+/// Whether `body` compares a value read from a document and cast with
+/// something the row holds (`(doc->>'n')::numeric = n`, over a column of any
+/// numeric type), or casts what the scan's own cast does not: to a type with
+/// a modifier, twice, or a document to its text. The scan converted the
+/// path's value to the cast's type and read the column's cells as that type
+/// too, "operand size does not match" at best and other rows at worst. A
+/// plain cast beside a constant stays the scan's, and an index's.
+fn compares_a_cast_path(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{columns_of, parse, Expr};
+    if !mentions_cast_path(body) {
+        return false;
+    }
+    let Some((at, end, keyword)) = comparison_operator(body) else {
+        return false;
+    };
+    let read = |side: &str| {
+        let side = side.trim();
+        if side.is_empty() { None } else { parse(side, schema).ok() }
+    };
+    let own_cast = |e: &Expr| match e {
+        Expr::Cast(inner, to) => match &**inner {
+            Expr::JsonPath { as_text, .. } => !as_text && *to == DbType::STRING,
+            Expr::Cast(inner, _) => matches!(**inner, Expr::JsonPath { .. }),
+            _ => false,
+        },
+        Expr::NumericCast { value, .. } | Expr::TypmodCast { value, .. } => {
+            matches!(&**value, Expr::Cast(inner, _) if matches!(**inner, Expr::JsonPath { .. }))
+        }
+        _ => false,
+    };
+    let Some(left) = read(&body[..at]) else { return false };
+    if keyword {
+        return own_cast(&left);
+    }
+    let Some(right) = read(&body[end..]) else { return false };
+    if own_cast(&left) || own_cast(&right) {
+        return true;
+    }
+    let reads_the_row = |e: &Expr| !columns_of(e).is_empty();
+    let cast_path = |side: &str, e: &Expr| mentions_cast_path(side) && !matches!(e, Expr::JsonPath { .. });
+    reads_the_row(&left) && reads_the_row(&right) && (cast_path(&body[..at], &left) || cast_path(&body[end..], &right))
+}
+
 /// Whether `body` is an `IN` list or a `BETWEEN` with a function in it whose
 /// every call is another value (`nextval('s') IN (2, 4)`, `random() BETWEEN
 /// a AND b`): the evaluator computes it as often as PostgreSQL does. Spelled
@@ -6150,6 +6201,7 @@ fn lift_term(
         && !null_tests_arithmetic(term)
         && !mentions_nonfinite_float(term)
         && !mentions_long_decimal(term)
+        && !mentions_cast_path(term)
     {
         return Ok(term.to_string());
     }
@@ -6197,6 +6249,7 @@ fn lift_term(
         || inexact_beside_integers(body, schema)
         || (plain && lists_arithmetic(body, schema) && reads_as_condition(body, schema))
         || (lists_what_answers_anew(body) && reads_as_condition(body, schema))
+        || (compares_a_cast_path(body, schema) && reads_as_condition(body, schema))
         || (plain && subtracts_quoted(body) && comparison_operator(body).is_some() && reads_as_condition(body, schema))
         || ((!plain || tests_arithmetic_for_null(body)) && tests_uncompared_for_null(body, schema))
     {
