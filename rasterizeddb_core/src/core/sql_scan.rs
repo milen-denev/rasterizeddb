@@ -2187,8 +2187,255 @@ fn bare_alias_cut(item: &str) -> &str {
     }
 }
 
+/// `x LIKE y IS NULL`, `EXISTS (…) IS TRUE`, `a = 1 IS NOT FALSE` with the
+/// operand of the test in parentheses, `(x LIKE y) IS NULL`, the form the
+/// readers know. PostgreSQL binds a comparison, `LIKE`, `IN` and `BETWEEN`
+/// tighter than `IS`, and `IS` tighter than `NOT`: read from the word before
+/// it, `y IS NULL` was the pattern, or the statement was refused. A `NOT`
+/// before a tested group is written over the test, `NOT ((a = 1) IS NULL)`.
+/// `None` when there is none.
+pub fn tested_conditions_grouped(sql: &str) -> Option<String> {
+    /// What one parenthesis, or one `CASE`, holds.
+    #[derive(Default)]
+    struct Level {
+        /// Where the operand being read began.
+        start: Option<usize>,
+        /// It holds an operator that binds tighter than `IS`.
+        compares: bool,
+        /// A `BETWEEN` whose `AND` is still to come.
+        between: bool,
+        /// The word before it is a `NOT`.
+        negated: bool,
+        /// Within an `UPDATE`'s `SET`, and before an assignment's `=`.
+        set: bool,
+        assigns: bool,
+        /// The next group is a `DISTINCT ON`'s.
+        distinct_on: bool,
+        case: bool,
+    }
+    impl Level {
+        fn next_operand(&mut self) {
+            (self.start, self.compares, self.between, self.negated) = (None, false, false, false);
+        }
+    }
+    const TESTS: [&str; 4] = ["NULL", "TRUE", "FALSE", "UNKNOWN"];
+    const STARTS: &[&str] = &[
+        "SELECT", "FROM", "WHERE", "ON", "USING", "HAVING", "BY", "OR", "RETURNING", "LIMIT", "OFFSET", "VALUES", "DEFAULT",
+        "CHECK", "AS", "RETURN", "IF", "WITH", "UNION", "EXCEPT", "INTERSECT", "JOIN", "WHEN", "THEN", "ELSE",
+    ];
+    let bytes = sql.as_bytes();
+    let tests = memchr::memchr2_iter(b'i', b'I', bytes).any(|at| {
+        (at == 0 || !is_identifier_byte(bytes[at - 1]))
+            && matches!(bytes.get(at + 1), Some(b's' | b'S'))
+            && (bytes.get(at + 2).is_none_or(|b| !is_identifier_byte(*b))
+                || bytes.get(at + 2..at + 6).is_some_and(|w| w.eq_ignore_ascii_case(b"null")))
+    });
+    if !tests && !contains_ignore_ascii_case(sql, b"notnull") {
+        return None;
+    }
+    crate::core::cancel::text_read(sql.len());
+    // The word at or after `i`, past blanks and comments.
+    let word_after = |mut i: usize| -> (usize, usize) {
+        while i < bytes.len() {
+            if let Some(end) = skip_comment(bytes, i) {
+                i = end.max(i + 1);
+            } else if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        (start, i)
+    };
+    let is = |(from, to): (usize, usize), word: &str| bytes[from..to].eq_ignore_ascii_case(word.as_bytes());
+
+    let mut levels: Vec<Level> = vec![Level::default()];
+    let mut put: Vec<(usize, char)> = Vec::new();
+    // Where the last token ended.
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if let Some(end) = skip_comment(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let from = i;
+        let level = levels.last_mut()?;
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            level.start.get_or_insert(from);
+            last = i;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => {
+                level.start.get_or_insert(from);
+                levels.push(Level::default());
+                i += 1;
+            }
+            b')' | b']' => {
+                i += 1;
+                while levels.len() > 1 && levels.pop().is_some_and(|l| l.case) {}
+                let level = levels.last_mut()?;
+                if std::mem::take(&mut level.distinct_on) {
+                    level.next_operand();
+                }
+            }
+            b',' | b';' => {
+                i += 1;
+                level.next_operand();
+                level.assigns = level.set && bytes[from] == b',';
+                level.set &= bytes[from] == b',';
+            }
+            b'+' | b'-' | b'*' | b'/' | b'<' | b'>' | b'=' | b'~' | b'!' | b'@' | b'#' | b'%' | b'^' | b'&' | b'|' | b'?' | b':' => {
+                while i < bytes.len() && b"+-*/<>=~!@#%^&|?:".contains(&bytes[i]) && (i == from || skip_comment(bytes, i).is_none()) {
+                    i += 1;
+                }
+                let mut symbol = &sql[from..i];
+                // `a =-1`: a sign is a token of its own after these.
+                if !symbol.contains(['~', '!', '@', '#', '%', '^', '&', '|', '?']) {
+                    while symbol.len() > 1 && symbol.ends_with(['+', '-']) && !symbol.starts_with(['+', '-']) {
+                        symbol = &symbol[..symbol.len() - 1];
+                    }
+                }
+                if symbol == "=" && std::mem::take(&mut level.assigns) || matches!(symbol, "=>" | ":=") {
+                    level.next_operand();
+                } else {
+                    // Only between two values: a `~` may stand before one,
+                    // and a word taken for the start of a clause may have
+                    // been a column.
+                    level.compares |= level.start.is_some()
+                        && matches!(
+                            symbol,
+                            "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" | "~" | "~*" | "!~" | "!~*" | "~~" | "!~~" | "~~*" | "!~~*"
+                                | "@>" | "<@" | "&&" | "?" | "?|" | "?&"
+                        );
+                    if !symbol.starts_with(['=', '<', '>']) {
+                        level.start.get_or_insert(from);
+                    }
+                }
+            }
+            b if is_identifier_byte(b) => {
+                while i < bytes.len() && is_identifier_byte(bytes[i]) {
+                    i += 1;
+                }
+                let word = (from, i);
+                // `t.is`, `x AS is`: names, as is one a quote is glued to.
+                let name = from > 0 && bytes[from - 1] == b'.' || bytes.get(i) == Some(&b'.');
+                if name || b.is_ascii_digit() {
+                    level.start.get_or_insert(from);
+                } else if is(word, "CASE") {
+                    level.start.get_or_insert(from);
+                    levels.push(Level { case: true, ..Level::default() });
+                } else if is(word, "END") && level.case {
+                    levels.pop();
+                } else if is(word, "AND") {
+                    if !std::mem::take(&mut level.between) {
+                        level.next_operand();
+                    }
+                } else if is(word, "NOT") {
+                    let next = word_after(i);
+                    if !["LIKE", "ILIKE", "IN", "BETWEEN", "SIMILAR"].iter().any(|k| is(next, k)) {
+                        level.next_operand();
+                        level.negated = true;
+                    }
+                } else if is(word, "SET") {
+                    level.next_operand();
+                    (level.set, level.assigns) = (true, true);
+                } else if is(word, "DISTINCT") {
+                    level.next_operand();
+                    let next = word_after(i);
+                    if is(next, "ON") {
+                        level.distinct_on = true;
+                        i = next.1;
+                    }
+                } else if is(word, "WITH") && level.start.is_some() && is(word_after(i), "TIME") {
+                    // `x::timestamp with time zone`.
+                } else if STARTS.iter().any(|k| is(word, k)) {
+                    level.next_operand();
+                    level.set &= !["SELECT", "FROM", "WHERE", "RETURNING", "WHEN", "ON"].iter().any(|k| is(word, k));
+                } else if is(word, "EXISTS") {
+                    level.start.get_or_insert(from);
+                    level.compares = true;
+                } else if is(word, "LIKE") || is(word, "ILIKE") || is(word, "IN") || is(word, "SIMILAR") {
+                    level.compares |= level.start.is_some();
+                } else if is(word, "BETWEEN") {
+                    level.compares |= level.start.is_some();
+                    level.between = true;
+                } else if is(word, "ALL") && level.start.is_none() {
+                    // `SELECT ALL a`, `UNION ALL`.
+                } else if is(word, "IS") || is(word, "ISNULL") || is(word, "NOTNULL") {
+                    let test = if is(word, "IS") {
+                        let mut next = word_after(i);
+                        if is(next, "NOT") {
+                            next = word_after(next.1);
+                        }
+                        if TESTS.iter().any(|t| is(next, t)) {
+                            Some(next.1)
+                        } else {
+                            // `IS [NOT] DISTINCT FROM`, whose words begin nothing.
+                            if is(next, "DISTINCT") {
+                                next = word_after(next.1);
+                            }
+                            i = next.1.max(i);
+                            None
+                        }
+                    } else {
+                        Some(i)
+                    };
+                    if let (Some(end), Some(start)) = (test, level.start) {
+                        let group = level.negated && bytes[start] == b'(' && matching_close(sql, start).is_some_and(|close| close + 1 == last);
+                        if level.compares {
+                            put.push((start, '('));
+                            put.push((last, ')'));
+                        }
+                        if level.negated && (level.compares || group) {
+                            put.push((start, '('));
+                            put.push((end, ')'));
+                            level.negated = false;
+                        }
+                        level.compares = false;
+                        i = end;
+                    }
+                } else {
+                    level.start.get_or_insert(from);
+                }
+            }
+            _ => {
+                i += 1;
+                level.start.get_or_insert(from);
+            }
+        }
+        last = i;
+    }
+    if put.is_empty() {
+        return None;
+    }
+    put.sort_by_key(|(at, _)| *at);
+    let mut out = String::with_capacity(sql.len() + put.len());
+    let mut copied = 0usize;
+    for (at, c) in put {
+        out.push_str(&sql[copied..at]);
+        out.push(c);
+        copied = at;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(sql);
+    if let Some(t) = tested_conditions_grouped(&text) {
+        text = Cow::Owned(t);
+    }
     // Before the casts go: the constant is read as the array's type.
     if let Some(t) = constant_of_an_array(&text) {
         text = Cow::Owned(t);
@@ -8278,6 +8525,37 @@ mod multibyte_text_tests {
     /// character. One did (`quantified_array_casts`), and the server handler
     /// panicked on an ORM UPDATE of a row with Greek text in it.
     #[test]
+    fn a_tests_operand_is_the_whole_comparison() {
+        for (sql, grouped) in [
+            ("SELECT id FROM t WHERE x LIKE y IS NULL", "SELECT id FROM t WHERE (x LIKE y) IS NULL"),
+            ("SELECT id FROM t WHERE EXISTS(SELECT 1) IS NOT NULL AND a", "SELECT id FROM t WHERE (EXISTS(SELECT 1)) IS NOT NULL AND a"),
+            ("SELECT id FROM t WHERE NOT EXISTS (SELECT 1) IS NULL", "SELECT id FROM t WHERE NOT ((EXISTS (SELECT 1)) IS NULL)"),
+            ("SELECT x NOT LIKE 'a%' is true, b", "SELECT (x NOT LIKE 'a%') is true, b"),
+            ("SELECT a, m BETWEEN 1 AND 2 IS NULL FROM t", "SELECT a, (m BETWEEN 1 AND 2) IS NULL FROM t"),
+            ("SELECT 1 WHERE a = 1 AND b IN (1, 2) IS UNKNOWN OR c", "SELECT 1 WHERE a = 1 AND (b IN (1, 2)) IS UNKNOWN OR c"),
+            ("SELECT a = CASE WHEN b = 1 IS NULL THEN 1 END IS NULL", "SELECT (a = CASE WHEN (b = 1) IS NULL THEN 1 END) IS NULL"),
+            ("UPDATE t SET p = x LIKE y IS NULL, q = a > b ISNULL WHERE x ~ 'é' IS NULL", "UPDATE t SET p = (x LIKE y) IS NULL, q = (a > b) ISNULL WHERE (x ~ 'é') IS NULL"),
+            ("SELECT a <= /* IS */ b -- IS NULL\n IS NULL", "SELECT (a <= /* IS */ b) -- IS NULL\n IS NULL"),
+            ("SELECT NOT (1 = 1) IS NULL", "SELECT NOT ((1 = 1) IS NULL)"),
+            ("CREATE TABLE c (a text CHECK (a LIKE 'x%' IS NOT FALSE))", "CREATE TABLE c (a text CHECK ((a LIKE 'x%') IS NOT FALSE))"),
+            ("SELECT DISTINCT ON (a) a = 1 IS NULL", "SELECT DISTINCT ON (a) (a = 1) IS NULL"),
+            ("SELECT a::timestamp with time zone = b IS NULL", "SELECT (a::timestamp with time zone = b) IS NULL"),
+        ] {
+            assert_eq!(super::tested_conditions_grouped(sql).as_deref(), Some(grouped), "{sql}");
+        }
+        for sql in [
+            "SELECT a IS NULL, NOT b IS NOT NULL, (a = b) IS TRUE, a || b IS NULL FROM t WHERE a = 1 AND b IS NULL",
+            "UPDATE t SET p = x IS NULL, q = DEFAULT, r = y IS NULL WHERE id = 1",
+            "SELECT a IS NOT DISTINCT FROM b, \"is\" = 1, 'x = 1 IS NULL'",
+            "COMMENT ON COLUMN t.c IS NULL",
+            "SELECT m BETWEEN 1 AND 2 AND b IS NULL FROM t WHERE a = b OR c IS NULL",
+            "SELECT $$ a = b IS NULL $$",
+        ] {
+            assert_eq!(super::tested_conditions_grouped(sql), None, "{sql}");
+        }
+    }
+
+    #[test]
     fn no_pass_cuts_a_multibyte_character() {
         type Pass = fn(&str);
         let passes: &[(&str, Pass)] = &[
@@ -8287,6 +8565,7 @@ mod multibyte_text_tests {
             ("named_windows", |s| drop(named_windows(s))),
             ("derived_column_lists", |s| drop(derived_column_lists(s))),
             ("statement_shorthands", |s| drop(statement_shorthands(s))),
+            ("tested_conditions_grouped", |s| drop(tested_conditions_grouped(s))),
             ("flatten_whitespace", |s| drop(flatten_whitespace(s))),
             ("identifier_with_doubled_quote", |s| { let _ = identifier_with_doubled_quote(s); }),
             ("typed_literals_as_casts", |s| drop(typed_literals_as_casts(s))),

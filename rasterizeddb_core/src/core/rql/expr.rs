@@ -2368,6 +2368,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 "COALESCE" | "LEAST" | "GREATEST" | "NULLIF"
             ) {
                 infinite_literals(&mut args.iter_mut().collect::<Vec<_>>());
+                if upper_name != "NULLIF" {
+                    numeric_literals(&mut args.iter_mut().collect::<Vec<_>>());
+                }
                 unify_literal_types(&mut args);
             }
             return match upper_name.as_str() {
@@ -3032,6 +3035,9 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     }
 
     infinite_literals(
+        &mut whens.iter_mut().map(|(_, e)| e).chain(otherwise.iter_mut().map(|b| b.as_mut())).collect::<Vec<_>>(),
+    );
+    numeric_literals(
         &mut whens.iter_mut().map(|(_, e)| e).chain(otherwise.iter_mut().map(|b| b.as_mut())).collect::<Vec<_>>(),
     );
     check_branch_types(
@@ -4083,6 +4089,34 @@ fn infinite_literals(branches: &mut [&mut Expr]) {
     }
 }
 
+/// The quoted numbers among `branches` that the others make `numeric`, as the
+/// numbers they are, with their written places: `coalesce('1.50', 1.5)` is
+/// 1.50. Left as text it was converted when the row was read, and shown with
+/// the engine's nine places.
+fn numeric_literals(branches: &mut [&mut Expr]) {
+    let untyped = |e: &Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
+    let mut decimal = false;
+    for branch in branches.iter().filter(|e| !untyped(e)) {
+        match static_type(branch) {
+            DbType::DECIMAL => decimal = true,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64 => {}
+            _ => return,
+        }
+    }
+    if !decimal {
+        return;
+    }
+    for branch in branches.iter_mut() {
+        let Expr::Literal { bytes, db_type: DbType::STRING } = &**branch else { continue };
+        let text = String::from_utf8_lossy(bytes).trim().to_string();
+        if is_plain_number(&text)
+            && let Ok(number @ (Expr::Literal { .. } | Expr::NumericCast { .. })) = parse(&text, &[])
+        {
+            **branch = number;
+        }
+    }
+}
+
 /// The type a literal beside `expr` is read as: [`static_type`], with a
 /// `timestamp` told from a `timestamptz`.
 fn literal_target(expr: &Expr) -> DbType {
@@ -4155,6 +4189,20 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
             } else {
                 Expr::Literal { bytes: v.to_le_bytes().to_vec(), db_type: DbType::F64 }
             }
+        }
+        // `'NaN' = 1.5`: `numeric`'s special values, which this engine keeps
+        // in no number of its own, compare as a float's do.
+        DbType::DECIMAL
+            if ["nan", "infinity", "inf"].iter().any(|w| {
+                t.eq_ignore_ascii_case(w) || (*w != "nan" && t.strip_prefix(['-', '+']).is_some_and(|r| r.eq_ignore_ascii_case(w)))
+            }) =>
+        {
+            let v = match t.as_bytes()[0] {
+                b'n' | b'N' => f64::NAN,
+                b'-' => f64::NEG_INFINITY,
+                _ => f64::INFINITY,
+            };
+            Expr::Literal { bytes: v.to_le_bytes().to_vec(), db_type: DbType::F64 }
         }
         DbType::DECIMAL => {
             let body = t.strip_prefix(['-', '+']).unwrap_or(t);
