@@ -1668,6 +1668,82 @@ fn rewrite_keyed(sql: &str, item: &Item, relation: &str, keyed: &[(&str, &str)],
     format!("{}{}{}", &sql[..item.start], joined, &sql[end..])
 }
 
+/// What a scalar item (`rql::correlated`) gives over NULLs: the name of each
+/// of its columns with its value there as a constant, `None` for a NULL.
+/// `None` for all of it when the item has more than one row there, or a
+/// column whose type no constant here can say (an array).
+async fn values_over_nulls(
+    item: &Item,
+    outer: &(String, String, Vec<String>),
+    statement: &str,
+    database: &Arc<Database>,
+    temps: &mut Vec<String>,
+    tx: TxId,
+) -> Result<Option<Vec<(String, Option<String>)>>, String> {
+    let body = null_body(database, item, outer).await?;
+    let built = crate::core::rql::cte::materialize_query(&body, &item.alias, statement, database, tx).await?;
+    temps.push(built.clone());
+    let labels = crate::core::rql::cte::relation_labels(&built, database).unwrap_or_default();
+    if labels.is_empty() {
+        return Ok(None);
+    }
+    let types = column_types(database, &item.alias, &built, &labels).await?;
+    if types.iter().any(|t| t.ends_with(']')) {
+        return Ok(None);
+    }
+    let shown: Vec<String> = labels.iter().map(|l| format!("{}.{l}::text", item.alias)).collect();
+    let rows = text_rows(&format!("SELECT {} FROM {built} {}", shown.join(", "), item.alias), labels.len(), database, tx).await?;
+    if rows.len() > 1 {
+        return Ok(None);
+    }
+    let mut cells = rows.into_iter().next().unwrap_or_default().into_iter();
+    let mut values = Vec::with_capacity(labels.len());
+    for (label, ty) in labels.into_iter().zip(types) {
+        let cell = cells.next().flatten();
+        values.push((label, cell.map(|v| format!("CAST({} AS {ty})", quote(&v)))));
+    }
+    Ok(Some(values))
+}
+
+/// `sql` with each value it reads of the scalar item `alias` taken where
+/// `there` holds, and elsewhere the one of `others`, NULL when it has none.
+/// Without `every`, a value whose other is NULL is left as written.
+fn read_where(sql: &str, alias: &str, there: &str, others: &[(String, Option<String>)], every: bool) -> String {
+    let bytes = sql.as_bytes();
+    let value = format!("{alias}.__v");
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !bytes[i..].starts_with(value.as_bytes()) || (i > 0 && (is_word(bytes[i - 1]) || bytes[i - 1] == b'.')) {
+            i += 1;
+            continue;
+        }
+        let mut end = i + value.len();
+        while end < bytes.len() && is_word(bytes[end]) {
+            end += 1;
+        }
+        let read = &sql[i..end];
+        let column = &read[alias.len() + 1..];
+        let other = others.iter().find(|(name, _)| name == column).and_then(|(_, v)| v.as_deref());
+        if every || other.is_some() {
+            out.push_str(&sql[copied..i]);
+            out.push_str(&match other {
+                Some(other) => format!("(CASE WHEN {there} THEN {read} ELSE {other} END)"),
+                None => format!("(CASE WHEN {there} THEN {read} END)"),
+            });
+            copied = end;
+        }
+        i = end;
+    }
+    out.push_str(&sql[copied..]);
+    out
+}
+
 /// Whether the item `alias` before `upto` may stand in a joined row as NULLs,
 /// matched by nothing: it is `LEFT` joined, or a `RIGHT` or `FULL` join is
 /// among the items.
@@ -2082,7 +2158,19 @@ pub(crate) async fn materialize(
                 // is a NULL a `LEFT` join gives as well. `count(*)` is 0.
                 let padded = may_be_padded(&current, item.start, alias);
                 let mut tuples = tuples;
-                let null_matches = padded && {
+                // A scalar subquery's one value there is known: the
+                // statement reads it where the outer item is not (`read_where`)
+                // and the join stays one on keys. An aggregate that is NULL
+                // over no rows, on an equality, is NULL there.
+                let scalar = item.alias.starts_with(crate::core::rql::correlated::ALIAS_PREFIX)
+                    && item.form == Form::Left
+                    && item.columns.is_none();
+                let over_nulls = match (padded && scalar, lazy) {
+                    (false, _) => None,
+                    (true, true) => Some(Vec::new()),
+                    (true, false) => values_over_nulls(&item, outer, &current, database, temps, tx).await?,
+                };
+                let null_matches = padded && over_nulls.is_none() && {
                     let body = null_body(database, &item, outer).await?;
                     let built = crate::core::rql::cte::materialize_query(&body, &item.alias, &current, database, tx).await?;
                     temps.push(built.clone());
@@ -2110,7 +2198,7 @@ pub(crate) async fn materialize(
                 // select-list subquery paid 4 ms for those, where the
                 // lookup and the subquery take 0.14 ms each.
                 if let [tuple] = tuples.as_slice()
-                    && (!padded || tuple.iter().all(Option::is_none))
+                    && (!padded || over_nulls.is_some() || tuple.iter().all(Option::is_none))
                 {
                     let constants: Vec<String> = tuple
                         .iter()
@@ -2149,6 +2237,12 @@ pub(crate) async fn materialize(
                         Some(cross) => rewrite(&current, &cross, &renamed, None, &[]),
                         None => rewrite(&current, &constant, &renamed, None, &[]),
                     };
+                    if let Some(others) = &over_nulls
+                        && let Some(known) = tuple.iter().position(Option::is_some)
+                    {
+                        let there = format!("{alias}.{} IS NOT NULL", columns[known]);
+                        current = read_where(&current, &item.alias, &there, others, true);
+                    }
                     continue;
                 }
                 let described = null_body(database, &item, outer).await?;
@@ -2226,6 +2320,10 @@ pub(crate) async fn materialize(
                 }
                 let keyed: Vec<(&str, &str)> = columns.iter().map(|c| (alias.as_str(), c.as_str())).collect();
                 current = rewrite_keyed(&current, &item, &temp, &keyed, &|_| null_matches);
+                if let Some(others) = &over_nulls {
+                    let there = format!("{}.__lat_k1 IS NOT NULL", item.alias);
+                    current = read_where(&current, &item.alias, &there, others, false);
+                }
                 // The keys are expressions over the outer item, which a join
                 // takes as a derived column (`join_on`). The executor's own
                 // pass ran before this relation existed.
@@ -4042,6 +4140,26 @@ mod unquote_plain_qualified_tests {
         assert_eq!(u(r#"'"d"."id"' || "d"."id""#), r#"'"d"."id"' || d.id"#);
         assert_eq!(u(r#""s"."t"."c" + "denevcloud․erp․x"."c""#), r#""s"."t"."c" + "denevcloud․erp․x".c"#);
         assert_eq!(u("no quotes at all"), "no quotes at all");
+    }
+}
+
+#[cfg(test)]
+mod read_where_tests {
+    use super::read_where;
+
+    #[test]
+    fn a_value_is_read_where_the_outer_item_is() {
+        let others = [("__v".to_string(), Some("CAST('0' AS BIGINT)".to_string())), ("__v2".to_string(), None)];
+        let sql = "SELECT __cs0.__v AS \"count\", __cs0.__v2, __cs01.__v, '__cs0.__v' FROM t WHERE __cs0.__v = 0";
+        assert_eq!(
+            read_where(sql, "__cs0", "y.r IS NOT NULL", &others, false),
+            "SELECT (CASE WHEN y.r IS NOT NULL THEN __cs0.__v ELSE CAST('0' AS BIGINT) END) AS \"count\", __cs0.__v2, __cs01.__v, \
+             '__cs0.__v' FROM t WHERE (CASE WHEN y.r IS NOT NULL THEN __cs0.__v ELSE CAST('0' AS BIGINT) END) = 0"
+        );
+        assert_eq!(
+            read_where("SELECT __cs0.__v2", "__cs0", "y.r IS NOT NULL", &others, true),
+            "SELECT (CASE WHEN y.r IS NOT NULL THEN __cs0.__v2 END)"
+        );
     }
 }
 
