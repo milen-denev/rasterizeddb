@@ -1014,7 +1014,7 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
             let (body, clauses) = json_clauses(inside, true);
             let (k, v) = key_and_value(&body)?;
             let tail = if clauses.keeps_nulls { tail } else { filtered(&tail, &format!("({v}) IS NOT NULL")) };
-            let call = object_agg(clauses.jsonb, clauses.unique, &format!("array_agg({k}){tail}"), &format!("array_agg({}){tail}", json_value(v)));
+            let call = object_agg(clauses.jsonb, clauses.unique, &format!("array_agg({k}){tail}"), &format!("array_agg({}){tail}", json_value(&v)));
             done(end, clauses.returned(call))
         }
         "arg_max" | "max_by" | "arg_min" | "min_by" => {
