@@ -1458,6 +1458,8 @@ pub async fn rename_column(
     if store_them {
         // Its comment follows it too, whatever the policies say.
         crate::core::rql::comments::rename_column(database, table, from, to, tx).await.map_err(|e| ("XX000", e))?;
+        // And the partial and expression indexes over it.
+        crate::core::rql::declared_indexes::rename_column(database, table, from, to, tx).await.map_err(|e| ("XX000", e))?;
     }
     let has = |relation: &str| {
         relation.eq_ignore_ascii_case(table)

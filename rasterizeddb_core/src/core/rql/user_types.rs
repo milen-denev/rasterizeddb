@@ -586,6 +586,10 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
     // the same name; and the functions that read comments, on every path a
     // statement takes (`rql::comments`).
     crate::core::rql::comments::sweep(database, sql, tx).await;
+    // And the declared indexes of dropped tables.
+    if crate::core::rql::declared_indexes::may_sweep(database, sql, tx) {
+        crate::core::rql::declared_indexes::sweep(database, sql, tx).await;
+    }
     // The names a `regclass` cast could not place (`rql::reg_casts`).
     let named = crate::core::rql::reg_casts::resolve(database, sql, tx).await?;
     let sql = named.as_deref().unwrap_or(sql);

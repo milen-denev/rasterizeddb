@@ -5776,9 +5776,26 @@ fn take_temporaries(state: &mut SessionState, names: &std::collections::HashSet<
 /// The table, the old and the new name of an `ALTER TABLE … RENAME COLUMN`,
 /// in a database with row-level security policies, whose text names columns,
 /// or with comments, which are kept by the column's name.
+/// Whether `stmt` is `ALTER TABLE [IF EXISTS] ONLY …`.
+fn alters_only_one_table(stmt: &str) -> bool {
+    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER") {
+        return false;
+    }
+    let mut words = stmt.split_whitespace().skip(1);
+    if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("TABLE")) {
+        return false;
+    }
+    match words.next() {
+        Some(w) if w.eq_ignore_ascii_case("IF") => words.nth(1).is_some_and(|w| w.eq_ignore_ascii_case("ONLY")),
+        w => w.is_some_and(|w| w.eq_ignore_ascii_case("ONLY")),
+    }
+}
+
 fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, String)> {
     use crate::core::rql::lexer_alter::{parse_alter_table, AlterAction};
-    if !(database.has_table(crate::core::rql::policies::POLICY_TABLE) || database.has_table(crate::core::rql::comments::COMMENT_TABLE))
+    if !(database.has_table(crate::core::rql::policies::POLICY_TABLE)
+        || database.has_table(crate::core::rql::comments::COMMENT_TABLE)
+        || database.has_table(crate::core::rql::declared_indexes::DECL_TABLE))
         || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"RENAME")
     {
         return None;
@@ -12583,6 +12600,10 @@ where
     {
         return fail_statement(state, stream, code, &message).await;
     }
+    // `ALTER INDEX a ATTACH PARTITION b`, a dump's.
+    if let Some((above, own)) = crate::core::rql::declared_partitions::attached_index(stmt) {
+        return Box::pin(declared_partition_statements::attach_index(database, state, stream, &above, &own)).await;
+    }
     // `ALTER INDEX [IF EXISTS] a RENAME TO b`: an index's name is the
     // database's, so its table is found first, and the rename is that
     // table's (`ALTER TABLE t RENAME INDEX a TO b`). It was "syntax error
@@ -12609,6 +12630,23 @@ where
                 table = Some(name.to_string());
             }
         });
+        let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
+        // A partial or expression index, which its table does not hold.
+        if table.is_none() && database.has_table(crate::core::rql::declared_indexes::DECL_TABLE) {
+            use crate::core::rql::declared_indexes;
+            let held = Box::pin(declared_indexes::load(database, state.current_tx())).await;
+            if let Some(d) = declared_indexes::resolve(&held, &from) {
+                let as_the_tables = format!("ALTER TABLE {} RENAME INDEX {} TO {}", quote(&d.table), quote(&from), quote(&to));
+                let mut refusal = privilege_statements::check(database, state, &as_the_tables).await;
+                if refusal.is_none() {
+                    refusal = Box::pin(declared_indexes::rename(database, d, &to, state.current_tx())).await.err();
+                }
+                return match refusal {
+                    Some((code, message)) => fail_statement(state, stream, code, &message).await,
+                    None => send_command_complete(stream, "ALTER INDEX").await,
+                };
+            }
+        }
         let Some(table) = table else {
             if if_exists {
                 crate::core::notice::push("NOTICE", "00000", format!("relation \"{from}\" does not exist, skipping"));
@@ -12616,7 +12654,6 @@ where
             }
             return fail_statement(state, stream, "42P01", &format!("relation \"{from}\" does not exist")).await;
         };
-        let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let rename = format!("ALTER TABLE {} RENAME INDEX {} TO {}", quote(&table), quote(&from), quote(&to));
         return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
             Ok(_) => send_command_complete(stream, "ALTER INDEX").await,
@@ -13053,6 +13090,14 @@ where
             crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), false).await
     {
         return fail_statement(state, stream, code, &message).await;
+    }
+    // What a dump writes for the keys of partitions.
+    if !state.partition_internal
+        && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && alters_only_one_table(stmt)
+        && Box::pin(declared_partition_statements::restored_partition_key(database, state, stream, stmt)).await?
+    {
+        return Ok(());
     }
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
