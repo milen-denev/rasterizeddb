@@ -254,3 +254,145 @@ async fn an_enum_is_compared_by_its_labels_order() {
         ok(&db, &mut s, "DROP TABLE t").await;
     }
 }
+
+/// [`everywhere`], and the engine is the one to answer each.
+async fn by_the_engine(columns: &str, rows: &[&str], cases: &[(&str, &str)]) {
+    everywhere(columns, rows, cases).await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    placed(&db, &mut s, "t", columns, &rows_of(rows), Lie::Groups).await;
+    for (sql, _) in cases {
+        assert!(engine_takes(&db, sql).await, "not the engine's: {sql}");
+    }
+}
+
+const MIXED: &str = "id int, b bool, n numeric(8,3), u numeric, d float8, i2 smallint, i4 int, i8 bigint, s text, p text, c char(4), dt date, ts timestamp";
+const MIXED_ROWS: [&str; 4] = [
+    "(1, true, -1.299, -1.29999, -2.7, 5, 12, 4294967297, 'abc', 'a%', 'ab', '2026-03-01', '2026-03-01 10:00')",
+    r"(2, false, 1.255, 123.456, 2.7, -3, -5, -9, 'b_d', 'b\_d', 'b', '2026-03-02', '2026-03-02 10:00')",
+    "(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    "(4, true, 99.999, 0.05, 1e10, 32767, 2147483647, 9223372036854775807, 'ABC', '%bc', 'ABC ', '2026-03-07', '2026-03-08 23:00')",
+];
+
+/// (Strings in the order of their bytes, as the engine has them.)
+#[tokio::test(flavor = "multi_thread")]
+async fn small_functions_are_the_engines_own() {
+    by_the_engine(
+        MIXED,
+        &MIXED_ROWS,
+        &[
+            ("SELECT id, b::int, sum(b::int) OVER () FROM t ORDER BY id", "1|1|2 / 2|0|2 / 3||2 / 4|1|2"),
+            (
+                "SELECT id, trunc(n, 1), trunc(n), trunc(u, 3), trunc(u, -1), trunc(d) FROM t ORDER BY id",
+                "1|-1.2|-1|-1.299|0|-2 / 2|1.2|1|123.456|120|2 / 3||||| / 4|99.9|99|0.050|0|10000000000",
+            ),
+            (
+                "SELECT id, extract(isodow FROM dt), extract(isodow FROM ts), date_part('isodow', ts) FROM t ORDER BY id",
+                "1|7|7|7 / 2|1|1|1 / 3||| / 4|6|7|7",
+            ),
+            ("SELECT id, concat(b, NULL, '-', b) FROM t ORDER BY id", "1|t-t / 2|f-f / 3|- / 4|t-t"),
+            ("SELECT id, make_date(2024, 2, 28 + id) FROM t WHERE id < 2", "1|2024-02-29"),
+            ("SELECT id, make_date(2024, 7, i2) FROM t WHERE id IN (1, 3) ORDER BY id", "1|2024-07-05 / 3|"),
+            ("SELECT id, greatest(s, p), least(s, p, 'aa') FROM t ORDER BY id", "1|abc|a% / 2|b_d|aa / 3||aa / 4|ABC|%bc"),
+            ("SELECT id, greatest(c, 'b') FROM t ORDER BY id", "1|b / 2|b    / 3|b / 4|b"),
+            ("SELECT max(greatest(s, p)) FROM t", "b_d"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_and_a_pattern_may_be_computed() {
+    by_the_engine(
+        MIXED,
+        &MIXED_ROWS,
+        &[
+            ("SELECT id FROM t WHERE i4 IN (12, i2, i8) ORDER BY id", "1"),
+            ("SELECT id FROM t WHERE i4 NOT IN (12, i2) ORDER BY id", "2 / 4"),
+            ("SELECT id FROM t WHERE s IN (p, 'abc') ORDER BY id", "1"),
+            ("SELECT id FROM t WHERE s IN (upper(s), p) ORDER BY id", "4"),
+            ("SELECT id, s LIKE p, s NOT LIKE p, s ILIKE p FROM t ORDER BY id", "1|t|f|t / 2|t|f|t / 3||| / 4|f|t|t"),
+            ("SELECT id FROM t WHERE c LIKE p ORDER BY id", "1"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bits_of_an_integer_keep_its_width() {
+    by_the_engine(
+        MIXED,
+        &MIXED_ROWS,
+        &[
+            (
+                "SELECT id, i4 & 6, i4 | 1, i4 # 3, ~i4, i4 << 2, i4 >> 1 FROM t ORDER BY id",
+                "1|4|13|15|-13|48|6 / 2|2|-5|-8|4|-20|-3 / 3|||||| / 4|6|2147483647|2147483644|-2147483648|-4|1073741823",
+            ),
+            (
+                "SELECT id, i2 & i2, i2 << 3, i8 >> 3, i8 & 1, i8 << 1, ~i2, i4 << 33 FROM t ORDER BY id",
+                "1|5|40|536870912|1|8589934594|-6|24 / 2|-3|-24|-2|1|-18|2|-10 / 3||||||| / 4|32767|-8|1152921504606846975|1|-2|-32768|-2",
+            ),
+            ("SELECT id, i2 + 1 & 3 = 2 FROM t ORDER BY id", "1|t / 2|t / 3| / 4|f"),
+        ],
+    )
+    .await;
+}
+
+/// An ORDER BY in an aggregate that cannot change its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_that_changes_nothing_is_dropped() {
+    by_the_engine(
+        MIXED,
+        &MIXED_ROWS,
+        &[
+            (
+                "SELECT count(b ORDER BY id), sum(i4 ORDER BY id DESC), avg(n ORDER BY s), min(s ORDER BY id), max(d ORDER BY id), \
+                 bool_and(b ORDER BY id), bool_or(b ORDER BY id) FROM t",
+                "3|2147483654|33.3183333333333333|ABC|10000000000|f|t",
+            ),
+            ("SELECT b, sum(i8 ORDER BY id) FROM t GROUP BY b ORDER BY b", "f|-9 / t|9223372041149743104 / |"),
+            ("SELECT sum(i4 ORDER BY id) FILTER (WHERE id > 1) FROM t", "2147483642"),
+        ],
+    )
+    .await;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    placed(&db, &mut s, "t", MIXED, &rows_of(&MIXED_ROWS), Lie::Groups).await;
+    // Of these it may.
+    for sql in ["SELECT sum(d ORDER BY id) FROM t", "SELECT string_agg(s, ',' ORDER BY id) FROM t", "SELECT any_value(s ORDER BY id) FROM t"] {
+        assert!(!engine_takes(&db, sql).await, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tables_are_joined_by_the_names_of_their_columns() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let a = rows_of(&["(1, 10, 'p')", "(2, 20, 'q')", "(3, 30, NULL)", "(NULL, 40, 'r')"]);
+    let b = rows_of(&["(1, 100, 'p')", "(2, 200, 'z')", "(2, 201, 'q')", "(5, 500, 'r')", "(NULL, 600, 'r')"]);
+    for lie in ALL {
+        placed(&db, &mut s, "a", "k int, x int, m text", &a, lie).await;
+        placed(&db, &mut s, "b", "k int, y int, m text", &b, lie).await;
+        for (sql, want) in [
+            ("SELECT * FROM a NATURAL JOIN b ORDER BY k", "1|p|10|100 / 2|q|20|201"),
+            ("SELECT * FROM a NATURAL LEFT JOIN b ORDER BY k, x", "1|p|10|100 / 2|q|20|201 / 3||30| / |r|40|"),
+            ("SELECT k, x, y FROM a JOIN b USING (k) ORDER BY k, y", "1|10|100 / 2|20|200 / 2|20|201"),
+            ("SELECT k, x, y FROM a LEFT JOIN b USING (k) ORDER BY k, y", "1|10|100 / 2|20|200 / 2|20|201 / 3|30| / |40|"),
+            (
+                "SELECT k, x, y, a.k, b.k FROM a RIGHT JOIN b USING (k) ORDER BY b.y",
+                "1|10|100|1|1 / 2|20|200|2|2 / 2|20|201|2|2 / 5||500||5 / ||600||",
+            ),
+            ("SELECT k, count(*), sum(y) FROM a JOIN b USING (k) WHERE k > 1 GROUP BY k HAVING count(*) > 1 ORDER BY k", "2|2|401"),
+            ("SELECT * FROM a JOIN b USING (k, m) ORDER BY y", "1|p|10|100 / 2|q|20|201"),
+            ("SELECT x FROM a WHERE (k, m) IN (SELECT k, m FROM b) ORDER BY x", "10 / 20"),
+            ("SELECT x FROM a WHERE (k, m) IN (SELECT k, m FROM b) OR x = 30 ORDER BY x", "10 / 20 / 30"),
+            ("SELECT x FROM a WHERE (k, x * 10) IN (SELECT k, y FROM b WHERE y < 201) ORDER BY x", "10 / 20"),
+        ] {
+            assert_eq!(shown(&db, &mut s, sql).await, want, "{lie:?}: {sql}");
+            assert!(engine_takes(&db, sql).await, "not the engine's: {sql}");
+        }
+        assert!(!engine_takes(&db, "SELECT x FROM a WHERE (k, m) NOT IN (SELECT k, m FROM b)").await);
+        ok(&db, &mut s, "DROP TABLE a").await;
+        ok(&db, &mut s, "DROP TABLE b").await;
+    }
+}

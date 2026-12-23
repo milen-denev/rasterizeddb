@@ -1205,7 +1205,112 @@ impl<'a> Planner<'a> {
         Ok((cur, with_subquery))
     }
 
+    /// `s` over two tables joined by the names of columns (`USING`, `NATURAL
+    /// JOIN`), with the condition written as equalities and the columns
+    /// that are one of both named as the one side's: the side whose rows are
+    /// all kept. `None` where it has no such join.
+    fn spelled_out(&self, s: &Select, order: &[OrderItem], ctes: &[Cte]) -> Result<Option<(Select, Vec<OrderItem>)>, String> {
+        let [TableRef::Join { left, right, kind, on: Some(Expr::Function { name, args, .. }) }] = &s.from[..] else { return Ok(None) };
+        if name != crate::core::columnar::sql::parser::BY_NAMES {
+            return Ok(None);
+        }
+        let side = |t: &TableRef| -> Result<(Ident, Vec<String>), String> {
+            let TableRef::Table { name, alias } = t else { return Err("a join by names of more than two tables".into()) };
+            let table = name.folded();
+            let meta = self.catalog.get(&table).filter(|_| !ctes.iter().any(|c| c.name.folded() == table) && self.wanted.is_none());
+            let meta = meta.ok_or("a join by names of something else than a table")?;
+            Ok((alias.as_ref().unwrap_or(name).clone(), meta.fields.iter().map(|f| f.name.clone()).collect()))
+        };
+        let ((l, l_names), (r, r_names)) = (side(left)?, side(right)?);
+        let common: Vec<String> = if args.is_empty() {
+            l_names.iter().filter(|n| r_names.contains(n)).cloned().collect()
+        } else {
+            let named = |e: &Expr| match e {
+                Expr::Column { name, .. } => name.folded(),
+                _ => String::new(),
+            };
+            args.iter().map(named).collect()
+        };
+        if common.iter().any(|n| !l_names.contains(n) || !r_names.contains(n)) {
+            return Err("a column in USING that is not in both tables".into());
+        }
+        let main = match kind {
+            JoinKind_::Inner | JoinKind_::Left => &l,
+            JoinKind_::Right => &r,
+            _ => return Err("a FULL JOIN by names".into()),
+        };
+        let column = |of: &Ident, n: &String| Expr::Column { qualifier: Some(of.clone()), name: Ident { text: n.clone(), quoted: true } };
+        let same = |n| Expr::Binary { op: BinOp::Eq, left: column(&l, n).boxed(), right: column(&r, n).boxed() };
+        let on = common.iter().map(same).reduce(|a, b| Expr::Binary { op: BinOp::And, left: a.boxed(), right: b.boxed() });
+        let kind = match &on {
+            Some(_) => *kind,
+            // No name in common: every pair.
+            None if *kind == JoinKind_::Inner => JoinKind_::Cross,
+            None => return Err("an outer NATURAL JOIN with no column in common".into()),
+        };
+        fn of_main(e: &mut Expr, common: &[String], main: &Ident) {
+            if let Expr::Column { qualifier: qualifier @ None, name } = e {
+                if common.contains(&name.folded()) {
+                    *qualifier = Some(main.clone());
+                }
+                return;
+            }
+            for c in e.children_mut() {
+                of_main(c, common, main);
+            }
+        }
+        let mut out = s.clone();
+        out.from = vec![TableRef::Join { left: left.clone(), right: right.clone(), kind, on }];
+        let mut items = Vec::new();
+        for it in &s.items {
+            match it {
+                // The columns of both once, before the rest of each.
+                SelectItem::Wildcard { of: None, exclude, replace } => {
+                    if !exclude.is_empty() || !replace.is_empty() {
+                        return Err("EXCLUDE or REPLACE over a join by names".into());
+                    }
+                    let rest = |of: &Ident, names: &[String]| {
+                        names.iter().filter(|n| !common.contains(n)).map(|n| column(of, n)).collect::<Vec<_>>()
+                    };
+                    let all = common.iter().map(|n| column(main, n)).chain(rest(&l, &l_names)).chain(rest(&r, &r_names));
+                    items.extend(all.map(|expr| SelectItem::Expr { expr, alias: None }));
+                }
+                it => items.push(it.clone()),
+            }
+        }
+        let said: Vec<String> = items
+            .iter()
+            .filter_map(|i| match i {
+                SelectItem::Expr { alias: Some(a), .. } => Some(a.folded()),
+                SelectItem::Expr { expr, .. } => Some(output_name(expr).0),
+                _ => None,
+            })
+            .collect();
+        out.items = items;
+        let mut order = order.to_vec();
+        // (ORDER BY means an output column first.)
+        let by: Vec<String> = common.iter().filter(|n| !said.contains(n)).cloned().collect();
+        if order.iter().any(|o| o.expr.has_subquery()) || out.clauses().any(Expr::has_subquery) {
+            return Err("a subquery over a join by names".into());
+        }
+        order.iter_mut().for_each(|o| of_main(&mut o.expr, &by, main));
+        for it in &mut out.items {
+            if let SelectItem::Expr { expr, .. } = it {
+                if expr.has_subquery() {
+                    return Err("a subquery over a join by names".into());
+                }
+                of_main(expr, &common, main);
+            }
+        }
+        let clauses = out.selection.iter_mut().chain(&mut out.group_by).chain(&mut out.having).chain(&mut out.qualify).chain(&mut out.distinct_on);
+        clauses.for_each(|e| of_main(e, &common, main));
+        Ok(Some((out, order)))
+    }
+
     fn select(&self, s: &Select, order: &[OrderItem], limit: Option<u64>, offset: Option<u64>, ctes: &[Cte]) -> Result<Planned, String> {
+        if let Some((s, order)) = self.spelled_out(s, order, ctes)? {
+            return self.select(&s, &order, limit, offset, ctes);
+        }
         let (mut rel, subq) = self.from_where(s, ctes)?;
         for c in subq {
             rel = self.subquery_conjunct(rel, &c, ctes)?;
@@ -1584,19 +1689,19 @@ impl<'a> Planner<'a> {
             }
             Expr::InSubquery { expr, query, negated } => {
                 let sub = self.query(query, ctes)?;
-                if sub.plan.shape().len() != 1 {
-                    return Err("IN subquery of several columns".into());
+                let (lkeys, rkeys) = self.keys_in(expr, &rel.scope, &sub.plan, query, ctes)?;
+                // (A row with a NULL is not in it, nor not in it, by those of
+                // its values that are not.)
+                if *negated && lkeys.len() > 1 {
+                    return Err("NOT IN of several columns".into());
                 }
-                let l = bind(expr, &mut RowEnv { scope: &rel.scope })?;
-                let (rty, rdb) = sub.plan.shape()[0].clone();
-                let (l2, r) = self.key_beside(l, expr, &rel.scope, BE::col(0, rty, rdb), query, ctes)?;
                 Ok(Rel {
                     plan: Plan::Join {
                         left: Box::new(rel.plan),
                         right: Box::new(sub.plan),
                         kind: if *negated { JoinKind::AntiNullAware } else { JoinKind::Semi },
-                        lkeys: vec![l2],
-                        rkeys: vec![r],
+                        lkeys,
+                        rkeys,
                         residual: None,
                     },
                     scope: rel.scope,
@@ -1701,11 +1806,8 @@ impl<'a> Planner<'a> {
                 }
                 Expr::InSubquery { expr, query, .. } => {
                     let inner = self.query(query, ctes)?.plan;
-                    let shape = inner.shape();
-                    let [(ty, db)] = &shape[..] else { return Err("IN subquery of several columns".into()) };
-                    let l = bind(expr, &mut RowEnv { scope: &outer })?;
-                    let (l, r) = self.key_beside(l, expr, &outer, BE::col(0, *ty, db.clone()), query, ctes)?;
-                    (inner, vec![l], vec![r], false)
+                    let (l, r) = self.keys_in(expr, &outer, &inner, query, ctes)?;
+                    (inner, l, r, false)
                 }
                 _ => unreachable!(),
             };
@@ -1731,6 +1833,32 @@ impl<'a> Planner<'a> {
         rel.plan = Plan::Project { input: Box::new(add_filter(rel.plan, pred)), exprs: keep };
         rel.est *= 0.5;
         Ok(rel)
+    }
+
+    /// The keys of `e IN (q)`, `e` one value or a row of several, and `sub`
+    /// what `q` is planned as.
+    fn keys_in(&self, e: &Expr, scope: &Scope, sub: &Plan, q: &Query, ctes: &[Cte]) -> Result<(Vec<BE>, Vec<BE>), String> {
+        let shape = sub.shape();
+        let Some(row) = crate::core::columnar::sql::parser::row_of(e) else {
+            let [(ty, db)] = &shape[..] else { return Err("IN subquery of several columns".into()) };
+            let l = bind(e, &mut RowEnv { scope })?;
+            let (l, r) = self.key_beside(l, e, scope, BE::col(0, *ty, db.clone()), q, ctes)?;
+            return Ok((vec![l], vec![r]));
+        };
+        if row.len() != shape.len() {
+            return Err("IN subquery of another number of columns".into());
+        }
+        let mut keys = (Vec::with_capacity(row.len()), Vec::with_capacity(row.len()));
+        for (i, (e, (ty, db))) in row.iter().zip(shape).enumerate() {
+            let l = bind(e, &mut RowEnv { scope })?;
+            if matches!(l.db, DbType::BPCHAR(_)) || matches!(db, DbType::BPCHAR(_)) {
+                return Err("IN subquery of several columns with a character(n) among them".into());
+            }
+            let (l, r) = coerce_keys(l, BE::col(i, ty, db))?;
+            keys.0.push(l);
+            keys.1.push(r);
+        }
+        Ok(keys)
     }
 
     /// The keys of `l IN (q)`: `l` as `e` is written over `scope`, and `r`,
@@ -2586,6 +2714,9 @@ fn output_name(e: &Expr) -> (String, u8) {
         Expr::Column { name, .. } => (name.folded(), 2),
         Expr::Function { name, .. } if name == crate::core::columnar::sql::parser::LABEL_AT => ("array_position".into(), 2),
         Expr::Function { name, .. } if name == crate::core::columnar::sql::parser::LABEL_OF => ("array".into(), 2),
+        Expr::Function { name, .. } if name == "__AT_UTC" => ("timezone".into(), 2),
+        // An operator the parser reads as a call.
+        Expr::Function { name, .. } if name.starts_with("__") => ("?column?".into(), 0),
         Expr::Function { name, .. } => (name.to_ascii_lowercase(), 2),
         Expr::Window { func, .. } => output_name(func),
         Expr::Extract { .. } => ("extract".into(), 2),
@@ -2868,6 +2999,30 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
         }
         return Ok(AggSpec { f: AggF::CountStar, arg: None, by: None, distinct: false, ty: Ty::Int, db: DbType::I64 });
     }
+    // `count(x ORDER BY y)`: of these the order changes nothing.
+    if let Some(Expr::Function { name: o, args: of, .. }) = args.first()
+        && o == crate::core::columnar::sql::parser::ORDERED
+    {
+        let exact = matches!(
+            name.as_str(),
+            "COUNT" | "COUNT_IF" | "SUM" | "AVG" | "MIN" | "MAX" | "BOOL_AND" | "EVERY" | "BOOL_OR" | "BIT_AND" | "BIT_OR" | "BIT_XOR"
+        );
+        if !exact || *distinct {
+            return Err("ordered aggregate".into());
+        }
+        for by in &of[1..] {
+            if bind(by, env)?.ty.only_shown() {
+                return Err("an aggregate ordered by a value of this type".into());
+            }
+        }
+        let args = std::iter::once(&of[0]).chain(&args[1..]).cloned().collect();
+        let spec = agg_spec_in(&Expr::Function { name: name.clone(), args, distinct: false, star: false }, env)?;
+        // Doubles added in another order give another last digit.
+        if matches!(spec.f, AggF::Sum | AggF::Avg) && spec.arg.as_ref().is_some_and(|a| a.ty == Ty::F64) {
+            return Err("ordered sum of doubles".into());
+        }
+        return Ok(spec);
+    }
     let count = match name.as_str() {
         "PERCENTILE_CONT" | "PERCENTILE_DISC" | "QUANTILE" | "QUANTILE_CONT" | "QUANTILE_DISC" | "FIRST" | "LAST"
         | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" | "STRING_AGG" => 2,
@@ -3114,6 +3269,8 @@ fn walk_table(t: &TableRef, f: &mut dyn FnMut(&Expr), star: &mut bool) {
             walk_table(left, f, star);
             walk_table(right, f, star);
             if let Some(on) = on {
+                // By the names both have: all are looked at.
+                *star |= matches!(on, Expr::Function { name, .. } if name == crate::core::columnar::sql::parser::BY_NAMES);
                 walk_expr(on, f, star);
             }
         }
