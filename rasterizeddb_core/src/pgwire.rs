@@ -110,6 +110,8 @@ mod value_type_tests;
 #[cfg(test)]
 mod whole_row_tests;
 #[cfg(test)]
+mod whole_row_forms_tests;
+#[cfg(test)]
 mod column_right_tests;
 #[cfg(test)]
 mod literal_type_tests;
@@ -16442,6 +16444,15 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // So with a length `varchar(n)`, `char(n)` or `bit(n)` cannot have.
     if has(" not recognized for type ")
         || (has("length for type ") && (has(" must be at least 1") || has(" cannot exceed ")))
+    {
+        return "22023";
+    }
+    // A document of another shape than the JSON function in `FROM` reads.
+    if (has("cannot call json") && has(" on a"))
+        || has("cannot call populate_composite on ")
+        || has("cannot deconstruct a")
+        || has("cannot extract elements from a")
+        || has(" must be an array of objects")
     {
         return "22023";
     }

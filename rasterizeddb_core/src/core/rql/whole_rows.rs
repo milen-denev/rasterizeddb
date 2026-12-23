@@ -702,7 +702,8 @@ impl<'a> Reader<'a> {
         while self.is_any(i, &["LATERAL", "ONLY"]) {
             i += 1;
         }
-        // How many columns the function in `FROM` has.
+        // How many columns the function in `FROM` has, where they are more
+        // than one: a lone one's row is its value.
         let mut width = None;
         let mut r =
             Relation { alias: String::new(), columns: None, table: None, own: None, start, open: NONE, lateral, function: false, missing, one_row: false };
@@ -731,7 +732,7 @@ impl<'a> Reader<'a> {
             self.names.borrow_mut().extend(first..i);
             if self.paren(i) {
                 r.function = true;
-                let one = self.split(i + 1, self.t[i].mate).len() == 1 || name != "unnest";
+                let arrays = if name == "unnest" { self.split(i + 1, self.t[i].mate).len() } else { 1 };
                 i = self.t[i].mate + 1;
                 let ordinality = self.is(i, "WITH") && self.is(i + 1, "ORDINALITY");
                 if ordinality {
@@ -742,8 +743,8 @@ impl<'a> Reader<'a> {
                     width = Some(2);
                 }
                 r.one_row = ONE_COLUMN.contains(&name.as_str()) && !ordinality;
-                if one && ONE_COLUMN.contains(&name.as_str()) {
-                    width = Some(1 + usize::from(ordinality));
+                if ONE_COLUMN.contains(&name.as_str()) {
+                    width = Some(arrays + usize::from(ordinality)).filter(|&n| n > 1);
                 }
             } else {
                 if self.kind(i) == Some(Kind::Star) {
@@ -893,6 +894,10 @@ impl<'a> Reader<'a> {
         }
         if distinct {
             return Some(self.replaced(lo, close, format!("to_jsonb({})", value_call(&self.row_of(&r)?, false))));
+        }
+        // A function's lone column counts where it is not NULL.
+        if r.function && r.columns.is_none() {
+            return None;
         }
         if !r.missing {
             return Some(self.replaced(first, close, "*".to_string()));
@@ -1756,9 +1761,11 @@ mod tests {
             "SELECT __rdb_record_json('a', j.a, 'b', j.b) AS row_to_json FROM jsonb_to_recordset('[]') AS j(a int, b numeric(10,2))",
         );
         check(
-            "SELECT to_json(g) FROM generate_series(1, 2) AS g(n)",
-            "SELECT __rdb_record_json('n', g.n) AS to_json FROM generate_series(1, 2) AS g(n)",
+            "SELECT to_json(g) FROM generate_series(1, 2) WITH ORDINALITY AS g(n, o)",
+            "SELECT __rdb_record_json('n', g.n, 'o', g.o) AS to_json FROM generate_series(1, 2) WITH ORDINALITY AS g(n, o)",
         );
+        // One column's row is its value.
+        check("SELECT to_json(g) FROM generate_series(1, 2) AS g(n)", "(as written)");
         check(
             "SELECT json_object_agg(a.id, a ORDER BY a.id) FROM a",
             "SELECT json_object_agg(a.id, __rdb_record_json('id', a.id, 'name', a.name) ORDER BY a.id) FROM a",
