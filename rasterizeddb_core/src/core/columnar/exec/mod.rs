@@ -1075,7 +1075,7 @@ async fn matching_rows_as(
         }
         format!("0A000: DELETE … WHERE on column-only table \"{of}\" is not supported for this condition: {why}")
     };
-    let q = super::sql::parse_query(&sql).map_err(|e| refused(&e))?;
+    let q = super::sql::parse_answered(&sql).map_err(|e| refused(&e))?;
     let wanted = plan::wanted_columns(&q);
     let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw).await? else {
         return Err(refused("it reads a type the columnar engine does not compute in, or too many rows wait outside the row groups"));
