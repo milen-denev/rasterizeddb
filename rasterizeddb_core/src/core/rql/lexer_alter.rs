@@ -599,7 +599,9 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             // per document key. A column's kind is read from its schema (a
             // `json_columns` entry or not), so columns added the old way keep
             // reading as they were.
-            let json = crate::json_shadow_tables()
+            // (Nor in a table whose rows go into row groups:
+            // `json_map::shreds_new_columns`.)
+            let json = crate::core::rql::json_map::shreds_new_columns()
                 && type_tokens
                     .first()
                     .map(|t| {

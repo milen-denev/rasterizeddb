@@ -338,7 +338,9 @@ async fn create(
             return Ok(Err(refuse("42P07", format!("relation \"{beside}\" already exists: a settling table \"{name}\" makes one of that name"))));
         }
     }
-    tri!(run_plain(database, state, &format!("CREATE TABLE {} {body}", quote_ident(name)), true).await?);
+    let make = format!("CREATE TABLE {} {body}", quote_ident(name));
+    // (Its rows go into row groups, which hold a JSON column whole or not at all.)
+    tri!(crate::core::rql::json_map::storing_whole(true, run_plain(database, state, &make, true)).await?);
     let (declared, names) = tri!(columns_of(database, name));
     tri!(check_rule(database, state, name, rule).await?);
     let make = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&settled), declared.join(", "));

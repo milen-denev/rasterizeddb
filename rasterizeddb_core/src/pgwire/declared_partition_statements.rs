@@ -639,7 +639,9 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
     }
     match statement {
         Statement::CreateParent { name, strategy, keys, table_sql, analytics, .. } => {
-            step!(run_plain(database, state, &table_sql, true).await?);
+            // (The rows of an analytics table go into row groups.)
+            let made = run_plain(database, state, &table_sql, true);
+            step!(crate::core::rql::json_map::storing_whole(analytics.is_some(), made).await?);
             let Some(view) = database.schema_view(&name) else {
                 return Ok(Err(refuse("XX000", format!("the table \"{name}\" was not created"))));
             };
@@ -741,7 +743,10 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                     continue;
                 }
                 let own = dp::retarget(&dp::without_identity_options(statement), &loaded.parent.name, &name);
-                step!(run_plain(database, state, &own, true).await?);
+                // A JSON column is kept as the parent keeps it.
+                let whole = !loaded.schema.json_columns.iter().any(|c| !c.is_deleted);
+                let made = run_plain(database, state, &own, true);
+                step!(crate::core::rql::json_map::storing_whole(whole, made).await?);
             }
             // The parent's sequences number every partition's rows: a
             // partition made from the recipe has sequences of its own.

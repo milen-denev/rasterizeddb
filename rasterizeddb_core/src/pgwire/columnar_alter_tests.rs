@@ -808,3 +808,53 @@ async fn a_kept_snapshot_hides_no_row_from_an_alter() {
     ok(&db, &mut a, "ROLLBACK").await;
     assert_eq!(read(&db, &mut a, "SELECT count(*), count(v) FROM ks").await, "5|5");
 }
+
+/// A JSON column is added like any other: NULL in the rows there are, and
+/// back out with a rollback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_only_table_is_given_a_json_column() {
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().to_string();
+    let mut db = Arc::new(Database::new_named(&root, false, "json_added").await);
+    let mut s = session(&db);
+    let name = |lie: Lie| format!("aj_{}", format!("{lie:?}").to_lowercase());
+    for lie in LIES {
+        let t = name(lie);
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, v INT) USING column_only")).await;
+        put(&db, &mut s, &t, &ROWS, lie).await;
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN j JSONB")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 50, '[1]')")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(*), count(j) FROM {t}")).await, "5|1", "{t}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await, "1|10;2|20;3|30;4|40", "{t}");
+
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN j JSONB, ADD COLUMN k JSON")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 50, '{{\"b\": 1, \"a\": [1, 2]}}', '{{\"b\":  1}}')")).await;
+        if lie != Lie::Waiting {
+            declared_partition_statements::analytics::move_waiting(&db, &t).await.map_err(|e| e.1.clone()).unwrap();
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {t} (id, j) VALUES (6, '[]')")).await;
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN m JSONB DEFAULT '[]'")).await, "0A000", "{t}");
+    }
+    for restarted in [false, true] {
+        for lie in LIES {
+            let t = name(lie);
+            assert_eq!(
+                read(&db, &mut s, &format!("SELECT id, v, j, k FROM {t} ORDER BY id")).await,
+                "1|10||;2|20||;3|30||;4|40||;5|50|{\"a\": [1, 2], \"b\": 1}|{\"b\":  1};6||[]|",
+                "{t}, restarted: {restarted}"
+            );
+            assert_eq!(read(&db, &mut s, &format!("SELECT id FROM {t} WHERE j->>'b' = '1'")).await, "5", "{t}");
+        }
+        if restarted {
+            return;
+        }
+        drop(s);
+        drop(db);
+        crate::core::wal::remove_for(&root);
+        db = Arc::new(Database::new_named(&root, false, "json_added").await);
+        s = session(&db);
+    }
+}

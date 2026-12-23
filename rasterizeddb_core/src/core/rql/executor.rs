@@ -20939,7 +20939,16 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         };
     }
 
-    let mut plans = match lexer_alter::parse_alter_table_actions_tagged(sql) {
+    // Whether a JSON column it adds is stored whole though the setting is to
+    // take it apart is its table's to say, and not in the statement.
+    let whole = crate::core::rql::json_map::stored_whole()
+        || crate::json_shadow_tables()
+            && crate::core::sql_scan::contains_ignore_ascii_case(sql, b"json")
+            && match Box::pin(stores_json_whole(database, sql, tx)).await {
+                Ok(whole) => whole,
+                Err(e) => return ddl_error(&e),
+            };
+    let mut plans = match crate::core::rql::json_map::stored_whole_in(whole, || lexer_alter::parse_alter_table_actions_tagged(sql)) {
         Ok(p) => p,
         Err(e) => {
             error!("Cannot parse ALTER TABLE: {}", e);
@@ -21196,6 +21205,48 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         added.extend(added_now);
     }
     result
+}
+
+/// Whether the table `sql` alters stores a JSON column added to it whole,
+/// though new ones are to be taken apart: one whose rows are in row groups or
+/// will be. That is a column-only table, a settling one, and an analytics
+/// table or a parent with a column-only partition, each with its partitions,
+/// which have the columns of their parent. A parent that has a column taken
+/// apart already goes on as it is, and so do its partitions.
+async fn stores_json_whole(database: &Arc<Database>, sql: &str, tx: TxId) -> Result<bool, String> {
+    use crate::core::rql::declared_partitions as dp;
+    // (What cannot be read is refused where it is read to be run.)
+    let Ok(actions) = crate::core::rql::lexer_alter::parse_alter_table_actions(sql) else { return Ok(false) };
+    let Some(name) = actions.into_iter().next().map(|a| a.table_name) else { return Ok(false) };
+    let column_only = |table: &str| database.schema_view(table).is_some_and(|v| v.schema().special.is_column_only());
+    let apart = |table: &str| {
+        database.schema_view(table).is_some_and(|v| v.schema().json_columns.iter().any(|c| !c.is_deleted))
+    };
+    if column_only(&name) {
+        return Ok(true);
+    }
+    let quote = |name: &str| crate::auth::quote(&name.to_ascii_lowercase());
+    if database.has_table("__rdb_settling") && !apart(&name) {
+        let found = format!("SELECT tbl FROM __rdb_settling WHERE tbl = {}", quote(&name));
+        if !dp::rows(database, &found, Some(tx)).await?.is_empty() {
+            return Ok(true);
+        }
+    }
+    if !database.has_table(dp::PART_TABLE) {
+        return Ok(false);
+    }
+    let parent = dp::parent_of(database, &name, Some(tx)).await?.unwrap_or(name);
+    if apart(&parent) {
+        return Ok(false);
+    }
+    let family = format!("SELECT name, parent, bound FROM {} WHERE name = {1} OR parent = {1}", dp::PART_TABLE, quote(&parent));
+    Ok(dp::rows(database, &family, Some(tx)).await?.iter().filter(|r| r.len() == 3).any(|r| {
+        if r[1].is_empty() {
+            crate::core::rql::analytics::Options::decode(&r[2]).is_some()
+        } else {
+            column_only(&r[0])
+        }
+    }))
 }
 
 /// Frees a column name still held by a dropped column.
@@ -22815,10 +22866,9 @@ async fn execute_alter_table_action(
         let in_groups = rows_go_to_groups();
         #[cfg(feature = "columnar")]
         let row_count = if in_groups && table.schema.special.is_column_only() && matches!(plan.action, AlterAction::AddColumn { .. }) {
-            if let AlterAction::AddColumn { json, db_type, .. } = &plan.action
-                && (*json || matches!(db_type, crate::core::db_type::DbType::JSONB))
-            {
-                return ddl_error("0A000: a JSON column is not supported on a column-only table");
+            // (`stores_json_whole` has it stored whole here.)
+            if matches!(&plan.action, AlterAction::AddColumn { json: true, .. }) {
+                return ddl_error("0A000: a JSON column kept in a table of its own is not supported on a column-only table");
             }
             // A column that is there already changes nothing below.
             let new = match &plan.action {

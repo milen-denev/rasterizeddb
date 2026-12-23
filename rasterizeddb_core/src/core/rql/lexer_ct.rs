@@ -516,7 +516,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 None => {}
             }
 
-            let data_type = if is_json && crate::json_shadow_tables() {
+            // (A column-only table's rows go into row groups, as do those of
+            // a table made for a file.)
+            let whole = kind.is_column_only() || crate::core::rql::cte::is_file_stage(&table_name);
+            let data_type = if is_json && !whole && crate::core::rql::json_map::shreds_new_columns() {
                 // Shredded: the column holds a reference and the sidecar says
                 // which table the document was taken apart into.
                 json_columns.push(crate::core::rql::json_map::JsonColumn {

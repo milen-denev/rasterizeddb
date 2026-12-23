@@ -40,6 +40,35 @@ use serde_json::Value;
 use crate::core::db_type::DbType;
 use crate::core::value_codec;
 
+tokio::task_local! {
+    /// Whether the statement being run stores its JSON columns whole.
+    static WHOLE: bool;
+}
+
+/// Whether a column declared `JSON` or `JSONB` now is taken apart into a
+/// table of its own: when [`crate::json_shadow_tables`] says so, and the
+/// table is not one whose rows are, or will be, in row groups. A document
+/// apart from its row is not carried there.
+pub fn shreds_new_columns() -> bool {
+    crate::json_shadow_tables() && !stored_whole()
+}
+
+/// Whether this runs under [`storing_whole`] or [`stored_whole_in`].
+pub fn stored_whole() -> bool {
+    WHOLE.try_with(|whole| *whole).unwrap_or(false)
+}
+
+/// Runs `fut`, whose statements store a JSON column they declare whole when
+/// `whole`, whatever the setting is.
+pub fn storing_whole<F: std::future::Future>(whole: bool, fut: F) -> impl std::future::Future<Output = F::Output> {
+    WHOLE.scope(whole, fut)
+}
+
+/// [`storing_whole`] for what does not wait.
+pub fn stored_whole_in<R>(whole: bool, f: impl FnOnce() -> R) -> R {
+    WHOLE.sync_scope(whole, f)
+}
+
 /// Prefix marking a table as the engine's rather than the user's.
 pub const SHADOW_TABLE_PREFIX: &str = "__json_";
 
