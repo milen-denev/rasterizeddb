@@ -531,6 +531,9 @@ async fn convert(database: &Arc<Database>, partitions: &[&Partition]) -> Result<
 /// partition catalogue.
 pub static JOB_SECS: AtomicU64 = AtomicU64::new(60);
 
+/// Seconds from the start of the server to the first pass.
+const FIRST_SECS: u64 = 5;
+
 /// What a job last did to a table.
 #[derive(Debug, Clone, Default)]
 pub struct Ran {
@@ -579,13 +582,16 @@ where
         // left alone.
         let mut frozen: HashMap<(u64, String), (u64, bool)> = HashMap::new();
         let mut since = std::time::Instant::now();
+        // The first pass soon after the start: a continuous view has no rows
+        // it may use until then, and reads its whole source.
+        let mut first = true;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             if databases.strong_count() == 0 {
                 return;
             }
             let secs = JOB_SECS.load(Ordering::Relaxed);
-            if secs == 0 || since.elapsed().as_secs() < secs {
+            if secs == 0 || since.elapsed().as_secs() < if first { secs.min(FIRST_SECS) } else { secs } {
                 continue;
             }
             let Some(map) = databases.upgrade() else { return };
@@ -594,6 +600,7 @@ where
             for database in mine {
                 pass(&database, &mut frozen).await;
             }
+            first = false;
             since = std::time::Instant::now();
         }
     });

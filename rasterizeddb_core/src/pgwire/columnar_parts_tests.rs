@@ -465,3 +465,71 @@ async fn a_literal_without_a_zone_finds_its_partition_in_every_time_zone() {
     })
     .await;
 }
+
+/// A database on disk, and what closes it again as a stop of the server does.
+async fn open(path: &str) -> Arc<Database> {
+    Arc::new(Database::new_named(path, false, "columnar_parts").await)
+}
+
+fn close(db: Arc<Database>, s: Session, path: &str) {
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(path);
+}
+
+/// The partitions a continuous view has good rows of.
+fn stored(db: &Arc<Database>) -> usize {
+    db.views.rollups.iter().map(|k| k.iter().filter(|(name, s)| crate::core::rql::rollups::holds(db, name, s)).count()).sum()
+}
+
+/// What the store has is not trusted after a start. The view was read from
+/// its whole source until two refreshes had passed, two days of a view that
+/// is refreshed once a day.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuous_view_is_ready_soon_after_a_start() {
+    use super::declared_partition_statements::analytics::pass_now;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&path).unwrap();
+    let db = open(&path).await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE av (ts TIMESTAMPTZ NOT NULL, k INT, v INT) WITH (partition_interval = '1 day')").await;
+    ok(&db, &mut s, "INSERT INTO av VALUES ('2026-01-01 05:00+00', 1, 10), ('2026-01-02 05:00+00', 1, 20), ('2026-01-03 05:00+00', 2, 30)").await;
+    ok(
+        &db,
+        &mut s,
+        "CREATE MATERIALIZED VIEW av_d WITH (refresh = 'continuous', refresh_every = '1 day') AS \
+         SELECT time_bucket('1 day', ts) AS d, k, count(*) AS n, sum(v) AS total FROM av GROUP BY 1, 2",
+    )
+    .await;
+    assert_eq!(stored(&db), 3);
+    let read = "SELECT d::date, k, n, total FROM av_d ORDER BY 1, 2";
+    let before = "2026-01-01|1|1|10 2026-01-02|1|1|20 2026-01-03|2|1|30";
+    assert_eq!(lines(&db, &mut s, read).await, before);
+    close(db, s, &path);
+
+    let db = open(&path).await;
+    let mut s = session(&db);
+    let mut writer = session(&db);
+    assert_eq!(stored(&db), 0);
+    assert_eq!(lines(&db, &mut s, read).await, before);
+    // One partition has a writer at the first pass, and only waits for the next.
+    ok(&db, &mut writer, "BEGIN").await;
+    ok(&db, &mut writer, "INSERT INTO av VALUES ('2026-01-03 06:00+00', 2, 5)").await;
+    pass_now(&db).await;
+    assert_eq!(stored(&db), 2);
+    ok(&db, &mut writer, "COMMIT").await;
+    assert_eq!(lines(&db, &mut s, read).await, "2026-01-01|1|1|10 2026-01-02|1|1|20 2026-01-03|2|2|35");
+    pass_now(&db).await;
+    assert_eq!(stored(&db), 3);
+    assert_eq!(lines(&db, &mut s, read).await, "2026-01-01|1|1|10 2026-01-02|1|1|20 2026-01-03|2|2|35");
+    // With rows of each, the view's own time is waited for.
+    ok(&db, &mut s, "INSERT INTO av VALUES ('2026-01-01 07:00+00', 1, 1)").await;
+    for _ in 0..3 {
+        pass_now(&db).await;
+    }
+    assert_eq!(stored(&db), 2);
+    assert_eq!(lines(&db, &mut s, read).await, "2026-01-01|1|2|11 2026-01-02|1|1|20 2026-01-03|2|2|35");
+    drop(writer);
+    close(db, s, &path);
+}
