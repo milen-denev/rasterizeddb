@@ -39,6 +39,8 @@ pub mod firewall;
 pub mod handover;
 pub mod hooks;
 pub mod limits;
+#[cfg(feature = "config_api")]
+pub mod linger;
 pub mod login_keys;
 pub mod meter;
 mod kv;
@@ -89,6 +91,8 @@ pub fn supports(mut args: impl Iterator<Item = String>) -> Option<i32> {
         // `handover-link`: the hand-over in which every listener is passed
         // and the old process goes on serving when the new one fails.
         "handover" | "handover-link" if cfg!(unix) => 0,
+        // The old process may stay with its sessions (`linger`).
+        "handover-linger" if cfg!(all(unix, feature = "config_api")) => 0,
         "check-config" => 0,
         _ => 1,
     })
@@ -301,6 +305,12 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[cfg(unix)]
     if let Some(i) = &incoming {
         shared.drain.follows(i.old());
+        // It may stay with its sessions: what is changed here from now on is
+        // for it too.
+        #[cfg(feature = "config_api")]
+        if i.may_linger() && !shared.cfg.handover_linger.is_zero() {
+            shared.drain.elsewhere.expect(&shared);
+        }
     }
 
     // Every listener is bound before any worker starts, so a bind error is
@@ -385,18 +395,27 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[cfg(unix)]
     if let Some(i) = incoming.take() {
         #[cfg(feature = "config_api")]
-        let keep = {
-            let (x, rt) = (shared.hooks.api.clone(), side.handle().clone());
-            move |state: Vec<u8>| {
-                if let Some(x) = x {
-                    rt.spawn(async move { x.handover_import(state).await });
+        let (linger, told) = {
+            let linger = Some((shared.cfg.handover_linger, shared.cfg.handover_linger_spread)).filter(|(time, _)| !time.is_zero());
+            let (shared, rt, old) = (shared.clone(), side.handle().clone(), i.old());
+            let told = move |after: handover::After| match after {
+                handover::After::Lingers(link, said) => {
+                    log::info!("handover: the gateway this one took over from keeps the sessions it has");
+                    rt.spawn(linger::follow(shared.clone(), link, said, old.clone()));
                 }
-            }
+                handover::After::Drains => shared.drain.elsewhere.apart(),
+                handover::After::Counted(state) => {
+                    if let Some(x) = shared.hooks.api.clone() {
+                        rt.spawn(async move { x.handover_import(state).await });
+                    }
+                }
+            };
+            (linger, told)
         };
         #[cfg(not(feature = "config_api"))]
-        let keep = |_: Vec<u8>| {};
-        i.ready(keep)?;
-        log::info!("handover: serving in place of the running gateway, which drains");
+        let (linger, told) = (None, |_: handover::After| {});
+        i.ready(linger, told)?;
+        log::info!("handover: serving in place of the running gateway");
         // Sockets of addresses this configuration does not have.
         side.spawn(async {
             tokio::time::sleep(Duration::from_secs(20)).await;
@@ -410,6 +429,11 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     // not open its store again.
     #[cfg(unix)]
     let mut handed: Option<handover::Handed> = None;
+    // The new process was told to stop as soon as it served.
+    #[cfg(unix)]
+    let mut new_stops = false;
+    #[cfg(all(unix, feature = "config_api"))]
+    let mut lingering: Option<Arc<linger::Lingering>> = None;
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut failed: Option<String> = None;
     let drained = side.block_on(async {
@@ -436,11 +460,12 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
                             h.new.signal(rustix::process::Signal::TERM);
                             h.settled();
                             handed = Some(h);
+                            new_stops = true;
                             break;
                         }
                         Ok(mut h) => match handover::notify_main_pid(h.pid) {
                             Ok(()) => {
-                                log::info!("handover: process {} serves; this one drains", h.pid);
+                                log::info!("handover: process {} serves in place of this one", h.pid);
                                 h.settled();
                                 handed = Some(h);
                                 break;
@@ -487,7 +512,25 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         let (handed_over, new_ended) = (new.is_some(), move || new.as_ref().is_some_and(|n| n.ended()));
         #[cfg(not(unix))]
         let (handed_over, new_ended) = (false, || false);
-        stop(&shared, &stop_tx, &mut signals, handed_over, new_ended).await
+        // The sessions open here stay for a while, if the new process says so.
+        #[allow(unused_mut)]
+        let mut over = None;
+        #[cfg(all(unix, feature = "config_api"))]
+        if !new_ended()
+            && let Some(h) = handed.as_mut().filter(|_| !new_stops)
+            && let Some((time, spread)) = h.linger
+        {
+            match h.link().and_then(|link| linger::linger(&shared, link, time, spread)) {
+                Ok(l) => {
+                    // Its last counts go another way.
+                    h.linger = None;
+                    over = stay(&shared, &l, time, &mut signals, &new_ended).await;
+                    lingering = Some(l);
+                }
+                Err(e) => log::warn!("handover: this process does not stay with its sessions ({e})"),
+            }
+        }
+        stop(&shared, &stop_tx, &mut signals, handed_over, new_ended, over).await
     });
     // What an extension keeps in memory (a traffic ledger) written out
     // while the store is still open, within five seconds.
@@ -510,6 +553,16 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         };
         #[cfg(not(feature = "config_api"))]
         let state = Vec::new();
+        #[cfg(feature = "config_api")]
+        let state = match &lingering {
+            Some(l) => {
+                let _ = side.block_on(async { tokio::time::timeout(Duration::from_secs(5), l.finish(state)).await });
+                Vec::new()
+            }
+            None => state,
+        };
+        #[cfg(not(feature = "config_api"))]
+        let _ = new_stops;
         h.finish(&state);
     }
     // The store is closed whole; nothing else is waited for.
@@ -559,7 +612,12 @@ async fn exchange(
 ) -> Result<handover::Handed, handover::Refused> {
     use handover::Refused;
     // One old process at a time: whoever asks a gateway what is left hears
-    // of the one before it, and of no other.
+    // of the one before it, and of no other. One that stayed ends now.
+    #[cfg(feature = "config_api")]
+    if shared.drain.old_process().is_some() {
+        log::info!("handover: the process this one took over from ends first");
+        shared.drain.elsewhere.leave(Duration::ZERO);
+    }
     let until = Instant::now() + shared.cfg.drain + Duration::from_secs(10);
     let alone = async {
         while shared.drain.old_process().is_some() {
@@ -678,41 +736,118 @@ async fn reopen_store(
     Ok(((db, client), task))
 }
 
+/// Why a drain is cut short.
+enum Over {
+    /// A stop was asked for (again).
+    Asked,
+    /// The process this one handed over to ended.
+    NewGone,
+}
+
+/// A moment's wait, unless something cuts the drain short.
+async fn pause(signals: &mut Signals, new_ended: &impl Fn() -> bool) -> Option<Over> {
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(20)) => new_ended().then_some(Over::NewGone),
+        asked = signals.next() => matches!(asked, Signal::Stop).then_some(Over::Asked),
+    }
+}
+
+/// How long connections that have not logged in are waited for.
+const LOGINS: Duration = Duration::from_secs(5);
+
+/// Logged in: `sessions` has the logins under way as well.
+fn logged_in(shared: &Shared) -> usize {
+    shared.sessions.load(Ordering::Acquire).saturating_sub(shared.logins.count())
+}
+
+/// Accepted, or about to be, and not logged in.
+fn unfinished(shared: &Shared) -> usize {
+    let drain = &shared.drain;
+    drain.accept_loops() + drain.accepted_open().saturating_sub(logged_in(shared)) + drain.native_unfinished()
+}
+
+/// What a stop waits for. Forwarded connections live long (a consumer, a
+/// subscriber) and are cut by any stop: a new process that serves
+/// (`handed_over`) gives them their time, a restart does not make everyone
+/// else wait for them.
+pub(crate) fn open_connections(shared: &Shared, handed_over: bool) -> usize {
+    logged_in(shared) + shared.drain.others() + if handed_over { shared.drain.forwarded() } else { 0 }
+}
+
+/// Goes on serving what is open here and accepts nothing more ([`linger`]):
+/// until nothing is left, or the time is over (or it is told to leave) and the
+/// idle sessions have ended one group after the other, or the new process no
+/// longer asks. Then, or cut short (`Some`), it is for [`stop`] to end the rest.
+#[cfg(all(unix, feature = "config_api"))]
+async fn stay(shared: &Shared, lingering: &linger::Lingering, time: Duration, signals: &mut Signals, new_ended: &impl Fn() -> bool) -> Option<Over> {
+    let began = Instant::now();
+    shared.drain.go(Stage::Closed);
+    log::info!("handover: this process keeps the {} connections it has for up to {} s", open_connections(shared, true), time.as_secs());
+    let mut leaving: Option<Instant> = None;
+    loop {
+        if open_connections(shared, true) == 0 && (unfinished(shared) == 0 || began.elapsed() >= LOGINS) {
+            return None;
+        }
+        if lingering.is_lost() {
+            log::warn!("handover: the process that serves no longer asks this one; draining");
+            return None;
+        }
+        if let Some(spread) = lingering.leaves() {
+            let since = *leaving.get_or_insert_with(|| {
+                log::info!("handover: idle sessions end over the next {} s", spread.as_secs());
+                lingering.begun();
+                Instant::now()
+            });
+            if since.elapsed() >= spread {
+                return None;
+            }
+            let part = since.elapsed().as_secs_f64() / spread.as_secs_f64();
+            shared.drain.leave(1 + (part * drain::GROUPS as f64) as u64);
+        }
+        match pause(signals, new_ended).await {
+            None => {}
+            // The service stops: as any stop, with a drain; the next one cuts it.
+            Some(Over::Asked) => return None,
+            gone => return gone,
+        }
+    }
+}
+
 /// Stops ([`drain`]): nothing more is accepted, what is open ends as it
 /// comes to an end, and what is left at the deadline (`drain_secs`), or when
 /// a stop is asked for (again), is told and closed. `Err` when the process
 /// handed over to ended meanwhile (`new_ended`): then nothing serves until
 /// this one is gone too, so it goes at once.
-async fn stop(shared: &Shared, stop_tx: &tokio::sync::watch::Sender<bool>, signals: &mut Signals, handed_over: bool, new_ended: impl Fn() -> bool) -> Result<(), String> {
-    /// How long connections that have not logged in are waited for.
-    const LOGINS: Duration = Duration::from_secs(5);
-    enum Over {
-        Asked,
-        NewGone,
-    }
+async fn stop(
+    shared: &Shared,
+    stop_tx: &tokio::sync::watch::Sender<bool>,
+    signals: &mut Signals,
+    handed_over: bool,
+    new_ended: impl Fn() -> bool,
+    // Cut short already.
+    mut over: Option<Over>,
+) -> Result<(), String> {
     let new_ended = &new_ended;
-    let pause = async |signals: &mut Signals| -> Option<Over> {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(20)) => new_ended().then_some(Over::NewGone),
-            asked = signals.next() => matches!(asked, Signal::Stop).then_some(Over::Asked),
-        }
-    };
     let drain = &shared.drain;
-    // Logged in: `sessions` has the logins under way as well.
-    let logged_in = || shared.sessions.load(Ordering::Acquire).saturating_sub(shared.logins.count());
-    let unfinished = || drain.accept_loops() + drain.accepted_open().saturating_sub(logged_in()) + drain.native_unfinished();
-    // Forwarded connections live long (a consumer, a subscriber) and are cut
-    // by any stop: a new process that serves gives them their time, a restart
-    // does not make everyone else wait for them.
-    let open = || logged_in() + drain.others() + if handed_over { drain.forwarded() } else { 0 };
+    let unfinished = || unfinished(shared);
+    // A process that stayed with its sessions after a handover to this one goes
+    // with it: it is told to drain now, and has the same time.
+    #[cfg(feature = "config_api")]
+    let another = !handed_over && drain.elsewhere.stays();
+    #[cfg(not(feature = "config_api"))]
+    let another = false;
+    #[cfg(feature = "config_api")]
+    if another {
+        drain.elsewhere.leave(Duration::ZERO);
+    }
+    let open = || open_connections(shared, handed_over) + usize::from(another && drain.old_process().is_some());
 
     let began = Instant::now();
     drain.go(Stage::Closed);
-    let mut over = None;
     if handed_over {
         // Whoever was accepted here logs in here.
         while over.is_none() && unfinished() > 0 && began.elapsed() < LOGINS {
-            over = pause(signals).await;
+            over = pause(signals, new_ended).await;
         }
     }
     log::info!("draining: no new connections; idle sessions close now, the rest when their transaction ends");
@@ -727,7 +862,7 @@ async fn stop(shared: &Shared, stop_tx: &tokio::sync::watch::Sender<bool>, signa
         if Instant::now() >= deadline {
             break;
         }
-        over = pause(signals).await;
+        over = pause(signals, new_ended).await;
     }
     let left = open();
     match over {
@@ -737,7 +872,7 @@ async fn stop(shared: &Shared, stop_tx: &tokio::sync::watch::Sender<bool>, signa
     }
     drain.go(Stage::Cut);
     let until = Instant::now() + Duration::from_millis(1500);
-    while logged_in() + drain.others() > 0 && Instant::now() < until {
+    while logged_in(shared) + drain.others() > 0 && Instant::now() < until {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     match over {

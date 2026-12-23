@@ -274,7 +274,13 @@ impl Ledger {
         Ok(written)
     }
 
-    /// What is in memory, as bytes for the process that takes over from
+    /// The store is another process's: nothing is written to it any more, and
+    /// what is counted waits for [`Ledger::export`].
+    pub fn handed_over(&self) {
+        *self.store.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Takes what is in memory, as bytes for the process that takes over from
     /// this one at a handover (`rasterizeddb_gateway::handover`): the store
     /// is that process's by then, so this one cannot write it. One line a
     /// row: the hour, the five counts, then the database (which may hold
@@ -284,7 +290,7 @@ impl Ledger {
             let t = rasterizeddb_gateway::meter::take_unmetered();
             self.add(now_secs(), GATEWAY_TRAFFIC, &Counts::of(&t));
         }
-        let mut rows: Vec<(Key, Counts)> = self.pending().into_iter().collect();
+        let mut rows: Vec<(Key, Counts)> = std::mem::take(&mut *self.drain()).into_iter().collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         let mut out = String::new();
         for ((hour, database), c) in rows {
@@ -578,6 +584,7 @@ mod tests {
         old.add(7200 + 5, "acme", &Counts { in_wire: 1, in_plain: 2, out_wire: 3, out_plain: 4, statements: 5 });
         old.add(3600, "two words", &Counts { in_wire: 9, ..Counts::default() });
         let state = old.export();
+        assert!(old.export().is_empty(), "given once");
         let new = Ledger::with_bound(std::time::Duration::from_secs(60), 100, false);
         new.add(7200, "acme", &Counts { statements: 1, ..Counts::default() });
         assert_eq!(new.import(&state), 2);

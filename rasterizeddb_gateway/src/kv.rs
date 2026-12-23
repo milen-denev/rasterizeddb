@@ -330,7 +330,7 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
     let replies_of = |database: &str| pg::Held::new(&shared.large).sharing(shared.hooks.limits.of(database).replies()).lasting();
     let mut unread = replies_of(&shared.cfg.api_shard_database);
     let stall = (!shared.cfg.message_stall.is_zero()).then_some(shared.cfg.message_stall);
-    let draining = shared.drain.reached(crate::drain::Stage::Draining);
+    let draining = shared.drain.until_leaves(shared.drain.place());
     tokio::pin!(draining);
     loop {
         held.hold(0);

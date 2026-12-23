@@ -147,7 +147,12 @@ const TOKEN: &str = "handover-test-token";
 const SOON: Duration = Duration::from_secs(40);
 
 impl Gateway {
+    /// One whose old process drains at once.
     fn start(name: &str) -> Gateway {
+        Gateway::start_with(name, "handover_linger_secs = 0")
+    }
+
+    fn start_with(name: &str, more: &str) -> Gateway {
         let dir = std::env::temp_dir().join(format!("rdb-gw-handover-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -160,7 +165,7 @@ impl Gateway {
         std::fs::write(
             dir.join("conf"),
             format!(
-                "listen = {listen}\nworkers = 2\nmap = {d}/map\nadmin = off\napi_listen = {api}\napi_token_file = {d}/token\nconfig_dir = {d}/store\nshard_hold = on\ndrain_secs = 60\n"
+                "listen = {listen}\nworkers = 2\nmap = {d}/map\nadmin = off\napi_listen = {api}\napi_token_file = {d}/token\nconfig_dir = {d}/store\nshard_hold = on\ndrain_secs = 60\n{more}\n"
             ),
         )
         .unwrap();
@@ -321,6 +326,29 @@ fn the_old_process_does_not_outlive_the_new_one() {
     }
     let hold = g.call("GET", "/v1/shards/0/hold", "").expect("the new process's API");
     assert!(hold.contains("\"busy\":1") && hold.contains("\"known\":false"), "{hold}");
+    signal(new, "-KILL");
+    let (status, after) = g.ended();
+    assert!(!status.success(), "for the service manager to start it again");
+    assert!(after < Duration::from_secs(3), "{after:?}");
+    drop(waiting);
+}
+
+/// A process that stays answers for what it has, does what the new one is told,
+/// and ends with it.
+#[test]
+fn a_process_that_stays_answers_the_new_one() {
+    let mut g = Gateway::start_with("stays", "handover_linger_secs = 600");
+    // Accepted by the old process and silent: it stays for a few seconds.
+    let waiting = TcpStream::connect(g.listen).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let old = g.child.id();
+    let new = g.hand_over();
+    let ask = |g: &Gateway| g.call("GET", "/v1/handover", "").unwrap_or_default();
+    g.until("its answers", || ask(&g).contains("\"known\":true"));
+    let said = ask(&g);
+    assert!(said.contains(&format!("\"pid\":{old}")) && said.contains(&format!("\"pid\":{new}")), "{said}");
+    let hold = g.call("PUT", "/v1/shards/0/hold", r#"{"secs": 30}"#).unwrap();
+    assert!(hold.contains("\"held\":true") && hold.contains("\"known\":true") && hold.contains("\"busy\":0"), "{hold}");
     signal(new, "-KILL");
     let (status, after) = g.ended();
     assert!(!status.success(), "for the service manager to start it again");

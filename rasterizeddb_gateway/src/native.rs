@@ -467,6 +467,8 @@ impl NativeScram {
         }
         let mut m = vec![S_OK];
         m.extend_from_slice(server_final.as_bytes());
+        // Its session is counted where nothing can be waited for.
+        self.shared.count_elsewhere(&database).await;
         channel.send(&m).await?;
         Ok(Principal::new(user, false).in_database(database))
     }
@@ -692,6 +694,7 @@ impl Inner {
             return;
         };
         let (weak, stop, shared, database) = (Arc::downgrade(this), this.drop_stop.clone(), this.shared.clone(), this.database.clone());
+        let place = shared.drain.place();
         rt.spawn(async move {
             let dropped = shared.ended.until_over(&database, since);
             tokio::pin!(dropped);
@@ -703,7 +706,7 @@ impl Inner {
                     log::info!("database {database}: a native session's transaction is ended for a restart of its shard");
                     return me.end_now(format!("57P01: {}", crate::state::ENDED_FOR_RESTART)).await;
                 }
-                _ = shared.drain.reached(Stage::Draining) => true,
+                _ = shared.drain.until_leaves(place) => true,
                 _ = stop.notified() => return,
             };
             let Some(me) = weak.upgrade() else { return };

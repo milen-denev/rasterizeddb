@@ -23,12 +23,14 @@ pub struct MapHolder {
     /// Where the highest epoch seen is persisted (R6: the gateway's only
     /// durable state), next to the map file.
     epoch_file: Option<String>,
+    /// The file is written by the process that took over from this one.
+    handed_over: std::sync::atomic::AtomicBool,
 }
 
 impl MapHolder {
     pub fn new(map: ShardMap, epoch_file: Option<String>) -> Result<MapHolder, String> {
         MapHolder::check(&map, epoch_file.as_deref())?;
-        let h = MapHolder { epoch: AtomicU64::new(map.epoch()), map: RwLock::new(Arc::new(map)), epoch_file };
+        let h = MapHolder { epoch: AtomicU64::new(map.epoch()), map: RwLock::new(Arc::new(map)), epoch_file, handed_over: Default::default() };
         h.persist();
         Ok(h)
     }
@@ -119,7 +121,16 @@ impl MapHolder {
         Ok(true)
     }
 
+    /// The epoch's file is another process's from here on: this one, which may
+    /// hear of a new map later, must not put a lower epoch back.
+    pub fn handed_over(&self) {
+        self.handed_over.store(true, Ordering::SeqCst);
+    }
+
     fn persist(&self) {
+        if self.handed_over.load(Ordering::SeqCst) {
+            return;
+        }
         if let Some(f) = &self.epoch_file
             && let Err(e) = write_atomic(f, format!("{}\n", self.epoch()).as_bytes())
         {
@@ -235,6 +246,11 @@ impl LinkCompression {
             *g = levels;
             self.epoch.fetch_add(1, Ordering::AcqRel);
         }
+    }
+
+    /// Every shard's own setting.
+    pub fn levels(&self) -> HashMap<u32, i32> {
+        self.levels.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Shard `shard`'s own setting (0: off), if it has one.
@@ -755,6 +771,41 @@ impl Holds {
         id
     }
 
+    /// The holds in force, and how long each still lasts.
+    pub fn left(&self) -> Vec<(u32, Duration)> {
+        let now = Instant::now();
+        let held = self.held.lock().unwrap();
+        held.iter().filter(|(_, h)| h.until > now).map(|(s, h)| (*s, h.until - now)).collect()
+    }
+
+    /// The holds of another process ([`Self::left`]) are this one's: exactly
+    /// these shards are held, for as long.
+    pub fn mirror(&self, holds: &[(u32, Duration)]) {
+        let now = Instant::now();
+        let changed = {
+            let mut held = self.held.lock().unwrap();
+            let before = held.len();
+            held.retain(|s, _| holds.iter().any(|(x, _)| x == s));
+            let mut changed = held.len() != before;
+            for (shard, time) in holds {
+                let until = now + (*time).min(Self::MAX);
+                match held.get_mut(shard) {
+                    Some(h) => h.until = until,
+                    None => {
+                        let id = self.next.fetch_add(1, Ordering::Relaxed);
+                        held.insert(*shard, Hold { until, id, run: None });
+                        changed = true;
+                    }
+                }
+            }
+            self.active.store(held.len(), Ordering::SeqCst);
+            changed
+        };
+        if changed {
+            self.version.send_modify(|v| *v += 1);
+        }
+    }
+
     /// The hold of `shard` in force lasts for `time` from now at least;
     /// `false` when there is none, and none is made: one that ended must not
     /// stop the shard's clients again.
@@ -1012,6 +1063,21 @@ impl Shared {
         self.auth.forget_database(database);
         self.ended.end(database);
         self.auth.forget_database(database);
+        #[cfg(feature = "config_api")]
+        self.drain.elsewhere.database_ended(database);
+    }
+
+    /// Before a session of `database` is counted: when only the sessions left
+    /// on the process this one took over from ([`crate::linger`]) keep it out,
+    /// they are counted again first. One of them may just have been closed by
+    /// the client that now connects.
+    pub async fn count_elsewhere(&self, database: &str) {
+        #[cfg(feature = "config_api")]
+        if self.hooks.limits.of(database).is_full_with_others() {
+            let _ = Box::pin(crate::linger::ask(self, crate::linger::Ask::default(), Duration::from_secs(1))).await;
+        }
+        #[cfg(not(feature = "config_api"))]
+        let _ = database;
     }
 
     /// Whether a login's keys are checked again when it opens a session on a
@@ -1089,6 +1155,27 @@ mod hold_tests {
         assert!(started.elapsed() >= Duration::from_millis(35) && h.until(Some(1)).is_none());
         h.hold(1, Duration::from_secs(100_000));
         assert!(h.status(1).0.unwrap() <= Holds::MAX);
+    }
+
+    #[test]
+    fn another_processes_holds_are_followed() {
+        let (new, old) = (Holds::default(), Holds::default());
+        new.hold(1, Duration::from_secs(30));
+        new.hold(2, Duration::from_secs(5));
+        old.hold(9, Duration::from_secs(30));
+        let mut changes = old.changes();
+        old.mirror(&new.left());
+        assert!(changes.has_changed().unwrap());
+        assert!(old.until(Some(1)).is_some() && old.until(Some(2)).is_some() && old.until(Some(9)).is_none());
+        changes.borrow_and_update();
+        // The same again, and one shorter: nobody is woken for it.
+        old.mirror(&[(1, Duration::from_secs(1)), (2, Duration::from_secs(5))]);
+        assert!(!changes.has_changed().unwrap());
+        assert!(old.status(1).0.unwrap() <= Duration::from_secs(1));
+        new.release(1);
+        new.release(2);
+        old.mirror(&new.left());
+        assert!(changes.has_changed().unwrap() && old.until(None).is_none());
     }
 
     #[test]

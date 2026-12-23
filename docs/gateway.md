@@ -72,6 +72,8 @@ the file. A dash in a key means the same as an underscore.
 | `native_listen`, `native_role`, `native_database` | off | The native front end (below). |
 | `drain_secs` | `30` | How long a drain (SIGTERM, or a handover) waits for what is still open: PostgreSQL and native sessions, Redis connections, API requests and, at a handover, forwarded connections. What is left then is closed, sessions with `57P01`. |
 | `handover_store_wait_secs` | `120` | At a handover, how long the new process waits for the running one to close the configuration store, from that one's last sign of life (every 5 s since 1.2.10). |
+| `handover_linger_secs` | `3600` | After a handover, how long the old process keeps the sessions it has (Unix, 1.2.10 on both sides). `0`: it drains at once. |
+| `handover_linger_spread_secs` | `300` | Over how long it closes its idle sessions after that, a few at a time. |
 | `shard_timeout_ms` | `0` (none) | A request timeout towards shards. |
 | `shard_statement_timeout_secs` | `900` | How long one statement waits for its shard's answer. Past it the gateway cancels the statement on the shard, closes that session there, frees its turn under `database_max_in_flight` and answers `57014` (inside a transaction the session ends: its outcome is unknown). A native session is closed: a query running there ends, and a write is finished within the shard's own limits (its `statement_timeout`; 60 seconds for a tenant's that has none). `0`: no limit. |
 | `server_version` | `17.0` | What clients see in `server_version`. |
@@ -114,7 +116,9 @@ API, KV and the forwarded ports. They are the same kernel sockets, so a
 connection that arrives during the handover waits in the queue and is
 accepted by the new process: none is refused or reset. Once the new process
 serves, the old one stops accepting, lets whoever it accepted finish logging
-in, and drains as it does on SIGTERM (`drain_secs`), then exits 0.
+in, and **keeps the sessions it has** for `handover_linger_secs` (an hour;
+see below). Then, or at once with `handover_linger_secs = 0`, it drains as it
+does on SIGTERM (`drain_secs`) and exits 0.
 
 - **The configuration store** is closed by the old process and opened by
   the new one during the handover. Connections to the configuration API
@@ -140,18 +144,62 @@ in, and drains as it does on SIGTERM (`drain_secs`), then exits 0.
   manager to start the service.
 - **If the new process dies while the old one still drains**, the old one
   closes what it has left (`57P01`) and exits with an error within 2 seconds.
-- **While the old process still drains**, the new one cannot see its
-  sessions, and says so: `GET /v1/shards/{id}/hold` counts one more `busy`
-  and has `"old_process": {"pid", "known": false}`, and a route is not
-  `drained` (enterprise). Another handover waits for the old process to end.
-- **Forwarded connections** are relayed by the old process for up to
-  `drain_secs`, then end. A relay gateway takes no handover.
+- **While an old process lives that cannot be asked** (it only drains, or
+  does not answer), the new one says so: `GET /v1/shards/{id}/hold` counts one
+  more `busy` and has `"old_process": {"pid", "known": false}`, and a route is
+  not `drained` (enterprise). Another handover waits for the old process to
+  end.
+- **Forwarded connections** are relayed by the old process for as long as it
+  lives. A relay gateway takes no handover.
 - **From and to 1.2.7 to 1.2.9** the handover passes the SQL listeners only;
   the other listeners refuse connections for a moment.
 - `rasterizeddb_gateway --supports handover` exits 0 on a build that has
   this (`handover-link`: as of 1.2.10, `check-config`). Ask the *running*
   binary before signalling: an older one is killed by SIGUSR2. The cloud
   update agent does, and restarts the unit otherwise.
+
+##### Sessions that stay (`handover_linger_secs`, since 1.2.10)
+
+After a handover both processes run: new connections go to the new one, and
+the old one serves the sessions it had until their clients close them. A
+client that keeps a connection for hours notices nothing of the update.
+
+- **When the time is over** the old process closes its idle sessions a few at
+  a time over `handover_linger_spread_secs` (`57P01`), so that a fleet of
+  clients does not log in at one moment. A session in a transaction ends with
+  it, and has `drain_secs` after that.
+- **The new process answers for both.** What is changed through its API holds
+  for the old one's sessions too, and is answered once it does: routes, the
+  firewall, limits, link compression, holds, ended transactions, a dropped
+  database. `busy`, `waiting` and `oldest` of a hold, a route's sessions and
+  `drained`, and a database's sessions are sums over both. A database's
+  session cap counts both; statements in flight and `max_sessions` are
+  counted by each process for itself. A client's cancel request reaches its
+  session wherever it is. `GET /v1/clients` lists the clients of both, one
+  with sessions on both twice; `SHOW GATEWAY`, `SHOW CLIENT STATS` and the
+  metrics endpoint tell of the process that answers alone.
+- **An old process that does not answer** within 5 seconds is killed when the
+  change takes something away (a dropped database, a changed or removed
+  route, a firewall rule, a role or a password): its sessions must not go on
+  under the old rules. If their connection breaks otherwise, the old process
+  drains at once.
+- `GET /v1/handover` shows the two: `{"pid", "version", "old_process":
+  {"pid", "known", "version", "sessions", "leaving", "ms_left"}}`,
+  `old_process` null when there is none. `POST /v1/handover/drain
+  {"spread_secs"?: 0}` ends the old one now, idle sessions over that many
+  seconds: use it when the update must reach everyone, as a security fix.
+- **A stop of the service** (SIGTERM) drains both processes, each within
+  `drain_secs`; the new one waits for the old one. If the new process dies,
+  the old one closes what it has left and exits, for the service manager to
+  start the service.
+- **One old process at a time**: another handover ends the one before it
+  first, which takes up to `drain_secs`.
+- **It costs memory**: a second process, 40 to 60 MB with few connections,
+  and each has limits of its own (`large_message_memory`).
+- The new process's settings count. A build without the configuration API, and
+  1.2.9 and earlier on either side, drain at once.
+- `rasterizeddb_gateway --supports handover-linger` exits 0 on a build that
+  has this.
 
 #### Restarting a shard under its clients
 
@@ -214,8 +262,8 @@ change) from dropped statements into a pause:
     its connections are at rest. A stop then does not wait for them (up to
     0.4 s before). Notifications (`LISTEN`) are not read from a held shard;
     they are when it is back.
-  - A hold is the gateway process's own: a handover of the gateway to a new
-    process ends it.
+  - A hold does not outlive a handover of the gateway: the new process has
+    none. Hold after it, not before.
 
 Port forwards (MySQL, SQL Server, Redis, the broker, Kafka, AMQP, MQTT:
 `/v1/forwards`) carry a client's TCP connection to the shard as it is, so

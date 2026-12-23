@@ -17,6 +17,8 @@
 //! | POST | `/v1/shards` | `{"id", "address", "standbys"?}`: a shard added, owning nothing yet |
 //! | PATCH | `/v1/shards/{id}` | `{"address"?, "standbys"?}`: where a shard is reached |
 //! | DELETE | `/v1/shards/{id}` | a shard that owns no range (and, with the enterprise gateway, holds no routed tenant) leaves the map |
+//! | GET | `/v1/handover` | this process and the one it took over from: `{"pid", "version", "old_process": null \| {"pid", "known", "version", "sessions", "leaving", "ms_left"}}` ([`crate::linger`]) |
+//! | POST | `/v1/handover/drain` | `{"spread_secs"?: 0}`: the process this one took over from ends its sessions now, idle ones over that many seconds; `409` when there is none |
 //! | GET | `/v1/overview` | every shard's status (reachable, round trip, epochs) and backup status, and the gateway's counters: one call for a dashboard |
 //! | GET | `/v1/shards/{id}/status` | reachable, `round_trip_ms` (a Hello on an open connection), `connect_ms` (the poll's own dial: TCP, TLS, handshake), map and schema epoch |
 //! | GET | `/v1/shards/{id}/{view}` | the shard's own view as rows ([`SHARD_VIEWS`]); `?database=` for the per-database ones |
@@ -109,6 +111,31 @@ pub trait ApiExtension: Send + Sync {
     fn handover_export(&self) -> BoxFuture<'_, Vec<u8>> {
         Box::pin(async { Vec::new() })
     }
+    /// After a handover, in the process that stays with the sessions it has
+    /// (`crate::linger`): the store is another's from here on.
+    /// [`ApiExtension::handover_export`] is then asked for more than once, and
+    /// each time gives what was counted since, as text.
+    fn handed_over(&self) {}
+    /// The routes the API keeps, `(database, role)` to where they go, for the
+    /// process that stays; `None`: it does not keep them.
+    fn routes(&self) -> Option<std::collections::BTreeMap<(String, String), String>> {
+        None
+    }
+    /// In the process that stays: these are the routes now
+    /// ([`ApiExtension::routes`]), each changed one set as an edit sets it.
+    fn follow_routes(&self, _routes: &std::collections::BTreeMap<(String, String), String>) {}
+    /// Each route with sessions here: the database, the role, the sessions,
+    /// those in a transaction, and the pooled shard sessions.
+    fn route_counts(&self) -> Vec<(String, String, usize, usize, usize)> {
+        Vec::new()
+    }
+    /// The client statistics, as the API lists them.
+    fn clients(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    /// In the process that stays: `database` was dropped, its sessions here
+    /// are ended.
+    fn database_ended(&self, _database: &str) {}
     /// In the process that took over: the drained one's last counts, to
     /// add to its own.
     fn handover_import(&self, _state: Vec<u8>) -> BoxFuture<'_, ()> {
@@ -223,7 +250,14 @@ pub async fn serve(
                     (503, json!({ "error": "the gateway is handing over to a new process; ask again" }))
                 }
                 Ok(req) => {
-                    let r = answer(&ctx, ext.as_deref(), &token_hash, &req, &mut held).await;
+                    let mut r = answer(&ctx, ext.as_deref(), &token_hash, &req, &mut held).await;
+                    if req.method != "GET" && r.0 != 401 && !is_sql_path(&req.path) {
+                        // Whatever became of it, a part of it may be done.
+                        let secret = req.path.contains("/roles/") || req.path.trim_end_matches('/').ends_with("/password");
+                        if !crate::linger::confirm(&ctx.shared, secret).await {
+                            r = (502, json!({ "error": "done here, but the process this one took over from neither answers nor ends, and may still serve sessions as before: end it, then repeat the request", "answer": r.1 }));
+                        }
+                    }
                     if req.method != "GET" && r.0 != 401 && !is_sql_path(&req.path) {
                         let detail = if r.0 < 300 { String::new() } else { r.1.to_string() };
                         // `actor @ peer: detail`, read apart again by GET /v1/audit.
@@ -363,7 +397,7 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
     tokio::time::timeout(std::time::Duration::from_secs(10), read).await.map_err(|_| (400, "the request took too long".to_string()))?
 }
 
-fn running_json<'a>(running: impl Iterator<Item = &'a crate::state::Running>) -> Value {
+pub(crate) fn running_json<'a>(running: impl Iterator<Item = &'a crate::state::Running>) -> Value {
     running.map(|r| json!({ "database": r.database, "role": r.role, "ms": r.ms })).collect::<Vec<_>>().into()
 }
 
@@ -453,9 +487,22 @@ async fn release_when_restarted(shared: Arc<Shared>, shard: u32, hold: u64) {
     }
 }
 
+/// Has the shards cancel what runs in these sessions of theirs (a client's
+/// cancel request that came to the process that took over).
+pub(crate) async fn cancel_on_shards(shared: &Shared, targets: Vec<(u32, u64)>) {
+    use rasterizeddb_router::rshard::Request;
+    for (shard, backend_key) in targets {
+        let ask = async {
+            let c = greeted(shared, shard).await?;
+            c.send(&Request::Cancel { backend_key }.encode()).await.map_err(|e| e.to_string())
+        };
+        let _ = tokio::time::timeout(HOLD_STEP, ask).await;
+    }
+}
+
 /// Has the shards stop what the sessions of `ended` run there. One that
 /// began something else meanwhile is left alone.
-async fn stop_statements(shared: &Shared, ended: &[(crate::state::Running, Arc<crate::state::Work>)]) {
+pub(crate) async fn stop_statements(shared: &Shared, ended: &[(crate::state::Running, Arc<crate::state::Work>)]) {
     use rasterizeddb_router::rshard::Request;
     let mut clients: std::collections::HashMap<u32, Option<rastcp::mux::MuxClient>> = Default::default();
     for (_, work) in ended {
@@ -479,25 +526,36 @@ async fn stop_statements(shared: &Shared, ended: &[(crate::state::Running, Arc<c
     }
 }
 
-/// What a hold of `shard` waits for now. A process that handed over to this
-/// one and still lives may run anything on it, and cannot be asked: it counts
-/// as one more that is busy, whatever this one's own sessions do.
-fn hold_status(shared: &Shared, shard: u32) -> Value {
+/// What a hold of `shard` waits for now, in this process and in the one it
+/// took over from while that one lives. When that one does not answer it may
+/// run anything there, and counts as one more that is busy.
+async fn hold_status(shared: &Shared, shard: u32) -> Value {
+    use crate::linger::{self, Old};
+    let old = linger::ask(shared, linger::Ask { shard: Some(shard), clients: false }, linger::ANSWER).await;
+    let there = old.on_shard(shard);
+    let count = |k: &str| there.and_then(|t| t[k].as_u64()).unwrap_or(0) as usize;
+    let unknown = there.is_none() && !matches!(old, Old::None);
     let (left, busy, waiting) = shared.holds.status(shard);
-    let old = shared.drain.old_process();
+    let mut oldest = match running_json(shared.holds.oldest(shard, 10).iter()) {
+        Value::Array(all) => all,
+        _ => Vec::new(),
+    };
+    oldest.extend(there.and_then(|t| t["oldest"].as_array()).into_iter().flatten().cloned());
+    oldest.sort_by_key(|r| std::cmp::Reverse(r["ms"].as_u64()));
+    oldest.truncate(10);
     let mut status = json!({
         "shard": shard,
         "held": left.is_some(),
         "ms_left": left.map_or(0, |d| d.as_millis() as u64),
-        "busy": busy + usize::from(old.is_some()),
-        "waiting": waiting,
+        "busy": busy + count("busy") + usize::from(unknown),
+        "waiting": waiting + count("waiting"),
         "counted": shared.cfg.shard_hold,
         "until_restarted": shared.holds.ends_with_restart(shard),
-        "forwarded": shared.drain.forwarded_to(shard),
-        "oldest": running_json(shared.holds.oldest(shard, 10).iter()),
+        "forwarded": shared.drain.forwarded_to(shard) + count("forwarded"),
+        "oldest": oldest,
     });
-    if let Some(pid) = old {
-        status["old_process"] = json!({ "pid": pid, "known": false });
+    if let Some(old) = old.shown(!unknown) {
+        status["old_process"] = old;
     }
     status
 }
@@ -592,6 +650,22 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             }
             edit_map(ctx, |m| m.without_shard(id), None).await
         }
+        // The process this one took over from, while it stays (linger.rs).
+        ("GET", ["v1", "handover"]) => (200, crate::linger::status(&ctx.shared).await),
+        ("POST", ["v1", "handover", "drain"]) => {
+            let spread = match body.get("spread_secs") {
+                None | Some(Value::Null) => 0,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n <= 86_400 => n,
+                    _ => return (400, json!({ "error": "spread_secs is 0 to 86400" })),
+                },
+            };
+            if ctx.shared.drain.old_process().is_none() {
+                return (409, json!({ "error": "there is no process that this one took over from" }));
+            }
+            ctx.shared.drain.elsewhere.leave(std::time::Duration::from_secs(spread));
+            (200, crate::linger::status(&ctx.shared).await)
+        }
         ("GET", ["v1", "overview"]) => overview(ctx).await,
         // A shard held for a planned restart (`state::Holds`).
         (m @ ("GET" | "PUT" | "DELETE"), ["v1", "shards", id, "hold"]) => match shard_addr(ctx, id) {
@@ -612,7 +686,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                             if !holds.renew(id, time) {
                                 return (409, json!({ "error": format!("shard {id} is not held: a hold that ended is not renewed"), "held": false }));
                             }
-                            return (200, hold_status(&ctx.shared, id));
+                            return (200, hold_status(&ctx.shared, id).await);
                         }
                         let hold = holds.hold(id, time);
                         log::info!("shard {id} is held for {secs} s: statements that would start on it wait");
@@ -638,7 +712,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                     }
                     _ => {}
                 }
-                (200, hold_status(&ctx.shared, id))
+                (200, hold_status(&ctx.shared, id).await)
             }
             Err(r) => r,
         },
@@ -652,9 +726,16 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                     return (400, json!({ "error": "older_than_secs is needed: a number of seconds" }));
                 };
                 let ended = ctx.shared.holds.end(id, std::time::Duration::from_secs(secs));
-                log::warn!("shard {id}: {} transaction(s) open for {secs} s or longer are ended", ended.len());
+                let (there, more) = crate::linger::end_transactions(&ctx.shared, id, secs).await;
+                log::warn!("shard {id}: {} transaction(s) open for {secs} s or longer are ended", ended.len() + there);
                 stop_statements(&ctx.shared, &ended).await;
-                (200, json!({ "shard": id, "ended": ended.len(), "sessions": running_json(ended.iter().take(10).map(|(r, _)| r)) }))
+                let mut sessions = match running_json(ended.iter().take(10).map(|(r, _)| r)) {
+                    Value::Array(all) => all,
+                    _ => Vec::new(),
+                };
+                sessions.extend(more);
+                sessions.truncate(10);
+                (200, json!({ "shard": id, "ended": ended.len() + there, "sessions": sessions }))
             }
             Err(r) => r,
         },

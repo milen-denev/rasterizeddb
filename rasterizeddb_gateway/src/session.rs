@@ -1330,7 +1330,7 @@ impl Session {
             // core's `wake` below. Nothing runs on this core between these
             // checks and the wait's registration (no await between them), so
             // a change cannot slip past.
-            if idle && shutdown.has_changed().unwrap_or(false) {
+            if idle && (shutdown.has_changed().unwrap_or(false) || self.core.shared.drain.leaves(self.client.session as u64)) {
                 pg::error(&mut self.out, "FATAL", "57P01", "terminating connection: the gateway is shutting down");
                 let _ = self.flush(conn).await;
                 break Ok(());

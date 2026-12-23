@@ -215,6 +215,13 @@ pub struct Config {
     /// one to close the configuration store, counted from its last sign of
     /// life (`handover_store_wait_secs`).
     pub handover_store_wait: Duration,
+    /// How long the process a new one took over from keeps the sessions it
+    /// has (`handover_linger_secs`, [`crate::linger`]); zero: it drains at
+    /// once. The new process's value counts.
+    pub handover_linger: Duration,
+    /// Over how long it closes its idle sessions after that
+    /// (`handover_linger_spread_secs`).
+    pub handover_linger_spread: Duration,
     /// `--check-config`: what this configuration names is read, as at a
     /// start, and the process ends ([`crate::check_config`]).
     pub check_only: bool,
@@ -346,6 +353,8 @@ impl Default for Config {
             native_database: String::new(),
             drain: Duration::from_secs(30),
             handover_store_wait: Duration::from_secs(120),
+            handover_linger: Duration::from_secs(3600),
+            handover_linger_spread: Duration::from_secs(300),
             check_only: false,
             shard_timeout: None,
             shard_statement_timeout: Some(Duration::from_secs(900)),
@@ -588,6 +597,9 @@ impl Config {
             "native_role" => self.native_role = v.to_string(),
             "native_database" => self.native_database = v.to_string(),
             "drain_secs" => self.drain = Duration::from_secs(num(v)?),
+            // A month at most: what is added to a time must not overflow it.
+            "handover_linger_secs" => self.handover_linger = Duration::from_secs(num(v)?.min(30 * 86_400)),
+            "handover_linger_spread_secs" => self.handover_linger_spread = Duration::from_secs(num(v)?.min(86_400)),
             "handover_store_wait_secs" => self.handover_store_wait = Duration::from_secs(num(v)?.max(1)),
             "shard_timeout_ms" => {
                 let ms = num(v)?;

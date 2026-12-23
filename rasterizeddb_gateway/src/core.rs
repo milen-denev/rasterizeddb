@@ -629,6 +629,12 @@ impl Core {
                 core.wake.notify_waiters();
             }
         });
+        let (core, mut leaving) = (self.clone(), self.shared.drain.leaving());
+        tokio::task::spawn_local(async move {
+            while leaving.changed().await.is_ok() {
+                core.wake.notify_waiters();
+            }
+        });
         if self.shared.cfg.shard_hold {
             let (core, mut ends) = (self.clone(), self.shared.holds.ends());
             tokio::task::spawn_local(async move {

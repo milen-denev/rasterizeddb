@@ -10,17 +10,24 @@
 //!
 //! While a process that handed over to this one still lives, its sessions
 //! are on the same shards and routes: [`Drain::old_process`] says so, and
-//! no count here is the whole truth until it is gone.
+//! no count here is the whole truth until it is gone, or has told its own
+//! (`linger`).
+//!
+//! A process that lingered ends its idle sessions a few at a time before the
+//! second step ([`Drain::leave`]).
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 
 /// What a client is told when its connection is closed by a stop.
 pub const STOPPED: &str = "terminating connection: the gateway is shutting down";
+
+/// The groups idle sessions leave in, one after the other ([`Drain::leave`]).
+pub const GROUPS: u64 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
@@ -70,6 +77,14 @@ pub struct Drain {
     kv: Arc<AtomicUsize>,
     /// Open forwarded connections, by the shard they reach.
     forwarded: Mutex<HashMap<Option<u32>, Arc<AtomicUsize>>>,
+    /// How many of the [`GROUPS`] leave.
+    leaving: tokio::sync::watch::Sender<u64>,
+    /// The same, for a session to read at each statement.
+    left: AtomicU64,
+    places: AtomicU64,
+    /// What is asked of and told by the process that handed over to this one.
+    #[cfg(feature = "config_api")]
+    pub elsewhere: crate::linger::Elsewhere,
     #[cfg(unix)]
     old: Mutex<Option<Arc<crate::handover::Follow>>>,
 }
@@ -89,6 +104,11 @@ impl Default for Drain {
             store_closing: AtomicBool::new(false),
             kv: Arc::default(),
             forwarded: Mutex::default(),
+            leaving: tokio::sync::watch::Sender::new(0),
+            left: AtomicU64::new(0),
+            places: AtomicU64::new(0),
+            #[cfg(feature = "config_api")]
+            elsewhere: Default::default(),
             #[cfg(unix)]
             old: Mutex::default(),
         }
@@ -133,6 +153,50 @@ impl Drain {
             for w in wakers.into_values() {
                 w.wake();
             }
+        }
+    }
+
+    /// The idle sessions of the first `groups` of [`GROUPS`] end from here on.
+    pub fn leave(&self, groups: u64) {
+        self.left.fetch_max(groups, Ordering::SeqCst);
+        self.leaving.send_if_modified(|g| {
+            let more = *g < groups;
+            if more {
+                *g = groups;
+            }
+            more
+        });
+    }
+
+    /// A session's place among the groups: any number of its own.
+    pub fn place(&self) -> u64 {
+        self.places.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether the session of `place` ends once it is idle.
+    pub fn leaves(&self, place: u64) -> bool {
+        let groups = self.left.load(Ordering::Relaxed);
+        groups != 0 && place % GROUPS < groups
+    }
+
+    /// Raised as more groups leave.
+    pub fn leaving(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.leaving.subscribe()
+    }
+
+    /// Returns once the session of `place` is to end when it is idle: its
+    /// group leaves, or everything drains.
+    pub async fn until_leaves(&self, place: u64) {
+        let mut rx = self.leaving();
+        let group = async {
+            let over = rx.wait_for(|groups| place % GROUPS < *groups).await.is_err();
+            if over {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = group => {}
+            _ = self.reached(Stage::Draining) => {}
         }
     }
 
@@ -253,9 +317,16 @@ impl Drain {
         *lock(&self.old) = Some(old);
     }
 
+    /// That process, while it lives.
+    #[cfg(unix)]
+    pub fn old_follow(&self) -> Option<Arc<crate::handover::Follow>> {
+        self.old_process()?;
+        lock(&self.old).clone()
+    }
+
     /// The process that handed over to this one while it still lives:
     /// `Some(its id, where the system tells it)`. It may have sessions
-    /// anywhere, and cannot be asked.
+    /// anywhere; what it says of them is `linger::ask`'s to find out.
     pub fn old_process(&self) -> Option<Option<u32>> {
         #[cfg(unix)]
         {
@@ -334,6 +405,27 @@ mod tests {
         assert_eq!(drain.stage(), Stage::Draining);
         tokio::time::timeout(Duration::from_secs(5), drain.reached(Stage::Closed)).await.expect("passed already");
         assert!(tokio::time::timeout(Duration::from_millis(50), drain.reached(Stage::Cut)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sessions_leave_group_by_group() {
+        let drain = Arc::new(Drain::default());
+        let last = GROUPS - 1;
+        assert!(!drain.leaves(0) && !drain.leaves(last));
+        let d = drain.clone();
+        let waits = tokio::spawn(async move { d.until_leaves(GROUPS + last).await });
+        drain.leave(1);
+        assert!(drain.leaves(0) && drain.leaves(GROUPS) && !drain.leaves(1));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waits.is_finished());
+        drain.leave(GROUPS);
+        drain.leave(2);
+        assert!(drain.leaves(last), "never back");
+        tokio::time::timeout(Duration::from_secs(5), waits).await.unwrap().unwrap();
+        // A drain ends them all.
+        let other = Drain::default();
+        other.go(Stage::Draining);
+        tokio::time::timeout(Duration::from_secs(5), other.until_leaves(last)).await.unwrap();
     }
 
     #[tokio::test]

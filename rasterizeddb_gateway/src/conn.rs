@@ -198,7 +198,13 @@ async fn after_tls<S: AsyncRead + AsyncWrite + Unpin>(
 async fn cancel(core: &Core, rest: &[u8]) {
     let word = |at: usize| rest.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     let (Some(pid), Some(secret)) = (word(0), word(4)) else { return };
-    for (shard, key) in core.shared.cancels.targets((pid, secret)) {
+    let targets = core.shared.cancels.targets((pid, secret));
+    // Perhaps a session's that stayed on the process this one took over from.
+    #[cfg(feature = "config_api")]
+    if targets.is_empty() {
+        core.shared.drain.elsewhere.cancel((pid, secret));
+    }
+    for (shard, key) in targets {
         if let Ok(link) = core.link(shard) {
             let _ = link.call(core, &Request::Cancel { backend_key: key }.encode()).await;
         }
@@ -326,6 +332,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     // The database's fair share of this gateway (limits.rs): counted only
     // once the login is proven, so a client that cannot log in takes no
     // slot. The slot goes with the session, however it ends.
+    shared.count_elsewhere(&database).await;
     let slot = match shared.hooks.limits.of(&database).session() {
         Ok(slot) => slot,
         Err(()) => {

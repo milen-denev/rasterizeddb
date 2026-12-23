@@ -18,7 +18,9 @@
 //!    closes the store and says so.
 //! 3. The new one starts as any gateway does and says it is ready.
 //! 4. The old one tells the service manager which process is the service
-//!    now (`MAINPID=`), stops accepting and drains as it does on `SIGTERM`:
+//!    now (`MAINPID=`) and stops accepting. With `handover_linger_secs` it
+//!    then goes on serving the sessions it has ([`crate::linger`]); without,
+//!    or in the end, it drains as it does on `SIGTERM`:
 //!    idle sessions close, a session in a transaction ends with it, and at
 //!    the drain deadline the rest are closed. Before it exits it sends what
 //!    its extension counted since step 2, for the new one to keep.
@@ -64,7 +66,8 @@ use rustix::process::{Pid, Signal};
 /// listeners on. Set only by a gateway handing over.
 pub const ENV: &str = "RDB_GATEWAY_HANDOVER";
 /// The version of the exchange the old process speaks, when it is not the
-/// first: `2`.
+/// first: `2`, or `3` when it can stay with its sessions afterwards
+/// (`linger`).
 pub const ENV_LINK: &str = "RDB_GATEWAY_HANDOVER_V";
 /// `<this> <program> <arguments…>` as a process's arguments: it starts the
 /// program and ends ([`start_and_leave`]).
@@ -98,7 +101,7 @@ pub struct Follow {
 
 impl Follow {
     /// `pid`, which must be alive or not yet reaped now.
-    fn process(pid: u32, child: Option<Child>) -> Follow {
+    pub(crate) fn process(pid: u32, child: Option<Child>) -> Follow {
         Follow {
             pid: Some(pid),
             #[cfg(target_os = "linux")]
@@ -131,7 +134,7 @@ impl Follow {
     }
 
     /// Its end of the link closed: it is gone, where nothing better tells.
-    fn link_closed(&self) {
+    pub(crate) fn link_closed(&self) {
         #[cfg(target_os = "linux")]
         if self.handle.is_some() {
             return;
@@ -202,6 +205,18 @@ pub struct Incoming {
     listeners: Vec<(SocketAddr, TcpListener)>,
     link: UnixStream,
     old: Arc<Follow>,
+    /// The version of the exchange it speaks.
+    version: u32,
+}
+
+/// What the old process says after this one serves.
+pub enum After {
+    /// It stays with its sessions, and answers on this socket; its own words.
+    Lingers(UnixStream, String),
+    /// It drains.
+    Drains,
+    /// It exits, and this is what its extension counted last.
+    Counted(Vec<u8>),
 }
 
 impl Incoming {
@@ -228,7 +243,8 @@ impl Incoming {
             send_line(&mut link, "k")?;
         }
         log::info!("handover: {} listening socket(s) taken over from the running gateway", listeners.len());
-        Ok(Some(Incoming { listeners, link, old }))
+        let version = std::env::var(ENV_LINK).ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        Ok(Some(Incoming { listeners, link, old, version }))
     }
 
     /// Asks the old process to close the configuration store; returns once
@@ -245,6 +261,11 @@ impl Incoming {
             }
         }
         self.link.set_read_timeout(Some(STEP)).map_err(other)
+    }
+
+    /// Whether the old process can stay with its sessions, if it is asked to.
+    pub fn may_linger(&self) -> bool {
+        self.version >= 3
     }
 
     /// The process that hands over.
@@ -269,17 +290,26 @@ impl Incoming {
     }
 
     /// Says this process serves, and then waits (on a thread of its own) for
-    /// what the old one's extension counted while it drained: `keep` gets
-    /// it once, when the old process exits.
-    pub fn ready(mut self, keep: impl FnOnce(Vec<u8>) + Send + 'static) -> Result<(), String> {
-        send_line(&mut self.link, &format!("R {}", std::process::id()))?;
+    /// what the old one says after that: `told` gets it. `linger`: that one is
+    /// to stay with its sessions for so long, and to end them over so long.
+    pub fn ready(mut self, linger: Option<(Duration, Duration)>, mut told: impl FnMut(After) + Send + 'static) -> Result<(), String> {
+        let linger = linger.filter(|_| self.may_linger());
+        let offer = linger.map(|(time, spread)| format!(" L {} {}", time.as_secs(), spread.as_secs())).unwrap_or_default();
+        send_line(&mut self.link, &format!("R {}{offer}", std::process::id()))?;
         self.link.set_read_timeout(None).map_err(other)?;
         std::thread::Builder::new()
             .name("gw-handover".into())
             .spawn(move || {
+                if linger.is_some() {
+                    match read_line(&mut self.link) {
+                        // The follower of the link sees to its end.
+                        Ok(line) if line.starts_with("L ") => return told(After::Lingers(self.link, line)),
+                        _ => told(After::Drains),
+                    }
+                }
                 let mut r = BufReader::new(self.link);
                 if let Some(state) = last_counts(&mut r) {
-                    keep(state);
+                    told(After::Counted(state));
                 }
                 // It holds its end until it exits.
                 let _ = std::io::copy(&mut r, &mut std::io::sink());
@@ -394,7 +424,7 @@ fn tell(command: &mut Command, path: &Path, link: bool) {
     command.env(ENV, path);
     // This process may have been started by a handover itself.
     match link {
-        true => command.env(ENV_LINK, "2"),
+        true => command.env(ENV_LINK, if cfg!(feature = "config_api") { "3" } else { "2" }),
         false => command.env_remove(ENV_LINK),
     };
 }
@@ -489,9 +519,19 @@ pub struct Handed {
     dir: PathBuf,
     pub new: Arc<Follow>,
     kept: Vec<(SocketAddr, OwnedFd)>,
+    /// How long the new process asks this one to stay, and over how long to
+    /// end its sessions then.
+    pub linger: Option<(Duration, Duration)>,
 }
 
 impl Handed {
+    /// The socket to the new process, for this one to answer on while it
+    /// stays ([`crate::linger`]).
+    pub fn link(&self) -> Result<UnixStream, String> {
+        self.link.set_read_timeout(None).map_err(other)?;
+        self.link.try_clone().map_err(other)
+    }
+
     /// The new process is the service: this one's copies of the listening
     /// sockets close.
     pub fn settled(&mut self) {
@@ -508,6 +548,10 @@ impl Handed {
 
     /// The extension's state at exit, for the new process to keep.
     pub fn finish(mut self, state: &[u8]) {
+        if self.linger.is_some() {
+            // It was asked to stay and did not.
+            let _ = send_line(&mut self.link, "D");
+        }
         if !state.is_empty() {
             let _ = self.link.set_write_timeout(Some(STEP));
             let _ = self.link.write_all(format!("F {}\n", state.len()).as_bytes()).and_then(|_| self.link.write_all(state));
@@ -558,7 +602,7 @@ pub struct Offer {
     new: Arc<Follow>,
     dir: PathBuf,
     /// The new process's id, once it said it serves.
-    ready: Option<u32>,
+    ready: Option<Ready>,
     /// It speaks this version, so it was given every listener.
     whole: bool,
     kept: Vec<(SocketAddr, OwnedFd)>,
@@ -634,8 +678,8 @@ pub fn offer(clients: &[SocketAddr], control: &Control) -> Result<(Offer, bool),
     let mut offer = Offer { link, new: new.clone(), dir: dir.clone(), ready: None, whole, kept };
     match offer.next() {
         Ok(Step::Store) => Ok((offer, true)),
-        Ok(Step::Ready(pid)) => {
-            offer.ready = Some(pid);
+        Ok(Step::Ready(ready)) => {
+            offer.ready = Some(ready);
             Ok((offer, false))
         }
         Err(e) => Err(offer.abandon(e).0),
@@ -644,7 +688,22 @@ pub fn offer(clients: &[SocketAddr], control: &Control) -> Result<(Offer, bool),
 
 enum Step {
     Store,
-    Ready(u32),
+    Ready(Ready),
+}
+
+/// The new process serves: its id, and what it asks of this one
+/// ([`Handed::linger`]).
+type Ready = (u32, Option<(Duration, Duration)>);
+
+/// `R <id>`, or `R <id> L <seconds> <seconds>`.
+fn ready_of(line: &str) -> Option<Ready> {
+    let words: Vec<&str> = line.split(' ').collect();
+    let secs = |s: &str| s.parse().ok().map(Duration::from_secs);
+    match words.as_slice() {
+        ["R", pid] => Some((pid.parse().ok()?, None)),
+        ["R", pid, "L", time, spread] => Some((pid.parse().ok()?, Some((secs(time)?, secs(spread)?)))),
+        _ => None,
+    }
 }
 
 /// Tells the new process every few seconds that the store is still being
@@ -672,10 +731,7 @@ impl Offer {
         if line == "S" {
             return Ok(Step::Store);
         }
-        line.strip_prefix("R ")
-            .and_then(|p| p.parse().ok())
-            .map(Step::Ready)
-            .ok_or_else(|| format!("the new process sent {line:?}"))
+        ready_of(&line).map(Step::Ready).ok_or_else(|| format!("the new process sent {line:?}"))
     }
 
     /// Whether the new process was given every listener of this one, and not
@@ -725,7 +781,7 @@ impl Offer {
             return gone(self, e);
         }
         match self.next() {
-            Ok(Step::Ready(pid)) => Ok(self.handed(pid)),
+            Ok(Step::Ready(ready)) => Ok(self.handed(ready)),
             Ok(Step::Store) => gone(self, "the new process asked for the store twice".into()),
             Err(e) => gone(self, e),
         }
@@ -734,14 +790,14 @@ impl Offer {
     /// When the new process asked for no store: it is ready.
     pub fn without_store(self) -> Result<Handed, Refused> {
         match self.ready {
-            Some(pid) => Ok(self.handed(pid)),
+            Some(ready) => Ok(self.handed(ready)),
             None => Err(Refused::StillServing(self.abandon("the new process is not ready".into()).0)),
         }
     }
 
-    fn handed(self, pid: u32) -> Handed {
+    fn handed(self, (pid, linger): Ready) -> Handed {
         let kept = if self.whole { self.kept } else { Vec::new() };
-        Handed { link: self.link, pid, dir: self.dir, new: self.new, kept }
+        Handed { link: self.link, pid, dir: self.dir, new: self.new, kept, linger }
     }
 }
 
@@ -817,6 +873,13 @@ mod tests {
         sender.join().unwrap();
     }
 
+    #[test]
+    fn a_new_process_may_ask_the_old_one_to_stay() {
+        assert_eq!(ready_of("R 7"), Some((7, None)));
+        assert_eq!(ready_of("R 7 L 3600 300"), Some((7, Some((Duration::from_secs(3600), Duration::from_secs(300))))));
+        assert!(ready_of("R 7 L 3600").is_none() && ready_of("R x").is_none() && ready_of("S").is_none());
+    }
+
     /// A process is seen alive and seen gone, and a signal reaches it.
     #[test]
     fn a_process_is_followed_to_its_end() {
@@ -832,7 +895,7 @@ mod tests {
     #[test]
     fn a_sign_of_life_keeps_the_new_process_waiting() {
         let (mut old, new) = UnixStream::pair().unwrap();
-        let mut incoming = Incoming { listeners: Vec::new(), old: Arc::new(Follow::peer(&new)), link: new };
+        let mut incoming = Incoming { listeners: Vec::new(), old: Arc::new(Follow::peer(&new)), link: new, version: 2 };
         let sender = std::thread::spawn(move || {
             assert_eq!(read_line(&mut old).unwrap(), "S");
             for _ in 0..4 {

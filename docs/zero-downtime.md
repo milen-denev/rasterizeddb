@@ -22,7 +22,9 @@ kill -USR2 <gateway pid>
 systemctl kill -s SIGUSR2 --kill-whom=main rdb-gateway.service
 ```
 
-Once the new process serves, the old one stops accepting and drains: each idle session closes with `57P01`, each session inside a transaction closes when its transaction ends, and whatever is still open after `drain_secs` is closed with `57P01`. Then it exits 0. `SIGTERM` during the drain ends it within 2 seconds.
+Once the new process serves, the old one stops accepting and, since 1.2.10, **goes on serving the sessions it has** for `handover_linger_secs` (3600): a client that stays connected notices nothing. What the operator changes on the new process meanwhile holds for those sessions too. After that time, or when `POST /v1/handover/drain` tells it to, the old process closes its idle sessions a few at a time. See [Sessions that stay](gateway.md#sessions-that-stay-handover_linger_secs-since-1210).
+
+With `handover_linger_secs = 0`, or with 1.2.9 or earlier on either side, the old process drains at once: each idle session closes with `57P01`, each session inside a transaction closes when its transaction ends, and whatever is still open after `drain_secs` is closed with `57P01`. Then it exits 0. `SIGTERM` during the drain ends it within 2 seconds.
 
 - **Ask the running binary first.** `rasterizeddb_gateway --supports handover` exits 0 on a build that has it. A gateway older than 1.2.7 is ended by `SIGUSR2`, so the first upgrade to 1.2.7 is the side-by-side one below.
 - **Under systemd** the old process names the new one as the unit's main process. The unit needs `NotifyAccess=main`; without it the handover is refused and the old process keeps serving.
