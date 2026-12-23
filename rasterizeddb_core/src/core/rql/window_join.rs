@@ -25,7 +25,7 @@
 //! whose columns are not known here (a CTE or a derived table, not yet
 //! materialised), or a bare column name two relations share.
 
-use crate::core::rql::join::{find_keyword, find_phrase, pg_column_name};
+use crate::core::rql::join::{find_keyword, find_phrase};
 
 /// Words that are never a column here, whatever a table names its columns:
 /// the window clause's own vocabulary and the operators a select item uses.
@@ -167,8 +167,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
             None => {
                 // A window or filtered aggregate is named after its function
                 // (`rank`, `sum`), as PostgreSQL's FigureColname does.
-                let cut = ["OVER", "FILTER"].iter().filter_map(|w| find_keyword(expr, w, 0)).min().unwrap_or(expr.len());
-                let name = pg_column_name(&expr[..cut]);
+                let name = super::distinct_on::figure_name(expr);
                 output_names.push(name.clone());
                 quote(&name)
             }
@@ -399,9 +398,10 @@ fn window_list(list: &str, sort: bool, refs: &mut Vec<String>) -> Option<String>
 /// one here: in a window a number is a constant (`MAX(5) OVER (…)`,
 /// `PARTITION BY 1` is one partition), not an output position, and the scan's
 /// windows looked it up as a column ("Column '5' not found in schema"), so
-/// the inner query computes it like any other expression.
+/// the inner query computes it like any other expression. `1.5` is a number
+/// too.
 fn is_column_reference(expr: &str) -> bool {
-    is_bare_reference(expr) && !expr.bytes().all(|b| b.is_ascii_digit())
+    is_bare_reference(expr) && !expr.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// A column, qualified or not, or a number: what a window reads as is.
