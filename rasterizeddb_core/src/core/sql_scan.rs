@@ -6547,6 +6547,12 @@ pub fn has_zoned_timestamp_literal(text: &str) -> bool {
 /// check or a view is declared, so it means one instant whichever session
 /// uses it; kept as text it was read again in each session's zone.
 pub(crate) fn literals_as_instants<'a>(sql: &'a str, is_instant: &dyn Fn(&str) -> bool) -> Cow<'a, str> {
+    literals_as_instants_at(sql, &|name, _| is_instant(name))
+}
+
+/// [`literals_as_instants`], where what a column's name means depends on
+/// where in `sql` the literal compared with it stands.
+pub(crate) fn literals_as_instants_at<'a>(sql: &'a str, is_instant: &dyn Fn(&str, usize) -> bool) -> Cow<'a, str> {
     let bytes = sql.as_bytes();
     let mut out: Option<String> = None;
     let mut copied = 0usize;
@@ -6571,7 +6577,7 @@ pub(crate) fn literals_as_instants<'a>(sql: &'a str, is_instant: &dyn Fn(&str) -
         let instant = || match timestamp_type_of_literal(sql, i, end) {
             Some(with_zone) => with_zone,
             None if sql[end..].trim_start().starts_with("::") => false,
-            None => column_compared(sql, i, end).is_some_and(is_instant),
+            None => column_compared(sql, i, end).is_some_and(|name| is_instant(name, i)),
         };
         if let Some(text) = bare_timestamp_as_instant(&sql[i + 1..end - 1]).filter(|_| instant()) {
             let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 8));

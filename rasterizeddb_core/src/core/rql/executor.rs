@@ -16502,16 +16502,27 @@ fn supply_generated_values(
                 // Rendered at the *column's* type, not the arithmetic's: a sum
                 // of decimals folds to a decimal, and the column may be
                 // narrower or wider than the fold's intermediate.
-                let coerced = crate::core::rql::expr::coerce_to_public(
-                    crate::core::rql::expr::Value::Data {
-                        bytes: bytes.clone(),
-                        db_type: db_type.clone(),
-                    },
-                    &field_type,
-                );
+                // Under UTC as the fold is: a date became the session's
+                // midnight, the day before east of Greenwich.
+                let coerced = crate::core::session_zone::in_utc(|| {
+                    crate::core::rql::expr::coerce_to_public(
+                        crate::core::rql::expr::Value::Data {
+                            bytes: bytes.clone(),
+                            db_type: db_type.clone(),
+                        },
+                        &field_type,
+                    )
+                });
                 let (bytes, db_type) = match coerced {
                     crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
                     crate::core::rql::expr::Value::Null => (bytes, db_type),
+                };
+                // Written with UTC's offset, never as a bare wall clock: a
+                // `timestamptz` column reads that in the session's zone, and a
+                // `timestamp` column drops the offset.
+                let db_type = match db_type {
+                    crate::core::db_type::DbType::TIMESTAMP => crate::core::db_type::DbType::DATETIME,
+                    other => other,
                 };
                 match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
                     Some(literal) => literal,
@@ -19972,8 +19983,8 @@ impl CompiledCheck {
     }
 
     /// Whether the scan's predicate engine runs it, whose reads
-    /// [`Self::columns`] cannot list.
-    #[cfg(feature = "columnar")]
+    /// [`Self::columns`] cannot list and whose constants are fixed when it is
+    /// compiled.
     fn scans(&self) -> bool {
         match self {
             CompiledCheck::Scan { .. } => true,
@@ -20026,26 +20037,35 @@ impl CompiledCheck {
 /// [`compile_check`] of a check as it is kept: under UTC, each bare constant
 /// read as a `timestamptz` with that said, so it is one instant whichever
 /// session writes the row (`declared_in_this_zone` gave another zone's its
-/// offset).
+/// offset). The scan's plan compares the stored numbers, so the conversion
+/// between a `timestamp` and a `timestamptz` has to be in the plan: over a
+/// timestamp or a date it is compiled for the session's zone, from the same
+/// text, and holds in that zone alone.
 fn compile_stored_check(
     expression: &str,
     fields: &[crate::core::row::schema::SchemaField],
 ) -> Result<CompiledCheck, String> {
     use crate::core::db_type::DbType;
-    crate::core::session_zone::in_utc(|| {
-        let kinds = field_kinds(fields);
-        if !kinds.iter().any(|(_, t)| *t == DbType::DATETIME) && !expression.contains("::") {
-            return compile_check(expression, fields);
-        }
-        let instant = |name: &str| kinds.iter().any(|(n, t)| n.eq_ignore_ascii_case(name) && *t == DbType::DATETIME);
+    let kinds = field_kinds(fields);
+    let instant = |name: &str| kinds.iter().any(|(n, t)| n.eq_ignore_ascii_case(name) && *t == DbType::DATETIME);
+    // The compiled check, and the text to compile again where that may be
+    // needed.
+    let (compiled, said) = crate::core::session_zone::in_utc(|| {
         let said = crate::core::sql_scan::literals_as_instants(expression, &instant);
         // Written another way only for another zone's sake: if that does not
         // compile, as it stands.
         match compile_check(&said, fields) {
-            Err(_) if said != expression => compile_check(expression, fields),
-            compiled => compiled,
+            Err(_) if said != expression => compile_check(expression, fields).map(|compiled| (compiled, None)),
+            compiled => compiled.map(|compiled| (compiled, Some(said))),
         }
-    })
+    })?;
+    let timed = || kinds.iter().any(|(_, t)| matches!(t, DbType::DATETIME | DbType::TIMESTAMP | DbType::DATE));
+    match said {
+        Some(said) if compiled.scans() && timed() && !crate::core::session_zone::current().is_utc() => {
+            compile_check(&said, fields)
+        }
+        _ => Ok(compiled),
+    }
 }
 
 /// [`compile_check`], remembered per thread by the expression and the
@@ -20055,11 +20075,16 @@ fn compile_check_cached(
     expression: &str,
     fields: &[crate::core::row::schema::SchemaField],
 ) -> Result<std::sync::Arc<CompiledCheck>, String> {
+    use crate::core::session_zone::SessionZone;
     use std::hash::{Hash, Hasher};
+    type Kept = (String, SessionZone, std::sync::Arc<CompiledCheck>);
     thread_local! {
-        static CACHE: std::cell::RefCell<std::collections::HashMap<u64, (String, std::sync::Arc<CompiledCheck>)>> =
+        static CACHE: std::cell::RefCell<std::collections::HashMap<u64, Kept>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
     }
+    // The zone too: a plan compiled for one is wrong in another
+    // (`compile_stored_check`).
+    let zone = crate::core::session_zone::current();
     // Keyed by everything the compilation reads: the text and each field's
     // name, type, position, scale, declared text length and liveness. The
     // length decides whether a check on a `character(n)` column is enforced
@@ -20068,12 +20093,16 @@ fn compile_check_cached(
     // answered from the cache after `ALTER COLUMN … TYPE character(n)`.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     expression.hash(&mut hasher);
+    zone.hash(&mut hasher);
     for f in fields {
-        (&f.name, f.db_type.to_string(), f.write_order, f.scale, f.text_typmod(), f.is_deleted).hash(&mut hasher);
+        (&f.name, f.db_type.to_string(), f.without_time_zone, f.write_order, f.scale, f.text_typmod(), f.is_deleted).hash(&mut hasher);
     }
     let key = hasher.finish();
     if let Some(hit) = CACHE.with(|c| {
-        c.borrow().get(&key).filter(|(text, _)| text == expression).map(|(_, compiled)| compiled.clone())
+        c.borrow()
+            .get(&key)
+            .filter(|(text, of, _)| text == expression && *of == zone)
+            .map(|(_, _, compiled)| compiled.clone())
     }) {
         return Ok(hit);
     }
@@ -20084,7 +20113,7 @@ fn compile_check_cached(
         if cache.len() >= 512 {
             cache.clear();
         }
-        cache.insert(key, (expression.to_string(), compiled.clone()));
+        cache.insert(key, (expression.to_string(), zone, compiled.clone()));
     });
     Ok(compiled)
 }

@@ -1286,3 +1286,143 @@ INSERT INTO d9 VALUES (2, '2026-07-01 10:00', NULL) ON CONFLICT (id) DO UPDATE S
 INSERT INTO d9 VALUES (3, NULL, '2026-07-01 10:00+05') ON CONFLICT (id) DO UPDATE SET w = excluded.p
 -- 644
 SELECT 'D9', * FROM d9 ORDER BY id
+-- 645
+SET TIME ZONE :'zone'
+-- 646
+CREATE TABLE gen1 (id int PRIMARY KEY, d date, ts timestamp GENERATED ALWAYS AS (d) STORED, tz timestamptz GENERATED ALWAYS AS (d::timestamp AT TIME ZONE 'UTC') STORED)
+-- 647
+INSERT INTO gen1 (id, d) VALUES (1, '2026-07-01'), (2, '2026-03-29'), (3, NULL)
+-- 648
+INSERT INTO gen1 (id, d) SELECT id + 10, d FROM s WHERE id < 5
+-- 649
+INSERT INTO gen1 (id, d) VALUES (4, date '2026-10-25') ON CONFLICT (id) DO NOTHING
+-- 650
+UPDATE gen1 SET d = '2026-10-25' WHERE id = 2
+-- 651
+SELECT 'GN1', * FROM gen1 ORDER BY id
+-- 652
+SELECT 'GN2', id FROM gen1 WHERE ts = d ORDER BY id
+-- 653
+CREATE TABLE gen2 (id int PRIMARY KEY, w timestamptz, p timestamp, wall timestamp GENERATED ALWAYS AS (w AT TIME ZONE 'UTC') STORED, inst timestamptz GENERATED ALWAYS AS (p AT TIME ZONE 'UTC') STORED)
+-- 654
+INSERT INTO gen2 (id, w, p) VALUES (1, '2026-07-01 12:00', '2026-07-01 12:00'), (2, '2026-03-29 03:30+00', '2026-03-29 03:30')
+-- 655
+SELECT 'GN3', * FROM gen2 ORDER BY id
+-- 656
+CREATE TABLE chk1 (id int PRIMARY KEY, p timestamp, w timestamptz, name text, CHECK (p <= w AND name LIKE 'a%'))
+-- 657
+INSERT INTO chk1 VALUES (1, '2026-07-01 12:00', '2026-07-01 12:00', 'ab')
+-- 658
+INSERT INTO chk1 VALUES (2, '2026-07-01 12:00:01', '2026-07-01 12:00', 'ab')
+-- 659
+INSERT INTO chk1 VALUES (3, '2026-07-01 12:00', '2026-07-01 12:00', 'b')
+-- 660
+INSERT INTO chk1 VALUES (4, '2026-07-01 12:00', NULL, 'ab')
+-- 661
+INSERT INTO chk1 VALUES (5, '2026-07-01 12:00', '2026-07-01 13:00', 'ab')
+-- 662
+UPDATE chk1 SET p = '2026-07-01 13:00:00' WHERE id = 5
+-- 663
+UPDATE chk1 SET p = '2026-07-01 13:00:01' WHERE id = 5
+-- 664
+UPDATE chk1 SET w = w - interval '1 second' WHERE id = 1
+-- 665
+SELECT 'CK1', id, p, w FROM chk1 ORDER BY id
+-- 666
+SET TIME ZONE 'UTC'
+-- 667
+INSERT INTO chk1 VALUES (6, '2026-07-01 12:00', '2026-07-01 12:00', 'ab')
+-- 668
+INSERT INTO chk1 VALUES (7, '2026-07-01 12:00:01', '2026-07-01 12:00', 'ab')
+-- 669
+CREATE TABLE chk2 (id int PRIMARY KEY, p timestamp, w timestamptz, d date, name text, CONSTRAINT chk2_c CHECK (p >= w AND name LIKE 'a%'), CONSTRAINT chk2_d CHECK (w >= '2026-01-01 12:00' AND name NOT LIKE '%z'))
+-- 670
+SET TIME ZONE :'zone'
+-- 671
+INSERT INTO chk1 VALUES (8, '2026-07-01 12:00', '2026-07-01 12:00', 'ab')
+-- 672
+INSERT INTO chk1 VALUES (9, '2026-07-01 12:00:01', '2026-07-01 12:00', 'ab')
+-- 673
+INSERT INTO chk2 VALUES (1, '2026-07-01 12:00', '2026-07-01 12:00', '2026-07-01', 'ab')
+-- 674
+INSERT INTO chk2 VALUES (2, '2026-07-01 11:59:59', '2026-07-01 12:00', '2026-07-01', 'ab')
+-- 675
+INSERT INTO chk2 VALUES (3, '2027-01-01 12:00', '2026-01-01 12:00+00', '2026-07-01', 'ab')
+-- 676
+INSERT INTO chk2 VALUES (4, '2027-01-01 12:00', '2026-01-01 11:59:59+00', '2026-07-01', 'ab')
+-- 677
+SELECT 'CK2', id, p, w FROM chk2 ORDER BY id
+-- 678
+ALTER TABLE chk2 ADD CONSTRAINT chk2_e CHECK (p >= w AND name LIKE '%b')
+-- 679
+ALTER TABLE chk2 ADD CONSTRAINT chk2_f CHECK (p > w AND name LIKE '%b')
+-- 680
+CREATE TABLE chk3 (id int PRIMARY KEY, w timestamptz, d date, name text, CHECK (d <= w AND name LIKE 'a%'))
+-- 681
+INSERT INTO chk3 VALUES (1, '2026-07-01 00:00', '2026-07-01', 'ab')
+-- 682
+INSERT INTO chk3 VALUES (2, '2026-06-30 23:59:59', '2026-07-01', 'ab')
+-- 683
+SELECT 'CK3', id, w, d FROM chk3 ORDER BY id
+-- 684
+CREATE TABLE seen (id int PRIMARY KEY, w timestamptz)
+-- 685
+INSERT INTO seen VALUES (1, '2026-07-01 12:00'), (2, '2026-07-02 00:00'), (3, '2026-07-02 12:00'), (4, '2026-07-03 00:00')
+-- 686
+CREATE VIEW seen_v1 AS SELECT * FROM (SELECT to_char(w, 'YYYY-MM-DD') AS w, id FROM seen) s WHERE w = '2026-07-02'
+-- 687
+SELECT 'VW1', id, w FROM seen_v1 ORDER BY id
+-- 688
+CREATE VIEW seen_v2 AS WITH c(w, id) AS (SELECT to_char(w, 'YYYY-MM-DD'), id FROM seen) SELECT id, w FROM c WHERE w = '2026-07-02'
+-- 689
+SELECT 'VW2', id, w FROM seen_v2 ORDER BY id
+-- 690
+CREATE VIEW seen_v3 AS SELECT to_char(w, 'YYYY-MM-DD') AS w, id FROM seen WHERE w >= '2026-07-02'
+-- 691
+SELECT 'VW3', id, w FROM seen_v3 ORDER BY id
+-- 692
+CREATE VIEW seen_v4 AS SELECT id, w FROM seen_v3 WHERE w = '2026-07-02'
+-- 693
+SELECT 'VW4', id, w FROM seen_v4 ORDER BY id
+-- 694
+CREATE VIEW seen_v5 AS SELECT id, w FROM (SELECT seen.w AS w, id FROM seen) s WHERE w >= '2026-07-02'
+-- 695
+SELECT 'VW5', id FROM seen_v5 ORDER BY id
+-- 696
+CREATE VIEW seen_v6 AS SELECT id, w FROM (SELECT w::date, id FROM seen) s WHERE w = '2026-07-02'
+-- 697
+SELECT 'VW6', id, w FROM seen_v6 ORDER BY id
+-- 698
+SET TIME ZONE 'UTC'
+-- 699
+SELECT 'VW7', id, w FROM seen_v1 ORDER BY id
+-- 700
+SELECT 'VW8', id FROM seen_v3 ORDER BY id
+-- 701
+SELECT 'VW9', id FROM seen_v5 ORDER BY id
+-- 702
+CREATE VIEW seen_u1 AS SELECT * FROM (SELECT to_char(w, 'YYYY-MM-DD') AS w, id FROM seen) s WHERE w = '2026-07-02'
+-- 703
+CREATE VIEW seen_u2 AS WITH c(w, id) AS (SELECT to_char(w, 'YYYY-MM-DD'), id FROM seen) SELECT id, w FROM c WHERE w = '2026-07-02'
+-- 704
+CREATE VIEW seen_u3 AS SELECT to_char(w, 'YYYY-MM-DD') AS w, id FROM seen WHERE w >= '2026-07-02'
+-- 705
+CREATE VIEW seen_u4 AS SELECT id, w FROM seen_u3 WHERE w = '2026-07-02'
+-- 706
+CREATE VIEW seen_u5 AS SELECT id, w FROM (SELECT seen.w AS w, id FROM seen) s WHERE w >= '2026-07-02'
+-- 707
+CREATE VIEW seen_u6 AS SELECT id, w FROM (SELECT w::date, id FROM seen) s WHERE w = '2026-07-02'
+-- 708
+SET TIME ZONE :'zone'
+-- 709
+SELECT 'UW1', id, w FROM seen_u1 ORDER BY id
+-- 710
+SELECT 'UW2', id, w FROM seen_u2 ORDER BY id
+-- 711
+SELECT 'UW3', id, w FROM seen_u3 ORDER BY id
+-- 712
+SELECT 'UW4', id, w FROM seen_u4 ORDER BY id
+-- 713
+SELECT 'UW5', id FROM seen_u5 ORDER BY id
+-- 714
+SELECT 'UW6', id, w FROM seen_u6 ORDER BY id

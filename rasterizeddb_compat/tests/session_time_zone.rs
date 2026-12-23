@@ -253,6 +253,34 @@ async fn a_foreign_key_on_a_timestamp_holds_in_any_zone() {
     }
 }
 
+/// A `timestamptz` generated from a date is midnight UTC whichever session
+/// writes the row. (PostgreSQL refuses the column, whose value would depend
+/// on the writer's zone, so no fixture holds it.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_timestamptz_does_not_follow_the_writers_zone() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute(
+            "CREATE TABLE g (id INT PRIMARY KEY, d DATE, w TIMESTAMPTZ GENERATED ALWAYS AS (d) STORED); \
+             CREATE TABLE s (id INT PRIMARY KEY, d DATE); INSERT INTO s VALUES (1, '2026-07-01')",
+        )
+        .await
+        .expect("tables");
+    for (zone, id) in [("UTC", 1), ("Europe/Sofia", 2), ("America/St_Johns", 3)] {
+        client
+            .batch_execute(&format!(
+                "SET TIME ZONE '{zone}'; INSERT INTO g (id, d) VALUES ({id}, '2026-07-01'); \
+                 INSERT INTO g (id, d) SELECT {id} + 10, d FROM s; \
+                 INSERT INTO g (id, d) VALUES ({id} + 20, '2026-01-01'); UPDATE g SET d = '2026-07-01' WHERE id = {id} + 20"
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("{zone}: {e:?}"));
+    }
+    client.batch_execute("SET TIME ZONE 'UTC'").await.expect("zone");
+    assert_eq!(psql(&client, "SELECT DISTINCT w FROM g").await, ["2026-07-01 00:00:00+00"]);
+}
+
 const WRITES: &str = include_str!("fixtures/session_time_zone_writes.sql");
 const READS: &str = include_str!("fixtures/session_time_zone_reads.sql");
 const READ_ANSWERS: &str = include_str!("fixtures/session_time_zone_reads.pg18");
