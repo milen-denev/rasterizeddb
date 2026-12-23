@@ -273,8 +273,8 @@ impl Parts<'_> {
 
 /// A time of day in the spellings `pg_types::parse_time` does not read:
 /// `1000`, `100000.5`, `T1000`, `10:00 PM`, `1000+02`. In microseconds, with
-/// its offset east of UTC in seconds when it has a fixed one; a zone's name
-/// says none without its day.
+/// its offset east of UTC in seconds when it names one: a zone whose offset
+/// changes is refused without a day, as PostgreSQL refuses it.
 pub(crate) fn read_clock(text: &str) -> Option<(i64, Option<i64>)> {
     if text.len() > 128 || !text.is_ascii() {
         return None;
@@ -286,8 +286,20 @@ pub(crate) fn read_clock(text: &str) -> Option<(i64, Option<i64>)> {
         return None;
     }
     let us = parts.time()?;
-    let zone = parts.zone()?;
-    Some((us, zone.and_then(|zone| if let Zone::Fixed(east) = zone { Some(east) } else { None })))
+    let east = match parts.zone()? {
+        None => None,
+        Some(Zone::Fixed(east)) => Some(east),
+        Some(zone) => {
+            if parts.date.is_empty() {
+                return None;
+            }
+            let day = crate::core::pg_types::parse_written_date(&parts.date.join(" "))?;
+            let days = i64::from(day) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS);
+            let wall = days.checked_mul(DAY_US)?.checked_add(us)?;
+            Some((wall - shift_zone(wall, &zone, false).ok()?) / 1_000_000)
+        }
+    };
+    Some((us, east))
 }
 
 /// Whether the words are a date with nothing missing: a number after them is

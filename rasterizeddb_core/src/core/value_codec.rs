@@ -582,6 +582,20 @@ pub(crate) fn written_epoch_us(literal: &str) -> Option<i64> {
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| literal.parse().ok()).flatten()
 }
 
+/// [`written_epoch_us`]'s time as a typed literal of `db_type`, a timestamp
+/// of either kind: what an expression reads for a column that is given one.
+pub(crate) fn written_epoch_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let us = match db_type {
+        DbType::DATETIME | DbType::TIMESTAMP => written_epoch_us(literal.trim())?,
+        _ => return None,
+    };
+    Some(match db_type {
+        DbType::TIMESTAMP => format!("'{}'::timestamp", format_timestamp_us(us)),
+        _ => format!("'{}'::timestamptz", format_timestamptz_us(us)),
+    })
+}
+
 /// [`encode_literal`] of a literal as its statement writes it, quotes and
 /// all, which tell a timestamp's text from a number ([`written_epoch_us`]).
 pub(crate) fn encode_written_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> Option<Vec<u8>> {
@@ -4667,6 +4681,11 @@ mod tests {
         let zoned = crate::core::pg_types::parse_timetz;
         assert_eq!(zoned("1000+02"), zoned("10:00+02"));
         assert_eq!(zoned("100000-0530"), zoned("10:00-05:30"));
+        assert_eq!(zoned("10:00-0530"), zoned("10:00-05:30"));
+        assert_eq!(zoned("10:00 EST"), zoned("10:00-05"));
+        assert_eq!(zoned("2024-07-01 10:00 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!(zoned("2024-07-01 1000 Europe/Sofia"), zoned("10:00+03"));
+        assert_eq!((zoned("10:00 Europe/Sofia"), clock("10:00 Europe/Sofia")), (None, None));
     }
 
     #[test]

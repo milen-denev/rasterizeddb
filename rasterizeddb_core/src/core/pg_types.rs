@@ -942,6 +942,11 @@ fn strip_zone(text: &str) -> (&str, Option<i32>) {
             let (body, zone) = text.split_at(i);
             let sign = if zone.starts_with('-') { -1 } else { 1 };
             let zone = &zone[1..];
+            // `+0530`.
+            if zone.len() == 4 && zone.bytes().all(|b| b.is_ascii_digit()) {
+                let of = |at: usize| zone[at..at + 2].parse::<i32>().unwrap_or(0);
+                return (body, Some(sign * (of(0) * 3600 + of(2) * 60)));
+            }
             let mut parts = zone.split(':');
             let hours: i32 = match parts.next().and_then(|h| h.parse().ok()) {
                 Some(h) => h,
@@ -985,8 +990,9 @@ pub fn parse_timetz(text: &str) -> Option<Vec<u8>> {
     let (body, zone) = strip_zone(clock);
     let (micros, zone) = match parse_clock(body) {
         Some((_, true)) => return None,
-        Some((micros, false)) => (micros, zone),
-        None => {
+        // A zone may be a word of its own (`2024-07-01 10:00 Europe/Sofia`).
+        Some((micros, false)) if zone.is_some() || text.split_ascii_whitespace().count() < 3 => (micros, zone),
+        _ => {
             let (micros, east) = crate::core::date_input::read_clock(text)?;
             (micros, east.and_then(|east| i32::try_from(east).ok()))
         }

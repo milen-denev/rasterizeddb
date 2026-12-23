@@ -17351,7 +17351,8 @@ fn supply_generated_values(
     // column's type, as PostgreSQL computes it.
     for (name, literal) in values.iter_mut() {
         if let Some(field) = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)) {
-            *literal = crate::core::rql::generated::as_stored(literal, field);
+            *literal = crate::core::value_codec::written_epoch_literal(&field.literal_type(), literal)
+                .unwrap_or_else(|| crate::core::rql::generated::as_stored(literal, field));
         }
     }
 
