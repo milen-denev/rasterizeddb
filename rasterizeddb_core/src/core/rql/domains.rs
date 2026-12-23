@@ -594,6 +594,51 @@ pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> R
         .map(|_| ())
 }
 
+/// The domain and the column that the check `name` over `expression` stands
+/// for, in a table of `fields`. Either name may hold the `__` that stands
+/// between them: the longest column that fits, and that the check reads, is
+/// the one. Cut at the first `__`, the check of a column `a__b` was taken for
+/// one of the column `a`, which `DROP DOMAIN … CASCADE` then dropped.
+pub(crate) fn constraint_parts(
+    name: &str,
+    expression: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+) -> Option<(String, String)> {
+    let rest = name.strip_prefix(CONSTRAINT_PREFIX)?;
+    let found = fields
+        .iter()
+        .filter(|f| !f.is_deleted)
+        .filter_map(|f| Some((column_at(rest, expression, &f.name)?, f.name.as_str())))
+        .max_by_key(|(_, column)| column.len());
+    if let Some((at, column)) = found {
+        return Some((rest[..at].to_string(), column.to_string()));
+    }
+    let (domain, rest) = rest.split_once("__")?;
+    Some((domain.to_string(), rest.split("__").next().unwrap_or(rest).to_string()))
+}
+
+/// Where `__` and `column` stand in `rest`, a check's name after its prefix,
+/// when the check may be that column's.
+pub(crate) fn column_at(rest: &str, expression: &str, column: &str) -> Option<usize> {
+    let mark = format!("__{}", column.to_ascii_lowercase());
+    let rest = rest.to_ascii_lowercase();
+    let own = rest.strip_suffix(OWN_NOT_NULL).and_then(|r| r.strip_suffix("__"));
+    let marker = expression.trim_matches(|c: char| c == '(' || c == ')' || c.is_whitespace()).eq_ignore_ascii_case("true");
+    let at = if own.is_some() || marker {
+        // Nothing follows the column.
+        let whole = own.unwrap_or(&rest);
+        whole.len().checked_sub(mark.len()).filter(|_| whole.ends_with(&mark))?
+    } else {
+        let quoted = expression.contains(&crate::core::rql::views::quote_ident(column));
+        let read = |word: &str| word.eq_ignore_ascii_case(column);
+        if !quoted && !expression.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(read) {
+            return None;
+        }
+        rest.find(&format!("{mark}__"))?
+    };
+    (at > 0).then_some(at)
+}
+
 /// Every domain column: (table, column, domain), from the constraints.
 pub fn domain_columns(database: &Database) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = Vec::new();
@@ -603,11 +648,9 @@ pub fn domain_columns(database: &Database) -> Vec<(String, String, String)> {
             if check.is_deleted {
                 continue;
             }
-            let Some(rest) = check.name.strip_prefix(CONSTRAINT_PREFIX) else { continue };
-            let Some((domain, rest)) = rest.split_once("__") else { continue };
-            let column = rest.split("__").next().unwrap_or(rest).to_string();
-            if !out.iter().any(|(t, c, d)| *t == table && *c == column && d == domain) {
-                out.push((table.clone(), column, domain.to_string()));
+            let Some((domain, column)) = constraint_parts(&check.name, &check.expression, &view.schema().fields) else { continue };
+            if !out.iter().any(|(t, c, d)| *t == table && *c == column && *d == domain) {
+                out.push((table.clone(), column, domain));
             }
         }
     }

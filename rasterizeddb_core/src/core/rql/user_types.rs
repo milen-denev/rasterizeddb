@@ -633,16 +633,19 @@ pub(crate) fn type_check_name(name: String, expression: &str) -> String {
 
 /// The name of the type check `name` of the column `from`, once that column
 /// is called `to`; `None` for a check that is not that column's type.
-pub(crate) fn renamed_type_check(name: &str, expression: &str, from: &str, to: &str) -> Option<String> {
+pub(crate) fn renamed_type_check(
+    name: &str,
+    expression: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    from: &str,
+    to: &str,
+) -> Option<String> {
     if let Some((ty, column)) = constraint_parts(name, expression) {
         return column.eq_ignore_ascii_case(from).then(|| format!("{CONSTRAINT_PREFIX}{ty}__{to}"));
     }
     let prefix = crate::core::rql::domains::CONSTRAINT_PREFIX;
-    let (domain, rest) = name.strip_prefix(prefix)?.split_once("__")?;
-    let (column, check) = match rest.split_once("__") {
-        Some((column, _)) => (column, &rest[column.len()..]),
-        None => (rest, ""),
-    };
+    let (domain, column) = crate::core::rql::domains::constraint_parts(name, expression, fields)?;
+    let check = name.get(prefix.len() + domain.len() + 2 + column.len()..)?;
     column.eq_ignore_ascii_case(from).then(|| format!("{prefix}{domain}__{to}{check}"))
 }
 

@@ -114,10 +114,10 @@ fn held(schema: &TableSchema, column: &str) -> Held {
             }
             continue;
         }
-        let Some((domain, rest)) = check.name.strip_prefix(domains::CONSTRAINT_PREFIX).and_then(|n| n.split_once("__")) else { continue };
-        if rest.split("__").next().is_some_and(|own| own.eq_ignore_ascii_case(column)) {
+        let Some((domain, own)) = domains::constraint_parts(&check.name, &check.expression, &schema.fields) else { continue };
+        if own.eq_ignore_ascii_case(column) {
             out.constraints.push(check.name.clone());
-            out.domain = Some(domain.to_string());
+            out.domain = Some(domain);
         }
     }
     out
@@ -167,6 +167,13 @@ fn written(sql: &str, enums: &[EnumType], defs: &[Domain], schemas: Schemas<'_>)
         .filter(|(lo, _)| t.is(*lo, "ALTER"))
         .map(|&(lo, hi)| (lo, if t.is(lo + 1, "COLUMN") { lo + 2 } else { lo + 1 }, hi))
         .collect();
+    // The constraints it drops: one written by this names those of the old
+    // type, and is read once more when it is run.
+    let dropped: Vec<String> = actions
+        .iter()
+        .filter(|(lo, _)| t.is(*lo, "DROP") && t.is(lo + 1, "CONSTRAINT"))
+        .filter_map(|(lo, _)| t.name(if t.is(lo + 2, "IF") { lo + 4 } else { lo + 2 }))
+        .collect();
     let undefaulted = |column: &str| {
         columns.iter().any(|&(_, c, hi)| {
             t.name(c).is_some_and(|n| n.eq_ignore_ascii_case(column)) && c + 3 <= hi && t.is(c + 1, "DROP") && t.is(c + 2, "DEFAULT")
@@ -183,7 +190,7 @@ fn written(sql: &str, enums: &[EnumType], defs: &[Domain], schemas: Schemas<'_>)
             };
             let using = t.find(ty, hi, &["USING"]);
             let to = named(&t, ty, using.unwrap_or(hi), enums, defs);
-            let change = Change { t: &t, column, token: t.text(c), ty, hi, using, to };
+            let change = Change { t: &t, column, token: t.text(c), ty, hi, using, to, dropped: &dropped };
             if let Some(out) = change.actions(schema, defs, &undefaulted)? {
                 edits.push((t.t[lo].start, t.t[hi - 1].end, out.join(", ")));
             }
@@ -203,6 +210,8 @@ struct Change<'a> {
     hi: usize,
     using: Option<usize>,
     to: Named<'a>,
+    /// The constraints the statement drops itself.
+    dropped: &'a [String],
 }
 
 impl Change<'_> {
@@ -213,7 +222,8 @@ impl Change<'_> {
         let field = schema.and_then(|s| s.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&self.column)));
         // The engine says what is wrong with a column that is not there.
         let name = field.map_or(self.column.clone(), |f| f.name.to_string());
-        let was = schema.map(|s| held(s, &name)).unwrap_or_default();
+        let mut was = schema.map(|s| held(s, &name)).unwrap_or_default();
+        was.constraints.retain(|c| !self.dropped.contains(c));
         if !self.to.is_some() && was.constraints.is_empty() {
             return Ok(None);
         }
