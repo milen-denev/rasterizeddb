@@ -290,10 +290,21 @@ impl JoinPlan {
             return agg
                 .items
                 .iter()
-                .map(|item| (item.result_type(), matches!(item, crate::core::rql::aggregate::SelectItem::Literal { .. })))
+                .map(|item| (item.declared_type(), matches!(item, crate::core::rql::aggregate::SelectItem::Literal { .. })))
                 .collect();
         }
-        self.items.iter().map(|i| (i.field.db_type.clone(), i.literal.is_some())).collect()
+        self.items
+            .iter()
+            .map(|i| {
+                let ty = match &i.expr {
+                    Some(expr) if crate::core::rql::expr::yields_timestamp(expr) => DbType::TIMESTAMP,
+                    Some(expr) if crate::core::rql::expr::yields_json_text(expr) => DbType::JSONTEXT,
+                    _ if i.reads_column() => i.field.declared_type(),
+                    _ => i.field.db_type.clone(),
+                };
+                (ty, i.literal.is_some())
+            })
+            .collect()
     }
 
     pub fn output_scales(&self) -> Vec<u32> {
@@ -6506,6 +6517,8 @@ pub fn plan(
         order_layout = Some(layout);
     }
 
+    refuse_json_keys(&items, aggregate.as_ref(), &order_by, &order_exprs, distinct)?;
+
     Ok(JoinPlan {
         relations: out_relations,
         items,
@@ -6520,6 +6533,52 @@ pub fn plan(
         // it and set this themselves).
         distinct,
     })
+}
+
+/// Refuses a `json` value where rows are compared or sorted: the type has no
+/// equality and no order.
+fn refuse_json_keys(
+    items: &[JoinSelectItem],
+    aggregate: Option<&crate::core::rql::aggregate::AggregatePlan>,
+    order_by: &[(usize, SchemaField, bool)],
+    order_exprs: &[(crate::core::rql::expr::Expr, bool, Option<bool>)],
+    distinct: bool,
+) -> Result<(), String> {
+    use crate::core::rql::aggregate::SelectItem;
+    use crate::core::rql::expr::yields_json_text;
+    use crate::core::rql::set_ops::{NO_JSON_EQUALITY, NO_JSON_ORDER};
+    let is_json = |f: &SchemaField| f.literal_type() == DbType::JSONTEXT;
+    let item_is_json = |item: &JoinSelectItem| match &item.expr {
+        Some(expr) => yields_json_text(expr),
+        None => item.reads_column() && is_json(&item.field),
+    };
+    if let Some(plan) = aggregate {
+        // The keys hold the columns a written one determines (`GROUP BY p.id`
+        // with `p.js` selected); a written `json` column is refused where the
+        // clause is read, and a computed one below.
+        crate::core::rql::aggregate::refuse_json_equality(&plan.items, &[], &plan.computed_keys, distinct)?;
+        // A computed argument or key is a projected position, its type there.
+        let at_is_json = |f: &SchemaField| items.get(f.write_order as usize).is_some_and(item_is_json);
+        let counted = |distinct: bool, arg: &Option<SchemaField>| distinct && arg.as_ref().is_some_and(at_is_json);
+        let computed = |f: &SchemaField| items.get(f.write_order as usize).is_some_and(|i| !i.reads_column() && item_is_json(i));
+        let compared = plan.group_by.iter().any(computed)
+            || plan.items.iter().any(|item| match item {
+                SelectItem::Aggregate { arg, distinct, .. } => counted(*distinct, arg),
+                SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| counted(i.distinct, &i.arg)),
+                _ => false,
+            });
+        if compared {
+            return Err(NO_JSON_EQUALITY.to_string());
+        }
+        return Ok(());
+    }
+    if distinct && items.iter().any(item_is_json) {
+        return Err(NO_JSON_EQUALITY.to_string());
+    }
+    if order_by.iter().any(|(_, field, _)| is_json(field)) || order_exprs.iter().any(|(expr, ..)| yields_json_text(expr)) {
+        return Err(NO_JSON_ORDER.to_string());
+    }
+    Ok(())
 }
 
 /// `text` with a leading `keyword` removed, when it is there as a whole word.
@@ -7349,6 +7408,9 @@ fn build_aggregate_stage(
                 continue;
             }
             let (rel, field) = resolve(name)?;
+            if field.literal_type() == DbType::JSONTEXT {
+                return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+            }
             if schemas.get(rel).is_some_and(|schema| {
                 crate::core::rql::lexer_query::determines_its_relation(&field, schema)
             }) {

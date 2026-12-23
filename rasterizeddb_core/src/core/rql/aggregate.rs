@@ -215,7 +215,7 @@ impl AggFunc {
                 // aggregate by: `sum` and `avg` answered NULL over one, and
                 // `min` and `max` a document picked by its bytes.
                 AggFunc::Sum | AggFunc::Avg | AggFunc::Min | AggFunc::Max
-                    if matches!(f.db_type, DbType::JSONB | DbType::JSON | DbType::JSONTEXT) =>
+                    if matches!(f.db_type, DbType::JSONB | DbType::JSON | DbType::JSONTEXT) || f.literal_type() == DbType::JSONTEXT =>
                 {
                     let document = if f.db_type == DbType::JSONB { "jsonb" } else { "json" };
                     return Err(format!("function {}({}) does not exist", self.name(), document));
@@ -1015,6 +1015,15 @@ impl SelectItem {
         }
     }
 
+    /// The type an item is described as, a column's as it is declared: a
+    /// `timestamp` told from a `timestamptz`, an array with its elements.
+    pub fn declared_type(&self) -> DbType {
+        match self {
+            SelectItem::Column { field, .. } => field.declared_type(),
+            _ => self.reported_type(),
+        }
+    }
+
     /// The type an item that is not a plain column is *described* as:
     /// [`SelectItem::result_type`], except where a `character(n)` value
     /// comes out (`DbType::BPCHAR`) — a cast to the type, or `MIN`/`MAX` of
@@ -1053,7 +1062,7 @@ impl SelectItem {
             // `MIN`/`MAX` of a typed array column is that array type, as the
             // column is (`integer[]`), and its cells go out in that type's
             // binary form from this one type.
-            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg: Some(field), arg_expr: None, .. }
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc, arg: Some(field), arg_expr: None, .. }
                 if field.db_type == DbType::ARRAY && matches!(field.text_typmod(), Some(TextTypmod::Element(_))) =>
             {
                 match field.text_typmod() {
@@ -1066,7 +1075,7 @@ impl SelectItem {
             // `timestamp`, as the column is. Its result type is the column's
             // storage type, `timestamptz`'s; described from that, the value
             // was shown with a `+00` it does not have.
-            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg: Some(field), arg_expr: None, .. }
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc, arg: Some(field), arg_expr: None, .. }
                 if field.literal_type() == DbType::TIMESTAMP =>
             {
                 DbType::TIMESTAMP
@@ -1074,7 +1083,7 @@ impl SelectItem {
             // And of an expression that yields one: `max(greatest(ts, d))`,
             // `min(coalesce(ts, d))`, `max(ts + interval '1 day')` were
             // described and shown as `timestamptz`.
-            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max, arg_expr: Some(arg), .. }
+            SelectItem::Aggregate { func: AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::Mode | AggFunc::PercentileDisc, arg_expr: Some(arg), .. }
                 if self.result_type() == DbType::DATETIME && crate::core::rql::expr::yields_timestamp(&arg.expr) =>
             {
                 DbType::TIMESTAMP
@@ -1110,6 +1119,38 @@ impl SelectItem {
             SelectItem::Window { db_type, .. } => db_type.clone(),
         }
     }
+}
+
+/// PostgreSQL's refusal of a `json` value where values are told apart: a
+/// `GROUP BY` key (`keys` and the computed ones among them), an item of a
+/// `SELECT DISTINCT`, the argument of an aggregate over `DISTINCT` values.
+/// `jsonb` has an equality; `json` does not.
+pub(crate) fn refuse_json_equality(
+    items: &[SelectItem],
+    keys: &[SchemaField],
+    computed: &[ComputedKey],
+    distinct: bool,
+) -> Result<(), String> {
+    use crate::core::rql::expr::yields_json_text;
+    let is_json = |f: &SchemaField| f.literal_type() == DbType::JSONTEXT;
+    let counted = |distinct: bool, arg: &Option<SchemaField>, expr: &Option<ArgExpression>| {
+        distinct
+            && match expr {
+                Some(e) => yields_json_text(&e.expr),
+                None => arg.as_ref().is_some_and(is_json),
+            }
+    };
+    let refused = keys.iter().any(is_json)
+        || computed.iter().any(|k| yields_json_text(&k.expr))
+        || items.iter().any(|item| {
+            let called = match item {
+                SelectItem::Aggregate { arg, arg_expr, distinct, .. } => counted(*distinct, arg, arg_expr),
+                SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| counted(i.distinct, &i.arg, &i.arg_expr)),
+                _ => false,
+            };
+            called || distinct && item.declared_type() == DbType::JSONTEXT
+        });
+    if refused { Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string()) } else { Ok(()) }
 }
 
 /// Resolves an `ORDER BY` term against the labels a fold will produce: an
@@ -1198,7 +1239,7 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem], position_of: &dyn 
                         if *f == func
                             && *d == distinct
                             && same_arg(arg)
-                            && casts_keep_order(expr, func, &func.result_type(arg.as_ref().map(|a| &a.db_type))) =>
+                            && casts_keep_order(expr, func, arg.as_ref()) =>
                     {
                         call
                     }
@@ -1262,23 +1303,37 @@ fn same_order(written: Option<&str>, keys: &[AggOrderKey]) -> bool {
         })
 }
 
-/// Whether `expr` is casts around the one aggregate it reads, of a value of
-/// type `value`, that sort as the value does. A number's text does not (`10`
-/// is before `9`), and an average as an integer makes groups equal.
-fn casts_keep_order(expr: &crate::core::rql::expr::Expr, func: AggFunc, value: &DbType) -> bool {
+/// Whether `expr` is casts around the one aggregate it reads, `func` of
+/// `arg`, that sort as the aggregate does. A number's text does not (`10` is
+/// before `9`), and a cast that rounds makes groups equal: of whole numbers
+/// `bigint` and `numeric(p, s)` keep the order, of a numeric with a fraction
+/// only a `numeric(p, s)` with the column's places.
+fn casts_keep_order(expr: &crate::core::rql::expr::Expr, func: AggFunc, arg: Option<&SchemaField>) -> bool {
     use crate::core::rql::expr::Expr;
+    let value = func.result_type(arg.map(|a| &a.db_type));
     let number = |ty: &DbType| {
         matches!(ty, DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::DECIMAL)
     };
-    let exact = matches!(func, AggFunc::Sum | AggFunc::Count | AggFunc::Min | AggFunc::Max);
+    // The places the value has; `None` when they are not known.
+    let places = match (func, arg) {
+        (AggFunc::Count, _) => Some(0),
+        (AggFunc::Sum | AggFunc::Min | AggFunc::Max, Some(field)) => match field.db_type {
+            DbType::I16 | DbType::I32 | DbType::I64 => Some(0),
+            DbType::DECIMAL => field.scale,
+            _ => None,
+        },
+        _ => None,
+    };
     let mut at = expr;
     loop {
         at = match at {
             Expr::Column(_) => return true,
-            Expr::NumericCast { value: inner, .. } if number(value) && exact => &**inner,
+            Expr::NumericCast { value: inner, scale, .. } if places.is_some_and(|p| p <= *scale) => &**inner,
             Expr::Cast(inner, ty)
-                if number(value) && (matches!(ty, DbType::DECIMAL | DbType::F64) || exact && number(ty))
-                    || *ty == *value
+                if number(&value)
+                    && (matches!(ty, DbType::DECIMAL | DbType::F64)
+                        || places == Some(0) && matches!(ty, DbType::I16 | DbType::I32 | DbType::I64))
+                    || *ty == value
                     || *ty == DbType::STRING && matches!(value, DbType::DATETIME | DbType::DATE) =>
             {
                 &**inner
@@ -5944,6 +5999,9 @@ fn aggregate_output(
     // see `value_codec::decimal_cell_with_scale`. A column has one scale and
     // could only ever print one of them.
     if func == AggFunc::Avg && ty == DbType::DECIMAL {
+        // `avg(DISTINCT v)`: of the values it kept.
+        let distinct = acc.resolve();
+        let acc = distinct.as_ref().unwrap_or(acc);
         if let Acc::ExactSum { .. } = acc {
             return Ok(match acc.pg_avg()? {
                 Some((v, scale)) => (

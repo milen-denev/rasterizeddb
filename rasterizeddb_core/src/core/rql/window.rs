@@ -212,9 +212,16 @@ pub struct WindowSpec {
     /// The second argument of `LAG`, `LEAD` and `NTH_VALUE`, and the bucket
     /// count of `NTILE`.
     pub offset: i64,
+    /// The same as an expression, when it is not a constant (`lag(k, n)`,
+    /// `ntile(b)`), with the schema it reads: computed for each row, or for
+    /// `NTILE` on its partition's first one.
+    pub offset_expr: Option<(crate::core::rql::expr::Expr, Vec<SchemaField>)>,
     /// The third argument of `LAG` and `LEAD`, encoded as the argument's
     /// type: the value for a row whose offset falls outside the partition.
     pub default: Option<Vec<u8>>,
+    /// The same as an expression over the current row, when it is not a
+    /// constant (`lag(k, 1, j)`).
+    pub default_expr: Option<(crate::core::rql::expr::Expr, Vec<SchemaField>)>,
     /// Rows are numbered independently within each distinct value of these.
     pub partition_by: Vec<SchemaField>,
     /// The order rows are numbered in, each with its own direction and where
@@ -290,6 +297,16 @@ impl WindowSpec {
                 }
             }
         }
+        for (expr, schema) in self.offset_expr.iter().chain(&self.default_expr) {
+            for field in crate::core::rql::expr::columns_of(expr) {
+                let flag = crate::core::rql::nullable::flag_field(&field.name, schema).cloned();
+                for f in flag.into_iter().chain(std::iter::once(field)) {
+                    if !out.iter().any(|o| o.name == f.name) {
+                        out.push(f);
+                    }
+                }
+            }
+        }
         // What the expression around the call reads, with the NULL
         // companions: without one a NULL reads back as the type's zero.
         if let Some(around) = &self.around {
@@ -313,6 +330,32 @@ impl WindowSpec {
             }
         }
         out
+    }
+
+    /// The offset, bucket count or place the call takes on `row`: `None` for
+    /// a NULL.
+    fn offset_on(&self, row: &Row) -> Result<Option<i64>, String> {
+        use crate::core::rql::expr::{cast, eval, Value};
+        let Some((expr, schema)) = &self.offset_expr else { return Ok(Some(self.offset)) };
+        match cast(eval(expr, row, schema)?, &DbType::I64)? {
+            Value::Null => Ok(None),
+            Value::Data { bytes, .. } => <[u8; 8]>::try_from(bytes.as_slice())
+                .map(|b| Some(i64::from_le_bytes(b)))
+                .map_err(|_| "a window function's offset could not be read".to_string()),
+        }
+    }
+
+    /// The value of `LAG` and `LEAD` on `row` when the offset leaves the
+    /// partition.
+    fn default_on(&self, row: &Row) -> Result<WindowValue, String> {
+        use crate::core::rql::expr::{cast, eval, Value};
+        let (Some((expr, schema)), Some(field)) = (&self.default_expr, &self.argument) else {
+            return Ok(self.default.clone());
+        };
+        Ok(match cast(eval(expr, row, schema)?, &field.db_type)? {
+            Value::Null => None,
+            Value::Data { bytes, .. } => Some(bytes),
+        })
     }
 
     /// The type of the column this item outputs: the expression's around a
@@ -475,6 +518,9 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
     }
 
     let args_text = expr[open + 1..close].trim();
+    if starts_with_word(args_text, "DISTINCT") {
+        return Some(Err("DISTINCT is not implemented for window functions".to_string()));
+    }
     let arguments: Vec<&str> = if args_text.is_empty() {
         Vec::new()
     } else {
@@ -502,21 +548,22 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
 
     // `NTILE(n)` reads no column; its argument is the bucket count.
     if func == WindowFunc::Ntile {
-        let n = match arguments[0].trim().parse::<i64>() {
-            Ok(n) if n > 0 => n,
+        let (n, by_row) = match arguments[0].trim().parse::<i64>() {
+            Ok(n) if n > 0 => (n, None),
             Ok(_) => return Some(Err("argument of ntile must be greater than zero".to_string())),
-            Err(_) => {
-                return Some(Err(format!(
-                    "the argument of NTILE() must be a constant number, not '{}'",
-                    arguments[0].trim()
-                )));
-            }
+            Err(_) => match offset_expression(name, None, arguments[0], schema) {
+                Ok(expr) => (1, Some((expr, schema.to_vec()))),
+                Err(e) => return Some(Err(e)),
+            },
         };
         let after_over = rest["OVER".len()..].trim_start();
         let (Some(open), Some(close)) = (after_over.find('('), after_over.rfind(')')) else {
             return Some(Err(format!("OVER needs a window definition in '{}'", item)));
         };
-        return Some(build(func, None, n, None, after_over[open + 1..close].trim(), alias, name, schema));
+        return Some(build(func, None, n, None, after_over[open + 1..close].trim(), alias, name, schema).map(|mut spec| {
+            spec.offset_expr = by_row;
+            spec
+        }));
     }
     let argument = match arguments.first() {
         None => None,
@@ -541,21 +588,15 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
             return Some(Err(e));
         }
     }
-    let offset = match arguments.get(1) {
-        None => match func {
-            // `LAG(x)` and `LEAD(x)` default to one row.
-            WindowFunc::Lag | WindowFunc::Lead => 1,
-            _ => 1,
-        },
+    let (offset, offset_expr) = match arguments.get(1) {
+        // `LAG(x)` and `LEAD(x)` default to one row.
+        None => (1, None),
         Some(text) => match text.trim().parse::<i64>() {
-            Ok(n) => n,
-            Err(_) => {
-                return Some(Err(format!(
-                    "the second argument of {}() must be a constant number, not '{}'",
-                    name.to_ascii_uppercase(),
-                    text.trim()
-                )));
-            }
+            Ok(n) => (n, None),
+            Err(_) => match offset_expression(name, argument.as_ref(), text, schema) {
+                Ok(expr) => (1, Some((expr, schema.to_vec()))),
+                Err(e) => return Some(Err(e)),
+            },
         },
     };
 
@@ -575,6 +616,7 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
 
     // A literal of the argument's type. A NUMERIC argument's cells are at
     // its column's scale, which a literal is not encoded at; refused.
+    let mut default_expr = None;
     let default = match (arguments.get(2), &argument) {
         (None, _) | (_, None) => None,
         (Some(text), Some(field)) => {
@@ -582,11 +624,36 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
                 return Some(Err(format!("a default for {}() over a numeric is not supported yet", name.to_ascii_uppercase())));
             }
             let value = crate::core::rql::expr::parse(text, schema).and_then(|e| match e {
+                // The two have one type in PostgreSQL, the wider: `lag(k, 1,
+                // 2.5)` is numeric. Cast to the column's, 2.5 was 3.
+                crate::core::rql::expr::Expr::Literal { db_type: DbType::DECIMAL | DbType::F32 | DbType::F64, .. }
+                    if matches!(field.db_type, DbType::I16 | DbType::I32 | DbType::I64) =>
+                {
+                    Err(format!(
+                        "a default for {}() of another type than its first argument is not supported yet",
+                        name.to_ascii_uppercase()
+                    ))
+                }
                 crate::core::rql::expr::Expr::Literal { bytes, db_type } => {
                     crate::core::rql::expr::cast(crate::core::rql::expr::Value::Data { bytes, db_type }, &field.db_type)
                 }
                 crate::core::rql::expr::Expr::Null => Ok(crate::core::rql::expr::Value::Null),
-                _ => Err(format!("the default of {}() must be a constant, not '{}'", name.to_ascii_uppercase(), text.trim())),
+                expr => {
+                    let ty = crate::core::rql::expr::static_type(&expr);
+                    let same = ty == field.db_type
+                        || matches!(
+                            (&ty, &field.db_type),
+                            (DbType::I16, DbType::I32 | DbType::I64) | (DbType::I32, DbType::I64)
+                        );
+                    if !same || crate::core::rql::expr::yields_timestamp(&expr) != (field.literal_type() == DbType::TIMESTAMP) {
+                        return Err(format!(
+                            "a default for {}() of another type than its first argument is not supported yet",
+                            name.to_ascii_uppercase()
+                        ));
+                    }
+                    default_expr = Some((expr, schema.to_vec()));
+                    Ok(crate::core::rql::expr::Value::Null)
+                }
             });
             match value {
                 Ok(crate::core::rql::expr::Value::Data { bytes, .. }) => Some(bytes),
@@ -599,8 +666,37 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
     let body = after_over[window_open + 1..window_close].trim();
     Some(build(func, argument, offset, default, body, alias, name, schema).map(|mut spec| {
         spec.filter = filter;
+        spec.offset_expr = offset_expr;
+        spec.default_expr = default_expr;
         spec
     }))
+}
+
+/// The offset of `LAG`/`LEAD`, the place of `NTH_VALUE` or the bucket count
+/// of `NTILE` that is not a constant, `text`: an `integer` as in PostgreSQL,
+/// which has no such function over another type.
+fn offset_expression(
+    name: &str,
+    argument: Option<&SchemaField>,
+    text: &str,
+    schema: &[SchemaField],
+) -> Result<crate::core::rql::expr::Expr, String> {
+    use crate::core::rql::expr::{parse, static_type, Expr};
+    let expr = parse(text, schema)?;
+    let ty = static_type(&expr);
+    if matches!(expr, Expr::Null) || matches!(ty, DbType::I16 | DbType::I32) {
+        return Ok(expr);
+    }
+    let shown = crate::core::value_codec::pg_input_type_name;
+    Err(match argument {
+        Some(field) => format!(
+            "function {}({}, {}) does not exist",
+            name.to_ascii_lowercase(),
+            shown(&field.literal_type()),
+            shown(&ty)
+        ),
+        None => format!("function {}({}) does not exist", name.to_ascii_lowercase(), shown(&ty)),
+    })
 }
 
 /// Where a `FILTER (…)` clause starting at `from` (after whitespace) ends,
@@ -618,24 +714,9 @@ fn filter_end(expr: &str, from: usize) -> Option<usize> {
     matching_paren(expr, open).map(|close| close + 1)
 }
 
-/// Splits a call's arguments on commas that are not inside parentheses.
+/// Splits a call's arguments on commas outside parentheses and quotes.
 fn split_arguments(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (at, c) in text.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                out.push(text[start..at].trim());
-                start = at + 1;
-            }
-            _ => {}
-        }
-    }
-    out.push(text[start..].trim());
-    out
+    crate::core::sql_scan::split_top_level(text, b',').into_iter().map(str::trim).collect()
 }
 
 fn resolve_column(text: &str, schema: &[SchemaField]) -> Result<SchemaField, String> {
@@ -743,11 +824,18 @@ fn build(
         None => "",
     };
 
-    let partition_by = resolve(partition_text)?
+    let partition_by: Vec<SchemaField> = resolve(partition_text)?
         .into_iter()
         .map(|(f, _, _)| f)
         .collect();
     let order_by = resolve(order_text)?;
+    // `json` has neither an equality nor an order.
+    if partition_by.iter().any(|f| f.literal_type() == DbType::JSONTEXT) {
+        return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+    }
+    if order_by.iter().any(|(f, _, _)| f.literal_type() == DbType::JSONTEXT) {
+        return Err(crate::core::rql::set_ops::NO_JSON_ORDER.to_string());
+    }
 
     let first = frame_at.and_then(|at| first_rows(&body[at..])).filter(|_| func.ranks());
     let frame = match frame_at {
@@ -770,7 +858,9 @@ fn build(
         func,
         argument,
         offset,
+        offset_expr: None,
         default,
+        default_expr: None,
         partition_by,
         order_by,
         frame,
@@ -852,7 +942,7 @@ fn around_calls(
     let parsed = crate::core::rql::expr::parse(&rewritten, &around_schema)?;
     let mut specs = specs.into_iter();
     let (mut spec, slot) = specs.next().expect("at least one call");
-    spec.label = alias.unwrap_or_else(|| crate::core::rql::join::pg_column_name(expr));
+    spec.label = alias.unwrap_or_else(|| crate::core::rql::distinct_on::figure_name(expr));
     spec.around = Some(Box::new(WindowAround { expr: parsed, slot, more: specs.collect(), schema: around_schema }));
     Ok(spec)
 }
@@ -1217,6 +1307,9 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
             .then(|| Sliding::new(rows, &members, passes.as_deref(), spec));
         // Rows looked at since the statement was last asked whether to stop.
         let mut looked = 0usize;
+        // `NTILE`: the bucket count and the row it was read on, the first
+        // that gives one. The rows before it have no bucket.
+        let mut buckets: Option<(usize, usize)> = None;
         for (position, index) in members.iter().enumerate() {
             crate::core::rql::join::stop_if_cancelled(position)?;
             let (row_number, rank, dense) = ranks[position];
@@ -1228,7 +1321,18 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                 // PostgreSQL's split: `count / n` rows a bucket, and the first
                 // `count % n` buckets one more.
                 WindowFunc::Ntile => {
-                    let (n, p) = (spec.offset as usize, position);
+                    let (n, first) = match buckets {
+                        Some(known) => known,
+                        None => {
+                            let Some(n) = spec.offset_on(&rows[*index])? else { continue };
+                            let n = usize::try_from(n)
+                                .ok()
+                                .filter(|n| *n > 0)
+                                .ok_or_else(|| "argument of ntile must be greater than zero".to_string())?;
+                            *buckets.insert((n, position))
+                        }
+                    };
+                    let p = position - first;
                     let (per, extra) = (count / n, count % n);
                     let big = extra * (per + 1);
                     let bucket = if p < big { p / (per + 1) } else { extra + (p - big) / per.max(1) };
@@ -1253,22 +1357,30 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                 ),
                 // Addressed by position in the partition, not through the frame.
                 WindowFunc::Lag | WindowFunc::Lead => {
-                    let step = if spec.func == WindowFunc::Lag {
-                        -spec.offset
-                    } else {
-                        spec.offset
-                    };
-                    let target = position as i64 + step;
+                    // A NULL offset gives NULL, not the default.
+                    let Some(offset) = spec.offset_on(&rows[*index])? else { continue };
+                    let step = if spec.func == WindowFunc::Lag { offset.saturating_neg() } else { offset };
+                    let target = (position as i64).saturating_add(step);
                     if target < 0 || target >= count as i64 {
-                        spec.default.clone()
+                        spec.default_on(&rows[*index])?
                     } else {
                         argument_bytes(rows, members[target as usize], spec)
                     }
                 }
                 _ => {
+                    let nth = match spec.func {
+                        WindowFunc::NthValue => match spec.offset_on(&rows[*index])? {
+                            None => continue,
+                            Some(n) => usize::try_from(n)
+                                .ok()
+                                .filter(|n| *n > 0)
+                                .ok_or_else(|| "argument of nth_value must be greater than zero".to_string())?,
+                        },
+                        _ => 1,
+                    };
                     let (lo, hi) = frame_range(spec, position, count, &ctx)?;
                     if let Some(sliding) = &mut sliding {
-                        out[*index] = if lo > hi { sliding.empty() } else { sliding.over(lo, hi)? };
+                        out[*index] = if lo > hi { sliding.empty() } else { sliding.over(lo, hi, nth)? };
                         continue;
                     }
                     // `EXCLUDE`: the current row, its peers, or both, taken
@@ -1301,7 +1413,7 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                             _ => None,
                         }
                     } else {
-                        evaluate_over(rows, &frame, spec)?
+                        evaluate_over(rows, &frame, spec, nth)?
                     }
                 }
             };
@@ -1545,8 +1657,8 @@ impl<'a> Sliding<'a> {
         (self.spec.func == WindowFunc::Count).then(|| 0i64.to_le_bytes().to_vec())
     }
 
-    /// The value over the positions `lo..=hi`.
-    fn over(&mut self, lo: usize, hi: usize) -> Result<WindowValue, String> {
+    /// The value over the positions `lo..=hi`; `nth` is `NTH_VALUE`'s place.
+    fn over(&mut self, lo: usize, hi: usize, nth: usize) -> Result<WindowValue, String> {
         let (from, to) = match &self.before {
             Some(before) => (before[lo], before[hi + 1]),
             None => (lo, hi + 1),
@@ -1563,9 +1675,8 @@ impl<'a> Sliding<'a> {
             WindowFunc::FirstValue => owned(self.cells[from]),
             WindowFunc::LastValue => owned(self.cells[to - 1]),
             // One-based, as in PostgreSQL.
-            WindowFunc::NthValue => usize::try_from(self.spec.offset)
-                .ok()
-                .and_then(|n| n.checked_sub(1))
+            WindowFunc::NthValue => nth
+                .checked_sub(1)
                 .and_then(|n| self.cells[from..to].get(n))
                 .and_then(|cell| owned(*cell)),
             WindowFunc::Min | WindowFunc::Max | WindowFunc::BoolAnd | WindowFunc::BoolOr => self.extreme(from, to)?,
@@ -1866,6 +1977,7 @@ fn evaluate_over(
     rows: &[Row],
     frame: &[usize],
     spec: &WindowSpec,
+    nth: usize,
 ) -> Result<WindowValue, String> {
     Ok(match spec.func {
         WindowFunc::Count => {
@@ -1885,9 +1997,7 @@ fn evaluate_over(
         WindowFunc::LastValue => frame.last().and_then(|at| argument_bytes(rows, *at, spec)),
         WindowFunc::NthValue => {
             // One-based, as in PostgreSQL.
-            usize::try_from(spec.offset)
-                .ok()
-                .and_then(|n| n.checked_sub(1))
+            nth.checked_sub(1)
                 .and_then(|at| frame.get(at))
                 .and_then(|at| argument_bytes(rows, *at, spec))
         }

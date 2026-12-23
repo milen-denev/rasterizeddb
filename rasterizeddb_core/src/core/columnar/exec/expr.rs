@@ -535,9 +535,16 @@ fn trimmed(b: BE) -> BE {
     BE::new(K::Func(Func::Rtrim, vec![b]), Ty::Str).folded()
 }
 
-/// A `character(n)` as `text`, without its blanks; another string as it is.
+/// A `character(n)` as `text`, without its blanks, and a `json` as the text
+/// it is; another string as it is.
 pub fn as_text(b: BE) -> BE {
-    if blank_padded(&b.db) { trimmed(b) } else { b }
+    if blank_padded(&b.db) {
+        trimmed(b)
+    } else if b.db == DbType::JSONTEXT {
+        BE { db: DbType::STRING, ..b }
+    } else {
+        b
+    }
 }
 
 /// A `character(n)` with the blanks it is shown with, as the value of a
@@ -2738,7 +2745,12 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 for (v, a) in vals.iter().zip(args) {
                     // A document's writer knows a timestamp by this type,
                     // with which it shows no zone.
-                    let db = if json && a.ty == Ty::Ts { &DbType::DATETIME } else { &a.db };
+                    let db = match a.ty {
+                        Ty::Ts if json => &DbType::DATETIME,
+                        // (And a `json` by its own; elsewhere it is text.)
+                        _ if !json && a.db == DbType::JSONTEXT => &DbType::STRING,
+                        _ => &a.db,
+                    };
                     values.push(row_value(&v.scalar(i), a.ty, db)?);
                 }
                 let out = crate::core::rql::expr::call_on_values(*rf, &values)

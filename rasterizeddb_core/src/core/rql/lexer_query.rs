@@ -2587,15 +2587,32 @@ fn parse_select_query(
             };
             t.trim_matches('"').to_string()
         };
-        // One by its position or its output name is the column it stands for:
-        // `DISTINCT ON (1) k … ORDER BY k`, `DISTINCT ON (k) k AS x … ORDER
-        // BY x`.
-        let meant = |t: &str| match output_item_named(t, &select_items) {
-            Some(i) => match &select_items[i] {
-                SelectItem::Column { field, .. } => norm(&field.name),
-                _ => format!("#{i}"),
-            },
-            None => norm(t),
+        // The items as written; none when a `*` stands for several.
+        let written: Vec<String> = crate::core::rql::lexer_ct::split_definitions(columns_part)
+            .iter()
+            .map(|item| crate::core::rql::distinct_on::norm(split_alias(item.trim()).0))
+            .collect();
+        // One by its position, its output name or its text is the item it
+        // stands for, and any other is what it computes: `DISTINCT ON (1) k …
+        // ORDER BY k`, `DISTINCT ON (abs(k)) abs(k) AS x … ORDER BY x`.
+        let meant = |t: &str| {
+            let item = output_item_named(t, &select_items).or_else(|| {
+                let text = crate::core::rql::distinct_on::norm(t);
+                (written.len() == select_items.len()).then(|| written.iter().position(|w| *w == text)).flatten()
+            });
+            let of_expr = |expr: &crate::core::rql::expr::Expr| match expr {
+                crate::core::rql::expr::Expr::Column(field) => norm(&field.name),
+                expr => format!("{expr:?}"),
+            };
+            match item.map(|i| (i, &select_items[i])) {
+                Some((_, SelectItem::Column { field, .. })) => norm(&field.name),
+                Some((_, SelectItem::RowExpr { expr, .. })) => of_expr(expr),
+                Some((i, _)) => format!("#{i}"),
+                // (An ORDER BY expression arrives in parentheses, and in
+                // them a condition is read that is not read bare.)
+                None => crate::core::rql::expr::parse(crate::core::sql_scan::without_outer_parentheses(t), schema)
+                    .map_or_else(|_| norm(t), |expr| of_expr(&expr)),
+            }
         };
         if !order_terms.is_empty() {
             // PostgreSQL's rule: the sort starts with keys, in any order, and
@@ -2807,6 +2824,44 @@ fn parse_select_query(
             out
         }
     };
+
+    // `json` has no equality to group by and no order to sort by.
+    if distinct || !group_by.is_empty() || has_aggregate {
+        crate::core::rql::aggregate::refuse_json_equality(
+            &select_items,
+            &group_by,
+            &computed_group_keys,
+            distinct && distinct_on.is_empty(),
+        )?;
+    }
+    let is_json = |f: &SchemaField| f.literal_type() == crate::core::db_type::DbType::JSONTEXT;
+    if schema.iter().any(|f| is_json(f) && !f.is_deleted) {
+        // A list of plain columns or a `*` may be no items here.
+        if distinct && distinct_on.is_empty() && select_items.is_empty() {
+            let listed = crate::core::rql::join::split_top_level_commas(columns_part);
+            let all = listed.iter().any(|item| item.trim() == "*" || item.trim().ends_with(".*"));
+            let json = if all {
+                schema.iter().any(|f| is_json(f) && !f.is_deleted)
+            } else {
+                listed.iter().any(|item| plain_group_column(split_alias(item.trim()).0, schema).is_some_and(is_json))
+            };
+            if json {
+                return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+            }
+        }
+        if distinct_on.iter().any(crate::core::rql::expr::yields_json_text) {
+            return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+        }
+        for (term, output) in order_terms.iter().zip(&order_outputs) {
+            let json = match output {
+                Some(at) => select_items[*at].declared_type() == crate::core::db_type::DbType::JSONTEXT,
+                None => plain_group_column(&term.token, schema).is_some_and(is_json),
+            };
+            if json {
+                return Err(crate::core::rql::set_ops::NO_JSON_ORDER.to_string());
+            }
+        }
+    }
 
     // What makes a query grouped is a GROUP BY, not an aggregate in the select
     // list. `SELECT city FROM t GROUP BY city` is a DISTINCT and perfectly

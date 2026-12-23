@@ -184,6 +184,8 @@ mod grouped_having_tests;
 #[cfg(test)]
 mod vacuum_snapshot_tests;
 #[cfg(test)]
+mod set_operation_types_tests;
+#[cfg(test)]
 mod shape_repair_tests;
 mod fixed_rows;
 mod native_session;
@@ -7464,7 +7466,7 @@ pub(crate) async fn describe_query(
     let stmt = join_on.as_deref().unwrap_or(stmt);
     let distinct_on = crate::core::rql::distinct_on::rewrite_statement(stmt);
     let stmt = distinct_on.as_deref().unwrap_or(stmt);
-    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order(stmt);
+    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order_in(stmt, database);
     let stmt = grouped_order.as_deref().unwrap_or(stmt);
     // A `WITH` prefix is stripped and the statement it introduces is described
     // instead — but the outer query usually reads a CTE *as its source
@@ -8882,6 +8884,9 @@ pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'
         // `GROUP BY 3` or `ORDER BY 3` past the select list:
         // invalid_column_reference, as `sqlstate_for` maps it.
         "42P10"
+    } else if message.starts_with("could not identify an ") && message.ends_with(" operator for type json") {
+        // `json` compared or sorted: undefined_function, as PostgreSQL.
+        "42883"
     } else if message.contains(" types ") && message.ends_with(" cannot be matched") {
         // `CASE types integer and text cannot be matched` — PostgreSQL's
         // datatype_mismatch.
@@ -12258,7 +12263,7 @@ fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>,
     take(&mut stmt, distinct_on);
     // A grouped query sorted by an aggregate or a key that is no select
     // item, over a derived table that computes it (same module).
-    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order(&stmt);
+    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order_in(&stmt, database);
     take(&mut stmt, grouped_order);
     Ok(match stmt {
         Cow::Owned(text) => Some(text),
@@ -16238,7 +16243,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     {
         return "42P20";
     }
-    if has("filter is not implemented for non-aggregate window functions") {
+    if has("is not implemented for non-aggregate window functions") || has("distinct is not implemented for window functions") {
         return "0A000";
     }
     // `array_subscript_error`: inner arrays of different shapes.
@@ -16450,6 +16455,14 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // derived table it failed in.
     if has(" types ") && has(" cannot be matched") {
         return "42804";
+    }
+    // "UNION could not convert type text[] to integer[]": cannot_coerce.
+    if has(" could not convert type ") {
+        return "42846";
+    }
+    // `json` compared or sorted.
+    if has("could not identify an equality operator") || has("could not identify an ordering operator") {
+        return "42883";
     }
     // `dependent_objects_still_exist`: DROP TABLE of a table other tables'
     // foreign keys reference, without CASCADE; DROP COLUMN of a referenced
