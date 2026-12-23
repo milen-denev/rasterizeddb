@@ -1742,8 +1742,8 @@ fn written_as(stmt: &str, at: usize) -> Option<&'static str> {
     }
 }
 
-/// Whether `stmt` takes row locks for update outside quotes and comments
-/// (`FOR UPDATE`, `FOR NO KEY UPDATE`).
+/// Whether `stmt` takes row locks outside quotes and comments: of any
+/// strength, as a share lock holds up the table's writers too.
 fn locking_read(stmt: &str) -> bool {
     use crate::core::sql_scan::{skip_comment, skip_quoted};
     // Most statements have no `for` at all: no copy, no scan.
@@ -1763,8 +1763,39 @@ fn locking_read(stmt: &str) -> bool {
         i += 1;
     }
     let up = plain.to_ascii_uppercase();
-    let w: Vec<&str> = up.split_whitespace().collect();
-    w.windows(2).any(|p| p == ["FOR", "UPDATE"]) || w.windows(4).any(|p| p == ["FOR", "NO", "KEY", "UPDATE"])
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    // Whether each open parenthesis begins a query: `substring(a FOR share)`
+    // is no lock. (A second parenthesis may begin one.)
+    let mut queries: Vec<bool> = Vec::new();
+    let mut rest = up.as_str();
+    while let Some(c) = rest.chars().next() {
+        if !word(c) {
+            rest = &rest[c.len_utf8()..];
+            match c {
+                '(' => {
+                    let inner = rest.trim_start();
+                    let first = &inner[..inner.find(|c| !word(c)).unwrap_or(inner.len())];
+                    queries.push(inner.starts_with('(') || matches!(first, "SELECT" | "WITH" | "TABLE" | "VALUES"));
+                }
+                ')' => _ = queries.pop(),
+                _ => {}
+            }
+            continue;
+        }
+        let end = rest.find(|c| !word(c)).unwrap_or(rest.len());
+        let this = &rest[..end];
+        rest = &rest[end..];
+        if this == "FOR" && queries.last().copied().unwrap_or(true) {
+            let mut next = rest.split(|c: char| !word(c)).filter(|t| !t.is_empty());
+            match next.next() {
+                Some("UPDATE" | "SHARE") => return true,
+                Some("KEY") if next.next() == Some("SHARE") => return true,
+                Some("NO") if next.next() == Some("KEY") => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// How deep views over views are followed before the check gives up and
@@ -2069,6 +2100,42 @@ mod default_tests {
             (" SET v = w IS DISTINCT FROM 1, w = DEFAULT FROM s WHERE t.id = s.id", "w"),
         ] {
             assert_eq!(left("UPDATE", rest), expected, "{rest}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod locking_read_tests {
+    use super::locking_read;
+
+    #[test]
+    fn every_strength_is_a_lock_and_a_substring_is_none() {
+        for sql in [
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR NO KEY UPDATE NOWAIT",
+            "select * from t for share",
+            "SELECT * FROM t FOR KEY SHARE SKIP LOCKED;",
+            "SELECT * FROM t FOR SHARE OF t",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM t FOR SHARE)",
+            "SELECT * FROM u WHERE a IN (SELECT a FROM t FOR UPDATE)",
+            "WITH w AS (SELECT * FROM t FOR UPDATE) SELECT * FROM w",
+            "(SELECT * FROM t FOR UPDATE)",
+            "SELECT * FROM t WHERE f(a) = 1 FOR/* */SHARE",
+            "SELECT 1 WHERE (SELECT true FROM t FOR SHARE)",
+            "SELECT (SELECT a FROM t FOR UPDATE)",
+            "SELECT * FROM u WHERE a = ((SELECT a FROM t FOR KEY SHARE))",
+        ] {
+            assert!(locking_read(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM t",
+            "SELECT substring(a FOR share) FROM t",
+            "SELECT substring (a FROM 1 FOR update) FROM t",
+            "SELECT 'x FOR UPDATE' FROM t",
+            "SELECT \"for\" FROM t -- FOR SHARE",
+            "SELECT * FROM share",
+        ] {
+            assert!(!locking_read(sql), "{sql}");
         }
     }
 }
