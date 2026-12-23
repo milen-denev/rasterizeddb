@@ -12,7 +12,8 @@
 //! each partition of the source, the groups of that partition alone, with
 //! what each aggregate needs to be put together with another partition's: a
 //! sum and a count for an average. A group that spans partitions has a row
-//! in the store for each.
+//! in the store for each. For `count(DISTINCT x)` it holds a row for each
+//! value of `x` in the group as well ([`Distinct`]).
 //!
 //! # What is read
 //!
@@ -73,6 +74,23 @@ pub struct Rollup {
     /// The view's columns over those: an expression and a name each.
     pub items: Vec<(String, String)>,
     pub having: Option<String>,
+    /// The arguments of the DISTINCT aggregates, `d0`, `d1`, … in the store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub distinct: Vec<Distinct>,
+    /// The types of `partials`, when there is one of `distinct`: a row for
+    /// one of its values has no partials, and says NULLs of what type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub types: Vec<String>,
+}
+
+/// What a DISTINCT aggregate reads. Two partitions may have the same value,
+/// so their counts are no use: the store keeps the values themselves, one row
+/// for each in each group of a partition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Distinct {
+    pub value: String,
+    pub filter: Option<String>,
+    pub ty: String,
 }
 
 /// A stretch of time, an open end `None`.
@@ -101,14 +119,61 @@ impl Rollup {
 
     /// The columns of the store after `part` and `kept`, in order.
     pub fn kept_columns(&self) -> Vec<String> {
-        (0..self.keys.len()).map(|i| format!("k{i}")).chain((0..self.partials.len()).map(|i| format!("p{i}"))).collect()
+        (0..self.keys.len()).map(|i| format!("k{i}")).chain((0..self.partials.len()).map(|i| format!("p{i}")))
+            .chain((0..self.distinct.len()).map(|i| format!("d{i}")))
+            .collect()
     }
 
     /// The query of the store's rows over `relation`, the rows of `within`.
     pub fn partial(&self, relation: &str, within: Stretch) -> String {
+        if self.distinct.is_empty() {
+            return self.grouped(relation, within);
+        }
+        let null = |ty: &str| format!("CAST(NULL AS {ty})");
+        let keys = || (0..self.keys.len()).map(|i| format!("k{i}"));
+        let mut arms = Vec::with_capacity(self.distinct.len() + 1);
+        // The groups with their partials. (A group without one value that
+        // counts has no other row.)
+        if self.has_groups() {
+            let mut items: Vec<String> = keys().chain((0..self.partials.len()).map(|i| format!("p{i}"))).collect();
+            items.extend(self.distinct.iter().enumerate().map(|(i, d)| format!("{} AS d{i}", null(&d.ty))));
+            arms.push(format!("SELECT {} FROM ({}) AS __d", items.join(", "), self.grouped(relation, within)));
+        }
+        for (n, d) in self.distinct.iter().enumerate() {
+            let mut inner: Vec<String> = self.keys.iter().enumerate().map(|(i, k)| format!("{k} AS k{i}")).collect();
+            inner.push(format!("{} AS d{n}", d.value));
+            let more: Vec<String> = d.filter.iter().cloned().chain([format!("({}) IS NOT NULL", d.value)]).collect();
+            let mut items: Vec<String> = keys().collect();
+            items.extend(self.types.iter().enumerate().map(|(i, ty)| format!("{} AS p{i}", null(ty))));
+            items.extend(self.distinct.iter().enumerate().map(|(i, d)| if i == n { format!("d{i}") } else { format!("{} AS d{i}", null(&d.ty)) }));
+            arms.push(format!("SELECT {} FROM ({}) AS __d", items.join(", "), self.over(relation, within, &inner, inner.len(), &more)));
+        }
+        arms.join(" UNION ALL ")
+    }
+
+    /// Whether the store has more of a group than DISTINCT values.
+    pub fn has_groups(&self) -> bool {
+        !(self.keys.is_empty() && self.partials.is_empty())
+    }
+
+    /// The groups with their partials.
+    pub fn grouped(&self, relation: &str, within: Stretch) -> String {
         let mut items: Vec<String> = self.keys.iter().enumerate().map(|(i, k)| format!("{k} AS k{i}")).collect();
         items.extend(self.partials.iter().enumerate().map(|(i, p)| format!("{p} AS p{i}")));
-        let mut tests: Vec<String> = self.filter.iter().map(|f| format!("({f})")).collect();
+        self.over(relation, within, &items, self.keys.len(), &[])
+    }
+
+    /// A query whose columns are the values of the DISTINCT aggregates, for
+    /// their types.
+    pub fn distinct_asks(&self) -> String {
+        let items: Vec<String> = self.distinct.iter().enumerate().map(|(i, d)| format!("{} AS d{i}", d.value)).collect();
+        format!("SELECT {} FROM {} AS {}", items.join(", "), quote_ident(&self.source), quote_ident(&self.alias))
+    }
+
+    /// `items` of the rows of `within` that the filter and `more` take,
+    /// grouped by the first `grouped` of them.
+    fn over(&self, relation: &str, within: Stretch, items: &[String], grouped: usize, more: &[String]) -> String {
+        let mut tests: Vec<String> = self.filter.iter().chain(more).map(|f| format!("({f})")).collect();
         let at = |op: &str, v: i64| {
             let end = analytics::bound_text(self.kind(), self.unit(), v);
             // (A number is written bare, a negative one in brackets.)
@@ -118,7 +183,7 @@ impl Rollup {
         tests.extend(within.0.map(|v| at(">=", v)));
         tests.extend(within.1.map(|v| at("<", v)));
         let filter = if tests.is_empty() { String::new() } else { format!(" WHERE {}", tests.join(" AND ")) };
-        let keys: Vec<String> = (1..=self.keys.len()).map(|i| i.to_string()).collect();
+        let keys: Vec<String> = (1..=grouped).map(|i| i.to_string()).collect();
         let group = if keys.is_empty() { String::new() } else { format!(" GROUP BY {}", keys.join(", ")) };
         format!("SELECT {} FROM {} AS {}{filter}{group}", items.join(", "), quote_ident(relation), quote_ident(&self.alias))
     }
@@ -287,6 +352,8 @@ struct Word {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Call {
     name: String,
+    /// Each value once: `count(DISTINCT x)`.
+    distinct: bool,
     args: Vec<String>,
     filter: Option<String>,
     /// The call as it is written.
@@ -315,14 +382,17 @@ fn mark(n: usize) -> String {
 /// The aggregates that can be put together from each partition's.
 const TAKEN: &[&str] = &[
     "count", "sum", "avg", "min", "max", "bool_and", "every", "bool_or", "count_if", "arg_min", "arg_max", "min_by", "max_by",
-    "first", "last",
+    "first", "last", "any_value", "bit_and", "bit_or", "bit_xor",
 ];
+
+/// Those that answer the same when they read each value once.
+const ONCE: &[&str] = &["min", "max", "bool_and", "every", "bool_or", "any_value", "bit_and", "bit_or"];
 
 /// Those that cannot, or not yet.
 const REFUSED: &[&str] = &[
-    "any_value", "median", "mode", "percentile_cont", "percentile_disc", "quantile", "quantile_cont", "quantile_disc",
+    "median", "mode", "percentile_cont", "percentile_disc", "quantile", "quantile_cont", "quantile_disc",
     "approx_count_distinct", "stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop", "string_agg", "array_agg",
-    "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "bit_and", "bit_or", "bit_xor", "corr", "covar_pop",
+    "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "corr", "covar_pop",
     "covar_samp", "regr_slope", "regr_intercept", "regr_r2", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy",
     "regr_sxy", "grouping", "xmlagg", "range_agg",
 ];
@@ -402,16 +472,21 @@ impl Reader<'_> {
         let name = word.norm.as_str();
         if REFUSED.contains(&name) {
             return Err(unsupported(format!(
-                "{name}(): it cannot be put together from partitions; count, sum, avg, min, max, bool_and, bool_or, arg_min, arg_max, first and last can"
+                "{name}(): it cannot be put together from partitions; count, sum, avg, min, max, any_value, bool_and, bool_or, bit_and, bit_or, bit_xor, arg_min, arg_max, first and last can"
             )));
         }
         if !TAKEN.contains(&name) {
             return Ok(None);
         }
         let mut past = self.close(at + 1, end);
-        let inside = (at + 2, past.saturating_sub(1));
+        let mut inside = (at + 2, past.saturating_sub(1));
+        let mut distinct = false;
         if self.is(inside.0, "distinct") {
-            return Err(unsupported(format!("{name}(DISTINCT …): it cannot be put together from partitions")));
+            distinct = matches!(name, "count" | "sum" | "avg");
+            if !distinct && !ONCE.contains(&name) {
+                return Err(unsupported(format!("{name}(DISTINCT …): it cannot be put together from partitions")));
+            }
+            inside.0 += 1;
         }
         for i in inside.0..inside.1 {
             let nested = self.words[i].name && self.is(i + 1, "(") && (TAKEN.contains(&self.words[i].norm.as_str()) || REFUSED.contains(&self.words[i].norm.as_str()));
@@ -433,6 +508,9 @@ impl Reader<'_> {
         if args.len() != wanted {
             return Err(refusal("42883", format!("function {name} of {} arguments does not exist", args.len())));
         }
+        if distinct && args[0] == "*" {
+            return Err(refusal("42601", "syntax error at or near \"*\""));
+        }
         let mut filter = None;
         if self.is(past, "filter") && self.is(past + 1, "(") && self.is(past + 2, "where") && past + 3 < end {
             let close = self.close(past + 1, end);
@@ -442,7 +520,7 @@ impl Reader<'_> {
         if self.is(past, "over") || self.is(past, "within") {
             return Err(unsupported("a window function"));
         }
-        Ok(Some((Call { name: name.to_string(), args, filter, text: self.text(at, past).to_string() }, past)))
+        Ok(Some((Call { name: name.to_string(), distinct, args, filter, text: self.text(at, past).to_string() }, past)))
     }
 
     fn aggregates(&self, from: usize, to: usize) -> Result<bool, Refusal> {
@@ -622,11 +700,13 @@ pub fn draft(sql: &str, columns_of: impl Fn(&str) -> Option<Vec<String>>) -> Res
 
     // The select list, without its aliases.
     let list_end = place[clauses[0].1];
-    if r.is(1, "distinct") || r.is(1, "all") {
-        return Err(unsupported("SELECT DISTINCT"));
+    let said = |word: &str| toks.get(1).is_some_and(|t| lock_set::is_kw(t, word));
+    let distinct = said("DISTINCT");
+    if distinct && r.is(2, "on") {
+        return Err(unsupported("SELECT DISTINCT ON"));
     }
     let mut items: Vec<(usize, usize, Option<String>)> = Vec::new();
-    for (a, b) in r.pieces(1, list_end) {
+    for (a, b) in r.pieces(1 + (distinct || said("ALL")) as usize, list_end) {
         if a >= b || r.words[b - 1].norm == "*" {
             return Err(refusal("42803", "a continuous materialized view needs each column named, and grouped by or aggregated"));
         }
@@ -636,8 +716,22 @@ pub fn draft(sql: &str, columns_of: impl Fn(&str) -> Option<Vec<String>>) -> Res
         let name = (said || bare).then(|| last.norm.clone());
         items.push((a, b - if said { 2 } else { bare as usize }, name));
     }
-    // What it is grouped by.
+    // What it is grouped by. Distinct rows are the groups of the whole list.
+    if distinct && (range("GROUP").is_some() || range("HAVING").is_some()) {
+        return Err(unsupported("SELECT DISTINCT with a GROUP BY or a HAVING"));
+    }
     let mut keys: Vec<(usize, usize)> = Vec::new();
+    if distinct {
+        for &(x, y, _) in &items {
+            if r.aggregates(x, y)? {
+                return Err(unsupported("SELECT DISTINCT with an aggregate"));
+            }
+            // A constant is the same in every row.
+            if (x..y).any(|i| r.words[i].name && r.columns.iter().any(|c| c.eq_ignore_ascii_case(&r.words[i].norm))) {
+                keys.push((x, y));
+            }
+        }
+    }
     if let Some((mut a, b)) = range("GROUP") {
         if !r.is(a, "by") {
             return Err(refusal("42601", "syntax error at or near \"GROUP\""));
@@ -724,7 +818,28 @@ impl Draft {
     pub fn finish(self, types: &[String], names: &[String], every: Option<String>, store: String, time: &str, kind: Kind, unit: Option<TimeUnit>) -> Result<Rollup, Refusal> {
         let mut partials: Vec<String> = Vec::new();
         let mut finals: Vec<String> = Vec::with_capacity(self.calls.len());
+        let mut distinct: Vec<Distinct> = Vec::new();
         for (call, ty) in self.calls.iter().zip(types) {
+            if call.distinct {
+                let x = call.args.first().map_or("*", String::as_str);
+                let value = match (call.name.as_str(), ty.as_str()) {
+                    ("avg", "double precision") => format!("({x})::double precision"),
+                    ("avg", other) if other != "numeric" => return Err(unsupported(format!("avg() of {other}"))),
+                    _ => x.to_string(),
+                };
+                // (Its type is asked for when the rollup is there.)
+                let read = Distinct { value, filter: call.filter.clone(), ty: String::new() };
+                let n = distinct.iter().position(|d| *d == read).unwrap_or_else(|| {
+                    distinct.push(read);
+                    distinct.len() - 1
+                });
+                finals.push(match call.name.as_str() {
+                    "count" => format!("count(DISTINCT d{n})"),
+                    "sum" => format!("sum(DISTINCT d{n})::{ty}"),
+                    _ => format!("(sum(DISTINCT d{n})::{ty} / nullif(count(DISTINCT d{n})::{ty}, 0))"),
+                });
+                continue;
+            }
             let mut part = |text: String| {
                 partials.iter().position(|p| *p == text).unwrap_or_else(|| {
                     partials.push(text);
@@ -751,7 +866,7 @@ impl Draft {
                         other => return Err(unsupported(format!("avg() of {other}"))),
                     }
                 }
-                "min" | "max" | "bool_and" | "bool_or" => format!("{}(p{})", call.name, part(format!("{}({x}){}", call.name, only(None)))),
+                "min" | "max" | "bool_and" | "bool_or" | "any_value" | "bit_and" | "bit_or" | "bit_xor" => format!("{}(p{})", call.name, part(format!("{}({x}){}", call.name, only(None)))),
                 "every" => format!("bool_and(p{})", part(format!("bool_and({x}){}", only(None)))),
                 pick => {
                     let by = call.args.get(1).map_or("", String::as_str);
@@ -789,8 +904,20 @@ impl Draft {
             partials,
             items: self.items.iter().map(filled).zip(names.iter().cloned()).collect(),
             having: self.having.as_ref().map(filled),
+            distinct,
+            types: Vec::new(),
         })
     }
+}
+
+/// Marks the directory of a rollup with DISTINCT values, before its view's
+/// row is written: a build that does not know them would keep a partition's
+/// rows without them when the retention drops it.
+pub fn fence(database: &Database, rollup: &Rollup) -> Result<(), String> {
+    if rollup.distinct.is_empty() {
+        return Ok(());
+    }
+    database.require_on_disk(crate::core::database::incompat::ROLLUP_DISTINCT_V1).map_err(|e| e.to_string())
 }
 
 /// `sql` with each `count_if(x)` as `count(*) FILTER (WHERE (x))`, which is
@@ -910,6 +1037,66 @@ mod tests {
         );
     }
 
+    /// A value may be in two partitions: the values are kept, one row each,
+    /// and not how many there are.
+    #[test]
+    fn distinct_values_are_kept_one_by_one() {
+        let sql = "SELECT k, count(DISTINCT v) AS n, avg(DISTINCT v) AS a, count(DISTINCT v) FILTER (WHERE v > 1) AS f, sum(v) AS s, max(DISTINCT v) AS m FROM m GROUP BY k";
+        let d = read(sql).unwrap();
+        let names = ["k", "n", "a", "f", "s", "m"].map(String::from).to_vec();
+        let types = ["bigint", "numeric", "bigint", "bigint", "integer"].map(String::from).to_vec();
+        let mut r = d.finish(&types, &names, None, "__rdb_rollup_x".into(), "ts", Kind::TimestampTz, None).unwrap();
+        assert_eq!(r.partials, ["sum(v)", "max(v)"]);
+        assert_eq!(r.kept_columns(), ["k0", "p0", "p1", "d0", "d1"]);
+        assert_eq!(r.distinct_asks(), "SELECT v AS d0, v AS d1 FROM \"m\" AS \"m\"");
+        for d in &mut r.distinct {
+            d.ty = "integer".into();
+        }
+        r.types = ["bigint", "integer"].map(String::from).to_vec();
+        assert_eq!(Rollup::decode(&r.encode()), Some(r.clone()));
+        assert_eq!(
+            r.partial("m", (None, None)),
+            "SELECT k0, p0, p1, CAST(NULL AS integer) AS d0, CAST(NULL AS integer) AS d1 \
+             FROM (SELECT k AS k0, sum(v) AS p0, max(v) AS p1 FROM \"m\" AS \"m\" GROUP BY 1) AS __d \
+             UNION ALL SELECT k0, CAST(NULL AS bigint) AS p0, CAST(NULL AS integer) AS p1, d0, CAST(NULL AS integer) AS d1 \
+             FROM (SELECT k AS k0, v AS d0 FROM \"m\" AS \"m\" WHERE ((v) IS NOT NULL) GROUP BY 1, 2) AS __d \
+             UNION ALL SELECT k0, CAST(NULL AS bigint) AS p0, CAST(NULL AS integer) AS p1, CAST(NULL AS integer) AS d0, d1 \
+             FROM (SELECT k AS k0, v AS d1 FROM \"m\" AS \"m\" WHERE (v > 1) AND ((v) IS NOT NULL) GROUP BY 1, 2) AS __d"
+        );
+        let items: Vec<&str> = r.items.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(
+            items,
+            [
+                "k0",
+                "count(DISTINCT d0)",
+                "(sum(DISTINCT d0)::numeric / nullif(count(DISTINCT d0)::numeric, 0))",
+                "count(DISTINCT d1)",
+                "sum(p0)::bigint",
+                "max(p1)"
+            ]
+        );
+        // One of them alone has no groups to keep.
+        let d = read("SELECT count(DISTINCT v) AS n FROM m").unwrap();
+        let r = d.finish(&["bigint".into()], &["n".into()], None, "__rdb_rollup_x".into(), "ts", Kind::TimestampTz, None).unwrap();
+        assert_eq!(r.partial("m", (None, None)), "SELECT d0 FROM (SELECT v AS d0 FROM \"m\" AS \"m\" WHERE ((v) IS NOT NULL) GROUP BY 1) AS __d");
+        // What an older build wrote, and reads, is as it was.
+        assert!(!read("SELECT k, bit_xor(v) AS b FROM m GROUP BY k")
+            .unwrap()
+            .finish(&["integer".into()], &["k".into(), "b".into()], None, "x".into(), "ts", Kind::TimestampTz, None)
+            .unwrap()
+            .encode()
+            .contains("distinct"));
+    }
+
+    #[test]
+    fn distinct_rows_are_the_groups_of_the_list() {
+        let d = read("SELECT DISTINCT k, v + 1 AS w, 'x' AS c FROM m WHERE v > 0").unwrap();
+        assert_eq!(d.keys, ["k", "v + 1"]);
+        assert_eq!(d.items, ["k0", "k1", "'x'"]);
+        assert_eq!(d.asks(), None);
+        assert_eq!(read("SELECT ALL k, count(*) FROM m GROUP BY k").unwrap().items[0], "k0");
+    }
+
     #[test]
     fn a_time_column_that_counts_is_bounded_by_numbers() {
         let d = read("SELECT ts / 3600000 AS h, count(*) AS n FROM m GROUP BY 1").unwrap();
@@ -946,7 +1133,12 @@ mod tests {
     #[test]
     fn what_cannot_be_put_together_is_refused() {
         for sql in [
-            "SELECT k, count(DISTINCT v) FROM m GROUP BY k",
+            "SELECT k, arg_min(DISTINCT v, ts) FROM m GROUP BY k",
+            "SELECT k, bit_xor(DISTINCT v) FROM m GROUP BY k",
+            "SELECT k, stddev(v) FROM m GROUP BY k",
+            "SELECT DISTINCT ON (k) k, v FROM m",
+            "SELECT DISTINCT count(*) FROM m",
+            "SELECT DISTINCT k FROM m GROUP BY k, v",
             "SELECT k, median(v) FROM m GROUP BY k",
             "SELECT k, sum(v) FROM m WHERE ts > now() GROUP BY k",
             "SELECT k, sum(v) OVER () FROM m GROUP BY k",
@@ -954,7 +1146,6 @@ mod tests {
             "SELECT k, sum(v) FROM m, n GROUP BY k",
             "SELECT k, sum(v) FROM m JOIN m b ON true GROUP BY k",
             "SELECT k FROM m",
-            "SELECT DISTINCT k FROM m",
             "SELECT k, sum(v) FROM (SELECT * FROM m) m GROUP BY k",
             "SELECT k, sum(v) FROM m GROUP BY ROLLUP (k)",
         ] {

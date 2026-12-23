@@ -91,14 +91,28 @@ pub(in crate::pgwire) async fn create(
     // Its own name for ever: a rename of the view leaves it.
     let store = format!("{}{:x}_{:x}", rollups::STORE, settings::now(), crate::core::rql::catalog_model::oid_of(&view.name));
     let time = loaded.parent.keys.last().expect("a time key");
-    let rollup = match draft.finish(&types, &view.columns, every, store, time, loaded.time_kind(), loaded.parent.time_unit()) {
+    let mut rollup = match draft.finish(&types, &view.columns, every, store, time, loaded.time_kind(), loaded.parent.time_unit()) {
         Ok(rollup) => rollup,
         Err(e) => return Ok(Err(refused(e))),
     };
-    let kept = match types_of(database, &rollup.partial(&rollup.source, (None, None))).await? {
-        Ok(kept) => kept,
-        Err(e) => return Ok(Err(e)),
-    };
+    let mut kept = Vec::new();
+    if rollup.has_groups() {
+        match types_of(database, &rollup.grouped(&rollup.source, (None, None))).await? {
+            Ok(types) => kept = types,
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if !rollup.distinct.is_empty() {
+        rollup.types = kept[rollup.keys.len()..].to_vec();
+        let types = match types_of(database, &rollup.distinct_asks()).await? {
+            Ok(types) => types,
+            Err(e) => return Ok(Err(e)),
+        };
+        for (read, ty) in rollup.distinct.iter_mut().zip(&types) {
+            read.ty.clone_from(ty);
+        }
+        kept.extend(types);
+    }
     let columns: Vec<String> = rollup.kept_columns().iter().zip(&kept).map(|(name, ty)| format!("{name} {ty}")).collect();
     let using = if cfg!(feature = "columnar") { " USING columnar" } else { "" };
     let make = format!("CREATE TABLE {} (part BIGINT, kept BOOLEAN, {}){using}", quote_ident(&rollup.store), columns.join(", "));
@@ -106,6 +120,9 @@ pub(in crate::pgwire) async fn create(
     let made = run_internal_ddl(database, state, &make).await;
     state.system_catalog = was;
     if let Err(e) = made? {
+        return Ok(Err(engine(e)));
+    }
+    if let Err(e) = rollups::fence(database, &rollup) {
         return Ok(Err(engine(e)));
     }
     view.rollup = Some(Box::new(rollup));
@@ -397,6 +414,10 @@ pub(super) async fn pass(database: &Arc<Database>) {
     let Ok(all) = views::load(database, None, None).await else { return };
     for view in all {
         let Some(rollup) = &view.rollup else { continue };
+        // (A replica or a restore brings the view and not the flag.)
+        if let Err(e) = rollups::fence(database, rollup) {
+            log::warn!("analytics: \"{}\": {e}", view.name);
+        }
         let wait = every(rollup, 0) as i64 * 1_000_000;
         let key = (database.id, rollup.store.clone());
         let last = TURNED.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();

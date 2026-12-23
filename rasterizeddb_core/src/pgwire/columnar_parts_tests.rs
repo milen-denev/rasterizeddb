@@ -645,3 +645,78 @@ async fn a_bigint_time_column_is_partitioned_by_its_unit() {
         assert!(e.contains("42P16"), "{sql}: {e}");
     }
 }
+
+/// What a continuous view may ask since: each value once, the bits, any
+/// value, and distinct rows. A value in two partitions is one value, whether
+/// its rows are stored, read from the source, or outlived by the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuous_view_counts_a_value_of_two_partitions_once() {
+    use super::declared_partition_statements::analytics::pass_now;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    // In row files, in row groups with the row copy, and in row groups alone.
+    for (t, with) in [("dr", ""), ("dc", ""), ("dn", ", column_only_after = '0'")] {
+        ok(
+            &db,
+            &mut s,
+            &format!("CREATE ANALYTICS TABLE {t} (ts TIMESTAMPTZ NOT NULL, k INT, v INT, f REAL, n NUMERIC, t TEXT) WITH (partition_interval = '1 day'{with})"),
+        )
+        .await;
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "INSERT INTO {t} VALUES ('2026-01-01 05:00+00',1,6,1.5,1.5,'a'), ('2026-01-01 06:00+00',1,6,1.5,2.25,'a'), \
+                 ('2026-01-01 07:00+00',1,NULL,NULL,NULL,NULL), ('2026-01-01 08:00+00',2,NULL,NULL,NULL,'z'), \
+                 ('2026-01-02 05:00+00',1,6,2.5,1.5,'a'), ('2026-01-02 06:00+00',1,12,2.5,7,'b'), ('2026-01-02 07:00+00',2,NULL,NULL,NULL,'z'), \
+                 ('2026-01-03 05:00+00',1,3,1.5,2.25,'b'), ('2026-01-03 06:00+00',3,9,4,4,'c')"
+            ),
+        )
+        .await;
+        if t == "dc" {
+            ok(&db, &mut s, &format!("ALTER TABLE {t} CONVERT PARTITIONS OLDER THAN '1 day'")).await;
+        }
+        for (view, query) in [
+            (
+                "agg",
+                "SELECT k, count(DISTINCT v) AS cv, sum(DISTINCT v) AS sv, avg(DISTINCT v) AS av, count(DISTINCT t) FILTER (WHERE v > 5) AS ct, \
+                 avg(DISTINCT f) AS af, sum(DISTINCT n) AS sn, count(*) AS c, sum(v) AS s, bit_and(v) AS ba, bit_or(v) AS bo, bit_xor(v) AS bx, \
+                 max(DISTINCT v) AS m, any_value(k) AS any_k FROM {t} GROUP BY k",
+            ),
+            ("one", "SELECT count(DISTINCT v) AS n FROM {t}"),
+            ("rows", "SELECT DISTINCT k, t FROM {t} WHERE t IS NOT NULL"),
+        ] {
+            let query = query.replace("{t}", t);
+            ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW {t}_{view} WITH (refresh = 'continuous') AS {query}")).await;
+        }
+        let read = format!("SELECT * FROM {t}_agg ORDER BY k");
+        assert_eq!(
+            lines(&db, &mut s, &read).await,
+            "1|3|21|7.0000000000000000|2|2|10.75|6|33|0|15|9|12|1 2|0|||0|||2||||||2 3|1|9|9.0000000000000000|1|4|4|1|9|9|9|9|9|3",
+            "{t}"
+        );
+        assert_eq!(one(&db, &mut s, &format!("SELECT n FROM {t}_one")).await, "4", "{t}");
+        assert_eq!(lines(&db, &mut s, &format!("SELECT * FROM {t}_rows ORDER BY 1, 2")).await, "1|a 1|b 2|z 3|c", "{t}");
+        // A stored partition written to again, and a new one.
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ('2026-01-03 07:00+00',3,10,1,1,'a'), ('2026-01-04 05:00+00',4,6,1.5,1.5,'a')")).await;
+        let after = "1|3|21|7.0000000000000000|2|2|10.75|6|33|0|15|9|12|1 2|0|||0|||2||||||2 \
+                     3|2|19|9.5000000000000000|2|2.5|5|2|19|8|11|3|10|3 4|1|6|6.0000000000000000|1|1.5|1.5|1|6|6|6|6|6|4";
+        assert_eq!(lines(&db, &mut s, &read).await, after, "{t}");
+        for view in ["agg", "one", "rows"] {
+            ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {t}_{view}")).await;
+        }
+        assert_eq!(lines(&db, &mut s, &read).await, after, "{t}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT n FROM {t}_one")).await, "5", "{t}");
+        // The partitions go, and what the views have of them stays.
+        ok(&db, &mut s, &format!("ALTER TABLE {t} SET (retention = '1 day')")).await;
+        pass_now(&db).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, "0", "{t}");
+        assert_eq!(lines(&db, &mut s, &read).await, after, "{t}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT n FROM {t}_one")).await, "5", "{t}");
+        assert_eq!(lines(&db, &mut s, &format!("SELECT * FROM {t}_rows ORDER BY 1, 2")).await, "1|a 1|b 2|z 3|a 3|c 4|a", "{t}");
+        for view in ["agg", "one", "rows"] {
+            ok(&db, &mut s, &format!("DROP MATERIALIZED VIEW {t}_{view}")).await;
+        }
+        ok(&db, &mut s, &format!("DROP TABLE {t}")).await;
+    }
+}
