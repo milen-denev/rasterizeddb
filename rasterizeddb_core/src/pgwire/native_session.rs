@@ -1495,6 +1495,9 @@ impl NativeSession {
     pub(crate) async fn describe(&self, query: &str) -> Vec<u8> {
         self.resolve_admin().await;
         // As the statement runs (`run_in`).
+        if self.database.kept_names_unread() {
+            Box::pin(Database::read_kept_names(&self.database)).await;
+        }
         let stored = self.database.stored_names_in(query);
         let query = stored.as_deref().unwrap_or(query);
         if self.is(ENDED) {

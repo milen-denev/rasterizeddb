@@ -776,7 +776,7 @@ impl Context {
 
     /// The tables whose policies hold `actor` on `table`.
     fn holding(&self, actor: &Actor<'_>, table: &str) -> Vec<String> {
-        let mut out = governing(&self.rows, &self.parents, table);
+        let mut out = governing(&self.rows, &self.parents, &privileges::held_name(&self.rows, table));
         out.retain(|g| held(&self.rows, actor, g));
         out
     }
@@ -790,7 +790,7 @@ pub async fn governed(database: &Arc<Database>, rows: &[AclRow], table: &str, tx
         return false;
     }
     match parents_of(database, tx, [table]).await {
-        Ok(parents) => !governing(rows, &parents, table).is_empty(),
+        Ok(parents) => !governing(rows, &parents, &privileges::held_name(rows, table)).is_empty(),
         Err(_) => true,
     }
 }

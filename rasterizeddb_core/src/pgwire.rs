@@ -12931,6 +12931,10 @@ where
     // A client's text came with its quoted names as they are stored
     // (`handle_parse`, `handle_simple_query`); one a routine's body or a
     // trigger runs is as its author wrote it.
+    if database.kept_names_unread() {
+        // A session of the engine's own, before any client's.
+        Box::pin(Database::read_kept_names(database)).await;
+    }
     let stored = database.stored_names_in(stmt);
     let stmt = stored.as_deref().unwrap_or(stmt);
     // Whether its names are tables' own already, for this statement alone:

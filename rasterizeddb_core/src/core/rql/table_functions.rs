@@ -1118,7 +1118,8 @@ fn jsonb_rows(f: JsonbFn, args: &[String], definitions: &[String]) -> Result<Com
                 };
                 let mut row = Vec::new();
                 for (column, _, sql_type) in &columns {
-                    row.push(match map.get(column) {
+                    // The key is the name as it was written.
+                    row.push(match map.get(&*crate::core::sql_scan::shown_spaces(column)) {
                         None | Some(serde_json::Value::Null) => "NULL".to_string(),
                         // A json or jsonb column takes the value as JSON; any
                         // other its text, as PostgreSQL's record functions

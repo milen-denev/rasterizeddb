@@ -592,15 +592,15 @@ impl Database {
     }
 
     /// The key a table lock on `name` is taken under. The name itself for all
-    /// but one with punctuation,
-    /// borrowed (no allocation on the statement path): the lock managers
+    /// but one with punctuation, borrowed (no allocation on the statement
+    /// path): the lock managers
     /// fold it (`mvcc::fold_lock_name`), so two spellings that resolve to
     /// one table lock one entry.
     #[inline]
     pub(crate) fn lock_key<'n>(&self, name: &'n str) -> std::borrow::Cow<'n, str> {
         // A name with punctuation has two spellings ([`Self::other_spelling`]):
         // one lock for both.
-        if matches!(crate::core::sql_scan::stored_identifier(name), std::borrow::Cow::Owned(_))
+        if (name.contains("_0x") || matches!(crate::core::sql_scan::stored_identifier(name), std::borrow::Cow::Owned(_)))
             && !self.is_exact_key(name)
             && let Some(key) = self.other_spelling(name).filter(|key| self.is_exact_key(key))
         {

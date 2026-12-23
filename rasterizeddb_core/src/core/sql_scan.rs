@@ -6062,7 +6062,8 @@ pub(crate) fn stored_identifier(name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// The byte the stand-in at `bytes[i..]` is for, `None` when none starts
-/// there. A stand-in is six bytes.
+/// there. A stand-in is six bytes. A digit's stands only at the start of a
+/// name: `t_0x31_` is a name of its own, never another spelling of `t1`.
 fn stand_in_at(bytes: &[u8], i: usize) -> Option<u8> {
     let b = bytes.get(i..i + 6)?;
     if &b[..3] != b"_0x" || b[5] != b'_' {
@@ -6070,7 +6071,8 @@ fn stand_in_at(bytes: &[u8], i: usize) -> Option<u8> {
     }
     let digit = |d: u8| char::from(d).to_digit(16);
     let value = u8::try_from(digit(b[3])? * 16 + digit(b[4])?).ok()?;
-    (stood_in_for(value) || value.is_ascii_digit()).then_some(value)
+    let starts = i == 0 || !is_identifier_byte(bytes[i - 1]);
+    (stood_in_for(value) || (starts && value.is_ascii_digit())).then_some(value)
 }
 
 /// [`stored_identifier`] for every quoted name of `sql`, a bare name holding
@@ -6087,6 +6089,10 @@ fn stand_in_at(bytes: &[u8], i: usize) -> Option<u8> {
 /// role, a database, an extension, a collation, a cursor or a prepared
 /// statement, which nothing cuts and which other statements look up as they
 /// were written.
+///
+/// The other way round, a name given with its stand-ins (a front end's, or a
+/// client's) that the database holds as written becomes that one: rights and
+/// policies are found by the one name.
 pub(crate) fn stored_identifiers(sql: &str, kept: &dyn Fn(&str) -> bool) -> Option<String> {
     stored_identifiers_of(sql, true, kept)
 }
@@ -6096,9 +6102,15 @@ pub(crate) fn stored_identifiers(sql: &str, kept: &dyn Fn(&str) -> bool) -> Opti
 pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&str) -> bool) -> Option<String> {
     let bytes = sql.as_bytes();
     let dollar_name = |i: usize| i > 0 && is_identifier_byte(bytes[i - 1]);
-    if memchr::memchr(b'"', bytes).is_none() && !memchr::memchr_iter(b'$', bytes).any(dollar_name) {
+    let stands_in = memchr::memmem::find(bytes, b"_0x").is_some();
+    if !stands_in && memchr::memchr(b'"', bytes).is_none() && !memchr::memchr_iter(b'$', bytes).any(dollar_name) {
         return None;
     }
+    // The spelling the database holds a name given with stand-ins under.
+    let held = |name: &str| -> Option<String> {
+        let once = if name.contains("_0x") { once_stored(name).into_owned() } else { return None };
+        (once != name && kept(&once)).then(|| format!("\"{}\"", once.replace('"', "\"\"")))
+    };
     let mut heads = after_leading_comments(sql)
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter(|w| !w.is_empty());
@@ -6125,7 +6137,7 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
     // The name after one of these is nothing the engine keeps in a table.
     const BEFORE_A_NAME_AS_WRITTEN: &[&str] = &[
         "ROLE", "USER", "DATABASE", "EXTENSION", "PUBLICATION", "SUBSCRIPTION", "COLLATE", "COLLATION", "LANGUAGE", "SERVER",
-        "TABLESPACE", "PREPARE", "EXECUTE", "DECLARE", "AUTHORIZATION",
+        "TABLESPACE", "PREPARE", "EXECUTE", "AUTHORIZATION", "LISTEN", "UNLISTEN", "NOTIFY",
     ];
     let mut out: Option<String> = None;
     let mut copied = 0usize;
@@ -6153,6 +6165,8 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
             };
             if !continues {
                 as_written = BEFORE_A_NAME_AS_WRITTEN.iter().any(|w| last.eq_ignore_ascii_case(w))
+                    // A cursor; in a body, its first variable.
+                    || (statement && last.eq_ignore_ascii_case("DECLARE"))
                     || (last.eq_ignore_ascii_case("TO") && before.eq_ignore_ascii_case("OWNER"))
                     || (last.eq_ignore_ascii_case("BY") && before.eq_ignore_ascii_case("OWNED") && first == "DROP")
                     || (last.eq_ignore_ascii_case("OF") && before.eq_ignore_ascii_case("CURRENT"));
@@ -6170,6 +6184,11 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
                     text.push_str(&sql[copied..i + 1]);
                     text.push_str(stored);
                     text.push('"');
+                    copied = end;
+                } else if let Some(held) = held(&name) {
+                    let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
+                    text.push_str(&sql[copied..i]);
+                    text.push_str(&held);
                     copied = end;
                 }
             }
@@ -6204,6 +6223,15 @@ pub(crate) fn stored_identifiers_of(sql: &str, statement: bool, kept: &dyn Fn(&s
                 }
             }
             let word = &sql[i..end];
+            if stands_in
+                && copied <= i
+                && let Some(held) = held(&word.to_lowercase())
+            {
+                let text = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
+                text.push_str(&sql[copied..i]);
+                text.push_str(&held);
+                copied = end;
+            }
             if word.eq_ignore_ascii_case("ON") {
                 seen_on = true;
             }
@@ -6277,13 +6305,50 @@ pub(crate) fn once_stored(name: &str) -> std::borrow::Cow<'_, str> {
 /// Whether two stored names are one name, an older release's spelling of it
 /// among them ([`once_stored`]).
 pub(crate) fn same_stored_name(a: &str, b: &str) -> bool {
-    a == b || (a.contains("_0x") || b.contains("_0x")) && once_stored(a) == once_stored(b)
+    a == b || (a.contains("_0x") || b.contains("_0x")) && stored_identifier(a) == stored_identifier(b)
+}
+
+/// A name the engine makes of stored ones (`<table>_<column>_idx`), as the
+/// client would write it and it would be stored: the digit a column starts
+/// with is no first byte any more (`t_9ab_idx`, not `t__0x39_ab_idx`).
+pub(crate) fn joined_name(name: String) -> String {
+    let bytes = name.as_bytes();
+    let inside = |i: usize| {
+        let b = bytes.get(i..i + 6)?;
+        let digit = b[4].is_ascii_digit() && &b[..4] == b"_0x3" && b[5] == b'_' && i > 0;
+        digit.then(|| char::from(b[4]))
+    };
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while let Some(at) = memchr::memmem::find(&bytes[i..], b"_0x3") {
+        let at = i + at;
+        match inside(at) {
+            Some(digit) => {
+                let text = out.get_or_insert_with(|| String::with_capacity(name.len()));
+                text.push_str(&name[copied..at]);
+                text.push(digit);
+                copied = at + 6;
+                i = copied;
+            }
+            None => i = at + 4,
+        }
+    }
+    match out {
+        Some(mut text) => {
+            text.push_str(&name[copied..]);
+            text
+        }
+        None => name,
+    }
 }
 
 /// [`shown_spaces`] of an SQL text, to be read again as SQL: a quote that
 /// comes back inside a quoted name or a string is written twice there, and a
 /// name with a stand-in that stands without quotes is given them. A text
-/// that is one name reads as with [`shown_spaces`].
+/// that is one name reads as with [`shown_spaces`], one that 1.2.9 stored
+/// with only its spaces stood in for (`Price_0x20_(EUR)`) too: no name holds
+/// a space, and hardly a text of SQL has none.
 pub(crate) fn shown_sql(text: &str) -> std::borrow::Cow<'_, str> {
     shown_with(text, true)
 }
@@ -6299,6 +6364,7 @@ fn shown_with(text: &str, sql: bool) -> std::borrow::Cow<'_, str> {
     let mut out = String::with_capacity(text.len());
     let bare = |b: &u8| is_identifier_byte(*b);
     let sql = sql && !bytes.iter().all(bare);
+    let one_name = !bytes.contains(&b' ');
     // The quotes open where the text stands: a string's, a name's.
     let (mut string, mut name) = (false, false);
     let mut copied = 0usize;
@@ -6308,9 +6374,13 @@ fn shown_with(text: &str, sql: bool) -> std::borrow::Cow<'_, str> {
             let end = i + bytes[i..].iter().take_while(|b| bare(b)).count();
             if let std::borrow::Cow::Owned(shown) = shown_with(&text[i..end], false) {
                 out.push_str(&text[copied..i]);
-                out.push('"');
-                out.push_str(&shown.replace('"', "\"\""));
-                out.push('"');
+                if one_name && once_stored(&text[i..end]) == text[i..end] {
+                    out.push_str(&shown);
+                } else {
+                    out.push('"');
+                    out.push_str(&shown.replace('"', "\"\""));
+                    out.push('"');
+                }
                 copied = end;
             }
             i = end;
@@ -8874,6 +8944,11 @@ mod spaced_identifier_tests {
         // A name the database holds as it was written.
         let kept = |name: &str| name == "old-one";
         assert_eq!(stored_identifiers(r#"SELECT "old-one" FROM t"#, &kept), None);
+        // Nor is it found under another spelling than its own.
+        assert_eq!(
+            stored_identifiers(r#"SELECT old_0x2d_one, "old_0x2d_one", 'old_0x2d_one' FROM Old_0x2d_One"#, &kept).as_deref(),
+            Some(r#"SELECT "old-one", "old-one", 'old_0x2d_one' FROM "old-one""#),
+        );
         // Once stored, a statement is left alone.
         let once = stored(r#"SELECT "a-b" FROM t"#).unwrap();
         assert_eq!(stored(&once), None);
@@ -8888,10 +8963,18 @@ mod spaced_identifier_tests {
         }
         assert_eq!(stored_identifier("_0x1"), "_0x1");
         assert_eq!(shown_spaces("a_0x41_b"), "a_0x41_b");
+        // A digit's only where a name starts.
+        assert_eq!(shown_spaces("t_0x31_"), "t_0x31_");
+        assert_eq!(once_stored("t_0x31_"), "t_0x31_");
+        assert!(!same_stored_name("t_0x31_", "t1"));
+        assert_eq!(joined_name("_0x39_t__0x39_ab_a_0x2d_b_idx".to_string()), "_0x39_t_9ab_a_0x2d_b_idx");
+        assert_eq!(joined_name("plain_idx".to_string()), "plain_idx");
         // In SQL, with the quotes that make it be read again.
         assert_eq!(shown_sql(r#"("a_0x22_b" > 0)"#), r#"("a""b" > 0)"#);
         assert_eq!(shown_sql("(a_0x2d_b > 0) AND c = 'x_0x27_y'"), r#"("a-b" > 0) AND c = 'x''y'"#);
         assert_eq!(shown_sql("a_0x2d_b"), "a-b");
+        assert_eq!(shown_sql("Price_0x20_(EUR)"), "Price (EUR)");
+        assert_eq!(shown_sql("(a_0x20_b > 0)"), r#"("a b" > 0)"#);
         // Either release's spelling is one name.
         assert!(same_stored_name("a-b_0x20_c", "a_0x2d_b_0x20_c"));
         assert!(!same_stored_name("a_0x2d_b", "a_b"));

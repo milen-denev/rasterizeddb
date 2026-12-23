@@ -136,7 +136,15 @@ async fn other_objects_take_such_names() {
     ] {
         rows(&pool, sql).await;
     }
+    rows(&pool, r#"CREATE TABLE t9 ("9ab" serial UNIQUE, "x-y" int UNIQUE)"#).await;
+    rows(&pool, r#"CREATE INDEX ON t9 ("9ab")"#).await;
     for (sql, expected) in [
+        // A key of a document is the name as it was written.
+        (r#"SELECT * FROM jsonb_to_recordset('[{"a-b":1,"c d":2}]') AS x("a-b" int, "c d" int)"#, "1|2"),
+        (r#"SELECT * FROM json_table('[{"a-b":5}]', '$[*]' COLUMNS ("a-b" int)) t"#, "5"),
+        // The names made of a column's.
+        ("SELECT indexname FROM pg_indexes WHERE tablename = 't9' ORDER BY 1", "t9_9ab_idx t9_9ab_key t9_x-y_key"),
+        ("SELECT pg_get_serial_sequence('t9', '9ab')", "public.t9_9ab_seq"),
         (r#"SELECT "a-1" FROM "v-1" WHERE "a-1" = 1"#, "1"),
         (r#"SELECT "f-x"(3)"#, "4"),
         (r#"SELECT "y-z" FROM kt2 WHERE "y-z" = 'b'"#, "b"),
@@ -149,6 +157,10 @@ async fn other_objects_take_such_names() {
     ] {
         assert_eq!(rows(&pool, sql).await, expected, "{sql}");
     }
+    rows(&pool, "DROP INDEX t9_9ab_idx").await;
+    // A digit's stand-in within a name is no other spelling of it.
+    rows(&pool, "CREATE TABLE sd1 (a int)").await;
+    assert_eq!(refused(&pool, "SELECT * FROM sd_0x31_").await.0, "42P01");
     // A dollar is part of a bare name.
     rows(&pool, "CREATE TABLE d$t (a$b int, c int)").await;
     rows(&pool, "INSERT INTO d$t VALUES (1, null), (null, 2)").await;

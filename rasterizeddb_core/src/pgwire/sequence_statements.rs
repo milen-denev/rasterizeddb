@@ -428,7 +428,11 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
             continue;
         };
         let table = sequence::sequence_name_of(table);
-        let column = sequence::sequence_name_of(column);
+        // The column is a name as it is, not one to be read: `'i.d'`.
+        let column = match column.starts_with('"') {
+            true => sequence::sequence_name_of(column),
+            false => crate::core::sql_scan::stored_identifier(column.trim()).into_owned(),
+        };
         // A table from 1.2.9 or older may hold its punctuation as written.
         let same = |a: &str, b: &str| {
             a.eq_ignore_ascii_case(b) || crate::core::sql_scan::same_stored_name(&a.to_ascii_lowercase(), &b.to_ascii_lowercase())

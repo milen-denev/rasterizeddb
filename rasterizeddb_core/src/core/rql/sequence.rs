@@ -101,7 +101,7 @@ pub fn sequence_name(table: &str, column: &str) -> String {
         table.to_ascii_lowercase(),
         column.to_ascii_lowercase()
     );
-    crate::core::sql_scan::stored_identifier(&name).into_owned()
+    crate::core::sql_scan::joined_name(crate::core::sql_scan::stored_identifier(&name).into_owned())
 }
 
 /// The sequence a `nextval('…')` expression names, or `None` when the
@@ -764,7 +764,9 @@ pub fn explicit_mentioned_in(database: u64, sql: &str) -> bool {
     EXPLICIT.iter().any(|e| {
         e.key().strip_prefix(&prefix).is_some_and(|name| {
             let holds = |name: &str| crate::core::sql_scan::contains_ignore_ascii_case(sql, name.as_bytes());
-            holds(name) || (name.contains("_0x") && holds(&crate::core::sql_scan::once_stored(name)))
+            // A string holds it as it is shown, its quotes doubled.
+            let shown = || crate::core::sql_scan::shown_spaces(name).replace('"', "\"\"").replace('\'', "''");
+            holds(name) || (name.contains("_0x") && holds(&shown()))
         })
     })
 }

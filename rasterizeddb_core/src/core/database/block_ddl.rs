@@ -1278,7 +1278,8 @@ impl Database {
 /// Moves each counter among `sequences` that is spelled `<from>_<column>_seq`
 /// to `<to>_<column>_seq`, keeping the larger where both count.
 fn carry_counters(database: u64, sequences: &[String], from: &str, to: &str) {
-    let prefix = format!("{}_", from.to_ascii_lowercase());
+    // As the sequences are spelled, whatever the table's name holds.
+    let prefix = format!("{}_", crate::core::sql_scan::stored_identifier(&from.to_ascii_lowercase()));
     for name in sequences {
         let Some(column) = name.strip_prefix(&prefix).and_then(|rest| rest.strip_suffix("_seq")) else { continue };
         crate::core::rql::sequence::rename(database, name, &crate::core::rql::sequence::sequence_name(to, column));

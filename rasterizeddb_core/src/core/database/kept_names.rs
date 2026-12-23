@@ -23,14 +23,40 @@ use super::Database;
 /// The catalogue tables that hold objects' names, in a column `name`. A
 /// sequence is not among them: it is found under either spelling
 /// (`sequence_catalog::load`).
-const NAMED: &[&str] = &[
-    crate::core::rql::views::VIEW_TABLE,
-    crate::core::rql::functions::FUNCTION_TABLE,
-    crate::core::rql::domains::DOMAIN_TABLE,
-    crate::core::rql::user_types::TYPE_TABLE,
-    crate::core::rql::triggers::TRIGGER_TABLE,
-    crate::core::rql::policies::POLICY_TABLE,
+///
+/// With each, its columns that hold further names a statement gives: a
+/// view's columns, a function's parameters and the columns it returns.
+const NAMED: &[(&str, &str)] = &[
+    (crate::core::rql::views::VIEW_TABLE, "name, columns, definition"),
+    (crate::core::rql::functions::FUNCTION_TABLE, "name, arg_names, return_type"),
+    (crate::core::rql::domains::DOMAIN_TABLE, "name"),
+    (crate::core::rql::user_types::TYPE_TABLE, "name"),
+    (crate::core::rql::triggers::TRIGGER_TABLE, "name"),
+    (crate::core::rql::policies::POLICY_TABLE, "name"),
 ];
+
+/// The names in `text`, a catalogue's list of them (one a line, or `\u{1}` between) or the
+/// columns a function returns (`table("a-b" integer)`).
+fn names_in(text: &str, note: &mut impl FnMut(&str)) {
+    let returned = text.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("table")) && text[5..].trim_start().starts_with('(');
+    if !returned {
+        text.split(['\n', '\u{1}']).filter(|line| !line.is_empty()).for_each(|line| note(line));
+        return;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let end = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+        if end >= i + 2 && bytes[end - 1] == b'"' {
+            note(&text[i + 1..end - 1].replace("\"\"", "\""));
+        }
+        i = end.max(i + 1);
+    }
+}
 
 /// Whether `name` would be stored another way now.
 fn as_written(name: &str) -> bool {
@@ -71,8 +97,8 @@ impl Database {
                     schema.checks.iter().for_each(|c| note(&c.name));
                     schema.foreign_keys.iter().for_each(|f| note(&f.name));
                 });
-                for table in NAMED.iter().filter(|table| database.has_table(table)) {
-                    let sql = format!("SELECT name FROM {table}");
+                for (table, columns) in NAMED.iter().filter(|(table, _)| database.has_table(table)) {
+                    let sql = format!("SELECT {columns} FROM {table}");
                     let rows = match crate::core::rql::views::run(database, &sql, None).await {
                         Ok(answer) if answer.first() == Some(&2) => crate::core::row::row::vec_into_rows(&answer[1..]),
                         Ok(_) => continue,
@@ -82,8 +108,19 @@ impl Database {
                         }
                     };
                     for row in rows.unwrap_or_default() {
-                        if let Some(name) = row.columns.first() {
-                            note(&String::from_utf8_lossy(name.data.into_slice()));
+                        let text = |i: usize| row.columns.get(i).map(|c| String::from_utf8_lossy(c.data.into_slice()).into_owned());
+                        note(&text(0).unwrap_or_default());
+                        // A view's own column is so called when its query
+                        // calls it so: the list may hold it as it is shown.
+                        let query = if *table == crate::core::rql::views::VIEW_TABLE { text(2) } else { None };
+                        let lists = if query.is_some() { 1..2 } else { 1..row.columns.len().max(1) };
+                        for list in lists.filter_map(|i| text(i)) {
+                            names_in(&list, &mut |name: &str| {
+                                let named = |query: &String| query.contains(&crate::core::rql::views::quote_ident(name));
+                                if query.as_ref().is_none_or(named) {
+                                    note(name);
+                                }
+                            });
                         }
                     }
                 }
