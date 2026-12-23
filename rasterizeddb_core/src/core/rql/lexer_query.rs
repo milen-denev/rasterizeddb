@@ -2587,15 +2587,40 @@ fn parse_select_query(
             };
             t.trim_matches('"').to_string()
         };
+        // One by its position or its output name is the column it stands for:
+        // `DISTINCT ON (1) k … ORDER BY k`, `DISTINCT ON (k) k AS x … ORDER
+        // BY x`.
+        let meant = |t: &str| match output_item_named(t, &select_items) {
+            Some(i) => match &select_items[i] {
+                SelectItem::Column { field, .. } => norm(&field.name),
+                _ => format!("#{i}"),
+            },
+            None => norm(t),
+        };
         if !order_terms.is_empty() {
-            let leading = keys.iter().enumerate().all(|(i, key)| {
-                order_terms.get(i).is_some_and(|t| norm(&t.token) == norm(key))
-            });
-            if !leading {
+            // PostgreSQL's rule: the sort starts with keys, in any order, and
+            // is not past them while one is left (`DISTINCT ON (a, b) … ORDER
+            // BY b, a, c`).
+            let wanted: Vec<String> = keys.iter().map(|key| meant(key.as_str())).collect();
+            let sorted: Vec<String> = order_terms.iter().map(|t| meant(t.token.as_str())).collect();
+            let leading = sorted.iter().take_while(|t| wanted.contains(t)).count();
+            if leading < sorted.len() && !wanted.iter().all(|key| sorted[..leading].contains(key)) {
                 return Err("SELECT DISTINCT ON expressions must match initial ORDER BY expressions".to_string());
             }
         }
         for key in &keys {
+            // By position, the item itself; read as the constant it looks
+            // like, one row was left.
+            if key.bytes().all(|b| b.is_ascii_digit()) {
+                let named = output_item_named(key, &select_items).map(|i| &select_items[i]);
+                distinct_on.push(match named {
+                    Some(SelectItem::Column { field, .. }) => crate::core::rql::expr::Expr::Column(field.clone()),
+                    Some(SelectItem::RowExpr { expr, .. }) => expr.clone(),
+                    Some(_) => return Err(format!("DISTINCT ON key '{key}' could not be read")),
+                    None => return Err(format!("DISTINCT ON position {key} is not in select list")),
+                });
+                continue;
+            }
             let bare = column_name(key);
             let item_named = |i: &SelectItem| match i {
                 SelectItem::Column { field, .. } => Some(crate::core::rql::expr::Expr::Column(field.clone())),
