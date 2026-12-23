@@ -810,6 +810,9 @@ impl StorageManager {
                 "weight must be at least 1; use DISABLE to take a location out".to_string(),
             );
         }
+        if role == LocationRole::Backup {
+            self.takes_a_mirror()?;
+        }
         // The name another database here has the directory under: its log is
         // found by the name, and two of them would write one file.
         let path = name_in_use(&path).unwrap_or(path);
@@ -900,6 +903,9 @@ impl StorageManager {
         let Some(location) = self.unconfirmed().into_iter().find(|l| l.path == path) else {
             return Ok(None);
         };
+        if location.role == LocationRole::Backup {
+            self.takes_a_mirror()?;
+        }
         if in_another_database(root, &path, location.role) {
             return Err(format!("{path} is another database's directory, or holds this one's"));
         }
@@ -1029,7 +1035,26 @@ impl StorageManager {
         Ok(path)
     }
 
+    /// Refuses a mirror for a database with partitioned tables. Their files
+    /// are not mirrored, so with one in the pool every one of them is refused
+    /// at the next start (`partition::table`): the statement that added it
+    /// succeeded, and a restart later the tables were gone until it was
+    /// dropped.
+    fn takes_a_mirror(&self) -> Result<(), String> {
+        let root = self.root.as_deref().ok_or("this database is in memory")?;
+        match operator_locations::own_uids(root).len() {
+            0 => Ok(()),
+            n => Err(format!(
+                "this database has {n} partitioned table(s), and partitioned tables in a storage pool with backup \
+                 mirrors are not supported yet: they would not open after a restart"
+            )),
+        }
+    }
+
     pub fn set_enabled(&self, path: &str, enabled: bool) -> Result<String, String> {
+        if enabled && self.role_of(path) == Some(LocationRole::Backup) && self.is_enabled(path) == Some(false) {
+            self.takes_a_mirror()?;
+        }
         self.alter(path, |location| location.enabled = enabled)
     }
 
@@ -1041,6 +1066,9 @@ impl StorageManager {
                 "the database's own directory holds the catalogue and cannot be a backup"
                     .to_string(),
             );
+        }
+        if role == LocationRole::Backup && self.role_of(&normalized) == Some(LocationRole::Primary) {
+            self.takes_a_mirror()?;
         }
         // Demoting a primary that still holds tables would leave them on a
         // location nothing places into — which is fine — but promoting is the

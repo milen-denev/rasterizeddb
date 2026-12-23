@@ -406,9 +406,26 @@ async fn a_mirrored_pool_refuses_partitioning() {
     let db = open(&root).await;
     let uid = create(&db, "early", 4).await;
     db.add_table(acct("side")).await.unwrap();
-    db.storage
-        .add_location(&path_str(&backup), crate::core::storage::LocationRole::Backup, 1, true)
-        .unwrap();
+    // Every way to a mirror is refused while the database has one: accepted,
+    // the table was gone after the restart.
+    use crate::core::storage::LocationRole;
+    let at = path_str(&backup);
+    let e = db.storage.add_location(&at, LocationRole::Backup, 1, true).unwrap_err();
+    assert!(e.contains("1 partitioned table(s)"), "{e}");
+    db.storage.add_location(&at, LocationRole::Primary, 1, true).unwrap();
+    let e = db.storage.set_role(&at, LocationRole::Backup).unwrap_err();
+    assert!(e.contains("1 partitioned table(s)"), "{e}");
+    db.storage.drop_location(&at).unwrap();
+    assert!(db.storage.mirrors().is_empty());
+    close(db, &root);
+
+    // The pool as an earlier version left it: the mirror is in its file.
+    let pool = root.join("db_storage.cfg");
+    let mut text = std::fs::read_to_string(&pool).unwrap();
+    text.push_str(&format!("location\tbackup\t1\tenabled\t{at}\n"));
+    std::fs::write(&pool, text).unwrap();
+    let db = open(&root).await;
+    assert_eq!(db.storage.mirrors(), [at.clone()]);
     let e = db.create_partitioned_table(acct("acct"), &["tenant_id"], 4).await.unwrap_err();
     assert_eq!(e.kind(), io::ErrorKind::Unsupported, "{e}");
     assert!(e.to_string().contains("backup mirrors"), "{e}");
@@ -424,6 +441,12 @@ async fn a_mirrored_pool_refuses_partitioning() {
     assert!(matches!(db.relation("side"), Some(Relation::Plain(_))));
     assert_eq!(uid_files(&backup, uid), Vec::<String>::new(), "opening wrote into the backup");
     drop(early);
+    // Disabled it is no mirror, and it is not enabled again beside the table.
+    db.storage.set_enabled(&at, false).unwrap();
+    assert!(db.storage.set_enabled(&at, true).unwrap_err().contains("partitioned table(s)"));
+    close(db, &root);
+    let db = open(&root).await;
+    assert_eq!(partitioned(&db, "early").broken(), None, "without the mirror it opens");
     close(db, &root);
 }
 

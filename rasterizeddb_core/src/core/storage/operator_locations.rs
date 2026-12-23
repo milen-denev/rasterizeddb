@@ -269,7 +269,7 @@ pub(super) fn in_own_directory(root: &str, name: &str) -> bool {
 }
 
 /// The partitioned tables of the database at `root`, by the maps it keeps.
-fn own_uids(root: &str) -> HashSet<u64> {
+pub(super) fn own_uids(root: &str) -> HashSet<u64> {
     let mut out = HashSet::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         if let Some(PartFile::Map { uid, .. }) = entry.file_name().to_str().and_then(parse_name) {
