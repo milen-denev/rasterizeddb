@@ -13098,7 +13098,17 @@ where
             .iter()
             .any(|w| crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt), w))
     {
-        crate::core::sql_scan::typed_now_as_instants(stmt)
+        let made = crate::core::sql_scan::typed_now_as_instants(stmt);
+        // `d = 'today'` and `'today'::date` in it, the day it is made.
+        let words = if crate::core::statement_clock::front_end() {
+            None
+        } else {
+            match crate::core::rql::views::words_as_constants(database, &made, state.current_tx()).await {
+                Ok(words) => words,
+                Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+            }
+        };
+        words.map_or(made, std::borrow::Cow::Owned)
     } else {
         std::borrow::Cow::Borrowed(stmt)
     };
