@@ -697,14 +697,15 @@ async fn a_before_insert_trigger_sees_the_defaults() {
         cells(&db, &mut s, "INSERT INTO d (n, qty) VALUES ('x', DEFAULT), ('y', 1) RETURNING id, qty, n").await,
         ["2|6|x", "3|2|y"]
     );
-    // A counter not known yet, as after a restart, starts above the rows.
+    // A counter not known any more, as after a crash, goes on past the ids
+    // written ahead, as PostgreSQL's does.
     crate::core::rql::sequence::forget(db.id, &[crate::core::rql::sequence::sequence_name("d", "id")]);
     ok(&db, &mut s, "UPDATE d SET n = 'z' WHERE id = 3").await;
-    assert_eq!(cells(&db, &mut s, "INSERT INTO d (n) VALUES ('w') RETURNING id, seen").await, ["4|4 5 true"]);
-    ok(&db, &mut s, "DELETE FROM d WHERE id = 4").await;
+    assert_eq!(cells(&db, &mut s, "INSERT INTO d (n) VALUES ('w') RETURNING id, seen").await, ["34|34 5 true"]);
+    ok(&db, &mut s, "DELETE FROM d WHERE id = 34").await;
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM d WHERE made BETWEEN now() - interval '1 hour' AND now() + interval '1 hour'").await, "3");
     assert_eq!(cells(&db, &mut s, "INSERT INTO d (id) OVERRIDING SYSTEM VALUE VALUES (9) RETURNING id").await, ["9"]);
-    assert_eq!(cells(&db, &mut s, "INSERT INTO d (id) OVERRIDING USER VALUE VALUES (99) RETURNING id").await, ["5"]);
+    assert_eq!(cells(&db, &mut s, "INSERT INTO d (id) OVERRIDING USER VALUE VALUES (99) RETURNING id").await, ["35"]);
     for sql in ["INSERT INTO d (id) VALUES (9)", "INSERT INTO d (id) SELECT 3", "UPDATE d SET id = 1"] {
         if sql.starts_with("UPDATE") {
             passing_trigger(&db, &mut s, "d").await;
