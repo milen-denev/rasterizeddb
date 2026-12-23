@@ -4757,23 +4757,38 @@ const CHECKPOINTS_AT_ONCE: usize = 8;
 /// that fails is logged and stops no other; the error returned is that of the
 /// first by path.
 pub fn checkpoint_all() -> io::Result<()> {
-    checkpoint_all_by(CHECKPOINTS_AT_ONCE)
+    checkpoint_all_until(None).map(|_| ())
+}
+
+/// [`checkpoint_all`], none begun after `until`; how many were left. A log
+/// left as it is holds nothing back: the next start replays it.
+pub(crate) fn checkpoint_all_until(until: Option<std::time::Instant>) -> io::Result<usize> {
+    checkpoint_each(&every_log(), CHECKPOINTS_AT_ONCE, until)
 }
 
 /// [`checkpoint_all`], `at_once` logs at a time: fewer beside sessions that
 /// wait for the same disk.
 pub(crate) fn checkpoint_all_by(at_once: usize) -> io::Result<()> {
-    let mut logs: Vec<Arc<Wal>> = wals().load().values().cloned().collect();
-    logs.sort_by(|a, b| a.path().cmp(b.path()));
-    checkpoint_each(&logs, at_once)
+    checkpoint_each(&every_log(), at_once, None).map(|_| ())
 }
 
-fn checkpoint_each(logs: &[Arc<Wal>], at_once: usize) -> io::Result<()> {
+fn every_log() -> Vec<Arc<Wal>> {
+    let mut logs: Vec<Arc<Wal>> = wals().load().values().cloned().collect();
+    logs.sort_by(|a, b| a.path().cmp(b.path()));
+    logs
+}
+
+fn checkpoint_each(logs: &[Arc<Wal>], at_once: usize, until: Option<std::time::Instant>) -> io::Result<usize> {
     let due: Vec<&Arc<Wal>> = logs.iter().filter(|w| !w.nothing_to_checkpoint()).collect();
     let next = AtomicUsize::new(0);
+    let left = AtomicUsize::new(0);
     let failed: Mutex<Vec<(usize, io::Error)>> = Mutex::new(Vec::new());
     let work = || {
         while let Some(w) = due.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if until.is_some_and(|until| std::time::Instant::now() >= until) {
+                left.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if let Err(e) = w.checkpoint() {
                 log::error!("WAL checkpoint failed for {:?}: {}", w.path(), e);
                 let at = due.iter().position(|d| Arc::ptr_eq(d, w)).unwrap_or(usize::MAX);
@@ -4793,7 +4808,7 @@ fn checkpoint_each(logs: &[Arc<Wal>], at_once: usize) -> io::Result<()> {
     });
     match failed.into_inner().into_iter().min_by_key(|(at, _)| *at) {
         Some((_, e)) => Err(e),
-        None => Ok(()),
+        None => Ok(left.into_inner()),
     }
 }
 
@@ -6500,7 +6515,7 @@ mod tests {
     ///
     /// Mutations: the first error ending the loop (the logs after it keep
     /// their records); `nothing_to_checkpoint` answering for a poisoned log
-    /// (no error).
+    /// (no error); the deadline not looked at (the logs are cut after it).
     #[test]
     fn a_stop_checkpoints_every_log_that_holds_anything() {
         let dir = temp_dir();
@@ -6519,14 +6534,17 @@ mod tests {
         logs[0].poison("a test's failure".to_string());
         assert!(!logs[0].nothing_to_checkpoint() && !logs[1].nothing_to_checkpoint());
         assert!(logs[10].nothing_to_checkpoint() && logs[11].nothing_to_checkpoint());
-        checkpoint_each(&logs, CHECKPOINTS_AT_ONCE).expect_err("the poisoned log was not reported");
+        // Past its deadline a stop leaves them all to the next start.
+        assert_eq!(checkpoint_each(&logs, CHECKPOINTS_AT_ONCE, Some(std::time::Instant::now())).unwrap(), 10);
+        assert!(logs[1].bytes_since_checkpoint() > 0, "a log was cut after the deadline");
+        checkpoint_each(&logs, CHECKPOINTS_AT_ONCE, None).expect_err("the poisoned log was not reported");
         assert!(logs[0].bytes_since_checkpoint() > 0, "a poisoned log was cut");
         for w in &logs[1..] {
             assert_eq!(w.bytes_since_checkpoint(), 0, "{:?}", w.path());
             assert!(w.nothing_to_checkpoint(), "{:?}", w.path());
         }
-        checkpoint_each(&logs[1..], 1).unwrap();
-        checkpoint_each(&[], 8).unwrap();
+        assert_eq!(checkpoint_each(&logs[1..], 1, None).unwrap(), 0);
+        assert_eq!(checkpoint_each(&[], 8, None).unwrap(), 0);
     }
 
     #[test]

@@ -1005,7 +1005,8 @@ join every `VacuumService`; stop replication and follower apply; let
 rule selects, in parallel
 up to the device's bandwidth and with no token bucket, ordered by rebuild cost
 saved per byte written (rows × indexes ÷ snapshot bytes), under
-`index_snapshot.shutdown_deadline` (default 120 s), which includes any
+`index_snapshot.shutdown_deadline` (default 120 s, and never past the server's
+`--stop-deadline-secs`, 50, for the whole stop), which includes any
 `seal_timeout` waits. That deadline must stay
 below the unit's `TimeoutStopSec`; `deploy.sh` should set it to the deadline
 plus 60 s, a change for that script's owner. Whatever the deadline leaves is

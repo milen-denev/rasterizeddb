@@ -752,6 +752,13 @@ struct Args {
     )]
     handover_prepare_secs: u64,
 
+    /// How long a stop may take in all, in seconds: ending the sessions, the
+    /// index snapshots, the last upload to S3 and the checkpoint. What does
+    /// not fit is left out, which loses nothing and makes the next start
+    /// slower. Keep it below the service manager's stop timeout. 0: each part has only its own limit.
+    #[arg(long = "stop-deadline-secs", value_name = "SECONDS", default_value_t = 50)]
+    stop_deadline_secs: u64,
+
     /// How long the new server has to open the data directory. Past it, it
     /// is ended and this server's binary serves again.
     #[arg(long = "handover-open-secs", value_name = "SECONDS", default_value_t = 600)]
@@ -2659,6 +2666,7 @@ fn main() -> std::io::Result<()> {
 
         // SIGUSR2: this server's place taken by the binary now at its path.
         rasterizeddb_core::handover::watch_signal(handover_options(&args));
+        rasterizeddb_core::shutdown::set_stop_deadline(args.stop_deadline_secs);
 
         // Freed heap goes back to the kernel once the server has been quiet
         // for a few seconds (`idle_trim`); `RDB_IDLE_TRIM=0` turns it off.
@@ -3835,44 +3843,69 @@ fn main() -> std::io::Result<()> {
                 None => Ok(()),
             }
         };
-        if let Err(e) = futures::future::try_join(native_side, pgwire_side).await {
+        // Once the stop begins, all the others drain beside these two: one
+        // after another, each of them added its grace to the stop.
+        let others = async move {
+            let mysql = async move {
+                #[cfg(feature = "mysql_wire")]
+                {
+                    if let Some(server) = mysql_server {
+                        server.drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
+                    }
+                }
+            };
+            let mssql = async move {
+                #[cfg(feature = "mssql_wire")]
+                {
+                    if let Some(server) = mssql_server {
+                        server.drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
+                    }
+                }
+            };
+            // The gateways' requests that were running answer, then their
+            // connections close.
+            let shard = async {
+                #[cfg(feature = "sharding")]
+                rasterizeddb_core::core::shard::rshard::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
+            };
+            // The Redis and broker connections, which finish what they were
+            // sent.
+            let lines = async {
+                #[cfg(any(feature = "kv_cache", feature = "broker"))]
+                {
+                    let left = rasterizeddb_core::core::listen::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(5))).await;
+                    if left > 0 {
+                        log::warn!("{left} Redis or broker connection(s) still open at the end; they are cut");
+                    }
+                }
+            };
+            tokio::join!(mysql, mssql, shard, lines);
+        };
+        let sides = futures::future::try_join(native_side, pgwire_side);
+        tokio::pin!(sides);
+        let stopped = tokio::select! {
+            // Before the stop only an error ends them.
+            ended = &mut sides => {
+                if ended.is_ok() {
+                    others.await;
+                }
+                ended
+            }
+            _ = rasterizeddb_core::shutdown::stopping() => tokio::join!(&mut sides, others).0,
+        };
+        if let Err(e) = stopped {
             log::error!("{}", e);
             eprintln!("{e}");
             rasterizeddb_core::shutdown::finalize();
             std::process::exit(2);
-        }
-        #[cfg(feature = "mysql_wire")]
-        if let Some(server) = mysql_server {
-            server.drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
-        }
-        #[cfg(feature = "mssql_wire")]
-        if let Some(server) = mssql_server {
-            server.drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
-        }
-        // The gateways' requests that were running answer, then their
-        // connections close.
-        #[cfg(feature = "sharding")]
-        rasterizeddb_core::core::shard::rshard::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
-        // The Redis and broker connections, which finish what they were sent.
-        #[cfg(any(feature = "kv_cache", feature = "broker"))]
-        {
-            let left = rasterizeddb_core::core::listen::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(5))).await;
-            if left > 0 {
-                log::warn!("{left} Redis or broker connection(s) still open at the end; they are cut");
-            }
         }
         rasterizeddb_core::prepare::end(std::time::Duration::from_secs(3)).await;
         // Every listener has drained and ended its sessions: the shutdown
         // clean point (docs/persistent-indexes.md §3).
         rasterizeddb_core::shutdown::seal_all(&sealing).await;
 
-        // The last commits to the bucket, waited for: the flush the signal
-        // started is a task the runtime's end would cancel. 30 s, inside
-        // a 60 s stop timeout (the cloud units') with the drain and the seal.
         #[cfg(feature = "s3_backup")]
-        if let Some(service) = rasterizeddb_core::core::backup::service() {
-            service.finish_on_shutdown(std::time::Duration::from_secs(30)).await;
-        }
+        rasterizeddb_core::shutdown::last_upload().await;
 
         // Both servers return once they have drained, so this is the last thing
         // the process does: flush what the WAL still holds so the next start-up

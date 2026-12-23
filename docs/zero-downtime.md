@@ -136,6 +136,8 @@ It works on every database of the server, within `--handover-prepare-secs` (60 w
 
 A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, writes the index snapshots and checkpoints the log, so the new process starts without a replay or an index rebuild. `SELECT rdb_prepare_restart()` just before it makes the stop short. To make that invisible to an application, put a gateway in front of the server (a one-shard cluster) and use `shard_down_wait_secs`, or let the application's pool reconnect and retry.
 
+**One deadline for the whole stop** (1.2.10): `--stop-deadline-secs` (50) covers ending the sessions, the index snapshots, the last upload to S3 and the checkpoint, so that a service manager's stop timeout does not cut one of them. Keep it below that timeout (`TimeoutStopSec`, `docker stop -t`). What does not fit is left out and logged as a warning, and nothing is lost by it: an index without a snapshot is built again at the next start, a log not checkpointed is replayed, a log not uploaded is uploaded then. `0` leaves each part only its own limit (10 s for sessions, `index_snapshot.shutdown_deadline_secs`, 30 s for the upload). The sessions of all protocols are ended at the same time. In a handover the deadline counts from the end of `--handover-drain-secs`, and the upload is not waited for: the new process makes it.
+
 ## Limits
 
 - The handover is for Unix. On Windows a gateway or a server is upgraded by a restart: there is no `SIGUSR2`, and `--supports handover` exits 1.

@@ -366,6 +366,11 @@ mod unix {
         }
     }
 
+    /// Whether a new process waits for this one to end.
+    pub fn followed() -> bool {
+        handing_over() && offered().is_some()
+    }
+
     /// Runs the binary at `program` for its answer to `--supports handover`:
     /// one from before this would start as a second server instead.
     fn supports(program: &std::ffi::OsStr) -> Result<(), String> {
@@ -644,6 +649,9 @@ mod none {
     pub fn listener_ready() {}
     pub fn watch_signal(_options: Options) {}
     pub fn cancel() {}
+    pub fn followed() -> bool {
+        false
+    }
     pub fn finish() {}
 }
 #[cfg(not(unix))]
