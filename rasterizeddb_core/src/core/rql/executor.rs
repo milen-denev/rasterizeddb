@@ -16508,11 +16508,7 @@ fn quoted_condition(term: &str) -> Option<&'static str> {
     if crate::core::statement_clock::front_end() {
         return None;
     }
-    match quoted.trim().to_ascii_lowercase().as_str() {
-        "t" | "true" | "y" | "yes" | "on" | "1" => Some(" 1=1 "),
-        "f" | "false" | "n" | "no" | "off" | "0" => Some(" 1=0 "),
-        _ => None,
-    }
+    crate::core::value_codec::parse_bool(quoted).map(|b| if b { " 1=1 " } else { " 1=0 " })
 }
 
 /// Whether `term` is a NULL condition by a cast or under a `NOT`:

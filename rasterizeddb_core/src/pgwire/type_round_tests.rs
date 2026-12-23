@@ -173,3 +173,42 @@ async fn a_repeated_write_refuses_what_is_no_label() {
     assert_eq!(said(bound(&db, &mut s, sql, &["9", "1", "nosuch"]).await), "!22P02 invalid input value for enum mood: \"nosuch\"");
     assert_eq!(said(q(&db, &mut s, "SELECT n FROM w ORDER BY id").await), "5 / 6 / 7 / 8");
 }
+
+const BOOLEANS: &[&str] = &[
+    "CREATE TABLE bt (id int, b boolean, t text){u}",
+    "INSERT INTO bt VALUES (1, true, 'yes'), (2, false, 'no'), (3, NULL, 't')",
+];
+
+/// A string constant beside a boolean, or where a condition stands, is the
+/// boolean it spells, by any beginning of its word; any other is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_string_constant_beside_a_boolean_is_one() {
+    const NONE: &str = "!22P02 invalid input syntax for type boolean: \"maybe\"";
+    answers(BOOLEANS, &[
+        ("SELECT count(*) FROM bt WHERE 'yes' = true", "3"),
+        ("SELECT count(*) FROM bt WHERE true = 'ye'", "3"),
+        ("SELECT count(*) FROM bt WHERE 'of' <> true", "3"),
+        ("SELECT count(*) FROM bt WHERE 'off' = true", "0"),
+        ("SELECT count(*) FROM bt WHERE id = 1 AND 'on' = true", "1"),
+        ("SELECT count(*) FROM bt WHERE 'yes' IS TRUE", "3"),
+        ("SELECT count(*) FROM bt WHERE 'no' IS NOT FALSE", "0"),
+        ("SELECT count(*) FROM bt WHERE NOT 'no'", "3"),
+        ("SELECT count(*) FROM bt WHERE id = 1 OR 'n'", "1"),
+        ("SELECT id FROM bt WHERE b = 'of'", "2"),
+        ("SELECT id FROM bt WHERE b IN ('tr', 'maybe')", NONE),
+        ("SELECT 'yes' IS TRUE, 'yes' AND true, NOT 'no'", "t|t|t"),
+        ("SELECT CASE WHEN 'yes' THEN 1 END", "1"),
+        ("SELECT 'of'::boolean, 'ye'::boolean, 'tr'::bool, 'fals'::bool", "f|t|t|f"),
+        ("SELECT count(*) FROM bt WHERE 'maybe' = true", NONE),
+        ("SELECT count(*) FROM bt WHERE true <> 'maybe'", NONE),
+        ("SELECT count(*) FROM bt WHERE 'maybe' IS TRUE", NONE),
+        ("SELECT count(*) FROM bt WHERE NOT 'maybe'", NONE),
+        ("SELECT count(*) FROM bt WHERE 'maybe'", NONE),
+        ("SELECT count(*) FROM bt WHERE id = 1 OR 'maybe'", NONE),
+        ("SELECT count(*) FROM bt WHERE '' = true", "!22P02 invalid input syntax for type boolean: \"\""),
+        ("SELECT count(*) FROM bt WHERE 'yes'::text = true", "!42883 operator does not exist: text = boolean"),
+        ("SELECT count(*) FROM bt WHERE t BETWEEN 'no' AND 'yes'", "3"),
+        ("INSERT INTO bt VALUES (4, 'of', 'x') RETURNING b", "f"),
+    ])
+    .await;
+}

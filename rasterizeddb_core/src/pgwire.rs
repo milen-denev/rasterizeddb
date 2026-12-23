@@ -12746,6 +12746,14 @@ pub(crate) fn rewrite_statement_text<'a>(
         Ok(None) => {}
         Err(reason) => return Err((sqlstate_for(&reason), reason)),
     }
+    // `'yes' = true` as `TRUE = true` (`rql::boolean_constants`). The text
+    // may be a parameter's value. MySQL and SQL Server read a number there.
+    if !crate::core::statement_clock::front_end()
+        && let Some(text) = crate::core::rql::boolean_constants::rewrite(&stmt)?
+    {
+        crate::core::rql::prepared::note_rewritten();
+        stmt = Cow::Owned(text);
+    }
     // `search_text` (`core::search`): the type in a table's DDL, and
     // `search(...)` with its score, highlight and snippet in a query, before
     // anything below reads the statement.

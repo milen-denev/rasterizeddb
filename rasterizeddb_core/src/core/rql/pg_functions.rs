@@ -907,11 +907,8 @@ fn bool_argument(v: &Value) -> Result<bool, String> {
         Value::Data { bytes, db_type: DbType::BOOL } => Ok(bytes.first() == Some(&1)),
         other => {
             let text = text_of(other);
-            match text.trim().to_ascii_lowercase().as_str() {
-                "t" | "true" | "y" | "yes" | "on" | "1" => Ok(true),
-                "f" | "false" | "n" | "no" | "off" | "0" => Ok(false),
-                _ => Err(format!("invalid input syntax for type boolean: \"{text}\"")),
-            }
+            crate::core::value_codec::parse_bool(&text)
+                .ok_or_else(|| format!("invalid input syntax for type boolean: \"{text}\""))
         }
     }
 }

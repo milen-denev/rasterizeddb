@@ -1380,10 +1380,9 @@ pub fn null_as_bool(b: BE) -> BE {
     match &b.k {
         K::Lit(Scalar::Null) => BE::lit(Scalar::Null, Ty::Bool),
         K::Lit(Scalar::Str(text)) if b.ty == Ty::Str && !crate::core::statement_clock::front_end() => {
-            match text.trim_ascii().to_ascii_lowercase().as_slice() {
-                b"t" | b"true" | b"y" | b"yes" | b"on" | b"1" => BE::lit(Scalar::Bool(true), Ty::Bool),
-                b"f" | b"false" | b"n" | b"no" | b"off" | b"0" => BE::lit(Scalar::Bool(false), Ty::Bool),
-                _ => b,
+            match std::str::from_utf8(text).ok().and_then(crate::core::value_codec::parse_bool) {
+                Some(value) => BE::lit(Scalar::Bool(value), Ty::Bool),
+                None => b,
             }
         }
         _ => b,
@@ -1820,11 +1819,10 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
                     }
                 }
                 Ty::F64 => Scalar::F64(t.parse().map_err(|_| "bad float")?),
-                Ty::Bool => match t.to_ascii_lowercase().as_str() {
-                    "t" | "true" | "yes" | "on" | "1" => Scalar::Bool(true),
-                    "f" | "false" | "no" | "off" | "0" => Scalar::Bool(false),
-                    _ => return Err("bad boolean".into()),
-                },
+                Ty::Bool => Scalar::Bool(
+                    crate::core::value_codec::parse_bool(t)
+                        .ok_or_else(|| format!("22P02: invalid input syntax for type boolean: \"{t}\""))?,
+                ),
                 Ty::Str => s.clone(),
                 Ty::Opaque => return Err("a constant of a type the engine only shows".into()),
                 Ty::Raw(raw) => Scalar::Str(raw.parse(t).ok_or_else(|| format!("22P02: invalid input syntax for type {}: \"{t}\"", raw.db()))?),

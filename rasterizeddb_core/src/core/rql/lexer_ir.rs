@@ -198,14 +198,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
 
     #[inline(always)]
     fn parse_postgres_bool(s: &str) -> Option<u8> {
-        // PostgreSQL accepts many inputs for bool:
-        // https://www.postgresql.org/docs/current/datatype-boolean.html
-        let lower = s.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "true" | "t" | "yes" | "y" | "on" | "1" => Some(1),
-            "false" | "f" | "no" | "n" | "off" | "0" => Some(0),
-            _ => None,
-        }
+        crate::core::value_codec::parse_bool(s).map(u8::from)
     }
 
     // An unquoted NULL is the keyword; `'NULL'` is a four-character string.

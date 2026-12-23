@@ -4308,17 +4308,8 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
             }
         }
         DbType::BOOL => {
-            let lower = t.to_ascii_lowercase();
-            // PostgreSQL's `boolin`: a prefix of true/yes/false/no, on, off
-            // (or `of`), 1 or 0, any case; a lone `o` is ambiguous.
-            let prefix = |word: &str| !lower.is_empty() && word.starts_with(lower.as_str());
-            let truthy = lower == "1" || lower == "on" || prefix("true") || prefix("yes");
-            let falsy = lower == "0" || (lower.len() >= 2 && prefix("off")) || prefix("false") || prefix("no");
-            match (truthy, falsy) {
-                (true, false) => Expr::Literal { bytes: vec![1], db_type: DbType::BOOL },
-                (false, true) => Expr::Literal { bytes: vec![0], db_type: DbType::BOOL },
-                _ => return Err(refuse()),
-            }
+            let value = crate::core::value_codec::parse_bool(t).ok_or_else(refuse)?;
+            Expr::Literal { bytes: vec![u8::from(value)], db_type: DbType::BOOL }
         }
         // Read when it is compared; here only refused when it cannot be.
         // An infinity is the end of a date's or a timestamp's range; an
@@ -11567,11 +11558,7 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
             DbType::U64 => int_bytes(trimmed, 0, u64::MAX as i128, |v| (v as u64).to_le_bytes()),
             DbType::F32 => crate::core::value_codec::parse_float4(trimmed).map(|v| v.to_le_bytes().to_vec()),
             DbType::F64 => crate::core::value_codec::parse_float8(trimmed).map(|v| v.to_le_bytes().to_vec()),
-            DbType::BOOL => match trimmed.to_ascii_lowercase().as_str() {
-                "t" | "true" | "1" | "yes" | "on" => Some(vec![1u8]),
-                "f" | "false" | "0" | "no" | "off" => Some(vec![0u8]),
-                _ => None,
-            },
+            DbType::BOOL => crate::core::value_codec::parse_bool(trimmed).map(|b| vec![u8::from(b)]),
             _ => crate::core::value_codec::encode_literal(target, &text),
         };
         return match parsed {

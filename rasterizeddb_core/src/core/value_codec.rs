@@ -2242,21 +2242,28 @@ pub fn encode_element(element: &crate::core::db_type::DbType, text: &str) -> Opt
             }
         }
         DbType::BOOL => {
-            // `boolin`: a unique prefix of true/yes/false/no, `on`/`off`
-            // (two letters at least), `1` or `0`, in any case.
-            let l = t.to_ascii_lowercase();
-            let is = |word: &str, at_least: usize| l.len() >= at_least && word.starts_with(l.as_str());
-            let value = if is("true", 1) || is("yes", 1) || is("on", 2) || l == "1" {
-                true
-            } else if is("false", 1) || is("no", 1) || is("off", 2) || l == "0" {
-                false
-            } else {
-                return None;
-            };
-            vec![u8::from(value)]
+            vec![u8::from(parse_bool(t)?)]
         }
         _ => return encode_literal(element, text),
     })
+}
+
+/// `text` as a boolean, as PostgreSQL's `boolin` reads one: any beginning of
+/// `true`, `yes`, `false` or `no`, `on` and `off` by two letters at least,
+/// `1` and `0`, in any case, blanks around it. The one reader of a boolean's
+/// text: each place had its own, and `'of'` was a boolean in some of them.
+pub fn parse_bool(text: &str) -> Option<bool> {
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b').as_bytes();
+    let is = |word: &str, at_least: usize| {
+        text.len() >= at_least && word.as_bytes().get(..text.len()).is_some_and(|w| w.eq_ignore_ascii_case(text))
+    };
+    if is("true", 1) || is("yes", 1) || is("on", 2) || text == b"1" {
+        Some(true)
+    } else if is("false", 1) || is("no", 1) || is("off", 2) || text == b"0" {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// PostgreSQL's array order (`array_cmp`): element by element, each pair as
@@ -2908,11 +2915,7 @@ pub fn coerce_literal(
             // refused as the literal's syntax.
             DbType::BYTEA => byteain(text).ok(),
             _ if has_text_literal(to) => encode_literal(to, text),
-            DbType::BOOL => match text.trim().to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "y" | "on" | "1" => Some(vec![1]),
-                "false" | "f" | "no" | "n" | "off" | "0" => Some(vec![0]),
-                _ => None,
-            },
+            DbType::BOOL => parse_bool(text).map(|b| vec![u8::from(b)]),
             DbType::CHAR => legacy_char_literal(text).map(|b| b.to_vec()),
             // Not `parse::<i128>().ok()?`: that `?` returned from the whole
             // function for any text that is not an integer, so the float
