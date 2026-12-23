@@ -2777,7 +2777,7 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         };
         let equal = probe(format!("({all_equal})"));
         let maybe = probe(format!("({maybe_equal})"));
-        let exists = if decides_the_where(&current, lhs_start) {
+        let exists = if decides_the_where(&current, lhs_start, sub.end) {
             // Only its truth matters: the cheaper two-valued forms. NOT IN
             // is true only when every row is definitely unequal.
             if negated { format!("NOT {maybe}") } else { equal }
@@ -2849,7 +2849,11 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
         let inner = &inner[..find_phrase(inner, &["ORDER", "BY"], from_at).unwrap_or(inner.len())];
         let items = inner["SELECT".len()..from_at].trim();
         let items = crate::core::rql::lexer_query::leading_word(items, "DISTINCT").unwrap_or(items).trim();
-        if items.is_empty() || items.ends_with('*') || crate::core::sql_scan::split_top_level(items, b',').len() != 1 {
+        if items.is_empty()
+            || items.ends_with('*')
+            || find_keyword(items, "OVER", 0).is_some()
+            || crate::core::sql_scan::split_top_level(items, b',').len() != 1
+        {
             continue;
         }
         let replacement = if !crate::core::rql::lexer_query::find_aggregate_calls(items).is_empty() {
@@ -2857,13 +2861,20 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
         } else {
             let (item, _) = crate::core::rql::lexer_query::split_alias(items);
             let Some(operand) = qualify_bare_columns(&found.operand, || single_outer_alias(&current)) else { continue };
+            // Inside the subquery a relation of its own of that name would be
+            // meant.
+            let read_in = |from: &str| subquery::outer_refs(&format!("SELECT {operand} {from}"));
+            let inside = read_in(&inner[from_at..]);
+            if read_in("FROM __none").iter().any(|r| !inside.contains(r)) {
+                continue;
+            }
             let test = format!("({operand} {} ({item}))", found.op);
             let (rest, filter) = match find_keyword(inner, "WHERE", from_at) {
                 Some(at) => (inner[from_at..at].trim_end(), format!("({})", inner[at + "WHERE".len()..].trim())),
                 None => (inner[from_at..].trim_end(), String::new()),
             };
             let and = if filter.is_empty() { "" } else { " AND " };
-            match (decides_the_where(&current, found.start), found.all) {
+            match (decides_the_where(&current, found.start, found.end), found.all) {
                 (true, true) => format!("NOT EXISTS (SELECT 1 {rest} WHERE {filter}{and}({test} IS NOT TRUE))"),
                 (true, false) => format!("EXISTS (SELECT 1 {rest} WHERE {filter}{and}{test})"),
                 (false, all) => {
@@ -3009,12 +3020,13 @@ fn qualify_bare_columns(text: &str, alias: impl Fn() -> Option<String>) -> Optio
     Some(out)
 }
 
-/// Whether the condition starting at `at` decides the statement's `WHERE`
-/// on its own truth: reached from the last top-level `WHERE` before it only
-/// through `AND`, `OR` and grouping parentheses, with no `NOT`, `CASE`,
-/// comparison or call around it. There a NULL and a FALSE both leave the row
+/// Whether the condition of `sql` from `at` to `end` decides the statement's
+/// `WHERE` on its own truth: reached from the last top-level `WHERE` before
+/// it only through `AND`, `OR` and grouping parentheses, with no `NOT`,
+/// `CASE`, comparison or call around it, nor an `IS NULL` or a comparison
+/// after it. There a NULL and a FALSE both leave the row
 /// out, so a two-valued form is exact; anywhere else the value is kept.
-fn decides_the_where(sql: &str, at: usize) -> bool {
+fn decides_the_where(sql: &str, at: usize, end: usize) -> bool {
     use crate::core::rql::join::find_keyword;
     let mut where_at = None;
     let mut from = 0;
@@ -3071,7 +3083,23 @@ fn decides_the_where(sql: &str, at: usize) -> bool {
                     && head[..head.len() - k.len()].ends_with(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             })
     };
-    open.iter().all(|&pos| opens_a_group(pos)) && opens_a_group(between.len())
+    // `(x < ALL (…)) IS NULL`, `… = false`: the value itself is read.
+    let ends_a_term = |pos: usize| {
+        const NEXT: &[&str] = &[
+            "AND", "OR", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT",
+            "RETURNING", "ON",
+        ];
+        let rest = sql[pos..].trim_start();
+        rest.is_empty()
+            || rest.starts_with([')', ';'])
+            || NEXT.iter().any(|w| crate::core::sql_scan::starts_with_keyword(rest, w))
+    };
+    open.iter().all(|&pos| opens_a_group(pos))
+        && opens_a_group(between.len())
+        && ends_a_term(end)
+        && open.iter().all(|&pos| {
+            crate::core::sql_scan::matching_paren_at(sql.as_bytes(), where_at + 5 + pos).is_some_and(|close| ends_a_term(close + 1))
+        })
 }
 
 /// The one relation a statement reads, by the name its columns are
@@ -30301,7 +30329,7 @@ fn entered_again(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Ente
 
 /// More than a statement nests: each run has replaced the subqueries of its
 /// text, so a second one inside it is rare.
-const MOST_ENTERED: usize = 64;
+const MOST_ENTERED: usize = 16;
 
 thread_local! {
     /// How many [`EnteredAgain`] are being polled on this thread, one inside
