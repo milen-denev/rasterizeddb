@@ -3805,6 +3805,11 @@ struct SessionState {
     settings_scope: bool,
     /// What that statement's settings go back to, once it changed one.
     settings_undo: Option<Box<set_config::SettingsUndo>>,
+    /// Who the session is outside the `SECURITY DEFINER` body it is running
+    /// (its role, and the one it logged in as where they differ), while it
+    /// is its owner: whom its settings go back to, and why it may not change
+    /// role (`policy_paths::enter_definer`).
+    definer_caller: Option<(Principal, Option<Principal>)>,
     /// `PREPARE`d statements by name (`sql_prepare`).
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
     /// What a `pg_dump` session's catalogue queries are answered from
@@ -4265,6 +4270,7 @@ impl SessionState {
             settings: HashMap::new(),
             settings_scope: false,
             settings_undo: None,
+            definer_caller: None,
             sql_prepared: HashMap::new(),
             dump_model: None,
             branch_ddl: Vec::new(),
@@ -18537,6 +18543,14 @@ async fn change_setting<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    // A `SECURITY DEFINER` body is its owner to its end, as in PostgreSQL:
+    // changed there, the role would be the owner's to give away, or the
+    // caller's to keep.
+    if state.definer_caller.is_some() && matches!(key, "role" | "session_authorization") {
+        let message = format!("cannot set parameter \"{key}\" within security-definer function");
+        fail_statement(state, stream, "42501", &message).await?;
+        return Ok(true);
+    }
     // `SET LOCAL` outside a block has nothing to be local to but its own
     // statement: PostgreSQL warns, and the session keeps what it had.
     if local && state.transaction.is_none() {

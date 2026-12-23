@@ -43,6 +43,12 @@ pub(super) struct Settings {
 
 impl Settings {
     fn of(state: &SessionState) -> Self {
+        // In a `SECURITY DEFINER` body the session is its owner, which is no
+        // setting: put back after it, the caller stayed the owner.
+        let (principal, session_user) = match &state.definer_caller {
+            Some(caller) => caller.clone(),
+            None => (state.principal.clone(), state.session_user.clone()),
+        };
         Self {
             values: state.settings.clone(),
             default_isolation: state.default_isolation,
@@ -55,8 +61,8 @@ impl Settings {
             idle_in_transaction_timeout: state.idle_in_transaction_timeout,
             idle_session_timeout: state.idle_session_timeout,
             shape_change: state.shape_change,
-            principal: state.principal.clone(),
-            session_user: state.session_user.clone(),
+            principal,
+            session_user,
         }
     }
 
@@ -182,8 +188,11 @@ impl SessionState {
         self.idle_in_transaction_timeout = to.idle_in_transaction_timeout;
         self.idle_session_timeout = to.idle_session_timeout;
         self.shape_change = to.shape_change;
-        self.principal = to.principal;
-        self.session_user = to.session_user;
+        // (A `SECURITY DEFINER` body stays its owner's to its end.)
+        if self.definer_caller.is_none() {
+            self.principal = to.principal;
+            self.session_user = to.session_user;
+        }
     }
 
     /// The settings after `t`, which is over: undone when it failed, else

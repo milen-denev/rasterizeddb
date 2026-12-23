@@ -186,6 +186,18 @@ pub(super) async fn run_client_statement(
 pub(super) struct BeforeDefiner {
     principal: Principal,
     session_user: Option<Principal>,
+    caller: Option<(Principal, Option<Principal>)>,
+}
+
+/// Marks the session as in a body run as its owner
+/// (`SessionState::definer_caller`), the outermost of them kept.
+fn begin_definer(state: &mut SessionState) -> BeforeDefiner {
+    let (principal, session_user) = (state.principal.clone(), state.session_user.clone());
+    let caller = state.definer_caller.clone();
+    if caller.is_none() {
+        state.definer_caller = Some((principal.clone(), session_user.clone()));
+    }
+    BeforeDefiner { principal, session_user, caller }
 }
 
 /// Makes the session the owner of the routine `key` (`@function:f`,
@@ -206,17 +218,17 @@ pub(super) async fn enter_definer(
     }
     let Some(owner) = privileges::owner_of(&rows, key) else {
         if state.principal.may_administer() {
-            return Ok(None);
+            return Ok(Some(begin_definer(state)));
         }
         let name = key.rsplit(':').next().unwrap_or(key);
         return Err(("42501", format!("permission denied for function {name}: a SECURITY DEFINER function with no owner")));
     };
-    Ok(become_role(database, state, owner).await)
+    Ok(Some(become_role(database, state, owner).await))
 }
 
 /// Makes the session the owner of `relation` (a materialized view being
-/// refreshed), as [`enter_definer`] does a routine's; `None` when it is
-/// that already, or none is recorded.
+/// refreshed), as [`enter_definer`] does a routine's; `None` when none is
+/// recorded.
 pub(super) async fn enter_owner(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -226,22 +238,24 @@ pub(super) async fn enter_owner(
         .await
         .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
     match privileges::owner_of(&rows, relation) {
-        Some(owner) => Ok(become_role(database, state, owner).await),
+        Some(owner) => Ok(Some(become_role(database, state, owner).await)),
         None => Ok(None),
     }
 }
 
-async fn become_role(database: &Arc<Database>, state: &mut SessionState, owner: &str) -> Option<BeforeDefiner> {
+async fn become_role(database: &Arc<Database>, state: &mut SessionState, owner: &str) -> BeforeDefiner {
     if owner == state.principal.name {
-        return None;
+        return begin_definer(state);
     }
     let tx = state.current_tx();
     let superuser = crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser);
     let as_owner = Principal { name: owner.to_string(), superuser, authenticated: state.principal.authenticated };
-    let principal = std::mem::replace(&mut state.principal, as_owner);
-    let session_user = state.session_user.clone();
-    state.session_user = Some(session_user.clone().unwrap_or_else(|| principal.clone()));
-    Some(BeforeDefiner { principal, session_user })
+    let before = begin_definer(state);
+    state.principal = as_owner;
+    if state.session_user.is_none() {
+        state.session_user = Some(before.principal.clone());
+    }
+    before
 }
 
 /// Gives the session back to who it was.
@@ -249,6 +263,7 @@ pub(super) fn leave_definer(state: &mut SessionState, before: Option<BeforeDefin
     if let Some(before) = before {
         state.principal = before.principal;
         state.session_user = before.session_user;
+        state.definer_caller = before.caller;
     }
 }
 
