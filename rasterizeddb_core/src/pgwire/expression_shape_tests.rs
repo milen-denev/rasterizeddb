@@ -264,3 +264,50 @@ const CASES: &[Answer] = &[
 async fn a_case_in_a_condition_is_one_operand() {
     everywhere("expression_shape_cases", CASES, &[], &[]).await;
 }
+
+const NAMES: &[Answer] = &[
+    (r#"WITH c AS (SELECT 1 AS "a", 2 AS "A") SELECT "a", "A" FROM c"#, "1|2"),
+    (r#"WITH c AS (SELECT 1 AS "a", 2 AS "A") SELECT * FROM c"#, "1|2"),
+    (r#"SELECT "a", "A" FROM (SELECT 1 AS "a", 2 AS "A") s"#, "1|2"),
+    (r#"SELECT "A" FROM (SELECT id AS "a", a AS "A" FROM t) s ORDER BY 1"#, "10 / 10 / 20 / NULL"),
+    (r#"SELECT "A", "a" FROM (SELECT id AS "a", a AS "A" FROM t) s WHERE "A" = 10 ORDER BY 2"#, "10|1 / 10|4"),
+    (r#"SELECT s."A" FROM (SELECT id AS "a", a AS "A" FROM t) s WHERE s."a" = 1"#, "10"),
+    (r#"SELECT sum("A"), sum("a") FROM (SELECT id AS "a", a AS "A" FROM t) s"#, "40|10"),
+    (r#"SELECT s."A", u.v FROM (SELECT id AS "a", a AS "A" FROM t) s JOIN u ON u.tid = s."a" ORDER BY 2"#, "10|5 / 10|6 / 20|7"),
+    (r#"WITH c AS (SELECT id AS "a", a AS "A" FROM t) SELECT "A" FROM c WHERE "a" = 2"#, "20"),
+    (r#"WITH c AS (SELECT id AS "a", a AS "A" FROM t) SELECT "A", count(*) FROM c GROUP BY "A" ORDER BY "A""#, "10|2 / 20|1 / NULL|1"),
+    (r#"WITH c("x", "X") AS (SELECT id, a FROM t) SELECT "X", "x" FROM c ORDER BY "x""#, "10|1 / 20|2 / NULL|3 / 10|4"),
+    (r#"WITH c("x", "X") AS (VALUES (1, 2)) SELECT "X", "x" FROM c"#, "2|1"),
+    ("WITH c AS (SELECT 1 AS a, 2 AS b) SELECT A, B FROM c", "1|2"),
+    (r#"SELECT "Id" FROM (SELECT id AS "Id" FROM t) s ORDER BY 1"#, "1 / 2 / 3 / 4"),
+    (r#"WITH c AS (SELECT 1 AS "a", 2 AS "A") SELECT "A" FROM c"#, "2"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_names_that_differ_only_by_case_are_told_apart() {
+    everywhere("expression_shape_case_names", NAMES, &[], &[]).await;
+}
+
+/// A view's two columns, which are one to a reader that takes a name in any
+/// case: each keeps its values.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_keeps_two_columns_whose_names_differ_only_by_case() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "", &[]).await;
+    ok(&db, &mut s, r#"CREATE VIEW vv AS SELECT id AS "a", a AS "A" FROM t"#).await;
+    ok(&db, &mut s, r#"CREATE VIEW listed ("x", "X") AS SELECT id, a FROM t"#).await;
+    answers(
+        &db,
+        &mut s,
+        &[
+            (r#"SELECT "a", "A" FROM vv ORDER BY 1"#, "1|10 / 2|20 / 3|NULL / 4|10"),
+            (r#"SELECT "A" FROM vv WHERE "a" = 2"#, "20"),
+            ("SELECT * FROM vv ORDER BY 1", "1|10 / 2|20 / 3|NULL / 4|10"),
+            (r#"SELECT "A" + "a" FROM vv ORDER BY "A" DESC, "a""#, "NULL / 22 / 11 / 14"),
+            (r#"SELECT "X" FROM listed WHERE "x" = 2"#, "20"),
+            ("SELECT column_name FROM information_schema.columns WHERE table_name = 'vv' ORDER BY ordinal_position", "a / A"),
+        ],
+    )
+    .await;
+}

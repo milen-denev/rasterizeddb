@@ -7773,8 +7773,10 @@ async fn describe_query_text(
         std::borrow::Cow::Borrowed(stmt)
     };
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
+    let flat = crate::core::rql::literal_spellings::rewrite(&flat).ok().flatten().unwrap_or(flat);
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
+    let flat = crate::core::rql::case_marks::rewrite_in(database, &flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::alias_marks::rewrite_in(database, &flat).unwrap_or(flat);
     let flat = crate::core::tokenizer::pagination::constant_page_counts(&flat).ok().flatten().unwrap_or(flat);
     // `search(...)`, its score, highlight and snippet, as the statement
@@ -12710,6 +12712,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
     // was refused at CREATE TABLE, because those readers cut it at the space.
     if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `SELECT id AS "a", n AS "A"`: two names every reader below takes for
+    // one (`rql::case_marks`).
+    if let Some(text) = crate::core::rql::case_marks::rewrite_in(database, &stmt).map_err(|e| ("0A000", e))? {
         stmt = Cow::Owned(text);
     }
     // `AS "root.pg.id"`: an alias's dots and quotes, the same way

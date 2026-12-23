@@ -6298,6 +6298,21 @@ pub(crate) fn shown_spaces(text: &str) -> std::borrow::Cow<'_, str> {
             out = out.replace(&written, mark.encode_utf8(&mut [0; 4]));
         }
     }
+    std::borrow::Cow::Owned(shown_capitals(&out).into_owned())
+}
+
+/// `text` with the capitals that `rql::case_marks` wrote stand-ins for.
+pub(crate) fn shown_capitals(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("_0x4") && !text.contains("_0x5") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = text.to_string();
+    for letter in 'A'..='Z' {
+        let written = capital_stand_in(letter);
+        if out.contains(&written) {
+            out = out.replace(&written, letter.encode_utf8(&mut [0; 4]));
+        }
+    }
     std::borrow::Cow::Owned(out)
 }
 
@@ -6307,6 +6322,12 @@ pub(crate) const MARKS: [char; 6] = ['.', '\'', ',', '(', ')', ';'];
 /// What `mark` is written as in an alias.
 fn stand_in(mark: char) -> String {
     format!("_0x{:02x}_", mark as u32)
+}
+
+/// What a capital is written as in a name that another of its query differs
+/// from by case alone (`rql::case_marks`).
+pub(crate) fn capital_stand_in(letter: char) -> String {
+    stand_in(letter)
 }
 
 /// Whether a name holds one of [`MARKS`].

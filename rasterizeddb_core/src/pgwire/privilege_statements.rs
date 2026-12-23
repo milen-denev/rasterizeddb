@@ -1464,6 +1464,9 @@ async fn reads_suffice(
 async fn reads_of(database: &Arc<Database>, tx: Option<TxId>, table: &str, stmt: &str) -> Option<Vec<String>> {
     use crate::core::rql::column_reads::{Reads, reads};
     use crate::core::rql::whole_rows::Column;
+    // Names that differ only by case are written with stand-ins by now
+    // (`rql::case_marks`); a view's columns are kept as they were written.
+    let stmt = &*crate::core::sql_scan::shown_capitals(stmt);
     // A view's columns, which the catalogue keeps with its query.
     let mut views: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     if database.has_table(crate::core::rql::views::VIEW_TABLE) {
@@ -1481,7 +1484,7 @@ async fn reads_of(database: &Arc<Database>, tx: Option<TxId>, table: &str, stmt:
             return Some(view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| Column::new(&f.name, false)).collect());
         }
         // (A name's spaces as the statement has them, `spaced_identifiers`.)
-        let stored = |c: &String| Column::new(&c.replace(' ', crate::core::sql_scan::SPACE_IN_NAME), false);
+        let stored = |c: &String| Column::new(&crate::core::sql_scan::shown_capitals(c).replace(' ', crate::core::sql_scan::SPACE_IN_NAME), false);
         views.get(name).map(|columns| columns.iter().map(stored).collect())
     };
     match reads(stmt, table, &columns_of) {

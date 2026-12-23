@@ -636,7 +636,7 @@ pub async fn viewdef_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>
         return Ok(None);
     }
     let views = load(database, None, tx).await.map_err(|e| refusal("XX000", e))?;
-    let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    let literal = |text: &str| format!("'{}'", crate::core::sql_scan::shown_spaces(text).replace('\'', "''"));
     let mut out = String::with_capacity(sql.len() + 64);
     let mut copied = 0usize;
     for (start, close) in calls {
@@ -1321,8 +1321,14 @@ pub async fn expand(
             .filter(|r| database.views.names.contains_key(&r.name))
             .collect();
         if refs.is_empty() {
+            if !changed {
+                return Ok(None);
+            }
             // A view's query may hold a `WITH` in a derived table.
-            return Ok(changed.then(|| crate::core::rql::cte::hoist_nested_with(&text).unwrap_or(text)));
+            let text = crate::core::rql::cte::hoist_nested_with(&text).unwrap_or(text);
+            // And two columns whose names differ only by case.
+            let marked = crate::core::rql::case_marks::rewrite_in(database, &text).map_err(|e| refusal("0A000", e))?;
+            return Ok(Some(marked.unwrap_or(text)));
         }
         let missing: Vec<String> = refs.iter().map(|r| r.name.clone()).filter(|n| !cache.contains_key(n)).collect();
         if !missing.is_empty() {
