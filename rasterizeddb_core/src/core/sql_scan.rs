@@ -519,7 +519,12 @@ fn reg_type_casts(sql: &str) -> Option<String> {
         }
         let Some(close) = matching_close(sql, open) else { return None };
         let inner = &sql[open + 1..close];
-        let literal = inner.trim_start().starts_with(|c: char| c == '\'' || c == '$' || c.is_ascii_digit());
+        let text = inner.trim_start();
+        // (`'"' || n || '"'` and `'t'::text` only begin with one.)
+        let literal = text.starts_with(|c: char| c == '$' || c.is_ascii_digit())
+            || (text.starts_with('\'')
+                && skip_quoted(text.as_bytes(), 0)
+                    .is_some_and(|end| text.get(end..).is_some_and(|rest| starts_with_keyword(rest.trim_start(), "AS"))));
         match if literal { None } else { reg_type_cast(inner) } {
             Some(text) => {
                 edits.push((i, close + 1, text));
@@ -5031,6 +5036,8 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
     let mut counter = 0usize;
     // `(…).n` ends with its own array where another one is longer.
     let several = several_expanded(&text);
+    // A position is read here with no FROM too: no function gives it.
+    let positions = contains_ignore_ascii_case(&text, b")).n");
     for _ in 0..16 {
         let lower = text.to_ascii_lowercase();
         let Some(name_at) = lower.find("_pg_expandarray") else { break };
@@ -5062,7 +5069,8 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
         // The SELECT the call is in: the FROM at its depth after it, and
         // where that FROM list ends.
         let bytes = text.as_bytes();
-        let mut depth = 0i32;
+        // (`((…).n - 1)`: the parentheses of an expression do not end it.)
+        let mut depth = expression_parens(&text, outer_open);
         let mut i = outer_close + 3;
         let mut from_at = None;
         let mut list_end = text.len();
@@ -5106,7 +5114,7 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
         // `SELECT unnest(ARRAY[1, 2]) AS a, unnest(ARRAY[3]) AS b`: over one
         // row. One alone is read as a FROM item (`table_functions`).
         let Some(from_at) = from_at else {
-            if !several {
+            if !several && !positions {
                 return None;
             }
             let end = text[..list_end].trim_end().trim_end_matches(';').len();
@@ -5159,6 +5167,33 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
         text = format!("{}{}{}{}{}", &text[..outer_open], replacement, from_list.trim_end(), join, &text[list_end..]);
     }
     Some(text)
+}
+
+/// How many parentheses open around `at` inside the `SELECT` it is in: those
+/// of an expression, not the one a subquery stands in.
+fn expression_parens(sql: &str, at: usize) -> i32 {
+    let bytes = sql.as_bytes();
+    let mut open: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < at {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => open.push(i),
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let is_query = |open: usize| {
+        let inner = sql[open + 1..].trim_start();
+        starts_with_keyword(inner, "SELECT") || starts_with_keyword(inner, "WITH")
+    };
+    open.iter().rev().take_while(|open| !is_query(**open)).count() as i32
 }
 
 /// Whether `sql` expands two different arrays.
@@ -9001,6 +9036,8 @@ mod tool_spelling_tests {
         assert_eq!(seen("SELECT * FROM lower('A')"), "SELECT * FROM (SELECT lower('A') AS lower) lower");
         assert_eq!(seen("SELECT CAST(format('%I.%I', 'public', 'customers') AS regclass)"), "SELECT 'public.customers'::regclass");
         assert_eq!(seen("SELECT CAST('\"' || n || '\"' AS regclass) FROM t"), "SELECT ('\"' || n || '\"')::regclass FROM t");
+        assert_eq!(seen("SELECT CAST('r' || 'f' AS regclass)"), "SELECT 'rf'::regclass");
+        assert_eq!(seen("SELECT CAST('t'::text AS regclass)"), "SELECT ('t'::text)::regclass");
         for kept in [
             "SELECT * FROM generate_series(1, 3) g",
             "SELECT * FROM unnest(ARRAY[1]) u",
@@ -9047,6 +9084,17 @@ mod tool_spelling_tests {
              generate_series(1, greatest(array_length(ARRAY[1, 2], 1), array_length(ARRAY[3], 1))) AS __ea1(__ean) ORDER BY 1"
         );
         assert_eq!(expand_array_calls("SELECT unnest(ARRAY[1, 2])"), None);
+        assert_eq!(
+            read("SELECT generate_subscripts(ARRAY[4, 5], 1)"),
+            "SELECT (__ea1.__ean + 0) AS generate_subscripts FROM (SELECT 1 AS __one) AS __eo CROSS JOIN LATERAL \
+             generate_series(1, array_length(ARRAY[4, 5], 1)) AS __ea1(__ean) "
+        );
+        // The FROM list is the subquery's own.
+        assert_eq!(
+            read("SELECT x FROM (SELECT generate_subscripts(a, 1) AS x FROM t) q WHERE x > 1"),
+            "SELECT x FROM (SELECT (__ea1.__ean + 0) AS x FROM t CROSS JOIN LATERAL \
+             generate_series(1, array_length(a, 1)) AS __ea1(__ean) ) q WHERE x > 1"
+        );
         assert!(read("SELECT DISTINCT unnest(a) FROM t").contains("AS unnest FROM t"));
         assert!(read("SELECT unnest(a) AS x FROM t EXCEPT SELECT 1").ends_with("AS __ea1(__ean) EXCEPT SELECT 1"));
         // Each SELECT has its own.
