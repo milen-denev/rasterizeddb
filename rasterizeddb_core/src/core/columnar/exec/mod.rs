@@ -418,6 +418,18 @@ pub async fn try_run_described(database: &Arc<Database>, sql: &str, tx: TxId) ->
     answer(database, sql, tx, None).await
 }
 
+/// The error of a statement whose thread ended by itself: one that was
+/// nested too deep, or was stopped, says so.
+fn ended(e: tokio::task::JoinError) -> String {
+    match e.try_into_panic() {
+        Ok(why) => match crate::core::stack_limit::said(&*why) {
+            Some(said) => said.to_string(),
+            None => "columnar engine: a worker failed".to_string(),
+        },
+        Err(e) => format!("columnar engine: {e}"),
+    }
+}
+
 async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>) -> Option<Result<Described, String>> {
     // A statement the engine gives up keeps no snapshot of its taking: the
     // row executor, or the column-only copy, takes the statement's own.
@@ -530,6 +542,10 @@ async fn answer_taken(
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };
         if let Err(e) = prepare(&mut q, &[], &planner, &ctx) {
+            // (Its walk takes more of the stack than the row executor's.)
+            if !only && e == crate::core::stack_limit::MESSAGE {
+                return declined(only, &sql_owned, &e);
+            }
             return Some(Err(e));
         }
         let mut planned = match planner.query(&q, &[]) {
@@ -568,7 +584,7 @@ async fn answer_taken(
         })
     })
     .await;
-    joined.unwrap_or_else(|e| Some(Err(format!("columnar engine: {e}"))))
+    joined.unwrap_or_else(|e| Some(Err(ended(e))))
 }
 
 /// Whether `q` reads one table's columns as they are: `SELECT` of columns
@@ -839,6 +855,7 @@ fn prepare_table(t: &mut TableRef, ctes: &[Cte], planner: &Planner, ctx: &run::C
 }
 
 fn prepare_expr(e: &mut Expr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx) -> Result<(), String> {
+    crate::core::stack_limit::check()?;
     match e {
         Expr::Subquery(q) => {
             prepare(q, ctes, planner, ctx)?;
@@ -996,5 +1013,5 @@ pub async fn matching_rows(
         })
     })
     .await;
-    joined.unwrap_or_else(|e| Err(format!("columnar engine: {e}")))
+    joined.unwrap_or_else(|e| Err(ended(e)))
 }

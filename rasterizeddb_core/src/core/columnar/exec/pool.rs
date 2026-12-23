@@ -56,12 +56,16 @@ pub fn quiet() {
     }
 }
 
+/// A worker's stack: an expression is computed as deep as it is nested, and
+/// one the statement's own thread has room for should not end on a helper's.
+const STACK: usize = 8 << 20;
+
 fn pool() -> &'static Pool {
     POOL.get_or_init(|| {
         let pool: &'static Pool = Box::leak(Box::new(Pool { offers: Mutex::default(), more: Condvar::new() }));
         for i in 1..super::run::threads() {
             // One that does not start is one worker fewer.
-            let _ = std::thread::Builder::new().name(format!("rdb-col-{i}")).spawn(move || worker(pool));
+            let _ = std::thread::Builder::new().name(format!("rdb-col-{i}")).stack_size(STACK).spawn(move || worker(pool));
         }
         pool
     })
