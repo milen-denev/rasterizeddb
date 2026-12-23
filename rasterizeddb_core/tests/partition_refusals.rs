@@ -11,6 +11,8 @@
 //! parser that rejects the text is no proof that nothing was registered.
 //! `partition_ddl.rs` covers the supported shape and the key rules.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

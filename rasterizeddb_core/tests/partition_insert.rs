@@ -8,6 +8,8 @@
 //! What the partitioned table stores is read through the engine's API
 //! (`stored_rows`), below SQL, so a read path cannot hide a wrong write.
 
+#![recursion_limit = "256"]
+
 mod partition_wire;
 
 use std::collections::{BTreeMap, BTreeSet};

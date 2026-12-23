@@ -8,6 +8,8 @@
 //! goes ahead, and the next statement reopens it with the block's outcome
 //! applied: a committed block's rows, a rolled-back block's none.
 
+#![recursion_limit = "256"]
+
 mod partition_wire;
 
 use partition_wire::*;

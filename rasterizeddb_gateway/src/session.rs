@@ -4031,5 +4031,7 @@ mod tests {
         let kept = s.kept_bytes();
         assert!(kept == 0 && s.count_kept(kept));
         assert_eq!(used(&s), 0, "all given back");
+        // Its drop would close this one on its shard, which takes a runtime.
+        s.vs.clear();
     }
 }
