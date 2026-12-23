@@ -344,8 +344,8 @@ cluster (sharding.md §12).
   `archived`), `restorable`, `shard`, `map_epoch`, `map_digest`, `prepared`,
   `points` and `map`.
 - Retention (`BACKUP PRUNE`, `--s3-retain-snapshots`, `--s3-rollover-hours`)
-  keeps the snapshot and the bundles a mark needs. A mark is kept until it is
-  dropped, and so is its storage.
+  does not keep a snapshot because of a mark. A mark goes with the last snapshot
+  it can be restored from, and until then the bundles it needs are kept.
 - A table moved to another location, a database restored, branched or taken into
   backups: each needs a snapshot at once, whose id ends in `-change`. They do
   not count in `--s3-retain-snapshots`. `--s3-retain-change-snapshots` of them
