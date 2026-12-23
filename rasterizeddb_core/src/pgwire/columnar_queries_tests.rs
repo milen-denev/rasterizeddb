@@ -951,3 +951,37 @@ async fn a_delete_by_a_subquery_of_no_row() {
         ok(&db, &mut s, "ROLLBACK").await;
     }
 }
+
+/// A text cast to a timestamp is a constant of the engine's in every
+/// session's zone: one cast to `timestamp` is that wall clock, its own zone
+/// dropped, and one cast to `timestamptz` the instant it names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_cast_to_a_timestamp_is_a_constant_in_every_zone() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE zt (id int, w timestamp, i timestamptz) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO zt VALUES (1, '2026-07-01 10:00', '2026-07-01 10:00+00'), (2, '2026-07-01 07:00', '2026-07-01 07:00+00')").await;
+    super::declared_partition_statements::analytics::move_waiting(&db, "zt").await.map_err(|e| e.1).unwrap();
+    let cases = [
+        ("w = '2026-07-01 10:00'::timestamp", 1, 1),
+        ("w = CAST('2026-07-01 10:00+05' AS timestamp)", 1, 1),
+        ("w IN ('2026-07-01 10:00'::timestamp, '2020-01-01'::timestamp)", 1, 1),
+        // Athens is three hours east in July.
+        ("i = '2026-07-01 10:00'::timestamptz", 1, 2),
+        ("i = '2026-07-01 10:00'::timestamp", 1, 2),
+        ("i = '2026-07-01 10:00+00'::timestamptz", 1, 1),
+    ];
+    crate::core::session_zone::connection(async {
+        for (zone, east) in [("UTC", false), ("Europe/Athens", true)] {
+            ok(&db, &mut s, &format!("SET TIME ZONE '{zone}'")).await;
+            assert_eq!(crate::core::session_zone::current().is_utc(), !east, "{zone}");
+            for (cond, utc, athens) in cases {
+                let sql = format!("SELECT id FROM zt WHERE {cond}");
+                assert!(engine_takes(&db, &sql).await, "{zone}: {cond}");
+                let want = if east { athens } else { utc };
+                assert_eq!(shown(&db, &mut s, &sql).await, want.to_string(), "{zone}: {cond}");
+            }
+        }
+    })
+    .await;
+}
