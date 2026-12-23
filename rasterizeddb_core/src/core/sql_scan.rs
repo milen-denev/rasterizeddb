@@ -3393,9 +3393,14 @@ fn date_add_once(sql: &str) -> Option<String> {
     None
 }
 
-/// Whether `before` ends with the words `AS OF` (any case, any spacing).
+/// Whether `before` ends with the words `AS OF`, or with `AT` (any case, any
+/// spacing): `RESTORE DATABASE … AT TIME '…'` names a point too, and no value
+/// follows an `AT` alone.
 fn after_as_of(before: &str) -> bool {
     let mut words = before.split_ascii_whitespace().rev();
+    if words.clone().next().is_some_and(|w| w.eq_ignore_ascii_case("AT")) {
+        return true;
+    }
     matches!((words.next(), words.next()), (Some(of), Some(r#as)) if of.eq_ignore_ascii_case("OF") && r#as.eq_ignore_ascii_case("AS"))
 }
 
@@ -7854,6 +7859,10 @@ mod tests {
         let s = "CREATE BRANCH \"b\" FROM \"a\" AS OF TIMESTAMP '2026-11-28T14:06:31Z' WITHOUT BASE";
         assert_eq!(typed_literals_as_casts(s), None, "a branch's point stays as written");
         assert_eq!(typed_literals_as_casts("create branch b as  of\ttimestamp '2026-11-28T14:06:31Z'"), None);
+        // So is the time a restore stops at.
+        for s in ["RESTORE DATABASE FROM S3 TO '/x' AT TIME '2026-08-20T10:00:00Z'", "VERIFY BACKUP at  time '2026-08-20 10:00:00'"] {
+            assert_eq!(typed_literals_as_casts(s), None, "{s}");
+        }
         // Elsewhere in the same statement a typed literal is still a cast.
         assert_eq!(
             typed_literals_as_casts("SELECT DATE '2024-01-02' AS of_day").as_deref(),
