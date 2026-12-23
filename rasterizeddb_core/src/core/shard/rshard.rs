@@ -1099,7 +1099,16 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         Ok(b) => b,
         Err(OpenRefused::NoDatabase) => return refuse(*b"3D000", true, format!("database \"{database}\" does not exist")),
         Err(OpenRefused::Loading) => return refuse(*b"57P03", true, format!("database \"{database}\" is being imported")),
-        Err(OpenRefused::Io(e)) => return refuse(*b"08006", true, e.to_string()),
+        Err(OpenRefused::Io(e)) => {
+            // The role's own limits (`auth::admit_role_login`): the login's
+            // refusal, and no shard that is away.
+            let code = match e.kind() {
+                std::io::ErrorKind::ResourceBusy => *b"53300",
+                std::io::ErrorKind::PermissionDenied => *b"28000",
+                _ => *b"08006",
+            };
+            return refuse(code, true, e.to_string());
+        }
         Err(OpenRefused::Denied(e)) => return refuse(*b"28000", true, e),
     };
     // The bridge found the database by its name again, and holds it open from

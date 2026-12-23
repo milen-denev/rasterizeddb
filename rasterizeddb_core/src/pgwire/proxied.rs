@@ -685,9 +685,14 @@ impl PgBridge {
                 b'E' => {
                     let notice = PgNotice::parse(frame.body);
                     // Its own kind, so a front end can answer it with its
-                    // protocol's "too many connections".
-                    let limited = notice.code == "53300" && crate::core::policy_hooks::installed();
-                    let kind = if limited { io::ErrorKind::ResourceBusy } else { io::ErrorKind::Other };
+                    // protocol's "too many connections", and a gateway's
+                    // shard with the code the client is to have.
+                    let gateways = port.is_none();
+                    let kind = match notice.code.as_str() {
+                        "53300" if gateways || crate::core::policy_hooks::installed() => io::ErrorKind::ResourceBusy,
+                        "28000" | "28P01" if gateways => io::ErrorKind::PermissionDenied,
+                        _ => io::ErrorKind::Other,
+                    };
                     return Err(OpenRefused::Io(io::Error::new(kind, notice.message)));
                 }
                 _ => {}
@@ -1356,6 +1361,49 @@ mod reading_tests {
         }
         assert_eq!(rows, 1);
         bridge.terminate().await;
+    }
+
+    /// Catches a role's own number of connections told to a gateway as a shard
+    /// that is away: it let the login go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_role_past_its_connections_is_refused_as_that() {
+        let catalog = DatabaseCatalog::open(None, "app").await.unwrap();
+        let options = |user: &str, superuser: bool| BridgeOptions {
+            login: ProxiedLogin {
+                user: user.into(),
+                superuser,
+                authenticated: true,
+                database: "app".into(),
+                verifier: None,
+                bootstrap_user: None,
+                upstream_password: None,
+            },
+            limits: ConnectionLimits::default(),
+            watch: None,
+            parameters: HashMap::new(),
+            lenient_booleans: false,
+            implicit_assignment: false,
+            room_given: true,
+            port: None,
+        };
+        let mut root = PgBridge::open(catalog.clone(), "app", options("root", true)).await.unwrap();
+        root.query("CREATE ROLE narrow_clerk LOGIN CONNECTION LIMIT 1");
+        loop {
+            let frame = root.next().await.unwrap();
+            match frame.tag {
+                b'E' => panic!("{}", PgNotice::parse(frame.body).message),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        let one = PgBridge::open(catalog.clone(), "app", options("narrow_clerk", false)).await.unwrap();
+        match PgBridge::open(catalog, "app", options("narrow_clerk", false)).await {
+            Err(OpenRefused::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::ResourceBusy, "{e}"),
+            Err(_) => panic!("refused for another reason"),
+            Ok(_) => panic!("it has one connection"),
+        }
+        one.terminate().await;
+        root.terminate().await;
     }
 
     /// What a front end runs as one ends between two of its statements, with
