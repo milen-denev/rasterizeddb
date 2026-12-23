@@ -39,6 +39,9 @@ const TEXT_OF: &str = "__pg_reg_text";
 /// `to_regclass`: NULL for a name nothing has.
 const OID_OR_NULL: &str = "__pg_reg_oid_or_null";
 const TEXT_OR_NULL: &str = "__pg_reg_text_or_null";
+/// `to_regtype` of an enum or a domain: NULL once it is dropped.
+const TYPE_OID_OR_NULL: &str = "__pg_reg_type_oid_or_null";
+const TYPE_TEXT_OR_NULL: &str = "__pg_reg_type_text_or_null";
 /// `'f'::regproc::oid`.
 const ROUTINE_OID: &str = "__pg_reg_routine_oid";
 
@@ -109,6 +112,14 @@ fn joined_literals(expr: &str) -> Option<String> {
         }
         rest = rest.strip_prefix("||")?.trim_start();
     }
+}
+
+/// [`joined_literals`], or the word `NULL`, which is `Some(None)`.
+fn nullable_literal(expr: &str) -> Option<Option<String>> {
+    if expr.trim().eq_ignore_ascii_case("NULL") {
+        return Some(None);
+    }
+    joined_literals(expr).map(Some)
 }
 
 /// `a.b` and `"A"."b"` into their parts, folded as PostgreSQL folds them.
@@ -189,6 +200,53 @@ fn pg_catalog_function(name: &str) -> bool {
         .get_or_init(|| include_str!("../../pgwire/pg17_function_names.txt").lines().collect())
         .binary_search(&name)
         .is_ok()
+}
+
+/// An enum's or a domain's name as `regtype` reads it, `mood`, `public.mood`
+/// or `mood[]`: the name, and whether an array of it is meant.
+fn user_type_name(text: &str) -> Option<(String, bool)> {
+    let text = text.trim();
+    match text.strip_suffix("[]") {
+        Some(element) => relation_name(element.trim_end()).map(|name| (name, true)),
+        None => relation_name(text).map(|name| (name, false)),
+    }
+}
+
+/// The oid of the built-in type `text` names (`int4`, `pg_catalog.int4[]`),
+/// or the number it is; 0 for none.
+fn type_oid(text: &str) -> i64 {
+    let text = text.trim();
+    let bare = match text.get(..11) {
+        Some(schema) if schema.eq_ignore_ascii_case("pg_catalog.") => &text[11..],
+        _ => text,
+    };
+    text.parse::<i64>().unwrap_or_else(|_| crate::core::rql::catalog_model::type_oid_by_name(bare))
+}
+
+/// The value of `to_regtype(text)`: the type's name, or its oid.
+fn to_regtype(text: &str, as_oid: bool, user_type: &dyn Fn(&str) -> bool, runs: bool) -> String {
+    use crate::core::rql::catalog_model;
+    let oid = type_oid(text);
+    if oid != 0 {
+        if as_oid {
+            return oid.to_string();
+        }
+        return sql_literal(&catalog_model::format_type(oid, None).unwrap_or_else(|| oid.to_string()));
+    }
+    match user_type_name(text) {
+        Some((name, array)) if user_type(&name) => match (runs, as_oid) {
+            (true, true) => format!("{TYPE_OID_OR_NULL}({})", sql_literal(text)),
+            (true, false) => format!("{TYPE_TEXT_OR_NULL}({})", sql_literal(text)),
+            (false, true) => (crate::core::rql::user_types::oid_of(&name) + i64::from(array)).to_string(),
+            (false, false) => sql_literal(&regtype_text(&name, array)),
+        },
+        _ => "NULL".to_string(),
+    }
+}
+
+/// An enum's or a domain's name as `regtype` prints it.
+fn regtype_text(name: &str, array: bool) -> String {
+    format!("{}{}", regclass_text(name), if array { "[]" } else { "" })
 }
 
 fn sql_literal(text: &str) -> String {
@@ -776,10 +834,44 @@ fn rewrite_literals(
                         Some(name) if pg_catalog_function(&name) || user_function(&name) => sql_literal(&name),
                         _ => "NULL".to_string(),
                     };
-                    edits.push((i, close + 1, value));
+                    let alias = match crate::core::sql_scan::whole_select_item(sql, i, close + 1) {
+                        true => format!(" AS {}", sql[i..i + word_len].to_ascii_lowercase()),
+                        false => String::new(),
+                    };
+                    edits.push((i, close + 1, value + &alias));
                     i = close + 1;
                     continue;
                 }
+            }
+        }
+        // `to_regtype('name')`, which asks whether there is such a type.
+        const TO_REGTYPE: &[u8] = b"to_regtype";
+        if (i == 0 || !is_identifier_byte(bytes[i - 1]))
+            && bytes.len() > i + TO_REGTYPE.len()
+            && bytes[i..i + TO_REGTYPE.len()].eq_ignore_ascii_case(TO_REGTYPE)
+        {
+            let name_end = i + TO_REGTYPE.len();
+            let open = name_end + (sql[name_end..].len() - sql[name_end..].trim_start().len());
+            if bytes.get(open) == Some(&b'(')
+                && let Some(close) = matching_close(sql, open)
+                && let Some(text) = nullable_literal(&sql[open + 1..close])
+            {
+                let after = sql[close + 1..].trim_start();
+                let cast = after.strip_prefix("::").map(str::trim_start).filter(|t| {
+                    ["oid", "int8", "bigint", "int4", "integer", "int"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(t, w))
+                });
+                let word = cast.map_or(0, |t| t.bytes().take_while(|b| is_identifier_byte(*b)).count());
+                let end = cast.map_or(close + 1, |t| sql.len() - t.len() + word);
+                let as_oid = cast.is_some() || compared_with_an_oid(sql, i, close + 1) || beside_a_regtype(sql, i, close + 1);
+                let value = text.map_or_else(|| "NULL".to_string(), |text| to_regtype(&text, as_oid, user_type, runs));
+                let alias = if crate::core::sql_scan::whole_select_item(sql, i, end) {
+                    format!(" AS {}", cast.map_or("to_regtype", |t| if t[..word].eq_ignore_ascii_case("oid") { "oid" } else { "to_regtype" }))
+                } else {
+                    String::new()
+                };
+                edits.push((i, end, format!("{value}{alias}")));
+                i = end;
+                continue;
             }
         }
         // `to_regclass('name')`.
@@ -811,7 +903,12 @@ fn rewrite_literals(
                         }
                         _ => "NULL".to_string(),
                     };
-                    edits.push((i, end, value));
+                    let alias = match crate::core::sql_scan::whole_select_item(sql, i, end) {
+                        true if cast.is_some() => " AS oid",
+                        true => " AS to_regclass",
+                        false => "",
+                    };
+                    edits.push((i, end, value + alias));
                     i = end;
                     continue;
                 }
@@ -917,21 +1014,22 @@ fn rewrite_literals(
                 sql_literal(&regclass_text(&name))
             }
         } else {
-            let oid = match text.trim().parse::<i64>() {
-                Ok(n) => n,
-                Err(_) => crate::core::rql::catalog_model::type_oid_by_name(&text),
-            };
+            let oid = type_oid(&text);
             // An enum or a domain: its own name, or the oid it is listed
             // under. `user_type` answers for every name the database has
             // had, so a dropped type still reads as one here.
-            let named = relation_name(&text).filter(|name| oid == 0 && user_type(name));
+            let named = user_type_name(&text).filter(|(name, _)| oid == 0 && user_type(name));
             // A name no type has: PostgreSQL's 42704. Left as written, it
             // was "cast to 'regtype' is not supported yet", naming the cast.
             if oid == 0 && named.is_none() {
                 return Err(("42704", format!("type \"{}\" does not exist", text.trim())));
             }
-            if let Some(name) = named {
-                if shown { sql_literal(&regclass_text(&name)) } else { crate::core::rql::user_types::oid_of(&name).to_string() }
+            if let Some((name, array)) = named {
+                if shown {
+                    sql_literal(&regtype_text(&name, array))
+                } else {
+                    (crate::core::rql::user_types::oid_of(&name) + i64::from(array)).to_string()
+                }
             } else if shown {
                 // An oid no type has is shown as the number, as PostgreSQL
                 // shows it.
@@ -1010,6 +1108,17 @@ pub(crate) async fn resolve(
                 }
                 None => return Err(("42883", format!("function \"{}\" does not exist", text.trim()))),
             }
+        } else if call == TYPE_OID_OR_NULL || call == TYPE_TEXT_OR_NULL {
+            match user_type_name(&text) {
+                Some((name, array)) if type_exists(database, &name, tx).await.map_err(|e| ("XX000", e))? => {
+                    if call == TYPE_OID_OR_NULL {
+                        (crate::core::rql::user_types::oid_of(&name) + i64::from(array)).to_string()
+                    } else {
+                        sql_literal(&regtype_text(&name, array))
+                    }
+                }
+                _ => "NULL".to_string(),
+            }
         } else {
             let found = match relation_name(&text) {
                 Some(name) => relation_oid(database, &name, tx, &mut indexes).await.map(|oid| (oid, name)),
@@ -1032,6 +1141,13 @@ pub(crate) async fn resolve(
     }
     out.push_str(&sql[copied..]);
     Ok(Some(out))
+}
+
+/// Whether `tx` sees an enum or a domain called `name`.
+async fn type_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<bool, String> {
+    let names = [name.to_string()];
+    Ok(!Box::pin(crate::core::rql::user_types::load(database, Some(&names), tx)).await?.is_empty()
+        || !Box::pin(crate::core::rql::domains::load(database, Some(&names), tx)).await?.is_empty())
 }
 
 /// The oid `pg_class` lists `name` under; `None` for a name no relation has.
@@ -1151,6 +1267,24 @@ pub(crate) fn partition_tree(
     }
     out.push_str(&sql[copied..]);
     Ok(Some(out))
+}
+
+/// Whether the value at `start..end` is compared with a number or with a
+/// value cast to `regtype`, which is an oid there.
+fn beside_a_regtype(sql: &str, start: usize, end: usize) -> bool {
+    let operator = |text: &str| ["=", "<>", "!="].into_iter().find(|op| text.starts_with(*op)).map(str::len);
+    if let Some(at) = operator(sql[end..].trim_start()) {
+        let right = sql[end..].trim_start()[at..].trim_start();
+        let literal = right.bytes().next().filter(|b| *b == b'\'').map(|_| quoted_end(right.as_bytes(), 0, b'\''));
+        let cast = literal.and_then(|to| right.get(to..)).and_then(|rest| rest.trim_start().strip_prefix("::"));
+        return right.starts_with(|c: char| c.is_ascii_digit())
+            || cast.is_some_and(|rest| crate::core::sql_scan::starts_with_keyword(rest.trim_start(), "regtype"));
+    }
+    let before = sql[..start].trim_end();
+    let Some(left) = before.strip_suffix('=').or_else(|| before.strip_suffix("<>")) else { return false };
+    let left = left.trim_end().trim_end_matches('!').trim_end().to_ascii_lowercase();
+    let word = left.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+    left[word..].bytes().next().is_some_and(|b| b.is_ascii_digit()) || (&left[word..] == "regtype" && left[..word].ends_with("::"))
 }
 
 /// Whether the value at `start..end` is compared with a `pg_typeof(…)`
@@ -1372,9 +1506,9 @@ mod tests {
             f("SELECT to_regproc('pg_catalog.aurora_version') IS NOT NULL").as_deref(),
             Some("SELECT NULL IS NOT NULL")
         );
-        assert_eq!(f("SELECT to_regproc('pg_catalog.now')").as_deref(), Some("SELECT 'now'"));
-        assert_eq!(f("SELECT to_regprocedure('now()'), TO_REGPROC('my_fn')").as_deref(), Some("SELECT 'now', 'my_fn'"));
-        assert_eq!(f("SELECT to_regproc('other.now')").as_deref(), Some("SELECT NULL"));
+        assert_eq!(f("SELECT to_regproc('pg_catalog.now')").as_deref(), Some("SELECT 'now' AS to_regproc"));
+        assert_eq!(f("SELECT to_regprocedure('now()'), TO_REGPROC('my_fn')").as_deref(), Some("SELECT 'now' AS to_regprocedure, 'my_fn' AS to_regproc"));
+        assert_eq!(f("SELECT to_regproc('other.now')").as_deref(), Some("SELECT NULL AS to_regproc"));
     }
 
     #[test]
@@ -1419,13 +1553,35 @@ mod tests {
 
     #[test]
     fn to_regclass_is_the_name_or_null() {
-        assert_eq!(r("SELECT to_regclass('items'), to_regclass('nosuch')").as_deref(), Some("SELECT 'items', NULL"));
+        assert_eq!(r("SELECT to_regclass('items'), to_regclass('nosuch')").as_deref(), Some("SELECT 'items' AS to_regclass, NULL AS to_regclass"));
         // A name put together from literals, as a PL/pgSQL block sends it.
         assert_eq!(r("SELECT to_regclass('public.' || 'items') IS NOT NULL").as_deref(), Some("SELECT 'items' IS NOT NULL"));
-        assert_eq!(r("SELECT to_regclass(('public.' || 'no' || 'such')::text)").as_deref(), Some("SELECT NULL"));
-        assert_eq!(r("SELECT to_regclass('pub' || 'lic.it''ems')").as_deref(), Some("SELECT NULL"));
+        assert_eq!(r("SELECT to_regclass(('public.' || 'no' || 'such')::text)").as_deref(), Some("SELECT NULL AS to_regclass"));
+        assert_eq!(r("SELECT to_regclass('pub' || 'lic.it''ems')").as_deref(), Some("SELECT NULL AS to_regclass"));
         // Computed from a column: left for the executor.
         assert_eq!(r("SELECT to_regclass('public.' || n) FROM t"), None);
+    }
+
+    #[test]
+    fn to_regtype_is_the_type_or_null() {
+        let run = |sql: &str| {
+            super::rewrite_with_functions(sql, &|_| false, &|n| n == "mood", &|_| false).unwrap().unwrap_or_else(|| sql.to_string())
+        };
+        assert_eq!(
+            run("SELECT to_regtype('int4'), to_regtype('pg_catalog.int4[]')::text, to_regtype('hstore'), to_regtype(NULL)"),
+            "SELECT 'integer' AS to_regtype, 'integer[]'::text, NULL AS to_regtype, NULL AS to_regtype"
+        );
+        assert_eq!(run("SELECT to_regtype('int4')::oid"), "SELECT 23 AS oid");
+        assert_eq!(run("SELECT 1 FROM pg_type t WHERE t.oid = to_regtype('jsonb') ORDER BY t.oid"), "SELECT 1 FROM pg_type t WHERE t.oid = 3802 ORDER BY t.oid");
+        assert_eq!(run("SELECT to_regtype('int4') = 23, 23 = to_regtype('int4')"), "SELECT 23 = 23, 23 = 23");
+        assert_eq!(run("SELECT to_regtype('int4') = 'int8'::regtype"), "SELECT 23 = 20");
+        assert_eq!(run("SELECT to_regtype('hstore') IS NULL"), "SELECT NULL IS NULL");
+        // The database's own: looked up as the statement runs.
+        assert_eq!(run("SELECT to_regtype('public.mood[]')"), "SELECT __pg_reg_type_text_or_null('public.mood[]') AS to_regtype");
+        assert_eq!(run("SELECT 1 WHERE oid = to_regtype('mood')"), "SELECT 1 WHERE oid = __pg_reg_type_oid_or_null('mood')");
+        assert_eq!(run("SELECT 'mood[]'::regtype"), "SELECT 'mood[]' AS regtype");
+        // Computed from a column: left as written.
+        assert_eq!(run("SELECT to_regtype(typname) FROM pg_type"), "SELECT to_regtype(typname) FROM pg_type");
     }
 
     /// What runs, not what is described: a name no table or view has is left
@@ -1437,8 +1593,8 @@ mod tests {
         assert_eq!(ok("SELECT 'items_i'::regclass::oid"), "SELECT __pg_reg_oid('items_i') AS oid");
         assert_eq!(ok("SELECT 'nosuch'::regclass::text"), "SELECT __pg_reg_text('nosuch') AS text");
         assert_eq!(ok("SELECT 1 WHERE x = 'other.items'::regclass"), "SELECT 1 WHERE x = __pg_reg_oid('other.items')");
-        assert_eq!(ok("SELECT to_regclass('items_i')"), "SELECT __pg_reg_text_or_null('items_i')");
-        assert_eq!(ok("SELECT to_regclass('items_i')::oid"), "SELECT __pg_reg_oid_or_null('items_i')");
+        assert_eq!(ok("SELECT to_regclass('items_i')"), "SELECT __pg_reg_text_or_null('items_i') AS to_regclass");
+        assert_eq!(ok("SELECT to_regclass('items_i')::oid"), "SELECT __pg_reg_oid_or_null('items_i') AS oid");
         // A table's and a system catalogue's stay numbers, at no cost.
         assert_eq!(ok("SELECT 1 WHERE classid = 'pg_class'::regclass"), "SELECT 1 WHERE classid = 1259");
         assert!(!ok("SELECT 1 WHERE c.oid = 'items'::regclass").contains("__pg_reg"));
