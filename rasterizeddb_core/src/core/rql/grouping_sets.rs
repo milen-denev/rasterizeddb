@@ -27,13 +27,6 @@ pub(crate) type Refusal = (&'static str, String);
 /// At most this many sets: `CUBE` over ten keys is 1,024 branches.
 const MAX_SETS: usize = 256;
 
-fn normalize(expr: &str) -> String {
-    expr.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
 /// The text inside the parentheses opening at `open`, and the index past
 /// the closing one.
 fn parenthesised(text: &str, open: usize) -> Option<(&str, usize)> {
@@ -145,10 +138,16 @@ fn element_sets(element: &str) -> Result<Vec<Vec<String>>, Refusal> {
     Ok(vec![vec![e.to_string()]])
 }
 
-/// Whether two grouping expressions are the same key: the same text, or one
-/// column written with its relation and without it.
+/// Whether two grouping expressions are the same key: the same text, however
+/// it is spaced and bracketed, or one column written with its relation and
+/// without it.
 fn same_key(a: &str, b: &str) -> bool {
-    let (a, b) = (normalize(a), normalize(b));
+    let clean = |t: &str| {
+        let t = super::distinct_on::norm(t);
+        // `"k"` is `k`; a name that needs its quotes for its case is not.
+        if t.contains('"') && crate::core::rql::window_join::is_bare_reference(&t) { t.replace('"', "") } else { t }
+    };
+    let (a, b) = (clean(a), clean(b));
     if a == b {
         return true;
     }
@@ -248,12 +247,141 @@ fn without_constants(having: &str) -> Option<String> {
     Some(if kept.is_empty() { String::new() } else { format!("HAVING {}", crate::core::rql::join::all_of(&kept)) })
 }
 
+/// `expr` without the parentheses around it.
+fn unwrapped(expr: &str) -> &str {
+    let mut t = expr.trim();
+    while t.starts_with('(') && crate::core::rql::expr::matching_paren(t, 0) == Some(t.len() - 1) {
+        t = t[1..t.len() - 1].trim();
+    }
+    t
+}
+
+/// Where `key` ends in `text` when it is written at `at`, however the two
+/// are spaced: `k+1` is the key `k + 1`.
+fn written_at(text: &str, at: usize, key: &str) -> Option<usize> {
+    let (t, k) = (text.as_bytes(), key.as_bytes());
+    let word = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || *b >= 0x80;
+    if t.get(at)?.is_ascii_whitespace() {
+        return None;
+    }
+    let (mut i, mut j) = (at, 0usize);
+    let mut quote: Option<u8> = None;
+    while j < k.len() {
+        if quote.is_none() {
+            let (a, b) = (i, j);
+            while t.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            while k.get(j).is_some_and(u8::is_ascii_whitespace) {
+                j += 1;
+            }
+            // `a b` is not `ab`.
+            if (i > a) != (j > b) && a > at && word(&t[a - 1]) && t.get(i).is_some_and(word) {
+                return None;
+            }
+        }
+        let (c, d) = (*t.get(i)?, *k.get(j)?);
+        if c != d && (quote.is_some() || !c.eq_ignore_ascii_case(&d)) {
+            return None;
+        }
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if c == b'\'' || c == b'"' => quote = Some(c),
+            _ => {}
+        }
+        i += 1;
+        j += 1;
+    }
+    // Nor is `k + 1` in `k + 1.5`.
+    (!t.get(i).is_some_and(|b| word(b) || *b == b'.')).then_some(i)
+}
+
+/// How tightly the operator `run` binds: a cast, a power, `*`, `+`, any
+/// other, a comparison. A sign is 8, a call or a name 10 (`loosest`).
+fn binding(run: &str) -> u8 {
+    // `= -1`, `*-1`: the sign is the operand's.
+    let run = if run.contains(['~', '!', '@', '#', '%', '^', '&', '|', '?']) { run } else { run.trim_end_matches(['-', '+']) };
+    match run {
+        ":" | "::" | "[" => 9,
+        "^" => 7,
+        "*" | "/" | "%" => 6,
+        // Nothing but signs.
+        "" => 5,
+        "<" | ">" | "=" | "<=" | ">=" | "<>" | "!=" => 2,
+        _ => 4,
+    }
+}
+
+/// The loosest operator of `key` outside parentheses; 10 when it has none.
+fn loosest(key: &str) -> u8 {
+    const WORDS: &[&str] = &["AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "SIMILAR"];
+    let bytes = key.as_bytes();
+    let operator = |b: &u8| b"+-*/<>=~!@#%^&|?".contains(b);
+    let (mut least, mut i, mut cases, mut operand) = (10u8, 0usize, 0usize, false);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            (i, operand) = (end.max(i + 1), true);
+        } else if bytes[i] == b'(' {
+            (i, operand) = (crate::core::rql::expr::matching_paren(key, i).map_or(bytes.len(), |c| c + 1), true);
+        } else if operator(&bytes[i]) {
+            let end = i + bytes[i..].iter().take_while(|b| operator(*b)).count();
+            // One before any operand is a sign.
+            if cases == 0 {
+                least = least.min(if operand { binding(&key[i..end]) } else { 8 });
+            }
+            (i, operand) = (end, false);
+        } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let end = i + bytes[i..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+            let word = &key[i..end];
+            if word.eq_ignore_ascii_case("CASE") {
+                cases += 1;
+            } else if word.eq_ignore_ascii_case("END") {
+                cases = cases.saturating_sub(1);
+            } else if cases == 0 && WORDS.iter().any(|w| word.eq_ignore_ascii_case(w)) {
+                least = 1;
+            }
+            (i, operand) = (end, true);
+        } else {
+            operand |= !bytes[i].is_ascii_whitespace();
+            i += 1;
+        }
+    }
+    least
+}
+
+/// Whether what stands at `from..to` of `text`, a key whose loosest operator
+/// binds as `least`, is an operand by itself: `k + 1` is none of `2 * k + 1`.
+fn stands_alone(text: &str, from: usize, to: usize, least: u8) -> bool {
+    let operator = |c: char| "+-*/<>=~!@#%^&|?".contains(c);
+    let before = text[..from].trim_end();
+    let run = &before[before.trim_end_matches(operator).len()..];
+    if !run.is_empty() && binding(run) >= least {
+        return false;
+    }
+    let after = text[to..].trim_start();
+    let run = match after.as_bytes().first() {
+        Some(b':' | b'[') => &after[..1],
+        _ => &after[..after.len() - after.trim_start_matches(operator).len()],
+    };
+    run.is_empty() || binding(run) <= least
+}
+
 /// `text` with every key of `absent` read outside an aggregate's arguments
 /// as a NULL of the key's type. A key of `grouped` that is an expression is
 /// the set's own, whatever it reads: of `CUBE (k, k + 1)`, `k + 1` is no NULL
-/// in the rows of the set `(k + 1)`.
+/// in the rows of the set `(k + 1)`. It is written as the key is, which is
+/// how the engine knows it.
 fn nulls_for(text: &str, absent: &[&str], grouped: &[String]) -> String {
-    if absent.is_empty() {
+    // The keys that are expressions, each with its loosest operator.
+    fn expressions<'k>(keys: impl Iterator<Item = &'k str>) -> Vec<(&'k str, u8)> {
+        keys.map(unwrapped)
+            .filter(|k| !k.is_empty() && !crate::core::rql::window_join::is_bare_reference(k))
+            .map(|k| (k, loosest(k)))
+            .collect()
+    }
+    let absent_expressions = expressions(absent.iter().copied());
+    let own_expressions = expressions(grouped.iter().map(String::as_str));
+    if absent.is_empty() && own_expressions.is_empty() {
         return text.to_string();
     }
     let bytes = text.as_bytes();
@@ -282,22 +410,23 @@ fn nulls_for(text: &str, absent: &[&str], grouped: &[String]) -> String {
         }
         // A key that is an expression, as written; the longest that stands
         // here.
-        let stands = |k: &str| {
-            !crate::core::rql::window_join::is_bare_reference(k)
-                && text.get(i..i + k.len()).is_some_and(|t| t.eq_ignore_ascii_case(k))
-                && !bytes.get(i + k.len()).is_some_and(|b| word(*b))
+        let longest = |keys: &[(&str, u8)]| {
+            keys.iter()
+                .enumerate()
+                .filter_map(|(n, (k, least))| written_at(text, i, k).filter(|end| stands_alone(text, i, *end, *least)).map(|end| (end, n)))
+                .max_by_key(|(end, _)| *end)
         };
-        let whole = absent.iter().copied().filter(|k| stands(*k)).max_by_key(|k| k.len());
-        let own = grouped.iter().filter(|k| stands(k.as_str())).map(|k| k.len()).max();
-        if let Some(len) = own.filter(|len| whole.is_none_or(|k| k.len() < *len)) {
-            i += len;
+        let (whole, own) = (longest(&absent_expressions[..]), longest(&own_expressions[..]));
+        if let Some((end, n)) = own.filter(|(end, _)| whole.is_none_or(|(other, _)| other < *end)) {
+            out.push_str(&text[copied..i]);
+            out.push_str(own_expressions[n].0);
+            (i, copied) = (end, end);
             continue;
         }
-        if let Some(key) = whole {
+        if let Some((end, n)) = whole {
             out.push_str(&text[copied..i]);
-            out.push_str(&format!("max({}{key}{})", NO_KEY.0, NO_KEY.1));
-            i += key.len();
-            copied = i;
+            out.push_str(&format!("max({}{}{})", NO_KEY.0, absent_expressions[n].0, NO_KEY.1));
+            (i, copied) = (end, end);
             continue;
         }
         let quoted = bytes[i] == b'"';
@@ -723,6 +852,20 @@ mod tests {
         // The longer key wins, whichever of them the set has.
         assert_eq!(nulls_for("k + 1", &["k + 1"], &["k".to_string()]), "max(CASE WHEN FALSE THEN k + 1 END)");
         assert_eq!(nulls_for("(k + 1) * 2", &["k + 1"], &["(k + 1) * 2".to_string()]), "(k + 1) * 2");
+        // However it is spaced and bracketed.
+        assert_eq!(nulls_for("k+1", &["k"], &["(k + 1)".to_string()]), "k + 1");
+        assert_eq!(nulls_for("abs( K ) + 1", &["k"], &["abs(k)".to_string()]), "abs(k) + 1");
+        assert_eq!(nulls_for("t || 'A'", &["t"], &["t||'a'".to_string()]), "max(CASE WHEN FALSE THEN t END) || 'A'");
+        assert_eq!(nulls_for("k + 1.5", &["k + 1"], &["k".to_string()]), "k + 1.5");
+        // Only where it is an operand by itself.
+        let null = "max(CASE WHEN FALSE THEN k END)";
+        assert_eq!(nulls_for("2 * k + 1", &["k"], &["k + 1".to_string()]), format!("2 * {null} + 1"));
+        assert_eq!(nulls_for("k + 1 * 2", &["k"], &["k + 1".to_string()]), format!("{null} + 1 * 2"));
+        assert_eq!(nulls_for("k + 1::text", &["k"], &["k + 1".to_string()]), format!("{null} + 1::text"));
+        assert_eq!(nulls_for("2 * k + 1", &["k + 1"], &["k".to_string()]), "2 * k + 1");
+        assert_eq!(nulls_for("k + 1 + 2 > 0", &["k"], &["k + 1".to_string()]), "k + 1 + 2 > 0");
+        assert_eq!(nulls_for("1 + k * -2", &["k"], &["k * -2".to_string()]), "1 + k * -2");
+        assert_eq!(nulls_for("abs(k)::text", &["k"], &["abs(k)".to_string()]), "abs(k)::text");
     }
 
     #[test]
