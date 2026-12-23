@@ -1270,7 +1270,7 @@ async fn run_subquery_scaled_body(
     // typed column.
     let response = match answered {
         Some(response) => response,
-        None => Box::pin(execute_with_need(purpose, database.clone(), 0, tx, need)).await,
+        None => execute_with_need_boxed(purpose, database.clone(), 0, tx, need).await,
     };
     match response.first() {
         Some(2) => {}
@@ -1603,7 +1603,7 @@ async fn run_subquery_serialized(
     }
     let mut response = match answered {
         Some(response) => response,
-        None => Box::pin(execute_with_need(purpose, database.clone(), 0, tx, SubqueryNeed::All)).await,
+        None => execute_with_need_boxed(purpose, database.clone(), 0, tx, SubqueryNeed::All).await,
     };
     match response.first() {
         Some(2) => {
@@ -30449,7 +30449,18 @@ pub(crate) fn execute_with_context_boxed(
     depth: usize,
     tx: TxId,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> {
-    Box::pin(execute_with_context(query, database, depth, tx))
+    execute_with_need_boxed(query, database, depth, tx, SubqueryNeed::All)
+}
+
+/// [`execute_with_need`], boxed and erased as [`execute_with_context_boxed`] is.
+fn execute_with_need_boxed(
+    query: QueryPurpose,
+    database: Arc<Database>,
+    depth: usize,
+    tx: TxId,
+    need: SubqueryNeed,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> {
+    Box::pin(execute_with_need(query, database, depth, tx, need))
 }
 
 /// How much of a `SELECT`'s result its caller will look at.

@@ -17843,7 +17843,7 @@ async fn commit_block(
     let must_sync = false;
     let settings = t.settings.take();
     let block = t.id;
-    let committed = Box::pin(commit_block_inner(database, state, t, must_sync)).await;
+    let committed = commit_block_boxed(database, state, t, must_sync).await;
     state.advisory.end_block();
     // A block that did not commit takes its settings back (08007 did).
     if let (Err((code, _)), Some(undo)) = (&committed, settings)
@@ -17873,6 +17873,17 @@ async fn commit_block(
         broker_outbox::sent_after_commit(database, outbox).await;
     }
     committed
+}
+
+/// [`commit_block_inner`], boxed and of an erased type: the proof that a
+/// session's future is `Send` ends here, not at the compiler's recursion limit.
+fn commit_block_boxed<'a>(
+    database: &'a Arc<Database>,
+    state: &'a SessionState,
+    t: SessionTransaction,
+    must_sync: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), (&'static str, String)>> + Send + 'a>> {
+    Box::pin(commit_block_inner(database, state, t, must_sync))
 }
 
 async fn commit_block_inner(
