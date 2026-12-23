@@ -279,3 +279,32 @@ async fn a_char_keeps_its_blanks_beside_another_length() {
     ])
     .await;
 }
+
+const DOCUMENTS: &[&str] = &[
+    "CREATE TABLE ja (id int, o text[], b jsonb[]){u}",
+    "INSERT INTO ja VALUES (1, ARRAY['{\"a\":1}'], ARRAY['{\"a\":1}']::jsonb[]), (2, ARRAY['{\"a\": 1.0}'], ARRAY['{\"a\":1.0}']::jsonb[]), \
+     (3, ARRAY['[2]'], ARRAY['[2]']::jsonb[])",
+    "CREATE TABLE jt (id int, o text[]){u}",
+    "INSERT INTO jt VALUES (1, ARRAY['{\"a\":1}']), (2, ARRAY['{\"a\": 1.0}']), (3, ARRAY['[2]'])",
+    "ALTER TABLE jt ALTER COLUMN o TYPE jsonb[] USING o::jsonb[]",
+];
+
+/// A `jsonb[]` goes by its documents' values, and a `text[]` column, as one
+/// declared `jsonb[]` before 1.2.10 is, is made one by `ALTER COLUMN … TYPE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_array_of_documents_goes_by_their_values() {
+    // (A table of the columnar store alone takes no such change.)
+    answers_in(kinds(), DOCUMENTS, &[
+        ("SELECT count(DISTINCT o), count(DISTINCT b) FROM ja", "3|2"),
+        ("SELECT id FROM ja WHERE b = ARRAY['{\"a\":1.00}']::jsonb[] ORDER BY id", "1 / 2"),
+        ("SELECT id FROM ja WHERE '{\"a\":1.00}' = ANY (b) ORDER BY id", "1 / 2"),
+        ("SELECT x.id, y.id FROM ja x JOIN ja y ON x.b = y.b ORDER BY 1, 2", "1|1 / 1|2 / 2|1 / 2|2 / 3|3"),
+        ("SELECT id FROM ja ORDER BY b DESC, id", "1 / 2 / 3"),
+        ("SELECT count(*) FROM (SELECT b FROM ja UNION SELECT b FROM ja) q", "2"),
+        ("SELECT pg_typeof(o) FROM jt WHERE id = 1", "jsonb[]"),
+        ("SELECT count(DISTINCT o) FROM jt", "2"),
+        ("SELECT id, o FROM jt ORDER BY id", "1|{\"{\\\"a\\\": 1}\"} / 2|{\"{\\\"a\\\": 1.0}\"} / 3|{[2]}"),
+        ("SELECT id FROM jt WHERE o = '{\"{\\\"a\\\":1}\"}' ORDER BY id", "1 / 2"),
+    ])
+    .await;
+}

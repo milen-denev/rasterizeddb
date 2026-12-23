@@ -178,7 +178,8 @@ would store values no query could match.
 JSON is refused (22P02), and `to_json` of the array nests them. A `jsonb[]` is
 compared by its documents' values, as in PostgreSQL: `{"a": 1}` and
 `{"a": 1.0}` are one. A column declared before 1.2.10 holds `text[]`, compares
-as that and still reads as that; declare the column again to have documents.
+as that and still reads as that; `ALTER TABLE t ALTER COLUMN c TYPE jsonb[] USING
+c::jsonb[]` makes it one of documents.
 
 ### `character(n)`, `character varying(n)` and cast modifiers
 
