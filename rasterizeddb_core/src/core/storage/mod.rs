@@ -1947,6 +1947,9 @@ fn parse_into(text: &str, root: &str, state: &mut PoolState) -> Result<(), Strin
 /// disk. What the server writes tells them apart: every location comes before
 /// the first table, and every table is on one of the locations. A location
 /// that is some other database's directory is not followed wherever it stands.
+/// An `alias` is followed after the tables too: a restore and a branch write
+/// theirs last ([`repoint_restored_pool`]), and one leads nowhere but to a
+/// location followed here ([`StorageManager::partition_dir_now`]).
 fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> Result<bool, String> {
     let mut left_out = false;
     let mut tables_began = false;
@@ -1968,7 +1971,7 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
         let keyword = fields.next().unwrap_or("");
         let at = |what: &str| format!("line {}: {} is malformed", number + 1, what);
 
-        if guarded && tables_began && !matches!(keyword, "table") {
+        if guarded && tables_began && !matches!(keyword, "table" | "alias") {
             error!(
                 "{POOL_FILE} in {root}, line {}: {keyword:?} after the first table is not something this server \
                  writes, so the line is not followed; put it before the tables if it is an operator's",

@@ -1458,8 +1458,7 @@ impl SessionCancel {
             return outer.statement_started(text);
         }
         let now = std::time::SystemTime::now();
-        // Its own database's encrypted columns alone decide what is cut: cut
-        // by every database's, the text told one customer of another's.
+        // Its own database's encrypted columns alone decide what is cut.
         // Outside the lock, since that looks the database up.
         let query = if crate::core::column_crypto::any() {
             let database = self.activity.lock().unwrap_or_else(|e| e.into_inner()).database.clone();
