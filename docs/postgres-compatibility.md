@@ -1574,10 +1574,23 @@ the native protocol, and the MySQL and SQL Server front ends.
   - `CREATE/ALTER/DROP ROLE|USER` with `LOGIN`, `SUPERUSER`, `CREATEDB`,
     `CREATEROLE`, `BYPASSRLS`, `CONNECTION LIMIT` and `VALID UNTIL`;
     `ALTER ROLE … RENAME TO`.
-  - `ALTER ROLE … SET|RESET` for `statement_timeout`, `lock_timeout`,
-    `statement_memory` and `rdb.shape_change`, the settings a session reads
-    at its start. Other
-    parameters are refused.
+  - `ALTER ROLE … SET|RESET` and `ALTER DATABASE … SET|RESET` for the
+    settings a session applies at its start: `timezone` (`SET TIME ZONE`
+    too), `application_name`, `statement_timeout`, `lock_timeout`,
+    `idle_in_transaction_session_timeout`, `idle_session_timeout`,
+    `default_transaction_isolation`, `default_transaction_read_only`,
+    `synchronous_commit`, `statement_memory` and `rdb.shape_change`. What the
+    client sends wins over the role's value, and the role's over the
+    database's. `RESET` in a session returns to them, and the zone and the
+    application name are reported to the client at login. Other parameters
+    are refused.
+  - `ALTER DATABASE … SET` works in the database it names, for a superuser or
+    a `CREATEROLE` role. A role belongs to one database, so `ALTER ROLE ALL
+    SET` says the same, and `ALTER ROLE … IN DATABASE` is refused.
+    `pg_db_role_setting` lists both. `pg_dump` leaves the database's settings
+    out of a dump.
+  - A client of the native protocol names itself; `application_name` of a
+    role is for the other protocols.
   - A role may change its own password. A `CREATEROLE` role manages roles that
     are not superusers. Only a superuser gives `SUPERUSER` or `BYPASSRLS`.
   - A password given in verifier form (`SCRAM-SHA-256$…`, `md5…`) is stored
