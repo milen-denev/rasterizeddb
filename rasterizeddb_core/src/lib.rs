@@ -742,6 +742,7 @@ pub mod ops_http;
 /// Named start-up profiles (`--profile`), and their descriptions.
 pub mod profiles;
 pub mod handover;
+pub mod update_running;
 pub mod shutdown;
 pub mod simds;
 

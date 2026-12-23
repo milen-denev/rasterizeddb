@@ -13,36 +13,71 @@
 //!    (*new*) reads its configuration, then stops just before it touches the
 //!    data directory and says so ([`take_data`]). Until then nothing has
 //!    changed: any failure is reported and the old one serves on.
-//! 2. The old one stops as it does on `SIGTERM`: it accepts nothing more,
+//! 2. The old one serves on, new connections and new transactions included,
+//!    until the transactions open at that moment have ended
+//!    ([`transactions_end`], `--handover-wait-secs`). One that does not end
+//!    calls the update off, or is cut (`--handover-overrun`).
+//! 3. The old one stops as it does on `SIGTERM`: it accepts nothing more,
 //!    idle sessions end, one in a transaction ends with it, and at the
 //!    deadline (`--handover-drain-secs`) the rest are closed. It seals and
 //!    checkpoints its databases.
-//! 3. It then becomes a *watcher* ([`finish`]): it executes its own binary
+//! 4. It then becomes a *watcher* ([`finish`]): it executes its own binary
 //!    in place, which ends every thread of the engine and closes every file
 //!    it had, the lock with them, but keeps its process id, the sockets and
 //!    the new process as its child. Only now, with no engine left in it, does
 //!    it let the new one go on ([`watch_if_asked`]).
-//! 4. The new one executes itself once more, so that all it read before (the
+//! 5. The new one executes itself once more, so that all it read before (the
 //!    saved settings, a tenants file, a cluster map) is read again as the old
 //!    server left it. Then it opens the data directory, serves, and says so
 //!    ([`listener_ready`]). The watcher tells the service manager which
 //!    process is the service now (`MAINPID=`) and ends.
 //!
 //! When the new one ends, or is not serving within `--handover-open-secs`,
-//! after step 3, the watcher kills it, waits until it is gone, and executes
+//! after step 4, the watcher kills it, waits until it is gone, and executes
 //! the old binary (which it still has open, whatever is at the path by now)
 //! as the server again, with the same sockets: the connections waiting in
 //! them are served by it. When the old process dies at any point after step
 //! 1, the new one sees its end of the link close and goes on alone, held
-//! back by the directory's lock like any other start.
+//! back by the directory's lock like any other start. A process told to stop
+//! ends the new one first ([`cancel`], [`finish`]).
+//!
+//! What happens is written to standard error, and on Linux also sent to a
+//! `rasterizeddb --update-running` that waits for it ([`report_name`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// How a server hands over (`--handover-drain-secs`, `--handover-open-secs`).
+/// What an update does about a transaction that outlasts its wait
+/// (`--handover-overrun`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overrun {
+    /// Goes on: it has the drain left, then it is cut.
+    End,
+    /// Calls the update off: the old server serves on.
+    GiveUp,
+}
+
+impl std::str::FromStr for Overrun {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "end" => Ok(Overrun::End),
+            "give-up" => Ok(Overrun::GiveUp),
+            other => Err(format!("{other:?}: write end or give-up")),
+        }
+    }
+}
+
+/// How a server hands over (`--handover-*`).
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// How long open transactions and running statements have to end.
+    /// How long the transactions open when the new process is ready have to
+    /// end, while this server serves on; 0: it closes at once.
+    pub wait: Duration,
+    /// What is done about one that has not ended by then.
+    pub overrun: Overrun,
+    /// Once it closes: how long open transactions and running statements have to end.
     pub drain: Duration,
     /// How long the new process has to open the data directory and serve.
     pub open: Duration,
@@ -57,6 +92,30 @@ pub fn handing_over() -> bool {
     HANDING_OVER.load(Ordering::Acquire)
 }
 
+/// What the server with process id `pid` (as it sees itself) reports a
+/// handover to: an abstract unix datagram address, held by
+/// `--update-running` while it waits. A report is one character for what
+/// became of the update ([`report`]) and a line of text.
+#[cfg(target_os = "linux")]
+pub fn report_name(pid: u32) -> String {
+    format!("rdb-handover-{pid}")
+}
+
+/// The first character of a report.
+pub mod report {
+    /// It goes on.
+    pub const PROGRESS: char = '-';
+    /// The new process serves; the text is its process id.
+    pub const REPLACED: char = '0';
+    /// Not replaced: the old server serves.
+    pub const KEPT: char = '1';
+    /// Failed, or stopped, and it may be that nothing serves.
+    pub const UNKNOWN: char = '2';
+    /// Not replaced, the old server serves, and this version or this setup
+    /// can only be updated by a restart.
+    pub const RESTART: char = '3';
+}
+
 #[cfg(unix)]
 pub use unix::*;
 
@@ -68,10 +127,11 @@ mod unix {
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
+    use std::collections::HashSet;
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicI32, AtomicUsize};
+    use std::time::{Instant, SystemTime};
 
     use rastcp::handover::{self as sockets, Inheritable, read_line, send_line};
 
@@ -93,6 +153,32 @@ mod unix {
     macro_rules! say {
         ($($t:tt)*) => { eprintln!("handover: {}", format_args!($($t)*)) };
     }
+
+    /// Said, and reported to an `--update-running` that waits for it.
+    macro_rules! tell {
+        ($kind:ident, $($t:tt)*) => {{
+            let text = format!($($t)*);
+            say!("{text}");
+            send_report(report::$kind, &text);
+        }};
+    }
+
+    /// Never waits, and nobody listening is the usual case.
+    #[cfg(target_os = "linux")]
+    fn send_report(kind: char, text: &str) {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let _ = (|| -> io::Result<()> {
+            let to = SocketAddr::from_abstract_name(report_name(std::process::id()))?;
+            let socket = UnixDatagram::unbound()?;
+            socket.set_nonblocking(true)?;
+            socket.send_to_addr(format!("{kind}{text}").as_bytes(), &to)?;
+            Ok(())
+        })();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn send_report(_kind: char, _text: &str) {}
 
     fn numbers(fds: &[OwnedFd]) -> String {
         fds.iter().map(|f| f.as_raw_fd().to_string()).collect::<Vec<_>>().join(",")
@@ -145,6 +231,8 @@ mod unix {
     /// Listeners still to report before this process serves.
     static WAITING_FOR: AtomicUsize = AtomicUsize::new(0);
     static ADOPTED: AtomicBool = AtomicBool::new(false);
+    /// This is the old server started again after a new one failed.
+    static CAME_BACK: AtomicBool = AtomicBool::new(false);
     /// The data directory is this process's: it has been told so.
     static GRANTED: AtomicBool = AtomicBool::new(false);
 
@@ -187,7 +275,8 @@ mod unix {
                 ADOPTED.store(true, Ordering::Release);
                 if back {
                     let why = taken_env(WHY).unwrap_or_default();
-                    say!("FAILED, the server before it is starting again on {}: {}", names.join(", "), why.to_string_lossy());
+                    CAME_BACK.store(true, Ordering::Release);
+                    tell!(PROGRESS, "FAILED, the server before it is starting again on {}: {}", names.join(", "), why.to_string_lossy());
                 } else if !GRANTED.load(Ordering::Acquire) {
                     say!("process {} is to take over {}", std::process::id(), names.join(", "));
                 }
@@ -273,6 +362,9 @@ mod unix {
             let _ = send_line(&mut l, "R");
         }
         SERVING.store(true, Ordering::Release);
+        if CAME_BACK.swap(false, Ordering::AcqRel) {
+            tell!(KEPT, "not replaced: the server before the update serves again");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -292,8 +384,22 @@ mod unix {
     impl Offer {
         fn withdraw(mut self) {
             let _ = self.child.kill();
+            // Before its number may be another process's.
+            STARTED.store(0, Ordering::SeqCst);
             let _ = self.child.wait();
         }
+    }
+
+    /// The new process while it is this one's to end: from its start until
+    /// it is withdrawn or this process becomes its watcher.
+    static STARTED: AtomicI32 = AtomicI32::new(0);
+
+    /// Why a server was not replaced; it serves on.
+    enum Kept {
+        /// Another try may do better.
+        Now(String),
+        /// Only a restart updates it.
+        Restart(String),
     }
 
     static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
@@ -319,44 +425,131 @@ mod unix {
                 while !SERVING.load(Ordering::Acquire) {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
-                if let Some(why) = &options.refused {
-                    say!("refused, still serving: {why}");
-                    continue;
-                }
-                say!("starting the server at this path to take over");
-                let open = options.open;
-                let offer = tokio::task::spawn_blocking(move || offer(open)).await.unwrap_or_else(|e| Err(e.to_string()));
-                match offer {
-                    Err(e) => say!("refused, still serving: {e}"),
-                    Ok(offer) => {
-                        if crate::shutdown::is_stopping() {
-                            offer.withdraw();
-                            return;
-                        }
-                        say!("process {} is ready; closing (sessions have {:?} to end)", offer.child.id(), options.drain);
-                        *offered() = Some(offer);
-                        rastcp::handover::keep_socket_files();
-                        HANDING_OVER.store(true, Ordering::Release);
-                        crate::shutdown::begin(Some(options.drain));
-                        return;
-                    }
+                match replace(&options, &mut asked).await {
+                    Ok(()) => return,
+                    Err(_) if crate::shutdown::leaving() => tell!(UNKNOWN, "given up, the server was told to stop"),
+                    Err(Kept::Now(why)) => tell!(KEPT, "refused, still serving: {why}"),
+                    Err(Kept::Restart(why)) => tell!(RESTART, "refused, still serving: {why}"),
                 }
             }
         });
+    }
+
+    /// Steps 1 to 3 of an update. `Err`: it is off, the new process is gone
+    /// and this one serves as before, unless it was told to stop.
+    async fn replace(options: &Options, asked: &mut tokio::signal::unix::Signal) -> Result<(), Kept> {
+        const LEAVING: &str = "the server was told to stop";
+        if crate::shutdown::leaving() {
+            return Err(Kept::Now(LEAVING.into()));
+        }
+        if let Some(why) = &options.refused {
+            return Err(Kept::Restart(why.clone()));
+        }
+        tell!(PROGRESS, "starting the server at this path to take over");
+        let open = options.open;
+        let new = tokio::task::spawn_blocking(move || offer(open)).await.unwrap_or_else(|e| Err(Kept::Now(e.to_string())))?;
+        let id = new.child.id();
+        // From here on a stop finds it, and ends it (`finish`).
+        *offered() = Some(new);
+        let off = |why: String| {
+            if let Some(new) = offered().take() {
+                new.withdraw();
+            }
+            Err(Kept::Now(why))
+        };
+        tell!(PROGRESS, "process {id} is ready");
+        if let Err(why) = transactions_end(options, asked).await {
+            return off(why);
+        }
+        // The place for work done ahead of the close while this server still
+        // serves (writing out what the new process then need not rebuild).
+        // The update can still be called off after it, by the lines below or
+        // by a stop, so such work must be of a kind that can be left as it is.
+        if new_process_ended() {
+            return off("the new process ended while it waited; its own message is above".into());
+        }
+        // Before the listeners end, which take their files with them.
+        rastcp::handover::keep_socket_files();
+        HANDING_OVER.store(true, Ordering::Release);
+        if !crate::shutdown::begin(Some(options.drain)) {
+            HANDING_OVER.store(false, Ordering::Release);
+            return off(LEAVING.into());
+        }
+        tell!(PROGRESS, "process {id} takes over; closing (sessions have {:?} to end)", options.drain);
+        Ok(())
+    }
+
+    /// Whether the new process ended before it was given the directory.
+    fn new_process_ended() -> bool {
+        offered().as_mut().is_none_or(|new| !matches!(new.child.try_wait(), Ok(None)))
+    }
+
+    /// Waits until the transactions open now have ended, serving on
+    /// meanwhile; ones begun after this do not count, or a busy server would
+    /// never be updated. `Err`: the update is off, and why.
+    async fn transactions_end(options: &Options, asked: &mut tokio::signal::unix::Signal) -> Result<(), String> {
+        let now = || crate::core::cancel::open_transactions().into_iter().collect::<HashSet<(i32, SystemTime)>>();
+        if options.wait.is_zero() {
+            return Ok(());
+        }
+        let mut open = now();
+        // Statements running alone end by themselves in a moment, mostly:
+        // not worth a line until a moment has passed.
+        let began = Instant::now();
+        let mut said = false;
+        loop {
+            if open.is_empty() {
+                return Ok(());
+            }
+            if crate::shutdown::leaving() {
+                return Err("the server was told to stop".into());
+            }
+            if new_process_ended() {
+                return Err("the new process ended while it waited; its own message is above".into());
+            }
+            if began.elapsed() >= options.wait {
+                let mut ids: Vec<i32> = open.iter().map(|(pid, _)| *pid).collect();
+                ids.sort_unstable();
+                let more = if ids.len() > 10 { ", ..." } else { "" };
+                let ids = ids.iter().take(10).map(i32::to_string).collect::<Vec<_>>().join(", ");
+                let what = format!(
+                    "{} transaction(s) did not end within {:?} (pg_stat_activity pid {ids}{more})",
+                    open.len(),
+                    options.wait
+                );
+                return match options.overrun {
+                    Overrun::GiveUp => Err(format!("{what}; try again, or set --handover-overrun end to end them")),
+                    Overrun::End => {
+                        tell!(PROGRESS, "{what}; going on");
+                        Ok(())
+                    }
+                };
+            }
+            if !said && began.elapsed() >= Duration::from_millis(200) {
+                said = true;
+                tell!(PROGRESS, "{} transaction(s) are open; serving on until they end, {:?} at most", open.len(), options.wait);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                _ = asked.recv() => tell!(PROGRESS, "an update is under way already"),
+            }
+            let still = now();
+            open.retain(|t| still.contains(t));
+        }
     }
 
     /// A stop was asked for while handing over: there is to be no server, so
     /// the new process is ended before it touched anything.
     pub fn cancel() {
         if let Some(offer) = offered().take() {
-            say!("given up, the server was told to stop");
+            tell!(UNKNOWN, "given up, the server was told to stop");
             offer.withdraw();
         }
     }
 
     /// Runs the binary at `program` for its answer to `--supports handover`:
     /// one from before this would start as a second server instead.
-    fn supports(program: &std::ffi::OsStr) -> Result<(), String> {
+    fn supports(program: &std::ffi::OsStr) -> Result<(), Kept> {
         let shown = std::path::Path::new(program).display().to_string();
         let mut child = Command::new(program)
             .args(["--supports", "handover"])
@@ -364,17 +557,17 @@ mod unix {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("starting {shown}: {e}"))?;
+            .map_err(|e| Kept::Now(format!("starting {shown}: {e}")))?;
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             match child.try_wait() {
                 Ok(Some(s)) if s.success() => return Ok(()),
-                Ok(Some(_)) => return Err(format!("{shown} is a version that cannot take over from a running server; restart instead")),
+                Ok(Some(_)) => return Err(Kept::Restart(format!("{shown} is a version that cannot take over from a running server; restart instead"))),
                 Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
                 other => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("{shown} --supports handover did not answer ({other:?})"));
+                    return Err(Kept::Now(format!("{shown} --supports handover did not answer ({other:?})")));
                 }
             }
         }
@@ -382,44 +575,62 @@ mod unix {
 
     /// Starts the new process and waits until it is ready for the data
     /// directory. Blocking.
-    fn offer(open: Duration) -> Result<Offer, String> {
-        sockets::manager_allows()?;
+    fn offer(open: Duration) -> Result<Offer, Kept> {
+        sockets::manager_allows().map_err(Kept::Restart)?;
         let mut args = std::env::args_os();
-        let program = args.next().ok_or("this process has no path to start again")?;
+        let program = args.next().ok_or_else(|| Kept::Now("this process has no path to start again".into()))?;
         supports(&program)?;
-        let listening = sockets::listening_sockets().map_err(|e| format!("the listening sockets: {e}"))?;
-        let (mine, theirs) = UnixStream::pair().map_err(|e| e.to_string())?;
+        let listening = sockets::listening_sockets().map_err(|e| Kept::Now(format!("the listening sockets: {e}")))?;
+        let (mine, theirs) = UnixStream::pair().map_err(|e| Kept::Now(e.to_string()))?;
         let link = [OwnedFd::from(theirs)];
         let child = {
             let all: Vec<&OwnedFd> = link.iter().chain(&listening).collect();
-            let _open = Inheritable::new(&all).map_err(|e| e.to_string())?;
+            let _open = Inheritable::new(&all).map_err(|e| Kept::Now(e.to_string()))?;
             Command::new(&program)
                 .args(args)
                 .env(TAKE, format!("{};{}", numbers(&link), numbers(&listening)))
                 .spawn()
-                .map_err(|e| format!("starting {}: {e}", std::path::Path::new(&program).display()))?
+                .map_err(|e| Kept::Now(format!("starting {}: {e}", std::path::Path::new(&program).display())))?
         };
+        STARTED.store(child.id() as i32, Ordering::SeqCst);
         // Its end: closed here, so its death closes the link.
         drop(link);
         let mut offer = Offer { link: mine, child, sockets: listening, open };
+        // A stop that began before it was noted above did not end it.
+        if crate::shutdown::leaving() {
+            offer.withdraw();
+            return Err(Kept::Now("the server was told to stop".into()));
+        }
         let _ = offer.link.set_read_timeout(Some(START));
         match read_line(&mut offer.link).as_deref() {
             Ok("S") => Ok(offer),
             _ => {
                 let ended = offer.child.try_wait().ok().flatten();
                 offer.withdraw();
-                Err(match ended {
+                Err(Kept::Now(match ended {
                     Some(status) => format!("the new process ended while it started ({status}); its own message is above"),
                     None => format!("the new process was not ready within {START:?}, or ended as it started"),
-                })
+                }))
             }
         }
     }
 
     /// Last thing in `main`, the databases closed: if this was a handover,
-    /// becomes its watcher. Returns when it was not (the process ends).
+    /// becomes its watcher. Returns when it was not (the process ends), a new
+    /// process that was still to take over ended first: left alone, it would
+    /// serve on after a stop.
     pub fn finish() {
-        let Some(offer) = offered().take() else { return };
+        let offer = offered().take();
+        let Some(offer) = offer.filter(|_| handing_over()) else {
+            let started = STARTED.swap(0, Ordering::SeqCst);
+            if started != 0 {
+                tell!(UNKNOWN, "given up, the server was told to stop");
+                // SAFETY: a child of this process; whoever ends it clears the
+                // number before it is reaped.
+                unsafe { libc::kill(started, libc::SIGKILL) };
+            }
+            return;
+        };
         let Offer { link, child, sockets: listening, open } = offer;
         let link = [OwnedFd::from(link)];
         // Held back over the exec: until the watcher looks for them, a stop
@@ -436,7 +647,7 @@ mod unix {
         // The engine is closed, but this process still holds the lock: it
         // goes when the process does, which the new one waits for.
         signals(libc::SIG_UNBLOCK);
-        say!("this process could not become the watcher ({e}); it ends, and process {} goes on alone", child.id());
+        tell!(UNKNOWN, "this process could not become the watcher ({e}); it ends, and process {} goes on alone", child.id());
         if let Err(e) = sockets::notify_main_pid(child.id()) {
             say!("{e}");
         }
@@ -514,6 +725,7 @@ mod unix {
                 if let Err(e) = sockets::notify_main_pid(pid as u32) {
                     say!("{e}; the service manager may stop the new process when this one ends");
                 }
+                send_report(report::REPLACED, &pid.to_string());
                 drop(listening);
                 if std::process::id() == 1 {
                     stand_in_for_init(pid);
@@ -534,7 +746,7 @@ mod unix {
                     Ok(again()?.env(BACK, numbers(&listening)).env(WHY, &why).exec())
                 })()
                 .unwrap_or_else(|e| e);
-                say!("FAILED ({why}), and the server before it could not be started again: {e}");
+                tell!(UNKNOWN, "FAILED ({why}), and the server before it could not be started again: {e}");
                 std::process::exit(2);
             }
         }
@@ -552,7 +764,7 @@ mod unix {
         loop {
             match pending_signal() {
                 Some(s @ (libc::SIGTERM | libc::SIGINT)) => {
-                    say!("told to stop; stopping process {pid}");
+                    tell!(UNKNOWN, "told to stop; stopping process {pid}");
                     // SAFETY: a child of this process, not reaped yet.
                     unsafe { libc::kill(pid, s) };
                     ended(pid, true);

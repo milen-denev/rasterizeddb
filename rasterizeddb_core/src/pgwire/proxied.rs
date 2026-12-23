@@ -584,7 +584,7 @@ pub(crate) struct PgBridge {
     /// When it last asked, and gave its thread to the others.
     looked: std::time::Instant,
     /// On a front-end node: held for the life of the bridge.
-    _remote: Option<Remote>,
+    remote: Option<Remote>,
 }
 
 /// How long the front end's own steps go on before they ask again whether
@@ -667,7 +667,7 @@ impl PgBridge {
             whole_ends: None,
             stopped: None,
             looked: std::time::Instant::now(),
-            _remote: None,
+            remote: None,
         };
         loop {
             let frame = bridge.next().await.map_err(OpenRefused::Io)?;
@@ -1054,6 +1054,11 @@ impl PgBridge {
         let tag = self.rbuf[start];
         if tag == b'Z' && total >= 6 {
             self.status = self.rbuf[start + 5];
+            // The transaction is on the cluster; what this process has open
+            // is asked of its own sessions.
+            if let Some(remote) = &self.remote {
+                remote.registration.session.became_idle(self.status);
+            }
         }
         // The statement that failed may have been stopped with all it is a
         // part of: known before the front end sends anything to put it back.
@@ -1148,7 +1153,7 @@ impl PgBridge {
             whole_ends: None,
             stopped: None,
             looked: std::time::Instant::now(),
-            _remote: None,
+            remote: None,
         };
         // StartupMessage: protocol 3.0, user, database.
         let mut startup = 196608i32.to_be_bytes().to_vec();
@@ -1217,7 +1222,7 @@ impl PgBridge {
             cancel: remote.registration.session.clone(),
             limit_ms: None,
         });
-        bridge._remote = Some(remote);
+        bridge.remote = Some(remote);
         // The session runs on the cluster, where the local bridge's
         // `IMPLICIT_ASSIGNMENT` does not reach.
         bridge.query(&format!("SET {} = on", crate::core::rql::assignment::IMPLICIT_PARAMETER));

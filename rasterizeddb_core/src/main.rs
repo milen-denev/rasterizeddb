@@ -737,14 +737,36 @@ struct Args {
     /// no connection is refused meanwhile: how many seconds open
     /// transactions and running statements have to end before they are
     /// closed. New connections wait that long at most, plus the time the
-    /// data directory takes to close and open.
-    #[arg(long = "handover-drain-secs", value_name = "SECONDS", default_value_t = 30)]
+    /// data directory takes to close and open. Counted from the moment the
+    /// server closes, after `--handover-wait-secs`.
+    #[arg(long = "handover-drain-secs", value_name = "SECONDS", default_value_t = 10)]
     handover_drain_secs: u64,
+
+    /// How long a server being replaced goes on serving, new connections
+    /// included, for the transactions open at that moment to end. Nothing is
+    /// closed before they have. 0: it closes at once, and they have
+    /// `--handover-drain-secs`.
+    #[arg(long = "handover-wait-secs", value_name = "SECONDS", default_value_t = 30)]
+    handover_wait_secs: u64,
+
+    /// What happens when one of them has not ended by then: `give-up` (the
+    /// default) calls the update off and the server serves on; `end` goes on
+    /// with it, and the transaction is closed after the drain.
+    #[arg(long = "handover-overrun", value_name = "end|give-up", default_value = "give-up")]
+    handover_overrun: rasterizeddb_core::handover::Overrun,
 
     /// How long the new server has to open the data directory. Past it, it
     /// is ended and this server's binary serves again.
     #[arg(long = "handover-open-secs", value_name = "SECONDS", default_value_t = 600)]
     handover_open_secs: u64,
+
+    /// Replaces a running server by the program now at its path, and exits:
+    /// 0 when the new process serves, 1 when the update was called off and
+    /// the server serves on, 3 when only a restart can update it, 2 when the
+    /// outcome is not known. Names the server by its process id or its
+    /// systemd unit. Linux.
+    #[arg(long = "update-running", value_name = "PID|UNIT")]
+    update_running: Option<String>,
 
     /// After the stop signal, how many seconds the server still serves while
     /// `/readyz` (`--ops-listen`) answers 503, so that a load balancer sends
@@ -2034,6 +2056,8 @@ fn main() -> std::io::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("--supports") {
         std::process::exit(match std::env::args().nth(2).as_deref() {
             Some("handover") if cfg!(unix) => 0,
+            // It tells `--update-running` what becomes of one.
+            Some("handover-report") if cfg!(target_os = "linux") => 0,
             _ => 1,
         });
     }
@@ -2073,6 +2097,9 @@ fn main() -> std::io::Result<()> {
             print!("{}", rasterizeddb_core::profiles::to_text());
         }
         return Ok(());
+    }
+    if let Some(which) = &args.update_running {
+        std::process::exit(rasterizeddb_core::update_running::run(which));
     }
     rasterizeddb_core::shutdown::set_stop_delay(args.stop_delay_secs);
     // The clone split this shard came from, if it came from one.
@@ -3920,6 +3947,8 @@ fn handover_options(args: &Args) -> rasterizeddb_core::handover::Options {
         refused = Some("a Raft member is updated by restarting it, one member at a time: the others serve meanwhile".into());
     }
     rasterizeddb_core::handover::Options {
+        wait: std::time::Duration::from_secs(args.handover_wait_secs),
+        overrun: args.handover_overrun,
         drain: std::time::Duration::from_secs(args.handover_drain_secs),
         open: std::time::Duration::from_secs(args.handover_open_secs.max(1)),
         refused,
@@ -4008,6 +4037,25 @@ mod args_tests {
         #[cfg(feature = "pg_import")]
         assert_eq!(parse(&["--pg-import-json", "text"]).unwrap().pg_import.json, "text");
         <Args as clap::CommandFactory>::command().debug_assert();
+    }
+
+    /// An update waits for the open transactions, and is called off rather
+    /// than cut one, unless it is told otherwise.
+    #[test]
+    fn a_handover_waits_and_gives_up_by_default() {
+        use rasterizeddb_core::handover::Overrun;
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["rasterizeddb_core", "--location", "/tmp/x"];
+            argv.extend_from_slice(extra);
+            Args::try_parse_from(argv)
+        };
+        let options = super::handover_options(&parse(&[]).unwrap());
+        assert_eq!((options.wait.as_secs(), options.drain.as_secs(), options.overrun), (30, 10, Overrun::GiveUp));
+        let options = super::handover_options(&parse(&["--handover-wait-secs", "0", "--handover-overrun", "end"]).unwrap());
+        assert_eq!((options.wait.as_secs(), options.overrun), (0, Overrun::End));
+        assert!(parse(&["--handover-overrun", "maybe"]).is_err());
+        let args = parse(&[]).unwrap();
+        assert_eq!((args.stop_delay_secs, args.update_running), (0, None));
     }
 
     /// Mission-critical on one unprotected node says what it is missing;

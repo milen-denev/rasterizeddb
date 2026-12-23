@@ -23,7 +23,7 @@ Replication and certified replication keep a database available through a failur
 
 **A majority cluster.** With `majority` mode a commit waits for acknowledgement from half the peers, rounded up, for at most `--replication-ack-timeout-ms` (2 s in the profiles). With strict replication a commit its peers missed fails with `08007` and an isolated node refuses writes. This is the setup where "acknowledged" means "on more than one machine".
 
-**A certified cluster.** Commits are ordered by a Raft log among the nodes. The cluster elects a new leader for that log by itself when the leader fails; clients are not tied to the leader, since every node takes writes. A witness (a member that votes and keeps the log, with no data) lets two sites keep a majority with a third small machine.
+**A certified cluster.** Commits are ordered by a Raft log among the nodes. The cluster elects a new leader for that log by itself when the leader fails; one that is stopped on purpose hands over first, and a commit that finds no leader waits for one (`--raft-leader-wait-ms`). Clients are not tied to the leader, since every node takes writes. A witness (a member that votes and keeps the log, with no data) lets two sites keep a majority with a third small machine.
 
 **A sharded cluster.** Gateways hold no data, so any number of them serve the same cluster. Each shard is a server and is protected as one. Per-shard Raft replicas exist as a preview: the gateway does not yet follow a change of leader.
 
@@ -38,7 +38,7 @@ A transaction that was open when its node stopped is rolled back and must be run
 
 ## Checking that it works
 
-- `/livez`, `/readyz` and `/metrics` on the operations port (`--ops-listen`) for a load balancer and a monitor.
+- `/livez`, `/readyz` and `/metrics` on the operations port (`--ops-listen`) for a load balancer and a monitor. With `--stop-delay-secs`, `/readyz` answers 503 for that long before a stopping node closes anything.
 - `SHOW REPLICATION STATUS` and the replication metrics for each link's lag and state; `REPLICATION CHECK` to compare nodes.
 - With S3 backups, `--s3-verify-hours` restores the backup and reads it back on a schedule, so a backup that cannot be restored is found before it is needed.
 - Stop a node on purpose, in a test environment that mirrors production, and watch what clients see. The figures in this section are what the software does; the pause your users feel also depends on your load balancer's health checks and your drivers' timeouts.
