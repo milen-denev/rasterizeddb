@@ -5350,33 +5350,39 @@ pub(crate) fn literal_with_modifier(text: &str) -> bool {
     let Some(name) = text[end..].trim_start().strip_prefix("::").map(str::trim) else {
         return false;
     };
+    // `bit '1010'`, a bit string of its own length.
+    if name.eq_ignore_ascii_case("\"bit\"") {
+        return true;
+    }
     let word = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
     let is = |names: &[&str]| names.iter().any(|n| word.eq_ignore_ascii_case(n));
     if word.len() == name.len() {
         return is(&["char", "character"]);
     }
     name.contains('(')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_ (),".contains(&b))
+        // With a cast of the result after it too (`'1010'::bit(4)::int`).
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_ (),:".contains(&b))
         && is(&[
             "char", "character", "varchar", "bpchar", "numeric", "decimal", "time", "timetz", "timestamp", "timestamptz",
-            "interval",
+            "interval", "bit", "varbit",
         ])
 }
 
 /// [`literal_with_modifier`]'s value as a plain literal of the column's type
-/// `own`, for text beside text and a timestamp beside a timestamp; `None` for
-/// any other pair. (A comparison's constant is folded so before the predicate
+/// `own`, for text beside text, a timestamp beside a timestamp and a bit
+/// string beside a bit string; `None` for any other pair. (A comparison's constant is folded so before the predicate
 /// is read; that fold reads no list.)
 fn modified_constant(item: &str, own: &crate::core::db_type::DbType) -> Result<Option<String>, String> {
     use crate::core::db_type::DbType;
     use crate::core::rql::expr::{eval, parse, static_type, Value};
     let text = |ty: &DbType| matches!(ty, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_));
     let stamp = |ty: &DbType| matches!(ty, DbType::DATETIME | DbType::TIMESTAMP);
+    let bits = |ty: &DbType| matches!(ty, DbType::BIT | DbType::VARBIT);
     let Ok(expr) = parse(item, &[]) else {
         return Ok(None);
     };
     let ty = static_type(&expr);
-    if !(text(own) && text(&ty) || stamp(own) && stamp(&ty) && crate::core::session_zone::current().is_utc()) {
+    if !(text(own) && text(&ty) || bits(own) && bits(&ty) || stamp(own) && stamp(&ty) && crate::core::session_zone::current().is_utc()) {
         return Ok(None);
     }
     let value = match eval(&expr, &crate::core::row::row::Row::default(), &[]) {

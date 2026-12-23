@@ -318,7 +318,10 @@ fn take_apart(text: &str, alone: bool) -> Option<Parts<'_>> {
         }
         if rest.starts_with(|c: char| c.is_ascii_digit()) {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-            let dated = |parts: &Parts<'_>| parts.day.is_some() || whole_date(&parts.date) || (alone && parts.date.is_empty());
+            // `'20240101 101500'` is no `time`: there the digits stand alone.
+            let dated = |parts: &Parts<'_>| {
+                if alone { parts.day.is_none() && parts.date.is_empty() } else { parts.day.is_some() || whole_date(&parts.date) }
+            };
             if rest.contains(':') && !matches!(rest.as_bytes().get(digits), Some(b'+' | b'-')) {
                 // A time of day, with what is written against it (`3:04pm`,
                 // `10:00+02`).

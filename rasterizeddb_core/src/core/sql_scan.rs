@@ -3000,6 +3000,12 @@ const TYPED_LITERAL_TYPES: &[(&[&str], &str)] = &[
     (&["TSTZRANGE"], "tstzrange"),
     (&["BYTEA"], "bytea"),
     (&["VARBIT"], "varbit"),
+    // `bit '1010'` keeps every bit, where `'1010'::bit` is one.
+    (&["BIT"], "\"bit\""),
+    (&["CHARACTER", "VARYING"], "varchar"),
+    (&["CHARACTER"], "bpchar"),
+    (&["CHAR"], "bpchar"),
+    (&["BPCHAR"], "bpchar"),
 ];
 
 /// SQL's typed literal — `DATE '2024-01-02'`, `NUMERIC '1.50'`, `TIMESTAMP
@@ -3014,7 +3020,8 @@ const TYPED_LITERAL_TYPES: &[(&[&str], &str)] = &[
 /// directly before a standard string, so `AT TIME ZONE 'UTC'` and a column
 /// named `date` are left alone. `INTERVAL '3' MONTH` becomes
 /// `'3 month'::interval`; a field qualifier on anything but a whole number
-/// is left as written.
+/// is left as written. A length or a precision goes with the type:
+/// `bit(3) '1010'` is `'1010'::bit(3)`.
 pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
     if !sql.contains('\'') {
         return None;
@@ -3042,8 +3049,9 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
         // word of every statement holding a string, sixty types a word.
         let first_end = word_end(i);
         let after = bytes[first_end..].iter().take_while(|b| b.is_ascii_whitespace()).count();
-        let may_follow = after > 0
-            && bytes.get(first_end + after).is_some_and(|b| *b == b'\'' || b.is_ascii_alphabetic());
+        let next = bytes.get(first_end + after);
+        let may_follow = after > 0 && next.is_some_and(|b| *b == b'\'' || b.is_ascii_alphabetic())
+            || next == Some(&b'(') && bytes.get(first_end + after + 1).is_some_and(u8::is_ascii_digit);
         if !may_follow || !TYPED_LITERAL_TYPES.iter().any(|(words, _)| words[0].eq_ignore_ascii_case(&sql[i..first_end])) {
             i = first_end;
             continue;
@@ -3064,18 +3072,31 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
                 }
                 at = end;
             }
-            let gap = bytes[at..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+            let mut gap = bytes[at..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+            // `(3)` or `(5, 2)`. MySQL's `CHAR(65) 'a'` is a call and an
+            // alias, and its literals take no length.
+            let mut modifier = "";
+            if bytes.get(at + gap) == Some(&b'(') && !crate::core::statement_clock::front_end() {
+                let open = at + gap;
+                let close = open + 1 + bytes[open + 1..].iter().take_while(|b| b.is_ascii_digit() || matches!(b, b',' | b' ')).count();
+                if bytes.get(close) != Some(&b')') {
+                    return None;
+                }
+                modifier = &sql[open..=close];
+                at = close + 1;
+                gap = bytes[at..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+            }
             let quote = at + gap;
             // A standard string directly after the type, not an escape string
             // (`E'…'` begins with a letter, so it never matches here).
-            if gap == 0 || bytes.get(quote) != Some(&b'\'') {
+            if gap == 0 && modifier.is_empty() || bytes.get(quote) != Some(&b'\'') {
                 return None;
             }
             let close = string_literal_end(bytes, quote, false);
             if close > bytes.len() || bytes[close - 1] != b'\'' || close == quote + 1 {
                 return None;
             }
-            if *cast == "interval" {
+            if *cast == "interval" && modifier.is_empty() {
                 let skipped = sql[close..].len() - sql[close..].trim_start().len();
                 let after = &sql[close + skipped..];
                 let next = &after[..after.bytes().position(|b| !is_identifier_byte(b)).unwrap_or(after.len())];
@@ -3098,22 +3119,24 @@ pub fn typed_literals_as_casts(sql: &str) -> Option<String> {
                         return None;
                     }
                     let end = close + skipped + next.len();
-                    return Some((quote, end, *cast, Some(format!("'{body} {}'", field.to_ascii_lowercase()))));
+                    return Some((quote, end, *cast, modifier, Some(format!("'{body} {}'", field.to_ascii_lowercase()))));
                 }
             }
-            Some((quote, close, *cast, None))
+            Some((quote, close, *cast, modifier, None))
         });
         // `AS OF TIMESTAMP '…'` names a point (`CREATE BRANCH … AS OF
         // TIMESTAMP`, a temporal `FOR SYSTEM_TIME AS OF`), not a value: its
         // reader takes the prefix form, and a cast there is a syntax error.
         let found = found.filter(|_| !after_as_of(&sql[..i]));
         match found {
-            Some((quote, close, cast, written)) => {
+            Some((quote, close, cast, modifier, written)) => {
                 let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
                 o.push_str(&sql[copied..i]);
                 o.push_str(written.as_deref().unwrap_or(&sql[quote..close]));
                 o.push_str("::");
-                o.push_str(cast);
+                // `bit(3)`, whose name needs its quotes only alone.
+                o.push_str(if modifier.is_empty() { cast } else { cast.trim_matches('"') });
+                o.push_str(modifier);
                 copied = close;
                 i = close;
             }
@@ -7456,6 +7479,10 @@ mod tests {
             Some("SELECT d - '90 day'::interval AS x FROM t WHERE d < '1995-01-01'::date + '3 month'::interval")
         );
         assert_eq!(t("SELECT interval '-1' year").as_deref(), Some("SELECT '-1 year'::interval"));
+        assert_eq!(
+            t("SELECT bit '101', bit(3) '1010', bit varying (2)'11', numeric(5, 2) '1.234', char 'a' FROM t").as_deref(),
+            Some("SELECT '101'::\"bit\", '1010'::bit(3), '11'::varbit(2), '1.234'::numeric(5, 2), 'a'::bpchar FROM t")
+        );
         // Left alone: no typed literal, a type word in a string, a column
         // named like a type, AT TIME ZONE, an interval field qualifier on
         // anything but a whole number, an
@@ -7464,6 +7491,7 @@ mod tests {
             "SELECT a FROM t",
             "SELECT 'DATE ''x''' FROM t",
             "SELECT date, text FROM t WHERE date > '2024-01-01'",
+            "SELECT count(1) 'x', char(k) 'y', numeric(5, 2), 'z'",
             "SELECT ts AT TIME ZONE 'UTC' FROM t",
             "SET TIME ZONE 'UTC'",
             "SELECT INTERVAL '1 day' DAY",

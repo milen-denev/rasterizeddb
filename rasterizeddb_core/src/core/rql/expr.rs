@@ -10973,6 +10973,17 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
         let bytes = if width == 32 { (value as i32).to_le_bytes().to_vec() } else { value.to_le_bytes().to_vec() };
         return Ok(Value::Data { bytes, db_type: target.clone() });
     }
+    // Those two are the only numbers a `bit` is cast to, and a `bit varying`
+    // has none: its digits were read as a decimal number.
+    if matches!(db_type, DbType::BIT | DbType::VARBIT)
+        && matches!(
+            target,
+            DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::BOOL
+        )
+    {
+        let name = crate::core::value_codec::pg_input_type_name;
+        return Err(format!("cannot cast type {} to {}", name(&db_type), name(target)));
+    }
     // An infinite date is an infinite timestamp, and the other way round.
     if matches!(target, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
         && let Some(last) = crate::core::date_input::infinity_of(&db_type, &bytes)

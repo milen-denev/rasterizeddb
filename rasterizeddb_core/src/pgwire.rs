@@ -107,6 +107,8 @@ mod join_subquery_tests;
 mod untyped_param_tests;
 #[cfg(test)]
 mod value_type_tests;
+#[cfg(test)]
+mod literal_type_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
 #[cfg(all(test, feature = "vector"))]
@@ -16046,6 +16048,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // (`advisory`).
     if m.starts_with("cannot cast type void to ")
         || m.starts_with("cannot cast type boolean to ")
+        || has("cannot cast type bit")
         || (m.starts_with("cannot cast type ") && m.ends_with(" to boolean"))
     {
         return "42846";

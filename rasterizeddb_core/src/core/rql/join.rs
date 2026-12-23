@@ -8338,6 +8338,7 @@ fn pg_type_name(written: &str) -> String {
         "timestamptz" | "timestamp with time zone" => "timestamptz",
         "time" | "time without time zone" => "time",
         "timetz" | "time with time zone" => "timetz",
+        "bit varying" => "varbit",
         other => other,
     }
     .to_string()

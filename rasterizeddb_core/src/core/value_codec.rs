@@ -4062,7 +4062,11 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
             // A number too short for a date, or with a sign, is none either.
             let t = text.trim();
             let number = t.strip_prefix('-').unwrap_or(t).bytes().all(|b| b.is_ascii_digit());
-            let short = number && (t.len() < 6 || t.starts_with('-'));
+            let short = if matches!(db_type, DbType::TIME | DbType::TIMETZ) {
+                !t.contains(':') && !(number && matches!(t.len(), 4 | 6))
+            } else {
+                number && t != "0" && (t.len() < 6 || t.starts_with('-'))
+            };
             let shaped = !short
                 && text.bytes().any(|b| b.is_ascii_digit())
                 && text
@@ -4600,7 +4604,7 @@ mod tests {
         let clock = |text: &str| crate::core::pg_types::parse_time(text);
         for (text, same) in [
             ("1000", "10:00"), ("100000", "10:00"), ("101500.25", "10:15:00.25"), ("T1000", "10:00"), ("1000 PM", "22:00"),
-            ("10:00 PM", "22:00"), ("20240101 101500", "10:15"),
+            ("10:00 PM", "22:00"), ("20240101 10:15", "10:15"),
         ] {
             assert!(clock(same).is_some());
             assert_eq!(clock(text), clock(same), "{text}");
