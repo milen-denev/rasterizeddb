@@ -237,6 +237,27 @@ pub(super) fn reap_at_startup(
         .filter(|(_, c)| *c != 0)
         .map(|(_, uid)| (*uid, files::read_live_map(root, *uid)))
         .collect();
+    // A partition in a directory this pool does not name: which of the files
+    // here are its own cannot be told. The directory recorded for it may be
+    // another database's (a copied database's map names the original's), and a
+    // file there is no second copy of the one here.
+    let unknown = live.iter().filter_map(|(uid, map)| Some((uid, map.as_ref().ok()?))).find_map(|(uid, map)| {
+        map.state.parts().filter(|(_, p)| !p.retired).find_map(|(pid, p)| {
+            let recorded = map.state.locations().get(p.location.filter(|at| *at != 0)? as usize)?;
+            let known = crate::core::partition::store::store_spec(recorded).is_some()
+                || super::pool_partition_dir_now(pool, recorded).is_some();
+            (!known).then(|| {
+                format!(
+                    "partition {pid} of partitioned table {uid:016x} is in {recorded}, which is not a storage \
+                     location of this database"
+                )
+            })
+        })
+    });
+    if let Some(why) = unknown {
+        warn!("Partition file reaping deleted nothing this start: {why}");
+        return files::ReapReport { deleted: Vec::new(), kept: Some(why) };
+    }
     // Other storage locations first (phase 4): partitions before the parent
     // files that say what they were, as a DROP orders them.
     // The root under any spelling is skipped: compared by key alone, a

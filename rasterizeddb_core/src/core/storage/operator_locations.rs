@@ -155,6 +155,9 @@ pub(super) fn record(root: &str, path: &str, on: bool) -> Result<(), String> {
 struct Neighbour {
     root: String,
     name: String,
+    /// Whether it has the identity of the database that asks: its branch, or
+    /// what it is a branch of. The register does not tell the two apart.
+    kin: bool,
     /// Whether its pool file could be read, or is not there. What one that
     /// could not names is not known.
     known: bool,
@@ -199,6 +202,7 @@ impl Neighbour {
             }
         }
         let id = identity::read(dir).ok().flatten();
+        let kin = id.is_some() && id == own;
         let vouched = if default {
             dirs.clone()
         } else if id == own {
@@ -207,7 +211,7 @@ impl Neighbour {
             register.0.iter().filter(|(of, _)| Some(*of) == id).map(|(_, at)| at.clone()).collect()
         };
         let name = dir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        Neighbour { root, name, known, vouched, dirs, mirrors, tables }
+        Neighbour { root, name, kin, known, vouched, dirs, mirrors, tables }
     }
 
     fn was_given(&self, path: &str) -> bool {
@@ -334,6 +338,7 @@ pub(super) fn refusal(root: &str, path: &str, new: bool) -> Option<String> {
         .iter()
         .find(|n| {
             n.was_given(path)
+                || (new && n.kin && n.dirs.iter().any(|at| overlap(at, path)))
                 || (new && n.tables.iter().any(|(at, table)| overlap(at, path) && has_table(&n.root, at, table)))
         })
         .map(|n| format!("{path} is a storage location of another database, {:?}: each needs a directory of its own", n.name))
@@ -598,6 +603,42 @@ mod tests {
         close(pool);
         let text = std::fs::read_to_string(Path::new(&server.root("shop")).join(POOL_FILE)).unwrap();
         assert!(!text.contains(&disk), "{text}");
+    }
+
+    /// A branch's pool file, as `CREATE BRANCH` and a restore write it: where
+    /// the parent's directory is now comes last, after the tables.
+    #[test]
+    fn a_branch_finds_its_partitions_and_never_its_parents() {
+        let server = Server::new(&["shop", "copy"]);
+        let disk = server.disk("d");
+        server.pool_file("shop", &[&disk], &[(&disk, "orders")]);
+        let parent = server.open("shop");
+        parent.confirm_location(&disk).unwrap();
+        close(parent);
+
+        let root = server.root("copy");
+        let id = std::fs::read(Path::new(&server.root("shop")).join(identity::IDENTITY_FILE)).unwrap();
+        std::fs::write(Path::new(&root).join(identity::IDENTITY_FILE), id).unwrap();
+        std::fs::copy(Path::new(&server.root("shop")).join(POOL_FILE), Path::new(&root).join(POOL_FILE)).unwrap();
+        let moved = format!("{root}/pool-location-0");
+        std::fs::create_dir_all(&moved).unwrap();
+        crate::core::storage::repoint_restored_pool(
+            Path::new(&root),
+            Path::new(&root),
+            Some(&server.root("shop")),
+            &[(disk.clone(), moved.clone())],
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(Path::new(&root).join(POOL_FILE)).unwrap();
+        assert!(text.find("\nalias\t") > text.find("\ntable\t"), "{text}");
+
+        for _ in 0..2 {
+            let copy = server.open("copy");
+            assert_eq!(copy.partition_dir_now(&disk).as_deref(), Some(moved.as_str()));
+            let refused = copy.add_location(&disk, LocationRole::Primary, 1, true).unwrap_err();
+            assert!(refused.contains("another database"), "{refused}");
+            close(copy);
+        }
     }
 
     #[test]
