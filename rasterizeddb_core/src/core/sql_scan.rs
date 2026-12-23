@@ -5931,13 +5931,41 @@ pub(crate) fn spaced_identifiers(sql: &str) -> Option<String> {
 }
 
 /// A name, or a text holding names, as the client wrote them: each
-/// [`SPACE_IN_NAME`] a space again.
+/// [`SPACE_IN_NAME`] a space again, and each other [`stand_in`] its mark.
 pub(crate) fn shown_spaces(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains(SPACE_IN_NAME) {
-        std::borrow::Cow::Owned(text.replace(SPACE_IN_NAME, " "))
-    } else {
-        std::borrow::Cow::Borrowed(text)
+    if !text.contains("_0x2") {
+        return std::borrow::Cow::Borrowed(text);
     }
+    let mut out = text.replace(SPACE_IN_NAME, " ");
+    for mark in MARKS {
+        let written = stand_in(mark);
+        if out.contains(&written) {
+            out = out.replace(&written, mark.encode_utf8(&mut [0; 4]));
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The characters an alias is not kept with (`rql::alias_marks`).
+pub(crate) const MARKS: [char; 6] = ['.', '\'', ',', '(', ')', ';'];
+
+/// What `mark` is written as in an alias.
+fn stand_in(mark: char) -> String {
+    format!("_0x{:02x}_", mark as u32)
+}
+
+/// Whether a name holds one of [`MARKS`].
+pub(crate) fn is_marked(name: &str) -> bool {
+    name.contains(MARKS)
+}
+
+/// `name` with its [`MARKS`] stood in for.
+pub(crate) fn marked_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 8);
+    for c in name.chars() {
+        if MARKS.contains(&c) { out.push_str(&stand_in(c)) } else { out.push(c) }
+    }
+    out
 }
 
 

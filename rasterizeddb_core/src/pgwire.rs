@@ -7213,6 +7213,7 @@ pub(crate) async fn describe_query(
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
+    let flat = crate::core::rql::alias_marks::rewrite_in(database, &flat).unwrap_or(flat);
     let flat = crate::core::tokenizer::pagination::constant_page_counts(&flat).ok().flatten().unwrap_or(flat);
     // `search(...)`, its score, highlight and snippet, as the statement
     // runs (`search::sql::rewrite_query`). Left out, a prepared search with
@@ -11951,6 +11952,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
     // was refused at CREATE TABLE, because those readers cut it at the space.
     if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `AS "root.pg.id"`: an alias's dots and quotes, the same way
+    // (`rql::alias_marks`).
+    if let Some(text) = crate::core::rql::alias_marks::rewrite_in(database, &stmt) {
         stmt = Cow::Owned(text);
     }
     // `LIMIT 1 + 1` as `LIMIT 2`, before any reader of a page

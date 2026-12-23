@@ -1521,6 +1521,11 @@ thread_local! {
     static TEMPORARY: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether `name` is a temporary table of the session ([`with_temporary`]).
+pub(super) fn is_temporary(name: &str) -> bool {
+    TEMPORARY.with(|t| t.borrow().iter().any(|n| n == name))
+}
+
 /// Runs `f` (a statement's text rewrites) with `names` known as temporary
 /// tables: their columns are not those of a table of the same name, and the
 /// statement is read again once it names them by their own.
@@ -1537,7 +1542,7 @@ pub(crate) fn with_temporary<T>(names: Vec<String>, f: impl FnOnce() -> T) -> T 
 /// [`rewrite`] over the database's tables.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
     let columns_of = |name: &str| -> Option<Vec<Column>> {
-        if TEMPORARY.with(|t| t.borrow().iter().any(|n| n == name)) {
+        if is_temporary(name) {
             return None;
         }
         let view = database.schema_view(name)?;
