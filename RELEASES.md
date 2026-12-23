@@ -24,6 +24,7 @@
 - `date_trunc` of a `timetz`, a number or a text is refused (`42883`). It answered `NULL`.
 - `DISTINCT` inside a window function is refused (`0A000`).
 - **An `ON` that names a table left of a comma is refused** (`42P01`), as in PostgreSQL: a comma binds looser than a join, so `FROM a, b JOIN c ON c.id = a.id` does not reach `a`. It was accepted. Write `FROM a CROSS JOIN b JOIN c ON …`, or put the condition in the `WHERE`.
+- **A column joined by `USING` that a table joined later has too is ambiguous without its table's name** (`42702`), as in PostgreSQL: `SELECT id FROM a JOIN b USING (id) JOIN c ON c.x = b.y`, where `c` has an `id`. It was read as `a`'s.
 
 ### Servers and gateways shared by several customers: read this before you update
 
@@ -65,8 +66,8 @@ This release keeps the databases of different customers on one server further ap
 - A dump taken with `pg_dump` 16 has no `SET STATISTICS 0` for every column.
 
 - **An `UPDATE … FROM` or `DELETE … USING` beside a writer that never pauses gets its turn.** It could lose the same row at every attempt and end in `40001`. It now locks the rows it lost before it tries again.
-- **A subquery inside a query with `JOIN … USING (id)` or `NATURAL JOIN` reads its own `id`.** `WHERE id IN (SELECT id FROM s)` compared the outer `id` with itself, so it held for the wrong rows; `(SELECT max(id) FROM s)` had the same fault. `ORDER BY id` now reads the output column of that name first.
-- **`USING` and `NATURAL JOIN` work in every branch of a `UNION`, `INTERSECT` or `EXCEPT`**, and in the source of an `UPDATE … FROM` or `DELETE … USING`, also with `RETURNING *`.
+- **A subquery inside a query with `JOIN … USING (id)` or `NATURAL JOIN` reads its own `id`.** `WHERE id IN (SELECT id FROM s)` compared the outer `id` with itself, so it held for the wrong rows; `(SELECT max(id) FROM s)` had the same fault. `ORDER BY id` now reads the output column of that name first, `b.id` in `SELECT b.id … ORDER BY id` too.
+- **`USING` and `NATURAL JOIN` work in every branch of a `UNION`, `INTERSECT` or `EXCEPT`**, and in the source of an `UPDATE … FROM` or `DELETE … USING`, also with `RETURNING *`. So they do in the query of an `INSERT`, a `CREATE TABLE … AS` and a materialized view.
 - `UPDATE … FROM` works without a `WHERE`: each row is written once.
 - `SELECT *` works beside a `LATERAL` item, and `CROSS JOIN` before a `RIGHT` or `FULL JOIN` in parentheses.
 - **`'today'`, `'now'`, `'epoch'`, `AM`/`PM` and zone names are read in dates and timestamps**, as in PostgreSQL. `'infinity'` can be compared and shown; storing it is refused.

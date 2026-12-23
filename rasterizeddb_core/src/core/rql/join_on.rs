@@ -50,7 +50,15 @@ pub(crate) fn names_another_item(sql: &str) -> Option<String> {
     let mut i = 0usize;
     while i < bytes.len() {
         if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i).or_else(|| crate::core::sql_scan::skip_comment(bytes, i)) {
-            i = end.max(i + 1);
+            let end = end.max(i + 1);
+            // Neither a string (a function's body among them) nor a comment
+            // names a relation, and the scans below do not step over both.
+            if bytes[i] != b'"' {
+                outside.push_str(&sql[copied..i]);
+                outside.push_str(" '' ");
+                copied = end;
+            }
+            i = end;
             continue;
         }
         let query = bytes[i] == b'('
@@ -471,6 +479,8 @@ mod tests {
             "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b, c JOIN d ON d.x = a.y)",
             "SELECT * FROM a, b JOIN c ON c.x IN (SELECT a.y FROM d AS a)",
             "SELECT * FROM a, b JOIN LATERAL (SELECT a.y) l ON true",
+            // Statements in a body are not one FROM list.
+            "DO $$ BEGIN PERFORM 1 FROM b; UPDATE z SET p = 1, q = 2 FROM b JOIN c ON c.x = b.y; END $$",
         ] {
             assert_eq!(named(sql), None, "{sql}");
         }

@@ -241,13 +241,15 @@ fn replace_bare(sql: &str, merged: &[(String, String)], columns_of: &dyn Fn(&str
         return sql.to_string();
     }
     let bytes = sql.as_bytes();
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    // (Every byte of a letter outside ASCII: `idé` is not `id`.)
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii();
     let mut out = String::with_capacity(sql.len() + 16);
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\'' {
-            let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
+        if b != b'"'
+            && let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i)
+        {
             out.push_str(&sql[i..end]);
             i = end.max(i + 1);
             continue;
@@ -295,8 +297,17 @@ fn replace_bare(sql: &str, merged: &[(String, String)], columns_of: &dyn Fn(&str
                     && !before[..before.len() - 2]
                         .ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
             };
+            // The type of a cast, and the field `extract(year FROM d)` names.
+            let before = sql[..start].trim_end();
+            let no_column = before.ends_with("::")
+                || before.strip_suffix('(').is_some_and(|call| {
+                    let call = call.trim_end().as_bytes();
+                    call.len() >= 7
+                        && call[call.len() - 7..].eq_ignore_ascii_case(b"extract")
+                        && !call.get(call.len().wrapping_sub(8)).is_some_and(|b| ident(*b))
+                });
             match merged.iter().find(|(n, _)| *n == name) {
-                Some((_, expr)) if !qualified && !qualifier && !call && !after_as => {
+                Some((_, expr)) if !qualified && !qualifier && !call && !after_as && !no_column => {
                     out.push_str(expr)
                 }
                 _ => out.push_str(word),
@@ -329,6 +340,11 @@ fn set_operators(query: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// Before the name of a `WITH` definition, asks [`names_read`]'s `columns_of`
+/// for the columns its text shows. Asked for by its own name it has none until
+/// it is built: a join over it waits for that ([`rewrite_statement`]).
+const DEFINED: &str = "with:";
+
 /// Every name a query's `FROM` list, `source`, has: its relations' columns,
 /// and the relations themselves. `None` when one's columns are not known.
 fn names_read(source: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Vec<String>> {
@@ -337,13 +353,14 @@ fn names_read(source: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) ->
     // `generate_series(1, 3) g` and `unnest(…) g` have the one column `g`.
     let lowered = plain.to_ascii_lowercase();
     let series: usize = ["generate_series", "unnest"].iter().map(|f| lowered.matches(f).count()).sum();
-    let one_column = series == relations.iter().filter(|r| r.table.is_none()).count();
+    // (A query left in the text is no such function, whatever it calls.)
+    let one_column = series == relations.iter().filter(|r| r.table.is_none()).count() && !lowered.contains("select");
     let mut out = Vec::new();
     for r in relations {
         let mut columns = match r.table.as_deref() {
             Some(table) => match hidden.iter().find(|h| h.name == table) {
                 Some(h) => h.columns.clone()?,
-                None => columns_of(table)?,
+                None => columns_of(table).or_else(|| columns_of(&format!("{DEFINED}{table}")))?,
             },
             None if one_column || !r.columns.is_empty() => Vec::new(),
             None => return None,
@@ -385,7 +402,11 @@ fn replace_in_query(
     for (end, next) in operators.into_iter().chain([(query.len(), query.len())]) {
         let branch = &query[start..end];
         match find_keyword(branch, "FROM", 0) {
-            None => out.push_str(&replace_bare(branch, merged, columns_of)),
+            None => {
+                let (list, tail) = branch.split_at(find_keyword(branch, "ORDER", 0).unwrap_or(branch.len()));
+                out.push_str(&replace_bare(list, merged, columns_of));
+                out.push_str(&replace_tail(tail, merged, &outputs_of(list, "", merged, columns_of), in_set, columns_of));
+            }
             Some(from) => {
                 let (list, after) = (&branch[..from], &branch[from + "FROM".len()..]);
                 let ends = CLAUSE_ENDS.iter().filter_map(|k| find_keyword(after, k, 0)).min().unwrap_or(after.len());
@@ -398,7 +419,7 @@ fn replace_in_query(
                         out.push_str(&replace_bare(list, &seen, columns_of));
                         out.push_str(&branch[from..from + "FROM".len()]);
                         out.push_str(&replace_bare(source, &seen, columns_of));
-                        out.push_str(&replace_tail(tail, &seen, &aliases_of(list), in_set, columns_of));
+                        out.push_str(&replace_tail(tail, &seen, &outputs_of(list, source, &seen, columns_of), in_set, columns_of));
                     }
                 }
             }
@@ -409,15 +430,80 @@ fn replace_in_query(
     out
 }
 
-/// The names a select list gives its items with an alias. (`SELECT` may stand
-/// before the first.)
-fn aliases_of(list: &str) -> Vec<String> {
+/// The outputs of a select list that have a name of `merged`, and what each
+/// is; `None` for an alias, which its name says best. `SELECT b.id … ORDER BY id` sorts by `b.id`, not by the merged
+/// `id`. (`SELECT` may stand before the first; `source` is the `FROM` list.)
+fn outputs_of(
+    list: &str,
+    source: &str,
+    merged: &[(String, String)],
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Vec<(String, Option<String>)> {
+    if merged.is_empty() {
+        return Vec::new();
+    }
     let list = list.trim();
     let list = if crate::core::sql_scan::starts_with_keyword(list, "SELECT") { &list["SELECT".len()..] } else { list };
-    crate::core::sql_scan::split_top_level(crate::core::rql::cte::without_set_quantifier(list), b',')
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for item in crate::core::sql_scan::split_top_level(crate::core::rql::cte::without_set_quantifier(list), b',') {
+        if item == "*" {
+            out.extend(merged.iter().map(|(name, e)| (name.clone(), Some(e.clone()))));
+            continue;
+        }
+        if let Some(label) = item.strip_suffix(".*") {
+            let label = unquote(label);
+            let columns = crate::core::rql::join_write::source_relations(source)
+                .into_iter()
+                .find(|r| r.label == label)
+                .and_then(|r| columns_of(r.table.as_deref()?))
+                .unwrap_or_default();
+            let named = merged.iter().filter(|(name, _)| columns.contains(name));
+            out.extend(named.map(|(name, _)| (name.clone(), Some(format!("{}.{}", quote(&label), quote(name))))));
+            continue;
+        }
+        let (expr, alias) = crate::core::rql::lexer_query::split_alias(item);
+        if let Some(alias) = alias {
+            out.push((alias, None));
+            continue;
+        }
+        let name = crate::core::rql::distinct_on::figure_name(expr);
+        let Some((_, e)) = merged.iter().find(|(n, _)| *n == name) else { continue };
+        let is = if unquote(expr) == name { Some(e.clone()) } else { Some(replace_bare(expr.trim(), merged, columns_of)) };
+        out.push((name, is));
+    }
+    out
+}
+
+/// The terms of an `ORDER BY` or a `DISTINCT ON`, a name alone read as the one
+/// of `outputs` it names before it is one of `merged`. Two different outputs
+/// of the name are ambiguous: it is left bare, and refused so.
+fn replace_terms(
+    terms: &str,
+    merged: &[(String, String)],
+    outputs: &[(String, Option<String>)],
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> String {
+    let terms: Vec<String> = crate::core::sql_scan::split_top_level(terms, b',')
         .into_iter()
-        .filter_map(|item| crate::core::rql::lexer_query::split_alias(item).1)
-        .collect()
+        .map(|term| {
+            let name_end = if term.starts_with('"') {
+                crate::core::sql_scan::quoted_end(term.as_bytes(), 0, b'"')
+            } else {
+                term.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(term.len())
+            };
+            let after = term[name_end..].trim_start();
+            let alone = after.is_empty()
+                || ["ASC", "DESC", "NULLS", "USING"].iter().any(|k| crate::core::sql_scan::starts_with_keyword(after, k));
+            let name = unquote(&term[..name_end]);
+            let mut named = outputs.iter().filter(|(n, _)| alone && *n == name).map(|(_, e)| e);
+            match named.next() {
+                None => replace_bare(term, merged, columns_of),
+                Some(Some(e)) if named.all(|other| other.as_ref() == Some(e)) => format!("{e}{}", &term[name_end..]),
+                Some(_) => term.to_string(),
+            }
+        })
+        .collect();
+    terms.join(", ")
 }
 
 /// `tail`, what follows a query's `FROM` list, with the bare names of
@@ -428,7 +514,7 @@ fn aliases_of(list: &str) -> Vec<String> {
 fn replace_tail(
     tail: &str,
     merged: &[(String, String)],
-    outputs: &[String],
+    outputs: &[(String, Option<String>)],
     in_set: bool,
     columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> String {
@@ -443,27 +529,9 @@ fn replace_tail(
     if in_set {
         out.push_str(&tail[order..end]);
     } else {
-        let terms: Vec<String> = crate::core::sql_scan::split_top_level(&tail[terms_at..end], b',')
-            .into_iter()
-            .map(|term| {
-                let name_end = if term.starts_with('"') {
-                    crate::core::sql_scan::quoted_end(term.as_bytes(), 0, b'"')
-                } else {
-                    term.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(term.len())
-                };
-                let after = term[name_end..].trim_start();
-                let alone = after.is_empty()
-                    || ["ASC", "DESC", "NULLS", "USING"].iter().any(|k| crate::core::sql_scan::starts_with_keyword(after, k));
-                if alone && outputs.contains(&unquote(&term[..name_end])) {
-                    term.to_string()
-                } else {
-                    replace_bare(term, merged, columns_of)
-                }
-            })
-            .collect();
         out.push_str(&tail[order..terms_at]);
         out.push(' ');
-        out.push_str(&terms.join(", "));
+        out.push_str(&replace_terms(&tail[terms_at..end], merged, outputs, columns_of));
         if end < tail.len() {
             out.push(' ');
         }
@@ -489,8 +557,18 @@ pub(crate) fn rewrite_statement(
     // they are built (`cte::materialize`, which asks again).
     if crate::core::rql::cte::has_with_clause(sql) {
         let (defs, rest) = crate::core::rql::cte::split_with(sql).ok()??;
-        let seen = |name: &str| {
+        let relation = |name: &str| {
             if defs.iter().any(|d| d.name.eq_ignore_ascii_case(name)) { None } else { columns_of(name) }
+        };
+        let seen = |name: &str| {
+            let Some(def) = name.strip_prefix(DEFINED).and_then(|n| defs.iter().find(|d| d.name.eq_ignore_ascii_case(n))) else {
+                return relation(name);
+            };
+            let own = known_derived_columns(&def.body, &relation)?;
+            Some(match &def.columns {
+                Some(named) => named.iter().cloned().chain(own.into_iter().skip(named.len())).collect(),
+                None => own,
+            })
         };
         let rest = rest.trim();
         let prefix = sql.trim_end().strip_suffix(rest)?;
@@ -856,12 +934,15 @@ fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Op
         };
         match using {
             None => {
+                // `… USING (id) JOIN c ON c.x = id`. With an `id` of its own
+                // in `c` the name is ambiguous, there and from there on.
+                merged.retain(|(n, _)| !right.contains(n));
                 from_out.push_str(&format!(
                     " {} {} {} {}",
                     join_words,
                     quote(&r.table),
                     quote(&r.label),
-                    r.rest
+                    replace_bare(&r.rest, &merged, columns_of)
                 ));
                 columns.extend(right.iter().map(|c| (c.clone(), right_ref(c))));
             }
@@ -944,7 +1025,7 @@ fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Op
                     .iter()
                     .filter(|c| !using.contains(c))
                     .map(|c| (c.clone(), right_ref(c)));
-                merged.retain(|(n, _)| !using.contains(n));
+                merged.retain(|(n, _)| !right.contains(n));
                 merged.extend(front.iter().cloned());
                 columns = front.into_iter().chain(rest).chain(right_rest).collect();
             }
@@ -1005,6 +1086,14 @@ fn listed_item(
             return format!("{e} AS {}", quote(&name));
         }
     }
+    // `v id`: the last word is the alias, not the merged column.
+    if let [column, name] = item.split_whitespace().collect::<Vec<_>>().as_slice()
+        && !["NOT", "ALL", "DISTINCT"].iter().any(|k| column.eq_ignore_ascii_case(k))
+        && merged.iter().any(|(n, _)| *n == unquote(name))
+        && column.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'"' | b'.') || !b.is_ascii())
+    {
+        return format!("{} AS {name}", replace_bare(column, merged, columns_of));
+    }
     replace_bare(item, merged, columns_of)
 }
 
@@ -1028,7 +1117,7 @@ fn rewrite_top(
     let trimmed = sql.trim().trim_end_matches(';').trim_end();
     let query = trimmed.starts_with('(') || crate::core::sql_scan::starts_with_keyword(trimmed, "SELECT");
     if !query {
-        return rewrite_write(trimmed, columns_of);
+        return rewrite_insert(trimmed, columns_of).or_else(|| rewrite_write(trimmed, columns_of));
     }
     let operators = set_operators(trimmed);
     if operators.is_empty() {
@@ -1052,6 +1141,16 @@ fn rewrite_top(
         start = next;
     }
     changed.then(|| Ok(out.trim().to_string()))
+}
+
+/// `INSERT INTO t SELECT … FROM a JOIN b USING (id) …`: the query it reads,
+/// as one alone. It was "JOIN of 'b' is missing its ON condition".
+fn rewrite_insert(text: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Result<String, Refusal>> {
+    let body = crate::core::rql::lexer_ir::returning_split(text).map_or(text, |(body, _)| body);
+    let (_, query) = crate::core::rql::lexer_ir::insert_select_source(body)?;
+    let at = query.as_ptr() as usize - text.as_ptr() as usize;
+    let end = crate::core::rql::join::find_phrase(query, &["ON", "CONFLICT"], 0).unwrap_or(query.len());
+    Some(rewrite_statement(&query[..end], columns_of)?.map(|query| format!("{}{query} {}", &text[..at], text[at + end..].trim_start()).trim_end().to_string()))
 }
 
 /// An `UPDATE … FROM` or a `DELETE … USING` whose list joins by `USING` or
@@ -1195,36 +1294,29 @@ fn rewrite_select(
     let merged = merged_names(&read);
     // The select list: `*` as the merged list; a bare merged column under its
     // own name.
-    let list_start = {
-        let l = &trimmed[6..from];
-        let skipped = l.len() - l.trim_start().len();
-        6 + skipped
-            + if l
-                .trim_start()
-                .get(..8)
-                .is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT"))
-            {
-                8
-            } else {
-                0
-            }
+    let list = crate::core::rql::cte::without_set_quantifier(&trimmed[6..from]);
+    let mut outputs = outputs_of(list, from_text, &merged, columns_of);
+    // A computed one is written `COALESCE(…) AS id` below: sorted by as `id`.
+    for (name, is) in &mut outputs {
+        if is.as_ref().is_some_and(|e| e.starts_with("COALESCE(") && merged.iter().any(|(n, m)| n == name && m == e)) {
+            *is = None;
+        }
+    }
+    // `DISTINCT ON (id)` names an output first, as ORDER BY does.
+    let head = trimmed[..from - list.len()].trim_end();
+    let head = match head.find('(').filter(|_| head.ends_with(')')) {
+        Some(open) => format!("{}({})", &head[..open], replace_terms(&head[open + 1..head.len() - 1], &merged, &outputs, columns_of)),
+        None => head.to_string(),
     };
-    let list = &trimmed[list_start..from];
     let star = star_of(&read);
     let items: Vec<String> = crate::core::sql_scan::split_top_level(list, b',')
         .into_iter()
         .map(|item| listed_item(item, &star, &merged, columns_of))
         .collect();
-    // What ORDER BY finds among the outputs: an item's alias, and a merged
-    // column that is computed. (Any other is sorted by what it is.)
-    let mut outputs = aliases_of(list);
-    outputs.extend(merged.iter().filter(|(name, e)| {
-        e.starts_with("COALESCE(") && crate::core::sql_scan::split_top_level(list, b',').iter().any(|i| i.trim() == "*" || unquote(i) == *name)
-    }).map(|(name, _)| name.clone()));
     let tail = replace_tail(&after[end..], &merged, &outputs, in_set, columns_of);
     Some(Ok(format!(
         "{} {} FROM {} {}",
-        trimmed[..list_start].trim_end(),
+        head,
         items.join(", "),
         from_out,
         tail
@@ -1388,6 +1480,8 @@ mod tests {
             ("id IN (SELECT id FROM sb UNION SELECT z + id FROM sc)", "sa.id IN (SELECT id FROM sb UNION SELECT z + sa.id FROM sc)"),
             // Not known here whose it is: as written.
             ("id IN (SELECT id FROM w)", "sa.id IN (SELECT id FROM w)"),
+            // The ORDER BY of a set operation names its outputs.
+            ("id IN (SELECT 1 AS id UNION SELECT 2 ORDER BY id LIMIT 1)", "sa.id IN (SELECT 1 AS id UNION SELECT 2 ORDER BY id LIMIT 1)"),
             ("'id (SELECT id' = id", "'id (SELECT id' = sa.id"),
             ("v = 'ä' AND id = 1", "v = 'ä' AND sa.id = 1"),
         ] {
@@ -1412,6 +1506,70 @@ mod tests {
              GROUP BY COALESCE(sa.id, sb.id) ORDER BY id"
         );
         assert!(rw("SELECT v FROM sa FULL JOIN sb USING (id) ORDER BY id").ends_with("ORDER BY COALESCE(sa.id, sb.id)"));
+    }
+
+    /// `SELECT b.id … ORDER BY id` sorts by `b.id`, whose NULLs the merged
+    /// column does not have. Breaks when only aliases count as outputs.
+    #[test]
+    fn order_by_names_a_qualified_output() {
+        let from = "FROM sa sa LEFT JOIN sb sb ON sa.id = sb.id";
+        for (list, expected) in [("sb.id", "sb.id DESC"), ("sb.*", "sb.id DESC"), ("id, sa.id", "sa.id DESC"), ("id, sb.id", "id DESC"), ("sb.w", "sa.id DESC")] {
+            let text = rw(&format!("SELECT {list} FROM sa LEFT JOIN sb USING (id) ORDER BY id DESC"));
+            assert!(text.ends_with(&format!("{from} ORDER BY {expected}")), "{text}");
+        }
+        assert!(rw("SELECT id::text FROM sa LEFT JOIN sb USING (id) ORDER BY id").ends_with("ORDER BY sa.id::text"));
+        assert_eq!(
+            rw("SELECT DISTINCT ON (id) * FROM sa LEFT JOIN sb USING (id, k) ORDER BY id"),
+            "SELECT DISTINCT ON (sa.id) sa.id AS id, sa.k AS k, sa.v AS v, sb.w AS w \
+             FROM sa sa LEFT JOIN sb sb ON sa.id = sb.id AND sa.k = sb.k ORDER BY sa.id"
+        );
+    }
+
+    /// A type, a field, an alias and part of a longer word are no column.
+    #[test]
+    fn only_a_column_is_replaced() {
+        let columns = |name: &str| match name {
+            "da" | "db" => Some(["date", "year", "id"].map(String::from).to_vec()),
+            _ => None,
+        };
+        for (item, expected) in [
+            ("now()::date", "now()::date"),
+            ("extract(year FROM date)", "extract(year FROM da.date)"),
+            ("da.x date", "da.x AS date"),
+            ("idé", "idé"),
+            ("$$id$$", "$$id$$"),
+        ] {
+            let text = rewrite_statement(&format!("SELECT {item} FROM da JOIN db USING (date, year, id)"), &columns).unwrap().unwrap();
+            assert!(text.starts_with(&format!("SELECT {expected} FROM da da")), "{text}");
+        }
+    }
+
+    /// A later table with the name makes it ambiguous; one without it may
+    /// read it in its ON.
+    #[test]
+    fn a_later_join_reads_or_hides_a_merged_column() {
+        let on = rw("SELECT v FROM sa JOIN sb USING (id) JOIN sc ON z = id");
+        assert!(on.ends_with("JOIN sc sc ON z = sa.id"), "{on}");
+        let hidden = rw("SELECT k FROM sa JOIN sb USING (id, k) JOIN sc ON z = v");
+        assert!(hidden.starts_with("SELECT k FROM"), "{hidden}");
+    }
+
+    /// The columns a WITH definition shows decide whose a name is.
+    #[test]
+    fn a_subquery_over_a_with_definition() {
+        for (columns, name) in [("SELECT 1 AS n", "sa.id"), ("SELECT 1 AS id", "id"), ("SELECT * FROM sc", "sa.id")] {
+            let text = rw(&format!("WITH w AS ({columns}) SELECT v FROM sa JOIN sb USING (id) WHERE EXISTS (SELECT 1 FROM w WHERE 1 = id)"));
+            assert!(text.ends_with(&format!("(SELECT 1 FROM w WHERE 1 = {name})")), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_inserts_query_is_joined_by_using() {
+        assert_eq!(
+            rw("INSERT INTO sc (k) SELECT id FROM sa JOIN sb USING (id) ON CONFLICT DO NOTHING RETURNING k"),
+            "INSERT INTO sc (k) SELECT sa.id AS id FROM sa sa JOIN sb sb ON sa.id = sb.id ON CONFLICT DO NOTHING RETURNING k"
+        );
+        assert!(rewrite_statement("INSERT INTO sc VALUES ('using')", &cols).is_none());
     }
 
     #[test]

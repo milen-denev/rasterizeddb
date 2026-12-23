@@ -96,6 +96,14 @@ async fn a_subquery_reads_its_own_column_not_the_merged_one() {
                 "SELECT id /* id */, 'id' FROM ua JOIN ub USING (id) -- id",
                 &["1|id"],
             ),
+            (
+                "WITH w AS (SELECT 1 AS n) SELECT * FROM ua JOIN ub USING (id) WHERE EXISTS (SELECT 1 FROM w WHERE n = id)",
+                &["1|2|10"],
+            ),
+            (
+                "SELECT (SELECT 7 AS id UNION SELECT 8 ORDER BY id LIMIT 1) FROM ua JOIN ub USING (id)",
+                &["7"],
+            ),
         ],
     )
     .await;
@@ -123,6 +131,48 @@ async fn order_by_reads_the_output_name_first() {
                 "SELECT p FROM ua FULL JOIN ub USING (id) ORDER BY id",
                 &["2", "4", "NULL"],
             ),
+            (
+                "SELECT ub.id, p FROM ua FULL JOIN ub USING (id) ORDER BY id",
+                &["1|2", "4|NULL", "NULL|4"],
+            ),
+            (
+                "SELECT ua.id, ub.id FROM ua LEFT JOIN ub USING (id) ORDER BY id",
+                &["ERROR 42702"],
+            ),
+            (
+                "SELECT DISTINCT ON (id) * FROM ua JOIN ub USING (id) ORDER BY id",
+                &["1|2|10"],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// A cast's type and an alias are not the column of that name; a later table's
+/// `ON` may read it, and one with the name too makes it ambiguous.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_merged_name_is() {
+    check(
+        &format!("{SETUP}; CREATE TABLE da (date date, a int); INSERT INTO da VALUES ('2024-01-02',1); CREATE TABLE db (date date, b int); INSERT INTO db VALUES ('2024-01-02',2)"),
+        &[
+            ("SELECT count(*) FROM da JOIN db USING (date) WHERE date = '2024-01-02'::date", &["1"]),
+            ("SELECT p id FROM ua JOIN ub USING (id)", &["2"]),
+            ("SELECT * FROM ua JOIN ub USING (id) JOIN jc ON z = id * 10", &["1|2|10|10"]),
+            ("SELECT id FROM ua JOIN ub USING (id) JOIN sq ON sq.m = ub.id", &["ERROR 42702"]),
+        ],
+    )
+    .await;
+}
+
+/// The query of an `INSERT` and of a `CREATE TABLE … AS`.
+#[tokio::test(flavor = "multi_thread")]
+async fn using_in_a_query_that_is_stored() {
+    check(
+        SETUP,
+        &[
+            ("INSERT INTO jc SELECT id FROM ua JOIN ub USING (id) RETURNING z", &["1"]),
+            ("CREATE TABLE ct AS SELECT id, q FROM ua JOIN ub USING (id) WITH DATA; SELECT * FROM ct", &["1|10"]),
+            ("CREATE MATERIALIZED VIEW cm AS SELECT id, q FROM ua NATURAL JOIN ub; SELECT * FROM cm", &["1|10"]),
         ],
     )
     .await;

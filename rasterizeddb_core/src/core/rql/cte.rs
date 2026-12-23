@@ -4018,6 +4018,10 @@ pub(crate) async fn create_table_as(
     // `AS (SELECT …) UNION ALL (SELECT …)`, as the top level reads it.
     let unparenthesised = crate::core::sql_scan::plain_branch_parentheses(query);
     let query = unparenthesised.as_ref();
+    // `… AS SELECT … FROM a JOIN b USING (id)`, before anything reads the
+    // join: it was "JOIN of 'b' is missing its ON condition".
+    let joined = using_over_built(query, database)?;
+    let query = joined.as_deref().unwrap_or(query);
     let distinct_on = crate::core::rql::distinct_on::rewrite_statement(query);
     let query = distinct_on.as_deref().unwrap_or(query);
     use crate::core::rql::statement_snapshot::of_source;
