@@ -774,11 +774,14 @@ pub(crate) fn value_place(sql: &str, start: usize, end: usize) -> ValuePlace {
             let operand = before[..before.len() - held.len()].trim_end();
             // `'…'`, or `'…'::type`, as the first of two subqueries is by now.
             // (A boolean one is `true::boolean`.)
-            operand.ends_with('\'')
+            ends_in_whole_literal(operand)
                 || operand.rsplit_once("::").is_some_and(|(value, ty)| {
-                    (value.ends_with('\'') || ty.eq_ignore_ascii_case("boolean") && (value.ends_with("true") || value.ends_with("false")))
+                    (ends_in_whole_literal(value)
+                        || ty.eq_ignore_ascii_case("boolean") && (value.ends_with("true") || value.ends_with("false")))
                         && !ty.is_empty()
                         && ty.bytes().all(|b| is_identifier_byte(b) || matches!(b, b'(' | b')' | b'[' | b']'))
+                        // `coalesce(b, 'true'::boolean)` is no constant.
+                        && ty.matches('(').count() == ty.matches(')').count()
                 })
         } else {
             let operand = after[next.len()..].trim_start();
@@ -804,6 +807,31 @@ pub(crate) fn value_place(sql: &str, start: usize, end: usize) -> ValuePlace {
         Some(_) => ValuePlace::Whole,
         None => if top == Some(true) { ValuePlace::Item } else { ValuePlace::Whole },
     }
+}
+
+/// Whether `text` ends in a quoted constant that is an operand of its own:
+/// `a = 'x'`, `date 'x'`, and not the end of `f | B'0001'`.
+fn ends_in_whole_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !text.ends_with('\'') {
+        return false;
+    }
+    let mut open = bytes.len() - 1;
+    loop {
+        let Some(quote) = text[..open].rfind('\'') else { return false };
+        // `''` inside the constant is a quote of its text.
+        if quote > 0 && bytes[quote - 1] == b'\'' {
+            open = quote - 1;
+            continue;
+        }
+        open = quote;
+        break;
+    }
+    let head = text[..open].trim_end();
+    let before = head.trim_end_matches(|c: char| c.is_alphanumeric() || c == '_');
+    let word = &head[before.len()..];
+    !["LIKE", "ILIKE", "TO", "ESCAPE"].iter().any(|w| word.eq_ignore_ascii_case(w))
+        && !before.trim_end().ends_with(['+', '-', '*', '/', '%', '^', '|', '&', '#', '~', '@', '?', '!', '<', '>', '='])
 }
 
 /// Renders the single value a scalar subquery returned.
@@ -3330,6 +3358,10 @@ mod pinned_exists_tests {
             ("SELECT * FROM t WHERE @ = '1'", BesideConstant),
             ("SELECT * FROM t WHERE '1'::date = @", BesideConstant),
             ("SELECT * FROM t WHERE true::boolean = @", BesideConstant),
+            ("SELECT * FROM t WHERE a = 1 AND date '1''2' = @", BesideConstant),
+            ("SELECT * FROM t WHERE coalesce(b, 'true'::boolean) = @", Whole),
+            ("SELECT * FROM t WHERE f | B'0001' = @", Whole),
+            ("SELECT * FROM t WHERE f | '0001'::bit(4) = @", Whole),
             ("SELECT * FROM t WHERE a = @", Whole),
             ("SELECT * FROM t WHERE a = (@)", Whole),
             ("SELECT * FROM t WHERE 'ü' <> b AND a IN (@)", Whole),
