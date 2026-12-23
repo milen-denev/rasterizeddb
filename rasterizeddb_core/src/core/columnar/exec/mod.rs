@@ -580,6 +580,8 @@ async fn answer_taken(
             return declined(only, &sql_owned, &e);
         }
         let shape = planned.plan.shape();
+        // (Asked by the executor: the rows are another statement's input.)
+        let inner = given.is_some();
         let scales = match given {
             Some(Scales::Given(s)) => s,
             Some(Scales::Engine) => vec![crate::core::value_codec::DECIMAL_SCALE; shape.len()],
@@ -590,6 +592,7 @@ async fn answer_taken(
         // Written out as it is made, and each batch let go of in turn: the
         // answer is not held twice over, nor all of it where it is large.
         let out = answer::Writer::new(scales.clone());
+        let out = if inner { out.unpadded() } else { out };
         match run::run_out(&planned.plan, &ctx, &out) {
             Ok(()) => {}
             // A NUMERIC past the engine's 38 digits: the row executor carries

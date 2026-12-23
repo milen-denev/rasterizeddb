@@ -218,6 +218,11 @@ pub fn widened_branch_integers(
                 if text_beside {
                     return Some(DbType::bpchar(0));
                 }
+                // Lengths that differ: a `bpchar` of none, as PostgreSQL
+                // resolves them, its values one with or without blanks.
+                if others.iter().all(Option::is_some) && others.iter().any(|w| *w != Some(first)) {
+                    return Some(DbType::bpchar(0));
+                }
                 if others.iter().any(|w| *w != Some(first)) {
                     return None;
                 }
@@ -741,6 +746,9 @@ pub struct Combined {
     /// Each output column's nondeterministic collation: its rows are told
     /// apart by the key (`collation::set_op_collations`).
     collations: Vec<Option<crate::core::rql::collation::Strength>>,
+    /// The declared type of each output column whose stored cells are tagged
+    /// as text ([`stored_as_text`]).
+    kinds: Vec<Option<DbType>>,
     /// The integer type each output column is widened to, if any.
     widen: Vec<Option<DbType>>,
     /// Per branch, the scale each rescaled column's cells are at
@@ -769,6 +777,18 @@ impl Combined {
         self.collations = collations;
     }
 
+    /// Each output column's type, as far as its branches tell one: what a
+    /// stored cell of it, tagged as text, is compared by.
+    pub fn set_types(&mut self, types: &[Option<DbType>]) {
+        if self.documents.len() < types.len() {
+            self.documents.resize(types.len(), false);
+        }
+        for (document, t) in self.documents.iter_mut().zip(types) {
+            *document |= *t == Some(DbType::JSONB);
+        }
+        self.kinds = types.iter().map(|t| t.clone().filter(stored_as_text)).collect();
+    }
+
     pub fn new(
         parts: &UnionParts,
         documents: Vec<bool>,
@@ -789,6 +809,7 @@ impl Combined {
             state: ahash::RandomState::new(),
             documents,
             collations: Vec::new(),
+            kinds: Vec::new(),
             widen,
             rescale: None,
             sort,
@@ -899,7 +920,7 @@ impl Combined {
             let row = row.map_err(|e| format!("a UNION branch's rows could not be read: {}", e))?;
             if distinct {
                 key.clear();
-                duplicate_key(row, &self.documents, rescale, &self.widen, &self.collations, &mut key)
+                duplicate_key(row, &self.documents, &self.kinds, rescale, &self.widen, &self.collations, &mut key)
                     .map_err(|e| format!("a UNION branch's rows could not be read: {}", e))?;
                 let hash = self.state.hash_one(&key[..]);
                 let (keys, key_starts) = (&self.keys, &self.key_starts);
@@ -950,7 +971,7 @@ impl Combined {
             for row in serialized_rows(bytes) {
                 let row = row.map_err(read)?;
                 let mut key = Vec::new();
-                duplicate_key(row, &self.documents, rescale, &self.widen, &self.collations, &mut key).map_err(read)?;
+                duplicate_key(row, &self.documents, &self.kinds, rescale, &self.widen, &self.collations, &mut key).map_err(read)?;
                 rows.push(SetRow { branch, row, key });
             }
             sets.push(rows);
@@ -1029,6 +1050,7 @@ impl Combined {
             }
             let documents = &self.documents;
             let collations = &self.collations;
+            let kinds = &self.kinds;
             // A stable sort, so rows the keys call equal keep the order the
             // branches produced them in.
             order.sort_by(|&a, &b| {
@@ -1038,6 +1060,7 @@ impl Combined {
                         cells[a][key.position].as_ref(),
                         cells[b][key.position].as_ref(),
                         document,
+                        kinds.get(key.position).and_then(Option::as_ref),
                         collations.get(key.position).copied().flatten(),
                         key,
                     );
@@ -1214,6 +1237,7 @@ fn compare_cells(
     a: Option<&(DbType, &[u8])>,
     b: Option<&(DbType, &[u8])>,
     document: bool,
+    kind: Option<&DbType>,
     collation: Option<crate::core::rql::collation::Strength>,
     key: &SortKey,
 ) -> Ordering {
@@ -1231,7 +1255,7 @@ fn compare_cells(
                 Some(strength) if text_like(&a.0) && text_like(&b.0) => {
                     crate::core::rql::collation::compare(a.1, b.1, strength)
                 }
-                _ => compare_values(a, b, document),
+                _ => compare_values(a, b, document, kind),
             }
         }
     };
@@ -1239,7 +1263,7 @@ fn compare_cells(
 }
 
 /// Two non-NULL values of one output column, in PostgreSQL's order.
-fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool) -> Ordering {
+fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool, kind: Option<&DbType>) -> Ordering {
     let ((ta, va), (tb, vb)) = (a, b);
     // A stored document arrives typed as text and a computed one as `jsonb`;
     // both are documents and order as documents.
@@ -1271,15 +1295,22 @@ fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool) -> O
             };
         }
     }
-    // A `cidr` is an `inet`'s bytes: the two compare as one type.
-    let network = |t: &DbType| matches!(t, DbType::INET | DbType::CIDR);
-    if ta == tb || (network(ta) && network(tb)) {
+    // A stored cell is tagged with the type it is stored as, a computed one
+    // with its own (an array, a `timestamp`, a `cidr`): one type, whose order
+    // is the declared one's, or the computed cell's where none is known.
+    let stored = ta.physical();
+    if stored == tb.physical() {
+        let ty = match kind.filter(|_| stored == DbType::STRING) {
+            Some(kind) => kind,
+            None if *ta == DbType::STRING => tb,
+            None => ta,
+        };
         if va.is_empty() || vb.is_empty() {
             // Only text has an empty value, and it sorts first, as its bytes do.
             return va.len().cmp(&vb.len());
         }
         return crate::core::processor::concurrent_processor::compare_bytes_as_type(
-            ta.clone(),
+            ty.clone(),
             va,
             vb,
         );
@@ -1298,6 +1329,46 @@ fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool) -> O
     // Types PostgreSQL would not have put in one column. A fixed order keeps
     // the sort total.
     ta.to_byte().cmp(&tb.to_byte()).then_with(|| va.cmp(vb))
+}
+
+/// Whether a stored cell of `ty` is tagged as text while a computed one has
+/// its own tag: an array, a `bytea`, a bit string, a range and the like. (A
+/// document is told by [`Combined`]'s `documents`.)
+fn stored_as_text(ty: &DbType) -> bool {
+    !matches!(ty, DbType::STRING | DbType::BPCHAR(_) | DbType::JSONB | DbType::JSONTEXT) && ty.physical() == DbType::STRING
+}
+
+/// Each output column's type from its branches' (`types`): one stored as
+/// text wins over a constant's `text`, which is read as it. The flag is
+/// whether every column of the result has one.
+pub fn column_types(branches: &[String], types: &[Vec<Option<DbType>>]) -> (Vec<Option<DbType>>, bool) {
+    let mut out: Vec<Option<DbType>> = Vec::new();
+    let mut whole = false;
+    for (branch, types) in branches.iter().zip(types) {
+        if out.len() < types.len() {
+            out.resize(types.len(), None);
+        }
+        for (held, t) in out.iter_mut().zip(types) {
+            let Some(t) = t.as_ref().filter(|t| **t != DbType::NULL) else { continue };
+            if held.as_ref().is_none_or(|h| *h == DbType::STRING && *t != DbType::STRING) {
+                *held = Some(t.clone());
+            }
+        }
+        // A `*` is more columns than its branch's types say.
+        whole |= !types.is_empty() && !has_star(branch);
+    }
+    let whole = whole && out.iter().all(Option::is_some);
+    (out, whole)
+}
+
+/// Whether a `*` or `q.*` is among a branch's select items.
+fn has_star(branch: &str) -> bool {
+    crate::core::rql::cte::select_list_of(crate::core::sql_scan::without_outer_parentheses(branch)).is_none_or(|list| {
+        list.contains('*')
+            && crate::core::rql::lexer_ct::split_definitions(crate::core::rql::cte::without_set_quantifier(list))
+                .iter()
+                .any(|item| item.trim() == "*" || item.trim().ends_with(".*"))
+    })
 }
 
 fn text_like(ty: &DbType) -> bool {
@@ -1348,10 +1419,14 @@ fn number(ty: &DbType, v: &[u8]) -> Option<f64> {
 ///   whole number, as `int` and `float8` unify to `float8` and 1 = 1.0; any
 ///   other float is its value as an `f64`, zero and NaN each spelled once.
 /// - Text and a single character are their bytes, so `text` meets `varchar`.
-/// - Anything else keeps its type tag with its bytes, as before.
+/// - What is stored as text (an array, a `bytea`, a range) is keyed as text,
+///   by its value: a stored cell is tagged so, a computed one is not. `kinds`
+///   says the stored one's type.
+/// - Anything else keeps the tag it is stored under with its bytes.
 fn duplicate_key(
     row: &[u8],
     documents: &[bool],
+    kinds: &[Option<DbType>],
     rescale: Option<&[Option<u32>]>,
     widen: &[Option<DbType>],
     collations: &[Option<crate::core::rql::collation::Strength>],
@@ -1440,10 +1515,15 @@ fn duplicate_key(
                 let end = data.iter().rposition(|b| *b != b' ').map_or(0, |at| at + 1);
                 Some(std::borrow::Cow::Borrowed(&data[..end]))
             }
-            DbType::STRING => Some(std::borrow::Cow::Borrowed(data)),
+            DbType::STRING => Some(match kinds.get(position).and_then(Option::as_ref) {
+                Some(kind) => crate::core::pg_types::group_key(kind, data),
+                None => std::borrow::Cow::Borrowed(data),
+            }),
             DbType::CHAR => Some(std::borrow::Cow::Borrowed(
                 crate::core::value_codec::legacy_char_text(data).as_bytes(),
             )),
+            // By value: `{1.0}` is `{1}`.
+            t if t.physical() == DbType::STRING => Some(crate::core::pg_types::group_key(t, data)),
             _ => None,
         };
         match text {
@@ -1453,10 +1533,12 @@ fn duplicate_key(
                 out.extend_from_slice(&text);
             }
             None => {
-                // An interval, a range and an array by value: 1 day is 24 hours.
+                // An interval by value: 1 day is 24 hours.
                 let data = crate::core::pg_types::group_key(ty, data);
                 out.push(6);
-                out.push(ty.to_byte());
+                // A stored `timestamp` is tagged as the `timestamptz` it is
+                // stored as, a `cidr` as an `inet`.
+                out.push(ty.physical().to_byte());
                 out.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 out.extend_from_slice(&data);
             }
@@ -1516,8 +1598,60 @@ mod tests {
 
     fn key(columns: Vec<Column>, documents: &[bool]) -> Vec<u8> {
         let mut out = Vec::new();
-        duplicate_key(&serialized(columns), documents, None, &[], &[], &mut out).unwrap();
+        duplicate_key(&serialized(columns), documents, &[], None, &[], &[], &mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn a_stored_cell_and_a_computed_one_are_one_value() {
+        // Every type stored under another's tag.
+        for ty in [
+            DbType::BYTEA,
+            DbType::ARRAY,
+            DbType::BIT,
+            DbType::VARBIT,
+            DbType::TSVECTOR,
+            DbType::INT4RANGE,
+            DbType::NUMRANGE,
+            DbType::JSONTEXT,
+            DbType::TIMESTAMP,
+            DbType::CIDR,
+        ] {
+            let data = [0u8, 0, 0, 3, 7, 1, 9, 9];
+            let stored = (ty.physical(), &data[..]);
+            let computed = (ty.clone(), &data[..]);
+            let kinds = [Some(ty.clone()).filter(stored_as_text)];
+            let keyed = |(ty, data): &(DbType, &[u8])| {
+                let mut out = Vec::new();
+                duplicate_key(&serialized(vec![cell(1, ty.clone(), data)]), &[], &kinds, None, &[], &[], &mut out).unwrap();
+                out
+            };
+            assert_eq!(keyed(&stored), keyed(&computed), "{ty}");
+            assert_eq!(compare_values(&stored, &computed, false, None), Ordering::Equal, "{ty}");
+        }
+        // Two stored ones of a known type, by its order: B'1' after B'0001'.
+        let (short, long) = ([0u8, 0, 0, 1, 0x80], [0u8, 0, 0, 4, 0x10]);
+        let (short, long) = ((DbType::STRING, &short[..]), (DbType::STRING, &long[..]));
+        assert_eq!(compare_values(&short, &long, false, Some(&DbType::VARBIT)), Ordering::Greater);
+        assert_eq!(compare_values(&short, &long, false, None), Ordering::Less);
+    }
+
+    #[test]
+    fn a_columns_type_is_told_by_any_branch() {
+        let of = |branches: &[&str], types: &[Vec<Option<DbType>>]| {
+            column_types(&branches.iter().map(|b| b.to_string()).collect::<Vec<_>>(), types)
+        };
+        assert_eq!(
+            of(&["SELECT 'x', b FROM t", "SELECT a, f(b) FROM t"], &[
+                vec![Some(DbType::STRING), Some(DbType::BYTEA)],
+                vec![Some(DbType::ARRAY), None],
+            ]),
+            (vec![Some(DbType::ARRAY), Some(DbType::BYTEA)], true)
+        );
+        // A star is columns nobody counted.
+        assert!(!of(&["SELECT a, t.* FROM t"], &[vec![Some(DbType::ARRAY)]]).1);
+        assert!(!of(&["SELECT * FROM t"], &[vec![]]).1);
+        assert!(of(&["SELECT a * 2 FROM t"], &[vec![Some(DbType::I32)]]).1);
     }
 
     #[test]

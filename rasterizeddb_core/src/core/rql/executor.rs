@@ -9730,19 +9730,41 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         Err(e) => return ddl_error(&e),
     };
     combined.set_collations(collations);
+    // Each item's type: a column's as declared, and where that says nothing
+    // (an expression, an aggregate, a constant) the select list's own.
+    let declared: Vec<Vec<Option<crate::core::db_type::DbType>>> = parts
+        .branches
+        .iter()
+        .enumerate()
+        .map(|(at, b)| crate::core::rql::set_ops::branch_types(b, database, &[], at > 0))
+        .collect();
+    // Rows told apart or sorted: by each column's type, which a stored cell
+    // does not always say (`set_ops::Combined::set_types`). What the branches'
+    // texts leave open (a `*`, a join) a branch's description tells.
+    if compares || parts.order_by.is_some() {
+        let (mut types, mut whole) = crate::core::rql::set_ops::column_types(&parts.branches, &declared);
+        for branch in &parts.branches {
+            if whole {
+                break;
+            }
+            let columns = described_columns(crate::core::sql_scan::without_outer_parentheses(branch), database).await;
+            if types.len() < columns.len() {
+                types.resize(columns.len(), None);
+            }
+            for (held, (_, t)) in types.iter_mut().zip(&columns) {
+                if held.is_none() && *t != crate::core::db_type::DbType::NULL {
+                    *held = Some(t.clone());
+                }
+            }
+            whole = !columns.is_empty() && types.iter().all(Option::is_some);
+        }
+        combined.set_types(&types);
+    }
     // A NUMERIC column whose branches keep different scales: each cell at
     // its own (`set_ops::union_decimal_scales`).
     {
-        // Each item's type: a column's as declared, and where that says
-        // nothing (an expression, an aggregate, a constant) the select
-        // list's own. A branch typed by neither is unknown, which a NUMERIC
-        // column cannot be resolved with (refused below, never mixed).
-        let declared: Vec<Vec<Option<crate::core::db_type::DbType>>> = parts
-            .branches
-            .iter()
-            .enumerate()
-            .map(|(at, b)| crate::core::rql::set_ops::branch_types(b, database, &[], at > 0))
-            .collect();
+        // A branch typed by neither is unknown, which a NUMERIC column cannot
+        // be resolved with (refused below, never mixed).
         if declared.iter().any(|d| d.iter().any(|t| *t == Some(crate::core::db_type::DbType::DECIMAL)))
             || parts.branches.len() > declared.iter().filter(|d| !d.is_empty()).count()
         {
