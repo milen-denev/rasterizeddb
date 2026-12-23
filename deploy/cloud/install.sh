@@ -160,8 +160,14 @@ install -d -m 0750 "$etc"
 install -d -m 0700 "$etc/tls" "$etc/secrets" "$data"
 # What the running process was started with: a hand-over starts the new one
 # with the old one's arguments and environment, so a change of these needs a
-# restart.
-started_with() { { cat "$lib/$role.sh" "$etc/$role.env" 2>/dev/null || true; } | cksum; }
+# restart. A shard's script puts its secrets (S3 keys, the operator's
+# password) there too; a gateway reads its own from the files.
+started_with() {
+  {
+    cat "$lib/$role.sh" "$etc/$role.env" 2>/dev/null || true
+    [ "$role" != shard ] || cat "$etc/cluster.id" "$etc"/secrets/* 2>/dev/null || true
+  } | cksum
+}
 before=$(started_with)
 
 # This host's certificates and secrets, and nothing of any other host's.
@@ -259,14 +265,19 @@ RUST_LOG=warn
 EOF
 fi
 chmod 0640 "$etc/$role.env"
+# From here on this script may end early: what it has just written is the
+# service's again, or the version that serves could not start a second time.
+owner "$etc"
 # The new gateway reads this host's config, certificates and token before the
 # old one is replaced: a fault is found while customers are still served.
 # (A gateway that knows handover-link has --check-config; an older one would
 # take it for a key.)
 if [ "$role" = gateway ] && [ "$root" = / ] && [ -x "$installed" ] && "$kit/bin/$bin" --supports handover-link >/dev/null 2>&1; then
   ( set -a; . "$etc/gateway.env"; set +a
-    PATH="$kit/bin:$PATH" timeout 60 bash "$kit/scripts/gateway.sh" --check-config ) ||
+    PATH="$kit/bin:$PATH" timeout 60 bash "$kit/scripts/gateway.sh" --check-config ) || {
+    owner "$data"
     die "the new gateway does not accept this host's configuration (above); the old one was not replaced"
+  }
 fi
 # Renamed into place: the running process keeps its own file, and the one
 # before stays beside it (.prev) for a hand-over that fails.

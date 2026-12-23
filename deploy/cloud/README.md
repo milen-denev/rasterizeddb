@@ -147,8 +147,8 @@ Then the running service **hands over** to the new version where it can: it
 passes on its listening sockets, so no connection is refused
 ([zero downtime](../../docs/zero-downtime.md)). Where it cannot, the service is
 restarted. That is so when the running version is too
-old (a gateway before 1.2.7, a shard before 1.2.10) and when the start script or
-the `.env` file changed. `--restart` always restarts.
+old (a gateway before 1.2.7, a shard before 1.2.10) and when the start script,
+the `.env` file or a shard's secrets changed. `--restart` always restarts.
 
 - **The check first.** The new gateway reads the config before anything is
   replaced (`--check-config`, from 1.2.10 on). If it refuses it, the script
