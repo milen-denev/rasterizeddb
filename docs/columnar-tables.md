@@ -292,6 +292,9 @@ Two things to know about `pg_rdb_columnar_partitions`:
 `rows_outside` counts places in the row files that are not in a group yet, including those of
 deleted rows.
 
+`reltuples` in `pg_class` and `n_live_tup` in `pg_stat_user_tables` count the rows in row groups
+too. Before 1.2.10 both were 0 for a column-only table.
+
 ## Continuous materialized views
 
 A materialized view over an analytics table can keep itself up to date:

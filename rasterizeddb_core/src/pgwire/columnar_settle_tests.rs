@@ -900,6 +900,106 @@ async fn settled_rows_come_back() {
     assert_eq!(tag(&db, &mut s, "UNSETTLE TABLE us WHERE (id = 2)").await, "UNSETTLE 1");
 }
 
+/// They come back through the table's INSERT triggers, of every kind.
+#[tokio::test(flavor = "multi_thread")]
+async fn settled_rows_come_back_through_the_insert_triggers() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE seen (n INT)",
+        "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen VALUES (NEW.id); RETURN NEW; END $$",
+        "CREATE FUNCTION once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen VALUES (0); RETURN NULL; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (at, (when, seen)) in [
+        ("AFTER INSERT ON {t} FOR EACH ROW EXECUTE FUNCTION keep()", "1"),
+        ("BEFORE INSERT ON {t} FOR EACH ROW EXECUTE FUNCTION keep()", "1"),
+        ("AFTER INSERT ON {t} FOR EACH STATEMENT EXECUTE FUNCTION once()", "0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = format!("ut{at}");
+        for sql in [
+            "CREATE SETTLING TABLE {t} (id INT PRIMARY KEY, v INT) SETTLE WHEN (v > 5)",
+            "INSERT INTO {t} VALUES (1, 9)",
+            "SETTLE TABLE {t}",
+            &format!("CREATE TRIGGER tr {when}"),
+            "DELETE FROM seen",
+        ] {
+            ok(&db, &mut s, &sql.replace("{t}", &t)).await;
+        }
+        assert_eq!(tag(&db, &mut s, &format!("UNSETTLE TABLE {t} WHERE (id = 1)")).await, "UNSETTLE 1", "{when}");
+        assert_eq!(column(&db, &mut s, &format!("SELECT id FROM {t}")).await, ["1"], "{when}");
+        assert_eq!(column(&db, &mut s, "SELECT n FROM seen").await, [seen], "{when}");
+    }
+}
+
+/// The catalogue's row counts have the rows in row groups, which no slot of
+/// the row file holds: they were 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalogue_counts_the_rows_in_row_groups() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE co (id INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO co SELECT g FROM generate_series(1, 5000) g").await;
+    move_waiting(&db, "co").await.unwrap();
+    let live = "SELECT n_live_tup::bigint FROM pg_stat_user_tables WHERE relname = 'co'";
+    assert_eq!(one(&db, &mut s, "SELECT reltuples::bigint FROM pg_class WHERE relname = 'co'").await, "5000");
+    assert_eq!(one(&db, &mut s, live).await, "5000");
+    ok(&db, &mut s, "DELETE FROM co WHERE id <= 1000").await;
+    assert_eq!(one(&db, &mut s, live).await, "4000");
+    ok(&db, &mut s, "CREATE TABLE ce (id INT) USING column_only").await;
+    assert_eq!(one(&db, &mut s, "SELECT reltuples::bigint FROM pg_class WHERE relname = 'ce'").await, "0");
+}
+
+/// `GROUP BY` of computed keys named without an `AS`, in a continuous view.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuous_view_takes_a_name_without_an_as() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE ba (ts TIMESTAMPTZ NOT NULL, tn BIGINT, u INT, kd TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO ba VALUES ('2025-01-01 00:00:00+00', 4, 1, 'x'), ('2025-01-02 00:00:00+00', 7, 2, 'y')").await;
+    for (at, (query, want)) in [
+        ("SELECT tn%3 t, count(*) c FROM ba GROUP BY 1", "1|2"),
+        ("SELECT tn%3 t, count(*) c FROM ba GROUP BY tn%3", "1|2"),
+        ("SELECT u/2 t, count(*) c FROM ba GROUP BY t", "0|1,1|1"),
+        ("SELECT kd||'a' t, count(*) c FROM ba GROUP BY 1", "xa|1,ya|1"),
+        ("SELECT CASE WHEN u > 1 THEN 1 ELSE 0 END t, count(*) c FROM ba GROUP BY 1", "0|1,1|1"),
+        ("SELECT tn%3 t, sum(tn)+1 c FROM ba GROUP BY 1", "1|12"),
+        ("SELECT tn%3 t, count(*)*2 c FROM ba GROUP BY 1", "1|4"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW ba{at} WITH (refresh = 'continuous') AS {query}")).await;
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW ba{at}")).await;
+        assert_eq!(column(&db, &mut s, &format!("SELECT t || '|' || c FROM ba{at} ORDER BY 1")).await.join(","), want, "{query}");
+    }
+}
+
+/// A view whose output has the table's own name, or the dropped column's,
+/// does not read the column.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_of_a_view_is_no_column_it_reads() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE c (k INT, z INT)",
+        "CREATE VIEW v1 AS SELECT count(*) c FROM c",
+        "CREATE VIEW v2 AS SELECT k AS c FROM c",
+        "CREATE VIEW v3 AS SELECT count(*) z FROM c",
+        "CREATE VIEW v4 AS SELECT k c FROM c ORDER BY c",
+        "ALTER TABLE c DROP COLUMN z",
+        "INSERT INTO c VALUES (1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(column(&db, &mut s, "SELECT * FROM v3").await, ["1"]);
+    assert!(failed(&db, &mut s, "ALTER TABLE c DROP COLUMN k").await.contains("2BP01"));
+}
+
 /// A view over a column-only table keeps its columns from a drop, and goes
 /// with CASCADE; the rows in groups are read without the column.
 #[tokio::test(flavor = "multi_thread")]

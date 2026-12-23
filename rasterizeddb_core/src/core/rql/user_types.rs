@@ -475,9 +475,69 @@ pub fn enum_columns(database: &Database) -> Vec<(String, String, String)> {
 /// `__enum_<type>__<column>` and its expression `<column> IN (…)`.
 pub(crate) fn constraint_parts(name: &str, expression: &str) -> Option<(String, String)> {
     let rest = name.strip_prefix(CONSTRAINT_PREFIX)?;
+    let (ty, column) = split_column(rest, &constraint_column(expression)?)?;
+    Some((ty.to_string(), column.to_string()))
+}
+
+/// `<type>__<column>` in its two parts, the column as it is written there:
+/// a rename leaves a mixed-case one without quotes in the expression.
+fn split_column<'n>(rest: &'n str, column: &str) -> Option<(&'n str, &'n str)> {
+    let at = rest.len().checked_sub(column.len())?;
+    let ty = rest.get(..at)?.strip_suffix("__")?;
+    let own = rest.get(at..)?;
+    own.eq_ignore_ascii_case(column).then_some((ty, own))
+}
+
+/// The name of a check that stands for a column's type, from the one it was
+/// stored under; any other name as it is. Through 1.2.9 a partition put its
+/// own name before it, and a renamed column's enum check kept the old name.
+pub(crate) fn type_check_name(name: String, expression: &str) -> String {
+    const DOMAIN: &str = crate::core::rql::domains::CONSTRAINT_PREFIX;
+    if !name.contains(CONSTRAINT_PREFIX) && !name.contains(DOMAIN) {
+        return name;
+    }
+    let starts = |n: &str| n.starts_with(CONSTRAINT_PREFIX) || n.starts_with(DOMAIN);
+    let own = if starts(&name) {
+        name.as_str()
+    } else {
+        let at = name.match_indices('_').map(|(i, _)| i + 1).find(|&i| starts(&name[i..]));
+        let Some(at) = at else { return name };
+        &name[at..]
+    };
+    if let Some(rest) = own.strip_prefix(DOMAIN) {
+        return if rest.contains("__") { own.to_string() } else { name };
+    }
+    let rest = &own[CONSTRAINT_PREFIX.len()..];
+    let Some(column) = constraint_column(expression) else { return name };
+    if split_column(rest, &column).is_some() {
+        return own.to_string();
+    }
+    match rest.rsplit_once("__") {
+        Some((ty, _)) => format!("{CONSTRAINT_PREFIX}{ty}__{column}"),
+        None => name,
+    }
+}
+
+/// The name of the type check `name` of the column `from`, once that column
+/// is called `to`; `None` for a check that is not that column's type.
+pub(crate) fn renamed_type_check(name: &str, expression: &str, from: &str, to: &str) -> Option<String> {
+    if let Some((ty, column)) = constraint_parts(name, expression) {
+        return column.eq_ignore_ascii_case(from).then(|| format!("{CONSTRAINT_PREFIX}{ty}__{to}"));
+    }
+    let prefix = crate::core::rql::domains::CONSTRAINT_PREFIX;
+    let (domain, rest) = name.strip_prefix(prefix)?.split_once("__")?;
+    let (column, check) = match rest.split_once("__") {
+        Some((column, _)) => (column, &rest[column.len()..]),
+        None => (rest, ""),
+    };
+    column.eq_ignore_ascii_case(from).then(|| format!("{prefix}{domain}__{to}{check}"))
+}
+
+/// The column an enum constraint's expression reads.
+fn constraint_column(expression: &str) -> Option<String> {
     let expr = expression.trim();
     let expr = expr.strip_prefix('(').and_then(|e| e.strip_suffix(')')).map(str::trim).unwrap_or(expr);
-    let column = match expr.strip_prefix("cardinality(") {
+    Some(match expr.strip_prefix("cardinality(") {
         Some(mut inner) => {
             while let Some(rest) = inner.strip_prefix("array_remove(") {
                 inner = rest;
@@ -493,9 +553,7 @@ pub(crate) fn constraint_parts(name: &str, expression: &str) -> Option<(String, 
             let in_at = crate::core::rql::join::find_keyword(expr, "IN", 0)?;
             fold(expr[..in_at].trim())
         }
-    };
-    let ty = rest.strip_suffix(&format!("__{column}"))?;
-    Some((ty.to_string(), column))
+    })
 }
 
 /// The constraint that keeps `column` of an enum (or an array of one) to

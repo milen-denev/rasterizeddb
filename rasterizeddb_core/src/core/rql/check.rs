@@ -88,7 +88,7 @@ impl CheckConstraint {
         let (expression, written) = super::stored_calls::decode(&raw[129..129 + 513])
             .map_err(|e| format!("invalid UTF-8 in check-constraint record: {}", e))?;
         Ok(CheckConstraint {
-            name: read(0, 129)?,
+            name: super::user_types::type_check_name(read(0, 129)?, &expression),
             expression,
             written,
             is_deleted: raw[129 + 513] != 0,
@@ -1290,6 +1290,32 @@ mod tests {
             is_deleted: false,
         };
         assert_eq!(CheckConstraint::from_vec(&entry.into_vec()).unwrap(), entry);
+    }
+
+    /// Partitions made through 1.2.9 kept the check of an enum or domain
+    /// column under a name of their own, and were read as plain text.
+    #[test]
+    fn a_type_check_stored_under_a_partitions_name_is_read_under_its_own() {
+        let read = |name: &str, expression: &str| {
+            let entry = CheckConstraint {
+                name: name.to_string(),
+                expression: expression.to_string(),
+                written: None,
+                is_deleted: false,
+            };
+            CheckConstraint::from_vec(&entry.into_vec()).unwrap().name
+        };
+        assert_eq!(read("ep1___enum_md__m", "\"m\" IN ('sad', 'ok')"), "__enum_md__m");
+        assert_eq!(read("ep1___domain_posi__p__posi_check", "\"p\" > 0"), "__domain_posi__p__posi_check");
+        assert_eq!(read("ep1___domain_posi__p", "TRUE"), "__domain_posi__p");
+        // The column renamed since.
+        assert_eq!(read("__enum_md__m", "\"mood\" IN ('sad', 'ok')"), "__enum_md__mood");
+        assert_eq!(read("ep1___enum_md__m", "\"mood\" IN ('sad', 'ok')"), "__enum_md__mood");
+        assert_eq!(read("__enum_md__Mm", "Mm IN ('sad')"), "__enum_md__Mm");
+        // A client's own names.
+        assert_eq!(read("a___domain_b_check", "domain_b > 0"), "a___domain_b_check");
+        assert_eq!(read("a___enum_b_check", "enum_b > 0"), "a___enum_b_check");
+        assert_eq!(read("é___enum_md__m", "\"m\" IN ('é')"), "__enum_md__m");
     }
 
     #[test]
