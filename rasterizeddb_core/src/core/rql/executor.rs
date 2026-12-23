@@ -14781,9 +14781,19 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
             versions = table.ledger_versions(ts).await.map_err(|e| e.to_string())?;
         }
     }
+    // The database's other special tables, for the anchors they name: the
+    // schemas alone, which take no lock and need no privilege.
+    let others: Vec<_> = database
+        .relation_names()
+        .into_iter()
+        .filter(|n| !names.contains(n))
+        .filter_map(|n| database.schema_view(&n))
+        .filter(|view| view.schema().special.is_special())
+        .collect();
     let request = crate::core::ledger_hooks::LedgerRequest {
         sql,
         tables: held.iter().map(|(r, rows)| (r.schema(), rows.clone())).collect(),
+        others: others.iter().map(|view| view.schema()).collect(),
         versions,
         role: &role,
         superuser,

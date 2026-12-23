@@ -153,6 +153,7 @@ fn rows(store_key: &str, data: &str, default_db: &str) -> bool {
             let request = LedgerRequest {
                 sql: "VERIFY LEDGER",
                 tables: held.iter().map(|(t, rows)| (&t.schema, rows.clone())).collect(),
+                others: Vec::new(),
                 versions: Vec::new(),
                 role: "rdb-ledger-verify",
                 superuser: true,
