@@ -122,3 +122,12 @@ async fn append_prepend_and_cat_build_arrays() {
         assert_eq!(rows(&pool, sql).await, want, "{sql}");
     }
 }
+
+/// An empty array before an operator is its operand. A text that began with
+/// `ARRAY[]::` and ended in `[]` was read as the empty array alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_array_starts_an_expression() {
+    let (_s, pool) = server().await;
+    assert_eq!(rows(&pool, "SELECT ARRAY[]::int[]").await, ["{}"]);
+    assert_eq!(rows(&pool, "SELECT ARRAY[]::int[] || ARRAY[1, 2]::int[]").await, ["{1,2}"]);
+}

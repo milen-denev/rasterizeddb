@@ -1660,6 +1660,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     if let Some(rest) = text.strip_prefix("ARRAY[]").or_else(|| text.strip_prefix("array[]"))
         && let Some(target) = rest.trim_start().strip_prefix("::")
         && target.trim_end().ends_with("[]")
+        // The type alone: `ARRAY[]::int[] || $1::int[]` ends the same way.
+        && target.bytes().all(|b| b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'_' | b' ' | b'"' | b'.' | b'(' | b',' | b')' | b'[' | b']'))
     {
         return Ok(Expr::Literal {
             bytes: crate::core::value_codec::parse_array_literal("{}").expect("an empty array"),
@@ -1759,6 +1761,15 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     // a path over text, refused as PostgreSQL refuses it. With no path after
     // it, the `||` is the root. Read with the path first, both returned the
     // concatenation PostgreSQL never gives.
+    if let Some(parts) = concat_chain(text) {
+        crate::core::stack_limit::spare(parts.len())?;
+        let mut parts = parts.into_iter();
+        let mut whole = parse(parts.next().unwrap_or_default(), schema)?;
+        for part in parts {
+            whole = Expr::Concat(Box::new(whole), Box::new(parse(part, schema)?));
+        }
+        return Ok(whole);
+    }
     if let Some(concat_at) = top_level_concat(text) {
         let nesting = Nesting::of(text);
         let bytes = text.as_bytes();
@@ -1888,7 +1899,24 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     // `+` inside one looks top-level from out here; splitting there would tear
     // the block in half.
     if !is_number_literal(text) && !is_case_block(text) {
-        if let Some((at, op)) = top_level_arith(text) {
+        let operators = top_level_ariths(text);
+        if operators.len() > 1 && reads_alike_when_cut(text) {
+            // `a + b + c …`, read in one pass from the left: what the last
+            // operator's left side comes to, and that one's, and so on.
+            crate::core::stack_limit::spare(operators.len())?;
+            let end_of = |i: usize| operators.get(i).map_or(text.len(), |(at, _)| *at);
+            let mut whole = parse(&text[..end_of(0)], schema)?;
+            for (i, (at, op)) in operators.iter().enumerate() {
+                let end = end_of(i + 1);
+                let rhs = text[at + 1..end].trim();
+                if rhs.is_empty() {
+                    return Err(format!("'{}' has no right operand", op.symbol()));
+                }
+                whole = arith_of(whole, *op, parse(rhs, schema)?, text[..end].trim_end())?;
+            }
+            return Ok(whole);
+        }
+        if let Some((at, op)) = operators.last().copied() {
             let lhs = text[..at].trim();
             let rhs = text[at + 1..].trim();
             if lhs.is_empty() {
@@ -1897,18 +1925,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             if rhs.is_empty() {
                 return Err(format!("'{}' has no right operand", op.symbol()));
             }
-            let (l, r) = (date_operand(parse(lhs, schema)?), date_operand(parse(rhs, schema)?));
-            // `doc - 'key'`, `doc - 1`, `doc - '{a,b}'::text[]`.
-            if matches!(op, ArithOp::Sub) && static_type(&l) == DbType::JSONB {
-                let func = crate::core::rql::pg_functions::lookup("JSONB_DELETE", 2).expect("a known function")?;
-                return Ok(Expr::Call(TextFunc::Pg(func), vec![l, r]));
-            }
-            let l = untyped_operand(l, op, &r)?;
-            let r = untyped_operand(r, op, &l)?;
-            if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
-                return exact;
-            }
-            return Ok(fold_float_literal_into_decimal(Expr::Arith(Box::new(l), op, Box::new(r))));
+            return arith_of(parse(lhs, schema)?, op, parse(rhs, schema)?, text);
         }
 
         // `^` binds tighter than `*` and looser than a unary sign, and groups
@@ -9124,21 +9141,74 @@ fn in_exponent(bytes: &[u8], at: usize) -> bool {
     digits && (j == 0 || !(bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_'))
 }
 
-/// Finds the operator a binary arithmetic expression splits at, if any.
+/// `l op r`, written as `text`, its operands resolved to each other.
+fn arith_of(l: Expr, op: ArithOp, r: Expr, text: &str) -> Result<Expr, String> {
+    let (l, r) = (date_operand(l), date_operand(r));
+    // `doc - 'key'`, `doc - 1`, `doc - '{a,b}'::text[]`.
+    if matches!(op, ArithOp::Sub) && static_type(&l) == DbType::JSONB {
+        let func = crate::core::rql::pg_functions::lookup("JSONB_DELETE", 2).expect("a known function")?;
+        return Ok(Expr::Call(TextFunc::Pg(func), vec![l, r]));
+    }
+    let l = untyped_operand(l, op, &r)?;
+    let r = untyped_operand(r, op, &l)?;
+    if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
+        return exact;
+    }
+    Ok(fold_float_literal_into_decimal(Expr::Arith(Box::new(l), op, Box::new(r))))
+}
+
+/// Whether what stands before any operator of a chain in `text` is read as
+/// the whole is, down to its first operand: there is no path operator, whose
+/// path reaches over what follows it, and no empty array, which is read by
+/// how the text ends.
+fn reads_alike_when_cut(text: &str) -> bool {
+    !text.contains("->") && !text.contains("#>") && !text.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"ARRAY[]"))
+}
+
+/// The operands of `a || b || c …`, three or more, when `||` is the only
+/// operator of its precedence in `text` ([`parse`]): the tree they make can
+/// then be built from the left, where splitting at the last `||` read the
+/// text before it again for each one. `None` leaves the text to that.
+fn concat_chain(text: &str) -> Option<Vec<&str>> {
+    if !reads_alike_when_cut(text) || !text.contains("||") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let nesting = Nesting::of(text);
+    let mut parts = Vec::new();
+    let (mut from, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'|' && bytes.get(i + 1) == Some(&b'|') && nesting.top_level(i) {
+            parts.push(text[from..i].trim());
+            i += 2;
+            from = i;
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(text[from..].trim());
+    // Each one ends as an operand does, so that no operator of two or three
+    // characters was cut in half.
+    let whole = |p: &&str| {
+        p.bytes().next_back().is_some_and(|b| b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'_' | b')' | b']' | b'"' | b'\''))
+    };
+    (parts.len() > 2 && parts.iter().all(whole) && top_level_structural(text).is_none() && top_level_bitwise(text).is_none())
+        .then_some(parts)
+}
+
+/// The operators a binary arithmetic expression splits at, left to right.
 ///
-/// Scans right to left so the split lands on the *last* operator of a run,
-/// which is what makes `a - b - c` group as `(a - b) - c` rather than
-/// `a - (b - c)`. `+`/`-` are tried first because they bind loosest; only if
-/// there are none does it look for `*`, `/` or `%`.
-fn top_level_arith(text: &str) -> Option<(usize, ArithOp)> {
+/// The root is the *last* operator of a run, which is what makes `a - b - c`
+/// group as `(a - b) - c` rather than `a - (b - c)`. `+`/`-` are tried first
+/// because they bind loosest; only if there are none does it look for `*`,
+/// `/` or `%`.
+fn top_level_ariths(text: &str) -> Vec<(usize, ArithOp)> {
     // Quotes, parentheses and `CASE` arms are all nesting here: a `+` inside
     // `CASE … THEN n + 1 END` is the arm's, not the expression's.
     let nesting = Nesting::of(text);
     for pass in 0..2 {
         let bytes = text.as_bytes();
-        // Right-to-left would have to re-derive quote and paren state, so the
-        // scan runs forward and keeps the last candidate it saw.
-        let mut found: Option<(usize, ArithOp)> = None;
+        let mut found: Vec<(usize, ArithOp)> = Vec::new();
         for (i, ch) in text.char_indices() {
             let top = nesting.top_level(i);
             match ch {
@@ -9176,17 +9246,17 @@ fn top_level_arith(text: &str) -> Option<(usize, ArithOp)> {
                             || b == b'\''
                             || b == b'.');
                     if binds && !(wanted_additive && in_exponent(bytes, i)) {
-                        found = Some((i, op));
+                        found.push((i, op));
                     }
                 }
                 _ => {}
             }
         }
-        if found.is_some() {
+        if !found.is_empty() {
             return found;
         }
     }
-    None
+    Vec::new()
 }
 
 /// The last top-level `^` (exponentiation) in `text`, which is where a left
@@ -12618,7 +12688,7 @@ mod float_literal_fold_tests {
     /// The expression as `parse` built it before the fold: the same tree,
     /// with every literal as written.
     fn unfolded(text: &str, schema: &[SchemaField]) -> Expr {
-        match top_level_arith(text.trim()) {
+        match top_level_ariths(text.trim()).last().copied() {
             Some((at, op)) if !is_number_literal(text.trim()) => Expr::Arith(
                 Box::new(unfolded(&text.trim()[..at], schema)),
                 op,
@@ -12640,6 +12710,59 @@ mod float_literal_fold_tests {
             }
             _ => {}
         }
+    }
+
+    /// `text` split at its last operator again and again, as `parse` read a
+    /// chain before it read one in one pass.
+    fn from_the_right(text: &str, schema: &[SchemaField]) -> Expr {
+        let text = text.trim();
+        if let Some(at) = top_level_concat(text) {
+            return Expr::Concat(
+                Box::new(from_the_right(&text[..at], schema)),
+                Box::new(from_the_right(&text[at + 2..], schema)),
+            );
+        }
+        match top_level_ariths(text).last().copied() {
+            Some((at, op)) if !is_number_literal(text) && !is_case_block(text) => {
+                arith_of(from_the_right(&text[..at], schema), op, from_the_right(&text[at + 1..], schema), text).unwrap()
+            }
+            _ => parse(text, schema).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_chain_is_the_tree_its_last_operator_makes() {
+        let s = schema();
+        let long_sum = (0..60).map(|i| format!("{i} * i")).collect::<Vec<_>>().join(" - ");
+        let long_text = (0..60).map(|i| format!("'é{i}||'")).collect::<Vec<_>>().join(" || ");
+        for text in [
+            "i - 1 - 2",
+            "i - 1 + 2 * 3 - 4 / i",
+            "i * 2 / 3 % 4",
+            "1.10 + 2.205 - 0.1 + d",
+            "d + 1.5 - 1e+2 + 1.0E-3 - i",
+            "-i - -1 + -2",
+            "i - (1 - 2 - i) - 3",
+            "CASE WHEN i > 1 THEN i - 1 - 2 ELSE 0 END - 1 - CASE WHEN i < 2 THEN 1 END",
+            "'a' || i || 'b'",
+            "'a' || i - 1 - 2 || 'b + c - d' || (1 + 2)",
+            "'x' || CASE WHEN i > 1 THEN 'p' || 'q' || 'r' END || 'y'",
+            "DATE '2024-01-31' - 1 - 2",
+            long_sum.as_str(),
+            long_text.as_str(),
+        ] {
+            let read = parse(text, &s).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(format!("{read:?}"), format!("{:?}", from_the_right(text, &s)), "{text}");
+        }
+        // Not one operator cut in half, and not what a path reaches over.
+        assert_eq!(concat_chain("'a' || j->>'t' || 'b'"), None);
+        assert_eq!(concat_chain("'a' || 'b'"), None);
+        assert_eq!(concat_chain("1 | 2 || 'x' || 'y'"), None);
+        assert_eq!(concat_chain("'a||b' || 'c' || \"d||e\""), Some(vec!["'a||b'", "'c'", "\"d||e\""]));
+        assert!(parse("i - 1 - ", &s).is_err());
+        // An empty array is only the whole of its text.
+        assert!(!matches!(parse("ARRAY[]::int[] || '{1}'::int[]", &s), Ok(Expr::Literal { .. })));
+        assert!(matches!(parse("ARRAY[]::int[]", &s), Ok(Expr::Literal { .. })));
     }
 
     #[test]
@@ -13093,7 +13216,7 @@ mod case_nesting_tests {
         assert_eq!(top_level_concat(text), None);
         assert!(!is_case_block("CASE WHEN a THEN 1 END + CASE WHEN b THEN 2 END"));
         let sum = "CASE WHEN a THEN 1 END + CASE WHEN b THEN 2 END";
-        assert_eq!(top_level_arith(sum).map(|(at, _)| at), Some(sum.find(" + ").unwrap() + 1));
+        assert_eq!(top_level_ariths(sum).last().map(|(at, _)| at), Some(sum.find(" + ").unwrap() + 1));
         let concat = "'<' || CASE WHEN a THEN 'x' || 'y' END || '>'";
         assert_eq!(top_level_concat(concat), Some(concat.rfind("||").unwrap()));
         assert_eq!(case_block_end("CASE WHEN a THEN 'end' END x"), Some(26));
