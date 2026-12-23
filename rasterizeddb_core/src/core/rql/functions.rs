@@ -603,7 +603,7 @@ pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {
                 // A call stored as it was rewritten (a view's text) runs
                 // after a restart while its function is still this one.
                 if routine.language == crate::core::js::LANGUAGE {
-                    crate::core::js::register(&crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body));
+                    crate::core::js::register_routine(&routine.name, &routine.arg_names, &routine.body);
                 }
                 registry.names.insert(routine.name, ());
             }

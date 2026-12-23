@@ -9,7 +9,8 @@ JavaScript value, the body runs, and what it returns is the function's value.
 
 Cargo feature `js_functions` (in the default set). The engine is
 [QuickJS-ng](https://github.com/quickjs-ng/quickjs), an interpreter chosen for
-its footprint: a few hundred kilobytes for a runtime and no warm-up.
+its footprint: a few hundred kilobytes for a runtime and no warm-up. It runs
+in processes of its own ([below](#worker-processes)), never in the server's.
 
 ```sql
 SET CONFIG js.enabled = on;
@@ -24,7 +25,7 @@ SELECT id, label(name, qty) FROM items WHERE label(name, qty) LIKE 'W%';
 
 The body is a function's body: `return` gives the value. Parameters are
 named as declared; one without a name is `$1`, `$2`, … (as is one whose name
-is not a JavaScript identifier). The body runs in strict mode. `LANGUAGE js`
+is not a JavaScript identifier, `"my arg"`). The body runs in strict mode. `LANGUAGE js`
 is the same language.
 
 ## Values
@@ -37,7 +38,8 @@ is the same language.
 | `bigint` | number when exact as one (within ±2^53), otherwise a BigInt |
 | `numeric` | number when it has 15 significant digits or fewer, otherwise a string |
 | `json`, `jsonb` | the parsed value |
-| anything else (`date`, `timestamp`, `uuid`, arrays, …) | a string, as the value prints |
+| `timestamptz` | a string with its offset (`'2026-12-13 10:00:00+00'`), which `new Date` reads as that instant |
+| anything else (`date`, `time`, `timestamp`, `uuid`, `inet`, arrays, …) | a string, as the value prints |
 
 The result is read as the declared return type:
 
@@ -45,25 +47,71 @@ The result is read as the declared return type:
 |---|---|
 | `boolean` | a boolean |
 | `smallint`, `integer`, `bigint` | an integral number, a BigInt or a string of digits; a number with a fraction is an error, not rounded |
-| `real`, `double precision` | a number |
+| `real`, `double precision` | a number, a BigInt, or a string that is one; past the type's range is an error |
 | `json`, `jsonb` | any value, through `JSON.stringify` |
+| an array (`int[]`, `text[]`, …) | an array, nested for more dimensions, `null` for a NULL element; or a string that is an array literal |
+| `bytea` | a `Uint8Array`, an `ArrayBuffer`, or a string `bytea` reads; any other object is an error |
 | anything else | a string the type reads (`'2026-12-13'` for a `date`), a number, or an object as its JSON |
 
-`null`, `undefined` and a body that returns nothing are `NULL`.
+`null`, `undefined` and a body that returns nothing are `NULL`. Text with a
+NUL character is refused, as everywhere in SQL.
+
+A function's clock and time zone are UTC, whatever the host's or the
+session's: `new Date(…)` of a string without an offset reads it as UTC.
 
 ## Limits
 
 | Setting | Default | |
 |---|---|---|
 | `js.enabled` (`--js on`) | off | whether a JavaScript function can be created or called |
-| `js.memory_limit_mb` | 16 | what the runtime of one thread may hold |
-| `js.timeout_ms` | 5000 | how long one call may run; `statement_timeout` and a cancel request stop it too |
+| `js.memory_limit_mb` | 16 | what the JavaScript runtime of one worker process may hold; the process itself, three times that and 32 MB. 0 is no limit |
+| `js.timeout_ms` | 5000 | how long one call may run; past it by 250 ms its process is ended. 0 is no limit of its own. `statement_timeout`, a cancel request and a client that leaves stop a call too |
+| `js.workers` | 0 | how many worker processes there may be at once; 0 is twice the cores, from 4 to 64 |
 
 A function computes over its arguments and nothing else: there is no file,
 network, timer, module or `console`, and it cannot run SQL. Each function has
 its own global scope, so one function cannot change the built-ins another
 sees. Globals a function sets may or may not be there on its next call: do
-not keep state in them.
+not keep state in them. They are gone with the statement.
+
+## Worker processes
+
+JavaScript runs in worker processes: the server's own executable, started
+again when a first call needs one. What goes wrong in the interpreter, a
+crash included, ends that process and is an error of the one statement
+(SQLSTATE `38000`); the server and every other statement go on.
+
+- A worker belongs to one database and one role, and is never handed to
+  another. Between two statements of its owner it gets a new JavaScript
+  runtime.
+- One database computes in at most half of `js.workers` at a time. A call that
+  finds none free waits; after `js.timeout_ms` (10 seconds at least) it fails
+  with `53000`. A server with one busy database, or with many that each call
+  JavaScript now and then, is served better by a higher `js.workers`. An idle
+  worker is ended after a minute.
+- On Linux (x86-64 and aarch64) a worker gives up every right before it reads
+  a function: it can open no file and no connection, start no process and
+  signal none (seccomp). Where the kernel or a container forbids it to do so,
+  JavaScript functions are refused. **On macOS and Windows** a worker contains
+  a crash, an endless loop and memory, but not an attacker who takes over the
+  interpreter: let only trusted roles create functions there.
+- A call costs a round trip to the worker, and the first call of a database
+  and role the start of a process.
+
+Under systemd the service needs `OOMPolicy=continue`: by default systemd
+stops the whole service when the kernel ends any process of it for memory,
+and a worker is the first the kernel would choose.
+
+An application that embeds the server (`rasterizeddb_embedded`) is itself the
+executable that is started again, so it says so first in its `main`; without
+this line JavaScript functions are refused:
+
+```rust
+fn main() {
+    rasterizeddb_embedded::js_worker();
+    // the application
+}
+```
 
 ## Attributes
 
@@ -96,9 +144,11 @@ SELECT jt.id, p.label FROM jt JOIN pairs(2) p ON p.k = jt.id;
 ```
 
 `RETURNS TABLE (…)` and `RETURNS SETOF <table>` read each row from an object
-by its columns' names; a member that is missing is NULL. `RETURNS SETOF
-<type>` reads each element as the type, in a column named as the alias (or
-the function). A function that returns one value can be called in a `FROM`
+by its columns' names (an unquoted name in any case: `orderId` is `orderid`);
+a member that is missing is NULL. In a `RETURNS TABLE (…)` an element that is
+not an object is an error. `RETURNS SETOF <type>` reads each element as the
+type, in a column named as the alias (or the function). Each value is read as
+the table above says, `NaN`, large integers and BigInts included. A function that returns one value can be called in a `FROM`
 list too, as one row. A set-returning function is called in a `FROM` list
 only.
 
@@ -130,8 +180,8 @@ CREATE TRIGGER items_stamp BEFORE INSERT OR UPDATE ON items
 ```
 
 In a `BEFORE … FOR EACH ROW` trigger the object returned is the row written:
-a member gives its column's value, and a column it does not name keeps the
-value it had. Returning `null` skips the row; a body that returns nothing
+a member the body changed gives its column's value, and every other column
+keeps the value it had, with the digits JavaScript has no number for. Returning `null` skips the row; a body that returns nothing
 writes `NEW` as the body left it. An exception fails the statement. What an
 `AFTER` or statement-level trigger returns is not read.
 
@@ -152,6 +202,9 @@ exactly a catalogue function's, so no client runs JavaScript that
 An exception a function throws, and a value it returns that its return
 type cannot hold, reach the client as SQLSTATE `38000` with the function's
 name in the message, whether it ran in a query, a procedure or a trigger.
+So does a call stopped at a limit (`ran longer than js.timeout_ms`, `ran out
+of memory (js.memory_limit_mb)`) and one whose worker ended by itself (`ended
+its worker process (signal 11)`), which the server log notes as an error.
 
 ## Not yet
 

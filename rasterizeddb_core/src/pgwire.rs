@@ -9589,6 +9589,8 @@ where
             },
         }
     };
+    // `state.principal` is who the statement acts as (`SET ROLE`, a definer).
+    crate::core::js::begin_statement(&cancel, database.id, &state.principal.name);
 
     // Published for the length of the statement, so a CancelRequest finds
     // *this* statement's signal and nothing else. The guard clears the slot on

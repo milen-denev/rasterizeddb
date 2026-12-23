@@ -1993,6 +1993,9 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
 }
 
 fn main() -> std::io::Result<()> {
+    // Before all else: started as a worker for JavaScript functions, this
+    // process becomes one here and does nothing of what follows.
+    rasterizeddb_core::core::js::run_if_asked();
     // `pg_postmaster_start_time()` answers this moment.
     rasterizeddb_core::core::rql::pg_functions::server_started();
     // First, before anything compiled for x86-64-v3 has a chance to run: on a

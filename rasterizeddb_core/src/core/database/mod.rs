@@ -8283,6 +8283,7 @@ async fn run_native_query_in(
                 let base = session.statement_cancel(statement_timeout);
                 StdArc::new(if notices { base.collecting_notices() } else { base })
             };
+            session.js_statement(&signal);
             // For a cancelable request: the statement a `CANCEL` carrying its
             // token stops, for as long as it runs and no longer (the guard
             // clears the slot on every way out).

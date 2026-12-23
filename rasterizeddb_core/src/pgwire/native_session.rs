@@ -1778,6 +1778,11 @@ impl NativeSession {
         state
     }
 
+    /// Whose JavaScript a statement on the native autocommit path runs.
+    pub(crate) fn js_statement(&self, signal: &std::sync::Arc<crate::core::cancel::StatementCancel>) {
+        crate::core::js::begin_statement(signal, self.database.id, &self.user);
+    }
+
     /// The connection's sequence values, for a statement on the native
     /// autocommit path.
     pub(crate) fn sequence_scope(&self) -> crate::core::rql::sequence::session::Scope {

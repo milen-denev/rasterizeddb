@@ -3247,7 +3247,7 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG js.memory_limit_mb = 16",
         options: "",
-        help: "PREVIEW: megabytes the JavaScript runtime of one thread may hold; 0 is no limit; a runtime already made keeps its limit until a call of it is stopped",
+        help: "PREVIEW: megabytes the JavaScript runtime of one worker process may hold, and its process three times that and 32 MB; 0 is no limit; a change is the next call's",
     },
     ConfigKey {
         section: "js",
@@ -3255,7 +3255,15 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         hot: true,
         set_with: "SET CONFIG js.timeout_ms = 5000",
         options: "",
-        help: "PREVIEW: milliseconds one call of a JavaScript function may run; 0 leaves it to statement_timeout",
+        help: "PREVIEW: milliseconds one call of a JavaScript function may run; 250 past it its worker process is ended; 0 leaves it to statement_timeout",
+    },
+    ConfigKey {
+        section: "js",
+        key: "workers",
+        hot: true,
+        set_with: "SET CONFIG js.workers = 8",
+        options: "",
+        help: "PREVIEW: worker processes there may be at once for JavaScript functions, one database computing in half of them at most; 0 is twice the cores, from 4 to 64",
     },
     ConfigKey {
         section: "vacuum",
@@ -3639,6 +3647,7 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("js", "enabled") => if !crate::core::js::built() { "not built" } else if crate::core::js::enabled() { "on" } else { "off" }.to_string(),
             ("js", "memory_limit_mb") => crate::core::js::memory_limit_mb().to_string(),
             ("js", "timeout_ms") => crate::core::js::timeout_ms().to_string(),
+            ("js", "workers") => crate::core::js::workers_setting().to_string(),
             ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
             ("analytics", "job_secs") => crate::pgwire::declared_partition_statements::analytics::JOB_SECS.load(Ordering::Relaxed).to_string(),
             #[cfg(feature = "columnar")]
@@ -4196,6 +4205,14 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 "timeout_ms" => {
                     let n: u64 = v.parse().map_err(|_| format!("`{}` is not a number of milliseconds", value))?;
                     crate::core::js::set_timeout_ms(n);
+                    Ok(format!("{key} is now {n}"))
+                }
+                "workers" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    if n > 1024 {
+                        return Err(format!("{key} is at most 1024"));
+                    }
+                    crate::core::js::set_workers(n);
                     Ok(format!("{key} is now {n}"))
                 }
                 _ => Err(format!("`{}` has no live setter", key)),
