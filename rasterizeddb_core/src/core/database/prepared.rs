@@ -6,18 +6,95 @@
 //! (prepared, durable; `TransactionManager::prepare`) and its global id in
 //! `<data>/rdb_prepared`, replaced atomically. The transaction stays
 //! running and invisible, across restarts too, until a `COMMIT PREPARED` or
-//! `ROLLBACK PREPARED` names it, from this session or any other. A block
+//! `ROLLBACK PREPARED` names it, from this session or any other. Its locks
+//! stay as long, and with its savepoints they are in `<data>/rdb_prepared_held`,
+//! from which an open takes both again. A block
 //! that changed the schema is not prepared: its DDL copies and deferred
 //! drops are a commit-time step this does not carry.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::core::mvcc::TxId;
+use crate::core::mvcc::owner::LockOwner;
+use crate::core::mvcc::row_locks::{HeldLocks, RowLocks};
+use crate::core::mvcc::{TransactionManager, TxId, TxOutcome};
 
 use super::Database;
 
 const FILE: &str = "rdb_prepared";
+
+/// What else is known of them, a line of JSON each ([`Kept`]). A file of its
+/// own: a server before 1.2.10 reads the other one, and does not know this.
+const HELD_FILE: &str = "rdb_prepared_held";
+
+/// What a prepared transaction keeps to its outcome, by its id.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Kept {
+    tx: TxId,
+    /// Its savepoints that stand or fall with it.
+    #[serde(default)]
+    savepoints: Vec<TxId>,
+    #[serde(default)]
+    locks: HeldLocks,
+}
+
+/// The lines of [`HELD_FILE`] in `dir`, by transaction. One may be of a
+/// transaction that has ended.
+pub(crate) fn held_in(dir: &std::path::Path) -> Result<BTreeMap<TxId, String>, String> {
+    let path = dir.join(HELD_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut out = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let kept: Kept = serde_json::from_str(line).map_err(|e| format!("{}: a malformed line: {e}", path.display()))?;
+        out.insert(kept.tx, line.to_string());
+    }
+    Ok(out)
+}
+
+/// The transactions prepared in `dir`, with what each keeps.
+fn kept_in(dir: &std::path::Path) -> Result<Vec<Kept>, String> {
+    let mut held = held_in(dir)?;
+    prepared_in(dir)?
+        .into_values()
+        .map(|tx| match held.remove(&tx) {
+            Some(line) => serde_json::from_str(&line).map_err(|e| e.to_string()),
+            // (Prepared by a server before 1.2.10.)
+            None => Ok(Kept { tx, savepoints: Vec::new(), locks: HeldLocks::default() }),
+        })
+        .collect()
+}
+
+/// At open, before a table is: the prepared transactions of the database in
+/// `dir` have their savepoints again, and what was being prepared is rolled
+/// back.
+pub(super) fn restore(dir: &str, transactions: &TransactionManager) {
+    match kept_in(std::path::Path::new(dir)) {
+        Ok(all) => {
+            let all: Vec<(TxId, Vec<TxId>)> = all.into_iter().map(|k| (k.tx, k.savepoints)).collect();
+            transactions.adopt_prepared(&all);
+        }
+        Err(e) => log::error!("the prepared transactions could not be read, and stay as they are: {e}"),
+    }
+}
+
+/// At open, before a statement runs: they have their locks again. (Not one
+/// that ended just before the server stopped, whose line is still there:
+/// nothing would release them.)
+pub(super) fn take_locks(dir: &str, transactions: &TransactionManager, row_locks: &RowLocks) {
+    // (An error was told by [`restore`].)
+    for kept in kept_in(std::path::Path::new(dir)).unwrap_or_default() {
+        if transactions.outcome(kept.tx) != TxOutcome::InProgress {
+            continue;
+        }
+        if let Some(owner) = LockOwner::block(kept.tx) {
+            row_locks.take_again(owner, &kept.locks);
+        }
+    }
+}
 
 /// Held over each read-and-replace of a prepared-transactions file. Two
 /// sessions preparing (or finishing) at once would otherwise each write the
@@ -109,6 +186,31 @@ impl Database {
         Ok(())
     }
 
+    /// Adds `line` ([`Kept`]) to the file of what the prepared transactions
+    /// `all` keep, and leaves out those of others. The directory is synced by
+    /// [`Self::save_prepared`], which is to follow and names it.
+    fn save_held(&self, all: &BTreeMap<String, TxId>, line: &str) -> Result<(), String> {
+        use std::io::Write;
+        let path = self.prepared_path()?.with_file_name(HELD_FILE);
+        let held = held_in(path.parent().unwrap_or(std::path::Path::new(".")))?;
+        let io = |e: std::io::Error| format!("{}: {e}", path.display());
+        let tmp = path.with_extension("tmp");
+        let mut f = std::fs::File::create(&tmp).map_err(io)?;
+        let mut text = String::new();
+        for tx in all.values() {
+            if let Some(line) = held.get(tx) {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        text.push_str(line);
+        text.push('\n');
+        f.write_all(text.as_bytes()).map_err(io)?;
+        f.sync_all().map_err(io)?;
+        drop(f);
+        std::fs::rename(&tmp, &path).map_err(io)
+    }
+
     /// Prepares block transaction `tx` under global id `gid` (module docs).
     /// Answers the shard's clock (`shard::clock`), 0 where commits are not
     /// stamped.
@@ -138,7 +240,10 @@ impl Database {
         self.sync_other_locations().map_err(|e| e.to_string())?;
         self.sync_own_location().map_err(|e| e.to_string())?;
         let _gate = GATE.read();
-        self.transactions.prepare(tx).map_err(|e| format!("could not record the transaction prepared: {e}"))?;
+        let savepoints =
+            self.transactions.prepare(tx).map_err(|e| format!("could not record the transaction prepared: {e}"))?;
+        let locks = LockOwner::block(tx).map(|owner| self.row_locks.held_by(owner)).unwrap_or_default();
+        let line = serde_json::to_string(&Kept { tx, savepoints, locks }).map_err(|e| e.to_string())?;
         // Read again under the lock: another session may have prepared, or
         // finished, since the check above. On an error here the caller
         // aborts the transaction, as it does when the file cannot be written.
@@ -148,6 +253,7 @@ impl Database {
             return Err(in_use());
         }
         keep()?;
+        self.save_held(&all, &line)?;
         all.insert(gid.to_string(), tx);
         self.save_prepared(&all)?;
         Ok(crate::core::shard::clock::note_prepared(self.id, tx))
@@ -182,7 +288,9 @@ impl Database {
         }
         self.transactions.flush_deferred().map_err(|e| e.to_string())?;
         self.sync_own_location().map_err(|e| e.to_string())?;
-        self.row_locks.release_rows(tx);
+        if let Some(owner) = LockOwner::block(tx) {
+            self.row_locks.release_owner(owner);
+        }
         // The line is taken out of the file as it is now, not as it was
         // before the syncs above: other sessions wrote it meanwhile.
         let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

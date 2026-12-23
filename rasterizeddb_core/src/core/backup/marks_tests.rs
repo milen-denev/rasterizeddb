@@ -76,6 +76,7 @@ async fn a_restore_at_a_mark_holds_the_commits_before_it() {
     {
         assert_eq!(ids(&copy).await, [1, 2, 10], "the undecided one is not visible");
         assert_eq!(copy.prepared().unwrap().into_iter().collect::<Vec<_>>(), [("rdb2pc:gw:open".to_string(), undecided)]);
+        assert!(crate::core::database::held_in(&to).unwrap().contains_key(&undecided), "its locks came with it");
         copy.finish_prepared("rdb2pc:gw:open", false, None, || {}).unwrap();
         assert!(copy.prepared().unwrap().is_empty());
     }
@@ -134,7 +135,7 @@ fn a_restored_shard_serves_the_marks_map_and_refuses_another() {
         taken_at: 1,
         lsns: vec![CutLsn { database: String::new(), lsn: Some(5) }],
         segment_sequence: 1,
-        prepared: vec![PreparedAt { database: "shop".to_string(), gid: "rdb2pc:g:1".to_string(), transaction: 7 }],
+        prepared: vec![PreparedAt { database: "shop".to_string(), gid: "rdb2pc:g:1".to_string(), transaction: 7, held: String::new() }],
         shard: Some(ShardAt { shard: 1, map_epoch: map.epoch(), map_digest: String::new(), map: map.to_text(), signature: None }),
     };
     // What the snapshot copied, of another moment.

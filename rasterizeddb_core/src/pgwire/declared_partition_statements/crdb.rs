@@ -1096,15 +1096,27 @@ async fn export(database: &Arc<Database>, state: &mut SessionState, what: Export
         staging
     };
     let from = tri!(plain(database, tx, &source, TableMode::RowExclusive).await);
-    let moved = owner::under(&database.transactions, tx, OwnerKind::Block, store::move_waiting(&from, tx)).await;
-    let moved = tri!(moved.map_err(io_failure));
-    // The groups' bytes stay where they are while they are read, and the
-    // groups keep the ids they are dropped by: room that earlier drops left
-    // is taken up by groups moved into it, under new ones.
+    if !direct {
+        // (All of the staging table's rows wait. Nobody else can name it.)
+        let moved = owner::under(&database.transactions, tx, OwnerKind::Block, store::move_waiting(&from, tx)).await;
+        tri!(moved.map_err(io_failure));
+    }
+    // The groups' bytes stay where they are while they are read.
     let held = store::held(&from).await;
     let visibility = from.visibility_for(tx);
-    let groups = tri!(store::seen(&from, &visibility).await.map_err(io_failure));
-    let rows: u64 = groups.iter().map(|g| g.rows as u64).sum();
+    let mut groups = tri!(store::seen(&from, &visibility).await.map_err(io_failure));
+    groups.retain(|(g, gone)| store::rows_left(g, gone) > 0);
+    // The rows that wait in the row files stay there, and are further groups
+    // of the file. Its header says how many rows and groups there are, so
+    // they are cut into groups once before they are written.
+    let mut waiting = tri!(store::stored::Waiting::new(&from, &visibility).await.map_err(io_failure));
+    let (mut loose, mut loose_groups) = (0u64, 0u32);
+    while let Some(some) = tri!(waiting.next_group(&from, &visibility).await.map_err(io_failure)) {
+        loose += some.rows() as u64;
+        loose_groups += 1;
+    }
+    waiting.rewind();
+    let rows: u64 = groups.iter().map(|(g, gone)| store::rows_left(g, gone)).sum::<u64>() + loose;
     let mut columns = store::group_fields(&from.schema.fields);
     if direct && !named.is_empty() {
         // Those asked for, in the order they were asked for in.
@@ -1114,7 +1126,7 @@ async fn export(database: &Arc<Database>, state: &mut SessionState, what: Export
         file_id: file_id.unwrap_or_else(crate::core::value_codec::random_uuid_v4),
         made_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64),
         rows,
-        groups: groups.len() as u32,
+        groups: groups.len() as u32 + loose_groups,
         meta,
         table: table.to_string(),
         columns: columns
@@ -1127,34 +1139,73 @@ async fn export(database: &Arc<Database>, state: &mut SessionState, what: Export
             .collect(),
     };
     let mut writer = tri!(crdb::Writer::new(&header).map_err(engine));
-    for g in &groups {
-        let bytes = tri!(store::read_group(&from.io_schema, g).await.map_err(io_failure));
-        let mut chunks = Vec::with_capacity(g.fields.len());
-        for (order, meta) in g.fields.iter().zip(&g.columns) {
+    let file_group = |bytes: &[u8], fields: &[u64], metas: &[group::ChunkMeta], rows: u32| -> Result<crdb::FileGroup, Failure> {
+        let mut chunks = Vec::with_capacity(fields.len());
+        for (order, meta) in fields.iter().zip(metas) {
             // A column dropped since the group was written is not the
             // file's.
             let Some(at) = columns.iter().position(|(f, _)| f.write_order == *order) else { continue };
             let chunk = bytes.get(meta.offset as usize..meta.offset as usize + meta.len as usize);
             let class = chunk.and_then(|c| chunk::header(c).ok()).map(|h| h.class);
             let Some(chunk) = chunk.filter(|_| class.is_some_and(|c| chunk::class_holds(columns[at].1, c))) else {
-                return Ok(Err(engine(format!("a row group of \"{table}\" does not hold column \"{}\" as the table declares it", columns[at].0.name))));
+                return Err(engine(format!("a row group of \"{table}\" does not hold column \"{}\" as the table declares it", columns[at].0.name)));
             };
             chunks.push(crdb::FileChunk { column: at as u16, encoding: meta.encoding, stats: meta.stats.clone(), bytes: chunk.to_vec() });
         }
         if chunks.is_empty() && !named.is_empty() {
-            return Ok(Err(no_column_of(&format!("\"{table}\""))));
+            return Err(no_column_of(&format!("\"{table}\"")));
         }
         chunks.sort_by_key(|c| c.column);
-        tri!(writer.group(&crdb::FileGroup { rows: g.rows, chunks }).map_err(engine));
+        Ok(crdb::FileGroup { rows, chunks })
+    };
+    for (g, gone) in &groups {
+        let made = match gone {
+            None => {
+                let bytes = tri!(store::read_group(&from.io_schema, g).await.map_err(io_failure));
+                tri!(file_group(&bytes, &g.fields, &g.columns, g.rows))
+            }
+            // Rows deleted from it are not the file's.
+            Some(gone) => {
+                let left = tri!(store::rewrite::without(&from, g, gone).await.map_err(io_failure));
+                let (bytes, metas, fields) = left.parts();
+                tri!(file_group(bytes, fields, metas, left.rows()))
+            }
+        };
+        tri!(writer.group(&made).map_err(engine));
         tri!(out.put(database, state, writer.take(), false).await?);
+    }
+    let mut written = (0u64, 0u32);
+    while let Some(some) = tri!(waiting.next_group(&from, &visibility).await.map_err(io_failure)) {
+        let Some(some) = tri!(some.encode().map_err(io_failure)) else { continue };
+        let (bytes, metas, fields) = some.parts();
+        let made = tri!(file_group(bytes, fields, metas, some.rows()));
+        written = (written.0 + some.rows() as u64, written.1 + 1);
+        tri!(writer.group(&made).map_err(engine));
+        tri!(out.put(database, state, writer.take(), false).await?);
+    }
+    if written != (loose, loose_groups) {
+        return Ok(Err(engine(format!("{} rows of \"{table}\" were written of {loose} that wait in its row files", written.0))));
     }
     let end = tri!(writer.finish().map_err(engine));
     tri!(out.put(database, state, end, true).await?);
     if drain {
         if direct {
-            let ids: Vec<u64> = groups.iter().map(|g| g.id).collect();
-            let dropped = owner::under(&database.transactions, tx, OwnerKind::Block, store::drop_these(&from, &visibility, tx, &ids)).await;
-            tri!(dropped.map_err(io_failure));
+            let addrs: Vec<u64> = groups.iter().map(|(g, _)| g.addr).collect();
+            let deleted = owner::under(&database.transactions, tx, OwnerKind::Block, async {
+                let dropped = store::drop_exported(&from, &visibility, tx, &addrs).await?;
+                let taken = if loose > 0 { from.delete_waiting_rows(tx, visibility.clone(), None).await? } else { 0 };
+                Ok::<u64, io::Error>(dropped + taken)
+            })
+            .await;
+            // (The file may be with its reader already: the statement is not
+            // run again after a conflict.)
+            let deleted = tri!(deleted.map_err(|e| engine(e.to_string().replace(Table::<DbStorageProvider>::CONFLICT_RETRYABLE, ""))));
+            if deleted != rows {
+                return Ok(Err(refuse(
+                    "40001",
+                    format!("could not serialize access: {rows} rows of \"{table}\" were written and {deleted} were there to delete"),
+                )));
+            }
             store::reclaim_soon(from.clone());
         } else {
             let mut gone = Vec::new();
@@ -1182,7 +1233,8 @@ async fn export(database: &Arc<Database>, state: &mut SessionState, what: Export
     }
     drop(held);
     if direct
-        && moved > 0
+        && drain
+        && loose > 0
         && let Some(block) = state.transaction.as_mut()
         && !block.compact_after.iter().any(|t| Arc::ptr_eq(t, &from))
     {
@@ -1553,6 +1605,7 @@ impl Importer {
         }
         let added = owner::under(&database.transactions, tx, OwnerKind::Block, store::append(&plan.into, encoded, tx)).await;
         tri!(added.map_err(io_failure));
+        store::reclaim_soon(plan.into.clone());
         Ok(Ok(()))
     }
 

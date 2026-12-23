@@ -289,6 +289,26 @@ pub struct RowLocks {
     pub conflict_waits: ConflictWaitStats,
 }
 
+/// What the locks of a prepared transaction are written down as, to be taken
+/// again after a restart ([`RowLocks::held_by`], [`RowLocks::take_again`]).
+#[cfg(feature = "sharding_2pc")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldLocks {
+    /// The tables, each with its modes, a bit each.
+    pub tables: Vec<(String, u8)>,
+    pub rows: Vec<HeldRow>,
+}
+
+#[cfg(feature = "sharding_2pc")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HeldRow {
+    pub table: String,
+    pub key: Vec<u8>,
+    pub exclusive: bool,
+    /// A key a foreign-key check holds, and not a row.
+    pub referenced: bool,
+}
+
 /// Counts of conflict-retry waits, per retry site (`rql::conflict_wait::Site`
 /// indexes them): how many waits began on a live blocker, and how many
 /// ended because it did.
@@ -976,6 +996,64 @@ impl RowLocks {
         inner.release(id);
         inner.shrink();
         self.publish_counts(&inner);
+    }
+
+    /// What `owner` holds of tables, rows and referenced keys.
+    #[cfg(feature = "sharding_2pc")]
+    pub fn held_by(&self, owner: LockOwner) -> HeldLocks {
+        let id = owner.id();
+        let mut out = HeldLocks { tables: self.table_locks.tables_of(owner), rows: Vec::new() };
+        let inner = self.lock();
+        let Some(owned) = inner.owned.get(&id) else { return out };
+        let names: HashMap<NameId, &str> = inner.names.iter().map(|(name, id)| (*id, &**name)).collect();
+        for (space, name, key) in owned {
+            let map = match space {
+                Space::Row => &inner.rows,
+                Space::Referenced => &inner.referenced,
+            };
+            let exclusive = match map.get(&(*name, key.clone())) {
+                Some(Holder::Exclusive(holder)) if *holder == id => true,
+                Some(Holder::Shared(holders)) if holders.contains(&id) => false,
+                _ => continue,
+            };
+            let Some(table) = names.get(name) else { continue };
+            out.rows.push(HeldRow {
+                table: table.to_string(),
+                key: key.to_vec(),
+                exclusive,
+                referenced: matches!(space, Space::Referenced),
+            });
+        }
+        out
+    }
+
+    /// Takes `held` for `owner`, a transaction prepared before a restart:
+    /// before anyone else can ask for a lock.
+    #[cfg(feature = "sharding_2pc")]
+    pub fn take_again(&self, owner: LockOwner, held: &HeldLocks) {
+        for (table, modes) in &held.tables {
+            for mode in TableMode::ALL {
+                if modes & (1u8 << mode as u8) != 0 && !self.table_locks.try_acquire(owner, table, mode) {
+                    log::error!("prepared transaction {} could not take its lock on \"{table}\" again", owner.id());
+                }
+            }
+        }
+        for row in &held.rows {
+            let space = if row.referenced { Space::Referenced } else { Space::Row };
+            let strength = if row.exclusive { LockStrength::Update } else { LockStrength::Share };
+            self.acquire_in(space, &row.table, &row.key, owner.id(), strength, &|_| true);
+        }
+    }
+
+    /// `owner`'s transaction was prepared: it writes no more and waits for
+    /// nobody, and keeps its locks until it is committed or rolled back
+    /// ([`Self::release_owner`]).
+    #[cfg(feature = "sharding_2pc")]
+    pub fn keep_prepared(&self, owner: LockOwner) {
+        if let Some(transactions) = &self.transactions {
+            transactions.family_tickets().release(owner.id());
+        }
+        self.clear_waiting_owner(owner.id());
     }
 
     /// Whether `owner` still holds (or awaits) a table lock. Diagnostic and

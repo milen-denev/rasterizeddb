@@ -5329,8 +5329,9 @@ fn finish_groups(total: Partial, keys: &[BE], aggs: Folds<'_>) -> Result<Batch, 
 /// For `DELETE … WHERE` on a column-only table: of `plan`, a filtered read
 /// of one table (`SELECT 1 FROM t WHERE …`, planned), the rows of each of
 /// its frozen groups the condition is true for, a flag a row, by group;
-/// groups with none are left out, and so are the rows outside groups.
-pub(super) fn matching(plan: &Plan, ctx: &Ctx) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
+/// groups with none are left out, and so are the rows outside groups. A row
+/// that is gone already is not looked at: the condition may fail on it.
+pub(super) fn matching(plan: &Plan, ctx: &Ctx) -> Result<Vec<super::Hits>, String> {
     let mut node = plan;
     while let Plan::Project { input, .. } = node {
         node = input;
@@ -5354,19 +5355,24 @@ pub(super) fn matching(plan: &Plan, ctx: &Ctx) -> Result<Vec<(std::sync::Arc<cra
         if g.made.is_some() {
             continue;
         }
-        if g.gone.is_some() {
-            return Err("a row group has rows changed since it was made".into());
-        }
         if filter.as_ref().is_some_and(|f| pruned(f, g, table, cols)) {
             continue;
         }
-        let rows = g.rows as usize;
+        // The rows that are left, by their numbers in the group.
+        let left: Option<Vec<u32>> = g.gone.as_ref().map(|bits| {
+            (0..g.rows).filter(|i| !crate::core::columnar::marks::bit(bits, *i as usize)).collect()
+        });
+        let of = g.rows as usize;
+        let rows = left.as_ref().map_or(of, |left| left.len());
+        if rows == 0 {
+            continue;
+        }
         let b = if cols.is_empty() {
             Batch::new(Vec::new(), rows)
         } else {
             let opened = open_group(table, cols, &seg, g, ctx)?;
             let mut pieces = Vec::new();
-            scan_group(table, cols, &[], &[], &emit, &opened, (0, rows), &mut |b| {
+            scan_group(table, cols, &[], &[], &emit, &opened, (0, of), &mut |b| {
                 pieces.push(b);
                 Ok(())
             })?;
@@ -5389,7 +5395,15 @@ pub(super) fn matching(plan: &Plan, ctx: &Ctx) -> Result<Vec<(std::sync::Arc<cra
             }
         }
         if hit.iter().any(|h| *h) {
-            out.push((g.meta.clone(), hit));
+            let hit = match &left {
+                None => hit,
+                Some(left) => {
+                    let mut all = vec![false; of];
+                    left.iter().zip(&hit).filter(|(_, hit)| **hit).for_each(|(i, _)| all[*i as usize] = true);
+                    all
+                }
+            };
+            out.push((g.meta.clone(), hit, g.gone.clone()));
         }
     }
     Ok(out)

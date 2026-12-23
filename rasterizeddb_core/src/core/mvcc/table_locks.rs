@@ -1261,6 +1261,26 @@ impl TableLocks {
         out
     }
 
+    /// Every table `owner` holds, with the modes, a bit each. (The fast path
+    /// first: what moves to the main one in between is there twice, not
+    /// missed.)
+    #[cfg(feature = "sharding_2pc")]
+    pub fn tables_of(&self, owner: LockOwner) -> Vec<(String, u8)> {
+        let mut out: Vec<(String, u8)> = Vec::new();
+        if let Some(list) = self.shard(shard_of(owner)).held.get(&owner) {
+            out.extend(list.iter().map(|(table, set)| (table.to_string(), set.0)));
+        }
+        let main = self.main();
+        if let Some(keys) = main.owned.get(&owner) {
+            for key in keys {
+                if let Some(state) = main.tables.get(&**key) {
+                    out.push((key.to_string(), state.held_by(owner).0));
+                }
+            }
+        }
+        out
+    }
+
     /// The tables `owner` holds ACCESS EXCLUSIVE on, in no order. A strong
     /// mode is only ever on the main path, so the shards need no look.
     pub fn exclusive_tables(&self, owner: LockOwner) -> Vec<String> {

@@ -3868,6 +3868,22 @@ const CONFIG_KEYS: &[ConfigKey] = &[
     },
     ConfigKey {
         section: "analytics",
+        key: "delete_marks",
+        hot: true,
+        set_with: "SET CONFIG analytics.delete_marks = off",
+        options: "on, off",
+        help: "whether a DELETE with a condition notes the rows it takes out of a column-only table's row groups, which a server before 1.2.10 cannot read, or writes each group that holds one again without them (rows noted already are left out either way; VACUUM FULL takes them away)",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "merge_groups",
+        hot: true,
+        set_with: "SET CONFIG analytics.merge_groups = off",
+        options: "on, off",
+        help: "whether small row groups of a column-only table are put together in the background, and those that lost a quarter of their rows written again without them",
+    },
+    ConfigKey {
+        section: "analytics",
         key: "row_group_rows",
         hot: true,
         set_with: "SET CONFIG analytics.row_group_rows = 8192",
@@ -4221,6 +4237,14 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("analytics", "compress_text") => if crate::core::columnar::symbols::enabled() { "on" } else { "off" }.to_string(),
             #[cfg(not(feature = "columnar"))]
             ("analytics", "compress_text") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "delete_marks") => if crate::core::columnar::marks::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "delete_marks") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "merge_groups") => if crate::core::columnar::store::rewrite::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "merge_groups") => "not built".to_string(),
             #[cfg(feature = "columnar")]
             ("analytics", "row_group_rows") => crate::core::columnar::group::rows_most().to_string(),
             #[cfg(not(feature = "columnar"))]
@@ -4829,6 +4853,26 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                         _ => return Err(format!("`{}` is not on or off for {}", value, key)),
                     };
                     crate::core::columnar::exec::set_by_key(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
+                "delete_marks" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::marks::set_enabled(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
+                "merge_groups" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::store::rewrite::set_enabled(on);
                     Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
                 }
                 #[cfg(feature = "columnar")]

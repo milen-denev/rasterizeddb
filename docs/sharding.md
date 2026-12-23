@@ -984,6 +984,10 @@ shard without a Raft group. In a group, turn it `on` once every member runs
 1.2.10: the leader's clock then travels in the log entries, and an older member
 halts at such an entry. `SHOW SHARD CLOCK` reports it.
 
+A prepared transaction keeps its locks until `COMMIT PREPARED` or `ROLLBACK
+PREPARED`, also over a restart of the shard: an `ALTER TABLE` of a table it
+wrote waits for it, as in PostgreSQL.
+
 A two-phase transaction has **one** timestamp on all its shards. Each part
 answers `PREPARE TRANSACTION 'gid' WITH CLOCK` with its clock, the gateway
 takes the highest, and `COMMIT PREPARED 'gid' AT '<timestamp>'` gives it to

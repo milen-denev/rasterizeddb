@@ -99,11 +99,11 @@ async fn a_delete_beside_the_background_move_takes_its_rows() {
     }
 }
 
-/// A session alone with its table deletes from it while the room its last
-/// deletes left is given back: that moves a group under a new id, and a
-/// `DELETE` that had found it by the old one failed with 40001.
+/// A session alone with its table deletes from it while the groups are tidied
+/// up: that writes a group down under a new id, and a `DELETE` that had found
+/// it by the old one failed with 40001.
 ///
-/// Mutation: `store::delete_where` without its `held` fails some of them.
+/// Mutation: `store::State::again` gives the group a new address too.
 #[tokio::test(flavor = "multi_thread")]
 async fn deletes_beside_the_room_given_back_meet_no_conflict() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,18 +134,18 @@ async fn deletes_beside_the_room_given_back_meet_no_conflict() {
     stop.store(true, Ordering::Relaxed);
     giving.await.unwrap();
     assert_eq!(line(&db, &mut s, "SELECT count(*), count(DISTINCT id), min(length(t)) FROM gb").await, "12228|12228|512");
-    // Room was given back: sixty groups were written anew over twelve.
+    // No delete wrote a group again.
     let after = crate::core::columnar::store::segment_end(&table).await;
     assert!(after < 4 * before, "{before} -> {after}");
 }
 
 /// A row group whose drop was rolled back is written down again before the
-/// status log forgets that it was, under another id. While someone reads the
-/// groups that waits, and so does the forgetting: read as a drop that
-/// committed, the group and every row in it would be gone. After a restart
-/// the rows are there too.
+/// status log forgets that it was, under another id: read as a drop that
+/// committed, the group and every row in it would be gone. Its bytes stay
+/// where they are, so someone who reads the groups does not hold it up. After
+/// a restart the rows are there too.
 ///
-/// Mutation: `store::sweep_only` answers `true` where it does nothing.
+/// Mutation: `store::sweep_only` leaves out the groups that were `undone`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rolled_back_drop_is_not_forgotten_while_the_groups_are_read() {
     use crate::core::columnar::store;
@@ -167,13 +167,12 @@ async fn a_rolled_back_drop_is_not_forgotten_while_the_groups_are_read() {
     assert_eq!(line(&db, &mut s, count).await, "3000|4501500");
 
     let reader = store::held(&*table).await;
-    let horizon = table.forget_horizon();
-    assert_eq!(table.neutralize_aborted_now().await.unwrap().advanced_to, None, "forgotten under a reader");
-    assert_eq!(table.forget_horizon(), horizon);
-    assert_eq!(line(&db, &mut s, count).await, "3000|4501500");
-    drop(reader);
     let swept = table.neutralize_aborted_now().await.unwrap().advanced_to;
     assert!(swept.is_some_and(|bound| bound > tx), "{swept:?} is not past {tx}");
+    let manifest = store::manifest(&table.io_schema).await.unwrap();
+    assert!(manifest.groups.iter().all(|g| g.dropped_tx != Some(tx)), "forgotten and still written down");
+    assert_eq!(line(&db, &mut s, count).await, "3000|4501500");
+    drop(reader);
     assert_eq!(line(&db, &mut s, count).await, "3000|4501500");
 
     drop((table, s));
@@ -251,8 +250,7 @@ async fn a_column_named_with_two_underscores_keeps_its_values() {
     ok(&db, &mut s, "INSERT INTO uo VALUES (4, 44, 'four', 10)").await;
     assert_eq!(one(&db, &mut s, &format!("{all} uo")).await, format!("{want} 4:44:four"));
     assert_eq!(line(&db, &mut s, "SELECT * FROM uo WHERE id = 1").await, "1|11|one|7");
-    // A delete writes the other rows of the group anew; a column added later
-    // leaves the values where they are.
+    // A column added after a delete leaves the values where they are.
     assert_eq!(tag(&db, &mut s, "DELETE FROM uo WHERE __x = 11").await, Ok("DELETE 1".to_string()));
     ok(&db, &mut s, "ALTER TABLE uo ADD COLUMN z INT").await;
     assert_eq!(one(&db, &mut s, &format!("{all} uo")).await, "2:-:two 3:33:- 4:44:four");
@@ -297,7 +295,7 @@ async fn a_column_the_row_groups_were_written_without_is_refused() {
         let left = if round == 0 { "1234" } else { "134" };
         assert_eq!(one(&db, &mut s, "SELECT string_agg(id::text, '' ORDER BY id) FROM lo").await, left);
         if round == 0 {
-            // The group is written anew, without the column still.
+            // The group is without the column still.
             assert_eq!(tag(&db, &mut s, "DELETE FROM lo WHERE id = 2").await, Ok("DELETE 1".to_string()));
         }
     }
@@ -381,7 +379,7 @@ async fn a_snapshot_older_than_a_change_of_layout_is_refused() {
     assert!(store::seen(&*table, &between).await.is_err(), "the first change stands");
     store::restore_relaid(&key, Some(second));
     db.abort_transaction(third);
-    let refused = |r: std::io::Result<Vec<std::sync::Arc<crate::core::columnar::group::GroupMeta>>>| {
+    let refused = |r: std::io::Result<Vec<store::SeenGroup>>| {
         r.is_err_and(|e| e.to_string().contains("could not serialize access"))
     };
     assert!(refused(store::seen(&*table, &before).await));

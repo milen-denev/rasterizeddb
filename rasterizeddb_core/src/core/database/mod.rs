@@ -6,7 +6,7 @@ pub mod index_checkpoint;
 #[cfg(feature = "sharding_2pc")]
 mod prepared;
 #[cfg(feature = "sharding_2pc")]
-pub(crate) use prepared::{prepared_gate, prepared_in};
+pub(crate) use prepared::{held_in, prepared_gate, prepared_in};
 #[cfg(test)]
 mod catalogue_present_tests;
 #[cfg(all(test, feature = "storage_pools"))]
@@ -2017,6 +2017,10 @@ impl Database {
             error!("The transaction status log is not covered by the WAL: {}", e);
         }
         let transactions = StdArc::new(TransactionManager::new(status));
+        #[cfg(feature = "sharding_2pc")]
+        if !in_memory {
+            prepared::restore(location, &transactions);
+        }
         // A block's DDL a crash interrupted (`block_ddl`): before any table
         // opens, the copies of a block that did not commit put back, and the
         // tables it created named, to drop once the database is open.
@@ -2318,6 +2322,10 @@ impl Database {
                     StdArc::clone(&transactions),
                 ));
                 transactions.set_row_locks(&row_locks);
+                #[cfg(feature = "sharding_2pc")]
+                if !in_memory {
+                    prepared::take_locks(location, &transactions, &row_locks);
+                }
                 row_locks
             },
             schema_generation: StdArc::new(std::sync::atomic::AtomicU64::new(first_schema_generation()).into()),

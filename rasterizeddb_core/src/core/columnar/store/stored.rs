@@ -9,7 +9,7 @@
 
 use std::io;
 
-use super::{class_for, group, groups_seen, held, left_out, pointers, read_group, refuse_left_out, refuse_relaid};
+use super::{class_for, group, groups_seen, held, left_out, marks, pointers, read_group, refuse_left_out, refuse_relaid};
 use crate::core::columnar::chunk::{Column, cell_bytes};
 use crate::core::db_type::DbType;
 use crate::core::mvcc::Visibility;
@@ -54,12 +54,21 @@ pub async fn holds_null<S: StorageIO>(table: &Table<S>, visibility: &Visibility,
     let _segment = held(table).await;
     refuse_relaid(table, visibility)?;
     let groups = groups_seen(table, visibility).await?;
-    if let Some(field) = left_out([field], &groups) {
+    if let Some(field) = left_out([field], groups.iter().map(|(g, _)| g)) {
         return Err(refuse_left_out(&table.schema.name, field));
     }
-    for g in groups.iter().filter(|g| g.rows > 0) {
+    for (g, gone) in groups.iter().filter(|(g, gone)| super::rows_left(g, gone) > 0) {
         match g.fields.iter().position(|o| *o == field.write_order).and_then(|k| g.columns.get(k)) {
             Some(chunk) if chunk.stats.nulls == 0 => {}
+            // The count is of rows deleted since too: those left are looked
+            // at one by one.
+            Some(chunk) if gone.is_some() => {
+                let gone = gone.as_deref().expect("looked at above");
+                let column = group::decode_column(&read_group(&table.io_schema, g).await?, chunk).map_err(io::Error::other)?;
+                if (0..column.rows).any(|i| !marks::bit(gone, i) && !column.is_valid(i)) {
+                    return Ok(true);
+                }
+            }
             _ => return Ok(true),
         }
     }
@@ -83,12 +92,12 @@ where
     let _segment = held(table).await;
     refuse_relaid(table, visibility)?;
     let groups = groups_seen(table, visibility).await?;
-    if let Some(field) = left_out(fields, &groups) {
+    if let Some(field) = left_out(fields, groups.iter().map(|(g, _)| g)) {
         return Err(refuse_left_out(&table.schema.name, field));
     }
     let flags: Vec<Option<SchemaField>> =
         fields.iter().map(|f| nullable::flag_field(&f.name, &table.schema.fields).cloned()).collect();
-    for g in &groups {
+    for (g, gone) in &groups {
         let bytes = read_group(&table.io_schema, g).await?;
         // A column the group was written without reads NULL.
         let mut columns: Vec<Option<Column>> = Vec::with_capacity(fields.len());
@@ -103,8 +112,11 @@ where
         let mut at = 0;
         while at < all {
             let end = (at + ROWS_AT_ONCE).min(all);
-            let rows: Vec<Row> = (at..end).map(|i| grouped_row(fields, &flags, &columns, i)).collect();
-            if look(&rows).map_err(io::Error::other)? {
+            let rows: Vec<Row> = (at..end)
+                .filter(|i| !gone.as_ref().is_some_and(|bits| marks::bit(bits, *i)))
+                .map(|i| grouped_row(fields, &flags, &columns, i))
+                .collect();
+            if !rows.is_empty() && look(&rows).map_err(io::Error::other)? {
                 return Ok(true);
             }
             drop(rows);
@@ -192,5 +204,75 @@ async fn pause() -> io::Result<()> {
     match crate::core::cancel::tripped() {
         Some(reason) => Err(io::Error::other(reason.eval_error().as_str())),
         None => Ok(()),
+    }
+}
+
+/// The rows of a column-only table that wait in its row files, as one
+/// snapshot sees them, handed over a row group's worth at a time in the order
+/// they were inserted: for an export, which moves none of them.
+///
+/// Only the ids and places of the rows are held between two groups, not the
+/// files as they are: a compaction meanwhile puts rows elsewhere, which is
+/// found out by their ids.
+pub struct Waiting {
+    /// Each row's id and the slot it was in when this was made out.
+    order: Vec<(u64, u64)>,
+    next: usize,
+}
+
+impl Waiting {
+    pub async fn new<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Waiting> {
+        let _gate = table.compaction_gate.read().await;
+        let _reading = table.reading()?;
+        Ok(Waiting { order: super::waiting_order(table, visibility).await?, next: 0 })
+    }
+
+    /// To the first row again.
+    pub fn rewind(&mut self) {
+        self.next = 0;
+    }
+
+    /// The next row group's rows, not encoded yet; `None` when all were given.
+    /// The same rows make the same groups each time.
+    pub async fn next_group<S: StorageIO>(&mut self, table: &Table<S>, visibility: &Visibility) -> io::Result<Option<super::Loading>> {
+        if self.next >= self.order.len() {
+            return Ok(None);
+        }
+        let _gate = table.compaction_gate.read().await;
+        let _reading = table.reading()?;
+        refuse_relaid(table, visibility)?;
+        let io_rows = table.io_rows()?.clone();
+        let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+        let mut loading = super::Loading::new(table);
+        let mut found_again = false;
+        while self.next < self.order.len() && !loading.full() {
+            let first = self.order[self.next].1;
+            let left = &self.order[self.next..];
+            let run = left.iter().take(ROWS_AT_ONCE).zip(first..).take_while(|((_, slot), at)| slot == at).count();
+            let some = if first + run as u64 <= slots { pointers(table, first, run).await? } else { Vec::new() };
+            let there = some.len() == run
+                && some.iter().zip(left).all(|(p, (id, _))| p.id as u64 == *id && visibility.visible(p.deleted, p.xmin, p.xmax));
+            if !there {
+                if found_again {
+                    return Err(io::Error::other(format!("{}: a row is not where it was found", table.schema.name)));
+                }
+                // Moved since: the rows after the last one given.
+                found_again = true;
+                let given = self.next.checked_sub(1).map(|last| self.order[last].0);
+                self.order = super::waiting_order(table, visibility).await?;
+                self.next = given.map_or(0, |given| self.order.partition_point(|(id, _)| *id <= given));
+                continue;
+            }
+            for p in &some {
+                let row = p.fetch_row(io_rows.clone(), &loading.cells.fetch).await.map_err(io::Error::from)?;
+                loading.cells.push(&row)?;
+                self.next += 1;
+                if loading.full() {
+                    break;
+                }
+            }
+            pause().await?;
+        }
+        Ok((loading.rows() > 0).then_some(loading))
     }
 }

@@ -630,9 +630,8 @@ fn shell_refusal(name: &str) -> std::io::Error {
 
 /// A `DELETE` of `table`'s rows, as [`Table::delete_rows_as_of`]: that of
 /// a column-only table with a condition too, which takes the rows it holds
-/// for out of the row groups (each group that holds one made again without
-/// them, [`crate::core::columnar::store::delete_where`]) and out of the row
-/// files. `written` is the condition as the statement spells it, and the
+/// for out of the row groups ([`crate::core::columnar::store::delete_where`])
+/// and out of the row files. `written` is the condition as the statement spells it, and the
 /// alias the table goes by in it ([`crate::core::rql::lexer_dr::DeleteRow`]).
 pub async fn delete_rows_routed(
     table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
@@ -2290,7 +2289,14 @@ impl<S: StorageIO> Table<S> {
         // forget sweep before one can run.
         #[cfg(feature = "columnar")]
         if schema.special.is_column_only() {
-            crate::core::columnar::store::register_only(&*io_pointers, columnar_changes.clone(), io_schema.clone());
+            let alive = maintenance_alive.clone();
+            crate::core::columnar::store::register_only(
+                &*io_pointers,
+                columnar_changes.clone(),
+                io_schema.clone(),
+                compaction_gate.clone(),
+                move || alive.load(AtomicOrdering::Acquire),
+            );
         }
         Self {
             schema,
@@ -2406,6 +2412,13 @@ impl<S: StorageIO> Table<S> {
         Some(gate::Family { manager, owner })
     }
 
+    /// Who gives out this table's transactions: none for a table built
+    /// outside a database.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn transactions(&self) -> Option<StdArc<TransactionManager>> {
+        self.versions.load_full()
+    }
+
     /// The addresses of this table's in-memory structures, for the census
     /// (`index_store::census`): the filter, the indexes and every index in
     /// them.
@@ -2472,12 +2485,18 @@ impl<S: StorageIO> Table<S> {
         // writes row groups, into files that are another table's by then.
         if self.schema.special.is_columnar() {
             let _frozen = self.compaction_gate.write().await;
+            #[cfg(feature = "columnar")]
+            crate::core::columnar::store::writes_ended(self).await;
         }
         #[cfg(feature = "columnar")]
         if self.schema.special.is_column_only()
             && let Ok(d) = self.data()
         {
             crate::core::columnar::store::unregister_only(&*d.io_pointers);
+            // The instance that follows this one is told which row groups
+            // were made of rows that had waited: an older snapshot still
+            // sees them there.
+            crate::core::columnar::store::carry_moved(self).await;
         }
     }
 
@@ -2700,11 +2719,19 @@ impl<S: StorageIO> Table<S> {
     /// Deletes, as `deleted_by`, the rows of a column-only table's row files
     /// that `visibility` sees: those [`crate::core::columnar::store::move_waiting`]
     /// has written as row groups.
+    ///
+    /// `among`: only those of them whose ids it holds.
     #[cfg(feature = "columnar")]
-    pub(crate) async fn delete_waiting_rows(&self, deleted_by: TxId, visibility: Visibility) -> Result<u64> {
+    pub(crate) async fn delete_waiting_rows(
+        &self,
+        deleted_by: TxId,
+        visibility: Visibility,
+        among: Option<&std::collections::HashSet<u64>>,
+    ) -> Result<u64> {
         self.data()?;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
-        self.delete_rows_stamping("", fetch, None, deleted_by, Some(visibility), None).await
+        let deleted = self.delete_rows_locked("", fetch, None, deleted_by, Some(visibility), None, None, among).await?;
+        Ok(deleted.unwrap_or_default())
     }
 
     /// A row on its way into a column-only table's row groups, held to what
@@ -7698,6 +7725,7 @@ impl<S: StorageIO> Table<S> {
                     visibility.clone(),
                     Some(stripe),
                     collect.as_deref_mut(),
+                    None,
                 )
                 .await?
             {
@@ -7709,7 +7737,7 @@ impl<S: StorageIO> Table<S> {
                 collect.clear();
             }
         }
-        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect)
+        self.delete_rows_locked(where_clause, query_row_fetch, limit, deleted_by, visibility, None, collect, None)
             .await
             .map(|n| n.unwrap_or_default())
     }
@@ -7725,6 +7753,8 @@ impl<S: StorageIO> Table<S> {
     /// point update's scan valid makes this one's: from the scan to the
     /// stamp, every other writer of a row it can match needs a stripe it
     /// holds, or the write lock exclusively.
+    ///
+    /// `among`: of the rows found, only those with an id it holds.
     #[allow(clippy::too_many_arguments)]
     async fn delete_rows_locked(
         &self,
@@ -7735,6 +7765,7 @@ impl<S: StorageIO> Table<S> {
         visibility: Option<Visibility>,
         point: Option<usize>,
         mut collect: Option<&mut Vec<Row>>,
+        among: Option<&std::collections::HashSet<u64>>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
@@ -7861,7 +7892,7 @@ impl<S: StorageIO> Table<S> {
         let mut pending_filters: Vec<PendingFilterOp> = Vec::new();
 
         for pwo in matches.into_iter() {
-            if pwo.pointer.deleted {
+            if pwo.pointer.deleted || among.is_some_and(|ids| !ids.contains(&(pwo.pointer.id as u64))) {
                 continue;
             }
 

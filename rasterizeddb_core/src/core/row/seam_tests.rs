@@ -38,6 +38,7 @@ const SCHEMA_ONLY: &[&str] = &[
     "cleared_below_for_tests",
     "scope_cache_to_database",
     "enable_versioning",
+    "transactions",
     "visibility_for",
     // The statement snapshot over `visibility_for`, and the cache counters:
     // all on `Table`, none on its data.
@@ -510,7 +511,7 @@ async fn a_shell_refuses_every_data_method() {
     #[cfg(feature = "columnar")]
     {
         expect("reading", unit(shell.reading()));
-        expect("delete_waiting_rows", unit(shell.delete_waiting_rows(1, vis()).await));
+        expect("delete_waiting_rows", unit(shell.delete_waiting_rows(1, vis(), None).await));
     }
     expect("filters_ready", unit(shell.filters_ready()));
     expect("wait_indexes_ready", unit(shell.wait_indexes_ready(std::time::Duration::from_millis(1)).await));

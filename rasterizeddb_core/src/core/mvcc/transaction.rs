@@ -1717,13 +1717,63 @@ impl TransactionManager {
     /// recorded `0b11` and made durable, the transaction left running and
     /// invisible until [`Self::commit`] or [`Self::abort`] decides it, in this
     /// run or after a restart (sharding-plan.md B5).
+    ///
+    /// Its savepoints that were not rolled back are recorded with it, and
+    /// returned: every statement of several rows in a block has one, and an
+    /// open that found no record of it took what it wrote for a crashed
+    /// transaction's. Whose they are is the caller's to keep
+    /// ([`Self::adopt_prepared`]).
     #[cfg(feature = "sharding_2pc")]
-    pub fn prepare(&self, tx: TxId) -> std::io::Result<()> {
-        if !self.inner.read().running.contains(&tx) {
-            return Err(std::io::Error::other(format!("transaction {tx} is not running")));
+    pub fn prepare(&self, tx: TxId) -> std::io::Result<Vec<TxId>> {
+        let savepoints: Vec<TxId> = {
+            let inner = self.inner.read();
+            if !inner.running.contains(&tx) {
+                return Err(std::io::Error::other(format!("transaction {tx} is not running")));
+            }
+            Self::collect_family(&inner, tx).into_iter().filter(|id| *id != tx && !inner.rolled_back.contains(id)).collect()
+        };
+        for id in &savepoints {
+            self.status.record_prepared(*id);
         }
         self.status.record_prepared(tx);
-        self.status.flush()
+        self.status.flush()?;
+        Ok(savepoints)
+    }
+
+    /// At open: the transactions still prepared, each with the savepoints
+    /// [`Self::prepare`] answered, are one family each again. What else was
+    /// found prepared is ended: a savepoint as its transaction did, when a
+    /// crash came between the two records, and a transaction that no global id
+    /// names as aborted, for its `PREPARE` was never answered and nobody
+    /// could end it.
+    #[cfg(feature = "sharding_2pc")]
+    pub(crate) fn adopt_prepared(&self, prepared: &[(TxId, Vec<TxId>)]) {
+        let mut left: BTreeSet<TxId> = self.status.prepared_at_open().iter().copied().collect();
+        if left.is_empty() {
+            return;
+        }
+        for (root, savepoints) in prepared {
+            if left.remove(root) {
+                let mut inner = self.inner_write();
+                for id in savepoints {
+                    if *id != *root && left.remove(id) {
+                        inner.parent.insert(*id, *root);
+                        inner.children.entry(*root).or_default().push(*id);
+                    }
+                }
+                self.publish_savepoints(&inner);
+            } else if self.status.outcome(*root) == TxOutcome::Committed {
+                for id in savepoints {
+                    if left.remove(id) {
+                        self.commit(*id);
+                    }
+                }
+            }
+        }
+        for id in left {
+            log::warn!("transaction {id} was being prepared when the server stopped, and is rolled back");
+            self.abort(id);
+        }
     }
 
     pub fn commit(&self, tx: TxId) {

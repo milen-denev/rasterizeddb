@@ -749,6 +749,7 @@ async fn load_meta(
         let (bytes, columns) = super::group::encode_group(&classes, &cols)?;
         let meta = super::group::GroupMeta {
             id: u64::MAX,
+            addr: u64::MAX,
             seg_offset: 0,
             seg_len: bytes.len() as u64,
             rows: rows as u32,
@@ -761,6 +762,18 @@ async fn load_meta(
             columns,
         };
         groups.push(TableGroup { meta: std::sync::Arc::new(meta), gone: None, made: Some(std::sync::Arc::new(bytes)) });
+    }
+    // Many small groups cost a query more than their rows: put together once
+    // it has read them.
+    if table.schema.special.is_column_only()
+        && groups.len() > super::store::rewrite::MANY_SMALL
+        && super::store::rewrite::enabled()
+    {
+        let most = super::store::rewrite::group_size(&table);
+        let small = groups.iter().filter(|g| g.made.is_none() && super::store::rewrite::is_small(g, most)).count();
+        if small > super::store::rewrite::MANY_SMALL {
+            super::store::reclaim_soon(table.clone());
+        }
     }
     let gone = |g: &TableGroup| g.gone.as_ref().map_or(0, |b| b.iter().map(|w| w.count_ones() as u64).sum());
     let rows = groups.iter().map(|g| g.rows as u64 - gone(g)).sum();
@@ -1040,6 +1053,10 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
     l
 }
 
+/// A row group, a flag for each of its rows, whether a condition holds for
+/// it, and the rows that were gone before it was asked.
+pub type Hits = (std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>, super::store::Gone);
+
 /// The rows of column-only `table`'s row groups, as `visibility` sees them,
 /// that `where_sql` (the condition of a `DELETE`) is true for: each group
 /// that holds any, with a flag a row. The rows outside the groups are not
@@ -1051,7 +1068,7 @@ pub async fn matching_rows(
     where_sql: &str,
     alias: Option<&str>,
     visibility: &Visibility,
-) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
+) -> Result<Vec<Hits>, String> {
     let found = matching_rows_as(table.clone(), where_sql, alias, visibility, false).await;
     match found {
         // A NUMERIC past the engine's 38 digits: its column is read as it is
@@ -1079,7 +1096,7 @@ async fn matching_rows_as(
     alias: Option<&str>,
     visibility: &Visibility,
     raw: bool,
-) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
+) -> Result<Vec<Hits>, String> {
     let name = table.schema.name.clone();
     // No row group: every row is the row files', whose DELETE the row
     // executor runs, whatever the condition.
