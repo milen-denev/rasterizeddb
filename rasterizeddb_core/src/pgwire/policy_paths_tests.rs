@@ -233,6 +233,34 @@ async fn an_upsert_of_a_columnar_table_is_held_to_the_policies() {
     upserts_are_held(" USING columnar").await;
 }
 
+/// A row that breaks a policy and a constraint of the table breaks the
+/// policy, which PostgreSQL asks first; in a block and out of one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_is_asked_before_a_constraint() {
+    let (db, mut s) = by_command("").await;
+    let cases = [
+        ("INSERT INTO rl VALUES (2, 'rb', 'x')", NEW_ROW),
+        ("INSERT INTO rl VALUES (NULL, 'rb', 'x')", NEW_ROW),
+        ("INSERT INTO rl VALUES (40, 'ra', 'x'), (2, 'rb', 'x')", NEW_ROW),
+        ("UPDATE rl SET id = 2, body = 'bad' WHERE id = 1", NEW_ROW),
+    ];
+    fails_with(&db, &mut s, &cases).await;
+    ok(&db, &mut s, "BEGIN").await;
+    fails_with(&db, &mut s, &cases[..1]).await;
+    let e = refused(&db, &mut s, "SELECT 1").await;
+    assert!(e.contains("25P02"), "the block has failed: {e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    for (sql, code) in [
+        ("INSERT INTO rl VALUES (2, 'ra', 'x')", "23505"),
+        ("INSERT INTO rl VALUES (NULL, 'ra', 'x')", "23502"),
+        ("UPDATE rl SET id = 2 WHERE id = 1", "23505"),
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains(code), "{sql}: {e}");
+    }
+    assert_eq!(all_rows(&db, &mut s).await, ["1 ra a", "2 rb b", "3 ra c", "4 rb seen", "5 ra locked"]);
+}
+
 /// The policies read the row the triggers and the engine make of it: what a
 /// `BEFORE` trigger changed, a default, a generated column.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

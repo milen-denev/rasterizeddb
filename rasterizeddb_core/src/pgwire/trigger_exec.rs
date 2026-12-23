@@ -3253,11 +3253,20 @@ async fn fire_write(
         };
         state.triggers_suppressed.push(table.to_string());
         let run = fresh(Box::pin(query_resolved(database, state, &write)));
-        let (written, held) = fired.writing(table, triggers::holding(hold_all, run)).await;
+        let (written, actions) = fired.writing(table, triggers::holding(hold_all, run)).await;
         state.triggers_suppressed.pop();
         let stored = match written? {
             Ok(rows) => rows,
-            Err(e) => return Ok(Err(failure(e))),
+            Err(e) => {
+                let e = failure(e);
+                // An upsert's new row was asked for above.
+                if let (Some(checks), Some(new)) = (rls_check.filter(|_| event != Event::Insert || upsert.is_none()), &new)
+                    && Box::pin(policy_is_first(database, state, table, schema, fields, new, &assigned, checks, event, &e)).await?
+                {
+                    return Ok(Err(violates(table)));
+                }
+                return Ok(Err(e));
+            }
         };
         // Not inserted: it conflicts, and `DO UPDATE` writes the row there.
         if event == Event::Insert && stored.rows.is_empty() && let (Some(upsert), Some(new)) = (&upsert, &new) {
@@ -3340,7 +3349,7 @@ async fn fire_write(
         }
         // The foreign keys' actions on tables with triggers for them, before
         // this row's AFTER triggers, as PostgreSQL's come first by name.
-        fired.act(held);
+        fired.act(actions);
         if apart && !stored.rows.is_empty() && let Some(old) = &old {
             fired.wrote_row(table, key_match(schema, fields, old));
         }
@@ -3452,6 +3461,72 @@ async fn fire_write(
 /// The refusal of a row the policies of `table` do not let be stored.
 fn violates(table: &str) -> Failure {
     ("42501".into(), format!("new row violates row-level security policy for table \"{table}\""))
+}
+
+/// Whether the policies refuse the row `new` too, whose write failed with
+/// `error`: PostgreSQL asks them before a constraint of the table, and so
+/// reports them. Only a write that failed pays for it.
+#[allow(clippy::too_many_arguments)]
+async fn policy_is_first(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    fields: &[crate::core::row::schema::SchemaField],
+    new: &Values,
+    assigned: &[String],
+    checks: &RowChecks,
+    event: Event,
+    error: &Failure,
+) -> io::Result<bool> {
+    let (code, message) = error;
+    // A domain's or an enum's constraint is the value's own, asked before.
+    let of_the_table = match code.as_str() {
+        "23505" | "23503" | "23P01" => true,
+        "23514" => {
+            crate::core::rql::domains::violation(message).is_none() && crate::core::rql::user_types::violation(message).is_none()
+        }
+        "23502" => {
+            let tx = state.current_tx();
+            Box::pin(crate::core::rql::domains::null_violation(database, message, "", tx)).await.is_none()
+        }
+        _ => false,
+    };
+    // The transaction ended at the error, and its locks with it. Under a
+    // savepoint it has not, and a query beside it could wait for it.
+    if !of_the_table || !state.transaction.as_ref().is_some_and(|t| t.aborted) {
+        return Ok(false);
+    }
+    // Asked beside the ended transaction, which is put back whatever ends
+    // this.
+    struct Beside<'a> {
+        state: &'a mut SessionState,
+        ended: Option<super::SessionTransaction>,
+    }
+    impl Drop for Beside<'_> {
+        fn drop(&mut self) {
+            self.state.transaction = self.ended.take();
+        }
+    }
+    let ended = state.transaction.take();
+    let mut beside = Beside { state, ended };
+    let mut row = new.clone();
+    if event == Event::Insert {
+        let (mut given, mut constants) = (assigned.to_vec(), std::collections::HashMap::new());
+        let filled = Box::pin(fill_defaults(database, &mut *beside.state, schema, fields, &mut row, &mut given, &mut constants));
+        if filled.await?.is_err() {
+            return Ok(false);
+        }
+    }
+    let check = match &checks.conflict {
+        Some(conflict) if event == Event::Update => &conflict.updated,
+        _ => &checks.new,
+    };
+    let Ok(row) = Box::pin(trigger_upsert::with_generated(database, &mut *beside.state, schema, fields, row, check)).await? else {
+        return Ok(false);
+    };
+    // One that cannot be worked out here leaves the error there was.
+    Ok(matches!(Box::pin(row_passes(database, &mut *beside.state, table, fields, &row, check, None, true)).await?, Ok(false)))
 }
 
 /// Whether the condition `check` of `table`'s policies is true of the row
