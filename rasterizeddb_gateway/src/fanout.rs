@@ -2367,7 +2367,7 @@ fn begins_a_snapshot(opening: &[u8]) -> bool {
     has(["REPEATABLE", "READ"]) && has(["READ", "ONLY"])
 }
 
-fn query_message(sql: &str) -> Vec<u8> {
+pub(crate) fn query_message(sql: &str) -> Vec<u8> {
     let mut m = Vec::with_capacity(sql.len() + 6);
     push_query(&mut m, sql);
     m

@@ -231,6 +231,13 @@ pub struct Config {
     /// runs a statement or a transaction, which a hold reads. Off (the
     /// default): a hold is refused and nothing is counted.
     pub shard_hold: bool,
+    /// `session_state_lost = end | keep`. `end` (the default): shards are
+    /// asked what a session holds, a new shard session is given the settings
+    /// and prepared statements the client's had, and a client whose
+    /// temporary tables, advisory locks or cursors went with its shard's
+    /// restart is told so (`57P01`) and disconnected. `keep`: nothing is
+    /// asked and the session goes on without them, as before 1.2.10.
+    pub end_lost_sessions: bool,
     /// Per-database fair use (limits.rs), the defaults every database gets
     /// unless the configuration API gave it its own: client sessions on
     /// this gateway (`database_max_sessions`), statements in flight
@@ -343,6 +350,7 @@ impl Default for Config {
             route_pause_wait: Duration::from_secs(30),
             shard_down_wait: Duration::ZERO,
             shard_hold: false,
+            end_lost_sessions: true,
             database_max_sessions: 0,
             database_max_in_flight: 0,
             database_in_flight_wait_ms: 30_000,
@@ -586,6 +594,13 @@ impl Config {
                     "on" | "true" | "1" => true,
                     "off" | "false" | "0" => false,
                     _ => return Err("on or off".into()),
+                }
+            }
+            "session_state_lost" => {
+                self.end_lost_sessions = match v.trim().to_ascii_lowercase().as_str() {
+                    "end" => true,
+                    "keep" => false,
+                    _ => return Err("end or keep".into()),
                 }
             }
             "database_max_sessions" => self.database_max_sessions = num(v)? as usize,
