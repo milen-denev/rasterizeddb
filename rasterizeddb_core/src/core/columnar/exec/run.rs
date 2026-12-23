@@ -121,6 +121,65 @@ pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     Ok(out)
 }
 
+/// `b`, or what `exprs` make of it, to `sink`.
+fn shown(b: Batch, exprs: Option<&[BE]>, wide: bool, sink: &mut Sink<'_>) -> Result<(), String> {
+    match exprs {
+        Some(exprs) => in_halves(b, wide, &|b| computed(b, exprs), &mut |b, x| sink(projected(b, exprs, x)?)),
+        None => sink(b),
+    }
+}
+
+/// The rows of a statement's whole plan, in their order, to `out`: written
+/// out as they are made where the plan gives them so, and not held.
+pub fn run_out(plan: &Plan, ctx: &Ctx, out: &super::answer::Writer) -> Result<(), String> {
+    let held = room::Frame::begin();
+    if tracing() || RAW.load(Ordering::Relaxed) {
+        out.all(run(plan, ctx)?)?;
+        return held.end(&[]);
+    }
+    let (below, exprs) = match plan {
+        Plan::Project { input, exprs } => (&**input, Some(exprs.as_slice())),
+        p => (p, None),
+    };
+    if let Plan::Sort { input, keys } = below {
+        let wide = exprs.is_some_and(|e| e.iter().any(BE::widens));
+        match to_sort(input, keys, ctx)? {
+            ToSort::Held(batches) => {
+                let all = Batch::concat(batches, &input.shape());
+                let sorted = sort::sort(&all, keys)?;
+                drop(all);
+                if wide {
+                    let mut lot = out.lot(0);
+                    shown(sorted, exprs, wide, &mut |b| lot.put(b))?;
+                    lot.done()?;
+                } else {
+                    shown(sorted, exprs, wide, &mut |b| out.all(vec![b]))?;
+                }
+            }
+            ToSort::Runs(runs) => {
+                let mut lot = out.lot(0);
+                runs.finish(&mut |b| shown(b, exprs, wide, &mut |b| lot.put(b)))?;
+                lot.done()?;
+            }
+        }
+    } else if streams(plan) {
+        let s = stream(plan, ctx, Vec::new())?;
+        try_par((0..s.pieces).collect(), |i| {
+            let mut lot = out.lot(i);
+            (s.make)(i, &mut |b| lot.put(b))?;
+            lot.done()
+        })?;
+        if let Some(tail) = &s.tail {
+            let mut lot = out.lot(s.pieces);
+            tail(&mut |b| lot.put(b))?;
+            lot.done()?;
+        }
+    } else {
+        out.all(run(plan, ctx)?)?;
+    }
+    held.end(&[])
+}
+
 fn traced(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     if !tracing() {
         return run_node(plan, ctx);

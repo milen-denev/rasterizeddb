@@ -158,7 +158,7 @@ pub(crate) fn human(bytes: u64) -> String {
 }
 
 #[cfg(unix)]
-fn available_bytes(path: &str) -> Option<u64> {
+pub(crate) fn available_bytes(path: &str) -> Option<u64> {
     let c = std::ffi::CString::new(path).ok()?;
     // SAFETY: statvfs reads the NUL-terminated path and fills the struct,
     // which is plain integers, on success.
@@ -168,7 +168,7 @@ fn available_bytes(path: &str) -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn available_bytes(path: &str) -> Option<u64> {
+pub(crate) fn available_bytes(path: &str) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     // kernel32 is linked into every Windows binary.
     unsafe extern "system" {
@@ -190,7 +190,7 @@ fn available_bytes(path: &str) -> Option<u64> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn available_bytes(path: &str) -> Option<u64> {
+pub(crate) fn available_bytes(path: &str) -> Option<u64> {
     let _ = path;
     None
 }

@@ -1286,7 +1286,8 @@ pub fn put_rows(out: &mut Vec<u8>, b: &Batch) {
     parts.iter().for_each(|p| out.extend_from_slice(p));
 }
 
-fn put_some(out: &mut Vec<u8>, b: &Batch, rows: std::ops::Range<usize>) {
+/// Rows `rows` of [`put_rows`].
+pub(super) fn put_some(out: &mut Vec<u8>, b: &Batch, rows: std::ops::Range<usize>) {
     #[cfg(feature = "enable_long_row")]
     const LEN: usize = 8;
     #[cfg(not(feature = "enable_long_row"))]

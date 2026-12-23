@@ -497,3 +497,41 @@ async fn texts_that_grow_are_made_a_few_at_a_time() {
         assert_eq!(shown(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, "5000");
     }
 }
+
+/// An answer larger than is well held goes to a file and is sent from it: the
+/// same rows in the same order, also as one buffer for who takes no chunks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_answer_is_sent_from_a_file() {
+    use super::correlated_subquery_tests::{native_rows, pg_rows};
+    use crate::core::columnar::exec::{Rows, room, try_run_described};
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let made = "SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 7919 % 100000)::numeric(9,2) / 100 END, 'text ' || i::text FROM generate_series";
+    ok(&db, &mut s, "CREATE TABLE sent_h (id int, n numeric(12,4), s text)").await;
+    ok(&db, &mut s, &format!("INSERT INTO sent_h {made}(1, 5000) i")).await;
+    for (t, using) in [("sent_o", "column_only"), ("sent_c", "columnar")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id int, n numeric(12,4), s text) USING {using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT * FROM sent_h WHERE id <= 4995 ORDER BY id")).await;
+        for i in 4996..=5000 {
+            ok(&db, &mut s, &format!("INSERT INTO {t} SELECT * FROM sent_h WHERE id = {i}")).await;
+        }
+        for (sql, large) in [
+            ("SELECT * FROM {t} ORDER BY id", true),
+            ("SELECT n, id, s || '!' FROM {t} ORDER BY n DESC, id", true),
+            ("SELECT id, sum(n) FROM {t} GROUP BY id ORDER BY id", true),
+            ("SELECT x.id, y.s FROM {t} x JOIN {t} y ON x.id = y.id ORDER BY x.id DESC", true),
+            ("SELECT * FROM {t} WHERE id <= 20 ORDER BY id", false),
+            ("SELECT * FROM {t} WHERE id < 0", false),
+        ] {
+            let want = pg_rows(&db, &mut s, &sql.replace("{t}", "sent_h")).await;
+            let sql = sql.replace("{t}", t);
+            room::given_for_tests().lock().unwrap().insert(t.into(), 1 << 20);
+            let tx = crate::core::mvcc::transaction::FROZEN_TX;
+            let one = try_run_described(&db, &sql, tx, true).await.unwrap_or_else(|| panic!("{sql}")).map_err(|e| format!("{sql}: {e}"));
+            assert_eq!(matches!(one.unwrap().rows, Rows::Chunks(_)), large, "{sql}");
+            assert!(pg_rows(&db, &mut s, &sql).await == want, "{sql}");
+            assert_eq!(native_rows(&db, &sql).await.len(), want.len(), "{sql}");
+            room::given_for_tests().lock().unwrap().remove(t);
+        }
+    }
+}

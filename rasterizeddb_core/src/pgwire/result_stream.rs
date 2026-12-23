@@ -157,6 +157,52 @@ where
     Ok(Ended::Answered)
 }
 
+/// Sends an answer of the columnar engine that lies in a file, a chunk at a
+/// time. The statement has ended: it holds nothing but the answer.
+#[cfg(feature = "columnar")]
+pub(super) async fn send_answer<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    mut answer: crate::core::columnar::exec::answer::Answer,
+    mut under: Description<'_>,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let columns = under.fields.take().unwrap_or_default();
+    match reconcile_shape(state, omit_description, &columns, PurposeKind::QueryRows).await? {
+        ShapeReply::Omit => {}
+        ShapeReply::Describe => send_row_description(stream, &columns, result_formats).await?,
+        ShapeReply::Refuse => return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await,
+    }
+    under.fields = Some(columns);
+    let mut total = 0;
+    while let Some(chunk) = answer.next().await {
+        // A client that no longer wants the rest gets no more of it.
+        let chunk = match crate::core::cancel::tripped() {
+            Some(why) => Err(why.eval_error().to_string()),
+            None => chunk,
+        };
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(message) => return fail_statement(state, stream, sqlstate_in(&message, stmt), &message).await,
+        };
+        match send_rows(stream, &under, &chunk, result_formats).await {
+            Ok(n) => total += n,
+            Err(Stopped::Io(e)) => return Err(e),
+            Err(Stopped::Damaged(code, message) | Stopped::Undescribed(code, message)) => {
+                return fail_statement(state, stream, code, &message).await;
+            }
+            Err(Stopped::Shape) => unreachable!("only the description is compared"),
+        }
+    }
+    RESULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    send_command_complete(stream, &format!("SELECT {total}")).await
+}
+
 fn damaged(e: io::Error) -> Stopped {
     log::error!("the engine returned a damaged result: {}", e);
     Stopped::Damaged("XX000", format!("internal error: damaged result ({e})"))

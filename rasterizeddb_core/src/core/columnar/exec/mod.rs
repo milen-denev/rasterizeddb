@@ -12,6 +12,7 @@
 //! Off switch: `RDB_COLUMNAR_EXEC=0` in the environment, or
 //! [`set_enabled`] (`SET CONFIG columnar.exec`).
 
+pub mod answer;
 pub mod expr;
 pub mod fallback;
 mod held;
@@ -100,15 +101,26 @@ pub async fn try_run(database: &Arc<Database>, sql: &str, tx: TxId, scales: Opti
         // Described without scales: every DECIMAL at the engine's.
         None => Scales::Engine,
     };
-    Some(answer(database, sql, tx, Some(scales)).await?.map(|a| a.rows))
+    Some(answer(database, sql, tx, Some(scales), false).await?.and_then(|a| match a.rows {
+        Rows::Whole(rows) => Ok(rows),
+        Rows::Chunks(_) => Err("columnar engine: an answer in chunks that nobody asked for".into()),
+    }))
 }
 
 /// A statement's answer with the description it goes out under: the
 /// columns' names and types, and the decimal places of each.
 pub struct Described {
-    pub rows: Vec<u8>,
+    pub rows: Rows,
     pub fields: Vec<(String, DbType)>,
     pub scales: Vec<u32>,
+}
+
+/// An answer's rows as they are sent.
+pub enum Rows {
+    /// All of them, behind the byte that says so.
+    Whole(Vec<u8>),
+    /// More than is held at once: a part at a time.
+    Chunks(answer::Answer),
 }
 
 #[derive(Clone)]
@@ -415,8 +427,10 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
 /// [`try_run`] for a caller that describes the result from what the engine
 /// says (the PostgreSQL protocol's statement path, before the rewrites that
 /// would split the statement): scales as [`plan::output_scales`] gives them.
-pub async fn try_run_described(database: &Arc<Database>, sql: &str, tx: TxId) -> Option<Result<Described, String>> {
-    answer(database, sql, tx, None).await
+///
+/// With `chunks`, an answer larger than is well held comes as such.
+pub async fn try_run_described(database: &Arc<Database>, sql: &str, tx: TxId, chunks: bool) -> Option<Result<Described, String>> {
+    answer(database, sql, tx, None, chunks).await
 }
 
 /// `f` on a thread that may block, under this statement's clock: its `now()`
@@ -440,19 +454,19 @@ fn ended(e: tokio::task::JoinError) -> String {
     format!("columnar engine: {e}")
 }
 
-async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>) -> Option<Result<Described, String>> {
+async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>, chunks: bool) -> Option<Result<Described, String>> {
     // A statement the engine gives up keeps no snapshot of its taking: the
     // row executor, or the column-only copy, takes the statement's own.
     let mark = crate::core::rql::statement_snapshot::mark();
     let past_38 = |r: &Option<Result<Described, String>>| {
         matches!(r, Some(Err(e)) if e.starts_with(fallback::REFUSAL) && e.contains(fallback::PAST_38))
     };
-    let mut result = Box::pin(answer_taken(database, sql, tx, given.clone(), false)).await;
+    let mut result = Box::pin(answer_taken(database, sql, tx, given.clone(), false, chunks)).await;
     // A NUMERIC past 38 digits in a column-only table, read as it is (the
     // copy the row executor is given, `fallback`): each cell passed through.
     if past_38(&result) && super::sql::parse_query(sql).is_ok_and(|q| plain_read(&q)) {
         crate::core::rql::statement_snapshot::rewind(mark);
-        result = Box::pin(answer_taken(database, sql, tx, given, true)).await;
+        result = Box::pin(answer_taken(database, sql, tx, given, true, chunks)).await;
     }
     match &result {
         None => crate::core::rql::statement_snapshot::rewind(mark),
@@ -468,6 +482,7 @@ async fn answer_taken(
     tx: TxId,
     given: Option<Scales>,
     raw: bool,
+    chunks: bool,
 ) -> Option<Result<Described, String>> {
     if !enabled() {
         return None;
@@ -572,26 +587,25 @@ async fn answer_taken(
         };
         let fields: Vec<(String, DbType)> =
             planned.names.iter().cloned().zip(shape.iter().map(|(_, db)| db.clone())).collect();
-        let batches = match run::run(&planned.plan, &ctx) {
-            Ok(b) => b,
+        // Written out as it is made, and each batch let go of in turn: the
+        // answer is not held twice over, nor all of it where it is large.
+        let out = answer::Writer::new(scales.clone());
+        match run::run_out(&planned.plan, &ctx, &out) {
+            Ok(()) => {}
             // A NUMERIC past the engine's 38 digits: the row executor carries
             // it at any size (wide_numeric).
             Err(e) if e.contains(crate::core::rql::expr::PAST_38_DIGITS) => {
                 return declined(only, &sql_owned, fallback::PAST_38);
             }
             Err(e) => return Some(Err(e)),
-        };
-        // Each batch written out and let go of in turn: the answer is not
-        // held twice over.
-        let mut out = vec![2u8];
-        for mut b in batches {
-            for (col, scale) in b.cols.iter_mut().zip(&scales) {
-                value::rescale_out(col, *scale);
-            }
-            put_rows(&mut out, &b);
         }
+        let rows = out.finish().and_then(|a| if chunks && a.in_file() { Ok(Rows::Chunks(a)) } else { a.whole().map(Rows::Whole) });
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(e) => return Some(Err(e)),
+        };
         ANSWERED.fetch_add(1, Ordering::Relaxed);
-        Some(Ok(Described { rows: out, fields, scales }))
+        Some(Ok(Described { rows, fields, scales }))
         })
     })
     .await;
