@@ -1915,9 +1915,12 @@ source) all run now and are no longer gaps. What is still missing:
   the type) are values too, and are assigned a row, `NULL` or `ROW(a, b)`; a
   subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
   `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
-  text, with `INTO [STRICT]` and `USING`. PL/pgSQL has no `GET DIAGNOSTICS`,
-  `RETURN NEXT` or `RETURN QUERY`, and its functions return no table's row
-  type.
+  text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
+  DIAGNOSTICS` with `ROW_COUNT`, `RETURNED_SQLSTATE` and `MESSAGE_TEXT` (no
+  other item), `RETURN NEXT` and `RETURN QUERY [EXECUTE]`. A function that
+  returns a set or a table's row is called in a `FROM` list, with constant
+  arguments; its rows are made before the statement runs and are held in
+  memory, at most 64 MB of them (4 MB where customers share the server).
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of

@@ -807,6 +807,70 @@ async fn a_plpgsql_variable_holds_a_row() {
     everywhere("expression_shape_plpgsql_rows", PLPGSQL_ROWS, PLPGSQL_ROWS_REFUSED, &[]).await;
 }
 
+const RETURNED: &[Answer] = &[
+    ("CREATE FUNCTION q1(k int) RETURNS TABLE(tid int, label text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT t.id, t.b FROM t WHERE t.id <= k ORDER BY t.id; RETURN QUERY EXECUTE 'SELECT id, w FROM u WHERE id = $1' USING k; END $$", ""),
+    ("SELECT * FROM q1(2)", r#"1|x / 2|y, "q" / 2|q"#),
+    ("SELECT label, q.tid + 1 FROM q1(1) q WHERE label = 'x'", "x|2"),
+    ("SELECT z.n, u.w FROM q1(1) AS z(n, s) JOIN u ON u.id = z.n AND z.s = 'p'", "1|p"),
+    ("SELECT count(*), max(tid) FROM q1(3)", "4|3"),
+    ("SELECT id FROM t WHERE id IN (SELECT tid FROM q1(1)) ORDER BY id", "1"),
+    ("CREATE FUNCTION q2(n int) RETURNS TABLE(k int, sq numeric, tag text) LANGUAGE plpgsql AS $$ BEGIN FOR i IN 1..n LOOP k := i; sq := i * 1.005; tag := CASE WHEN i = 2 THEN NULL ELSE 'a\"b\\c''d' END; RETURN NEXT; END LOOP; END $$", ""),
+    ("SELECT * FROM q2(3)", r#"1|1.005|a"b\c'd / 2|2.010|NULL / 3|3.015|a"b\c'd"#),
+    ("SELECT * FROM q2(0)", ""),
+    ("CREATE FUNCTION q3(k int) RETURNS SETOF u LANGUAGE plpgsql AS $$ DECLARE r u; BEGIN SELECT * INTO r FROM u WHERE id = k; RETURN NEXT r; r.w := 'new'; RETURN NEXT r; RETURN QUERY SELECT * FROM u WHERE id = 4; RETURN NEXT NULL; RETURN; END $$", ""),
+    ("SELECT * FROM q3(1)", "1|1|5|p / 1|1|5|new / 4|9|8|s / NULL|NULL|NULL|NULL"),
+    ("SELECT w FROM q3(1) x WHERE x.v = 8", "s"),
+    ("CREATE FUNCTION q4(k int) RETURNS SETOF text LANGUAGE plpgsql STRICT AS $$ BEGIN RETURN NEXT k; IF k > 1 THEN RETURN; END IF; RETURN NEXT 'more'; END $$", ""),
+    ("SELECT * FROM q4(1)", "1 / more"),
+    ("SELECT q || '!' FROM q4(5) q", "5!"),
+    ("SELECT * FROM q4(NULL)", ""),
+    ("CREATE FUNCTION q5(k int) RETURNS u LANGUAGE plpgsql AS $$ DECLARE r u; BEGIN SELECT * INTO r FROM u WHERE id = k; RETURN r; END $$", ""),
+    ("SELECT * FROM q5(2)", "2|1|6|q"),
+    ("SELECT w FROM q5(3) one", "r"),
+    ("CREATE FUNCTION q6(k int) RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN SELECT v INTO n FROM u WHERE id = k; IF NOT FOUND THEN RETURN -1; END IF; RETURN n; END $$", ""),
+    ("SELECT q6(1), q6(77)", "5|-1"),
+    ("SELECT * FROM q6(1)", "5"),
+    ("SELECT x + 1, u.id FROM q6(2) AS x, u WHERE u.v = x", "7|2"),
+    ("CREATE FUNCTION q7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE n int; m int; x int; o text := ''; BEGIN o := o || found; EXECUTE 'SELECT id FROM u' INTO x; GET DIAGNOSTICS n = ROW_COUNT; o := o || ' ' || n || found; SELECT id INTO x FROM u ORDER BY id; GET DIAGNOSTICS n = ROW_COUNT; o := o || ' ' || n || found; SELECT id INTO x FROM u WHERE id = 99; GET DIAGNOSTICS n := ROW_COUNT, m = ROW_COUNT; o := o || ' ' || n || m || found; PERFORM id FROM u; GET CURRENT DIAGNOSTICS n = ROW_COUNT; o := o || ' ' || n || found; UPDATE u SET w = w WHERE id = 99; o := o || ' ' || found; UPDATE u SET w = w WHERE id < 3; GET DIAGNOSTICS n = ROW_COUNT; EXECUTE 'DELETE FROM u WHERE id = 99'; o := o || ' ' || n || found; FOR x IN 3..1 LOOP NULL; END LOOP; o := o || ' ' || found; FOR x IN SELECT id FROM u LOOP NULL; END LOOP; RETURN o || ' ' || found; END $$", ""),
+    ("SELECT q7()", "false 4false 1true 00false 4true false 2true false true"),
+    ("CREATE FUNCTION q8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; b text; BEGIN PERFORM 1/0; RETURN ''; EXCEPTION WHEN others THEN GET STACKED DIAGNOSTICS a = RETURNED_SQLSTATE, b = MESSAGE_TEXT; RETURN a || ' ' || b; END $$", ""),
+    ("SELECT q8()", "22012 division by zero"),
+    ("CREATE TABLE fl (id int, found boolean)", ""),
+    ("DO $$ BEGIN INSERT INTO fl (id, found) VALUES (1, true); PERFORM id FROM u WHERE id = 99; INSERT INTO fl (id, found) VALUES (2, found); END $$", ""),
+    ("SELECT * FROM fl ORDER BY id", "1|t / 2|f"),
+    ("CREATE FUNCTION q9() RETURNS TABLE(id int, total bigint) LANGUAGE plpgsql AS $$ BEGIN id := 5; total := 7; INSERT INTO fl (id) VALUES (id); RETURN NEXT; RETURN QUERY SELECT x.id AS id, count(*) AS total FROM u x GROUP BY x.id ORDER BY id LIMIT 1; END $$", ""),
+    ("SELECT * FROM q9()", "5|7 / 1|1"),
+    ("SELECT id FROM fl WHERE id = 5", "5"),
+    ("CREATE FUNCTION s1(k int) RETURNS TABLE(tid int, label text) LANGUAGE sql AS 'SELECT id, w FROM u WHERE id >= k ORDER BY id'", ""),
+    ("SELECT label, tid FROM s1(3)", "r|3 / s|4"),
+    ("SELECT q.tid, t.a FROM s1(1) q JOIN t ON t.id = q.tid WHERE q.label = 'q'", "2|20"),
+    ("CREATE FUNCTION w1() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 1; RETURN QUERY SELECT 1, 2; END $$", ""),
+    ("CREATE FUNCTION w2() RETURNS TABLE(id int, w text) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT id, 'x'::text FROM u; END $$", ""),
+    ("CREATE FUNCTION w3() RETURNS TABLE(d date) LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT TIMESTAMP '2026-01-02 10:00'; END $$", ""),
+    ("CREATE FUNCTION w4() RETURNS u LANGUAGE plpgsql AS $$ BEGIN END $$", ""),
+    ("CREATE FUNCTION w5() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 1; RETURN NEXT 1/0; END $$", ""),
+];
+const RETURNED_REFUSED: &[Refusal] = &[
+    ("SELECT * FROM w1()", "42804", "structure of query does not match function result type"),
+    ("SELECT * FROM w2()", "42702", r#"column reference "id" is ambiguous"#),
+    ("SELECT * FROM w3()", "42804", "structure of query does not match function result type"),
+    ("SELECT * FROM w4()", "2F005", "control reached end of function without RETURN"),
+    ("SELECT * FROM w5()", "22012", "division by zero"),
+];
+const RETURNED_TYPES: &[Types] = &[
+    ("SELECT * FROM q1(2)", &[23, 25]),
+    ("SELECT * FROM q2(1)", &[23, 1700, 25]),
+    ("SELECT * FROM q3(1)", &[23, 23, 23, 25]),
+    ("SELECT * FROM q4(1)", &[25]),
+    ("SELECT * FROM q6(1)", &[23]),
+    ("SELECT * FROM s1(1)", &[23, 25]),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plpgsql_function_returns_rows_and_knows_what_it_ran() {
+    everywhere("expression_shape_plpgsql_returned", RETURNED, RETURNED_REFUSED, RETURNED_TYPES).await;
+}
+
 /// A statement sent as a client's simple query, with what the session has
 /// learned of its text: its rows, or its error.
 async fn asked(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Vec<String>, String> {

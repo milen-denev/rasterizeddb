@@ -36,6 +36,9 @@ const MAX_LEN: usize = 64 * 1024;
 /// is not of the shape this writes as one expression.
 pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     let block = parse_plpgsql(body).ok()?;
+    if asks_what_ran(body) {
+        return None;
+    }
     if block.declarations.iter().any(|(name, ty, _)| is_row(name, ty, body)) {
         return None;
     }
@@ -53,6 +56,39 @@ pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     let void = return_type.eq_ignore_ascii_case("void");
     let expression = compile(&statements, &scope, void)?;
     (expression.len() <= MAX_LEN).then(|| format!("({expression})"))
+}
+
+/// Whether `body` reads `FOUND` or the diagnostics of a statement it ran,
+/// which only running it tells.
+fn asks_what_ran(body: &str) -> bool {
+    let has = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(body, word);
+    if has(b"DIAGNOSTICS") {
+        return true;
+    }
+    if !has(b"FOUND") {
+        return false;
+    }
+    let body = crate::core::rql::triggers::without_comments(body);
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !crate::core::sql_scan::is_identifier_byte(bytes[i]) && bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (crate::core::sql_scan::is_identifier_byte(bytes[i]) || matches!(bytes[i], b'.' | b'"')) {
+            i = if bytes[i] == b'"' { crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1) } else { i + 1 };
+        }
+        if bytes[start..i.min(bytes.len())].eq_ignore_ascii_case(b"FOUND") && (start == 0 || bytes[start - 1] != b'.') {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the variable `name` of type `ty` holds a row, or its type is one
@@ -262,9 +298,13 @@ mod tests {
             "BEGIN RAISE EXCEPTION 'no'; END",
             "BEGIN IF x THEN RETURN 1; END IF; END",
             "BEGIN RETURN 1; EXCEPTION WHEN others THEN RETURN 2; END",
+            "DECLARE n int; BEGIN SELECT id INTO n FROM t; IF NOT Found THEN RETURN 0; END IF; RETURN n; END",
+            "DECLARE n int; BEGIN GET DIAGNOSTICS n = ROW_COUNT; RETURN n; END",
         ] {
             assert_eq!(as_expression(body, "int"), None, "{body}");
         }
+        let kept = as_expression("BEGIN IF x THEN RETURN 'not found'; END IF; RETURN t.found; END", "text");
+        assert_eq!(kept.as_deref(), Some("(CASE WHEN (x) THEN ('not found') ELSE (t.found) END)"));
         assert_eq!(as_expression("BEGIN IF x THEN RETURN; END IF; END", "void").as_deref(), Some("(CASE WHEN (x) THEN (NULL) ELSE (NULL) END)"));
     }
 }

@@ -572,6 +572,12 @@ pub enum PlStmt {
     If { branches: Vec<(String, Vec<PlStmt>)>, otherwise: Vec<PlStmt> },
     /// `RETURN expr`, `None` for a bare `RETURN`.
     Return(Option<String>),
+    /// `RETURN NEXT [expr]`: one more row of a function that returns a set;
+    /// without an expression, the columns of its `RETURNS TABLE`.
+    ReturnNext(Option<String>),
+    /// `RETURN QUERY query`, or with `dynamic` `RETURN QUERY EXECUTE expr`:
+    /// the rows of the query, added to the set.
+    ReturnQuery { query: String, dynamic: bool },
     Raise { level: String, format: String, args: Vec<String>, errcode: Option<String> },
     /// `PERFORM …`: a query run for its effects.
     Perform(String),
@@ -1129,10 +1135,20 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
     Ok(match first.as_str() {
         "RETURN" => {
             let rest = item[6..].trim();
-            if rest.to_ascii_uppercase().starts_with("NEXT") || rest.to_ascii_uppercase().starts_with("QUERY") {
-                return Err(unsupported("RETURN NEXT/QUERY"));
+            let expression = |text: &str| Some(text.trim()).filter(|t| !t.is_empty()).map(str::to_string);
+            match head(rest).as_str() {
+                "NEXT" => PlStmt::ReturnNext(expression(&rest[4..])),
+                "QUERY" => {
+                    let query = rest[5..].trim();
+                    let dynamic = head(query) == "EXECUTE";
+                    let query = if dynamic { query[7..].trim() } else { query };
+                    if query.is_empty() {
+                        return Err(("42601", "missing expression after RETURN QUERY".to_string()));
+                    }
+                    PlStmt::ReturnQuery { query: query.to_string(), dynamic }
+                }
+                _ => PlStmt::Return(expression(rest)),
             }
-            PlStmt::Return((!rest.is_empty()).then(|| rest.to_string()))
         }
         "RAISE" => raise(item)?,
         "PERFORM" => PlStmt::Perform(format!("SELECT {}", item[7..].trim())),
@@ -1194,11 +1210,53 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             }
             PlStmt::Sql(item.to_string())
         }
-        "GET" | "OPEN" | "FETCH" | "CLOSE" | "CALL" | "ASSERT" => {
+        "GET" => diagnostics(item)?,
+        "OPEN" | "FETCH" | "CLOSE" | "CALL" | "ASSERT" => {
             return Err(unsupported(&first));
         }
         _ => assignment(item)?,
     })
+}
+
+/// What `GET DIAGNOSTICS n = ROW_COUNT` reads: a variable every body has
+/// (`trigger_records::counters`), under a name none is given.
+pub(crate) const ROW_COUNT: &str = "__rdb_row_count";
+
+/// `GET [CURRENT | STACKED] DIAGNOSTICS target = item [, …]`, as the
+/// assignments it is: the rows of the last statement, or what a handler knows
+/// of its error.
+fn diagnostics(item: &str) -> Result<PlStmt, Refusal> {
+    let mut rest = item[3..].trim_start();
+    let kind = head(rest);
+    if kind == "CURRENT" || kind == "STACKED" {
+        rest = rest[7..].trim_start();
+    }
+    if head(rest) != "DIAGNOSTICS" {
+        return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
+    }
+    let stacked = kind == "STACKED";
+    let mut assigned = Vec::new();
+    for one in crate::core::sql_scan::split_top_level(&rest["DIAGNOSTICS".len()..], b',') {
+        let PlStmt::Assign { target, expr } = assignment(one.trim())? else { continue };
+        let read = expr.to_ascii_uppercase();
+        let expr = match (read.as_str(), stacked) {
+            ("ROW_COUNT", false) => ROW_COUNT,
+            ("RETURNED_SQLSTATE", true) => "sqlstate",
+            ("MESSAGE_TEXT", true) => "sqlerrm",
+            ("ROW_COUNT", true) | ("RETURNED_SQLSTATE" | "MESSAGE_TEXT", false) => {
+                let which = if stacked { "STACKED" } else { "CURRENT" };
+                return Err(("42601", format!("diagnostics item {read} is not allowed in GET {which} DIAGNOSTICS")));
+            }
+            (
+                "PG_CONTEXT" | "PG_ROUTINE_OID" | "PG_EXCEPTION_DETAIL" | "PG_EXCEPTION_HINT" | "PG_EXCEPTION_CONTEXT" | "COLUMN_NAME"
+                | "CONSTRAINT_NAME" | "PG_DATATYPE_NAME" | "TABLE_NAME" | "SCHEMA_NAME",
+                _,
+            ) => return Err(("0A000", format!("PL/pgSQL GET DIAGNOSTICS {read} is not supported yet"))),
+            _ => return Err(("42601", format!("unrecognized GET DIAGNOSTICS item at or near \"{expr}\""))),
+        };
+        assigned.push(PlStmt::Assign { target, expr: expr.to_string() });
+    }
+    Ok(if assigned.len() == 1 { assigned.remove(0) } else { PlStmt::Block { body: assigned, handlers: Vec::new() } })
 }
 
 /// `target := expression`, or with `=`.

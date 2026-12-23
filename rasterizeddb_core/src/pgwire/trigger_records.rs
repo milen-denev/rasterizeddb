@@ -193,7 +193,7 @@ async fn typed_value(database: &Arc<Database>, state: &mut SessionState, expr: &
 
 /// The value of `expr`, its variables written in, as one of type `ty`.
 #[allow(clippy::too_many_arguments)]
-async fn value_as(
+pub(super) async fn value_as(
     database: &Arc<Database>,
     state: &mut SessionState,
     ctx: &Context<'_>,
@@ -238,7 +238,7 @@ fn has_its_digits(ty: &str, v: &str) -> bool {
 /// `value`, of type `from`, as an assignment to a variable of type `ty` takes
 /// it: rounded to a whole number or to the digits `ty` has, padded to its
 /// length, and refused past it.
-async fn fit(
+pub(super) async fn fit(
     database: &Arc<Database>,
     state: &mut SessionState,
     ty: &str,
@@ -407,7 +407,7 @@ fn row_named(word: &str, ctx: &Context<'_>, new: Option<&Values>, old: Option<&V
 
 /// The row `expr` is: another one, `NULL`, `ROW(a, b)`, `(a, b)`, or the first
 /// of a `COALESCE` that is not NULL.
-async fn row_value(
+pub(super) async fn row_value(
     database: &Arc<Database>,
     state: &mut SessionState,
     ctx: &Context<'_>,

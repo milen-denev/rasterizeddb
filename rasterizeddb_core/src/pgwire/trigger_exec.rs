@@ -36,6 +36,8 @@ mod trigger_whole;
 mod trigger_upsert;
 #[path = "trigger_records.rs"]
 mod trigger_records;
+#[path = "returned_rows.rs"]
+mod returned_rows;
 pub(super) use trigger_records::unknown_type;
 
 pub(super) type Values = Vec<(String, Option<String>)>;
@@ -351,6 +353,8 @@ struct Context<'a> {
     /// Not a `STABLE` or `IMMUTABLE` function, which runs no utility
     /// statement (PostgreSQL's 0A000).
     volatile: bool,
+    /// The rows of a function called in a `FROM` list.
+    returned: Option<&'a returned_rows::ReturnedRows<'a>>,
 }
 
 pub(super) fn field<'a>(fields: &'a [crate::core::row::schema::SchemaField], name: &str) -> Option<&'a crate::core::row::schema::SchemaField> {
@@ -366,6 +370,8 @@ fn substitute(
     old: Option<&Values>,
     vars: &[(String, String, Option<String>)],
 ) -> Result<String, Failure> {
+    let told_apart = ctx.returned.map(|returned| returned.told_apart(text)).transpose()?;
+    let text = told_apart.as_deref().unwrap_or(text);
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 32);
     let mut i = 0;
@@ -483,7 +489,11 @@ fn substitute(
                 }
                 // The innermost of the name, from the end: a loop's variable and
                 // a handler's SQLERRM stand after the declared one they hide.
-                if let Some((_, ty, value)) = vars.iter().rev().find(|(name, _, _)| *name == word) {
+                let variable = vars.iter().rposition(|(name, _, _)| *name == word);
+                // `FOUND`, which no body declares, may be a column's name.
+                let variable =
+                    variable.filter(|at| *at > 0 || word != returned_rows::FOUND || trigger_records::is_value(text, i, j));
+                if let Some((_, ty, value)) = variable.map(|at| &vars[at]) {
                     if bytes.get(j) != Some(&b'.') {
                         // The name of a table or an alias, as `FROM t r`.
                         if ty == RECORD {
@@ -916,6 +926,41 @@ async fn run_statements(
                 if let Err(e) = Box::pin(trigger_records::assign(database, state, ctx, target, expr, new, old.as_ref(), vars)).await? {
                     return Ok(Err(e));
                 }
+                // (A value read by a query is that query's one row.)
+                if crate::core::sql_scan::contains_ignore_ascii_case(expr, b"SELECT") {
+                    returned_rows::note(vars, Some(1), None);
+                }
+            }
+            PlStmt::ReturnNext(expr) => {
+                if let Err(e) = Box::pin(returned_rows::next(database, state, ctx, expr.as_deref(), vars)).await? {
+                    return Ok(Err(e));
+                }
+            }
+            PlStmt::ReturnQuery { query: source, dynamic } => {
+                let sql = if *dynamic {
+                    let run = match Box::pin(trigger_records::dynamic(database, state, ctx, source, None, None, vars)).await? {
+                        Ok(run) => run,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    let [sql] = run.texts.as_slice() else {
+                        let what = if run.texts.is_empty() { "empty query" } else { "multi-query plan" };
+                        return Ok(Err(("42P11".into(), format!("cannot open {what} as cursor"))));
+                    };
+                    sql.clone()
+                } else {
+                    match substitute(source, ctx, None, None, vars) {
+                        Ok(text) => text,
+                        Err(e) => return Ok(Err(e)),
+                    }
+                };
+                let refusal = if *dynamic { dynamic_refusal(&sql) } else { None };
+                if let Some(refusal) = refusal.or_else(|| body_refusal(database, state, ctx, &sql, *dynamic, true)) {
+                    return Ok(Err(refusal));
+                }
+                match Box::pin(returned_rows::query_rows(database, state, ctx, &sql)).await? {
+                    Ok(rows) => returned_rows::note(vars, Some(rows as u64), Some(rows > 0)),
+                    Err(e) => return Ok(Err(e)),
+                }
             }
             PlStmt::If { branches, otherwise } => {
                 let mut taken: Option<&Vec<PlStmt>> = None;
@@ -938,6 +983,13 @@ async fn run_statements(
                     Ok(None) => {}
                     other => return Ok(other),
                 }
+            }
+            PlStmt::Return(expr) if ctx.returned.is_some() => {
+                let expr = expr.as_deref().map(str::trim).filter(|e| !e.is_empty());
+                return match Box::pin(returned_rows::end_of_rows(database, state, ctx, expr, vars)).await? {
+                    Ok(()) => Ok(Ok(Some(Returned::Nothing))),
+                    Err(e) => Ok(Err(e)),
+                };
             }
             PlStmt::Return(expr) if ctx.function => {
                 let Some(expr) = expr.as_deref().map(str::trim).filter(|e| !e.is_empty()) else {
@@ -1055,6 +1107,7 @@ async fn run_statements(
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failure(e))),
                 };
+                let any = !found.rows.is_empty();
                 for row in found.rows {
                     let placed =
                         trigger_records::place_row(database, state, ctx, new, vars, targets, &found.names, &found.types, Some(row));
@@ -1067,6 +1120,7 @@ async fn run_statements(
                         other => return Ok(other),
                     }
                 }
+                returned_rows::note(vars, None, Some(any));
             }
             PlStmt::ForRange { var, from, to, step, reverse, body } => {
                 let mut bounds = [0i64; 3];
@@ -1123,6 +1177,7 @@ async fn run_statements(
                 if let Some(other) = outcome {
                     return Ok(other);
                 }
+                returned_rows::note(vars, None, Some(if *reverse { from >= to } else { from <= to }));
             }
             PlStmt::While { cond, body } => loop {
                 if let Some(cond) = cond {
@@ -1182,10 +1237,12 @@ async fn run_statements(
                     Ok(first) => first,
                     Err(e) => return Ok(Err(e)),
                 };
+                let any = first.is_some();
                 let placed = trigger_records::place_row(database, state, ctx, new, vars, targets, &found.names, &found.types, first);
                 if let Err(e) = Box::pin(placed).await? {
                     return Ok(Err(e));
                 }
+                returned_rows::note(vars, Some(u64::from(any)), (!utility).then_some(any));
             }
             // `EXECUTE expr`: the statements it computes, each run in turn.
             // `INTO` takes the first row of the last.
@@ -1214,6 +1271,7 @@ async fn run_statements(
                     };
                 }
                 let last = run.texts.last().map(String::as_str).unwrap_or_default();
+                let rows = found.rows.len() as u64;
                 let first = match trigger_records::one_row(found.rows, last, run.strict) {
                     Ok(first) => first,
                     Err(e) => return Ok(Err(e)),
@@ -1222,6 +1280,7 @@ async fn run_statements(
                 if let Err(e) = Box::pin(placed).await? {
                     return Ok(Err(e));
                 }
+                returned_rows::note(vars, Some(rows), None);
             }
             PlStmt::Perform(sql) | PlStmt::Sql(sql) | PlStmt::Computed(sql) => {
                 let dynamic = matches!(stmt, PlStmt::Computed(_));
@@ -1261,8 +1320,9 @@ async fn run_statements(
                     }
                     continue;
                 }
-                if let Err(e) = Box::pin(policy_paths::run_client_statement(database, state, &text)).await? {
-                    return Ok(Err(failure_of(state, e, triggers::is_utility(first_word(&text)))));
+                match Box::pin(policy_paths::run_client_statement(database, state, &text)).await? {
+                    Ok(tag) => returned_rows::note_tag(vars, &text, &tag, dynamic),
+                    Err(e) => return Ok(Err(failure_of(state, e, triggers::is_utility(first_word(&text))))),
                 }
                 // A `DO` block's schema changes, for a branch's DDL log
                 // (`branch_ddl`); a trigger's are its statement's business.
@@ -1701,8 +1761,8 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: 
         function: "inline_code_block".to_string(),
         args: Vec::new(),
     };
-    let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true };
-    let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
+    let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true, returned: None };
+    let mut vars = returned_rows::counters();
     if let Err(e) = Box::pin(trigger_records::declare(database, state, &ctx, &block.declarations, None, None, &mut vars)).await? {
         return Ok(Err(e));
     }
@@ -1747,12 +1807,15 @@ fn too_deep((calls, firings): (u32, u32)) -> bool {
 
 /// Runs a PL/pgSQL function called from a statement with `args`, SQL
 /// expressions of the caller's (constants: see
-/// `functions::plpgsql_calls_to_run`): its value as text, `None` for NULL.
+/// `functions::plpgsql_calls_to_run`): its value as text, `None` for NULL. The
+/// value of one called for `rows` is those rows
+/// ([`returned_rows::ReturnedRows::finish`]).
 pub(super) async fn run_function(
     database: &Arc<Database>,
     state: &mut SessionState,
     routine: &crate::core::rql::functions::Routine,
     args: &[String],
+    rows: Option<&crate::core::rql::functions::RowsOf>,
 ) -> io::Result<Result<Option<String>, Failure>> {
     let depth = FUNCTION_DEPTH.try_with(|d| *d).unwrap_or((0, 0));
     if too_deep(depth) {
@@ -1773,6 +1836,9 @@ pub(super) async fn run_function(
         function: routine.name.clone(),
         args: Vec::new(),
     };
+    let returned = rows
+        .filter(|rows| rows.shape != crate::core::rql::functions::RowsShape::Value)
+        .map(|rows| returned_rows::ReturnedRows::new(database, rows));
     let ctx = Context {
         trigger: &anonymous,
         event: Event::Insert,
@@ -1781,9 +1847,10 @@ pub(super) async fn run_function(
         fields: &[],
         function: true,
         volatile: routine.volatility == 'v',
+        returned: returned.as_ref(),
     };
     // Each parameter, by its name and by its position, at its type.
-    let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut vars = returned_rows::counters();
     for (n, arg) in args.iter().enumerate() {
         let ty = routine.arg_types.get(n).cloned().unwrap_or_default();
         let value = match Box::pin(value_of(database, state, &format!("CAST(({arg}) AS {})", if ty.is_empty() { "text" } else { &ty }))).await? {
@@ -1791,7 +1858,9 @@ pub(super) async fn run_function(
             Err(e) => return Ok(Err(e)),
         };
         if value.is_none() && routine.strict {
-            return Ok(Ok(None));
+            // No rows of a set, and a row of NULLs of any other.
+            let one_row = rows.is_some_and(|rows| rows.shape == crate::core::rql::functions::RowsShape::Row);
+            return Ok(Ok(one_row.then(|| "[{}]".to_string())));
         }
         if let Some(name) = routine.arg_names.get(n).filter(|name| !name.is_empty()) {
             vars.push((name.to_ascii_lowercase(), ty.clone(), value.clone()));
@@ -1804,11 +1873,19 @@ pub(super) async fn run_function(
         Ok(before) => before,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
+    vars.extend(returned.iter().flat_map(|returned| returned.variables()));
     let around = policy_paths::enter_body(state);
     let ran = run_function_body(database, state, routine, &ctx, &block, vars, depth).await;
     policy_paths::leave_body(state, around);
     policy_paths::leave_definer(state, before);
-    ran
+    let Some(returned) = returned else { return ran };
+    if let Err(e) = ran? {
+        return Ok(Err(e));
+    }
+    Ok(match returned.finish() {
+        Some(json) => Ok(Some(json)),
+        None => Err(("2F005".into(), format!("control reached end of function without RETURN (function {})", routine.name))),
+    })
 }
 
 async fn run_function_body(
@@ -1834,7 +1911,8 @@ async fn run_function_body(
             "42601".into(),
             format!("{} cannot be used outside a loop", if exit { "EXIT" } else { "CONTINUE" }),
         ))),
-        Ok(_) if void => Ok(Ok(None)),
+        // (Whether it returned a row it owes is asked by its caller.)
+        Ok(_) if void || ctx.returned.is_some() => Ok(Ok(None)),
         Ok(_) => Ok(Err((
             "2F005".into(),
             format!("control reached end of function without RETURN (function {})", routine.name),
@@ -1882,7 +1960,7 @@ pub(super) async fn run_plpgsql_calls(
             }
             let mut values = Vec::with_capacity(calls.len());
             for call in &calls {
-                match Box::pin(run_function(database, state, &call.routine, &call.args)).await? {
+                match Box::pin(run_function(database, state, &call.routine, &call.args, call.rows.as_ref())).await? {
                     Ok(v) => values.push(v),
                     Err(e) => {
                         if own_block {
@@ -1912,6 +1990,13 @@ pub(super) async fn run_plpgsql_calls(
     };
     let mut text = stmt.to_string();
     for (call, value) in calls.into_iter().zip(values).rev() {
+        if let Some(rows) = &call.rows {
+            match call.relation(rows, Some(&value)) {
+                Ok(relation) => text.replace_range(call.span.clone(), &relation),
+                Err((code, message)) => return Ok(Err((code.to_string(), message))),
+            }
+            continue;
+        }
         let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
             "NULL".to_string()
         } else {
@@ -2014,8 +2099,8 @@ async fn fire_body(
     new: Option<Values>,
     old: Option<Values>,
 ) -> io::Result<Result<Option<Values>, Failure>> {
-    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true };
-    let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
+    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None };
+    let mut vars = returned_rows::counters();
     if let Err(e) = Box::pin(trigger_records::declare(database, state, &ctx, &block.declarations, new.as_ref(), old.as_ref(), &mut vars)).await? {
         return Ok(Err(e));
     }
@@ -2216,7 +2301,7 @@ async fn applies(
     if trigger.when.is_empty() {
         return Ok(Ok(true));
     }
-    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true };
+    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true, returned: None };
     // A constant kept without an offset was a UTC session's.
     let when = crate::core::session_zone::in_utc(|| when_with_offsets(&trigger.when, fields));
     let text = match substitute(&when, &ctx, new, old, &[]) {
