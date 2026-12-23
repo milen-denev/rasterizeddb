@@ -47,7 +47,7 @@ const AFTER_FROM: &[&str] = &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LI
 /// Words never read as a column here: SQL's keywords, and the words that
 /// stand in a keyword's place inside a call (`EXTRACT(year …)`, `TRIM(both
 /// …)`, `NULLS first`). A column so named stays unqualified.
-const KEYWORDS: &[&str] = &[
+pub(super) const KEYWORDS: &[&str] = &[
     "ALL", "AND", "ANY", "ARRAY", "AS", "ASC", "ASYMMETRIC", "AT", "BETWEEN", "BIGINT", "BOOLEAN", "BOTH", "BY",
     "BYTEA", "CASE", "CAST", "CENTURY", "CHAR", "CHARACTER", "COLLATE", "CROSS", "CURRENT", "CURRENT_DATE",
     "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "DATE", "DAY", "DECADE", "DECIMAL", "DEFAULT", "DESC",
@@ -176,7 +176,7 @@ fn without_only(sql: &str, has_children: &dyn Fn(&str) -> bool) -> Option<String
     Some(out)
 }
 
-fn qualify_columns_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
+pub(super) fn qualify_columns_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
     qualify(sql, &|name: &str| {
         database
             .schema_view(name)

@@ -1365,7 +1365,7 @@ fn array_aggregate(query: &str) -> Option<String> {
 
 /// Whether `item` calls an aggregate (`max(…)`, `count(*)`, …) outside
 /// quotes: the item of a select list that makes it one aggregate row.
-fn contains_aggregate_call(item: &str) -> bool {
+pub(crate) fn contains_aggregate_call(item: &str) -> bool {
     const AGGREGATES: &[&str] = &[
         "count", "sum", "avg", "min", "max", "array_agg", "string_agg", "bool_and", "bool_or", "every",
         "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "stddev", "stddev_pop", "stddev_samp",
@@ -4221,7 +4221,7 @@ fn tablesample_at(sql: &str, at: usize) -> Result<(usize, usize, String), (&'sta
 /// a parenthesised expression, a cast, and arithmetic over them, back to the
 /// keyword, comma, comparison or unmatched `(` before it. `None` when there
 /// is no operand.
-fn operand_start(sql: &str, end: usize) -> Option<usize> {
+pub(crate) fn operand_start(sql: &str, end: usize) -> Option<usize> {
     const STOP_WORDS: &[&str] = &[
         "AND", "OR", "NOT", "WHERE", "ON", "WHEN", "THEN", "ELSE", "HAVING", "SELECT", "CASE", "IS", "IN", "LIKE",
         "ILIKE", "BETWEEN", "RETURNING", "SET", "BY", "AS", "DISTINCT", "END", "ALL", "ANY", "SOME",

@@ -8018,6 +8018,8 @@ async fn describe_query_text(
     let stmt = date_add.as_deref().unwrap_or(stmt);
     let quantified = crate::core::sql_scan::quantified_subqueries(stmt).ok().flatten();
     let stmt = quantified.as_deref().unwrap_or(stmt);
+    let tested = crate::core::rql::tested_subqueries::rewrite_in(database, stmt);
+    let stmt = tested.as_deref().unwrap_or(stmt);
     let unwrapped = crate::core::rql::nested_join::unwrap_leading_group(stmt);
     let stmt = unwrapped.as_deref().unwrap_or(stmt);
     let join_using = match crate::core::rql::join_using::rewrite_statement(stmt, &|name| relation_column_names(database, name)) {
@@ -12970,6 +12972,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // (`sql_scan::quantified_subqueries`).
     let quantified = crate::core::sql_scan::quantified_subqueries(&stmt).map_err(|e| ("0A000", e))?;
     take(&mut stmt, quantified);
+    // `x IN (SELECT max(u.v) … WHERE u.k = t.k)`, `EXISTS (… HAVING …)`: a
+    // correlated test of more than a plain subquery, as a scalar one.
+    let tested = crate::core::rql::tested_subqueries::rewrite_in(database, &stmt);
+    take(&mut stmt, tested);
     // A window function over a join: the same statement over a derived
     // table of the join's columns (`core::rql::window_join`). First, so a
     // DISTINCT over it is then a single-table one for `distinct_on`.

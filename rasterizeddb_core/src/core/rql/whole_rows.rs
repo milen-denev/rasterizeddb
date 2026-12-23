@@ -1384,7 +1384,7 @@ fn renamed(columns: Option<Vec<Column>>, names: &[String]) -> Option<Vec<Column>
 }
 
 /// A name as a statement writes it: quoted unless it reads the same bare.
-fn identifier(name: &str) -> String {
+pub(super) fn identifier(name: &str) -> String {
     const WORDS: &[&str] = &[
         "all", "and", "any", "array", "as", "asc", "between", "both", "by", "case", "cast", "check", "collate", "column",
         "constraint", "create", "cross", "default", "desc", "distinct", "do", "else", "end", "except", "exists", "false", "fetch",

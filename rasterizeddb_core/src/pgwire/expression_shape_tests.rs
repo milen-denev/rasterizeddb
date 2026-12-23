@@ -394,3 +394,81 @@ async fn an_update_assigns_elements_of_documents_and_arrays() {
     answers(&db, &mut s, ASSIGNED).await;
     refusals(&db, &mut s, ASSIGNED_REFUSED).await;
 }
+
+const TESTED: &[Answer] = &[
+    ("SELECT id FROM t WHERE id = ANY (SELECT max(u.id) FROM u WHERE u.tid = t.id GROUP BY u.tid) ORDER BY 1", ""),
+    ("SELECT id FROM t WHERE a > ALL (SELECT sum(u.v) FROM u WHERE u.tid = t.id GROUP BY u.w) ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE a > ANY (SELECT u.v FROM u WHERE u.tid = t.id ORDER BY u.v LIMIT 1) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM t WHERE id IN (SELECT u.tid FROM u WHERE u.tid = t.id GROUP BY u.tid HAVING count(*) > 1) ORDER BY 1", "1"),
+    ("SELECT id FROM t WHERE id NOT IN (SELECT u.tid FROM u WHERE u.tid = t.id GROUP BY u.tid HAVING count(*) > 1) ORDER BY 1", "2 / 3 / 4"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT u.tid FROM u WHERE u.tid = t.id GROUP BY u.tid HAVING count(*) > 1) ORDER BY 1", "1"),
+    ("SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.tid = t.id GROUP BY u.tid HAVING count(*) > 1) ORDER BY 1", "2 / 3 / 4"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id HAVING count(*) > 1) ORDER BY 1", "1"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id HAVING count(*) = 0) ORDER BY 1", "3 / 4"),
+    ("SELECT id FROM t WHERE id IN (SELECT DISTINCT u.tid FROM u WHERE u.tid = t.id) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM t WHERE id = ANY (SELECT DISTINCT u.id FROM u WHERE u.tid = t.id) ORDER BY 1", "1"),
+    ("SELECT id FROM t WHERE id IN (SELECT u.id FROM u WHERE u.tid = t.id ORDER BY u.v DESC LIMIT 1) ORDER BY 1", ""),
+    ("SELECT id FROM t WHERE id IN (SELECT u.id FROM u WHERE u.tid = t.id ORDER BY u.v LIMIT 1 OFFSET 1) ORDER BY 1", ""),
+    ("SELECT id FROM t WHERE a <= ALL (SELECT u.v FROM u WHERE u.tid = t.id ORDER BY u.v LIMIT 1) ORDER BY 1", "3 / 4"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id LIMIT 1) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id LIMIT 0) ORDER BY 1", ""),
+    ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id OFFSET 1) ORDER BY 1", "1"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT DISTINCT u.w FROM u WHERE u.tid = t.id ORDER BY u.w) ORDER BY 1", "1 / 2"),
+    ("SELECT id, a > ALL (SELECT sum(u.v) FROM u WHERE u.tid = t.id GROUP BY u.w) FROM t ORDER BY 1", "1|t / 2|t / 3|t / 4|t"),
+    ("SELECT id, id IN (SELECT u.tid FROM u WHERE u.tid = t.id GROUP BY u.tid HAVING count(*) > 1) FROM t ORDER BY 1", "1|t / 2|f / 3|f / 4|f"),
+    ("SELECT id, EXISTS (SELECT 1 FROM u WHERE u.tid = t.id GROUP BY u.tid HAVING sum(v) > 7) FROM t ORDER BY 1", "1|t / 2|f / 3|f / 4|f"),
+    ("SELECT id, a = ANY (SELECT max(u.v) + 4 FROM u WHERE u.tid = t.id) FROM t ORDER BY 1", "1|t / 2|f / 3|NULL / 4|NULL"),
+    ("SELECT id FROM t WHERE a = ANY (SELECT max(u.v) + 4 FROM u WHERE u.tid = t.id) ORDER BY 1", "1"),
+    ("SELECT id FROM t WHERE a < ALL (SELECT max(u.v) FROM u WHERE u.tid = t.id) ORDER BY 1", ""),
+    ("SELECT id FROM t WHERE a > ALL (SELECT max(u.v) FROM u WHERE u.tid > t.id GROUP BY u.tid) ORDER BY 1", "1 / 2 / 4"),
+    ("SELECT id FROM t WHERE a > SOME (SELECT count(*) FROM u WHERE u.id > t.id GROUP BY u.tid ORDER BY 1 LIMIT 1) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM t x WHERE id IN (SELECT max(u.id) FROM u WHERE u.id <= x.id) ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE (id, a) IN (SELECT u.tid, max(u.v) + 4 FROM u WHERE u.tid = t.id GROUP BY u.tid) ORDER BY 1", "1"),
+    ("SELECT u.id FROM u JOIN t ON t.id = u.tid WHERE u.v >= ALL (SELECT max(k.v) FROM u k WHERE k.tid = u.tid GROUP BY k.tid) ORDER BY 1", "2 / 3"),
+    ("SELECT u.id FROM u JOIN t ON t.id = u.tid WHERE u.id IN (SELECT k.id FROM u k WHERE k.tid = t.id ORDER BY k.v DESC LIMIT 1) ORDER BY 1", "2 / 3"),
+    ("SELECT id FROM t WHERE (SELECT count(*) = 0 FROM u WHERE u.tid = t.id) ORDER BY 1", "3 / 4"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT u.id FROM u WHERE u.tid = t.id UNION SELECT 9 WHERE t.id = 4) ORDER BY 1", "1 / 2 / 4"),
+    ("SELECT id FROM t WHERE id IN (SELECT u.id FROM u WHERE u.tid = t.id UNION ALL SELECT u.tid FROM u WHERE u.tid = t.id) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM t WHERE a > ALL (SELECT u.v FROM u WHERE u.tid = t.id) ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE a <> ANY (SELECT DISTINCT u.v FROM u WHERE u.tid = t.id) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM t WHERE a > ALL (SELECT u.v FROM u WHERE u.tid = t.id ORDER BY u.v) ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE a > ALL (SELECT DISTINCT u.v FROM u WHERE u.tid = t.id ORDER BY u.v) ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE id IN (SELECT rank() OVER (ORDER BY u.v) FROM u WHERE u.tid = t.id) ORDER BY 1", "1"),
+    ("SELECT id FROM t WHERE id IN (SELECT DISTINCT ON (u.tid) u.id FROM u WHERE u.tid = t.id ORDER BY u.tid, u.v) ORDER BY 1", "1"),
+    ("SELECT t.a, count(*) FROM t GROUP BY t.a HAVING t.a > ALL (SELECT max(u.v) FROM u WHERE u.v < t.a GROUP BY u.tid) ORDER BY 1", "10|2 / 20|1 / NULL|1"),
+    ("SELECT id FROM t ORDER BY id IN (SELECT u.tid FROM u WHERE u.tid = t.id GROUP BY u.tid HAVING count(*) > 1), id", "2 / 3 / 4 / 1"),
+    ("SELECT id FROM t WHERE id = ANY (SELECT u.tid FROM u WHERE u.tid = t.id GROUP BY u.tid) AND EXISTS (SELECT 1 FROM u WHERE u.id = t.id GROUP BY u.v) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.tid = t.id) ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE NOT EXISTS (SELECT max(u.v) FROM u WHERE u.tid = t.id) ORDER BY 1", ""),
+    ("SELECT id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE u.tid = t.id) OR a = 5 ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id OFFSET 2) ORDER BY 1", ""),
+    ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.tid = t.id LIMIT 1 OFFSET 1) OR a = 5 ORDER BY 1", "1"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT count(*) FROM u) ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT count(*) FROM u WHERE v > 100) ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT sum(v) FROM u WHERE v > 100 HAVING count(*) > 0) ORDER BY 1", ""),
+    ("SELECT id FROM t WHERE NOT EXISTS (SELECT sum(v) FROM u WHERE v > 100) ORDER BY 1", ""),
+    ("SELECT id FROM t WHERE a > ALL (SELECT u.v FROM u WHERE u.tid = t.id ORDER BY 1 LIMIT ALL) ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE EXISTS (SELECT v, v FROM u WHERE tid = t.id GROUP BY v) ORDER BY 1", "1 / 2"),
+    ("SELECT id FROM t WHERE a NOT IN (SELECT max(v) FROM u WHERE tid = t.id GROUP BY w) ORDER BY 1", "1 / 2 / 3 / 4"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_test_of_a_correlated_subquery_may_group_and_limit_its_rows() {
+    everywhere("expression_shape_tested", TESTED, &[], &[]).await;
+}
+
+/// The same in the condition of a write, and the names the columns have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_tests_a_correlated_subquery_that_groups() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "", &[]).await;
+    let sql = "SELECT id IN (SELECT max(v) FROM u WHERE u.tid = t.id), EXISTS (SELECT 1 FROM u WHERE u.tid = t.id GROUP BY v) FROM t";
+    let (_, columns) = described(&db, &mut s, sql).await.unwrap();
+    assert_eq!(columns.unwrap(), vec![("?column?".to_string(), 16), ("exists".to_string(), 16)]);
+    ok(&db, &mut s, "DELETE FROM u WHERE v > ALL (SELECT sum(k.v) FROM u k WHERE k.tid = u.tid GROUP BY k.tid)").await;
+    ok(&db, &mut s, "UPDATE u SET w = 'z' WHERE v >= ALL (SELECT max(k.v) FROM u k WHERE k.tid = u.tid GROUP BY k.tid)").await;
+    answers(&db, &mut s, &[("SELECT id, w FROM u ORDER BY id", "1|p / 2|z / 3|z / 4|z")]).await;
+    ok(&db, &mut s, "DELETE FROM u WHERE id IN (SELECT k.id FROM u k WHERE k.tid = u.tid ORDER BY k.v DESC LIMIT 1)").await;
+    answers(&db, &mut s, &[("SELECT id FROM u ORDER BY id", "1")]).await;
+}

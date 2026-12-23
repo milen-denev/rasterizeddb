@@ -577,7 +577,9 @@ that differ for certain, as in PostgreSQL. A subquery with no rows makes `IN`
 false and `NOT IN` true, whatever the row holds.
 
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
-one column too, unless it groups, limits its rows or is a set operation.
+one column too. One that groups, limits its rows or is a set operation, there
+or in `IN` and `EXISTS`, is run for each outer row; it is refused where the
+left operand is itself an aggregate or a subquery.
 
 ### `LIKE` and `ILIKE`
 
