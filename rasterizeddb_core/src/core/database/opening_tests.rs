@@ -290,3 +290,40 @@ async fn a_refused_database_among_ten_stops_the_start() {
         assert!(out.windows(wanted.len()).any(|w| w == wanted.as_bytes()), "{name} opened without its row");
     }
 }
+
+/// What a database's first statement would read of its catalogue is read
+/// before the server serves, within the time it is given and not at all when
+/// that is none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_registries_are_read_before_the_first_statement() {
+    use super::opening::read_registries;
+    use crate::core::rql::user_types::{EnumType, store};
+
+    init_globals();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_string_lossy().into_owned();
+    let some = names(&["one", "two", "three"]);
+    {
+        let catalogue = DatabaseCatalog::open(Some(&root), "main").await.unwrap();
+        for name in &some {
+            let db = catalogue.create(name).await.unwrap();
+            let mood = EnumType { name: format!("mood_{name}"), labels: names(&["sad", "ok"]) };
+            store(&db, &mood, None, None).await.unwrap();
+        }
+    }
+    let _ = wal::remove_for(&root);
+    for name in &some {
+        let _ = wal::remove_for(&tmp.path().join(name).to_string_lossy());
+    }
+
+    let catalogue = DatabaseCatalog::open(Some(&root), "main").await.unwrap();
+    assert!(read_registries(&catalogue, Duration::ZERO).await);
+    assert!(read_registries(&catalogue, Duration::from_secs(60)).await, "not read in a minute");
+    for name in &some {
+        let db = catalogue.get(name).unwrap();
+        assert!(db.types.loaded.load(Ordering::Acquire) && db.domains.loaded.load(Ordering::Acquire), "{name}");
+        assert!(db.types.contains(&format!("mood_{name}")), "{name}");
+    }
+    // Asked again it reads only what is due; too little time is no error.
+    let _ = read_registries(&catalogue, Duration::from_nanos(1)).await;
+}

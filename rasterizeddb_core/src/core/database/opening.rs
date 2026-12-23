@@ -27,6 +27,9 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::Mutex;
 
+use super::Database;
+use super::catalog::DatabaseCatalog;
+
 /// The most databases opened at once, whatever is asked for: each holds its
 /// replay's buffers and its tables' descriptors while it opens.
 pub const MOST: usize = 8;
@@ -296,4 +299,63 @@ where
 pub(crate) fn apart(mut names: Vec<String>) -> Vec<Vec<String>> {
     names.sort();
     names.into_iter().map(|name| vec![name]).collect()
+}
+
+// ---------------------------------------------------- read before the first
+
+/// Reads the catalogue registries of every database in `catalog`, several
+/// databases at once, and returns when they are read or `within` is over,
+/// whichever is first: what is left is read on while the server serves. False
+/// when something was left. Nothing is read when `within` is zero.
+///
+/// The first statement of each database reads them otherwise. A database that
+/// replicates is left to that: what its peers send is applied to its tables,
+/// and names read now could be from before it. No sequence is read, for the
+/// same reason: a counter read too early gives an id a second time.
+pub async fn read_registries(catalog: &rclite::Arc<DatabaseCatalog>, within: std::time::Duration) -> bool {
+    if within.is_zero() || replicates(catalog) {
+        return true;
+    }
+    let databases = catalog.clone();
+    let reading = tokio::spawn(in_groups(apart(catalog.names()), open_parallel(), move |name| {
+        let database = databases.get(&name).filter(|d| !d.replication.is_active());
+        Box::pin(async move {
+            if let Some(database) = database {
+                read_registries_of(&database).await;
+            }
+            Ok(())
+        })
+    }));
+    match tokio::time::timeout(within, reading).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => {
+            log::warn!("Reading the databases' catalogues before serving ended early: {e}");
+            false
+        }
+        // The task goes on by itself.
+        Err(_) => {
+            log::info!("The databases' catalogues were not all read within {} ms; the rest are while serving", within.as_millis());
+            false
+        }
+    }
+}
+
+fn replicates(catalog: &DatabaseCatalog) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::certified::enabled() {
+        return true;
+    }
+    catalog.replicating()
+}
+
+/// Each by the call a statement makes, which reads what is due: one that
+/// fails here is read again by the statement that needs it.
+async fn read_registries_of(database: &rclite::Arc<Database>) {
+    use crate::core::rql::{domains, functions, privileges, triggers, user_types, views};
+    user_types::ensure_loaded(database).await;
+    domains::ensure_loaded(database).await;
+    views::may_name_a_view(database, "").await;
+    functions::may_call_a_routine(database, "").await;
+    triggers::may_have_triggers(database, "").await;
+    let _ = privileges::load_shared(database, None).await;
 }

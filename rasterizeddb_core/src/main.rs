@@ -439,6 +439,13 @@ struct Args {
     #[arg(long = "open-parallel", value_name = "N", default_value_t = 0)]
     open_parallel: usize,
 
+    /// How long a starting server reads what each database's first statement
+    /// needs of its catalogue (types, domains, views, functions, triggers and
+    /// grants) before it serves, in milliseconds. What is not read by then is
+    /// read while it serves. 0 serves at once.
+    #[arg(long = "warm-ready-wait-ms", value_name = "MILLISECONDS", default_value_t = 1000)]
+    warm_ready_wait_ms: u64,
+
     /// Cache size in number of entries (default: 100_000)
     #[arg(long = "cache-size", alias = "cache_size", value_name = "N")]
     cache_size: Option<usize>,
@@ -2728,6 +2735,9 @@ fn main() -> std::io::Result<()> {
         #[cfg(debug_assertions)]
         let _ = standalone_restore;
 
+        // While nothing is waited for yet: the first login needs it.
+        rasterizeddb_core::auth::seed_random_early();
+
         // Everything above only read. A server taking over from a running
         // one waits here until that one has closed the data directory.
         rasterizeddb_core::handover::take_data();
@@ -3808,6 +3818,13 @@ fn main() -> std::io::Result<()> {
                 std::process::exit(2);
             }
         };
+
+        // What each database's first statement would read of its catalogue.
+        rasterizeddb_core::core::database::opening::read_registries(
+            &catalog,
+            std::time::Duration::from_millis(args.warm_ready_wait_ms),
+        )
+        .await;
 
         rasterizeddb_core::handover::expect_listeners(native.is_some() as usize + pgwire.is_some() as usize);
         let sealing = catalog.clone();

@@ -490,13 +490,13 @@ pub fn parse_definition(name: &str, text: &str) -> Result<Domain, Refusal> {
 // ---------------------------------------------------------------------------
 // Storage
 
+/// The registry, read once per process, a read that failed again.
 pub async fn ensure_loaded(database: &Arc<Database>) {
     if database.domains.loaded.load(Ordering::Acquire) {
         return;
     }
-    if database.has_table(DOMAIN_TABLE)
-        && let Ok(all) = load(database, None, None).await
-    {
+    if database.has_table(DOMAIN_TABLE) {
+        let Ok(all) = load(database, None, None).await else { return };
         for d in all {
             database.domains.note(&d.name);
         }
