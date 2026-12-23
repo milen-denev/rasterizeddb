@@ -13,6 +13,16 @@
 - **`DROP COLUMN` of a column that a view reads is refused** (`2BP01`; with `CASCADE` the views go too), and so is `ALTER COLUMN … TYPE` (`0A000`), as in PostgreSQL.
 - **Older versions refuse to open a data directory** that has an analytics table with a `time_unit`, or a continuous materialized view with `count`, `sum` or `avg` of `DISTINCT` values. Both are new here, so this matters only once you use one and want to go back.
 - Table names made of `crdb_stage_`, an optional `p_` and 16 lower-case hexadecimal digits are reserved for the server (`42939`).
+- **`bit(n)` and `bit varying(n)` columns keep their length.** A value of another length is refused (`22026`, `22001`), and a cast such as `'1010'::bit(3)` cuts or pads, as in PostgreSQL. `\d`, `information_schema` and `pg_dump` show the length. A column made earlier has no recorded length and takes any: `ALTER TABLE … ALTER COLUMN c TYPE bit(n)` gives it one. A `bit` column without a length is dumped as `"bit"`, which PostgreSQL does not read as `bit(1)`.
+- **`ORDER BY sum(x)` of a grouped query sorts by exactly that aggregate, or is refused.** Where only a similar one was selected, the sum of another column or a sum cast to text, the rows came in that one's order. Over the native protocol a sort by an aggregate that is selected only inside another expression is refused (`42601`).
+- A `boolean` subquery as the value of an integer column is refused, as in PostgreSQL. It stored 1.
+- **Digits in quotes are a date.** `'20240101'` as a `timestamp` was read as microseconds since 1970, without an error: a filter such as `ts > '20240215'` took the wrong rows, and an `INSERT` stored a time in 1970. It is that day now, as in PostgreSQL, and so are `'20240101 101500'` and, as a time of day, `'1000'`. Text such as `'2024'` is refused. **Stored rows do not change**: look for times in January 1970 if you wrote dates this way. A `CHECK`, a generated column or a partial index with such a constant now means the day; drop such an index and create it again. Do not run 1.2.9 and 1.2.10 nodes side by side with statements that hold such constants. A number without quotes still counts microseconds.
+- **`json` columns are refused in `GROUP BY`, `DISTINCT`, `ORDER BY`, `UNION`, `count(DISTINCT …)` and a window's keys** (`42883`), as in PostgreSQL, which has no equality for `json`. `jsonb` has one: cast the column, `GROUP BY js::jsonb`, or change its type. `JSON` columns made over the MySQL protocol are `jsonb` and are not affected.
+- **`VALUES` columns have PostgreSQL's types.** A quoted text takes the type of its column, a `timestamptz` keeps its zone, each number keeps its own decimals (`2`, not `2.00`), and a list whose types do not match is refused (`42804`).
+- **Some output columns without a name have PostgreSQL's**: `EXISTS (…)` is `exists`, `… AT TIME ZONE …` is `timezone`, `B'1010'::int` is `int4`, `tags[1]` is `tags`, `NOT x` is `?column?`. A program that reads such a column by its name must use the new one, or give the column a name with `AS`.
+- **A `bit` cast to an integer is the number its bits write**: `B'1010'::int` is ten. It was one thousand and ten. A `bit varying` has no such cast (`42846`).
+- `date_trunc` of a `timetz`, a number or a text is refused (`42883`). It answered `NULL`.
+- `DISTINCT` inside a window function is refused (`0A000`).
 
 ### Queries
 
@@ -36,6 +46,25 @@
 - **`'today'`, `'now'`, `'epoch'`, `AM`/`PM` and zone names are read in dates and timestamps**, as in PostgreSQL. `'infinity'` can be compared and shown; storing it is refused.
 - `UPDATE ONLY`, `DELETE FROM ONLY`, a column list after the alias of a joined write's source, and `HAVING (c) IS [NOT] TRUE`, `FALSE` or `UNKNOWN` work.
 - `coalesce(d, '')` of a date is an error (`22007`) over the PostgreSQL protocol, as there. MySQL's `IFNULL(d, '')` and SQL Server's `ISNULL(d, '')` keep working.
+- **SQL cursors work over the PostgreSQL protocol**: `DECLARE … CURSOR` (with `SCROLL`, `NO SCROLL`, `BINARY` and `WITH HOLD`), `FETCH` and `MOVE` in every direction, `CLOSE`, and the `pg_cursors` view. The query runs in full at the `DECLARE`, and its rows wait in a temporary file in the database's directory. `WHERE CURRENT OF` is not supported ([docs/postgres-compatibility.md](docs/postgres-compatibility.md)).
+- **`pg_dump` with `--inserts`, `--column-inserts` or `--rows-per-insert` works.** `pg_dump -j` does not: use one job.
+- **An integer column is compared exactly with a decimal number**, also past 9007199254740992: `id = 9007199254740992.5` finds nothing. `0x10`, `0b101` and `1_000` are read as integers beside an integer column in a `WHERE`.
+- **A constant is compared by the type of what stands beside it**: a quoted one with a computed value (`ts - iv > '2024-02-01'`, `k - 1 > '0'`), in a correlated subquery, and `'Infinity'::float8` and `'NaN'::float8` everywhere. The length or precision in its cast counts: `'xyz'::varchar(1)` is `'x'`.
+- **A parameter sent without a type is read as the type of the column it is compared with.** `WHERE r = $1` on a `real` column finds its row.
+- **A subquery's value keeps its type** when a function or an operator reads it, and in `CREATE TABLE … AS SELECT (SELECT …)`. `length((SELECT b …))` of a `bytea` counted the characters of its text.
+- **`EXISTS (…)` is false, not `NULL`,** for a row whose compared column is `NULL`, so `NOT (EXISTS (…))` keeps that row.
+- **A grouped join sorts by the column that `ORDER BY` names**, also when two columns or two calls have one name (`f.k, g.k`; `max(a), max(b)`), so a `LIMIT` keeps the right rows. A `RIGHT` or `FULL JOIN` with a constant false `WHERE` returns no rows.
+- **`UNION`, `INTERSECT` and `EXCEPT` match a stored value with an equal computed one** for arrays, `bytea`, bit strings, ranges, `tsvector`, `timestamp` and `cidr`, and sort them as PostgreSQL does.
+- **`ROLLUP`, `CUBE` and `GROUPING SETS`** take `boolean` and `jsonb` keys, show a computed key beside its own column, and can be filtered with `HAVING GROUPING(k) = 1`. `GROUP BY mod(a, b)` shows its keys.
+- **Window functions**: `bool_and`, `bool_or` and `every`; `lag`, `lead` and `nth_value` of a computed value with an offset; a `timestamp` stays one without a time zone. `DISTINCT ON` takes an enum column, a position, and its keys in any order.
+- `extract` and `date_part` read `time` and `timetz`, `date_trunc` reads `interval` and `time`, and `make_interval(days => n)` can stand in a `WHERE`. `@>`, `<@` and `&&` work on computed arrays, and a regular expression on an array element. An aggregate over a join takes `ORDER BY` an expression.
+- Correlated subqueries compared on a date or timestamp read their table once, not once for each value.
+- **Whole rows as JSON**: `row_to_json(t)`, `to_json(t)`, `to_jsonb(t)`, `json_agg(t)` and `jsonb_agg(t)` of a table, a derived table, a view or a `WITH` query, also in correlated subqueries and `LATERAL`, and `row_to_json(ROW(1, 'a'))`. A row outside JSON (`SELECT t FROM t`) is still refused.
+- **A quoted constant in a `UNION`, `INTERSECT` or `EXCEPT` takes the type of the other branch**; the other branch's rows came back empty. `int[]` beside `numeric[]` is compared as numbers, and `timestamp` beside `timestamptz` is `timestamptz`.
+- **`k IN (5.5, 1 + 1)` finds 2.** An `IN` list with a decimal number and arithmetic took the wrong rows of an integer column.
+- **`max(n)::text … ORDER BY max(n)` sorts by the number**, not by its text. `HAVING` compares a `bigint` exactly with a long decimal, and a `real` as a `real`.
+- `LIMIT` and `OFFSET` take an expression or a scalar subquery. A constant may stand on the left of `<@` (`3 <@ r`). `WHERE false`, `true` and `NULL` work in a derived table and over a join, and `EXISTS (…)` can be compared with a column. `DISTINCT ON` takes an expression that is selected.
+- `lag`, `lead`, `ntile` and `nth_value` take a column or an expression as their count.
 
 ### Functions a table calls
 
@@ -77,6 +106,9 @@
 - **A `SECURITY DEFINER` function that sets a parameter gives the session back to its caller.** After one in PL/pgSQL that called `set_config()`, the session went on as the function's owner, with the owner's rights. `SET ROLE` and `SET SESSION AUTHORIZATION` inside such a function are refused (42501), as in PostgreSQL.
 - **`LOCK TABLE` asks for a privilege on the table** (42501), as in PostgreSQL: `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` for any mode, `INSERT` for `ROW EXCLUSIVE` and weaker, `SELECT` for `ACCESS SHARE`. Any role could lock any table. `SET TRANSACTION READ WRITE` in a `READ ONLY` transaction that has run a query is refused (25001).
 - **A NUL in an error or a notice no longer breaks the connection.** It is shown as `\0`.
+- An address can be moved and measured: `inet + 1`, `inet - 1`, `inet - inet`.
+- `make_interval(days := 3)`: `:=` names an argument as `=>` does, for PostgreSQL's functions and your own.
+- `bit '1010'` and `bit(3) '1010'` can be written, and a quoted constant in `mod()` and `round()` takes the type of the value beside it.
 
 ### Triggers
 
@@ -100,6 +132,8 @@
 - `ATTACH PARTITION` locks the table being attached while its rows are checked, and a partition made beside a `DEFAULT` partition locks the `DEFAULT` one.
 - A `character(n)` list key is the same value with and without blanks at its end. An `UPDATE` that a trigger runs is held to the partition's bound too (`23514`).
 - `PARTITION BY HASH … USING columnar` is refused with a message that names what to use instead: an analytics table with `partition_by`.
+- **`ALTER TABLE`, `CREATE INDEX` and `DROP INDEX` of a parent reach a partition that another session makes while they wait**, and no longer end in "deadlock detected" when others use the table meanwhile. `ALTER TYPE` and `ALTER DOMAIN` work when a table with the type has attached partitions.
+- **Enum and domain columns keep their type in a partition**, for `ORDER BY`, `min`, `max` and comparisons on the partition itself, and when the column is renamed.
 
 ### Open files
 
@@ -151,6 +185,11 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 
 - **Large answers and running windows use temporary files.** An answer over the PostgreSQL protocol, and `row_number`, `rank`, `lag` (up to 1,024 rows back) and running aggregates without `PARTITION BY`, no longer have to fit in memory. `RDB_COLUMNAR_TEMP_BYTES` limits the files of one statement (default: half of the free disk space); past it the statement fails with `53400`.
 - **A query that holds far more than its share of memory is refused with `53200`**, and the others go on. The share follows `RDB_COLUMNAR_MEMORY` or the setting `analytics.memory_mb`. `RDB_COLUMNAR_MEMORY_STOP=0` turns the refusal off.
+- `jsonb || jsonb` gives the merged document, all `NaN` values are one value to `GROUP BY`, `DISTINCT` and joins, and `corr`, `max_by` and the like work beside an aggregate the column engine lacks.
+- `DELETE` on a column-only table takes `IN`, `= ANY` and `NOT IN` with a subquery that finds no row.
+- `COPY … TO STDOUT (FORMAT crdb)` works in a read-only transaction. An import checks that every chunk can be read and holds what the file says; a file that does not is refused (`22P04`) and nothing of it is stored.
+- A continuous view that is refreshed in the transaction that changed its source is right after the `COMMIT`. Its query may name an output without `AS`.
+- `n_live_tup`, `reltuples` and the estimates of `EXPLAIN` count the rows of column-only tables.
 
 ### Message broker
 
