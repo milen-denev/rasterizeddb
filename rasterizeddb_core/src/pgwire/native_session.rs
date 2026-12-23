@@ -1540,7 +1540,7 @@ impl NativeSession {
             Ok(Some((fields, _))) if !fields.is_empty() => {
                 let mut answer = vec![SIMPLE_ANSWER];
                 // Into the answer's own bytes: a `Vec<u8>` takes every write whole.
-                if let Err(e) = describing(&self.database, query, send_row_description(&mut answer, &fields, &[])).await {
+                if let Err(e) = describing(&self.database, query, state.current_tx(), send_row_description(&mut answer, &fields, &[])).await {
                     return simple_error("XX000", &e.to_string(), status);
                 }
                 answer.push(b'Z');

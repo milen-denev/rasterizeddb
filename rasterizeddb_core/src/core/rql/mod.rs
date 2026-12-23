@@ -124,6 +124,7 @@ pub mod statement_snapshot;
 pub mod subquery;
 pub(crate) mod output_types;
 pub(crate) mod type_changes;
+pub(crate) mod wire_types;
 pub mod type_modifier;
 /// Table-level and composite `UNIQUE` constraints.
 pub mod unique_key;

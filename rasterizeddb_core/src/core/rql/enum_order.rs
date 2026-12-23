@@ -36,6 +36,7 @@ use std::ops::Range;
 use crate::core::rql::lock_set::{tokens_spanned, word_text, Tok};
 use crate::core::rql::user_types::{display_name, refusal, EnumType, Refusal};
 use crate::core::rql::views::quote_ident;
+use crate::core::rql::wire_types;
 
 /// A relation's columns in order, each with its enum type (an index into the
 /// types the pass was given).
@@ -112,7 +113,8 @@ struct Outputs {
 
 impl Outputs {
     fn columns(&self) -> Option<Columns> {
-        (!self.partial).then(|| self.list.iter().map(|o| (o.name.clone().unwrap_or_else(|| "?column?".to_string()), o.ty)).collect())
+        let name = |o: &Output| o.name.clone().unwrap_or_else(|| "?column?".to_string());
+        (!self.partial).then(|| self.list.iter().map(|o| (name(o), o.ty.map(wire_types::settled))).collect())
     }
 }
 
@@ -199,6 +201,8 @@ struct Pass<'a> {
     /// The types are domains ([`types_in`]): a value is of one where
     /// PostgreSQL keeps it, and nothing is compared or placed.
     domains: bool,
+    /// The types are PostgreSQL's own ([`wire_columns`]), with `domains`.
+    wire: bool,
     /// Where the argument of each `pg_typeof` ends, with its type.
     calls: Vec<(usize, usize)>,
     /// The table that the statement makes of a query.
@@ -256,6 +260,17 @@ pub(crate) fn types_in(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Opt
         Ok(_) => Typed { calls: pass.calls, table: pass.table_as },
         Err(_) => Typed::default(),
     }
+}
+
+/// The columns the query `sql` puts out, each of the type `wire_types` finds
+/// for it, and whether a `*` is among its items. `None` when not all are known.
+pub(crate) fn wire_columns(sql: &str, table: &dyn Fn(&str) -> Option<Columns>) -> Option<(Columns, bool)> {
+    let mut pass = Pass::new(sql, &[], table)?;
+    pass.domains = true;
+    pass.wire = true;
+    let (lo, hi) = pass.body()?;
+    let outputs = pass.statement(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] }).ok()?;
+    Some((outputs.columns()?, outputs.starred))
 }
 
 /// `sql[range]` with `edits` made. At one place, what closes comes before
@@ -329,7 +344,7 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
-        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, calls: Vec::new(), table_as: None })
+        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, wire: false, calls: Vec::new(), table_as: None })
     }
 
     // --- tokens ---------------------------------------------------------
@@ -660,7 +675,7 @@ impl<'a> Pass<'a> {
                 None => outputs = Some(branch),
                 Some(first) => {
                     for (a, b) in first.list.iter_mut().zip(&branch.list) {
-                        a.ty = if self.domains { a.ty.filter(|ty| b.ty == Some(*ty)) } else { a.ty.or(b.ty) };
+                        a.ty = self.either(a.ty, b.ty);
                     }
                 }
             }
@@ -685,6 +700,15 @@ impl<'a> Pass<'a> {
         Ok(outputs)
     }
 
+    /// The type of a column that is of the types `a` and `b` in two rows.
+    fn either(&self, a: Option<usize>, b: Option<usize>) -> Option<usize> {
+        match (self.wire, self.domains) {
+            (true, _) => wire_types::common([a, b]),
+            (_, true) => a.filter(|ty| b == Some(*ty)),
+            _ => a.or(b),
+        }
+    }
+
     fn values(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Outputs> {
         let mut outputs = Outputs::default();
         let mut i = lo + 1;
@@ -699,7 +723,7 @@ impl<'a> Pass<'a> {
                         let name = Some(format!("column{}", n + 1));
                         outputs.list.push(Output { name, ty, source: Source::Unknown, window: false, fold: false });
                     } else if let Some(output) = outputs.list.get_mut(n) {
-                        output.ty = if self.domains { output.ty.filter(|own| ty == Some(*own)) } else { output.ty.or(ty) };
+                        output.ty = self.either(output.ty, ty);
                     }
                 }
                 first = false;
@@ -764,7 +788,7 @@ impl<'a> Pass<'a> {
     /// operation).
     #[allow(clippy::too_many_arguments)]
     fn tail(&mut self, lo: usize, tail: usize, hi: usize, outputs: &Outputs, whole: bool, distinct_on: bool, scope: &Scope<'_>) -> Read<()> {
-        if tail >= hi {
+        if tail >= hi || self.wire {
             return Ok(());
         }
         let mut end = tail;
@@ -785,7 +809,7 @@ impl<'a> Pass<'a> {
     /// `tail` is: the two are compared as text, and with the sort alone by
     /// position `DISTINCT ON (e) … ORDER BY e` was refused (42P10).
     fn distinct_keys(&mut self, lo: usize, hi: usize, tail: usize, end: usize, outputs: &Outputs, scope: &Scope<'_>) -> Read<()> {
-        if tail >= end || !self.is(tail, "order") {
+        if tail >= end || self.wire || !self.is(tail, "order") {
             return self.expressions(lo, hi, scope);
         }
         let terms: Vec<(usize, usize)> =
@@ -995,6 +1019,9 @@ impl<'a> Pass<'a> {
     /// The items of an `ORDER BY` in a window or an aggregate.
     fn sort_items(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<Vec<Option<usize>>> {
         let mut types = Vec::new();
+        if self.wire {
+            return Ok(types);
+        }
         for (a, b) in self.commas(lo, hi) {
             let stop = self.sort_tail(a, b);
             types.push(self.sorted(a, stop, scope)?);
@@ -1092,7 +1119,8 @@ impl<'a> Pass<'a> {
                     let scope = Scope { rels: &beside, outer: Some(outer), ctes: outer.ctes };
                     let items = if i + 1 < self.close[i] { self.items(i + 1, self.close[i], &scope)? } else { Vec::new() };
                     if rel.name.as_deref() == Some("unnest") {
-                        element = single(&items).and_then(|p| p.ty).map(element_of);
+                        element = single(&items).and_then(|p| p.ty);
+                        element = if self.wire { wire_types::element(element) } else { element.map(element_of) };
                     }
                     self.finish(items);
                     i = self.close[i] + 1;
@@ -1165,9 +1193,10 @@ impl<'a> Pass<'a> {
         let Some(mut name) = self.ident(i) else { return (Rel { name: None, columns: None }, start) };
         i += 1;
         let mut qualified = false;
+        let mut in_schema = String::new();
         while self.punct(i, '.') {
             let Some(part) = self.ident(i + 1) else { break };
-            name = part;
+            in_schema = std::mem::replace(&mut name, part);
             qualified = true;
             i += 2;
         }
@@ -1175,6 +1204,7 @@ impl<'a> Pass<'a> {
         let columns = match cte {
             Some((_, columns)) => columns.clone(),
             None if self.punct(i, '(') => None,
+            None if self.wire && in_schema == "information_schema" => (self.table)(&format!("{in_schema}.{name}")),
             None => (self.table)(&name),
         };
         (Rel { name: Some(name), columns }, i)
@@ -1377,7 +1407,7 @@ impl<'a> Pass<'a> {
 
     /// Reads the expressions `lo..hi`, whatever separates them.
     fn expressions(&mut self, lo: usize, hi: usize, scope: &Scope<'_>) -> Read<()> {
-        if lo < hi {
+        if lo < hi && !self.wire {
             let items = self.items(lo, hi, scope)?;
             self.finish(items);
         }
@@ -1426,7 +1456,16 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
             let (prim, next) = self.operand(i, hi, scope)?;
-            let (prim, next) = self.casts(prim, next, hi, scope)?;
+            let (mut prim, next) = self.casts(prim, next, hi, scope)?;
+            // `-1` is a number as `1` is.
+            if self.wire
+                && let [before @ .., Item::Op(sign)] = out.as_slice()
+                && matches!(sign.as_str(), "-" | "+")
+                && !matches!(before.last(), Some(Item::Prim(_)))
+            {
+                prim.ty = wire_types::signed(prim.ty);
+                out.pop();
+            }
             out.push(Item::Prim(prim));
             i = next;
         }
@@ -1466,7 +1505,7 @@ impl<'a> Pass<'a> {
                 if self.is_query(i + 1, c) {
                     let outputs = self.statement(i + 1, c, scope)?;
                     if let [only] = outputs.list.as_slice() {
-                        prim.ty = only.ty;
+                        prim.ty = only.ty.map(wire_types::settled);
                         prim.name = only.name.clone();
                     }
                 } else {
@@ -1501,6 +1540,9 @@ impl<'a> Pass<'a> {
                 } else if text.len() > 1 && text.starts_with('$') && text[1..].bytes().all(|b| b.is_ascii_digit()) {
                     prim.kind = Kind::Param;
                 }
+                if self.wire {
+                    prim.ty = wire_types::constant(text);
+                }
                 Ok((prim, i + 1))
             }
             Tok::Word { quoted, .. } => {
@@ -1508,6 +1550,7 @@ impl<'a> Pass<'a> {
                 match word.as_str() {
                     "null" => {
                         prim.kind = Kind::Null;
+                        prim.ty = self.wire.then_some(wire_types::UNKNOWN);
                         return Ok((prim, i + 1));
                     }
                     "case" => return self.case(i, hi, scope),
@@ -1520,6 +1563,7 @@ impl<'a> Pass<'a> {
                             prim.elements = values_of(&items);
                             prim.elements_end = prim.span.end;
                             prim.ty = match self.domains {
+                                _ if self.wire => wire_types::array_of(wire_types::common(prim.elements.iter().map(|e| e.ty))),
                                 true => one_type(prim.elements.iter().map(|e| e.ty)).map(|ty| ty | ARRAY),
                                 false => array_type(&prim.elements),
                             };
@@ -1550,6 +1594,9 @@ impl<'a> Pass<'a> {
                 }
                 let column = parts.pop().unwrap_or_default();
                 prim.ty = resolve(scope, parts.last().map(String::as_str), &column);
+                if self.wire && prim.ty.is_none() {
+                    prim.ty = wire_types::of_word(&column, !quoted && parts.is_empty());
+                }
                 prim.name = Some(column);
                 Ok((prim, j))
             }
@@ -1592,10 +1639,19 @@ impl<'a> Pass<'a> {
             }
         }
         // A domain is kept by one whose results are all of it, the ELSE too.
-        let mut results = vec![None];
+        // The type of the value of no branch, or of the ELSE, comes first.
+        let mut results = vec![self.wire.then_some(wire_types::UNKNOWN)];
         for (k, item) in items.iter().enumerate() {
             let result = matches!(item, Item::Word(w) if w == "then" || w == "else");
-            if matches!(item, Item::Word(w) if w == "else") {
+            let otherwise = matches!(item, Item::Word(w) if w == "else");
+            if otherwise && self.wire {
+                results[0] = match items.get(k + 1..) {
+                    Some([Item::Prim(p)]) => p.ty,
+                    _ => None,
+                };
+                continue;
+            }
+            if otherwise {
                 results.swap_remove(0);
             }
             let alone = matches!(items.get(k + 2), None | Some(Item::Word(_)));
@@ -1609,7 +1665,9 @@ impl<'a> Pass<'a> {
                 results.push(None);
             }
         }
-        if self.domains {
+        if self.wire {
+            prim.ty = wire_types::common(results);
+        } else if self.domains {
             prim.ty = one_type(results.into_iter());
         }
         self.finish(items);
@@ -1652,10 +1710,14 @@ impl<'a> Pass<'a> {
             name = part;
             i += 2;
         }
-        if i < hi && (self.is(i, "precision") && name == "double" || self.is(i, "varying")) {
+        let quoted = matches!(self.toks[i - 1], Tok::Word { quoted: true, .. });
+        let varying = i < hi && self.is(i, "varying");
+        if i < hi && (self.is(i, "precision") && name == "double" || varying) {
             i += 1;
         }
+        let mut modifier = "";
         if i < hi && self.punct(i, '(') {
+            modifier = &self.sql[self.spans[i].end..self.spans[self.close[i]].start];
             i = self.close[i] + 1;
         }
         if (name == "timestamp" || name == "time") && i + 2 < hi + 1 && (self.is(i, "with") || self.is(i, "without")) && self.is(i + 1, "time") {
@@ -1666,8 +1728,11 @@ impl<'a> Pass<'a> {
             i = self.close[i] + 1;
             array = true;
         }
-        let ty = self.defs.iter().position(|d| d.name == name).map(|ty| if array { ty | ARRAY } else { ty });
-        (ty, i.min(hi))
+        let ty = match self.wire {
+            true => wire_types::named(&name, quoted, varying, modifier),
+            false => self.defs.iter().position(|d| d.name == name),
+        };
+        (ty.map(|ty| if array { ty | ARRAY } else { ty }), i.min(hi))
     }
 
     /// `::type`, `[…]`, `.field` and `COLLATE` after an operand.
@@ -1718,6 +1783,12 @@ impl<'a> Pass<'a> {
             {
                 prim.quantified = Some(only.clone());
             }
+            if self.wire
+                && name == "array"
+                && let [only] = outputs.list.as_slice()
+            {
+                prim.ty = wire_types::array_of(only.ty);
+            }
             return Ok((prim, c + 1));
         }
         let mut from = open + 1;
@@ -1732,7 +1803,7 @@ impl<'a> Pass<'a> {
         }
         let ty = arguments.iter().find_map(|a| single(a).and_then(|p| p.ty));
         // `DISTINCT` sorts what it gathers, so the positions are gathered.
-        let gathers = distinct && ty.is_some() && arguments.len() == 1 && matches!(name.as_str(), "array_agg" | "json_agg" | "jsonb_agg");
+        let gathers = distinct && !self.domains && ty.is_some() && arguments.len() == 1 && matches!(name.as_str(), "array_agg" | "json_agg" | "jsonb_agg");
         if order < c {
             if distinct && !gathers {
                 self.expressions(order + 2, c, scope)?;
@@ -1747,6 +1818,10 @@ impl<'a> Pass<'a> {
             self.calls.push((self.spans[c].start, ty));
         }
         match name.as_str() {
+            _ if self.wire => {
+                let types: Vec<Option<usize>> = arguments.iter().map(|a| single(a).and_then(|p| p.ty)).collect();
+                prim.ty = wire_types::of_call(&name, &types);
+            }
             _ if self.domains => prim.ty = self.domain_of_call(&name, &arguments),
             "max" | "min" | "greatest" | "least" => {
                 let folds = ty.is_some_and(|ty| arguments.iter().all(|a| single(a).is_some_and(|p| comparable(p, ty))));
@@ -2040,6 +2115,9 @@ impl<'a> Pass<'a> {
     /// Refuses `prim`, a constant beside a value of the type `ty`, when it is
     /// no label of it, or an array with an element that is none.
     fn is_label(&self, prim: &Prim, ty: usize) -> Read<()> {
+        if prim.foreign || self.domains {
+            return Ok(());
+        }
         let def = &self.defs[element_of(ty)];
         let known = |value: &str| -> Read<()> {
             if def.labels.iter().any(|l| l == value) {
@@ -2047,9 +2125,6 @@ impl<'a> Pass<'a> {
             }
             Err(Stop::Refused(no_label(def, value)))
         };
-        if prim.foreign || self.domains {
-            return Ok(());
-        }
         if is_array(ty) && !prim.elements.is_empty() {
             return prim.elements.iter().try_for_each(|e| self.is_label(e, element_of(ty)));
         }

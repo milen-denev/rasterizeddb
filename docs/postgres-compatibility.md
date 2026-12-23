@@ -181,6 +181,27 @@ compared by its documents' values, as in PostgreSQL: `{"a": 1}` and
 as that and still reads as that; `ALTER TABLE t ALTER COLUMN c TYPE jsonb[] USING
 c::jsonb[]` makes it one of documents.
 
+### The types a result is described with
+
+A `varchar(n)`, a `numeric(p,s)` and a `char(n)` are described with their
+length or precision, as in PostgreSQL, also when the column is read through a
+derived table, `LATERAL`, a `WITH`, a set operation, a view, a scalar subquery
+or a temporary table, or comes out of a cast, `coalesce`, `CASE` or an array.
+
+The catalogues' columns are `oid`, `name`, `"char"` and arrays of these on the
+wire, those of `information_schema` `name` and `varchar`; `x::oid`, `x::name`
+and `current_user` are described so too. A binary `oid` is four bytes. A typed
+driver reads them as from PostgreSQL: tokio-postgres takes a `u32` for an `oid`
+and an `i8` for a `"char"`, asyncpg gives a `"char"` as `bytes`. Underneath they
+are `bigint` and `text`, so:
+
+- a column that a user's table declares `oid` or `name` is `bigint` or `text`;
+- `(-1)::oid` prints `-1` in the text form, and `99999999999::oid` is not
+  refused there (in the binary form it is, XX001);
+- `x::oid` with no alias is a column named `int8`;
+- a cursor's `FETCH` is described as `bigint` and `text`, as are a function's
+  results; an enum is `text`, below.
+
 ### `character(n)`, `character varying(n)` and cast modifiers
 
 `character(n)` (`char`, `char(n)`, `nchar`, `bpchar`) is text held to its

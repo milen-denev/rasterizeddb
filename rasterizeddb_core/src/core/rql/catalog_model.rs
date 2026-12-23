@@ -1348,6 +1348,13 @@ pub(crate) fn column_types(database: &Database, name: &str) -> Option<Vec<(Strin
     Some(origin_columns(&schema).into_iter().map(|c| (c.name, c.type_oid)).collect())
 }
 
+/// [`column_types`] with each type's modifier.
+pub(crate) fn typed_columns(database: &Database, name: &str) -> Option<Vec<(String, i32, i32)>> {
+    let relation = database.relation(name)?;
+    let schema = relation.schema();
+    Some(origin_columns(&schema).into_iter().map(|c| (c.name, c.type_oid as i32, c.typmod as i32)).collect())
+}
+
 /// Each result column of `sql`, a SELECT whose items are columns of the
 /// tables it names (`*`, `t.*`, `col`, `t.col`, aliased or not), as the
 /// table and column it reads; `None` for an item that computes. `None`

@@ -168,7 +168,7 @@ async fn a_catalogue_select_list_is_described_as_its_items() {
         ("SELECT n_live_tup AS live FROM pg_stat_user_tables WHERE relname = 'docs'", vec!["live:INT8"]),
         (
             "SELECT relname AS name, n_live_tup + n_dead_tup AS slots FROM pg_stat_user_tables WHERE relname = 'docs'",
-            vec!["name:TEXT", "slots:INT8"],
+            vec!["name:NAME", "slots:INT8"],
         ),
         ("SELECT reltuples >= 0 AS counted FROM pg_class WHERE relname = 'docs'", vec!["counted:BOOL"]),
         ("SELECT COUNT(*) AS n FROM pg_class c", vec!["n:INT8"]),
