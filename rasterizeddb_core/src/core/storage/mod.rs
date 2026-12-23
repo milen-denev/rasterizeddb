@@ -437,7 +437,10 @@ impl StorageManager {
                 let outside: Vec<String> = state.locations.iter().skip(1).map(|l| l.path.clone()).collect();
                 for path in outside {
                     if let Some(name) = name_in_use(&path) {
-                        rename_location(&mut state, &path, &name);
+                        rename_location(&mut state, &root, &path, &name);
+                        // The backup finds a location's log by the name the
+                        // file has.
+                        left_out = true;
                     }
                 }
                 if guarded && operator_locations::settle(&mut state, &root) {
@@ -2281,14 +2284,17 @@ fn fold_spellings(state: &mut PoolState, root: &str, guarded: bool) -> bool {
     for (from, to) in other_names {
         if from != to {
             warn!("the storage locations {to} and {from} of the database in {root} are one directory: it is {to} from now on");
-            rename_location(state, &from, &to);
+            rename_location(state, root, &from, &to);
         }
     }
     changed
 }
 
-/// Calls the directory `from` `to` wherever the pool names it.
-fn rename_location(state: &mut PoolState, from: &str, to: &str) {
+/// Calls the directory `from` `to` wherever the pool of the database at
+/// `root` names it. The maps of its partitioned tables go on naming `from`,
+/// so that is written down as a restore does: a link nothing names any more
+/// may be removed.
+fn rename_location(state: &mut PoolState, root: &str, from: &str, to: &str) {
     for location in state.locations.iter_mut().chain(&mut state.held_locations) {
         if location.path == from {
             location.path = to.to_string();
@@ -2303,6 +2309,10 @@ fn rename_location(state: &mut PoolState, from: &str, to: &str) {
         if *at == from {
             *at = to.to_string();
         }
+    }
+    if !operator_locations::own_uids(root).is_empty() {
+        state.aliases.retain(|(was, _)| was != from);
+        state.aliases.push((from.to_string(), to.to_string()));
     }
 }
 

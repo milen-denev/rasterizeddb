@@ -786,6 +786,26 @@ mod tests {
         let _ = crate::core::wal::remove_for(&disk);
     }
 
+    /// Two names of one directory are made one, and a partition whose map has
+    /// the other is found when the link has gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_partition_recorded_under_a_dropped_name_is_found_without_the_link() {
+        let server = Server::new(&["one"]);
+        let disk = server.disk("d");
+        let link = format!("{disk}-link");
+        std::os::unix::fs::symlink(&disk, &link).unwrap();
+        std::fs::write(Path::new(&server.root("one")).join(format!("{PREFIX}{:016x}_map_0.db", 0x41u64)), b"map").unwrap();
+        server.pool_file("one", &[&disk, &link], &[]);
+        let one = StorageManager::try_open_as(&server.root("one"), false).unwrap();
+        assert_eq!(one.all_paths().len(), 2);
+        close(one);
+        std::fs::remove_file(&link).unwrap();
+        let one = StorageManager::try_open_as(&server.root("one"), false).unwrap();
+        assert_eq!(one.partition_dir_now(&link).as_deref(), Some(disk.as_str()));
+        close(one);
+    }
+
     #[test]
     fn a_mirror_is_its_own_databases() {
         let server = Server::new(&["one", "two"]);
