@@ -90,6 +90,7 @@ This release keeps the databases of different customers on one server further ap
 - **`max(n)::text … ORDER BY max(n)` sorts by the number**, not by its text. `HAVING` compares a `bigint` exactly with a long decimal, and a `real` as a `real`.
 - `LIMIT` and `OFFSET` take an expression or a scalar subquery. A constant may stand on the left of `<@` (`3 <@ r`). `WHERE false`, `true` and `NULL` work in a derived table and over a join, and `EXISTS (…)` can be compared with a column. `DISTINCT ON` takes an expression that is selected.
 - `lag`, `lead`, `ntile` and `nth_value` take a column or an expression as their count.
+- **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page.** Every row of the result was built and held before the sort. The rows and their order, ties included, are as before. `SELECT DISTINCT` over a join, `INTERSECT` and `EXCEPT` still hold them all, and each branch of a `UNION` is still read whole before the next.
 
 ### Functions a table calls
 

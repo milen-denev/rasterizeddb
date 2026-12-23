@@ -2741,21 +2741,7 @@ impl<'p> Projector<'p> {
             //
             // Only the fetched-column branch: a literal and a scalar function
             // both produce a value by construction.
-            let is_null = if item.literal.is_some() || item.scalar.is_some() {
-                false
-            } else {
-                match tuple.get(item.rel) {
-                    // The relation contributed no row at all — an outer join
-                    // that matched nothing. Every column of it is NULL.
-                    None => true,
-                    Some(r) => self.item_flags[i]
-                        .and_then(|flag| {
-                            r.column(flag)
-                                .map(|(b, _)| crate::core::rql::nullable::flag_is_set(b))
-                        })
-                        .unwrap_or(false),
-                }
-            };
+            let is_null = !(item.literal.is_some() || item.scalar.is_some()) && self.is_null(i, tuple);
 
             columns.push(Column {
                 // Output columns are positional: a joined row has no single
@@ -2774,6 +2760,36 @@ impl<'p> Projector<'p> {
             columns,
             length: 0,
         }
+    }
+
+    /// Whether item `i`, a fetched column, is NULL in `tuple`.
+    fn is_null(&self, i: usize, tuple: Tuple<'_>) -> bool {
+        match tuple.get(self.plan.items[i].rel) {
+            // The relation contributed no row at all — an outer join
+            // that matched nothing. Every column of it is NULL.
+            None => true,
+            Some(r) => self.item_flags[i]
+                .and_then(|flag| {
+                    r.column(flag)
+                        .map(|(b, _)| crate::core::rql::nullable::flag_is_set(b))
+                })
+                .unwrap_or(false),
+        }
+    }
+
+    /// The cell [`Projector::row`] makes of item `i`, a fetched column, read
+    /// in place: its bytes and its type.
+    fn cell<'t>(&self, i: usize, tuple: Tuple<'t>) -> (&'t [u8], DbType) {
+        let item = &self.plan.items[i];
+        let bytes = tuple.get(item.rel).and_then(|r| r.column(item.field.write_order)).map_or(&[][..], |(bytes, _)| bytes);
+        let ty = if self.is_null(i, tuple) { DbType::NULL } else { item.field.db_type.clone() };
+        (bytes, ty)
+    }
+
+    /// Whether projecting a tuple does no more than copy its cells: nothing
+    /// is computed that could fail, or give another value the next time.
+    fn only_copies(&self) -> bool {
+        self.plan.items.iter().all(|i| i.expr.is_none() && i.scalar.is_none())
     }
 
     /// The first expression failure, as the statement's error.
@@ -2847,6 +2863,13 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
             projector.row(tuple).extend_serialized(out);
         }
         return projector.finish();
+    }
+
+    // A page of the ordered rows: the rest is not built, or not kept.
+    let keep = plan.limit.map_or(u64::MAX, |limit| limit.saturating_add(plan.offset.unwrap_or(0)));
+    let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+    if !plan.distinct && keep < combined.len() {
+        return project_page(plan, combined, projector, &sort_keys, keep, out);
     }
 
     let mut rows: Vec<u8> = Vec::with_capacity(combined.len() * 32);
@@ -3004,6 +3027,131 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
         out.extend_from_slice(row_at(i));
     }
     Ok(())
+}
+
+/// A joined tuple that may be on the page [`project_page`] makes.
+struct Candidate {
+    /// Its place in scan order, which ties are left in.
+    at: usize,
+    /// Its values of `order_exprs`; empty where a column orders the rows,
+    /// which is read from the tuple.
+    keys: Vec<crate::core::rql::expr::Value>,
+    /// Its output row, when that had to be made to be judged; else empty.
+    row: Vec<u8>,
+}
+
+/// [`project_serialized`] of a statement whose page is its first `keep` rows
+/// in order, fewer than there are, `OFFSET` counted in: only so many are
+/// held at a time (twice as many, so that each round of dropping the rest
+/// pays for itself), with their keys. The page is the one a stable sort of
+/// every row begins with.
+///
+/// Every key is still computed, and every output row whose items compute
+/// something: one that fails fails the statement wherever its row sorts, and
+/// a volatile function is called as often as before.
+fn project_page(
+    plan: &JoinPlan,
+    combined: &Joined<'_>,
+    mut projector: Projector<'_>,
+    sort_keys: &[(usize, bool, DbType)],
+    keep: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    use crate::core::rql::expr;
+    let copies = projector.only_copies();
+    let directions: Vec<(bool, Option<bool>)> =
+        plan.order_exprs.iter().map(|(_, descending, nulls)| (*descending, *nulls)).collect();
+    // (Terms with no layout to compute them over leave the scan's order.)
+    let by_expression = if plan.order_exprs.is_empty() { None } else { plan.order_layout.as_ref() };
+    let computed = by_expression.map(|layout| {
+        let wide: Vec<bool> = plan.order_exprs.iter().map(|(e, _, _)| expr::output_is_wide(e)).collect();
+        (layout, Companions::new(plan, &layout.columns), wide)
+    });
+    let by_column = plan.order_exprs.is_empty();
+
+    let mut held: Vec<Candidate> = Vec::new();
+    let weight = |c: &Candidate| {
+        let key = |k: &expr::Value| {
+            std::mem::size_of::<expr::Value>() + if let expr::Value::Data { bytes, .. } = k { bytes.len() } else { 0 }
+        };
+        (std::mem::size_of::<Candidate>() + c.row.len() + c.keys.iter().map(key).sum::<usize>()) as u64
+    };
+    let mut bytes = 0u64;
+    let mut room = crate::core::large_memory::Growth::default();
+    let mut key_failure: Option<String> = None;
+    // The last row that would be on the page if there were no more: one that
+    // does not sort before it is dropped at once.
+    let mut last: Option<usize> = None;
+    {
+        let compare = |projector: &Projector<'_>, a: &Candidate, b: &Candidate| {
+            let ord = if by_column {
+                let (ta, tb) = (combined.tuple(a.at), combined.tuple(b.at));
+                sort_keys
+                    .iter()
+                    .map(|(idx, descending, ty)| {
+                        compare_projected_cells(Some(projector.cell(*idx, ta)), Some(projector.cell(*idx, tb)), ty, *descending)
+                    })
+                    .find(|ord| *ord != std::cmp::Ordering::Equal)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            } else {
+                expr::compare_key_values(&a.keys, &b.keys, &directions)
+            };
+            ord.then(a.at.cmp(&b.at))
+        };
+        for (at, tuple) in combined.iter().enumerate() {
+            stop_if_cancelled(at)?;
+            let made = if copies { None } else { Some(projector.row(tuple)) };
+            let mut keys = Vec::new();
+            if let Some((layout, companions, wide)) = &computed {
+                let synthetic = combined_row_with(plan, &layout.columns, companions, tuple);
+                keys.reserve_exact(plan.order_exprs.len());
+                for ((term, _, _), wide) in plan.order_exprs.iter().zip(wide) {
+                    match expr::eval_output_planned(term, *wide, &synthetic, &layout.schema) {
+                        Ok(value) => keys.push(value),
+                        Err(e) => {
+                            key_failure.get_or_insert(e);
+                            keys.push(expr::Value::Null);
+                        }
+                    }
+                }
+            }
+            if keep == 0 || key_failure.is_some() || projector.expression_failure.is_some() {
+                continue;
+            }
+            let mut candidate = Candidate { at, keys, row: Vec::new() };
+            if last.is_some_and(|last| compare(&projector, &candidate, &held[last]).is_ge()) {
+                continue;
+            }
+            if let Some(row) = made {
+                row.extend_serialized(&mut candidate.row);
+            }
+            bytes += weight(&candidate);
+            room.reach(bytes)?;
+            held.push(candidate);
+            if held.len() >= keep.saturating_mul(2).max(64) {
+                held.select_nth_unstable_by(keep - 1, |a, b| compare(&projector, a, b));
+                held.truncate(keep);
+                bytes = held.iter().map(weight).sum();
+                last = Some(keep - 1);
+            }
+        }
+        // As the whole sort did: the select list's failure before a key's.
+        projector.finish()?;
+        if let Some(e) = key_failure {
+            return Err(e);
+        }
+        held.sort_unstable_by(|a, b| compare(&projector, a, b));
+    }
+
+    let skip = plan.offset.map_or(0, |o| o as usize);
+    for candidate in held.into_iter().take(keep).skip(skip) {
+        if copies {
+            projector.row(combined.tuple(candidate.at)).extend_serialized(out);
+        } else {
+            out.extend_from_slice(&candidate.row);
+        }
+    }
+    projector.finish()
 }
 
 /// Orders `order` by `cmp`, ties left in scan order — or, when a page without
@@ -9251,6 +9399,42 @@ mod tests {
         plan.limit = Some(1);
         let out = project(&plan, combine(&plan, &sets(vec![users(), domains()])).expect("join")).expect("project");
         assert_eq!(rendered(&out), vec!["Bob|Acme"]);
+    }
+
+    /// The rows a page is made of without the others are those the whole
+    /// sorted result has there, ties in scan order.
+    #[test]
+    fn a_page_is_a_slice_of_the_whole_order() {
+        let mut plan = two_relation_plan(JoinKind::Left);
+        let name = plan.relations[0].fetch_columns[1].clone();
+        let domain = plan.relations[1].fetch_columns[1].clone();
+        let people: Vec<Row> = (0..500usize)
+            .map(|i| {
+                // (d3 joins nothing, which sorts last.)
+                row(&[
+                    (0, DbType::STRING, format!("{i}").as_bytes()),
+                    (1, DbType::STRING, format!("n{}", i * 13 % 500).as_bytes()),
+                    (2, DbType::STRING, format!("d{}", i % 3 + 1).as_bytes()),
+                ])
+            })
+            .collect();
+        for order_by in [
+            vec![(0, name.clone(), false)],
+            vec![(1, domain.clone(), true), (0, name.clone(), false)],
+            vec![(1, domain, false)],
+        ] {
+            plan.order_by = order_by;
+            (plan.limit, plan.offset) = (None, None);
+            let scanned = sets(vec![people.clone(), domains()]);
+            let whole = rendered(&project(&plan, combine(&plan, &scanned).expect("join")).expect("project"));
+            assert_eq!(whole.len(), 500);
+            for (limit, offset) in [(0u64, 0u64), (1, 0), (10, 3), (33, 100), (400, 99), (5, 498), (5, 600), (499, 0), (500, 0)] {
+                (plan.limit, plan.offset) = (Some(limit), Some(offset));
+                let page = rendered(&project(&plan, combine(&plan, &scanned).expect("join")).expect("project"));
+                let from = (offset as usize).min(500);
+                assert_eq!(page, whole[from..(from + limit as usize).min(500)], "LIMIT {limit} OFFSET {offset}");
+            }
+        }
     }
 
     #[test]

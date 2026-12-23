@@ -1038,8 +1038,9 @@ pub struct Combined {
     /// Where each kept row starts in `out`.
     starts: Vec<usize>,
     /// The duplicate keys of the rows kept from distinct branches, back to
-    /// back, and where each one starts. Only the distinct prefix has them,
-    /// and it comes first, so key `i` belongs to row `i`.
+    /// back, and where each one starts. Only the distinct prefix has them. A
+    /// row dropped from the page ([`Combined::drop_past_page`]) leaves its
+    /// key, which its duplicates are still told by.
     keys: Vec<u8>,
     key_starts: Vec<usize>,
     seen: hashbrown::HashTable<u32>,
@@ -1060,6 +1061,10 @@ pub struct Combined {
     sort: Vec<SortKey>,
     limit: Option<u64>,
     offset: u64,
+    /// Which output columns are text in every branch ([`Combined::set_text`]).
+    text: Vec<bool>,
+    /// How many rows are held before those past the page are dropped.
+    drop_at: usize,
     /// The operator before each branch after the first, for its name.
     ops: Vec<crate::core::rql::join::SetKind>,
     /// Which branches have no `FROM`.
@@ -1094,6 +1099,14 @@ impl Combined {
         self.kinds = types.iter().map(|t| t.as_ref().filter(|t| stored_as_text(t)).map(kind)).collect();
     }
 
+    /// Which output columns every branch declares as text, `declared` being
+    /// each branch's types: no cell of such a column is of another type, so
+    /// its rows are compared alike whatever branches come after.
+    pub fn set_text(&mut self, declared: &[Vec<Option<DbType>>]) {
+        let width = declared.iter().map(Vec::len).min().unwrap_or(0);
+        self.text = (0..width).map(|at| declared.iter().all(|branch| branch[at] == Some(DbType::STRING))).collect();
+    }
+
     /// Whether the trailing `ORDER BY` sorts a column of type `json`, `types`
     /// being the columns' types: PostgreSQL has no order for one.
     pub fn sorts_json(&self, types: &[Option<DbType>]) -> bool {
@@ -1126,6 +1139,8 @@ impl Combined {
             sort,
             limit: parts.limit,
             offset: parts.offset,
+            text: Vec::new(),
+            drop_at: 0,
             ops: parts.ops.iter().map(|op| op.kind).collect(),
             constant: parts.branches.iter().map(|b| constant_branch(b).is_some()).collect(),
             families: Vec::new(),
@@ -1222,7 +1237,8 @@ impl Combined {
     /// `branch` is its position among the UNION's branches.
     pub fn push(&mut self, rows: &[u8], distinct: bool, branch: usize) -> Result<(), String> {
         self.same_families(rows, branch)?;
-        let rescale = self.rescale.as_ref().and_then(|r| r.get(branch)).map(Vec::as_slice);
+        let rescale: Option<Vec<Option<u32>>> = self.rescale.as_ref().and_then(|r| r.get(branch)).cloned();
+        let rescale = rescale.as_deref();
         let mut key = Vec::new();
         for row in serialized_rows(rows) {
             if self.is_full() {
@@ -1257,8 +1273,114 @@ impl Combined {
             } else {
                 self.out.extend_from_slice(row);
             }
+            if !self.sort.is_empty() && self.starts.len() >= self.drop_at {
+                self.drop_past_page()?;
+            }
         }
         Ok(())
+    }
+
+    /// Of a sorted result cut by a `LIMIT`, drops the rows held so far that
+    /// are already past its first `OFFSET + LIMIT`: no later row brings one
+    /// back. The rest keep the order they came in, which ties are left in.
+    ///
+    /// Only where two rows compare the same whatever rows come later: how a
+    /// column's cells compare can depend on all of them ([`sorted_as`]). And
+    /// a sort column no row has is left to [`Combined::finish`] to refuse.
+    fn drop_past_page(&mut self) -> Result<(), String> {
+        const FEWEST: usize = 4096;
+        let keep = self.limit.and_then(|n| usize::try_from(n.saturating_add(self.offset)).ok());
+        let Some(keep) = keep.filter(|n| *n > 0) else {
+            self.drop_at = usize::MAX;
+            return Ok(());
+        };
+        let enough = keep.saturating_mul(2).max(FEWEST);
+        let held = self.starts.len();
+        if held < enough {
+            self.drop_at = enough;
+            return Ok(());
+        }
+        crate::core::rql::join::cancel_reason()?;
+        let Some(kept) = self.page_so_far(keep)? else {
+            // Asked again once there are twice as many.
+            self.drop_at = held.saturating_mul(2);
+            return Ok(());
+        };
+        let mut starts = Vec::with_capacity(enough);
+        let mut to = self.starts[0];
+        for i in kept {
+            let from = self.starts[i];
+            let end = self.starts.get(i + 1).copied().unwrap_or(self.out.len());
+            self.out.copy_within(from..end, to);
+            starts.push(to);
+            to += end - from;
+        }
+        self.out.truncate(to);
+        self.starts = starts;
+        self.drop_at = enough;
+        Ok(())
+    }
+
+    /// The rows held that are among the first `keep` (fewer than are held) in
+    /// the sort's order, by their places, ascending. `None` where that is not
+    /// settled yet.
+    fn page_so_far(&self, keep: usize) -> Result<Option<Vec<usize>>, String> {
+        let width = self.sort.len();
+        let mut cells: Vec<(DbType, &[u8])> = Vec::with_capacity(self.starts.len() * width);
+        // The one type each sort column's values have been of.
+        let mut only: Vec<Option<DbType>> = vec![None; width];
+        let mut row: Vec<(DbType, &[u8])> = Vec::new();
+        for (i, start) in self.starts.iter().enumerate() {
+            let end = self.starts.get(i + 1).copied().unwrap_or(self.out.len());
+            row.clear();
+            for cell in serialized_cells(&self.out[*start..end]).map_err(|e| e.to_string())? {
+                let cell = cell.map_err(|e| e.to_string())?;
+                row.push((cell.column_type, cell.data));
+            }
+            for (key, only) in self.sort.iter().zip(&mut only) {
+                let Some((ty, data)) = row.get(key.position) else { return Ok(None) };
+                if *ty != DbType::NULL {
+                    match only {
+                        Some(held) if held == ty => {}
+                        Some(_) => return Ok(None),
+                        None => *only = Some(ty.clone()),
+                    }
+                }
+                cells.push((ty.clone(), *data));
+            }
+        }
+        let settled = |key: &SortKey, only: &Option<DbType>| {
+            let flag = |flags: &[bool]| flags.get(key.position).copied().unwrap_or(false);
+            flag(&self.documents)
+                || match self.kinds.get(key.position).and_then(Option::as_ref) {
+                    Some(kind) => !matches!(kind, DbType::ARRAY | DbType::ARRAYOF(_)),
+                    None => only.as_ref().is_none_or(|t| t.physical() != DbType::STRING || (flag(&self.text) && *t == DbType::STRING)),
+                }
+        };
+        if !self.sort.iter().zip(&only).all(|(key, only)| settled(key, only)) {
+            return Ok(None);
+        }
+        let compare = |a: &usize, b: &usize| {
+            for (at, key) in self.sort.iter().enumerate() {
+                let ord = compare_cells(
+                    cells.get(a * width + at),
+                    cells.get(b * width + at),
+                    self.documents.get(key.position).copied().unwrap_or(false),
+                    self.kinds.get(key.position).and_then(Option::as_ref),
+                    self.collations.get(key.position).copied().flatten(),
+                    key,
+                );
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.cmp(b)
+        };
+        let mut order: Vec<usize> = (0..self.starts.len()).collect();
+        order.select_nth_unstable_by(keep - 1, compare);
+        order.truncate(keep);
+        order.sort_unstable();
+        Ok(Some(order))
     }
 
     /// Every branch's serialized rows, combined by `parts.ops` where they
@@ -2172,6 +2294,46 @@ mod tests {
         assert_eq!(back.columns[2].column_type, DbType::NULL);
         // Nothing is left over after the row.
         assert_eq!(serialized_rows(&out[1..]).count(), 1);
+    }
+
+    /// A page of a sorted UNION, whose rows past it are dropped while the
+    /// branches come in, is the slice the whole sorted result has there.
+    #[test]
+    fn a_page_of_a_union_is_a_slice_of_the_whole_order() {
+        // Eleven keys and NULLs, so that most rows tie; the second column
+        // tells them apart.
+        let branch = |from: i32| -> Vec<u8> {
+            (from..from + 9000)
+                .flat_map(|i| {
+                    let key = i.wrapping_mul(7919) % 12;
+                    let key = if key == 11 { cell(0, DbType::NULL, b"") } else { cell(0, DbType::I32, &key.to_le_bytes()) };
+                    serialized(vec![key, cell(1, DbType::I32, &(i % 13_992).to_le_bytes())])
+                })
+                .collect()
+        };
+        for op in ["UNION ALL", "UNION"] {
+            for order in ["a", "a DESC", "a NULLS FIRST", "a DESC NULLS LAST"] {
+                let answer = |tail: &str| -> Vec<Vec<u8>> {
+                    let parts = split(&format!("SELECT a, b FROM x {op} SELECT a, b FROM y ORDER BY {order}{tail}"));
+                    let names = [Some("a".to_string()), Some("b".to_string())];
+                    let mut combined = Combined::new(&parts, Vec::new(), Vec::new(), &names, vec![2u8]).unwrap();
+                    for (at, from) in [0, 9000].into_iter().enumerate() {
+                        combined.push(&branch(from), at < parts.distinct_prefix, at).unwrap();
+                    }
+                    if !tail.is_empty() {
+                        assert!(combined.starts.len() < 9000, "{} rows are held", combined.starts.len());
+                    }
+                    let out = combined.finish().unwrap();
+                    assert_eq!(out[0], 2);
+                    serialized_rows(&out[1..]).map(|r| r.unwrap().to_vec()).collect()
+                };
+                let whole = answer("");
+                for (limit, offset) in [(1usize, 0usize), (10, 5), (100, 2000), (3000, 1)] {
+                    let page = answer(&format!(" LIMIT {limit} OFFSET {offset}"));
+                    assert!(page == whole[offset..offset + limit], "{op} {order} LIMIT {limit} OFFSET {offset}");
+                }
+            }
+        }
     }
 
     #[test]

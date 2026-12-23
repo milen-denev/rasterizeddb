@@ -10167,6 +10167,7 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             return ddl_error(crate::core::rql::set_ops::NO_JSON_ORDER);
         }
         combined.set_types(&types);
+        combined.set_text(&declared);
     }
     // A NUMERIC column whose branches keep different scales: each cell at
     // its own (`set_ops::union_decimal_scales`).
