@@ -98,6 +98,8 @@ mod temp_relation_tests;
 mod block_error_tests;
 #[cfg(test)]
 mod feature_round_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod join_subquery_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
 #[cfg(all(test, feature = "vector"))]
