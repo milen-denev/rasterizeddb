@@ -6,6 +6,7 @@
 //! STORAGE ADD LOCATION '/mnt/backup' WITH (ROLE = 'backup')
 //! STORAGE ADD LOCATION '/mnt/disk2'          -- again: confirms one from before 1.2.10 (shared servers)
 //! STORAGE DROP LOCATION '/mnt/disk3'
+//! STORAGE DROP LOCATION '/mnt/other' FORCE   -- one that waits to be confirmed, with the tables recorded there
 //! STORAGE ENABLE LOCATION '/mnt/disk2'
 //! STORAGE DISABLE LOCATION '/mnt/disk2'      -- drain: keeps its tables, takes no new ones
 //! STORAGE ALTER LOCATION '/mnt/disk2' SET ROLE = 'backup'
@@ -498,12 +499,20 @@ fn add_location(
     Ok(lines)
 }
 
-/// `STORAGE DROP LOCATION '<path>'`
+/// `STORAGE DROP LOCATION '<path>' [FORCE]`
 fn drop_location(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let path = location_argument(tokens, 2)?;
+    let force = tokens.last().is_some_and(|word| word.eq_ignore_ascii_case("FORCE")) && tokens.len() > 3;
     let pool = pool(database)?;
-    let removed = pool.drop_location(&pool.as_named(&path))?;
-    Ok(vec![format!("{} is no longer a storage location", removed)])
+    let (removed, let_go) = pool.drop_location_as(&pool.as_named(&path), force)?;
+    let mut lines = vec![format!("{} is no longer a storage location", removed)];
+    if force && !let_go.is_empty() {
+        lines.push(format!(
+            "table(s) recorded there are this database's no longer: {}. No file was deleted",
+            let_go.join(", ")
+        ));
+    }
+    Ok(lines)
 }
 
 /// `STORAGE ENABLE|DISABLE LOCATION '<path>'`
@@ -865,6 +874,9 @@ fn location_argument(tokens: &[String], index: usize) -> Result<String, String> 
     // the end of a path cut short was not missed.
     if let Some(more) = tokens.get(index + 1)
         && !(tokens.get(1).is_some_and(|verb| verb.eq_ignore_ascii_case("ALTER")) && more.eq_ignore_ascii_case("SET"))
+        && !(tokens.get(1).is_some_and(|verb| verb.eq_ignore_ascii_case("DROP") || verb.eq_ignore_ascii_case("REMOVE"))
+            && more.eq_ignore_ascii_case("FORCE")
+            && tokens.len() == index + 2)
     {
         return Err(format!(
             "unexpected {more:?} after the path; a location's options are written WITH (ROLE = 'backup', WEIGHT = 2)"
