@@ -2,8 +2,9 @@
 //! `pg_cursors` view, kept per session.
 //!
 //! The query runs whole at its `DECLARE`, as the same statement would, and its
-//! rows are kept: so the cursor sees the snapshot of the `DECLARE`, holds no
-//! table and can go backwards. They are kept as the engine made them, and put
+//! rows are kept: so the cursor sees the snapshot of the `DECLARE` and can go
+//! backwards. Its tables are still refused a change while its block is open
+//! ([`in_use`]), as in PostgreSQL. They are kept as the engine made them, and put
 //! in the format a `FETCH` asks for when it asks. The first [`MOST_HELD`]
 //! bytes stay in memory, what is past them goes to a file with no name in the
 //! database's directory: a plain read's rows arrive in chunks
@@ -931,6 +932,101 @@ pub(super) fn current_of_refusal(state: &SessionState, stmt: &str) -> Option<Ref
         ),
         false => ("34000", format!("cursor \"{name}\" does not exist")),
     })
+}
+
+/// A statement that changes tables beside open cursors, for [`in_use`].
+pub(super) struct TableChange {
+    /// As PostgreSQL names it in the refusal.
+    what: &'static str,
+    tables: Vec<String>,
+    /// The queries of the block's cursors.
+    queries: Vec<String>,
+    tx: Option<TxId>,
+}
+
+/// What `stmt` changes, if it drops, truncates or alters a table or makes an
+/// index while the block has a cursor. Asked only of a session that has one.
+pub(super) fn table_change(state: &SessionState, stmt: &str) -> Option<TableChange> {
+    use crate::core::rql::lock_set::{Tok, is_kw, relation_span_at, statement_lock_set, tokens_spanned};
+    let text = after_leading_comments(stmt);
+    if !["DROP", "TRUNCATE", "ALTER", "CREATE"].iter().any(|w| starts_with_keyword(text, w)) {
+        return None;
+    }
+    let block = state.transaction.as_ref().filter(|t| !t.failed)?.id;
+    let (toks, _) = tokens_spanned(text);
+    let word = |at: usize, kw: &str| toks.get(at).is_some_and(|t| is_kw(t, kw));
+    let what = if word(0, "TRUNCATE") {
+        "TRUNCATE"
+    } else if word(0, "DROP") && word(1, "TABLE") {
+        "DROP TABLE"
+    } else if word(0, "CREATE") && (word(1, "INDEX") || word(1, "UNIQUE")) {
+        "CREATE INDEX"
+    } else if word(0, "ALTER") && word(1, "TABLE") {
+        // A name is changed under a cursor, as in PostgreSQL.
+        let at = if word(2, "IF") { 4 } else { 2 };
+        let (_, _, next) = relation_span_at(&toks, at)?;
+        let next = if toks.get(next) == Some(&Tok::Punct('*')) { next + 1 } else { next };
+        if word(next, "RENAME") || (word(next, "SET") && word(next + 1, "SCHEMA")) {
+            return None;
+        }
+        "ALTER TABLE"
+    } else {
+        return None;
+    };
+    let tables = if what == "TRUNCATE" {
+        let mut tables = Vec::new();
+        let mut at = if word(1, "TABLE") { 2 } else { 1 };
+        while let Some((name, _, next)) = relation_span_at(&toks, at) {
+            tables.push(name);
+            let next = if toks.get(next) == Some(&Tok::Punct('*')) { next + 1 } else { next };
+            if toks.get(next) != Some(&Tok::Punct(',')) {
+                break;
+            }
+            at = next + 1;
+        }
+        tables
+    } else {
+        statement_lock_set(text).into_iter().map(|(name, _)| name).collect()
+    };
+    let queries: Vec<String> =
+        state.cursors.open.values().filter(|c| c.block == Some(block)).map(|c| query_of(&c.statement).to_string()).collect();
+    (!tables.is_empty() && !queries.is_empty()).then(|| TableChange { what, tables, queries, tx: state.current_tx() })
+}
+
+/// Why `change` is refused: a cursor's query reads one of its tables, itself
+/// or through a view.
+pub(super) async fn in_use(database: &Arc<Database>, change: TableChange) -> Option<Refusal> {
+    use crate::core::rql::lock_set::{cte_at, cte_items, relation_references, tokens_spanned};
+    let mut read: Vec<String> = Vec::new();
+    for query in &change.queries {
+        let (toks, spans) = tokens_spanned(query);
+        let ctes = cte_items(&toks);
+        for relation in relation_references(query) {
+            // A `WITH` item of that name is no table.
+            let at = spans.iter().position(|s| s.start >= relation.span.start).unwrap_or(0);
+            if cte_at(&ctes, &relation.name, at).is_none() && !read.contains(&relation.name) {
+                read.push(relation.name);
+            }
+        }
+    }
+    // A view reads what its query does; `read` grows as they are followed.
+    let mut at = 0;
+    while at < read.len() {
+        let name = read[at].clone();
+        at += 1;
+        if database.has_table(&name) {
+            continue;
+        }
+        if let Ok(Some(view)) = crate::core::rql::views::lookup(database, &name, change.tx).await {
+            for dep in view.deps {
+                if !read.contains(&dep) {
+                    read.push(dep);
+                }
+            }
+        }
+    }
+    let table = change.tables.iter().find(|t| read.iter().any(|r| r == *t || (r.eq_ignore_ascii_case(t) && !database.has_table(r))))?;
+    Some(("55006", format!("cannot {} \"{table}\" because it is being used by active queries in this session", change.what)))
 }
 
 /// Runs a cursor statement.

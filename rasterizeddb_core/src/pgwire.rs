@@ -12610,6 +12610,12 @@ where
     {
         return fail_statement(state, stream, code, &message).await;
     }
+    if !state.cursors.is_empty()
+        && let Some(change) = cursors::table_change(state, stmt)
+        && let Some((code, message)) = Box::pin(cursors::in_use(database, change)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // `ALTER INDEX a ATTACH PARTITION b`, a dump's.
     if let Some((above, own)) = crate::core::rql::declared_partitions::attached_index(stmt) {
         return Box::pin(declared_partition_statements::attach_index(database, state, stream, &above, &own)).await;

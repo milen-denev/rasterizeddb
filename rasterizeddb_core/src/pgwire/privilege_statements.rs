@@ -295,8 +295,16 @@ where
         PolicyStatement::Create(p) => p.table.clone(),
         PolicyStatement::Alter { table, .. } | PolicyStatement::Drop { table, .. } | PolicyStatement::Toggle { table, .. } => table.clone(),
     };
-    if !relation_exists(database, &table, tx).await || crate::core::rql::views::lookup(database, &table, tx).await.ok().flatten().is_some() {
-        return fail_statement(state, stream, "42P01", &format!("relation \"{table}\" does not exist or is not a table")).await;
+    if !relation_exists(database, &table, tx).await {
+        // Only a policy of its own may be missing with its table.
+        if matches!(&statement, PolicyStatement::Drop { if_exists: true, .. }) {
+            crate::core::notice::push("NOTICE", "00000", format!("relation \"{table}\" does not exist, skipping"));
+            return send_command_complete(stream, "DROP POLICY").await;
+        }
+        return fail_statement(state, stream, "42P01", &format!("relation \"{table}\" does not exist")).await;
+    }
+    if crate::core::rql::views::lookup(database, &table, tx).await.ok().flatten().is_some() {
+        return fail_statement(state, stream, "42809", &format!("\"{table}\" is not a table")).await;
     }
     if !state.principal.may_administer() {
         let owns = privileges::load_shared(database, tx).await.is_ok_and(|rows| privileges::owns(&rows, &state.principal.name, &table));
@@ -352,7 +360,12 @@ where
             }
             PolicyStatement::Drop { name, if_exists, .. } => {
                 if !existing.iter().any(|p| p.name == name) {
-                    return if if_exists { Ok("DROP POLICY") } else { Err(format!("policy \"{name}\" for table \"{table}\" does not exist")) };
+                    if !if_exists {
+                        return Err(format!("policy \"{name}\" for table \"{table}\" does not exist"));
+                    }
+                    let message = format!("policy \"{name}\" for relation \"{table}\" does not exist, skipping");
+                    crate::core::notice::push("NOTICE", "00000", message);
+                    return Ok("DROP POLICY");
                 }
                 policies::remove(database, &table, Some(&name), tx).await?;
                 Ok("DROP POLICY")
