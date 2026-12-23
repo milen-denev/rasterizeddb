@@ -422,6 +422,10 @@ fn row_as_call(item: &str, key: &str) -> Option<String> {
         return None;
     }
     let inside = &body[1..body.len() - 1];
+    // A query's commas part no fields: `count((SELECT max(x) FROM a, b))`.
+    if !named && ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(inside.trim_start(), w)) {
+        return None;
+    }
     let fields = if inside.trim().is_empty() { Vec::new() } else { split_top_level(inside, b',') };
     if !named && fields.len() < 2 {
         return None;
