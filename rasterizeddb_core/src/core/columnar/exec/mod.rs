@@ -1004,6 +1004,34 @@ pub async fn matching_rows(
     alias: Option<&str>,
     visibility: &Visibility,
 ) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
+    let found = matching_rows_as(table.clone(), where_sql, alias, visibility, false).await;
+    match found {
+        // A NUMERIC past the engine's 38 digits: its column is read as it is
+        // stored, and compared so.
+        Err(e) if e.contains(crate::core::rql::expr::PAST_38_DIGITS) => {
+            matching_rows_as(table, where_sql, alias, visibility, true).await
+        }
+        found => found,
+    }
+}
+
+/// Whether `e` is an error of the statement itself, told with its SQLSTATE or
+/// by words that have one, and not a reason the engine declines for.
+fn told_as_is(e: &str) -> bool {
+    let coded = e.as_bytes().get(..6).is_some_and(|c| {
+        c[5] == b':' && c[..5].iter().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()) && !c.starts_with(b"0A000")
+    });
+    coded || e.contains(crate::core::range_ops::CROSSED_BOUNDS)
+}
+
+/// [`matching_rows`], the NUMERIC columns read as they are stored when `raw`.
+async fn matching_rows_as(
+    table: Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    where_sql: &str,
+    alias: Option<&str>,
+    visibility: &Visibility,
+    raw: bool,
+) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
     let name = table.schema.name.clone();
     // No row group: every row is the row files', whose DELETE the row
     // executor runs, whatever the condition.
@@ -1013,10 +1041,15 @@ pub async fn matching_rows(
     let alias = alias.map(|a| format!(" AS {a}")).unwrap_or_default();
     let sql = format!("SELECT 1 FROM {}{alias} WHERE {where_sql}", crate::core::rql::views::quote_ident(&name));
     let of = name.clone();
-    let refused = move |why: &str| format!("0A000: DELETE … WHERE on column-only table \"{of}\" is not supported for this condition: {why}");
+    let refused = move |why: &str| {
+        if told_as_is(why) {
+            return why.to_string();
+        }
+        format!("0A000: DELETE … WHERE on column-only table \"{of}\" is not supported for this condition: {why}")
+    };
     let q = super::sql::parse_query(&sql).map_err(|e| refused(&e))?;
     let wanted = plan::wanted_columns(&q);
-    let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, false).await? else {
+    let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, raw).await? else {
         return Err(refused("it reads a type the columnar engine does not compute in, or too many rows wait outside the row groups"));
     };
     let mut catalog = Catalog::new();

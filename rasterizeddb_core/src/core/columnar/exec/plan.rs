@@ -1959,7 +1959,7 @@ fn join_keys(a: (BE, &Expr, &Scope), b: (BE, &Expr, &Scope)) -> Result<(BE, BE),
 
 fn coerce_keys(a: BE, b: BE) -> Result<(BE, BE), String> {
     let (a, b) = (expr::plain(a), expr::plain(b));
-    if a.ty == Ty::Opaque || b.ty == Ty::Opaque {
+    if a.ty.only_shown() || b.ty.only_shown() {
         return Err("a join by values the engine only shows".into());
     }
     if expr::compared_alike(a.ty, b.ty) {
@@ -3142,9 +3142,9 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr), _star: &mut bool) {
 /// into it is forgotten.
 pub fn sound(plan: &Plan) -> Result<(), String> {
     let held = |what: &str| Err(format!("{what} a value of a type the engine only shows"));
-    let any = |v: &[BE]| v.iter().any(|e| e.ty == Ty::Opaque || e.looks_inside());
+    let any = |v: &[BE]| v.iter().any(|e| e.ty.only_shown() || e.looks_inside());
     let inside = |v: &[BE]| v.iter().any(BE::looks_inside);
-    let sorts = |keys: &[SortKey]| keys.iter().any(|k| k.e.ty == Ty::Opaque || k.e.looks_inside());
+    let sorts = |keys: &[SortKey]| keys.iter().any(|k| k.e.ty.only_shown() || k.e.looks_inside());
     match plan {
         Plan::Scan { filter, .. } if filter.as_ref().is_some_and(BE::looks_inside) => return held("a condition on"),
         Plan::Filter { pred, .. } if pred.looks_inside() => return held("a condition on"),
@@ -3161,22 +3161,22 @@ pub fn sound(plan: &Plan) -> Result<(), String> {
                     AggF::Pick { .. } => true,
                     _ => false,
                 };
-                let bad = |e: &BE, carried: bool| e.looks_inside() || e.ty == Ty::Opaque && !carried;
+                let bad = |e: &BE, carried: bool| e.looks_inside() || e.ty.only_shown() && !carried;
                 if a.arg.as_ref().is_some_and(|e| bad(e, carried)) || a.by.as_ref().is_some_and(|e| bad(e, false)) {
                     return held("an aggregate of");
                 }
             }
         }
         Plan::Sort { keys, .. } if sorts(keys) => return held("ORDER BY"),
-        Plan::Distinct { input } if input.shape().iter().any(|(ty, _)| *ty == Ty::Opaque) => return held("DISTINCT of"),
-        Plan::Union { all: false, .. } if plan.shape().iter().any(|(ty, _)| *ty == Ty::Opaque) => return held("UNION of"),
+        Plan::Distinct { input } if input.shape().iter().any(|(ty, _)| ty.only_shown()) => return held("DISTINCT of"),
+        Plan::Union { all: false, .. } if plan.shape().iter().any(|(ty, _)| ty.only_shown()) => return held("UNION of"),
         Plan::Window { parts, order, funcs, .. } => {
             if any(parts) || sorts(order) {
                 return held("a window over");
             }
             for f in funcs {
                 let carried = matches!(f.f, WinF::Agg(WinAgg::Count) | WinF::Offset(_) | WinF::First | WinF::Last);
-                if f.arg.as_ref().is_some_and(|e| e.looks_inside() || e.ty == Ty::Opaque && !carried) {
+                if f.arg.as_ref().is_some_and(|e| e.looks_inside() || e.ty.only_shown() && !carried) {
                     return held("a window function of");
                 }
             }
@@ -3240,12 +3240,14 @@ mod tests {
         };
         let same = |a: BE, b: BE| BE::new(K::Cmp(expr::Cmp::Eq, Box::new(a), Box::new(b)), Ty::Bool);
         let null = |e: BE| BE::new(K::IsNull(Box::new(e), false), Ty::Bool);
+        let cells = |a: BE, b: BE| BE::new(K::CellCmp { cmp: expr::Cmp::Eq, db: DbType::ARRAY, l: Box::new(a), r: Box::new(b) }, Ty::Bool);
         let under = |plan: Plan| Plan::Shared { key: "k".into(), plan: std::sync::Arc::new(plan) };
         let refused = [
             ("a condition", Plan::Filter { input: rows(), pred: same(held(), held()) }),
             ("a condition under another", Plan::Filter { input: rows(), pred: null(same(held(), held())) }),
             ("a list", Plan::Filter { input: rows(), pred: BE::new(K::InList(Box::new(held()), vec![Scalar::Null], false), Ty::Bool) }),
             ("a computed column", Plan::Project { input: rows(), exprs: vec![BE::new(K::Cast(Box::new(held())), Ty::Str)] }),
+            ("a computed one compared", Plan::Filter { input: rows(), pred: cells(BE::new(K::Func(expr::Func::Coalesce, vec![held()]), Ty::Opaque), held()) }),
             ("a call", Plan::Project { input: rows(), exprs: vec![BE::new(K::Func(expr::Func::Coalesce, vec![held()]), Ty::Opaque)] }),
             ("a constant", Plan::Project { input: rows(), exprs: vec![BE::lit(Scalar::Str(b"{1}".to_vec()), Ty::Opaque)] }),
             ("a join", join(vec![held()], vec![held()], None)),
@@ -3285,6 +3287,11 @@ mod tests {
             ("UNION ALL", Plan::Union { inputs: vec![*rows(), *rows()], all: true }),
             ("the row before's", window(Vec::new(), vec![key(id())], WinF::Offset(-1))),
             ("of a WITH query", under(*rows())),
+            ("compared as the row executor does", Plan::Filter { input: rows(), pred: cells(held(), held()) }),
+            (
+                "compared with a constant",
+                Plan::Filter { input: rows(), pred: null(cells(held(), BE { k: K::Lit(Scalar::Str(b"{1}".to_vec())), ty: Ty::Opaque, db: DbType::ARRAY })) },
+            ),
         ];
         for (what, plan) in &taken {
             assert_eq!(sound(plan), Ok(()), "{what}");

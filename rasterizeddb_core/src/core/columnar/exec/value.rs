@@ -66,8 +66,9 @@ pub enum Ty {
     /// A stored value whose bytes do not tell which of two is the greater,
     /// nor always whether they are equal (an array, `jsonb`, a range, an
     /// `interval`: the same value may be written in several ways). The engine shows it,
-    /// carries it and tells whether it is NULL; what would look inside it is
-    /// refused ([`super::plan::sound`]), and the row executor's.
+    /// carries it and tells whether it is NULL, and compares some of them in a
+    /// condition as the row executor does (`expr::K::CellCmp`); what else would
+    /// look inside it is refused ([`super::plan::sound`]), and the row executor's.
     Opaque,
 }
 
@@ -88,7 +89,8 @@ pub enum Raw {
     Time,
     /// A stored NUMERIC cell passed through as it is, past 38 digits too
     /// (`wide_numeric`): only a plain read of a table's columns plans it
-    /// (`mod::plain_read`), as its bytes do not order as its values do.
+    /// (`mod::plain_read`), and a DELETE's condition, which compares it as it
+    /// does a [`Ty::Opaque`] one: its bytes do not order as its values do.
     Numeric,
 }
 
@@ -126,6 +128,12 @@ impl Raw {
 impl Ty {
     pub fn numeric(self) -> bool {
         matches!(self, Ty::Int | Ty::Dec(_) | Ty::Num | Ty::F64)
+    }
+
+    /// Whether its values are carried as stored cells whose bytes do not
+    /// compare as the values do.
+    pub fn only_shown(self) -> bool {
+        matches!(self, Ty::Opaque | Ty::Raw(Raw::Numeric))
     }
 
     /// The storage type a computed value of this type goes out as.

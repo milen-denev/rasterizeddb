@@ -1233,8 +1233,16 @@ impl Parser {
     }
 }
 
-/// `'1 year 2 mons'`: quantity and unit pairs.
+/// The text of an interval, however PostgreSQL lets it be written.
 pub(crate) fn interval_text(text: &str) -> Result<(i64, i64, i64), String> {
+    interval_pairs(text).or_else(|e| {
+        let iv = crate::core::pg_types::parse_interval(text).ok_or(e)?;
+        Ok((i64::from(iv.months), i64::from(iv.days), iv.micros))
+    })
+}
+
+/// `'1 year 2 mons'`: quantity and unit pairs.
+fn interval_pairs(text: &str) -> Result<(i64, i64, i64), String> {
     let mut acc = (0i64, 0i64, 0i64);
     let parts: Vec<&str> = text.split_whitespace().collect();
     if parts.len() % 2 != 0 || parts.is_empty() {
