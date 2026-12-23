@@ -1183,6 +1183,39 @@ impl Session {
         self.bridge.as_mut().expect("an open session has a bridge")
     }
 
+    /// Runs `read`, a pass over about `bytes` bytes of a client's text, as
+    /// the statement it is part of ([`PgBridge::reading`]).
+    fn reading<T>(&self, bytes: usize, read: impl FnOnce() -> Result<T, TsqlError>) -> Result<T, TsqlError> {
+        match &self.bridge {
+            Some(b) => b.reading(bytes, read).map_err(|n| error_from_engine(&n))?,
+            None => read(),
+        }
+    }
+
+    /// `pass` over `tokens` under the statement's signal, with what the
+    /// session knows.
+    fn translated<T>(
+        &self,
+        tokens: Vec<Token>,
+        params: Option<&ParamCtx>,
+        pass: impl FnOnce(Vec<Token>, &dyn Env) -> Result<T, TsqlError>,
+    ) -> Result<T, TsqlError> {
+        self.reading(tokens.len() * 4, || pass(tokens, &Scope { s: self, params }))
+    }
+
+    /// The tokens of a client's batch, refused when it nests too deep.
+    fn tokens_of(&self, text: &str) -> Result<Vec<Token>, TsqlError> {
+        self.reading(text.len(), || match lex::refuse_nesting(text) {
+            Some((_, message)) => Err(TsqlError::new(191, message)),
+            None => lex::lex(text).map_err(|e| TsqlError::syntax(e.0)),
+        })
+    }
+
+    /// The statements of a batch ([`translate::parse_batch`]).
+    fn statements_of(&self, tokens: &[Token]) -> Result<Vec<Stmt>, TsqlError> {
+        self.reading(tokens.len() * 4, || translate::parse_batch(tokens))
+    }
+
     fn bridge_options(&self, database: &str) -> BridgeOptions {
         let mut parameters = HashMap::new();
         parameters.insert("database".to_string(), database.to_string());
@@ -1555,11 +1588,14 @@ impl Session {
         let mut error = None;
         let mut tag = String::new();
         loop {
-            let frame = b.next().await.map_err(|e| PgNotice {
-                code: "08006".into(),
-                message: e.to_string(),
-                ..Default::default()
-            })?;
+            let frame = match b.next().await {
+                Ok(f) => f,
+                // The session ended after its error, which says why.
+                Err(_) if error.is_some() => break,
+                Err(e) => {
+                    return Err(PgNotice { code: "08006".into(), message: e.to_string(), ..Default::default() });
+                }
+            };
             match frame.tag {
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                 b'C' => {
@@ -1634,11 +1670,14 @@ impl Session {
         let mut rows = Vec::new();
         let mut tag = String::new();
         loop {
-            let frame = b.next().await.map_err(|e| PgNotice {
-                code: "08006".into(),
-                message: e.to_string(),
-                ..Default::default()
-            })?;
+            let frame = match b.next().await {
+                Ok(f) => f,
+                // The session ended after its error, which says why.
+                Err(_) if error.is_some() => break,
+                Err(e) => {
+                    return Err(PgNotice { code: "08006".into(), message: e.to_string(), ..Default::default() });
+                }
+            };
             match frame.tag {
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                 b'T' => fields = parse_row_description(frame.body).unwrap_or_default(),
@@ -1734,9 +1773,17 @@ impl Session {
         let mut encode_error: Option<String> = None;
         let retyped = params.iter().map(|p| p.2).ne(oids.iter().copied());
         let mut parsed = false;
+        // The session ended after its error: nothing runs in it again.
+        let mut ended = false;
         loop {
             let b = self.bridge.as_mut().unwrap();
-            let frame = b.next().await?;
+            let frame = match b.next().await {
+                Err(_) if error.is_some() => {
+                    ended = true;
+                    break;
+                }
+                read => read?,
+            };
             match frame.tag {
                 b'1' => parsed = true,
                 b'T' => {
@@ -1876,7 +1923,7 @@ impl Session {
                 _ => {}
             }
         }
-        if retyped && !parsed && error.is_some() {
+        if retyped && !parsed && error.is_some() && !ended {
             // The numbers' types refused at Parse: nothing ran, and the
             // statement runs with its values untyped, as before.
             let numbers = std::mem::take(&mut self.bound_numbers);
@@ -2303,15 +2350,9 @@ impl Session {
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
         self.current_text.clear();
         self.current_text.push_str(text);
-        if let Some((_, message)) = lex::refuse_nesting(text) {
-            self.error_token(&TsqlError::new(191, message));
-            self.statement_done(tds::DONE_ERROR, 0, 0);
-            return Ok(Flow::Abort);
-        }
-        let tokens = match lex::lex(text) {
+        let tokens = match self.tokens_of(text) {
             Ok(t) => t,
             Err(e) => {
-                let e = TsqlError::syntax(e.0);
                 self.error_token(&e);
                 self.statement_done(tds::DONE_ERROR, 0, 0);
                 return Ok(Flow::Abort);
@@ -2331,7 +2372,7 @@ impl Session {
                 }
             });
         }
-        let stmts = match translate::parse_batch(&tokens) {
+        let stmts = match self.statements_of(&tokens) {
             Ok(s) => s,
             Err(e) => {
                 self.error_token(&e);
@@ -2601,7 +2642,7 @@ impl Session {
         if let Some(p) = params {
             p.used.lock().clear();
         }
-        let sql = translate::condition_query(tokens.to_vec(), &Scope { s: self, params })?;
+        let sql = self.translated(tokens.to_vec(), params, |t, env| translate::condition_query(t, env))?;
         let bound = bound_values(params);
         let (_, rows) = self
             .fetch(&sql, &bound)
@@ -2661,7 +2702,7 @@ impl Session {
         if let Some(p) = params {
             p.used.lock().clear();
         }
-        let sql = translate::value_query(tokens.to_vec(), &Scope { s: self, params })?;
+        let sql = self.translated(tokens.to_vec(), params, |t, env| translate::value_query(t, env))?;
         let bound = bound_values(params);
         let (oids, rows) = self
             .fetch(&sql, &bound)
@@ -2951,7 +2992,7 @@ impl Session {
                 self.current_text.clear();
                 self.current_text.push_str(text);
                 let translated =
-                    translate::translate(text, tokens.to_vec(), &Scope { s: self, params });
+                    self.translated(tokens.to_vec(), params, |t, env| translate::translate(text, t, env));
                 match &translated {
                     Ok(f) => log::debug!(
                         "T-SQL {:?} -> {:?}",
@@ -3082,7 +3123,7 @@ impl Session {
             p.used.lock().clear();
         }
         let Some((sql, names, accumulates)) =
-            translate::assignment_select(text, tokens, &Scope { s: self, params })?
+            self.translated(tokens.to_vec(), params, |t, env| translate::assignment_select(text, &t, env))?
         else {
             return Err(TsqlError::syntax("an assignment SELECT was expected"));
         };
@@ -3496,7 +3537,10 @@ impl Session {
                     .or_else(|| named.iter().find(|(n, _)| n.as_deref() == Some("script")).map(|(_, v)| v))
                     .and_then(|v| v.text())
                     .unwrap_or_default();
-                let statements = translate::names_from_script(&script, &Scope { s: self, params: None })?;
+                let statements = {
+                    let me = &*self;
+                    me.reading(script.len(), || translate::names_from_script(&script, &Scope { s: me, params: None }))?
+                };
                 for sql in &statements {
                     self.silent_as(sql, true).await.map_err(|e| self.engine_error(&e))?;
                 }
@@ -3637,17 +3681,14 @@ impl Session {
         sql: &str,
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
-        if let Some((_, message)) = lex::refuse_nesting(sql) {
-            return Err(TsqlError::new(191, message));
-        }
-        let tokens = lex::lex(sql).map_err(|e| TsqlError::syntax(e.0))?;
+        let tokens = self.tokens_of(sql)?;
         self.refresh_routines_for(sql).await;
         if let Some(r) = self.procedure_ddl(sql, &tokens).await {
             r?;
             self.statement_done(0, 0, 0);
             return Ok(Flow::Next);
         }
-        let stmts = translate::parse_batch(&tokens)?;
+        let stmts = self.statements_of(&tokens)?;
         let owned = sql.to_string();
         self.scopes.push(LocalScope {
             owns_temps: true,
@@ -3897,12 +3938,9 @@ impl Session {
             values,
             used: parking_lot::Mutex::new(Vec::new()),
         };
-        if let Some((_, message)) = lex::refuse_nesting(sql) {
-            return Ok(Err(TsqlError::new(191, message)));
-        }
-        let tokens = match lex::lex(sql) {
+        let tokens = match self.tokens_of(sql) {
             Ok(t) => t,
-            Err(e) => return Ok(Err(TsqlError::syntax(e.0))),
+            Err(e) => return Ok(Err(e)),
         };
         self.refresh_routines_for(sql).await;
         if let Some(r) = self.procedure_ddl(sql, &tokens).await {
@@ -3911,7 +3949,7 @@ impl Session {
             }
             return Ok(r);
         }
-        let stmts = match translate::parse_batch(&tokens) {
+        let stmts = match self.statements_of(&tokens) {
             Ok(s) => s,
             Err(e) => return Ok(Err(e)),
         };
@@ -4117,14 +4155,7 @@ impl Session {
 
     /// Translates T-SQL and runs it without answering the client.
     async fn run_quietly(&mut self, tokens: Vec<Token>) -> Result<(), TsqlError> {
-        let forward = translate::translate(
-            "",
-            tokens,
-            &Scope {
-                s: self,
-                params: None,
-            },
-        )?;
+        let forward = self.translated(tokens, None, |t, env| translate::translate("", t, env))?;
         for sql in forward.statements {
             self.silent_guarded(&sql)
                 .await
@@ -4329,7 +4360,7 @@ impl Session {
                 if let Some(p) = params {
                     p.used.lock().clear();
                 }
-                let forward = translate::translate("", select, &Scope { s: self, params })?;
+                let forward = self.translated(select, params, |t, env| translate::translate("", t, env))?;
                 let sql = forward
                     .statements
                     .last()
@@ -4553,7 +4584,7 @@ impl Session {
         def: ProcDef,
     ) -> Result<(), TsqlError> {
         // A body that does not parse is refused now, as SQL Server does.
-        translate::parse_batch(&tokens[def.body_start..])?;
+        self.statements_of(&tokens[def.body_start..])?;
         // Kept as CREATE PROCEDURE …, however it was made.
         let proc_at = match def.mode {
             routines::Mode::Create => 1,
@@ -4773,7 +4804,7 @@ impl Session {
                     owns_temps: true,
                     ..Default::default()
                 });
-                let r = match translate::parse_batch(&tokens[def.body_start..]) {
+                let r = match self.statements_of(&tokens[def.body_start..]) {
                     Ok(stmts) => self.run_list(&definition, &stmts, None).await,
                     Err(e) => Ok(Err(e)),
                 };
@@ -4827,7 +4858,7 @@ impl Session {
         if let Some(p) = params {
             p.used.lock().clear();
         }
-        let forward = translate::translate("", tokens, &Scope { s: self, params })?;
+        let forward = self.translated(tokens, params, |t, env| translate::translate("", t, env))?;
         let bound = bound_values(params);
         let mut last = (Vec::new(), Vec::new(), 0);
         for sql in forward.statements {

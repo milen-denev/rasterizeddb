@@ -2449,6 +2449,7 @@ async fn build(
         other => return Err(format!("'{}' is not a catalogue relation", other)),
     };
 
+    crate::core::cancel::note_temporary(database, &temp);
     crate::core::rql::executor::run_statement(&create, database, tx)
         .await
         .map_err(|e| format!("could not build {}: {}", view, e))?;

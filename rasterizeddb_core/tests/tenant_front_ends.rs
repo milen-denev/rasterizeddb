@@ -298,6 +298,15 @@ async fn scenario(dir: &Path) {
     assert!(root.query("SHOW DATABASES").await.unwrap().len() >= 4);
     assert!(root.status("Threads_connected").await >= 3);
 
+    // The front end's own reading of a long statement ends with the time a
+    // statement has: an error, and the session goes on.
+    clerk.query("SET max_execution_time = 20").await.unwrap();
+    let items: Vec<String> = (0..4_000).map(|n| format!("a x{n}")).collect();
+    let long = format!("SELECT {} FROM t ORDER BY b{}", items.join(","), ",b".repeat(12_000));
+    assert_eq!(clerk.refusal(&long).await.0, 1317);
+    clerk.query("SET max_execution_time = 0").await.unwrap();
+    assert_eq!(clerk.query("SELECT 1").await.unwrap(), [[Some("1".to_string())]]);
+
     // A customer's connection limit holds on these ports.
     let held = MySql::login(&my, "clerk", "pw", "small").await.ok().expect("the one it may have");
     assert_eq!(MySql::login(&my, "clerk", "pw", "small").await.err().map(|e| e.0), Some(1040));

@@ -1295,6 +1295,7 @@ impl Database {
         let changed = super::SchemaChanged(&self.schema_generation);
         self.schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
+        let _unbroken = crate::core::cancel::unbroken();
         let result = old.reshape(&plan).await;
         let (new_shell, table) = self.reopen_partitioned(name, &old).await;
         let broken = table.broken().map(str::to_string);
@@ -1546,12 +1547,13 @@ impl Database {
             Ok(parts) => parts.into_iter().map(|(_, t)| t).collect(),
             Err(e) => return Err(e.to_string()),
         };
+        let _unbroken = crate::core::cancel::unbroken();
         old.retire_partitions().await;
         let reopen_old = || async {
             let (shell, table) = self.reopen_partitioned(name, &old).await;
             self.swap_partitioned(name, Arc::new(table), shell);
         };
-        let (mut definition, plan) = match read(old.shell().clone(), parts).await {
+        let (mut definition, plan) = match crate::core::stack_limit::caught(read(old.shell().clone(), parts)).await {
             Ok(read) => read,
             Err(e) => {
                 reopen_old().await;
@@ -1569,7 +1571,7 @@ impl Database {
             }
         };
         drop(open);
-        let built: Result<(bool, Arc<PartitionedTable>, Arc<Table<DbStorageProvider>>), String> = async {
+        let built: Result<(bool, Arc<PartitionedTable>, Arc<Table<DbStorageProvider>>), String> = crate::core::stack_limit::caught(async {
             let key_refs: Vec<&str> = key.iter().map(String::as_str).collect();
             let columns = std::mem::take(&mut definition.columns);
             let (io_schema, schema) = self
@@ -1589,7 +1591,7 @@ impl Database {
             super::rewrite::point(self, "partitioned_before_commit")?;
             self.sync_durable().map_err(|e| e.to_string())?;
             Ok((wrote_family, table, shell))
-        }
+        })
         .await;
         let (wrote_family, table, shell) = match built {
             Ok(built) => built,

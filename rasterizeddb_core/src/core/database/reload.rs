@@ -196,6 +196,7 @@ impl Database {
         self.schema_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
+        let _unbroken = crate::core::cancel::unbroken();
         RELOAD_STEPS
             .scope((), async move {
                 // Step 2: retire.
@@ -205,7 +206,7 @@ impl Database {
 
                 // Step 3: the DDL's work, then the reopen (unless the work
                 // opened the new instance itself).
-                let (worked, opened) = match work(old.clone()).await {
+                let (worked, opened) = match crate::core::stack_limit::caught(work(old.clone())).await {
                     Ok((value, opened)) => (Ok(value), opened),
                     Err(e) => (Err(e), None),
                 };
@@ -275,6 +276,7 @@ impl Database {
         self.schema_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
+        let _unbroken = crate::core::cancel::unbroken();
         RELOAD_STEPS
             .scope((), async move {
                 // Step 2: retire every open partition.
@@ -287,7 +289,7 @@ impl Database {
                 if let Some(root) = self.location.as_deref() {
                     let _ = crate::core::power_loss::failpoint::hit("test.pddl.before_work", std::path::Path::new(root));
                 }
-                let worked = match work(shell.clone()).await {
+                let worked = match crate::core::stack_limit::caught(work(shell.clone())).await {
                     Ok((value, None)) => Ok(value),
                     Ok((_, Some(opened))) => {
                         opened.retire().await;

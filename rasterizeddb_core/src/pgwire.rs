@@ -3425,7 +3425,7 @@ where
                 }
             }
             b'D' => {
-                match describe_signal(state, &payload) {
+                match describe_signal(database, state, &payload) {
                     None => handle_describe(database, state, stream, &payload).await?,
                     Some(signal) => {
                         let _published = SESSION_CANCEL.try_with(|session| session.publish(signal.clone())).ok();
@@ -4181,7 +4181,77 @@ struct SessionTransaction {
     /// The block's lock owner (its root), released when the block ends: by
     /// each ending path after its last durability step and before it replies
     /// (finding L4), and by the drop on any path that forgets to.
-    owner: crate::core::mvcc::owner::OwnerRelease,
+    owner: BlockOwner,
+}
+
+/// A block's lock owner, which also ends the block's transaction when it is
+/// dropped with nothing decided about it: a statement that unwound out of
+/// the path that was to end the block.
+struct BlockOwner {
+    /// `None` once released.
+    release: Option<crate::core::mvcc::owner::OwnerRelease>,
+    id: TxId,
+    database: Arc<Database>,
+    /// A commit, an abort or a PREPARE has begun: what becomes of the
+    /// transaction is no longer the drop's.
+    settled: std::sync::atomic::AtomicBool,
+}
+
+impl BlockOwner {
+    fn new(database: &Arc<Database>, id: TxId) -> BlockOwner {
+        BlockOwner {
+            release: Some(crate::core::mvcc::owner::OwnerRelease::for_root(&database.row_locks, id)),
+            id,
+            database: database.clone(),
+            settled: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn settle(&self) {
+        self.settled.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Releases now, on a path that has ended the transaction.
+    fn release(mut self) {
+        if let Some(release) = self.release.take() {
+            release.release();
+        }
+    }
+
+    fn release_held(&self) {
+        if let Some(release) = &self.release {
+            release.release_held();
+        }
+    }
+}
+
+impl Drop for BlockOwner {
+    fn drop(&mut self) {
+        let Some(release) = self.release.take() else { return };
+        if *self.settled.get_mut() {
+            return;
+        }
+        let (database, id) = (self.database.clone(), self.id);
+        log::warn!("transaction {id} was left open; rolling it back");
+        // Undoing schema changes waits for files and locks, so a task does
+        // it. Dropped without an unwind, the server is ending: the intents of
+        // those changes are what the next open finishes from.
+        if database.block_ddl_len(id) > 0
+            && std::thread::panicking()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                database.block_ddl_abort(id).await;
+                database.abort_transaction(id);
+                release.release();
+            });
+            return;
+        }
+        // The outcome is not synced here: a restart that finds none reads
+        // the transaction as aborted.
+        database.abort_transaction(id);
+        release.release();
+    }
 }
 
 impl SessionTransaction {
@@ -4195,6 +4265,7 @@ impl SessionTransaction {
             return;
         }
         self.aborted = true;
+        self.owner.settle();
         let wrote = self.database.transactions.wrote_family(self.id);
         self.database.abort_transaction(self.id);
         if wrote {
@@ -4209,6 +4280,7 @@ impl SessionTransaction {
         if self.aborted {
             return;
         }
+        self.owner.settle();
         let wrote = database.transactions.wrote_family(self.id);
         database.abort_transaction(self.id);
         if wrote {
@@ -4806,21 +4878,29 @@ where
     // Stored with escape and dollar-quoted strings already rewritten as the
     // standard strings they mean, so describing, inlining and executing it all
     // read one kind of literal; see `sql_scan`.
-    let (query, failed) = match crate::core::sql_scan::normalize_string_literals(&query) {
-        Ok(std::borrow::Cow::Borrowed(_)) => (query, None),
-        Ok(std::borrow::Cow::Owned(text)) => (text, None),
-        Err(e) => (query, Some(("22025", e))),
+    let signal = long_text_signal(state, query.len());
+    let read = reading(signal, || {
+        let (query, failed) = match crate::core::sql_scan::normalize_string_literals(&query) {
+            Ok(std::borrow::Cow::Borrowed(_)) => (query, None),
+            Ok(std::borrow::Cow::Owned(text)) => (text, None),
+            Err(e) => (query, Some(("22025", e))),
+        };
+        let failed = failed
+            .or_else(|| crate::core::stack_limit::refuse_nesting(query.as_bytes()))
+            .or_else(|| crate::core::rql::privileges::hand_written_search(&query));
+        // An `INSERT … VALUES` whose tuples do not fit their columns is refused
+        // here, at parse, as PostgreSQL refuses it (42601). Prepared, its extra
+        // placeholder was inferred as `text` and the client failed binding a
+        // value the server would never take. Decided synchronously, and one
+        // await for every refusal: this future sits inside the connection's,
+        // whose type is at the compiler's recursion limit.
+        let failed = failed.or_else(|| insert_arity_refusal_of(database, &query).map(|r| ("42601", r.to_string())));
+        (query, failed)
+    });
+    let (query, failed) = match read {
+        Ok(read) => read,
+        Err(message) => (String::new(), Some((sqlstate_for(&message), message))),
     };
-    let failed = failed
-        .or_else(|| crate::core::stack_limit::refuse_nesting(query.as_bytes()))
-        .or_else(|| crate::core::rql::privileges::hand_written_search(&query));
-    // An `INSERT … VALUES` whose tuples do not fit their columns is refused
-    // here, at parse, as PostgreSQL refuses it (42601). Prepared, its extra
-    // placeholder was inferred as `text` and the client failed binding a
-    // value the server would never take. Decided synchronously, and one
-    // await for both refusals: this future sits inside the connection's,
-    // whose type is at the compiler's recursion limit.
-    let failed = failed.or_else(|| insert_arity_refusal_of(database, &query).map(|r| ("42601", r.to_string())));
     if let Some((code, message)) = failed {
         return fail_statement(state, stream, code, &message).await;
     }
@@ -4980,15 +5060,24 @@ where
         let generation = database
             .schema_generation
             .load(std::sync::atomic::Ordering::Acquire);
+        let signal = long_text_signal(state, state.statements.get(&stmt).map_or(0, |s| s.sql.len()));
         if let Some(info) = state.statements.get_mut(&stmt) {
             let known = matches!(&info.text_slots, Some((at, slots)) if *at == generation && slots.len() == params.len());
             if !known {
-                let placed = param_infer::infer_where_placed(database, &info.sql, &[]);
                 // Only where the parameter is the slot's whole value: an
                 // operand of an expression there (`$1 + 1`, `-$1`) is the
                 // expression's to type, and typed text it made `'007' + 1`
                 // refuse where base and PostgreSQL store 8.
-                let whole = param_infer::whole_value_params(&info.sql, params.len());
+                let read = reading(signal, || {
+                    (
+                        param_infer::infer_where_placed(database, &info.sql, &[]),
+                        param_infer::whole_value_params(&info.sql, params.len()),
+                    )
+                });
+                let (placed, whole) = match read {
+                    Ok(read) => read,
+                    Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+                };
                 let slots = (0..params.len())
                     .map(|idx| {
                         whole.get(idx).copied().unwrap_or(false)
@@ -5016,7 +5105,13 @@ where
     {
         let placed: Vec<Option<i32>> = match &info.inferred_oids {
             Some(oids) => oids.iter().map(|o| (*o != 0).then_some(*o)).collect(),
-            None => param_infer::infer_where_placed(database, &info.sql, &[]),
+            None => {
+                let signal = long_text_signal(state, info.sql.len());
+                match reading(signal, || param_infer::infer_where_placed(database, &info.sql, &[])) {
+                    Ok(placed) => placed,
+                    Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+                }
+            }
         };
         for (idx, p) in params.iter_mut().enumerate() {
             if p.oid == 0
@@ -5034,7 +5129,10 @@ where
     if large_values::any(&params)
         && let Some(info) = state.statements.get(&stmt)
     {
-        large_values::read_text(database, &info.sql, &mut params);
+        let signal = long_text_signal(state, info.sql.len());
+        if let Err(e) = reading(signal, || large_values::read_text(database, &info.sql, &mut params)) {
+            return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+        }
     }
 
     // `rdb.shape_change = error` refuses where PostgreSQL does: at Bind
@@ -5042,11 +5140,15 @@ where
     // BindComplete and no portal, so a driver reading the reply sees exactly
     // PostgreSQL's sequence (slice B8, the pgjdbc and npgsql replays).
     // Execute checks again, for a change landing between Bind and Execute.
-    if state.told_shape_mode(&stmt) == Some(ShapeChangeMode::Error)
-        && stale_in_error_mode(database, state, &stmt, &params).await?
-    {
-        state.note_shape_refused(&stmt);
-        return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await;
+    if state.told_shape_mode(&stmt) == Some(ShapeChangeMode::Error) {
+        match stale_in_error_mode(database, state, &stmt, &params).await? {
+            Ok(false) => {}
+            Ok(true) => {
+                state.note_shape_refused(&stmt);
+                return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await;
+            }
+            Err(reason) => return fail_stopped(state, stream, reason).await,
+        }
     }
 
     state.portals.insert(
@@ -5064,31 +5166,121 @@ where
     send_message(stream, b'2', &[]).await
 }
 
-/// The signal a long statement is described under: the session's
-/// `statement_timeout`, a `CancelRequest` and the client leaving end it as
-/// they end the statement itself. `None` for a short one, whose description
-/// takes no time worth a limit.
-fn describe_signal(state: &SessionState, payload: &[u8]) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
-    let name = payload.get(1..)?.split(|b| *b == 0).next()?;
-    let name = std::str::from_utf8(name).ok()?;
-    let statement = match payload[0] {
-        b'P' => state.portals.get(name)?.stmt_name.as_str(),
-        _ => name,
-    };
-    if state.statements.get(statement)?.sql.len() < crate::core::cancel::COUNTED_TEXT {
+/// The signal a statement's text is read under outside the statement's run:
+/// the session's `statement_timeout` and `statement_memory`, a
+/// `CancelRequest` and the client leaving end it as they end the statement.
+/// `None` inside a run, whose own signal holds. It carries no `lock_timeout`:
+/// a wait that one ends does not trip the signal, so nothing would say it.
+fn text_signal(state: &SessionState) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
+    if crate::core::cancel::STATEMENT_CANCEL.try_with(|_| ()).is_ok() {
         return None;
     }
     let deadline = state
         .statement_limit_ms()
         .filter(|ms| *ms > 0)
         .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
-    let signal = crate::core::cancel::StatementCancel::new(deadline)
-        .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
-        .with_reserved(state.text_room);
-    Some(StdArc::new(match PEER_WATCH.try_with(|w| w.clone()).ok().flatten() {
-        Some(watch) => signal.watching(Box::new(move || watch.gone())),
-        None => signal,
-    }))
+    let mut signal = crate::core::cancel::StatementCancel::new(deadline);
+    if let Some(bytes) = state.statement_memory {
+        signal = signal.with_memory_budget(bytes);
+    }
+    if let Some(watch) = PEER_WATCH.try_with(|w| w.clone()).ok().flatten() {
+        signal = signal.watching(Box::new(move || watch.gone()));
+    } else if let Some(gone) = native_peer_watch() {
+        signal = signal.watching(gone);
+    }
+    Some(StdArc::new(signal))
+}
+
+/// A shorter text read once for each of its bytes is still less than a
+/// statement may read before it is asked to stop (`cancel::text_read`).
+const LONG_TEXT: usize = 16 << 10;
+
+/// [`text_signal`] for a text of `len` bytes, when it is long enough for one
+/// to be heard.
+fn long_text_signal(state: &SessionState, len: usize) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
+    if len < LONG_TEXT { None } else { text_signal(state) }
+}
+
+/// Runs `read`, which goes over a statement's text and changes nothing a
+/// session keeps, under `signal`. `Err` is the message of what ended it, so
+/// the session goes on after it.
+fn reading<T>(
+    signal: Option<StdArc<crate::core::cancel::StatementCancel>>,
+    read: impl FnOnce() -> T,
+) -> Result<T, String> {
+    let asked = signal.clone();
+    let scoped = || match signal {
+        None => read(),
+        Some(signal) => {
+            let _published = SESSION_CANCEL.try_with(|session| session.publish(signal.clone())).ok();
+            crate::core::cancel::STATEMENT_CANCEL.sync_scope(signal, read)
+        }
+    };
+    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(scoped)).map_err(|payload| {
+        let said = crate::core::stack_limit::said(&*payload).map(str::to_string);
+        said.unwrap_or_else(|| std::panic::resume_unwind(payload))
+    })?;
+    // A `CancelRequest` it did not read far enough to hear. Its time running
+    // out is no reason here: what was read is whole, and what runs next has
+    // its own.
+    match asked.and_then(|signal| signal.tripped()) {
+        Some(reason @ crate::core::cancel::CancelReason::UserRequest) => Err(reason.eval_error().as_str().to_string()),
+        _ => Ok(read),
+    }
+}
+
+/// Runs `fut`, which describes a text, under `own`, or under the signal in
+/// scope when that is `None`. `Err` when it was asked to stop: a subquery
+/// that fails for it is described as written, so what came out may be wrong.
+async fn until_stopped<T>(
+    own: Option<StdArc<crate::core::cancel::StatementCancel>>,
+    fut: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<Result<T, crate::core::cancel::CancelReason>> {
+    let asked = async {
+        let ran = fut.await;
+        match crate::core::cancel::tripped() {
+            Some(reason) => Ok(Err(reason)),
+            None => ran.map(Ok),
+        }
+    };
+    match own {
+        None => asked.await,
+        Some(signal) => {
+            let _published = SESSION_CANCEL.try_with(|session| session.publish(signal.clone())).ok();
+            crate::core::cancel::STATEMENT_CANCEL.scope(signal, asked).await
+        }
+    }
+}
+
+/// Answers with the error of a description that was asked to stop.
+async fn fail_stopped<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    reason: crate::core::cancel::CancelReason,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let message = reason.eval_error().as_str();
+    fail_statement(state, stream, sqlstate_for(message), message).await
+}
+
+/// One signal, so one time limit, for a whole Describe of a statement that
+/// is to be described afresh. `None` where a remembered answer will do, and
+/// for a short write without `RETURNING`, which has none to work out: what
+/// they still run asks for a signal where it starts ([`text_signal`]), as a
+/// portal's Describe does.
+fn describe_signal(
+    database: &Database,
+    state: &SessionState,
+    payload: &[u8],
+) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
+    let name = payload.strip_prefix(b"S")?.split(|b| *b == 0).next()?;
+    let info = state.statements.get(std::str::from_utf8(name).ok()?)?;
+    let generation = database.schema_generation.load(std::sync::atomic::Ordering::Acquire);
+    let remembered = info.describe_cache.iter().any(|e| e.kind == b'S' && e.generation == generation);
+    let no_rows = info.value_free == Some(ValueFreeShape::NoRows) && info.sql.len() < crate::core::cancel::COUNTED_TEXT;
+    if remembered || no_rows { None } else { text_signal(state) }
 }
 
 async fn handle_describe<S>(
@@ -5177,7 +5369,10 @@ where
         // told a client that declared nothing that there was nothing to bind.
         // Only a statement with an undeclared parameter has one to infer.
         let scratch = if (param_oids.is_empty() || param_oids.contains(&0)) && has_placeholder(&sql) {
-            param_scratch_relations(database, &sql).await
+            match param_scratch_relations(database, state, &sql).await? {
+                Ok(found) => found,
+                Err(reason) => return fail_stopped(state, stream, reason).await,
+            }
         } else {
             Vec::new()
         };
@@ -5190,6 +5385,10 @@ where
             _ => std::borrow::Cow::Borrowed(&*sql),
         };
         let reported = param_infer::infer(database, &domain_free, &param_oids, &scratch);
+        // The domains' catalogue may have gone unread for it.
+        if let Some(reason) = crate::core::cancel::tripped() {
+            return fail_stopped(state, stream, reason).await;
+        }
         send_parameter_description(stream, &reported).await?;
         if let Some(info) = state.statements.get_mut(&stmt_name) {
             info.inferred_oids = (reported != param_oids).then_some(reported);
@@ -5197,7 +5396,10 @@ where
     }
     // After the parameters' types are known: a select item that is a
     // placeholder is described at its parameter's type.
-    let description = description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await?;
+    let description = match description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await? {
+        Ok(description) => description,
+        Err(reason) => return fail_stopped(state, stream, reason).await,
+    };
 
     // Try to produce RowDescription for SELECT; otherwise NoData.
     if let Some((fields, true)) = description {
@@ -5218,6 +5420,9 @@ where
     send_message(stream, b'n', &[]).await
 }
 
+/// A description, as [`describe_for_wire`] gives it, or why it was stopped.
+type Described = Result<Option<(statement_intern::Fields, bool)>, crate::core::cancel::CancelReason>;
+
 /// What a `Describe` of `kind` answers for `stmt_name` at schema generation
 /// `generation`: a remembered answer when one fits, otherwise described afresh
 /// and remembered. `bound` is the portal's values for `P`, empty for `S`.
@@ -5232,7 +5437,7 @@ async fn description_now(
     sql: &str,
     bound: &[BoundParam],
     generation: u64,
-) -> io::Result<Option<(statement_intern::Fields, bool)>> {
+) -> io::Result<Described> {
     let described = description_with(database, state, stmt_name, kind, sql, bound, generation, true).await?;
     // A statement its stand-in values do not describe (a text parameter in
     // arithmetic) is described with its select items typed alone, as before
@@ -5243,7 +5448,7 @@ async fn description_now(
             crate::pg_params::statement_describe_text(sql, oids).is_some()
         })
     };
-    if described.is_none() && kind == b'S' && bound.is_empty() && stood_in() {
+    if matches!(described, Ok(None)) && kind == b'S' && bound.is_empty() && stood_in() {
         return Box::pin(description_with(database, state, stmt_name, kind, sql, bound, generation, false)).await;
     }
     Ok(described)
@@ -5263,7 +5468,7 @@ async fn description_with(
     bound: &[BoundParam],
     generation: u64,
     stand_ins: bool,
-) -> io::Result<Option<(statement_intern::Fields, bool)>> {
+) -> io::Result<Described> {
     let lookup = |state: &SessionState, text: Option<&str>| {
         state.statements.get(stmt_name).and_then(|info| {
             info.describe_cache
@@ -5307,28 +5512,35 @@ async fn description_with(
         // Nothing to describe: the reply is `NoData` whatever the tables hold.
         None if value_free == Some(ValueFreeShape::NoRows) => None,
         None => {
-            // The session's values as it runs them (`session_values`); one
-            // that fails is left for `Execute` to report.
-            let acl = match session_values::names_privilege_function(query) {
-                true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
-                false => None,
-            };
-            let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
-            let query = with_session.as_deref().unwrap_or(query);
-            // `EXECUTE p(…)` is described as the statement it runs.
-            let bound = match sql_prepare::parse(query) {
-                Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => state
-                    .sql_prepared
-                    .get(&name)
-                    .and_then(|p| sql_prepare::bind(&name, p, &args).ok()),
-                _ => None,
-            };
-            let query = bound.as_deref().unwrap_or(query);
-            // A temporary table is described under its real name, as it runs.
-            let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
-            describe_for_wire(database, temp_rewritten.as_deref().unwrap_or(query))
-                .await?
-                .map(|(fields, is_select)| (statement_intern::fields(&fields), is_select))
+            let own = text_signal(state);
+            let session = &mut *state;
+            let fresh = Box::pin(async move {
+                // The session's values as it runs them (`session_values`); one
+                // that fails is left for `Execute` to report.
+                let acl = match session_values::names_privilege_function(query) {
+                    true => crate::core::rql::privileges::load_shared(database, session.current_tx()).await.ok(),
+                    false => None,
+                };
+                let with_session = session_rewrite(session, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
+                let query = with_session.as_deref().unwrap_or(query);
+                // `EXECUTE p(…)` is described as the statement it runs.
+                let bound = match sql_prepare::parse(query) {
+                    Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => session
+                        .sql_prepared
+                        .get(&name)
+                        .and_then(|p| sql_prepare::bind(&name, p, &args).ok()),
+                    _ => None,
+                };
+                let query = bound.as_deref().unwrap_or(query);
+                // A temporary table is described under its real name, as it runs.
+                let temp_rewritten = temp_tables::rewrite(&session.temp_tables, query);
+                describe_for_wire(database, temp_rewritten.as_deref().unwrap_or(query)).await
+            });
+            match until_stopped(own, fresh).await? {
+                Ok(found) => found.map(|(fields, is_select)| (statement_intern::fields(&fields), is_select)),
+                // Not remembered: it may be short of what was asked.
+                Err(reason) => return Ok(Err(reason)),
+            }
         }
     };
 
@@ -5350,7 +5562,7 @@ async fn description_with(
             }
         }
     }
-    Ok(description)
+    Ok(Ok(description))
 }
 
 /// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
@@ -5844,6 +6056,7 @@ fn explicit_collations(database: &Database, sql: &str) -> Result<Option<String>,
             }
             close
         };
+        crate::core::cancel::text_read(scope_end.saturating_sub(scope));
         while k < scope_end {
             if let Some(e) = crate::core::sql_scan::skip_quoted(bytes, k) {
                 k = e.max(k + 1);
@@ -6114,6 +6327,10 @@ async fn describe_for_wire(
             if described.as_ref().is_some_and(|(_, is_select)| *is_select) {
                 return Ok(described);
             }
+            // The caller asks why (`until_stopped`).
+            if crate::core::cancel::tripped().is_some() {
+                return Ok(None);
+            }
         }
         // A statement that returns no rows is *correctly* described as
         // returning none — an `UPDATE` or `DELETE` without `RETURNING` is not a
@@ -6239,9 +6456,13 @@ where
     // check after the build stays, for a change landing while the statement
     // waits for its locks.
     if matches!(told, Some((ShapeChangeMode::Error, _))) {
-        if stale_in_error_mode(database, state, &stmt_name, &params).await? {
-            state.note_shape_refused(&stmt_name);
-            return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await;
+        match stale_in_error_mode(database, state, &stmt_name, &params).await? {
+            Ok(false) => {}
+            Ok(true) => {
+                state.note_shape_refused(&stmt_name);
+                return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await;
+            }
+            Err(reason) => return fail_stopped(state, stream, reason).await,
         }
         // Found still good at a later epoch, the told epoch moved: read it
         // again.
@@ -6396,23 +6617,24 @@ const CACHED_PLAN_ROUTINE: &str = "RevalidateCachedQuery";
 /// last `Describe` told the client, so its Bind or Execute must answer
 /// 0A000 before anything runs. A statement never described, or described at
 /// the current shape epoch, is not stale; one found unchanged at a later
-/// epoch moves its told epoch forward, so the next check skips.
+/// epoch moves its told epoch forward, so the next check skips. `Err` when
+/// the description was asked to stop, which says nothing of the columns.
 async fn stale_in_error_mode(
     database: &Arc<Database>,
     state: &mut SessionState,
     stmt_name: &str,
     params: &[BoundParam],
-) -> io::Result<bool> {
+) -> io::Result<Result<bool, crate::core::cancel::CancelReason>> {
     let Some((told, sql)) = state
         .statements
         .get(stmt_name)
         .and_then(|info| info.described.clone().map(|t| (t, info.sql.clone())))
     else {
-        return Ok(false);
+        return Ok(Ok(false));
     };
     let now = database.shape_epoch();
     if now == told.epoch {
-        return Ok(false);
+        return Ok(Ok(false));
     }
     let generation = database
         .schema_generation
@@ -6420,18 +6642,22 @@ async fn stale_in_error_mode(
     let bound: &[BoundParam] = if told.kind == b'P' { params } else { &[] };
     // Boxed, as in `reconcile_with`: reached only once the epoch has moved,
     // and Bind and Execute both hold this future inline.
-    let current = Box::pin(description_now(database, state, stmt_name, told.kind, &sql, bound, generation))
-        .await?
+    let described = Box::pin(description_now(database, state, stmt_name, told.kind, &sql, bound, generation)).await?;
+    let current = match described {
+        Ok(current) => current,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let current = current
         .filter(|(_, is_select)| *is_select)
         .map(|(fields, _)| fields);
     if current.as_deref() != Some(&*told.fields) {
-        return Ok(true);
+        return Ok(Ok(true));
     }
     // Still the shape the client was told: good at `now` too.
     if let Some(d) = state.statements.get_mut(stmt_name).and_then(|i| i.described.as_mut()) {
         d.epoch = now;
     }
-    Ok(false)
+    Ok(Ok(false))
 }
 
 /// One `Execute`'s reconciliation of the shape its statement was described
@@ -6595,6 +6821,8 @@ async fn reconcile_with(
         generation,
     ))
     .await?
+    .ok()
+    .flatten()
     .filter(|(_, is_select)| *is_select)
     .map(|(fields, _)| fields);
     if current.as_deref().is_some_and(|c| same(c)) {
@@ -7753,8 +7981,13 @@ async fn cte_relations(
 ///
 /// Each body is described with its placeholders replaced by a stand-in, as
 /// a statement describe does (`describe_for_wire`); a relation is taken from
-/// the first stand-in that resolves it. Nothing is run.
-async fn param_scratch_relations(database: &Arc<Database>, sql: &str) -> Vec<(String, Vec<(String, i32)>)> {
+/// the first stand-in that resolves it. The statement is not run, though a
+/// body's subqueries may be; `Err` when that was asked to stop.
+async fn param_scratch_relations(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+) -> io::Result<Result<Vec<(String, Vec<(String, i32)>)>, crate::core::cancel::CancelReason>> {
     let mut found: Vec<(String, Vec<(String, i32)>)> = Vec::new();
     // The catalogue relations it names, by their columns: `pg_type t …
     // WHERE t.oid = $1` is a bigint, not the text a parameter with no
@@ -7766,21 +7999,25 @@ async fn param_scratch_relations(database: &Arc<Database>, sql: &str) -> Vec<(St
     }
     let with = crate::core::rql::cte::split_with(sql).ok().flatten();
     if with.is_none() && crate::core::rql::cte::next_derived_table(sql).is_none() {
-        return found;
+        return Ok(Ok(found));
     }
-    for stand_in in ["NULL", "1", "'1'"] {
-        let text = substitute_placeholders(sql, stand_in);
-        let mut relations = match crate::core::rql::cte::split_with(&text) {
-            Ok(Some((defs, _))) => Box::pin(cte_relations(database, &defs)).await.unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        for (name, fields) in &relations {
-            add_scratch(&mut found, name, fields);
+    let own = text_signal(state);
+    let described = Box::pin(async move {
+        for stand_in in ["NULL", "1", "'1'"] {
+            let text = substitute_placeholders(sql, stand_in);
+            let mut relations = match crate::core::rql::cte::split_with(&text) {
+                Ok(Some((defs, _))) => Box::pin(cte_relations(database, &defs)).await.unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            for (name, fields) in &relations {
+                add_scratch(&mut found, name, fields);
+            }
+            let mut budget = 16usize;
+            derived_relations(database, text, &mut relations, &mut found, &mut budget).await;
         }
-        let mut budget = 16usize;
-        derived_relations(database, text, &mut relations, &mut found, &mut budget).await;
-    }
-    found
+        io::Result::Ok(found)
+    });
+    until_stopped(own, described).await
 }
 
 /// Records a relation's columns under `name`, unless one is already there.
@@ -15487,7 +15724,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // A collecting aggregate past PostgreSQL's size limit
     // (`aggregate::collect_value`), and a jsonb document past its own:
     // `program_limit_exceeded`, as PostgreSQL reports both.
-    if has("total size of jsonb") && has("exceeds the maximum of") || has(" result exceeds the maximum of ") {
+    // `stack_limit::must_fit_text`'s, which a nested statement's error wraps.
+    if has("total size of jsonb") && has("exceeds the maximum of")
+        || has(" result exceeds the maximum of ")
+        || has("too long once its shorthands are written out")
+    {
         return "54000";
     }
     // A join that outgrew its memory budget (`join::join_slots_limit`, `RDB_JOIN_MEMORY_MB`):
@@ -16141,22 +16382,27 @@ where
     // perfectly good statement.
     // Escape and dollar-quoted strings become standard strings before the
     // splitter or anything after it reads the text; see `sql_scan`.
-    let normalized = match crate::core::sql_scan::normalize_string_literals(query) {
-        Ok(text) => text,
-        Err(e) => {
-            fail_statement(state, stream, "22025", &e).await?;
+    type Split<'a> = (std::borrow::Cow<'a, str>, Vec<String>);
+    let read = reading(long_text_signal(state, query.len()), || -> Result<Split<'_>, (&'static str, String)> {
+        let text = crate::core::sql_scan::normalize_string_literals(query).map_err(|e| ("22025", e))?;
+        let refused = crate::core::stack_limit::refuse_nesting(text.as_bytes())
+            .or_else(|| crate::core::rql::privileges::hand_written_search(&text));
+        match refused {
+            Some(refused) => Err(refused),
+            None => {
+                let statements = split_statements(&text);
+                Ok((text, statements))
+            }
+        }
+    });
+    let (normalized, statements) = match read.unwrap_or_else(|message| Err((sqlstate_for(&message), message))) {
+        Ok(read) => read,
+        Err((code, message)) => {
+            fail_statement(state, stream, code, &message).await?;
             let status = state.ready_status();
             return send_ready_for_query(stream, status).await;
         }
     };
-    if let Some((code, message)) = crate::core::stack_limit::refuse_nesting(normalized.as_bytes())
-        .or_else(|| crate::core::rql::privileges::hand_written_search(&normalized))
-    {
-        fail_statement(state, stream, code, &message).await?;
-        let status = state.ready_status();
-        return send_ready_for_query(stream, status).await;
-    }
-    let statements = split_statements(&normalized);
     // A string holding no statement, only comments or blanks, is answered
     // with EmptyQueryResponse, as PostgreSQL answers it: `pg_restore` sends a
     // dump's header comment alone so. With ReadyForQuery alone, libpq had no
@@ -16193,18 +16439,23 @@ where
     // position: only where the text was not rewritten before the split.
     let positioned = *normalized == *query;
     let mut cursor = 0usize;
+    // The characters before `counted`, a byte offset.
+    let (mut counted, mut chars) = (0usize, 0usize);
     for stmt in statements {
         let trimmed = stmt.trim_start();
         let lead = stmt.len() - trimmed.len();
-        state.error_base = match query.get(cursor..).and_then(|rest| rest.find(trimmed)) {
-            Some(at) if positioned => {
+        let found = if positioned { query.get(cursor..).and_then(|rest| rest.find(trimmed)) } else { None };
+        state.error_base = match found {
+            Some(at) => {
                 let start = cursor + at;
                 cursor = start + trimmed.len();
+                chars += query[counted..start].chars().count();
+                counted = start;
                 // The recorded statement keeps its leading blanks, which
                 // its own positions count.
-                Some(query[..start].chars().count().saturating_sub(stmt[..lead].chars().count()))
+                Some(chars.saturating_sub(stmt[..lead].chars().count()))
             }
-            _ => None,
+            None => None,
         };
         let ran = execute_text_statement(database, state, stream, &stmt).await;
         state.error_base = Some(0);
@@ -16392,7 +16643,7 @@ fn open_block(
         started_us: state.message_us,
         aborted: false,
         database: database.clone(),
-        owner: crate::core::mvcc::owner::OwnerRelease::for_root(&database.row_locks, id),
+        owner: BlockOwner::new(database, id),
     });
     state.advisory.block_opened(database, id);
 }
@@ -16474,6 +16725,7 @@ async fn commit_block(
     state: &mut SessionState,
     mut t: SessionTransaction,
 ) -> Result<(), (&'static str, String)> {
+    let _unbroken = crate::core::cancel::unbroken();
     // The block's notifications, sent once it has committed (`notify`).
     let notifies = std::mem::take(&mut t.notifies);
     #[cfg(feature = "broker")]
@@ -16577,6 +16829,7 @@ async fn commit_block_inner(
     let wrote = database.transactions.wrote_family(t.id);
 
     if !wrote {
+        t.owner.settle();
         let family = database.commit_transaction(t.id);
         let dropped = run_deferred_drops(database, t.id).await;
         database.block_ddl_commit(t.id).await;
@@ -16588,6 +16841,7 @@ async fn commit_block_inner(
     // commit: once committed, any session's root flush can carry the outcome
     // to disk, and it must not get there ahead of them. See
     // `Database::commit_written_transaction`.
+    t.owner.settle();
     let family = match database.commit_written_transaction(t.id) {
         Ok(family) => family,
         Err(e) => {
@@ -16978,6 +17232,7 @@ where
             fail_statement(state, stream, "0A000", "cannot PREPARE a transaction that has dropped tables").await?;
             return Ok(Some(true));
         }
+        let _unbroken = crate::core::cancel::unbroken();
         let mut t = state.transaction.take().expect("checked above");
         state.end_block_settings(&t);
         let notifies = std::mem::take(&mut t.notifies);
@@ -17035,6 +17290,7 @@ where
             prepared_notes::keep(database, &gid, state.backend_pid, &notifies)
                 .map_err(|e| format!("58030: the transaction's notifications could not be kept for its outcome: {e}"))
         };
+        t.owner.settle();
         if let Err(e) = database.prepare_transaction(t.id, &gid, keep) {
             state.undo_block_settings(&t);
             database.block_ddl_abort(t.id).await;

@@ -147,6 +147,25 @@ pub fn unwind_with(message: String) -> ! {
     std::panic::resume_unwind(Box::new(Unwound(message)))
 }
 
+/// The longest text a rewrite may make of a statement of `original` bytes. A
+/// pass that writes a part of the text more than once grows it by as much
+/// again at each level, or for each name in a list. A tree made of a text
+/// takes many times its size, so where customers share the server a short
+/// statement may grow less.
+pub fn most_text(original: usize) -> usize {
+    let more = if crate::core::policy_hooks::installed() { 4 << 20 } else { 64 << 20 };
+    original.saturating_mul(16).saturating_add(more)
+}
+
+/// Ends the statement (54000) when a rewrite is about to make a text of
+/// `bytes` bytes, past `most` ([`most_text`]). Asked before it is made.
+#[inline]
+pub fn must_fit_text(most: usize, bytes: usize) {
+    if bytes > most {
+        unwind_with("54000: the statement is too long once its shorthands are written out".to_string());
+    }
+}
+
 /// What a level of a tree costs the walks over it that ask nothing: above
 /// all letting go of it, which goes down a chain of boxes on the stack.
 const A_LEVEL: usize = 256;
@@ -171,6 +190,61 @@ pub fn must_spare(levels: usize) {
 /// [`unwind_with`]'s; `None` for a real one.
 pub fn said(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
     payload.downcast_ref::<Unwound>().map(|u| u.0.as_str())
+}
+
+/// What a statement that unwound with `payload` is answered: the error it
+/// carries ([`said`]), or that of a real panic.
+pub(crate) fn error_of(payload: &(dyn std::any::Any + Send)) -> String {
+    match said(payload) {
+        Some(message) => message.to_string(),
+        None => {
+            log::error!("a statement panicked; it is answered as failed");
+            "internal error: the statement panicked and was rolled back".to_string()
+        }
+    }
+}
+
+/// `work`, with an unwind out of it as its error: for a caller that cleans
+/// up on `Err`.
+pub(crate) fn caught<T, F: std::future::Future<Output = Result<T, String>>>(work: F) -> Caught<F> {
+    Caught(work)
+}
+
+/// [`caught`] for a work that says its error in another way.
+pub(crate) fn answered<F: std::future::Future<Output: Unwinds>>(work: F) -> Caught<F> {
+    Caught(work)
+}
+
+/// What a work gives back when it unwound with the error `message`.
+pub(crate) trait Unwinds {
+    fn unwound(message: String) -> Self;
+}
+
+impl<T> Unwinds for Result<T, String> {
+    fn unwound(message: String) -> Self {
+        Err(message)
+    }
+}
+
+impl<T> Unwinds for std::io::Result<T> {
+    fn unwound(message: String) -> Self {
+        Err(std::io::Error::other(message))
+    }
+}
+
+/// See [`caught`]. One type of its own: these futures nest deep, and the
+/// compiler's proof that they are `Send` with them.
+pub(crate) struct Caught<F>(F);
+
+impl<F: std::future::Future<Output: Unwinds>> std::future::Future for Caught<F> {
+    type Output = F::Output;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        // SAFETY: the field is pinned with its struct and never moved out.
+        let work = unsafe { self.map_unchecked_mut(|c| &mut c.0) };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.poll(cx)))
+            .unwrap_or_else(|payload| std::task::Poll::Ready(Unwinds::unwound(error_of(&*payload))))
+    }
 }
 
 /// How deep a statement's text may nest its expressions, and its subqueries.

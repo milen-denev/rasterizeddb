@@ -892,6 +892,32 @@ impl Session {
             .expect("a session after authentication has a bridge")
     }
 
+    /// Runs `read`, a pass over about `bytes` bytes of a client's text, as
+    /// the statement it is part of ([`PgBridge::reading`]).
+    fn reading<T>(&self, bytes: usize, read: impl FnOnce() -> Result<T, MyError>) -> Result<T, MyError> {
+        match &self.bridge {
+            Some(b) => b.reading(bytes, read).map_err(|n| results::error_from_engine(&n))?,
+            None => read(),
+        }
+    }
+
+    /// [`translate::translate`] under the statement's signal.
+    fn translated(&self, sql: &[u8], tokens: Vec<Token>, placeholders: bool) -> Result<Forward, MyError> {
+        self.reading(tokens.len() * 4, || translate::translate(sql, tokens, self, placeholders))
+    }
+
+    /// The tokens of a client's text, refused when it nests too deep.
+    fn tokens_of(&self, sql: &[u8]) -> Result<Vec<Token>, MyError> {
+        let mode = self.mode();
+        self.reading(sql.len(), || {
+            match crate::core::stack_limit::refuse_nesting_by(sql, &[], |text, i| lex::skip(text, i, mode)) {
+                Some((_, message)) => Err(MyError::new(1436, "HY000", message)),
+                None => lex::lex(sql, mode)
+                    .map_err(|e| MyError::syntax(format!("You have an error in your SQL syntax: {}", e.0))),
+            }
+        })
+    }
+
     /// Opens the engine session on `database` (at login and at `USE`).
     async fn open(&mut self, database: &str) -> Result<(), MyError> {
         let mut parameters = HashMap::new();
@@ -1152,6 +1178,7 @@ impl Session {
         self.next_isolation = None;
         self.next_read_only = None;
         let _ = self.silent("RESET ALL").await;
+        self.bridge().limit_statements(None);
     }
 
     async fn use_database(&mut self, db: &str) {
@@ -1255,6 +1282,8 @@ impl Session {
         loop {
             let frame = match b.next().await {
                 Ok(f) => f,
+                // The session ended after its error, which says why.
+                Err(_) if error.is_some() => break,
                 Err(e) => {
                     return Err(PgNotice {
                         code: "08006".into(),
@@ -1430,11 +1459,13 @@ impl Session {
         let mut fields = Vec::new();
         let mut rows = Vec::new();
         loop {
-            let frame = b.next().await.map_err(|e| PgNotice {
-                code: "08006".into(),
-                message: e.to_string(),
-                ..Default::default()
-            })?;
+            let frame = match b.next().await {
+                Ok(f) => f,
+                Err(_) if error.is_some() => break,
+                Err(e) => {
+                    return Err(PgNotice { code: "08006".into(), message: e.to_string(), ..Default::default() });
+                }
+            };
             match frame.tag {
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                 b'T' => fields = parse_row_description(frame.body).unwrap_or_default(),
@@ -1494,7 +1525,10 @@ impl Session {
         let mut encode_error: Option<String> = None;
         loop {
             let b = self.bridge.as_mut().unwrap();
-            let frame = b.next().await?;
+            let frame = match b.next().await {
+                Err(_) if error.is_some() => break,
+                read => read?,
+            };
             match frame.tag {
                 b'T' => {
                     let fields = parse_row_description(frame.body)?;
@@ -1845,19 +1879,10 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn com_query(&mut self, sql: &[u8]) -> io::Result<()> {
-        let mode = self.mode();
-        let nested = crate::core::stack_limit::refuse_nesting_by(sql, &[], |text, i| lex::skip(text, i, mode));
-        if let Some((_, message)) = nested {
-            self.err(&MyError::new(1436, "HY000", message));
-            return Ok(());
-        }
-        let tokens = match lex::lex(sql, mode) {
+        let tokens = match self.tokens_of(sql) {
             Ok(t) => t,
             Err(e) => {
-                self.err(&MyError::syntax(format!(
-                    "You have an error in your SQL syntax: {}",
-                    e.0
-                )));
+                self.err(&e);
                 return Ok(());
             }
         };
@@ -1963,7 +1988,7 @@ impl Session {
                 self.load_on_update(&tokens).await;
                 self.load_names(&tokens).await;
                 self.load_columns_view(&tokens).await;
-                let translated = translate::translate(sql, tokens, self, false);
+                let translated = self.translated(sql, tokens, false);
                 match translated {
                     Ok(mut forward) => {
                         // CREATE / DROP TEMPORARY TABLE do not commit what
@@ -2206,7 +2231,7 @@ impl Session {
         select.extend(tokens.iter().cloned());
         select.push(Token::word("AS"));
         select.push(Token::raw("v"));
-        let forward = translate::translate(b"", select, self, false)?;
+        let forward = self.translated(b"", select, false)?;
         let sql = forward.statements.first().cloned().unwrap_or_default();
         match self.fetch(&sql).await {
             Ok((fields, rows)) => {
@@ -2361,6 +2386,7 @@ impl Session {
                         self.silent(&format!("SET statement_timeout = {ms}"))
                             .await
                             .map_err(engine_error)?;
+                        self.bridge().limit_statements(Some(ms));
                         self.vars.insert(name, Value::Int(ms as i64));
                     }
                     "innodb_lock_wait_timeout" => {
@@ -2478,9 +2504,12 @@ impl Session {
             where_tokens.push(replaced.unwrap_or(t));
         }
         let condition = {
-            let mut cx = translate::Cx::new(&*self, false);
-            let rewritten = translate::rewrite_expr(where_tokens, &mut cx)?;
-            translate::render(&rewritten)?
+            let me = &*self;
+            me.reading(where_tokens.len() * 4, || {
+                let mut cx = translate::Cx::new(me, false);
+                let rewritten = translate::rewrite_expr(where_tokens, &mut cx)?;
+                translate::render(&rewritten)
+            })?
         };
         let values: Vec<String> = rows
             .iter()
@@ -3589,19 +3618,10 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn com_prepare(&mut self, sql: &[u8]) -> io::Result<()> {
-        let mode = self.mode();
-        let nested = crate::core::stack_limit::refuse_nesting_by(sql, &[], |text, i| lex::skip(text, i, mode));
-        if let Some((_, message)) = nested {
-            self.err(&MyError::new(1436, "HY000", message));
-            return Ok(());
-        }
-        let tokens = match lex::lex(sql, mode) {
+        let tokens = match self.tokens_of(sql) {
             Ok(t) => t,
             Err(e) => {
-                self.err(&MyError::syntax(format!(
-                    "You have an error in your SQL syntax: {}",
-                    e.0
-                )));
+                self.err(&e);
                 return Ok(());
             }
         };
@@ -3655,7 +3675,7 @@ impl Session {
             // translated again at each execute, as MySQL re-prepares.
             let respelled = tokens.iter().any(|t| t.is_op("*"))
                 && tokens.iter().any(|t| t.ident().is_some_and(|i| self.names.contains_key(&i.to_lowercase())));
-            let forward = match translate::translate(sql, tokens, self, true) {
+            let forward = match self.translated(sql, tokens, true) {
                 Ok(f) => f,
                 Err(e) => {
                     self.err(&e);
@@ -3678,7 +3698,10 @@ impl Session {
                 let mut oids = Vec::new();
                 let mut fields = Vec::new();
                 loop {
-                    let frame = self.bridge().next().await?;
+                    let frame = match self.bridge().next().await {
+                        Err(_) if error.is_some() => break,
+                        read => read?,
+                    };
                     match frame.tag {
                         b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                         b't' => {
@@ -3773,9 +3796,17 @@ impl Session {
         };
         prepared.long_data.clear();
         self.warnings.clear();
-        if let Err(e) = self.retype_for_numbers(&mut prepared, &values).await {
-            self.statements.insert(id, prepared);
-            return Err(e);
+        match self.retype_for_numbers(&mut prepared, &values).await {
+            Ok(None) => {}
+            Ok(Some(ended)) => {
+                self.statements.insert(id, prepared);
+                self.err(&results::error_from_engine(&ended));
+                return Ok(());
+            }
+            Err(e) => {
+                self.statements.insert(id, prepared);
+                return Err(e);
+            }
         }
         self.cursors.remove(&id);
         if cursor && prepared.kind == Kind::Query {
@@ -3815,11 +3846,15 @@ impl Session {
             }
             None => {
                 // Run as text with the values in place of the `?`s.
-                let tokens = match lex::lex(&prepared.sql, self.mode()) {
+                let mode = self.mode();
+                let read = self.reading(prepared.sql.len(), || {
+                    lex::lex(&prepared.sql, mode).map_err(|e| MyError::syntax(e.0))
+                });
+                let tokens = match read {
                     Ok(t) => t,
                     Err(e) => {
                         self.statements.insert(id, prepared);
-                        self.err(&MyError::syntax(e.0));
+                        self.err(&e);
                         return Ok(());
                     }
                 };
@@ -4089,10 +4124,10 @@ impl Session {
         let mut error = None;
         let mut tag = String::new();
         loop {
-            let frame = b
-                .next()
-                .await
-                .map_err(|e| MyError::new(2013, "HY000", e.to_string()))?;
+            let frame = match b.next().await {
+                Err(_) if error.is_some() => break,
+                read => read.map_err(|e| MyError::new(2013, "HY000", e.to_string()))?,
+            };
             match frame.tag {
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                 b'C' => {
@@ -4121,10 +4156,14 @@ impl Session {
     /// same statement sent as text ran. Declared `int8` (`numeric` for a
     /// fraction) it is inlined as the bare number, as the text path writes
     /// it (`num_token`). Once per change of types: the new types are the
-    /// statement's from then on.
-    async fn retype_for_numbers(&mut self, prepared: &mut Prepared, values: &[Option<ParamValue>]) -> io::Result<()> {
+    /// statement's from then on. `Some` is the error the session ended with.
+    async fn retype_for_numbers(
+        &mut self,
+        prepared: &mut Prepared,
+        values: &[Option<ParamValue>],
+    ) -> io::Result<Option<PgNotice>> {
         let (Some(name), Some(sql)) = (prepared.engine_name.clone(), prepared.engine_sql.clone()) else {
-            return Ok(());
+            return Ok(None);
         };
         let mut declared = prepared.param_oids.clone();
         let mut changed = false;
@@ -4137,7 +4176,7 @@ impl Session {
             }
         }
         if !changed {
-            return Ok(());
+            return Ok(None);
         }
         prepared.retyped += 1;
         let renamed = format!("{name}_n{}", prepared.retyped);
@@ -4145,12 +4184,15 @@ impl Session {
         b.parse(&renamed, &sql, &declared);
         b.describe(b'S', &renamed);
         b.sync();
-        let mut refused = false;
+        let mut refused = None;
         let mut oids = Vec::new();
         loop {
-            let frame = self.bridge().next().await?;
+            let frame = match self.bridge().next().await {
+                Err(_) if refused.is_some() => return Ok(refused),
+                read => read?,
+            };
             match frame.tag {
-                b'E' => refused = true,
+                b'E' if refused.is_none() => refused = Some(PgNotice::parse(frame.body)),
                 b't' => {
                     let body = frame.body;
                     let n = i16::from_be_bytes([body[0], body[1]]).max(0) as usize;
@@ -4164,8 +4206,8 @@ impl Session {
         }
         // Refused with the new types: the statement stays as it was, and
         // this execute runs it so.
-        if refused {
-            return Ok(());
+        if refused.is_some() {
+            return Ok(None);
         }
         let b = self.bridge();
         b.close(b'S', &name);
@@ -4173,7 +4215,7 @@ impl Session {
         self.drain_to_ready().await?;
         prepared.engine_name = Some(renamed);
         prepared.param_oids = oids;
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -4212,10 +4254,10 @@ impl Session {
                 let mut fields = Vec::new();
                 let mut rows = std::collections::VecDeque::new();
                 loop {
-                    let frame = b
-                        .next()
-                        .await
-                        .map_err(|e| MyError::new(2013, "HY000", e.to_string()))?;
+                    let frame = match b.next().await {
+                        Err(_) if error.is_some() => break,
+                        read => read.map_err(|e| MyError::new(2013, "HY000", e.to_string()))?,
+                    };
                     match frame.tag {
                         b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                         b'T' => fields = parse_row_description(frame.body).unwrap_or_default(),
@@ -4239,8 +4281,10 @@ impl Session {
                 (fields, rows)
             }
             None => {
-                let tokens =
-                    lex::lex(&prepared.sql, self.mode()).map_err(|e| MyError::syntax(e.0))?;
+                let mode = self.mode();
+                let tokens = self.reading(prepared.sql.len(), || {
+                    lex::lex(&prepared.sql, mode).map_err(|e| MyError::syntax(e.0))
+                })?;
                 let tokens: Vec<Token> = tokens
                     .into_iter()
                     .map(|t| match t.tok {
@@ -4257,7 +4301,7 @@ impl Session {
                     .collect();
                 let tokens = self.rename_temp_references(tokens);
                 self.load_columns_view(&tokens).await;
-                let forward = translate::translate(&prepared.sql, tokens, self, false)?;
+                let forward = self.translated(&prepared.sql, tokens, false)?;
                 let sql = forward.statements.last().cloned().unwrap_or_default();
                 let (fields, rows) = self
                     .fetch(&sql)
@@ -4411,7 +4455,11 @@ impl Session {
         rows_mode: Rows,
     ) -> Option<io::Result<bool>> {
         use crate::sqlcompat::kw;
-        if let Some(def) = super::routine::parse_create(tokens) {
+        let def = match kw(tokens, 0, "CREATE") {
+            true => self.reading(tokens.len() * 4, || super::routine::parse_create(tokens).transpose()).transpose(),
+            false => None,
+        };
+        if let Some(def) = def {
             return Some(match def {
                 Ok(d) => self.define_procedure(sql, tokens, d, more).await,
                 Err(e) => {
@@ -4457,12 +4505,17 @@ impl Session {
                 }
             };
             // One statement, as MySQL's (1295 for several).
-            match lex::lex(text.as_bytes(), self.mode()) {
-                Ok(t) if super::routine::split(t.clone()).len() == 1 => {}
-                _ => {
-                    self.err(&MyError::new(1064, "42000", "You have an error in your SQL syntax in the prepared statement"));
-                    return Some(Ok(false));
+            let mode = self.mode();
+            let one = self.reading(text.len(), || {
+                let tokens = lex::lex(text.as_bytes(), mode).ok();
+                match tokens.is_some_and(|t| super::routine::split(t).len() == 1) {
+                    true => Ok(()),
+                    false => Err(MyError::new(1064, "42000", "You have an error in your SQL syntax in the prepared statement")),
                 }
+            });
+            if let Err(e) = one {
+                self.err(&e);
+                return Some(Ok(false));
             }
             self.sql_prepared.insert(name, text);
             self.ok_more(more);
@@ -4500,10 +4553,11 @@ impl Session {
                     }
                 }
             }
-            let mut body = match lex::lex(text.as_bytes(), self.mode()) {
+            // Kept as text, so its nesting is asked here.
+            let mut body = match self.tokens_of(text.as_bytes()) {
                 Ok(t) => super::routine::split(t).into_iter().next().unwrap_or_default(),
                 Err(e) => {
-                    self.err(&MyError::syntax(format!("You have an error in your SQL syntax: {}", e.0)));
+                    self.err(&e);
                     return Some(Ok(false));
                 }
             };
@@ -4852,11 +4906,14 @@ impl Session {
                         format!("PROCEDURE {db}.{name} does not exist"),
                     )
                 })?;
-                let toks =
-                    lex::lex(text.as_bytes(), self.mode()).map_err(|e| MyError::syntax(e.0))?;
-                let def = super::routine::parse_create(&toks)
-                    .ok_or_else(|| MyError::syntax("a stored definition is not a procedure"))??;
-                let body = super::routine::parse_body(&def.body)?;
+                let mode = self.mode();
+                let (def, body) = self.reading(text.len(), || {
+                    let toks = lex::lex(text.as_bytes(), mode).map_err(|e| MyError::syntax(e.0))?;
+                    let def = super::routine::parse_create(&toks)
+                        .ok_or_else(|| MyError::syntax("a stored definition is not a procedure"))??;
+                    let body = super::routine::parse_body(&def.body)?;
+                    Ok((def, body))
+                })?;
                 Ok((text, def, body))
             }
             .await;
@@ -4994,7 +5051,7 @@ impl Session {
         tokens: &[Token],
     ) -> Result<Vec<Vec<Value>>, MyError> {
         let t = self.rename_temp_references(Self::subst(ctx, tokens));
-        let forward = translate::translate(&ctx.text, t, self, false)?;
+        let forward = self.translated(&ctx.text, t, false)?;
         let sql = forward.statements.last().cloned().unwrap_or_default();
         let (fields, rows) = self
             .fetch(&sql)

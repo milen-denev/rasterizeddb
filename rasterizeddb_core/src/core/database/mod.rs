@@ -3591,6 +3591,7 @@ impl Database {
         // check below, which a concurrent rename's failure could otherwise
         // change between it and this rename's intent.
         let _serial = self.rename_serial.lock().await;
+        let _unbroken = crate::core::cancel::unbroken();
         // A rename whose old files are kept still has its intent on disk, and
         // the next open finishes it from there; a new intent would replace it.
         if let Some(held) = self.held_names.lock().first() {
@@ -7113,6 +7114,12 @@ fn error_response(message: &str) -> Vec<u8> {
     result
 }
 
+impl crate::core::stack_limit::Unwinds for Vec<u8> {
+    fn unwound(message: String) -> Self {
+        error_response(&message)
+    }
+}
+
 /// Serves the native protocol on `server` for `database`, as the listeners
 /// [`Database::start_db_with_auth_on`] binds do: each connection with a
 /// session of its own, so a `rastcp/1` connection can hold a transaction
@@ -8388,7 +8395,13 @@ async fn run_native_query_in(
                 session.sequence_scope(),
                 crate::core::cancel::STATEMENT_CANCEL.scope(
                     signal.clone(),
-                    Box::pin(run_native_query_learning(query, database.clone(), session, template, ready)),
+                    crate::core::stack_limit::answered(Box::pin(run_native_query_learning(
+                        query,
+                        database.clone(),
+                        session,
+                        template,
+                        ready,
+                    ))),
                 ),
             )
             .await;
@@ -8399,7 +8412,7 @@ async fn run_native_query_in(
                 response
             }
         }
-        None => run_native_query(query, database.clone()).await,
+        None => crate::core::stack_limit::answered(run_native_query(query, database.clone())).await,
     };
     crate::core::rql::sequence_catalog::flush(&database).await;
     response

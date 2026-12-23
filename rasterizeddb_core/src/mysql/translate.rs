@@ -23,6 +23,8 @@
 //! and stores integers into them), and `TRUE`/`FALSE` in expressions are
 //! sent as `1`/`0`, which is what MySQL computes with.
 
+use std::collections::HashMap;
+
 use rclite::Arc;
 
 use super::lex::{Mode, Tok, Token, matching_paren, split_commas};
@@ -782,18 +784,28 @@ fn compared_with_number(before: &[Token], after: &[Token]) -> bool {
         || (before.len() >= 2 && cmp(before.last()) && number(before.get(before.len() - 2)))
 }
 
+/// The longest chain of `DIV`s: each is two parentheses more around the
+/// last, which the engine reads so many of (`stack_limit::refuse_nesting`).
+const DEEPEST_DIV: usize = 1000;
+
 /// Rewrites one expression-level token list.
 pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>, MyError> {
     crate::core::stack_limit::must();
+    crate::core::cancel::text_read(tokens.len() * 8);
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 4);
     let mut i = 0usize;
     let n = tokens.len();
+    // The last DIV's quotient: where it starts and ends in `out`, and how
+    // many are in it.
+    let mut quotient_at = (0usize, 0usize, 0usize);
     while i < n {
         let t = &tokens[i];
         // Function calls: a word directly followed by `(`.
         if let Tok::Word(word) = &t.tok {
             if tokens.get(i + 1).is_some_and(|p| p.is_op("("))
                 && !out.last().is_some_and(|p| p.is_op("."))
+                // `a DIV (b + 1)`: an operator, never a name.
+                && !word.eq_ignore_ascii_case("DIV")
             {
                 let close = matching_paren(&tokens, i + 1)
                     .ok_or_else(|| MyError::syntax("unbalanced parentheses"))?;
@@ -892,6 +904,7 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     };
                     let start = operand_start(&out, out.len())
                         .ok_or_else(|| MyError::syntax("'->' needs a column"))?;
+                    crate::core::cancel::text_read((out.len() - start) * 8);
                     let doc: Vec<Token> = out.drain(start..).collect();
                     out.extend(json_chain(doc, &path, o == "->>")?);
                     i += 2;
@@ -913,19 +926,34 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                         out.push(v);
                     }
                     "DIV" => {
-                        let start = operand_start(&out, out.len())
+                        let (start, levels) = match quotient_at {
+                            // `a DIV b DIV c` is `(a DIV b) DIV c`.
+                            (start, end, levels) if levels > 0 && end == out.len() => (start, levels + 1),
+                            _ => (
+                                operand_start(&out, out.len()).ok_or_else(|| MyError::syntax("DIV needs operands"))?,
+                                1,
+                            ),
+                        };
+                        // Deeper than the engine reads.
+                        if levels > DEEPEST_DIV {
+                            return Err(MyError::new(1436, "HY000", crate::core::stack_limit::MESSAGE));
+                        }
+                        let mut end = operand_end(&tokens, i + 1)
                             .ok_or_else(|| MyError::syntax("DIV needs operands"))?;
+                        while tokens.get(end + 1).is_some_and(|o| o.is_op("->") || o.is_op("->>")) && end + 2 < n {
+                            end += 2;
+                        }
+                        // A chain moves what it has at each DIV.
+                        crate::core::cancel::text_read((out.len() - start) * 8);
                         let left: Vec<Token> = out.drain(start..).collect();
-                        let rest = rewrite_expr(tokens[i + 1..].to_vec(), cx)?;
-                        let end = operand_end(&rest, 0)
-                            .ok_or_else(|| MyError::syntax("DIV needs operands"))?;
-                        let right: Vec<Token> = rest[..=end].to_vec();
+                        let right = rewrite_expr(tokens[i + 1..=end].to_vec(), cx)?;
                         // MySQL's DIV is a BIGINT whatever its operands.
                         let mut quotient = call("div", vec![left, right]);
                         quotient.push(Token::raw("::bigint"));
                         out.extend(wrap(quotient));
-                        out.extend(rest[end + 1..].iter().cloned());
-                        return Ok(out);
+                        quotient_at = (start, out.len(), levels);
+                        i = end + 1;
+                        continue;
                     }
                     "MOD" => out.push(Token::op("%")),
                     "XOR" => return Err(MyError::unsupported("XOR")),
@@ -1027,6 +1055,7 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     }
                     "STRAIGHT_JOIN" => out.push(Token::word("JOIN")),
                     _ => {
+                        crate::core::cancel::text_read(cx.aliases.len() * 8);
                         if let Some(alias) = cx.aliases.iter().find(|a| a.eq_ignore_ascii_case(w)) {
                             if !out.last().is_some_and(|p| p.is_op("."))
                                 && !tokens.get(i + 1).is_some_and(|p| p.is_op("."))
@@ -1043,6 +1072,7 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                 }
             }
             Tok::Quoted(name) => {
+                crate::core::cancel::text_read(cx.aliases.len() * 8);
                 if let Some(alias) = cx.aliases.iter().find(|a| a.eq_ignore_ascii_case(name)) {
                     if !out.last().is_some_and(|p| p.is_op("."))
                         && !tokens.get(i + 1).is_some_and(|p| p.is_op("."))
@@ -1830,6 +1860,7 @@ pub(crate) fn rewrite_select(
     calc_found_rows: &mut bool,
 ) -> Result<Vec<Token>, MyError> {
     crate::core::stack_limit::must();
+    crate::core::cancel::text_read(tokens.len() * 8);
     let mut out = Vec::new();
     let mut i = 0usize;
     // Leading `(`, then SELECT.
@@ -1884,8 +1915,9 @@ pub(crate) fn rewrite_select(
     let saved = std::mem::take(&mut cx.aliases);
     // Each named item's rewritten text: an ORDER BY of the same expression
     // is sent as the item's name, which the engine resolves where it refuses
-    // a grouped expression it does not find in the list.
-    let mut item_texts: Vec<(String, String)> = Vec::new();
+    // a grouped expression it does not find in the list. The first of
+    // several of one text.
+    let mut item_texts: HashMap<String, String> = HashMap::new();
     for (k, (expr, name)) in prepared.into_iter().enumerate() {
         if k > 0 {
             out.push(Token::op(","));
@@ -1895,7 +1927,7 @@ pub(crate) fn rewrite_select(
         cx.relevance = condition;
         let rewritten = rewritten?;
         if let Some(n) = &name {
-            item_texts.push((render(&rewritten)?, n.clone()));
+            item_texts.entry(render(&rewritten)?).or_insert_with(|| n.clone());
         }
         out.extend(rewritten);
         if let Some(name) = name {
@@ -1926,8 +1958,8 @@ pub(crate) fn rewrite_select(
                 let mut probe = Cx::new(cx.env, cx.placeholders);
                 probe.relevance = true;
                 let text = render(&rewrite_expr(body, &mut probe)?)?;
-                match item_texts.iter().find(|(t, _)| *t == text) {
-                    Some((_, alias)) => {
+                match item_texts.get(&text) {
+                    Some(alias) => {
                         let mut replaced = vec![Token::raw(quote_ident(alias))];
                         replaced.extend(direction);
                         terms.push(replaced);
@@ -1966,7 +1998,11 @@ pub(crate) fn rewrite_select(
         }
         let head = rewrite_expr(rest[..j].to_vec(), cx)?;
         let mut found = false;
-        let tail = rewrite_select(sql, rest[j..].to_vec(), cx, false, &mut found)?;
+        // Not kept while the branches after this one are read: each held a
+        // copy of all that follow it.
+        let branch = rest.split_off(j);
+        drop((rest, tokens));
+        let tail = rewrite_select(sql, branch, cx, false, &mut found)?;
         out.extend(head);
         out.extend(tail);
         cx.aliases.clear();
@@ -5325,6 +5361,47 @@ mod tests {
     fn err(env: &TestEnv, sql: &str) -> MyError {
         let tokens = lex(sql.as_bytes(), Mode::default()).unwrap();
         translate(sql.as_bytes(), tokens, env, true).unwrap_err()
+    }
+
+    /// DIV takes its own operand and leaves the rest of the list to be read
+    /// once: each took all that follows it, and a long list of them all the
+    /// memory there is.
+    #[test]
+    fn div_takes_one_operand() {
+        let e = env();
+        let where_of = |sql: &str| {
+            let sql = tr(&e, &format!("SELECT 1 FROM t WHERE {sql}"));
+            sql.split_once("WHERE ").unwrap().1.replace(' ', "")
+        };
+        for (sql, want) in [
+            ("a DIV 2 = 3", "(div(a,2)::bigint)=3"),
+            ("a DIV b DIV c > 1", "(div((div(a,b)::bigint),c)::bigint)>1"),
+            ("a DIV -2 = b / 2", "(div(a,-2)::bigint)=b*1.0/2"),
+            ("a DIV (b + 1) = 1", "(div(a,(b+1))::bigint)=1"),
+            ("x.a DIV y.b IN (1 DIV 1, 2 DIV 1)", "(div(x.a,y.b)::bigint)IN((div(1,1)::bigint),(div(2,1)::bigint))"),
+        ] {
+            assert_eq!(where_of(sql), want, "{sql}");
+        }
+        // The path is the operand's, not the quotient's.
+        let got = where_of("a DIV j->'$.n' = 1");
+        assert!(got.ends_with("::bigint)=1"), "{got}");
+        let list = "1 DIV 1,".repeat(5_000);
+        assert_eq!(where_of(&format!("a IN ({list}1)")).matches("div(").count(), 5_000);
+        let chain = format!("SELECT 1{}", " DIV 1".repeat(DEEPEST_DIV + 1));
+        assert_eq!(err(&e, &chain).code, 1436);
+    }
+
+    /// An ORDER BY of an item's own text is its name, the first of two; and
+    /// many of each are matched in one look a term.
+    #[test]
+    fn order_by_finds_its_item_by_text() {
+        let e = env();
+        let got = tr(&e, "SELECT a + 1 AS x, a + 1 AS y FROM t ORDER BY a + 1 DESC, b");
+        let order = got.split_once("ORDER BY ").unwrap().1;
+        assert!(order.contains('x') && order.contains('b') && !order.contains('y'), "{got}");
+        let got = tr(&e, "SELECT 1 AS a UNION SELECT 2 UNION ALL SELECT 3 ORDER BY 1");
+        assert_eq!(got.matches("SELECT").count(), 3, "{got}");
+        assert!(got.contains("UNION ALL SELECT 3"), "{got}");
     }
 
     /// A comma starts a relation in a FROM list only: a comma-joined

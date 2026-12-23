@@ -187,6 +187,7 @@ fn enclosing_call(sql: &str, at: usize) -> Option<&str> {
         match bytes[i] {
             b')' => depth += 1,
             b'(' if depth == 0 => {
+                crate::core::cancel::text_read(at - i);
                 let before = sql[..i].trim_end();
                 let start = before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
                 return Some(&before[start..]);
@@ -195,6 +196,7 @@ fn enclosing_call(sql: &str, at: usize) -> Option<&str> {
             _ => {}
         }
     }
+    crate::core::cancel::text_read(at);
     None
 }
 

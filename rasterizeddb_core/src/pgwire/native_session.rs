@@ -39,6 +39,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::core::stack_limit::answered;
 
 /// What a request starts with to be answered in the simple-query form
 /// ([`NativeSession::run_simple`]); the statement text follows it.
@@ -385,15 +386,7 @@ pub(crate) async fn answer_marked(
         let Ok(text) = std::str::from_utf8(text) else {
             return simple_error("22021", "the statement is not valid UTF-8", b'I');
         };
-        if let Some((code, message)) = crate::core::stack_limit::refuse_nesting(text.as_bytes()) {
-            return simple_error(code, &message, b'I');
-        }
         return match session {
-            Some(session) if text.len() >= crate::core::cancel::COUNTED_TEXT => {
-                let signal = std::sync::Arc::new(session.statement_cancel(None));
-                let _published = super::current_session_cancel().map(|s| s.publish(signal.clone()));
-                crate::core::cancel::STATEMENT_CANCEL.scope(signal, Box::pin(session.describe(text))).await
-            }
             Some(session) => Box::pin(session.describe(text)).await,
             None => simple_error(
                 "0A000",
@@ -1254,7 +1247,7 @@ impl NativeSession {
         };
 
         let state = slot.get_or_insert_with(|| self.new_state());
-        let answer = self.run_in(state, query).await;
+        let answer = self.run_in(state, query, false).await;
         self.keep_temp_tables(state);
 
         let open = state.transaction.is_some();
@@ -1282,12 +1275,12 @@ impl NativeSession {
         // autocommitted one left on this node alone.
         let block = super::certified_ddl(query.trim());
         if block {
-            let _ = Box::pin(self.run_in(&mut state, "BEGIN")).await;
+            let _ = Box::pin(self.run_in(&mut state, "BEGIN", true)).await;
         }
-        let mut answer = Box::pin(self.run_in(&mut state, query)).await;
+        let mut answer = Box::pin(self.run_in(&mut state, query, true)).await;
         if block && state.transaction.is_some() {
             let failed = answer.first() == Some(&3) || state.transaction.as_ref().is_some_and(|t| t.failed);
-            let end = Box::pin(self.run_in(&mut state, if failed { "ROLLBACK" } else { "COMMIT" })).await;
+            let end = Box::pin(self.run_in(&mut state, if failed { "ROLLBACK" } else { "COMMIT" }, true)).await;
             if !failed && end.first() == Some(&3) {
                 answer = end;
             }
@@ -1328,7 +1321,25 @@ impl NativeSession {
         } else {
             b'I'
         };
-        match describe_for_wire(&self.database, query).await {
+        if let Some((code, message)) = crate::core::stack_limit::refuse_nesting(query.as_bytes()) {
+            return simple_error(code, &message, status);
+        }
+        // Without the `lock_timeout`, as pgwire's (`text_signal`).
+        let signal = std::sync::Arc::new(self.statement_cancel(None).with_lock_timeout(0));
+        let described = until_stopped(Some(signal), Box::pin(describe_for_wire(&self.database, query)));
+        let described = {
+            use futures::FutureExt;
+            match std::panic::AssertUnwindSafe(described).catch_unwind().await {
+                Ok(Ok(Ok(described))) => Ok(described),
+                Ok(Ok(Err(reason))) => Err(reason.eval_error().as_str().to_string()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(payload) => match crate::core::stack_limit::said(&*payload).map(str::to_string) {
+                    Some(message) => Err(message),
+                    None => std::panic::resume_unwind(payload),
+                },
+            }
+        };
+        match described {
             // A statement that is no SELECT and still answers with rows (a write with RETURNING)
             // is described by the columns it names, where it names any.
             Ok(Some((fields, _))) if !fields.is_empty() => {
@@ -1349,10 +1360,7 @@ impl NativeSession {
                 }
                 answer
             }
-            Err(e) => {
-                let message = e.to_string();
-                simple_error(sqlstate_for(&message), &message, status)
-            }
+            Err(message) => simple_error(sqlstate_for(&message), &message, status),
         }
     }
 
@@ -1402,6 +1410,7 @@ impl NativeSession {
         let run = SimpleRun {
             cancel: registration.as_ref().map(|r| r.session()),
             rows: options.rows,
+            alone: self.multiplexed,
         };
         if self.multiplexed {
             let mut state = self.new_state();
@@ -1457,14 +1466,12 @@ impl NativeSession {
             // (`execute_recorded`), as a pgwire session's statements do.
             Some(cancel) => {
                 super::SESSION_CANCEL
-                    .scope(
-                        cancel.clone(),
-                        handle_simple_query(&self.database, state, &mut sink, query),
-                    )
+                    .scope(cancel.clone(), answered(handle_simple_query(&self.database, state, &mut sink, query)))
                     .await
             }
-            None => handle_simple_query(&self.database, state, &mut sink, query).await,
+            None => answered(handle_simple_query(&self.database, state, &mut sink, query)).await,
         };
+        state.native_result = None;
         state.error_in_batch = false;
         state.statement_failed = false;
         match ran {
@@ -1473,26 +1480,34 @@ impl NativeSession {
                 // What ends a pgwire session (see `run_in`) poisons this
                 // connection, with the messages so far kept and the failure
                 // after them.
-                if let Some(t) = state.transaction.take() {
-                    log::warn!(
-                        "a native simple query failed internally ({e}); rolling back transaction {}",
-                        t.id
-                    );
-                    state.end_block_settings(&t);
-                    self.database.block_ddl_abort(t.id).await;
-                    t.abort_unless_aborted(&self.database);
-                    t.owner.release();
-                    state.advisory.end_block();
-                    self.poisoned.store(true, Ordering::Release);
-                }
+                self.end_failed(state, &e, run.alone).await;
+                let message = e.to_string();
                 sink.out
-                    .extend_from_slice(&simple_error("XX000", &e.to_string(), b'I')[1..]);
+                    .extend_from_slice(&simple_error(sqlstate_for(&message), &message, b'I')[1..]);
                 sink.out
             }
         }
     }
 
-    async fn run_in(&self, state: &mut SessionState, query: &str) -> Vec<u8> {
+    /// A statement ended with `e`, or unwound, in a way that leaves the
+    /// block it ran in unknown: the block is rolled back. The connection is
+    /// poisoned with it, unless the statement ran in a session of its own
+    /// (`alone`), which nothing after it uses.
+    async fn end_failed(&self, state: &mut SessionState, e: &io::Error, alone: bool) {
+        let Some(t) = state.transaction.take() else { return };
+        log::warn!("a native statement failed internally ({e}); rolling back transaction {}", t.id);
+        state.end_block_settings(&t);
+        self.database.block_ddl_abort(t.id).await;
+        t.abort_unless_aborted(&self.database);
+        t.owner.release();
+        state.advisory.end_block();
+        if !alone {
+            self.poisoned.store(true, Ordering::Release);
+        }
+    }
+
+    /// `alone`: `state` was made for this statement, not the connection's.
+    async fn run_in(&self, state: &mut SessionState, query: &str, alone: bool) -> Vec<u8> {
         state.message_us = crate::core::statement_clock::wall_us();
         state.error_in_batch = false;
         state.native_capture = true;
@@ -1502,15 +1517,19 @@ impl NativeSession {
         // As a simple query reads its text (`handle_simple_query`): escape
         // and dollar-quoted strings normalised before anything splits it,
         // and a text that cannot be fails the block it was sent in.
-        let normalized = match crate::core::sql_scan::normalize_string_literals(query) {
-            Ok(text) => text,
-            Err(e) => {
-                let _ = fail_statement(state, &mut sink, "22025", &e).await;
+        let read = reading(long_text_signal(state, query.len()), || {
+            crate::core::sql_scan::normalize_string_literals(query)
+                .map(|text| split_statements(&text))
+                .map_err(|e| ("22025", e))
+        });
+        let statements = match read.unwrap_or_else(|e| Err((sqlstate_for(&e), e))) {
+            Ok(statements) => statements,
+            Err((code, e)) => {
+                let _ = fail_statement(state, &mut sink, code, &e).await;
                 state.statement_failed = false;
-                return native_error("22025", &e);
+                return native_error(code, &e);
             }
         };
-        let statements = split_statements(&normalized);
         let stmt = match statements.as_slice() {
             [one] => one.as_str(),
             [] => return native_error("42601", "an empty statement"),
@@ -1522,7 +1541,7 @@ impl NativeSession {
             }
         };
 
-        let ran = execute_recorded(&self.database, state, &mut sink, stmt, &[], false, None).await;
+        let ran = answered(execute_recorded(&self.database, state, &mut sink, stmt, &[], false, None)).await;
         let engine = state.native_result.take();
         state.statement_failed = false;
 
@@ -1531,23 +1550,13 @@ impl NativeSession {
             Err(e) => {
                 // pgwire ends the session on such an error (a commit whose
                 // durability failed outside a block, a write to the client
-                // that failed): the block goes with it. Here the connection
-                // stays, so it is poisoned instead: a client still inside
-                // what it thinks is its block must not have its next
-                // statement autocommit.
-                if let Some(t) = state.transaction.take() {
-                    log::warn!(
-                        "a native transaction's statement failed internally ({e}); rolling back transaction {}",
-                        t.id
-                    );
-                    state.end_block_settings(&t);
-                    self.database.block_ddl_abort(t.id).await;
-                    t.abort_unless_aborted(&self.database);
-                    t.owner.release();
-                    state.advisory.end_block();
-                    self.poisoned.store(true, Ordering::Release);
-                }
-                native_error("XX000", &e.to_string())
+                // that failed) and on an unwind: the block goes with it. Here
+                // the connection stays, so it is poisoned instead: a client
+                // still inside what it thinks is its block must not have its
+                // next statement autocommit.
+                self.end_failed(state, &e, alone).await;
+                let message = e.to_string();
+                native_error(sqlstate_for(&message), &message)
             }
         }
     }
@@ -1737,6 +1746,8 @@ pub(super) struct NativeSink {
 struct SimpleRun {
     cancel: Option<std::sync::Arc<crate::core::cancel::SessionCancel>>,
     rows: Option<u64>,
+    /// In a session made for it, as [`NativeSession::run_in`]'s `alone`.
+    alone: bool,
 }
 
 impl NativeSink {
@@ -2224,6 +2235,104 @@ mod tests {
         let statement = native.statement_cancel(None);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(statement.tripped(), Some(crate::core::cancel::CancelReason::Timeout));
+    }
+
+    /// A statement that unwinds ends its block: the client is told why,
+    /// nothing of the block commits, and its keys and locks are free.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_statement_that_unwinds_ends_its_block() {
+        use crate::core::cancel::unwind_tests::ending_at;
+        let db = crate::replication::test_support::in_memory_database().await;
+        let failed = |answer: &[u8]| answer.first() == Some(&3);
+        let free = async |key: i32| {
+            let other = NativeSession::new(db.clone(), "rasterized", true, true, false);
+            let sql = format!("INSERT INTO u VALUES ({key})");
+            let run = tokio::time::timeout(std::time::Duration::from_secs(5), Box::pin(other.run_alone(&sql)));
+            let answer = run.await.expect("the ended block's locks are held");
+            assert!(!failed(&answer), "{key}: {}", String::from_utf8_lossy(&answer));
+        };
+        let setup = NativeSession::new(db.clone(), "rasterized", true, true, false);
+        assert!(!failed(&Box::pin(setup.run_alone("CREATE TABLE u (id INT PRIMARY KEY)")).await));
+        let long = format!("SELECT count(*) FROM u a JOIN u b ON a.id = b.id WHERE '{}' <> ''", "x".repeat(600));
+        let (mut blocks, mut requests) = (0, 0);
+        for at in 1..=4 {
+            let own = NativeSession::new(db.clone(), "rasterized", true, true, false);
+            assert!(!failed(&Box::pin(own.run("BEGIN")).await));
+            assert!(!failed(&Box::pin(own.run("INSERT INTO u VALUES (1)")).await));
+            let (answer, _) = ending_at(at, Box::pin(own.run(&long))).await;
+            if failed(&answer) {
+                blocks += 1;
+                assert!(String::from_utf8_lossy(&answer).contains("57014"), "{}", String::from_utf8_lossy(&answer));
+                assert!(failed(&Box::pin(own.run("COMMIT")).await), "an ended block committed");
+                free(1).await;
+            } else {
+                Box::pin(own.run("ROLLBACK")).await;
+            }
+
+            // A connection many callers share goes on.
+            let shared = NativeSession::new(db.clone(), "rasterized", true, true, true);
+            let options = SimpleOptions::default();
+            let both = format!("INSERT INTO u VALUES (2); {long}");
+            let (answer, _) = ending_at(at, Box::pin(shared.run_simple(&both, &options))).await;
+            if String::from_utf8_lossy(&answer).contains("57014") {
+                requests += 1;
+                free(2).await;
+            }
+            let next = Box::pin(shared.run_simple("SELECT 1", &options)).await;
+            assert!(!String::from_utf8_lossy(&next).contains("08006"), "a shared connection was closed to its callers");
+            assert!(!failed(&Box::pin(setup.run_alone("DELETE FROM u")).await));
+        }
+        assert!(blocks > 0 && requests > 0, "no statement was ended: {blocks} {requests}");
+    }
+
+    /// A block dropped with nothing decided about it is rolled back; one
+    /// whose commit or PREPARE has begun is not touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_block_is_rolled_back_unless_it_was_settled() {
+        use crate::core::mvcc::TxOutcome;
+        use crate::pgwire::owner_tests::{ok, session};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE TABLE u (id INT PRIMARY KEY)").await;
+        for settled in [false, true] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, "INSERT INTO u VALUES (1)").await;
+            let t = s.state.transaction.take().expect("a block");
+            let id = t.id;
+            if settled {
+                t.owner.settle();
+            }
+            drop(t);
+            let outcome = db.transactions.outcome(id);
+            assert_eq!(outcome, if settled { TxOutcome::InProgress } else { TxOutcome::Aborted });
+            if settled {
+                db.abort_transaction(id);
+            }
+            s = session(&db);
+        }
+        let insert = ok(&db, &mut s, "INSERT INTO u VALUES (1)");
+        tokio::time::timeout(std::time::Duration::from_secs(5), insert).await.expect("its key is free");
+    }
+
+    /// Every DESCRIBE that is refused says the block it was sent in is still
+    /// open: one nested too deep, and one whose time ran out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_describe_that_is_refused_keeps_the_blocks_status() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut native = NativeSession::new(db, "rasterized", true, true, false);
+        native.tenant_timeout_ms = Some(1);
+        native.in_block.store(true, Ordering::Release);
+        let deep = format!("SELECT {}1{}", "(".repeat(7000), ")".repeat(7000));
+        // Passes enough over it that a millisecond has gone in any build.
+        let long = format!("SELECT 1 AS a WHERE 1 IN ({}1)", "1, ".repeat(4000));
+        for (sql, code) in [(deep, "C54001"), (long, "C57014")] {
+            let mut request = DESCRIBE_PREFIX.to_vec();
+            request.extend_from_slice(sql.as_bytes());
+            let answer = answer_marked(Some(&native), 0, "rasterized", &request).await;
+            let said = String::from_utf8_lossy(&answer).into_owned();
+            assert!(said.contains(code), "{code}: {said:?}");
+            assert_eq!(answer.last(), Some(&b'T'), "{code}: {said:?}");
+        }
     }
 
     #[test]

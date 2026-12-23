@@ -130,6 +130,11 @@ pub struct StatementCancel {
     held: parking_lot::Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
     /// What its passes read of long texts ([`text_read`]).
     text_read: AtomicU64,
+    /// Steps under way that [`text_read`] may not end ([`unbroken`]).
+    unbroken: std::sync::atomic::AtomicU32,
+    /// Relations made for this statement alone and not dropped yet
+    /// ([`note_temporary`]).
+    temporaries: parking_lot::Mutex<Vec<Temporary>>,
     /// Bytes of large rows among its results, and the room asked for to read
     /// large rows (`large_memory::room_to_read`).
     large_results: AtomicU64,
@@ -206,6 +211,8 @@ impl StatementCancel {
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
             held: parking_lot::Mutex::new(Vec::new()),
             text_read: AtomicU64::new(0),
+            unbroken: std::sync::atomic::AtomicU32::new(0),
+            temporaries: parking_lot::Mutex::new(Vec::new()),
             large_results: AtomicU64::new(0),
             large_room: AtomicU64::new(0),
             step_aside: std::sync::atomic::AtomicBool::new(false),
@@ -469,7 +476,50 @@ impl Drop for StatementCancel {
         if *self.stepped_aside.get_mut() {
             STEPPED_ASIDE.fetch_sub(1, Ordering::AcqRel);
         }
+        let left = std::mem::take(self.temporaries.get_mut());
+        if !left.is_empty() {
+            drop_left(left);
+        }
     }
+}
+
+/// A relation made for one statement (a CTE's, a derived table's, a
+/// catalogue view's).
+struct Temporary {
+    database: rclite::Arc<crate::core::database::Database>,
+    name: String,
+    /// Where it can be dropped: the last holder of the signal may be a thread
+    /// of no runtime.
+    runtime: tokio::runtime::Handle,
+}
+
+/// The running statement is about to make the relation `name` for itself.
+/// What it has not dropped when it ends, an unwind included, is dropped then.
+pub(crate) fn note_temporary(database: &rclite::Arc<crate::core::database::Database>, name: &str) {
+    let _ = STATEMENT_CANCEL.try_with(|c| {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            c.temporaries.lock().push(Temporary { database: database.clone(), name: name.to_string(), runtime });
+        }
+    });
+}
+
+/// The relation `name` ([`note_temporary`]) is gone.
+pub(crate) fn temporary_dropped(name: &str) {
+    let _ = STATEMENT_CANCEL.try_with(|c| c.temporaries.lock().retain(|t| t.name != name));
+}
+
+#[cold]
+fn drop_left(left: Vec<Temporary>) {
+    let Some(runtime) = left.first().map(|t| t.runtime.clone()) else { return };
+    runtime.spawn(async move {
+        for t in left {
+            let sql = format!("DROP TABLE IF EXISTS {}", t.name);
+            let tx = crate::core::mvcc::transaction::FROZEN_TX;
+            if let Err(e) = crate::core::rql::executor::run_statement(&sql, &t.database, tx).await {
+                log::warn!("could not drop the temporary table {} of a statement that ended: {}", t.name, e);
+            }
+        }
+    });
 }
 
 /// Statements running now that gave their worker away: each keeps a thread
@@ -641,6 +691,8 @@ fn count_text(bytes: usize) {
     thread_local! {
         static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
+    #[cfg(test)]
+    unwind_tests::read();
     let read = READ.with(|r| {
         let read = r.get().saturating_add(bytes);
         r.set(if read < READ_STEP { read } else { 0 });
@@ -650,10 +702,89 @@ fn count_text(bytes: usize) {
         return;
     }
     let far = STATEMENT_CANCEL
-        .try_with(|c| c.text_read.fetch_add(read as u64, Ordering::Relaxed).saturating_add(read as u64) > READ_FREELY)
+        .try_with(|c| {
+            c.text_read.fetch_add(read as u64, Ordering::Relaxed).saturating_add(read as u64) > READ_FREELY
+                && c.unbroken.load(Ordering::Relaxed) == 0
+        })
         .unwrap_or(false);
     if far {
         must_go_on();
+    }
+}
+
+/// While it lives, [`text_read`] does not end the statement: one that is to
+/// stop does so at its next ordinary check, as an error.
+#[must_use]
+pub(crate) struct Unbroken(Option<Arc<StatementCancel>>);
+
+/// Held over a step that is finished or undone by hand (a table's files
+/// replaced, a commit): an unwind out of it skipped the undoing.
+pub(crate) fn unbroken() -> Unbroken {
+    let statement = current();
+    if let Some(s) = &statement {
+        s.unbroken.fetch_add(1, Ordering::Relaxed);
+    }
+    Unbroken(statement)
+}
+
+impl Drop for Unbroken {
+    fn drop(&mut self) {
+        if let Some(s) = &self.0 {
+            s.unbroken.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Asks a statement to stop at a chosen read of its text, so a test need not
+/// read 256 MB first: it unwinds there, or goes on to its next ordinary
+/// check where nothing may break it.
+#[cfg(test)]
+pub(crate) mod unwind_tests {
+    use super::*;
+
+    tokio::task_local! {
+        /// Counted reads still to come before the statement ends; 0 is never.
+        static LEFT: Arc<AtomicU64>;
+    }
+
+    pub(super) fn read() {
+        let Some(statement) = current() else { return };
+        let ends = LEFT
+            .try_with(|left| {
+                let n = left.load(Ordering::Relaxed);
+                left.store(n.saturating_sub(1), Ordering::Relaxed);
+                n == 1
+            })
+            .unwrap_or(false);
+        if ends {
+            statement.flag(CancelReason::Timeout);
+            if statement.unbroken.load(Ordering::Relaxed) == 0 {
+                must_go_on();
+            }
+        }
+    }
+
+    /// `work`, its statement asked to stop at the `at`th counted read (from
+    /// 1); whether it got that far.
+    pub(crate) async fn ending_at<F: std::future::Future>(at: u64, work: F) -> (F::Output, bool) {
+        let left = Arc::new(AtomicU64::new(at));
+        let out = LEFT.scope(left.clone(), work).await;
+        (out, left.load(Ordering::Relaxed) == 0)
+    }
+
+    /// A step that must finish is not ended by its reads, and the statement
+    /// is once the step is over.
+    #[test]
+    fn an_unbroken_step_is_not_ended() {
+        let signal = Arc::new(StatementCancel::new(None));
+        STATEMENT_CANCEL.sync_scope(signal.clone(), || {
+            signal.flag(CancelReason::UserRequest);
+            let step = unbroken();
+            text_read(300 << 20);
+            drop(step);
+            let ended = std::panic::catch_unwind(|| text_read(300 << 20)).unwrap_err();
+            assert!(crate::core::stack_limit::said(&*ended).is_some());
+        });
     }
 }
 

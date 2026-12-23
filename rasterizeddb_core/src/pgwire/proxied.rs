@@ -199,6 +199,7 @@ pub(crate) fn peer_watch_of(fd: std::os::fd::BorrowedFd<'_>) -> Option<StdArc<Pe
 
 /// Runs the session on the server end of the pipe until the client end is
 /// closed or the session ends itself (an idle timeout, shutdown).
+#[allow(clippy::too_many_arguments)]
 async fn serve_proxied<S>(
     catalog: Arc<DatabaseCatalog>,
     guard: crate::core::database::catalog::SessionGuard,
@@ -209,6 +210,7 @@ async fn serve_proxied<S>(
     // The front end's, for a MySQL or SQL Server client's own session;
     // `None` for a gateway's.
     port: Option<&'static str>,
+    told: StdArc<std::sync::OnceLock<SessionTold>>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -261,7 +263,6 @@ where
     // `authenticate` sends AuthenticationOk for a pgwire client; the front
     // end reads the same sequence, so the bridge's startup has one shape.
     send_auth_ok(&mut conn).await?;
-    send_startup_responses(&mut conn, registration.pid, registration.key).await?;
     let parameters = with_role_settings(&database, &login.user, &parameters).await.into_owned();
     let startup = (
         bounded_timeout(startup_statement_timeout(&parameters), tenant_timeout),
@@ -269,6 +270,9 @@ where
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
     );
+    // Before the front end hears that the session is open.
+    let _ = told.set(SessionTold { cancel: registration.session.clone(), limit_ms: startup.0 });
+    send_startup_responses(&mut conn, registration.pid, registration.key).await?;
     let principal = Principal {
         name: login.user,
         superuser: login.superuser,
@@ -299,6 +303,14 @@ where
     let _ = conn.flush().await;
     drop(guard);
     result
+}
+
+/// What a session tells the bridge that opened it, for the statements' text
+/// the front end reads itself ([`PgBridge::reading`]).
+struct SessionTold {
+    cancel: StdArc<crate::core::cancel::SessionCancel>,
+    /// The `statement_timeout` it starts with.
+    limit_ms: Option<u64>,
 }
 
 /// What a front end asked for when it opened a session.
@@ -470,6 +482,12 @@ pub(crate) struct PgBridge {
     /// The login as this database admits it ([`login_for`]): what the front
     /// end's own checks (KILL, SHOW GRANTS) read after a `USE`.
     pub(crate) login: ProxiedLogin,
+    /// The client's socket, as the session watches it.
+    watch: Option<StdArc<PeerWatch>>,
+    told: StdArc<std::sync::OnceLock<SessionTold>>,
+    /// The `statement_timeout` the front end set since
+    /// ([`Self::limit_statements`]).
+    limit_ms: Option<u64>,
 }
 
 const BRIDGE_PIPE: usize = 256 * 1024;
@@ -502,17 +520,21 @@ impl PgBridge {
         // A front-end node (B4.7): the session runs on the cluster, and this
         // node's database is the copy of its schema the front end reads.
         if let Some(gateway) = upstream() {
-            let _ = (limits, watch, parameters, lenient_booleans, implicit_assignment, room_given, port);
+            let _ = (limits, parameters, lenient_booleans, implicit_assignment, room_given, port);
             drop(guard);
-            return Self::open_remote(gateway, database, database_name, login).await;
+            let mut bridge = Self::open_remote(gateway, database, database_name, login).await?;
+            bridge.watch = watch;
+            return Ok(bridge);
         }
         // A database other than the one the login was checked against
         // checks it again, before any session exists there.
         let login = login_for(&database, database_name, &login).await.map_err(OpenRefused::Denied)?;
         let effective = login.clone();
         let (client, server) = tokio::io::duplex(BRIDGE_PIPE);
+        let told = StdArc::new(std::sync::OnceLock::new());
+        let (tell, watched) = (told.clone(), watch.clone());
         let session = async move {
-            if let Err(e) = serve_proxied(catalog, guard, login, limits, server, parameters, port).await {
+            if let Err(e) = serve_proxied(catalog, guard, login, limits, server, parameters, port, tell).await {
                 log::debug!("proxied session ended: {e}");
             }
         };
@@ -537,6 +559,9 @@ impl PgBridge {
             database,
             database_name: database_name.to_string(),
             login: effective,
+            watch: watched,
+            told,
+            limit_ms: None,
         };
         loop {
             let frame = bridge.next().await.map_err(OpenRefused::Io)?;
@@ -560,6 +585,46 @@ impl PgBridge {
             }
         }
         Ok(bridge)
+    }
+
+    /// The front end has set the session's `statement_timeout`, or (`None`)
+    /// put it back to what the session started with.
+    pub(crate) fn limit_statements(&mut self, ms: Option<u64>) {
+        self.limit_ms = ms;
+    }
+
+    /// Runs `read`, a pass of the front end's own over about `bytes` bytes
+    /// of a client's text (its lexer, its translation). A long one runs
+    /// under a signal as its statement will: the session's time limit, its
+    /// cancel and the client leaving end it (`cancel::text_read`). What ends
+    /// a pass by unwinding is the statement's error; the session goes on.
+    pub(crate) fn reading<T>(&self, bytes: usize, read: impl FnOnce() -> T) -> Result<T, PgNotice> {
+        use crate::core::cancel::{COUNTED_TEXT, STATEMENT_CANCEL, StatementCancel};
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        let done = if bytes < COUNTED_TEXT {
+            catch_unwind(AssertUnwindSafe(read))
+        } else {
+            let told = self.told.get();
+            let deadline = self
+                .limit_ms
+                .or_else(|| told.and_then(|t| t.limit_ms))
+                .filter(|ms| *ms > 0)
+                .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+            let signal = StatementCancel::new(deadline);
+            let signal = StdArc::new(match self.watch.clone() {
+                Some(watch) => signal.watching(Box::new(move || watch.gone())),
+                None => signal,
+            });
+            let _published = told.map(|t| t.cancel.publish(signal.clone()));
+            catch_unwind(AssertUnwindSafe(|| STATEMENT_CANCEL.sync_scope(signal, read)))
+        };
+        done.or_else(|payload| {
+            let Some(message) = crate::core::stack_limit::said(&*payload).map(str::to_string) else {
+                resume_unwind(payload)
+            };
+            let code = sqlstate_for(&message).to_string();
+            Err(PgNotice { severity: "ERROR".into(), code, message, ..Default::default() })
+        })
     }
 
     fn message(&mut self, tag: u8, body: impl FnOnce(&mut Vec<u8>)) {
@@ -823,6 +888,9 @@ impl PgBridge {
             database,
             database_name: database_name.to_string(),
             login: login.clone(),
+            watch: None,
+            told: Default::default(),
+            limit_ms: None,
         };
         // StartupMessage: protocol 3.0, user, database.
         let mut startup = 196608i32.to_be_bytes().to_vec();
@@ -949,6 +1017,73 @@ pub(crate) fn tls_acceptor_with_alpn(
     // point would reach a client expecting the other framing.
     config.send_tls13_tickets = 0;
     Ok(TlsAcceptor::from(StdArc::new(config)))
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+    use crate::core::cancel::{CancelReason, text_read};
+
+    /// A front end's long pass ends with the session's time or a cancel, a
+    /// walk that ran out of stack is an error too, and the session answers
+    /// after each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_front_ends_pass_ends_with_its_statement() {
+        let catalog = DatabaseCatalog::open(None, "app").await.unwrap();
+        let login = ProxiedLogin {
+            user: "root".into(),
+            superuser: true,
+            authenticated: false,
+            database: "app".into(),
+            verifier: None,
+            bootstrap_user: None,
+            upstream_password: None,
+        };
+        let options = BridgeOptions {
+            login,
+            limits: ConnectionLimits::default(),
+            watch: None,
+            parameters: HashMap::from([("statement_timeout".to_string(), "50".to_string())]),
+            lenient_booleans: true,
+            implicit_assignment: true,
+            room_given: false,
+            port: None,
+        };
+        let mut bridge = PgBridge::open(catalog, "app", options).await.unwrap();
+        // More than any statement reads before it is asked.
+        let long = || (0..1_000).for_each(|_| text_read(1 << 20));
+        let slow = || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            long();
+        };
+        assert_eq!(bridge.reading(1 << 20, slow).unwrap_err().code, "57014", "the limit it started with");
+        assert!(bridge.reading(100, slow).is_ok(), "a short text is not counted");
+        bridge.limit_statements(Some(0));
+        assert!(bridge.reading(1 << 20, slow).is_ok(), "no limit");
+        let session = bridge.told.get().unwrap().cancel.clone();
+        let cancelled = || {
+            assert!(session.flag_current(CancelReason::UserRequest));
+            long();
+        };
+        assert_eq!(bridge.reading(1 << 20, cancelled).unwrap_err().code, "57014", "a cancel finds it");
+        assert!(!session.flag_current(CancelReason::UserRequest), "and nothing once it ended");
+        let deep = || -> usize { crate::core::stack_limit::unwind_with(crate::core::stack_limit::MESSAGE.to_string()) };
+        assert_eq!(bridge.reading(10, deep).unwrap_err().code, "54001");
+        // The session's own limit is still the 50 ms.
+        bridge.query("SET statement_timeout = 0");
+        while bridge.next().await.unwrap().tag != b'Z' {}
+        bridge.query("SELECT 7");
+        let mut rows = 0;
+        loop {
+            match bridge.next().await.unwrap().tag {
+                b'D' => rows += 1,
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        assert_eq!(rows, 1);
+        bridge.terminate().await;
+    }
 }
 
 #[cfg(test)]

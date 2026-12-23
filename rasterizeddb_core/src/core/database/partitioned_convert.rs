@@ -139,11 +139,12 @@ impl Database {
         self.schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
         // 1. Out of the map, maintenance stopped, read.
+        let _unbroken = crate::core::cancel::unbroken();
         let Some(plain) = self.take_table(name) else {
             return Err(format!("relation \"{name}\" does not exist"));
         };
         plain.retire().await;
-        let (mut definition, plan) = match read(plain.clone()).await {
+        let (mut definition, plan) = match crate::core::stack_limit::caught(read(plain.clone())).await {
             Ok(read) => read,
             Err(e) => {
                 self.put_back_after_failed_drop(name, plain).await;
@@ -168,7 +169,7 @@ impl Database {
         drop(open);
 
         // 2 and 3: written, filled, durable; then 4, the intent.
-        let built: Result<(bool, Arc<PartitionedTable>, Arc<Table<DbStorageProvider>>), String> = async {
+        let built: Result<(bool, Arc<PartitionedTable>, Arc<Table<DbStorageProvider>>), String> = crate::core::stack_limit::caught(async {
             let columns = std::mem::take(&mut definition.columns);
             let (io_schema, schema) = self
                 .write_partitioned_files(&root, &definition, columns, &key_refs, partitions, new_uid)
@@ -193,7 +194,7 @@ impl Database {
             #[cfg(test)]
             super::super::rewrite::point(self, "convert_before_commit")?;
             Ok((wrote_family, table, shell))
-        }
+        })
         .await;
         let (wrote_family, table, shell) = match built {
             Ok(built) => built,

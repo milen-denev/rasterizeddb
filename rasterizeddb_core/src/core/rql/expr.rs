@@ -699,6 +699,7 @@ pub(crate) fn matching_paren(text: &str, open: usize) -> Option<usize> {
                 b')' => {
                     depth -= 1;
                     if depth == 0 {
+                        crate::core::cancel::text_read(i - open);
                         return Some(i);
                     }
                 }
@@ -707,6 +708,7 @@ pub(crate) fn matching_paren(text: &str, open: usize) -> Option<usize> {
         }
         i += 1;
     }
+    crate::core::cancel::text_read(bytes.len().saturating_sub(open));
     None
 }
 

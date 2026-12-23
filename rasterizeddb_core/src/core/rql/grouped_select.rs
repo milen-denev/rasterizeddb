@@ -242,6 +242,7 @@ fn resolve_sort(term: &str, items: &[Item]) -> Option<Sort> {
         let n: usize = t.parse().ok()?;
         return (1..=items.len()).contains(&n).then(|| Sort::Item(n - 1));
     }
+    crate::core::cancel::text_read(items.len() * 16);
     if let Some((name, quoted)) = as_identifier(t) {
         let mut hits = (0..items.len())
             .filter(|&i| if quoted { items[i].name == name } else { items[i].name.eq_ignore_ascii_case(name) });
@@ -355,6 +356,7 @@ fn name_end(bytes: &[u8], mut i: usize) -> usize {
 /// over them. `None` when a part of it cannot be told apart.
 fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<String> {
     crate::core::stack_limit::must();
+    crate::core::cancel::text_read(refs.len() * 16);
     if !over_at_top(expr) {
         return Some(format!("__w{}", slot(refs, expr.trim().to_string())));
     }
@@ -495,6 +497,8 @@ pub(super) fn resolve_keys(list: &str, items: &[(Option<&str>, &str)]) -> String
     let bytes = list.as_bytes();
     let mut out = String::with_capacity(list.len());
     let mut copied = 0usize;
+    // An item's expression is written once for each key that names it.
+    let most = crate::core::stack_limit::most_text(list.len() + items.iter().map(|(_, e)| e.len()).sum::<usize>());
     // For each open parenthesis, whether it lists keys (`ROLLUP (`, `(a, b)`)
     // rather than arguments.
     let mut lists = vec![true];
@@ -511,6 +515,7 @@ pub(super) fn resolve_keys(list: &str, items: &[(Option<&str>, &str)]) -> String
             let alone = end > i && matches!(list[end..].trim_start().bytes().next(), None | Some(b',' | b')'));
             if alone {
                 let word = &list[i..end];
+                crate::core::cancel::text_read(items.len() * 16);
                 let meant = if word.bytes().all(|b| b.is_ascii_digit()) {
                     word.parse::<usize>().ok().and_then(|n| items.get(n.wrapping_sub(1))).map(|(_, e)| *e)
                 } else {
@@ -522,6 +527,8 @@ pub(super) fn resolve_keys(list: &str, items: &[(Option<&str>, &str)]) -> String
                         .filter(|e| as_identifier(e).is_none() && !folds(e) && !over_at_top(e) && !has_word(e, name))
                 };
                 if let Some(expr) = meant {
+                    crate::core::cancel::text_read(expr.len());
+                    crate::core::stack_limit::must_fit_text(most, out.len() + (i - copied) + expr.len());
                     out.push_str(&list[copied..i]);
                     out.push_str(expr);
                     copied = end;
@@ -621,6 +628,11 @@ mod tests {
         assert_eq!(resolve_keys("ROLLUP (u, 2), length(u)", &items), "ROLLUP (upper(g), k), length(u)");
         assert_eq!(resolve_keys("GROUPING SETS ((u), (g), ())", &items), "GROUPING SETS ((upper(g)), (g), ())");
         assert_eq!(resolve_keys("'é', ключ", &items), "'é', ключ");
+        // A long item named by many keys.
+        let long = "x".repeat(100_000);
+        let keys = vec!["1"; 1000].join(",");
+        let ended = std::panic::catch_unwind(|| resolve_keys(&keys, &[(None, long.as_str())])).unwrap_err();
+        assert!(crate::core::stack_limit::said(&*ended).is_some_and(|m| m.starts_with("54000")));
     }
 
     #[test]

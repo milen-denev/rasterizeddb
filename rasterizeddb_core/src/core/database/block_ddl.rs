@@ -993,6 +993,7 @@ impl Database {
 
     /// Undoes `steps`, newest first; returns those that failed, oldest first.
     async fn undo_steps(&self, root: TxId, steps: Vec<Step>) -> Vec<Step> {
+        let _unbroken = crate::core::cancel::unbroken();
         // A table's files held aside more than once in the block, with no
         // other step touching it between: undone in reverse, the earliest
         // copy is what the table ends as, and each later one was restored

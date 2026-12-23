@@ -102,6 +102,106 @@ async fn a_long_text_ends_with_its_statements_time() {
     assert_eq!(reading(None).await.ok(), Some(0));
 }
 
+/// How `pass` ends for a statement that has read all it may freely: with the
+/// statement's error, or not at all. `cancelled`: whether it is to stop.
+fn ended(cancelled: bool, pass: &dyn Fn()) -> Option<String> {
+    use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel, text_read};
+    let signal = std::sync::Arc::new(StatementCancel::new(None));
+    let result = STATEMENT_CANCEL.sync_scope(signal.clone(), || {
+        text_read(257 << 20);
+        if cancelled {
+            signal.flag(CancelReason::UserRequest);
+        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass))
+    });
+    result.err().map(|e| crate::core::stack_limit::said(&*e).expect("a statement's error").to_string())
+}
+
+/// The passes that go over a text once for each of its parts count it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passes_over_a_long_text_hear_a_cancel() {
+    use crate::core::rql::{expr, more_syntax, reg_casts, subquery};
+    use crate::core::sql_scan as scan;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let group = format!("({})", "x".repeat(1100 << 10));
+    let list = |item: &str, n: usize| format!("SELECT {}", vec![item; n].join(","));
+    let casts = list("'1'::regclass", 1000);
+    let derived = list("(SELECT 1)", 1000);
+    let fields = format!("SELECT _pg_expandarray(a) AS k{}", ",(k).x".repeat(1000));
+    let branches = list("((SELECT 1) UNION SELECT 2)", 400);
+    let compared = format!("SELECT 1 FROM t JOIN u ON a=(SELECT x.y){}", " AND a=(SELECT x.y)".repeat(500));
+    let medians = format!("{},'{}'", list("median(a)", 100), "x".repeat(100_000));
+    let returning = format!("SELECT xmax,{}", " insert returning".repeat(600));
+    let collated = list("a COLLATE rdb_binary", 500);
+    let passes: &[(&str, &dyn Fn())] = &[
+        ("matching_close", &|| { let _ = scan::matching_close(&group, 0); }),
+        ("matching_paren_at", &|| { let _ = scan::matching_paren_at(group.as_bytes(), 0); }),
+        ("matching_paren", &|| { let _ = expr::matching_paren(&group, 0); }),
+        ("split_top_level", &|| drop(scan::split_top_level(&group, b','))),
+        ("reg_casts", &|| drop(reg_casts::rewrite(&casts, &|_| true, &|_| false))),
+        ("comma_derived_tables", &|| drop(subquery::comma_derived_tables(&derived))),
+        ("expand_array_calls", &|| drop(scan::expand_array_calls(&fields))),
+        ("nested_branch_parentheses", &|| drop(scan::nested_branch_parentheses(&branches))),
+        ("scalar_subqueries_in_join_conditions", &|| drop(scan::scalar_subqueries_in_join_conditions(&compared))),
+        ("more_syntax", &|| drop(more_syntax::rewrite(&medians))),
+        ("upsert_xmax", &|| drop(scan::upsert_xmax(&returning))),
+        ("explicit_collations", &|| drop(super::explicit_collations(&db, &collated))),
+    ];
+    for (name, pass) in passes {
+        let said = ended(true, *pass).unwrap_or_else(|| panic!("{name} read on"));
+        assert!(said.contains("cancel"), "{name}: {said}");
+    }
+}
+
+/// A rewrite that writes a part of the text many times is refused before it
+/// takes the memory, and an ordinary one is not.
+#[test]
+fn a_text_that_grows_too_long_is_refused() {
+    use crate::core::rql::more_syntax::rewrite;
+    use crate::core::sql_scan as scan;
+    let long = format!("'{}'", "x".repeat(100_000));
+    let of = |item: &str, n: usize| vec![item; n].join(",");
+    let nested = |inner: &str, around: &str, n: usize| format!("SELECT {}{inner}{}", "(".repeat(n), format!("{around})").repeat(n));
+
+    let symmetric = nested(&long, " BETWEEN SYMMETRIC true AND true", 30);
+    let overlaps = format!("SELECT ((({long}, b) OVERLAPS (c, d), b) OVERLAPS (c, d))");
+    let patterns = format!("'{{{}}}'", of("a", 1000));
+    let like = format!("SELECT {long} LIKE ANY ({patterns})");
+    let like_twice = format!("SELECT (('{}' LIKE ANY ({patterns})) LIKE ANY ({patterns}))", "x".repeat(100));
+    let columns = of("a", 1000);
+    let rows = format!("UPDATE t SET ({columns}) = (SELECT {} FROM t WHERE x = {long})", of("1", 1000));
+    let mixed = format!("UPDATE t SET ({columns}) = (SELECT count(*),{} FROM t WHERE x = {long})", of("1", 999));
+    let windows = format!("SELECT {} FROM t WINDOW w AS (ORDER BY {long})", of("sum(a) OVER w", 1000));
+    let chained: Vec<String> = (1..1000).map(|n| format!("w{n} AS (w0)")).collect();
+    let chained = format!("SELECT sum(a) OVER w1 FROM t WINDOW w0 AS (ORDER BY {long}), {}", chained.join(", "));
+    let percentiles = format!("SELECT percentile_cont(ARRAY[{}]) WITHIN GROUP (ORDER BY {long}) FROM t", of("0.1", 1000));
+    let refused: &[(&str, &dyn Fn())] = &[
+        ("symmetric", &|| drop(rewrite(&symmetric))),
+        ("overlaps", &|| drop(scan::text_operators(&overlaps))),
+        ("like", &|| drop(scan::like_quantified_arrays(&like))),
+        ("like twice", &|| drop(scan::like_quantified_arrays(&like_twice))),
+        ("rows", &|| drop(scan::row_assignments(&rows))),
+        ("mixed", &|| drop(scan::row_assignments(&mixed))),
+        ("windows", &|| drop(scan::named_windows(&windows))),
+        ("chained windows", &|| drop(scan::named_windows(&chained))),
+        ("percentiles", &|| drop(rewrite(&percentiles))),
+    ];
+    for (name, pass) in refused {
+        let said = ended(false, *pass).unwrap_or_else(|| panic!("{name} was not refused"));
+        assert_eq!(super::sqlstate_for(&said), "54000", "{name}: {said}");
+    }
+
+    let (long, few) = (format!("'{}'", "x".repeat(1000)), of("a", 20));
+    let rank = |n: usize| format!("SELECT rank({}) WITHIN GROUP (ORDER BY {}) FROM t", of("1", n), of("a", n));
+    assert!(rewrite(&nested(&long, " BETWEEN SYMMETRIC true AND true", 5)).is_some_and(|t| !t.contains("SYMMETRIC")));
+    assert!(scan::text_operators(&format!("SELECT ({long}, b) OVERLAPS (c, d)")).is_some());
+    assert!(matches!(scan::like_quantified_arrays(&format!("SELECT {long} LIKE ANY ('{{{few}}}')")), std::borrow::Cow::Owned(_)));
+    assert!(matches!(scan::row_assignments(&format!("UPDATE t SET ({few}) = (SELECT {few} FROM t WHERE x = {long})")), Ok(Some(_))));
+    assert!(rewrite(&rank(100)).is_some());
+    // PostgreSQL's most arguments of a call.
+    assert!(rewrite(&rank(101)).is_none());
+}
+
 /// Sessions adding to one row each add to what the last one stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_increments_all_count() {

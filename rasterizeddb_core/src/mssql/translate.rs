@@ -15,6 +15,8 @@
 //! literal, a string function, a string parameter or variable); two string
 //! columns added together are refused by the engine rather than guessed at.
 
+use std::collections::HashMap;
+
 use rclite::Arc;
 
 use super::lex::{Tok, Token, matching_paren, split_commas};
@@ -290,9 +292,13 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
     let mut seen_set = false;
     let mut main_verb = head != "WITH";
     let mut insert_body = false;
+    let create = head == "CREATE";
+    // An `AS WITH` was passed.
+    let mut as_with = false;
     let mut j = start + 1;
     while j < tokens.len() {
         let t = &tokens[j];
+        as_with |= create && t.is_word("WITH") && tokens[j - 1].is_word("AS");
         if t.is_op("(") {
             depth += 1;
         } else if t.is_op(")") {
@@ -334,9 +340,7 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                             || (head == "CREATE" && prev == "AS")
                             // `CREATE VIEW v AS WITH c AS (…) SELECT …`: the
                             // view's query after its CTEs.
-                            || (head == "CREATE"
-                                && prev_op
-                                && (start + 1..j).any(|k| tokens[k].is_word("WITH") && tokens[k - 1].is_word("AS")))
+                            || (prev_op && as_with)
                     }
                     "SET" => {
                         (!seen_set
@@ -985,7 +989,8 @@ fn case_insensitive_comparisons(tokens: Vec<Token>, ci_default: bool) -> Vec<Tok
     // the COLLATE dropped, which the bytes already are.
     let mut spans: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
     for op in 0..tokens.len() {
-        if !is_cmp(&tokens[op]) || spans.iter().any(|&(a, _, _, b, _)| op >= a && op < b) {
+        // The last span alone can hold it: they are found in order.
+        if !is_cmp(&tokens[op]) || spans.last().is_some_and(|&(.., b, _)| op < b) {
             continue;
         }
         // `x NOT LIKE p`: the operand is before the NOT.
@@ -1648,6 +1653,7 @@ fn bit_not_as_comparison(tokens: Vec<Token>) -> Vec<Token> {
 
 pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>, TsqlError> {
     crate::core::stack_limit::must();
+    crate::core::cancel::text_read(tokens.len() * 8);
     let tokens = super::openjson::pass(tokens, cx.env)?;
     let tokens = case_insensitive_comparisons(tokens, cx.env.case_insensitive());
     let tokens = nested_joins(tokens);
@@ -1970,6 +1976,7 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                         continue;
                     }
                     _ => {
+                        crate::core::cancel::text_read(cx.aliases.len() * 8);
                         if let Some(alias) = cx.aliases.iter().find(|a| a.eq_ignore_ascii_case(w)) {
                             if !out.last().is_some_and(|p| p.is_op("."))
                                 && !tokens.get(i + 1).is_some_and(|p| p.is_op("."))
@@ -1986,6 +1993,7 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                 }
             }
             Tok::Quoted(name) => {
+                crate::core::cancel::text_read(cx.aliases.len() * 8);
                 if let Some(alias) = cx.aliases.iter().find(|a| a.eq_ignore_ascii_case(name)) {
                     if !out.last().is_some_and(|p| p.is_op("."))
                         && !tokens.get(i + 1).is_some_and(|p| p.is_op("."))
@@ -4390,6 +4398,7 @@ fn rewrite_select(
     name_items: bool,
 ) -> Result<Vec<Token>, TsqlError> {
     crate::core::stack_limit::must();
+    crate::core::cancel::text_read(tokens.len() * 8);
     // A query has its own select list, wherever it sits.
     let outer = std::mem::replace(&mut cx.past_select_list, false);
     let r = match find_top(&tokens, 1, &["FOR"]) {
@@ -4987,8 +4996,9 @@ fn rewrite_select_inner(
     let outer_relations = std::mem::replace(&mut cx.relations, item_relations.clone());
     // Each item's rewritten text and alias: an ORDER BY of the same
     // expression is sent as the alias, which the engine resolves where it
-    // would refuse a grouped expression it does not see in the list.
-    let mut item_texts: Vec<(String, String)> = Vec::new();
+    // would refuse a grouped expression it does not see in the list. The
+    // first of several of one text.
+    let mut item_texts: HashMap<String, String> = HashMap::new();
     // A grouped query sorts by its output, where even a column is named by
     // its alias; any other sorts by the column itself.
     let grouped = find_top(&tokens, end, &["GROUP"]).is_some()
@@ -5058,7 +5068,7 @@ fn rewrite_select_inner(
         // output's alias, `ORDER BY [d].[Id]` over a join lost the column's
         // collation (a uniqueidentifier sorted by its bytes there).
         if let Some(n) = name.as_ref().filter(|n| *n != BLANK_NAME && (!plain_column || grouped)) {
-            item_texts.push((render_text(&rewritten), n.clone()));
+            item_texts.entry(render_text(&rewritten)).or_insert_with(|| n.clone());
         }
         out.extend(rewritten);
         if let Some(name) = name {
@@ -5093,8 +5103,8 @@ fn rewrite_select_inner(
                 }
                 let mut probe = Cx::new(cx.env);
                 let text = render_text(&rewrite_expr(body.clone(), &mut probe)?);
-                match item_texts.iter().find(|(t, _)| *t == text) {
-                    Some((_, alias)) => {
+                match item_texts.get(&text) {
+                    Some(alias) => {
                         let mut replaced = vec![Token::raw(quote_ident(alias))];
                         replaced.extend(direction);
                         terms.push(replaced);
@@ -5148,7 +5158,11 @@ fn rewrite_select_inner(
         out.extend(tail?);
         // A branch reads its columns as the first one does.
         cx.project_ticks = project;
-        out.extend(rewrite_select(sql, rest[j..].to_vec(), cx, false)?);
+        // Not kept while the branches after this one are read: each held a
+        // copy of all that follow it.
+        let branch = rest.split_off(j);
+        drop((rest, tokens));
+        out.extend(rewrite_select(sql, branch, cx, false)?);
         cx.aliases.clear();
         return Ok(out);
     }
@@ -9401,6 +9415,30 @@ mod tests {
             let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
             assert_eq!(squash(&out), squash(sql), "{sql} became {out}");
         }
+    }
+
+    /// Many of one kind in one text are read once: the comparisons of a
+    /// case-insensitive database, the SELECTs after a view's CTE, and an
+    /// ORDER BY over named items.
+    #[test]
+    fn long_lists_are_read_once() {
+        let n = 3_000;
+        let tokens = lex(&format!("'a' = 'A'{}", " OR 'a' = 'b'".repeat(n))).unwrap();
+        let folded = case_insensitive_comparisons(tokens, true);
+        let key = crate::core::rql::collation::CI_FUNCTION;
+        assert!(folded.iter().filter(|t| matches!(&t.tok, Tok::Raw(r) if r == key)).count() > n);
+
+        let count = |sql: &str| parse_batch(&lex(sql).unwrap()).unwrap().len();
+        assert_eq!(count("CREATE VIEW v AS WITH c AS (SELECT 1 AS x) SELECT x FROM c"), 1);
+        assert_eq!(count("CREATE TABLE t (a int) SELECT 1"), 2);
+        assert_eq!(count("CREATE TABLE t (a int) WITH (x = 1) SELECT 1"), 2, "no AS before the WITH");
+
+        let e = env();
+        let got = tr(&e, "SELECT a + 1 AS x, a + 1 AS y FROM t ORDER BY a + 1 DESC");
+        let order = got.split_once("ORDER BY ").unwrap().1;
+        assert!(order.contains('x') && !order.contains('y'), "{got}");
+        let got = tr(&e, "SELECT 1 AS a UNION SELECT 2 UNION ALL SELECT 3");
+        assert_eq!(got.matches("SELECT").count(), 3, "{got}");
     }
 
     #[test]
