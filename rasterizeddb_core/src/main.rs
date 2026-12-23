@@ -1297,6 +1297,8 @@ fn apply_storage_flags(config: &Configuration, location: &str) -> Result<(), Str
 
     for spec in &config.storage_locations {
         let (path, role, weight) = parse_location_spec(spec)?;
+        // One there under another name of the directory is there.
+        let path = pool.as_named(&path);
         // Already present (the root included): reported at info rather than
         // refused, since the flag describes intent and the intent is satisfied.
         if pool.role_of(&path).is_some() {

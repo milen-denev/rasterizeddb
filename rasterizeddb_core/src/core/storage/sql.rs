@@ -497,7 +497,8 @@ fn add_location(
 /// `STORAGE DROP LOCATION '<path>'`
 fn drop_location(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let path = location_argument(tokens, 2)?;
-    let removed = pool(database)?.drop_location(&path)?;
+    let pool = pool(database)?;
+    let removed = pool.drop_location(&pool.as_named(&path))?;
     Ok(vec![format!("{} is no longer a storage location", removed)])
 }
 
@@ -508,7 +509,8 @@ fn set_enabled(
     enabled: bool,
 ) -> Result<Vec<String>, String> {
     let path = location_argument(tokens, 2)?;
-    let changed = pool(database)?.set_enabled(&path, enabled)?;
+    let pool = pool(database)?;
+    let changed = pool.set_enabled(&pool.as_named(&path), enabled)?;
     Ok(vec![if enabled {
         format!("{} takes new tables again", changed)
     } else {
@@ -540,6 +542,7 @@ fn alter_location(
     let value = unquote(value);
 
     let pool = pool(database)?;
+    let path = pool.as_named(&path);
     match key.as_str() {
         "role" => {
             let role = LocationRole::parse(value)
@@ -677,6 +680,14 @@ fn own_directory(target: String, database: &Arc<Database>) -> String {
     target
 }
 
+/// `backend` with its directory under the name the pool has it by.
+fn as_named(pool: &StorageManager, backend: super::TableBackend) -> super::TableBackend {
+    match backend {
+        super::TableBackend::Directory(path) => super::TableBackend::Directory(pool.as_named(&path)),
+        other => other,
+    }
+}
+
 fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let (table, target) = table_and_path(tokens, "AT")?;
     if let Some(why) = super::table_name_refusal(&table, true) {
@@ -684,7 +695,7 @@ fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String
     }
     let target = own_directory(target, database);
     let pool = pool(database)?;
-    let backend = super::TableBackend::parse(&target);
+    let backend = as_named(pool, super::TableBackend::parse(&target));
 
     // A partitioned table never takes a placement (§3.1): its partitions
     // open from their map entries. Refused for one whose schema could not be
@@ -800,7 +811,7 @@ async fn move_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<S
         return Err(why);
     }
     let target = own_directory(target, database);
-    let destination = super::TableBackend::parse(&target);
+    let destination = as_named(pool(database)?, super::TableBackend::parse(&target));
     database
         .refuse_partitioned(&table, "STORAGE MOVE TABLE (a partition moves with MOVE PARTITION, in a later version)")
         .map_err(|e| e.to_string())?;

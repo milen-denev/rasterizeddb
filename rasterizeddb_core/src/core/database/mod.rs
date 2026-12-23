@@ -4178,6 +4178,28 @@ impl Database {
         if current == *destination {
             return Ok(0);
         }
+        if let (TableBackend::Directory(from), TableBackend::Directory(to)) = (&current, destination) {
+            // The copy empties what it finds there, which would be the table.
+            if crate::core::partition::files::same_dir(from, to) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{to} is {from}, the directory the table is in, under another name"),
+                ));
+            }
+        }
+        // And would be the table another database has there under the name.
+        if let TableBackend::Directory(to) = destination
+            && !crate::core::partition::files::same_dir(to, &root)
+            && let Some(other) = self.storage.kept_by_another(to, table_name)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "the database {other:?} keeps a table \"{table_name}\" in {to}, or it cannot be told that it does \
+                     not: a table moved there would replace it"
+                ),
+            ));
+        }
 
         if !self.has_table(table_name) {
             return Err(io::Error::new(io::ErrorKind::NotFound, "Table not found"));

@@ -67,13 +67,17 @@ fn real(path: &Path) -> PathBuf {
 }
 
 /// Whether one of two directories is, or is in, the other.
-fn overlap(a: &str, b: &str) -> bool {
+pub(super) fn overlap(a: &str, b: &str) -> bool {
     let (a, b) = (real(Path::new(a)), real(Path::new(b)));
     a.starts_with(&b) || b.starts_with(&a)
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a == b || real(Path::new(a)) == real(Path::new(b))
+/// Whether two paths are one directory: a link, a bind mount or another
+/// spelling is no other place.
+pub(super) fn same(a: &str, b: &str) -> bool {
+    a == b
+        || crate::core::partition::files::same_on_disk(Path::new(a), Path::new(b))
+        || real(Path::new(a)) == real(Path::new(b))
 }
 
 /// The directory the databases are in, for the one at `root`; `None` when
@@ -275,6 +279,24 @@ fn own_uids(root: &str) -> HashSet<u64> {
     out
 }
 
+/// Whether the partitioned table `uid` is another database's of this server
+/// and not one of the database at `root`: by the maps, which a branch has of
+/// its parent's tables too.
+pub(super) fn is_anothers(root: &str, uid: u64) -> bool {
+    let own = real(Path::new(root));
+    if own_uids(root).contains(&uid) {
+        return false;
+    }
+    let data = beside(root).unwrap_or_else(|| own.clone());
+    let holds = |dir: &Path| real(dir) != own && own_uids(&dir.to_string_lossy()).contains(&uid);
+    holds(&data)
+        || std::fs::read_dir(&data)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| is_database(&entry.path()) && holds(&entry.path()))
+}
+
 fn has_partition(dir: &str, uids: &HashSet<u64>) -> bool {
     !uids.is_empty()
         && std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
@@ -311,6 +333,14 @@ pub(super) fn shared(root: &str, dir: &str) -> Option<String> {
                 format!("which directories the database in {} uses cannot be read", n.root)
             }
         })
+}
+
+/// Another database that keeps a table `name` in `dir`, or whose pool file
+/// cannot be read to tell. On every server: one with a table of the name in
+/// `dir` lost its rows to the table moved there.
+pub(super) fn keeper(root: &str, dir: &str, name: &str) -> Option<String> {
+    let register = register_beside(&beside(root).unwrap_or_else(|| real(Path::new(root))));
+    neighbours(root, &register).into_iter().find(|n| n.keeps(dir, name)).map(|n| n.name)
 }
 
 /// Whether one of `locations`, those the customer's database at `root` has
@@ -668,6 +698,38 @@ mod tests {
             assert!(pool.not_reaped(&disk).is_some(), "{name}");
             close(pool);
         }
+    }
+
+    /// Two that 1.2.9 gave one directory: each can leave it, and no table
+    /// moved there takes the place of the other's.
+    #[test]
+    fn a_shared_directory_can_be_left_and_keeps_the_others_tables() {
+        let server = Server::new(&["one", "two"]);
+        let disk = server.disk("d");
+        let (mine, theirs, nobodys) = (0x31u64, 0x32u64, 0x33u64);
+        for (name, uid) in [("one", mine), ("two", theirs)] {
+            std::fs::write(Path::new(&server.root(name)).join(format!("{PREFIX}{uid:016x}_map_0.db")), b"map").unwrap();
+        }
+        table_in(&disk, "same");
+        server.pool_file("one", &[&disk], &[]);
+        server.pool_file("two", &[&disk], &[(&disk, "same")]);
+        let data = |uid: u64| Path::new(&disk).join(format!("{PREFIX}{uid:016x}_00000000.db"));
+        std::fs::write(data(mine), b"rows").unwrap();
+        std::fs::write(data(theirs), b"rows").unwrap();
+
+        let one = StorageManager::try_open_as(&server.root("one"), false).unwrap();
+        assert_eq!(one.kept_by_another(&disk, "same").as_deref(), Some("two"));
+        assert_eq!(one.kept_by_another(&disk, "other"), None);
+        assert!(one.drop_location(&disk).unwrap_err().contains("1 partition file(s)"), "its own are still there");
+        std::fs::remove_file(data(mine)).unwrap();
+        // One no database has a map of may be its own.
+        std::fs::write(data(nobodys), b"rows").unwrap();
+        assert!(one.drop_location(&disk).is_err());
+        std::fs::remove_file(data(nobodys)).unwrap();
+        one.drop_location(&disk).unwrap();
+        assert!(data(theirs).exists());
+        close(one);
+        let _ = crate::core::wal::remove_for(&disk);
     }
 
     #[test]
