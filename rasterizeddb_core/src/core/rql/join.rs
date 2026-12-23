@@ -7797,7 +7797,7 @@ fn build_aggregate_stage(
                     let mut field = project_computed_argument(arg_text, items, expr_arguments);
                     field.size = ty.get_size();
                     field.db_type = ty;
-                    func.check_argument(Some(&field))?;
+                    func.check_argument_as_written(Some(&field), arg_text)?;
                     Some(field)
                 };
                 let filter = match &filter_text {
@@ -7834,6 +7834,13 @@ fn build_aggregate_stage(
 
     // Ordering is by output label: a group has no relation to sort within.
     let mut fold_order = Vec::with_capacity(order_by.len());
+    let position_of = |argument: &str| -> Option<u64> {
+        let (rel, field) = resolve(argument).ok()?;
+        let at = items.iter().position(|i| i.reads_column() && i.rel == rel && i.field.write_order == field.write_order);
+        // A column the rows do not have is no item's: `sum(b.v)` is not the
+        // `sum(a.v)` of the same name.
+        Some(at.map_or(u64::MAX, |at| at as u64))
+    };
     for term in order_by {
         // `ORDER BY 1`: the first output column, as PostgreSQL reads a
         // position. It was refused over a grouped join.
@@ -7841,9 +7848,15 @@ fn build_aggregate_stage(
         let label = match position {
             Some(n) => fold_items
                 .get(n.wrapping_sub(1))
-                .map(|item| item.label().to_string())
+                // Two items can share a label (`sum(a.v), sum(b.v)`), which
+                // finds the first.
+                .map(|item| match fold_items.iter().filter(|i| i.label() == item.label()).count() {
+                    1 => item.label().to_string(),
+                    _ => crate::core::rql::aggregate::output_position_key(n - 1),
+                })
                 .ok_or_else(|| format!("ORDER BY position {} is not in the select list, which has {} item(s)", n, fold_items.len()))?,
-            None => crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items)
+            None => crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items, &position_of)
+                .or_else(|| crate::core::rql::aggregate::resolve_order_text(&term.token, select_list, &fold_items))
                 .ok_or_else(|| format!("ORDER BY term '{}' is not in the SELECT list", term.token))?,
         };
         fold_order.push((label, term.descending, term.nulls_first));

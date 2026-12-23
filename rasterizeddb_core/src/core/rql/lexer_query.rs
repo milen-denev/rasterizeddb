@@ -380,7 +380,7 @@ fn parse_aggregate_call(call: &str, schema: &SmallVec<[SchemaField; 20]>) -> Res
         return Ok((func, None, None, None, false));
     }
     let (field, computed) = aggregate_argument(arg_text, schema)?;
-    func.check_argument(Some(&field))?;
+    func.check_argument_as_written(Some(&field), arg_text)?;
     let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
         aggregate_order_key(key, schema)
     })?;
@@ -872,7 +872,7 @@ fn parse_select_items(
                 (Some(field), computed)
             };
 
-            func.check_argument(arg.as_ref())?;
+            func.check_argument_as_written(arg.as_ref(), arg_text)?;
             let call = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
                 aggregate_order_key(key, schema)
             })?;
@@ -1604,7 +1604,7 @@ fn resolve_order_spec(
 /// the two agree on what counts as naming an output — see
 /// [`crate::core::rql::aggregate::resolve_order_label`].
 fn resolve_output_label(token: &str, items: &[SelectItem]) -> Option<String> {
-    crate::core::rql::aggregate::resolve_order_label(token, items)
+    crate::core::rql::aggregate::resolve_order_label(token, items, &|_| None)
 }
 
 /// Reads a select item that is a constant rather than a column reference.
@@ -2587,15 +2587,40 @@ fn parse_select_query(
             };
             t.trim_matches('"').to_string()
         };
+        // One by its position or its output name is the column it stands for:
+        // `DISTINCT ON (1) k … ORDER BY k`, `DISTINCT ON (k) k AS x … ORDER
+        // BY x`.
+        let meant = |t: &str| match output_item_named(t, &select_items) {
+            Some(i) => match &select_items[i] {
+                SelectItem::Column { field, .. } => norm(&field.name),
+                _ => format!("#{i}"),
+            },
+            None => norm(t),
+        };
         if !order_terms.is_empty() {
-            let leading = keys.iter().enumerate().all(|(i, key)| {
-                order_terms.get(i).is_some_and(|t| norm(&t.token) == norm(key))
-            });
-            if !leading {
+            // PostgreSQL's rule: the sort starts with keys, in any order, and
+            // is not past them while one is left (`DISTINCT ON (a, b) … ORDER
+            // BY b, a, c`).
+            let wanted: Vec<String> = keys.iter().map(|key| meant(key.as_str())).collect();
+            let sorted: Vec<String> = order_terms.iter().map(|t| meant(t.token.as_str())).collect();
+            let leading = sorted.iter().take_while(|t| wanted.contains(t)).count();
+            if leading < sorted.len() && !wanted.iter().all(|key| sorted[..leading].contains(key)) {
                 return Err("SELECT DISTINCT ON expressions must match initial ORDER BY expressions".to_string());
             }
         }
         for key in &keys {
+            // By position, the item itself; read as the constant it looks
+            // like, one row was left.
+            if key.bytes().all(|b| b.is_ascii_digit()) {
+                let named = output_item_named(key, &select_items).map(|i| &select_items[i]);
+                distinct_on.push(match named {
+                    Some(SelectItem::Column { field, .. }) => crate::core::rql::expr::Expr::Column(field.clone()),
+                    Some(SelectItem::RowExpr { expr, .. }) => expr.clone(),
+                    Some(_) => return Err(format!("DISTINCT ON key '{key}' could not be read")),
+                    None => return Err(format!("DISTINCT ON position {key} is not in select list")),
+                });
+                continue;
+            }
             let bare = column_name(key);
             let item_named = |i: &SelectItem| match i {
                 SelectItem::Column { field, .. } => Some(crate::core::rql::expr::Expr::Column(field.clone())),
@@ -3064,9 +3089,9 @@ fn parse_select_query(
                     // `NULLS FIRST`/`LAST` is carried through: the fold's
                     // sort reads NULL-ness from each output cell's type.
                     let label =
-                        resolve_output_label(&term.token, &select_items).ok_or_else(|| {
-                            format!("ORDER BY term '{}' is not in the SELECT list", term.token)
-                        })?;
+                        resolve_output_label(&term.token, &select_items)
+                            .or_else(|| crate::core::rql::aggregate::resolve_order_text(&term.token, columns_part, &select_items))
+                            .ok_or_else(|| format!("ORDER BY term '{}' is not in the SELECT list", term.token))?;
                     keys.push((label, term.descending, term.nulls_first));
                 }
                 keys
