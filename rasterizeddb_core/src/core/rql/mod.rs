@@ -121,6 +121,8 @@ pub(crate) mod set_branches;
 pub mod statement_snapshot;
 /// A query's rows, held as they were answered and decoded some at a time.
 pub(crate) mod row_pieces;
+/// The row versions an `ALTER TABLE` writes again.
+mod rewritten_rows;
 pub mod subquery;
 pub mod type_modifier;
 /// Table-level and composite `UNIQUE` constraints.

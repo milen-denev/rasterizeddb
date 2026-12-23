@@ -7117,14 +7117,14 @@ async fn read_rewrite_versions(
     fetch: &crate::core::row::row::RowFetch,
     name_of: &std::collections::HashMap<u64, String>,
     read_db: &Arc<Database>,
-) -> Result<Vec<RewrittenVersion>, String> {
+) -> Result<RewrittenVersions, String> {
     let horizon = old.version_horizon();
     let io_pointers = old.io_pointers().map_err(|e| e.to_string())?.clone();
     let io_rows = old.io_rows().map_err(|e| e.to_string())?.clone();
     let mut pointers = crate::core::row::row_pointer::RowPointerIterator::new(io_pointers)
         .await
         .map_err(|e| format!("could not read '{}' for rewrite: {}", old.schema.name, e))?;
-    let mut versions = Vec::new();
+    let mut versions = RewrittenVersions::default();
     while let Some((_, pointer)) = pointers
         .next_row_pointer_with_offset()
         .await
@@ -7159,7 +7159,7 @@ async fn read_rewrite_versions(
             xmin: pointer.xmin,
             xmax,
             values,
-        });
+        })?;
     }
     Ok(versions)
 }
@@ -7311,11 +7311,12 @@ async fn carry_rewrite_indexes(
 /// them `a=0, c=1, d=2`, so `c`'s bytes were written into `d`, and every
 /// later column shifted with it. That reported success and stored a corrupt
 /// row. Names survive the rewrite unchanged.
-struct RewrittenVersion {
-    xmin: TxId,
-    xmax: TxId,
-    values: Vec<(String, crate::memory_pool::MemoryBlock, DbTypeRef)>,
+pub(super) struct RewrittenVersion {
+    pub(super) xmin: TxId,
+    pub(super) xmax: TxId,
+    pub(super) values: Vec<(String, crate::memory_pool::MemoryBlock, DbTypeRef)>,
 }
+use super::rewritten_rows::RewrittenVersions;
 
 /// Rewrites every row of `table_name` under a new definition, as one reload
 /// under the ACCESS EXCLUSIVE the caller holds (`Database::rewrite_table`,
@@ -7347,8 +7348,8 @@ async fn rewrite_rows<F>(database: &Arc<Database>, table_name: &str, reader: TxI
 where
     F: FnOnce(
         &mut crate::core::rql::lexer_ct::CreateTable,
-        Vec<RewrittenVersion>,
-    ) -> Result<Vec<RewrittenVersion>, String>,
+        RewrittenVersions,
+    ) -> Result<RewrittenVersions, String>,
 {
     rewrite_rows_filling(database, table_name, reader, None, reshape).await
 }
@@ -7378,8 +7379,8 @@ async fn rewrite_rows_filling<F>(
 where
     F: FnOnce(
         &mut crate::core::rql::lexer_ct::CreateTable,
-        Vec<RewrittenVersion>,
-    ) -> Result<Vec<RewrittenVersion>, String>,
+        RewrittenVersions,
+    ) -> Result<RewrittenVersions, String>,
 {
     // The table's own name, not the statement's spelling of it: the rewrite
     // recreates files and the catalogue entry under this name, so `ALTER
@@ -7416,7 +7417,7 @@ where
     }
 
     struct Plan {
-        versions: Vec<RewrittenVersion>,
+        versions: RewrittenVersions,
         carried_indexes: Vec<(crate::core::index::IndexDecl, Vec<Option<String>>)>,
         carried_path_indexes: Vec<crate::core::rql::path_index::PathIndex>,
         defaults: Vec<crate::core::rql::column_default::ColumnDefault>,
@@ -7443,9 +7444,11 @@ where
                     let fetch = crate::core::rql::join::fetch_for(&ordered, schema);
                     let name_of: std::collections::HashMap<u64, String> =
                         schema.iter().map(|f| (f.write_order, f.name.clone())).collect();
-                    let mut versions = Vec::new();
+                    let mut versions = RewrittenVersions::default();
                     for part in &parts {
-                        versions.extend(read_rewrite_versions(part, &fetch, &name_of, &read_db).await?);
+                        for version in read_rewrite_versions(part, &fetch, &name_of, &read_db).await? {
+                            versions.push(version)?;
+                        }
                     }
                     let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&shell.schema, &ordered);
                     let versions = reshape(&mut definition, versions)?;
@@ -8688,9 +8691,9 @@ async fn retype_column(
         };
         let old_type = std::mem::replace(&mut declared.data_type, new_type.clone());
         let companion = nullable::flag_column_name(column);
-        for version in &mut versions {
+        versions.change(|version| {
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(column)) else {
-                continue;
+                return Ok(());
             };
             let converted = json_value_of(&old_type, version.values[at].1.into_slice())
                 .and_then(|value| literal_of_json(&value, &new_type))
@@ -8727,7 +8730,8 @@ async fn retype_column(
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(versions)
     })
     .await
@@ -9119,9 +9123,9 @@ async fn retype_by_cast(
             _ => {}
         }
         let companion = nullable::flag_column_name(&column);
-        for version in &mut versions {
+        versions.change(|version| {
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(&column)) else {
-                continue;
+                return Ok(());
             };
             let null = version
                 .values
@@ -9141,7 +9145,8 @@ async fn retype_by_cast(
             block.into_slice_mut().copy_from_slice(&converted);
             let name = version.values[at].0.clone();
             version.values[at] = (name, block, target_type.clone());
-        }
+            Ok(())
+        })?;
         unique_keys_hold(definition, &versions, &column, &table)?;
         Ok(versions)
     })
@@ -9372,9 +9377,9 @@ async fn retype_using(
             _ => {}
         }
         let companion = nullable::flag_column_name(&column);
-        for version in &mut versions {
+        versions.change(|version| {
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(&column)) else {
-                continue;
+                return Ok(());
             };
             // The version as a row of the table it was read from: each value
             // under its column's write order, companions included, so the
@@ -9460,7 +9465,8 @@ async fn retype_using(
                 block.into_slice_mut().copy_from_slice(&bits);
                 flag.1 = block;
             }
-        }
+            Ok(())
+        })?;
         unique_keys_hold(definition, &versions, &column, &table)?;
         Ok(versions)
     })
@@ -9536,9 +9542,9 @@ async fn retype_legacy_char(
                 .find(|(n, _, _)| *n == flag)
                 .is_some_and(|(_, block, _)| nullable::flag_is_set(block.into_slice()))
         };
-        for version in &mut versions {
+        versions.change(|version| {
             let Some(at) = version.values.iter().position(|(name, _, _)| *name == column) else {
-                continue;
+                return Ok(());
             };
             let null = version
                 .values
@@ -9558,7 +9564,8 @@ async fn retype_legacy_char(
             let mut block = crate::memory_pool::MEMORY_POOL.acquire(held.len());
             block.into_slice_mut().copy_from_slice(held.as_bytes());
             version.values[at] = (column.clone(), block, crate::core::db_type::DbType::STRING);
-        }
+            Ok(())
+        })?;
         // Each unique constraint over the column, over the rows no one has
         // deleted: a key the new type makes one with another is 23505, as
         // PostgreSQL's rebuilt index refuses it. A partial one is judged over
@@ -19625,7 +19632,7 @@ async fn convert_rows(
     reader: TxId,
 ) -> Result<(), String> {
     struct Plan {
-        versions: Vec<RewrittenVersion>,
+        versions: RewrittenVersions,
         carried_indexes: Vec<(crate::core::index::IndexDecl, Vec<Option<String>>)>,
         carried_path_indexes: Vec<crate::core::rql::path_index::PathIndex>,
         defaults: Vec<crate::core::rql::column_default::ColumnDefault>,
@@ -24402,7 +24409,7 @@ async fn retype_numeric(
                 .is_some_and(|(_, block, _)| nullable::flag_is_set(block.into_slice()))
         };
         let mut rounded_any = false;
-        for version in versions.iter_mut() {
+        versions.change(|version| {
             let null = is_null(&version.values, &column);
             for (name, block, _) in version.values.iter_mut() {
                 if !name.eq_ignore_ascii_case(&column) || block.into_slice().is_empty() {
@@ -24414,7 +24421,8 @@ async fn retype_numeric(
                 converted.into_slice_mut().copy_from_slice(&bytes);
                 *block = converted;
             }
-        }
+            Ok(())
+        })?;
         if rounded_any {
             if let Some(check) = &check_reading {
                 return Err(format!(
@@ -24440,7 +24448,7 @@ async fn retype_numeric(
 /// are one key now.
 fn unique_keys_hold(
     definition: &crate::core::rql::lexer_ct::CreateTable,
-    versions: &[RewrittenVersion],
+    versions: &RewrittenVersions,
     column: &str,
     table: &str,
 ) -> Result<(), String> {
@@ -25085,9 +25093,9 @@ async fn recompress(database: &Arc<Database>, table_name: &str, schema: &crate::
         }
         for (name, level) in &columns {
             let mut taken = 0usize;
-            let samples: Vec<&[u8]> = versions
+            let samples: Vec<Vec<u8>> = versions
                 .iter()
-                .filter_map(|v| v.values.iter().find(|(n, _, _)| n == name).map(|(_, b, _)| b.into_slice()))
+                .filter_map(|v| v.values.iter().find(|(n, _, _)| n == name).map(|(_, b, _)| b.into_slice().to_vec()))
                 .filter(|b| b.len() >= MIN_VALUE_BYTES)
                 .take_while(|b| {
                     taken += b.len();
@@ -25095,6 +25103,7 @@ async fn recompress(database: &Arc<Database>, table_name: &str, schema: &crate::
                 })
                 .take(SAMPLE_VALUES)
                 .collect();
+            let samples: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
             if let Some(dictionary) = train(&samples, *level) {
                 definition.type_modifiers.push(dictionary_marker(name, Some(dictionary.id)));
             }
