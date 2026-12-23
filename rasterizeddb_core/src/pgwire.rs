@@ -12708,6 +12708,11 @@ pub(crate) fn rewrite_statement_text<'a>(
         Some(Err(refusal)) => return Err(refusal),
         None => {}
     }
+    // `FROM a, b JOIN c ON c.x = a.y`: `a` is not in that join
+    // (`join_on::names_another_item`).
+    if let Some(name) = crate::core::rql::join_on::names_another_item(&stmt) {
+        return Err(("42P01", format!("invalid reference to FROM-clause entry for table \"{name}\"")));
+    }
     // `ORDER BY 'o'` is not refused as PostgreSQL refuses it: a bound value
     // and a function's variable are written into the text as such a string,
     // and by one of those PostgreSQL sorts, by nothing, as this does.
