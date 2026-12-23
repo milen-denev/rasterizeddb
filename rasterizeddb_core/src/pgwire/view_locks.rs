@@ -39,7 +39,7 @@ const MOST_KEYS: usize = 50_000;
 
 /// What stands in a `FROM`.
 #[derive(Debug, Clone, PartialEq)]
-enum Source {
+pub(super) enum Source {
     Relation(String),
     /// A derived table: its query, by where it is written.
     Query(Range<usize>),
@@ -48,15 +48,15 @@ enum Source {
 }
 
 #[derive(Debug, Clone)]
-struct Item {
-    source: Source,
+pub(super) struct Item {
+    pub(super) source: Source,
     /// The name its columns go by.
-    label: String,
+    pub(super) label: String,
     /// The relation's name, or the derived table with its parentheses.
-    span: Range<usize>,
-    aliased: bool,
+    pub(super) span: Range<usize>,
+    pub(super) aliased: bool,
     /// On the side of an outer join that may have no row.
-    nullable: bool,
+    pub(super) nullable: bool,
 }
 
 /// Whether `stmt` may have a locking clause: all that another statement pays.
@@ -67,7 +67,7 @@ fn may_lock(stmt: &str) -> bool {
 
 /// The items of the `FROM` list `toks[range]`; `None` for one that is not
 /// read here (a join in parentheses).
-fn items(toks: &[Tok<'_>], spans: &[Range<usize>], range: Range<usize>) -> Option<Vec<Item>> {
+pub(super) fn items(toks: &[Tok<'_>], spans: &[Range<usize>], range: Range<usize>) -> Option<Vec<Item>> {
     let is = |i: usize, kw: &str| i < range.end && is_kw(&toks[i], kw);
     let mut out: Vec<Item> = Vec::new();
     // Where the joins of this item of the list began, and whether what comes
@@ -161,7 +161,7 @@ struct Parts {
     merges_columns: bool,
 }
 
-const TAIL: &[&str] = &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
+pub(super) const TAIL: &[&str] = &["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"];
 
 /// Reads `text`, a `SELECT` without a locking clause; `Ok(None)` for what is
 /// not one, and as an error what its rows are no table's for, as PostgreSQL's
@@ -412,7 +412,7 @@ struct Exported {
 
 /// A name as it stands in text this module writes. A quoted one keeps its
 /// quotes in this engine's qualifiers, so `"t"` is not the `t` of `t.id`.
-fn bare(name: &str) -> String {
+pub(super) fn bare(name: &str) -> String {
     let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         && !lock_set::reserved(&Tok::Word { text: name, quoted: false });

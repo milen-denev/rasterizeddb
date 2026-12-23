@@ -480,3 +480,124 @@ async fn a_row_lock_over_a_view_is_on_the_rows_of_its_tables() {
     let (took, ()) = tokio::join!(waits, commits);
     assert_eq!(took, "2|20");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rows_tableoid_is_its_tables_oid() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE v (id int, b text)").await;
+    ok(&db, &mut s, "INSERT INTO v VALUES (1, 'x'), (9, 'y')").await;
+    #[cfg(feature = "columnar")]
+    let stored = ["", " USING columnar", " USING column_only"];
+    #[cfg(not(feature = "columnar"))]
+    let stored = [""];
+    for stored in stored {
+        let key = if stored.ends_with("only") { "NOT NULL" } else { "PRIMARY KEY" };
+        ok(&db, &mut s, &format!("CREATE TABLE u (id int {key}, a int){stored}")).await;
+        ok(&db, &mut s, "INSERT INTO u VALUES (1, 1), (2, 1), (3, 2)").await;
+        for (sql, answer) in [
+            ("SELECT tableoid::regclass, id FROM u ORDER BY id", "u|1;u|2;u|3"),
+            ("SELECT id FROM u WHERE tableoid = (SELECT oid FROM pg_class WHERE relname = 'u') ORDER BY id", "1;2;3"),
+            ("SELECT id FROM u WHERE tableoid = 'u'::regclass AND a = 1 ORDER BY id", "1;2"),
+            ("SELECT id FROM u WHERE tableoid <> 'u'::regclass", ""),
+            ("SELECT id FROM u WHERE tableoid::regclass::text IN ('u', 'w') AND id = 2", "2"),
+            ("SELECT tableoid::regclass::oid = tableoid, CAST(tableoid AS regclass) FROM u WHERE id = 1", "t|u"),
+            ("SELECT tableoid::regclass, a, count(*) FROM u GROUP BY tableoid, a ORDER BY a", "u|1|2;u|2|1"),
+            ("SELECT DISTINCT tableoid::regclass FROM u ORDER BY tableoid", "u"),
+            ("SELECT x.tableoid::regclass, v.tableoid::regclass FROM u x JOIN v ON v.id = x.id", "u|v"),
+            ("SELECT u.id, v.tableoid::regclass FROM u LEFT JOIN v ON v.id = u.id ORDER BY u.id", "1|v;2|NULL;3|NULL"),
+            ("SELECT v.id, u.tableoid::regclass FROM v LEFT JOIN u ON v.id = u.id ORDER BY v.id", "1|u;9|NULL"),
+            ("SELECT (SELECT count(*) FROM v WHERE v.tableoid <> u.tableoid) FROM u WHERE id = 1", "2"),
+            ("SELECT n, count(*) FROM (SELECT tableoid::regclass AS n FROM u) q GROUP BY n", "u|3"),
+            ("INSERT INTO u VALUES (7, 7) RETURNING tableoid::regclass, id", "u|7"),
+            ("DELETE FROM u WHERE id = 7 AND tableoid = 'u'::regclass RETURNING u.tableoid::regclass, id", "u|7"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}{stored}");
+        }
+        if !stored.ends_with("only") {
+            let sql = "UPDATE u SET a = 5 WHERE id = 1 AND tableoid = 'u'::regclass RETURNING tableoid::regclass, *";
+            assert_eq!(said(&db, &mut s, sql).await, "u|1|5", "{stored}");
+        }
+        let (_, columns) = described(&db, &mut s, "SELECT tableoid, tableoid::regclass, tableoid::text AS t FROM u WHERE id = $1").await.unwrap();
+        assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["tableoid", "tableoid", "t"]);
+        ok(&db, &mut s, "DROP TABLE u").await;
+    }
+
+    // One with no column that is never NULL, and names that are not read.
+    ok(&db, &mut s, "CREATE TABLE u (id int PRIMARY KEY, a int)").await;
+    ok(&db, &mut s, "INSERT INTO u VALUES (1, 1), (2, 1)").await;
+    ok(&db, &mut s, "CREATE VIEW vw AS SELECT id, tableoid::regclass AS r FROM v").await;
+    for (sql, answer) in [
+        ("SELECT v.tableoid::regclass, * FROM u LEFT JOIN v ON v.id = u.id ORDER BY u.id", "v|1|1|1|x;NULL|2|1|NULL|NULL"),
+        ("SELECT * FROM vw ORDER BY id", "1|v;9|v"),
+        ("SELECT count(*) FROM (SELECT tableoid, id FROM u) q WHERE q.tableoid = 'u'::regclass::oid", "2"),
+        ("SELECT id AS tableoid FROM u ORDER BY tableoid DESC", "2;1"),
+        ("SELECT tableoid FROM u, v", "42702 column reference \"tableoid\" is ambiguous"),
+        (
+            "MERGE INTO u USING v ON u.id = v.id WHEN MATCHED THEN UPDATE SET a = 7 RETURNING u.tableoid::regclass, v.tableoid::regclass",
+            "u|v",
+        ),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    for sql in ["SELECT tableoid FROM vw", "SELECT tableoid FROM (SELECT id FROM u) q", "SELECT x.tableoid FROM u"] {
+        let said = said(&db, &mut s, sql).await;
+        assert!(said.starts_with("42703 ") || said.starts_with("42P01 "), "{sql}: {said}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partitioned_tables_tableoid_is_the_partitions() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE pt (id int, k int) PARTITION BY RANGE (k)",
+        "CREATE TABLE p1 PARTITION OF pt FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE p2 PARTITION OF pt FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO pt VALUES (1, 1), (2, 2), (3, 15)",
+        "CREATE TABLE u (id int PRIMARY KEY, a int)",
+        "INSERT INTO u VALUES (1, 1), (4, 4)",
+        "CREATE VIEW vw AS SELECT tableoid::regclass AS r, * FROM pt",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("SELECT tableoid::regclass, * FROM pt ORDER BY id", "p1|1|1;p1|2|2;p2|3|15"),
+        ("SELECT tableoid::regclass, * FROM pt WHERE k = 15", "p2|3|15"),
+        ("SELECT tableoid::regclass, * FROM pt WHERE k = 99", ""),
+        ("SELECT p.id FROM pt p WHERE p.tableoid = 'p1'::regclass ORDER BY p.id", "1;2"),
+        ("SELECT id FROM pt WHERE tableoid = (SELECT oid FROM pg_class WHERE relname = 'p2')", "3"),
+        ("SELECT tableoid::regclass, count(*) FROM pt GROUP BY tableoid ORDER BY 2", "p2|1;p1|2"),
+        ("SELECT tableoid::regclass AS t, sum(k) FROM pt GROUP BY 1 ORDER BY 1", "p1|3;p2|15"),
+        ("SELECT DISTINCT tableoid::regclass FROM pt ORDER BY 1", "p1;p2"),
+        ("SELECT max(tableoid::regclass::text) FROM pt", "p2"),
+        ("SELECT u.id, pt.tableoid::regclass, pt.* FROM u LEFT JOIN pt ON pt.id = u.id ORDER BY u.id", "1|p1|1|1;4|NULL|NULL|NULL"),
+        ("SELECT pt.tableoid::regclass, * FROM pt JOIN u ON u.id = pt.id", "p1|1|1|1|1"),
+        ("SELECT count(*) FROM pt JOIN pg_class c ON c.oid = pt.tableoid WHERE c.relname = 'p1'", "2"),
+        ("WITH c AS (SELECT tableoid::regclass AS n FROM pt) SELECT n, count(*) FROM c GROUP BY n ORDER BY n", "p1|2;p2|1"),
+        ("SELECT tableoid::regclass, id, row_number() OVER (PARTITION BY tableoid ORDER BY id) FROM pt ORDER BY id", "p1|1|1;p1|2|2;p2|3|1"),
+        ("SELECT * FROM vw ORDER BY id", "p1|1|1;p1|2|2;p2|3|15"),
+        ("INSERT INTO pt VALUES (7, 7), (8, 18) RETURNING tableoid::regclass, id", "p1|7;p2|8"),
+        ("INSERT INTO pt VALUES (9, 9) RETURNING tableoid::regclass, *", "p1|9|9"),
+        ("UPDATE pt SET id = id + 100 WHERE id = 7 RETURNING tableoid::regclass, *", "p1|107|7"),
+        ("DELETE FROM pt WHERE tableoid = 'p2'::regclass AND id = 8 RETURNING tableoid::regclass, id", "p2|8"),
+        ("DELETE FROM pt WHERE id > 8 RETURNING pt.tableoid::regclass, id", "p1|107;p1|9"),
+    ] {
+        let mut found = said(&db, &mut s, sql).await;
+        if sql.starts_with("DELETE") {
+            let mut rows: Vec<&str> = found.split(';').collect();
+            rows.sort_unstable();
+            found = rows.join(";");
+        }
+        assert_eq!(found, answer, "{sql}");
+    }
+    assert_eq!(said(&db, &mut s, "SELECT count(*) FROM pt").await, "3");
+    for sql in [
+        "UPDATE pt SET k = 19 WHERE id = 1 RETURNING tableoid::regclass",
+        "SELECT tableoid::regclass, count(*) FROM pt GROUP BY ROLLUP (tableoid)",
+    ] {
+        assert!(said(&db, &mut s, sql).await.starts_with("0A000 "), "{sql}");
+    }
+    let (_, columns) = described(&db, &mut s, "SELECT tableoid::regclass, * FROM pt WHERE k = $1").await.unwrap();
+    assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["tableoid", "id", "k"]);
+}

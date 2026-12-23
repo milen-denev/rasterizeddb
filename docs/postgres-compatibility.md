@@ -1747,6 +1747,15 @@ change to the committed version if the row still qualifies (or skips it).
 (`55P03`), `statement_timeout`, a cancel, or a deadlock (`40P01`).
 
 
+### `tableoid`
+
+The oid of the table a row is in, as `pg_class` shows it; of a partitioned
+table's row, the partition's. It is a `bigint` on the wire, as every oid here,
+and `tableoid::regclass` is the table's name as text where it is shown.
+Refused (0A000): grouping by it in `ROLLUP`, `CUBE` or `GROUPING SETS`; that of
+a partitioned table in a `MERGE`; returning it from an `UPDATE` of a partition
+key; and `*` beside it over a partitioned table joined by `USING` or `NATURAL`.
+
 ### Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`)
 
 Over a view or a derived table the rows of the tables it reads are locked, at

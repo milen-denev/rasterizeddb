@@ -56,6 +56,7 @@ pub(crate) mod notify;
 #[cfg(feature = "broker")]
 pub mod broker_outbox;
 mod explain;
+mod table_oids;
 mod temp_tables;
 mod session_values;
 mod set_config;
@@ -7783,6 +7784,12 @@ async fn describe_query_text(
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
     let flat = crate::core::rql::alias_marks::rewrite_in(database, &flat).unwrap_or(flat);
     let flat = crate::core::tokenizer::pagination::constant_page_counts(&flat).ok().flatten().unwrap_or(flat);
+    // `tableoid`, as a value of its type (`table_oids`).
+    let with_oids = match table_oids::mentioned(&flat) {
+        true => table_oids::rewrite(database, &[], &flat, None, true).await.ok().flatten(),
+        false => None,
+    };
+    let flat = with_oids.unwrap_or(flat);
     // `search(...)`, its score, highlight and snippet, as the statement
     // runs (`search::sql::rewrite_query`). Left out, a prepared search with
     // one of them in its list was described as nothing and sent its rows
@@ -7931,6 +7938,11 @@ async fn describe_query_text(
             };
             // The session's values its query names, as their types.
             expanded_views = session_values::stand_ins(&expanded_views).unwrap_or(expanded_views);
+            if table_oids::mentioned(&expanded_views)
+                && let Ok(Some(text)) = table_oids::rewrite(database, &[], &expanded_views, None, true).await
+            {
+                expanded_views = text;
+            }
             // A view's row, whose columns its query now says.
             expanded_views = crate::core::rql::whole_rows::rewrite_in(database, &expanded_views).unwrap_or(expanded_views);
             expanded_views = crate::core::rql::type_names::one_word(&expanded_views).unwrap_or(expanded_views);
@@ -13722,6 +13734,21 @@ where
         *plain = with_locked_keys(plain, &keys);
     }
     let stmt = join_locked.as_ref().map_or(stmt, |(_, plain)| plain.as_str());
+    // `tableoid` of a table, as its value (`table_oids`): before the passes
+    // below, which know the columns a table has.
+    let with_oids = if table_oids::mentioned(stmt) {
+        let temps: &[temp_tables::TempTable] = if resolved { &[] } else { &state.temp_tables };
+        match table_oids::rewrite(database, temps, stmt, state.current_tx(), false).await {
+            Ok(text) => text,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    } else {
+        None
+    };
+    if with_oids.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = with_oids.as_deref().unwrap_or(stmt);
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let search_width = show_parameter(state, "hnsw.ef_search")
@@ -14158,6 +14185,11 @@ where
             // A body may read a temporary table: its names are resolved as
             // the statement's were. (Before the views are written out, whose
             // names are the permanent tables'.)
+            let temps: &[temp_tables::TempTable] = if resolved { &[] } else { &state.temp_tables };
+            let text = match table_oids::in_new_text(database, temps, text, state.current_tx()).await {
+                Ok(text) => text,
+                Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+            };
             let text = match if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &text) } {
                 Some(named) => named,
                 None => text,
@@ -14297,6 +14329,10 @@ where
                     Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                 };
                 stores_read = stores(&text) > 0;
+                let text = match table_oids::in_new_text(database, &[], text, state.current_tx()).await {
+                    Ok(text) => text,
+                    Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                };
                 // Through the rewrites again: the derived tables are new text.
                 match rewrite_statement_text(database, &text) {
                     Ok(again) => {

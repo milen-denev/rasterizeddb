@@ -1181,6 +1181,10 @@ impl NativeSession {
         if super::view_locks::named(stmt).is_some() {
             return true;
         }
+        // The oid of a row's table, which pgwire's path writes in.
+        if super::table_oids::mentioned(stmt) {
+            return true;
+        }
         // `rdb_index_check(…)`, `rdb_verify_table(…)`, `rdb_verify_database()`:
         // pgwire's path answers them (rows, and notices for the remarks); the
         // engine has no such function. The byte search keeps the parse off
