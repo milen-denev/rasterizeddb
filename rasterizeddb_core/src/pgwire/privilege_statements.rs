@@ -1039,6 +1039,10 @@ async fn check_reading(
     // Its first words decide what is checked below, so a leading note must
     // not hide them.
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    // Its quoted names as the catalogue spells them: a statement is asked
+    // about as its client wrote it too.
+    let spaced = crate::core::sql_scan::spaced_identifiers(stmt);
+    let stmt = spaced.as_deref().unwrap_or(stmt);
     // `pg_authid`, as in PostgreSQL, is a superuser's to read.
     if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"pg_authid")
         && crate::core::rql::lock_set::named_words(stmt)
@@ -1463,7 +1467,9 @@ async fn reads_of(database: &Arc<Database>, tx: Option<TxId>, table: &str, stmt:
         if let Some(view) = database.schema_view(name) {
             return Some(view.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| Column::new(&f.name, false)).collect());
         }
-        views.get(name).map(|columns| columns.iter().map(|c| Column::new(c, false)).collect())
+        // (A name's spaces as the statement has them, `spaced_identifiers`.)
+        let stored = |c: &String| Column::new(&c.replace(' ', crate::core::sql_scan::SPACE_IN_NAME), false);
+        views.get(name).map(|columns| columns.iter().map(stored).collect())
     };
     match reads(stmt, table, &columns_of) {
         Reads::Columns(columns) => Some(columns.into_iter().collect()),
@@ -1774,12 +1780,14 @@ fn view_owner_refusal<'a>(
         if crate::auth::lookup_role_in(database, owner, tx).await.is_some_and(|r| r.is_superuser) {
             return None;
         }
-        for r in crate::core::rql::lock_set::relation_references(&view.definition) {
+        let spaced = crate::core::sql_scan::spaced_identifiers(&view.definition);
+        let definition = spaced.as_deref().unwrap_or(&view.definition);
+        for r in crate::core::rql::lock_set::relation_references(definition) {
             if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                 continue;
             }
             if !privileges::allows(rows, owner, &r.name, privilege)
-                && !(privilege == "SELECT" && reads_suffice(database, rows, tx, owner, &r.name, &view.definition, privilege).await)
+                && !(privilege == "SELECT" && reads_suffice(database, rows, tx, owner, &r.name, definition, privilege).await)
             {
                 return Some((
                     "42501",
@@ -1857,12 +1865,14 @@ pub(crate) async fn definer_refusal_of(
             };
             // (`TABLE t` as the SELECT it is, or it named no relation.)
             let body = crate::core::sql_scan::statement_shorthands(&body);
-            for r in crate::core::rql::lock_set::relation_references(&body) {
+            let spaced = crate::core::sql_scan::spaced_identifiers(&body);
+            let body: &str = spaced.as_deref().unwrap_or(&body);
+            for r in crate::core::rql::lock_set::relation_references(body) {
                 if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                     continue;
                 }
                 if !privileges::allows(&rows, owner, &r.name, "SELECT")
-                    && !reads_suffice(database, &rows, tx, owner, &r.name, &body, "SELECT").await
+                    && !reads_suffice(database, &rows, tx, owner, &r.name, body, "SELECT").await
                 {
                     return Some((
                         "42501",

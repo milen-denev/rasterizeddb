@@ -70,6 +70,12 @@ const READS: &[(&str, bool)] = &[
     ("SELECT id FROM oth WHERE EXISTS (SELECT 1 FROM emp WHERE id = salary)", true),
     ("(SELECT id FROM emp) UNION SELECT salary FROM emp", true),
     ("WITH w AS (SELECT * FROM emp) SELECT id FROM w", true),
+    // A WITH query of the table's own name reads the table.
+    ("WITH emp AS (SELECT * FROM emp) SELECT * FROM emp", true),
+    ("WITH emp AS (SELECT id, name FROM emp) SELECT * FROM emp", false),
+    ("SELECT 1 AS set, salary = 200 FROM emp", true),
+    ("SELECT e.id FROM (emp e JOIN ov o ON salary = 200)", true),
+    ("SELECT e.id FROM (emp e JOIN ov o ON name = 'ann')", false),
     // What is read is another relation's, or an alias.
     ("SELECT a FROM emp AS x(a, b, c)", false),
     ("SELECT e.id, o.salary FROM emp e JOIN oth o ON o.id = e.id", false),
@@ -103,6 +109,8 @@ const WRITES: &[(&str, bool)] = &[
     ("DELETE FROM emp WHERE id = 1 RETURNING salary", true),
     ("DELETE FROM emp e USING oth o WHERE o.id = e.salary", true),
     ("WITH w AS (DELETE FROM emp WHERE id = 1 RETURNING salary) SELECT * FROM w", true),
+    ("WITH emp AS (SELECT 1 AS id, 2 AS salary) UPDATE emp SET name = salary::text WHERE id = 1", true),
+    ("INSERT INTO lg (id, msg) SELECT e.id, 'x' FROM emp e, ov conflict WHERE salary > 100", true),
     ("UPDATE emp SET salary = 5", false),
     ("UPDATE emp SET salary = 5 WHERE id = 1 RETURNING id, name", false),
     ("UPDATE emp SET (name, salary) = ('bob', 5) WHERE id = 2", false),
