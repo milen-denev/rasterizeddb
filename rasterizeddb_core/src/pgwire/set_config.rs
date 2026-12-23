@@ -648,7 +648,10 @@ fn over(stmt: &str, found: &[Call]) -> Option<Result<Over, Failure>> {
         }
         let as_called = replaced(stmt, &item.text, &item.calls, |_| "set_config()".to_string());
         let (expr, _) = crate::core::rql::lexer_query::split_alias(as_called.trim());
-        if crate::core::rql::join::pg_column_name(expr) != "set_config" {
+        if crate::core::rql::join::pg_column_name(expr) != "set_config"
+            // A subquery has its call's name too.
+            || crate::core::sql_scan::contains_ignore_ascii_case(expr, b"select")
+        {
             return refused("inside another expression");
         }
         for (_, args) in &item.calls {

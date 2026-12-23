@@ -59,6 +59,8 @@ pub(crate) mod grouping_sets;
 pub(crate) mod grouped_select;
 pub(crate) mod assignment;
 pub(crate) mod output_names;
+pub(crate) mod whole_rows;
+pub(crate) mod item_names;
 pub(crate) mod create_like;
 pub mod derived_pushdown;
 pub(crate) mod lateral;

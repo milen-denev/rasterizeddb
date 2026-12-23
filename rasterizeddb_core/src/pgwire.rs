@@ -107,6 +107,8 @@ mod join_subquery_tests;
 mod untyped_param_tests;
 #[cfg(test)]
 mod value_type_tests;
+#[cfg(test)]
+mod whole_row_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
 #[cfg(all(test, feature = "vector"))]
@@ -7226,6 +7228,12 @@ pub(crate) async fn describe_query(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::whole_rows::rewrite_in(database, &catalog) {
+        catalog = text;
+    }
+    if let Some(text) = crate::core::rql::item_names::rewrite(&catalog) {
+        catalog = text;
+    }
     if let Some(text) = crate::core::rql::more_syntax::rewrite_in(database, &catalog) {
         catalog = text;
     }
@@ -7328,6 +7336,8 @@ pub(crate) async fn describe_query(
             };
             // The session's values its query names, as their types.
             expanded_views = session_values::stand_ins(&expanded_views).unwrap_or(expanded_views);
+            // A view's row, whose columns its query now says.
+            expanded_views = crate::core::rql::whole_rows::rewrite_in(database, &expanded_views).unwrap_or(expanded_views);
             expanded_views.as_str()
         }
         _ => stmt,
@@ -12049,6 +12059,16 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `row_to_json(t)`, `json_agg(x)` of a whole row, as its columns by name
+    // (`rql::whole_rows`): before the passes that name a relation's rows.
+    if let Some(text) = crate::core::rql::whole_rows::rewrite_in(database, &stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // The names PostgreSQL gives items the passes below write another way
+    // (`rql::item_names`).
+    if let Some(text) = crate::core::rql::item_names::rewrite(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `x IS JSON`, `corr(y, x)`, `ARRAY[[1, 2]]` and the rest of
     // `more_syntax`, before the ordered calls it may write.
     if let Some(text) = crate::core::rql::more_syntax::rewrite_in(database, &stmt) {
@@ -12809,7 +12829,11 @@ where
         .and_then(|v| v.trim().trim_matches('\'').parse::<usize>().ok())
         .filter(|w| (1..=1000).contains(w))
         .unwrap_or(0);
-    let rewritten = match crate::core::vector::with_search_width(search_width, || rewrite_statement_text(database, stmt)) {
+    // A temporary table's columns are read once its own name is in the text.
+    let temporary: Vec<String> = if resolved { Vec::new() } else { state.temp_tables.iter().map(|t| t.name.clone()).collect() };
+    let rewritten = match crate::core::rql::whole_rows::with_temporary(temporary, || {
+        crate::core::vector::with_search_width(search_width, || rewrite_statement_text(database, stmt))
+    }) {
         Ok(text) => text,
         Err((code, message)) => {
             fail_statement(state, stream, code, &message).await?;
@@ -12917,7 +12941,14 @@ where
     let stmt = match if resolved { None } else { temp_tables::rewrite(&state.temp_tables, stmt) } {
         Some(text) => {
             crate::core::rql::prepared::note_rewritten();
-            temp_rewritten = text;
+            // Its row as JSON, now that its columns are known.
+            temp_rewritten = match crate::core::rql::whole_rows::rewrite_in(database, &text) {
+                Some(rows) => match rewrite_statement_text(database, &rows) {
+                    Ok(again) => again.into_owned(),
+                    Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                },
+                None => text,
+            };
             temp_rewritten.as_str()
         }
         None => stmt,
@@ -20698,6 +20729,10 @@ fn join_output_columns(
         if item.expr.is_some() && fallback == DbType::DATETIME && item.field.without_time_zone {
             return DbType::TIMESTAMP;
         }
+        // And a `json` one, which travels as text.
+        if fallback == DbType::STRING && item.expr.as_ref().is_some_and(crate::core::rql::expr::yields_json_text) {
+            return DbType::JSONTEXT;
+        }
         if item.scalar.is_some() || item.literal.is_some() || item.expr.is_some() {
             return fallback;
         }
@@ -20710,6 +20745,7 @@ fn join_output_columns(
             // column still says whether it is a `timestamp`, which the raw
             // stored type (`timestamptz`) does not.
             None if fallback == DbType::DATETIME && item.field.without_time_zone => DbType::TIMESTAMP,
+            None if fallback == DbType::STRING && item.field.json_text => DbType::JSONTEXT,
             None => fallback,
         }
     };
@@ -20743,6 +20779,12 @@ fn join_output_columns(
                     DbType::TIMESTAMP if !crate::core::session_zone::current().is_utc() => (name, DbType::TIMESTAMP),
                     _ => (name, ty),
                 },
+                // `coalesce(json_agg(x), '[]')` is `json`.
+                crate::core::rql::aggregate::SelectItem::Computed { expr, .. }
+                    if ty == DbType::STRING && crate::core::rql::expr::yields_json_text(expr) =>
+                {
+                    (name, DbType::JSONTEXT)
+                }
                 _ => (name, ty),
             })
             .collect(),

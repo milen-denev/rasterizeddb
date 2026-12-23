@@ -1,0 +1,1292 @@
+//! A whole row as a JSON value: `row_to_json(t)`, `to_jsonb(t)`,
+//! `json_agg(x)` over a table, a derived table or a `WITH` query, and
+//! `row_to_json(ROW(1, 'a'))`.
+//!
+//! The engine has no composite value, so the row is written as its columns
+//! by name, `__rdb_record_json('id', t.id, 'name', t.name)`, where the
+//! statement and the catalogue say what the columns are. A row this cannot
+//! tell the columns of is left as it was written, and refused further on.
+//!
+//! As PostgreSQL does, a name that is a column's anywhere the call can see
+//! is that column, and only otherwise a relation's row.
+
+use crate::core::database::Database;
+use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, shown_spaces, skip_comment, skip_quoted};
+use crate::core::rql::views::quote_ident;
+
+/// No enclosing parenthesis, no partner.
+const NONE: usize = usize::MAX;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Kind {
+    Word,
+    Quoted,
+    Open,
+    Close,
+    Comma,
+    Dot,
+    Star,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Token {
+    pub kind: Kind,
+    pub start: usize,
+    pub end: usize,
+    /// The other end of a parenthesis or a bracket.
+    pub mate: usize,
+    /// The innermost one open around the token.
+    pub up: usize,
+}
+
+/// A column of a relation.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Column {
+    /// What the statement calls it.
+    name: String,
+    /// Its key in the JSON object.
+    key: String,
+    not_null: bool,
+    /// A `json` column of a columnar table, which the columnar engine answers
+    /// as text: cast back, so that it is a document in the row.
+    json: bool,
+}
+
+impl Column {
+    pub(crate) fn new(name: &str, not_null: bool) -> Self {
+        Column { name: name.to_string(), key: name.to_string(), not_null, json: false }
+    }
+
+    /// The column of `relation`, a name as a statement writes it.
+    fn of(&self, relation: &str) -> String {
+        format!("{relation}.{}{}", identifier(&self.name), if self.json { "::json" } else { "" })
+    }
+}
+
+type ColumnsOf<'a> = &'a dyn Fn(&str) -> Option<Vec<Column>>;
+
+/// A relation of a `FROM` list.
+#[derive(Clone)]
+struct Relation {
+    alias: String,
+    columns: Option<Vec<Column>>,
+    /// Its first token, and the parenthesis of a derived table.
+    start: usize,
+    open: usize,
+    lateral: bool,
+    function: bool,
+    /// On the side of an outer join that may have no row.
+    missing: bool,
+    /// A derived table that always answers one row.
+    one_row: bool,
+}
+
+struct With {
+    name: String,
+    names: Option<Vec<String>>,
+    lo: usize,
+    hi: usize,
+}
+
+/// A row, as the names and values of the record call.
+struct Row {
+    fields: String,
+    /// What is above zero where the row is there, for one an outer join may
+    /// leave out.
+    present: Option<String>,
+}
+
+type Edit = (usize, usize, String);
+
+pub(super) struct Text<'a> {
+    pub sql: &'a str,
+    pub t: Vec<Token>,
+}
+
+const CLAUSES: &[&str] = &[
+    "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT",
+    "INTO",
+];
+
+const NO_ALIAS: &[&str] = &[
+    "JOIN", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL", "USING", "ON", "WHERE", "GROUP", "HAVING", "WINDOW",
+    "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "RETURNING", "SET", "TABLESAMPLE", "WITH", "AS",
+    "LATERAL",
+];
+
+/// Functions in `FROM` that answer one unnamed column, called as the alias.
+const ONE_COLUMN: &[&str] = &[
+    "generate_series", "unnest", "json_array_elements", "jsonb_array_elements", "json_array_elements_text",
+    "jsonb_array_elements_text", "json_object_keys", "jsonb_object_keys", "regexp_split_to_table", "string_to_table",
+    "generate_subscripts",
+];
+
+impl<'a> Text<'a> {
+    /// The tokens of `sql`; `None` when its parentheses do not pair up.
+    pub(super) fn new(sql: &'a str) -> Option<Self> {
+        let b = sql.as_bytes();
+        let mut t: Vec<Token> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if let Some(end) = skip_comment(b, i) {
+                i = end.max(i + 1);
+                continue;
+            }
+            let start = i;
+            let up = open.last().copied().unwrap_or(NONE);
+            if let Some(end) = skip_quoted(b, i) {
+                i = end.max(i + 1).min(b.len());
+                let kind = if b[start] == b'"' { Kind::Quoted } else { Kind::Other };
+                t.push(Token { kind, start, end: i, mate: NONE, up });
+                continue;
+            }
+            let kind = match b[i] {
+                b'(' | b'[' => Kind::Open,
+                b')' | b']' => Kind::Close,
+                b',' => Kind::Comma,
+                b'.' => Kind::Dot,
+                b'*' => Kind::Star,
+                c if is_identifier_byte(c) || c >= 0x80 => {
+                    while i < b.len() && (is_identifier_byte(b[i]) || b[i] >= 0x80) {
+                        i += 1;
+                    }
+                    let kind = if c.is_ascii_digit() { Kind::Other } else { Kind::Word };
+                    t.push(Token { kind, start, end: i, mate: NONE, up });
+                    continue;
+                }
+                _ => Kind::Other,
+            };
+            i += 1;
+            let here = t.len();
+            match kind {
+                Kind::Open => {
+                    t.push(Token { kind, start, end: i, mate: NONE, up });
+                    open.push(here);
+                }
+                Kind::Close => {
+                    let mate = open.pop()?;
+                    t[mate].mate = here;
+                    t.push(Token { kind, start, end: i, mate, up: t[mate].up });
+                }
+                _ => t.push(Token { kind, start, end: i, mate: NONE, up }),
+            }
+        }
+        open.is_empty().then_some(Text { sql, t })
+    }
+
+    fn kind(&self, i: usize) -> Option<Kind> {
+        self.t.get(i).map(|t| t.kind)
+    }
+
+    pub(super) fn text(&self, i: usize) -> &'a str {
+        self.t.get(i).map_or("", |t| &self.sql[t.start..t.end])
+    }
+
+    pub(super) fn is(&self, i: usize, word: &str) -> bool {
+        self.kind(i) == Some(Kind::Word) && self.text(i).eq_ignore_ascii_case(word)
+    }
+
+    fn is_any(&self, i: usize, words: &[&str]) -> bool {
+        self.kind(i) == Some(Kind::Word) && words.iter().any(|w| self.text(i).eq_ignore_ascii_case(w))
+    }
+
+    pub(super) fn paren(&self, i: usize) -> bool {
+        self.text(i) == "("
+    }
+
+    /// The tokens from `lo` up to `hi`, as written.
+    pub(super) fn span(&self, lo: usize, hi: usize) -> &'a str {
+        if lo >= hi || hi > self.t.len() { "" } else { &self.sql[self.t[lo].start..self.t[hi - 1].end] }
+    }
+
+    /// The token after `i` at its depth.
+    pub(super) fn next(&self, i: usize) -> usize {
+        match self.t.get(i) {
+            Some(t) if t.kind == Kind::Open => t.mate + 1,
+            _ => i + 1,
+        }
+    }
+
+    /// The parts of `lo..hi` between its commas.
+    pub(super) fn split(&self, lo: usize, hi: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let (mut from, mut i) = (lo, lo);
+        while i < hi {
+            if self.kind(i) == Some(Kind::Comma) {
+                out.push((from, i));
+                from = i + 1;
+            }
+            i = self.next(i);
+        }
+        if from < hi || !out.is_empty() {
+            out.push((from, hi));
+        }
+        out
+    }
+
+    /// The first of `words` in `lo..hi`, at its depth.
+    pub(super) fn find(&self, lo: usize, hi: usize, words: &[&str]) -> Option<usize> {
+        let mut i = lo;
+        while i < hi {
+            if self.is_any(i, words)
+                && !(i > lo && self.kind(i - 1) == Some(Kind::Dot))
+                // `IS DISTINCT FROM`.
+                && !(i > lo && self.is(i, "FROM") && self.is(i - 1, "DISTINCT"))
+            {
+                return Some(i);
+            }
+            i = self.next(i);
+        }
+        None
+    }
+
+    /// The identifier at `i`, as the catalogue spells it.
+    fn name(&self, i: usize) -> Option<String> {
+        match self.kind(i)? {
+            Kind::Word => Some(self.text(i).to_ascii_lowercase()),
+            Kind::Quoted => {
+                let t = self.text(i);
+                (t.len() >= 2).then(|| t[1..t.len() - 1].replace("\"\"", "\""))
+            }
+            _ => None,
+        }
+    }
+
+    /// The ranges around token `at`, innermost first: each one's bounds and
+    /// the token in it that is, or holds, `at`.
+    fn levels(&self, at: usize) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        let mut at = at;
+        loop {
+            let up = self.t[at].up;
+            if up == NONE {
+                out.push((0, self.t.len(), at));
+                return out;
+            }
+            out.push((up + 1, self.t[up].mate, at));
+            at = up;
+        }
+    }
+
+    fn opens_query(&self, i: usize) -> bool {
+        self.is_any(i, &["SELECT", "VALUES", "INSERT", "UPDATE", "DELETE"])
+            || (self.is(i, "WITH") && !self.paren(i + 1))
+            || (self.paren(i) && self.opens_query(i + 1))
+    }
+
+    /// The `WITH` queries of the query in `lo..hi`, and where its main
+    /// statement starts. `None` where there is no query.
+    fn main(&self, lo: usize, hi: usize) -> Option<(Vec<With>, usize)> {
+        let mut i = lo;
+        if !self.opens_query(i) {
+            // `CREATE TABLE … AS SELECT`, `EXPLAIN SELECT`.
+            if lo != 0 || !self.is_any(0, &["CREATE", "EXPLAIN", "DECLARE", "PREPARE"]) {
+                return None;
+            }
+            while i < hi && !(self.kind(i) == Some(Kind::Word) && self.opens_query(i)) {
+                i = self.next(i);
+            }
+            if i >= hi {
+                return None;
+            }
+        }
+        let mut with = Vec::new();
+        if self.is(i, "WITH") {
+            i += 1;
+            if self.is(i, "RECURSIVE") {
+                i += 1;
+            }
+            loop {
+                let name = self.name(i)?;
+                i += 1;
+                let mut names = None;
+                if self.paren(i) {
+                    names = self.split(i + 1, self.t[i].mate).into_iter().map(|(l, _)| self.name(l)).collect::<Option<Vec<_>>>();
+                    i = self.t[i].mate + 1;
+                }
+                while self.is_any(i, &["AS", "NOT", "MATERIALIZED"]) {
+                    i += 1;
+                }
+                if !self.paren(i) {
+                    return None;
+                }
+                with.push(With { name, names, lo: i + 1, hi: self.t[i].mate });
+                i = self.t[i].mate + 1;
+                // (`SEARCH …` and `CYCLE …` too.)
+                while i < hi && self.kind(i) != Some(Kind::Comma) && !self.opens_query(i) {
+                    i = self.next(i);
+                }
+                if self.kind(i) != Some(Kind::Comma) {
+                    break;
+                }
+                i += 1;
+            }
+        }
+        (i < hi).then_some((with, i))
+    }
+}
+
+/// A statement being read, and what tells a table's columns.
+struct Reader<'a> {
+    text: Text<'a>,
+    columns_of: ColumnsOf<'a>,
+    /// How deep the query being named is: a `WITH` query may name itself.
+    depth: std::cell::Cell<u32>,
+}
+
+impl<'a> std::ops::Deref for Reader<'a> {
+    type Target = Text<'a>;
+    fn deref(&self) -> &Text<'a> {
+        &self.text
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// The columns of the `WITH` query `name` means at token `at`; the outer
+    /// `None` when there is none.
+    fn with_query(&self, name: &str, at: usize) -> Option<Option<Vec<Column>>> {
+        for (lo, hi, here) in self.levels(at) {
+            let Some((mut with, main)) = self.main(lo, hi) else { continue };
+            // `INSERT INTO t WITH … SELECT`.
+            if self.is(main, "INSERT")
+                && let Some(inner) = self.find(main, hi, &["WITH"])
+                && let Some((more, _)) = self.main(inner, hi)
+            {
+                with.extend(more);
+            }
+            // One written later is not seen by an earlier one.
+            let Some(found) = with.iter().rev().find(|w| w.name == name && (w.lo <= here + 1 || here >= main)) else { continue };
+            let mut columns = self.query_columns(found.lo, found.hi);
+            if let Some(names) = &found.names {
+                columns = renamed(columns, names);
+            }
+            return Some(columns);
+        }
+        None
+    }
+
+    /// What the query in `lo..hi` calls its columns.
+    fn query_columns(&self, lo: usize, hi: usize) -> Option<Vec<Column>> {
+        if self.depth.get() > 16 {
+            return None;
+        }
+        self.depth.set(self.depth.get() + 1);
+        let out = self.query_columns_now(lo, hi);
+        self.depth.set(self.depth.get() - 1);
+        out
+    }
+
+    fn query_columns_now(&self, lo: usize, hi: usize) -> Option<Vec<Column>> {
+        let (_, main) = self.main(lo, hi)?;
+        if self.paren(main) {
+            return self.query_columns(main + 1, self.t[main].mate);
+        }
+        if self.is(main, "VALUES") {
+            if !self.paren(main + 1) {
+                return None;
+            }
+            let width = self.split(main + 2, self.t[main + 1].mate).len();
+            return Some((1..=width).map(|n| Column::new(&format!("column{n}"), false)).collect());
+        }
+        let (from, to) = if self.is(main, "SELECT") {
+            let from = self.after_quantifier(main + 1);
+            (from, self.find(from, hi, CLAUSES).unwrap_or(hi))
+        } else {
+            (self.find(main, hi, &["RETURNING"])? + 1, hi)
+        };
+        if from >= to {
+            return None;
+        }
+        let relations = self.relations(lo, hi, from)?;
+        let mut out: Vec<Column> = Vec::new();
+        let mut unnamed = 0;
+        for (l, h) in self.split(from, to) {
+            if l >= h {
+                return None;
+            }
+            if self.kind(h - 1) == Some(Kind::Star) && (h - l == 1 || self.kind(h - 2) == Some(Kind::Dot)) {
+                if h - l == 1 {
+                    // A merged column comes first, and once.
+                    if self.find(to, hi, &["USING", "NATURAL"]).is_some() {
+                        return None;
+                    }
+                    for r in &relations {
+                        out.extend(starred(r)?);
+                    }
+                } else {
+                    if self.kind(h.checked_sub(3)?) == Some(Kind::Close) {
+                        return None;
+                    }
+                    let label = self.name(h - 3)?;
+                    out.extend(starred(relations.iter().find(|r| r.alias == label)?)?);
+                }
+                continue;
+            }
+            let item = self.span(l, h);
+            match crate::core::rql::cte::item_label(item).filter(|n| n != "?column?") {
+                Some(name) => {
+                    let name = if item.ends_with('"') { name } else { name.to_ascii_lowercase() };
+                    out.push(Column::new(&name, false));
+                }
+                // As `cte::select_labels` numbers them.
+                None => {
+                    unnamed += 1;
+                    let name = if unnamed == 1 { "?column?".to_string() } else { format!("?column?{unnamed}") };
+                    out.push(Column { key: "?column?".to_string(), ..Column::new(&name, false) });
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Past `ALL`, `DISTINCT` and `DISTINCT ON (…)`.
+    fn after_quantifier(&self, i: usize) -> usize {
+        after_quantifier(&self.text, i)
+    }
+
+    /// Whether the query in `lo..hi` answers one row whatever it reads: an
+    /// aggregate over all of it, or no `FROM`.
+    fn answers_one_row(&self, lo: usize, hi: usize) -> bool {
+        let Some((_, main)) = self.main(lo, hi) else { return false };
+        if !self.is(main, "SELECT")
+            || self.find(main, hi, &["GROUP", "HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]).is_some()
+        {
+            return false;
+        }
+        let Some(from) = self.find(main, hi, &["FROM"]) else { return self.find(main, hi, &["WHERE"]).is_none() };
+        const AGGREGATES: &[&str] = &[
+            "count", "sum", "avg", "min", "max", "json_agg", "jsonb_agg", "array_agg", "string_agg", "bool_and", "bool_or",
+            "json_object_agg", "jsonb_object_agg",
+        ];
+        (main..from).any(|i| {
+            self.is_any(i, AGGREGATES)
+                && self.paren(i + 1)
+                && !self.is(self.t[i + 1].mate + 1, "OVER")
+                // Not one of a subquery in the list.
+                && self.levels(i).iter().take_while(|l| l.0 != lo).all(|l| !self.opens_query(l.0))
+        })
+    }
+
+    /// The relations token `at` of the query in `lo..hi` sees there. `None`
+    /// where there is no query.
+    fn relations(&self, lo: usize, hi: usize, at: usize) -> Option<Vec<Relation>> {
+        let (_, main) = self.main(lo, hi)?;
+        if at < main {
+            return Some(Vec::new());
+        }
+        if self.is(main, "INSERT") {
+            let conflict = self.find(main, hi, &["CONFLICT"]);
+            let returning = self.find(main, hi, &["RETURNING"]);
+            if conflict.is_some_and(|c| at > c) || returning.is_some_and(|r| at > r) {
+                return self.insert_target(main + 2).map(|r| vec![r]);
+            }
+            let end = conflict.map(|c| c - 1).or(returning).unwrap_or(hi);
+            let source = self.find(main, end, &["SELECT", "WITH"])?;
+            return if at < source { Some(Vec::new()) } else { self.relations(source, end, at) };
+        }
+        if self.is_any(main, &["UPDATE", "DELETE"]) {
+            let mut out = Vec::new();
+            let update = self.is(main, "UPDATE");
+            let next = self.item(main + if update { 1 } else { 2 }, &mut out, false)?;
+            let from = if update { self.find(next, hi, &["FROM"]) } else { Some(next).filter(|&n| self.is(n, "USING")) };
+            if let Some(from) = from {
+                let end = self.find(from + 1, hi, &["WHERE", "RETURNING"]).unwrap_or(hi);
+                out.extend(self.from_list(from + 1, end)?);
+                return Some(self.seen(out, from, end, at));
+            }
+            return Some(out);
+        }
+        if !self.is(main, "SELECT") {
+            return Some(Vec::new());
+        }
+        // The branch of a set operation.
+        let (mut from, mut to) = (main, hi);
+        let mut i = main;
+        while let Some(k) = self.find(i, hi, &["UNION", "INTERSECT", "EXCEPT"]) {
+            if k > at {
+                to = k;
+                break;
+            }
+            from = k + 1;
+            i = k + 1;
+        }
+        while self.is_any(from, &["ALL", "DISTINCT"]) {
+            from += 1;
+        }
+        if !self.is(from, "SELECT") {
+            return Some(Vec::new());
+        }
+        let Some(list) = self.find(from, to, &["FROM"]) else { return Some(Vec::new()) };
+        let end = self.find(list + 1, to, CLAUSES).unwrap_or(to);
+        Some(self.seen(self.from_list(list + 1, end)?, list, end, at))
+    }
+
+    /// Those of a `FROM` list (between tokens `list` and `end`) that `at`
+    /// sees: all from outside it; in it, those written before, and none from
+    /// a derived table that is not lateral.
+    fn seen(&self, mut all: Vec<Relation>, list: usize, end: usize, at: usize) -> Vec<Relation> {
+        if at <= list || at >= end {
+            return all;
+        }
+        if let Some(own) = all.iter().find(|r| r.open == at).cloned() {
+            if !own.lateral {
+                return Vec::new();
+            }
+            all.retain(|r| r.start < own.start);
+            return all;
+        }
+        all.retain(|r| r.start < at);
+        all
+    }
+
+    /// The table of an `INSERT INTO`, its name at `i`.
+    fn insert_target(&self, i: usize) -> Option<Relation> {
+        let start = i;
+        let mut i = i;
+        let mut alias = self.name(i)?;
+        while self.kind(i + 1) == Some(Kind::Dot) {
+            i += 2;
+            alias = self.name(i)?;
+        }
+        let columns = (self.columns_of)(&alias);
+        if self.is(i + 1, "AS") {
+            alias = self.name(i + 2)?;
+        }
+        Some(Relation { alias, columns, start, open: NONE, lateral: false, function: false, missing: false, one_row: false })
+    }
+
+    fn joins(&self, i: usize) -> bool {
+        self.is_any(i, &["JOIN", "INNER", "CROSS", "NATURAL"]) || (self.is_any(i, &["LEFT", "RIGHT", "FULL"]) && !self.paren(i + 1))
+    }
+
+    fn from_list(&self, lo: usize, hi: usize) -> Option<Vec<Relation>> {
+        let mut out: Vec<Relation> = Vec::new();
+        let mut i = lo;
+        // Where the comma's item starts, and the sides of the join being read.
+        let mut group = 0;
+        let (mut left, mut right) = (false, false);
+        let mut wanted = true;
+        while i < hi {
+            if self.kind(i) == Some(Kind::Comma) {
+                group = out.len();
+                wanted = true;
+                (left, right) = (false, false);
+                i += 1;
+            } else if self.joins(i) {
+                left |= self.is_any(i, &["LEFT", "FULL"]);
+                right |= self.is_any(i, &["RIGHT", "FULL"]);
+                if self.is(i, "JOIN") {
+                    if right {
+                        out[group..].iter_mut().for_each(|r| r.missing = true);
+                    }
+                    wanted = true;
+                }
+                i += 1;
+            } else if wanted {
+                let before = out.len();
+                i = self.item(i, &mut out, left)?;
+                let always = self.is(i, "ON") && self.is(i + 1, "TRUE") && (i + 2 >= hi || self.kind(i + 2) == Some(Kind::Comma) || self.joins(i + 2));
+                if always && out.len() == before + 1 && out[before].one_row {
+                    out[before].missing = false;
+                }
+                wanted = false;
+                (left, right) = (false, false);
+            } else {
+                // `ON …`, `USING (…)`, `TABLESAMPLE …`.
+                i = self.next(i);
+            }
+        }
+        Some(out)
+    }
+
+    /// The item of a `FROM` list at `i`, put at the end of `out`; the token
+    /// after it.
+    fn item(&self, i: usize, out: &mut Vec<Relation>, missing: bool) -> Option<usize> {
+        let start = i;
+        let mut i = i;
+        let lateral = self.is(i, "LATERAL");
+        while self.is_any(i, &["LATERAL", "ONLY"]) {
+            i += 1;
+        }
+        let mut r =
+            Relation { alias: String::new(), columns: None, start, open: NONE, lateral, function: false, missing, one_row: false };
+        if self.paren(i) {
+            let mate = self.t[i].mate;
+            if !self.opens_query(i + 1) {
+                let mut inner = self.from_list(i + 1, mate)?;
+                inner.iter_mut().for_each(|r| r.missing |= missing);
+                out.extend(inner);
+                return Some(mate + 1);
+            }
+            r.open = i;
+            r.columns = self.query_columns(i + 1, mate);
+            r.one_row = self.answers_one_row(i + 1, mate);
+            i = mate + 1;
+        } else {
+            let mut name = self.name(i)?;
+            let mut schema = None;
+            while self.kind(i + 1) == Some(Kind::Dot) {
+                schema = Some(name);
+                i += 2;
+                name = self.name(i)?;
+            }
+            i += 1;
+            if self.paren(i) {
+                r.function = true;
+                i = self.t[i].mate + 1;
+                let ordinality = self.is(i, "WITH") && self.is(i + 1, "ORDINALITY");
+                if ordinality {
+                    i += 2;
+                }
+                if matches!(name.as_str(), "json_each" | "jsonb_each" | "json_each_text" | "jsonb_each_text") && !ordinality {
+                    r.columns = Some(vec![Column::new("key", false), Column::new("value", false)]);
+                }
+                r.one_row = ONE_COLUMN.contains(&name.as_str()) && !ordinality;
+            } else {
+                if self.kind(i) == Some(Kind::Star) {
+                    i += 1;
+                }
+                r.columns = match schema.as_deref() {
+                    Some("information_schema" | "pg_catalog") => None,
+                    Some(_) => (self.columns_of)(&name),
+                    None => match self.with_query(&name, start) {
+                        Some(columns) => columns,
+                        None => (self.columns_of)(&name),
+                    },
+                };
+            }
+            r.alias = name;
+        }
+        let named = self.is(i, "AS");
+        if named {
+            i += 1;
+        }
+        if named || self.kind(i) == Some(Kind::Quoted) || (self.kind(i) == Some(Kind::Word) && !self.is_any(i, NO_ALIAS)) {
+            if let Some(alias) = self.name(i) {
+                r.alias = alias;
+                i += 1;
+            }
+            if self.paren(i) {
+                let names = self.split(i + 1, self.t[i].mate).into_iter().map(|(l, _)| self.name(l)).collect::<Option<Vec<_>>>()?;
+                // A function's own list says nothing of how it is read.
+                if r.function { r.columns = None } else { r.columns = renamed(r.columns.take(), &names) }
+                r.one_row &= !r.function;
+                i = self.t[i].mate + 1;
+            }
+        }
+        // A function of one column: its name is the alias.
+        if r.function {
+            if r.one_row {
+                r.columns = Some(vec![Column::new(&r.alias, false)]);
+            }
+            r.one_row = false;
+        }
+        out.push(r);
+        Some(i)
+    }
+
+    /// The relation `name` stands for at token `at`. With `column_first`, not
+    /// where some column there has the name, or one might.
+    fn relation(&self, name: &str, at: usize, column_first: bool) -> Option<Relation> {
+        let mut found = None;
+        for (lo, hi, here) in self.levels(at) {
+            let Some(relations) = self.relations(lo, hi, here) else { continue };
+            for r in relations {
+                if column_first {
+                    match &r.columns {
+                        Some(columns) if columns.iter().any(|c| c.name == name) => return None,
+                        None if !r.function || r.alias == name => return None,
+                        _ => {}
+                    }
+                }
+                if found.is_none() && r.alias == name {
+                    found = Some(r);
+                }
+            }
+        }
+        found
+    }
+
+    fn row_of(&self, r: &Relation) -> Option<Row> {
+        let columns = r.columns.as_ref().filter(|c| !c.is_empty())?;
+        // Two columns of one name have no reference that tells them apart.
+        if columns.iter().enumerate().any(|(i, c)| columns[..i].iter().any(|d| d.name == c.name)) {
+            return None;
+        }
+        let relation = identifier(&r.alias);
+        let value = |c: &Column| format!("{relation}.{}", identifier(&c.name));
+        let fields = columns.iter().map(|c| format!("{}, {}", key(&c.key), c.of(&relation))).collect::<Vec<_>>().join(", ");
+        let present = r.missing.then(|| {
+            let told = match columns.iter().find(|c| c.not_null) {
+                Some(c) => value(c),
+                None => columns.iter().map(value).collect::<Vec<_>>().join(", "),
+            };
+            format!("num_nonnulls({told})")
+        });
+        Some(Row { fields, present })
+    }
+
+    /// The value in `lo..hi` as a row, when it is one.
+    fn row(&self, lo: usize, hi: usize) -> Option<Row> {
+        if lo >= hi {
+            return None;
+        }
+        if self.paren(lo) && self.t[lo].mate == hi - 1 {
+            if self.is(lo + 1, "SELECT") {
+                return self.row_of_items(lo + 1, hi - 1);
+            }
+            if self.opens_query(lo + 1) {
+                return None;
+            }
+            // `(1, 'a')` is `ROW(1, 'a')`.
+            return if self.split(lo + 1, hi - 1).len() > 1 { self.constructed(lo + 1, hi - 1) } else { self.row(lo + 1, hi - 1) };
+        }
+        if self.is(lo, "ROW") && self.paren(lo + 1) && self.t[lo + 1].mate == hi - 1 {
+            return self.constructed(lo + 2, hi - 1);
+        }
+        if let Some(r) = self.starred_relation(lo, hi) {
+            return self.row_of(&r);
+        }
+        if hi - lo == 1 {
+            return self.row_of(&self.relation(&self.name(lo)?, lo, true)?);
+        }
+        None
+    }
+
+    /// `t.*` and `s.t.*`.
+    fn starred_relation(&self, lo: usize, hi: usize) -> Option<Relation> {
+        if hi - lo < 3 || self.kind(hi - 1) != Some(Kind::Star) || self.kind(hi - 2) != Some(Kind::Dot) {
+            return None;
+        }
+        if (lo..hi - 2).any(|i| !matches!(self.kind(i), Some(Kind::Word | Kind::Quoted | Kind::Dot))) {
+            return None;
+        }
+        self.relation(&self.name(hi - 3)?, lo, false)
+    }
+
+    /// `ROW(…)`: fields `f1`, `f2`, ….
+    fn constructed(&self, lo: usize, hi: usize) -> Option<Row> {
+        let mut fields: Vec<String> = Vec::new();
+        for (l, h) in self.split(lo, hi) {
+            if let Some(r) = self.starred_relation(l, h) {
+                let relation = identifier(&r.alias);
+                for c in r.columns.as_ref()? {
+                    fields.push(format!("'f{}', {}", fields.len() + 1, c.of(&relation)));
+                }
+                continue;
+            }
+            let value = match self.row(l, h) {
+                Some(row) => value_call(&row, false),
+                None => self.span(l, h).to_string(),
+            };
+            fields.push(format!("'f{}', {value}", fields.len() + 1));
+        }
+        Some(Row { fields: fields.join(", "), present: None })
+    }
+
+    /// `SELECT d FROM (SELECT b.id, b.label) d`: a row of the items as they
+    /// are named, the way a document is built without its own type.
+    fn row_of_items(&self, lo: usize, hi: usize) -> Option<Row> {
+        let from = self.find(lo, hi, &["FROM"])?;
+        let open = from + 1;
+        if !self.paren(open) || !self.is(open + 1, "SELECT") {
+            return None;
+        }
+        let mate = self.t[open].mate;
+        let alias_at = if self.is(mate + 1, "AS") { mate + 2 } else { mate + 1 };
+        let alias = self.name(alias_at)?;
+        let whole = from == lo + 2 || (from == lo + 4 && self.kind(lo + 2) == Some(Kind::Dot) && self.kind(lo + 3) == Some(Kind::Star));
+        if alias_at + 1 != hi || !whole || self.name(lo + 1)? != alias {
+            return None;
+        }
+        let first = open + 2;
+        if self.is_any(first, &["DISTINCT", "ALL"]) || self.find(first, mate, CLAUSES).is_some() {
+            return None;
+        }
+        let mut fields: Vec<String> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        for (l, h) in self.split(first, mate) {
+            if let Some(r) = self.starred_relation(l, h) {
+                let relation = identifier(&r.alias);
+                for c in r.columns.as_ref()? {
+                    fields.push(format!("{}, {}", key(&c.key), c.of(&relation)));
+                    names.push(c.name.clone());
+                }
+                continue;
+            }
+            let item = self.span(l, h);
+            let name = crate::core::rql::cte::item_label(item).unwrap_or_else(|| "?column?".to_string());
+            let name = if item.ends_with('"') { name } else { name.to_ascii_lowercase() };
+            fields.push(format!("{}, {}", key(&name), self.unaliased(l, h)));
+            names.push(name);
+        }
+        // The alias is a column's of the inner query, not its row.
+        if fields.is_empty() || names.contains(&alias) {
+            return None;
+        }
+        Some(Row { fields: fields.join(", "), present: None })
+    }
+
+    /// The item in `l..h` without its alias.
+    fn unaliased(&self, l: usize, h: usize) -> &'a str {
+        if h - l > 2 && self.is(h - 2, "AS") {
+            return self.span(l, h - 2);
+        }
+        let item = self.span(l, h);
+        // `count(*) n`: an alias without `AS`.
+        let named = h - l > 1
+            && matches!(self.kind(h - 1), Some(Kind::Word | Kind::Quoted))
+            && (matches!(self.kind(h - 2), Some(Kind::Close | Kind::Quoted | Kind::Word)) || self.text(h - 2).ends_with('\''))
+            && crate::core::rql::cte::item_label(item) != crate::core::rql::cte::item_label(self.span(l, h - 1));
+        let ends = self.is_any(h - 1, &["END", "NULL", "TRUE", "FALSE", "ZONE"]);
+        if named && !ends { self.span(l, h - 1) } else { item }
+    }
+
+    /// Where the alias of the select item that is the call at `at`, closed at
+    /// `close`, or a cast of it, goes. `None` when it is no whole item.
+    fn label_place(&self, at: usize, close: usize) -> Option<usize> {
+        let (lo, hi, _) = self.levels(at)[0];
+        let mut clause = None;
+        let mut i = lo;
+        while i < at {
+            if self.is_any(i, &["SELECT", "RETURNING", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "VALUES", "SET", "LIMIT"]) {
+                clause = Some(i);
+            }
+            i = self.next(i);
+        }
+        let clause = clause.filter(|&c| self.is_any(c, &["SELECT", "RETURNING"]))?;
+        if at != self.after_quantifier(clause + 1) && self.kind(at - 1) != Some(Kind::Comma) {
+            return None;
+        }
+        let mut j = close + 1;
+        while self.text(j) == ":" && self.text(j + 1) == ":" {
+            j += 3;
+            while self.kind(j) == Some(Kind::Open) || self.is_any(j, &["VARYING", "PRECISION"]) {
+                j = self.next(j);
+            }
+        }
+        let ends = j >= hi || self.kind(j) == Some(Kind::Comma) || self.text(j) == ";" || self.is_any(j, CLAUSES);
+        ends.then(|| self.t[j - 1].end)
+    }
+
+    fn edits(&self) -> Vec<Edit> {
+        let mut edits: Vec<Edit> = Vec::new();
+        for i in 0..self.t.len() {
+            if self.kind(i) != Some(Kind::Word) || !self.paren(i + 1) || (i > 0 && self.kind(i - 1) == Some(Kind::Dot)) {
+                continue;
+            }
+            if !contains_ignore_ascii_case(self.text(i), b"json") {
+                continue;
+            }
+            let name = self.text(i).to_ascii_lowercase();
+            let (lo, close) = (i + 2, self.t[i + 1].mate);
+            match name.as_str() {
+                "row_to_json" | "to_json" | "to_jsonb" => self.one_value(i, &name, &mut edits),
+                "json_agg" | "jsonb_agg" | "json_agg_strict" | "jsonb_agg_strict" | "json_arrayagg" => {
+                    let lo = if self.is_any(lo, &["DISTINCT", "ALL"]) { lo + 1 } else { lo };
+                    let hi = self.find(lo, close, &["ORDER", "RETURNING", "ABSENT"]).unwrap_or(close);
+                    if let Some(row) = self.row(lo, hi) {
+                        let text = if name.starts_with("jsonb") { value_call(&row, false) } else { element_call(&row) };
+                        edits.push(self.replaced(lo, hi, text));
+                    }
+                }
+                "json_build_object" | "jsonb_build_object" | "json_build_array" | "jsonb_build_array" | "json_object_agg"
+                | "jsonb_object_agg" => {
+                    for (l, h) in self.split(lo, close) {
+                        if let Some(row) = self.row(l, h) {
+                            edits.push(self.replaced(l, h, value_call(&row, false)));
+                        } else {
+                            edits.extend(self.row_in_subquery(l, h));
+                        }
+                    }
+                }
+                "array_to_json" => self.array_of_rows(i, &mut edits),
+                _ => {}
+            }
+        }
+        edits
+    }
+
+    fn replaced(&self, lo: usize, hi: usize, text: String) -> Edit {
+        (self.t[lo].start, self.t[hi - 1].end, text)
+    }
+
+    /// `row_to_json(t)`, `to_json(t)` and `to_jsonb(t)`, the call at `i`.
+    fn one_value(&self, i: usize, name: &str, edits: &mut Vec<Edit>) {
+        let close = self.t[i + 1].mate;
+        let args = self.split(i + 2, close);
+        let lines = match args.as_slice() {
+            [_] => false,
+            // Whether each field goes on a line of its own.
+            [_, (l, h)] if name == "row_to_json" && h - l == 1 && self.is_any(*l, &["TRUE", "FALSE"]) => self.is(*l, "TRUE"),
+            _ => return,
+        };
+        let (lo, hi) = args[0];
+        if let Some(row) = self.row(lo, hi) {
+            let value = value_call(&row, lines);
+            if name == "to_jsonb" {
+                edits.push(self.replaced(lo, hi, value));
+                return;
+            }
+            edits.push(self.replaced(i, close + 1, value));
+            if let Some(at) = self.label_place(i, close) {
+                edits.push((at, at, format!(" AS {name}")));
+            }
+            return;
+        }
+        // The row in the subquery, whose value is JSON then.
+        if lines {
+            return;
+        }
+        let Some(edit) = self.row_in_subquery(lo, hi) else { return };
+        edits.push(edit);
+        if name == "row_to_json" {
+            edits.push(self.replaced(i, i + 1, "to_json".to_string()));
+            if let Some(at) = self.label_place(i, close) {
+                edits.push((at, at, format!(" AS {name}")));
+            }
+        }
+    }
+
+    /// `(SELECT x FROM (SELECT … FROM t) x)`, a value in `lo..hi`: its one
+    /// item written as the row it is.
+    fn row_in_subquery(&self, lo: usize, hi: usize) -> Option<Edit> {
+        if lo + 2 >= hi || !self.paren(lo) || self.t[lo].mate != hi - 1 || !self.is(lo + 1, "SELECT") {
+            return None;
+        }
+        let from = self.find(lo + 2, hi - 1, &["FROM"])?;
+        let row = self.row(lo + 2, from)?;
+        Some(self.replaced(lo + 2, from, value_call(&row, false)))
+    }
+
+    /// `array_to_json(array_agg(t))` and of a JSON value: the elements' own
+    /// text, joined as PostgreSQL joins them.
+    fn array_of_rows(&self, i: usize, edits: &mut Vec<Edit>) {
+        let close = self.t[i + 1].mate;
+        if !self.is(i + 2, "ARRAY_AGG") || !self.paren(i + 3) {
+            return;
+        }
+        let (lo, end) = (i + 4, self.t[i + 3].mate);
+        // After the aggregate, only its `FILTER (…)`.
+        let rest = self.span(end + 1, close);
+        if !(rest.is_empty() || (self.is(end + 1, "FILTER") && self.paren(end + 2) && self.t[end + 2].mate + 1 == close)) {
+            return;
+        }
+        let order = self.find(lo, end, &["ORDER"]).unwrap_or(end);
+        if lo >= order || self.is_any(lo, &["DISTINCT", "ALL"]) {
+            return;
+        }
+        let is_json = self.is_any(
+            lo,
+            &["row_to_json", "to_json", "to_jsonb", "json_build_object", "jsonb_build_object", "__rdb_record_json", "__rdb_record_json_of"],
+        ) && self.paren(lo + 1)
+            && self.t[lo + 1].mate + 1 == order;
+        let value = match self.row(lo, order) {
+            Some(row) => value_call(&row, false),
+            None if is_json => self.span(lo, order).to_string(),
+            None => return,
+        };
+        let sorted = self.span(order, end);
+        let joined = format!("('[' || string_agg(coalesce({value}::text, 'null'), ',' {sorted}) {rest} || ']')::json");
+        edits.push(self.replaced(i, close + 1, joined));
+        if let Some(at) = self.label_place(i, close) {
+            edits.push((at, at, " AS array_to_json".to_string()));
+        }
+    }
+}
+
+pub(super) fn after_quantifier(t: &Text<'_>, i: usize) -> usize {
+    if t.is(i, "ALL") {
+        return i + 1;
+    }
+    if !t.is(i, "DISTINCT") {
+        return i;
+    }
+    if t.is(i + 1, "ON") && t.paren(i + 2) { t.t[i + 2].mate + 1 } else { i + 1 }
+}
+
+/// The columns `t.*` gives of a relation.
+fn starred(r: &Relation) -> Option<Vec<Column>> {
+    let columns = r.columns.as_ref()?;
+    Some(columns.iter().map(|c| Column { not_null: c.not_null && !r.missing, ..c.clone() }).collect())
+}
+
+/// Columns under the names a list gives the first of them.
+fn renamed(columns: Option<Vec<Column>>, names: &[String]) -> Option<Vec<Column>> {
+    let mut columns = columns?;
+    if names.len() > columns.len() {
+        return None;
+    }
+    for (c, name) in columns.iter_mut().zip(names) {
+        c.name = name.clone();
+        c.key = name.clone();
+    }
+    Some(columns)
+}
+
+/// A name as a statement writes it: quoted unless it reads the same bare.
+fn identifier(name: &str) -> String {
+    const WORDS: &[&str] = &[
+        "all", "and", "any", "array", "as", "asc", "between", "both", "by", "case", "cast", "check", "collate", "column",
+        "constraint", "create", "cross", "default", "desc", "distinct", "do", "else", "end", "except", "exists", "false", "fetch",
+        "filter", "for", "foreign", "from", "full", "grant", "group", "having", "in", "inner", "intersect", "into", "is", "join",
+        "lateral", "leading", "left", "like", "limit", "natural", "not", "null", "offset", "on", "only", "or", "order", "outer",
+        "over", "primary", "references", "returning", "right", "select", "set", "some", "table", "then", "to", "trailing", "true",
+        "union", "unique", "user", "using", "values", "when", "where", "window", "with",
+    ];
+    let b = name.as_bytes();
+    let bare = b.first().is_some_and(|c| c.is_ascii_lowercase() || *c == b'_')
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+        && !WORDS.contains(&name);
+    if bare { name.to_string() } else { quote_ident(name) }
+}
+
+/// A column's name as the text of its key.
+fn key(name: &str) -> String {
+    format!("'{}'", shown_spaces(name).replace('\'', "''"))
+}
+
+/// The row as a JSON value.
+fn value_call(row: &Row, lines: bool) -> String {
+    match &row.present {
+        None if !lines => format!("__rdb_record_json({})", row.fields),
+        present => {
+            format!("__rdb_record_json_of({}, {}, {})", u8::from(lines), present.as_deref().unwrap_or("1"), row.fields)
+        }
+    }
+}
+
+/// The row as an element of `json_agg`, which starts a line for each
+/// (`aggregate::finish_collected`).
+fn element_call(row: &Row) -> String {
+    format!("__rdb_row_json({}, {})", row.present.as_deref().unwrap_or("1"), row.fields)
+}
+
+/// `sql` with the edits made; one inside another waits for the next round.
+pub(super) fn with_edits(sql: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by_key(|e| (e.0, e.1));
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut at = 0;
+    for (start, end, text) in edits {
+        if start < at {
+            continue;
+        }
+        out.push_str(&sql[at..start]);
+        out.push_str(&text);
+        at = end;
+    }
+    out.push_str(&sql[at..]);
+    out
+}
+
+/// Whether the statement may hold a whole row as JSON.
+fn may_have_one(sql: &str) -> bool {
+    const CALLS: &[&[u8]] = &[
+        b"to_json", b"json_agg", b"jsonb_agg", b"json_arrayagg", b"json_build_", b"jsonb_build_", b"json_object_agg",
+        b"jsonb_object_agg",
+    ];
+    contains_ignore_ascii_case(sql, b"json") && CALLS.iter().any(|w| contains_ignore_ascii_case(sql, w))
+}
+
+/// The statement with its whole rows written out, `None` when it has none.
+pub(crate) fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Option<String> {
+    if !may_have_one(sql) {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    // Rows nest: each round writes the outermost.
+    for _ in 0..32 {
+        let next = {
+            let sql = out.as_deref().unwrap_or(sql);
+            let text = Text::new(sql)?;
+            // A view keeps the row as written: its columns are the table's
+            // when it is read. A routine's body is read when it runs.
+            if text.is(0, "CREATE") {
+                let mut i = 1;
+                while i < text.t.len() && !text.is(i, "AS") {
+                    if text.is_any(i, &["VIEW", "FUNCTION", "PROCEDURE", "TRIGGER", "POLICY", "RULE"]) && !text.is(i - 1, "MATERIALIZED") {
+                        return None;
+                    }
+                    i += 1;
+                }
+            }
+            let reader = Reader { text, columns_of, depth: std::cell::Cell::new(0) };
+            let edits = reader.edits();
+            if edits.is_empty() {
+                break;
+            }
+            with_edits(sql, edits)
+        };
+        out = Some(next);
+    }
+    out
+}
+
+thread_local! {
+    /// The names of the session's temporary tables while its statement is
+    /// rewritten ([`with_temporary`]).
+    static TEMPORARY: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` (a statement's text rewrites) with `names` known as temporary
+/// tables: their columns are not those of a table of the same name, and the
+/// statement is read again once it names them by their own.
+pub(crate) fn with_temporary<T>(names: Vec<String>, f: impl FnOnce() -> T) -> T {
+    if names.is_empty() {
+        return f();
+    }
+    let before = TEMPORARY.with(|t| t.replace(names));
+    let out = f();
+    TEMPORARY.with(|t| t.replace(before));
+    out
+}
+
+/// [`rewrite`] over the database's tables.
+pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
+    let columns_of = |name: &str| -> Option<Vec<Column>> {
+        if TEMPORARY.with(|t| t.borrow().iter().any(|n| n == name)) {
+            return None;
+        }
+        let view = database.schema_view(name)?;
+        let fields = &view.schema().fields;
+        let columnar = view.schema().special.is_columnar();
+        Some(
+            fields
+                .iter()
+                .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+                .map(|f| Column {
+                    json: columnar && f.json_text,
+                    ..Column::new(&f.name, !crate::core::rql::nullable::is_nullable(&f.name, fields))
+                })
+                .collect(),
+        )
+    };
+    let out = rewrite(sql, &columns_of)?;
+    crate::core::rql::prepared::note_rewritten();
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Column, rewrite};
+
+    fn columns(name: &str) -> Option<Vec<Column>> {
+        let names: &[&str] = match name {
+            "a" => &["id", "name"],
+            "b" => &["id", "a_id", "label"],
+            "sm" => &["id", "sm"],
+            "q" => &["order", "Up"],
+            _ => return None,
+        };
+        Some(names.iter().map(|n| Column::new(n, *n == "id")).collect())
+    }
+
+    #[track_caller]
+    fn check(sql: &str, expected: &str) {
+        assert_eq!(rewrite(sql, &columns).as_deref().unwrap_or("(as written)"), expected, "{sql}");
+    }
+
+    const B: &str = "'id', b.id, 'a_id', b.a_id, 'label', b.label";
+
+    #[test]
+    fn a_tables_row_is_its_columns() {
+        check("SELECT row_to_json(b) FROM b", &format!("SELECT __rdb_record_json({B}) AS row_to_json FROM b"));
+        check("SELECT to_json(b.*)::text FROM b", &format!("SELECT __rdb_record_json({B})::text AS to_json FROM b"));
+        check("SELECT to_jsonb(b) - 'id' FROM b", &format!("SELECT to_jsonb(__rdb_record_json({B})) - 'id' FROM b"));
+        check("SELECT row_to_json(b, true) AS j FROM b", &format!("SELECT __rdb_record_json_of(1, 1, {B}) AS j FROM b"));
+        check("SELECT json_agg(b ORDER BY id) FROM b", &format!("SELECT json_agg(__rdb_row_json(1, {B}) ORDER BY id) FROM b"));
+        check("SELECT to_json(q) FROM q", "SELECT __rdb_record_json('order', q.\"order\", 'Up', q.\"Up\") AS to_json FROM q");
+    }
+
+    #[test]
+    fn a_column_of_the_name_is_the_column() {
+        check("SELECT to_json(sm) FROM sm", "(as written)");
+        check("SELECT (SELECT json_agg(sm) FROM b sm) FROM sm", "(as written)");
+        check("SELECT to_json(s) FROM generate_series(1, 2) s", "(as written)");
+        check("SELECT to_json(v) FROM unknown v", "(as written)");
+        check("SELECT to_json(id) FROM b", "(as written)");
+    }
+
+    #[test]
+    fn derived_tables_and_with_queries() {
+        check(
+            "SELECT coalesce(json_agg(x), '[]') FROM (SELECT b.*, a.name AS n FROM b JOIN a ON a.id = b.a_id) x",
+            "SELECT coalesce(json_agg(__rdb_row_json(1, 'id', x.id, 'a_id', x.a_id, 'label', x.label, 'n', x.n)), '[]') \
+             FROM (SELECT b.*, a.name AS n FROM b JOIN a ON a.id = b.a_id) x",
+        );
+        check(
+            "WITH x (k) AS (SELECT * FROM a) SELECT jsonb_agg(x) FROM x",
+            "WITH x (k) AS (SELECT * FROM a) SELECT jsonb_agg(__rdb_record_json('k', x.k, 'name', x.name)) FROM x",
+        );
+        check(
+            "SELECT row_to_json(v) FROM (VALUES (1, 'a')) v(k, t)",
+            "SELECT __rdb_record_json('k', v.k, 't', v.t) AS row_to_json FROM (VALUES (1, 'a')) v(k, t)",
+        );
+        // Two columns of one name.
+        check("SELECT json_agg(x) FROM (SELECT a.id, b.id FROM a, b) x", "(as written)");
+    }
+
+    #[test]
+    fn an_outer_joins_missing_row_is_null() {
+        check(
+            "SELECT json_agg(b) FROM a LEFT JOIN b ON b.a_id = a.id",
+            &format!("SELECT json_agg(__rdb_row_json(num_nonnulls(b.id), {B})) FROM a LEFT JOIN b ON b.a_id = a.id"),
+        );
+        check(
+            "SELECT to_json(l) FROM a LEFT JOIN LATERAL (SELECT max(b.id) AS m FROM b WHERE b.a_id = a.id) l ON true",
+            "SELECT __rdb_record_json('m', l.m) AS to_json FROM a \
+             LEFT JOIN LATERAL (SELECT max(b.id) AS m FROM b WHERE b.a_id = a.id) l ON true",
+        );
+    }
+
+    #[test]
+    fn nested_documents() {
+        check(
+            "SELECT a.id, (SELECT json_agg(b) FROM b WHERE b.a_id = a.id) FROM a",
+            &format!("SELECT a.id, (SELECT json_agg(__rdb_row_json(1, {B})) FROM b WHERE b.a_id = a.id) FROM a"),
+        );
+        check(
+            "SELECT json_agg(row_to_json((SELECT d FROM (SELECT a.id, a.name AS n) d))) FROM a",
+            "SELECT json_agg(__rdb_record_json('id', a.id, 'n', a.name)) FROM a",
+        );
+        check(
+            "SELECT json_build_object('a', a, 'k', 1) FROM a",
+            "SELECT json_build_object('a', __rdb_record_json('id', a.id, 'name', a.name), 'k', 1) FROM a",
+        );
+    }
+
+    #[test]
+    fn rows_written_out_and_arrays_of_rows() {
+        check("SELECT row_to_json(ROW(1, 'a'))", "SELECT __rdb_record_json('f1', 1, 'f2', 'a') AS row_to_json");
+        check("SELECT to_json((1, ROW(2)))", "SELECT __rdb_record_json('f1', 1, 'f2', __rdb_record_json('f1', 2)) AS to_json");
+        check("SELECT to_json((1))", "(as written)");
+        check(
+            "SELECT array_to_json(array_agg(a)) FROM a",
+            "SELECT ('[' || string_agg(coalesce(__rdb_record_json('id', a.id, 'name', a.name)::text, 'null'), ',' )  || ']')::json \
+             AS array_to_json FROM a",
+        );
+    }
+
+    #[test]
+    fn writes_returning_and_views() {
+        check(
+            "UPDATE a SET name = 'x' WHERE id = 1 RETURNING row_to_json(a)",
+            "UPDATE a SET name = 'x' WHERE id = 1 RETURNING __rdb_record_json('id', a.id, 'name', a.name) AS row_to_json",
+        );
+        check(
+            "INSERT INTO a VALUES (1, 'x') RETURNING to_jsonb(a) AS j",
+            "INSERT INTO a VALUES (1, 'x') RETURNING to_jsonb(__rdb_record_json('id', a.id, 'name', a.name)) AS j",
+        );
+        check(
+            "INSERT INTO a (id, name) VALUES (1, 'x') ON CONFLICT DO NOTHING RETURNING row_to_json(a) AS j",
+            "INSERT INTO a (id, name) VALUES (1, 'x') ON CONFLICT DO NOTHING RETURNING __rdb_record_json('id', a.id, 'name', a.name) AS j",
+        );
+        check("CREATE VIEW v AS SELECT row_to_json(a) AS j FROM a", "(as written)");
+    }
+}

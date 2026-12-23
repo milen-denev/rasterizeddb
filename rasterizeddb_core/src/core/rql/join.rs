@@ -8191,9 +8191,20 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
     {
         return figure_column_name(&text[1..text.len() - 1]);
     }
+    // A subquery has its column's name.
+    if crate::core::sql_scan::starts_with_keyword(text, "SELECT") {
+        let columns = crate::core::rql::join_using::derived_columns(text)?;
+        return columns.into_iter().next().filter(|name| name != "?column?").map(|name| (name, 2));
+    }
     // `ARRAY[…]` is named `array`, as PostgreSQL's `FigureColname` names it.
     if crate::core::rql::expr::array_constructor_body(text).is_some() {
         return Some(("array".to_string(), 2));
+    }
+    // `x AT TIME ZONE z` is a call of `timezone`.
+    if !crate::core::sql_scan::starts_with_keyword(text, "CASE")
+        && let Some((value, zone)) = at_time_zone(text)
+    {
+        return (is_single_operand(value) && is_single_operand(zone)).then(|| ("timezone".to_string(), 2));
     }
     if let Some((operand, type_name)) = crate::core::rql::expr::trailing_cast(text) {
         // `a + b::int` casts `b` alone, so the item is the sum and unnamed.
@@ -8225,8 +8236,19 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
         return Some(named.unwrap_or_else(|| ("case".to_string(), 1)));
     }
     if text.eq_ignore_ascii_case("TRUE") || text.eq_ignore_ascii_case("FALSE") {
-        // PostgreSQL reads a boolean constant as a cast of a string to `bool`.
-        return Some(("bool".to_string(), 1));
+        return None;
+    }
+    // `a[1]` and `(a)[1]` are named after `a`.
+    if let Some(value) = subscripted(text) {
+        return if is_single_operand(value) { figure_column_name(value) } else { None };
+    }
+    // `(row).field` after the field.
+    if let Some((row, field)) = text.rsplit_once('.')
+        && row.ends_with(')')
+        && is_column_reference(field)
+        && is_single_operand(row)
+    {
+        return Some((field.trim_matches('"').to_string(), 2));
     }
     if is_column_reference(text) {
         let (_, column) = split_qualified(text);
@@ -8249,10 +8271,71 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
                 }
                 return cast_name(figure_column_name(&inside[..last]), &inside[last + 2..]);
             }
+            // `not (x)` calls nothing.
+            if function.eq_ignore_ascii_case("NOT") {
+                return None;
+            }
+            // `trim` is written for one of three functions.
+            if function.eq_ignore_ascii_case("TRIM") {
+                let inside = text[open + 1..].trim_start();
+                let side = |word: &str| crate::core::sql_scan::starts_with_keyword(inside, word);
+                let name = if side("LEADING") { "ltrim" } else if side("TRAILING") { "rtrim" } else { "btrim" };
+                return Some((name.to_string(), 2));
+            }
             return Some((function.to_ascii_lowercase(), 2));
         }
     }
     None
+}
+
+/// The two sides of the last top-level `AT TIME ZONE` of `text`.
+fn at_time_zone(text: &str) -> Option<(&str, &str)> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"zone") {
+        return None;
+    }
+    let mut found = None;
+    let mut from = 0;
+    while let Some(at) = find_keyword(text, "AT", from) {
+        from = at + 2;
+        let rest = text[from..].trim_start();
+        if !crate::core::sql_scan::starts_with_keyword(rest, "TIME") {
+            continue;
+        }
+        let rest = rest[4..].trim_start();
+        if crate::core::sql_scan::starts_with_keyword(rest, "ZONE") {
+            found = Some((text[..at].trim(), rest[4..].trim()));
+        }
+    }
+    found
+}
+
+/// What the subscript ending `text` is of; `None` when it ends in none, or
+/// is an `ARRAY[…]`.
+fn subscripted(text: &str) -> Option<&str> {
+    if !text.ends_with(']') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let (mut depth, mut open, mut i) = (0i32, 0, 0);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'[' => {
+                if depth == 0 {
+                    open = i;
+                }
+                depth += 1;
+            }
+            b']' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    let value = text[..open].trim_end();
+    (depth == 0 && !value.is_empty() && !value.eq_ignore_ascii_case("ARRAY")).then_some(value)
 }
 
 /// A cast's name: its operand's when that is a strong one, else the type's.
@@ -8298,6 +8381,20 @@ fn is_single_operand(text: &str) -> bool {
     {
         return true;
     }
+    if at_time_zone(text).is_some_and(|(value, zone)| is_single_operand(value) && is_single_operand(zone)) {
+        return true;
+    }
+    if let Some(value) = subscripted(text) {
+        return is_single_operand(value);
+    }
+    if crate::core::rql::expr::array_constructor_body(text).is_some() {
+        return true;
+    }
+    // `B'1010'`, `E'a'`: the letter is the literal's.
+    let text = match text.as_bytes() {
+        [b'b' | b'B' | b'x' | b'X' | b'e' | b'E' | b'n' | b'N', b'\'', ..] => &text[1..],
+        _ => text,
+    };
     if text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 {
         // One literal, unless a quote inside it closes it early: `'a' || 'b'`.
         let inner = &text[1..text.len() - 1];
@@ -8316,6 +8413,10 @@ fn is_single_operand(text: &str) -> bool {
 /// name, without a length or precision.
 fn pg_type_name(written: &str) -> String {
     let lower = written.trim().to_ascii_lowercase();
+    // `"char"`, the one-byte type, is not `char`.
+    if lower == "\"char\"" {
+        return "char".to_string();
+    }
     let base = lower
         .split(['(', '['])
         .next()
@@ -10823,6 +10924,31 @@ mod column_name_tests {
             ("a::numeric(10,2)", "a"),
             ("a::text::varchar(3)", "a"),
             ("(a + 1)::int", "int4"),
+            ("true", "?column?"),
+            ("not (a)", "?column?"),
+            ("NOT a", "?column?"),
+            ("exists (SELECT 1)", "exists"),
+            ("(EXISTS (SELECT 1))::int", "exists"),
+            ("B'1010'::int", "int4"),
+            ("'a'::\"char\"", "char"),
+            ("'20240101'::timestamptz AT TIME ZONE 'UTC'", "timezone"),
+            ("(ts AT TIME ZONE 'UTC')::date", "timezone"),
+            ("a + ts AT TIME ZONE 'UTC'", "?column?"),
+            ("ARRAY[1, 2]", "array"),
+            ("(ARRAY[1, 2])[1]", "array"),
+            ("ia[1]", "ia"),
+            ("t.ia[1:2]", "ia"),
+            ("(ia)[1]", "ia"),
+            ("ia[1] + ia[2]", "?column?"),
+            ("ia[1]::text", "ia"),
+            ("(f(x)).n", "n"),
+            ("trim(a)", "btrim"),
+            ("trim(LEADING 'x' FROM a)", "ltrim"),
+            ("trim(trailing from a)", "rtrim"),
+            ("(SELECT count(*) FROM b)::int", "count"),
+            ("(SELECT a.id FROM a)", "id"),
+            ("CASE WHEN a THEN 1 ELSE b END", "b"),
+            ("CASE WHEN a THEN 1 END", "case"),
         ] {
             assert_eq!(pg_column_name(item), name, "{item}");
         }

@@ -1875,9 +1875,9 @@ source) all run now and are no longer gaps. What is still missing:
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
-  column change nothing. Missing: `range_agg`, `row_to_json` of a table's
-  whole row (`row_to_json(t)`; of `row(…)`, and of a derived table that names
-  its columns, it works), the XML functions,
+  column change nothing. A whole row is a value only as JSON (`row_to_json(t)`,
+  `to_jsonb(t)`, `json_agg(x)`, `json_build_object('t', t)`): `SELECT t FROM t`,
+  `t::text` and `array_agg(t)` are not. Missing: `range_agg`, the XML functions,
   `json_to_record` and `json_to_recordset` (the `jsonb_*` ones work),
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
