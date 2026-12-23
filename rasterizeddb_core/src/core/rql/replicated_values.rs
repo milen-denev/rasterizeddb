@@ -450,7 +450,10 @@ fn varying_defaults(
             let d = schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(c))?;
             // With the functions it calls as they are now, as a row's own.
             let expression = d.current(database.id).unwrap_or_else(|_| d.expression.as_str().into());
-            (d.identity.is_none() && varies(&expression)).then(|| (c.clone(), expression.into_owned()))
+            // (One that reads a table is worked out by the write itself, which
+            // sends its value: `table_defaults`.)
+            (d.identity.is_none() && varies(&expression) && !crate::core::rql::table_defaults::holds_a_query(&expression))
+                .then(|| (c.clone(), expression.into_owned()))
         })
         .collect();
     Some((columns, defaults))
@@ -770,6 +773,46 @@ async fn fold_add_column_default(sql: &str, database: &crate::core::database::Da
     Fold::Rewritten(format!("{} {}", t[..actions_at].trim_end(), actions.join(", ")))
 }
 
+/// `sql`, an `ALTER TABLE` that ran here, for the peers: each column of
+/// `filled` it added, its default read from a table, is added with the value
+/// its rows took here, and the statement then sets the declared default.
+/// `None` when it does not read so.
+pub(crate) fn with_filled_columns(sql: &str, filled: &[(String, String)]) -> Option<String> {
+    let t = sql.trim().trim_end_matches(';').trim_end();
+    let rest = strip_word(strip_word(t, "ALTER")?, "TABLE")?;
+    let rest = strip_word(rest, "IF").and_then(|r| strip_word(r, "EXISTS")).unwrap_or(rest);
+    let rest = strip_word(rest, "ONLY").unwrap_or(rest);
+    let (_, actions_text) = take_identifier(rest)?;
+    let actions_at = t.len() - actions_text.len();
+    let mut actions: Vec<String> = Vec::new();
+    let mut appended: Vec<String> = Vec::new();
+    for action in split_top_commas(actions_text) {
+        let action = action.trim();
+        let added = strip_word(action, "ADD").and_then(|after_add| {
+            let definition = strip_word(after_add, "COLUMN").unwrap_or(after_add);
+            let named = strip_word(definition, "IF")
+                .and_then(|r| strip_word(r, "NOT"))
+                .and_then(|r| strip_word(r, "EXISTS"))
+                .unwrap_or(definition);
+            let column = stored_name(take_identifier(named)?.0);
+            let (_, literal) = filled.iter().find(|(c, _)| c.eq_ignore_ascii_case(&column))?;
+            let (without_default, expression) = crate::core::rql::column_default::split_clause(definition);
+            appended.push(format!(
+                "ALTER COLUMN {} SET DEFAULT {}",
+                crate::core::rql::ctas::quote_ident(&column),
+                expression?
+            ));
+            Some(format!("ADD COLUMN {} DEFAULT {literal}", without_default.trim()))
+        });
+        actions.push(added.unwrap_or_else(|| action.to_string()));
+    }
+    if appended.len() != filled.len() {
+        return None;
+    }
+    actions.extend(appended);
+    Some(format!("{} {}", t[..actions_at].trim_end(), actions.join(", ")))
+}
+
 /// Whether `table` may hold a row: a plain table with any pointer record
 /// (a deleted row's included); a partitioned one, always.
 async fn table_may_have_rows(database: &crate::core::database::Database, table: &str) -> bool {
@@ -829,6 +872,16 @@ mod tests {
         // Never folded to one value for the statement.
         let folded = crate::core::rql::executor::fold_where_constants("SELECT id FROM t WHERE random() < 0.5 AND id < 1 + 1");
         assert_eq!(folded, "SELECT id FROM t WHERE random() < 0.5 AND id < 2");
+    }
+
+    #[test]
+    fn an_added_column_is_sent_with_the_value_its_rows_took() {
+        let filled = [("w".to_string(), "23".to_string())];
+        assert_eq!(
+            with_filled_columns("ALTER TABLE t ADD COLUMN w int DEFAULT g_s(2) NOT NULL, ADD k int;", &filled).as_deref(),
+            Some("ALTER TABLE t ADD COLUMN w int NOT NULL DEFAULT 23, ADD k int, ALTER COLUMN w SET DEFAULT g_s(2)")
+        );
+        assert_eq!(with_filled_columns("ALTER TABLE t ADD COLUMN k int DEFAULT 1", &filled), None);
     }
 
     fn rewritten(sql: &str) -> String {

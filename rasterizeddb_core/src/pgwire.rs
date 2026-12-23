@@ -3836,6 +3836,11 @@ struct SessionState {
     settings_scope: bool,
     /// What that statement's settings go back to, once it changed one.
     settings_undo: Option<Box<set_config::SettingsUndo>>,
+    /// Who the session is outside the `SECURITY DEFINER` body it is running
+    /// (its role, and the one it logged in as where they differ), while it
+    /// is its owner: whom its settings go back to, and why it may not change
+    /// role (`policy_paths::enter_definer`).
+    definer_caller: Option<(Principal, Option<Principal>)>,
     /// `PREPARE`d statements by name (`sql_prepare`).
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
     /// The cursors `DECLARE` made (`cursors`).
@@ -4320,6 +4325,7 @@ impl SessionState {
             settings: HashMap::new(),
             settings_scope: false,
             settings_undo: None,
+            definer_caller: None,
             sql_prepared: HashMap::new(),
             cursors: cursors::Cursors::default(),
             dump_model: None,
@@ -6181,8 +6187,7 @@ fn dml_ctes_as_reads(query: &str) -> Option<String> {
         } else {
             body.to_string()
         };
-        let columns = def.columns.as_ref().map(|c| format!(" ({})", c.join(", "))).unwrap_or_default();
-        parts.push(format!("{}{} AS ({})", def.name, columns, read));
+        parts.push(format!("{} AS ({read})", def.head()));
     }
     changed.then(|| format!("WITH {} {}", parts.join(", "), outer))
 }
@@ -13690,6 +13695,20 @@ where
         return Ok(());
     }
 
+    // Its privileges, as PostgreSQL asks them: a lock keeps others off a
+    // table, so it is not for a role that may do nothing with it. Not of the
+    // locks the engine takes for a statement whose own were asked.
+    if state.transaction.is_some()
+        && state.role_rights()
+        && !state.partition_internal
+        && !state.principal.may_administer()
+        // (Not by its whole first word: the engine reads `LOCKs` as `LOCK s`.)
+        && crate::core::sql_scan::after_leading_comments(stmt).get(..4).is_some_and(|w| w.eq_ignore_ascii_case("LOCK"))
+        && let Some((code, message)) = Box::pin(privilege_statements::lock_refusal(database, state, stmt)).await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
+
     // On a node that replicates, a write carries the values of its
     // non-deterministic calls (`now()`, `random()`, `gen_random_uuid()`):
     // the peers run the statement's text again (`rql::replicated_values`).
@@ -14506,6 +14525,10 @@ where
             || crate::core::rql::subquery::find_scalar_subquery(stmt).is_some())
         && !crate::core::rql::generated::declares_generated(stmt)
     {
+        // Nor in a DEFAULT, which PostgreSQL refuses it in as well.
+        if let Some((code, message)) = crate::core::rql::table_defaults::written_query_refusal(stmt) {
+            return fail_statement(state, stream, code, message).await;
+        }
         match crate::core::rql::executor::substitute_in_subqueries(
             stmt,
             database,
@@ -18313,6 +18336,10 @@ where
                         fix_snapshot(database, t.id, level);
                     }
                     if let Some(read_only) = modes.read_only {
+                        if let Some(why) = read_write_refusal(t, read_only) {
+                            fail_statement(state, stream, "25001", why).await?;
+                            return Ok(true);
+                        }
                         t.read_only = read_only;
                     }
                 }
@@ -19052,6 +19079,21 @@ fn isolation_change_refusal(t: &SessionTransaction, level: IsolationLevel) -> Op
     }
 }
 
+/// Why the open block may not become `read_only`, `None` when it may: a
+/// `READ ONLY` one that has run a query stays so, as in PostgreSQL (25001),
+/// or a body run in it could take the mode off and write.
+fn read_write_refusal(t: &SessionTransaction, read_only: bool) -> Option<&'static str> {
+    if read_only || !t.read_only {
+        None
+    } else if !t.savepoints.is_empty() {
+        Some("cannot set transaction read-write mode inside a read-only transaction")
+    } else if t.queried {
+        Some("transaction read-write mode must be set before any query")
+    } else {
+        None
+    }
+}
+
 /// An isolation level as `default_transaction_isolation` and
 /// `transaction_isolation` take it, quoted or not: PostgreSQL's four names.
 /// `SERIALIZABLE` runs as `REPEATABLE READ` and `READ UNCOMMITTED` as
@@ -19184,6 +19226,9 @@ where
             return fail_statement(state, stream, "22023", &message).await;
         };
         if let Some(t) = state.transaction.as_mut() {
+            if let Some(why) = read_write_refusal(t, read_only) {
+                return fail_statement(state, stream, "25001", why).await;
+            }
             t.read_only = read_only;
         }
     }
@@ -19397,6 +19442,14 @@ async fn change_setting<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    // A `SECURITY DEFINER` body is its owner to its end, as in PostgreSQL:
+    // changed there, the role would be the owner's to give away, or the
+    // caller's to keep.
+    if state.definer_caller.is_some() && matches!(key, "role" | "session_authorization") {
+        let message = format!("cannot set parameter \"{key}\" within security-definer function");
+        fail_statement(state, stream, "42501", &message).await?;
+        return Ok(true);
+    }
     // `SET LOCAL` outside a block has nothing to be local to but its own
     // statement: PostgreSQL warns, and the session keeps what it had.
     if local && state.transaction.is_none() {

@@ -697,14 +697,15 @@ async fn a_before_insert_trigger_sees_the_defaults() {
         cells(&db, &mut s, "INSERT INTO d (n, qty) VALUES ('x', DEFAULT), ('y', 1) RETURNING id, qty, n").await,
         ["2|6|x", "3|2|y"]
     );
-    // A counter not known yet, as after a restart, starts above the rows.
+    // A counter not known any more, as after a crash, goes on past the ids
+    // written ahead, as PostgreSQL's does.
     crate::core::rql::sequence::forget(db.id, &[crate::core::rql::sequence::sequence_name("d", "id")]);
     ok(&db, &mut s, "UPDATE d SET n = 'z' WHERE id = 3").await;
-    assert_eq!(cells(&db, &mut s, "INSERT INTO d (n) VALUES ('w') RETURNING id, seen").await, ["4|4 5 true"]);
-    ok(&db, &mut s, "DELETE FROM d WHERE id = 4").await;
+    assert_eq!(cells(&db, &mut s, "INSERT INTO d (n) VALUES ('w') RETURNING id, seen").await, ["34|34 5 true"]);
+    ok(&db, &mut s, "DELETE FROM d WHERE id = 34").await;
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM d WHERE made BETWEEN now() - interval '1 hour' AND now() + interval '1 hour'").await, "3");
     assert_eq!(cells(&db, &mut s, "INSERT INTO d (id) OVERRIDING SYSTEM VALUE VALUES (9) RETURNING id").await, ["9"]);
-    assert_eq!(cells(&db, &mut s, "INSERT INTO d (id) OVERRIDING USER VALUE VALUES (99) RETURNING id").await, ["5"]);
+    assert_eq!(cells(&db, &mut s, "INSERT INTO d (id) OVERRIDING USER VALUE VALUES (99) RETURNING id").await, ["35"]);
     for sql in ["INSERT INTO d (id) VALUES (9)", "INSERT INTO d (id) SELECT 3", "UPDATE d SET id = 1"] {
         if sql.starts_with("UPDATE") {
             passing_trigger(&db, &mut s, "d").await;
@@ -1122,6 +1123,80 @@ async fn a_part_with_its_own_with_writes_and_fires() {
             assert_eq!(logged(&db, &mut s).await, expected, "{sql}");
         }
         assert_eq!(cells(&db, &mut s, &format!("SELECT id, n FROM {table}")).await, ["6|r"]);
+    }
+}
+
+/// A `WITH` item whose name needs its quotes is read by that name, whether or
+/// not the table written has triggers. The answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_item_whose_name_needs_quotes_is_read() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    told(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    for table in ["bare", "stated", "rowed"] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, n text)")).await;
+        ok(&db, &mut s, &format!("CREATE TABLE {table}_k (id int PRIMARY KEY, up int REFERENCES {table} ON DELETE CASCADE ON UPDATE CASCADE)")).await;
+        ok(&db, &mut s, &format!("CREATE TRIGGER k AFTER UPDATE OR DELETE ON {table}_k FOR EACH STATEMENT EXECUTE FUNCTION st()")).await;
+    }
+    ok(&db, &mut s, "CREATE TRIGGER s AFTER INSERT OR UPDATE OR DELETE ON stated FOR EACH STATEMENT EXECUTE FUNCTION st()").await;
+    ok(&db, &mut s, "CREATE TRIGGER r BEFORE INSERT OR UPDATE ON rowed FOR EACH ROW EXECUTE FUNCTION same()").await;
+    for table in ["bare", "stated", "rowed"] {
+        let cases: [(&str, &[&str]); 10] = [
+            (r#"WITH "My CTE" AS (SELECT 11 AS a), x AS (INSERT INTO w SELECT a, 'q' FROM "My CTE" RETURNING *) SELECT x.*, "My CTE".a FROM x, "My CTE""#, &["11|q|11"]),
+            (r#"WITH "My CTE" AS (SELECT 13 AS a) INSERT INTO w SELECT "My CTE".a, 'q' FROM "My CTE" RETURNING *"#, &["13|q"]),
+            (r#"INSERT INTO w WITH "a.b" ("Id", nn) AS (SELECT 14, 'it''s') SELECT "a.b"."Id", nn FROM "a.b" RETURNING *"#, &["14|it's"]),
+            (
+                r#"WITH "it's" AS (SELECT 15 AS a), "say ""hi""" AS (SELECT a + 1 AS a FROM "it's") INSERT INTO w SELECT a, 'z' FROM "say ""hi""" RETURNING *"#,
+                &["16|z"],
+            ),
+            // Names that differ by case alone, one of them the table's.
+            (
+                r#"WITH "Abc" AS (SELECT 1 AS a), abc AS (SELECT 2 AS a), "ABC" AS (SELECT 3 AS a) INSERT INTO w SELECT "Abc".a * 100 + ABC.a * 10 + "ABC".a, 'c' FROM "Abc", Abc, "ABC" RETURNING *"#,
+                &["123|c"],
+            ),
+            (r#"WITH "W" AS (SELECT 17 AS id, 'own' AS n) INSERT INTO w SELECT id, n FROM "W" RETURNING *"#, &["17|own"]),
+            (r#"WITH x AS (WITH "Жук" AS NOT MATERIALIZED (SELECT 18 AS a) INSERT INTO w SELECT a, 'u' FROM "Жук" RETURNING *) SELECT * FROM x"#, &["18|u"]),
+            (
+                r#"WITH "Abc" AS (SELECT 1 AS a), x AS (WITH abc AS (SELECT 19 AS a) INSERT INTO w SELECT abc.a, "Abc".a::text FROM "Abc", ABC RETURNING *) SELECT x.*, "Abc".a FROM x, "Abc""#,
+                &["19|1|1"],
+            ),
+            (
+                r#"WITH "My CTE" AS (SELECT 11 AS a, 'c' AS b) INSERT INTO w SELECT a, b FROM "My CTE" ON CONFLICT (id) DO UPDATE SET n = excluded.n || (SELECT b FROM "My CTE") RETURNING *"#,
+                &["11|cc"],
+            ),
+            (
+                r#"WITH RECURSIVE "R" (k) AS (SELECT 20 UNION ALL SELECT k + 1 FROM "R" WHERE k < 22) INSERT INTO w SELECT k, 'r' FROM "R" RETURNING *"#,
+                &["20|r", "21|r", "22|r"],
+            ),
+        ];
+        for (sql, rows) in cases {
+            let sql = sql.replace("INTO w ", &format!("INTO {table} ")).replace("\"W\"", &format!("\"{}\"", table.to_uppercase()));
+            assert_eq!(cells(&db, &mut s, &sql).await, rows, "{sql}");
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {table}_k VALUES (1, 11), (2, 13)")).await;
+        ok(&db, &mut s, "DELETE FROM lg").await;
+        let fired = |event: &str| match table {
+            "stated" => vec![format!("s {event}"), format!("k {event}")],
+            _ => vec![format!("k {event}")],
+        };
+        let sql = format!(r#"WITH "My CTE" AS (SELECT 11 AS a) UPDATE {table} SET id = 12 FROM "My CTE" WHERE {table}.id = "My CTE".a RETURNING {table}.id"#);
+        assert_eq!(cells(&db, &mut s, &sql).await, ["12"], "{sql}");
+        assert_eq!(logged(&db, &mut s).await, fired("UPDATE"), "{sql}");
+        let sql = format!(r#"WITH "a(b" AS (SELECT 12 AS a) DELETE FROM {table} USING "a(b" WHERE {table}.id = "a(b".a RETURNING {table}.id"#);
+        assert_eq!(cells(&db, &mut s, &sql).await, ["12"], "{sql}");
+        assert_eq!(logged(&db, &mut s).await, fired("DELETE"), "{sql}");
+        let sql = format!(r#"WITH "Gone" AS (DELETE FROM {table} WHERE id = 13 RETURNING *) SELECT "Gone".id, n FROM "Gone""#);
+        assert_eq!(cells(&db, &mut s, &sql).await, ["13|q"], "{sql}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {table}_k")).await, "0");
+        // One of them is not the other.
+        for sql in [
+            format!(r#"WITH "Abc" AS (SELECT 1 AS a) INSERT INTO {table} SELECT a, 'e' FROM abc"#),
+            format!(r#"WITH abc AS (SELECT 1 AS a) INSERT INTO {table} SELECT a, 'e' FROM "Abc""#),
+        ] {
+            let e = send(&db, &mut s, &sql).await.expect_err(&sql);
+            assert!(e.contains("42P01"), "{sql}: {e}");
+        }
     }
 }
 

@@ -396,10 +396,7 @@ where
                 Ok(Some((defs, outer))) => {
                     let defs: Vec<String> = defs
                         .iter()
-                        .map(|d| {
-                            let columns = d.columns.as_ref().map(|c| format!(" ({})", c.join(", "))).unwrap_or_default();
-                            format!("{}{} AS ({})", d.name, columns, d.body)
-                        })
+                        .map(|d| format!("{} AS ({})", d.head(), d.body))
                         .collect();
                     format!("WITH {} SELECT * FROM ({outer}) AS __view_probe LIMIT 0", defs.join(", "))
                 }
