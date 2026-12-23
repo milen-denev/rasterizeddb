@@ -337,7 +337,9 @@ pub(crate) async fn serve_connection(
     #[cfg(not(unix))]
     let watch = None;
     let mut io = Packets::new(stream);
-    let conn_id = super::next_connection_id();
+    // Held for the life of the connection, which has it alone.
+    let number = crate::core::cancel::ConnectionNumber::new();
+    let conn_id = number.get();
     let nonce = {
         let mut n = [0u8; 20];
         crate::auth::fill_random(&mut n);
@@ -386,7 +388,7 @@ pub(crate) async fn serve_connection(
         host: peer.clone(),
         database: parking_lot::Mutex::new(database.clone()),
         cancel: parking_lot::Mutex::new(None),
-        kill: tokio::sync::Notify::new(),
+        end: Default::default(),
         since: std::time::Instant::now(),
         query: parking_lot::Mutex::new(None),
     });
@@ -442,24 +444,38 @@ pub(crate) async fn serve_connection(
         questions: Default::default(),
         peer_watch: watch,
     };
-    let result = match session.open(&database).await {
-        Ok(()) => {
-            let status = session.status(false);
-            results::write_ok(&mut session.io, 0, 0, status, 0, "", false);
-            session.io.flush().await?;
-            session.command_loop().await
+    let end = session.registered.end.clone();
+    let serving = async {
+        match session.open(&database).await {
+            Ok(()) => {
+                let status = session.status(false);
+                results::write_ok(&mut session.io, 0, 0, status, 0, "", false);
+                session.io.flush().await?;
+                session.command_loop().await
+            }
+            Err(error) => {
+                session.err(&error);
+                session.io.flush().await
+            }
         }
-        Err(error) => {
-            results::write_err(&mut session.io, &error);
-            session.io.flush().await
-        }
+    };
+    let result = tokio::select! {
+        biased;
+        done = serving => done,
+        // Ended, and still waiting for a client that does not read.
+        _ = end.overdue() => Ok(()),
     };
     super::registry().lock().remove(&conn_id);
     session.drop_temp_tables().await;
     if let Some(bridge) = session.bridge.take() {
         bridge.terminate().await;
     }
-    let _ = session.io.stream.shutdown().await;
+    let closing = session.io.stream.shutdown();
+    if end.is_ended() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), closing).await;
+    } else {
+        let _ = closing.await;
+    }
     result
 }
 
@@ -981,6 +997,35 @@ impl Session {
                 ]
             })
             .collect();
+        // The sessions of the other protocols, under the process ids
+        // `pg_stat_activity` has: `KILL` takes them too.
+        let me = self.context();
+        for (pid, a) in crate::core::cancel::activities() {
+            if a.protocol == "mysql"
+                || a.state == "starting"
+                || !crate::pgwire::proxied::reaches(&me, &a.user, &a.database)
+            {
+                continue;
+            }
+            let active = a.state == "active";
+            let since = if active { a.query_start.unwrap_or(a.state_change) } else { a.state_change };
+            let host = match (a.client_addr, a.client_port) {
+                (Some(ip), Some(port)) => std::net::SocketAddr::new(ip, port).to_string(),
+                (Some(ip), None) => ip.to_string(),
+                _ => String::new(),
+            };
+            let info = (active && !a.query.is_empty()).then(|| process_info(&a.database, &a.query));
+            rows.push(vec![
+                Some(pid.to_string()),
+                Some(a.user),
+                Some(host),
+                Some(a.database),
+                Some(if active { "Query" } else { "Sleep" }.into()),
+                Some(since.elapsed().unwrap_or_default().as_secs().to_string()),
+                Some(a.protocol.to_string()),
+                info,
+            ]);
+        }
         rows.sort_by_key(|r| r[0].as_deref().and_then(|v| v.parse::<u32>().ok()));
         rows
     }
@@ -1123,6 +1168,7 @@ impl Session {
             implicit_assignment: true,
             room_given: false,
             port: Some("mysql"),
+            end: Some(self.registered.end.clone()),
         };
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
             Ok(mut bridge) => {
@@ -1212,12 +1258,13 @@ impl Session {
             let close_at = if in_block { super::CLOSING_ALL } else { super::CLOSING };
             let registered = self.registered.clone();
             let packet = tokio::select! {
+                biased;
+                _ = registered.end.wait() => return Ok(()),
                 p = self.io.read_command() => match p {
                     Ok(p) => p,
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
                 },
-                _ = registered.kill.notified() => return Ok(()),
                 _ = stopping.wait_for(|s| *s >= close_at) => return Ok(()),
             };
             let Some(&command) = packet.first() else {
@@ -1370,6 +1417,13 @@ impl Session {
     }
 
     fn err(&mut self, error: &MyError) {
+        // Whatever failed because the connection was ended says so.
+        if self.registered.end.is_ended() {
+            let ended = MyError::new(1317, "70100", "Query execution was interrupted: the connection was killed");
+            self.last_error = Some(ended.clone());
+            results::write_err(&mut self.io, &ended);
+            return;
+        }
         self.last_error = Some(error.clone());
         results::write_err(&mut self.io, error);
     }
@@ -1454,14 +1508,44 @@ impl Session {
         }
     }
 
+    /// Ends the session `pid` of another protocol, or what it runs, as its
+    /// `pg_terminate_backend` and `pg_cancel_backend` do.
+    fn kill_session(&self, pid: u32, query_only: bool) -> Result<(), MyError> {
+        use crate::pgwire::proxied::reaches;
+        let unknown = || MyError::new(1094, "HY000", format!("Unknown thread id: {pid}"));
+        let target = i32::try_from(pid)
+            .ok()
+            .and_then(crate::core::cancel::session_by_pid)
+            .filter(|s| !s.is_terminated())
+            .ok_or_else(unknown)?;
+        let (user, database, protocol) = {
+            let a = target.activity.lock().unwrap_or_else(|e| e.into_inner());
+            (a.user.clone(), a.database.clone(), a.protocol)
+        };
+        // A MySQL client is known by its connection's number alone.
+        if protocol == "mysql" {
+            return Err(unknown());
+        }
+        let me = self.context();
+        if !reaches(&me, &user, &database) {
+            if !crate::core::policy_hooks::tenancy().may_see_database(&me, &database) {
+                return Err(unknown());
+            }
+            return Err(MyError::new(1095, "HY000", format!("You are not owner of thread {pid}")));
+        }
+        if query_only {
+            target.flag_current(crate::core::cancel::CancelReason::UserRequest);
+        } else {
+            log::info!("session {pid} ({user}@{database}) ended by {}@{}", me.role, me.database);
+            target.terminate();
+        }
+        Ok(())
+    }
+
     fn kill(&mut self, id: u32, query_only: bool) -> Result<(), MyError> {
         let target = super::registry().lock().get(&id).cloned();
         let Some(target) = target else {
-            return Err(MyError::new(
-                1094,
-                "HY000",
-                format!("Unknown thread id: {id}"),
-            ));
+            return self.kill_session(id, query_only);
         };
         if !self.same_account(&target) && !self.administers_sessions() {
             // A thread of a database this session is not told of is no
@@ -1485,7 +1569,7 @@ impl Session {
             crate::pgwire::proxied::cancel(pid, key);
         }
         if !query_only {
-            target.kill.notify_one();
+            target.end.end();
         }
         Ok(())
     }
@@ -3509,6 +3593,7 @@ impl Session {
             implicit_assignment: true,
             room_given: false,
             port: Some("mysql"),
+            end: Some(self.registered.end.clone()),
         };
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
             Ok(b) => Ok(b),
@@ -4423,6 +4508,10 @@ impl Session {
         // One statement, all of the file included: its time, a KILL and the
         // client leaving end it.
         let whole = began && self.bridge().begin_whole();
+        if whole {
+            let text = self.registered.query.lock().clone().unwrap_or_else(|| "LOAD DATA".to_string());
+            self.bridge().doing(text.as_bytes());
+        }
         let mut open = began;
         // A record has a slot for each column, of which a statement takes
         // 65535.
@@ -5459,6 +5548,12 @@ impl Session {
     /// has, a KILL and the client leaving end it, wherever it is.
     async fn call(&mut self, tokens: &[Token], more: bool, rows_mode: Rows) -> io::Result<bool> {
         let whole = self.bridge().begin_whole();
+        if whole {
+            let text = self.registered.query.lock().clone();
+            // One prepared over the binary protocol has no text here.
+            let text = text.unwrap_or_else(|| format!("CALL {}", tokens.get(1).and_then(|t| t.ident()).unwrap_or("")));
+            self.bridge().doing(text.as_bytes());
+        }
         let ran = self.call_procedure(tokens, more, rows_mode).await;
         if whole {
             self.bridge().end_whole();
@@ -6371,6 +6466,11 @@ impl Session {
     async fn drop_temp_tables(&mut self) {
         if self.temp_tables.is_empty() || self.bridge.is_none() {
             return;
+        }
+        if self.bridge().session_gone() {
+            let tables = std::mem::take(&mut self.temp_tables).into_values().map(|t| crate::sqlcompat::ident_sql(&t)).collect();
+            let catalog = self.shared.catalog.clone();
+            return Box::pin(self.bridge().drop_once_gone(&catalog, tables)).await;
         }
         if self.bridge().in_block() {
             let _ = self.silent("ROLLBACK").await;

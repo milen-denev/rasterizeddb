@@ -1344,8 +1344,9 @@ pub struct Activity {
     /// (aborted)`; `starting` until the session is established.
     pub state: &'static str,
     pub query: String,
-    /// The protocol the client speaks: `postgres`, `native`, or `proxied`
-    /// (MySQL or SQL Server, run through a pgwire session).
+    /// The protocol the client speaks: `postgres`, `native`, `mysql` or
+    /// `tds` (both run through a pgwire session), or `proxied` for a
+    /// session a gateway opened.
     pub protocol: &'static str,
 }
 
@@ -1484,15 +1485,21 @@ impl SessionCancel {
             return outer.became_idle(status);
         }
         let now = std::time::SystemTime::now();
+        // Between two statements of what a front end runs as one: its client
+        // is still waiting.
+        let goes_on = self.whole.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        if status == b'I' {
+            a.xact_start = None;
+        }
+        if goes_on {
+            return;
+        }
         a.state = match status {
             b'T' => "idle in transaction",
             b'E' => "idle in transaction (aborted)",
             _ => "idle",
         };
-        if status == b'I' {
-            a.xact_start = None;
-        }
         a.state_change = now;
     }
 }
@@ -1829,13 +1836,50 @@ fn registry() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<Se
     REGISTRY.get_or_init(Default::default)
 }
 
+/// Process ids that name a connection and not a session of it: a MySQL
+/// client's connection number, which outlives the sessions a `USE` opens. In
+/// one numbering with the sessions', so that `KILL` of a number means one
+/// thing. Locked after [`registry`].
+fn numbers() -> &'static std::sync::Mutex<std::collections::HashSet<i32>> {
+    static NUMBERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i32>>> = std::sync::OnceLock::new();
+    NUMBERS.get_or_init(Default::default)
+}
+
+/// A connection's own number, given back when dropped.
+pub(crate) struct ConnectionNumber(i32);
+
+impl ConnectionNumber {
+    #[cfg_attr(not(feature = "mysql_wire"), allow(dead_code))]
+    pub(crate) fn new() -> Self {
+        let map = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut numbers = numbers().lock().unwrap_or_else(|e| e.into_inner());
+        let number = fresh_pid(crate::core::policy_hooks::installed(), |n| map.contains_key(&n) || numbers.contains(&n));
+        numbers.insert(number);
+        ConnectionNumber(number)
+    }
+
+    #[cfg_attr(not(feature = "mysql_wire"), allow(dead_code))]
+    pub(crate) fn get(&self) -> u32 {
+        self.0 as u32
+    }
+}
+
+impl Drop for ConnectionNumber {
+    fn drop(&mut self) {
+        numbers().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
 /// Registers a new session under a fresh `(pid, key)`. `key` must come from a
 /// cryptographic generator: it is all that stands between any client able to
 /// open a connection and every other session's running statement.
 pub fn register_session(key: [u8; 4]) -> CancelRegistration {
     start_overrun_watch();
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-    let pid = fresh_pid(crate::core::policy_hooks::installed(), |pid| map.contains_key(&pid));
+    let pid = {
+        let numbers = numbers().lock().unwrap_or_else(|e| e.into_inner());
+        fresh_pid(crate::core::policy_hooks::installed(), |pid| map.contains_key(&pid) || numbers.contains(&pid))
+    };
     let session = Arc::new(SessionCancel::new(key, pid, None));
     map.insert(pid, session.clone());
     CancelRegistration {
@@ -2341,6 +2385,38 @@ mod cancel_request_tests {
         assert_eq!(statement.tripped(), Some(CancelReason::UserRequest));
         drop(published);
         assert!(!reg.session.flag_current(CancelReason::UserRequest));
+    }
+
+    /// Catches a connection's number that is also some session's: `KILL` of
+    /// it would mean two things.
+    #[test]
+    fn a_connections_number_is_no_sessions() {
+        let numbers: Vec<ConnectionNumber> = (0..64).map(|_| ConnectionNumber::new()).collect();
+        let sessions: Vec<CancelRegistration> = (0..64).map(|_| register_session([0; 4])).collect();
+        let mut all: Vec<i32> = numbers.iter().map(|n| n.0).chain(sessions.iter().map(|s| s.pid)).collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 128);
+        assert!(all[0] > 0);
+        let gone = numbers[0].0;
+        drop(numbers);
+        assert!(!super::numbers().lock().unwrap().contains(&gone));
+    }
+
+    /// Catches a session shown idle between two statements of what its front
+    /// end runs as one.
+    #[test]
+    fn a_session_is_at_work_until_all_of_it_is_done() {
+        let reg = register_session([7; 4]);
+        let state = || reg.session.activity.lock().unwrap().state;
+        reg.session.set_whole(Some(Arc::new(StatementCancel::new(None))));
+        reg.session.statement_started("SELECT 1");
+        reg.session.became_idle(b'I');
+        assert_eq!(state(), "active");
+        assert!(reg.session.activity.lock().unwrap().xact_start.is_none());
+        reg.session.set_whole(None);
+        reg.session.became_idle(b'T');
+        assert_eq!(state(), "idle in transaction");
     }
 
     #[test]

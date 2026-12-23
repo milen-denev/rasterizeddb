@@ -633,6 +633,9 @@ struct Session {
     /// The database the login named, as it named it: a pooled connection's
     /// reset goes back to it, as SQL Server's does after a `USE`.
     login_shown: String,
+    /// Ends the connection: `KILL`, and `pg_terminate_backend` of its
+    /// session.
+    end: StdArc<crate::pgwire::proxied::ClientEnd>,
 }
 
 impl Drop for Session {
@@ -777,6 +780,7 @@ pub(crate) async fn serve_connection(
         recovery: login_packet.recovery.is_some(),
         state_told: (true, 0),
         state_seq: 0,
+        end: Default::default(),
     };
     // A client reconnecting a connection that broke (a server restart under
     // a pool) says what its session was: the options are set again here.
@@ -828,13 +832,24 @@ pub(crate) async fn serve_connection(
             return Ok(());
         }
     }
-    let result = session.request_loop().await;
+    let end = session.end.clone();
+    let result = tokio::select! {
+        biased;
+        done = session.request_loop() => done,
+        // Ended, and still waiting for a client that does not read.
+        _ = end.overdue() => Ok(()),
+    };
     session.wire.stop_listening();
     session.drop_temps_at_close().await;
     if let Some(bridge) = session.bridge.take() {
         bridge.terminate().await;
     }
-    let _ = session.wire.stream.shutdown().await;
+    let closing = session.wire.stream.shutdown();
+    if end.is_ended() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), closing).await;
+    } else {
+        let _ = closing.await;
+    }
     let _ = peer;
     result
 }
@@ -1295,6 +1310,8 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "22007" | "22008" => (241, 16),
         "0A000" => (40000, 16),
         "25P02" | "25P03" => (3998, 16),
+        // The connection was ended: `KILL`, `pg_terminate_backend`.
+        "57P01" => (596, 21),
         // What is prepared through a session may take no more memory.
         crate::core::kept::Full::SQLSTATE if n.message.contains("prepared statements") => (701, 17),
         _ => (50000, 16),
@@ -1321,6 +1338,7 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         // SQL Server 2022 names the table, column and value; the engine's
         // message has none of them.
         2628 => Some("String or binary data would be truncated.".to_string()),
+        596 => Some("Cannot continue the execution because the session is in the kill state.".to_string()),
         8115 => {
             let ty = match n.message.split_whitespace().next() {
                 Some("integer") => "int",
@@ -1609,6 +1627,7 @@ impl Session {
             implicit_assignment: true,
             room_given: false,
             port: Some("tds"),
+            end: Some(self.end.clone()),
         }
     }
 
@@ -1745,11 +1764,14 @@ impl Session {
 
     async fn request_loop(&mut self) -> io::Result<()> {
         let mut stopping = self.shared.stopping.subscribe();
+        let end = self.end.clone();
         loop {
             // A stop leaves an open transaction its time (`MsServer::drain`).
             let in_block = self.bridge.as_ref().is_some_and(|b| b.in_block());
             let close_at = if in_block { super::CLOSING_ALL } else { super::CLOSING };
             let message = tokio::select! {
+                biased;
+                _ = end.wait() => return Ok(()),
                 m = self.wire.read() => match m {
                     Ok(m) => m,
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
@@ -1880,6 +1902,21 @@ impl Session {
             self.error_number = e.number;
             return;
         }
+        // Whatever failed because the connection was ended says so.
+        let ended;
+        let e = if self.end.is_ended() && e.number != 596 {
+            ended = TsqlError {
+                line: e.line,
+                ..error_from_engine(&PgNotice {
+                    code: "57P01".into(),
+                    message: crate::pgwire::proxied::ENDED.into(),
+                    ..Default::default()
+                })
+            };
+            &ended
+        } else {
+            e
+        };
         tds::message(
             self.wire.reply(),
             true,
@@ -2859,6 +2896,9 @@ impl Session {
         log::debug!("T-SQL batch: {text}");
         self.in_rpc = false;
         let whole = self.begin_whole();
+        if whole {
+            self.bridge().doing(text.as_bytes());
+        }
         let ran = self.batch(&text, None).await;
         if whole {
             self.bridge().end_whole();
@@ -3563,9 +3603,10 @@ impl Session {
             }
             "EXEC" | "EXECUTE" => self.exec_statement(tokens, params).await,
             "WAITFOR" => Box::pin(self.wait_for(&next, tokens, params)).await,
-            "GRANT" | "DENY" | "REVOKE" | "DBCC" | "BACKUP" | "RESTORE" | "GOTO" | "KILL" => {
+            "GRANT" | "DENY" | "REVOKE" | "DBCC" | "BACKUP" | "RESTORE" | "GOTO" => {
                 Err(TsqlError::unsupported(head))
             }
+            "KILL" => self.kill(tokens),
             "ALTER" if next == "DATABASE" => {
                 // SET SINGLE_USER, RECOVERY, COLLATE …: storage and access
                 // settings the engine does not have.
@@ -4887,6 +4928,9 @@ impl Session {
             let more = r.remaining() > 0 && matches!(r.buf[r.pos], 0x80 | 0xff);
             self.rpc_outputs.clear();
             let whole = self.begin_whole();
+            if whole {
+                self.bridge().doing(format!("EXEC {proc_name}").as_bytes());
+            }
             let called = self.call(&proc_name, params).await;
             if whole {
                 self.bridge().end_whole();
@@ -5315,6 +5359,66 @@ impl Session {
         hit.then_some(out)
     }
 
+    /// `KILL n`: ends the session `sys.dm_exec_sessions` lists as `n`, of
+    /// any protocol, as `pg_terminate_backend` does.
+    fn kill(&mut self, tokens: &[Token]) -> Result<Flow, TsqlError> {
+        let id = match tokens.get(1).map(|t| &t.tok) {
+            Some(Tok::Num(n)) if tokens.len() == 2 => n.parse::<i32>().ok(),
+            _ => None,
+        };
+        let Some(id) = id else {
+            return Err(TsqlError::unsupported("KILL with anything but a session id"));
+        };
+        if self.trancount > 0 {
+            return Err(TsqlError::new(6115, "KILL command cannot be used inside user transactions."));
+        }
+        let own = self.bridge().pid;
+        let database = self.bridge().database_name.clone();
+        let me = crate::core::policy_hooks::SessionContext {
+            role: &self.login.user,
+            database: &database,
+            protocol: "tds",
+            superuser: self.login.superuser,
+        };
+        // The numbers shown are the process ids cut to a smallint: two
+        // sessions may share one, and then neither is guessed at. A session
+        // of a database this one is not told of is no session.
+        let named: Vec<(i32, bool)> = crate::core::cancel::activities()
+            .into_iter()
+            .filter(|(pid, a)| (*pid & 0x7fff == id || *pid == id) && a.state != "starting")
+            .filter_map(|(pid, a)| {
+                let may = pid == own || crate::pgwire::proxied::reaches(&me, &a.user, &a.database);
+                let told = may || crate::core::policy_hooks::tenancy().may_see_database(&me, &a.database);
+                told.then_some((pid, may))
+            })
+            .collect();
+        let unknown = || TsqlError::new(6106, format!("Process ID {id} is not an active process ID."));
+        let pid = match named.as_slice() {
+            [] => return Err(unknown()),
+            [(pid, _)] if *pid == own => {
+                return Err(TsqlError::new(6104, "Cannot use KILL to kill your own process."));
+            }
+            [(pid, true)] => *pid,
+            [_] => {
+                return Err(TsqlError {
+                    class: 14,
+                    ..TsqlError::new(6102, "User does not have permission to use the KILL statement.")
+                });
+            }
+            _ => {
+                return Err(TsqlError::new(
+                    50000,
+                    format!("Session id {id} stands for more than one session: end it with pg_terminate_backend(pid)"),
+                ));
+            }
+        };
+        let target = crate::core::cancel::session_by_pid(pid).filter(|s| !s.is_terminated()).ok_or_else(unknown)?;
+        log::info!("session {pid} ended by {}@{database}", me.role);
+        target.terminate();
+        self.statement_done(0, 0, 0);
+        Ok(Flow::Next)
+    }
+
     /// A connection's `#tables` and table variables go with it.
     async fn drop_temps_at_close(&mut self) {
         if self.bridge.is_none() {
@@ -5326,6 +5430,11 @@ impl Session {
         }
         if tables.is_empty() {
             return;
+        }
+        if self.bridge().session_gone() {
+            let catalog = self.shared.catalog.clone();
+            let tables = tables.iter().map(|t| ident_sql(t)).collect();
+            return Box::pin(self.bridge().drop_once_gone(&catalog, tables)).await;
         }
         if self.bridge().in_block() {
             let _ = self.silent("ROLLBACK").await;
@@ -5743,7 +5852,7 @@ impl Session {
     /// Fills [`Self::extras`] with what the batch asks of the catalogue
     /// besides the tables, as far as the login may see it: a superuser all; a
     /// plain role the objects it holds a permission on, the definitions of
-    /// its own, itself with its roles, and its own session.
+    /// its own, itself with its roles, and its own user's sessions.
     async fn read_extras(&mut self) {
         let wants = self.extras_wants;
         self.extras_stale = false;
@@ -5814,10 +5923,22 @@ impl Session {
         }
         if wants.sessions {
             let own = self.bridge().pid;
+            // Beside a superuser's view of all: its own user's, which `KILL`
+            // takes from it.
+            let here = self.bridge().database_name.clone();
+            let reaches = |a: &crate::core::cancel::Activity| {
+                let me = crate::core::policy_hooks::SessionContext {
+                    role: &self.login.user,
+                    database: &here,
+                    protocol: "tds",
+                    superuser: self.login.superuser,
+                };
+                crate::pgwire::proxied::reaches(&me, &a.user, &a.database)
+            };
             let (host, app, peer) = (self.host.clone(), self.app.clone(), self.peer.parse::<std::net::SocketAddr>().ok());
             x.sessions = crate::core::cancel::activities()
                 .into_iter()
-                .filter(|(pid, a)| *pid == own || superuser && a.state != "starting")
+                .filter(|(pid, a)| *pid == own || a.state != "starting" && (superuser || reaches(a)))
                 .map(|(pid, a)| {
                     let me = pid == own;
                     let running = me || a.state == "active";
@@ -6531,6 +6652,9 @@ impl Session {
     /// leaving end it.
     async fn bulk_load(&mut self, message: &Message) -> Result<u64, TsqlError> {
         let whole = self.begin_whole();
+        if whole {
+            self.bridge().doing(b"INSERT BULK");
+        }
         let loaded = self.bulk_rows(message).await;
         if whole {
             self.bridge().end_whole();
