@@ -22713,10 +22713,13 @@ async fn execute_alter_table_action(
     };
     // A ledger table or vault takes only the ALTERs its policy admits
     // (`ledger_hooks`), before anything is locked or written.
-    if let Err(e) = crate::core::ledger_hooks::admit(
-        &schema,
-        crate::core::ledger_hooks::WriteKind::Alter(plan.action.ledger_label()),
-    ) {
+    // (A column-only table is asked under names of its own: it takes more.)
+    let clause = if schema.special.is_column_only() {
+        plan.action.column_only_label(&schema.fields)
+    } else {
+        plan.action.ledger_label()
+    };
+    if let Err(e) = crate::core::ledger_hooks::admit(&schema, crate::core::ledger_hooks::WriteKind::Alter(clause)) {
         return ddl_error(&e);
     }
 
@@ -23420,6 +23423,19 @@ async fn execute_alter_table_action(
                 }
             };
 
+            // A column-only table keeps a column: its rows are counted by
+            // their columns, and those that wait in its row files could not
+            // be moved without one.
+            #[cfg(feature = "columnar")]
+            if schema.special.is_column_only()
+                && nullable::visible_fields(&schema.fields).iter().all(|f| f.write_order == field.write_order)
+            {
+                return ddl_error(&format!(
+                    "0A000: column \"{}\" is the last one of column-only table \"{}\", and dropping it is not supported",
+                    field.name, plan.table_name
+                ));
+            }
+
             // The partial unique indexes, the column, its companion and its
             // declarations go as the reload's work, all or nothing (B5): a
             // failure part-way leaves the column and its indexes as they were.
@@ -24026,7 +24042,7 @@ async fn execute_alter_table_action(
             if !schema
                 .fields
                 .iter()
-                .any(|f| f.name.eq_ignore_ascii_case(&name))
+                .any(|f| f.name.eq_ignore_ascii_case(&name) && !f.is_deleted)
             {
                 return ddl_error(&format!("column '{}' does not exist", name));
             }

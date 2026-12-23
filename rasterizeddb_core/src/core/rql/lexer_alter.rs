@@ -228,6 +228,37 @@ impl AlterAction {
             AlterAction::NoOp { .. } => "NO-OP",
         }
     }
+
+    /// The clause as a column-only table is asked about it
+    /// (`columnar::admit`). Not [`Self::ledger_label`]: such a table takes
+    /// what changes its schema alone, and a ledger table does not. `fields`
+    /// are the table's.
+    pub fn column_only_label(&self, fields: &[crate::core::row::schema::SchemaField]) -> &'static str {
+        match self {
+            // Nothing is done for a column that is there, whatever it is
+            // written with.
+            AlterAction::AddColumn { name, if_not_exists: true, .. }
+                if fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)) =>
+            {
+                "NO-OP"
+            }
+            AlterAction::AlterColumn { detail, .. } => {
+                let upper = detail.to_ascii_uppercase();
+                let words: Vec<&str> = upper.split_whitespace().collect();
+                match words.as_slice() {
+                    // Which sequence numbers it, and nothing in a row.
+                    ["SET" | "ADD", "GENERATED", ..] | ["DROP", "IDENTITY", ..] => "ALTER COLUMN IDENTITY",
+                    // How it is planned for and stored, which is not asked
+                    // about here.
+                    ["SET", "STATISTICS" | "STORAGE" | "COMPRESSION", ..] => "ALTER COLUMN SETTING",
+                    ["SET" | "RESET", options, ..] if options.starts_with('(') => "ALTER COLUMN SETTING",
+                    _ => "ALTER COLUMN",
+                }
+            }
+            AlterAction::ConstraintClause { drop: true, .. } => "DROP CONSTRAINT",
+            _ => self.ledger_label(),
+        }
+    }
 }
 
 pub fn parse_alter_table_actions(sql: &str) -> Result<Vec<AlterTable>, String> {

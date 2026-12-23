@@ -149,7 +149,7 @@ async fn a_column_only_table_refuses_what_changes_a_row() {
         "ALTER TABLE ro ADD COLUMN z INT NOT NULL DEFAULT 4",
         "ALTER TABLE ro ADD COLUMN z INT DEFAULT 4",
         "ALTER TABLE ro ADD COLUMN z JSONB",
-        "ALTER TABLE ro DROP COLUMN note",
+        "ALTER TABLE ro ALTER COLUMN note TYPE BIGINT USING length(note)",
         "CREATE TABLE ro_bad (id BIGINT PRIMARY KEY) USING column_only",
         "CREATE TABLE ro_bad (id BIGINT UNIQUE) USING column_only",
     ] {

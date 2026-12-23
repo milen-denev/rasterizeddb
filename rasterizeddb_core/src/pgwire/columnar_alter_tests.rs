@@ -349,3 +349,163 @@ async fn a_nul_in_an_error_keeps_the_connection() {
     }
     assert_eq!(seen, [b'E', b'C']);
 }
+
+/// The SQLSTATE `sql` fails with.
+async fn code_of(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    code_and_message(&failed(db, s, sql).await).0
+}
+
+/// A column dropped and added again under its name has nothing of the one
+/// before, in the row groups as in the row files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_column_does_not_come_back_with_the_next_of_its_name() {
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().to_string();
+    let mut db = Arc::new(Database::new_named(&root, false, "dropped_again").await);
+    let mut s = session(&db);
+    let name = |lie: Lie| format!("dc_{}", format!("{lie:?}").to_lowercase());
+    for lie in LIES {
+        let t = name(lie);
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, b BIGINT, name TEXT DEFAULT 'n') USING column_only")).await;
+        put(&db, &mut s, &t, &["(1, 10, 'a')", "(2, NULL, 'b')", "(3, 30, NULL)", "(4, 40, 'd')"], lie).await;
+        // In a block that is rolled back it is as it was.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} DROP COLUMN b")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await, "1|a;2|b;3|;4|d", "{t}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await, "1|10|a;2||b;3|30|;4|40|d", "{t}");
+
+        ok(&db, &mut s, &format!("ALTER TABLE {t} DROP COLUMN b")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await, "1|a;2|b;3|;4|d", "{t}");
+        failed(&db, &mut s, &format!("SELECT b FROM {t}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 'e')")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN b BIGINT")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(*), count(b), sum(b) FROM {t}")).await, "5|0|", "{t}");
+        ok(&db, &mut s, &format!("INSERT INTO {t} (id, b) VALUES (6, 60)")).await;
+    }
+    for restarted in [false, true] {
+        for lie in LIES {
+            let t = name(lie);
+            assert_eq!(
+                read(&db, &mut s, &format!("SELECT id, name, b FROM {t} ORDER BY id")).await,
+                "1|a|;2|b|;3||;4|d|;5|e|;6|n|60",
+                "{t}, restarted: {restarted}"
+            );
+        }
+        if restarted {
+            return;
+        }
+        drop(s);
+        drop(db);
+        crate::core::wal::remove_for(&root);
+        db = Arc::new(Database::new_named(&root, false, "dropped_again").await);
+        s = session(&db);
+    }
+}
+
+/// What changes a column-only table's schema alone is taken, and the rest is
+/// refused before anything is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_only_table_takes_what_leaves_its_rows_as_they_are() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for lie in LIES {
+        let t = format!("sa_{}", format!("{lie:?}").to_lowercase());
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, v INT, w TEXT, CONSTRAINT v_low CHECK (v < 100)) USING column_only")).await;
+        put(&db, &mut s, &t, &["(1, 10, 'a')", "(2, 20, NULL)", "(3, NULL, 'c')", "(4, 40, 'd')"], lie).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN v SET DEFAULT 5")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} (id) VALUES (5)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN v DROP DEFAULT")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} (id) VALUES (6)")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN v SET STATISTICS 100")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN w SET STORAGE EXTERNAL")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN w SET COMPRESSION pglz")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (7, 70, repeat('long ', 1000))")).await;
+
+        assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (8, 100, NULL)")).await, "23514", "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} DROP CONSTRAINT v_high")).await, "42704", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} DROP CONSTRAINT IF EXISTS v_high")).await;
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} DROP CONSTRAINT v_low")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (8, 100, NULL)")).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (8, 100, NULL)")).await, "23514", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} DROP CONSTRAINT v_low")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (8, 100, NULL)")).await;
+
+        let rows = "1|10|1;2|20|0;3||1;4|40|1;5|5|0;6||0;7|70|5000;8|100|0";
+        let all = format!("SELECT id, v, coalesce(length(w), 0) FROM {t} ORDER BY id");
+        assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
+        for what in [
+            "ALTER COLUMN v TYPE BIGINT",
+            "ADD COLUMN z INT DEFAULT 4",
+            "ADD COLUMN z INT NOT NULL",
+            "ADD COLUMN z INT GENERATED ALWAYS AS (v + 1) STORED",
+            "ADD UNIQUE (id)",
+            "ADD PRIMARY KEY (id)",
+            "DROP COLUMN w, ADD UNIQUE (id)",
+        ] {
+            assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} {what}")).await, "0A000", "{t}: {what}");
+            assert_eq!(read(&db, &mut s, &all).await, rows, "{t}: {what}");
+        }
+        // There already, whatever it is written with.
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN IF NOT EXISTS v INT NOT NULL DEFAULT 4")).await;
+        // The last column stays.
+        ok(&db, &mut s, &format!("ALTER TABLE {t} DROP COLUMN v, DROP COLUMN w")).await;
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} DROP COLUMN id")).await, "0A000", "{t}");
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(*), sum(id) FROM {t}")).await, "8|36", "{t}");
+    }
+}
+
+/// A dump writes an identity column and a `SERIAL` as an ALTER each, behind
+/// the table: the next number follows the rows, before and after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dump_with_counted_columns_is_restored() {
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().to_string();
+    let db = Arc::new(Database::new_named(&root, false, "counted_restore").await);
+    let mut s = session(&db);
+    for (t, rows_first) in [("ca", true), ("cb", false)] {
+        ok(&db, &mut s, &format!("CREATE TABLE public.{t} (id integer NOT NULL, n integer NOT NULL, v integer) USING column_only")).await;
+        let rows = format!("INSERT INTO public.{t} SELECT g, g, g FROM generate_series(1, 100) g");
+        if rows_first {
+            ok(&db, &mut s, &rows).await;
+        }
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "ALTER TABLE public.{t} ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY (SEQUENCE NAME public.{t}_id_seq \
+                 START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1)"
+            ),
+        )
+        .await;
+        ok(&db, &mut s, &format!("CREATE SEQUENCE public.{t}_n_seq AS integer START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1")).await;
+        ok(&db, &mut s, &format!("ALTER SEQUENCE public.{t}_n_seq OWNED BY public.{t}.n")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE ONLY public.{t} ALTER COLUMN n SET DEFAULT nextval('public.{t}_n_seq'::regclass)")).await;
+        if !rows_first {
+            ok(&db, &mut s, &rows).await;
+        }
+        ok(&db, &mut s, &format!("SELECT pg_catalog.setval('public.{t}_id_seq', 100, true)")).await;
+        ok(&db, &mut s, &format!("SELECT pg_catalog.setval('public.{t}_n_seq', 100, true)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} (v) VALUES (-1)")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT id, n FROM {t} WHERE v = -1")).await, "101|101", "{t}");
+    }
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&root);
+    let db = Arc::new(Database::new_named(&root, false, "counted_restore").await);
+    let mut s = session(&db);
+    for t in ["ca", "cb"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} (v) VALUES (-2)")).await;
+        // (Numbers may be skipped by a restart, and none is given twice.)
+        assert_eq!(
+            read(&db, &mut s, &format!("SELECT count(*), count(DISTINCT id), count(DISTINCT n), min(id) > 101, min(n) > 101 FROM {t} WHERE v = -2")).await,
+            "1|1|1|t|t",
+            "{t}"
+        );
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(*), count(DISTINCT id) FROM {t}")).await, "102|102", "{t}");
+    }
+}
