@@ -326,6 +326,9 @@ mod tests {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockTable {
     pub tables: Vec<String>,
+    /// Whether each of `tables` was written `ONLY t`: a partitioned table
+    /// without its partitions.
+    pub only: Vec<bool>,
     /// The mode as PostgreSQL names it; [`PgLockMode::table_mode`] is the one
     /// of the four this engine takes (never weaker).
     ///
@@ -335,16 +338,28 @@ pub struct LockTable {
     pub nowait: bool,
 }
 
-/// The relation of one item of a `LOCK TABLE` list: `ONLY a`, `ONLY (a)` and
-/// `a *` are `a`. A partitioned table is locked as one either way, which is
-/// never less than `ONLY` asks for.
-fn lock_target(item: &str) -> &str {
+/// The relation of one item of a `LOCK TABLE` list, and whether it was
+/// written `ONLY a` or `ONLY (a)`. `a *` is `a`, with its partitions; the two
+/// together are no statement of PostgreSQL's.
+fn lock_target(item: &str) -> Result<(&str, bool), String> {
     let item = item.trim();
-    if crate::core::sql_scan::starts_with_keyword(item, "ONLY") {
-        let named = item["ONLY".len()..].trim_start();
-        return named.strip_prefix('(').and_then(|n| n.strip_suffix(')')).unwrap_or(named).trim();
+    if item.is_empty() {
+        return Err("syntax error at or near \",\"".to_string());
     }
-    item.strip_suffix('*').unwrap_or(item).trim_end()
+    // (A quoted `"only"` starts with its quote.)
+    let only = crate::core::sql_scan::starts_with_keyword(item, "ONLY");
+    if !only {
+        return Ok((item.strip_suffix('*').unwrap_or(item).trim_end(), false));
+    }
+    let named = item["ONLY".len()..].trim_start();
+    if named.ends_with('*') {
+        return Err("syntax error at or near \"*\"".to_string());
+    }
+    let named = named.strip_prefix('(').and_then(|n| n.strip_suffix(')')).unwrap_or(named).trim();
+    if named.is_empty() {
+        return Err("syntax error at end of input".to_string());
+    }
+    Ok((named, true))
 }
 
 /// Parses `LOCK [TABLE] [ONLY] a [*] [, b] [IN <mode> MODE] [NOWAIT]`.
@@ -375,19 +390,20 @@ pub fn parse_lock_table(sql: &str) -> Option<Result<LockTable, String>> {
         .min()
         .unwrap_or(rest.len());
 
-    let tables: Vec<String> = rest[..list_end]
-        .split(',')
-        .map(|name| {
-            lock_target(name)
-                .trim_matches('"')
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .trim_matches('"')
-                .to_string()
-        })
-        .filter(|name| !name.is_empty())
-        .collect();
+    let mut tables = Vec::new();
+    let mut only = Vec::new();
+    let list = rest[..list_end].trim();
+    for item in list.split(',').filter(|_| !list.is_empty()) {
+        let (named, alone) = match lock_target(item) {
+            Ok(target) => target,
+            Err(e) => return Some(Err(e)),
+        };
+        let name = named.trim_matches('"').rsplit('.').next().unwrap_or("").trim_matches('"');
+        if !name.is_empty() {
+            tables.push(name.to_string());
+            only.push(alone);
+        }
+    }
     if tables.is_empty() {
         return Some(Err("LOCK TABLE names no relation".to_string()));
     }
@@ -436,6 +452,7 @@ pub fn parse_lock_table(sql: &str) -> Option<Result<LockTable, String>> {
 
     Some(Ok(LockTable {
         tables,
+        only,
         mode,
         nowait,
     }))
@@ -485,7 +502,9 @@ mod lock_table_tests {
             parsed("LOCK TABLE \"public\".\"t\"").tables,
             vec!["t".to_string()]
         );
-        assert_eq!(parsed("LOCK TABLE ONLY a, only (public.b), c *, \"only\" IN SHARE MODE").tables, vec!["a", "b", "c", "only"]);
+        let l = parsed("LOCK TABLE ONLY a, only (public.b), c *, \"only\" IN SHARE MODE");
+        assert_eq!(l.tables, vec!["a", "b", "c", "only"]);
+        assert_eq!(l.only, vec![true, true, false, false]);
         assert_eq!(parsed("LOCK tables").tables, vec!["tables"]);
     }
 
@@ -505,5 +524,8 @@ mod lock_table_tests {
         );
         assert!(parse_lock_table("LOCK TABLE t IN SHARE").unwrap().is_err());
         assert!(parse_lock_table("LOCK TABLE").unwrap().is_err());
+        for sql in ["LOCK TABLE ONLY a *", "LOCK TABLE ONLY", "LOCK TABLE a,, b", "LOCK TABLE a, ONLY IN SHARE MODE"] {
+            assert!(parse_lock_table(sql).unwrap().unwrap_err().starts_with("syntax error"), "{sql}");
+        }
     }
 }

@@ -14717,7 +14717,7 @@ async fn execute_lock_table(
     };
     let mode = statement.mode.table_mode();
 
-    for name in &statement.tables {
+    for (name, only) in statement.tables.iter().zip(&statement.only) {
         if !database.has_table(name) && !database.is_partitioned(name) {
             return ddl_error(&format!("relation '{}' does not exist", name));
         }
@@ -14727,8 +14727,8 @@ async fn execute_lock_table(
         // A parent made with PARTITION BY RANGE or LIST, with its partitions
         // (`rql::declared_partitions`), as PostgreSQL locks them: after it, as
         // every statement on it takes them. Those there are now, and this
-        // transaction's own.
-        if !database.declared_partitions.contains(name) {
+        // transaction's own. `ONLY` is the parent alone.
+        if *only || !database.declared_partitions.contains(name) {
             continue;
         }
         let mut partitions = Vec::new();
