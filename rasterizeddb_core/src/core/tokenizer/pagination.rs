@@ -292,6 +292,141 @@ fn starts_pagination(words: &[Word], index: usize) -> bool {
     }
 }
 
+/// `sql` with each `LIMIT`, `OFFSET` and `FETCH FIRST` count that is a
+/// constant expression, at any depth, as the number it makes: `LIMIT 1 + 1`
+/// is `LIMIT 2`, `LIMIT NULL` no limit. Every reader of a page takes a plain
+/// count. `None` when there is none.
+///
+/// A count that holds a subquery or names something is left as it is: the
+/// subquery's value is written in first, and a name is refused by the reader.
+/// The error is a count PostgreSQL refuses, one that is negative or no number.
+pub fn constant_page_counts(sql: &str) -> Result<Option<String>, String> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, matching_close, skip_quoted, starts_with_keyword};
+    if !["limit", "offset", "fetch"].iter().any(|k| contains_ignore_ascii_case(sql, k.as_bytes())) {
+        return Ok(None);
+    }
+    const ENDS: [&str; 13] = [
+        "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "ROW", "ROWS", "ORDER", "WHERE", "RETURNING", "WINDOW",
+    ];
+    let bytes = sql.as_bytes();
+    let past_blanks = |at: usize| at + bytes[at..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let past_word = |at: usize| at + bytes[at..].iter().take_while(|b| is_identifier_byte(**b)).count();
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let (start, end) = (i, past_word(i));
+        i = end.max(i + 1);
+        let word = &bytes[start..end];
+        let limit = word.eq_ignore_ascii_case(b"limit");
+        let offset = word.eq_ignore_ascii_case(b"offset");
+        let fetch = word.eq_ignore_ascii_case(b"fetch");
+        if !(limit || offset || fetch) || (start > 0 && bytes[start - 1] == b'.') {
+            continue;
+        }
+        let mut at = past_blanks(end);
+        if fetch {
+            let next = past_word(at);
+            if ![&b"first"[..], &b"next"[..]].iter().any(|k| bytes[at..next].eq_ignore_ascii_case(k)) {
+                continue;
+            }
+            at = past_blanks(next);
+        }
+        // The count, to the next clause or the parenthesis around it.
+        let mut stop = at;
+        let mut list = false;
+        while stop < bytes.len() {
+            if let Some(end) = skip_quoted(bytes, stop) {
+                stop = end.max(stop + 1);
+                continue;
+            }
+            match bytes[stop] {
+                b'(' => match matching_close(sql, stop) {
+                    Some(close) => stop = close + 1,
+                    None => return Ok(None),
+                },
+                b')' | b';' => break,
+                b',' => {
+                    list = true;
+                    break;
+                }
+                b if is_identifier_byte(b) => {
+                    if ENDS.iter().any(|k| starts_with_keyword(&sql[stop..], k)) {
+                        break;
+                    }
+                    stop = past_word(stop).max(stop + 1);
+                }
+                _ => stop += 1,
+            }
+        }
+        let operand = sql[at..stop].trim_end();
+        // A plain count, a parameter, `ALL`; and a column or an argument of
+        // one of these names (`limit => 5`, `offset - 1`).
+        let expression = !list
+            && operand.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'(' | b'\'' | b'.' | b'_'))
+            && !is_count(operand)
+            && !operand.eq_ignore_ascii_case("ALL")
+            && !operand.contains('$')
+            && !contains_ignore_ascii_case(operand, b"select");
+        if !expression {
+            continue;
+        }
+        let Some(count) = page_count(operand, if offset { "OFFSET" } else { "LIMIT" })? else {
+            continue;
+        };
+        out.push_str(&sql[copied..at]);
+        match count {
+            Some(count) => out.push_str(&count.to_string()),
+            None if offset => out.push('0'),
+            None if limit => out.push_str("ALL"),
+            None => out.push_str(&i64::MAX.to_string()),
+        }
+        copied = at + operand.len();
+        i = copied;
+    }
+    if copied == 0 {
+        return Ok(None);
+    }
+    out.push_str(&sql[copied..]);
+    Ok(Some(out))
+}
+
+/// The value of a `LIMIT` or `OFFSET` count, as PostgreSQL's `bigint` cast
+/// makes it: `Some(None)` for NULL, `None` when it is no constant.
+fn page_count(operand: &str, clause: &str) -> Result<Option<Option<i64>>, String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{eval, parse, static_type, Value};
+    let Ok(expr) = parse(&format!("({operand})::bigint"), &[]) else {
+        return Ok(None);
+    };
+    if parse(operand, &[]).is_ok_and(|e| static_type(&e) == DbType::BOOL) {
+        return Ok(None);
+    }
+    match eval(&expr, &crate::core::row::row::Row::default(), &[]) {
+        Ok(Value::Null) => Ok(Some(None)),
+        Ok(Value::Data { bytes, .. }) => {
+            let Ok(count) = <[u8; 8]>::try_from(bytes.as_slice()).map(i64::from_le_bytes) else {
+                return Ok(None);
+            };
+            if count < 0 {
+                return Err(format!("{clause} must not be negative"));
+            }
+            Ok(Some(Some(count)))
+        }
+        // Division by zero, a text that is no number.
+        Err(e) if crate::pgwire::sqlstate_for(&e).starts_with("22") => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// The row cap and the offset a clause made only of pagination asks for, as
 /// `(limit, offset)`: `OFFSET 2 ROWS FETCH NEXT 3 ROWS ONLY` is `(Some(3),
 /// Some(2))`, and `LIMIT ALL` no cap. Anything else in the clause is an
@@ -413,6 +548,36 @@ mod tests {
             norm("SELECT id FROM t FETCH NEXT 10 ROWS ONLY"),
             "SELECT id FROM t LIMIT 10"
         );
+    }
+
+    #[test]
+    fn a_constant_count_is_its_number() {
+        let counts = |sql: &str| constant_page_counts(sql).unwrap();
+        for (sql, want) in [
+            ("SELECT id FROM t LIMIT 1 + 1", "SELECT id FROM t LIMIT 2"),
+            ("SELECT id FROM t LIMIT (1+1) OFFSET 3 - 2;", "SELECT id FROM t LIMIT 2 OFFSET 1;"),
+            ("SELECT id FROM t LIMIT 2.5", "SELECT id FROM t LIMIT 3"),
+            ("SELECT id FROM t LIMIT '2'", "SELECT id FROM t LIMIT 2"),
+            ("SELECT id FROM t LIMIT NULL OFFSET NULL", "SELECT id FROM t LIMIT ALL OFFSET 0"),
+            ("SELECT id FROM t FETCH FIRST (1 + 1) ROWS ONLY", "SELECT id FROM t FETCH FIRST 2 ROWS ONLY"),
+            ("SELECT * FROM (SELECT id FROM t LIMIT 1 + 1) q", "SELECT * FROM (SELECT id FROM t LIMIT 2) q"),
+        ] {
+            assert_eq!(counts(sql).as_deref(), Some(want), "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM t LIMIT 5 OFFSET 2",
+            "SELECT id FROM t LIMIT ALL",
+            "SELECT id FROM t LIMIT $1 + 1",
+            "SELECT id FROM t LIMIT (SELECT 2)",
+            "SELECT id FROM t FETCH FIRST ROW ONLY",
+            "SELECT t.limit, \"offset\" FROM t WHERE offset - 1 > 5",
+            "SELECT ' LIMIT 1 + 1'",
+            "SELECT id FROM t LIMIT 1, 2",
+        ] {
+            assert_eq!(counts(sql), None, "{sql}");
+        }
+        assert_eq!(constant_page_counts("SELECT 1 LIMIT 1 - 2").unwrap_err(), "LIMIT must not be negative");
+        assert_eq!(constant_page_counts("SELECT 1 OFFSET 1 - 2").unwrap_err(), "OFFSET must not be negative");
     }
 
     /// The count is optional in SQL:2008 and defaults to one row.

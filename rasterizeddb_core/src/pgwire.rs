@@ -7203,6 +7203,7 @@ pub(crate) async fn describe_query(
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
+    let flat = crate::core::tokenizer::pagination::constant_page_counts(&flat).ok().flatten().unwrap_or(flat);
     // `search(...)`, its score, highlight and snippet, as the statement
     // runs (`search::sql::rewrite_query`). Left out, a prepared search with
     // one of them in its list was described as nothing and sent its rows
@@ -11924,6 +11925,17 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `LIMIT 1 + 1` as `LIMIT 2`, before any reader of a page
+    // (`pagination::constant_page_counts`).
+    match crate::core::tokenizer::pagination::constant_page_counts(&stmt) {
+        Ok(Some(text)) => {
+            // The number may be of a parameter's value.
+            crate::core::rql::prepared::note_rewritten();
+            stmt = Cow::Owned(text);
+        }
+        Ok(None) => {}
+        Err(reason) => return Err((sqlstate_for(&reason), reason)),
+    }
     // `search_text` (`core::search`): the type in a table's DDL, and
     // `search(...)` with its score, highlight and snippet in a query, before
     // anything below reads the statement.
@@ -16237,7 +16249,13 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("null value not allowed for object key") {
         return "22004";
     }
-    if has("malformed array literal") || has("invalid input value for enum") {
+    if m.starts_with("limit must not be negative") {
+        return "2201W";
+    }
+    if m.starts_with("offset must not be negative") {
+        return "2201X";
+    }
+    if has("malformed array literal") || has("malformed range literal") || has("invalid input value for enum") {
         return "22P02";
     }
     // `TRUNCATE` of a table another table's foreign key references, that
