@@ -6699,7 +6699,13 @@ pub(crate) fn bare_timestamp_as_instant(body: &str) -> Option<String> {
     let trimmed = body.trim();
     let dated = trimmed.len() >= 8 && trimmed.starts_with(|c: char| c.is_ascii_digit()) && trimmed.contains('-');
     let time = trimmed.find([' ', 'T']).map_or("", |at| &trimmed[at..]);
-    if !dated || trimmed.contains(['+', 'Z', 'z']) || time.contains('-') {
+    let bare = if dated {
+        !trimmed.contains(['+', 'Z', 'z']) && !time.contains('-')
+    } else {
+        // `Jan 2 2024 10:00`, `20240102 10:00`, `1/2/2024`.
+        crate::core::date_input::is_wall_clock(trimmed)
+    };
+    if !bare {
         return None;
     }
     crate::core::value_codec::parse_timestamp_us(trimmed).map(crate::core::value_codec::show_timestamptz_us)
@@ -7493,6 +7499,32 @@ mod tests {
         for kept in ["w = '2026-07-01 10:00+02'", "w = '2026-07-01 10:00Z'", "w = 'now'", "w = '20260701'"] {
             assert_eq!(z(kept), kept);
         }
+    }
+
+    /// Every spelling of a wall clock is given the session's offset, not the
+    /// ISO one alone: one left bare was read as UTC's later.
+    #[test]
+    fn a_bare_constant_in_another_spelling_gets_its_offset() {
+        let zone = crate::core::session_zone::parse("Europe/Sofia").unwrap().0;
+        let clock = crate::core::statement_clock::StatementClock { zone, ..Default::default() };
+        crate::core::statement_clock::on_thread(Some(clock), || {
+            for text in [
+                "2024-01-02 10:00", "Jan 2 2024 10:00", "20240102 10:00", "20240102T10:00", "1/2/2024 10:00", "2024/1/2 10:00",
+                "Jan 2 2024 10:00 AM",
+            ] {
+                assert_eq!(super::bare_timestamp_as_instant(text).as_deref(), Some("2024-01-02 10:00:00+02"), "{text}");
+            }
+            for text in [
+                "Jan 2 2024 10:00 EST", "20240102 10:00+02", "2024/1/2 10:00-05", "20240102 10:00Z", "20240102", "1700000000000000",
+                "", "now", "today", "tomorrow 10:00", "10:00 today", "epoch", "infinity", "-infinity", "some text", "UTC",
+            ] {
+                assert_eq!(super::bare_timestamp_as_instant(text), None, "{text}");
+            }
+            assert_eq!(
+                super::literals_as_instants("w > 'Jan 2 2024 10:00'", &|c| c == "w"),
+                "w > '2024-01-02 10:00:00+02'"
+            );
+        });
     }
 
     /// Each spelling PostgreSQL types a literal with, rewritten to the value

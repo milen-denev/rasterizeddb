@@ -352,12 +352,18 @@ fn day(text: &[u8]) -> Option<i64> {
     real.then(|| crate::core::value_codec::days_from_civil(y, m, d))
 }
 
-/// `2026-03-01 05:06:07[.089][+00]` in microseconds since 1970.
+/// `2026-03-01 05:06:07[.089][+00]` in microseconds since 1970. A `zoned` one
+/// that names no offset is a wall clock of the session's zone, as the
+/// statement path reads it.
 fn instant(text: &[u8], zoned: bool) -> Option<i64> {
     let days = day(text)?;
     let mut rest = text.get(10..)?;
+    let mut bare = false;
     if zoned {
-        rest = rest.strip_suffix(b"+00").or_else(|| rest.strip_suffix(b"Z")).unwrap_or(rest);
+        match rest.strip_suffix(b"+00").or_else(|| rest.strip_suffix(b"Z")) {
+            Some(before) => rest = before,
+            None => bare = true,
+        }
     }
     let [b' ' | b'T', h1, h2, b':', m1, m2, b':', s1, s2, rest @ ..] = rest else { return None };
     let (h, m, s) = (digits(&[*h1, *h2])?, digits(&[*m1, *m2])?, digits(&[*s1, *s2])?);
@@ -369,7 +375,8 @@ fn instant(text: &[u8], zoned: bool) -> Option<i64> {
         [b'.', part @ ..] if (1..=6).contains(&part.len()) => digits(part)? * 10u32.pow(6 - part.len() as u32),
         _ => return None,
     };
-    Some((days * 86_400 + i64::from(h * 3600 + m * 60 + s)) * 1_000_000 + i64::from(part))
+    let us = (days * 86_400 + i64::from(h * 3600 + m * 60 + s)) * 1_000_000 + i64::from(part);
+    Some(if bare { crate::core::session_zone::current().to_utc(us) } else { us })
 }
 
 fn fits(v: i64, width: usize) -> bool {

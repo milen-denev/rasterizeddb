@@ -75,6 +75,15 @@ fn relative_now() -> Option<i64> {
     Some(statement_clock::transaction_us())
 }
 
+/// Whether the text is a day, and maybe a time, that names no zone: what it
+/// means as a `timestamptz` is then the session's to say. Not so a word that
+/// is relative to now, nor a bare number, which is no date to every reader.
+pub(crate) fn is_wall_clock(text: &str) -> bool {
+    !text.trim().bytes().all(|b| b.is_ascii_digit())
+        && !may_say_today(&format!("'{text}'"))
+        && matches!(read(text), Some(Moment::Wall { zone: None, .. }))
+}
+
 /// How many days from today a word names.
 fn day_word(word: &str) -> Option<i64> {
     match word {

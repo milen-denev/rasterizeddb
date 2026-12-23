@@ -281,6 +281,88 @@ async fn a_generated_timestamptz_does_not_follow_the_writers_zone() {
     assert_eq!(psql(&client, "SELECT DISTINCT w FROM g").await, ["2026-07-01 00:00:00+00"]);
 }
 
+/// A large load into a columnar table goes by a lane of its own after the
+/// first 64 KiB: a time without an offset is the session's there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_load_of_a_columnar_table_is_read_in_the_sessions_zone() {
+    use futures_util::SinkExt;
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute(
+            "CREATE TABLE c (id INT, w TIMESTAMPTZ, z TIMESTAMPTZ) USING columnar; \
+             CREATE TABLE i (id INT, w TIMESTAMPTZ) USING columnar; CREATE TABLE s (id INT, p TIMESTAMP); \
+             INSERT INTO s SELECT g, TIMESTAMP '2026-07-01 10:00:00' FROM generate_series(1, 20000) g; \
+             SET TIME ZONE 'Europe/Sofia'",
+        )
+        .await
+        .expect("tables");
+    let rows: String = (0..20_000).map(|id| format!("{id}\t2026-07-01 10:00:00\t2026-07-01 10:00:00+00\n")).collect();
+    let sink = client.copy_in("COPY c FROM STDIN").await.expect("copy");
+    futures_util::pin_mut!(sink);
+    sink.send(bytes::Bytes::from(rows)).await.expect("send");
+    assert_eq!(sink.finish().await.expect("finish"), 20_000);
+    assert_eq!(
+        psql(&client, "SELECT count(*), min(w), max(w), min(z), max(z) FROM c").await,
+        ["20000|2026-07-01 10:00:00+03|2026-07-01 10:00:00+03|2026-07-01 13:00:00+03|2026-07-01 13:00:00+03"]
+    );
+    client.batch_execute("INSERT INTO i SELECT id, p FROM s").await.expect("insert");
+    assert_eq!(
+        psql(&client, "SELECT count(*), min(w), max(w) FROM i").await,
+        ["20000|2026-07-01 10:00:00+03|2026-07-01 10:00:00+03"]
+    );
+}
+
+/// A constant of a declaration in a spelling that is not ISO is the instant
+/// it was for the session that declared it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_constant_in_another_spelling_keeps_its_instant() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute(
+            "SET TIME ZONE 'Europe/Sofia'; \
+             CREATE TABLE t (id INT PRIMARY KEY, a TIMESTAMPTZ DEFAULT 'Jan 2 2024 10:00', b TIMESTAMPTZ DEFAULT '20240102 10:00', \
+             w TIMESTAMPTZ CHECK (w > 'Jan 2 2024 10:00')); \
+             INSERT INTO t (id) VALUES (1); SET TIME ZONE 'UTC'; INSERT INTO t (id, w) VALUES (2, '2024-01-02 08:30')",
+        )
+        .await
+        .expect("rows");
+    assert_eq!(psql(&client, "SELECT DISTINCT a, b FROM t").await, ["2024-01-02 08:00:00+00|2024-01-02 08:00:00+00"]);
+    assert_eq!(answered(&client, "INSERT INTO t (id, w) VALUES (3, '2024-01-02 07:30')").await, ["ERROR 23514"]);
+}
+
+/// What an upsert compares and proposes is what the table stores: a kept
+/// constant without an offset is UTC's in a session of another zone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upsert_reads_kept_constants_as_the_table_does() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute(
+            "CREATE TABLE k (w TIMESTAMPTZ PRIMARY KEY DEFAULT '2026-07-01 10:00', n INT); \
+             CREATE TABLE g (id INT PRIMARY KEY, w TIMESTAMPTZ, late BOOLEAN GENERATED ALWAYS AS (w > '2026-01-01 00:00') STORED, seen BOOLEAN); \
+             CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+             CREATE TRIGGER t BEFORE INSERT ON g FOR EACH ROW EXECUTE FUNCTION same(); \
+             SET TIME ZONE 'Europe/Sofia'",
+        )
+        .await
+        .expect("tables");
+    // 10:00 UTC is 13:00 in Sofia: one key twice, then two keys.
+    let upsert = |at: &str| format!("INSERT INTO k VALUES (DEFAULT, 1), ('{at}', 2) ON CONFLICT (w) DO UPDATE SET n = excluded.n");
+    assert_eq!(answered(&client, &upsert("2026-07-01 13:00")).await, ["ERROR 21000"]);
+    assert_eq!(answered(&client, &upsert("2026-07-01 10:00")).await, Vec::<String>::new());
+    assert_eq!(psql(&client, "SELECT w, n FROM k ORDER BY w").await, ["2026-07-01 10:00:00+03|2", "2026-07-01 13:00:00+03|1"]);
+    // Past midnight in Sofia, not yet in UTC.
+    for _ in 0..2 {
+        client
+            .batch_execute("INSERT INTO g (id, w) VALUES (1, '2025-12-31 23:00+00') ON CONFLICT (id) DO UPDATE SET seen = excluded.late")
+            .await
+            .expect("upsert");
+    }
+    assert_eq!(psql(&client, "SELECT late, seen FROM g").await, ["f|f"]);
+}
+
 const WRITES: &str = include_str!("fixtures/session_time_zone_writes.sql");
 const READS: &str = include_str!("fixtures/session_time_zone_reads.sql");
 const READ_ANSWERS: &str = include_str!("fixtures/session_time_zone_reads.pg18");

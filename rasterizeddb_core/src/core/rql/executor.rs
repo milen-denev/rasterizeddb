@@ -16020,7 +16020,11 @@ fn batch_key_part(
                 return None;
             }
             match crate::core::rql::column_default::declared_for(&field.name, defaults) {
-                Some(d) if constant_default(d) => d.expression.trim().to_string(),
+                // A bare `timestamptz` constant that was kept is UTC's, as
+                // the row stores it.
+                Some(d) if constant_default(d) => {
+                    default_constant_here(&d.expression, field.literal_type() == crate::core::db_type::DbType::DATETIME)
+                }
                 _ => return None,
             }
         }

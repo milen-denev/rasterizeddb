@@ -143,12 +143,18 @@ impl DoUpdate<'_> {
                 continue;
             }
             let expression = match g.current(Some(database.id)) {
-                Ok(expression) => expression,
+                Ok(expression) if crate::core::session_zone::current().is_utc() => expression.into_owned(),
+                // The engine computes the column under UTC; this query runs
+                // in the session's zone, so its bare constants say theirs.
+                Ok(expression) => crate::core::session_zone::in_utc(|| {
+                    let instant = |name: &str| crate::core::rql::check::is_instant(fields, name);
+                    crate::core::sql_scan::literals_as_instants(&expression, &instant).into_owned()
+                }),
                 Err(e) => return Ok(Err(failure(e))),
             };
             let expression = match cast_of(f) {
                 Some(cast) => format!("CAST(({expression}) AS {cast})"),
-                None => expression.to_string(),
+                None => expression,
             };
             let cells: Vec<String> = row
                 .iter()

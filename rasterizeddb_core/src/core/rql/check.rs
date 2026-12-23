@@ -146,7 +146,7 @@ impl CheckConstraint {
 }
 
 /// Whether `name` is a live `timestamptz` column.
-fn is_instant(fields: &[crate::core::row::schema::SchemaField], name: &str) -> bool {
+pub(crate) fn is_instant(fields: &[crate::core::row::schema::SchemaField], name: &str) -> bool {
     fields.iter().any(|f| {
         !f.is_deleted && f.name.eq_ignore_ascii_case(name) && f.literal_type() == crate::core::db_type::DbType::DATETIME
     })
