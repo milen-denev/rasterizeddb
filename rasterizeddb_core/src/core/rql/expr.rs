@@ -4171,6 +4171,7 @@ fn unreadable_literal(target: &DbType, bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let readable = match target {
         DbType::JSONB => crate::core::jsonb::encode_text(&text).is_ok(),
+        DbType::JSONTEXT => crate::core::value_codec::check_json_text(&text).is_ok(),
         DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::DATETIME | DbType::TIMESTAMP | DbType::INTERVAL | DbType::UUID => {
             crate::core::value_codec::encode_literal(target, text.trim_matches('\'')).is_some()
         }
@@ -7927,6 +7928,31 @@ pub(crate) fn pg_numeric(
     })
 }
 
+/// An argument of a function, a NUMERIC one at the places PostgreSQL shows it
+/// with. A computed one is [`pg_numeric`]'s: at the engine's places
+/// `to_jsonb('1.50'::numeric)` was 1.5, `concat(1.0 / 3)` had nine digits and
+/// `array_position(a, '1.50'::numeric)` found nothing.
+#[inline(never)]
+fn shown_argument(arg: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
+    // (Only what may compute a NUMERIC is asked for its type, on every row.)
+    let computed = match arg {
+        Expr::Cast(_, t) => *t == DbType::DECIMAL,
+        Expr::NumericCast { .. } => true,
+        Expr::Arith(..) | Expr::Mod(..) | Expr::Coalesce(_) | Expr::Case { .. } | Expr::Least(_) | Expr::Greatest(_) | Expr::NullIf(..) | Expr::Call(..) => {
+            static_type(arg) == DbType::DECIMAL
+        }
+        _ => false,
+    };
+    if computed && let Some(value) = pg_numeric(arg, row, schema)? {
+        return Ok(value.map_or(Value::Null, |v| Value::Data { bytes: v.to_cell(), db_type: DbType::DECIMAL }));
+    }
+    let value = eval(arg, row, schema)?;
+    Ok(match display_scale(arg) {
+        Some(scale) => crate::core::rql::pg_functions::shown_at(value, scale),
+        None => value,
+    })
+}
+
 /// [`eval_output`] with [`output_is_wide`] already decided.
 pub(crate) fn eval_output_planned(expr: &Expr, wide: bool, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
     if wide {
@@ -10577,7 +10603,7 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             }
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
-                values.push(eval(arg, row, schema)?);
+                values.push(if matches!(func, TextFunc::Pg(_)) { shown_argument(arg, row, schema)? } else { eval(arg, row, schema)? });
             }
             // `octet_length` counts a `character(n)` value's padding, as
             // PostgreSQL's does; every other function reads it as text,
@@ -10591,12 +10617,8 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                     }
                 }
             }
-            // Each NUMERIC argument at the places its expression shows.
             if let TextFunc::Pg(_) = func {
                 for (value, arg) in values.iter_mut().zip(args) {
-                    if let Some(scale) = display_scale(arg) {
-                        *value = crate::core::rql::pg_functions::shown_at(std::mem::replace(value, Value::Null), scale);
-                    }
                     // A `json` argument is a document to a JSON builder, not
                     // a string: its text, marked so for this call only (it
                     // travels as text everywhere else, `yields_json_text`).
@@ -11058,10 +11080,10 @@ pub fn check_branch_types<'a>(
             }
             other => static_type(other),
         };
-        if read_as.is_none() && certain_type(e) {
-            read_as = Some(literal_target(e));
-        }
         let json = ty == DbType::JSONTEXT || (ty == DbType::STRING && yields_json_text(e));
+        if read_as.is_none() && (json || certain_type(e)) {
+            read_as = Some(if json { DbType::JSONTEXT } else { literal_target(e) });
+        }
         let text = ty == DbType::STRING && matches!(e, Expr::Cast(..) | Expr::TypmodCast { .. }) && !json;
         match &first {
             None => first = Some((ty, json, text)),

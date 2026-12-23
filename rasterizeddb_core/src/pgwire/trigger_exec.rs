@@ -562,7 +562,13 @@ fn held_record(
         .filter_map(|(name, ty, value)| {
             let name = name.strip_prefix(word)?.strip_prefix('.')?;
             let read = variable_literal(ty, value);
-            Some(HeldColumn { name: name.to_string(), value: value.clone(), shown: read.clone(), read })
+            // A `character(n)` came with its padding, which a document shows
+            // and a cast to a type of no length takes off.
+            let shown = match value {
+                Some(v) if ty == "bpchar" && !v.is_empty() => literal(value, Some(&format!("character({})", v.chars().count()))),
+                _ => read.clone(),
+            };
+            Some(HeldColumn { name: name.to_string(), value: value.clone(), read, shown })
         })
         .collect();
     // One not assigned yet is NULL.

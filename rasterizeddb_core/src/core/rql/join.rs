@@ -3873,6 +3873,18 @@ pub(crate) fn follows_distinct(bytes: &[u8], at: usize) -> bool {
         && before.len().checked_sub(9).is_none_or(|p| !(before[p].is_ascii_alphanumeric() || before[p] == b'_'))
 }
 
+/// Whether the `GROUP` at `at` is that of `WITHIN GROUP (…)`, part of a call
+/// and never a clause: a derived table's list was cut there, and its column
+/// named `within`. (`FROM within GROUP BY k` is one: `BY` follows.)
+fn of_an_ordered_call(bytes: &[u8], at: usize) -> bool {
+    let before = bytes[..at].trim_ascii_end();
+    before.len() >= 6
+        && before.len() < at
+        && before[before.len() - 6..].eq_ignore_ascii_case(b"WITHIN")
+        && before.len().checked_sub(7).is_none_or(|p| !(before[p].is_ascii_alphanumeric() || before[p] == b'_'))
+        && bytes[at + "GROUP".len()..].trim_ascii_start().first() == Some(&b'(')
+}
+
 pub fn find_keyword(sql: &str, keyword: &str, start: usize) -> Option<usize> {
     // The text as uppercase, compared byte by byte in place: the same bytes
     // at the same positions (only ASCII letters change), without a copy of
@@ -3899,6 +3911,7 @@ pub fn find_keyword(sql: &str, keyword: &str, start: usize) -> Option<usize> {
         kw.first().is_none_or(|k| bytes[i].to_ascii_uppercase() == *k)
             && bytes[i..i + kw.len()].iter().zip(kw).all(|(b, k)| b.to_ascii_uppercase() == *k)
             && !(kw.eq_ignore_ascii_case(b"FROM") && follows_distinct(bytes, i))
+            && !(kw.eq_ignore_ascii_case(b"GROUP") && of_an_ordered_call(bytes, i))
     };
     let mut quote: Option<u8> = None;
     let mut depth = 0usize;

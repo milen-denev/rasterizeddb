@@ -45,6 +45,9 @@ async fn rows_are_counted_tested_and_read_from_functions() {
             (r#"SELECT row_to_json(x) FROM (SELECT count(*) OVER (), row_number() OVER (ORDER BY id) FROM b WHERE id = 1) x"#, Ok(r#"{"count":1,"row_number":1}"#)),
             (r#"SELECT row_to_json(x) FROM (SELECT count(*) FILTER (WHERE id = 1) FROM b) x"#, Ok(r#"{"count":1}"#)),
             (r#"SELECT row_to_json(x) FROM (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) FROM b) x"#, Ok(r#"{"percentile_cont":2}"#)),
+            (r#"SELECT row_to_json(x) FROM (SELECT a_id, percentile_disc(0.5) WITHIN GROUP (ORDER BY id) AS p, mode() WITHIN GROUP (ORDER BY id) FROM b GROUP BY a_id) x ORDER BY a_id"#, Ok(r#"{"a_id":1,"p":1,"mode":1} / {"a_id":2,"p":3,"mode":3}"#)),
+            (r#"SELECT a.id, (SELECT row_to_json(x) FROM (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY id) AS p FROM b WHERE b.a_id = a.id) x) FROM a ORDER BY a.id"#, Ok(r#"1|{"p":1.5} / 2|{"p":3} / 3|{"p":null}"#)),
+            (r#"SELECT row_to_json(x) FROM (SELECT count(*) AS n FROM b AS within GROUP BY a_id HAVING a_id = 1) x"#, Ok(r#"{"n":2}"#)),
             (r#"SELECT row_to_json(x) FROM (SELECT id::double precision, DATE '2020-01-01' FROM b WHERE id = 1) x"#, Ok(r#"{"id":1,"date":"2020-01-01"}"#)),
             (r#"SELECT row_to_json(x) FROM (SELECT (SELECT 1) FROM sm) x"#, Ok(r#"{"?column?":1}"#)),
             (r#"SELECT row_to_json(x) FROM (SELECT NULL FROM sm) x"#, Ok(r#"{"?column?":null}"#)),
@@ -126,6 +129,14 @@ async fn a_json_column_beside_a_call_that_makes_json() {
             (r#"SELECT CASE WHEN id = 1 THEN to_json(id) ELSE j END FROM a ORDER BY id"#, Ok(r#"1 / NULL / []"#)),
             (r#"SELECT id FROM a WHERE coalesce(j, json_build_array(1))::text = '[1]'"#, Ok(r#"2"#)),
             (r#"SELECT coalesce(j, 'x'::text) FROM a"#, Err(r#"42804"#)),
+            (r#"SELECT coalesce('x'::text, j) FROM a"#, Err(r#"42804"#)),
+            (r#"SELECT CASE WHEN id = 1 THEN j ELSE 'x'::text END FROM a"#, Err(r#"42804"#)),
+            (r#"SELECT CASE WHEN id = 1 THEN 'x'::text ELSE j END FROM a"#, Err(r#"42804"#)),
+            (r#"SELECT j FROM a UNION ALL SELECT name FROM a"#, Err(r#"42804"#)),
+            (r#"SELECT j FROM a WHERE id = 1 UNION ALL SELECT '[1]'"#, Ok(r#"{"k": 1} / [1]"#)),
+            (r#"SELECT coalesce(j, 'x') FROM a"#, Err(r#"22P02"#)),
+            (r#"SELECT CASE WHEN id = 1 THEN j ELSE 'x' END FROM a"#, Err(r#"22P02"#)),
+            (r#"SELECT coalesce(j::text, 'x'::text), coalesce(j, NULL) FROM a ORDER BY id"#, Ok(r#"{"k": 1}|{"k": 1} / x|NULL / []|[]"#)),
             (r#"SELECT coalesce(j, jb) FROM a"#, Err(r#"42846"#)),
             (r#"SELECT coalesce(j, '[7]') FROM a ORDER BY id"#, Ok(r#"{"k": 1} / [7] / []"#)),
             (r#"SELECT coalesce(b.j, json_build_array(1)) FROM a LEFT JOIN a b ON b.id = a.id AND b.id = 1 ORDER BY a.id"#, Ok(r#"{"k": 1} / [1] / [1]"#)),
@@ -317,6 +328,38 @@ async fn a_record_variable_as_json() {
         Ok(r#"1|{"a": "x", "n": 1.50, "Up": null, "id": 2} / 2|{"a": "x", "n": 1.50, "Up": null, "id": 2} / 3|{"id": null} / 4|NULL / 5|{"id": 2, "K v": 5}"#),
     )];
     all(&db, &mut s, "", &cases).await;
+}
+
+/// Mutation caught: a computed number given to a function at the engine's nine
+/// places, without the zeros PostgreSQL shows; integers beside a NUMERIC in an
+/// array taken for text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_functions_numbers_keep_their_places() {
+    let db = db().await;
+    let mut s = session(&db);
+    for using in kinds() {
+        ok(&db, &mut s, "DROP TABLE IF EXISTS nt").await;
+        ok(&db, &mut s, &format!("CREATE TABLE nt (id int, n numeric(10,2), v numeric(10,2)){using}")).await;
+        ok(&db, &mut s, "INSERT INTO nt VALUES (1, 1.5, NULL)").await;
+        let cases = [
+            ("SELECT to_jsonb('1.50'::numeric), json_build_array('1.50'::numeric, 1.0 / 3)", Ok("1.50|[1.50, 0.33333333333333333333]")),
+            ("SELECT concat('1.50'::numeric, 'x'), concat_ws('-', 1.0 / 3, 1.50), format('%s', 7 / 2.0)", Ok("1.50x|0.33333333333333333333-1.50|3.5000000000000000")),
+            ("SELECT to_jsonb(0.00001 * 0.00001), quote_literal('1.50'::numeric), scale('1.50'::numeric)", Ok("0.0000000001|'1.50'|2")),
+            ("SELECT to_jsonb(n / 3), to_jsonb(coalesce(v, n)), concat(n / 3), to_json(CASE WHEN id = 1 THEN n ELSE 0 END), to_json(greatest(n, 1)) FROM nt", Ok("0.50000000000000000000|1.50|0.50000000000000000000|1.50|1.50")),
+            ("SELECT ARRAY['1.50'::numeric, 2.0], array_append(ARRAY[1.10], '1.50'::numeric), to_json(ARRAY[n, 2]), array_position(ARRAY[1.50, 2], '1.5'::numeric) FROM nt", Ok("{1.50,2.0}|{1.10,1.50}|[1.50,2]|1")),
+        ];
+        all(&db, &mut s, using, &cases).await;
+    }
+    for sql in [
+        "CREATE TABLE cv (c char(4), n numeric)",
+        "INSERT INTO cv VALUES ('ab', 1.500)",
+        "CREATE TABLE cj (j jsonb, t text)",
+        "DO $$ DECLARE r record; v numeric; BEGIN SELECT * FROM cv INTO r; v := r.n; \
+         INSERT INTO cj VALUES (to_jsonb(r), concat(v, r.n)); END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    all(&db, &mut s, "", &[("SELECT * FROM cj", Ok(r#"{"c": "ab  ", "n": 1.500}|1.5001.500"#))]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

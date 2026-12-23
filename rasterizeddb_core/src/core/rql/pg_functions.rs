@@ -3796,12 +3796,23 @@ fn subscript_type(args: &[crate::core::rql::expr::Expr]) -> DbType {
 
 /// The element OID of `ARRAY[…]` over `args`: their type when every
 /// non-NULL one shares it (integers of any width as `bigint`, which orders
-/// them alike), text's otherwise.
+/// them alike), the other's where integers are beside NUMERICs or doubles,
+/// text's otherwise. (As text, `to_json(ARRAY[1.50, 2])` was `["1.50","2"]`
+/// and `array_position(ARRAY[1.50, 2], 1.5)` NULL.)
 fn array_ctor_oid(args: &[Value]) -> i32 {
     let int = |t: &DbType| matches!(t, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32);
-    let mut types = args.iter().filter_map(Value::db_type).map(|t| if int(t) { DbType::I64 } else { t.clone() });
-    let Some(first) = types.next() else { return 25 };
-    if types.all(|t| t == first) { crate::core::value_codec::array_oid_for(&first) } else { 25 }
+    let mut common: Option<DbType> = None;
+    for t in args.iter().filter_map(Value::db_type) {
+        let t = if int(t) { DbType::I64 } else { t.clone() };
+        common = Some(match common {
+            None => t,
+            Some(c) if c == t => c,
+            Some(DbType::I64) if matches!(t, DbType::DECIMAL | DbType::F64) => t,
+            Some(c @ (DbType::DECIMAL | DbType::F64)) if t == DbType::I64 => c,
+            Some(_) => return 25,
+        });
+    }
+    common.map_or(25, |t| crate::core::value_codec::array_oid_for(&t))
 }
 
 fn array_element(text: &str) -> String {
