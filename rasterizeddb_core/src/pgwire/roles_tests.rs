@@ -944,3 +944,42 @@ async fn an_index_is_its_tables_owners_to_change() {
         ok(&db, &mut s, sql).await;
     }
 }
+
+/// A sequence is changed and dropped by its owner, who keeps it under
+/// another name, and is tied to no table of another's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_is_its_owners_to_change() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE SEQUENCE sq").await;
+    ok(&db, &mut s, "CREATE TABLE kk (id INT)").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "CREATE SEQUENCE own").await;
+    for sql in [
+        "ALTER SEQUENCE sq RESTART WITH 5",
+        "ALTER SEQUENCE sq RENAME TO taken",
+        "DROP SEQUENCE sq",
+        "DROP SEQUENCE own, sq",
+        "DO $$ BEGIN DROP SEQUENCE sq; END $$",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("42501") && e.contains("must be owner of sequence sq"), "{sql}: {e}");
+    }
+    for sql in ["CREATE SEQUENCE tied OWNED BY kk.id", "ALTER SEQUENCE own OWNED BY kk.id"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("55000") && e.contains("must have same owner"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "ALTER SEQUENCE own RENAME TO owned").await;
+    ok(&db, &mut s, "SELECT nextval('owned')").await;
+    ok(&db, &mut s, "DROP SEQUENCE IF EXISTS owned, not_there").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "ALTER SEQUENCE sq OWNED BY kk.id").await;
+    // Dropped with its table, it leaves no owner to one made later.
+    ok(&db, &mut s, "DROP TABLE kk").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "CREATE SEQUENCE sq").await;
+    ok(&db, &mut s, "SELECT nextval('sq')").await;
+}
