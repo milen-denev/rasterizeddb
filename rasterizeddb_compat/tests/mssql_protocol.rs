@@ -4940,9 +4940,54 @@ async fn tiberius_cancel_stops_what_runs() {
     .await;
     assert!(acknowledged.is_ok(), "the calls went on after their cancel");
     assert_eq!(last(&mut c, "SELECT COUNT(*) AS n FROM [After]").await, [["0"]]);
-    // A negative delay is none. Mutation: it was a panic.
-    raw.batch(1, "WAITFOR DELAY '-1'; SELECT 7 AS n").await;
-    assert_eq!(done(&raw.message().await).1, 1);
+}
+
+/// `WAITFOR DELAY` and `WAITFOR TIME`, with strings and variables. Mutations:
+/// reading `'00:00:01:500'` as an hour and a half; a time that is none waited
+/// for as 0; waiting under no `statement_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_waitfor_delay_and_time() {
+    use std::time::{Duration, Instant};
+    let s = start();
+    let mut c = connect(&s).await;
+    for sql in [
+        "WAITFOR DELAY '00:00:00.300'; SELECT 7 AS n",
+        "WAITFOR DELAY '0:0:0:300'; SELECT 7 AS n",
+        "DECLARE @d varchar(20) = '00:00:00.300'; WAITFOR DELAY @d; SELECT 7 AS n",
+        "BEGIN TRAN; WAITFOR DELAY '00:00:00.300'; COMMIT; SELECT 7 AS n",
+        // A second from now, on the server's clock.
+        "DECLARE @t datetime = DATEADD(second, 1, GETDATE()); WAITFOR TIME @t; SELECT 7 AS n",
+    ] {
+        let from = Instant::now();
+        assert_eq!(last(&mut c, sql).await, [["7"]], "{sql}");
+        let took = from.elapsed();
+        assert!(took >= Duration::from_millis(290) && took < Duration::from_secs(20), "{sql} took {took:?}");
+    }
+    for (sql, want) in [
+        ("WAITFOR DELAY '-1'; SELECT 7 AS n", 148),
+        ("WAITFOR DELAY '24:00:00'", 148),
+        ("WAITFOR TIME '2026-12-23 10:00'", 148),
+        ("DECLARE @n int = 5; WAITFOR DELAY @n", 9815),
+        ("WAITFOR DELAY", 102),
+    ] {
+        let e = batch(&mut c, sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(want), "{sql}: {e}");
+    }
+    // A wait of hours stops on the client's cancel, its transaction open.
+    let mut raw = Raw::open(&s).await;
+    raw.batch(1, "BEGIN TRAN; WAITFOR DELAY '05:00'").await;
+    let mut byte = [0u8; 1];
+    let early = tokio::time::timeout(Duration::from_millis(400), raw.0.peek(&mut byte)).await;
+    assert!(early.is_err(), "answered before it was cancelled");
+    raw.send(6, 1, &[]).await;
+    let acknowledged = tokio::time::timeout(Duration::from_secs(10), async {
+        while done(&raw.message().await).0 & 0x20 == 0 {}
+    })
+    .await;
+    assert!(acknowledged.is_ok(), "went on after its cancel");
+    raw.batch(1, "COMMIT; SELECT 7 AS n").await;
+    let (status, count) = done(&raw.message().await);
+    assert_eq!((status & 0x22, count), (0, 1));
 }
 
 /// Tables, columns, views, checks and their definitions as SQL Server lists
