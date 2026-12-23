@@ -5621,8 +5621,9 @@ pub(crate) struct SelfReference {
 tokio::task_local! {
     /// The table a write is run on a row at a time, for its triggers, or
     /// `None` for a part of a statement that writes several, and the checks
-    /// put off so far ([`one_of_several_writes`]).
-    static ROW_BY_ROW: (Option<String>, parking_lot::Mutex<Vec<KeyAction>>);
+    /// put off so far ([`one_of_several_writes`]). Between them the number of
+    /// the client's statement ([`checks_put_off`]).
+    static ROW_BY_ROW: (Option<String>, u64, parking_lot::Mutex<Vec<KeyAction>>);
 }
 
 /// What the foreign keys still have to be asked once every write a client's
@@ -5635,6 +5636,9 @@ pub(crate) struct ChecksLeft {
     parents: Vec<KeyAction>,
     /// Of the child's: keys no parent row had yet.
     children: DeferredSelfReferences,
+    /// The client's statement, by a number of its own; 0 before its first
+    /// write.
+    statement: u64,
 }
 
 /// Runs `write`, one of the several a client's statement is made of: the
@@ -5651,12 +5655,16 @@ pub(crate) async fn one_of_several_writes<F: std::future::Future>(
 ) -> F::Output {
     let mut children = std::mem::take(&mut checks.children);
     children.of_any_table = table.is_none();
+    if checks.statement == 0 {
+        static STATEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        checks.statement = STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let (out, put_off, children) = ROW_BY_ROW
         .scope(
-            (table.map(str::to_string), parking_lot::Mutex::new(Vec::new())),
+            (table.map(str::to_string), checks.statement, parking_lot::Mutex::new(Vec::new())),
             DEFERRED_SELF_REFERENCES.scope(std::cell::RefCell::new(children), async move {
                 let out = write.await;
-                let put_off = ROW_BY_ROW.with(|(_, held)| std::mem::take(&mut *held.lock()));
+                let put_off = ROW_BY_ROW.with(|(_, _, held)| std::mem::take(&mut *held.lock()));
                 let children = DEFERRED_SELF_REFERENCES.with(|deferred| std::mem::take(&mut *deferred.borrow_mut()));
                 (out, put_off, children)
             }),
@@ -5720,16 +5728,27 @@ impl ChecksLeft {
     }
 }
 
+/// The number of the client's statement the one running has put checks off
+/// to the end of, or 0 (`triggers::marked`).
+pub(crate) fn checks_put_off() -> u64 {
+    ROW_BY_ROW
+        .try_with(|(_, statement, held)| {
+            let any = !held.lock().is_empty() || deferred_mark().is_some_and(|checks| checks > 0);
+            if any { *statement } else { 0 }
+        })
+        .unwrap_or(0)
+}
+
 /// How many checks are put off so far on each side, for [`forget_put_off`].
 fn put_off_mark() -> (Option<usize>, Option<usize>) {
-    (ROW_BY_ROW.try_with(|(_, held)| held.lock().len()).ok(), deferred_mark())
+    (ROW_BY_ROW.try_with(|(_, _, held)| held.lock().len()).ok(), deferred_mark())
 }
 
 /// Drops the checks put off since `mark`, as `triggers::forget_held` does the
 /// actions.
 fn forget_put_off(mark: &(Option<usize>, Option<usize>)) {
     if let Some(parents) = mark.0 {
-        let _ = ROW_BY_ROW.try_with(|(_, held)| held.lock().truncate(parents));
+        let _ = ROW_BY_ROW.try_with(|(_, _, held)| held.lock().truncate(parents));
     }
     take_back_deferred(mark.1);
 }
@@ -5737,13 +5756,13 @@ fn forget_put_off(mark: &(Option<usize>, Option<usize>)) {
 /// Whether the write running is a part of a statement that writes several
 /// tables, whose foreign keys are all asked at its end.
 fn every_check_waits() -> bool {
-    ROW_BY_ROW.try_with(|(of, _)| of.is_none()).unwrap_or(false)
+    ROW_BY_ROW.try_with(|(of, _, _)| of.is_none()).unwrap_or(false)
 }
 
 /// Takes from `actions`, what a write of `parent_table` left, the checks that
 /// wait for the end of the statement it is part of ([`one_of_several_writes`]).
 fn put_off_checks(parent_table: &str, actions: &mut Vec<KeyAction>) {
-    let _ = ROW_BY_ROW.try_with(|(of, held)| {
+    let _ = ROW_BY_ROW.try_with(|(of, _, held)| {
         let every = of.is_none();
         if !every && !of.as_deref().is_some_and(|of| of.eq_ignore_ascii_case(parent_table)) {
             return;

@@ -112,7 +112,13 @@ Two details that matter for correctness:
   instead of being generated afresh on each node.
 - **Foreign-key cascades are not captured** (`depth == 0` only). A replica
   running the parent statement triggers the same cascades itself; shipping both
-  would apply them twice.
+  would apply them twice. An action put off to the end of its statement (one
+  that fires triggers, or is of a statement with several writing parts) runs as
+  a statement of its own and is captured; the parent's statement then carries a
+  mark (`/*rdb:keys=…*/`) by which a replica leaves the action to it.
+  The same mark tells a replica that the statement's foreign keys were asked
+  once the statements after it had run too: the rows of one statement come as a
+  statement each when its triggers fire, and one may reference the next.
 
 ### 3.2 Loop prevention
 

@@ -542,6 +542,58 @@ pub(crate) fn hold(action: HeldAction) {
     let _ = HELD.try_with(|(_, held)| held.lock().push(action));
 }
 
+const KEYS_MARK: &str = " /*rdb:keys=";
+
+/// What of a statement's foreign keys the client's statement it is part of
+/// does later, as a peer is told it ([`marked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PutOff {
+    /// Which of its actions were put off, as [`holding`] is told it: the peer
+    /// is sent those as statements of their own.
+    pub actions: Option<bool>,
+    /// The client's statement whose writes the checks waited for, by a number
+    /// of its own; 0 when none did.
+    pub checks: u64,
+}
+
+/// A statement's text as a peer is sent it: with a mark after it when its
+/// foreign keys' actions or checks were put off. Run at once at the peer, a
+/// child row was gone there that a write before the action still found here,
+/// and a row was refused whose parent comes with the next statement. A
+/// comment, which a peer of an older release passes over.
+pub(crate) fn marked(sql: &str) -> std::borrow::Cow<'_, str> {
+    let put_off = PutOff {
+        actions: HELD.try_with(|(all, held)| (!held.lock().is_empty()).then_some(*all)).ok().flatten(),
+        checks: crate::core::rql::executor::checks_put_off(),
+    };
+    if put_off == PutOff::default() {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let which = match put_off.actions {
+        None => "none",
+        Some(true) => "all",
+        Some(false) => "fired",
+    };
+    std::borrow::Cow::Owned(format!("{}{KEYS_MARK}{which}.{}*/", sql.trim_end().trim_end_matches(';'), put_off.checks))
+}
+
+/// What [`marked`] made, taken apart.
+pub(crate) fn unmarked(text: &str) -> (&str, PutOff) {
+    text.strip_suffix("*/")
+        .and_then(|t| t.rsplit_once(KEYS_MARK))
+        .and_then(|(sql, mark)| {
+            let (which, checks) = mark.split_once('.')?;
+            let actions = match which {
+                "none" => None,
+                "all" => Some(true),
+                "fired" => Some(false),
+                _ => return None,
+            };
+            Some((sql, PutOff { actions, checks: checks.parse().ok()? }))
+        })
+        .unwrap_or((text, PutOff::default()))
+}
+
 /// How many actions are put off so far, for [`forget_held`].
 pub(crate) fn held_mark() -> usize {
     HELD.try_with(|(_, held)| held.lock().len()).unwrap_or(0)
@@ -1270,6 +1322,15 @@ pub(crate) fn names_rows(schema: &crate::core::row::schema::TableSchema) -> bool
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peers_mark_is_read_back() {
+        use super::{PutOff, unmarked};
+        assert_eq!(unmarked("DELETE FROM t"), ("DELETE FROM t", PutOff::default()));
+        assert_eq!(unmarked("DELETE FROM t /*rdb:keys=all.7*/"), ("DELETE FROM t", PutOff { actions: Some(true), checks: 7 }));
+        assert_eq!(unmarked("DELETE FROM t /*rdb:keys=fired.0*/"), ("DELETE FROM t", PutOff { actions: Some(false), checks: 0 }));
+        assert_eq!(unmarked("SELECT 1 /*rdb:keys=x*/"), ("SELECT 1 /*rdb:keys=x*/", PutOff::default()));
+    }
+
     use super::*;
 
     #[test]

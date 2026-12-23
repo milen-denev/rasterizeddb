@@ -1050,7 +1050,11 @@ impl Replication {
         // Before the entry exists, so nobody can find the map occupied and
         // the flag still clear.
         self.ever_captured.store(true, Ordering::Release);
-        self.capture.entry(tx).or_default().note(order, &crate::core::session_zone::marked(sql), table);
+        self.capture.entry(tx).or_default().note(
+            order,
+            &crate::core::session_zone::marked(&crate::core::rql::triggers::marked(sql)),
+            table,
+        );
     }
 
     /// Whether no transaction has a buffer open.
