@@ -231,5 +231,6 @@ public sealed class RasterizedDbConnectionStringBuilder : DbConnectionStringBuil
     /// <summary>Whether connections ask the server for notices (true).</summary>
     public bool Notices { get => Bool("Notices", true); set => Set("Notices", value); }
 
+    /// <summary>What <c>pg_stat_activity</c> lists the connections as (<c>rastcp</c>; always so on servers before 1.2.10).</summary>
     public string? ApplicationName { get => Text("Application Name"); set => Set("Application Name", value); }
 }

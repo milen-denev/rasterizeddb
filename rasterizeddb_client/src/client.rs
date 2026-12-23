@@ -90,6 +90,11 @@ pub struct Options {
     /// the proof and can guess passwords against it offline, and reads
     /// every statement and row.
     pub trust: crate::Trust,
+    /// What the client calls itself: the `application_name` its connections
+    /// are listed under in `pg_stat_activity`. `None` (the default) is
+    /// `rastcp`. The server keeps the first 63 bytes. A server older than
+    /// 1.2.10 does not know the request and lists `rastcp` as before.
+    pub application_name: Option<String>,
 }
 
 impl Default for Options {
@@ -104,6 +109,7 @@ impl Default for Options {
             auto_migrate: crate::orm::AutoMigrate::Apply,
             idle_reconnect: Some(DEFAULT_IDLE_RECONNECT),
             trust: crate::Trust::AcceptAny,
+            application_name: None,
         }
     }
 }
@@ -316,6 +322,7 @@ impl Client {
             Some(role) => Some(crate::login::role_setup(role, database)),
             None => options.login.database_setup(database),
         };
+        let application = options.application_name.as_deref().and_then(crate::login::application_setup);
         let mut connections = Vec::with_capacity(options.connections.max(1));
         for _ in 0..options.connections.max(1) {
             let mut builder =
@@ -336,6 +343,9 @@ impl Client {
             }
             // After the database selection: the server answers it before
             // anything else makes the connection's session.
+            if let Some(name) = &application {
+                builder = builder.add_setup(name.clone());
+            }
             builder = builder.add_setup(crate::notice::setup());
             let mux = builder.build_multiplexed().await?;
             mux.connect().await?;
@@ -358,6 +368,7 @@ impl Client {
                 max_message_size: options.max_message_size,
                 authenticator,
                 setup,
+                application,
                 trust: options.trust.clone(),
                 identity,
                 notices: notices.clone(),
@@ -394,6 +405,7 @@ impl Client {
                 max_message_size: 0,
                 authenticator: None,
                 setup: None,
+                application: None,
                 trust: crate::Trust::AcceptAny,
                 identity: None,
                 notices: Default::default(),

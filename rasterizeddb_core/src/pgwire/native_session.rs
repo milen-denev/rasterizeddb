@@ -109,6 +109,30 @@ pub(crate) const ROLE_PREFIX: &[u8] = b"\x01ROLE;";
 /// marked requests (0A000), two statements on one before them.
 pub(crate) const NOTICES_PREFIX: &[u8] = b"\x01NOTICES;";
 
+/// Names the client's application: `\x01APPLICATION;<name>` is what
+/// `pg_stat_activity` and `SHOW application_name` say of the connection until
+/// it sets another. Sent by a client that was given a name, as a setup
+/// request of every connection it opens, after any database selection, and
+/// answered in the simple-query form (`SET`).
+///
+/// A connection that never sent it is listed as [`APPLICATION_NAME`]. A
+/// server without it refuses it without running anything, as with
+/// [`NOTICES_PREFIX`], and the client goes on under that name.
+pub(crate) const APPLICATION_PREFIX: &[u8] = b"\x01APPLICATION;";
+
+/// The longest application name kept, in bytes, as PostgreSQL's.
+const APPLICATION_NAME_LENGTH: usize = 63;
+
+/// An application's name as it is listed: cut to PostgreSQL's length, with
+/// `?` for a control character, which would break a line of a log.
+pub(crate) fn application_shown(name: &str) -> String {
+    let mut end = name.len().min(APPLICATION_NAME_LENGTH);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 /// Asks for a statement's result columns without running it:
 /// `\x01DESCRIBE;<statement>`, the statement with its `$n` placeholders as
 /// written (no values are needed to name columns). Answered in the
@@ -523,9 +547,9 @@ const NEEDS_ITS_OWN: &str = "what this statement sets must outlast it, which nee
      (rastcp/2) connection is shared by many callers. Send it over a rastcp/1 connection, or in one \
      request with the statements it is for";
 
-/// What a native connection is listed under in `pg_stat_activity` until it
-/// sets an `application_name` (`core::database::NativeConnection::activity`).
-const APPLICATION_NAME: &str = "rastcp";
+/// What a native connection is listed under in `pg_stat_activity` when it
+/// gave no name of its own ([`APPLICATION_PREFIX`]), until it sets an `application_name` (`core::database::NativeConnection::activity`).
+pub(crate) const APPLICATION_NAME: &str = "rastcp";
 
 /// What of a session's state outlives the request that made it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,6 +632,8 @@ pub(crate) struct NativeSession {
     /// listener, which closes connections outside a block first when it
     /// stops ([`Self::with_mode`]).
     mode: StdArc<AtomicU8>,
+    /// What the client calls itself ([`Self::with_application`]).
+    application: StdArc<std::sync::OnceLock<String>>,
     /// The session's state, made by the first statement that needs one and
     /// let go once nothing of it lasts. A request takes it with `try_lock`.
     state: StdArc<tokio::sync::Mutex<Option<SessionState>>>,
@@ -708,6 +734,7 @@ impl NativeSession {
             fast_path_taken: std::sync::atomic::AtomicU64::new(0),
             multiplexed,
             mode: StdArc::new(AtomicU8::new(0)),
+            application: StdArc::default(),
             state: StdArc::default(),
             catalog: std::sync::OnceLock::new(),
             attached: None,
@@ -734,6 +761,18 @@ impl NativeSession {
     pub(crate) fn with_mode(mut self, mode: StdArc<AtomicU8>) -> Self {
         self.mode = mode;
         self
+    }
+
+    /// Reads the client's name for itself from `application`, which its
+    /// connection fills when the client gives one.
+    pub(crate) fn with_application(mut self, application: StdArc<std::sync::OnceLock<String>>) -> Self {
+        self.application = application;
+        self
+    }
+
+    /// The connection's `application_name` until a `SET` of another.
+    fn application_name(&self) -> &str {
+        self.application.get().map_or(APPLICATION_NAME, String::as_str)
     }
 
     /// Whether a transaction block is open on the connection.
@@ -1397,7 +1436,7 @@ impl NativeSession {
         if state.settings.contains_key("application_name")
             && let Some(connection) = super::current_session_cancel()
         {
-            connection.set_application_name(APPLICATION_NAME);
+            connection.set_application_name(self.application_name());
         }
     }
 
@@ -1863,7 +1902,7 @@ impl NativeSession {
             state.backend_pid = connection.pid();
             state.advisory.set_pid(connection.pid());
         }
-        state.login_application_name = APPLICATION_NAME.to_string();
+        state.login_application_name = self.application_name().to_string();
         // The connection's, not the statement's.
         state.sequence_values = self.sequence_values.clone();
         state.temp_tables = self

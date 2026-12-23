@@ -7258,6 +7258,9 @@ pub(crate) struct NativeConnection {
     /// The connection asked for notices
     /// ([`crate::pgwire::NATIVE_NOTICES_PREFIX`]): its answers carry them.
     notices: std::sync::atomic::AtomicBool,
+    /// What the client calls itself ([`crate::pgwire::NATIVE_APPLICATION_PREFIX`]),
+    /// shared with the session: its `application_name` until a `SET`.
+    application: StdArc<std::sync::OnceLock<String>>,
     /// Its admission, decided at its first statement in its database and
     /// held for the connection's life: the role's place under its
     /// CONNECTION LIMIT and VALID UNTIL (R2), and the tenancy policy's
@@ -7289,7 +7292,11 @@ impl NativeConnection {
                 let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
                 a.user = self.principal().user.clone();
                 a.database = session.database().name.clone();
-                a.application_name = "rastcp".to_string();
+                a.application_name = self
+                    .application
+                    .get()
+                    .cloned()
+                    .unwrap_or_else(|| crate::pgwire::NATIVE_APPLICATION_NAME.to_string());
                 a.protocol = "native";
                 a.client_addr = self.peer.map(|p| p.ip());
                 a.client_port = self.peer.map(|p| p.port());
@@ -7357,6 +7364,25 @@ impl NativeConnection {
         }
     }
 
+    /// Answers a [`crate::pgwire::NATIVE_APPLICATION_PREFIX`] request: what
+    /// the client calls itself. It grants nothing, so any connection may, but
+    /// only once and before its first statement, which lists it.
+    fn name_application(&self, name: &[u8]) -> Vec<u8> {
+        use crate::pgwire::{native_simple_complete as complete, native_simple_error as refuse};
+
+        let Ok(name) = std::str::from_utf8(name) else {
+            return refuse("22021", "the application's name is not valid UTF-8", b'I');
+        };
+        if self.activity.get().is_some() || self.application.set(crate::pgwire::native_application_shown(name)).is_err() {
+            return refuse(
+                "08P01",
+                "a connection names its application once, before its first statement; use SET application_name later",
+                b'I',
+            );
+        }
+        complete("SET")
+    }
+
     /// The database the login named, or the listener's.
     fn login_database(&self) -> &str {
         self.principal
@@ -7380,7 +7406,9 @@ impl NativeConnection {
         }
         let database =
             resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)?;
-        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed).with_mode(self.mode.clone());
+        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed)
+            .with_mode(self.mode.clone())
+            .with_application(self.application.clone());
         let _ = self.session.set(made);
         Ok(self.session.get().expect("set just above"))
     }
@@ -7489,6 +7517,7 @@ pub(crate) fn gateway_native_connection(
         multiplexed,
         session: std::sync::OnceLock::new(),
         notices: std::sync::atomic::AtomicBool::new(false),
+        application: StdArc::default(),
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: None,
@@ -7541,6 +7570,7 @@ impl DirectEndpoint {
             multiplexed: false,
             session: std::sync::OnceLock::new(),
             notices: std::sync::atomic::AtomicBool::new(false),
+            application: StdArc::default(),
             admission: tokio::sync::OnceCell::new(),
             activity: std::sync::OnceLock::new(),
             peer: None,
@@ -7629,6 +7659,7 @@ fn open_native_session(
         multiplexed: connection.multiplexed,
         session: std::sync::OnceLock::new(),
         notices: std::sync::atomic::AtomicBool::new(false),
+        application: StdArc::default(),
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: connection.peer.socket_addr(),
@@ -7809,6 +7840,9 @@ async fn serve_native_request(
             .notices
             .store(true, std::sync::atomic::Ordering::Relaxed);
         return crate::pgwire::native_simple_complete("SET");
+    }
+    if let Some(name) = request_vec.strip_prefix(crate::pgwire::NATIVE_APPLICATION_PREFIX) {
+        return connection.name_application(name);
     }
     let session = match connection.session_in(connection.login_database()) {
         Ok(session) => session,

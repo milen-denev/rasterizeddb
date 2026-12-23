@@ -275,6 +275,8 @@ public class ConnectionStringTests
         var role = new ConnectionSettings("Socket=/tmp/s.sock;Role=app;Database=shop");
         Assert.Equal("\u0001ROLE;app\u001fshop", Encoding.UTF8.GetString(role.SelectionRequest!));
         Assert.Equal("\u0001DATABASE;shop", Encoding.UTF8.GetString(new ConnectionSettings("Socket=/tmp/s.sock;Database=shop").SelectionRequest!));
+        Assert.Equal("\u0001APPLICATION;billing", Encoding.UTF8.GetString(new ConnectionSettings("Socket=/tmp/s.sock;Application Name=billing").ApplicationRequest!));
+        Assert.Null(new ConnectionSettings("Socket=/tmp/s.sock").ApplicationRequest);
         Assert.Throws<ArgumentException>(() => new ConnectionSettings("Host=db;Login=Password;Username=a"));
         Assert.Throws<ArgumentException>(() => new ConnectionSettings("Database=x"));
         Assert.DoesNotContain("secret", new ConnectionSettings("Host=db;Username=a;Password=secret").PublicConnectionString);

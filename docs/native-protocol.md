@@ -84,13 +84,14 @@ supported" and carries on as before.
 | `\x01DATABASE;<name>` | simple-query form | Selects the database of a connection that ran no login exchange. Only before the connection's first statement. |
 | `\x01ROLE;<role>[\x1f<database>]` | simple-query form | Names the role a trust connection runs as (and optionally its database). Only before the first statement. |
 | `\x01NOTICES;` | simple-query form | From here on, an answer that has notices carries them (answer 5). |
+| `\x01APPLICATION;<name>` | simple-query form | What the client calls itself: the connection's `application_name` in `pg_stat_activity`, its first 63 bytes, until a `SET` (`rastcp` when it never says). Once, before the first statement. New in 1.2.10. |
 | `\x01EXEC;…` | as a statement | A statement's text and its values apart (below). |
 | `\x01SIMPLE[:options];<statements>` | answer 4 | The simple-query form (below). |
 | `\x01CANCEL;<token>` | simple-query form, tag `CANCEL 1` or `CANCEL 0` | Stops the statement running under `<token>` (a simple query's `cancel=<token>`, or a cancelable request's), for the same user. |
 | `\x01CANCELABLE:<token>;<request>` | as the request it wraps | A statement, or its `EXEC` form, that a `CANCEL` can stop (below). |
 | `\x01DESCRIBE;<statement>` | simple-query form | Names a statement's result columns without running it (below). |
 
-Setup requests (`DATABASE` or `ROLE`, then `NOTICES`) go out after the login and before anything else,
+Setup requests (`DATABASE` or `ROLE`, then `APPLICATION` if the client was given a name, then `NOTICES`) go out after the login and before anything else,
 on every connection a client opens, reconnects included. On `rastcp/2` they are ordinary frames with id 0.
 
 ### `\x01EXEC;` — text and values apart

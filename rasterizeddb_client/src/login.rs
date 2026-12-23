@@ -194,6 +194,36 @@ impl ConnectionSetup for RoleSetup {
     }
 }
 
+/// What names the client's application on a connection
+/// ([`crate::Options::application_name`]); none for an empty name.
+pub(crate) fn application_setup(name: &str) -> Option<Arc<dyn ConnectionSetup>> {
+    let name = name.trim();
+    (!name.is_empty()).then(|| Arc::new(ApplicationSetup { name: name.to_string() }) as Arc<dyn ConnectionSetup>)
+}
+
+/// The server's `pgwire::native_session::APPLICATION_PREFIX`.
+const APPLICATION_PREFIX: &[u8] = b"\x01APPLICATION;";
+
+/// Names the application. Whatever the answer, the connection is used: a
+/// server that does not know the request runs nothing of it and lists the
+/// connection as it always did.
+#[derive(Debug)]
+struct ApplicationSetup {
+    name: String,
+}
+
+impl ConnectionSetup for ApplicationSetup {
+    fn request(&self) -> Vec<u8> {
+        let mut request = APPLICATION_PREFIX.to_vec();
+        request.extend_from_slice(self.name.as_bytes());
+        request
+    }
+
+    fn accept(&self, _answer: &[u8]) -> Result<(), RastcpError> {
+        Ok(())
+    }
+}
+
 // The exchange's opening message and the server's reply tags
 // (`rasterizeddb_core::native_auth`).
 const PROTOCOL_VERSION: u8 = 1;
@@ -482,6 +512,12 @@ mod tests {
 
     #[test]
     fn the_setup_answer_decides_the_connection() {
+        let named = application_setup(" billing ").expect("a name");
+        assert_eq!(named.request(), b"\x01APPLICATION;billing");
+        // A server that refuses the request is used all the same.
+        assert!(named.accept(b"\x03the native protocol runs one statement per request").is_ok());
+        assert!(application_setup("  ").is_none());
+
         let setup = DatabaseSetup { name: "kopa".to_string() };
         assert_eq!(setup.request(), b"\x01DATABASE;kopa");
 

@@ -243,6 +243,8 @@ pub(crate) use native_session::{
     split_cancelable as native_split_cancelable,
     statement_shown as native_statement_shown,
     DATABASE_PREFIX as NATIVE_DATABASE_PREFIX, MARK as NATIVE_MARK, ROLE_PREFIX as NATIVE_ROLE_PREFIX,
+    APPLICATION_NAME as NATIVE_APPLICATION_NAME, APPLICATION_PREFIX as NATIVE_APPLICATION_PREFIX,
+    application_shown as native_application_shown,
     NOTICES_PREFIX as NATIVE_NOTICES_PREFIX, NOTICES_ANSWER as NATIVE_NOTICES_ANSWER,
     answer_marked as native_answer_marked,
     simple_complete as native_simple_complete, simple_error as native_simple_error,

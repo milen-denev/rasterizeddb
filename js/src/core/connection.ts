@@ -21,6 +21,7 @@ export interface ConnectionSettings {
   password?: string;
   database?: string;
   role?: string;
+  applicationName?: string;
   login: 'password' | 'peer' | 'trust';
   tls: TlsOptions;
   /** Milliseconds a connection may take to open and log in. */
@@ -190,7 +191,7 @@ export class Connection {
     return [answer[0]!, utf8(answer, 1, answer.length)];
   }
 
-  /** The requests before any statement: the database or role of a trust login, then notices. */
+  /** The requests before any statement: the database or role of a trust login, the application's name, then notices. */
   private async setUp(): Promise<void> {
     this.header = this.tagged ? 9 : 4;
     const s = this.settings;
@@ -218,6 +219,11 @@ export class Connection {
       if (scan.error) {
         throw scan.error.sqlState === '0A000' ? authFailed(`this server cannot ${what}: ${scan.error.message}`) : new RasterizedDbError('auth', scan.error.message, scan.error.sqlState);
       }
+    }
+    if (s.applicationName !== undefined) {
+      const name = s.applicationName;
+      // A server that does not know the request runs nothing of it, and lists the connection as before.
+      await this.request((w) => w.utf8(`\x01APPLICATION;${name}`), { id: 0 });
     }
     if (s.onNotice) {
       // A server that predates notices refuses the request without running anything, and sends none.

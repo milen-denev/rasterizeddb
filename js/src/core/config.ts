@@ -57,6 +57,8 @@ export interface ClientConfig {
   database?: string;
   /** The role a trust connection runs as. */
   role?: string;
+  /** What `pg_stat_activity` lists the connections as (`application_name`). Default `rastcp`; servers before 1.2.10 always say `rastcp`. */
+  applicationName?: string;
   /** Default: `password` when a password is given, else `trust`. */
   login?: 'password' | 'peer' | 'trust';
   tls?: TlsOptions;
@@ -144,6 +146,8 @@ export function parseUrl(url: string): Partial<ClientConfig> {
   if (database) out.database = database;
   const role = get('role');
   if (role) out.role = role;
+  const application = get('applicationName', 'application_name');
+  if (application) out.applicationName = application;
   const login = get('login');
   if (login) out.login = login as ClientConfig['login'];
   const socket = get('socket', 'host');
@@ -197,6 +201,7 @@ export function resolveConfig(input: ClientConfig | string, transport: Transport
       password: c.password,
       database: c.database,
       role,
+      applicationName: c.applicationName?.trim() || undefined,
       login,
       tls: c.tls ?? {},
       connectTimeout: c.connectTimeout ?? 10_000,
