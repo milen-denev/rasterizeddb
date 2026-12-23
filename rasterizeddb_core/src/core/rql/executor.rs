@@ -1163,12 +1163,25 @@ async fn run_subquery_scaled(
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
             let result =
-                Box::pin(run_subquery_scaled_body(&materialized.rewritten, database, tx, need, normalize)).await;
+                run_subquery_scaled_boxed(&materialized.rewritten, database, tx, need, normalize).await;
             crate::core::rql::cte::drop_temps(database, &materialized.temps, tx).await;
             return result;
         }
     }
-    Box::pin(run_subquery_scaled_body(sql, database, tx, need, normalize)).await
+    run_subquery_scaled_boxed(sql, database, tx, need, normalize).await
+}
+
+/// [`run_subquery_scaled_body`], boxed and of an erased type: a statement
+/// that asks a subquery proves its own future `Send` up to here, and not
+/// through the subquery's to the compiler's recursion limit.
+fn run_subquery_scaled_boxed<'a>(
+    sql: &'a str,
+    database: &'a Arc<Database>,
+    tx: TxId,
+    need: SubqueryNeed,
+    normalize: bool,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<crate::core::row::row::Row>, Option<Vec<u32>>), String>> + Send + 'a>> {
+    Box::pin(run_subquery_scaled_body(sql, database, tx, need, normalize))
 }
 
 /// For a query that holds an aggregate left to the columnar engine

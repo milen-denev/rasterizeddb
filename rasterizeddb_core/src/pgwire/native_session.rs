@@ -1631,7 +1631,11 @@ impl NativeSession {
             );
         };
         let state = slot.get_or_insert_with(|| self.new_state());
-        let answer = Box::pin(self.simple_in(state, query, &run)).await;
+        // Of an erased type: a connection proves its own future `Send` up to
+        // here, and not through every statement's to the compiler's limit.
+        let answering: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> =
+            Box::pin(self.simple_in(state, query, &run));
+        let answer = answering.await;
         self.keep_temp_tables(state);
         self.settle(&mut slot);
         answer
