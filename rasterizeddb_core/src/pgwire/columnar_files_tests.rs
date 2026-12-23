@@ -179,3 +179,75 @@ async fn a_restored_list_counts_where_its_owner_may_say_so() {
     let got = answer(&db, &mut dump, "COPY public.rdb_imported_files (id, note) TO stdout", None).await;
     assert_eq!(got.data, b"a\tmine\n");
 }
+
+async fn on_disk(name: &str) -> (tempfile::TempDir, Arc<Database>) {
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, name).await);
+    (dir, db)
+}
+
+/// What the slot `name` has of table `table`, each as `test_decoding` writes
+/// it. (A few hundred at a time: the test's pipe holds no more.)
+async fn changes(db: &Arc<Database>, s: &mut Session, name: &str, table: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    loop {
+        let got = pg_rows(db, s, &format!("SELECT * FROM pg_logical_slot_get_changes('{name}', NULL, 200)")).await;
+        if got.is_empty() {
+            return out;
+        }
+        out.extend(got.into_iter().filter_map(|mut r| r.remove(2)).filter(|d| d.contains(&format!("{table}: "))));
+    }
+}
+
+/// The rows of `table` that are in no row group.
+async fn outside(db: &Arc<Database>, s: &mut Session, table: &str) -> String {
+    one(db, s, &format!("SELECT coalesce(sum(rows_outside), 0) FROM pg_rdb_columnar_partitions WHERE table_name = '{table}'")).await
+}
+
+/// A slot of any table made every load of column-only ones go by single rows:
+/// 17 to 29 times the time. The rows go into row groups, and the stream is
+/// told of each one.
+#[cfg(feature = "logical_replication")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_beside_a_change_stream_goes_into_row_groups() {
+    let (_dir, db) = on_disk("stream_load").await;
+    let mut s = session(&db);
+    let columns = "id BIGINT NOT NULL, v TEXT, n NUMERIC(10,2)";
+    ok(&db, &mut s, &format!("CREATE TABLE src ({columns}) USING column_only")).await;
+    ok(&db, &mut s, "INSERT INTO src SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE 'v' || i END, i / 4.0 FROM generate_series(1, 700) i").await;
+    let file = answer(&db, &mut s, "COPY src TO STDOUT (FORMAT crdb)", None).await.data;
+    let text = answer(&db, &mut s, "COPY src TO STDOUT", None).await.data;
+    pg_rows(&db, &mut s, "SELECT pg_create_logical_replication_slot('loads', 'test_decoding', true)").await;
+    for (table, sql, data) in [("by_file", "COPY by_file FROM STDIN (FORMAT crdb)", &file), ("by_text", "COPY by_text FROM STDIN", &text)] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} ({columns}) USING column_only")).await;
+        changes(&db, &mut s, "loads", table).await;
+        // Undone, there is nothing to tell.
+        ok(&db, &mut s, "BEGIN").await;
+        assert_eq!(answer(&db, &mut s, sql, Some(data)).await.end.unwrap(), "COPY 700");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(changes(&db, &mut s, "loads", table).await, Vec::<String>::new());
+        assert_eq!(answer(&db, &mut s, sql, Some(data)).await.end.unwrap(), "COPY 700");
+        assert_eq!(outside(&db, &mut s, table).await, "0", "{table}");
+        let told = changes(&db, &mut s, "loads", table).await;
+        assert_eq!(told.len(), 700, "{table}");
+        assert!(told.iter().all(|d| d.contains(": INSERT: ")), "{table}: {:?}", told.first());
+        let row = |id: i64| told.iter().find(|d| d.contains(&format!("id[bigint]:{id} "))).unwrap_or_else(|| panic!("{table}: no row {id}"));
+        assert!(row(3).contains("v[text]:null") && row(3).contains(":0.75"), "{}", row(3));
+        assert!(row(4).contains("v[text]:'v4'") && row(4).contains(":1.00"), "{}", row(4));
+        assert_eq!(told.iter().filter(|d| d.contains("v[text]:null")).count(), 233, "{table}");
+        // A DELETE writes the rows that stay again, and tells of those that
+        // went.
+        ok(&db, &mut s, &format!("DELETE FROM {table} WHERE id <= 10")).await;
+        let told = changes(&db, &mut s, "loads", table).await;
+        assert_eq!(told.len(), 10, "{table}: {told:?}");
+        assert!(told.iter().all(|d| d.contains(": DELETE: ")), "{table}: {told:?}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {table}")).await, "690");
+    }
+    // A drain is told as the rows that went, too.
+    ok(&db, &mut s, "EXPORT CRDB FROM by_file INTO taken DRAIN").await;
+    let told = changes(&db, &mut s, "loads", "by_file").await;
+    assert_eq!(told.iter().filter(|d| d.contains(": DELETE: ")).count(), 690);
+    assert_eq!(told.len(), 690);
+    pg_rows(&db, &mut s, "SELECT pg_drop_replication_slot('loads')").await;
+}

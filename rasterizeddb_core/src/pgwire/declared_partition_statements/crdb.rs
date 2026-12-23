@@ -454,16 +454,13 @@ macro_rules! tri {
 }
 
 /// Whether what this database writes is sent on: to a replica as its
-/// statements, to a shard's Raft group or a change stream as row images.
-/// Row groups written or dropped as they are reach none of them, so a file's
-/// rows come and go by statements there.
+/// statements, to a shard's Raft group as row images. Row groups written or
+/// dropped as they are reach neither, so a file's rows come and go by
+/// statements there. (A change stream is told of each row of a group as it
+/// is written or dropped: `store::append`.)
 fn sent_on(database: &Arc<Database>) -> bool {
     #[cfg(feature = "sharding_raft")]
     if crate::core::shard::capture::active() {
-        return true;
-    }
-    #[cfg(feature = "logical_replication")]
-    if crate::core::cdc::active() {
         return true;
     }
     database.replication.is_active()

@@ -1609,6 +1609,20 @@ pub async fn append<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u6
     // These rows pass no write path of the row files, where a `SERIAL` value
     // is covered on disk before the row that took it.
     table.cover_serials().await?;
+    // A change stream is told of each row: the groups are in no log a slot
+    // reads. Here and not in `add`, whose other callers write rows again that
+    // only changed their place.
+    #[cfg(feature = "logical_replication")]
+    if let Some(db) = table.stream_database()
+        && crate::core::cdc::streams(db, &table.schema.name)
+    {
+        let fields = group_fields(&table.schema.fields);
+        for g in &groups {
+            images(&g.bytes, &g.fields, &g.columns, g.rows, &fields, |new| {
+                crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Insert { table: table.schema.name.clone(), new });
+            })?;
+        }
+    }
     add(table, groups, tx, false).await
 }
 
@@ -1717,6 +1731,40 @@ fn refuse_moved<S: StorageIO>(table: &Table<S>, state: &State, visibility: &Visi
     }
 }
 
+/// Gives `each` every row of the group in `bytes`, as a change stream is told
+/// of a row: `orders` and `metas` are the group's columns, `fields` those the
+/// table has now.
+#[cfg(feature = "logical_replication")]
+fn images(
+    bytes: &[u8],
+    orders: &[u64],
+    metas: &[group::ChunkMeta],
+    rows: u32,
+    fields: &[(SchemaField, Class)],
+    mut each: impl FnMut(crate::core::cdc::Image),
+) -> io::Result<()> {
+    let mut columns = Vec::with_capacity(metas.len());
+    for (order, meta) in orders.iter().zip(metas) {
+        // A column dropped since the group was written is no part of the row
+        // any more.
+        let Some((field, class)) = fields.iter().find(|(f, _)| f.write_order == *order) else { continue };
+        let column = group::decode_column(bytes, meta).map_err(io::Error::other)?;
+        columns.push((field.write_order as u32, field.db_type.to_byte(), *class, column));
+    }
+    for i in 0..rows as usize {
+        let mut image = Vec::with_capacity(columns.len());
+        for (order, ty, class, column) in &columns {
+            let mut cell = Vec::new();
+            // A NULL is a column the image does not have.
+            if chunk_cell(*class, column, i, &mut cell) {
+                image.push((*order, *ty, cell));
+            }
+        }
+        each(image);
+    }
+    Ok(())
+}
+
 async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx: u64, only: Option<&[u64]>) -> io::Result<u64> {
     if !table.schema.special.is_column_only() {
         return Ok(0);
@@ -1774,25 +1822,9 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
         let fields = group_fields(&table.schema.fields);
         for g in state.live().iter().filter(|g| ids.contains(&g.id)) {
             let bytes = read_group(&table.io_schema, g).await?;
-            let mut columns = Vec::with_capacity(g.columns.len());
-            for (order, meta) in g.fields.iter().zip(&g.columns) {
-                // A column dropped since the group was written is no part
-                // of the row any more.
-                let Some((field, class)) = fields.iter().find(|(f, _)| f.write_order == *order) else { continue };
-                let column = group::decode_column(&bytes, meta).map_err(io::Error::other)?;
-                columns.push((field.write_order as u32, field.db_type.to_byte(), *class, column));
-            }
-            for i in 0..g.rows as usize {
-                let mut old = Vec::with_capacity(columns.len());
-                for (order, ty, class, column) in &columns {
-                    let mut cell = Vec::new();
-                    // A NULL is a column the image does not have.
-                    if super::chunk::cell_bytes(*class, column, i, &mut cell) {
-                        old.push((*order, *ty, cell));
-                    }
-                }
+            images(&bytes, &g.fields, &g.columns, g.rows, &fields, |old| {
                 crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Delete { table: table.schema.name.clone(), old });
-            }
+            })?;
         }
     }
     table.note_columnar_write(tx);
