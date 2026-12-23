@@ -668,7 +668,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 };
                 // A `partition_by` column is not compared: its values' buckets are.
                 let bucketed = named.is_empty() && keys.len() == 2 && analytics.as_ref().is_some_and(|o| o.partitions.is_some());
-                if bucketed && !matches!(kind, Kind::Int | Kind::Text | Kind::Uuid) {
+                if bucketed && !matches!(kind, Kind::Int | Kind::Text | Kind::Padded | Kind::Uuid) {
                     return Ok(Err(refuse(
                         "42P16",
                         format!("the \"partition_by\" column \"{key}\" of an analytics table must be an integer, text or uuid column"),
@@ -695,11 +695,29 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 }
                 let time = &keys[keys.len() - 1];
                 let kind = field(&fields, time).and_then(Kind::of);
-                if !matches!(kind, Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz)) {
-                    return Ok(Err(refuse(
-                        "42P16",
-                        format!("the time column \"{time}\" of an analytics table must be a timestamptz, timestamp or date"),
-                    )));
+                match (kind, options.time_unit) {
+                    (Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz), None) => {}
+                    (Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz), Some(_)) => {
+                        return Ok(Err(refuse("42P16", format!("\"time_unit\" is for a bigint time column, and \"{time}\" is not one"))));
+                    }
+                    // (A smaller integer: the end of a partition may be past
+                    // its greatest value.)
+                    (Some(Kind::Int), Some(_)) if field(&fields, time).is_some_and(|c| c.db_type == crate::core::db_type::DbType::I64) => {}
+                    (Some(Kind::Int), None) => {
+                        return Ok(Err(refuse(
+                            "42P16",
+                            format!(
+                                "the time column \"{time}\" of an analytics table must be a timestamptz, timestamp or date, or a bigint \
+                                 with \"time_unit\" set to what it counts: seconds, milliseconds or microseconds"
+                            ),
+                        )));
+                    }
+                    _ => {
+                        return Ok(Err(refuse(
+                            "42P16",
+                            format!("the time column \"{time}\" of an analytics table must be a timestamptz, timestamp, date or bigint"),
+                        )));
+                    }
                 }
                 if let Some(e) = column_only_refusal(options, &schema, &name) {
                     return Ok(Err(e));
@@ -1573,6 +1591,7 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
                         Kind::Date => to == "date",
                         Kind::Int => matches!(to.as_str(), "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint"),
                         Kind::Text => to == "text",
+                        Kind::Padded => matches!(to.as_str(), "text" | "bpchar"),
                         Kind::Uuid => to == "uuid",
                     };
                     if same { read_plain(kind, &inner) } else { None }
@@ -2756,7 +2775,7 @@ where
             crate::core::rql::statement_snapshot::apart(one).await
         } else if verb == "UPDATE" {
             // And until then one may stand where its new key does not belong.
-            dp::rows_may_move(one).await
+            dp::rows_may_move(sql, one).await
         } else {
             one.await
         };

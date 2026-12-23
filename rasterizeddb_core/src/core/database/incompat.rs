@@ -97,6 +97,18 @@ pub const CUSTOMER_KEYS_V1: &str = "customer_keys_v1";
 /// says so before any table is opened.
 pub const COLUMNAR_V1: &str = "columnar_v1";
 
+/// An analytics table in the directory has a `bigint` time column and a
+/// `time_unit` (`rql::analytics::TimeUnit`): its partitions' bounds are
+/// numbers of that unit. An older build takes the table for one with no time
+/// column, makes no partition for its rows and never drops one.
+pub const ANALYTICS_TIME_UNIT_V1: &str = "analytics_time_unit_v1";
+
+/// A continuous materialized view in the directory keeps the values of a
+/// DISTINCT aggregate (`rql::rollups::Distinct`). An older build would not
+/// find those columns, and would keep a dropped partition's rows without
+/// them.
+pub const ROLLUP_DISTINCT_V1: &str = "rollup_distinct_v1";
+
 /// The flags a licensed crate may make known at run time, through
 /// [`register_licensed`]. Every other flag is decided by this build's
 /// features alone.
@@ -133,6 +145,8 @@ const DESCRIBED: &[(&str, &str)] = &[
     (VAULT_V1, "secret vaults (the enterprise build, feature `vault`)"),
     (CUSTOMER_KEYS_V1, "customer-controlled databases encrypted at rest (Cargo feature `tde`)"),
     (COLUMNAR_V1, "columnar tables (Cargo feature `columnar`)"),
+    (ANALYTICS_TIME_UNIT_V1, "analytics tables whose time column is a bigint with a time_unit"),
+    (ROLLUP_DISTINCT_V1, "continuous materialized views with DISTINCT aggregates"),
 ];
 
 /// The flags this build understands: those its features decide, and the
@@ -151,7 +165,7 @@ fn built_in() -> &'static [&'static str] {
         if cfg!(feature = "persistent_indexes") {
             k.push(INDEX_STORE_V1);
         }
-        k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1]);
+        k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1, ANALYTICS_TIME_UNIT_V1, ROLLUP_DISTINCT_V1]);
         if cfg!(feature = "storage_compression") {
             k.push(COMPRESSED_VALUES_V1);
         }
@@ -405,7 +419,22 @@ pub fn fence_restored_directory(dir: &Path) -> io::Result<()> {
             require(&database, COMPRESSED_VALUES_V1)?;
         }
     }
+    for (catalogue, text, flag) in [
+        (crate::core::rql::declared_partitions::PART_TABLE, "\ntime_unit=", ANALYTICS_TIME_UNIT_V1),
+        (crate::core::rql::views::VIEW_TABLE, "\"distinct\":[{", ROLLUP_DISTINCT_V1),
+    ] {
+        for database in directories_with(dir, catalogue, text)? {
+            require(&database, flag)?;
+        }
+    }
     Ok(())
+}
+
+/// The database directories under `dir` whose table `catalogue` has `text` in
+/// a row. One deleted since counts too.
+fn directories_with(dir: &Path, catalogue: &str, text: &str) -> io::Result<Vec<std::path::PathBuf>> {
+    let text = text.as_bytes();
+    directories_where(dir, &format!("{catalogue}.db"), |bytes| bytes.windows(text.len()).any(|w| w == text))
 }
 
 /// Sets [`COMPOSITE_FOREIGN_KEY_V1`] in `dir` when `keys` (a table's, read
@@ -477,6 +506,23 @@ mod tests {
         assert_eq!(check(dir.path()), Ok(()));
         write(dir.path(), &format!("{HEADER}\n\n"));
         assert_eq!(check(dir.path()), Ok(()));
+    }
+
+    /// A copy of the files brings the setting and not the flag.
+    #[test]
+    fn a_restored_time_unit_or_distinct_value_is_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (with, without) = (dir.path().join("a"), dir.path().join("b"));
+        for (at, setting) in [(&with, "analytics=true\ntime_unit=seconds"), (&without, "analytics=true\nretention=1 year")] {
+            std::fs::create_dir_all(at).unwrap();
+            std::fs::write(at.join("db_data_schema.db"), b"").unwrap();
+            std::fs::write(at.join("__rdb_partitions.db"), setting).unwrap();
+        }
+        std::fs::write(without.join("__rdb_views.db"), r#"c{"every":null,"distinct":[{"value":"v"}]}"#).unwrap();
+        fence_restored_directory(dir.path()).unwrap();
+        assert_eq!(flags(&with), Ok(vec![ANALYTICS_TIME_UNIT_V1.to_string()]));
+        assert_eq!(flags(&without), Ok(vec![ROLLUP_DISTINCT_V1.to_string()]));
+        assert_eq!(check(&with), Ok(()));
     }
 
     /// V14: a flag the build does not know is refused, by name.

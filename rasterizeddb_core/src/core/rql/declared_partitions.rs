@@ -216,6 +216,9 @@ pub enum Kind {
     TimestampTz,
     /// `text` or `uuid`: `LIST` only.
     Text,
+    /// `character(n)`: blanks at the end are no part of the value, whichever
+    /// side has them.
+    Padded,
     Uuid,
 }
 
@@ -229,6 +232,7 @@ impl Kind {
             DbType::DATE => Kind::Date,
             DbType::DATETIME if field.without_time_zone => Kind::Timestamp,
             DbType::DATETIME => Kind::TimestampTz,
+            DbType::STRING if matches!(field.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_))) => Kind::Padded,
             DbType::STRING if !field.json_text => Kind::Text,
             DbType::UUID => Kind::Uuid,
             _ => return None,
@@ -237,7 +241,7 @@ impl Kind {
 
     /// Whether values of this kind have an order a range can use.
     pub fn ordered(self) -> bool {
-        !matches!(self, Kind::Text | Kind::Uuid)
+        !matches!(self, Kind::Text | Kind::Padded | Kind::Uuid)
     }
 
     /// The SQL type a value is cast to.
@@ -247,7 +251,7 @@ impl Kind {
             Kind::Date => "date",
             Kind::Timestamp => "timestamp",
             Kind::TimestampTz => "timestamptz",
-            Kind::Text => "text",
+            Kind::Text | Kind::Padded => "text",
             Kind::Uuid => "uuid",
         }
     }
@@ -396,6 +400,7 @@ impl Scalar {
             }
             Kind::Date | Kind::Timestamp | Kind::TimestampTz => parse_instant(text, kind).map(Scalar::Instant),
             Kind::Text => Some(Scalar::Text(text.to_string())),
+            Kind::Padded => Some(Scalar::Text(text.trim_end_matches(' ').to_string())),
             Kind::Uuid => {
                 let b = text.as_bytes();
                 let shaped = b.len() == 36
@@ -720,6 +725,17 @@ impl Parent {
     /// where another table's names a value.
     pub fn buckets(&self) -> Option<u32> {
         self.analytics.as_ref().and_then(|o| o.partitions).filter(|_| self.keys.len() == 2)
+    }
+
+    /// What the numbers of the time column count, in an analytics table whose
+    /// time is a `bigint`.
+    pub fn time_unit(&self) -> Option<analytics::TimeUnit> {
+        self.analytics.as_ref().and_then(|o| o.time_unit)
+    }
+
+    /// The stretch of time of `partition`; `None` when it has none.
+    pub fn stretch(&self, partition: &Partition) -> Option<(i64, i64)> {
+        analytics::stretch(&partition.bound, self.time_unit())
     }
 
     /// A row's key values as the bounds are compared with them: the first
@@ -1164,7 +1180,7 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
             Strategy::List
         } else {
             // HASH, or something the engine refuses in its own words.
-            return None;
+            return hash_method_refusal(&toks, &spans, sql, past).map(Err);
         };
         let Some((key, after)) = inside(sql, &toks, &spans, by + 3) else {
             return Some(Err(refusal("42601", "syntax error: expected (column) after PARTITION BY RANGE or LIST")));
@@ -1265,6 +1281,48 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
         }
     }
     None
+}
+
+/// The refusal of `PARTITION BY HASH … USING columnar`: the engine places a
+/// hash-partitioned table's rows itself, in row partitions. `None` when the
+/// statement names no method after its column list, or the row store's.
+fn hash_method_refusal(toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], sql: &str, past: usize) -> Option<Refusal> {
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let outside = |i: &usize| lock_set::depth_at(toks, *i) == 0;
+    (past..toks.len()).find(|&i| kw(i, "PARTITION") && kw(i + 1, "BY") && kw(i + 2, "HASH") && outside(&i))?;
+    let at = (past..toks.len()).find(|&i| kw(i, "USING") && matches!(toks.get(i + 1), Some(Tok::Word { .. })) && outside(&i))?;
+    if kw(at + 1, "heap") {
+        return None;
+    }
+    Some(refusal(
+        "0A000",
+        format!(
+            "a table partitioned by HASH cannot be stored USING {}: its partitions are row tables. For rows with a time use \
+             CREATE ANALYTICS TABLE … WITH (partition_by = '<column>', partitions = <n>), which spreads a column's values over \
+             columnar partitions",
+            sql.get(spans[at + 1].clone()).unwrap_or("columnar")
+        ),
+    ))
+}
+
+/// Says that `default_table_access_method` was not followed, for a `CREATE
+/// TABLE … PARTITION BY HASH` that names no method.
+pub fn note_row_partitions(sql: &str, method: &str) {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"PARTITION") {
+        return;
+    }
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let hash = kw(0, "CREATE")
+        && (0..toks.len()).any(|i| kw(i, "PARTITION") && kw(i + 1, "BY") && kw(i + 2, "HASH") && lock_set::depth_at(&toks, i) == 0)
+        && !(0..toks.len()).any(|i| kw(i, "USING") && lock_set::depth_at(&toks, i) == 0);
+    if hash {
+        crate::core::notice::push(
+            "NOTICE",
+            "00000",
+            format!("default_table_access_method = {method} is not followed: a table partitioned by HASH has row partitions"),
+        );
+    }
 }
 
 /// `statement`, written for the table `from`, as the same statement for the
@@ -1668,7 +1726,7 @@ impl StoredKey {
                 .ok()
                 .map(|b| Scalar::Instant((i32::from_be_bytes(b) as i64 + days_from_civil(2000, 1, 1)).saturating_mul(86_400_000_000))),
             Kind::Timestamp | Kind::TimestampTz => bytes.try_into().ok().map(|b| Scalar::Instant(i64::from_le_bytes(b))),
-            Kind::Text => std::str::from_utf8(bytes).ok().map(|t| Scalar::Text(t.to_string())),
+            Kind::Text | Kind::Padded => std::str::from_utf8(bytes).ok().and_then(|t| Scalar::parse(self.kind, t)),
             Kind::Uuid => (bytes.len() == 16).then(|| Scalar::Text(crate::core::value_codec::format_uuid(bytes).to_ascii_lowercase())),
         };
         scalar.map(Some).ok_or(())
@@ -1685,6 +1743,11 @@ pub(crate) struct RowBound {
 }
 
 impl RowBound {
+    /// Whether it is a default partition's, which a new partition narrows.
+    pub(crate) fn is_default(&self) -> bool {
+        self.rule.default
+    }
+
     /// `row`, as it is about to be written, is one the partition takes; else
     /// PostgreSQL's refusal (23514). Read off the stored values, so a
     /// default, a trigger's change and a rounded time count as they are kept.
@@ -1790,13 +1853,11 @@ async fn read_rule(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Re
     }
     let Some(view) = database.schema_view(name) else { return Ok(None) };
     let mut kinds = Vec::with_capacity(keys.len());
-    let mut blank_padded = false;
     for key in &keys {
         let field = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(key));
         let gone = || format!("the partition key column \"{key}\" of \"{name}\" is gone or retyped");
         let field = field.ok_or_else(gone)?;
         kinds.push(Kind::of(field).ok_or_else(gone)?);
-        blank_padded |= matches!(field.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_)));
     }
     drop(view);
     let buckets = match keys.len() {
@@ -1811,16 +1872,7 @@ async fn read_rule(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Re
         bound_kinds[0] = Kind::Int;
     }
     let decode = |stored: &str| -> Result<Bound, String> {
-        let (mut bound, _) = decode_bound(strategy, &bound_kinds, stored).ok_or_else(unreadable)?;
-        // A `character(n)` value is kept without its trailing blanks.
-        if blank_padded && let Bound::List { values, .. } = &mut bound {
-            for value in values {
-                if let Scalar::Text(t) = value {
-                    t.truncate(t.trim_end_matches(' ').len());
-                }
-            }
-        }
-        Ok(bound)
+        decode_bound(strategy, &bound_kinds, stored).map(|(bound, _)| bound).ok_or_else(unreadable)
     };
     let own_bound = decode(bound)?;
     let default = own_bound == Bound::Default;
@@ -1884,18 +1936,28 @@ pub(crate) async fn row_bound(database: &Arc<Database>, schema: &TableSchema, tx
 }
 
 tokio::task_local! {
-    /// Set while an `UPDATE` of a parent runs on one of its partitions
-    /// ([`rows_may_move`]).
-    static MOVING: ();
+    /// The partition an `UPDATE` of its parent runs on ([`rows_may_move`]);
+    /// `None` inside when its name could not be read.
+    static MOVING: Option<String>;
     /// What the rows an `UPDATE` writes are held to ([`held_to`]).
     static UPDATED: Option<Arc<RowBound>>;
 }
 
 /// Runs `work`, the part of a parent's `UPDATE` that writes one partition:
 /// a row it gives another partition's key is moved there right after, so it
-/// may stand where it is until then.
-pub(crate) fn rows_may_move<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
-    MOVING.scope((), work)
+/// may stand where it is until then. `sql` is that part. A trigger's `UPDATE`
+/// of another partition inside it is held to that one's bound: nothing moves
+/// its rows.
+pub(crate) fn rows_may_move<F: std::future::Future>(sql: &str, work: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+    MOVING.scope(updated_table(sql), work)
+}
+
+/// The table an `UPDATE` writes, lowercased.
+fn updated_table(sql: &str) -> Option<String> {
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let at = (0..toks.len()).find(|&i| lock_set::is_kw(&toks[i], "UPDATE") && lock_set::depth_at(&toks, i) == 0)?;
+    let only = toks.get(at + 1).is_some_and(|t| lock_set::is_kw(t, "ONLY"));
+    name_at(&toks, at + 1 + only as usize).map(|(name, _)| name.to_ascii_lowercase())
 }
 
 /// [`row_bound`] for an `UPDATE` that assigns `updates`: `None` too when
@@ -1906,7 +1968,7 @@ pub(crate) async fn update_bound(
     updates: &[ColumnWritePayload],
     tx: TxId,
 ) -> Result<Option<Arc<RowBound>>, String> {
-    if MOVING.try_with(|_| ()).is_ok() {
+    if MOVING.try_with(|moving| moving.as_ref().is_none_or(|name| schema.name.eq_ignore_ascii_case(name))).unwrap_or(false) {
         return Ok(None);
     }
     let bound = row_bound(database, schema, tx).await?;
@@ -2029,6 +2091,7 @@ pub async fn store_parent(
 ) -> Result<(), String> {
     use crate::auth::quote;
     ensure_table(database).await?;
+    fence_time_unit(database, analytics)?;
     let recipe = serde_json::to_string(recipe).map_err(|e| e.to_string())?;
     let sql = format!(
         "INSERT INTO {PART_TABLE} (name, parent, strategy, key_column, bound, recipe) VALUES ({}, '', {}, {}, {}, {})",
@@ -2041,6 +2104,16 @@ pub async fn store_parent(
     run(database, &sql, tx).await?;
     database.declared_partitions.note(name);
     Ok(())
+}
+
+/// Marks the directory of a table whose time column counts, before its row is
+/// written: a build that does not know the setting would find no partition
+/// for a row of it, and drop none.
+pub fn fence_time_unit(database: &Database, analytics: Option<&Options>) -> Result<(), String> {
+    if analytics.is_none_or(|o| o.time_unit.is_none()) {
+        return Ok(());
+    }
+    database.require_on_disk(crate::core::database::incompat::ANALYTICS_TIME_UNIT_V1).map_err(|e| e.to_string())
 }
 
 /// Replaces a parent's recipe.
@@ -2236,6 +2309,10 @@ mod tests {
             Statement::CreateParent { strategy: Strategy::List, if_not_exists: true, .. }
         ));
         assert!(parse_statement("CREATE TABLE t (a int) PARTITION BY HASH (a)").is_none());
+        assert!(parse_statement("CREATE TABLE t (a int) PARTITION BY HASH (a) PARTITIONS 4 USING heap").is_none());
+        for sql in ["CREATE TABLE t (a int) PARTITION BY HASH (a) PARTITIONS 4 USING columnar", "CREATE TABLE t (a int) PARTITION BY HASH (a) USING column_only"] {
+            assert!(matches!(parse_statement(sql), Some(Err(("0A000", m))) if m.contains("CREATE ANALYTICS TABLE")), "{sql}");
+        }
         assert!(parse_statement("CREATE TABLE t (a int)").is_none());
         assert!(matches!(
             ok("CREATE TABLE t (a int, \"B\" int) PARTITION BY RANGE (a, \"B\")"),
@@ -2312,6 +2389,8 @@ mod tests {
         assert_eq!(Scalar::parse(Kind::TimestampTz, "infinity"), None);
         assert_eq!(Scalar::parse(Kind::Int, "-12"), Some(Scalar::Int(-12)));
         assert_eq!(Scalar::parse(Kind::Int, "1e3"), None);
+        assert_eq!(Scalar::parse(Kind::Padded, " ab  "), Some(Scalar::Text(" ab".into())));
+        assert_eq!(Scalar::parse(Kind::Text, "ab "), Some(Scalar::Text("ab ".into())));
         assert_eq!(parse_instant("2000-03-01", Kind::Date), Some(11_017 * day));
     }
 

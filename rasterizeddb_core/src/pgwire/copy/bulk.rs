@@ -944,6 +944,16 @@ impl Lane {
             if self.routes.is_some() && crate::core::rql::triggers::may_have_triggers(database, &name).await {
                 return Ok(false);
             }
+            // The routes and the bound were read before this table's lock. A
+            // partition made since takes rows from the default one, and a
+            // table may have been attached: the statements place such a row.
+            let bound = Box::pin(crate::core::rql::declared_partitions::row_bound(database, &table.schema, tx)).await?;
+            let unread = self.routes.is_none() && self.shape.bound.is_none();
+            if let Some(bound) = bound.filter(|b| unread || b.is_default())
+                && rows.iter().any(|row| bound.hold(&row.columns_writing_data).is_err())
+            {
+                return Ok(false);
+            }
             if table.schema.special.is_column_only() {
                 only.push((table, rows));
                 continue;

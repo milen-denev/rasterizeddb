@@ -5122,6 +5122,15 @@ impl Database {
         }
     }
 
+    /// Marks the directory as holding what `flag` (`incompat`) names. Nothing
+    /// to mark for a database in memory.
+    pub(crate) fn require_on_disk(&self, flag: &str) -> io::Result<()> {
+        match self.location.as_deref() {
+            Some(root) => incompat::require(std::path::Path::new(root), flag),
+            None => Ok(()),
+        }
+    }
+
     fn creates_durably(&self, table_name: &str) -> bool {
         temp_seed(table_name).is_none()
             && self.survives_a_crash(table_name)

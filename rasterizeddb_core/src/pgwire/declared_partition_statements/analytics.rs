@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::core::mvcc::table_locks::LockOwner;
-use crate::core::rql::analytics::{self, Held, Manage, Options, stretch};
+use crate::core::rql::analytics::{self, Held, Manage, Options, TimeUnit};
 use crate::core::rql::privileges;
 use crate::core::storage_providers::traits::StorageIO;
 use std::collections::HashMap;
@@ -134,14 +134,38 @@ pub(super) async fn slots(database: &Database, name: &str) -> u64 {
     }
 }
 
+/// The partitions of `parent` with the rows an automatic interval follows:
+/// none are counted for a table whose interval was given.
 async fn held(database: &Database, parent: &Parent) -> Vec<Held> {
+    let automatic = parent.analytics.as_ref().is_some_and(|o| o.partition_interval.is_none());
     let mut out = Vec::with_capacity(parent.partitions.len());
     for p in &parent.partitions {
-        if let Some((from, to)) = stretch(&p.bound) {
-            out.push(Held { from, to, rows: slots(database, &p.name).await });
+        if let Some((from, to)) = parent.stretch(p) {
+            let rows = if automatic { rows_in(database, &p.name).await } else { 0 };
+            out.push(Held { from, to, rows });
         }
     }
     out
+}
+
+/// The rows a partition has written. A column-only one has its rows in row
+/// groups alone: by its row files it was as good as empty, and its table's
+/// partitions grew longer however many rows they held.
+pub(crate) async fn rows_in(database: &Database, name: &str) -> u64 {
+    let in_files = slots(database, name).await;
+    #[cfg(feature = "columnar")]
+    if let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name)
+        && table.schema.special.is_column_only()
+    {
+        return match Box::pin(crate::core::columnar::store::figures(&table)).await {
+            Ok(figures) => in_files + figures.rows,
+            Err(e) => {
+                log::warn!("analytics: the rows of {name} were not counted: {e}");
+                in_files
+            }
+        };
+    }
+    in_files
 }
 
 /// The partitions a transaction's statements made beside it, which its
@@ -189,16 +213,23 @@ pub(super) fn with_made(database: &Database, state: &SessionState, parent: &mut 
 /// `partition_by`, and its instant.
 type Spot = (Option<u32>, i64);
 
-fn spot_of(parent: &Parent, row: &[Option<Scalar>]) -> Option<Spot> {
-    let Some(Some(Scalar::Instant(at))) = row.last() else { return None };
-    Some((parent.buckets().map(|n| dp::bucket_of(row.first().and_then(Option::as_ref), n)), *at))
+/// `Ok(None)` for a row without a time; refused, one whose number is no
+/// instant in the table's `time_unit`.
+fn spot_of(parent: &Parent, row: &[Option<Scalar>]) -> Result<Option<Spot>, Failure> {
+    let at = match (row.last(), parent.time_unit()) {
+        (Some(Some(Scalar::Instant(at))), None) => *at,
+        (Some(Some(Scalar::Int(value))), Some(unit)) => unit.instant(*value).map_err(|(code, m)| refuse(code, m))?,
+        _ => return Ok(None),
+    };
+    Ok(Some((parent.buckets().map(|n| dp::bucket_of(row.first().and_then(Option::as_ref), n)), at)))
 }
 
 /// Whether a partition of `parent` takes the rows of `spot`.
 fn has(parent: &Parent, spot: Spot) -> bool {
-    let key = match spot {
-        (Some(bucket), at) => vec![Some(Scalar::Int(bucket as i128)), Some(Scalar::Instant(at))],
-        (None, at) => vec![Some(Scalar::Instant(at))],
+    let at = Some(analytics::key_at(parent.time_unit(), spot.1));
+    let key = match spot.0 {
+        Some(bucket) => vec![Some(Scalar::Int(bucket as i128)), at],
+        None => vec![at],
     };
     parent.partitions.iter().any(|p| p.bound.takes(&key))
 }
@@ -213,10 +244,17 @@ fn stretch_for(options: &Options, kind: Kind, known: &[Held], at: i64) -> Result
     analytics::place(options, kind, known, at).map_err(|(code, m)| refuse(code, m))
 }
 
+/// An end of a new partition as its statement has it: a number bare, as a
+/// bound of a bigint column is written, an instant quoted.
+fn end_text(kind: Kind, unit: Option<TimeUnit>, at: i64) -> String {
+    let text = analytics::bound_text(kind, unit, at);
+    if unit.is_some() { text } else { crate::auth::quote(&text) }
+}
+
 /// A new partition's name and the bound it is made with.
-fn named(database: &Database, parent: &str, kind: Kind, spot: Spot, from: i64, to: i64) -> (String, String, Bound) {
-    let [low, high] = [from, to].map(|v| crate::auth::quote(&analytics::printed(kind, v)));
-    let ends = |v: i64| Edge::Value(Scalar::Instant(v));
+fn named(database: &Database, parent: &str, kind: Kind, unit: Option<TimeUnit>, spot: Spot, from: i64, to: i64) -> (String, String, Bound) {
+    let [low, high] = [from, to].map(|v| end_text(kind, unit, v));
+    let ends = |v: i64| Edge::Value(analytics::key_at(unit, v));
     match spot.0 {
         Some(bucket) => {
             let name = analytics::partition_name(&format!("{parent}_p{bucket}"), from, |n| database.has_table(n));
@@ -251,8 +289,12 @@ async fn make_them(
     keys: &[Vec<Option<Scalar>>],
 ) -> io::Result<Result<(), Failure>> {
     let Some(options) = loaded.parent.analytics.clone() else { return Ok(Ok(())) };
-    let mut missing: Vec<Spot> =
-        keys.iter().filter(|row| loaded.parent.route(row).is_none()).filter_map(|row| spot_of(&loaded.parent, row)).collect();
+    let spots: Result<Vec<Spot>, Failure> =
+        keys.iter().filter(|row| loaded.parent.route(row).is_none()).filter_map(|row| spot_of(&loaded.parent, row).transpose()).collect();
+    let mut missing = match spots {
+        Ok(spots) => spots,
+        Err(e) => return Ok(Err(e)),
+    };
     if missing.is_empty() {
         return Ok(Ok(()));
     }
@@ -321,8 +363,8 @@ async fn make_them(
             Ok(found) => found,
             Err(e) => return Ok(Err(e)),
         };
-        let (partition, _, _) = named(database, &name, kind, spot, from, to);
-        let [low, high] = [from, to].map(|v| crate::auth::quote(&analytics::printed(kind, v)));
+        let (partition, _, _) = named(database, &name, kind, options.time_unit, spot, from, to);
+        let [low, high] = [from, to].map(|v| end_text(kind, options.time_unit, v));
         let side = |v: String| match spot.0 {
             Some(bucket) => vec![bucket.to_string(), v],
             None => vec![v],
@@ -402,7 +444,7 @@ async fn make_beside(
             continue;
         }
         let (from, to) = stretch_for(options, kind, &known, spot.1)?;
-        let (partition, written, bound) = named(database, name, kind, spot, from, to);
+        let (partition, written, bound) = named(database, name, kind, options.time_unit, spot, from, to);
         own.run(&format!("CREATE TABLE {} PARTITION OF {} {written}", quote_ident(&partition), quote_ident(name))).await?;
         known.push(Held { from, to, rows: 0 });
         parent.partitions.push(Partition { name: partition.clone(), bound, written });
@@ -421,7 +463,7 @@ async fn make_beside(
 
 /// The partitions of `parent` whose newest possible row is before `cutoff`.
 fn before(parent: &Parent, cutoff: i64) -> Vec<&Partition> {
-    parent.partitions.iter().filter(|p| stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff)).collect()
+    parent.partitions.iter().filter(|p| parent.stretch(p).is_some_and(|(_, to)| to <= cutoff)).collect()
 }
 
 /// `ALTER TABLE t DROP PARTITIONS OLDER THAN '…'` as the `DROP TABLE` of
@@ -464,7 +506,10 @@ where
     if refusal.is_none() {
         refusal = owner_refusal(database, state, &loaded.parent.name).await;
     }
-    if refusal.is_none() && !settings && !(matches!(loaded.kinds.as_slice(), [Kind::Date | Kind::Timestamp | Kind::TimestampTz]) || loaded.parent.buckets().is_some()) {
+    if refusal.is_none() && !settings && !(matches!(loaded.kinds.as_slice(), [Kind::Date | Kind::Timestamp | Kind::TimestampTz])
+            || loaded.parent.buckets().is_some()
+            || loaded.parent.time_unit().is_some())
+    {
         refusal = Some(refuse("42809", format!("\"{}\" is not partitioned by one time column", loaded.parent.name)));
     }
     if let Some((code, message)) = refusal {
@@ -531,6 +576,9 @@ async fn convert(database: &Arc<Database>, partitions: &[&Partition]) -> Result<
 /// partition catalogue.
 pub static JOB_SECS: AtomicU64 = AtomicU64::new(60);
 
+/// Seconds from the start of the server to the first pass.
+const FIRST_SECS: u64 = 5;
+
 /// What a job last did to a table.
 #[derive(Debug, Clone, Default)]
 pub struct Ran {
@@ -579,13 +627,16 @@ where
         // left alone.
         let mut frozen: HashMap<(u64, String), (u64, bool)> = HashMap::new();
         let mut since = std::time::Instant::now();
+        // The first pass soon after the start: a continuous view has no rows
+        // it may use until then, and reads its whole source.
+        let mut first = true;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             if databases.strong_count() == 0 {
                 return;
             }
             let secs = JOB_SECS.load(Ordering::Relaxed);
-            if secs == 0 || since.elapsed().as_secs() < secs {
+            if secs == 0 || since.elapsed().as_secs() < if first { secs.min(FIRST_SECS) } else { secs } {
                 continue;
             }
             let Some(map) = databases.upgrade() else { return };
@@ -594,6 +645,7 @@ where
             for database in mine {
                 pass(&database, &mut frozen).await;
             }
+            first = false;
             since = std::time::Instant::now();
         }
     });
@@ -616,6 +668,10 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
         drop(view);
         let Ok(Some(parent)) = dp::load(database, &table, |key| field(&fields, key).and_then(Kind::of), None).await else { continue };
         let Some(options) = parent.analytics.clone() else { continue };
+        // (A replica or a restore brings the table and not the flag.)
+        if let Err(e) = dp::fence_time_unit(database, Some(&options)) {
+            log::warn!("analytics: \"{table}\": {e}");
+        }
         let now = analytics::now();
         let mut dropped: Vec<String> = Vec::new();
         if let Some(cutoff) = options.retained_from(now) {
@@ -636,7 +692,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                     continue;
                 }
                 crate::core::columnar::store::set_rows_most(&t, options.row_group_size);
-                let whole = stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff);
+                let whole = parent.stretch(p).is_some_and(|(_, to)| to <= cutoff);
                 let state = (slots(database, &p.name).await, whole);
                 let key = (database.id, p.name.clone());
                 if frozen.get(&key) == Some(&state) {
@@ -670,7 +726,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                     }
                     // (With no age to wait for, the ones made before the
                     // setting was written too.)
-                    if !options.column_only_at_once() && !stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff) {
+                    if !options.column_only_at_once() && !parent.stretch(p).is_some_and(|(_, to)| to <= cutoff) {
                         continue;
                     }
                     drop(t);
@@ -696,7 +752,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
             let mut count = 0;
             let mut failed = None;
             for p in parent.partitions.iter().filter(|p| !dropped.contains(&p.name)) {
-                if !stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff) {
+                if !parent.stretch(p).is_some_and(|(_, to)| to <= cutoff) {
                     continue;
                 }
                 if matches!(database.storage.backend_of(&p.name), Some(TableBackend::KeyValue(on)) if on == store) {
@@ -766,6 +822,13 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, crate::c
             ("rows_outside", I64),
             ("columnar_bytes", I64),
             ("total_bytes", I64),
+            ("column_only_after", STRING),
+            ("partition_by", STRING),
+            ("buckets", I64),
+            ("row_group_size", I64),
+            ("store", STRING),
+            ("store_after", STRING),
+            ("time_unit", STRING),
         ],
         "pg_rdb_analytics_jobs" => &[
             ("table_name", STRING),
@@ -911,7 +974,7 @@ pub(crate) async fn rows_of(
                     None => "automatic".to_string(),
                 };
                 let ends = (held.iter().map(|h| h.from).min(), held.iter().map(|h| h.to).max());
-                let at = |v: Option<i64>| v.map_or(V::N, |v| V::T(analytics::printed(*kind, v)));
+                let at = |v: Option<i64>| v.map_or(V::N, |v| V::T(analytics::bound_text(*kind, options.time_unit, v)));
                 out.push(vec![
                     t(&parent.name),
                     t(parent.keys.last().map_or("", String::as_str)),
@@ -925,6 +988,13 @@ pub(crate) async fn rows_of(
                     n(outside),
                     n(columnar),
                     n(total),
+                    options.column_only_after.as_deref().map_or(V::N, t),
+                    parent.buckets().and_then(|_| parent.keys.first()).map_or(V::N, |k| t(k)),
+                    parent.buckets().map_or(V::N, |b| n(b as u64)),
+                    options.row_group_size.map_or(V::N, |r| n(r as u64)),
+                    options.store.as_deref().map_or(V::N, t),
+                    options.store_after.as_deref().map_or(V::N, t),
+                    options.time_unit.map_or(V::N, |u| t(u.word())),
                 ]);
             }
         }
