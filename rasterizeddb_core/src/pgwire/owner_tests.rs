@@ -20,6 +20,9 @@ pub(super) struct Session {
 
 pub(super) fn session(db: &Arc<Database>) -> Session {
     let catalog = DatabaseCatalog::single(db.clone());
+    // Its superuser administers the server, as of a catalogue that was
+    // opened: refused otherwise once another test has opened one.
+    crate::core::policy_hooks::set_operator_database(&db.name);
     let auth = AuthConfig {
         method: crate::auth::AuthMethod::Trust,
         ..AuthConfig::default()
