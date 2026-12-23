@@ -27,7 +27,6 @@ async fn rows(c: &Client, sql: &str) -> Vec<String> {
 }
 
 async fn run(c: &Client, sql: &str) {
-async fn run(c: &Client, sql: &str) {
     c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
 }
 
