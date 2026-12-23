@@ -738,7 +738,13 @@ fn hide_derived(from: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) ->
     let mut copied = 0usize;
     let mut hidden: Vec<Hidden> = Vec::new();
     for start in starts {
-        let open = start + from[start..].len() - from[start..].trim_start().len();
+        let item = start + from[start..].len() - from[start..].trim_start().len();
+        // `LATERAL (SELECT …) l` stands as written, its columns known.
+        let mut open = item;
+        if crate::core::sql_scan::starts_with_keyword(&from[open..], "LATERAL") {
+            let rest = &from[open + "LATERAL".len()..];
+            open = from.len() - rest.trim_start().len();
+        }
         if from.as_bytes().get(open) != Some(&b'(') {
             continue;
         }
@@ -777,12 +783,12 @@ fn hide_derived(from: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) ->
             end = list_end + 1;
         }
         let name = format!("__using_derived_{}", hidden.len());
-        out.push_str(&from[copied..open]);
+        out.push_str(&from[copied..item]);
         out.push_str(&name);
         out.push(' ');
         out.push_str(&quote(&label));
         copied = end;
-        hidden.push(Hidden { name, label: quote(&label), text: from[open..end].to_string(), columns });
+        hidden.push(Hidden { name, label: quote(&label), text: from[item..end].to_string(), columns });
     }
     if hidden.is_empty() {
         return None;
@@ -1406,6 +1412,17 @@ mod tests {
              GROUP BY COALESCE(sa.id, sb.id) ORDER BY id"
         );
         assert!(rw("SELECT v FROM sa FULL JOIN sb USING (id) ORDER BY id").ends_with("ORDER BY COALESCE(sa.id, sb.id)"));
+    }
+
+    #[test]
+    fn a_star_beside_a_lateral_item_lists_a_merged_column_once() {
+        let merged = "sa.id AS id, sa.k AS k, sa.v AS v, sb.w AS w";
+        for (join, on) in [(",", ""), (" CROSS JOIN", ""), (" LEFT JOIN", " ON true")] {
+            assert_eq!(
+                rw(&format!("SELECT * FROM sa JOIN sb USING (id, k){join} LATERAL (SELECT sa.v + 1 AS n) l{on}")),
+                format!("SELECT {merged}, l.n AS n FROM sa sa JOIN sb sb ON sa.id = sb.id AND sa.k = sb.k{join} LATERAL (SELECT sa.v + 1 AS n) l{on}")
+            );
+        }
     }
 
     /// Each branch of a set operation is joined, and the ORDER BY after the
