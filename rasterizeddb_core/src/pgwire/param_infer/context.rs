@@ -143,7 +143,7 @@ fn operand_beside(op: &str, other: i32, right: bool) -> Option<(i32, Place)> {
         },
         "%" if number => other,
         "^" if number => if other == NUMERIC { NUMERIC } else { FLOAT8 },
-        "&" | "|" | "#" if number => other,
+        "&" | "|" | "#" if number || matches!(other, BIT | VARBIT) => other,
         "<<" | ">>" if number => INT4,
         "||" => match other {
             JSONB | BYTEA => other,
@@ -166,6 +166,7 @@ fn result_of(op: &str, left: Option<i32>, right: Option<i32>) -> Option<i32> {
         | "~~" | "!~~" | "~~*" | "!~~*" | "@@" => return Some(BOOL),
         "->>" | "#>>" => return Some(TEXT),
         "->" | "#>" => return left.filter(|t| matches!(*t, JSON | JSONB)),
+        "&" | "|" | "#" => return left.or(right).filter(|t| matches!(*t, BIT | VARBIT)),
         "||" => {
             return match (left, right) {
                 (Some(JSONB), _) | (_, Some(JSONB)) => Some(JSONB),
@@ -761,6 +762,82 @@ impl Context<'_> {
             None if items.len() > 1 => value(self.row_place(open, position)),
             None => None,
         }
+    }
+
+    /// The type an untyped value that looks like a number is read as at the
+    /// parameter at token `i`, where it is an item of `ARRAY[…]` or an
+    /// operand beside a bit string: `ARRAY[f, $1]` and `f & $1` bound to
+    /// `0110` had the number 110 there. A boolean is told as text: quoted, it
+    /// is read as one.
+    pub(super) fn literal_beside(&self, i: usize) -> Option<i32> {
+        let toks = self.toks;
+        if toks.get(i + 1) == Some(&Tok::Cast) || super::super::PROXIED_SESSION.try_with(|_| ()).is_ok() {
+            return None;
+        }
+        let found = self.parameter(i);
+        if let Some((oid @ (BIT | VARBIT), Place::Operand)) = found {
+            return Some(oid);
+        }
+        let (open, _) = self.scope(i)?;
+        let item = self.constructs(open)
+            && matches!(toks.get(i.checked_sub(1)?), Some(Tok::Bracket | Tok::Comma))
+            && matches!(toks.get(i + 1), Some(Tok::EndBracket | Tok::Comma));
+        if !item {
+            return None;
+        }
+        let element = match found {
+            Some((oid, Place::Value)) => oid,
+            _ => self.untyped_items(open)?,
+        };
+        Some(if element == BOOL { TEXT } else { element })
+    }
+
+    /// Whether the bracket at `open` is that of an `ARRAY[…]`.
+    fn constructs(&self, open: usize) -> bool {
+        self.toks.get(open) == Some(&Tok::Bracket) && open > 0 && self.word(open - 1, "ARRAY")
+    }
+
+    /// The type of the items of the `ARRAY[…]` at `open` when none has one of
+    /// its own: text, as PostgreSQL has it, but for an array that is cast, is
+    /// an item of another, or is compared with something typed. (PostgreSQL
+    /// refuses `id = ANY(ARRAY[$1, $2])` over an integer; here the numbers
+    /// stay numbers.) `None` when an item has a type, or may have.
+    fn untyped_items(&self, open: usize) -> Option<i32> {
+        let toks = self.toks;
+        let close = self.close_of(open)?;
+        let untyped = |r: &Range<usize>| {
+            r.len() == 1 && (matches!(toks[r.start], Tok::Str | Tok::Param(_)) || toks[r.start].keyword("NULL"))
+        };
+        if close - open > LIST || !self.items(open)?.iter().all(untyped) {
+            return None;
+        }
+        let element = |oid: i32| crate::pg_params::array_element_oid(oid).unwrap_or(oid);
+        if toks.get(close + 1) == Some(&Tok::Cast) {
+            return type_at(toks, close + 2).map(element);
+        }
+        let array = open - 1;
+        match array.checked_sub(1).map(|k| &toks[k]) {
+            Some(Tok::Op(op)) if op != "=>" => {
+                let end = array.checked_sub(2).filter(|&k| self.ends_operand(k))?;
+                return self.type_of(self.left_operand(end, power(op)), 0).map(element);
+            }
+            Some(Tok::Open) if array >= 2 && ["ANY", "ALL", "SOME"].iter().any(|w| self.word(array - 2, w)) => {
+                let end = array.checked_sub(4).filter(|_| compares(&toks[array - 3]))?;
+                return self.type_of(self.left_operand(end, 5), 0);
+            }
+            Some(Tok::Bracket | Tok::Comma) => {
+                let (outer, _) = self.scope(array)?;
+                if self.constructs(outer) {
+                    let others = self.items(outer)?.into_iter().take(ROWS).filter(|r| !r.contains(&array));
+                    return common(others.map(|r| self.type_of(r, 0))).map(element);
+                }
+            }
+            _ => {}
+        }
+        if let Some(Tok::Op(op)) = toks.get(close + 1) {
+            return self.type_of(self.right_operand(close + 2, power(op)), 0).map(element);
+        }
+        Some(TEXT)
     }
 
     /// Whether the parentheses at `open` group an expression, and are not a

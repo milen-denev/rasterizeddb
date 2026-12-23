@@ -863,20 +863,38 @@ pub(crate) async fn items_with_values(sql: &str, database: &Arc<Database>, tx: T
 
 /// What a scalar subquery that is a whole select item is called: its own
 /// column's name. `None` for one that has an alias or is part of an item.
+///
+/// The list is a query's or that of a `CREATE TABLE … AS`, whose column was
+/// otherwise named after the constant (`int4`, `date`).
 pub(crate) fn scalar_subquery_label(sql: &str, start: usize, end: usize, inner: &str) -> Option<String> {
     use crate::core::rql::join::find_keyword;
-    let trimmed = sql.trim_start();
-    if !trimmed.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+    use crate::core::sql_scan::starts_with_keyword;
+    let mut query = if starts_with_keyword(sql.trim_start(), "CREATE") {
+        crate::core::rql::ctas::parse(sql)?.query_span.start
+    } else {
+        0
+    };
+    // `(SELECT …)`, whole or the first branch of a set operation.
+    let mut bracketed = false;
+    loop {
+        query += sql[query..].len() - sql[query..].trim_start().len();
+        if !sql[query..].starts_with('(') {
+            break;
+        }
+        bracketed = true;
+        query += 1;
+    }
+    if query >= start || !starts_with_keyword(&sql[query..], "SELECT") {
         return None;
     }
-    if find_keyword(sql, "FROM", 0).is_some_and(|from| from < start) {
+    if find_keyword(sql, "FROM", query).is_some_and(|from| from < start) {
         return None;
     }
     // At the select list's own level: between the commas of a call
     // (`coalesce(a, (SELECT …), b)`) it is an argument, and naming it there
     // wrote `coalesce(a, 'v' AS "v", b)`.
     let bytes = sql.as_bytes();
-    let (mut depth, mut i) = (0i32, 0usize);
+    let (mut depth, mut i) = (0i32, query);
     while i < start {
         if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
             i = end.max(i + 1);
@@ -902,8 +920,8 @@ pub(crate) fn scalar_subquery_label(sql: &str, start: usize, end: usize, inner: 
     let closes_item = after.is_empty()
         || after.starts_with(',')
         || after.starts_with(';')
-        || after.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("FROM"))
-            && !after[4..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        || (bracketed && after.starts_with(')'))
+        || ["FROM", "WHERE", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET"].iter().any(|w| starts_with_keyword(after, w));
     if !opens_item || !closes_item {
         return None;
     }
@@ -10256,7 +10274,7 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     });
     // PostgreSQL names the combined columns after the first branch; one with
     // no FROM by its constants' names.
-    let names = parts
+    let mut names = parts
         .branches
         .first()
         .map(|b| match crate::core::rql::set_ops::constant_branch(b).and_then(|_| {
@@ -10266,6 +10284,15 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             _ => crate::core::rql::cte::output_names(b),
         })
         .unwrap_or_default();
+    // A `*` names no item: the branch's description does, where the `ORDER
+    // BY` may read a name. A branch that was run into a relation is one too.
+    if names.is_empty()
+        && parts.order_by.is_some()
+        && let Some(first) = parts.branches.first()
+    {
+        let whole = crate::core::sql_scan::without_outer_parentheses(first);
+        names = described_columns(whole, database).await.into_iter().map(|(name, _)| Some(name)).collect();
+    }
     let widen = crate::core::rql::set_ops::widened_integers(&parts, database);
     let mut combined = match crate::core::rql::set_ops::Combined::new(
         &parts,

@@ -233,13 +233,31 @@ async fn a_json_value_has_no_subscript() {
 /// column beside the operator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_untyped_parameter_beside_a_bit_string() {
-    let db = db().await;
-    let mut s = session(&db);
-    ok(&db, &mut s, "CREATE TABLE bt (f bit(4))").await;
-    ok(&db, &mut s, "INSERT INTO bt VALUES ('1010')").await;
-    for (sql, value, expected) in [("SELECT ARRAY[f, $1] FROM bt", "0000", "{1010,0000}"), ("SELECT f & $1 FROM bt", "0110", "0010")] {
-        let rows = bound(&db, &mut s, sql, &[value]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
-        assert_eq!(joined(&rows), expected, "{sql}");
+    let partitioned = [" PARTITION BY HASH (id)"];
+    for using in kinds().iter().chain(&partitioned) {
+        let db = db().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, &format!("CREATE TABLE bt (id int, f bit(4), t text, b boolean, d date, n int){using}")).await;
+        ok(&db, &mut s, "INSERT INTO bt VALUES (1, '1010', 'x', false, '2024-01-01', 4)").await;
+        for (sql, values, expected) in [
+            ("SELECT ARRAY[f, $1] FROM bt", &["0000"][..], "{1010,0000}"),
+            ("SELECT ARRAY[$1, bt.f, $2] FROM bt", &["0000", "0001"], "{0000,1010,0001}"),
+            ("SELECT ARRAY[f & f, $1] FROM bt", &["0010"], "{1010,0010}"),
+            ("SELECT f & $1 FROM bt", &["0110"], "0010"),
+            ("SELECT (f & $1)::text, ARRAY[$1 | f] FROM bt", &["0011"], "0010|{1011}"),
+            ("SELECT f # $1 FROM bt", &["0010"], "1000"),
+            ("SELECT f || $1 FROM bt", &["0010"], "10100010"),
+            ("SELECT id FROM bt WHERE (f & $1) = B'0010'", &["0010"], "1"),
+            ("SELECT ARRAY[t, $1], ARRAY[lower(t), $1], ARRAY[$1] FROM bt", &["007"], "{x,007}|{x,007}|{007}"),
+            ("SELECT ARRAY['a', $1], ARRAY[NULL, $1] FROM bt", &["007"], "{a,007}|{NULL,007}"),
+            ("SELECT ARRAY[ARRAY[t], ARRAY[$1]] FROM bt", &["007"], "{{x},{007}}"),
+            ("SELECT ARRAY[$1, $2]::text[], ARRAY[$1]::bit(4)[], ARRAY[$1, $2]::int[] FROM bt", &["0010", "07"], "{0010,07}|{0010}|{10,7}"),
+            ("SELECT id FROM bt WHERE t <> ALL (ARRAY[$1, $2])", &["007", "2"], "1"),
+            ("SELECT ARRAY[b, $1], ARRAY[d, $2], ARRAY[n, $3] FROM bt", &["1", "20240102", "007"], "{f,t}|{2024-01-01,2024-01-02}|{4,7}"),
+        ] {
+            let rows = bound(&db, &mut s, sql, values).await.unwrap_or_else(|e| panic!("{using}: {sql}: {e}"));
+            assert_eq!(joined(&rows), expected, "{using}: {sql}");
+        }
     }
 }
 
@@ -298,9 +316,32 @@ async fn an_items_name_reaches_the_client() {
             ("SELECT b.k + c.k v FROM bp b JOIN bp c ON b.k = c.k", "v", "2"),
             ("SELECT g + 1 v FROM generate_series(1, 2) g", "v", "2 / 3"),
             ("SELECT k, (SELECT max(d) FROM bp) q FROM bp", "k,q", "1|2024-01-01"),
+            ("SELECT (SELECT a FROM bp) UNION ALL SELECT (SELECT a FROM bp)", "a", "{4,5} / {4,5}"),
+            // The first branch's names are what the `ORDER BY` reads.
+            ("SELECT (SELECT max(k) FROM bp) FROM bp UNION ALL SELECT 3 ORDER BY max DESC", "max", "3 / 1"),
+            ("SELECT k, (SELECT max(k) FROM bp) AS kk FROM bp UNION ALL SELECT 3, 0 ORDER BY kk", "k,kk", "3|0 / 1|1"),
+            ("SELECT * FROM bp UNION ALL SELECT 0, a, d FROM bp ORDER BY k", "k,a,d", "0|{4,5}|2024-01-01 / 1|{4,5}|2024-01-01"),
         ] {
             let (got, rows) = pg_named(&db, &mut s, sql).await;
             assert_eq!((got.join(",").as_str(), joined(&rows).as_str()), (names, expected), "{using}: {sql}");
+        }
+        // A table made from a query has the names, whatever the values are.
+        for (query, names, expected) in [
+            ("SELECT (SELECT k FROM bp), (SELECT d FROM bp), (SELECT count(*) z FROM bp)", "k,d,z", "1|2024-01-01|1"),
+            ("SELECT k, (SELECT max(d) FROM bp), ((SELECT a FROM bp)) FROM bp", "k,max,a", "1|2024-01-01|{4,5}"),
+            ("SELECT DISTINCT (SELECT a FROM bp) FROM bp", "a", "{4,5}"),
+            ("(SELECT (SELECT a FROM bp))", "a", "{4,5}"),
+            ("SELECT (SELECT a FROM bp) UNION ALL SELECT (SELECT a FROM bp)", "a", "{4,5} / {4,5}"),
+            ("SELECT (SELECT d + 1 FROM bp), (SELECT k FROM bp)::int8", "?column?,k", "2024-01-02|1"),
+        ] {
+            ok(&db, &mut s, &format!("CREATE TABLE c4 AS {query}")).await;
+            let (got, rows) = pg_named(&db, &mut s, "SELECT * FROM c4").await;
+            assert_eq!((got.join(",").as_str(), joined(&rows).as_str()), (names, expected), "{using}: {query}");
+            ok(&db, &mut s, "DROP TABLE c4").await;
+        }
+        for query in ["SELECT (SELECT a FROM bp), (SELECT a FROM bp)", "SELECT k, (SELECT k FROM bp) FROM bp"] {
+            let refused = q(&db, &mut s, &format!("CREATE TABLE c4 AS {query}")).await.expect_err(query);
+            assert!(refused.contains("specified more than once"), "{using}: {query}: {refused}");
         }
     }
 }
