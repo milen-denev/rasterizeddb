@@ -350,7 +350,13 @@ async fn scenario(dir: &Path) {
     }
 
     // Its connections are none of this one's business either.
-    assert_eq!(first(clerk.query("SHOW FULL PROCESSLIST").await.unwrap()), [clerk.id.to_string()]);
+    // (Its own user's sessions over the other ports are its own: those from
+    // before are closing.)
+    let closed = std::time::Instant::now();
+    while first(clerk.query("SHOW FULL PROCESSLIST").await.unwrap()) != [clerk.id.to_string()] {
+        assert!(closed.elapsed() < Duration::from_secs(10), "more than its own connection is shown");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let processes = "SELECT id FROM information_schema.processlist";
     assert_eq!(first(clerk.query(processes).await.unwrap()), [clerk.id.to_string()]);
     let got = clerk.refusal(&format!("KILL {}", boss.id)).await;

@@ -44,14 +44,30 @@ use crate::core::database::Database;
 pub(crate) enum Value {
     Null,
     Int(i64),
+    /// A number with decimals, or one past an `i64`: its exact text.
+    Num(String),
     Str(String),
 }
 
 impl Value {
+    /// The value of a number written as `text`: digits, with a sign and a
+    /// point or without. Any other form stays a string.
+    pub(crate) fn number(text: String) -> Value {
+        if let Ok(n) = text.parse::<i64>() {
+            return Value::Int(n);
+        }
+        let digits = text.strip_prefix('-').unwrap_or(&text);
+        let plain = digits.bytes().any(|b| b.is_ascii_digit())
+            && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && digits.bytes().filter(|b| *b == b'.').count() <= 1;
+        if plain { Value::Num(text) } else { Value::Str(text) }
+    }
+
     pub(crate) fn token(&self) -> Token {
         match self {
             Value::Null => Token::word("NULL"),
             Value::Int(n) => Token::new(Tok::Num(n.to_string())),
+            Value::Num(n) => Token::new(Tok::Num(n.clone())),
             Value::Str(s) => Token::new(Tok::Str(s.as_bytes().to_vec())),
         }
     }
@@ -60,7 +76,7 @@ impl Value {
         match self {
             Value::Null => None,
             Value::Int(n) => Some(n.to_string()),
-            Value::Str(s) => Some(s.clone()),
+            Value::Num(s) | Value::Str(s) => Some(s.clone()),
         }
     }
 }
@@ -916,6 +932,70 @@ fn is_string_call(name: &str) -> bool {
     .any(|f| name.eq_ignore_ascii_case(f))
 }
 
+/// How many of the first arguments of `name` are read as text.
+fn text_arguments(name: &str) -> usize {
+    let is = |names: &[&str]| names.iter().any(|f| name.eq_ignore_ascii_case(f));
+    if is(&[
+        "LENGTH", "OCTET_LENGTH", "BIT_LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH", "UPPER", "UCASE", "LOWER", "LCASE",
+        "LTRIM", "RTRIM", "TRIM", "REVERSE", "LPAD", "RPAD", "LEFT", "RIGHT", "MID", "SUBSTR", "SUBSTRING", "REPEAT",
+    ]) {
+        1
+    } else if is(&["STRCMP", "INSTR", "LOCATE"]) {
+        2
+    } else if is(&["REPLACE"]) {
+        3
+    } else {
+        0
+    }
+}
+
+/// The number `token` is, written out or in a user variable, as its text.
+fn number_as_text(token: &Token, cx: &Cx) -> Option<Token> {
+    let text = match &token.tok {
+        Tok::Num(n) => n.clone(),
+        Tok::UserVar(name) => match cx.env.user_variable(name) {
+            Value::Int(n) => n.to_string(),
+            Value::Num(n) => n,
+            Value::Null | Value::Str(_) => return None,
+        },
+        _ => return None,
+    };
+    let mut out = Token::new(Tok::Str(text.into_bytes()));
+    out.space = token.space;
+    Some(out)
+}
+
+/// The arguments `inner` of `name` with each number a text is read of as
+/// that text: the engine has no `upper(numeric)`, and its `octet_length` of
+/// one counts the bytes it is stored in. `None` when there is none.
+fn numbers_as_text(name: &str, inner: &[Token], cx: &Cx) -> Option<Vec<Token>> {
+    let texts = text_arguments(name);
+    if texts == 0 {
+        return None;
+    }
+    let mut out: Option<Vec<Token>> = None;
+    let (mut depth, mut argument) = (0i32, 0usize);
+    for (i, t) in inner.iter().enumerate() {
+        let starts = depth == 0 && (i == 0 || inner[i - 1].is_op(","));
+        if t.is_op("(") {
+            depth += 1;
+        } else if t.is_op(")") {
+            depth -= 1;
+        } else if depth == 0 && t.is_op(",") {
+            argument += 1;
+            if argument == texts {
+                break;
+            }
+        } else if starts
+            && inner.get(i + 1).is_none_or(|n| n.is_op(",") || n.is_word("FROM"))
+            && let Some(text) = number_as_text(t, cx)
+        {
+            out.get_or_insert_with(|| inner.to_vec())[i] = text;
+        }
+    }
+    out
+}
+
 const COMPARISONS: &[&str] = &["=", "<", ">", "<=", ">=", "<>", "!=", "<=>"];
 
 /// Whether a value between `before` (already rewritten) and `after` (still
@@ -950,6 +1030,17 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
         if let Some(place) = placed.get_mut(i) {
             *place = out.len();
         }
+        // `12.50 LIKE '12%'`: the pattern is of its text.
+        let matched = i + 1 + usize::from(kw(&tokens, i + 1, "NOT"));
+        if matches!(t.tok, Tok::Num(_) | Tok::UserVar(_))
+            && ["LIKE", "REGEXP", "RLIKE"].iter().any(|w| kw(&tokens, matched, w))
+            && !out.last().is_some_and(|p| matches!(&p.tok, Tok::Op(o) if o != "(" && o != ","))
+            && let Some(text) = number_as_text(t, cx)
+        {
+            out.push(text);
+            i += 1;
+            continue;
+        }
         // Function calls: a word directly followed by `(`.
         if let Tok::Word(word) = &t.tok {
             if tokens.get(i + 1).is_some_and(|p| p.is_op("("))
@@ -967,10 +1058,12 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     i = end + 1;
                     continue;
                 }
+                let texts = numbers_as_text(word, &tokens[i + 2..close], cx);
+                let inner = texts.as_deref().unwrap_or(&tokens[i + 2..close]);
                 // A function's arguments are values: a `MATCH` among them is
                 // its score.
                 let condition = std::mem::replace(&mut cx.relevance, true);
-                let replacement = rewrite_call(word, &tokens[i + 2..close], cx);
+                let replacement = rewrite_call(word, inner, cx);
                 cx.relevance = condition;
                 if let Some(replacement) = replacement? {
                     // A string compared with a number is MySQL's leading
@@ -1001,7 +1094,7 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                 open.space = false;
                 out.push(open);
                 let condition = std::mem::replace(&mut cx.relevance, true);
-                let inner = rewrite_expr(tokens[i + 2..close].to_vec(), cx);
+                let inner = rewrite_expr(inner.to_vec(), cx);
                 cx.relevance = condition;
                 out.extend(inner?);
                 out.push(tokens[close].clone());
@@ -6034,6 +6127,29 @@ mod tests {
         assert_eq!(where_of(&format!("a IN ({list}1)")).matches("div(").count(), 5_000);
         let chain = format!("SELECT 1{}", " DIV 1".repeat(DEEPEST_DIV + 1));
         assert_eq!(err(&e, &chain).code, 1436);
+    }
+
+    /// Catches a number (a procedure's DECIMAL is written as one) given to a
+    /// function of text as a number: `UPPER` is refused, `LENGTH` counts the
+    /// bytes it is stored in, `TRIM` loses its zeros.
+    #[test]
+    fn a_number_is_text_to_a_function_of_text() {
+        let e = env();
+        for (sql, want) in [
+            ("LENGTH(12.50)", "octet_length('12.50')"),
+            ("UPPER(12.50)", "UPPER('12.50')"),
+            ("TRIM(12.50)", "TRIM('12.50')"),
+            ("SUBSTRING(12.50 FROM 2)", "SUBSTRING('12.50'FROM2)"),
+            ("LEFT(12.50, 3)", "LEFT('12.50',3)"),
+            ("REPLACE(12.50, 2, 3)", "REPLACE('12.50','2','3')"),
+            ("LENGTH(12.50 + 1)", "octet_length(12.50+1)"),
+            ("ROUND(12.50, 1)", "ROUND(12.50,1)"),
+            ("12.50 NOT LIKE a AND 1", "'12.50'NOTLIKEaAND1"),
+            ("LENGTH(COALESCE(a, 12.50))", "octet_length(COALESCE(a,12.50))"),
+        ] {
+            let got = tr(&e, &format!("SELECT 1 FROM t WHERE {sql} = a")).split_once("WHERE ").unwrap().1.replace(' ', "");
+            assert_eq!(got, format!("{want}=a"), "{sql}");
+        }
     }
 
     /// An ORDER BY of an item's own text is its name, the first of two; and

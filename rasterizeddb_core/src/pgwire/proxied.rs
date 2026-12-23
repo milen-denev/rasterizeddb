@@ -136,6 +136,92 @@ pub(crate) fn cancel(pid: i32, key: i32) {
     }
 }
 
+/// One client connection of a front end, over all the sessions it has open:
+/// `pg_terminate_backend`, `KILL` or `DROP DATABASE … FORCE` of any of them
+/// ends the connection. What it runs stops, no session is opened for it any
+/// more, and the front end closes it.
+#[derive(Default)]
+pub(crate) struct ClientEnd {
+    ended: std::sync::atomic::AtomicBool,
+    told: tokio::sync::Notify,
+    sessions: parking_lot::Mutex<Vec<std::sync::Weak<crate::core::cancel::SessionCancel>>>,
+}
+
+/// How long an ended connection has to say so to its client and give back
+/// what it holds, before it is cut: a client that does not read would keep it.
+/// Well within the five seconds `DROP DATABASE … FORCE` waits for it.
+const ENDING: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl ClientEnd {
+    /// Ends the connection, and with it its sessions.
+    pub(crate) fn end(&self) {
+        if self.ended.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let sessions = std::mem::take(&mut *self.sessions.lock());
+        for session in sessions.iter().filter_map(|s| s.upgrade()) {
+            session.terminate();
+        }
+        self.told.notify_waiters();
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Until the connection is ended.
+    pub(crate) async fn wait(&self) {
+        loop {
+            // Before the flag is read: an end between the two wakes it.
+            let told = self.told.notified();
+            if self.is_ended() {
+                return;
+            }
+            told.await;
+        }
+    }
+
+    /// Until the connection was ended [`ENDING`] ago.
+    pub(crate) async fn overdue(&self) {
+        self.wait().await;
+        tokio::time::sleep(ENDING).await;
+    }
+
+    /// `session` is one of the connection's: each ends with the other.
+    fn holds(self: &StdArc<Self>, session: &StdArc<crate::core::cancel::SessionCancel>) {
+        {
+            let mut sessions = self.sessions.lock();
+            sessions.retain(|s| s.strong_count() > 0);
+            sessions.push(StdArc::downgrade(session));
+        }
+        let end = StdArc::downgrade(self);
+        session.when_terminated(Box::new(move || {
+            if let Some(end) = end.upgrade() {
+                end.end();
+            }
+        }));
+        // Ended before it was in the list.
+        if self.is_ended() {
+            session.terminate();
+        }
+    }
+}
+
+/// The message of an ended connection's error (57P01), as PostgreSQL's.
+pub(crate) const ENDED: &str = "terminating connection due to administrator command";
+
+/// Whether the session `me` may see, cancel and end one of `user` in
+/// `database`, as `pg_terminate_backend` decides it: in its own database its
+/// role's, or a superuser every one; in another the server's administrator
+/// alone.
+pub(crate) fn reaches(me: &crate::core::policy_hooks::SessionContext<'_>, user: &str, database: &str) -> bool {
+    if me.database == database {
+        me.superuser || me.role == user
+    } else {
+        crate::core::policy_hooks::tenancy().is_process_admin(me)
+    }
+}
+
 /// The sessions a front-end node holds on its gateway, `(pid, key)` there to
 /// `(pid, key)` here ([`Remote`]).
 fn remotes() -> &'static parking_lot::Mutex<HashMap<(i32, i32), (i32, i32)>> {
@@ -151,7 +237,7 @@ struct Remote {
 }
 
 impl Remote {
-    fn new(there: (i32, i32), user: &str, database: &str) -> Self {
+    fn new(there: (i32, i32), user: &str, database: &str, port: Option<&'static str>) -> Self {
         let mut key = [0u8; 4];
         crate::auth::fill_random(&mut key);
         let registration = crate::core::cancel::register_session(key);
@@ -160,7 +246,7 @@ impl Remote {
             a.user = user.to_string();
             a.database = database.to_string();
             a.state = "idle";
-            a.protocol = "proxied";
+            a.protocol = port.unwrap_or("proxied");
         }
         remotes().lock().insert(there, (registration.pid, registration.key));
         Remote { there, registration }
@@ -310,7 +396,7 @@ where
         a.database = database.name.clone();
         a.application_name = parameters.get("application_name").cloned().unwrap_or_default();
         a.state = "idle";
-        a.protocol = "proxied";
+        a.protocol = port.unwrap_or("proxied");
     }
     // `authenticate` sends AuthenticationOk for a pgwire client; the front
     // end reads the same sequence, so the bridge's startup has one shape.
@@ -397,6 +483,8 @@ pub(crate) struct BridgeOptions {
     /// The port the client came to (`mysql`, `tds`); `None` for a gateway's
     /// session.
     pub(crate) port: Option<&'static str>,
+    /// The client connection it is a session of; `None` for a gateway's.
+    pub(crate) end: Option<StdArc<ClientEnd>>,
 }
 
 /// Why a session could not be opened.
@@ -585,6 +673,11 @@ pub(crate) struct PgBridge {
     stopped: Option<CancelReason>,
     /// When it last asked, and gave its thread to the others.
     looked: std::time::Instant,
+    /// The client connection it is a session of.
+    end: Option<StdArc<ClientEnd>>,
+    /// The start of the text of what runs as one, until `pg_stat_activity`
+    /// has it ([`Self::doing`]).
+    doing: Option<String>,
     /// On a front-end node: held for the life of the bridge.
     _remote: Option<Remote>,
 }
@@ -609,6 +702,10 @@ impl PgBridge {
         let Some(guard) = catalog.connect(database_name) else {
             return Err(OpenRefused::NoDatabase);
         };
+        // An ended connection opens nothing more.
+        if options.end.as_ref().is_some_and(|e| e.is_ended()) {
+            return Err(OpenRefused::Io(io::Error::new(io::ErrorKind::ConnectionAborted, ENDED)));
+        }
         let database = guard.database().clone();
         let BridgeOptions {
             login,
@@ -619,13 +716,18 @@ impl PgBridge {
             implicit_assignment,
             room_given,
             port,
+            end,
         } = options;
         // A front-end node (B4.7): the session runs on the cluster, and this
         // node's database is the copy of its schema the front end reads.
         if let Some(gateway) = upstream() {
-            let _ = (limits, parameters, lenient_booleans, implicit_assignment, room_given, port);
+            let _ = (limits, parameters, lenient_booleans, implicit_assignment, room_given);
             drop(guard);
-            let mut bridge = Self::open_remote(gateway, database, database_name, login).await?;
+            let mut bridge = Self::open_remote(gateway, database, database_name, login, port).await?;
+            if let (Some(end), Some(told)) = (&end, bridge.told.get()) {
+                end.holds(&told.cancel);
+            }
+            bridge.end = end;
             bridge.watch = watch;
             return Ok(bridge);
         }
@@ -663,13 +765,15 @@ impl PgBridge {
             database_name: database_name.to_string(),
             login: effective,
             watch: watched,
-            told,
+            told: told.clone(),
             limit_ms: None,
             whole: None,
             whole_began: std::time::Instant::now(),
             whole_ends: None,
             stopped: None,
             looked: std::time::Instant::now(),
+            end: end.clone(),
+            doing: None,
             _remote: None,
         };
         loop {
@@ -680,6 +784,9 @@ impl PgBridge {
                     let key = i32::from_be_bytes(frame.body[4..8].try_into().unwrap());
                     bridge.pid = pid;
                     bridge.key = key;
+                    if let (Some(end), Some(told)) = (&end, told.get()) {
+                        end.holds(&told.cancel);
+                    }
                 }
                 b'Z' => break,
                 b'E' => {
@@ -792,11 +899,25 @@ impl PgBridge {
         self.whole = Some(signal);
     }
 
+    /// The text of what [`Self::begin_whole`] began. `pg_stat_activity` shows
+    /// it once that has run a moment: a loop that sends the session nothing
+    /// was an idle session there.
+    pub(crate) fn doing(&mut self, text: &[u8]) {
+        // All of it where what is shown depends on the tables it names
+        // (`redact::statement`).
+        let most = if crate::core::column_crypto::any() { text.len() } else { 1024 };
+        self.doing = Some(String::from_utf8_lossy(&text[..text.len().min(most)]).into_owned());
+    }
+
     /// What [`Self::begin_whole`] began is over.
     pub(crate) fn end_whole(&mut self) {
         if let Some(told) = self.told.get() {
             told.cancel.set_whole(None);
+            if self.whole.is_some() {
+                told.cancel.became_idle(self.status);
+            }
         }
+        self.doing = None;
         self.whole = None;
         self.whole_ends = None;
         self.stopped = None;
@@ -809,6 +930,7 @@ impl PgBridge {
         self.whole_began = old.whole_began;
         self.whole_ends = old.whole_ends.take();
         self.stopped = old.stopped.take();
+        self.doing = old.doing.take();
         self.looked = old.looked;
         if self.stopped.is_none() && self.whole.is_some() {
             if let Some(told) = self.told.get() {
@@ -822,6 +944,16 @@ impl PgBridge {
     /// still sent (a ROLLBACK, the DROP of a temporary table) puts back what
     /// it had begun: that is no longer a part of it.
     pub(crate) fn over(&mut self) -> Option<PgNotice> {
+        // The connection is ended, whether or not something ran as one.
+        if self.is_ended() {
+            if self.stopped.is_none() {
+                self.stopped = Some(CancelReason::UserRequest);
+                if let Some(told) = self.told.get() {
+                    told.cancel.set_whole(None);
+                }
+            }
+            return Some(PgNotice { severity: "FATAL".into(), code: "57P01".into(), message: ENDED.into(), ..Default::default() });
+        }
         if self.stopped.is_none() {
             let reason = self.whole.as_ref()?.tripped()?;
             self.stopped = Some(reason);
@@ -830,6 +962,11 @@ impl PgBridge {
             }
         }
         self.stopped.map(|reason| PgNotice::error(reason.eval_error().as_str().to_string()))
+    }
+
+    /// Whether the client's connection was ended ([`ClientEnd`]).
+    pub(crate) fn is_ended(&self) -> bool {
+        self.end.as_ref().is_some_and(|e| e.is_ended())
     }
 
     /// Whether what runs was found stopped ([`Self::over`]).
@@ -841,16 +978,23 @@ impl PgBridge {
     /// read otherwise.
     pub(crate) fn step_due(&self) -> bool {
         self.stopped.is_some()
+            || self.is_ended()
             || self.whole.as_ref().is_some_and(|w| w.asked().is_some() || self.looked.elapsed() >= LOOK_EVERY)
     }
 
     /// [`Self::over`] between two steps, the thread having been given back.
     pub(crate) fn look(&mut self) -> Result<(), PgNotice> {
         self.looked = std::time::Instant::now();
-        match self.over() {
-            Some(why) => Err(why),
-            None => Ok(()),
+        if let Some(why) = self.over() {
+            return Err(why);
         }
+        if self.whole.is_some()
+            && let Some(text) = self.doing.take()
+            && let Some(told) = self.told.get()
+        {
+            told.cancel.statement_started(&text);
+        }
+        Ok(())
     }
 
     /// Between two steps of what the front end runs itself, every turn of a
@@ -1136,6 +1280,7 @@ impl PgBridge {
         database: Arc<Database>,
         database_name: &str,
         login: ProxiedLogin,
+        port: Option<&'static str>,
     ) -> Result<Self, OpenRefused> {
         let password = login.upstream_password.clone().map(|s| s.0).unwrap_or_default();
         let tcp = tokio::time::timeout(std::time::Duration::from_secs(10), tokio::net::TcpStream::connect(gateway))
@@ -1162,6 +1307,8 @@ impl PgBridge {
             whole_ends: None,
             stopped: None,
             looked: std::time::Instant::now(),
+            end: None,
+            doing: None,
             _remote: None,
         };
         // StartupMessage: protocol 3.0, user, database.
@@ -1226,7 +1373,7 @@ impl PgBridge {
                 _ => {}
             }
         }
-        let remote = Remote::new((bridge.pid, bridge.key), &login.user, database_name);
+        let remote = Remote::new((bridge.pid, bridge.key), &login.user, database_name, port);
         let _ = bridge.told.set(SessionTold {
             cancel: remote.registration.session.clone(),
             limit_ms: None,
@@ -1242,6 +1389,35 @@ impl PgBridge {
     /// Whether a transaction block is open (or failed and not yet closed).
     pub(crate) fn in_block(&self) -> bool {
         self.status != b'I'
+    }
+
+    /// Whether the session is gone with its ended connection: it answers no
+    /// more statements. (A front-end node's is on the cluster, and ends when
+    /// this side closes it.)
+    pub(crate) fn session_gone(&self) -> bool {
+        self.is_ended() && self._remote.is_none()
+    }
+
+    /// Drops the temporary `tables` a front end made for a connection that
+    /// was ended, whose session is gone and which opens no other: once that
+    /// has put back its open transaction, straight on its database. Their
+    /// names are given as SQL writes them.
+    pub(crate) async fn drop_once_gone(&mut self, catalog: &Arc<DatabaseCatalog>, tables: Vec<String>) {
+        // The database is not dropped meanwhile. One that is gone took them
+        // with it.
+        let Some(guard) = catalog.connect(&self.database_name) else {
+            return;
+        };
+        let database = guard.database().clone();
+        let gone = async { while self.next().await.is_ok() {} };
+        let _ = tokio::time::timeout(ENDING, gone).await;
+        for table in tables {
+            let sql = format!("DROP TABLE IF EXISTS {table}");
+            let dropped = crate::core::rql::executor::run_statement(&sql, &database, crate::core::mvcc::transaction::FROZEN_TX);
+            if let Err(e) = Box::pin(dropped).await {
+                log::warn!("temporary table {table} of an ended connection could not be dropped: {e}");
+            }
+        }
     }
 
     /// Ends the session: Terminate, then the pipe is closed.
@@ -1326,6 +1502,7 @@ mod reading_tests {
             implicit_assignment: true,
             room_given: false,
             port: None,
+            end: None,
         };
         let mut bridge = PgBridge::open(catalog, "app", options).await.unwrap();
         // More than any statement reads before it is asked.
@@ -1452,6 +1629,7 @@ mod reading_tests {
             implicit_assignment: true,
             room_given: false,
             port: None,
+            end: None,
         };
         let mut bridge = PgBridge::open(catalog, "app", options).await.unwrap();
         assert!(bridge.begin_whole());
@@ -1472,6 +1650,89 @@ mod reading_tests {
         bridge.end_whole();
         assert_eq!(run(&mut bridge, "SELECT 1").await, None, "the next is none of it");
         bridge.terminate().await;
+    }
+
+    /// A client connection that is ended through one of its sessions: what
+    /// runs stops, also between statements, its other sessions end with it,
+    /// and it opens no more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ended_client_stops_and_opens_nothing_more() {
+        let wait = std::time::Duration::from_secs(20);
+        let catalog = DatabaseCatalog::open(None, "app").await.unwrap();
+        let end = StdArc::new(ClientEnd::default());
+        let options = || BridgeOptions {
+            login: ProxiedLogin {
+                user: "root".into(),
+                superuser: true,
+                authenticated: false,
+                database: "app".into(),
+                verifier: None,
+                bootstrap_user: None,
+                upstream_password: None,
+            },
+            limits: ConnectionLimits::default(),
+            watch: None,
+            parameters: HashMap::new(),
+            lenient_booleans: true,
+            implicit_assignment: true,
+            room_given: false,
+            port: Some("mysql"),
+            end: Some(end.clone()),
+        };
+        let mut bridge = PgBridge::open(catalog.clone(), "app", options()).await.unwrap();
+        let mut side = PgBridge::open(catalog.clone(), "app", options()).await.unwrap();
+        let listed = |pid: i32| crate::core::cancel::activities().into_iter().find(|(p, _)| *p == pid).map(|(_, a)| a);
+
+        // A loop that sends the session nothing is shown at work.
+        assert!(bridge.begin_whole());
+        bridge.doing(b"CALL forever()");
+        let shown = async {
+            loop {
+                bridge.step().await.unwrap();
+                let a = listed(bridge.pid).unwrap();
+                if a.state == "active" {
+                    return a;
+                }
+            }
+        };
+        let a = tokio::time::timeout(wait, shown).await.expect("it is shown at work");
+        assert_eq!((a.query.as_str(), a.protocol, a.user.as_str()), ("CALL forever()", "mysql", "root"));
+
+        // Ended through its other session.
+        assert!(!end.is_ended());
+        crate::core::cancel::session_by_pid(side.pid).unwrap().terminate();
+        tokio::time::timeout(wait, end.wait()).await.expect("the connection is told");
+        let stopped = bridge.step().await.unwrap_err();
+        assert_eq!((stopped.code.as_str(), stopped.message.as_str()), ("57P01", ENDED));
+        assert!(bridge.was_stopped() && bridge.session_gone());
+        bridge.end_whole();
+        assert!(bridge.over().is_some(), "also with nothing running");
+        let refused = PgBridge::open(catalog, "app", options()).await.err().expect("nothing more is opened");
+        assert!(matches!(refused, OpenRefused::Io(e) if e.kind() == io::ErrorKind::ConnectionAborted));
+        for b in [&mut bridge, &mut side] {
+            let gone = async { while b.next().await.is_ok() {} };
+            tokio::time::timeout(wait, gone).await.expect("its session is gone");
+        }
+    }
+
+    #[test]
+    fn a_session_is_reached_by_its_own_user_and_its_databases_superuser() {
+        let me = |role: &'static str, superuser: bool| crate::core::policy_hooks::SessionContext {
+            role,
+            database: "reached",
+            protocol: "mysql",
+            superuser,
+        };
+        assert!(reaches(&me("a", false), "a", "reached"));
+        assert!(!reaches(&me("a", false), "b", "reached"));
+        assert!(reaches(&me("boss", true), "b", "reached"));
+        assert!(!reaches(&me("a", false), "a", "elsewhere"), "the same name there is another account");
+        // Another database's are the server's administrator's: the default
+        // database's superuser.
+        crate::core::policy_hooks::set_operator_database("reaches_operators");
+        assert!(!reaches(&me("boss", true), "b", "elsewhere"), "a superuser of one database alone");
+        let operator = crate::core::policy_hooks::SessionContext { database: "reaches_operators", ..me("boss", true) };
+        assert!(reaches(&operator, "b", "elsewhere"));
     }
 }
 

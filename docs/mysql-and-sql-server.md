@@ -145,6 +145,15 @@ over PostgreSQL is not in `TRIGGERS`. The row counts of `TABLES` and
 `SHOW TABLE STATUS` are the last `ANALYZE`'s; the next `AUTO_INCREMENT` of a
 large table is NULL after a restart until a row is inserted.
 
+**Sessions.** `SHOW PROCESSLIST` lists the connections of every protocol: a
+MySQL client under its `CONNECTION_ID()`, any other session under its process
+id, with its protocol as the `State`. `KILL` and `KILL QUERY` take either
+number. The server's administrator reaches every session; a superuser the
+other protocols' sessions in its own database, and a plain account its own
+user's in the database it is in. A MySQL client can be ended from PostgreSQL
+with `pg_terminate_backend` too. An ended connection stops what it runs, the
+handlers and loops of a procedure included (1317), and is closed.
+
 A result's columns name the table and column they are of, with the key flags,
 which a grid that edits rows needs. `EXPLAIN` leaves the key columns NULL: the
 engine chooses an index as the scan runs. `SLEEP` is an item of a `SELECT`
@@ -274,7 +283,7 @@ transaction with ENVCHANGE; `SET IMPLICIT_TRANSACTIONS ON` and
 | `UPDATE a SET … FROM t a JOIN …`, `DELETE p FROM t AS p` | `UPDATE t AS a … FROM … WHERE`, `DELETE FROM t AS p` |
 | `ISNULL`, `LEN`, `GETDATE`, `DATEADD`, `DATEDIFF` (boundaries), `CONVERT(…, style)`, `IIF`, `CHARINDEX`, `COUNT` (an `int`), … | engine functions |
 | `WITH (UPDLOCK)`, `WITH (XLOCK)` on a `SELECT` | `FOR UPDATE` (since 1.2.3; it was dropped before): the rows read stay locked until the transaction ends, so a read-then-write cannot lose another transaction's write. Not applied with aggregates, `GROUP BY`, `DISTINCT` or set operations |
-| `WITH (HOLDLOCK)`, `WITH (REPEATABLEREAD)`, `WITH (SERIALIZABLE)` on a `SELECT` | `FOR SHARE` (since 1.2.3) |
+| `WITH (HOLDLOCK)`, `WITH (REPEATABLEREAD)`, `WITH (SERIALIZABLE)` on a `SELECT` | `FOR SHARE` (since 1.2.3). The login needs the `UPDATE` right on at least one column of the table, besides `SELECT` |
 | `WITH (NOLOCK)` and other hints, `OPTION (…)`, `ON [PRIMARY]`, `CLUSTERED` | dropped |
 | `sys.tables/columns/objects/indexes/types/schemas/databases`, `INFORMATION_SCHEMA.TABLES/COLUMNS`, `OBJECT_ID`, `SERVERPROPERTY`, `@@VERSION` | built from the catalogue |
 
@@ -306,8 +315,15 @@ the engine lacks (assemblies, table types, partition functions, keys and
 certificates, audits, …) is there and has no rows. `partitions.rows` is the
 engine's estimate. A login that is not a superuser sees the views and checks
 of tables it has a privilege on, definitions it may read, and its own
-sessions; `dm_exec_connections` is error 300 to it. A transport the engine
+user's sessions in the database; `dm_exec_connections` is error 300 to it. A transport the engine
 does not know is NULL there.
+
+`KILL n` ends the session that `sys.dm_exec_sessions` lists as `n`, of any
+protocol, as `pg_terminate_backend` does, and by the same rights. The ended
+client's batch stops, past any `CATCH`, with error 596, and its connection is
+closed. A session number is the engine's process id cut to a `smallint`: when
+two sessions share one, `KILL` refuses it and `pg_terminate_backend(pid)`
+takes the whole id.
 
 The help procedures `sp_help`, `sp_helptext`, `sp_helpindex`, `sp_columns`,
 `sp_tables`, `sp_pkeys`, `sp_databases`, `sp_who`, `sp_who2`, `sp_spaceused`

@@ -37,7 +37,7 @@ pub(crate) mod typed;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc as StdArc;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rclite::Arc;
@@ -167,7 +167,8 @@ pub(crate) struct Registered {
     pub(crate) database: parking_lot::Mutex<String>,
     /// The session's cancel target, once it has one.
     pub(crate) cancel: parking_lot::Mutex<Option<(i32, i32)>>,
-    pub(crate) kill: tokio::sync::Notify,
+    /// Ends it: `KILL`, and `pg_terminate_backend` of its session.
+    pub(crate) end: StdArc<crate::pgwire::proxied::ClientEnd>,
     pub(crate) since: Instant,
     pub(crate) query: parking_lot::Mutex<Option<String>>,
 }
@@ -176,24 +177,6 @@ pub(crate) fn registry() -> &'static parking_lot::Mutex<HashMap<u32, StdArc<Regi
     static REGISTRY: std::sync::OnceLock<parking_lot::Mutex<HashMap<u32, StdArc<Registered>>>> =
         std::sync::OnceLock::new();
     REGISTRY.get_or_init(Default::default)
-}
-
-pub(crate) fn next_connection_id() -> u32 {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    loop {
-        // Under a tenancy policy a random one: a counter would tell each
-        // customer how many connections the others open.
-        let id = if crate::core::policy_hooks::installed() {
-            let mut bytes = [0u8; 4];
-            crate::auth::fill_random(&mut bytes);
-            u32::from_le_bytes(bytes) & 0x7fff_ffff
-        } else {
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        };
-        if id != 0 && !registry().lock().contains_key(&id) {
-            return id;
-        }
-    }
 }
 
 /// A bound listener, not yet serving.

@@ -390,8 +390,8 @@ a table does; `SHOW SESSIONS` is `SELECT * FROM rdb_sessions ORDER BY pid`.
 pid | protocol | database | role | application | client | state | connected_at | connected_ms | transaction_ms | statement_ms | idle_ms | statement
 ```
 
-- `protocol` is `native`, `pgwire`, `mysql` or `tds` (SQL Server), `rshard` for
-  a gateway's session on a shard and `proxied` for one a gateway forwards;
+- `protocol` is `native`, `postgres`, `mysql` or `tds` (SQL Server), and
+  `proxied` for a gateway's session on a shard;
   `client` is `address:port`, or `local` for a socket on this machine.
 - The four `_ms` columns are how long the session has been connected, in its
   open transaction, in its running statement, and idle since its last one, in

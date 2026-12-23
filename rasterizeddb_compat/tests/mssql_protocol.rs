@@ -5318,35 +5318,105 @@ async fn tiberius_batches_end_with_their_time() {
     assert_eq!(number(&e), Some(148), "{e}");
 }
 
+async fn postgres(s: &Servers) -> tokio_postgres::Client {
+    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname=postgres", s.pg_port);
+    let (pg, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    pg
+}
+
+/// The process ids of the sessions in `database`, asked over PostgreSQL. A
+/// test counts those of a database of its own: every server of this process
+/// lists its sessions in one place.
+async fn sessions(pg: &tokio_postgres::Client, database: &str) -> Vec<i32> {
+    let sql = format!("SELECT pid FROM pg_stat_activity WHERE datname = '{database}' ORDER BY pid");
+    pg.query(sql.as_str(), &[]).await.unwrap().iter().map(|r| r.get(0)).collect()
+}
+
+/// Waits until `database` has no session.
+async fn sessions_end(pg: &tokio_postgres::Client, database: &str, what: &str) {
+    let since = std::time::Instant::now();
+    while !sessions(pg, database).await.is_empty() {
+        assert!(since.elapsed() < std::time::Duration::from_secs(20), "{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// A client that has gone leaves no batch running, and more loops than the
 /// server has threads leave the other sessions their turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tiberius_batches_end_with_their_client() {
-    async fn sessions(pg: &tokio_postgres::Client) -> i64 {
-        pg.query_one("SELECT COUNT(*) FROM pg_stat_activity", &[]).await.unwrap().get(0)
-    }
     let wait = std::time::Duration::from_secs(20);
     let s = start();
-    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname=postgres", s.pg_port);
-    let (pg, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(conn);
-    let before = sessions(&pg).await;
+    let pg = postgres(&s).await;
+    let own = "ms_ends_with_its_client";
+    pg.batch_execute(&format!("CREATE DATABASE {own}")).await.unwrap();
     let mut running = Vec::new();
     for sql in ENDLESS {
-        let mut c = connect(&s).await;
+        let mut c = connect_to(&s, own).await;
         running.push(tokio::spawn(async move { batch(&mut c, sql).await.is_ok() }));
     }
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let there = tokio::time::timeout(wait, sessions(&pg)).await.expect("an answer beside the loops");
-    assert!(there >= before + ENDLESS.len() as i64, "{there} sessions, {before} before");
+    let there = tokio::time::timeout(wait, sessions(&pg, own)).await.expect("an answer beside the loops");
+    assert_eq!(there.len(), ENDLESS.len());
     // Dropped with its task: the connection closes.
     for r in &running {
         assert!(!r.is_finished(), "it runs");
         r.abort();
     }
-    let since = std::time::Instant::now();
-    while sessions(&pg).await > before {
-        assert!(since.elapsed() < wait, "a batch runs on without its client");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    sessions_end(&pg, own, "a batch runs on without its client").await;
+}
+
+/// `pg_terminate_backend` and `KILL` end a SQL Server client wherever it is:
+/// its batch stops, no CATCH goes on, its connection is closed and no
+/// session is opened for it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_client_ends_with_its_session() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start();
+    let pg = postgres(&s).await;
+    let own = "ms_ends_with_its_session";
+    pg.batch_execute(&format!("CREATE DATABASE {own}")).await.unwrap();
+    let mut killer = connect(&s).await;
+    let empty = "WHILE 1 = 1 BEGIN BEGIN TRY WHILE 1 = 1 BEGIN CONTINUE END END TRY BEGIN CATCH END CATCH END";
+    for (n, sql) in ENDLESS.into_iter().chain([empty]).enumerate() {
+        let mut c = connect_to(&s, own).await;
+        batch(&mut c, "CREATE TABLE #mine (a int)").await.unwrap();
+        let spid: i16 = batch(&mut c, "SELECT CAST(@@SPID AS smallint)").await.unwrap()[0][0].get(0).unwrap();
+        let running = tokio::spawn(async move {
+            let ended = batch(&mut c, sql).await;
+            (ended.err(), c)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let pids = sessions(&pg, own).await;
+        assert_eq!(pids.len(), 1, "{sql}");
+        let shown = format!("SELECT state, protocol FROM rdb_sessions WHERE pid = {}", pids[0]);
+        let row = pg.query_one(shown.as_str(), &[]).await.unwrap();
+        assert_eq!((row.get::<_, &str>(0), row.get::<_, &str>(1)), ("active", "tds"), "{sql}");
+        if n % 2 == 0 {
+            assert_eq!(pids[0] & 0x7fff, i32::from(spid));
+            batch(&mut killer, &format!("KILL {spid}")).await.unwrap();
+        } else {
+            let end = format!("SELECT pg_terminate_backend({})", pids[0]);
+            let ended: bool = pg.query_one(end.as_str(), &[]).await.unwrap().get(0);
+            assert!(ended, "{sql}");
+        }
+        let (e, mut c) = tokio::time::timeout(wait, running).await.unwrap_or_else(|_| panic!("did not end: {sql}")).unwrap();
+        let e = e.unwrap_or_else(|| panic!("ended without an error: {sql}"));
+        assert!(matches!(number(&e), Some(596) | None), "{sql}: {e}");
+        let next = tokio::time::timeout(wait, batch(&mut c, "SELECT 1")).await.expect("an answer");
+        assert!(next.is_err(), "{sql}: the connection is closed");
+        sessions_end(&pg, own, sql).await;
+    }
+    // Its own transaction is counted, though its batch is at work.
+    for (sql, open) in [("BEGIN TRAN", 1), ("ROLLBACK", 0)] {
+        batch(&mut killer, sql).await.unwrap();
+        let count = "SELECT open_transaction_count FROM sys.dm_exec_sessions WHERE session_id = @@SPID";
+        assert_eq!(batch(&mut killer, count).await.unwrap()[0][0].get::<i32, _>(0), Some(open), "after {sql}");
+    }
+    let own_id: i16 = batch(&mut killer, "SELECT CAST(@@SPID AS smallint)").await.unwrap()[0][0].get(0).unwrap();
+    for (sql, code) in [(format!("KILL {own_id}"), 6104), ("KILL 2000000000".to_string(), 6106)] {
+        let e = batch(&mut killer, &sql).await.unwrap_err();
+        assert_eq!(number(&e), Some(code), "{sql}: {e}");
     }
 }

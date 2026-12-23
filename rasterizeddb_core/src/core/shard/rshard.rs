@@ -1094,6 +1094,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         implicit_assignment: false,
         room_given: true,
         port: None,
+        end: None,
     };
     let bridge = match PgBridge::open(conn.catalog.clone(), database, options).await {
         Ok(b) => b,

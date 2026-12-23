@@ -145,7 +145,7 @@ const MOST_USER_VARS: usize = 16 << 20;
 
 /// What the variables take together once `name` is `value`.
 fn user_vars_with(vars: &HashMap<String, Value>, name: &str, value: &Value) -> usize {
-    let size = |name: &str, value: &Value| 64 + name.len() + if let Value::Str(s) = value { s.len() } else { 0 };
+    let size = |name: &str, value: &Value| 64 + name.len() + if let Value::Str(s) | Value::Num(s) = value { s.len() } else { 0 };
     let held: usize = vars.iter().filter(|(k, _)| k.as_str() != name).map(|(k, v)| size(k, v)).sum();
     held + size(name, value)
 }
@@ -153,7 +153,7 @@ fn user_vars_with(vars: &HashMap<String, Value>, name: &str, value: &Value) -> u
 /// Whether `name` set to `value` would take the variables past what they may.
 fn user_vars_full(vars: &HashMap<String, Value>, name: &str, value: &Value) -> bool {
     // One that takes nothing is always taken: it is how room is made.
-    if !matches!(value, Value::Str(_)) && vars.contains_key(name) {
+    if !matches!(value, Value::Str(_) | Value::Num(_)) && vars.contains_key(name) {
         return false;
     }
     user_vars_with(vars, name, value) > MOST_USER_VARS
@@ -337,7 +337,9 @@ pub(crate) async fn serve_connection(
     #[cfg(not(unix))]
     let watch = None;
     let mut io = Packets::new(stream);
-    let conn_id = super::next_connection_id();
+    // Held for the life of the connection, which has it alone.
+    let number = crate::core::cancel::ConnectionNumber::new();
+    let conn_id = number.get();
     let nonce = {
         let mut n = [0u8; 20];
         crate::auth::fill_random(&mut n);
@@ -386,7 +388,7 @@ pub(crate) async fn serve_connection(
         host: peer.clone(),
         database: parking_lot::Mutex::new(database.clone()),
         cancel: parking_lot::Mutex::new(None),
-        kill: tokio::sync::Notify::new(),
+        end: Default::default(),
         since: std::time::Instant::now(),
         query: parking_lot::Mutex::new(None),
     });
@@ -442,24 +444,38 @@ pub(crate) async fn serve_connection(
         questions: Default::default(),
         peer_watch: watch,
     };
-    let result = match session.open(&database).await {
-        Ok(()) => {
-            let status = session.status(false);
-            results::write_ok(&mut session.io, 0, 0, status, 0, "", false);
-            session.io.flush().await?;
-            session.command_loop().await
+    let end = session.registered.end.clone();
+    let serving = async {
+        match session.open(&database).await {
+            Ok(()) => {
+                let status = session.status(false);
+                results::write_ok(&mut session.io, 0, 0, status, 0, "", false);
+                session.io.flush().await?;
+                session.command_loop().await
+            }
+            Err(error) => {
+                session.err(&error);
+                session.io.flush().await
+            }
         }
-        Err(error) => {
-            results::write_err(&mut session.io, &error);
-            session.io.flush().await
-        }
+    };
+    let result = tokio::select! {
+        biased;
+        done = serving => done,
+        // Ended, and still waiting for a client that does not read.
+        _ = end.overdue() => Ok(()),
     };
     super::registry().lock().remove(&conn_id);
     session.drop_temp_tables().await;
     if let Some(bridge) = session.bridge.take() {
         bridge.terminate().await;
     }
-    let _ = session.io.stream.shutdown().await;
+    let closing = session.io.stream.shutdown();
+    if end.is_ended() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), closing).await;
+    } else {
+        let _ = closing.await;
+    }
     result
 }
 
@@ -981,6 +997,35 @@ impl Session {
                 ]
             })
             .collect();
+        // The sessions of the other protocols, under the process ids
+        // `pg_stat_activity` has: `KILL` takes them too.
+        let me = self.context();
+        for (pid, a) in crate::core::cancel::activities() {
+            if a.protocol == "mysql"
+                || a.state == "starting"
+                || !crate::pgwire::proxied::reaches(&me, &a.user, &a.database)
+            {
+                continue;
+            }
+            let active = a.state == "active";
+            let since = if active { a.query_start.unwrap_or(a.state_change) } else { a.state_change };
+            let host = match (a.client_addr, a.client_port) {
+                (Some(ip), Some(port)) => std::net::SocketAddr::new(ip, port).to_string(),
+                (Some(ip), None) => ip.to_string(),
+                _ => String::new(),
+            };
+            let info = (active && !a.query.is_empty()).then(|| process_info(&a.database, &a.query));
+            rows.push(vec![
+                Some(pid.to_string()),
+                Some(a.user),
+                Some(host),
+                Some(a.database),
+                Some(if active { "Query" } else { "Sleep" }.into()),
+                Some(since.elapsed().unwrap_or_default().as_secs().to_string()),
+                Some(a.protocol.to_string()),
+                info,
+            ]);
+        }
         rows.sort_by_key(|r| r[0].as_deref().and_then(|v| v.parse::<u32>().ok()));
         rows
     }
@@ -1123,6 +1168,7 @@ impl Session {
             implicit_assignment: true,
             room_given: false,
             port: Some("mysql"),
+            end: Some(self.registered.end.clone()),
         };
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
             Ok(mut bridge) => {
@@ -1212,12 +1258,13 @@ impl Session {
             let close_at = if in_block { super::CLOSING_ALL } else { super::CLOSING };
             let registered = self.registered.clone();
             let packet = tokio::select! {
+                biased;
+                _ = registered.end.wait() => return Ok(()),
                 p = self.io.read_command() => match p {
                     Ok(p) => p,
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
                 },
-                _ = registered.kill.notified() => return Ok(()),
                 _ = stopping.wait_for(|s| *s >= close_at) => return Ok(()),
             };
             let Some(&command) = packet.first() else {
@@ -1370,6 +1417,13 @@ impl Session {
     }
 
     fn err(&mut self, error: &MyError) {
+        // Whatever failed because the connection was ended says so.
+        if self.registered.end.is_ended() {
+            let ended = MyError::new(1317, "70100", "Query execution was interrupted: the connection was killed");
+            self.last_error = Some(ended.clone());
+            results::write_err(&mut self.io, &ended);
+            return;
+        }
         self.last_error = Some(error.clone());
         results::write_err(&mut self.io, error);
     }
@@ -1454,14 +1508,44 @@ impl Session {
         }
     }
 
+    /// Ends the session `pid` of another protocol, or what it runs, as its
+    /// `pg_terminate_backend` and `pg_cancel_backend` do.
+    fn kill_session(&self, pid: u32, query_only: bool) -> Result<(), MyError> {
+        use crate::pgwire::proxied::reaches;
+        let unknown = || MyError::new(1094, "HY000", format!("Unknown thread id: {pid}"));
+        let target = i32::try_from(pid)
+            .ok()
+            .and_then(crate::core::cancel::session_by_pid)
+            .filter(|s| !s.is_terminated())
+            .ok_or_else(unknown)?;
+        let (user, database, protocol) = {
+            let a = target.activity.lock().unwrap_or_else(|e| e.into_inner());
+            (a.user.clone(), a.database.clone(), a.protocol)
+        };
+        // A MySQL client is known by its connection's number alone.
+        if protocol == "mysql" {
+            return Err(unknown());
+        }
+        let me = self.context();
+        if !reaches(&me, &user, &database) {
+            if !crate::core::policy_hooks::tenancy().may_see_database(&me, &database) {
+                return Err(unknown());
+            }
+            return Err(MyError::new(1095, "HY000", format!("You are not owner of thread {pid}")));
+        }
+        if query_only {
+            target.flag_current(crate::core::cancel::CancelReason::UserRequest);
+        } else {
+            log::info!("session {pid} ({user}@{database}) ended by {}@{}", me.role, me.database);
+            target.terminate();
+        }
+        Ok(())
+    }
+
     fn kill(&mut self, id: u32, query_only: bool) -> Result<(), MyError> {
         let target = super::registry().lock().get(&id).cloned();
         let Some(target) = target else {
-            return Err(MyError::new(
-                1094,
-                "HY000",
-                format!("Unknown thread id: {id}"),
-            ));
+            return self.kill_session(id, query_only);
         };
         if !self.same_account(&target) && !self.administers_sessions() {
             // A thread of a database this session is not told of is no
@@ -1485,7 +1569,7 @@ impl Session {
             crate::pgwire::proxied::cancel(pid, key);
         }
         if !query_only {
-            target.kill.notify_one();
+            target.end.end();
         }
         Ok(())
     }
@@ -2685,11 +2769,7 @@ impl Session {
             [t] if t.is_word("OFF") || t.is_word("FALSE") => return Ok(Some(Value::Int(0))),
             [t] => match &t.tok {
                 Tok::Num(n) => {
-                    return Ok(Some(
-                        n.parse::<i64>()
-                            .map(Value::Int)
-                            .unwrap_or_else(|_| Value::Str(n.clone())),
-                    ));
+                    return Ok(Some(Value::number(n.clone())));
                 }
                 Tok::Str(s) => {
                     return Ok(Some(Value::Str(String::from_utf8_lossy(s).into_owned())));
@@ -2724,14 +2804,7 @@ impl Session {
             Ok((fields, rows)) => {
                 let value = rows.first().and_then(|r| r.first().cloned()).flatten();
                 let oid = fields.first().map(|f| f.type_oid).unwrap_or(25);
-                Ok(Some(match value {
-                    None => Value::Null,
-                    Some(v) if matches!(oid, 20 | 21 | 23) => {
-                        v.parse().map(Value::Int).unwrap_or(Value::Str(v))
-                    }
-                    Some(v) if oid == 16 => Value::Int((v == "t") as i64),
-                    Some(v) => Value::Str(v),
-                }))
+                Ok(Some(value_of_cell(oid, value)))
             }
             Err(e) => Err(results::error_from_engine(&e)),
         }
@@ -2773,6 +2846,10 @@ impl Session {
                 let value = match self.evaluate(&a.value).await? {
                     Some(v) => v,
                     None => initial.get(&name).cloned().unwrap_or(Value::Null),
+                };
+                let value = match value {
+                    Value::Num(n) => Value::Str(n),
+                    other => other,
                 };
                 let engine_error = |e: PgNotice| results::error_from_engine(&e);
                 match name.as_str() {
@@ -3512,6 +3589,7 @@ impl Session {
             implicit_assignment: true,
             room_given: false,
             port: Some("mysql"),
+            end: Some(self.registered.end.clone()),
         };
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
             Ok(b) => Ok(b),
@@ -4426,6 +4504,10 @@ impl Session {
         // One statement, all of the file included: its time, a KILL and the
         // client leaving end it.
         let whole = began && self.bridge().begin_whole();
+        if whole {
+            let text = self.registered.query.lock().clone().unwrap_or_else(|| "LOAD DATA".to_string());
+            self.bridge().doing(text.as_bytes());
+        }
         let mut open = began;
         // A record has a slot for each column, of which a statement takes
         // 65535.
@@ -4931,6 +5013,8 @@ impl Session {
 #[derive(Default)]
 struct ProcScope {
     vars: HashMap<String, Value>,
+    /// What each of `vars` is declared.
+    types: HashMap<String, super::routine::VarType>,
     cursors: HashMap<String, (Vec<Token>, Option<std::collections::VecDeque<Vec<Value>>>)>,
     handlers: Vec<(bool, Vec<super::routine::Condition>, super::routine::S)>,
 }
@@ -4940,6 +5024,8 @@ struct ProcCtx {
     text: Vec<u8>,
     scopes: Vec<ProcScope>,
     rows: Rows,
+    /// MySQL's strict mode: a value its variable cannot hold is an error.
+    strict: bool,
     /// The error a handler is running for (RESIGNAL).
     handling: Option<MyError>,
     /// For each handler running, the scopes from its own to the innermost
@@ -4968,6 +5054,13 @@ fn value_of_cell(oid: u32, text: Option<String>) -> Value {
             v.parse().map(Value::Int).unwrap_or(Value::Str(v))
         }
         Some(v) if oid == 16 => Value::Int((v == "t") as i64),
+        // A DOUBLE is compared as a number too (`IF d < 30`).
+        Some(v) if matches!(oid, 700 | 701) => Value::number(v),
+        // A DECIMAL stays a number with its decimals.
+        Some(v) if oid == 1700 => match Value::number(v) {
+            Value::Int(n) => Value::Num(n.to_string()),
+            other => other,
+        },
         Some(v) => Value::Str(v),
     }
 }
@@ -4976,6 +5069,7 @@ fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Int(n) => *n != 0,
+        Value::Num(n) => n.bytes().any(|b| matches!(b, b'1'..=b'9')),
         Value::Str(s) => {
             let t = s.trim();
             t.parse::<f64>()
@@ -5452,6 +5546,12 @@ impl Session {
     /// has, a KILL and the client leaving end it, wherever it is.
     async fn call(&mut self, tokens: &[Token], more: bool, rows_mode: Rows) -> io::Result<bool> {
         let whole = self.bridge().begin_whole();
+        if whole {
+            let text = self.registered.query.lock().clone();
+            // One prepared over the binary protocol has no text here.
+            let text = text.unwrap_or_else(|| format!("CALL {}", tokens.get(1).and_then(|t| t.ident()).unwrap_or("")));
+            self.bridge().doing(text.as_bytes());
+        }
         let ran = self.call_procedure(tokens, more, rows_mode).await;
         if whole {
             self.bridge().end_whole();
@@ -5539,6 +5639,10 @@ impl Session {
         }
         // Parameters: IN takes the argument's value; OUT and INOUT name the
         // user variable they are returned in.
+        let strict = self
+            .system_variable("sql_mode")
+            .and_then(|v| v.text())
+            .is_some_and(|m| ["STRICT_", "TRADITIONAL"].iter().any(|s| m.to_ascii_uppercase().contains(s)));
         let mut scope = ProcScope::default();
         let mut outs = Vec::new();
         for (k, (p, arg)) in def.params.iter().zip(&args).enumerate() {
@@ -5569,6 +5673,14 @@ impl Session {
                     }
                 }
             };
+            let value = match p.ty.keep(&p.name, value, strict) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.err(&e);
+                    return Ok(false);
+                }
+            };
+            scope.types.insert(p.name.clone(), p.ty);
             scope.vars.insert(p.name.clone(), value);
             if let Some(v) = out_var {
                 outs.push((p.name.clone(), v));
@@ -5578,6 +5690,7 @@ impl Session {
             text: text.into_bytes(),
             scopes: vec![scope],
             rows: rows_mode,
+            strict,
             handling: None,
             passed: Vec::new(),
         };
@@ -5614,7 +5727,10 @@ impl Session {
             .find_map(|s| s.vars.get(name).cloned())
     }
 
-    fn set_var(ctx: &mut ProcCtx, name: &str, value: Value) -> bool {
+    /// Sets the local variable `name`, in the form it is declared; `false`
+    /// when there is none.
+    fn set_var(ctx: &mut ProcCtx, name: &str, value: Value) -> Result<bool, MyError> {
+        let strict = ctx.strict;
         match ctx
             .scopes
             .iter_mut()
@@ -5622,10 +5738,14 @@ impl Session {
             .find(|s| s.vars.contains_key(name))
         {
             Some(s) => {
+                let value = match s.types.get(name) {
+                    Some(ty) => ty.keep(name, value, strict)?,
+                    None => value,
+                };
                 s.vars.insert(name.to_string(), value);
-                true
+                Ok(true)
             }
-            None => false,
+            None => Ok(false),
         }
     }
 
@@ -5672,7 +5792,7 @@ impl Session {
         if let Some(user) = name.strip_prefix('@') {
             return self.keep_user_var(user.to_string(), value);
         }
-        if Self::set_var(ctx, name, value) {
+        if Self::set_var(ctx, name, value)? {
             Ok(())
         } else {
             Err(MyError::new(
@@ -5833,13 +5953,19 @@ impl Session {
                         other => other,
                     })
                 }
-                S::Declare { names, default } => {
+                S::Declare { names, ty, default } => {
                     let v = match default {
                         Some(d) => eval!(d),
                         None => Value::Null,
                     };
+                    let name = names.first().map_or("", String::as_str);
+                    let v = match ty.keep(name, v, ctx.strict) {
+                        Ok(v) => v,
+                        Err(e) => return self.raise(ctx, e, true).await,
+                    };
                     let scope = ctx.scopes.last_mut().expect("a scope");
                     for n in names {
+                        scope.types.insert(n.clone(), *ty);
                         scope.vars.insert(n.clone(), v.clone());
                     }
                     Ok(Ctl::Next)
@@ -5876,7 +6002,9 @@ impl Session {
                         match local {
                             Some(n) => {
                                 let v = eval!(expr);
-                                Self::set_var(ctx, &n, v);
+                                if let Err(e) = Self::set_var(ctx, &n, v) {
+                                    return self.raise(ctx, e, true).await;
+                                }
                             }
                             None => {
                                 let mut t = vec![Token::word("SET")];
@@ -6336,6 +6464,11 @@ impl Session {
     async fn drop_temp_tables(&mut self) {
         if self.temp_tables.is_empty() || self.bridge.is_none() {
             return;
+        }
+        if self.bridge().session_gone() {
+            let tables = std::mem::take(&mut self.temp_tables).into_values().map(|t| crate::sqlcompat::ident_sql(&t)).collect();
+            let catalog = self.shared.catalog.clone();
+            return Box::pin(self.bridge().drop_once_gone(&catalog, tables)).await;
         }
         if self.bridge().in_block() {
             let _ = self.silent("ROLLBACK").await;
