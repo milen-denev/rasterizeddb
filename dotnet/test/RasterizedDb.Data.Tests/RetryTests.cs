@@ -290,6 +290,27 @@ public sealed class RetryTests
         Assert.Single(server.Statements("UPDATE one"));
     }
 
+    /// <summary>Catches a script run a second time because its last statement was refused, while the ones before it had run.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Not_now_inside_a_script_is_not_safe(bool earlier)
+    {
+        byte[] held = [.. Message('E', "SERROR\0C57P03\0Mheld\0\0"), .. Message('Z', "I")];
+        await using var server = new FakeServer
+        {
+            Answer = text => text.Contains("UPDATE")
+                ? earlier ? [4, .. Message('C', "INSERT 0 1\0"), .. held] : [4, .. held]
+                : [4, .. Message('S', "rdb.refusals\0exact\0"), .. Message('Z', "I")],
+        };
+        await using var source = new RasterizedDbDataSource(server.ConnectionString("Notices=true"));
+        await using var connection = await source.OpenConnectionAsync();
+        var command = new RasterizedDbCommand("INSERT INTO t VALUES (1); UPDATE t SET a = 1", connection) { ResultFormat = RasterizedDbResultFormat.Text };
+        var error = await Fails(() => command.ExecuteNonQueryAsync());
+        Assert.Equal("57P03", error.SqlState);
+        Assert.Equal(!earlier, error.IsSafeToRetry);
+    }
+
     [Fact]
     public void The_code_a_gateway_begins_with_is_read()
     {

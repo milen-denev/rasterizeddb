@@ -131,6 +131,20 @@ test('57P03 is safe only when the gateway says its refusals are exact', async ()
   }
 });
 
+// Catches a script run a second time because its last statement was refused,
+// while the ones before it had run.
+test('57P03 inside a script is not safe', async () => {
+  const held = ['E', 'SERROR\0C57P03\0Mheld\0\0'];
+  for (const [messages, safe] of [[[held], true], [[['C', 'INSERT 0 1\0'], held], false]]) {
+    const f = fake(statements((text) => (text.startsWith('\x01NOTICES') ? EXACT : simple(...messages, ['Z', 'I']))));
+    const c = client(f.transport, { onNotice: () => {} });
+    const e = await failure(c.script('INSERT INTO t VALUES (1); UPDATE t SET a = 1'));
+    assert.equal(e.sqlState, '57P03');
+    assert.equal(e.safeToRetry, safe);
+    await c.close();
+  }
+});
+
 test('57P01 is never safe; a conflict is', async () => {
   for (const [text, safe] of [
     ['57P01: terminating connection', false],

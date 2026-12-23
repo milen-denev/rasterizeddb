@@ -551,7 +551,7 @@ impl Client {
     ) -> Result<crate::simple::SimpleAnswer> {
         let request = crate::simple::request(sql, options)?;
         let answer = self.send_bytes(&request).await?;
-        answer.judge(crate::simple::decode)
+        crate::simple::decode_judged(answer.bytes, answer.exact)
     }
 
     /// Stops the statement a simple query sent with `token` (by this client,

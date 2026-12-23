@@ -901,7 +901,8 @@ public sealed class RasterizedDbCommand : DbCommand
         if (scan.Error is { } error)
         {
             results.Clear();
-            throw RasterizedDbException.Refused(error.Message, error.SqlState, connector.RefusalsExact);
+            // Of a script, what came before the refused statement did run.
+            throw RasterizedDbException.Refused(error.Message, error.SqlState, connector.RefusalsExact && scan.LastTag is null);
         }
 
         var outcome = new Outcome { Affected = scan.Affected };

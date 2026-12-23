@@ -378,7 +378,8 @@ export function readSimple(a: Uint8Array, at: number, o: DecodeOptions, notices:
       }
       case 0x45: { // E
         const f = errorFields(a, body, end);
-        const e = RasterizedDbError.server(f.message, f.code, link?.refusalsExact);
+        // Of a script, what came before the refused statement did run.
+        const e = RasterizedDbError.server(f.message, f.code, link?.refusalsExact && results.length === 0);
         error = error ? new RasterizedDbError('server', `${error.message}; then: ${f.message}`, error.sqlState, { safeToRetry: false }) : e;
         current = undefined;
         break;
