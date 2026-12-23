@@ -222,6 +222,26 @@ impl Neighbour {
         self.vouched.iter().any(|at| overlap(at, path))
     }
 
+    /// Whether it mirrors its tables into `path`, or into a directory in it
+    /// or around it, by what is there: a line alone moves no file, and one
+    /// nobody confirmed may name a directory its database never had.
+    fn copies_into(&self, path: &str) -> bool {
+        self.mirrors.iter().filter(|at| overlap(at, path)).any(|at| {
+            std::fs::read_dir(at).into_iter().flatten().flatten().any(|entry| {
+                let file = entry.file_name();
+                let Some(table) = file.to_str().and_then(|f| f.strip_suffix("_schema.db")) else { return false };
+                in_own_directory(&self.root, table) || self.tables.iter().any(|(_, name)| name == table)
+            })
+        })
+    }
+
+    /// Whether it has the table `name`, which its pool file places outside
+    /// its directory. One that is not open is believed.
+    fn has_in_catalogue(&self, name: &str) -> bool {
+        crate::core::database::catalog::open_at(&self.root)
+            .is_none_or(|db| !db.storage.was_a_line_only(name) || db.relation(name).is_some())
+    }
+
     /// Whether it keeps a table `name` in `path`, as far as can be told.
     fn keeps(&self, path: &str, name: &str) -> bool {
         if !self.known {
@@ -369,7 +389,11 @@ pub(super) fn refusal(root: &str, path: &str, new: bool) -> Option<String> {
         .find(|n| {
             n.was_given(path)
                 || (new && n.kin && n.dirs.iter().any(|at| overlap(at, path)))
-                || (new && n.tables.iter().any(|(at, table)| overlap(at, path) && has_table(&n.root, at, table)))
+                || (new && n.copies_into(path))
+                || (new
+                    && n.tables.iter().any(|(at, table)| {
+                        overlap(at, path) && has_table(&n.root, at, table) && n.has_in_catalogue(table)
+                    }))
         })
         .map(|n| format!("{path} is a storage location of another database, {:?}: each needs a directory of its own", n.name))
 }
@@ -749,6 +773,44 @@ mod tests {
         assert!(one.is_waiting("secret"));
         assert_eq!(one.location_of("secret"), None);
         assert_eq!(one.location_of("mine").as_deref(), Some(disk.as_str()), "no other database has a table of the name");
+        close(one);
+    }
+
+    /// A mirror nobody confirmed, with copies in it, is not given to a third
+    /// database; a line for one that was never written keeps nothing.
+    #[test]
+    fn an_unconfirmed_mirror_with_copies_is_not_given_away() {
+        let server = Server::new(&["one", "two", "three"]);
+        let (disk, empty, others) = (server.disk("m"), server.disk("e"), server.disk("o"));
+        table_in(&server.root("two"), "orders");
+        table_in(&disk, "orders");
+        table_in(&others, "left");
+        server.pool_file("two", &[], &[]);
+        let file = Path::new(&server.root("two")).join(POOL_FILE);
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        for at in [&disk, &empty, &others] {
+            text.push_str(&format!("location\tbackup\t1\tenabled\t{at}\n"));
+        }
+        std::fs::write(&file, text).unwrap();
+        let three = server.open("three");
+        for at in [disk.clone(), format!("{disk}/deeper")] {
+            let refused = three.add_location(&at, LocationRole::Primary, 1, true).unwrap_err();
+            assert!(refused.contains("another database"), "{refused}");
+        }
+        three.add_location(&empty, LocationRole::Primary, 1, true).unwrap();
+        three.add_location(&others, LocationRole::Primary, 1, true).unwrap();
+        close(three);
+    }
+
+    #[test]
+    fn a_line_for_a_table_its_catalogue_does_not_have_is_known() {
+        let server = Server::new(&["one"]);
+        let disk = server.disk("d");
+        server.pool_file("one", &[&disk], &[(&disk, "real"), (&disk, "forged")]);
+        let one = StorageManager::try_open_as(&server.root("one"), false).unwrap();
+        assert!(!one.was_a_line_only("forged"), "nothing is known before the catalogue is");
+        one.note_catalogue(&HashSet::from(["real"]));
+        assert!(one.was_a_line_only("forged") && !one.was_a_line_only("real"));
         close(one);
     }
 

@@ -2090,6 +2090,11 @@ impl Database {
             .await
         };
 
+        #[cfg(feature = "storage_pools")]
+        if !in_memory {
+            storage.note_catalogue(&tables_names.iter().map(|(name, _)| name.as_str()).collect());
+        }
+
         // After WAL recovery, the catalogue read and the block DDL above
         // (which may move a partitioned table's catalogue row back to the uid
         // a block's rewrite left, 2026-11-12), before any table opens and so

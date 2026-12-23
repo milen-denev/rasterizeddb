@@ -1250,6 +1250,20 @@ pub(crate) fn beside_default(database: &Arc<Database>, name: &str) -> Option<Opt
     None
 }
 
+/// The open database whose directory is `root`, of whichever catalogue has it.
+#[cfg(feature = "storage_pools")]
+pub(crate) fn open_at(root: &str) -> Option<Arc<Database>> {
+    let maps: Vec<StdArc<Databases>> = {
+        let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.iter().filter_map(|(weak, _)| weak.upgrade()).collect()
+    };
+    let databases: Vec<Arc<Database>> =
+        maps.iter().flat_map(|map| map.iter().map(|e| e.database.clone()).collect::<Vec<_>>()).collect();
+    databases
+        .into_iter()
+        .find(|db| db.storage.root().is_some_and(|at| crate::core::storage::same_place(at, root)))
+}
+
 /// In a database's directory: its `CREATE` is not yet recorded for the
 /// peers. See [`DatabaseCatalog::create`].
 const PENDING_CREATE: &str = "db_replication.pending_create";

@@ -359,6 +359,9 @@ pub struct StorageManager {
     /// location's files read its directory instead
     /// ([`StorageManager::partition_files_in`]).
     partitions: Mutex<HashMap<u64, HashMap<String, u64>>>,
+    /// The tables the pool file named when the database was opened that its
+    /// catalogue does not have ([`StorageManager::note_catalogue`]).
+    lines_only: Mutex<HashSet<String>>,
     /// Whether customers share this server (a tenancy policy), so that the
     /// pool file alone vouches for no location.
     guarded: bool,
@@ -371,6 +374,7 @@ impl StorageManager {
             root: None,
             writing: Mutex::new(()),
             partitions: Mutex::new(HashMap::new()),
+            lines_only: Mutex::new(HashSet::new()),
             guarded: false,
             state: RwLock::new(PoolState::new(Vec::new())),
         }
@@ -403,6 +407,7 @@ impl StorageManager {
             root: Some(root.clone()),
             writing: Mutex::new(()),
             partitions: Mutex::new(HashMap::new()),
+            lines_only: Mutex::new(HashSet::new()),
             guarded,
             state: RwLock::new(PoolState::new(vec![StorageLocation::root(root.clone())])),
         };
@@ -761,6 +766,24 @@ impl StorageManager {
             self.persist();
         }
         removed
+    }
+
+    /// Told the tables of the database's catalogue as it opens: a line of the
+    /// pool file for any other is no claim to the files it names, which may
+    /// be another database's ([`operator_locations::refusal`]).
+    pub(crate) fn note_catalogue(&self, tables: &HashSet<&str>) {
+        let lines_only = {
+            let state = self.state.read();
+            let named = state.placements.keys().chain(state.held_tables.keys());
+            named.filter(|table| !tables.contains(table.as_str())).cloned().collect()
+        };
+        *self.lines_only.lock() = lines_only;
+    }
+
+    /// Whether `table` was in the pool file and not in the catalogue when the
+    /// database was opened. It may have been created since.
+    pub(crate) fn was_a_line_only(&self, table: &str) -> bool {
+        self.lines_only.lock().contains(table)
     }
 
     /// Carries a placement across a rename. A renamed table does not move.
@@ -2267,6 +2290,11 @@ fn rename_location(state: &mut PoolState, from: &str, to: &str) {
             *at = to.to_string();
         }
     }
+}
+
+/// Whether two paths are one directory, whatever each is called.
+pub(crate) fn same_place(a: &str, b: &str) -> bool {
+    operator_locations::same(a, b)
 }
 
 /// The name the directory `path` has in this process, when it is open here
