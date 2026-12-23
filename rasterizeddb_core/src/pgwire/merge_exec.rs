@@ -17,6 +17,11 @@
 //!    21000, as PostgreSQL's "cannot affect row a second time"; one matched
 //!    twice and written once is not. `RETURNING` reports each written row,
 //!    `merge_action()` as its action.
+//!
+//! Row-level security holds each of these statements as it holds a client's
+//! own. A target row the role may read and not write fails the `MERGE`, as in
+//! PostgreSQL, so the locking reads are held to the `SELECT` policies alone
+//! and the row to the `UPDATE` or `DELETE` ones before its action.
 
 use super::trigger_exec::{cast_of, cast_of_oid, ends_item, failure, field, key_match, literal, quote_ident, read_cast_of, visible_fields, Failure, Values};
 // Each statement below carries expressions of the client's.
@@ -263,33 +268,19 @@ fn last_word(text: &str) -> &str {
     &text[start..]
 }
 
+/// Runs the locking read `sql` of the target ([`policy_paths::LocksRead`]).
+async fn query_target(database: &Arc<Database>, state: &mut SessionState, sql: &str, held: bool) -> io::Result<Result<super::trigger_exec::Rows, String>> {
+    let reading = policy_paths::LocksRead::when(state, held);
+    let read = query(database, &mut *reading.state, sql).await;
+    drop(reading);
+    read
+}
+
 async fn holds(database: &Arc<Database>, state: &mut SessionState, condition: &str) -> io::Result<Result<bool, Failure>> {
     Ok(match query(database, state, &format!("SELECT CASE WHEN {condition} THEN TRUE ELSE FALSE END")).await? {
         Ok(rows) => Ok(rows.rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() == Some("t")),
         Err(e) => Err(failure(e)),
     })
-}
-
-/// What `merge` reads, each part in a query of its own that names its
-/// relations: the target and the source, then every expression.
-fn reads(merge: &Merge) -> Vec<String> {
-    let mut out = vec![format!("SELECT 1 FROM {}", quote_ident(&merge.target)), format!("SELECT 1 FROM {}", merge.source)];
-    let mut expression = |e: &str| out.push(format!("SELECT ({e})"));
-    expression(&merge.on);
-    for clause in &merge.clauses {
-        if let Some(condition) = &clause.condition {
-            expression(condition);
-        }
-        match &clause.action {
-            Action::Update(set) => set.iter().for_each(|(_, value)| expression(value)),
-            Action::Insert { values: Some(values), .. } => values.iter().for_each(|value| expression(value)),
-            Action::Insert { values: None, .. } | Action::Delete | Action::Nothing => {}
-        }
-    }
-    if let Some(returning) = &merge.returning {
-        expression(returning);
-    }
-    out
 }
 
 /// Runs `merge` and answers it.
@@ -307,17 +298,6 @@ where
     let read_only = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only);
     if read_only {
         return fail_statement(state, stream, "25006", &read_only_message("MERGE")).await;
-    }
-    if policy_paths::held_role(state)
-        && let Some((code, message)) = Box::pin(policy_paths::held_refusal(
-            database,
-            state,
-            &reads(&merge),
-            "MERGE is not supported here when it reads or writes a table with row-level security",
-        ))
-        .await
-    {
-        return fail_statement(state, stream, code, &message).await;
     }
     let Some(view) = database.schema_view(&merge.target) else {
         return fail_statement(state, stream, "42P01", &format!("relation \"{}\" does not exist", merge.target)).await;
@@ -385,6 +365,22 @@ async fn merge_rows(
     };
     let columns_list = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
 
+    // What the policies ask of a row it updates, and of one it deletes. A
+    // temporary table goes by its real name.
+    let table = state.temp_tables.iter().find(|t| t.name == merge.target).map_or_else(|| merge.target.clone(), |t| t.real.clone());
+    let updates = merge.clauses.iter().any(|c| matches!(c.action, Action::Update(_)));
+    let deletes = merge.clauses.iter().any(|c| c.action == Action::Delete);
+    let (mut may_update, mut may_delete) = (None, None);
+    for (wanted, command, may) in [(updates, "UPDATE", &mut may_update), (deletes, "DELETE", &mut may_delete)] {
+        if wanted {
+            *may = match Box::pin(policy_paths::row_condition(database, state, &table, command)).await {
+                Ok(condition) => condition,
+                Err((code, message)) => return Ok(Err((code.to_string(), message))),
+            };
+        }
+    }
+    let target_held = may_update.is_some() || may_delete.is_some();
+
     // Phase 1: the source, and what each source row matches.
     let source = match query(database, state, &format!("SELECT * FROM {}", merge.source)).await? {
         Ok(rows) => rows,
@@ -426,7 +422,8 @@ async fn merge_rows(
             Ok(on) => on,
             Err(e) => return Ok(Err(e)),
         };
-        let found = match query(database, state, &format!("SELECT {columns_list} FROM {target} AS {target_alias} WHERE {on}{matched_lock}")).await? {
+        let read = format!("SELECT {columns_list} FROM {target} AS {target_alias} WHERE {on}{matched_lock}");
+        let found = match query_target(database, state, &read, target_held).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -459,6 +456,8 @@ async fn merge_rows(
     work.extend(pairs.into_iter().map(|(at, values)| (WhenKind::Matched, Some(at), Some(values))));
     work.extend(unmatched.into_iter().map(|at| (WhenKind::NotMatchedByTarget, Some(at), None)));
     work.extend(by_source.into_iter().map(|values| (WhenKind::NotMatchedBySource, None, Some(values))));
+    // A row inserted and not returned need not be one the role may read.
+    let inserted = if merge.returning.is_none() && policy_paths::held_role(state) { "1" } else { "*" };
     let mut count = 0u64;
     let mut described = false;
     let mut written: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -467,7 +466,7 @@ async fn merge_rows(
         // and all. One that is gone by now has nothing to be done to it.
         if kind == WhenKind::NotMatchedBySource && lock_rest && let Some(row) = &target_row {
             let again = format!("SELECT {columns_list} FROM {target} WHERE {} FOR UPDATE", key_match(schema, &fields, row));
-            let found = match query(database, state, &again).await? {
+            let found = match query_target(database, state, &again, target_held).await? {
                 Ok(rows) => rows,
                 Err(e) => return Ok(Err(failure(e))),
             };
@@ -509,6 +508,21 @@ async fn merge_rows(
             }
         }
         let Some(clause) = chosen else { continue };
+        let may = match clause.action {
+            Action::Update(_) => may_update.as_ref(),
+            Action::Delete => may_delete.as_ref(),
+            Action::Insert { .. } | Action::Nothing => None,
+        };
+        if let (Some(may), Some(row)) = (may, &target_row) {
+            match Box::pin(policy_paths::row_meets(database, state, &table, &fields, row, may)).await? {
+                Ok(true) => {}
+                Ok(false) => {
+                    let message = format!("target row violates row-level security policy (USING expression) for table \"{}\"", merge.target);
+                    return Ok(Err(("42501".into(), message)));
+                }
+                Err(e) => return Ok(Err(e)),
+            }
+        }
         if matches!(clause.action, Action::Update(_) | Action::Delete)
             && let Some(row) = &target_row
             && !written.insert(key_match(schema, &fields, row))
@@ -552,7 +566,7 @@ async fn merge_rows(
                 format!("UPDATE {target} SET {} WHERE {} RETURNING *", items.join(", "), key_match(schema, &fields, row))
             }
             Action::Insert { columns, values } => match values {
-                None => format!("INSERT INTO {target} DEFAULT VALUES RETURNING *"),
+                None => format!("INSERT INTO {target} DEFAULT VALUES RETURNING {inserted}"),
                 Some(values) => {
                     let columns: Vec<String> = columns.clone().unwrap_or_else(|| fields.iter().map(|f| f.name.clone()).collect());
                     let mut items = Vec::new();
@@ -563,7 +577,7 @@ async fn merge_rows(
                         }
                     }
                     format!(
-                        "INSERT INTO {target} ({}) VALUES ({}) RETURNING *",
+                        "INSERT INTO {target} ({}) VALUES ({}) RETURNING {inserted}",
                         columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", "),
                         items.join(", ")
                     )

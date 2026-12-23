@@ -681,6 +681,8 @@ pub(super) fn written_with(stmt: &str) -> Option<(Vec<CteDef>, String)> {
 /// change is changed by the first ([`Parts`]). The statement after the `WITH`
 /// is the first to run, a definition when the first that reads it does, and
 /// those no part reads at the end, the last of them first ([`steps`]).
+///
+/// `checks` are what the policies hold the rows of each part to.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_with_clause<S>(
     database: &Arc<Database>,
@@ -690,6 +692,7 @@ pub(super) async fn run_with_clause<S>(
     rest: &str,
     result_formats: &[i16],
     omit_description: bool,
+    checks: &[RowChecks],
     source: Option<Visibility>,
 ) -> io::Result<()>
 where
@@ -721,7 +724,7 @@ where
         done: Default::default(),
     });
     let mut ran = Box::pin(with_parts(
-        database, &mut *held.state, &mut out, defs, rest, &shapes, result_formats, omit_description, &fired, source.as_ref(),
+        database, &mut *held.state, &mut out, defs, rest, &shapes, result_formats, omit_description, checks, &fired, source.as_ref(),
     ))
     .await;
     if matches!(ran, Ok(Ok(_))) {
@@ -988,6 +991,7 @@ async fn with_parts(
     shapes: &[Shape],
     result_formats: &[i16],
     omit_description: bool,
+    checks: &[RowChecks],
     fired: &StatementTriggers,
     source: Option<&Visibility>,
 ) -> io::Result<Result<Option<String>, Failure>> {
@@ -1036,12 +1040,17 @@ async fn with_parts(
         };
         let writes = shape.target.is_some();
         let returns = !writes || returning_split(body).is_some();
+        let check = checks.iter().find(|check| check.part.unwrap_or(defs.len()) == part);
         // A write that meets another part's in its table is made a row at a
-        // time, with no triggers too.
+        // time, with no triggers too, as is one whose rows policies check.
         let by_row = match (firing[part].take(), &shape.target, shape.verb) {
             (Some(firing), _, _) => Some(firing),
-            (None, Some((table, changes)), Some(event)) if meets || (*changes && fired.shares(table)) => {
+            (None, Some((table, changes)), Some(event)) if meets || check.is_some() || (*changes && fired.shares(table)) => {
                 Some((event, table.clone(), Vec::new()))
+            }
+            (None, _, _) if check.is_some() => {
+                let message = "a part of a WITH was not read as the write its row-level security policies hold";
+                return Ok(Err(("XX000".into(), message.into())));
             }
             (None, Some(_), None) if meets => {
                 let message = "a WITH whose MERGE, or write with a WITH of its own, reads or writes a table that another part writes is not supported";
@@ -1063,7 +1072,7 @@ async fn with_parts(
             let with = clause(&known, body);
             let mine = StatementTriggers { apart: meets, ..fired.clone() };
             let ran = fresh(Box::pin(fire_in_block(
-                database, state, &mut reply, body, event, &table, &all, formats, undescribed, None, &with, &mine, source,
+                database, state, &mut reply, body, event, &table, &all, formats, undescribed, check, &with, &mine, source,
             )));
             match ran.await? {
                 Ok(said) if def.is_none() => tag = Some(said),

@@ -1019,8 +1019,7 @@ may be of any length, and a cycle ends where its rows do. A child's row that a
 
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
 whether or not a row conflicts, and the row-level ones for each row it
-changes. An `ON CONFLICT` by a
-role whose new rows a row-level security policy checks is refused (0A000).
+changes.
 
 A role that writes a row needs `EXECUTE` on the functions called by the
 `DEFAULT`s it leaves columns to, as in PostgreSQL. For the functions of a
@@ -1638,7 +1637,15 @@ the native protocol, and the MySQL and SQL Server front ends.
     FORCE ROW LEVEL SECURITY`, with PostgreSQL's combination rules.
   - Predicates go in before the scan, so indexes still serve them.
   - New rows are checked as stored, defaults filled.
-  - A write to an RLS table inside a CTE or `MERGE` is refused.
+  - `INSERT … ON CONFLICT` checks each proposed row by the `INSERT`
+    policies, whether or not it conflicts, and by the `SELECT` ones when
+    the clause names a key or a constraint. `DO UPDATE` holds the row there
+    to the `UPDATE` policies' `USING` and the changed one to their `WITH
+    CHECK`; a row that fails either is an error (42501), not left out.
+  - A write in a `WITH`, or after one, is held as the same statement by
+    itself. The rows it adds or changes are written a row at a time.
+  - `MERGE` matches the rows the `SELECT` policies show. An `UPDATE` or a
+    `DELETE` of one the role may read and not write is an error (42501).
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,

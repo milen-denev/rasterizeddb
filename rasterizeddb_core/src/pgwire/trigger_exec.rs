@@ -26,6 +26,7 @@
 //! and `ON CONFLICT` in `trigger_upsert`.
 
 use super::*;
+use crate::core::rql::policies::RowChecks;
 use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDef, TriggerStatement};
 
 #[path = "trigger_whole.rs"]
@@ -2480,7 +2481,7 @@ where
         }
         Firing::Truncate(Ok(all)) => Box::pin(trigger_whole::run_truncate(database, state, stream, stmt, all)).await,
         Firing::With { defs, rest } => {
-            Box::pin(trigger_whole::run_with_clause(database, state, stream, &defs, &rest, result_formats, omit_description, source)).await
+            Box::pin(trigger_whole::run_with_clause(database, state, stream, &defs, &rest, result_formats, omit_description, &[], source)).await
         }
         Firing::Table { triggers: Err((code, message)), .. } | Firing::Truncate(Err((code, message))) => {
             fail_statement(state, stream, &code, &message).await
@@ -2488,25 +2489,39 @@ where
     }
 }
 
-/// [`run_triggered_write`], each stored row also checked against `check`,
-/// a row-level security policy's WITH CHECK (R3): one that is not true of
-/// it fails the statement, which takes back what it wrote.
+/// [`run_triggered_write`], each stored row also checked against `checks`,
+/// the row-level security policies' WITH CHECK (R3) for each write of the
+/// statement that has one: one that is not true of it fails the statement,
+/// which takes back what it wrote.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_triggered_write_checked<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
     stmt: &str,
-    event: Event,
-    table: &str,
+    checks: &[RowChecks],
     result_formats: &[i16],
     omit_description: bool,
-    check: String,
     source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    if crate::core::sql_scan::starts_with_keyword(stmt, "WITH") {
+        let Some((defs, rest)) = trigger_whole::written_with(stmt) else {
+            let message = "this WITH cannot be held to the row-level security policies of the tables it writes";
+            return fail_statement(state, stream, "0A000", message).await;
+        };
+        return Box::pin(trigger_whole::run_with_clause(
+            database, state, stream, &defs, &rest, result_formats, omit_description, checks, source,
+        ))
+        .await;
+    }
+    let ([check], Some(event)) = (checks, event_of(stmt)) else {
+        return fail_statement(state, stream, "XX000", "a write held to policies was not read as one").await;
+    };
+    let table = check.table.as_str();
     let tx = state.current_tx();
     let all = if database.has_table(triggers::TRIGGER_TABLE) && !state.triggers_suppressed.iter().any(|t| t == table) {
         match triggers_for(database, tx, table, &trigger_upsert::events_of(event, stmt)).await {
@@ -2533,7 +2548,7 @@ async fn run_with<S>(
     all: Vec<(TriggerDef, PlBlock)>,
     result_formats: &[i16],
     omit_description: bool,
-    check: Option<String>,
+    check: Option<&RowChecks>,
     source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<()>
 where
@@ -2558,7 +2573,7 @@ where
         &all,
         result_formats,
         omit_description,
-        check.as_deref(),
+        check,
         "",
         &fired,
         source,
@@ -2629,7 +2644,7 @@ async fn fire_in_block(
     all: &[(TriggerDef, PlBlock)],
     result_formats: &[i16],
     omit_description: bool,
-    check: Option<&str>,
+    check: Option<&RowChecks>,
     with: &str,
     fired: &trigger_whole::StatementTriggers,
     source: Option<crate::core::mvcc::Visibility>,
@@ -2795,7 +2810,7 @@ async fn fire_write(
     all: &[(TriggerDef, PlBlock)],
     result_formats: &[i16],
     omit_description: bool,
-    rls_check: Option<&str>,
+    rls_check: Option<&RowChecks>,
     with: &str,
     fired: &trigger_whole::StatementTriggers,
     read_under: Option<crate::core::mvcc::Visibility>,
@@ -2893,18 +2908,11 @@ async fn fire_write(
             let source = match trigger_upsert::read(head, table, schema, fields) {
                 Ok(None) => std::borrow::Cow::Borrowed(head),
                 Ok(Some((source, read))) => {
-                    // The rows there are held to other policies than new ones.
-                    if rls_check.is_some() {
-                        return Ok(Err((
-                            "0A000".into(),
-                            "INSERT … ON CONFLICT on a table with row-level security is not supported yet".into(),
-                        )));
-                    }
                     if let Some(update) = &read.update {
                         if unnamed {
                             return Ok(Err((
                                 "0A000".into(),
-                                format!("table \"{table}\" needs a primary key for its triggers to address each row an ON CONFLICT DO UPDATE writes"),
+                                format!("table \"{table}\" needs a primary key for its triggers or row-level security to address each row an ON CONFLICT DO UPDATE writes"),
                             )));
                         }
                         lockable = key_columns(schema).is_some();
@@ -3171,6 +3179,21 @@ async fn fire_write(
             put_off = 0;
         }
         let named = |old: &Values| key_match(schema, fields, old);
+        // A proposed row is held to the `INSERT` policies whether or not it
+        // conflicts, before a conflict is looked for: what is there is not
+        // told by which of the two errors comes.
+        if event == Event::Insert && upsert.is_some() && let (Some(checks), Some(new)) = (rls_check, &new) {
+            let whole = Box::pin(trigger_upsert::with_generated(database, state, schema, fields, new.clone(), &checks.new));
+            let whole = match whole.await? {
+                Ok(whole) => whole,
+                Err(e) => return Ok(Err(e)),
+            };
+            match Box::pin(row_passes(database, state, table, fields, &whole, &checks.new, began.as_ref(), true)).await? {
+                Ok(true) => {}
+                Ok(false) => return Ok(Err(violates(table))),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
         // The write, with this table's triggers held off.
         let write = match (event, &old, &new) {
             (Event::Insert, _, Some(new)) => {
@@ -3276,6 +3299,18 @@ async fn fire_write(
             if again {
                 return Ok(Err(("21000".into(), "ON CONFLICT DO UPDATE command cannot affect row a second time".into())));
             }
+            // Before the clause reads a value of the row: an error of its
+            // `WHERE` or `SET` would tell one.
+            if let Some(checks) = rls_check.and_then(|checks| checks.conflict.as_ref()) {
+                match Box::pin(row_passes(database, state, table, fields, &old, &checks.there, began.as_ref(), false)).await? {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let message = format!("new row violates row-level security policy (USING expression) for table \"{table}\"");
+                        return Ok(Err(("42501".into(), message)));
+                    }
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
             let from = if began.is_some() {
                 let one = |(c, v): &(String, Option<String>)| format!("{} AS {}", literal(v, field(fields, c).and_then(read_cast_of)), quote_ident(c));
                 format!("(SELECT {}) AS {}", old.iter().map(one).collect::<Vec<_>>().join(", "), quote_ident(&known_as))
@@ -3328,18 +3363,16 @@ async fn fire_write(
                 fired.wrote_row(table, key_match(schema, fields, &after));
             }
             // Row-level security: the row as stored, defaults filled.
-            if let Some(check) = rls_check {
-                // A SELECT's columns, not those of a `VALUES`, which gives a
-                // boolean NULL no type (`x = 1 OR b` was refused).
-                let one = |(c, v): &(String, Option<String>)| format!("{} AS {}", literal(v, field(fields, c).and_then(read_cast_of)), quote_ident(c));
-                let values = after.iter().map(one).collect::<Vec<_>>().join(", ");
-                let probe = format!("SELECT ({check}) IS TRUE FROM (SELECT {values}) AS {quoted}");
-                let passed = match fresh(Box::pin(query_resolved(database, state, &probe))).await? {
-                    Ok(rows) => rows.rows.first().and_then(|r| r.first()).cloned().flatten().is_some_and(|v| matches!(v.as_str(), "t" | "true" | "TRUE")),
-                    Err(e) => return Ok(Err(failure(e))),
+            if let Some(checks) = rls_check {
+                // The row an `ON CONFLICT` changed, as an `UPDATE`'s.
+                let check = match &checks.conflict {
+                    Some(conflict) if event == Event::Update => &conflict.updated,
+                    _ => &checks.new,
                 };
-                if !passed {
-                    return Ok(Err(("42501".into(), format!("new row violates row-level security policy for table \"{table}\""))));
+                match Box::pin(row_passes(database, state, table, fields, &after, check, began.as_ref(), false)).await? {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Err(violates(table))),
+                    Err(e) => return Ok(Err(e)),
                 }
             }
             let (after_new, after_old) = match event {
@@ -3414,6 +3447,51 @@ async fn fire_write(
         Event::Delete => format!("DELETE {count}"),
         Event::Truncate => "TRUNCATE TABLE".to_string(),
     }))
+}
+
+/// The refusal of a row the policies of `table` do not let be stored.
+fn violates(table: &str) -> Failure {
+    ("42501".into(), format!("new row violates row-level security policy for table \"{table}\""))
+}
+
+/// Whether the condition `check` of `table`'s policies is true of the row
+/// `row`: one it gives NULL for is not let through. A part of a `WITH` reads
+/// under `began`; `proposed` says the row was not stored, whose numbers are
+/// read as the columns would store them.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn row_passes(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    row: &Values,
+    check: &str,
+    began: Option<&crate::core::mvcc::Visibility>,
+    proposed: bool,
+) -> io::Result<Result<bool, Failure>> {
+    // A SELECT's columns, not those of a `VALUES`, which gives a boolean NULL
+    // no type (`x = 1 OR b` was refused).
+    let one = |(c, v): &(String, Option<String>)| {
+        let value = match field(fields, c) {
+            Some(f) if proposed => trigger_upsert::stored(f, v),
+            f => literal(v, f.and_then(read_cast_of)),
+        };
+        format!("{value} AS {}", quote_ident(c))
+    };
+    let values = row.iter().map(one).collect::<Vec<_>>().join(", ");
+    let probe = format!("SELECT ({check}) IS TRUE FROM (SELECT {values}) AS {}", quote_ident(table));
+    let read = Box::pin(query_resolved(database, state, &probe));
+    let read = match began {
+        Some(began) => crate::core::rql::statement_snapshot::under(Some(began.clone()), read).await?,
+        None => fresh(read).await?,
+    };
+    Ok(match read {
+        Ok(rows) => {
+            let passed = rows.rows.first().and_then(|r| r.first()).cloned().flatten();
+            Ok(passed.is_some_and(|v| matches!(v.as_str(), "t" | "true" | "TRUE")))
+        }
+        Err(e) => Err(failure(e)),
+    })
 }
 
 /// `fut`, one of the statements a row-at-a-time write is made of, reading

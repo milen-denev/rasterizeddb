@@ -1,6 +1,6 @@
 //! What a statement that runs others for a client asks before it does: row
-//! security held where it can be, and the statement refused where it cannot
-//! (`COPY FROM`, `MERGE`); a routine body's table DDL; and the owner a
+//! security held where it can be (`MERGE`), and the statement refused where it
+//! cannot (`COPY FROM`); a routine body's table DDL; and the owner a
 //! `SECURITY DEFINER` body runs as.
 
 use super::*;
@@ -55,6 +55,85 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
         }
     }
     None
+}
+
+/// The policies of `table` for `command` (their `USING`) as a condition on
+/// one row of it ([`policies::row_condition`]); `None` when none holds the
+/// session's role.
+pub(super) async fn row_condition(
+    database: &Arc<Database>,
+    state: &SessionState,
+    table: &str,
+    command: &str,
+) -> Result<Option<policies::Applied>, Refusal> {
+    if !held_role(state) {
+        return Ok(None);
+    }
+    let actor = policies::Actor { role: &state.principal.name, superuser: false };
+    let read = format!("SELECT 1 FROM {}", views::quote_ident(table));
+    let Some(context) = policies::context(database, &read, &actor, state.current_tx()).await? else { return Ok(None) };
+    policies::row_condition(&context, table, &actor, &|pred: &str| with_session_values(database, state, pred), command)
+}
+
+/// The session as the rows of a table are read for its policies, put back
+/// when this is dropped, also when the statement is given up.
+struct ForPolicies<'a> {
+    state: &'a mut SessionState,
+    hidden: Vec<temp_tables::TempTable>,
+    reads: std::collections::HashSet<String>,
+    internal: bool,
+}
+
+impl Drop for ForPolicies<'_> {
+    fn drop(&mut self) {
+        self.state.temp_tables.append(&mut self.hidden);
+        self.state.policy_reads = std::mem::take(&mut self.reads);
+        self.state.partition_internal = self.internal;
+    }
+}
+
+/// Whether `condition`, made by [`row_condition`], is true of the row `row`
+/// of `table`.
+pub(super) async fn row_meets(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+    row: &trigger_exec::Values,
+    condition: &policies::Applied,
+) -> io::Result<Result<bool, trigger_exec::Failure>> {
+    let Some(text) = &condition.text else { return Ok(Ok(true)) };
+    // What the policies read was asked for as they were read.
+    let held = ForPolicies {
+        hidden: take_temporaries(state, &condition.names),
+        reads: std::mem::replace(&mut state.policy_reads, condition.reads.clone()),
+        internal: std::mem::replace(&mut state.partition_internal, true),
+        state,
+    };
+    let passes = Box::pin(trigger_exec::row_passes(database, &mut *held.state, table, fields, row, text, None, false)).await;
+    drop(held);
+    passes
+}
+
+/// The session while a locking read of its own rows only reads: `MERGE`
+/// locks each row it matches, and asks the `UPDATE` and `DELETE` policies of
+/// those it writes, which PostgreSQL refuses and does not leave out.
+pub(super) struct LocksRead<'a> {
+    pub(super) state: &'a mut SessionState,
+    was: bool,
+}
+
+impl<'a> LocksRead<'a> {
+    pub(super) fn when(state: &'a mut SessionState, held: bool) -> LocksRead<'a> {
+        let was = std::mem::replace(&mut state.locks_read, held);
+        LocksRead { state, was }
+    }
+}
+
+impl Drop for LocksRead<'_> {
+    fn drop(&mut self) {
+        self.state.locks_read = self.was;
+    }
 }
 
 /// Whether the expression `expr` holds a query of its own.
@@ -353,6 +432,7 @@ pub(super) struct AroundBody {
     client_text: bool,
     partition_internal: bool,
     policy_reads: std::collections::HashSet<String>,
+    locks_read: bool,
 }
 
 /// Makes what runs next a routine's body: a client's text, whatever runs it.
@@ -364,6 +444,7 @@ pub(super) fn enter_body(state: &mut SessionState) -> AroundBody {
         client_text: std::mem::replace(&mut state.client_text, true),
         partition_internal: std::mem::replace(&mut state.partition_internal, false),
         policy_reads: std::mem::take(&mut state.policy_reads),
+        locks_read: std::mem::replace(&mut state.locks_read, false),
     }
 }
 
@@ -371,4 +452,5 @@ pub(super) fn leave_body(state: &mut SessionState, around: AroundBody) {
     state.client_text = around.client_text;
     state.partition_internal = around.partition_internal;
     state.policy_reads = around.policy_reads;
+    state.locks_read = around.locks_read;
 }

@@ -4075,6 +4075,9 @@ struct SessionState {
     /// relations its policies read, on which the role's own privileges are
     /// not asked again (`policies::Applied::reads`).
     policy_reads: std::collections::HashSet<String>,
+    /// While `MERGE` reads the rows it matches: a locking read is held to
+    /// the policies a read is (`policy_paths::LocksRead`).
+    locks_read: bool,
     /// What this session's temporary tables' real names are made unique by.
     temp_session: u64,
     /// A `COPY … FROM STDIN` ran: the `Sync` an extended-query client sent
@@ -4655,6 +4658,7 @@ impl SessionState {
             kept_ddl_locks: false,
             temp_tables: Vec::new(),
             policy_reads: std::collections::HashSet::new(),
+            locks_read: false,
             temp_session: fastrand::u64(..),
             copy_in_ran: false,
             settings: HashMap::new(),
@@ -6228,19 +6232,16 @@ async fn held_to_policies(
     let role = state.principal.name.clone();
     let actor = policies::Actor { role: &role, superuser: false };
     let context = match policies::context(database, stmt, &actor, state.current_tx()).await {
-        Ok(Some(context)) => context,
+        Ok(Some(mut context)) => {
+            context.locks_read = state.locks_read;
+            context
+        }
         Ok(None) => return Ok(Ok(policies::Applied::default())),
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     let applied = {
         let session: &SessionState = state;
-        let substitute = |pred: &str| -> String {
-            let probe = format!("SELECT {pred}");
-            match session_rewrite(session, &probe, None, database) {
-                Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
-                _ => pred.to_string(),
-            }
-        };
+        let substitute = |pred: &str| -> String { with_session_values(database, session, pred) };
         policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
     };
     let mut applied = match applied {
@@ -6269,6 +6270,15 @@ async fn held_to_policies(
     };
     applied.text = Some(joined.unwrap_or(text));
     Ok(Ok(applied))
+}
+
+/// `pred`, a policy's expression, with the session's values in it.
+fn with_session_values(database: &Database, state: &SessionState, pred: &str) -> String {
+    let probe = format!("SELECT {pred}");
+    match session_rewrite(state, &probe, None, database) {
+        Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
+        _ => pred.to_string(),
+    }
 }
 
 /// The session's temporary tables that have one of `names`, taken out of
@@ -14393,7 +14403,7 @@ where
     // predicates before the scan; new rows checked as they are stored, a
     // row at a time.
     let rls_text;
-    let mut rls_check: Option<(String, String)> = None;
+    let mut rls_checks: Vec<crate::core::rql::policies::RowChecks> = Vec::new();
     let mut policy_names = std::collections::HashSet::new();
     let mut policy_reads = std::collections::HashSet::new();
     let stmt = if role_scoped {
@@ -14407,7 +14417,9 @@ where
                 .is_some_and(|r| database.declared_partitions.contains(&r.name));
         match Box::pin(held_to_policies(database, state, stmt, &locked, !of_no_partition && !reads_later, &mut owned_tx, &mut source)).await? {
             Ok(applied) => {
-                rls_check = applied.check.filter(|_| !of_no_partition);
+                if !of_no_partition {
+                    rls_checks = applied.checks;
+                }
                 policy_names = applied.names;
                 policy_reads = applied.reads;
                 match applied.text {
@@ -14424,12 +14436,7 @@ where
     } else {
         stmt
     };
-    if let Some((table, check)) = rls_check {
-        let event = if stmt.trim_start().get(..6).is_some_and(|h| h.eq_ignore_ascii_case("INSERT")) {
-            crate::core::rql::triggers::Event::Insert
-        } else {
-            crate::core::rql::triggers::Event::Update
-        };
+    if !rls_checks.is_empty() {
         let hidden = take_temporaries(state, &policy_names);
         let around = std::mem::replace(&mut state.policy_reads, policy_reads);
         // Its privileges were asked of the parent it names: a role needs none
@@ -14437,7 +14444,7 @@ where
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         let ran = trigger_exec::run_triggered_write_checked(
-            database, state, stream, stmt, event, &table, result_formats, omit_description, check, source,
+            database, state, stream, stmt, &rls_checks, result_formats, omit_description, source,
         )
         .await;
         state.partition_internal = was_partition;
