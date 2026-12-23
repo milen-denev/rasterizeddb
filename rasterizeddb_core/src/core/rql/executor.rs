@@ -5536,11 +5536,11 @@ fn same_columns(a: &[String], b: &[String]) -> bool {
 /// checking at the end of the statement, deletes them all.
 #[derive(Clone)]
 pub(crate) struct SelfReference {
-    fk_name: String,
+    fk: crate::core::rql::foreign_key::ForeignKey,
     column: String,
     literals: Vec<String>,
-    /// A composite key, with the child-typed tuples its rows must not hold.
-    composite: Option<(crate::core::rql::foreign_key::ForeignKey, Vec<Vec<String>>)>,
+    /// For a composite key, the child-typed tuples its rows must not hold.
+    composite: Option<Vec<Vec<String>>>,
 }
 
 tokio::task_local! {
@@ -5568,9 +5568,9 @@ pub(crate) async fn one_of_several_deletes<F: std::future::Future>(
         .await;
     for check in put_off {
         // One read for a key's every deleted value.
-        match checks.iter_mut().find(|c| c.fk_name == check.fk_name && c.column == check.column) {
-            Some(SelfReference { composite: Some((_, tuples)), .. }) => {
-                tuples.extend(check.composite.into_iter().flat_map(|(_, more)| more));
+        match checks.iter_mut().find(|c| c.fk.name == check.fk.name && c.column == check.column) {
+            Some(SelfReference { composite: Some(tuples), .. }) => {
+                tuples.extend(check.composite.into_iter().flatten());
             }
             Some(same) => same.literals.extend(check.literals),
             None => checks.push(check),
@@ -5613,20 +5613,16 @@ pub(crate) async fn check_self_references_left(
     tx: TxId,
 ) -> Result<(), String> {
     for check in deferred {
-        if let Some((fk, tuples)) = &check.composite {
-            if fk_composite::referenced_by_child(database, table, fk, tuples, tx).await? {
-                return Err(fk_composite::parent_violation(table, fk, table));
-            }
+        let fk = &check.fk;
+        if let Some(tuples) = &check.composite {
+            fk_composite::refuse_referenced(database, table, fk, table, fk.on_delete, tuples, tx).await?;
             continue;
         }
         let left = referenced_values_now(database, table, &check.column, &check.literals, tx, Some(1), KeySide::Child)
             .await
-            .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", check.fk_name, e))?;
+            .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", fk.name, e))?;
         if !left.is_empty() {
-            return Err(format!(
-                "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
-                table, check.fk_name, table
-            ));
+            return Err(fk_composite::refused_by(database, table, fk, table, fk.on_delete, &left[..1]));
         }
     }
     Ok(())
@@ -5801,7 +5797,7 @@ async fn apply_on_delete(
             // this same statement, so asked once it has run.
             if child_table.eq_ignore_ascii_case(parent_table) {
                 deferred.push(SelfReference {
-                    fk_name: fk.name.clone(),
+                    fk: fk.clone(),
                     column: fk_column.clone(),
                     literals: child_literals,
                     composite: None,
@@ -5820,7 +5816,7 @@ async fn apply_on_delete(
             .await
             .map_err(unchecked)?;
             if !referencing.is_empty() {
-                return Err(violation());
+                return Err(fk_composite::refused_by(database, parent_table, &fk, &child_table, fk.on_delete, &referencing[..1]));
             }
             continue;
         }
@@ -6699,11 +6695,7 @@ async fn lock_keys_before_update(
         .await
         .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", fk.name, e))?;
         if !referencing.is_empty() {
-            return Err(format!(
-                "update or delete on table \"{}\" violates foreign key constraint \"{}\" on \
-                 table \"{}\"",
-                parent_table, fk.name, child_table
-            ));
+            return Err(fk_composite::refused_by(database, parent_table, &fk, &child_table, fk.on_update, &referencing[..1]));
         }
     }
     Ok(())
@@ -6775,13 +6767,6 @@ async fn apply_on_update(
         let fk_column = fk_column.to_string();
         let unchecked =
             |e: String| format!("foreign key \"{}\" could not be checked: {}", fk.name, e);
-        let violation = || {
-            format!(
-                "update or delete on table \"{}\" violates foreign key constraint \"{}\" on \
-                 table \"{}\"",
-                parent_table, fk.name, child_table
-            )
-        };
 
         // Old keys no parent holds any more, as of now.
         let present: std::collections::HashSet<Vec<u8>> = referenced_values_now(
@@ -6969,7 +6954,7 @@ async fn apply_on_update(
                      not act on it",
                     child_table, parent_table, fk.name
                 ),
-                _ => violation(),
+                _ => fk_composite::refused_by(database, parent_table, &fk, &child_table, fk.on_update, &left[..1]),
             });
         }
     }

@@ -963,6 +963,12 @@ async fn refused_23503(db: &Arc<Database>, s: &mut Session, sql: &str) {
     assert_eq!(sqlstate_of(&e), "23503", "{sql}: {e}");
 }
 
+/// A statement refused by a `RESTRICT` action (23001).
+async fn refused_23001(db: &Arc<Database>, s: &mut Session, sql: &str) {
+    let e = rows(db, s, sql).await.expect_err(sql);
+    assert_eq!(sqlstate_of(&e), "23001", "{sql}: {e}");
+}
+
 /// `id, p` of every row of `table`, in id order, `p` as text or "-".
 async fn id_p(db: &Arc<Database>, s: &mut Session, table: &str) -> String {
     let sql = format!("SELECT id, p FROM {table} ORDER BY id");
@@ -1070,9 +1076,9 @@ async fn self_referencing_foreign_key_is_checked_at_the_end_of_an_update_or_dele
         ok(&db, &mut s, "INSERT INTO rs VALUES (1, 1), (2, 3), (3, 2), (4, 4), (5, 4)").await;
         ok(&db, &mut s, "UPDATE rs SET id = 10, p = 10 WHERE id = 1").await;
         // Row 5 still references 4.
-        refused_23503(&db, &mut s, "UPDATE rs SET id = 40, p = 40 WHERE id = 4").await;
+        refused_23001(&db, &mut s, "UPDATE rs SET id = 40, p = 40 WHERE id = 4").await;
         ok(&db, &mut s, "DELETE FROM rs WHERE id IN (2, 3)").await;
-        refused_23503(&db, &mut s, "DELETE FROM rs WHERE id = 4").await;
+        refused_23001(&db, &mut s, "DELETE FROM rs WHERE id = 4").await;
         ok(&db, &mut s, "DELETE FROM rs").await;
         assert_eq!(id_p(&db, &mut s, "rs").await, "");
     })

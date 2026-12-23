@@ -184,10 +184,10 @@ async fn delete_without_where_follows_foreign_keys() {
     ] {
         run(&pool, ddl).await.unwrap_or_else(|e| panic!("{ddl}: {e}"));
     }
-    // PostgreSQL: 23503, and the unreferenced row 1 is not deleted either.
+    // PostgreSQL 18: 23001, and the unreferenced row 1 is not deleted either.
     let err = sqlx::query("DELETE FROM par2").execute(&pool).await.expect_err("RESTRICT");
     let code = err.as_database_error().and_then(|d| d.code()).map(|c| c.to_string());
-    assert_eq!(code.as_deref(), Some("23503"), "{err}");
+    assert_eq!(code.as_deref(), Some("23001"), "{err}");
     assert_eq!(joined(&pool, "SELECT count(*) FROM par2").await.unwrap(), "2");
     assert_eq!(run(&pool, "DELETE FROM kid_r").await, Ok(1));
     assert_eq!(run(&pool, "DELETE FROM par2").await, Ok(2));

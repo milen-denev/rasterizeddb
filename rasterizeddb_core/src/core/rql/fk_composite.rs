@@ -585,6 +585,78 @@ pub(super) fn parent_violation(parent_table: &str, fk: &ForeignKey, child_table:
     )
 }
 
+/// The refusal of a parent change by `fk`'s action `action`, `NO ACTION` or
+/// `RESTRICT`: PostgreSQL gives the second a code (23001) and words of its
+/// own. `found` is the key of a row of `child_table` that references it, a
+/// stored value per column of the key; one that cannot be shown is left out.
+pub(super) fn refused_by(
+    database: &Arc<Database>,
+    parent_table: &str,
+    fk: &ForeignKey,
+    child_table: &str,
+    action: crate::core::rql::foreign_key::ReferentialAction,
+    found: &[Vec<u8>],
+) -> String {
+    let restrict = action == crate::core::rql::foreign_key::ReferentialAction::Restrict;
+    let mut message = if restrict {
+        format!(
+            "update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"",
+            parent_table, fk.name, child_table
+        )
+    } else {
+        parent_violation(parent_table, fk, child_table)
+    };
+    // A column compared without case is known by its companion's folded
+    // value alone, which is not what the client wrote.
+    let folded = fk.columns.iter().any(|c| crate::core::rql::collation::companion_of(c.trim_matches('"')).is_some());
+    let shown = (!folded && found.len() == fk.columns.len())
+        .then(|| database.schema_view(child_table))
+        .flatten()
+        .and_then(|view| {
+            let fields = key_fields(&view.schema().fields, &fk.columns, child_table).ok()?;
+            fields
+                .iter()
+                .zip(found)
+                .map(|(field, bytes)| key_literal(field, bytes).ok().map(|v| key_display(&v)))
+                .collect::<Option<Vec<String>>>()
+        });
+    if let Some(shown) = shown {
+        message.push_str(&format!(
+            ": key ({})=({}) is {}referenced from table \"{}\"",
+            fk.parent_column_list(),
+            shown.join(", "),
+            if restrict { "" } else { "still " },
+            child_table
+        ));
+    }
+    message
+}
+
+/// Refuses a parent change while a row of `child_table` references one of
+/// `tuples` (child-typed literals of `fk`'s columns), as of now.
+pub(super) fn refuse_referenced<'a>(
+    database: &'a Arc<Database>,
+    parent_table: &'a str,
+    fk: &'a ForeignKey,
+    child_table: &'a str,
+    action: crate::core::rql::foreign_key::ReferentialAction,
+    tuples: &'a [Vec<String>],
+    tx: TxId,
+) -> Boxed<'a, Result<(), String>> {
+    Box::pin(async move {
+        if tuples.is_empty() {
+            return Ok(());
+        }
+        let found = tuples_now(database, child_table, &fk.columns, tuples, tx, Some(1), KeySide::Child)
+            .await
+            .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", fk.name, e))?;
+        match found.first() {
+            Some(key) => Err(refused_by(database, parent_table, fk, child_table, action, key)),
+            None => Ok(()),
+        }
+    })
+}
+
 /// `ON DELETE` of composite key `fk` (on `child_table`) for the parent
 /// tuples `tuples` a `DELETE` from `parent_table` removes, already locked
 /// by the caller: `NO ACTION` and `RESTRICT` refuse while a child references
@@ -617,17 +689,14 @@ async fn on_delete_fut(
         // same statement, so asked once it has run.
         if child_table.eq_ignore_ascii_case(parent_table) {
             deferred.push(SelfReference {
-                fk_name: fk.name.clone(),
+                fk: fk.clone(),
                 column: String::new(),
                 literals: Vec::new(),
-                composite: Some((fk.clone(), child_tuples)),
+                composite: Some(child_tuples),
             });
             return Ok(());
         }
-        if referenced_by_child(database, child_table, fk, &child_tuples, tx).await? {
-            return Err(parent_violation(parent_table, fk, child_table));
-        }
-        return Ok(());
+        return refuse_referenced(database, parent_table, fk, child_table, fk.on_delete, &child_tuples, tx).await;
     }
     // Left to the listener when the child has triggers for it, as the
     // one-column path leaves it (`triggers::holding`).
@@ -880,6 +949,9 @@ async fn on_update_fut(
             run_action(database, fk, child_table, &statement, depth, tx).await?;
         }
     }
+    if fk.on_update.blocks() {
+        return refuse_referenced(database, parent_table, fk, child_table, fk.on_update, &child_old, tx).await;
+    }
     if !child_old.is_empty() && referenced_by_child(database, child_table, fk, &child_old, tx).await? {
         return Err(match fk.on_update {
             ReferentialAction::Cascade | ReferentialAction::SetNull => {
@@ -903,10 +975,7 @@ async fn restrict_update_fut(
 ) -> Result<(), String> {
     let child_old: Vec<Vec<String>> =
         parent_tuples_for_child(database, child_table, fk, &change.old_tuples).into_iter().flatten().collect();
-    if referenced_by_child(database, child_table, fk, &child_old, tx).await? {
-        return Err(parent_violation(parent_table, fk, child_table));
-    }
-    Ok(())
+    refuse_referenced(database, parent_table, fk, child_table, fk.on_update, &child_old, tx).await
 }
 
 /// A written cell of key column `field` as a literal: by the column's

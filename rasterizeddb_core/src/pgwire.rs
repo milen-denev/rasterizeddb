@@ -16656,6 +16656,7 @@ fn engine_integrity_phrase(message: &str, statement: &str) -> Option<&'static st
         ("duplicate value for unique", "23505"),
         ("duplicate key value", "23505"),
         ("violates foreign key constraint", "23503"),
+        ("violates restrict setting of foreign key constraint", "23001"),
         ("violates not-null constraint", "23502"),
         ("violates check constraint", "23514"),
         ("violates partition constraint", "23514"),
@@ -16949,7 +16950,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
         "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
-        "42P20", "53200", "53400", "54000", "54001", "55006", "57014",
+        "42P20", "53200", "53400", "54000", "54001", "55006", "57014", "23001",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
@@ -17496,6 +17497,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "40001"
     } else if has("duplicate value for unique") || has("duplicate key value") {
         "23505"
+    } else if has("violates restrict setting of foreign key constraint") {
+        // restrict_violation.
+        "23001"
     } else if has("violates foreign key constraint")
         || (has("foreign key") && has("does not exist"))
     {
@@ -23688,7 +23692,8 @@ struct ForeignKeyFields<'m> {
 /// The engine's two wordings: `insert or update on table "c" violates foreign
 /// key constraint "f": key (a)=(1) is not present in table "p"`, and `update
 /// or delete on table "p" violates foreign key constraint "f" on table "c"`
-/// with an optional `: key (a)=(1) is still referenced from table "c"`.
+/// with an optional `: key (a)=(1) is still referenced from table "c"`;
+/// RESTRICT's own `violates RESTRICT setting of foreign key constraint`.
 /// `None` for any other text.
 fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
     let quoted_after = |text: &str, lead: &str| -> Option<String> {
@@ -23705,13 +23710,15 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
     };
     let table = if head.starts_with("insert or update on table \"") {
         quoted_after(head, "insert or update on table \"")?
-    } else if head.starts_with("update or delete on table \"") && head.contains("\" violates foreign key constraint \"") {
+    } else if head.starts_with("update or delete on table \"")
+        && (head.contains("\" violates foreign key constraint \"") || head.contains("\" violates RESTRICT setting of foreign key constraint \""))
+    {
         let at = head.rfind(" on table \"")?;
         quoted_after(&head[at..], " on table \"")?
     } else {
         return None;
     };
-    if !head.contains(" violates foreign key constraint \"") {
+    if !head.contains(" violates foreign key constraint \"") && !head.contains(" violates RESTRICT setting of foreign key constraint \"") {
         return None;
     }
     Some(ForeignKeyFields { message: head, detail, table })
@@ -23758,7 +23765,7 @@ where
     // A foreign key's violation as PostgreSQL lays it out: the key in DETAIL
     // (`Key (a)=(20) is not present in table "p".`), and the referencing
     // table and its schema as fields of their own, which ORMs read.
-    let fk = (sqlstate == "23503").then(|| foreign_key_fields(message)).flatten();
+    let fk = matches!(sqlstate, "23503" | "23001").then(|| foreign_key_fields(message)).flatten();
     // A declared precision's overflow as PostgreSQL lays it out: `numeric
     // field overflow`, and the field's limit in DETAIL (`A field with
     // precision 5, scale 2 must round to an absolute value less than 10^3.`).

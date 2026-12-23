@@ -725,7 +725,8 @@ sidecar so they survive a restart; and droppable by name.
   since a foreign key constrains what a value may be, not whether there is one.
 - **Delete** applies the declared `ON DELETE` action: `CASCADE` removes the
   referencing rows, `SET NULL` clears the reference, and `RESTRICT`/`NO ACTION`
-  refuse while a reference remains.
+  refuse while a reference remains: `NO ACTION` with 23503, `RESTRICT` with
+  PostgreSQL 18's 23001 ("violates RESTRICT setting of foreign key constraint").
 
 Every check is phrased as a query the engine already runs — a `SELECT` to test
 existence, a `DELETE` or `UPDATE` to propagate — so constraint enforcement is
@@ -757,8 +758,8 @@ parent row holding all of its key values at once.
   and by `VALIDATE CONSTRAINT`. A key onto the table itself is asked at the
   end of the statement, as a one-column one is.
 - The parent's `DELETE`, and an `UPDATE` that moves a referenced tuple, act
-  on the referencing rows whole: `NO ACTION` and `RESTRICT` refuse (23503)
-  while a child still references the tuple; `CASCADE` deletes the children,
+  on the referencing rows whole: `NO ACTION` and `RESTRICT` refuse (23503
+  and 23001) while a child still references the tuple; `CASCADE` deletes the children,
   or moves each to its parent's new tuple (pairs that chain in one statement
   are applied as the children were); `SET NULL` and `SET DEFAULT` set every
   key column, or, for `ON DELETE`, only the ones listed (PostgreSQL 15's

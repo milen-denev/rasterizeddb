@@ -55,3 +55,57 @@ async fn a_delete_using_needs_no_where() {
     }
     assert!(said(&db, &mut s, "DELETE FROM src USING nosuch").await.starts_with("42P01 "));
 }
+
+/// An error's code, message and detail.
+async fn refusal(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    let e = q(db, s, sql).await.expect_err(sql);
+    let field = |tag: char| e.split('\0').find_map(|f| f.strip_prefix(tag)).unwrap_or("").to_string();
+    format!("{} {} / {}", field('C'), field('M'), field('D'))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restrict_refuses_with_a_code_and_words_of_its_own() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE fp (id int PRIMARY KEY, a int, b text, UNIQUE (a, b))",
+        "INSERT INTO fp VALUES (1, 1, 'x'), (2, 2, 'it''s'), (3, 3, 'z')",
+        "CREATE TABLE fr (cid int, pid int REFERENCES fp ON DELETE RESTRICT ON UPDATE RESTRICT, ca int, cb text, \
+         CONSTRAINT two FOREIGN KEY (ca, cb) REFERENCES fp (a, b) ON DELETE RESTRICT ON UPDATE RESTRICT)",
+        "CREATE TABLE fna (cid int, na int REFERENCES fp)",
+        "INSERT INTO fr VALUES (1, 1, NULL, NULL), (2, NULL, 2, 'it''s')",
+        "INSERT INTO fna VALUES (1, 3)",
+        "CREATE TABLE rs (id int PRIMARY KEY, p int REFERENCES rs (id) ON DELETE RESTRICT ON UPDATE RESTRICT)",
+        "INSERT INTO rs VALUES (4, 4), (5, 4)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let one = "23001 update or delete on table \"fp\" violates RESTRICT setting of foreign key constraint \"fr_pid_fkey\" on table \"fr\" \
+               / Key (id)=(1) is referenced from table \"fr\".";
+    let two = "23001 update or delete on table \"fp\" violates RESTRICT setting of foreign key constraint \"two\" on table \"fr\" \
+               / Key (a, b)=(2, it's) is referenced from table \"fr\".";
+    let none = "23503 update or delete on table \"fp\" violates foreign key constraint \"fna_na_fkey\" on table \"fna\" \
+                / Key (id)=(3) is still referenced from table \"fna\".";
+    let own = "23001 update or delete on table \"rs\" violates RESTRICT setting of foreign key constraint \"rs_p_fkey\" on table \"rs\" \
+               / Key (id)=(4) is referenced from table \"rs\".";
+    for (sql, want) in [
+        ("DELETE FROM fp WHERE id = 1", one),
+        ("UPDATE fp SET id = 9 WHERE id = 1", one),
+        ("DELETE FROM fp WHERE id = 2", two),
+        ("UPDATE fp SET a = 9 WHERE id = 2", two),
+        ("DELETE FROM fp WHERE id = 3", none),
+        ("UPDATE fp SET id = 9 WHERE id = 3", none),
+        ("DELETE FROM rs WHERE id = 4", own),
+        ("UPDATE rs SET id = 40, p = 40 WHERE id = 4", own),
+    ] {
+        assert_eq!(refusal(&db, &mut s, sql).await, want, "{sql}");
+    }
+    ok(&db, &mut s, "UPDATE fp SET id = id, a = a").await;
+    ok(
+        &db,
+        &mut s,
+        "DO $$ BEGIN DELETE FROM fp WHERE id = 1; EXCEPTION WHEN restrict_violation THEN DELETE FROM fr; END $$",
+    )
+    .await;
+    ok(&db, &mut s, "DELETE FROM fp WHERE id IN (1, 2)").await;
+}

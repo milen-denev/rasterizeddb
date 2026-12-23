@@ -207,7 +207,9 @@ pub async fn validate(database: &Arc<Database>, tx: TxId, table: &str, name: &st
     // Worded as PostgreSQL words the check that fails at COMMIT, the key's
     // values (`shown`, text) in the detail part pgwire sends as DETAIL.
     let violation = |shown: Option<String>| {
-        let key = shown.map(|v| format!("({})=({})", fk.column_list(), v));
+        // The key by the columns of the table the message is about.
+        let columns = if child_side { fk.column_list() } else { fk.parent_column_list() };
+        let key = shown.map(|v| format!("({columns})=({v})"));
         if child_side {
             match key {
                 Some(k) => format!(
