@@ -38,7 +38,7 @@ A transaction that was open when its node stopped is rolled back and must be run
 
 ## Checking that it works
 
-- `/livez`, `/readyz` and `/metrics` on the operations port (`--ops-listen`) for a load balancer and a monitor.
+- `/livez`, `/readyz` and `/metrics` on the operations port (`--ops-listen`) for a load balancer and a monitor. `/readyz` answers 503 with one line why while the server starts and from the moment it is told to stop.
 - `SHOW REPLICATION STATUS` and the replication metrics for each link's lag and state; `REPLICATION CHECK` to compare nodes.
 - With S3 backups, `--s3-verify-hours` restores the backup and reads it back on a schedule, so a backup that cannot be restored is found before it is needed.
 - Stop a node on purpose, in a test environment that mirrors production, and watch what clients see. The figures in this section are what the software does; the pause your users feel also depends on your load balancer's health checks and your drivers' timeouts.

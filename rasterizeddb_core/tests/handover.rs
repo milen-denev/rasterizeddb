@@ -526,3 +526,41 @@ fn a_stop_during_the_prepare_stops_both() {
     // SAFETY: asks whether the group still has a process.
     assert_eq!(unsafe { libc::kill(-(s.first.id() as i32), 0) }, -1, "a process is left: {}", s.log());
 }
+
+/// The status line and body of `GET path` on the ops port; `None` when
+/// nothing answers.
+fn ops(s: &Server, path: &str) -> Option<String> {
+    let port = s.ports.iter().find(|(n, _)| *n == "ops").unwrap().1;
+    let mut c = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    c.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).ok()?;
+    let mut out = String::new();
+    c.read_to_string(&mut out).ok()?;
+    (!out.is_empty()).then_some(out)
+}
+
+/// `/readyz` is 200 while the server serves and says that it stops as long as
+/// the stop lasts; a stop with a transaction left open ends within
+/// `--stop-deadline-secs`.
+#[test]
+fn a_stopping_server_says_so_and_keeps_its_deadline() {
+    let mut s = Server::start(&["--stop-deadline-secs", "6"]);
+    s.wait("ready", |s| ops(s, "/readyz").is_some_and(|a| a.starts_with("HTTP/1.1 200")));
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("CREATE TABLE t (id BIGINT)").unwrap();
+    c.query("INSERT INTO t VALUES (1)").unwrap();
+    c.query("BEGIN").unwrap();
+    c.query("INSERT INTO t VALUES (2)").unwrap();
+    let told = Instant::now();
+    kill(s.first.id(), libc::SIGTERM);
+    s.wait("the word that it stops", |s| {
+        ops(s, "/readyz").is_some_and(|a| a.starts_with("HTTP/1.1 503") && a.contains("stopping: "))
+    });
+    assert!(ops(&s, "/livez").is_some_and(|a| a.starts_with("HTTP/1.1 200")));
+    while s.first.try_wait().unwrap().is_none() {
+        // The deadline, and room for a debug build beside others.
+        assert!(told.elapsed() < Duration::from_secs(20), "{}", s.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(c);
+}

@@ -73,7 +73,7 @@ Counters: `shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms`.
 
 ## A replicating or certified cluster
 
-Upgrade one node at a time. Before each restart, take the node out of the load balancer (or let its health check fail: `/readyz` answers not ready once the stop begins), wait for its sessions to end, stop it, start the new binary and wait until it has caught up (`SHOW REPLICATION STATUS`) before moving to the next.
+Upgrade one node at a time. Before each restart, take the node out of the load balancer (or let its health check fail: `/readyz` answers 503 `stopping: ...` once the stop begins), wait for its sessions to end, stop it, start the new binary and wait until it has caught up (`SHOW REPLICATION STATUS`) before moving to the next.
 
 - In a majority cluster, restart nodes one at a time so that a majority always stands.
 - In a certified cluster, restart the Raft leader last; the others elect a new leader when it stops.

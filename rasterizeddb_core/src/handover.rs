@@ -277,6 +277,12 @@ mod unix {
         SERVING.store(true, Ordering::Release);
     }
 
+    /// Whether every SQL listener of this process accepts connections, or
+    /// did until it was told to stop.
+    pub fn serves() -> bool {
+        SERVING.load(Ordering::Acquire)
+    }
+
     // -----------------------------------------------------------------------
     // The old process
     // -----------------------------------------------------------------------
@@ -639,14 +645,33 @@ mod unix {
 #[cfg(not(unix))]
 mod none {
     use super::Options;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static WAITING_FOR: AtomicUsize = AtomicUsize::new(0);
+    static SERVING: AtomicBool = AtomicBool::new(false);
 
     pub fn begin() {}
     pub fn taking_over() -> bool {
         false
     }
     pub fn take_data() {}
-    pub fn expect_listeners(_n: usize) {}
-    pub fn listener_ready() {}
+    /// How many SQL listeners this process is about to start.
+    pub fn expect_listeners(n: usize) {
+        WAITING_FOR.store(n, Ordering::Release);
+        if n == 0 {
+            SERVING.store(true, Ordering::Release);
+        }
+    }
+    /// One of them accepts connections.
+    pub fn listener_ready() {
+        if WAITING_FOR.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) == Ok(1) {
+            SERVING.store(true, Ordering::Release);
+        }
+    }
+    /// Whether every one does.
+    pub fn serves() -> bool {
+        SERVING.load(Ordering::Acquire)
+    }
     pub fn watch_signal(_options: Options) {}
     pub fn cancel() {}
     pub fn followed() -> bool {

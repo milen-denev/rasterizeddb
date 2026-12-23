@@ -285,7 +285,8 @@ struct Args {
     list_profiles_json: bool,
 
     /// Serve `/livez`, `/readyz` and `/metrics` (Prometheus) over HTTP at
-    /// this address (default: off). `/readyz` answers 503 while a log is
+    /// this address (default: off). `/readyz` answers 503 until the server
+    /// has started, from the moment it is told to stop, and while a log is
     /// poisoned or, under strict replication, too few peers stream. No
     /// authentication: bind it to loopback or a management network.
     #[cfg(feature = "ops_http")]
@@ -2743,6 +2744,29 @@ fn main() -> std::io::Result<()> {
         // one waits here until that one has closed the data directory.
         rasterizeddb_core::handover::take_data();
 
+        // The probes and metrics, before the databases: opening them can take
+        // long, and from outside a server that does it must not look dead.
+        // Not for a run that serves nothing.
+        #[cfg(feature = "ops_http")]
+        let ops = {
+            let one_shot = standalone_restore;
+            #[cfg(feature = "pg_import")]
+            let one_shot = one_shot || args.pg_import.wants_import();
+            match args.ops_listen {
+                Some(addr) if !one_shot => match rasterizeddb_core::ops_http::open(addr).await {
+                    Ok(ops) => {
+                        println!("Ops endpoints (/livez, /readyz, /metrics) on http://{addr}");
+                        Some(ops)
+                    }
+                    Err(e) => {
+                        eprintln!("--ops-listen {addr}: {e}");
+                        std::process::exit(2);
+                    }
+                },
+                _ => None,
+            }
+        };
+
         // Before anything opens a table: a restore rewrites the files the
         // engine is about to memory-map, and the WAL recovery that
         // `Database::new_with_backend` runs would otherwise replay the old
@@ -2926,14 +2950,11 @@ fn main() -> std::io::Result<()> {
             }
         }
 
-        // The probes and metrics, once there is a catalogue to report on.
+        // The probes are about the databases from here on; `/readyz` waits
+        // for the listeners.
         #[cfg(feature = "ops_http")]
-        if let Some(addr) = args.ops_listen {
-            if let Err(e) = rasterizeddb_core::ops_http::spawn(addr, catalog.clone()).await {
-                eprintln!("--ops-listen {addr}: {e}");
-                std::process::exit(2);
-            }
-            println!("Ops endpoints (/livez, /readyz, /metrics) on http://{addr}");
+        if let Some(ops) = &ops {
+            ops.serves(catalog.clone());
         }
 
         // Commit timestamps (`core::shard::clock`), before the first commit
