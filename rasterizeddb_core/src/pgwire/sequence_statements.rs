@@ -45,6 +45,7 @@ where
         return fail_statement(state, stream, "XX000", &e).await;
     }
     let tx = state.current_tx();
+    let block = state.statement_tx.or(state.transaction.as_ref().map(|t| t.id));
     match statement {
         SequenceStatement::Create { name, if_not_exists, options } => {
             if relation_taken(database, &name, tx).await
@@ -63,7 +64,7 @@ where
             if let Err(e) = sequence_catalog::store(database, &def, None, tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
-            sequence_catalog::register(database, &def);
+            sequence_catalog::register_made(database, &def, block, true);
             send_command_complete(stream, verb).await
         }
         SequenceStatement::Alter { name, if_exists, options, rename_to } => {
@@ -93,7 +94,7 @@ where
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
             sequence::forget_explicit(database.id, &name);
-            sequence_catalog::register(database, &def);
+            sequence_catalog::register_made(database, &def, block, false);
             send_command_complete(stream, verb).await
         }
         SequenceStatement::Drop { names, if_exists, cascade } => {

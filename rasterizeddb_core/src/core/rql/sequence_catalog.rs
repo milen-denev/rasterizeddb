@@ -8,7 +8,8 @@
 //! (`sequence::ExplicitSequence`) and is written ahead of itself by
 //! [`flush`]: the row says a value up to [`sequence::RESERVE_AHEAD`] steps past
 //! the last one handed out, so a crash resumes past every value a client
-//! could have seen, leaving a gap as PostgreSQL's does.
+//! could have seen, leaving a gap as PostgreSQL's does. A clean stop writes
+//! the value reached instead ([`record_exact`]), and leaves no gap.
 
 use std::sync::atomic::Ordering;
 
@@ -539,6 +540,13 @@ pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> R
 /// The in-memory counter for `def`, as its row says: resumed at its
 /// reservation, so nothing handed out before a restart is handed out again.
 pub fn register(database: &Database, def: &SequenceDef) {
+    register_made(database, def, None, false);
+}
+
+/// [`register`], for a `CREATE` (`created`) or `ALTER SEQUENCE` in the open
+/// transaction `block`: its row is written ahead once that has ended
+/// ([`flush`]).
+pub fn register_made(database: &Database, def: &SequenceDef, block: Option<TxId>, created: bool) {
     sequence::register_explicit(
         database.id,
         &def.name,
@@ -558,6 +566,7 @@ pub fn register(database: &Database, def: &SequenceDef) {
                 def.last_value.saturating_sub(def.increment)
             }),
             log_cnt: std::sync::atomic::AtomicI64::new(0),
+            made_by: block.map(|tx| sequence::MadeBy { tx, created, at: (def.last_value, def.is_called) }),
         },
     );
 }
@@ -583,35 +592,186 @@ pub async fn ensure_loaded(database: &Arc<Database>) -> Result<(), String> {
 /// Writes ahead every sequence of `database` whose values have reached past
 /// its reservation: its row's `last_value` set [`sequence::RESERVE_AHEAD`]
 /// steps on, on a statement of its own (a value is not transactional).
-pub async fn flush(database: &Arc<Database>) {
-    if !database.has_table(SEQUENCE_TABLE) {
+/// `own`: the transactions the asking session has open.
+pub async fn flush(database: &Arc<Database>, own: [Option<TxId>; 2]) {
+    if !database.has_table(SEQUENCE_TABLE) || needing_reserve(database, own).is_empty() {
         return;
     }
-    for (name, target) in sequence::explicit_needing_reserve(database.id) {
-        let sql = format!(
-            "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name IN ({})",
-            spellings(&name)
-        );
-        // Each node's own reservation under certified replication: not
-        // replicated (a sequence's row would be every writer's hot spot).
-        #[cfg(feature = "sharding_raft")]
-        let written = crate::core::shard::certified::uncaptured(run(database, &sql, None)).await;
-        #[cfg(not(feature = "sharding_raft"))]
-        let written = run(database, &sql, None).await;
+    // Boxed: rare, and part of every statement's future otherwise.
+    Box::pin(write_ahead(database, own)).await
+}
+
+/// [`sequence::explicit_needing_reserve`], without those whose row cannot be
+/// written yet ([`ExplicitSequence::held_back`]).
+fn needing_reserve(database: &Database, own: [Option<TxId>; 2]) -> Vec<(String, i64)> {
+    let mut short = sequence::explicit_needing_reserve(database.id);
+    short.retain(|(name, _)| {
+        !sequence::explicit(database.id, name)
+            .is_some_and(|s| s.held_back(own, |tx| database.transactions.is_running(tx)))
+    });
+    short
+}
+
+async fn write_ahead(database: &Arc<Database>, own: [Option<TxId>; 2]) {
+    // Not while a stop writes the exact values ([`record_exact`]); asked
+    // again once it has, for it lowers what is reserved first.
+    let writing = std::sync::Arc::new(writing(database.id).read_owned().await);
+    for (name, target) in needing_reserve(database, own) {
+        let Some(s) = sequence::explicit(database.id, &name) else {
+            continue;
+        };
+        // Held by the write itself, which goes on when the statement that
+        // asked for it is cancelled.
+        let (database_, writing, row) = (database.clone(), writing.clone(), name.clone());
+        let ahead = only_ahead(s.increment, target);
+        let written = tokio::spawn(async move {
+            let _writing = writing;
+            write_value(&database_, &row, target, true, &ahead).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("the write did not finish: {e}")));
         match written {
             Ok(_) => {
-                if let Some(s) = sequence::explicit(database.id, &name) {
-                    let reached = if s.increment > 0 {
-                        s.reserved.load(Ordering::SeqCst).max(target)
-                    } else {
-                        s.reserved.load(Ordering::SeqCst).min(target)
-                    };
-                    s.reserved.store(reached, Ordering::SeqCst);
+                // The counter the target was of: one an `ALTER` put in its
+                // place since has a reservation of its own.
+                if s.increment > 0 {
+                    s.reserved.fetch_max(target, Ordering::SeqCst);
+                } else {
+                    s.reserved.fetch_min(target, Ordering::SeqCst);
                 }
             }
             Err(e) => log::warn!("sequence \"{name}\": its reservation could not be written ahead: {e}"),
         }
     }
+}
+
+/// The condition that keeps a reservation from lowering its row: sessions
+/// write theirs at once, and one that waited while others went further would
+/// otherwise leave the row behind values they have handed out.
+fn only_ahead(increment: i64, target: i64) -> String {
+    let before = if increment > 0 { '<' } else { '>' };
+    format!(" AND (last_value {before} {target} OR (last_value = {target} AND is_called = FALSE))")
+}
+
+/// Sets the row of the sequence `name`, on a statement of its own; `also` is
+/// what else must hold of the row.
+async fn write_value(database: &Arc<Database>, name: &str, last_value: i64, is_called: bool, also: &str) -> Result<(), String> {
+    let sql = format!(
+        "UPDATE {SEQUENCE_TABLE} SET last_value = {last_value}, is_called = {} WHERE name IN ({}){also}",
+        if is_called { "TRUE" } else { "FALSE" },
+        spellings(name)
+    );
+    // Each node's own reservation under certified replication: not
+    // replicated (a sequence's row would be every writer's hot spot).
+    #[cfg(feature = "sharding_raft")]
+    let written = crate::core::shard::certified::uncaptured(run(database, &sql, None)).await;
+    #[cfg(not(feature = "sharding_raft"))]
+    let written = run(database, &sql, None).await;
+    written.map(|_| ())
+}
+
+/// Who writes sequences' rows ahead, by database id: [`flush`] shares it,
+/// [`record_exact`] has it alone. An exact value written over a reservation
+/// made meanwhile would hand that reservation's values out again.
+static WRITING: std::sync::LazyLock<dashmap::DashMap<u64, std::sync::Arc<tokio::sync::RwLock<()>>>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn writing(database: u64) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+    WRITING.entry(database).or_default().clone()
+}
+
+/// How long a stop waits for one database's [`record_exact`]. What it leaves
+/// resumes at its reservation, a gap.
+const EXACT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The clean stop's write: each sequence's row at exactly the value it has
+/// reached, so the next start goes on without a gap. After the sessions have
+/// ended, but sound with statements still running. Errors are logged, never
+/// fatal: a row left as it was is past every value handed out.
+///
+/// Not on a node that replicates, whose peers would be given the lower value
+/// for sequences they take values of too.
+///
+/// `until`: when the stop goes on without it, all databases together. One
+/// whose rows cannot be written must not hold up every database's stop.
+pub async fn record_exact(database: &Arc<Database>, until: tokio::time::Instant) {
+    let wait = EXACT_WAIT.min(until.saturating_duration_since(tokio::time::Instant::now()));
+    if wait.is_zero()
+        || !database.has_table(SEQUENCE_TABLE)
+        || sequence::explicit_all(database.id).is_empty()
+        || database.replication.is_active()
+    {
+        return;
+    }
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::raft_apply::group().is_some() || crate::core::shard::certified::enabled() {
+        return;
+    }
+    // On a task of its own, which keeps the lock until its last write has
+    // ended even when the stop no longer waits for it.
+    let own = database.clone();
+    let recording = tokio::spawn(async move {
+        let _alone = writing(own.id).write_owned().await;
+        record_exact_alone(&own).await
+    });
+    match tokio::time::timeout(wait, recording).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => log::warn!("the exact values of the sequences were not recorded: {e}"),
+        Ok(Err(e)) => log::warn!("the exact values of the sequences were not recorded: {e}"),
+        Err(_) => log::warn!("the exact values of the sequences were not recorded within {wait:?}"),
+    }
+}
+
+async fn record_exact_alone(database: &Arc<Database>) -> Result<(), String> {
+    use futures::StreamExt;
+    let rows = load(database, None, None).await?;
+    // Several at a time: each waits for a sync, and one serves them all.
+    futures::stream::iter(rows)
+        .for_each_concurrent(16, |row| async move {
+            let Some(s) = sequence::explicit(database.id, &row.name) else {
+                return;
+            };
+            let Some((last, called)) = exact_value(&row, &s) else {
+                return;
+            };
+            if let Err(e) = write_value(database, &row.name, last, called, "").await {
+                log::warn!("sequence \"{}\": its exact value could not be written: {e}", row.name);
+            }
+        })
+        .await;
+    Ok(())
+}
+
+/// What `row` is to say of the sequence `s` for the next start to go on
+/// exactly where it is, `None` when it says so already or is better left.
+///
+/// The reservation is lowered in memory before the counter is read. A value
+/// taken after that read then finds itself past the reservation, and is
+/// written ahead ([`flush`]) once the exact one has been, before any client
+/// is told of it; one taken before it is in what was read.
+fn exact_value(row: &SequenceDef, s: &ExplicitSequence) -> Option<(i64, bool)> {
+    let at = s.last.load(Ordering::SeqCst);
+    // A definition other than the committed one: an ALTER that did not
+    // commit. And a row further on than a reservation reaches: a `setval`
+    // back, or such an ALTER. Left as they are, past what was handed out.
+    // Not one that began again at its other end (`CYCLE`), nor a row that is
+    // behind, whose reservation could not be written: values just handed out
+    // would be again.
+    let reach = (s.increment as i128).abs() * sequence::RESERVE_AHEAD as i128;
+    let behind = if s.increment > 0 { row.last_value < at } else { row.last_value > at };
+    let far = (row.last_value as i128 - at as i128).abs() > reach;
+    if row.increment != s.increment || (far && !behind && !s.cycle) {
+        return None;
+    }
+    if row.last_value == at && row.is_called == s.called.load(Ordering::SeqCst) {
+        return None;
+    }
+    s.reserved.store(at, Ordering::SeqCst);
+    // `called` first: a first value taken between the two reads leaves it
+    // unset here, and is past the reservation as any later one is.
+    let called = s.called.load(Ordering::SeqCst);
+    let last = s.last.load(Ordering::SeqCst);
+    Some((last, called))
 }
 
 /// The implicit sequences (`SERIAL`, identity, a `DEFAULT nextval`) the
@@ -909,5 +1069,88 @@ mod tests {
         assert!(named_in("SELECT nextval('c'||'s'), setval(n, 5), nextval('c'::text || 's')").is_empty());
         assert!(computes_a_name("SELECT nextval('c'||'s')") && computes_a_name("SELECT nextval((SELECT n FROM t))"));
         assert!(!computes_a_name("SELECT nextval('s'::regclass), setval('t', 5, false), 'nextval(n)'"));
+    }
+
+    fn counter(increment: i64, last: i64, called: bool, reserved: i64) -> ExplicitSequence {
+        ExplicitSequence {
+            data_type: "bigint".into(),
+            increment,
+            min: i64::MIN,
+            max: i64::MAX,
+            start: 1,
+            cache: 1,
+            cycle: false,
+            last: std::sync::atomic::AtomicI64::new(last),
+            called: std::sync::atomic::AtomicBool::new(called),
+            reserved: std::sync::atomic::AtomicI64::new(reserved),
+            log_cnt: std::sync::atomic::AtomicI64::new(0),
+            made_by: None,
+        }
+    }
+
+    fn row(increment: i64, last_value: i64, is_called: bool) -> SequenceDef {
+        SequenceDef {
+            name: "s".into(),
+            data_type: "bigint".into(),
+            increment,
+            min: i64::MIN,
+            max: i64::MAX,
+            start: 1,
+            cache: 1,
+            cycle: false,
+            last_value,
+            is_called,
+            owned_by: String::new(),
+        }
+    }
+
+    /// Mutations: `held_back` without `created` (another session's flush
+    /// finds no row and counts it as written); without `own` (the block waits
+    /// for itself); without `running` (never written).
+    #[test]
+    fn a_sequence_made_in_an_open_block_is_written_ahead_after_it() {
+        let made = |created, last| ExplicitSequence {
+            made_by: Some(sequence::MadeBy { tx: 7, created, at: (1, false) }),
+            ..counter(1, last, last != 1, 0)
+        };
+        let (own, other) = ([None, Some(7)], [Some(8), None]);
+        for s in [made(true, 1), made(true, 5), made(false, 1), made(false, 5)] {
+            assert!(s.held_back(own, |tx| tx == 7));
+            assert!(!s.held_back(own, |_| false), "the block has ended");
+        }
+        assert!(made(true, 5).held_back(other, |_| true));
+        assert!(made(false, 1).held_back(other, |_| true), "no value was taken");
+        assert!(!made(false, 5).held_back(other, |_| true), "another session may have one");
+        assert!(!counter(1, 5, true, 0).held_back(own, |_| true));
+    }
+
+    #[test]
+    fn a_clean_stop_records_the_value_reached() {
+        let s = counter(1, 7, true, 33);
+        assert_eq!(exact_value(&row(1, 33, true), &s), Some((7, true)));
+        // Lowered first: the next value is written ahead again.
+        assert_eq!(s.reserved.load(Ordering::SeqCst), 7);
+        // Downwards, and by more than one.
+        assert_eq!(exact_value(&row(-5, -165, true), &counter(-5, -10, true, -165)), Some((-10, true)));
+        // `setval(s, 9, false)`: the next value is 9 itself.
+        assert_eq!(exact_value(&row(1, 33, true), &counter(1, 9, false, 33)), Some((9, false)));
+        // Said already, or never used.
+        assert_eq!(exact_value(&row(1, 7, true), &counter(1, 7, true, 7)), None);
+        assert_eq!(exact_value(&row(1, 1, false), &counter(1, 1, false, 0)), None);
+        // Another definition than the committed one, or far behind the row:
+        // left where nothing is handed out twice.
+        for (r, c) in [(row(2, 33, true), counter(1, 7, true, 33)), (row(1, 1000, true), counter(1, 7, true, 1000))] {
+            let reserved = c.reserved.load(Ordering::SeqCst);
+            assert_eq!(exact_value(&r, &c), None);
+            assert_eq!(c.reserved.load(Ordering::SeqCst), reserved);
+        }
+        // Not one the row is behind, by however much, nor one that began
+        // again at its other end.
+        assert_eq!(exact_value(&row(1, 33, true), &counter(1, 900, true, 33)), Some((900, true)));
+        assert_eq!(exact_value(&row(-1, -33, true), &counter(-1, -900, true, -33)), Some((-900, true)));
+        let again = ExplicitSequence { cycle: true, ..counter(1, 3, true, 1000) };
+        assert_eq!(exact_value(&row(1, 1000, true), &again), Some((3, true)));
+        // The ends of the range do not overflow.
+        assert_eq!(exact_value(&row(i64::MAX, i64::MAX, true), &counter(i64::MAX, i64::MIN, true, 0)), Some((i64::MIN, true)));
     }
 }

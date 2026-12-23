@@ -178,6 +178,7 @@ pub async fn seal_all(catalog: &crate::core::database::catalog::DatabaseCatalog)
     use crate::core::index_store::seal::settings;
     let deadline = tokio::time::Instant::now() + settings::shutdown_deadline();
     for database in catalog.all() {
+        crate::core::rql::sequence_catalog::record_exact(&database, deadline).await;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let report = database.seal_for_shutdown(left).await;
         let clean = report.sealed.iter().filter(|s| s.outcome.is_clean()).count();
@@ -203,6 +204,8 @@ pub fn finalize() {
     // not find the process already half gone.
     #[cfg(feature = "kv_cache")]
     crate::core::kv_cache::save_all_on_exit();
+    #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+    crate::core::warm_file::write_all_at_stop();
     #[cfg(feature = "broker")]
     crate::core::broker::shutdown_all();
     // No statement needs its JavaScript any more.

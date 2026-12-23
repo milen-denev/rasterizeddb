@@ -13280,7 +13280,8 @@ where
         Ok(ran) => ran,
         ran => Box::pin(around.ended(database, state, stream, ran)).await,
     };
-    crate::core::rql::sequence_catalog::flush(database).await;
+    let open = [state.statement_tx, state.transaction.as_ref().map(|t| t.id)];
+    crate::core::rql::sequence_catalog::flush(database, open).await;
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }
@@ -17055,7 +17056,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // as XX000. The vaults' own codes are here too (an unknown key 42704, an
     // existing one 42710, a bad argument 22023, …), which matched no phrase.
     for code in [
-        "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
+        "RDB02", "RDB03", "57P01", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
         "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",

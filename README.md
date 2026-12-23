@@ -874,7 +874,8 @@ KV ZRANGE board 0 9 REV WITHSCORES;   -- (member, score) rows
 It runs every core where Redis runs one: 1024 lock-striped shards, each command
 atomic on its key, and multi-key commands and `EXEC` atomic across theirs.
 `maxmemory` and Redis's eviction policies bound it, and `SAVE` and
-`--kv-persist` snapshot it. See [docs/kv-cache.md](docs/kv-cache.md) for the
+`--kv-persist` snapshot it, and `--kv-warm-restart` keeps it over a planned
+restart alone. See [docs/kv-cache.md](docs/kv-cache.md) for the
 command list, what is not implemented, the design, and measurements against
 Redis and Valkey.
 
