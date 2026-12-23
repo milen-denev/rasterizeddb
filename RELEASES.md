@@ -23,6 +23,14 @@
 - **A `bit` cast to an integer is the number its bits write**: `B'1010'::int` is ten. It was one thousand and ten. A `bit varying` has no such cast (`42846`).
 - `date_trunc` of a `timetz`, a number or a text is refused (`42883`). It answered `NULL`.
 - `DISTINCT` inside a window function is refused (`0A000`).
+- **Parameters sent without a type are described with PostgreSQL's type in many more places**: arithmetic, functions, `CASE`, `coalesce`, rows, set operations and `LIMIT`. They were described as `text`. A driver that took a string there may now ask for a number or a date.
+- **A prepared statement that names a missing table, column or function fails when it is described** (`42P01`, `42703`, `42883`), as in PostgreSQL. It failed when it was executed.
+- **Arrays have their own type**: `array_agg(n)` and `ARRAY[n, 1]` are described and sent as `int4[]`, `date[]` and so on, and `information_schema.columns.udt_name` says `_int4`. All were `text[]`.
+- **New `json[]` and `jsonb[]` columns hold documents.** They are described as such and refuse an element that is not JSON. Columns declared earlier stay `text[]` until they are declared again.
+- **More unnamed columns have PostgreSQL's names**, also in derived tables, `WITH`, views, `CREATE TABLE … AS`, `RETURNING` and the keys of JSON rows: `count(*) OVER ()` is `count`, `id::float8` is `id`, `$1::bool` is `bool`, `RETURNING upper(v)` is `upper`. A second unnamed column is `?column?` too, no longer `?column?2`.
+- **A scalar subquery of `json`, `jsonb`, `uuid` or an array is described with that type.** It was `text`.
+- **A `date` beside a timestamp counts to the day, and the timestamp to its time.** `'2024-02-15 10:15'::date` kept its time of day, and a timestamp constant beside `ts::date`, or in a date's `IN` list, lost its own. Filters written so may take other rows.
+- `json` with a value cast to `text` in a `CASE` or `coalesce` is refused (`42804`), and `DISTINCT ON` with a constant that is no position (`42601`). An `OVER` with an unknown window name reports `42704`, and a JSON function in `FROM` with a document of the wrong shape `22023`.
 
 ### Servers and gateways shared by several customers: read this before you update
 
@@ -90,6 +98,19 @@ This release keeps the databases of different customers on one server further ap
 - **`max(n)::text … ORDER BY max(n)` sorts by the number**, not by its text. `HAVING` compares a `bigint` exactly with a long decimal, and a `real` as a `real`.
 - `LIMIT` and `OFFSET` take an expression or a scalar subquery. A constant may stand on the left of `<@` (`3 <@ r`). `WHERE false`, `true` and `NULL` work in a derived table and over a join, and `EXISTS (…)` can be compared with a column. `DISTINCT ON` takes an expression that is selected.
 - `lag`, `lead`, `ntile` and `nth_value` take a column or an expression as their count.
+- **`UNION`, `INTERSECT` and `EXCEPT` give each branch its own `WHERE` and `WINDOW` clause.** A `LATERAL` item or a function over a column in the first branch was filtered by a later branch, and on columnar tables two windows of one name were taken as the first.
+- **A set operation of integer or `NUMERIC` columns with `VALUES`**, or with a window partitioned by an expression, returns its values; they were `NULL`. `VALUES` may be any branch, and window functions over joins work in one. A `timestamp` grouped by an expression over a join stays one without a time zone; it was shown, and stored, shifted in a session outside UTC.
+- **A correlated subquery over the optional side of an outer join is answered for rows without a match**: `count(*)` is 0, and `NOT EXISTS` and `NOT IN` keep the row. `x < ALL (SELECT …)` and `x < ANY (SELECT …)` may be correlated.
+- **`SELECT DISTINCT` returns one row for `NULL`s**, stored or from a row without a match.
+- **`ROLLUP` and `CUBE`** give the right rows in a branch after a bracketed one and over the same column twice, and the right `NUMERIC` keys over a join with a subquery in `HAVING`. An expression over a computed key works: `coalesce(upper(t), 'all')` with `ROLLUP (upper(t))`.
+- **An enum compared with a list of labels or inside a row goes by the declared order**: `e < ANY ('{ok,happy}')` and `(e, id) < ('happy', 20)` went by spelling.
+- **Interval columns in `WHERE`**: `now() < ts + iv` returned rows it should not. `now() - iv`, `ts + iv` and `now() - ts` work.
+- **`(js -> 's')::text = '…'` compares the document's text**; it matched nothing. Documents take subscripts: `js['k']`, `js['k'][0]`.
+- **Generated columns read `bytea` and `uuid` as their type**; `length(b)` could be wrong. Rows already stored keep their value until they are updated. Generated columns and `CHECK` compute with dates, intervals, addresses, `jsonb`, arrays, ranges and bit strings.
+- `UPDATE … FROM` computes with the source's dates, times and addresses (`SET d = s.d + 1`). `numrange` containment works for numbers with more than nine decimal places.
+- **A name without `AS` is read after any expression**, also in nested queries, `INSERT … SELECT`, `WITH` and `CREATE TABLE … AS`: `SELECT 'x' || a v`. Aliases with a dot, a quote, a comma or a parenthesis work, as Hasura and PostgREST write them.
+- **More of whole rows**: `count(t)`, `t IS NULL`, `jsonb_agg(DISTINCT t)`, `json_object_agg(k, t ORDER BY …)`, the rows of `USING` and `NATURAL` joins and of functions, `RETURNING t.*, x`, and `json_to_record` and `json_to_recordset`.
+- **Drivers**: a cast parameter (`$1::time`, `$1::bytea`, `$1::jsonb`) has its type and binary form everywhere, arrays of enums and `oid[]` are described as arrays, `MOVE`, `FETCH` and `CLOSE` work on a cursor opened through the protocol (asyncpg's `cursor.forward()`), binary `COPY … TO STDOUT` works with psycopg's `copy.rows()`, and `percentile_cont(0.5::float8)` is accepted.
 
 ### Functions a table calls
 
@@ -148,6 +169,7 @@ This release keeps the databases of different customers on one server further ap
 - **`TRUNCATE` asks for its privilege on every table it empties** (42501), those that `CASCADE` reaches included.
 - **A `DELETE` on a table with row triggers checks a foreign key of the table onto itself after its last row.** It was refused (23503) when a row went before the one that references it, in a cascade too.
 - **`UPDATE … SET n = n * 1.5` on a table with row triggers rounds the value into an integer column**, as without triggers. It was refused (22P02).
+- **Trigger functions can use `to_jsonb(NEW)`, `row_to_json(OLD)`, `OLD.* IS DISTINCT FROM NEW.*` and `INSERT … SELECT NEW.*`**, and a record variable in PL/pgSQL can be read as JSON.
 
 ### Partitioned tables
 
@@ -216,6 +238,7 @@ The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settlin
 - `COPY … TO STDOUT (FORMAT crdb)` works in a read-only transaction. An import checks that every chunk can be read and holds what the file says; a file that does not is refused (`22P04`) and nothing of it is stored.
 - A continuous view that is refreshed in the transaction that changed its source is right after the `COMMIT`. Its query may name an output without `AS`.
 - `n_live_tup`, `reltuples` and the estimates of `EXPLAIN` count the rows of column-only tables.
+- **Answers that differed from the same query on an ordinary table are the same now**: `concat()` of an `inet`, `'yes' IN (b, true)`, `NOT (d = …)` over a `NULL` date, a scalar subquery of a `timestamptz`, and the padding of `char(n)` in `INTERSECT` and `EXCEPT`.
 
 ### Message broker
 
