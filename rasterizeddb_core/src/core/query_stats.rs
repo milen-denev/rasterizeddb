@@ -1475,7 +1475,7 @@ pub fn hash_query(normalized: &str) -> u64 {
 /// slowest query. The log answers "what has this server been doing for the
 /// application", and a client asking the server about itself is not that.
 ///
-/// Three families count:
+/// Four families count:
 ///
 /// * **Introspection and settings statements** — `SHOW …`, `SET …`, `RESET …`,
 ///   `DISCARD …`. Everything the `SHOW`/`SET CONFIG` surface owns, plus the
@@ -1486,6 +1486,8 @@ pub fn hash_query(normalized: &str) -> u64 {
 ///   catalogue reference and not somebody's table.
 /// * **Internal relations** — the `__…` tables: a JSON column's shadow table,
 ///   the temporary relation a CTE or a catalogue view materialises into.
+/// * **The stores asked about themselves** — `KV DBSIZE`, `KV SCAN`,
+///   `BROKER SHOW …`, `VAULT v LIST` ([`asks_a_store`]).
 ///
 /// Names inside string literals do not count. `SELECT … WHERE relname =
 /// 'pg_class'` is a query *about* the catalogue name, not one against it, and
@@ -1497,14 +1499,41 @@ pub fn is_introspection(sql: &str) -> bool {
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or(statement.len());
     let head = &statement[..head_len];
-    if ["show", "set", "reset", "discard"]
+    if ["show", "set", "reset", "discard", "describe", "desc"]
         .iter()
         .any(|k| head.eq_ignore_ascii_case(k))
     {
         return true;
     }
+    if ["kv", "broker", "vault"].iter().any(|k| head.eq_ignore_ascii_case(k)) {
+        return asks_a_store(head, &statement[head_len..]);
+    }
 
     names_internal_relation(statement)
+}
+
+/// Whether a `KV`, `BROKER` or `VAULT` statement asks the store about itself:
+/// `KV DBSIZE`, `BROKER SHOW TOPICS`, `VAULT v LIST`. A command that reads or
+/// writes one key, topic or secret is the application's. `KV SCAN` is how a
+/// console lists keys, a page a statement, so it counts with the first.
+fn asks_a_store(store: &str, rest: &str) -> bool {
+    let mut words = rest.split(|c: char| c.is_whitespace() || c == ';').filter(|w| !w.is_empty());
+    let mut verb = words.next().unwrap_or("");
+    let asking: &[&str] = if store.eq_ignore_ascii_case("broker") {
+        &["show"]
+    } else if store.eq_ignore_ascii_case("vault") {
+        // The vault's name is first.
+        verb = words.next().unwrap_or("");
+        &["list", "audit"]
+    } else {
+        if verb.eq_ignore_ascii_case("binary") {
+            verb = words.next().unwrap_or("");
+        }
+        &[
+            "dbsize", "scan", "info", "config", "client", "command", "slowlog", "lastsave", "pubsub", "time", "ping",
+        ]
+    };
+    asking.iter().any(|a| verb.eq_ignore_ascii_case(a))
 }
 
 /// The statement itself, with leading whitespace and leading comments removed.
@@ -1644,6 +1673,14 @@ mod tests {
             "SELECT * FROM \"__json_users\"",
             "  -- refresh\n  SHOW TABLES",
             "/* console */ SHOW DATABASE STATS",
+            "KV DBSIZE",
+            "kv scan 0 MATCH '*' COUNT 100",
+            "KV BINARY SCAN 0",
+            "KV INFO;",
+            "BROKER SHOW TOPICS",
+            "broker\n show partitions orders",
+            "VAULT app LIST",
+            "DESCRIBE users",
         ] {
             assert!(is_introspection(sql), "still recorded: {sql}");
         }
@@ -1677,6 +1714,14 @@ mod tests {
             "SELECT * FROM audit WHERE note = 'it''s __json_users'",
             // `SET` only counts as the statement, not as a clause.
             "UPDATE t SET show = 1 WHERE id = 2",
+            // A key, a message or a secret of the application's.
+            "KV GET scan",
+            "KV SET dbsize 1",
+            "KV HSCAN h 0",
+            "BROKER PUBLISH show 'x'",
+            "BROKER READ orders FROM 0",
+            "VAULT list GET SECRET 'a'",
+            "SELECT * FROM kv WHERE scan = 1",
         ] {
             assert!(!is_introspection(sql), "wrongly dropped: {sql}");
         }
