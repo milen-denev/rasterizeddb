@@ -210,7 +210,7 @@ async fn a_changed_statement_limit_reaches_open_and_busy_sessions() {
     assert_eq!(tokio::time::timeout(Duration::from_secs(20), idle.refusal("SELECT pg_sleep(60)")).await.expect("held to it").0, "57014");
     assert_eq!(idle.rows("SHOW statement_timeout").await, ["300ms"]);
     TIMED.store(0, Ordering::SeqCst);
-    assert_eq!(idle.rows("SELECT 1 FROM pg_sleep(1)").await, ["1"], "no limit now");
+    assert_eq!(idle.rows("SELECT pg_sleep(1)").await.len(), 1, "no limit now");
     assert_eq!(busy.rows("SHOW statement_timeout").await, ["1h"], "its own is what it was");
 }
 

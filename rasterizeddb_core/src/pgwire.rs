@@ -2651,7 +2651,7 @@ where
     // database's connections, held until it ends, and runs no statement
     // longer than its database may (T7). Open by default.
     let port = crate::core::tenant_limits::Port { name: "pgwire", takes: context.limits.max_connections };
-    let opened = match crate::core::tenant_limits::open(database, &principal.name, "pgwire", principal.superuser, Some(port)) {
+    let _opened = match crate::core::tenant_limits::open(database, &principal.name, "pgwire", principal.superuser, Some(port)) {
         Ok(opened) => opened,
         Err(refused) => {
             send_fatal_error_response(stream, refused.code, &refused.message).await?;
@@ -4701,7 +4701,10 @@ impl SessionState {
             return bounded_timeout(self.statement_timeout_ms, self.tenant_timeout_ms);
         }
         let cap = self.tenant_timeout_ms.or_else(|| tenant_timeout_cap(&self.database_name, false));
-        if cap.is_none() && self.statement_timeout_ms.is_none() && crate::core::policy_hooks::installed() {
+        // The server's own default, for a client of the PostgreSQL port (the
+        // one kind that is told what is `reported`): its login left it out
+        // for this.
+        if cap.is_none() && self.statement_timeout_ms.is_none() && self.reported.is_some() && crate::core::policy_hooks::installed() {
             return default_statement_timeout();
         }
         bounded_timeout(self.statement_timeout_ms, cap)
