@@ -19159,8 +19159,8 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     // the tail too (`pgwire::privileged_statement`): it needs a superuser of
     // the default database whatever the verb.
     let named;
-    let (sql, database) = match crate::core::storage::sql::for_database(sql) {
-        None => (sql, database),
+    match crate::core::storage::sql::for_database(sql) {
+        None => {}
         Some((rest, name)) => {
             let Some(found) = crate::core::database::catalog::beside_default(database, &name) else {
                 return ddl_error(
@@ -19170,12 +19170,32 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
             match found {
                 Some(found) => {
                     named = found;
-                    (rest, &named)
+                    // Under an owner of that database's: a lock owner is one
+                    // database's transaction. Run under this session's own,
+                    // what the statement locked there was let go by nobody
+                    // (its scope releases this database's locks), and until
+                    // then that number could be another session's there. The
+                    // scope lets go on every way out. This statement's owner
+                    // is begun first: it is the one the session is known by.
+                    let _ = crate::core::mvcc::owner::ensure();
+                    return crate::core::mvcc::owner::statement(
+                        &named.transactions,
+                        &named.row_locks,
+                        crate::core::mvcc::owner::OwnerKind::Statement,
+                        Box::pin(run_storage(rest, &named)),
+                    )
+                    .await;
                 }
                 None => return ddl_error(&format!("3D000: database \"{name}\" does not exist")),
             }
         }
     };
+    run_storage(sql, database).await
+}
+
+/// [`execute_storage`] on the database the statement acts on.
+#[cfg(feature = "storage_pools")]
+async fn run_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     // Said without the server's paths to a session that may not name them.
     let paths = crate::core::policy_hooks::session_may_use(
         &database.name,

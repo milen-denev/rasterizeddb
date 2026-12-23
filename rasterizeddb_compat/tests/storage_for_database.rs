@@ -143,3 +143,53 @@ async fn a_tables_owner_moves_it_onto_a_store() {
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// What the operator's `… FOR DATABASE` locks in the other database is let go
+/// when the statement ends: moved, refused, or stopped while it waited. A
+/// statement on the table afterwards does not wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_for_another_database_gives_its_lock_back() {
+    let root = std::env::temp_dir().join(format!("storage_for_database_locks_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("disk2")).unwrap();
+    let server = TestServer::start_file_backed(&root.join("data").to_string_lossy()).await.expect("server");
+    let admin = connect(&server.url()).await;
+    run(&admin, "CREATE DATABASE q3").await;
+    let disk = root.join("disk2").to_string_lossy().to_string();
+    run(&admin, &format!("STORAGE ADD LOCATION '{disk}' FOR DATABASE q3")).await;
+
+    let q3 = connect(&server.url_for("q3", "rasterized", None)).await;
+    run(&q3, "SET statement_timeout = '5s'").await;
+    run(&q3, "CREATE TABLE mv (id INT PRIMARY KEY, v TEXT)").await;
+    run(&q3, "INSERT INTO mv SELECT g, 'x' || g FROM generate_series(1, 100) g").await;
+    run(&q3, "CREATE TABLE parts (id INT PRIMARY KEY) PARTITION BY HASH (id) PARTITIONS 2").await;
+    run(&q3, "INSERT INTO parts SELECT g FROM generate_series(1, 20) g").await;
+
+    // Moved.
+    run(&admin, &format!("STORAGE MOVE TABLE mv TO '{disk}' FOR DATABASE q3")).await;
+    assert_eq!(rows(&q3, "SELECT count(*) FROM mv").await, vec!["100"]);
+    run(&q3, "INSERT INTO mv VALUES (1000, 'after')").await;
+
+    // Refused, after the lock was taken.
+    refused(&admin, &format!("STORAGE MOVE TABLE mv TO '{disk}-none' FOR DATABASE q3")).await;
+    run(&q3, "UPDATE mv SET v = 'again' WHERE id = 1000").await;
+    refused(&admin, &format!("STORAGE MOVE PARTITION parts FOR (1) TO '{disk}-none' FOR DATABASE q3")).await;
+    run(&q3, "INSERT INTO parts VALUES (1000)").await;
+
+    // Stopped while it waited for a block that had read the table: it waits,
+    // as a move in the database itself does.
+    run(&q3, "BEGIN").await;
+    assert_eq!(rows(&q3, "SELECT count(*) FROM mv").await, vec!["101"]);
+    run(&admin, "SET statement_timeout = '500ms'").await;
+    assert_eq!(refused(&admin, "STORAGE MOVE TABLE mv TO 'disk' FOR DATABASE q3").await, "57014");
+    run(&admin, "SET statement_timeout = 0").await;
+    run(&q3, "COMMIT").await;
+    let other = connect(&server.url_for("q3", "rasterized", None)).await;
+    run(&other, "SET statement_timeout = '5s'").await;
+    run(&other, "DELETE FROM mv WHERE id = 1000").await;
+    assert_eq!(rows(&other, "SELECT count(*) FROM mv").await, vec!["100"]);
+
+    drop((admin, q3, other));
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
+}
