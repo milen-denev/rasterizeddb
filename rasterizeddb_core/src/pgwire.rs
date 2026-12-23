@@ -12256,6 +12256,9 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(message) = crate::core::rql::output_names::ambiguous(&stmt, &|name| relation_column_names(database, name)) {
         return Err(("42702", message));
     }
+    if let Some(message) = crate::core::rql::distinct_on::constant_key(&stmt) {
+        return Err(("42601", message));
+    }
     // A query the columnar engine would answer goes to it whole; what it
     // declines is rewritten then (`execute_single_statement`).
     #[cfg(feature = "columnar")]
