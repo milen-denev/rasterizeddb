@@ -170,11 +170,16 @@ async fn a_move_for_another_database_gives_its_lock_back() {
     assert_eq!(rows(&q3, "SELECT count(*) FROM mv").await, vec!["100"]);
     run(&q3, "INSERT INTO mv VALUES (1000, 'after')").await;
 
-    // Refused, after the lock was taken.
+    run(&admin, &format!("STORAGE MOVE PARTITION parts FOR (id = 1) TO '{disk}' FOR DATABASE q3")).await;
+    run(&q3, "INSERT INTO parts VALUES (1000)").await;
+
+    // Refused: the table's before its lock is asked for, the partition's
+    // while it is held.
     refused(&admin, &format!("STORAGE MOVE TABLE mv TO '{disk}-none' FOR DATABASE q3")).await;
     run(&q3, "UPDATE mv SET v = 'again' WHERE id = 1000").await;
-    refused(&admin, &format!("STORAGE MOVE PARTITION parts FOR (1) TO '{disk}-none' FOR DATABASE q3")).await;
-    run(&q3, "INSERT INTO parts VALUES (1000)").await;
+    refused(&admin, &format!("STORAGE MOVE PARTITION parts FOR (id = 1) TO '{disk}-none' FOR DATABASE q3")).await;
+    run(&q3, "DELETE FROM parts WHERE id = 1000").await;
+    assert_eq!(rows(&q3, "SELECT count(*) FROM parts").await, vec!["20"]);
 
     // Stopped while it waited for a block that had read the table: it waits,
     // as a move in the database itself does.
