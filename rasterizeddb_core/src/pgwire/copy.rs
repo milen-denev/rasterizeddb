@@ -1337,7 +1337,7 @@ async fn select_into(
     let mut at = 0;
     loop {
         // The first rows by statement; then as much as a COPY gathers.
-        let wanted = if lane.is_some() { bulk::GATHER } else { 64 << 10 };
+        let wanted = lane.as_ref().map_or(64 << 10, bulk::Lane::gather);
         while buf.len() < wanted && at + 5 <= wire.len() {
             let size = u32::from_be_bytes([wire[at + 1], wire[at + 2], wire[at + 3], wire[at + 4]]) as usize;
             let message = &wire[at..(at + 1 + size).min(wire.len())];
@@ -1455,8 +1455,7 @@ where
         ended: false,
         noting: None,
     };
-    // The lane of a large load into a columnar table, asked for once, when
-    // the first rows are in.
+    // The lane of a large load, asked for once, when the first rows are in.
     #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
     let mut lane: Option<bulk::Lane> = None;
     #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
@@ -1520,7 +1519,7 @@ where
             && failure.is_none()
             && !writer.ended
         {
-            if (incoming.buf.len() >= bulk::GATHER && incoming.due(done)) || (done && !incoming.buf.is_empty()) {
+            if (incoming.buf.len() >= lane.gather() && incoming.due(done)) || (done && !incoming.buf.is_empty()) {
                 match lane_blocks(database, state, lane, &mut writer, &mut incoming.buf, done).await? {
                     Ok(()) => failure = incoming.left().err(),
                     Err(e) => failure = Some(e),

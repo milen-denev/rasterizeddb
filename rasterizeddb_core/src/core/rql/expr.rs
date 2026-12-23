@@ -1139,8 +1139,9 @@ impl Chain {
     }
 
     fn parse(self, text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
-        // Made in a loop, let go of level by level.
-        crate::core::stack_limit::spare(self.links.len())?;
+        // Made in a loop, let go of level by level. It is cloned and printed
+        // too, by derived code that never asks, in frames of up to 2 KB.
+        crate::core::stack_limit::spare(self.links.len().saturating_mul(8))?;
         let mut made = parse(&text[..self.links[0].0], schema)?;
         let mut its_type = Some(static_type(&made));
         for (k, (at, len, op)) in self.links.iter().enumerate() {
@@ -1831,6 +1832,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     if let Some(rest) = text.strip_prefix("ARRAY[]").or_else(|| text.strip_prefix("array[]"))
         && let Some(target) = rest.trim_start().strip_prefix("::")
         && target.trim_end().ends_with("[]")
+        // The type alone: `ARRAY[]::int[] || $1::int[]` ends the same way.
+        && target.bytes().all(|b| b.is_ascii_alphanumeric() || !b.is_ascii() || matches!(b, b'_' | b' ' | b'"' | b'.' | b'(' | b',' | b')' | b'[' | b']'))
     {
         return Ok(Expr::Literal {
             bytes: crate::core::value_codec::parse_array_literal("{}").expect("an empty array"),
@@ -5764,7 +5767,6 @@ fn concat_arrays(lhs: (&Expr, Value, bool), rhs: (&Expr, Value, bool)) -> Result
     })
 }
 
-/// Renders a value as the text SQL would print.
 /// Whether `lhs || rhs` is `jsonb`'s concatenation rather than text's: both
 /// sides are documents, or one is and the other is a written string — an
 /// `unknown` literal, which PostgreSQL resolves to the other side's type.
@@ -13149,6 +13151,54 @@ mod float_literal_fold_tests {
             }
             _ => {}
         }
+    }
+
+    /// `text` split at its last operator again and again, as `parse` read a
+    /// chain before it read one in one pass.
+    fn from_the_right(text: &str, schema: &[SchemaField]) -> Expr {
+        let text = text.trim();
+        if let Some(at) = top_level_concat(text) {
+            return Expr::Concat(
+                Box::new(from_the_right(&text[..at], schema)),
+                Box::new(from_the_right(&text[at + 2..], schema)),
+            );
+        }
+        match top_level_arith(text) {
+            Some((at, op)) if !is_number_literal(text) && !is_case_block(text) => {
+                arith_of(from_the_right(&text[..at], schema), &mut None, op, from_the_right(&text[at + 1..], schema), text).unwrap()
+            }
+            _ => parse(text, schema).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_chain_is_the_tree_its_last_operator_makes() {
+        let s = schema();
+        let long_sum = (0..60).map(|i| format!("{i} * i")).collect::<Vec<_>>().join(" - ");
+        let long_text = (0..60).map(|i| format!("'é{i}||'")).collect::<Vec<_>>().join(" || ");
+        for text in [
+            "i - 1 - 2",
+            "i - 1 + 2 * 3 - 4 / i",
+            "i * 2 / 3 % 4",
+            "1.10 + 2.205 - 0.1 + d",
+            "d + 1.5 - 1e+2 + 1.0E-3 - i",
+            "-i - -1 + -2",
+            "i - (1 - 2 - i) - 3",
+            "CASE WHEN i > 1 THEN i - 1 - 2 ELSE 0 END - 1 - CASE WHEN i < 2 THEN 1 END",
+            "'a' || i || 'b'",
+            "'a' || i - 1 - 2 || 'b + c - d' || (1 + 2)",
+            "'x' || CASE WHEN i > 1 THEN 'p' || 'q' || 'r' END || 'y'",
+            "DATE '2024-01-31' - 1 - 2",
+            long_sum.as_str(),
+            long_text.as_str(),
+        ] {
+            let read = parse(text, &s).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(format!("{read:?}"), format!("{:?}", from_the_right(text, &s)), "{text}");
+        }
+        assert!(parse("i - 1 - ", &s).is_err());
+        // An empty array is only the whole of its text.
+        assert!(!matches!(parse("ARRAY[]::int[] || '{1}'::int[]", &s), Ok(Expr::Literal { .. })));
+        assert!(matches!(parse("ARRAY[]::int[]", &s), Ok(Expr::Literal { .. })));
     }
 
     #[test]

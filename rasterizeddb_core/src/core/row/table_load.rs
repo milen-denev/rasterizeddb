@@ -1,10 +1,12 @@
 //! Many rows written as one: a bulk load's rows, encoded off the connection's
-//! thread ([`Table::pack`], on as many threads as the load has) and appended
-//! to a columnar table's files in one write each ([`Table::append_packed`])
-//! instead of three writes and three log records a row.
+//! thread ([`Table::pack`], on as many threads as the load has) and written
+//! to a table's files in one write each ([`Table::append_packed`]) instead of
+//! three writes and three log records a row.
 //!
-//! Only for a columnar table: its rows always go to the files' ends, so a
-//! batch is one run of bytes and one run of slots.
+//! A batch is one run of slots. Its bytes are one run at the rows file's end
+//! too, but for the rows a row table has reclaimed room for: those go there
+//! one by one, as an INSERT places them, or a table emptied and loaded again
+//! would grow by the whole load each time.
 
 use std::collections::HashSet;
 
@@ -42,9 +44,11 @@ pub(crate) enum Appended {
 }
 
 impl<S: StorageIO> Table<S> {
-    /// Whether [`Self::pack`] and [`Self::append_packed`] may be used.
+    /// Whether [`Self::pack`] and [`Self::append_packed`] may be used: not on
+    /// a ledger table or a vault, whose rows are stamped and chained one by
+    /// one, nor on a partition a range guard keeps.
     pub(crate) fn takes_batches(&self) -> bool {
-        self.schema.special.is_columnar() && self.data().is_ok_and(|d| d.guard.is_none())
+        !self.schema.special.is_special() && !self.schema.is_immutable && self.data().is_ok_and(|d| d.guard.is_none())
     }
 
     /// `rows` encoded as [`Self::insert_row_in_txn`] would store them;
@@ -143,7 +147,10 @@ impl<S: StorageIO> Table<S> {
 
         let first = {
             let _ids = d.ids.reserve_insert_ids(count as u64).await;
-            RowPointer::append_rows(&*d.io_pointers, &*d.io_rows, &d.ids.last_row_id, &d.len, &batch.bytes, &batch.lengths, &batch.crcs, written_by)
+            // A columnar table's row groups name slot ranges and its rows are
+            // appended alone, as `insert_row_in_txn` does.
+            let free_space = (!self.schema.special.is_columnar()).then_some(&*d.free_space);
+            RowPointer::append_rows(&*d.io_pointers, &*d.io_rows, &d.ids.last_row_id, &d.len, free_space, &batch.bytes, &batch.lengths, &batch.crcs, written_by)
                 .await
                 .map_err(|e| {
                     error!("Failed to append {count} rows: {}", e);
@@ -250,43 +257,101 @@ impl Drop for Ids<'_> {
 }
 
 impl RowPointer {
-    /// Appends the rows whose stored bytes `bytes` holds one after another,
+    /// Writes the rows whose stored bytes `bytes` holds one after another,
     /// each as long as `lengths` says, and answers the slot of the first:
     /// the bytes, then their pointers, then their checksums (`crcs`, when the
     /// table keeps them), in one logged transaction, so a crash leaves all of
     /// them or none.
+    ///
+    /// A row goes into an extent of `free_space` when one fits it, and is
+    /// appended with the others when none does: each with the loan or the
+    /// ticket `write_encoded_row` takes for one row, and given back as there.
     #[allow(clippy::too_many_arguments)]
     async fn append_rows<S: StorageIO>(
         pointers_io: &S,
         rows_io: &S,
         last_id: &AtomicU64,
         table_length: &AtomicU64,
+        free_space: Option<&crate::core::vacuum::FreeSpace>,
         bytes: &[u8],
         lengths: &[u32],
         crcs: &[u32],
         written_by: TxId,
     ) -> std::result::Result<u64, crate::core::row::error::RowError> {
         let txn = rows_io.begin_txn();
-        let at = rows_io.append_data_txn(txn, bytes).await.0;
-        table_length.fetch_max(at.saturating_add(bytes.len() as u64), std::sync::atomic::Ordering::AcqRel);
+        // The rows placed in reclaimed extents, by their place in the batch,
+        // and the bytes of the rest when there are any such.
+        let mut lent: Vec<(usize, u64)> = Vec::new();
+        let mut rest: Vec<u8> = Vec::new();
+        if let Some(f) = free_space.filter(|f| f.free_bytes() > 0) {
+            let mut from = 0;
+            for (i, length) in lengths.iter().enumerate() {
+                let row = &bytes[from..from + *length as usize];
+                from += row.len();
+                match f.alloc_after(row.len() as u64, u64::MAX) {
+                    Some(start) => {
+                        if lent.is_empty() {
+                            rest.reserve(bytes.len() - row.len());
+                            rest.extend_from_slice(&bytes[..from - row.len()]);
+                        }
+                        lent.push((i, start));
+                        Self::fill_extent(rows_io, txn, start, row).await;
+                        table_length.fetch_max(start.saturating_add(row.len() as u64), std::sync::atomic::Ordering::AcqRel);
+                    }
+                    None if !lent.is_empty() => rest.extend_from_slice(row),
+                    None => {}
+                }
+            }
+        }
+        let appended: &[u8] = if lent.is_empty() { bytes } else { &rest };
+        // Shielded from sweeps until the pointers below are written
+        // (`vacuum::Appends`).
+        let mut appending = None;
+        let mut position = 0;
+        if !appended.is_empty() {
+            appending = free_space.map(|f| f.begin_append());
+            position = rows_io.append_data_txn(txn, appended).await.0;
+            if let Some(ticket) = appending.as_mut() {
+                ticket.landed(position, appended.len() as u64);
+            }
+            table_length.fetch_max(position.saturating_add(appended.len() as u64), std::sync::atomic::Ordering::AcqRel);
+        }
         let nothing = RowWrite { columns_writing_data: SmallVec::new() };
         let mut pointers = Vec::with_capacity(lengths.len() * ROW_POINTER_RECORD_LEN);
         let mut entries = Vec::with_capacity(crcs.len());
-        let mut position = at;
+        let mut placed = lent.iter().copied().peekable();
         for (i, length) in lengths.iter().enumerate() {
             let mut pointer = RowPointer::new(last_id, &nothing, None, written_by);
+            let position = match placed.next_if(|(row, _)| *row == i) {
+                Some((_, start)) => start,
+                None => {
+                    let next = position;
+                    position += u64::from(*length);
+                    next
+                }
+            };
             pointer.position = position;
             pointer.length = *length;
             pointers.extend_from_slice(pointer.into_memory_block().into_slice());
             if let Some(crc) = crcs.get(i) {
                 entries.push(Entry { position, length: *length, crc: *crc });
             }
-            position += u64::from(*length);
         }
         let (record, token) = pointers_io.append_data_txn(txn, &pointers).await;
+        drop(appending);
         let first = record / ROW_POINTER_RECORD_LEN as u64;
+        if let Some(f) = free_space {
+            for (i, start) in &lent {
+                f.owned_by(*start, first + *i as u64);
+            }
+        }
         row_checksums::record_run(rows_io, txn, first, &entries).await;
         if let Err(e) = pointers_io.commit_durable(token).await {
+            if let Some(f) = free_space {
+                for (_, start) in &lent {
+                    f.release_failed_loan(*start);
+                }
+            }
             pointers_io.abort_txn(txn).await;
             return Err(e.into());
         }

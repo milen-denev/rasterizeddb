@@ -347,7 +347,7 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
                     };
                     let mut span_start = start;
                     // `pg_temp.t`.
-                    if start >= 8 && sql[..start].to_ascii_lowercase().ends_with("pg_temp.") {
+                    if start >= 8 && bytes[start - 8..start].eq_ignore_ascii_case(b"pg_temp.") {
                         span_start = start - 8;
                     }
                     let after_dot = span_start == start && start > 0 && bytes[start - 1] == b'.';

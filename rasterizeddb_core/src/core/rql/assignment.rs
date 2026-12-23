@@ -316,9 +316,17 @@ fn case_results(value: &str) -> Option<Vec<&str>> {
     let body = &value[..value.len() - 3];
     let mut results = Vec::new();
     let mut at = 0;
+    // Where each word stands next, kept until it is passed: the `ELSE` was
+    // looked for to the end of the statement at every branch.
+    let mut ends = ["WHEN", "ELSE"].map(|k| (k, find_keyword(body, k, 0)));
     while let Some(then) = find_keyword(body, "THEN", at) {
         let from = then + 4;
-        let end = ["WHEN", "ELSE"].iter().filter_map(|k| find_keyword(body, k, from)).min().unwrap_or(body.len());
+        for (k, next) in &mut ends {
+            if next.is_some_and(|n| n < from) {
+                *next = find_keyword(body, k, from);
+            }
+        }
+        let end = ends.iter().filter_map(|(_, next)| *next).min().unwrap_or(body.len());
         results.push(body[from..end].trim());
         at = end;
     }

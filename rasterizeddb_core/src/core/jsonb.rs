@@ -2895,6 +2895,27 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn only_parens_around_the_whole_are_stripped() {
+        for (text, inside) in [
+            ("a", "a"),
+            (" (a) ", "a"),
+            ("( ( (a -> (1)) ) )", "a -> (1)"),
+            ("((a)->(b))", "(a)->(b)"),
+            ("(a)->(b)", "(a)->(b)"),
+            ("((a) )", "a"),
+            ("()", ""),
+            ("(())", ""),
+            ("((a)", "((a)"),
+            ("(a))", "(a))"),
+            ("((é) x)", "(é) x"),
+        ] {
+            assert_eq!(strip_outer_parens(text), inside, "{text}");
+        }
+        let deep = format!("{}a{}", "(".repeat(100_000), ")".repeat(100_000));
+        assert_eq!(strip_outer_parens(&deep), "a");
+    }
+
     fn round_trip(text: &str) {
         let value: Value = serde_json::from_str(text).expect("the test document parses");
         let encoded = encode(&value);
@@ -3717,33 +3738,50 @@ pub fn upgrade_legacy_index_key(key: &str) -> Option<String> {
 }
 
 fn strip_outer_parens(text: &str) -> &str {
-    let mut current = text.trim();
-    loop {
-        if !current.starts_with('(') || !current.ends_with(')') {
-            return current;
-        }
-        // Only strip when the opening paren is the one the closing paren
-        // matches — `(a)->(b)` must not lose its middle.
-        let mut depth = 0usize;
-        let mut matched_at_end = false;
-        for (index, byte) in current.bytes().enumerate() {
-            match byte {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
+    let text = text.trim();
+    if !text.starts_with('(') || !text.ends_with(')') {
+        return text;
+    }
+    // Where each of the parens the text opens with closes, in one pass:
+    // `((((a))))` read once a layer took the square of its depth.
+    let mut inside = text;
+    let mut layers = 0usize;
+    while let Some(rest) = inside.strip_prefix('(') {
+        inside = rest.trim_start();
+        layers += 1;
+    }
+    let from = text.len() - inside.len();
+    let mut closes = vec![usize::MAX; layers];
+    let (mut depth, mut unclosed) = (layers, layers);
+    for (index, byte) in inside.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < unclosed {
+                    unclosed = depth;
+                    closes[depth] = from + index;
                     if depth == 0 {
-                        matched_at_end = index == current.len() - 1;
                         break;
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
-        if !matched_at_end {
-            return current;
-        }
-        current = current[1..current.len() - 1].trim();
     }
+    // Only strip when the opening paren is the one the closing paren
+    // matches — `(a)->(b)` must not lose its middle.
+    let mut current = text;
+    let mut start = 0usize;
+    for close in closes {
+        if close != start + current.len() - 1 {
+            break;
+        }
+        let inner = current[1..current.len() - 1].trim_start();
+        start += current.len() - 1 - inner.len();
+        current = inner.trim_end();
+    }
+    current
 }
 
 /// A path whose column carries a relation qualifier, `t.doc->>'k'`: the

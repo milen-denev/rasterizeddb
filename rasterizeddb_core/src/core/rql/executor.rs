@@ -680,8 +680,9 @@ fn aliased_select_item(sql: &str, start: usize, end: usize) -> bool {
     if crate::core::rql::join::find_keyword(sql, "FROM", 0).is_some_and(|from| from < start) {
         return false;
     }
-    let before = sql[..start].trim_end().to_ascii_uppercase();
-    let opens = before.ends_with(',') || before.ends_with("SELECT") || before.ends_with(" DISTINCT") || before.ends_with(" ALL");
+    let before = sql[..start].trim_end().as_bytes();
+    let follows = |word: &[u8]| before.len() >= word.len() && before[before.len() - word.len()..].eq_ignore_ascii_case(word);
+    let opens = follows(b",") || follows(b"SELECT") || follows(b" DISTINCT") || follows(b" ALL");
     let after = sql[end..].trim_start().as_bytes();
     opens && after.len() > 3 && after[..2].eq_ignore_ascii_case(b"AS") && after[2].is_ascii_whitespace()
 }
@@ -10242,6 +10243,7 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
             return ddl_error(crate::core::rql::set_ops::NO_JSON_ORDER);
         }
         combined.set_types(&types);
+        combined.set_text(&declared);
     }
     // A NUMERIC column whose branches keep different scales: each cell at
     // its own (`set_ops::union_decimal_scales`).

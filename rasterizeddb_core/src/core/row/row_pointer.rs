@@ -1707,6 +1707,28 @@ impl RowPointer {
         }
     }
 
+    /// Writes a row's stored bytes into a reclaimed extent, for `txn`.
+    ///
+    /// They may reach the file before their log record is durable
+    /// (`StorageIO::write_data_txn_ahead`), as the bytes of an appended row
+    /// do: held back until `txn` commits, they made that commit sync at once,
+    /// and an INSERT or a COPY into a table with room in it waited for the
+    /// disk once a row. What they go over is a dead version's, dead for good
+    /// before the extent was published (`vacuum::outcome_barrier`), which no
+    /// reader asks for. A power cut leaves them named by no pointer, or, if
+    /// the row's transaction committed, by one whose log record holds the row
+    /// whole and is replayed.
+    ///
+    /// Off with `RDB_FILL_AHEAD=0`.
+    pub(crate) async fn fill_extent<S: StorageIO>(io: &S, txn: u64, position: u64, stored: &[u8]) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("RDB_FILL_AHEAD").map_or(true, |v| v != "0")) {
+            let _ = io.write_data_txn_ahead(txn, position, stored).await;
+        } else {
+            let _ = io.write_data_txn(txn, position, stored).await;
+        }
+    }
+
     /// [`Self::save_at_in_txn`] through `StorageIO::write_data_txn_ahead`.
     async fn save_at_ahead<S: StorageIO>(
         &self,
@@ -3435,7 +3457,7 @@ impl RowPointer {
         };
         let io_position = match reclaimed {
             Some(position) => {
-                let _ = rows_io.write_data_txn(txn, position, slice).await;
+                Self::fill_extent(&*rows_io, txn, position, slice).await;
                 position
             }
             None => {

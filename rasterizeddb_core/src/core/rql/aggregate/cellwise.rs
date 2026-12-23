@@ -679,6 +679,9 @@ impl Choice {
             return None;
         }
         let width = ty.get_size() as usize;
+        // The `CASE` that gives a constant below: made once, not once a
+        // branch, each time with all the others copied.
+        let mut alone: Option<ArgExpression> = None;
         let mut pick = |result: Option<&Expr>| -> Option<Pick> {
             match result {
                 None | Some(Expr::Null) => Some(Pick::Null),
@@ -688,16 +691,21 @@ impl Choice {
                     crate::core::cancel::must_turn(256 * (whens.len() + 1));
                     // What the `CASE` gives when this branch is taken: the
                     // constant in the type of them all.
-                    let one = || Box::new(Expr::Literal { bytes: 1i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
-                    let taken = Cond::Cmp(Condition { left: one(), cmp: Cmp::Eq, right: Some(one()), wide: Default::default() });
-                    let mut all = vec![(taken, constant.clone())];
-                    all.extend(whens.iter().cloned());
-                    let alone = ArgExpression {
-                        expr: Expr::Case { whens: all, otherwise: otherwise.clone() },
-                        schema: argument.schema.clone(),
-                    };
+                    let alone = alone.get_or_insert_with(|| {
+                        let one = || Box::new(Expr::Literal { bytes: 1i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
+                        let taken = Cond::Cmp(Condition { left: one(), cmp: Cmp::Eq, right: Some(one()), wide: Default::default() });
+                        let mut all = vec![(taken, Expr::Null)];
+                        all.extend(whens.iter().cloned());
+                        ArgExpression {
+                            expr: Expr::Case { whens: all, otherwise: otherwise.clone() },
+                            schema: argument.schema.clone(),
+                        }
+                    });
+                    if let Expr::Case { whens, .. } = &mut alone.expr {
+                        whens[0].1 = constant.clone();
+                    }
                     let row = Row { position: 0, columns: Default::default(), length: 0 };
-                    match evaluated_argument(&alone, declared, &row).ok()? {
+                    match evaluated_argument(alone, declared, &row).ok()? {
                         Some(bytes) if bytes.len() == width => Some(Pick::Constant(bytes)),
                         Some(_) => None,
                         None => Some(Pick::Null),
