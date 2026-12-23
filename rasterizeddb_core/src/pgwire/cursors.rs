@@ -458,6 +458,7 @@ struct Kept {
     count: u64,
     held: u64,
     file: Option<File>,
+    on_files: Option<crate::core::temp_files::OnFiles>,
     /// Bytes written to `file`, and how many may be.
     written: u64,
     most: u64,
@@ -610,6 +611,7 @@ impl Fill {
                 let dir = files_in(self.dir.as_deref());
                 kept.most = files_most(&dir);
                 kept.file = Some(nameless(&dir).map_err(failed)?);
+                kept.on_files = Some(crate::core::temp_files::OnFiles::new(dir, self.dir.as_deref(), None));
             }
             let at = kept.written;
             if at + len as u64 > kept.most {
@@ -617,6 +619,9 @@ impl Fill {
                     "53400: temporary files of this statement would hold more than {} MB (RDB_COLUMNAR_TEMP_BYTES)",
                     kept.most >> 20
                 ));
+            }
+            if let Some(on_files) = &kept.on_files {
+                on_files.grow(len as u64)?;
             }
             if let Some(file) = &kept.file {
                 write_at(file, &bytes, at).map_err(failed)?;

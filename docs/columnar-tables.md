@@ -392,6 +392,9 @@ Some have a setting that works without a restart and is kept over one. A superus
 their memory. The files are in the database's directory and are gone when the statement ends;
 `temp_files` and `temp_bytes` in `pg_stat_database` count them. A statement that needs more than
 `RDB_COLUMNAR_TEMP_BYTES` is refused with `53400`.
+The files of all statements and cursors together leave a quarter of the disk free
+that would be free without them: past that a statement that has to write more is
+refused with `53400` too, unless the setting is `0`.
 
 - **What stays in memory:** the values of `string_agg`, `percentile_cont`, `percentile_disc` and `mode`,
   and the rows of one window partition. Without `PARTITION BY` that is the whole input, except for
