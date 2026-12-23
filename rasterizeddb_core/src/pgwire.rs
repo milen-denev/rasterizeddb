@@ -12312,7 +12312,6 @@ pub(crate) fn rewrite_statement_text<'a>(
 /// over joins, nested joins, `DISTINCT ON` and grouped orders, each as plain
 /// queries over derived tables. `None` when there is nothing to rewrite.
 fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>, (&'static str, String)> {
-    use crate::core::rql::set_branches::each;
     use std::borrow::Cow;
     let mut stmt = Cow::Borrowed(sql);
     fn take(stmt: &mut Cow<'_, str>, text: Option<String>) {
@@ -12329,7 +12328,11 @@ fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>,
         None => {}
     }
     // Each of a set operation's branches alone, here and below
-    // (`core::rql::set_branches`).
+    // (`core::rql::set_branches`), its operator looked for once.
+    let branches = crate::core::rql::set_branches::may_be_one(&stmt);
+    let each = |sql: &str, rewrite: &dyn Fn(&str) -> Option<String>| {
+        if branches { crate::core::rql::set_branches::each(sql, rewrite) } else { rewrite(sql) }
+    };
     let window_join =
         each(&stmt, &|sql| crate::core::rql::window_join::rewrite_statement(sql, &|name| relation_column_names(database, name)));
     take(&mut stmt, window_join);
