@@ -1576,7 +1576,25 @@ where
         (None, None) => return Ok(Err(refuse("42601", "COPY names no table"))),
     };
     let binary = copy.format == Format::Binary;
-    let rows: Rows = match query_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await? {
+    // The list of imported files a dump carries, which is no table to read.
+    #[cfg(feature = "columnar")]
+    let listed = match &copy.table {
+        Some(table) if !binary => match super::pg_dump::imported_files(database, state, table, &copy.columns).await {
+            Ok(rows) => rows,
+            Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+        },
+        _ => None,
+    };
+    #[cfg(not(feature = "columnar"))]
+    let listed: Option<Vec<Vec<Option<String>>>> = None;
+    let asked = match listed {
+        Some(rows) => {
+            let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
+            Ok(Rows { types: vec![25; names.len()], names, rows, description: Some(Vec::new()), data: Vec::new() })
+        }
+        None => query_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await?,
+    };
+    let rows: Rows = match asked {
         Ok(rows) => rows,
         Err(e) => return Ok(Err((sqlstate_for(&e), e))),
     };

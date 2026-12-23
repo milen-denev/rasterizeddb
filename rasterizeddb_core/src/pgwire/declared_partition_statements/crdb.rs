@@ -18,6 +18,8 @@
 //! rows that went, so it is refused for a table without one, or with
 //! `DELETE` triggers. `META` is the caller's block of the file's header, kept byte for
 //! byte. `FILE ID` names the file (16 bytes; a random one otherwise).
+//! `pg_dump` carries the list of files taken as the rows of a table named
+//! `rdb_imported_files`, which `ONCE` asks too once it is restored.
 //!
 //! `IMPORT` matches the file's columns to the table's by name: one the table
 //! does not have is refused, one the file does not have takes its default,
@@ -60,6 +62,14 @@ const PIECES_AT_ONCE: i64 = 8;
 pub(crate) const FILES_TABLE: &str = "__rdb_crdb_files";
 const FILES_TABLE_DDL: &str = "CREATE TABLE __rdb_crdb_files (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, file_id TEXT NOT NULL, \
                                row_count BIGINT NOT NULL, sha256 TEXT NOT NULL, taken_at TIMESTAMPTZ NOT NULL)";
+
+/// The table a dump carries [`FILES_TABLE`] in: an ordinary one, which any
+/// PostgreSQL restores. What it says is asked beside the list itself, where
+/// its owner may say so ([`restored_counts`]).
+pub(crate) const RESTORED_TABLE: &str = "rdb_imported_files";
+/// Its columns, and those of the list, in order.
+pub(crate) const FILES_COLUMNS: [(&str, &str); 6] =
+    [("id", "TEXT"), ("tbl", "TEXT"), ("file_id", "TEXT"), ("row_count", "BIGINT"), ("sha256", "TEXT"), ("taken_at", "TIMESTAMPTZ")];
 
 pub(crate) type Own = Arc<Table<DbStorageProvider>>;
 
@@ -1309,9 +1319,6 @@ async fn import(
 /// again under its name takes them again), and a renamed table's follow it.
 pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
     use crate::core::rql::views::TableDdl;
-    if !database.has_table(FILES_TABLE) {
-        return;
-    }
     let done = match ddl {
         TableDdl::Drop { names, .. } => forget(database, tx, names).await,
         TableDdl::Alter { name, rename_to: Some(to) } => follow(database, tx, name, to).await,
@@ -1322,10 +1329,107 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
     }
 }
 
-/// The names the list of imported files has for the tables `names`: written
-/// in lower case now, and as the statement wrote them by earlier versions.
-async fn spellings(database: &Arc<Database>, tx: Option<TxId>, names: &[String]) -> Result<Vec<String>, String> {
-    let found = dp::rows(database, &format!("SELECT DISTINCT tbl FROM {FILES_TABLE}"), tx).await?;
+/// The lists of imported files there are: the database's own, and the one a
+/// dump brought.
+fn lists(database: &Database) -> Vec<&'static str> {
+    let mut lists = Vec::new();
+    if database.has_table(FILES_TABLE) {
+        lists.push(FILES_TABLE);
+    }
+    if is_restored_list(database) {
+        lists.push(RESTORED_TABLE);
+    }
+    lists
+}
+
+/// Whether the table named [`RESTORED_TABLE`] is a list of files, and not
+/// one a user made for something else.
+pub(crate) fn is_restored_list(database: &Database) -> bool {
+    if !database.has_table(RESTORED_TABLE) {
+        return false;
+    }
+    let Some(view) = database.schema_view(RESTORED_TABLE) else { return false };
+    let schema = view.schema();
+    let fields = visible_fields(schema);
+    fields.len() == FILES_COLUMNS.len()
+        && FILES_COLUMNS
+            .iter()
+            .all(|(name, ty)| field(&fields, name).is_some_and(|f| crate::core::introspect::declared_type(f, schema) == *ty))
+}
+
+/// Whether what [`RESTORED_TABLE`] says of `table` counts: when its owner is
+/// a superuser, or owns `table` too. Any role that may make a table could
+/// otherwise have others' imports pass over a file.
+async fn restored_counts(database: &Arc<Database>, tx: TxId, table: &str) -> Result<bool, String> {
+    use crate::core::rql::privileges;
+    let rows = privileges::load_shared(database, Some(tx)).await?;
+    // (One with no owner is from before owners were kept: no role made it.)
+    let Some(owner) = privileges::owner_of(&rows, RESTORED_TABLE) else { return Ok(true) };
+    let name = database.schema_view(table).map_or_else(|| table.to_string(), |v| v.schema().name.clone());
+    if privileges::owner_of(&rows, &name) == Some(owner) {
+        return Ok(true);
+    }
+    Ok(match crate::auth::lookup_role_in(database, owner, Some(tx)).await {
+        Some(role) => role.is_superuser,
+        None => !database.has_table(crate::auth::ROLE_TABLE),
+    })
+}
+
+/// Every file on either list, as [`FILES_COLUMNS`], for a dump: each once,
+/// under the name its table has now. Those of a table the session's role may
+/// not read are left out.
+pub(in crate::pgwire) async fn files_for_dump(database: &Arc<Database>, state: &SessionState) -> Result<Vec<Vec<String>>, String> {
+    let tx = state.current_tx();
+    let mut of: std::collections::HashMap<String, Option<String>> = Default::default();
+    let mut had = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for list in lists(database) {
+        let sql = format!("SELECT id, tbl, file_id, row_count, sha256, taken_at FROM {list}");
+        let response = dp::run(database, &sql, tx).await?;
+        if response.first() != Some(&2) {
+            continue;
+        }
+        for row in crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())? {
+            let mut cells: Vec<String> = row
+                .columns
+                .iter()
+                .map(|c| match c.column_type {
+                    DbType::NULL => String::new(),
+                    _ => crate::pgwire::format_column_text_scaled(c.column_type.clone(), c.data.into_slice(), None).unwrap_or_default(),
+                })
+                .collect();
+            if cells.len() != FILES_COLUMNS.len() {
+                continue;
+            }
+            let memory = match of.get(&cells[1]) {
+                Some(memory) => memory.clone(),
+                None => {
+                    let probe = format!("SELECT * FROM {}", quote_ident(&cells[1]));
+                    let memory = match privilege_statements::check(database, state, &probe).await {
+                        None => Some(memory_of(database, tx, &cells[1]).await?),
+                        Some(_) => None,
+                    };
+                    of.insert(cells[1].clone(), memory.clone());
+                    memory
+                }
+            };
+            let Some(memory) = memory else { continue };
+            let plain = if cells[0].starts_with(PLAIN) { PLAIN } else { "" };
+            cells[0] = format!("{plain}{}/{memory}", cells[2]);
+            cells[1] = memory;
+            if had.insert(cells[0].clone()) {
+                out.push(cells);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The names list `list` of imported files has for the tables `names`:
+/// written in lower case now, and as the statement wrote them by earlier
+/// versions.
+async fn spellings(database: &Arc<Database>, tx: Option<TxId>, list: &str, names: &[String]) -> Result<Vec<String>, String> {
+    let found = dp::rows(database, &format!("SELECT DISTINCT tbl FROM {list}"), tx).await?;
     Ok(found.into_iter().filter_map(|r| r.into_iter().next()).filter(|t| names.iter().any(|n| n.eq_ignore_ascii_case(t))).collect())
 }
 
@@ -1334,23 +1438,37 @@ fn listed(names: &[String]) -> String {
 }
 
 async fn forget(database: &Arc<Database>, tx: Option<TxId>, names: &[String]) -> Result<(), String> {
-    let known = spellings(database, tx, names).await?;
-    if !known.is_empty() {
-        dp::run(database, &format!("DELETE FROM {FILES_TABLE} WHERE tbl IN ({})", listed(&known)), tx).await?;
+    for list in lists(database) {
+        // (The list itself may be what was dropped.)
+        if names.iter().any(|n| n.eq_ignore_ascii_case(list)) {
+            continue;
+        }
+        let known = spellings(database, tx, list, names).await?;
+        if !known.is_empty() {
+            dp::run(database, &format!("DELETE FROM {list} WHERE tbl IN ({})", listed(&known)), tx).await?;
+        }
     }
     Ok(())
 }
 
 /// The files `from` took are `to`'s from here on: it was renamed, or is a
-/// partition of `to` now. A file both took is on the list once.
+/// partition of `to` now. A file both took is on a list once.
 async fn follow(database: &Arc<Database>, tx: Option<TxId>, from: &str, to: &str) -> Result<(), String> {
-    use crate::auth::quote;
     OLD_NAMES.lock().unwrap_or_else(|e| e.into_inner()).remove(&database.id);
-    if !database.has_table(FILES_TABLE) {
-        return Ok(());
+    for list in lists(database) {
+        if from.eq_ignore_ascii_case(list) || to.eq_ignore_ascii_case(list) {
+            continue;
+        }
+        follow_on(database, tx, list, from, to).await?;
     }
+    Ok(())
+}
+
+/// [`follow`] on one of the [`lists`].
+async fn follow_on(database: &Arc<Database>, tx: Option<TxId>, list: &str, from: &str, to: &str) -> Result<(), String> {
+    use crate::auth::quote;
     let to = to.to_ascii_lowercase();
-    let known: Vec<String> = spellings(database, tx, &[from.to_string()]).await?.into_iter().filter(|n| *n != to).collect();
+    let known: Vec<String> = spellings(database, tx, list, &[from.to_string()]).await?.into_iter().filter(|n| *n != to).collect();
     if known.is_empty() {
         return Ok(());
     }
@@ -1361,17 +1479,19 @@ async fn follow(database: &Arc<Database>, tx: Option<TxId>, from: &str, to: &str
             Some((r.next()?, r.next()?))
         })
     };
-    let has = dp::rows(database, &format!("SELECT id, file_id FROM {FILES_TABLE} WHERE tbl = {}", quote(&to)), tx).await?;
+    let has = dp::rows(database, &format!("SELECT id, file_id FROM {list} WHERE tbl = {}", quote(&to)), tx).await?;
     // (One taken with `ONCE` and one without are two rows.)
     let mut has: std::collections::HashSet<(bool, String)> = pairs(has).map(|(id, file)| (id.starts_with(PLAIN), file)).collect();
-    let moved = dp::rows(database, &format!("SELECT id, file_id FROM {FILES_TABLE} WHERE tbl IN ({known})"), tx).await?;
+    let moved = dp::rows(database, &format!("SELECT id, file_id FROM {list} WHERE tbl IN ({known})"), tx).await?;
     let twice: Vec<String> = pairs(moved).filter(|(id, file)| !has.insert((id.starts_with(PLAIN), file.clone()))).map(|(id, _)| id).collect();
-    for some in twice.chunks(500) {
-        dp::run(database, &format!("DELETE FROM {FILES_TABLE} WHERE id IN ({})", listed(some)), tx).await?;
+    // (Only the database's own list holds an id once; a dump of the other
+    // writes it once.)
+    for some in twice.chunks(500).filter(|_| list == FILES_TABLE) {
+        dp::run(database, &format!("DELETE FROM {list} WHERE id IN ({})", listed(some)), tx).await?;
     }
     let (table, key) = (quote(&to), quote(&format!("/{to}")));
     for (form, only) in [("file_id", "NOT LIKE"), ("'plain:' || file_id", "LIKE")] {
-        let sql = format!("UPDATE {FILES_TABLE} SET tbl = {table}, id = {form} || {key} WHERE tbl IN ({known}) AND id {only} 'plain:%'");
+        let sql = format!("UPDATE {list} SET tbl = {table}, id = {form} || {key} WHERE tbl IN ({known}) AND id {only} 'plain:%'");
         dp::run(database, &sql, tx).await?;
     }
     Ok(())
@@ -1498,6 +1618,24 @@ async fn plan_for(
             }
         }
         let id = &keys[0];
+        if is_restored_list(database) {
+            // (A dump writes each file under the key of now.)
+            let sql = format!("SELECT id FROM {RESTORED_TABLE} WHERE id IN ({}, {})", quote(id), quote(&format!("{PLAIN}{id}")));
+            if !tri!(dp::rows(database, &sql, Some(tx)).await.map_err(engine)).is_empty() {
+                if tri!(restored_counts(database, tx, table).await.map_err(engine)) {
+                    return Ok(Ok(None));
+                }
+                crate::core::notice::push(
+                    "WARNING",
+                    "01000",
+                    format!(
+                        "\"{RESTORED_TABLE}\" says that file {} was imported into \"{table}\" before, and is not believed: its owner is \
+                         neither a superuser nor the owner of \"{table}\"; the file is imported",
+                        hex(&header.file_id)
+                    ),
+                );
+            }
+        }
         let memory = id.split_once('/').map_or(table, |(_, name)| name);
         // Another session may be taking it: this waits for its end, and has
         // nothing to take when it committed.
