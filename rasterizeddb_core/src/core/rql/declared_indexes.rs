@@ -17,7 +17,9 @@
 use rclite::Arc;
 
 use crate::core::database::Database;
+use crate::core::db_type::DbType;
 use crate::core::mvcc::transaction::TxId;
+use crate::core::row::schema::SchemaField;
 
 pub const DECL_TABLE: &str = "__rdb_index_decl";
 
@@ -231,17 +233,31 @@ fn replaced(text: &str, words: Vec<Word>, from: &str, to: &str) -> Option<String
 
 impl Declared {
     /// The columns it is over, as far as its text says: a key that is a
-    /// column, and those an expression or the predicate reads.
-    fn columns(&self) -> Vec<String> {
+    /// column, and those an expression or the predicate reads. `known` are
+    /// the columns its table has.
+    fn columns(&self, known: &[SchemaField]) -> Vec<String> {
         use crate::core::rql::expr;
         // Names an expression reads as a column that are none.
-        const NO_COLUMNS: [&str; 6] = ["ctid", "xmin", "tableoid", "localtime", "localtimestamp", "user"];
+        const NO_COLUMNS: [&str; 7] = ["ctid", "xmin", "tableoid", "localtime", "localtimestamp", "user", "session_user"];
+        // What a column that is gone may have been: an expression is read
+        // only over types its operators take.
+        const TYPES: [DbType; 5] = [DbType::STRING, DbType::I64, DbType::DATETIME, DbType::JSONB, DbType::BOOL];
         let mut out: Vec<String> = Vec::new();
         // A column is a name the text writes, too: `year` of `extract(year
         // FROM at)` and the like are left out by one reading or the other.
         let mut read = |text: String| {
             let written = words(&text, false);
-            let Ok(parsed) = expr::parse(&text, &[]) else { return };
+            // No name is a column to the parser but those it is given.
+            let parsed = TYPES.iter().find_map(|db_type| {
+                let mut fields: Vec<SchemaField> = known.iter().filter(|f| !f.is_deleted).cloned().collect();
+                for word in &written {
+                    if !fields.iter().any(|f| word.is(&f.name)) {
+                        fields.push(SchemaField::new(word.name.clone(), db_type.clone(), 0, 0, fields.len() as u64, false));
+                    }
+                }
+                expr::parse(&text, &fields).ok()
+            });
+            let Some(parsed) = parsed else { return };
             for field in expr::columns_of(&parsed) {
                 let name = field.name.trim_matches('"');
                 if !name.is_empty()
@@ -286,8 +302,10 @@ impl Declared {
             return !database.has_table(&self.table);
         };
         let shown = crate::core::sql_scan::shown_spaces;
-        self.columns().iter().any(|column| {
-            !view.schema().fields.iter().any(|f| !f.is_deleted && shown(&f.name).eq_ignore_ascii_case(&shown(column)))
+        self.columns(&view.schema().fields).iter().any(|column| {
+            // (`to_jsonb(t)`: the row.)
+            !column.eq_ignore_ascii_case(&self.table)
+                && !view.schema().fields.iter().any(|f| !f.is_deleted && shown(&f.name).eq_ignore_ascii_case(&shown(column)))
         })
     }
 }
@@ -636,7 +654,7 @@ mod tests {
             if_not_exists: false,
         };
         let columns = |items: &str, predicate: Option<&str>| {
-            let mut found = d(items, predicate).columns();
+            let mut found = d(items, predicate).columns(&[]);
             found.sort();
             found.dedup();
             found
@@ -644,6 +662,8 @@ mod tests {
         assert_eq!(columns("q DESC, lower(t) text_pattern_ops", None), ["q", "t"]);
         assert_eq!(columns("\"Big\"", Some("q > 5")), ["Big", "q"]);
         assert_eq!(columns("(a + b)", None), ["a", "b"]);
+        assert_eq!(columns("a", Some("length(b) > 3 AND c IS NOT NULL")), ["a", "b", "c"]);
+        assert_eq!(columns("a", Some("made > date '2020-01-01'")), ["a", "made"]);
         assert_eq!(with_column("q DESC, lower(q), q(x), x::q, 'q'", "q", "n").unwrap(), "n DESC, lower(n), q(x), x::q, 'q'");
         assert_eq!(with_column("t.q > 5 AND \"Q\" < 3", "q", "a b").unwrap(), "t.\"a b\" > 5 AND \"Q\" < 3");
         assert_eq!(with_column("x > 5", "q", "n"), None);
