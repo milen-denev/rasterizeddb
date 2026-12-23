@@ -80,6 +80,7 @@ async fn a_cursor_goes_where_postgresql_goes() {
         ("FETCH ABSOLUTE 99 FROM h", ""),
         ("FETCH RELATIVE 0 FROM h", ""),
         ("MOVE 0 FROM h", "MOVE 0"),
+        ("FETCH BACKWARD 0 FROM h", ""),
         ("FETCH -2 FROM h", "10,9"),
         ("FETCH FORWARD ALL FROM h", "10"),
         ("FETCH BACKWARD ALL FROM h", "10,9,8,7,6,5,4,3,2,1"),
@@ -124,6 +125,12 @@ async fn a_cursor_that_may_not_go_back() {
             ok(&db, &mut s, "ROLLBACK").await;
         }
     }
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE c NO SCROLL CURSOR FOR SELECT id FROM t ORDER BY id").await;
+    assert!(ok(&db, &mut s, "FETCH 0 FROM c").await.is_empty());
+    assert!(ok(&db, &mut s, "FETCH ABSOLUTE 0 FROM c").await.is_empty());
+    refused(&db, &mut s, "FETCH BACKWARD 0 FROM c", "55000").await;
+    ok(&db, &mut s, "ROLLBACK").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -202,6 +209,7 @@ async fn what_a_declare_takes_and_refuses() {
         ("SELECT id FROM t WHERE false", ""),
         ("SELECT v FROM t WHERE v = ' FOR UPDATE ; INTO ' OR id = 3", "v3"),
         ("SELECT 'žluť' /* ; */", "žluť"),
+        ("SELECT id /* x into y */ FROM t WHERE id = 4 -- for update", "4"),
         ("SELECT NULL::int", "NULL"),
     ];
     for (query, want) in takes {
@@ -215,6 +223,9 @@ async fn what_a_declare_takes_and_refuses() {
     ok(&db, &mut s, "DECLARE v CURSOR WITH HOLD FOR SELECT version()").await;
     assert_eq!(ok(&db, &mut s, "FETCH v").await, ok(&db, &mut s, "SELECT version()").await);
     ok(&db, &mut s, "CLOSE v").await;
+    ok(&db, &mut s, "DECLARE d$1 CURSOR WITH HOLD FOR SELECT 1").await;
+    assert_eq!(ids(&ok(&db, &mut s, "FETCH \"d$1\"").await), "1");
+    ok(&db, &mut s, "CLOSE d$1").await;
 
     let refuses = [
         ("DECLARE c SCROLL NO SCROLL CURSOR WITH HOLD FOR SELECT 1", "42P11"),
@@ -273,6 +284,10 @@ async fn where_current_of_is_refused() {
     let db = db().await;
     let mut s = session(&db);
     ten(&db, &mut s).await;
+    // With no cursor open.
+    for sql in ["UPDATE t SET v = 'x' WHERE CURRENT OF c", "DELETE FROM t WHERE CURRENT OF c"] {
+        assert!(refused(&db, &mut s, sql, "34000").await.contains("cursor \"c\" does not exist"));
+    }
     ok(&db, &mut s, "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t").await;
     ok(&db, &mut s, "FETCH c").await;
     for sql in ["UPDATE t SET v = 'x' WHERE CURRENT OF c", "DELETE FROM t WHERE CURRENT OF c"] {
@@ -390,6 +405,11 @@ async fn a_cursor_over_the_extended_protocol() {
     assert_eq!(said[0], (b'D', b"\0\x02\0\0\0\x04\0\0\0\x08\0\0\0\x02v8".to_vec()));
     assert_eq!(said[1], (b'D', b"\0\x02\0\0\0\x04\0\0\0\x09\0\0\0\x02v9".to_vec()));
     assert_eq!(said[2], (b'C', b"FETCH 2\0".to_vec()));
+
+    // A Close message that names the cursor closes it.
+    handle_close(&mut s.state, &mut s.server, b"Pc\0").await.unwrap();
+    frames(&mut s, b"3").await;
+    refused(&db, &mut s, "FETCH c", "34000").await;
 }
 
 /// What `pg_dump --inserts` sends for a table.

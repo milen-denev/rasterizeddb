@@ -113,7 +113,8 @@ fn classify_inner(database: &Database, source: Source, text: &str) -> RouteTempl
         "SELECT" => select(database, source, t),
         "UPDATE" | "DELETE" => write(database, source, t, &first),
         "INSERT" => insert(database, source, t),
-        "WITH" | "MERGE" | "COPY" | "DO" | "CALL" | "EXPLAIN" | "TABLE" | "VALUES" => {
+        // (A `DECLARE` reads what its query names.)
+        "WITH" | "MERGE" | "COPY" | "DO" | "CALL" | "EXPLAIN" | "TABLE" | "VALUES" | "DECLARE" => {
             complex(database, t)
         }
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "COMMENT" | "GRANT" | "REVOKE" | "REINDEX" | "VACUUM"
@@ -875,6 +876,12 @@ mod prepared_shape_tests {
             RouteTemplate::FanOut { merge: Merge::Concat, writes: false }
         );
         assert!(matches!(classify(&db, Source::Parse, "SELECT v FROM orders WHERE id = $1"), RouteTemplate::Param { .. }));
+        // A cursor's query has to name one shard's rows.
+        assert_eq!(classify(&db, Source::Parse, "DECLARE c CURSOR FOR SELECT v FROM orders"), RouteTemplate::NeedsKey);
+        assert!(matches!(
+            classify(&db, Source::Parse, "DECLARE c CURSOR FOR SELECT v FROM orders WHERE id = $1"),
+            RouteTemplate::Param { .. }
+        ));
         drop(db);
         crate::core::wal::remove_for(&dir.path().to_string_lossy());
     }

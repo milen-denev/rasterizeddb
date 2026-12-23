@@ -6743,7 +6743,10 @@ where
             state.statements.remove(&name);
         }
         b'P' => {
-            state.portals.remove(&name);
+            // A cursor is a portal of its name.
+            if state.portals.remove(&name).is_none() {
+                state.cursors.close(&name);
+            }
         }
         _ => {}
     }
@@ -8767,6 +8770,15 @@ where
     });
     let (sqlstate, message) = match &diagnosed {
         Some((code, worded)) => (*code, worded.as_str()),
+        None => (sqlstate, message),
+    };
+    // `WHERE CURRENT OF c` with no cursor open was read as a column `c`.
+    let no_cursor = matches!(sqlstate, "42703" | "42601")
+        .then(|| cursors::current_of(&state.error_text))
+        .flatten()
+        .map(|name| format!("cursor \"{name}\" does not exist"));
+    let (sqlstate, message) = match &no_cursor {
+        Some(message) => ("34000", message.as_str()),
         None => (sqlstate, message),
     };
     state.statement_failed = true;

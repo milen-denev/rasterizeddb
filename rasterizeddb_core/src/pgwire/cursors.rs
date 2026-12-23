@@ -99,7 +99,7 @@ impl<'a> Reader<'a> {
             }
             b'0'..=b'9' => (Kind::Number, &rest[..run(1, &|b| is_identifier_byte(b) || b == b'.')]),
             b'$' => (Kind::Other, &rest[..run(1, &is_identifier_byte)]),
-            b if is_identifier_byte(*b) => (Kind::Word, &rest[..run(1, &is_identifier_byte)]),
+            b if is_identifier_byte(*b) => (Kind::Word, &rest[..run(1, &|b| is_identifier_byte(b) || b == b'$')]),
             _ => (Kind::Other, &rest[..rest.chars().next().map_or(1, char::len_utf8)]),
         }
     }
@@ -303,10 +303,15 @@ fn read_declare<'a>(from: &mut Reader<'a>) -> Result<Declare<'a>, Refusal> {
         }
     }
     use crate::core::rql::join::find_keyword;
-    if find_keyword(query, "INTO", 0).is_some() {
+    // A comment's words are no clause's (`/* x into y */`).
+    let plain = match query.contains("--") || query.contains("/*") {
+        true => std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(query)),
+        false => std::borrow::Cow::Borrowed(query),
+    };
+    if find_keyword(&plain, "INTO", 0).is_some() {
         return refuse("42601", "SELECT ... INTO is not allowed here");
     }
-    if let Some(clause) = row_lock(query) {
+    if let Some(clause) = row_lock(&plain) {
         if hold {
             return refuse("0A000", &format!("DECLARE CURSOR WITH HOLD ... {clause} is not supported"));
         }
@@ -352,7 +357,7 @@ pub(super) fn query_of(stmt: &str) -> &str {
 }
 
 /// The cursor an `UPDATE` or `DELETE … WHERE CURRENT OF` names.
-fn current_of(stmt: &str) -> Option<String> {
+pub(super) fn current_of(stmt: &str) -> Option<String> {
     use crate::core::rql::join::find_keyword;
     let text = after_leading_comments(stmt);
     if !(starts_with_keyword(text, "UPDATE") || starts_with_keyword(text, "DELETE") || starts_with_keyword(text, "WITH")) {
@@ -402,7 +407,8 @@ fn step(way: Way, moving: bool, at: u64, n: u64, scroll: bool) -> Option<Step> {
     if count == Some(0) {
         return match (1..=n).contains(&at) {
             true => (moving || scroll).then(|| one(at)),
-            false => Some(stay),
+            // (PostgreSQL asks this of a `FETCH BACKWARD 0` on no row too.)
+            false => (moving || scroll || !back).then_some(stay),
         };
     }
     if !back {
@@ -836,6 +842,11 @@ impl Cursors {
         self.open.clear();
     }
 
+    /// Lets go of `name`, if there is one.
+    pub(super) fn close(&mut self, name: &str) {
+        self.open.remove(name);
+    }
+
     /// Lets go of the cursors whose block has ended, `block` being the one
     /// open now.
     pub(super) fn sweep(&mut self, block: Option<TxId>) {
@@ -960,6 +971,18 @@ where
     }
 }
 
+/// Runs a cursor's query, its rows to [`FILL`]. Its future's type is named:
+/// a statement running a statement is a circle the compiler otherwise walks
+/// in the connection's type until its limit (E0275).
+fn run_query<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    sink: &'a mut std::io::Cursor<Vec<u8>>,
+    query: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
+    Box::pin(run_statement(database, state, sink, query, KEEP, false, None))
+}
+
 async fn declare<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1000,7 +1023,7 @@ where
     let ran = FILL
         .scope(
             fill.clone(),
-            internal_run(Box::pin(run_statement(database, state, &mut sink, what.query, KEEP, false, None))),
+            internal_run(run_query(database, state, &mut sink, what.query)),
         )
         .await;
     state.native_capture = was_capturing;
@@ -1144,15 +1167,17 @@ where
     let Some(mut cursor) = state.cursors.open.remove(&name) else {
         return fail_statement(state, stream, "34000", &format!("cursor \"{name}\" does not exist")).await;
     };
-    let native = state.native_capture;
+    // (Rows kept as text go as a session's own answer does, typed by their
+    // description.)
+    let native = state.native_capture && !cursor.kept.text;
     let mut answer = None;
     // A `BINARY` cursor's rows are binary to a client that could not say which
     // it wants.
-    let formats: &[i16] = if cursor.binary && !omit_description { &[1] } else { result_formats };
+    let formats: &[i16] = if cursor.binary && !omit_description && !state.native_capture { &[1] } else { result_formats };
     let ran = match step(way, moving, cursor.at, cursor.kept.count, cursor.scroll) {
         None => Err(Stopped::Said("55000", "cursor can only scan forward".to_string())),
         Some(step) if moving => Ok((step.at, step.hi - step.lo)),
-        Some(_) if !native && cursor.kept.lacks(formats) => Err(Stopped::Said(
+        Some(_) if cursor.kept.lacks(formats) => Err(Stopped::Said(
             "0A000",
             "this cursor's values are kept as text: fetch them in the text format".to_string(),
         )),
