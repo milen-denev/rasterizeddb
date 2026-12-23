@@ -229,6 +229,20 @@ pub(super) fn failure(message: String) -> Failure {
     (sqlstate_for(&message).to_string(), message)
 }
 
+/// [`failure`] of the statement `state` just ran for a body: with the code it
+/// was refused with, where its words alone do not tell it, or for a `utility`
+/// statement always. A handler takes an error by its code.
+fn failure_of(state: &SessionState, message: String, utility: bool) -> Failure {
+    let told = sqlstate_for(&message);
+    if (utility || told == "XX000")
+        && state.statement_error.as_deref() == Some(message.as_str())
+        && let Some(code) = state.statement_sqlstate.as_deref().filter(|c| *c != "XX000")
+    {
+        return (refine_syntax_sqlstate(code, &message).to_string(), message);
+    }
+    (told.to_string(), message)
+}
+
 /// The cast a value of `field` is written with, so an expression reading it
 /// computes on its type.
 pub(super) fn cast_of(field: &crate::core::row::schema::SchemaField) -> Option<&'static str> {
@@ -331,6 +345,9 @@ struct Context<'a> {
     /// Running a function called from a query: `RETURN <expression>` is its
     /// value, and `NEW`/`OLD` are nothing special.
     function: bool,
+    /// Not a `STABLE` or `IMMUTABLE` function, which runs no utility
+    /// statement (PostgreSQL's 0A000).
+    volatile: bool,
 }
 
 pub(super) fn field<'a>(fields: &'a [crate::core::row::schema::SchemaField], name: &str) -> Option<&'a crate::core::row::schema::SchemaField> {
@@ -817,7 +834,9 @@ async fn run_statements(
                 let sql = if *dynamic {
                     match Box::pin(value_of(database, state, &text)).await? {
                         Ok(Some(sql)) => {
-                            if let Some(refusal) = dynamic_refusal(&sql) {
+                            if let Some(refusal) =
+                                dynamic_refusal(&sql).or_else(|| body_refusal(database, state, ctx, &sql, true, true))
+                            {
                                 return Ok(Err(refusal));
                             }
                             sql
@@ -826,6 +845,9 @@ async fn run_statements(
                         Err(e) => return Ok(Err(e)),
                     }
                 } else {
+                    if let Some(refusal) = body_refusal(database, state, ctx, &text, false, true) {
+                        return Ok(Err(refusal));
+                    }
                     text
                 };
                 // Read whole before the first iteration, so the body may
@@ -938,13 +960,22 @@ async fn run_statements(
                 }
             }
             PlStmt::SelectInto { targets, query: source } => {
-                let text = match substitute(source, ctx, new.as_ref(), old.as_ref(), vars) {
-                    Ok(text) => text,
-                    Err(e) => return Ok(Err(e)),
+                // (`SHOW x INTO v`: the setting's name is no variable.)
+                let utility = triggers::is_utility(first_word(source));
+                let text = if utility {
+                    source.trim().to_string()
+                } else {
+                    match substitute(source, ctx, new.as_ref(), old.as_ref(), vars) {
+                        Ok(text) => text,
+                        Err(e) => return Ok(Err(e)),
+                    }
                 };
+                if let Some(refusal) = body_refusal(database, state, ctx, &text, false, true) {
+                    return Ok(Err(refusal));
+                }
                 let found = match Box::pin(query_as_caller(database, state, &text, &[])).await? {
                     Ok(found) => found,
-                    Err(e) => return Ok(Err(failure(e))),
+                    Err(e) => return Ok(Err(failure_of(state, e, utility))),
                 };
                 let first = found.rows.into_iter().next();
                 if let Err(e) = assign_row(database, vars, targets, &found.names, &found.types, first) {
@@ -978,12 +1009,12 @@ async fn run_statements(
                     Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
                     Err(e) => return Ok(Err(e)),
                 };
-                if let Some(refusal) = dynamic_refusal(&dynamic) {
+                if let Some(refusal) = dynamic_refusal(&dynamic).or_else(|| body_refusal(database, state, ctx, &dynamic, true, true)) {
                     return Ok(Err(refusal));
                 }
                 let found = match Box::pin(query_as_caller(database, state, &dynamic, &[])).await? {
                     Ok(found) => found,
-                    Err(e) => return Ok(Err(failure(e))),
+                    Err(e) => return Ok(Err(failure_of(state, e, triggers::is_utility(first_word(&dynamic))))),
                 };
                 let first = found.rows.into_iter().next();
                 if let Err(e) = assign_row(database, vars, &targets, &found.names, &found.types, first) {
@@ -991,10 +1022,16 @@ async fn run_statements(
                 }
             }
             PlStmt::Perform(sql) | PlStmt::Sql(sql) => {
-                let mut text = match substitute(sql, ctx, new.as_ref(), old.as_ref(), vars) {
-                    Ok(text) => text,
-                    Err(e) => return Ok(Err(e)),
+                let mut text = if triggers::is_utility(first_word(sql)) {
+                    // It reads no variables: `SET x = v` sets the text `v`.
+                    sql.clone()
+                } else {
+                    match substitute(sql, ctx, new.as_ref(), old.as_ref(), vars) {
+                        Ok(text) => text,
+                        Err(e) => return Ok(Err(e)),
+                    }
                 };
+                let mut dynamic = false;
                 // `EXECUTE expr`: PL/pgSQL's dynamic statement, the text the
                 // expression computes (`EXECUTE format('…', x)`). Its
                 // `USING` is refused rather than dropped.
@@ -1008,10 +1045,14 @@ async fn run_statements(
                                 return Ok(Err(refusal));
                             }
                             text = sql;
+                            dynamic = true;
                         }
                         Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
                         Err(e) => return Ok(Err(e)),
                     }
+                }
+                if let Some(refusal) = body_refusal(database, state, ctx, &text, dynamic, dynamic) {
+                    return Ok(Err(refusal));
                 }
                 if state.transaction.is_some() && let Some(commit) = transaction_end(&text) {
                     if let Err(e) = end_in_body(database, state, commit).await? {
@@ -1035,7 +1076,7 @@ async fn run_statements(
                     continue;
                 }
                 if let Err(e) = Box::pin(policy_paths::run_client_statement(database, state, &text)).await? {
-                    return Ok(Err(failure(e)));
+                    return Ok(Err(failure_of(state, e, triggers::is_utility(first_word(&text)))));
                 }
                 // A `DO` block's schema changes, for a branch's DDL log
                 // (`branch_ddl`); a trigger's are its statement's business.
@@ -1155,6 +1196,164 @@ fn transaction_end(text: &str) -> Option<bool> {
     words.all(|w| ["WORK", "TRANSACTION", "AND", "NO", "CHAIN"].iter().any(|k| w.eq_ignore_ascii_case(k))).then_some(commit)
 }
 
+/// The first word of a statement, past its comments.
+fn first_word(text: &str) -> &str {
+    let text = crate::core::sql_scan::after_leading_comments(text);
+    &text[..text.bytes().take_while(|b| crate::core::sql_scan::is_identifier_byte(*b)).count()]
+}
+
+/// The first words of a statement, uppercased: enough to tell what it is.
+fn first_words(text: &str) -> Vec<String> {
+    crate::core::sql_scan::after_leading_comments(text)
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .take(8)
+        .map(str::to_ascii_uppercase)
+        .collect()
+}
+
+/// PostgreSQL's name of the utility statement that opens with `words`, for
+/// its messages.
+fn command_tag(words: &[String]) -> String {
+    let word = |n: usize| words.get(n).map_or("", String::as_str);
+    match word(0) {
+        "SET" if word(1) == "CONSTRAINTS" => "SET CONSTRAINTS".to_string(),
+        "LOCK" => "LOCK TABLE".to_string(),
+        "ANALYSE" => "ANALYZE".to_string(),
+        "REFRESH" => "REFRESH MATERIALIZED VIEW".to_string(),
+        "IMPORT" => "IMPORT FOREIGN SCHEMA".to_string(),
+        "SECURITY" => "SECURITY LABEL".to_string(),
+        "REASSIGN" => "REASSIGN OWNED".to_string(),
+        "DEALLOCATE" if words.iter().any(|w| w == "ALL") => "DEALLOCATE ALL".to_string(),
+        "DISCARD" if word(1) == "TEMPORARY" => "DISCARD TEMP".to_string(),
+        "DISCARD" => format!("DISCARD {}", word(1)),
+        first => first.to_string(),
+    }
+}
+
+/// What PostgreSQL calls the statement when it is one that manages
+/// transactions of its own, so no function and no transaction block may hold
+/// it; `None` for any other.
+fn own_transactions(words: &[String], text: &str) -> Option<String> {
+    let word = |n: usize| words.get(n).map_or("", String::as_str);
+    match word(0) {
+        "VACUUM" => Some("VACUUM".to_string()),
+        "REINDEX" => {
+            // `REINDEX [(options)] kind [CONCURRENTLY] name`.
+            let rest = text[text.to_ascii_uppercase().find("REINDEX")? + 7..].trim_start();
+            let (options, rest) = match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+                Some((options, rest)) => (options, rest),
+                None => ("", rest),
+            };
+            let asked = options.split(',').any(|option| {
+                let mut said = option.split_whitespace();
+                said.next().is_some_and(|w| w.eq_ignore_ascii_case("CONCURRENTLY"))
+                    && !said.next().is_some_and(|v| ["false", "off", "0"].iter().any(|no| v.eq_ignore_ascii_case(no)))
+            });
+            let rest = first_words(rest);
+            let kind = rest.first().map_or("", String::as_str);
+            if asked || rest.get(1).is_some_and(|w| w == "CONCURRENTLY") {
+                Some("REINDEX CONCURRENTLY".to_string())
+            } else {
+                ["DATABASE", "SCHEMA", "SYSTEM"].contains(&kind).then(|| format!("REINDEX {kind}"))
+            }
+        }
+        // One of every table, not of the one it names.
+        "CLUSTER" => (words.len() == 1 || (words.len() == 2 && word(1) == "VERBOSE")).then(|| "CLUSTER".to_string()),
+        "DISCARD" => (word(1) == "ALL").then(|| "DISCARD ALL".to_string()),
+        "ALTER" => (word(1) == "SYSTEM").then(|| "ALTER SYSTEM".to_string()),
+        "CREATE" | "DROP" => (word(1) == "DATABASE").then(|| format!("{} DATABASE", word(0))),
+        _ => None,
+    }
+}
+
+/// Why a body may not run `text`, with PostgreSQL's code and words; `None`
+/// when it may. `dynamic`: the text is one an `EXECUTE` computed. `kept`: the
+/// rows it gives have somewhere to go, or are dropped as an `EXECUTE`'s are.
+///
+/// And why the session may not, by the operator's deny-list and the features
+/// off for its database (`policy_hooks::check_statement`): a client's own
+/// statement is asked at the statement gate, which a body's passes as the
+/// engine's.
+fn body_refusal(
+    database: &Arc<Database>,
+    state: &SessionState,
+    ctx: &Context<'_>,
+    text: &str,
+    dynamic: bool,
+    kept: bool,
+) -> Option<Failure> {
+    // (A comment between its words is no word; the body's own are gone.)
+    let plain;
+    let mut text = if dynamic && (text.contains("/*") || text.contains("--")) {
+        plain = triggers::without_comments(text);
+        plain.trim_start()
+    } else {
+        crate::core::sql_scan::after_leading_comments(text)
+    };
+    // `EXECUTE 'EXECUTE q'` runs what was prepared as `q`.
+    for _ in 0..8 {
+        let Some(Ok(sql_prepare::SqlPrepare::Execute { name, .. })) = sql_prepare::parse(text) else { break };
+        let Some(prepared) = state.sql_prepared.get(&name) else { break };
+        text = crate::core::sql_scan::after_leading_comments(&prepared.body);
+    }
+    if !state.system_catalog && !state.system_statement {
+        let session = crate::core::policy_hooks::SessionContext {
+            role: &state.principal.name,
+            database: &database.name,
+            protocol: "pgwire",
+            superuser: state.principal.superuser,
+        };
+        if let Err(e) = crate::core::policy_hooks::check_statement(&session, text) {
+            let (code, message) = crate::core::policy_hooks::refusal_parts(&e);
+            return Some((code.to_string(), message.to_string()));
+        }
+    }
+    // Most of a body is reads and writes, and a trigger's runs for each row.
+    let first = first_word(text);
+    if !triggers::is_utility(first)
+        && !["BEGIN", "END", "COMMIT", "ROLLBACK", "EXPLAIN", "ALTER", "CREATE", "DROP"].iter().any(|w| first.eq_ignore_ascii_case(w))
+    {
+        return None;
+    }
+    let refuse = |code: &str, message: String| Some((code.to_string(), message));
+    let words = first_words(text);
+    let word = |n: usize| words.get(n).map_or("", String::as_str);
+    let transaction = match word(0) {
+        "BEGIN" | "START" | "END" | "ABORT" | "SAVEPOINT" | "RELEASE" => true,
+        // Written in the body itself, these end its transaction.
+        "COMMIT" | "ROLLBACK" => dynamic,
+        "PREPARE" => word(1) == "TRANSACTION",
+        _ => false,
+    };
+    if transaction {
+        return if dynamic {
+            refuse("0A000", "EXECUTE of transaction commands is not implemented".to_string())
+        } else {
+            refuse("0A000", "unsupported transaction command in PL/pgSQL".to_string())
+        };
+    }
+    // The client waits for the body's answer, and takes no rows meanwhile.
+    if word(0) == "COPY" && matches!(copy::parse_copy(text), Some(Ok(_))) {
+        return refuse("0A000", "cannot COPY to/from client in PL/pgSQL".to_string());
+    }
+    let explain = word(0) == "EXPLAIN";
+    if !ctx.volatile && (explain || triggers::is_utility(word(0))) {
+        return refuse("0A000", format!("{} is not allowed in a non-volatile function", command_tag(&words)));
+    }
+    if let Some(tag) = own_transactions(&words, text) {
+        // In a client's block, or a block with a handler, which is a
+        // subtransaction, that is said first.
+        let in_block = !state.settings_scope || state.transaction.as_ref().is_some_and(|t| !t.savepoints.is_empty());
+        let why = if in_block { "cannot run inside a transaction block" } else { "cannot be executed from a function" };
+        return refuse("25001", format!("{tag} {why}"));
+    }
+    if !kept && (explain || word(0) == "SHOW") {
+        return refuse("42601", "query has no destination for result data".to_string());
+    }
+    None
+}
+
 /// `COMMIT` or `ROLLBACK` in a body: a `DO` block's own transaction ends and
 /// the next begins; anywhere else the transaction is not the body's to end.
 async fn end_in_body(database: &Arc<Database>, state: &mut SessionState, commit: bool) -> io::Result<Result<(), Failure>> {
@@ -1168,22 +1367,33 @@ async fn end_in_body(database: &Arc<Database>, state: &mut SessionState, commit:
     if let Err((code, message)) = Box::pin(super::end_own_block(database, state, commit)).await {
         return Ok(Err((code.to_string(), message)));
     }
+    if commit {
+        state.commit_statement_settings();
+    }
     crate::core::mvcc::owner::release_between(&database.row_locks);
     Ok(Box::pin(super::view_statements::open_own_block(database, state)).await?.map_err(failure))
 }
 
 /// Whether every statement of a body may run inside a transaction block. One
 /// that a block refuses (25001: a partition restructure, a change of access
-/// method, `VACUUM`) runs its statements each on its own, as before.
+/// method) runs its statements each on its own, as before. Not for one a body
+/// is refused wherever it runs ([`body_refusal`]: `VACUUM`, `COPY`,
+/// `CREATE DATABASE`, a savepoint), whose error takes back what the body did before it.
 fn fits_a_block(stmts: &[PlStmt]) -> bool {
+    let refused = |text: &str| {
+        ["VACUUM", "CHECKPOINT", "COPY", "PREPARE", "SAVEPOINT", "RELEASE", "START", "ABORT"]
+            .iter()
+            .any(|w| first_word(text).eq_ignore_ascii_case(w))
+            || own_transactions(&first_words(text), text).is_some()
+    };
     let fits = |text: &str| match dynamic_execute(text) {
         // Its text is not known yet: told by the words it is made of.
         Some(expr) => {
             let has = |w: &str| crate::core::sql_scan::contains_ignore_ascii_case(expr, w.as_bytes());
             let plain = ["PARTITION OF", "ATTACH PARTITION", "DETACH PARTITION"].iter().any(|w| has(w));
-            !(has("PARTITION") && !plain || has("ISOLATE") || has("ACCESS METHOD") || has("VACUUM") || has("CHECKPOINT") || has("IMPORT "))
+            !(has("PARTITION") && !plain || has("ISOLATE") || has("ACCESS METHOD") || has("IMPORT "))
         }
-        None => transaction_end(text).is_some() || super::opens_an_implicit_block(text),
+        None => transaction_end(text).is_some() || super::opens_an_implicit_block(text) || refused(text),
     };
     stmts.iter().all(|stmt| match stmt {
         PlStmt::Sql(text) => fits(text),
@@ -1271,6 +1481,10 @@ pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, b
     if own_block && let Err(e) = Box::pin(super::view_statements::open_own_block(database, state)).await? {
         return Ok(Err(failure(e)));
     }
+    // The block is a query of its transaction: the level is fixed by it.
+    if let Some(t) = state.transaction.as_mut() {
+        t.queried = true;
+    }
     let around = policy_paths::enter_body(state);
     let ran = OWNS_BLOCK.scope(own_block, Box::pin(run_do_body(database, state, &block))).await;
     policy_paths::leave_body(state, around);
@@ -1298,7 +1512,7 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: 
         function: "inline_code_block".to_string(),
         args: Vec::new(),
     };
-    let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false };
+    let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true };
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
     for (name, ty, init) in &block.declarations {
         let value = match init {
@@ -1368,7 +1582,15 @@ pub(super) async fn run_function(
         function: routine.name.clone(),
         args: Vec::new(),
     };
-    let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: true };
+    let ctx = Context {
+        trigger: &anonymous,
+        event: Event::Insert,
+        row_level: false,
+        timing: Timing::After,
+        fields: &[],
+        function: true,
+        volatile: routine.volatility == 'v',
+    };
     // Each parameter, by its name and by its position, at its type.
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
     for (n, arg) in args.iter().enumerate() {
@@ -1475,6 +1697,10 @@ pub(super) async fn run_plpgsql_calls(
                 && calls.iter().all(|c| triggers::parse_plpgsql(&c.routine.body).is_ok_and(|b| fits_a_block(&b.body)));
             if own_block && let Err(e) = Box::pin(super::view_statements::open_own_block(database, state)).await? {
                 return Ok(Err(failure(e)));
+            }
+            // As the statement that calls them fixes its block's level.
+            if let Some(t) = state.transaction.as_mut() {
+                t.queried = true;
             }
             let mut values = Vec::with_capacity(calls.len());
             for call in &calls {
@@ -1604,7 +1830,7 @@ async fn fire_body(
     new: Option<Values>,
     old: Option<Values>,
 ) -> io::Result<Result<Option<Values>, Failure>> {
-    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false };
+    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true };
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
     for (name, ty, init) in &block.declarations {
         let value = match init {
@@ -1819,7 +2045,7 @@ async fn applies(
     if trigger.when.is_empty() {
         return Ok(Ok(true));
     }
-    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false };
+    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true };
     // A constant kept without an offset was a UTC session's.
     let when = crate::core::session_zone::in_utc(|| when_with_offsets(&trigger.when, fields));
     let text = match substitute(&when, &ctx, new, old, &[]) {
@@ -3025,7 +3251,13 @@ async fn default_value(
                 crate::core::rql::sequence_catalog::ensure_loaded(database).await?;
                 Box::pin(crate::core::rql::executor::ready_sequence(database, &name, tx)).await?;
             }
-            let value = crate::core::rql::column_default::value_for_row(d, &f.db_type, database.id)?;
+            // One that reads a table, in this transaction, for this row.
+            let value = if crate::core::rql::table_defaults::reads(database.id, d) {
+                let tx = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
+                crate::core::rql::table_defaults::value(database, &schema.name, d, f, &mut Default::default(), tx).await?
+            } else {
+                crate::core::rql::column_default::value_for_row(d, &f.db_type, database.id)?
+            };
             let bare = value.trim().trim_matches('\'').to_ascii_lowercase();
             match f.db_type {
                 // The 1 or 0 only an INSERT's encoder reads as a boolean.

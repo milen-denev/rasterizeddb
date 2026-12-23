@@ -275,8 +275,7 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
         spaced_select_lists,
         reg_type_casts,
         nested_with_queries,
-        crate::core::rql::cte::hoist_own_with,
-        crate::core::rql::cte::hoist_nested_with,
+        crate::core::rql::cte::settle_client_with,
         schema_qualified_columns,
         scalar_functions_as_relations,
         whole_row_json,
@@ -606,6 +605,18 @@ fn first_nested_with(sql: &str) -> Option<String> {
     None
 }
 
+/// Whether `r`, a relation `text` reads, is the `WITH` item `name`, which is
+/// that name exactly (`cte::split_with`). `text` may not be folded yet: a bare
+/// `Q` is the item `q`, and `"Q"` is not.
+fn reads_item(text: &str, r: &crate::core::rql::lock_set::RelationRef, name: &str) -> bool {
+    let written = &text[r.span.clone()];
+    if written.starts_with('"') {
+        // One name whole: `"public"."q"` is a table's.
+        return r.name == name && quoted_end(written.as_bytes(), 0, b'"') == written.len();
+    }
+    !written.contains('.') && r.name.to_ascii_lowercase() == name
+}
+
 /// `WITH a AS (…), b AS (…) SELECT …` as its SELECT with each definition it
 /// reads in the FROM list's place. `None` for one this leaves as written.
 pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
@@ -623,7 +634,7 @@ pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
     let named_again = |text: &str| {
         crate::core::rql::views::cte_names(text).iter().any(|n| defs.iter().any(|d| d.name.eq_ignore_ascii_case(n)))
     };
-    let twice = defs.iter().enumerate().any(|(i, d)| defs[..i].iter().any(|e| e.name.eq_ignore_ascii_case(&d.name)));
+    let twice = defs.iter().enumerate().any(|(i, d)| defs[..i].iter().any(|e| e.name == d.name));
     if twice || named_again(&rest) || defs.iter().any(|d| named_again(&d.body)) {
         return None;
     }
@@ -634,7 +645,7 @@ pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
     let refers = |text: &str, d: &crate::core::rql::cte::CteDef| -> usize {
         relation_references(text)
             .iter()
-            .filter(|r| r.name.eq_ignore_ascii_case(&d.name) && !text[r.span.clone()].contains('.'))
+            .filter(|r| reads_item(text, r, &d.name))
             .count()
     };
     const DRAWN: &[&[u8]] = &[b"random(", b"gen_random", b"uuid_generate", b"uuidv", b"clock_timestamp", b"nextval"];
@@ -660,10 +671,7 @@ pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
     let with_earlier = |body: &str, earlier: &[String]| -> Option<String> {
         let mut edits = Vec::new();
         for r in relation_references(body) {
-            if body[r.span.clone()].contains('.') {
-                continue;
-            }
-            let Some(k) = defs[..earlier.len()].iter().position(|e| r.name.eq_ignore_ascii_case(&e.name)) else { continue };
+            let Some(k) = defs[..earlier.len()].iter().position(|e| reads_item(body, &r, &e.name)) else { continue };
             let alias = if r.aliased { String::new() } else { format!(" {}", name_of(&defs[k])) };
             edits.push((r.span.start, r.span.end, format!("{}{alias}", earlier[k])));
         }
@@ -680,10 +688,7 @@ pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
         }
         let items: Vec<String> = defs[..=k]
             .iter()
-            .map(|e| match &e.columns {
-                Some(columns) => format!("{} ({}) AS ({})", name_of(e), columns.join(", "), e.body),
-                None => format!("{} AS ({})", name_of(e), e.body),
-            })
+            .map(|e| format!("{} AS ({})", e.head(), e.body))
             .collect();
         let recursive = if d.recursive { "RECURSIVE " } else { "" };
         format!("(WITH {recursive}{} SELECT * FROM {})", items.join(", "), name_of(d))
@@ -698,10 +703,7 @@ pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
     }
     let mut edits = Vec::new();
     for r in relation_references(&rest) {
-        if rest[r.span.clone()].contains('.') {
-            continue;
-        }
-        let Some(k) = defs.iter().position(|d| r.name.eq_ignore_ascii_case(&d.name)) else { continue };
+        let Some(k) = defs.iter().position(|d| reads_item(&rest, &r, &d.name)) else { continue };
         let alias = if r.aliased { String::new() } else { format!(" {}", name_of(&defs[k])) };
         edits.push((r.span.start, r.span.end, format!("{}{alias}", in_place[k])));
     }
@@ -8493,6 +8495,14 @@ mod tool_spelling_tests {
         }
         let kept = "CREATE VIEW v AS SELECT (WITH c AS (SELECT 1 AS a) SELECT a FROM c)";
         assert_eq!(seen(kept), kept);
+        // Read before the fold: a bare name in any case is the item, a quoted
+        // one is only itself, and a schema's table is no item.
+        let derived = |sql: &str| with_over_derived_tables(sql);
+        assert_eq!(derived("WITH Q AS (SELECT 1 AS a) SELECT a FROM Q").as_deref(), Some("SELECT a FROM (SELECT 1 AS a) q"));
+        assert_eq!(
+            derived(r#"WITH "Q" AS (SELECT 1 AS a), q AS (SELECT 2 AS a) SELECT 1 FROM "Q" x, Q y, "public"."q" z"#).as_deref(),
+            Some(r#"SELECT 1 FROM (SELECT 1 AS a) x, (SELECT 2 AS a) y, "public"."q" z"#)
+        );
     }
 
     /// Mutation caught: the schema part kept (an unknown relation in a

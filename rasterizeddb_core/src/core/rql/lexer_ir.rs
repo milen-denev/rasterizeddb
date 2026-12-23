@@ -691,6 +691,46 @@ pub fn without_insert_assignments(sql: &str, names: &[String]) -> Option<String>
     Some(out)
 }
 
+/// The one-row `INSERT` with each of `supplied` as the value of its column:
+/// in place of what is written for it, or added at the end; `None` when it
+/// does not have the shape [`assignments_of_insert`] reads.
+pub(crate) fn with_insert_values(sql: &str, supplied: &[(String, String)]) -> Option<String> {
+    let (head, returning) = match returning_split(sql) {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (sql, None),
+    };
+    let columns_open = head.find('(')?;
+    let columns_close = matching_paren(head, columns_open)?;
+    let values_at = find_word(head, "VALUES", columns_close)?;
+    let values_open = head[values_at..].find('(')? + values_at;
+    let values_close = matching_paren(head, values_open)?;
+    let mut columns: Vec<String> = column_items(&head[columns_open + 1..columns_close]).into_iter().map(str::to_string).collect();
+    let mut values = split_values(&head[values_open + 1..values_close]);
+    if columns.len() != values.len() {
+        return None;
+    }
+    for (name, value) in supplied {
+        match columns.iter().position(|c| c.trim_matches('"').eq_ignore_ascii_case(name)) {
+            Some(at) => values[at] = value.clone(),
+            None => {
+                columns.push(quote_identifier(name));
+                values.push(value.clone());
+            }
+        }
+    }
+    let mut out = String::with_capacity(sql.len() + 32 * supplied.len());
+    out.push_str(&head[..=columns_open]);
+    out.push_str(&columns.join(", "));
+    out.push_str(&head[columns_close..=values_open]);
+    out.push_str(&values.join(", "));
+    out.push_str(&head[values_close..]);
+    if let Some(returning) = returning {
+        out.push_str(" RETURNING ");
+        out.push_str(returning);
+    }
+    Some(out)
+}
+
 /// The names of a column list, each as written and trimmed. A comma in
 /// quotes is part of a name (`"sel,ect"`): split at it, the name was two
 /// columns the table does not have.

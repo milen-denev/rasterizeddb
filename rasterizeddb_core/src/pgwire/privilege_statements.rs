@@ -851,6 +851,52 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads, &own).await
 }
 
+/// The refusal of a `LOCK TABLE` of a table the role may not lock, as
+/// PostgreSQL asks it: every mode is for the table's owner and a role that
+/// may MAINTAIN, UPDATE, DELETE or TRUNCATE it, those an INSERT takes and weaker ones
+/// for one that may INSERT too, and the one a SELECT takes for one that may
+/// SELECT. A table that is not there is the engine's to report.
+pub(super) async fn lock_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    use crate::core::mvcc::table_locks::PgLockMode;
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    let Some(Ok(lock)) = crate::core::rql::row_lock::parse_lock_table(stmt) else {
+        return None;
+    };
+    let rows = match privileges::load_shared(database, state.current_tx()).await {
+        Ok(rows) => rows,
+        Err(e) => return Some(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
+    };
+    let me = state.principal.name.as_str();
+    let mut enough = vec!["MAINTAIN", "UPDATE", "DELETE", "TRUNCATE"];
+    if matches!(lock.mode, PgLockMode::AccessShare | PgLockMode::RowShare | PgLockMode::RowExclusive) {
+        enough.push("INSERT");
+    }
+    if matches!(lock.mode, PgLockMode::AccessShare) {
+        enough.push("SELECT");
+    }
+    for name in &lock.tables {
+        // What this session made for itself is its own, though the catalogue
+        // has no owner for it.
+        let own = state.own_tables.iter().any(|t| t == name) || state.temp_tables.iter().any(|t| t.real == *name);
+        if own {
+            continue;
+        }
+        // As the engine finds it: as written, else folded.
+        let folded = name.to_lowercase();
+        let name = if relation_exists(database, name, state.current_tx()).await {
+            name.as_str()
+        } else if relation_exists(database, &folded, state.current_tx()).await {
+            folded.as_str()
+        } else {
+            continue;
+        };
+        if !enough.iter().any(|privilege| privileges::allows(&rows, me, name, privilege)) {
+            return Some(("42501", format!("permission denied for table {name}")));
+        }
+    }
+    None
+}
+
 /// The refusal of a `CREATE` of a schema object by a role that may not
 /// create one ([`privileges::may_create`]); `None` for any other statement.
 pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {

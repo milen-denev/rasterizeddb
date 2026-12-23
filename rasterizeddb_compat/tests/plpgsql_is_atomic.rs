@@ -119,8 +119,8 @@ async fn a_do_block_commits_its_own_transaction_only() {
     assert_eq!(ids(&client).await, "1,2,20,31");
 }
 
-/// Statements a transaction block refuses still run from a `DO` block, each
-/// on its own.
+/// A `DO` block makes a table's partitions, and may not `VACUUM`: its writes
+/// before one are taken back, as PostgreSQL does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_do_block_makes_partitions() {
     let (_server, client) = started().await;
@@ -134,7 +134,8 @@ async fn a_do_block_makes_partitions() {
         .expect("partitions");
     client.batch_execute("INSERT INTO p VALUES (1, '2026-01-15'), (2, '2026-03-15')").await.expect("rows");
     assert_eq!(ask(&client, "SELECT count(*) FROM p").await, ["2"]);
-    client.batch_execute("DO $$ BEGIN VACUUM h; END $$").await.expect("a vacuum");
+    assert_eq!(ask(&client, "DO $$ BEGIN INSERT INTO h VALUES (50, 0); VACUUM h; END $$").await, ["ERROR 25001"]);
+    assert_eq!(ids(&client).await, "1,2");
 }
 
 /// Tables a body makes, drops and makes again are its transaction's to undo.

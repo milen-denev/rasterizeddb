@@ -4956,6 +4956,10 @@ fn default_literal_for(database: &Arc<Database>, table: &str, column: &str) -> S
         .find(|f| f.name.eq_ignore_ascii_case(column))
         .map(|f| f.db_type.clone())
         .unwrap_or(crate::core::db_type::DbType::STRING);
+    // One that reads a table is the `UPDATE`'s to work out.
+    if crate::core::rql::table_defaults::reads(database.id, default) {
+        return "DEFAULT".to_string();
+    }
     // One that cannot be evaluated is written as its expression, so the
     // UPDATE of a row fails with its reason: as NULL, the child silently lost
     // its key where PostgreSQL fails the statement.
@@ -6471,6 +6475,9 @@ async fn rewrite_table_with_columns(
     // recreated table with the existing ones.
     new_modifiers: Vec<crate::core::rql::type_modifier::TypeModifier>,
     new_generated: Vec<crate::core::rql::generated::GeneratedColumn>,
+    // What the rows there take for a new column whose default reads a table
+    // (`table_defaults::for_existing_rows`), in place of that default.
+    filled: Option<crate::core::rql::column_default::ColumnDefault>,
     // The transaction asking. The rewrite keeps every version's own stamps
     // (R5), so this decides nothing about which rows survive; it says
     // whether the rewrite wrote versions of this family, which then hold the
@@ -6478,7 +6485,7 @@ async fn rewrite_table_with_columns(
     reader: TxId,
 ) -> Result<(), String> {
     let new_columns = std::sync::Mutex::new(Some((new_columns, new_defaults, new_json, new_modifiers, new_generated)));
-    rewrite_rows(database, table_name, reader, |definition, versions| {
+    rewrite_rows_filling(database, table_name, reader, filled, |definition, versions| {
         let (columns, defaults, json, modifiers, generated) =
             new_columns.lock().unwrap().take().expect("the definition is built once");
         definition.columns.extend(columns);
@@ -6732,6 +6739,37 @@ where
         Vec<RewrittenVersion>,
     ) -> Result<Vec<RewrittenVersion>, String>,
 {
+    rewrite_rows_filling(database, table_name, reader, None, reshape).await
+}
+
+/// `defaults` with `filled` in place of its column's: what a row that
+/// predates the column takes.
+fn defaults_for_rows(
+    defaults: &[crate::core::rql::column_default::ColumnDefault],
+    filled: Option<crate::core::rql::column_default::ColumnDefault>,
+) -> Vec<crate::core::rql::column_default::ColumnDefault> {
+    let mut defaults = defaults.to_vec();
+    if let Some(filled) = filled {
+        defaults.retain(|d| !d.column.eq_ignore_ascii_case(&filled.column));
+        defaults.push(filled);
+    }
+    defaults
+}
+
+/// [`rewrite_rows`]; `filled` as [`rewrite_table_with_columns`] takes it.
+async fn rewrite_rows_filling<F>(
+    database: &Arc<Database>,
+    table_name: &str,
+    reader: TxId,
+    filled: Option<crate::core::rql::column_default::ColumnDefault>,
+    reshape: F,
+) -> Result<(), String>
+where
+    F: FnOnce(
+        &mut crate::core::rql::lexer_ct::CreateTable,
+        Vec<RewrittenVersion>,
+    ) -> Result<Vec<RewrittenVersion>, String>,
+{
     // The table's own name, not the statement's spelling of it: the rewrite
     // recreates files and the catalogue entry under this name, so `ALTER
     // TABLE acct` on `Acct` would otherwise be refused by the collision
@@ -6800,7 +6838,7 @@ where
                     }
                     let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&shell.schema, &ordered);
                     let versions = reshape(&mut definition, versions)?;
-                    let defaults = definition.defaults.clone();
+                    let defaults = defaults_for_rows(&definition.defaults, filled);
                     let added = AddedGenerated::of(&definition, &ordered);
                     Ok((definition, Plan { versions, carried_indexes, carried_path_indexes, defaults, added }))
                 },
@@ -6859,7 +6897,7 @@ where
 
                 let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&old.schema, &ordered);
                 let versions = reshape(&mut definition, versions)?;
-                let defaults = definition.defaults.clone();
+                let defaults = defaults_for_rows(&definition.defaults, filled);
                 let added = AddedGenerated::of(&definition, &ordered);
                 Ok((
                     definition,
@@ -13502,6 +13540,26 @@ tokio::task_local! {
 }
 
 tokio::task_local! {
+    /// The columns the running `ALTER TABLE` gave the rows there a value for
+    /// that a peer would work out anew, and that value
+    /// ([`alter_table_noting_values`]).
+    static FILLED_COLUMNS: std::cell::RefCell<Vec<(String, String)>>;
+}
+
+/// [`execute_alter_table`], and what a peer runs in the statement's place
+/// when the default of a column it added reads a table: the rows a peer has
+/// take the values these took.
+async fn alter_table_noting_values(sql: &str, database: &Arc<Database>, tx: TxId) -> (Vec<u8>, Option<String>) {
+    let run = async {
+        let response = Box::pin(execute_alter_table(sql, database, tx)).await;
+        (response, FILLED_COLUMNS.with(|filled| filled.take()))
+    };
+    let (response, filled) = FILLED_COLUMNS.scope(Default::default(), run).await;
+    let noted = if filled.is_empty() { None } else { crate::core::rql::replicated_values::with_filled_columns(sql, &filled) };
+    (response, noted)
+}
+
+tokio::task_local! {
     /// The depth of the `UPDATE` an `ON CONFLICT DO UPDATE` runs, while it
     /// runs (`apply_conflict_update`).
     static CONFLICT_UPDATE_DEPTH: usize;
@@ -17251,7 +17309,13 @@ async fn declare_calls(
                 .type_modifiers
                 .iter()
                 .any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&default.column));
-        crate::core::rql::column_default::validate(&default.expression, &column.data_type, own_scale)?;
+        crate::core::rql::table_defaults::validate(
+            database,
+            &default.expression,
+            default.written.as_deref(),
+            &column.data_type,
+            own_scale,
+        )?;
     }
     Ok(())
 }
@@ -17446,10 +17510,14 @@ fn identity_update_refusal(
 /// refused as 22P02. A NOT NULL column with no default is refused (23502)
 /// before this, by `check_not_null`, as NULL is. A generated column's
 /// `DEFAULT` is left for [`generated_update_statement`].
+///
+/// `read` are the values of the defaults that read a table, by column
+/// (`table_defaults::for_update`).
 fn default_update_statement(
     query: &QueryPurpose,
     schema: &crate::core::row::schema::TableSchema,
     database: u64,
+    read: &[(String, String)],
 ) -> Option<QueryPurpose> {
     let QueryPurpose::UpdateRow(sql) = query else {
         return None;
@@ -17479,6 +17547,9 @@ fn default_update_statement(
             let column = written.trim_matches('"');
             let value = parts.next().unwrap_or("").trim();
             if defaulted(column, value) {
+                if let Some((_, literal)) = read.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)) {
+                    return format!("{} = {}", written, literal);
+                }
                 // Its functions as they are now; where they cannot be called,
                 // the expression as declared, which fails with its reason.
                 let expression = crate::core::rql::column_default::declared_for(column, &schema.defaults)
@@ -18136,6 +18207,7 @@ async fn insert_values_tuples(
     };
 
     let mut inserted = 0u64;
+    let mut kept_defaults = crate::core::rql::table_defaults::Kept::default();
     let mut returned: Vec<u8> = Vec::new();
     let mut any_returning = false;
     // A tuple returned a row, so it wrote one: an inserted row or a `DO
@@ -18199,6 +18271,7 @@ async fn insert_values_tuples(
                 tuple,
                 target.clone(),
                 bound.as_deref(),
+                &mut kept_defaults,
                 depth,
                 tx,
             )))
@@ -24431,7 +24504,13 @@ async fn execute_alter_table_action(
             if let Some(expression) = default.as_deref() {
                 let own_scale = db_type == crate::core::db_type::DbType::DECIMAL
                     && crate::core::rql::type_modifier::numeric_keeps_own_scale(modifier);
-                if let Err(e) = crate::core::rql::column_default::validate(expression, &db_type, own_scale) {
+                if let Err(e) = crate::core::rql::table_defaults::validate(
+                    database,
+                    expression,
+                    default_written.as_deref(),
+                    &db_type,
+                    own_scale,
+                ) {
                     return ddl_error(&e);
                 }
                 // A JSON column stores a *document*: its fields become columns
@@ -24555,6 +24634,36 @@ async fn execute_alter_table_action(
                     ));
                 }
 
+                // A default that reads a table: one value for every row
+                // there, and the peers are sent it.
+                let mut filled = None;
+                if let Some(expression) = default.as_deref().filter(|_| default_written.is_some()) {
+                    let declared = crate::core::rql::column_default::ColumnDefault {
+                        column: name.clone(),
+                        expression: expression.to_string(),
+                        written: default_written.clone(),
+                        is_deleted: false,
+                        identity: None,
+                    };
+                    let field =
+                        crate::core::row::schema::SchemaField::new(name.clone(), db_type.clone(), db_type.get_size(), 0, u64::MAX, false);
+                    filled = match crate::core::rql::table_defaults::for_existing_rows(
+                        &database,
+                        &plan.table_name,
+                        &declared,
+                        &field,
+                        tx,
+                    )
+                    .await
+                    {
+                        Ok(filled) => filled,
+                        Err(e) => return ddl_error(&e),
+                    };
+                    if let Some(filled) = &filled {
+                        let _ = FILLED_COLUMNS.try_with(|f| f.borrow_mut().push((filled.column.clone(), filled.expression.clone())));
+                    }
+                }
+
                 let mut added = vec![crate::core::rql::lexer_ct::CreateColumnData {
                     name: name.clone(),
                     data_type: db_type,
@@ -24627,6 +24736,7 @@ async fn execute_alter_table_action(
                         .chain(compression_record.clone())
                         .collect(),
                     new_generated.into_iter().collect(),
+                    filled,
                     tx,
                 ))
                 .await
@@ -25484,6 +25594,16 @@ async fn execute_alter_table_action(
             {
                 return ddl_error(&e);
             }
+            if written.is_none() && crate::core::rql::table_defaults::holds_a_query(&stored) {
+                return ddl_error("0A000: cannot use subquery in DEFAULT expression");
+            }
+            if crate::core::rql::table_defaults::holds_a_query(&stored)
+                && let Some(field) = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name))
+                && let Err(e) =
+                    crate::core::rql::table_defaults::validate(database, &stored, written.as_deref(), &field.db_type, false)
+            {
+                return ddl_error(&e);
+            }
             let entry = crate::core::rql::column_default::ColumnDefault {
                 column: name,
                 // Dropping a default is recorded as a tombstone, so the newest
@@ -26004,6 +26124,7 @@ async fn execute_alter_table_action(
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
+                        None,
                         tx,
                     ))
                     .await
@@ -29428,7 +29549,7 @@ async fn execute_in_txn_inner(query: QueryPurpose, database: Arc<Database>, tx: 
 /// Whether the `UPDATE` or `DELETE` `sql` writes at most one row: its
 /// `WHERE` pins every column of the target's primary key, and no foreign key
 /// carries the write on to another table's rows.
-fn writes_at_most_one_row(database: &Database, sql: &str) -> bool {
+pub(crate) fn writes_at_most_one_row(database: &Database, sql: &str) -> bool {
     let Some(one) = crate::core::rql::lock_set::single_relation(sql) else {
         return false;
     };
@@ -29802,6 +29923,7 @@ async fn insert_row_resolved(
     row_data: &crate::core::rql::lexer_s1::InsertRowData,
     target: Option<crate::core::database::Relation>,
     bound: Option<&crate::core::rql::declared_partitions::RowBound>,
+    kept: &mut crate::core::rql::table_defaults::Kept,
     depth: usize,
     tx: TxId,
 ) -> Vec<u8> {
@@ -29827,6 +29949,25 @@ async fn insert_row_resolved(
     let (row_data, query) = match &identity_rewrite {
         Some(purpose @ QueryPurpose::InsertRow(data)) => (data, purpose),
         _ => (row_data, query),
+    };
+    // The value of a default whose function reads a table, for a table that
+    // may have one: a row is made up where no query can run. Before the
+    // generated columns, which may read it.
+    let default_rewrite = match target.as_ref().map(|t| t.schema()) {
+        Some(schema) if crate::core::rql::table_defaults::may_have(&schema.defaults) => {
+            match crate::core::rql::table_defaults::supply(database, row_data, schema, kept, tx).await {
+                Ok(data) => data.map(|data| Box::new(QueryPurpose::InsertRow(data))),
+                Err(e) => return ddl_error(&e),
+            }
+        }
+        _ => None,
+    };
+    let (row_data, query) = match default_rewrite.as_deref() {
+        Some(purpose) => match purpose {
+            QueryPurpose::InsertRow(data) => (data, purpose),
+            _ => (row_data, query),
+        },
+        None => (row_data, query),
     };
     let generated_rewrite =
         match supply_generated_values(row_data, target.as_ref().map(|t| t.schema()), &database) {
@@ -30938,9 +31079,9 @@ async fn execute_with_need_inner(
                     }
                 };
             }
-            let response = Box::pin(execute_alter_table(sql, &database, tx)).await;
+            let (response, noted) = Box::pin(alter_table_noting_values(sql, &database, tx)).await;
             if response.first() != Some(&3) {
-                note_write(&database, tx, depth, sql, None);
+                note_write(&database, tx, depth, noted.as_deref().unwrap_or(sql), None);
             }
             response
         }
@@ -31085,7 +31226,8 @@ async fn execute_with_need_inner(
                 Ok(bound) => bound,
                 Err(e) => return ddl_error(&e),
             };
-            Box::pin(insert_row_resolved(&database, &query, row_data, target, bound.as_deref(), depth, tx)).await
+            let mut kept_defaults = crate::core::rql::table_defaults::Kept::default();
+            Box::pin(insert_row_resolved(&database, &query, row_data, target, bound.as_deref(), &mut kept_defaults, depth, tx)).await
         }
         QueryPurpose::UpdateRow(_) => {
             if let QueryPurpose::UpdateRow(sql) = &query
@@ -31306,7 +31448,17 @@ async fn execute_with_need_inner(
                 return ddl_error(&reason);
             }
             // `SET c = DEFAULT` is the column's default, or NULL.
-            let default_rewrite = default_update_statement(&query, &table.schema, database.id);
+            // One that reads a table is worked out here, in this transaction.
+            let read_defaults = match &query {
+                QueryPurpose::UpdateRow(sql) if crate::core::rql::table_defaults::may_have(&table.schema.defaults) => {
+                    match crate::core::rql::table_defaults::for_update(&database, sql, &table.schema, tx).await {
+                        Ok(read) => read,
+                        Err(e) => return ddl_error(&e),
+                    }
+                }
+                _ => Vec::new(),
+            };
+            let default_rewrite = default_update_statement(&query, &table.schema, database.id, &read_defaults);
             let query = default_rewrite.as_ref().unwrap_or(&query);
             let generated_rewrite = match generated_update_statement(query, &table.schema) {
                 Ok(rewrite) => rewrite,

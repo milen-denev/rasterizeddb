@@ -60,7 +60,8 @@ struct Known {
     /// The same functions as they were loaded, to tell a reload that changed
     /// nothing.
     loaded: Vec<Routine>,
-    resolved: Mutex<HashMap<String, StdArc<str>>>,
+    /// Each text resolved, and whether it runs a query (`table_defaults`).
+    resolved: Mutex<HashMap<String, (StdArc<str>, bool)>>,
 }
 
 /// The committed functions of each database, by `Database::id`.
@@ -99,17 +100,23 @@ impl Known {
     /// `text` with every call of these functions put in; `None` when it
     /// calls none of them.
     fn resolve(&self, text: &str) -> Result<Option<StdArc<str>>, String> {
+        Ok(self.resolve_told(text)?.map(|(resolved, _)| resolved))
+    }
+
+    /// [`Self::resolve`], and whether what it came to runs a query.
+    fn resolve_told(&self, text: &str) -> Result<Option<(StdArc<str>, bool)>, String> {
         if let Some(hit) = self.resolved.lock().unwrap_or_else(|e| e.into_inner()).get(text) {
             return Ok(Some(hit.clone()));
         }
         let Some(resolved) = put_in(&self.routines, text)? else { return Ok(None) };
+        let queries = super::table_defaults::holds_a_query(&resolved);
         let resolved: StdArc<str> = StdArc::from(resolved);
         let mut kept = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
         if kept.len() >= KEPT_TEXTS {
             kept.clear();
         }
-        kept.insert(text.to_string(), resolved.clone());
-        Ok(Some(resolved))
+        kept.insert(text.to_string(), (resolved.clone(), queries));
+        Ok(Some((resolved, queries)))
     }
 }
 
@@ -222,6 +229,26 @@ pub(crate) fn current<'a>(database: Option<u64>, expression: &'a str, written: O
         Some(resolved) => Cow::Owned(resolved.to_string()),
         None => Cow::Borrowed(expression),
     })
+}
+
+/// Whether the expression [`current`] gives for a declaration runs a query:
+/// one of its functions reads a table. Worked out once for each text, with
+/// it; only a function's body can, so one that calls none does not.
+pub(crate) fn runs_a_query(database: u64, expression: &str, written: Option<&str>) -> bool {
+    let Some(written) = written else { return false };
+    match known(Some(database)).map(|known| known.resolve_told(written)) {
+        Some(Ok(Some((_, queries)))) => queries,
+        _ => super::table_defaults::holds_a_query(expression),
+    }
+}
+
+/// Whether `written`, a client's text in a declaration, calls a function of
+/// `database` that is `VOLATILE`; where its functions are not known, it may.
+pub(crate) fn calls_volatile(database: u64, written: &str) -> bool {
+    let Some(known) = known(Some(database)) else { return true };
+    functions::outermost_or_nested_calls(written, &|name: &str| known.routines.contains_key(name))
+        .iter()
+        .any(|call| known.routines[&call.name].iter().any(|routine| routine.volatility == 'v'))
 }
 
 /// [`current`] for a default or a check, in the session's zone. A bare

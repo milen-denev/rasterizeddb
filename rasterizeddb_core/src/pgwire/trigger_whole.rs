@@ -540,11 +540,16 @@ async fn with_parts(
     }))
 }
 
-/// The definitions `text` names, by a word it holds.
+/// The definitions `text` names, by a word it holds; one more than it reads
+/// (`"Abc"` for `abc`) does no harm.
 fn named_in<'a>(known: &'a [(String, String)], text: &str) -> Vec<&'a str> {
     known
         .iter()
-        .filter(|(name, _)| crate::core::sql_scan::contains_ignore_ascii_case(text, name.to_ascii_lowercase().as_bytes()))
+        .filter(|(name, _)| {
+            // (A quote in a name is written twice.)
+            let written = name.to_ascii_lowercase().replace('"', "\"\"");
+            crate::core::sql_scan::contains_ignore_ascii_case(text, written.as_bytes())
+        })
         .map(|(_, definition)| definition.as_str())
         .collect()
 }
@@ -582,13 +587,13 @@ pub(super) fn with_before(with: &str, text: &str) -> String {
     };
     let recursive = own.iter().any(|d| d.recursive);
     outer.retain_mut(|def| {
-        let Some(at) = own.iter().position(|d| d.name.eq_ignore_ascii_case(&def.name)) else { return true };
+        let Some(at) = own.iter().position(|d| d.name == def.name) else { return true };
         // Under RECURSIVE every definition sees the clause's own names.
         if recursive {
             return false;
         }
         let renamed = format!("rdb_outer_{}", def.name);
-        let spelled = crate::core::rql::ctas::quote_ident(&renamed);
+        let spelled = crate::core::rql::cte::written_name(&renamed);
         let mut read = false;
         for reader in &mut own[..=at] {
             let body = replace_relation_references(&reader.body, &def.name, &spelled);
@@ -605,17 +610,12 @@ pub(super) fn with_before(with: &str, text: &str) -> String {
 
 /// `def` as a `WITH` clause has it.
 fn definition(def: &CteDef) -> String {
-    use crate::core::rql::ctas::quote_ident;
-    let columns = match &def.columns {
-        Some(columns) => format!(" ({})", columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")),
-        None => String::new(),
-    };
-    format!("{}{columns} AS ({})", quote_ident(&def.name), def.body)
+    format!("{} AS ({})", def.head(), def.body)
 }
 
 /// `def` run for its rows, by its own name, which its body may read.
 fn alone(known: &[(String, String)], def: &CteDef) -> String {
-    let name = crate::core::rql::ctas::quote_ident(&def.name);
+    let name = crate::core::rql::cte::written_name(&def.name);
     let own = definition(def);
     let mut all = named_in(known, &def.body);
     all.push(&own);
@@ -629,7 +629,8 @@ fn alone(known: &[(String, String)], def: &CteDef) -> String {
 /// cast says; so a row of values stands beside them, which the definition
 /// leaves out again.
 fn constant(def: &CteDef, rows: &Rows) -> Result<String, Failure> {
-    use crate::core::rql::ctas::quote_ident;
+    // A name with a capital keeps its quotes: this text is folded once more.
+    use crate::core::rql::cte::written_name;
     let mut names = rows.names.clone();
     if let Some(columns) = &def.columns {
         if columns.len() > names.len() {
@@ -657,8 +658,8 @@ fn constant(def: &CteDef, rows: &Rows) -> Result<String, Failure> {
                 .unwrap_or_else(|| "text".to_string())
         })
         .collect();
-    let name = quote_ident(&def.name);
-    let list = names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ");
+    let name = written_name(&def.name);
+    let list = names.iter().map(|n| written_name(n)).collect::<Vec<_>>().join(", ");
     let tuple = |row: &[Option<String>]| row.iter().zip(&casts).map(|(v, cast)| literal(v, Some(cast))).collect::<Vec<_>>().join(", ");
     let beside: Vec<Option<String>> = casts.iter().map(|cast| stand_in(cast).map(str::to_string)).collect();
     if rows.rows.is_empty() {
@@ -734,6 +735,10 @@ mod tests {
             constant(&def("m", None), &rows(&[("id", 23)], vec![vec![None]])).unwrap(),
             "m AS (SELECT id FROM (VALUES (0, CAST('0' AS integer)), (1, CAST(NULL AS integer))) AS rdb_rows(rdb_row, id) WHERE rdb_row > 0)"
         );
+        assert_eq!(
+            constant(&def("My CTE", None), &rows(&[("Id", 23)], vec![vec![Some("1")]])).unwrap(),
+            r#""My CTE" AS (SELECT * FROM (VALUES (CAST('1' AS integer))) AS rdb_rows("Id"))"#
+        );
         assert_eq!(constant(&def("m", Some(&["a", "b"])), &rows(&[("id", 23)], Vec::new())).unwrap_err().0, "42P10");
     }
 
@@ -742,6 +747,8 @@ mod tests {
         let known = vec![("a".to_string(), "a AS (x)".to_string()), ("moved".to_string(), "moved AS (y)".to_string())];
         assert_eq!(clause(&known, "INSERT INTO t SELECT 1 FROM Moved"), "WITH moved AS (y) ");
         assert_eq!(clause(&known, "DELETE"), "");
+        let quoted = vec![("a\"B".to_string(), "it".to_string())];
+        assert_eq!(clause(&quoted, r#"SELECT 1 FROM "a""B""#), "WITH it ");
         let (defs, rest) = written_with("WITH s AS (SELECT 1 id) INSERT INTO w SELECT id FROM s").unwrap();
         assert_eq!((defs[0].name.as_str(), rest.as_str()), ("s", "INSERT INTO w SELECT id FROM s"));
         assert!(written_with("WITH s AS (SELECT 1) SELECT * FROM s").is_none());

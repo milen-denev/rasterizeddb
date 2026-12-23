@@ -2609,11 +2609,15 @@ async fn route_insert(
     };
     let key_count = parent.keys.len();
     // Each key column's default.
+    let default_of = |key: &String| loaded.schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(key));
     let defaults: Vec<Option<String>> = parent
         .keys
         .iter()
         .map(|key| {
-            loaded.schema.defaults.iter().find(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(key)).map(|d| d.expression.clone())
+            let d = default_of(key)?;
+            // Its functions as they are now; where they cannot be called, the
+            // expression as declared, which fails with its reason.
+            Some(d.current(database.id).map(|e| e.into_owned()).unwrap_or_else(|_| d.expression.clone()))
         })
         .collect();
     let all_columns: Vec<String> = loaded.fields.iter().map(|f| f.name.clone()).collect();
@@ -2711,6 +2715,15 @@ async fn route_insert(
         }
         if asked.is_empty() {
             continue;
+        }
+        // A default that reads a table reads it as the role that writes.
+        if asked.iter().any(|(_, _, client)| !client)
+            && let Some(d) = default_of(&parent.keys[column])
+            && crate::core::rql::table_defaults::reads(database.id, d)
+            && let Err(e) =
+                crate::core::rql::table_defaults::allowed(database, d, state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX)).await
+        {
+            return Ok(Err(engine(e)));
         }
         let cast = loaded.casts[column];
         let mut values: Vec<Option<String>> = vec![None; asked.len()];

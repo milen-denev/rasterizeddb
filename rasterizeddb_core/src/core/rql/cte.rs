@@ -36,6 +36,38 @@ pub struct CteDef {
     pub recursive: bool,
 }
 
+impl CteDef {
+    /// The definition's name and its column list, as a `WITH` clause has them
+    /// before `AS`.
+    pub(crate) fn head(&self) -> String {
+        match &self.columns {
+            Some(columns) => {
+                format!("{} ({})", written_name(&self.name), columns.iter().map(|c| written_name(c)).collect::<Vec<_>>().join(", "))
+            }
+            None => written_name(&self.name),
+        }
+    }
+}
+
+/// `name`, which is that name exactly ([`split_with`] reads one so), as it is
+/// written to be read as it again: in quotes when a bare word would be folded,
+/// cut, or taken for a keyword.
+pub(crate) fn written_name(name: &str) -> String {
+    let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !name.eq_ignore_ascii_case("RECURSIVE")
+        && !crate::core::sql_scan::RESERVED_WORDS.iter().chain(ENDS_ITEM).any(|w| w.eq_ignore_ascii_case(name));
+    if plain { name.to_string() } else { crate::core::rql::views::quote_ident(name) }
+}
+
+/// What a fresh name made from `name` begins with: a bare word, whatever
+/// `name` holds.
+fn bare_stem(name: &str) -> String {
+    let stem: String =
+        name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').map(|c| c.to_ascii_lowercase()).collect();
+    if stem.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') { stem } else { format!("q{stem}") }
+}
+
 /// A statement whose CTEs have been materialised.
 #[derive(Debug)]
 pub struct Materialized {
@@ -93,6 +125,10 @@ fn matching_paren(s: &str, open: usize) -> Option<usize> {
 /// `Ok(None)` when the statement has no `WITH` at all. `Err` when it has one
 /// this cannot honour — including `WITH RECURSIVE`, which is refused rather
 /// than approximated.
+///
+/// A name is given as PostgreSQL has it: a quoted one as written, a bare one
+/// in lower case, so that `"Abc"` and `abc` are two. [`CteDef::head`] writes
+/// it back.
 pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
     if !starts_with_with(sql) {
         return Ok(None);
@@ -112,23 +148,32 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
 
     loop {
         // `name [(cols)] AS ( body )`
-        let name_end = rest
-            .find(|c: char| c.is_whitespace() || c == '(')
-            .ok_or_else(|| "a WITH clause names no query".to_string())?;
-        let name = rest[..name_end].trim().trim_matches('"').to_string();
-        if name.is_empty() {
-            return Err("a WITH clause names no query".to_string());
-        }
+        let read = if rest.starts_with('"') {
+            crate::core::sql_scan::leading_identifier(rest)
+        } else {
+            rest.find(|c: char| c.is_whitespace() || c == '(').map(|end| (rest[..end].to_ascii_lowercase(), end))
+        };
+        let (name, name_end) =
+            read.filter(|(name, _)| !name.is_empty()).ok_or_else(|| "a WITH clause names no query".to_string())?;
         let mut after_name = rest[name_end..].trim_start();
         let mut columns = None;
         if after_name.starts_with('(') {
             let open = after_name.as_ptr() as usize - rest.as_ptr() as usize;
             let close = matching_paren(rest, open).ok_or_else(|| format!("unterminated column list for '{}'", name))?;
-            let list: Vec<String> = rest[open + 1..close]
-                .split(',')
-                .map(|c| c.trim().trim_matches('"').to_string())
+            let inside = rest[open + 1..close].trim();
+            let list: Vec<String> = crate::core::sql_scan::split_top_level(inside, b',')
+                .into_iter()
+                .map(|c| {
+                    let c = c.trim();
+                    match c.strip_prefix('"').and_then(|c| c.strip_suffix('"')) {
+                        Some(quoted) => quoted.replace("\"\"", "\""),
+                        None => c.to_ascii_lowercase(),
+                    }
+                })
                 .collect();
-            if list.iter().any(|c| c.is_empty() || !c.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')) {
+            // (A last one left out is not among them.)
+            let readable = |c: &String| !c.is_empty() && c.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$');
+            if list.is_empty() || inside.ends_with(',') || !list.iter().all(readable) {
                 return Err(format!("syntax error in the column list of the WITH clause '{}'", name));
             }
             columns = Some(list);
@@ -137,7 +182,13 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         if after_name.len() < 2 || !after_name.as_bytes()[..2].eq_ignore_ascii_case(b"AS") {
             return Err(format!("expected AS after the WITH name '{}'", name));
         }
-        let after_as = after_name[2..].trim_start();
+        let mut after_as = after_name[2..].trim_start();
+        // `AS [NOT] MATERIALIZED`, which says how to run it and not what it
+        // gives: dropped, as `sql_scan::statement_shorthands` does.
+        let hint = if crate::core::sql_scan::starts_with_keyword(after_as, "NOT") { after_as[3..].trim_start() } else { after_as };
+        if crate::core::sql_scan::starts_with_keyword(hint, "MATERIALIZED") {
+            after_as = hint["MATERIALIZED".len()..].trim_start();
+        }
         if !after_as.starts_with('(') {
             return Err(format!("expected ( after AS in the WITH clause '{}'", name));
         }
@@ -1947,6 +1998,10 @@ const ENDS_ITEM: &[&str] = &[
 /// the nearest `FROM` that has one of the name says so: in `SELECT k.id FROM t
 /// k` it is `t`'s alias, before the alias is read. A name *preceded* by a dot
 /// is a column of something else and is left as it is.
+///
+/// `from` is the name exactly, as [`split_with`] gives it: `"Abc"` is not
+/// `abc`. A bare word is that name in lower case, or as it stands: a rewrite
+/// past the fold writes a stored name so.
 pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> String {
     use crate::core::sql_scan::{
         contains_ignore_ascii_case, is_identifier_byte, quoted_end, skip_comment, skip_quoted, starts_with_keyword,
@@ -1957,7 +2012,7 @@ pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> St
     }
     let bytes = sql.as_bytes();
     let upper = sql.to_ascii_uppercase();
-    let lower = from.to_ascii_lowercase();
+    let folded = !from.bytes().any(|b| b.is_ascii_uppercase());
     // Whether the bracket at `open` holds a query.
     let holds_a_query = |open: usize| {
         let inside = crate::core::sql_scan::after_leading_comments(&sql[open + 1..]);
@@ -2035,17 +2090,17 @@ pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> St
 
         let start = i;
         // A name in quotes stands where a bare one does, and is that name
-        // exactly, or a bare one's in lower case. It is no keyword.
+        // exactly. It is no keyword.
         let (word, is_name) = if in_quotes {
             i = quoted_end(bytes, i, b'"').max(i + 1);
             let name = sql.get(start + 1..i - 1).unwrap_or("").replace("\"\"", "\"");
-            ("", name == from || name == lower)
+            ("", name == from)
         } else {
             while i < bytes.len() && is_identifier_byte(bytes[i]) {
                 i += 1;
             }
-            let word = &upper[start..i];
-            (word, word.eq_ignore_ascii_case(&lower))
+            let written = &sql[start..i];
+            (&upper[start..i], written == from || (folded && written.eq_ignore_ascii_case(from)))
         };
         let after_dot = start > 0 && bytes[start - 1] == b'.';
         let qualifies = bytes.get(i) == Some(&b'.');
@@ -2175,6 +2230,92 @@ pub fn has_with_clause(sql: &str) -> bool {
         && trimmed[4..].starts_with(|c: char| c.is_whitespace() || c == '(')
 }
 
+/// A client's statement with its `WITH` clauses as they are run: those a part
+/// has of its own in the statement's ([`hoist_own_with`],
+/// [`hoist_nested_with`]), under names every reader takes
+/// ([`plain_item_names`]). `None` when it stays as written.
+///
+/// Its bare names are folded first, as the whole statement's are in the end
+/// (`sql_scan::fold_core_statement`): `Abc` beside `"Abc"` is `abc`.
+pub(crate) fn settle_client_with(sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"with") {
+        return None;
+    }
+    let folded = crate::core::sql_scan::fold_unquoted_identifiers(sql);
+    let mut settled: Option<String> = None;
+    for pass in [hoist_own_with as fn(&str) -> Option<String>, hoist_nested_with, plain_item_names] {
+        if let Some(text) = pass(settled.as_deref().unwrap_or(&folded)) {
+            settled = Some(text);
+        }
+    }
+    settled
+}
+
+/// The items of the statement's `WITH` whose names have a capital, a dot, a
+/// quote or anything else no bare word has, under fresh bare names: `WITH
+/// "My CTE" AS (…) … FROM "My CTE"`. Some reader below takes `"Abc"` for
+/// `abc`, a table `tn` for an item `"TN"`, or ends a name at its bracket, and
+/// one written once more loses its quotes.
+///
+/// An item whose name stands where it is no relation's (a label, the table
+/// written, a row as a value), or which a `WITH` further in gives again,
+/// keeps it. `None` when nothing is renamed.
+fn plain_item_names(sql: &str) -> Option<String> {
+    if !sql.contains('"') {
+        return None;
+    }
+    let sql = sql.trim_start();
+    let front = if crate::core::sql_scan::starts_with_keyword(sql, "INSERT") { Some(hoist_insert_with(sql)?) } else { None };
+    let sql = front.as_deref().unwrap_or(sql);
+    let (mut defs, mut rest) = split_with(sql).ok()??;
+    let bare = |name: &str| name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b >= 0x80);
+    if defs.iter().all(|d| bare(&d.name)) {
+        return None;
+    }
+    let lower = sql.to_ascii_lowercase();
+    let mut count = 0usize;
+    let mut renamed = false;
+    for k in 0..defs.len() {
+        let name = defs[k].name.clone();
+        if bare(&name) || defs.iter().filter(|d| d.name == name).count() > 1 {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        let given_again = |text: &str| crate::core::rql::views::cte_names(text).contains(&key);
+        if given_again(&rest) || defs.iter().any(|d| given_again(&d.body)) {
+            continue;
+        }
+        let new = loop {
+            count += 1;
+            let candidate = format!("rdb_with_{}_{count}", bare_stem(&name));
+            if !lower.contains(&candidate) {
+                break candidate;
+            }
+        };
+        // One that does not recurse and names itself reads what has that name
+        // around it.
+        let first = if defs[k].recursive { 0 } else { k + 1 };
+        let bodies: Vec<String> = defs[first..].iter().map(|d| replace_relation_references(&d.body, &name, &new)).collect();
+        let after = replace_relation_references(&rest, &name, &new);
+        let quoted = crate::core::rql::views::quote_ident(&name);
+        if after.contains(&quoted) || bodies.iter().any(|b| b.contains(&quoted)) {
+            continue;
+        }
+        for (def, body) in defs[first..].iter_mut().zip(bodies) {
+            def.body = body;
+        }
+        rest = after;
+        defs[k].name = new;
+        renamed = true;
+    }
+    if !renamed {
+        return None;
+    }
+    let clauses: Vec<String> = defs.iter().map(|d| format!("{} AS ({})", d.head(), d.body)).collect();
+    let recursive = if defs.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
+    Some(format!("WITH {recursive}{} {rest}", clauses.join(", ")))
+}
+
 /// A `WITH` inside a derived table or another definition, `FROM (WITH q AS
 /// (…) SELECT … FROM q) x`, moved to the statement's own `WITH` under a name
 /// nothing else in the statement has: only that one is run. A derived table
@@ -2202,17 +2343,12 @@ pub(crate) fn hoist_nested_with(sql: &str) -> Option<String> {
         Some((defs, rest)) => (defs, rest),
         None => (Vec::new(), sql.to_string()),
     };
-    // Written back as they were read: a name that needs its quotes is not.
-    let plain = |name: &str| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if !defs.iter().all(|d| plain(&d.name)) {
-        return None;
-    }
     let lower = sql.to_ascii_lowercase();
     let mut count = 0usize;
     let mut fresh = |name: &str| loop {
         count += 1;
-        let candidate = format!("{name}_{count}");
-        if !lower.contains(&candidate.to_ascii_lowercase()) {
+        let candidate = format!("{}_{count}", bare_stem(name));
+        if !lower.contains(&candidate) {
             return candidate;
         }
     };
@@ -2245,16 +2381,7 @@ pub(crate) fn hoist_nested_with(sql: &str) -> Option<String> {
     if recursive && all.iter().any(|d| !d.recursive && names_itself(&d.body, &d.name)) {
         return None;
     }
-    let clauses: Vec<String> = all
-        .iter()
-        .map(|d| match &d.columns {
-            Some(columns) => {
-                let columns: Vec<String> = columns.iter().map(|c| crate::core::rql::ctas::quote_ident(c)).collect();
-                format!("{} ({}) AS ({})", d.name, columns.join(", "), d.body)
-            }
-            None => format!("{} AS ({})", d.name, d.body),
-        })
-        .collect();
+    let clauses: Vec<String> = all.iter().map(|d| format!("{} AS ({})", d.head(), d.body)).collect();
     Some(format!("WITH {}{} {}", if recursive { "RECURSIVE " } else { "" }, clauses.join(", "), rest))
 }
 
@@ -2297,18 +2424,17 @@ pub(crate) fn hoist_own_with(sql: &str) -> Option<String> {
     let mut count = 0usize;
     let mut fresh = |name: &str| loop {
         count += 1;
-        let candidate = format!("{name}_{count}");
-        if !lower.contains(&candidate.to_ascii_lowercase()) {
+        let candidate = format!("{}_{count}", bare_stem(name));
+        if !lower.contains(&candidate) {
             return candidate;
         }
     };
-    // Written back as they were read, in quotes where they need them.
-    let plain = |name: &str| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     // Every part's text but the one at `at`.
-    let elsewhere = |at: usize, name: &str| {
-        let name = name.to_ascii_lowercase();
+    let elsewhere = |at: usize, own_name: &str| {
+        // (A quote in a name is written twice.)
+        let name = own_name.to_ascii_lowercase().replace('"', "\"\"");
         defs.iter().enumerate().any(|(i, d)| {
-            d.name.to_ascii_lowercase() == name || (i != at && d.body.to_ascii_lowercase().contains(&name))
+            d.name.eq_ignore_ascii_case(own_name) || (i != at && d.body.to_ascii_lowercase().contains(&name))
         }) || (at < defs.len() && rest.to_ascii_lowercase().contains(&name))
     };
     let mut moved: Vec<(Vec<CteDef>, Option<String>)> = Vec::new();
@@ -2327,7 +2453,7 @@ pub(crate) fn hoist_own_with(sql: &str) -> Option<String> {
             }
             // `DELETE FROM t` of a table named as the definition is: which of
             // the two a word means is not told apart here.
-            if !plain(&name) || target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&name)) {
+            if target.as_deref() == Some(name.as_str()) {
                 return None;
             }
             let new = fresh(&name);
@@ -2359,16 +2485,7 @@ pub(crate) fn hoist_own_with(sql: &str) -> Option<String> {
     if recursive && all.iter().any(|d| !d.recursive && names_itself(&d.body, &d.name)) {
         return None;
     }
-    let clauses: Vec<String> = all
-        .iter()
-        .map(|d| {
-            let name = if plain(&d.name) { d.name.clone() } else { crate::core::rql::views::quote_ident(&d.name) };
-            let columns = d.columns.as_ref().map_or_else(String::new, |columns| {
-                format!(" ({})", columns.iter().map(|c| crate::core::rql::ctas::quote_ident(c)).collect::<Vec<_>>().join(", "))
-            });
-            format!("{name}{columns} AS ({})", d.body)
-        })
-        .collect();
+    let clauses: Vec<String> = all.iter().map(|d| format!("{} AS ({})", d.head(), d.body)).collect();
     Some(format!("WITH {}{} {after}", if recursive { "RECURSIVE " } else { "" }, clauses.join(", ")))
 }
 
@@ -2408,10 +2525,9 @@ fn take_nested_with(
             let t = text.trim_start();
             t.starts_with('(') || ["SELECT", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(t, w))
         };
-        let plain = |name: &str| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
         // One left inside, which may give a name again, keeps this one here.
         let holds_one = memchr::memchr_iter(b'(', group.as_bytes()).any(|p| starts_with_with(group[p + 1..].trim_start()));
-        if holds_one || !reads(&query) || !defs.iter().all(|d| reads(&d.body) && plain(&d.name)) {
+        if holds_one || !reads(&query) || !defs.iter().all(|d| reads(&d.body)) {
             continue;
         }
         for k in 0..defs.len() {
@@ -2492,21 +2608,10 @@ pub fn hoist_insert_with(sql: &str) -> Option<String> {
         return None;
     }
     let (defs, rest) = split_with(source).ok()??;
-    // A name that needs its quotes has lost them.
-    let written = |name: &str| match name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        true => name.to_string(),
-        false => crate::core::rql::views::quote_ident(name),
-    };
     // Rebuilt with what the clause said beyond names and bodies: dropping
     // `RECURSIVE` ran a recursive body as a plain UNION over whatever table
     // shares the CTE's name, and dropping a column list renamed the columns.
-    let clauses: Vec<String> = defs
-        .iter()
-        .map(|def| match &def.columns {
-            Some(columns) => format!("{} ({}) AS ({})", written(&def.name), columns.join(", "), def.body),
-            None => format!("{} AS ({})", written(&def.name), def.body),
-        })
-        .collect();
+    let clauses: Vec<String> = defs.iter().map(|def| format!("{} AS ({})", def.head(), def.body)).collect();
     let recursive = if defs.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
     Some(format!("WITH {recursive}{} {} {}{}", clauses.join(", "), head.trim_end(), rest, tail))
 }
@@ -4797,5 +4902,56 @@ mod derived_tests {
         assert_eq!(read(r#"SELECT "My CTE".a FROM "My CTE""#), "SELECT m.a FROM m");
         // A label of that name is no relation, nor is text.
         assert_eq!(read(r#"SELECT a AS "My CTE" FROM t WHERE v = '"My CTE"'"#), r#"SELECT a AS "My CTE" FROM t WHERE v = '"My CTE"'"#);
+    }
+
+    /// `"Abc"` is not `abc`, which any bare spelling is; past the fold a bare
+    /// `Abc` is a stored name.
+    #[test]
+    fn a_name_is_told_from_one_of_another_case() {
+        let sql = r#"SELECT "Abc".a, abc.a, "abc".b FROM "Abc", abc"#;
+        assert_eq!(replace_relation_references(sql, "Abc", "m"), r#"SELECT m.a, abc.a, "abc".b FROM m, abc"#);
+        assert_eq!(replace_relation_references(sql, "abc", "m"), r#"SELECT "Abc".a, m.a, m.b FROM "Abc", m"#);
+        assert_eq!(replace_relation_references("SELECT Abc.a FROM Abc", "abc", "m"), "SELECT m.a FROM m");
+        assert_eq!(replace_relation_references("SELECT Abc.a FROM Abc", "Abc", "m"), "SELECT m.a FROM m");
+    }
+
+    #[test]
+    fn a_definitions_name_is_read_and_written_whole() {
+        let sql = r#"WITH "My CTE"AS(SELECT 1), "a""(b" ("Id", Nn) AS NOT MATERIALIZED (SELECT 2, 3), Abc AS MATERIALIZED (SELECT 4), "select" AS (SELECT 5) SELECT 6"#;
+        let (defs, rest) = split_with(sql).expect("split").expect("a WITH");
+        assert_eq!(defs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["My CTE", "a\"(b", "abc", "select"]);
+        assert_eq!(
+            defs.iter().map(CteDef::head).collect::<Vec<_>>(),
+            [r#""My CTE""#, r#""a""(b" ("Id", nn)"#, "abc", r#""select""#]
+        );
+        assert_eq!((defs[1].body.as_str(), rest.as_str()), ("SELECT 2, 3", "SELECT 6"));
+        assert!(split_with(r#"WITH "" AS (SELECT 1) SELECT 1"#).is_err());
+    }
+
+    /// A client's items go by bare names, but where the name is not a
+    /// relation's.
+    #[test]
+    fn a_clients_quoted_items_get_bare_names() {
+        let settled = |sql: &str| settle_client_with(sql);
+        assert_eq!(
+            settled(r#"with "Abc" as (select 1 as a), abc as (select a from "Abc") select "Abc".a, ABC.a from "Abc", ABC"#).as_deref(),
+            Some("WITH rdb_with_abc_1 AS (select 1 as a), abc AS (select a from rdb_with_abc_1) select rdb_with_abc_1.a, abc.a from rdb_with_abc_1, abc")
+        );
+        assert_eq!(
+            settled(r#"insert into t with "a.b" ("Id") as (select 1) select "a.b"."Id" from "a.b""#).as_deref(),
+            Some(r#"WITH rdb_with_ab_1 ("Id") AS (select 1) insert into t select rdb_with_ab_1."Id" from rdb_with_ab_1"#)
+        );
+        assert_eq!(
+            settled(r#"select * from (with "Q r" as (select 1 as a) select a from "Q r") x"#).as_deref(),
+            Some("WITH qr_1 AS (select 1 as a) select * from (select a from qr_1) x")
+        );
+        for kept in [
+            r#"with "abc" as (select 1 as a) select a from "abc""#,
+            r#"with "Abc" as (select 1 as a) select "Abc" from "Abc""#,
+            r#"with "Abc" as (select 1 as a) select a as "Abc" from "Abc""#,
+            r#"select a from t where v = 'with "Abc"'"#,
+        ] {
+            assert_eq!(settled(kept), None, "{kept}");
+        }
     }
 }

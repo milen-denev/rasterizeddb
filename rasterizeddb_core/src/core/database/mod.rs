@@ -8255,8 +8255,13 @@ async fn process_native_request_plain(
     // none, so a statement naming no encrypted table (`SELECT 'rdbenc1:…'`,
     // a copy of a cell in another table) had any connection's ciphertext
     // decrypted. Asked only where there is something to decrypt.
-    let reader = if crate::core::column_crypto::active(&context.database) {
-        Some((principal.user.clone(), native_admin(&context, &principal, session).await))
+    // And for a role held to privileges where there are functions: one that
+    // a column's DEFAULT calls may read a table (`table_defaults::allowed`),
+    // and with no role said it was read for anyone.
+    let decrypts = crate::core::column_crypto::active(&context.database);
+    let reader = if decrypts || context.database.has_table(crate::core::rql::functions::FUNCTION_TABLE) {
+        let admin = native_admin(&context, &principal, session).await;
+        (decrypts || !admin).then(|| (principal.user.clone(), admin))
     } else {
         None
     };

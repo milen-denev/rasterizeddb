@@ -40,6 +40,7 @@
 ### Functions a table calls
 
 - **A `DEFAULT`, a `CHECK`, a generated column and an expression index call their function as it is now.** They kept the body it had when the table was declared, so `CREATE OR REPLACE FUNCTION` changed nothing for them, and a table with a replaced JavaScript function took no writes after a restart. `pg_dump` and the catalogue show the call as you wrote it.
+- **A `DEFAULT` whose function reads a table is worked out at each write**, as in PostgreSQL: `v int DEFAULT price_of(2)` gives a row the value of that moment, in the transaction of the `INSERT`. 1.2.9 worked it out once, when the table was declared, and gave every row that value. `ALTER TABLE … ADD COLUMN` gives the rows there one value. The role that writes needs `SELECT` on what the function reads, unless it is `SECURITY DEFINER`. Refused (0A000): a function whose body has a `WITH` or reads a partitioned table, one that reads a table with row security for the role that writes (through a view or a `SECURITY DEFINER` function too), and a value that may differ for each row (`random()`, or a `VOLATILE` function that reads the table being written) in `SET v = DEFAULT` over many rows and in `ADD COLUMN` on a table with rows. A `CHECK`, a generated column and an index still take no function that reads a table. A query written in the `DEFAULT` itself (`DEFAULT (SELECT 1)`) is refused (0A000), as in PostgreSQL; its value of that moment was kept.
 - **A `DEFAULT` that fails fails the `INSERT` or `COPY`.** It stored 0 or an empty text and said nothing.
 - **`DROP FUNCTION` is refused while a table calls the function** (2BP01), with `CASCADE` too, and `ALTER FUNCTION … RENAME` as well (0A000). Drop the default, constraint, column or index first. Of several functions with one name, the one with the number of arguments the table's call has is the one kept.
 - **`DROP COLUMN` of a column a generated column reads is refused** (2BP01), as in PostgreSQL. With `CASCADE` the generated column goes too. The column went alone, and the table took no more writes. An index over an expression goes with a column it reads.
@@ -72,6 +73,9 @@
 - **`inet::text` has the netmask of a single host**: `10.0.0.1/32`, as in PostgreSQL, also when an `inet` is stored in a text column. The value itself still prints as `10.0.0.1`. A comparison such as `ip::text = '10.0.0.1'` no longer matches: use `host(ip)` or `ip = '10.0.0.1'`. A generated column or an index over `ip::text` keeps the old text for rows already there until they are written again: `UPDATE t SET ip = ip`.
 - **`WITH "Name" AS (…)`**: a query may name the part in quotes, `FROM "Name"`. It was "relation does not exist".
 - **`ON CONFLICT … DO UPDATE SET note = 'do nothing'` updates the row.** The words in a value were read as `DO NOTHING`, and the row was left as it was without an error.
+- **PL/pgSQL runs utility statements**: `SET`, `SET LOCAL`, `RESET`, `LOCK TABLE`, `ANALYZE`, `REINDEX`, `REFRESH MATERIALIZED VIEW`, `DISCARD`, `LISTEN`, `PREPARE`, `SHOW x INTO v` and `EXPLAIN … INTO v` in a `DO` block, a function or a trigger. They were "syntax error in PL/pgSQL". A setting or a lock belongs to the transaction, and a failure undoes the setting. What PostgreSQL refuses there is refused with its code, inside `EXECUTE` too, where some of it ran: `VACUUM`, `REINDEX CONCURRENTLY`, `DISCARD ALL` and `CREATE DATABASE` or `DROP DATABASE` (25001), `COPY` to or from the client, `SAVEPOINT`, and an `EXECUTE` of `BEGIN`, `COMMIT` or `ROLLBACK` (0A000).
+- **A `SECURITY DEFINER` function that sets a parameter gives the session back to its caller.** After one in PL/pgSQL that called `set_config()`, the session went on as the function's owner, with the owner's rights. `SET ROLE` and `SET SESSION AUTHORIZATION` inside such a function are refused (42501), as in PostgreSQL.
+- **`LOCK TABLE` asks for a privilege on the table** (42501), as in PostgreSQL: `UPDATE`, `DELETE`, `TRUNCATE` or `MAINTAIN` for any mode, `INSERT` for `ROW EXCLUSIVE` and weaker, `SELECT` for `ACCESS SHARE`. Any role could lock any table. `SET TRANSACTION READ WRITE` in a `READ ONLY` transaction that has run a query is refused (25001).
 - **A NUL in an error or a notice no longer breaks the connection.** It is shown as `\0`.
 
 ### Triggers
@@ -204,7 +208,7 @@ All of these are off unless set.
 
 ### Upgrading and going back
 
-**Read the changed behaviour above first; functions need no step.** One case to look at: a declaration in 1.2.9 that calls a `LANGUAGE sql` function was stored without the function's name, so it keeps the body of that day. Declare it again to have it follow the function: `ALTER TABLE t ALTER COLUMN v SET DEFAULT f()`. Declarations that call a JavaScript function need nothing.
+**Read the changed behaviour above first; functions need no step.** One case to look at: a declaration in 1.2.9 that calls a `LANGUAGE sql` function was stored without the function's name, so it keeps the body of that day, or the one value when the function reads a table. Declare it again to have it follow the function: `ALTER TABLE t ALTER COLUMN v SET DEFAULT f()`. Declarations that call a JavaScript function need nothing.
 
 **Going back to 1.2.9** works on the same data directory, unless it has one of the things older versions refuse (see the changed behaviour above). It evaluates the function bodies as they were when the table was declared. One limit: when a declaration is so long that the call and the function's body do not fit in its record together (256 bytes for a `DEFAULT`, 512 for a `CHECK` or a generated column), only the call is stored, and 1.2.9 does not know the function there. For such a declaration, with no error at the start, 1.2.9:
 
@@ -212,7 +216,9 @@ All of these are off unless set.
 - does not enforce a `CHECK`,
 - refuses writes to a table with such a generated column.
 
-Before you go back, drop declarations that call a function with a long body, or make the function short.
+The same happens, whatever its length, to a `DEFAULT` whose function reads a table.
+
+Before you go back, drop declarations that call a function with a long body, or make the function short, and drop each `DEFAULT` whose function reads a table. Set again on 1.2.9, such a default has the value of that moment.
 
 ## 1.2.9 (2026-12-22)
 

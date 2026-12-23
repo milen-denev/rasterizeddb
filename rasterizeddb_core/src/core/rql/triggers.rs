@@ -674,7 +674,7 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
 }
 
 /// `text` with each comment outside its strings made a space.
-fn without_comments(text: &str) -> String {
+pub(crate) fn without_comments(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let (mut copied, mut i) = (0, 0);
@@ -1018,9 +1018,64 @@ fn case_statement(first: String, items: &[String], at: &mut usize) -> Result<PlS
     }
 }
 
+/// `item` without its `INTO [STRICT] a, b`, which is at `into`: the targets
+/// end at the clause that follows them.
+fn into_variables(item: &str, into: usize) -> Result<PlStmt, Refusal> {
+    let after = item[into + 4..].trim_start();
+    let after = match head(after).as_str() {
+        "STRICT" => after[6..].trim_start(),
+        _ => after,
+    };
+    let end = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION"]
+        .iter()
+        .filter_map(|k| keyword_at(after, k))
+        .min()
+        .unwrap_or(after.len());
+    let targets: Vec<String> =
+        after[..end].split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
+    if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
+        return Err(("42601", format!("SELECT … INTO names no variable: {item}")));
+    }
+    Ok(PlStmt::SelectInto { targets, query: format!("{} {}", item[..into].trim_end(), &after[end..]) })
+}
+
+/// Where the `INTO` of a `SHOW` or an `EXPLAIN` that names variables stands:
+/// not that of the `INSERT INTO` or `MERGE INTO` explained.
+fn explained_into(item: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = crate::core::rql::join::find_keyword(item, "INTO", from) {
+        let before = item[..at].split_whitespace().next_back().unwrap_or("");
+        if !["INSERT", "MERGE"].iter().any(|w| before.eq_ignore_ascii_case(w)) {
+            return Some(at);
+        }
+        from = at + 4;
+    }
+    None
+}
+
+/// The utility statements a body may hold besides DDL, by their first word:
+/// PostgreSQL's, and this engine's own. What of them a body may not run is
+/// refused when it is reached (`trigger_exec::body_refusal`), so a handler
+/// can take the error. None of them reads the body's variables: `SET x = v`
+/// sets the text `v`, as in PostgreSQL.
+pub(crate) fn is_utility(first: &str) -> bool {
+    [
+        "SET", "RESET", "SHOW", "LOCK", "ANALYZE", "ANALYSE", "VACUUM", "REINDEX", "REFRESH", "CLUSTER", "CHECKPOINT", "DISCARD",
+        "LISTEN", "UNLISTEN", "NOTIFY", "COPY", "IMPORT", "SECURITY", "PREPARE", "DEALLOCATE", "REASSIGN", "SAVEPOINT", "RELEASE",
+        "START", "ABORT", "SETTLE", "UNSETTLE", "VERIFY", "VAULT", "BROKER", "STORAGE", "KV",
+    ]
+    .iter()
+    .any(|w| first.eq_ignore_ascii_case(w))
+}
+
 fn simple(item: &str) -> Result<PlStmt, Refusal> {
     let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
     let first = head(item);
+    // A variable may have the name of a statement: `lock := 1`, `set = 2`.
+    let after = item[first.len()..].trim_start();
+    if !first.is_empty() && (after.starts_with(":=") || after.starts_with('=')) {
+        return assignment(item);
+    }
     Ok(match first.as_str() {
         "RETURN" => {
             let rest = item[6..].trim();
@@ -1038,22 +1093,7 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             if first == "SELECT"
                 && let Some(into) = keyword_at(item, "INTO")
             {
-                let after = item[into + 4..].trim_start();
-                let after = match head(after).as_str() {
-                    "STRICT" => after[6..].trim_start(),
-                    _ => after,
-                };
-                let end = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION"]
-                    .iter()
-                    .filter_map(|k| keyword_at(after, k))
-                    .min()
-                    .unwrap_or(after.len());
-                let targets: Vec<String> =
-                    after[..end].split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
-                if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
-                    return Err(("42601", format!("SELECT … INTO names no variable: {item}")));
-                }
-                return Ok(PlStmt::SelectInto { targets, query: format!("{} {}", item[..into].trim_end(), &after[end..]) });
+                return into_variables(item, into);
             }
             // `INSERT … RETURNING a, b INTO x, y`: the write without its
             // `INTO`, whose targets end the statement.
@@ -1081,6 +1121,13 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "MERGE" | "NOTIFY" | "EXECUTE" => {
             PlStmt::Sql(item.to_string())
         }
+        // `SHOW x INTO v`, `EXPLAIN … INTO v`; with no `INTO` their rows have
+        // nowhere to go, which running them says.
+        "SHOW" | "EXPLAIN" => match explained_into(item) {
+            Some(into) => into_variables(item, into)?,
+            None => PlStmt::Sql(item.to_string()),
+        },
+        word if is_utility(word) => PlStmt::Sql(item.to_string()),
         "EXIT" | "CONTINUE" => {
             let rest = item[first.len()..].trim();
             let when = match head(rest).as_str() {
@@ -1104,19 +1151,22 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
         "GET" | "OPEN" | "FETCH" | "CLOSE" | "CALL" | "ASSERT" => {
             return Err(unsupported(&first));
         }
-        _ => {
-            let (at, len) = match item.find(":=") {
-                Some(at) => (at, 2),
-                None => (item.find('=').ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?, 1),
-            };
-            let target = item[..at].trim().to_ascii_lowercase();
-            // (A quoted column's name may hold a space: `NEW."a b" := 1`.)
-            if target.is_empty() || target.split('"').step_by(2).any(|part| part.contains(' ')) {
-                return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
-            }
-            PlStmt::Assign { target, expr: item[at + len..].trim().to_string() }
-        }
+        _ => assignment(item)?,
     })
+}
+
+/// `target := expression`, or with `=`.
+fn assignment(item: &str) -> Result<PlStmt, Refusal> {
+    let (at, len) = match item.find(":=") {
+        Some(at) => (at, 2),
+        None => (item.find('=').ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?, 1),
+    };
+    let target = item[..at].trim().to_ascii_lowercase();
+    // (A quoted column's name may hold a space: `NEW."a b" := 1`.)
+    if target.is_empty() || target.split('"').step_by(2).any(|part| part.contains(' ')) {
+        return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
+    }
+    Ok(PlStmt::Assign { target, expr: item[at + len..].trim().to_string() })
 }
 
 fn raise(item: &str) -> Result<PlStmt, Refusal> {
@@ -1179,6 +1229,35 @@ pub(crate) fn names_rows(schema: &crate::core::row::schema::TableSchema) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utility_statements_and_variables_of_their_names() {
+        let one = |text: &str| simple(text);
+        for text in [
+            "SET LOCAL app.org = v", "SET search_path TO a, b", "RESET ALL", "LOCK TABLE s IN SHARE MODE", "ANALYZE", "analyse s",
+            "VACUUM h", "REINDEX TABLE s", "REFRESH MATERIALIZED VIEW mv", "DISCARD PLANS", "LISTEN c", "COPY s TO STDOUT",
+            "PREPARE q AS SELECT 1", "DEALLOCATE q", "SAVEPOINT a", "START TRANSACTION", "SHOW lock_timeout", "EXPLAIN SELECT 1",
+            "EXPLAIN INSERT INTO s VALUES (1)", "SETTLE TABLE s", "SET CONFIG a = 1",
+        ] {
+            assert_eq!(one(text).unwrap(), PlStmt::Sql(text.into()), "{text}");
+        }
+        for name in ["set", "lock", "analyze", "reset", "listen", "comment", "copy", "show", "vacuum", "checkpoint"] {
+            for text in [format!("{name} := 1 + 2"), format!("{name}:=1 + 2"), format!("{name} = 1 + 2"), format!("{name}=1 + 2")] {
+                assert_eq!(one(&text).unwrap(), PlStmt::Assign { target: name.into(), expr: "1 + 2".into() }, "{text}");
+            }
+        }
+        assert_eq!(
+            one("SHOW lock_timeout INTO v").unwrap(),
+            PlStmt::SelectInto { targets: vec!["v".into()], query: "SHOW lock_timeout ".into() }
+        );
+        assert_eq!(
+            one("EXPLAIN INSERT INTO s VALUES (1) INTO v").unwrap(),
+            PlStmt::SelectInto { targets: vec!["v".into()], query: "EXPLAIN INSERT INTO s VALUES (1) ".into() }
+        );
+        for text in ["FOO BAR", "TABLE s", "ROLLBACK TO a", "COMMIT PREPARED 'x'"] {
+            assert_eq!(one(text).unwrap_err().0, "42601", "{text}");
+        }
+    }
 
     #[test]
     fn trigger_statements_are_read() {

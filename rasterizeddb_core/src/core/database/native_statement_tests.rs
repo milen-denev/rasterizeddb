@@ -2408,3 +2408,66 @@ async fn a_read_only_block_refuses_a_computed_nextval() {
     assert!(said.errors.is_empty(), "{:?}", said.errors);
     assert_eq!(said.results[0].1[0][0].as_deref(), Some("1"));
 }
+
+/// A default whose function reads a table is worked out for each write over
+/// the native protocol too, in its transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_that_reads_a_table_over_native() {
+    let (_dir, db) = database().await;
+    let c = context(&db, false);
+    let session = crate::pgwire::NativeSession::new(db.clone(), "svc", true, false, false);
+    for sql in [
+        "CREATE TABLE s (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO s VALUES (1, 10), (2, 20)",
+        "CREATE FUNCTION g_s(k int) RETURNS int LANGUAGE sql AS $$ SELECT v FROM s WHERE id = k $$",
+        "CREATE TABLE df (id INT PRIMARY KEY, v INT DEFAULT g_s(2))",
+        "INSERT INTO df (id) VALUES (1)",
+        "UPDATE s SET v = 21 WHERE id = 2",
+        "INSERT INTO df (id) VALUES (2), (3)",
+        "BEGIN; UPDATE s SET v = 22 WHERE id = 2; INSERT INTO df (id) VALUES (4); COMMIT",
+        "UPDATE df SET v = DEFAULT WHERE id = 1",
+    ] {
+        let said = simple(&c, Some(&session), sql).await;
+        assert!(said.errors.is_empty(), "{sql}: {said:?}");
+    }
+    let said = simple(&c, Some(&session), "SELECT string_agg(v::text, ',' ORDER BY id) FROM df").await;
+    assert_eq!(said.results[0].1[0][0].as_deref(), Some("22,21,21,22"), "{said:?}");
+}
+
+/// The role that writes over the native path is asked for what such a
+/// default reads, as over pgwire: a plain `INSERT` is run there with no
+/// session of pgwire's to say whose it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_is_no_way_to_read_a_table_over_native() {
+    let (_dir, db) = database().await;
+    let c = context(&db, true);
+    let admin = crate::pgwire::NativeSession::new(db.clone(), "svc", true, true, false);
+    for sql in [
+        "CREATE ROLE writer LOGIN PASSWORD 'pw'",
+        "CREATE TABLE s (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO s VALUES (1, 10)",
+        "CREATE FUNCTION g_s(k int) RETURNS int LANGUAGE sql AS $$ SELECT v FROM s WHERE id = k $$",
+        "CREATE TABLE df (id INT PRIMARY KEY, v INT DEFAULT g_s(1))",
+        "GRANT SELECT, INSERT ON df TO writer",
+    ] {
+        let said = simple(&c, Some(&admin), sql).await;
+        assert!(said.errors.is_empty(), "{sql}: {said:?}");
+    }
+    let writer = crate::pgwire::NativeSession::new(db.clone(), "writer", false, true, false);
+    let ask = |sql: &'static str| {
+        let (c, writer) = (c.clone(), &writer);
+        async move {
+            let role = std::sync::Arc::new(rastcp::session::Principal::new("writer", false));
+            process_native_request(c, role, Some(writer), sql.as_bytes().to_vec()).await
+        }
+    };
+    let refused = ask("INSERT INTO df (id) VALUES (1)").await;
+    assert_eq!(refused.first(), Some(&3), "{}", text(&refused));
+    assert!(text(&refused).contains("permission denied"), "{}", text(&refused));
+    let given = ask("INSERT INTO df (id, v) VALUES (2, 5)").await;
+    assert_ne!(given.first(), Some(&3), "{}", text(&given));
+    let said = simple(&c, Some(&admin), "GRANT SELECT ON s TO writer").await;
+    assert!(said.errors.is_empty(), "{said:?}");
+    let taken = ask("INSERT INTO df (id) VALUES (3)").await;
+    assert_ne!(taken.first(), Some(&3), "{}", text(&taken));
+}
