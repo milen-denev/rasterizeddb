@@ -357,17 +357,17 @@ async fn a_settled_rows_column_is_not_changed_under_it() {
         ok(&db, &mut s, sql).await;
     }
     for sql in [
-        "ALTER TABLE carts RENAME COLUMN v TO w",
-        "ALTER TABLE carts DROP COLUMN v",
         "ALTER TABLE carts ALTER COLUMN v TYPE BIGINT",
         "ALTER TABLE carts ADD COLUMN n INT DEFAULT 7",
         "ALTER TABLE carts ADD COLUMN n INT GENERATED ALWAYS AS (v + 1) STORED",
         "ALTER TABLE carts ADD COLUMN doc JSONB",
-        "ALTER TABLE carts ADD COLUMN n INT, DROP COLUMN v",
     ] {
         let e = failed(&db, &mut s, sql).await;
         assert!(e.contains("0A000") && e.contains("settling table"), "{sql}: {e}");
     }
+    // The settled side's columns are the table's to say.
+    let e = failed(&db, &mut s, "ALTER TABLE carts_settled RENAME COLUMN v TO w").await;
+    assert!(e.contains("0A000") && e.contains("holds the settled rows of"), "{e}");
     // What the settled side follows, and what does not concern it.
     for sql in [
         "ALTER TABLE carts ADD COLUMN n INT",
@@ -380,6 +380,90 @@ async fn a_settled_rows_column_is_not_changed_under_it() {
     }
     assert_eq!(column(&db, &mut s, "SELECT v FROM carts_all ORDER BY id").await, ["1", "2", "3"]);
     assert_eq!(column(&db, &mut s, "SELECT n FROM carts_all WHERE n IS NOT NULL").await, ["33"]);
+}
+
+/// An ALTER of a settling table is one of both sides and of the view of
+/// both, whose owner, grants and readers stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settling_tables_columns_are_altered_on_both_sides() {
+    for grouped in [false, true] {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        for sql in [
+            "CREATE ROLE reader LOGIN PASSWORD 'pw'",
+            "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN NOT NULL, v INT) SETTLE WHEN (done AND v > 0)",
+            "GRANT SELECT ON carts_all TO reader",
+            "INSERT INTO carts VALUES (1, true, 1), (2, false, 2)",
+            "SETTLE TABLE carts",
+            "CREATE VIEW up AS SELECT v + 1 AS n FROM carts_all",
+            "CREATE VIEW st AS SELECT * FROM carts_all",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        if grouped {
+            move_waiting(&db, "carts_settled").await.unwrap();
+        }
+        let whole = "SELECT id || ':' || w FROM carts_all ORDER BY id";
+        // Undone with its block, and done.
+        for sql in ["BEGIN", "ALTER TABLE carts RENAME COLUMN v TO w"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(column(&db, &mut s, whole).await, ["1:1", "2:2"]);
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(column(&db, &mut s, "SELECT v FROM carts_all ORDER BY id").await, ["1", "2"]);
+        assert_eq!(tag(&db, &mut s, "ALTER TABLE carts RENAME COLUMN v TO w").await, "ALTER TABLE");
+        assert_eq!(column(&db, &mut s, whole).await, ["1:1", "2:2"]);
+        assert_eq!(column(&db, &mut s, "SELECT n FROM up ORDER BY n").await, ["2", "3"]);
+        // (PostgreSQL's view shows what its columns were called.)
+        assert_eq!(column(&db, &mut s, "SELECT v FROM st ORDER BY id").await, ["1", "2"]);
+        // The rule reads the column under its new name.
+        for sql in ["INSERT INTO carts VALUES (3, true, 0), (4, true, 4)", "SETTLE TABLE carts"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(column(&db, &mut s, "SELECT id FROM carts_settled ORDER BY id").await, ["1", "4"]);
+        // A new column is there at once, NULL for what settled before it.
+        for sql in ["ALTER TABLE carts ADD COLUMN c TEXT", "INSERT INTO carts VALUES (5, false, 5, 'x')"] {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(column(&db, &mut s, "SELECT coalesce(c, '-') FROM carts_all ORDER BY id").await, ["-", "-", "-", "-", "x"]);
+        // What the rule or a view needs is not dropped.
+        assert!(failed(&db, &mut s, "ALTER TABLE carts DROP COLUMN w").await.contains("SETTLE WHEN"));
+        ok(&db, &mut s, "CREATE VIEW cs AS SELECT c FROM carts_all").await;
+        let e = failed(&db, &mut s, "ALTER TABLE carts DROP COLUMN c").await;
+        assert!(e.contains("2BP01") && e.contains("view cs"), "{e}");
+        s.state.principal = Principal { name: "reader".to_string(), superuser: false, authenticated: true };
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts_all").await, "5");
+        assert!(failed(&db, &mut s, "SELECT * FROM carts").await.contains("42501"));
+        assert!(failed(&db, &mut s, "ALTER TABLE carts RENAME COLUMN w TO v").await.contains("42501"));
+    }
+}
+
+/// A dropped column goes from both sides and from the view of both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settling_tables_column_is_dropped_on_both_sides() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN NOT NULL, v INT, c TEXT) SETTLE WHEN (done)",
+        "INSERT INTO carts VALUES (1, true, 1, 'a'), (2, false, 2, 'b')",
+        "SETTLE TABLE carts",
+        "BEGIN",
+        "ALTER TABLE carts DROP COLUMN v",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let row = |v: &[&str]| v.iter().map(|v| Some(v.to_string())).collect::<Vec<_>>();
+    let short = [row(&["1", "t", "a"]), row(&["2", "f", "b"])];
+    assert_eq!(pg_rows(&db, &mut s, "SELECT * FROM carts_all ORDER BY id").await, short);
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(column(&db, &mut s, "SELECT v FROM carts_all ORDER BY id").await, ["1", "2"]);
+    ok(&db, &mut s, "ALTER TABLE carts DROP COLUMN v").await;
+    assert_eq!(pg_rows(&db, &mut s, "SELECT * FROM carts_all ORDER BY id").await, short);
+    // One made again under the name is a new one.
+    ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN v INT").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(v) FROM carts_all").await, "0");
+    ok(&db, &mut s, "UPDATE carts SET done = true").await;
+    assert_eq!(tag(&db, &mut s, "SETTLE TABLE carts").await, "SETTLE 1");
 }
 
 /// The same of a partitioned table, whose ALTER is carried to its

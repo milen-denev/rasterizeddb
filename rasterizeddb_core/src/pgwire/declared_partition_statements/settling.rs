@@ -28,8 +28,9 @@
 //! ([`SETTLE_HERE`]); its rows travel as any others.
 //!
 //! What is not carried to the settled side: keys (a settled row's id may be
-//! given to a new row) and JSON columns (a table with one is refused). A
-//! column added to the table is added to the settled side by the next move.
+//! given to a new row) and JSON columns (a table with one is refused). An
+//! `ALTER TABLE` that adds, renames or drops a column is done to both tables
+//! and to the view of both.
 
 use super::analytics::Own;
 use super::*;
@@ -143,8 +144,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let Some(parsed) = parse(stmt) else {
-        return match alter_refusal(database, state, stmt).await {
-            Some((code, message)) => fail_statement(state, stream, &code, &message).await.map(Some),
+        return match altered(database, state, stmt).await? {
+            Some(Ok(())) => send_command_complete(stream, "ALTER TABLE").await.map(Some),
+            Some(Err((code, message))) => fail_statement(state, stream, &code, &message).await.map(Some),
             None => Ok(None),
         };
     };
@@ -280,16 +282,24 @@ pub(in crate::pgwire) async fn is_one(database: &Arc<Database>, name: &str, tx: 
     matches!(entry(database, &name, tx).await, Ok(Some(_))) || settled_of(database, &name, tx).await.is_some()
 }
 
-/// The columns of `name` as a table of its own declares them, and their
-/// names alone.
-fn columns_of(database: &Database, name: &str) -> Result<(Vec<String>, Vec<String>), Failure> {
+/// The columns of a table, in order.
+struct Columns {
+    /// As a table of its own declares them.
+    declared: Vec<String>,
+    /// Their names, quoted and as they are.
+    names: Vec<String>,
+    plain: Vec<String>,
+    /// Their types, without a length or a precision.
+    types: Vec<&'static str>,
+}
+
+fn columns_of(database: &Database, name: &str) -> Result<Columns, Failure> {
     let Some(view) = database.schema_view(name) else {
         return Err(refuse("42P01", format!("relation \"{name}\" does not exist")));
     };
     let schema = view.schema().clone();
     drop(view);
-    let mut declared = Vec::new();
-    let mut names = Vec::new();
+    let mut columns = Columns { declared: Vec::new(), names: Vec::new(), plain: Vec::new(), types: Vec::new() };
     for f in visible_fields(&schema) {
         let ty = crate::core::introspect::declared_type(&f, &schema);
         if ty.to_ascii_uppercase().starts_with("JSON") {
@@ -298,20 +308,69 @@ fn columns_of(database: &Database, name: &str) -> Result<(Vec<String>, Vec<Strin
                 format!("column \"{}\" of \"{name}\" is {ty}: a settling table has no JSON column, for its settled rows are kept in columns", f.name),
             ));
         }
-        declared.push(format!("{} {ty}", quote_ident(&f.name)));
-        names.push(quote_ident(&f.name));
+        columns.declared.push(format!("{} {ty}", quote_ident(&f.name)));
+        columns.names.push(quote_ident(&f.name));
+        columns.types.push(crate::core::introspect::sql_type_name(&f.literal_type()));
+        columns.plain.push(f.name);
     }
-    Ok((declared, names))
+    Ok(columns)
+}
+
+/// The query of the view of both.
+fn both(name: &str, settled: &str, names: &[String]) -> String {
+    let names = names.join(", ");
+    format!("SELECT {names} FROM {} UNION ALL SELECT {names} FROM {}", quote_ident(name), quote_ident(settled))
 }
 
 fn view_of(name: &str, settled: &str, whole: &str, names: &[String]) -> String {
-    let names = names.join(", ");
-    format!(
-        "CREATE VIEW {} AS SELECT {names} FROM {} UNION ALL SELECT {names} FROM {}",
-        quote_ident(whole),
-        quote_ident(name),
-        quote_ident(settled)
-    )
+    format!("CREATE VIEW {} AS {}", quote_ident(whole), both(name, settled, names))
+}
+
+/// The session the statements of a move, or of what goes with it, are run by.
+enum Runner<'a> {
+    /// One of the engine's own.
+    Own(&'a mut Own),
+    /// The one that asked, in the transaction it has open.
+    Block(&'a mut SessionState),
+}
+
+impl Runner<'_> {
+    fn state(&mut self) -> &mut SessionState {
+        match self {
+            Runner::Own(own) => &mut own.state,
+            Runner::Block(state) => state,
+        }
+    }
+
+    /// Runs `sql`, the engine's own text.
+    fn run<'s>(&'s mut self, database: &'s Arc<Database>, sql: &'s str) -> analytics::Boxed<'s, Result<(), Failure>> {
+        match self {
+            Runner::Own(own) => own.run(sql),
+            Runner::Block(state) => Box::pin(async move {
+                let ddl = ["ALTER", "CREATE", "DROP"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql.trim_start(), w));
+                let was = std::mem::replace(&mut state.partition_internal, true);
+                let ran = if ddl { run_internal_ddl(database, state, sql).await } else { run_internal(database, state, sql).await };
+                state.partition_internal = was;
+                in_block(state, ran)
+            }),
+        }
+    }
+}
+
+/// How a statement run in the block of `state` went. Its own SQLSTATE where
+/// it has one: a client retries on some.
+fn in_block(state: &mut SessionState, ran: io::Result<Result<String, String>>) -> Result<(), Failure> {
+    match ran {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(message)) => {
+            let code = state.statement_sqlstate.take().filter(|c| state.statement_failed && c != "XX000");
+            Err(match code {
+                Some(code) => (code, message),
+                None => engine(message),
+            })
+        }
+        Err(e) => Err(engine(e.to_string())),
+    }
 }
 
 /// The rule, checked against the table it is over: one the table cannot
@@ -355,7 +414,7 @@ async fn create(
         }
     }
     tri!(run_plain(database, state, &format!("CREATE TABLE {} {body}", quote_ident(name)), true).await?);
-    let (declared, names) = tri!(columns_of(database, name));
+    let Columns { declared, names, .. } = tri!(columns_of(database, name));
     tri!(check_rule(database, state, name, rule).await?);
     let make = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&settled), declared.join(", "));
     tri!(run_plain(database, state, &make, true).await?);
@@ -418,43 +477,108 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
     Ok(Ok("DROP TABLE".to_string()))
 }
 
-/// Why `stmt` may not run: an `ALTER TABLE` of a settling table that its
-/// settled side does not follow. A move adds a column there and does nothing
-/// else: over a renamed column, a dropped or a retyped one, or a new one with
-/// a value of its own, the settled rows read NULL.
-async fn alter_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Failure> {
-    use crate::core::db_type::DbType;
-    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
-    use crate::core::rql::views::TableDdl;
-    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER") || !database.has_table(TABLE) {
-        return None;
-    }
-    let Some(TableDdl::Alter { name, rename_to: None }) = crate::core::rql::views::table_ddl(stmt) else { return None };
-    let name = name.to_ascii_lowercase();
-    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
-    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
-    let found = entry(database, &name, state.current_tx()).await.ok()?;
-    // (Whoever may not change the table is told that.)
-    if state.role_rights() && privilege_statements::check(database, state, stmt).await.is_some() {
-        return None;
-    }
-    let Some(found) = found else {
-        // The table beside one: what its columns are is said by the first.
-        let of = settled_of(database, &name, state.current_tx()).await?;
-        let columns = actions.iter().any(|a| {
-            matches!(&a.action, AlterAction::RenameColumn { .. } | AlterAction::DropColumn { .. } | AlterAction::AddColumn { .. })
-                || matches!(&a.action, AlterAction::AlterColumn { detail, .. } if detail.trim_start().get(..4).is_some_and(|d| d.eq_ignore_ascii_case("TYPE")))
-        });
-        return columns.then(|| {
-            refuse("0A000", format!("\"{name}\" holds the settled rows of \"{of}\", and its columns follow that table's: ALTER TABLE {} instead", quote_ident(&of)))
-        });
+/// Whether an `ALTER COLUMN` with this detail gives the column another type.
+fn retypes(detail: &str) -> bool {
+    let detail = detail.trim_start();
+    let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(detail, word);
+    starts("TYPE") || starts("SET") && crate::core::sql_scan::starts_with_keyword(detail[3..].trim_start(), "DATA")
+}
+
+/// Whether column `column` has one type in `name` and another in `settled`.
+fn apart(database: &Database, name: &str, settled: &str, column: &str) -> bool {
+    let of = |table: &str| {
+        let columns = columns_of(database, table).ok()?;
+        let at = columns.plain.iter().position(|c| c.eq_ignore_ascii_case(column))?;
+        Some(columns.types[at])
     };
-    let what = actions.iter().find_map(|a| match &a.action {
-        AlterAction::RenameColumn { .. } => Some("RENAME COLUMN"),
-        AlterAction::DropColumn { .. } => Some("DROP COLUMN"),
-        AlterAction::AlterColumn { detail, .. } if detail.trim_start().get(..4).is_some_and(|d| d.eq_ignore_ascii_case("TYPE")) => {
-            Some("ALTER COLUMN TYPE")
+    matches!((of(name), of(settled)), (Some(one), Some(other)) if one != other)
+}
+
+/// An `ALTER TABLE` of a settling table: done to the settled rows' table and
+/// to the view of both too, all of it or none. Over a column one of them did
+/// not follow, the settled rows read NULL. `None` for a statement that does
+/// not concern them.
+fn altered<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, stmt: &'a str) -> analytics::Boxed<'a, io::Result<Option<Result<(), Failure>>>> {
+    Box::pin(async move {
+        use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+        use crate::core::rql::views::TableDdl;
+        if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER") || !database.has_table(TABLE) {
+            return Ok(None);
         }
+        let Some(TableDdl::Alter { name, rename_to: None }) = crate::core::rql::views::table_ddl(stmt) else { return Ok(None) };
+        let name = name.to_ascii_lowercase();
+        let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+        let Ok(actions) = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)) else { return Ok(None) };
+        let actions: Vec<AlterAction> = actions.into_iter().map(|a| a.action).collect();
+        let Ok(found) = entry(database, &name, state.current_tx()).await else { return Ok(None) };
+        // (Whoever may not change the table is told that.)
+        if state.role_rights() && privilege_statements::check(database, state, stmt).await.is_some() {
+            return Ok(None);
+        }
+        let of_columns = |a: &AlterAction| {
+            matches!(a, AlterAction::RenameColumn { .. } | AlterAction::DropColumn { .. } | AlterAction::AddColumn { .. })
+                || matches!(a, AlterAction::AlterColumn { detail, .. } if retypes(detail))
+        };
+        if !actions.iter().any(of_columns) {
+            return Ok(None);
+        }
+        let Some(found) = found else {
+            // The table beside one: what its columns are is said by the first.
+            return Ok(settled_of(database, &name, state.current_tx()).await.map(|of| {
+                Err(refuse(
+                    "0A000",
+                    format!("\"{name}\" holds the settled rows of \"{of}\", and its columns follow that table's: ALTER TABLE {} instead", quote_ident(&of)),
+                ))
+            }));
+        };
+        if let Some(what) = actions.iter().find_map(|a| unfollowed(database, &name, &found.settled, a)) {
+            return Ok(Some(Err(refuse(
+                "0A000",
+                format!("{what} on settling table \"{name}\" is not supported yet: its settled rows, in \"{}\", would not follow it", found.settled),
+            ))));
+        }
+        if actions.len() > 1 && actions.iter().any(|a| matches!(a, AlterAction::RenameColumn { .. })) {
+            return Ok(Some(Err(refuse("0A000", format!("RENAME COLUMN of settling table \"{name}\" is not supported beside other actions: write it alone")))));
+        }
+        if read_only(state) {
+            return Ok(Some(Err(refuse("25006", read_only_message("ALTER TABLE")))));
+        }
+        // A policy that cannot follow the rename refuses it.
+        if let Some((table, from, to)) = renamed_column(database, stmt)
+            && let Err((code, message)) =
+                crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), false).await
+        {
+            return Ok(Some(Err(refuse(code, message))));
+        }
+        // What is said on the way is said with the statement's own completion.
+        let notices = crate::core::notice::hold();
+        let own_block = match begin_own(database, state).await? {
+            Ok(own) => own,
+            Err(failure) => return Ok(Some(Err(failure))),
+        };
+        let mut result = alter_both(database, state, stmt, &name, &actions).await;
+        if own_block {
+            // The locks it kept go with the block.
+            state.kept_ddl_locks = false;
+            let ended = Box::pin(end_own_block(database, state, result.is_ok())).await;
+            if result.is_ok()
+                && let Err((code, message)) = ended
+            {
+                result = Err(refuse(code, message));
+            }
+        }
+        drop(notices);
+        Ok(Some(result))
+    })
+}
+
+/// What of an `ALTER TABLE` the settled rows cannot follow.
+fn unfollowed(database: &Database, name: &str, settled: &str, action: &crate::core::rql::lexer_alter::AlterAction) -> Option<&'static str> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::lexer_alter::AlterAction;
+    match action {
+        // (Two that differ already are made alike by it, or refused by `align`.)
+        AlterAction::AlterColumn { name: column, detail } if retypes(detail) && !apart(database, name, settled, column) => Some("ALTER COLUMN TYPE"),
         AlterAction::AddColumn { default: Some(value), .. } if !value.trim().eq_ignore_ascii_case("NULL") => Some("ADD COLUMN with a DEFAULT"),
         AlterAction::AddColumn { generated: Some(_), .. } => Some("ADD COLUMN of a generated column"),
         AlterAction::AddColumn { nullable: false, .. } => Some("ADD COLUMN of a NOT NULL column"),
@@ -462,11 +586,94 @@ async fn alter_refusal(database: &Arc<Database>, state: &SessionState, stmt: &st
             Some("ADD COLUMN of a JSON column")
         }
         _ => None,
-    })?;
-    Some(refuse(
-        "0A000",
-        format!("{what} on settling table \"{name}\" is not supported yet: its settled rows, in \"{}\", would not follow it", found.settled),
-    ))
+    }
+}
+
+async fn alter_both(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    name: &str,
+    actions: &[crate::core::rql::lexer_alter::AlterAction],
+) -> Result<(), Failure> {
+    use crate::core::rql::lexer_alter::AlterAction;
+    use crate::core::rql::views::{self, columns};
+    use crate::pgwire::view_statements::{ColumnChange, after_columns_change, before_columns_change, column_change};
+    // The table first and then what is beside it, as a move locks them.
+    let settled = match entry(database, name, state.current_tx()).await? {
+        Some(found) => found.settled,
+        None => return Err(not_settling(name)),
+    };
+    for table in [name, settled.as_str()] {
+        let lock = format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", quote_ident(table));
+        Runner::Block(&mut *state).run(database, &lock).await?;
+    }
+    let tx = state.current_tx();
+    let Some(found) = entry(database, name, tx).await? else { return Err(not_settling(name)) };
+    let settled = quote_ident(&found.settled);
+    let has = columns_of(database, &found.settled)?.plain;
+    let had = |column: &str| has.iter().any(|h| h.eq_ignore_ascii_case(column));
+    // The rule follows a rename, and keeps the column it names from a drop.
+    let mut rule = None;
+    let mut beside = Vec::new();
+    for action in actions {
+        match action {
+            AlterAction::RenameColumn { from, to } => {
+                let shown = |table: &str| columns_of(database, table).ok().map(|c| c.plain);
+                let rename = columns::Rename { tables: &[name], from, to, columns: &shown };
+                rule = columns::rename_in_expression(&found.rule, name, name, &rename).map_err(|_| {
+                    refuse(
+                        "0A000",
+                        format!(
+                            "cannot rename column \"{from}\" of settling table \"{name}\": its rule names it in a way this cannot follow; \
+                             give it another with ALTER SETTLING TABLE first"
+                        ),
+                    )
+                })?;
+                if had(from) {
+                    beside.push(format!("ALTER TABLE {settled} RENAME COLUMN {} TO {}", quote_ident(from), quote_ident(to)));
+                }
+            }
+            AlterAction::DropColumn { name: column, .. } => {
+                let of = |relation: &str, column: &str| {
+                    columns_of(database, relation).is_ok_and(|c| c.plain.iter().any(|c| c.eq_ignore_ascii_case(column)))
+                };
+                let asked = format!("SELECT 1 FROM {} WHERE ({})", quote_ident(name), found.rule);
+                if of(name, column) && views::names_column(&asked, name, column, &of) {
+                    return Err(refuse(
+                        "2BP01",
+                        format!(
+                            "cannot drop column {column} of table {name} because other objects depend on it: its SETTLE WHEN condition names \
+                             it; give it another with ALTER SETTLING TABLE first"
+                        ),
+                    ));
+                }
+                if had(column) {
+                    beside.push(format!("ALTER TABLE {settled} DROP COLUMN {}", quote_ident(column)));
+                }
+            }
+            _ => {}
+        }
+    }
+    // The views over any of the three, but the one that is made again.
+    let of = [name, found.settled.as_str(), found.whole.as_str()];
+    let change = column_change(database, stmt, &of, Some(&found.whole), tx).await;
+    if let ColumnChange::Refused(code, message) = &change {
+        return Err(refuse(code, message.clone()));
+    }
+    before_columns_change(database, state, &change).await.map_err(|e| engine(e.to_string()))??;
+    let mut runner = Runner::Block(&mut *state);
+    runner.run(database, stmt).await?;
+    for sql in &beside {
+        runner.run(database, sql).await?;
+    }
+    align(database, &mut runner, name, &found, true).await?;
+    if let Some(rule) = rule {
+        let quote = crate::auth::quote;
+        let sql = format!("UPDATE {TABLE} SET rule = {} WHERE tbl = {}", quote(&rule), quote(name));
+        dp::run(database, &sql, tx).await.map_err(engine)?;
+    }
+    after_columns_change(database, tx, &change).await
 }
 
 /// `rule` with every `now()` (and what else names the current time) as the
@@ -514,38 +721,53 @@ pub(super) fn instant(us: i64) -> String {
 }
 
 /// The settled side given the columns the table has gained since, and the
-/// view of both made again over them.
-async fn align(database: &Arc<Database>, own: &mut Own, name: &str, found: &Entry) -> Result<Vec<String>, Failure> {
-    let (declared, names) = columns_of(database, name)?;
-    let (_, has) = columns_of(database, &found.settled)?;
-    let mut added = false;
-    for (column, name) in declared.iter().zip(&names) {
-        if !has.contains(name) {
-            own.run(&format!("ALTER TABLE {} ADD COLUMN {column}", quote_ident(&found.settled))).await?;
-            added = true;
-        }
-    }
-    if added || has.iter().any(|h| !names.contains(h)) {
-        // The view names the columns it was made over.
-        let shown = database.schema_view(&found.whole).map(|v| visible_fields(v.schema()).iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>());
-        if shown.as_ref() != Some(&names) {
-            // The same view still: its owner and its grants stay.
-            use crate::core::rql::privileges;
-            let tx = own.state.current_tx();
-            let mut kept = privileges::load(database, tx).await.map_err(engine)?;
-            kept.retain(|r| r.relation == found.whole);
-            own.run(&format!("DROP VIEW IF EXISTS {}", quote_ident(&found.whole))).await?;
-            own.run(&view_of(name, &found.settled, &found.whole, &names)).await?;
-            if !kept.is_empty() {
-                // (The job's, which has just made it.)
-                privileges::delete_where(database, &format!("relation = {}", crate::auth::quote(&found.whole)), tx).await.map_err(engine)?;
-                for row in &kept {
-                    privileges::put(database, row, tx).await.map_err(engine)?;
-                }
+/// view of both made again over them when it changed (or `changed` says so).
+/// The names of the columns both have.
+async fn align(database: &Arc<Database>, runner: &mut Runner<'_>, name: &str, found: &Entry, changed: bool) -> Result<Vec<String>, Failure> {
+    use crate::core::rql::views;
+    let columns = columns_of(database, name)?;
+    let has = columns_of(database, &found.settled)?;
+    let mut changed = changed || has.names.iter().any(|h| !columns.names.contains(h));
+    for (at, column) in columns.names.iter().enumerate() {
+        match has.names.iter().position(|h| h == column) {
+            None => {
+                let sql = format!("ALTER TABLE {} ADD COLUMN {}", quote_ident(&found.settled), columns.declared[at]);
+                runner.run(database, &sql).await?;
+                changed = true;
             }
+            Some(there) if has.types[there] != columns.types[at] => {
+                return Err(refuse(
+                    "42804",
+                    format!(
+                        "column {column} is {} in \"{name}\" and {} in \"{}\", where its settled rows are: make them alike with \
+                         ALTER TABLE {} ALTER COLUMN {column} TYPE {}",
+                        columns.types[at],
+                        has.types[there],
+                        found.settled,
+                        quote_ident(name),
+                        has.types[there]
+                    ),
+                ));
+            }
+            Some(_) => {}
         }
     }
-    Ok(names)
+    if changed {
+        // The view names the columns it was made over. In its place, so its
+        // owner, its grants and the views over it stay.
+        let tx = runner.state().current_tx();
+        match views::lookup(database, &found.whole, tx).await.map_err(engine)? {
+            Some(view) if view.columns == columns.plain => {}
+            Some(mut view) => {
+                view.definition = both(name, &found.settled, &columns.names);
+                view.deps = views::query_deps(&view.definition);
+                view.columns = columns.plain;
+                views::store(database, &view, true, tx).await.map_err(engine)?;
+            }
+            None => runner.run(database, &view_of(name, &found.settled, &found.whole, &columns.names)).await?,
+        }
+    }
+    Ok(columns.names)
 }
 
 /// What a move did: how many rows settled, and what is to be said of those
@@ -837,7 +1059,7 @@ async fn move_in(database: &Arc<Database>, own: &mut Own, name: &str, found: &En
     if choice.children.iter().any(|c| !children.contains(c)) {
         return Err(refuse("40001", format!("could not serialize access: a foreign key onto \"{name}\" was made while its rows were to settle")));
     }
-    let names = align(database, own, name, found).await?.join(", ");
+    let names = align(database, &mut Runner::Own(&mut *own), name, found, false).await?.join(", ");
     let now = &instant(crate::core::rql::analytics::now());
     let rule = format!("({})", at_instant(&found.rule, now));
     let count = |from: &str, condition: &str| format!("SELECT count(*)::text FROM {from} WHERE {condition}");
