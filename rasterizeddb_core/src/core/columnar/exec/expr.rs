@@ -2859,7 +2859,7 @@ const BIGINT: &str = "22003: bigint out of range";
 /// Two doubles as PostgreSQL orders them: the two zeros are equal, and NaN
 /// is equal to itself and greater than any other.
 #[inline]
-fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
+pub(super) fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
     x.partial_cmp(&y).unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
 }
 
@@ -3185,6 +3185,15 @@ fn str_eq(a: &[u8], b: &[u8], pad: bool) -> bool {
     if pad { trim_pad(a) == trim_pad(b) } else { a == b }
 }
 
+/// [`scalar_cmp`] for a choice of one of two values: -0 comes before 0, so
+/// that the one taken does not depend on which was met first.
+pub(super) fn ends_cmp(a: &Scalar, b: &Scalar, pad: bool) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Scalar::F64(x), Scalar::F64(y)) if *x == 0.0 && *y == 0.0 => Some(x.total_cmp(y)),
+        _ => scalar_cmp(a, b, pad),
+    }
+}
+
 pub fn scalar_cmp(a: &Scalar, b: &Scalar, pad: bool) -> Option<std::cmp::Ordering> {
     Some(match (a, b) {
         (Scalar::Null, _) | (_, Scalar::Null) => return None,
@@ -3193,7 +3202,7 @@ pub fn scalar_cmp(a: &Scalar, b: &Scalar, pad: bool) -> Option<std::cmp::Orderin
         (Scalar::Num(x), Scalar::Num(y)) => x.cmp_value(*y),
         (Scalar::Int(x), Scalar::Dec(y)) => (*x as i128 * DEC_ONE).cmp(y),
         (Scalar::Dec(x), Scalar::Int(y)) => x.cmp(&(*y as i128 * DEC_ONE)),
-        (Scalar::F64(x), Scalar::F64(y)) => x.total_cmp(y),
+        (Scalar::F64(x), Scalar::F64(y)) => float_order(*x, *y),
         (Scalar::Str(x), Scalar::Str(y)) => {
             if pad {
                 trim_pad(x).cmp(trim_pad(y))

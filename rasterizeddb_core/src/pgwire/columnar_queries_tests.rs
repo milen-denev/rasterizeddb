@@ -438,3 +438,25 @@ async fn a_sum_of_doubles_past_the_range_is_an_error() {
         ok(&db, &mut s, "DROP TABLE t").await;
     }
 }
+
+/// -0 and 0 are one value to an order, a rank and a group, and every NaN
+/// one that comes last.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_two_zeros_are_one_value_to_an_order() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let rows = rows_of(&["(1, 0)", "(2, '-0')", "(3, 'NaN')", "(4, 0)", "(5, '-0')", "(6, -1)", "(7, 1)", "(8, NULL)"]);
+    for lie in ALL {
+        placed(&db, &mut s, "t", "id int, d float8", &rows, lie).await;
+        for (sql, want) in [
+            ("SELECT id FROM t ORDER BY d, id", "6 / 1 / 2 / 4 / 5 / 7 / 3 / 8"),
+            ("SELECT id FROM t ORDER BY d DESC, id DESC", "8 / 3 / 7 / 5 / 4 / 2 / 1 / 6"),
+            ("SELECT id FROM t ORDER BY d, id LIMIT 3", "6 / 1 / 2"),
+            ("SELECT id, dense_rank() OVER (ORDER BY d) FROM t ORDER BY id", "1|2 / 2|2 / 3|4 / 4|2 / 5|2 / 6|1 / 7|3 / 8|5"),
+            ("SELECT count(*) FROM t GROUP BY d ORDER BY d", "1 / 4 / 1 / 1 / 1"),
+        ] {
+            assert_eq!(shown(&db, &mut s, sql).await, want, "{lie:?}: {sql}");
+        }
+        ok(&db, &mut s, "DROP TABLE t").await;
+    }
+}

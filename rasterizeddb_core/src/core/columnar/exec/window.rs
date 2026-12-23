@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use super::expr::{BE, eval_col, scalar_cmp};
+use super::expr::{BE, ends_cmp, eval_col};
 use super::keys::eval_cols;
 use super::plan::{SortKey, WinAgg, WinF, WinSpec};
 use super::room;
@@ -311,7 +311,7 @@ impl Fold {
                 let x = arg.scalar(i);
                 let better = if self.f == WinAgg::Max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
                 while let Some(last) = self.best.back()
-                    && scalar_cmp(&x, &arg.scalar(*last), padded(&arg.db)) == Some(better)
+                    && ends_cmp(&x, &arg.scalar(*last), padded(&arg.db)) == Some(better)
                 {
                     self.best.pop_back();
                 }

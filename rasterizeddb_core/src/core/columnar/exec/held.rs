@@ -8,7 +8,7 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use super::keys::hash_rows;
-use super::expr::scalar_cmp;
+use super::expr::{ends_cmp, scalar_cmp};
 use super::plan::{AggF, AggSpec, BitOp, PairF};
 use super::value::*;
 
@@ -601,7 +601,7 @@ impl Pick {
                 || (o == Ordering::Equal && {
                     let x = arg.scalar(i);
                     let held = if fresh { self.v[g].clone() } else { arg.scalar(self.row[g] as usize) };
-                    scalar_cmp(&x, &held, pad) == Some(Ordering::Less)
+                    ends_cmp(&x, &held, pad) == Some(Ordering::Less)
                 });
             if take {
                 if fresh {
@@ -634,7 +634,7 @@ impl Pick {
                 (Scalar::Null, _) => b.by[f].cmp(&self.by[t]),
                 (x, y) => scalar_cmp(x, y, false).unwrap_or(Ordering::Equal),
             };
-            if o == want || (o == Ordering::Equal && scalar_cmp(&b.v[f], &self.v[t], pad) == Some(Ordering::Less)) {
+            if o == want || (o == Ordering::Equal && ends_cmp(&b.v[f], &self.v[t], pad) == Some(Ordering::Less)) {
                 self.by[t] = b.by[f];
                 self.any[t] = b.any[f].clone();
                 self.v[t] = b.v[f].clone();

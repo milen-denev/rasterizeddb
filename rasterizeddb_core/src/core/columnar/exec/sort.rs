@@ -190,7 +190,7 @@ fn by_key(k: &SortKey, c: &Col, x: usize, d: &Col, y: usize) -> Ordering {
                 (Data::I128(v), Data::D64(w, t)) => v[x].cmp(&(w[y] as i128 * dec_mul(*t))),
                 (Data::D64(v, s), Data::D64(w, t)) => (v[x] as i128 * dec_mul(*s)).cmp(&(w[y] as i128 * dec_mul(*t))),
                 (Data::Num(v), Data::Num(w)) => v[x].cmp_value(w[y]),
-                (Data::F64(v), Data::F64(w)) => v[x].total_cmp(&w[y]),
+                (Data::F64(v), Data::F64(w)) => super::expr::float_order(v[x], w[y]),
                 (Data::Bool(v), Data::Bool(w)) => v[x].cmp(&w[y]),
                 (Data::Str(v), Data::Str(w)) if padded(&c.db) => trim_pad(v.get(x)).cmp(trim_pad(w.get(y))),
                 (Data::Str(v), Data::Str(w)) => v.get(x).cmp(w.get(y)),
@@ -255,9 +255,11 @@ fn ranks(c: &Col) -> Ranks {
             at.map_or_else(|| places(v), |v| wide_ranks(&v))
         }
         Data::F64(v) => {
-            // Negative numbers count down from the middle.
+            // Negative numbers count down from the middle. (-0 is 0, and
+            // every NaN one value, the greatest.)
             let of = v.iter().map(|x| {
-                let b = x.to_bits();
+                let one = if x.is_nan() { f64::NAN.abs() } else { *x + 0.0 };
+                let b = one.to_bits();
                 if b >> 63 == 1 { !b } else { b | 1 << 63 }
             });
             Ranks { of: of.collect(), bits: 64, whole: true }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use hashbrown::HashMap;
 
 use super::held::More;
-use super::expr::{BE, K, eval, eval_col, scalar_cmp};
+use super::expr::{BE, K, ends_cmp, eval, eval_col};
 use super::keys::{Groups, IntTable, NONE, Pairs, RowTable, any_null, eval_cols, hash_rows, keep};
 use super::plan::{AggF, AggSpec, JoinKind, Plan, TableMeta};
 use super::prune::plain;
@@ -3634,7 +3634,7 @@ impl Acc {
                 for (i, g) in gid.iter().enumerate().filter(|(i, _)| !c.is_null(*i)) {
                     let x = c.scalar(i);
                     let slot = &mut v[*g as usize];
-                    if slot.is_null() || scalar_cmp(&x, slot, padded(&c.db)) == Some(better) {
+                    if slot.is_null() || ends_cmp(&x, slot, padded(&c.db)) == Some(better) {
                         *slot = x;
                     }
                 }
@@ -3721,7 +3721,7 @@ impl Acc {
             }
             (Acc::EndsAny { max, v: a }, Acc::EndsAny { v: b, .. }) => {
                 let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
-                if !b[from].is_null() && (a[to].is_null() || scalar_cmp(&b[from], &a[to], pad) == Some(better)) {
+                if !b[from].is_null() && (a[to].is_null() || ends_cmp(&b[from], &a[to], pad) == Some(better)) {
                     a[to] = b[from].clone();
                 }
             }
