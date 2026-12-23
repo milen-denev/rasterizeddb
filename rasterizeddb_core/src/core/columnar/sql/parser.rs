@@ -928,6 +928,14 @@ impl Parser {
                     self.expect_sym(")")?;
                     return Ok(Expr::Subquery(Box::new(q)));
                 }
+                if self.is_kw("ARRAY") && self.peek_at(1).is_some_and(|t| t.is_sym("[")) {
+                    let labels = self.labels()?;
+                    self.expect_sym(")")?;
+                    self.expect_sym("[")?;
+                    let at = self.expr()?;
+                    self.expect_sym("]")?;
+                    return Ok(of_labels(LABEL_OF, at, labels));
+                }
                 let e = self.expr()?;
                 if self.peek().is_some_and(|t| t.is_sym(",")) {
                     // A row, which only a comparison with another takes.
@@ -1024,12 +1032,44 @@ impl Parser {
                     return Err(format!("unexpected {w}"));
                 }
                 if call {
+                    if up == "ARRAY_POSITION" && self.peek_at(1).is_some_and(|t| t.is_kw("ARRAY")) {
+                        self.expect_sym("(")?;
+                        let labels = self.labels()?;
+                        self.expect_sym(",")?;
+                        let x = self.expr()?;
+                        self.expect_sym(")")?;
+                        return Ok(of_labels(LABEL_AT, x, labels));
+                    }
                     return self.function(up);
                 }
                 self.name_rest(Ident { text: w, quoted: false })
             }
             t => Err(format!("unexpected {t:?}")),
         }
+    }
+
+    /// `ARRAY['sad', 'ok']::text[]`: an enum's labels in their order, as the
+    /// statement path writes a comparison of two and the greatest of some
+    /// (`rql::enum_order`).
+    fn labels(&mut self) -> Result<Vec<Expr>, String> {
+        self.expect_kw("ARRAY")?;
+        self.expect_sym("[")?;
+        let mut labels = Vec::new();
+        loop {
+            match self.next()? {
+                Tok::Str(s) => labels.push(Expr::Literal(Literal::Str(s))),
+                t => return Err(format!("an array of {t:?}")),
+            }
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym("]")?;
+        self.expect_sym("::")?;
+        self.expect_kw("TEXT")?;
+        self.expect_sym("[")?;
+        self.expect_sym("]")?;
+        Ok(labels)
     }
 
     fn name_rest(&mut self, first: Ident) -> Result<Expr, String> {
@@ -1361,6 +1401,16 @@ mod tests {
             assert!(parse_query(sql).is_err(), "{sql}");
         }
     }
+}
+
+/// `array_position(ARRAY[…]::text[], x)`, as a call of `x` and the labels.
+pub(crate) const LABEL_AT: &str = "__LABEL_AT";
+/// `(ARRAY[…]::text[])[i]`, as a call of `i` and the labels.
+pub(crate) const LABEL_OF: &str = "__LABEL_OF";
+
+fn of_labels(name: &str, x: Expr, labels: Vec<Expr>) -> Expr {
+    let args = std::iter::once(x).chain(labels).collect();
+    Expr::Function { name: name.into(), args, distinct: false, star: false }
 }
 
 /// The name a row constructor `(a, b)` is parsed as, until a comparison

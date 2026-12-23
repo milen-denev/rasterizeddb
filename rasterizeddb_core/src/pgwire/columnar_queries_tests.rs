@@ -225,3 +225,32 @@ async fn a_serializable_block_reads_a_column_only_table() {
     ok(&db, &mut s, "COMMIT").await;
     assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM t").await, "2");
 }
+
+/// An enum's values are compared by the place of their labels, which the
+/// statement is written with before the engine reads it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enum_is_compared_by_its_labels_order() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')").await;
+    let rows = rows_of(&["(1, 'happy')", "(2, 'ok')", "(3, NULL)", "(4, 'sad')", "(5, 'happy')"]);
+    for lie in ALL {
+        placed(&db, &mut s, "t", "id int, m mood", &rows, lie).await;
+        for (sql, want) in [
+            ("SELECT id FROM t WHERE m > 'sad' ORDER BY id", "1 / 2 / 5"),
+            ("SELECT id FROM t WHERE m BETWEEN 'sad' AND 'ok' ORDER BY id", "2 / 4"),
+            ("SELECT id FROM t ORDER BY m DESC, id", "3 / 1 / 5 / 2 / 4"),
+            ("SELECT max(m), min(m), count(m) FROM t", "happy|sad|4"),
+            ("SELECT id FROM t WHERE m = (SELECT max(m) FROM t) ORDER BY id", "1 / 5"),
+            ("SELECT x FROM (SELECT max(m) AS x FROM t WHERE id > 1 AND id < 5) d", "ok"),
+        ] {
+            assert_eq!(shown(&db, &mut s, sql).await, want, "{lie:?}: {sql}");
+        }
+        for (cond, want) in [("m > 'ok'", 2), ("m <= 'ok'", 2), ("m < 'sad'", 0), ("m = 'ok'", 1), ("m > 'sad' AND id > 1", 2)] {
+            ok(&db, &mut s, "BEGIN").await;
+            assert_eq!(tag(&db, &mut s, &format!("DELETE FROM t WHERE {cond}")).await, Ok(format!("DELETE {want}")), "{lie:?}: {cond}");
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        ok(&db, &mut s, "DROP TABLE t").await;
+    }
+}

@@ -14,6 +14,7 @@ use crate::simds::cpu::kernels;
 use super::value::*;
 use crate::core::session_zone::SessionZone;
 use crate::core::columnar::sql::ast::{BinOp, Expr, Ident, Literal, TypeName, UnOp};
+use crate::core::columnar::sql::parser::{LABEL_AT, LABEL_OF};
 use crate::core::db_type::DbType;
 
 const DAY_US: i64 = 86_400_000_000;
@@ -1187,6 +1188,11 @@ fn means(name: &str, args: &[Expr], env: &mut dyn Env) -> Result<Option<Expr>, S
         ("NULLIF", [a, b]) => {
             let same = Expr::Binary { op: BinOp::Eq, left: a.clone().boxed(), right: b.clone().boxed() };
             Some(Expr::Case { operand: None, whens: vec![(same, Expr::Literal(Literal::Null))], otherwise: Some(a.clone().boxed()) })
+        }
+        (LABEL_AT | LABEL_OF, [x, labels @ ..]) => {
+            let place = |i: usize| Expr::Literal(Literal::Int(i as i128 + 1));
+            let whens = labels.iter().enumerate().map(|(i, l)| if name == LABEL_AT { (l.clone(), place(i)) } else { (place(i), l.clone()) });
+            Some(Expr::Case { operand: Some(x.clone().boxed()), whens: whens.collect(), otherwise: None })
         }
         ("MOD", [a, b]) => Some(Expr::Binary { op: BinOp::Mod, left: a.clone().boxed(), right: b.clone().boxed() }),
         _ => None,

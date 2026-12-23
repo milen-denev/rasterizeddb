@@ -2584,6 +2584,8 @@ fn output_name(e: &Expr) -> (String, u8) {
     };
     match e {
         Expr::Column { name, .. } => (name.folded(), 2),
+        Expr::Function { name, .. } if name == crate::core::columnar::sql::parser::LABEL_AT => ("array_position".into(), 2),
+        Expr::Function { name, .. } if name == crate::core::columnar::sql::parser::LABEL_OF => ("array".into(), 2),
         Expr::Function { name, .. } => (name.to_ascii_lowercase(), 2),
         Expr::Window { func, .. } => output_name(func),
         Expr::Extract { .. } => ("extract".into(), 2),
