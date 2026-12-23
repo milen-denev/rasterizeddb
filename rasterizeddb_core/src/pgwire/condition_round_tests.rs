@@ -233,11 +233,15 @@ async fn a_json_value_has_no_subscript() {
 /// column beside the operator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_untyped_parameter_beside_a_bit_string() {
-    let partitioned = [" PARTITION BY HASH (id)"];
+    let partitioned = [" PARTITION BY RANGE (id)"];
     for using in kinds().iter().chain(&partitioned) {
         let db = db().await;
         let mut s = session(&db);
         ok(&db, &mut s, &format!("CREATE TABLE bt (id int, f bit(4), t text, b boolean, d date, n int){using}")).await;
+        if *using == partitioned[0] {
+            ok(&db, &mut s, "CREATE TABLE bt_1 PARTITION OF bt FOR VALUES FROM (0) TO (10)").await;
+            ok(&db, &mut s, "CREATE TABLE bt_2 PARTITION OF bt FOR VALUES FROM (10) TO (20)").await;
+        }
         ok(&db, &mut s, "INSERT INTO bt VALUES (1, '1010', 'x', false, '2024-01-01', 4)").await;
         for (sql, values, expected) in [
             ("SELECT ARRAY[f, $1] FROM bt", &["0000"][..], "{1010,0000}"),

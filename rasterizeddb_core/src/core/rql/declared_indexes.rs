@@ -203,8 +203,8 @@ fn words(text: &str, qualifiers: bool) -> Vec<Word> {
         let next = text[end..].trim_start();
         let type_name = text[..i].trim_end().ends_with("::") || ["COLLATE", "AS"].iter().any(|w| before.eq_ignore_ascii_case(w));
         let qualifier = next.starts_with('.');
-        // (`E'…'` is a string, `1e5` a number.)
-        let name = !bytes[i].is_ascii_digit() && !next.starts_with('(') && !bytes[end..].starts_with(b"'");
+        // (`E'…'` is a string, `date '…'` a constant, `1e5` a number.)
+        let name = !bytes[i].is_ascii_digit() && !next.starts_with('(') && !next.starts_with('\'');
         if name && !type_name && qualifier == qualifiers {
             let quoted = bytes[i] == b'"';
             let name = if quoted { word.trim_matches('"').replace("\"\"", "\"") } else { word.to_string() };
@@ -241,7 +241,7 @@ impl Declared {
         const NO_COLUMNS: [&str; 7] = ["ctid", "xmin", "tableoid", "localtime", "localtimestamp", "user", "session_user"];
         // What a column that is gone may have been: an expression is read
         // only over types its operators take.
-        const TYPES: [DbType; 5] = [DbType::STRING, DbType::I64, DbType::DATETIME, DbType::JSONB, DbType::BOOL];
+        const TYPES: [DbType; 6] = [DbType::STRING, DbType::I64, DbType::DATETIME, DbType::DATE, DbType::JSONB, DbType::BOOL];
         let mut out: Vec<String> = Vec::new();
         // A column is a name the text writes, too: `year` of `extract(year
         // FROM at)` and the like are left out by one reading or the other.

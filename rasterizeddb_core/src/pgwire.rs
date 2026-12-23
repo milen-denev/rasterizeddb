@@ -16769,7 +16769,9 @@ fn materialize_class(code: &'static str) -> &'static str {
     // 42804: a set operation in it over two type families.
     // 25006: a write or a `nextval` in it in a read-only transaction; 42501:
     // a sequence the role may not use, its name computed there.
-    if ["21", "23", "22", "25006", "42501", "40", "57", "55", "53", "54", "58", "42P01", "42703", "42702", "42803", "42804", "42P10"]
+    // 42883: an operator or a function its values do not have (`GROUP BY` of
+    // a `json`), read over a partitioned table's rows too.
+    if ["21", "23", "22", "25006", "42501", "40", "57", "55", "53", "54", "58", "42P01", "42703", "42702", "42803", "42804", "42883", "42P10"]
         .iter()
         .any(|class| code.starts_with(class))
     {

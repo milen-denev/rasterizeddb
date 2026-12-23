@@ -859,21 +859,12 @@ impl<'a> Planner<'a> {
                 if ls.len() != rs.len() {
                     return Err("a set operation of different shapes".into());
                 }
-                let mut to = ls.iter().zip(&rs).map(|(a, b)| expr::union_type(a, b)).collect::<Result<Vec<_>, String>>()?;
-                // In a zone other than UTC a `timestamptz` beside a `timestamp`
-                // or a date makes the column one, and the others are moved.
-                let moved = !crate::core::session_zone::current().is_utc();
-                if moved {
-                    let instant = |t: &(Ty, DbType)| t.0 == Ty::Ts && t.1 == DbType::DATETIME;
-                    for (to, (a, b)) in to.iter_mut().zip(ls.iter().zip(&rs)) {
-                        if to.0 == Ty::Ts {
-                            to.1 = if instant(a) || instant(b) { DbType::DATETIME } else { DbType::TIMESTAMP };
-                        }
-                    }
-                }
+                // (A `timestamptz` beside a `timestamp` or a date makes the
+                // column one, and the others are moved.)
+                let to = ls.iter().zip(&rs).map(|(a, b)| expr::union_type(a, b)).collect::<Result<Vec<_>, String>>()?;
                 let mut inputs = Vec::with_capacity(2);
                 for (plan, is) in [(l.plan, ls), (r.plan, rs)] {
-                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!(matches!(a.0, Ty::Int | Ty::F64) || moved && a.0 == Ty::Ts) || a.1 == b.1)) {
+                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!matches!(a.0, Ty::Int | Ty::F64 | Ty::Ts) || a.1 == b.1)) {
                         inputs.push(plan);
                         continue;
                     }

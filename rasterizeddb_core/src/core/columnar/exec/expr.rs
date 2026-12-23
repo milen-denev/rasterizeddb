@@ -1626,6 +1626,9 @@ pub fn union_type(a: &(Ty, DbType), b: &(Ty, DbType)) -> Result<(Ty, DbType), St
             }
             (ty, ty.db())
         }
+        // An instant beside a time without a zone, or a day, is one: it is
+        // shown with its zone, whichever side it is on.
+        Ty::Ts if [a, b].iter().any(|x| x.0 == Ty::Ts && x.1 == DbType::DATETIME) => (ty, DbType::DATETIME),
         _ if a.0 == b.0 => a.clone(),
         _ => (ty, ty.db()),
     })
