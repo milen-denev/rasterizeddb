@@ -978,6 +978,73 @@ pub(super) async fn column_change(
     }
 }
 
+/// How often a statement's views are read again because they changed while
+/// it waited for their tables.
+const VIEW_TURNS: usize = 5;
+
+/// `stmt` with the views it reads written out (`views::expand`), the tables
+/// they read locked for it. An `ALTER TABLE … RENAME COLUMN` that it waited
+/// for has given a view another text, and what was written out before the
+/// wait named a column that was gone. `snapshots`: the statement's mark from
+/// before it read any catalogue (`statement_snapshot::mark`).
+pub(super) async fn expand_locked(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    options: views::ExpandOptions<'_>,
+    snapshots: usize,
+) -> Result<Option<String>, (&'static str, String)> {
+    // All that a statement which names no view pays.
+    if !views::may_name_a_view(database, stmt).await {
+        return Ok(None);
+    }
+    Box::pin(expand_and_lock(database, state, stmt, options, snapshots)).await
+}
+
+async fn expand_and_lock(
+    database: &Arc<Database>,
+    state: &SessionState,
+    stmt: &str,
+    options: views::ExpandOptions<'_>,
+    snapshots: usize,
+) -> Result<Option<String>, (&'static str, String)> {
+    use crate::core::mvcc::Visibility;
+    use crate::core::rql::declared_partitions::Settled;
+    use crate::core::rql::statement_snapshot;
+    let tx = state.current_tx();
+    // The views as they are now, in a `REPEATABLE READ` block too: its
+    // snapshot is of the rows, and the tables have the columns of now.
+    let expand = || {
+        let manager = &database.transactions;
+        let now = tx.map(|tx| Visibility::for_snapshot(manager.snapshot_now(tx), manager.clone()));
+        statement_snapshot::under(now, views::expand(database, stmt, tx, options))
+    };
+    let mut read_at = Settled::mark_of(database, views::VIEW_TABLE);
+    let mut expanded = expand().await?;
+    // (A block that failed answers nothing, and waits for nobody.)
+    if expanded.is_none() || state.transaction.as_ref().is_some_and(|t| t.failed) {
+        return Ok(expanded);
+    }
+    for _ in 0..VIEW_TURNS {
+        let Some(text) = expanded.as_deref() else { break };
+        let locked = crate::core::rql::executor::lock_statement_set(database, text).await;
+        locked.map_err(|e| (sqlstate_for(&e), e))?;
+        if read_at.still(database) {
+            break;
+        }
+        read_at = Settled::mark_of(database, views::VIEW_TABLE);
+        let again = expand().await?;
+        if again == expanded {
+            break;
+        }
+        expanded = again;
+    }
+    // The rows are read as of after the wait: the reads of the catalogue
+    // before it may have taken a block's snapshot for the statement.
+    statement_snapshot::rewind(snapshots);
+    Ok(expanded)
+}
+
 /// What `change` does to the views before the `ALTER TABLE` runs, in the
 /// transaction it runs in.
 pub(super) async fn before_columns_change(

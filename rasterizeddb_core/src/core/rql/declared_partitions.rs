@@ -1658,26 +1658,31 @@ fn decode_bound(strategy: Strategy, kinds: &[Kind], stored: &str) -> Option<(Bou
 
 /// Whether the catalogue of partitions stayed as it was read: a mark taken
 /// before the reading.
-pub struct Settled(Option<TxId>);
+pub struct Settled(Option<TxId>, &'static str);
 
 impl Settled {
     /// Now, before the catalogue is read.
     pub fn mark(database: &Database) -> Settled {
+        Self::mark_of(database, PART_TABLE)
+    }
+
+    /// [`Settled::mark`] of another catalogue table.
+    pub fn mark_of(database: &Database, table: &'static str) -> Settled {
         // The writer first: one that ends in between is below the `xmin`.
-        let last = Self::last_writer(database);
+        let last = Self::last_writer(database, table);
         let xmin = database.transactions.snapshot_now(crate::core::mvcc::transaction::FROZEN_TX).xmin;
-        Settled(last.filter(|last| *last < xmin))
+        Settled(last.filter(|last| *last < xmin), table)
     }
 
     /// Nothing was being written at the mark, and nothing has been since:
     /// whatever has read the catalogue in between, or reads it now, reads
     /// the same.
     pub fn still(&self, database: &Database) -> bool {
-        self.0.is_some() && Self::last_writer(database) == self.0
+        self.0.is_some() && Self::last_writer(database, self.1) == self.0
     }
 
-    fn last_writer(database: &Database) -> Option<TxId> {
-        match database.relation(PART_TABLE) {
+    fn last_writer(database: &Database, table: &str) -> Option<TxId> {
+        match database.relation(table) {
             Some(crate::core::database::relation::Relation::Plain(table)) => Some(table.last_writer()),
             _ => None,
         }
@@ -1798,7 +1803,7 @@ fn partitions_are_known(database: &Database) -> bool {
     if read_at == 0 {
         return false;
     }
-    let last = Settled::last_writer(database);
+    let last = Settled::last_writer(database, PART_TABLE);
     if last.is_some_and(|last| registry.partitions_as_of.load(Ordering::Acquire) == last + 1) {
         return true;
     }
@@ -1827,7 +1832,7 @@ async fn read_partitions(database: &Arc<Database>) -> Result<(), String> {
 async fn rule_of(database: &Arc<Database>, name: &str, tx: TxId) -> Result<Option<Arc<Rule>>, String> {
     let registry = &database.declared_partitions;
     let key = name.to_ascii_lowercase();
-    let last = Settled::last_writer(database);
+    let last = Settled::last_writer(database, PART_TABLE);
     if let Some(kept) = registry.rules.get(&key)
         && last == Some(kept.0)
     {

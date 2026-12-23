@@ -673,6 +673,52 @@ async fn a_change_of_a_parent_waits_as_any_lock_does() {
 }
 
 /// A reader of a view that waited for a column the view names to be renamed
+/// or dropped reads the view as it is then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_of_a_view_sees_the_columns_of_after_its_wait() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SETTLING TABLE se (id INT PRIMARY KEY, v INT) SETTLE WHEN (v > 5)",
+        "INSERT INTO se VALUES (1, 1), (2, 9)",
+        "SETTLE TABLE se",
+        "ALTER TABLE se ADD COLUMN q INT",
+        "CREATE TABLE ro (id INT, v INT)",
+        "INSERT INTO ro VALUES (2, 10)",
+        "CREATE VIEW ro_v AS SELECT id, v FROM ro",
+        "CREATE VIEW ro_w AS SELECT * FROM ro_v",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (change, read) in [
+        ("ALTER TABLE se RENAME COLUMN q TO qq", "SELECT count(*)::text, sum(v)::text FROM se_all"),
+        ("ALTER TABLE se DROP COLUMN qq", "SELECT count(*)::text, sum(v)::text FROM se_all"),
+        ("ALTER TABLE ro RENAME COLUMN v TO vv", "SELECT id::text, v::text FROM ro_v"),
+        ("ALTER TABLE ro RENAME COLUMN vv TO v3", "SELECT id::text, v::text FROM ro_w"),
+    ] {
+        for block in ["", "BEGIN", "BEGIN ISOLATION LEVEL REPEATABLE READ"] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, change).await;
+            let db2 = db.clone();
+            let run = tokio::spawn(async move {
+                let mut r = session(&db2);
+                if !block.is_empty() {
+                    ok(&db2, &mut r, block).await;
+                    ok(&db2, &mut r, "SELECT 1").await;
+                }
+                pg_rows(&db2, &mut r, read).await
+            });
+            tokio::time::sleep(SETTLE).await;
+            assert!(!run.is_finished(), "{read}: did not wait for {change}");
+            // Undone but for the last time, so each round has the same change.
+            let last = block.ends_with("READ");
+            ok(&db, &mut s, if last { "COMMIT" } else { "ROLLBACK" }).await;
+            let rows = within(read, run).await.unwrap();
+            assert_eq!(rows, [[Some("2".to_string()), Some("10".to_string())]], "{read} beside {change} {block}");
+        }
+    }
+}
+
 /// `REFRESH` in the block that wrote the source kept the rows from before
 /// the write as the view's, for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

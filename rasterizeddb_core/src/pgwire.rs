@@ -13231,7 +13231,7 @@ where
         {
             return fail_statement(state, stream, code, &message).await;
         }
-        match crate::core::rql::views::expand(database, stmt, state.current_tx(), options).await {
+        match view_statements::expand_locked(database, state, stmt, options, snapshots_before).await {
             Ok(None) => stmt,
             Ok(Some(text)) => {
                 crate::core::rql::prepared::note_rewritten();
