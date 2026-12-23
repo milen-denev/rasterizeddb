@@ -126,6 +126,41 @@ pub fn parse_inet(text: &str) -> Option<[u8; INET_LEN]> {
     Some(out)
 }
 
+/// An address `by` further on (or back), its netmask kept, as PostgreSQL's
+/// `inet + bigint`: `None` past the end of its family's addresses.
+pub fn inet_moved(raw: &[u8], by: i128) -> Option<[u8; INET_LEN]> {
+    let mut out: [u8; INET_LEN] = raw.try_into().ok()?;
+    if out[0] == 4 {
+        let at = i128::from(u32::from_be_bytes(out[1..5].try_into().ok()?));
+        let moved = u32::try_from(at.checked_add(by)?).ok()?;
+        out[1..5].copy_from_slice(&moved.to_be_bytes());
+    } else {
+        let at = u128::from_be_bytes(out[1..17].try_into().ok()?);
+        let moved = if by < 0 { at.checked_sub(by.unsigned_abs()) } else { at.checked_add(by.unsigned_abs()) }?;
+        out[1..17].copy_from_slice(&moved.to_be_bytes());
+    }
+    Some(out)
+}
+
+/// How many addresses `a` is past `b`, as PostgreSQL's `inet - inet`.
+pub fn inet_distance(a: &[u8], b: &[u8]) -> Result<i64, String> {
+    let read = |raw: &[u8]| -> Option<(u8, u128)> {
+        let raw: [u8; INET_LEN] = raw.try_into().ok()?;
+        Some(match raw[0] {
+            4 => (4, u128::from(u32::from_be_bytes(raw[1..5].try_into().ok()?))),
+            family => (family, u128::from_be_bytes(raw[1..17].try_into().ok()?)),
+        })
+    };
+    let ((f, a), (g, b)) = read(a).zip(read(b)).ok_or("an address could not be read")?;
+    if f != g {
+        return Err("cannot subtract inet values of different sizes".to_string());
+    }
+    // The difference in two's complement, right for a negative one too.
+    let apart = a.wrapping_sub(b) as i128;
+    let wrapped = (a >= b) != (apart >= 0);
+    i64::try_from(apart).ok().filter(|_| !wrapped).ok_or_else(|| "result is out of range".to_string())
+}
+
 /// An `inet` value as the `cidr` it casts to: the bits right of its netmask
 /// cleared, as PostgreSQL's `inet::cidr` clears them. A `cidr` is stored as
 /// the same eighteen bytes as an `inet`; what makes one a `cidr` is its type
@@ -4293,6 +4328,23 @@ mod tests {
             let raw = parse_inet(s).unwrap();
             assert_eq!(format_inet(&raw).unwrap(), s, "{}", s);
         }
+    }
+
+    #[test]
+    fn inet_moves_and_measures() {
+        let at = |t: &str| parse_inet(t).unwrap();
+        for (from, by, to) in [
+            ("10.0.0.5/24", -1, Some("10.0.0.4/24")), ("10.0.0.5", 300, Some("10.0.1.49")), ("0.0.0.0", -1, None),
+            ("255.255.255.255", 1, None), ("::1", 1, Some("::2")), ("::", -1, None),
+        ] {
+            assert_eq!(inet_moved(&at(from), by), to.map(at), "{from} + {by}");
+        }
+        assert_eq!(inet_distance(&at("10.0.0.5/24"), &at("10.0.0.9")), Ok(-4));
+        assert_eq!(inet_distance(&at("::ffff"), &at("::1")), Ok(65534));
+        assert_eq!(inet_distance(&at("::1"), &at("::ffff")), Ok(-65534));
+        assert!(inet_distance(&at("ffff::"), &at("::1")).is_err());
+        assert!(inet_distance(&at("::1"), &at("ffff::")).is_err());
+        assert!(inet_distance(&at("::1"), &at("10.0.0.1")).is_err());
     }
 
     #[test]

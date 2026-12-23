@@ -7248,6 +7248,7 @@ pub(crate) async fn describe_query(
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
+        crate::core::rql::named_arguments::rewrite,
         crate::core::sql_scan::timezone_calls,
         crate::core::sql_scan::computed_reg_casts,
         crate::core::sql_scan::bare_select_aliases,
@@ -7283,6 +7284,10 @@ pub(crate) async fn describe_query(
         shorthands = text;
     }
     if let Ok(Some(text)) = crate::core::sql_scan::named_windows(&shorthands) {
+        shorthands = text;
+    }
+    // A function's arguments given by name, in their places.
+    if let Ok(Some(text)) = crate::core::rql::functions::named_calls(database, &shorthands, None).await {
         shorthands = text;
     }
     // A PL/pgSQL function that is run before its statement, as its type.
@@ -11984,6 +11989,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::keyword_spellings(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `f(a := 1)`, `make_date(year => 2024, …)` (`rql::named_arguments`).
+    if let Some(text) = crate::core::rql::named_arguments::rewrite(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `timezone(zone, value)` is `value AT TIME ZONE zone` (`sql_scan::timezone_calls`).
     if let Some(text) = crate::core::sql_scan::timezone_calls(&stmt) {
         stmt = Cow::Owned(text);
@@ -13118,6 +13127,17 @@ where
     if (!state.view_internal || policy_paths::body_table_ddl(state, stmt)) && catalog_guards(database, state, stream, stmt).await? {
         return Ok(());
     }
+    // A function's arguments given by name, in their places.
+    let named_calls;
+    let stmt = match crate::core::rql::functions::named_calls(database, stmt, state.current_tx()).await {
+        Ok(None) => stmt,
+        Ok(Some(text)) => {
+            crate::core::rql::prepared::note_rewritten();
+            named_calls = text;
+            named_calls.as_str()
+        }
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
     // A PL/pgSQL function with more to its body than a RETURN, called with
     // constant arguments: run first, its value in the call's place.
     // Not one in a declaration, which every row evaluates again: run here,
@@ -16043,6 +16063,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     if has("08007: transaction ") {
         return "08007";
+    }
+    // `inet - inet` between the two families.
+    if m.starts_with("cannot subtract inet values") {
+        return "22023";
     }
     // `cannot_coerce`: a lock call's answer cast to a type it has no cast to
     // (`advisory`).

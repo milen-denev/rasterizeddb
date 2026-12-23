@@ -5925,6 +5925,7 @@ fn lift_term(
         || distinct_from_expression(body, schema)
         || compares_an_interval(body, schema)
         || compares_a_computed_time(body, schema)
+        || compares_a_computed_address(body, schema)
         || tests_a_computed_time_or_interval(body, schema)
         || compares_a_computed_uuid(body, schema)
         || (array && compares_an_array(body, schema))
@@ -6218,6 +6219,33 @@ fn compares_a_computed_time(body: &str, schema: &SmallVec<[SchemaField; 20]>) ->
             })
     };
     time(&body[..at]) || time(&body[end..])
+}
+
+/// Whether `body` is a symbol comparison with a computed address (`i + 1 =
+/// '10.0.0.6'`, `network(i) = '10.0.0.0/24'`), which the scan's operand reader
+/// has no comparison for either.
+fn compares_a_computed_address(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{parse, static_type, Expr};
+    if !schema.iter().any(|f| !f.is_deleted && f.db_type == DbType::INET) {
+        return false;
+    }
+    let Some((at, end, false)) = comparison_operator(body) else {
+        return false;
+    };
+    let address = |side: &str| {
+        let side = side.trim();
+        !side.is_empty()
+            && parse(side, schema).is_ok_and(|e| {
+                let plain = match &e {
+                    Expr::Column(_) | Expr::Literal { .. } => true,
+                    Expr::Cast(inner, _) => matches!(**inner, Expr::Column(_) | Expr::Literal { .. }),
+                    _ => false,
+                };
+                !plain && matches!(static_type(&e), DbType::INET | DbType::CIDR)
+            })
+    };
+    address(&body[..at]) || address(&body[end..])
 }
 
 /// Whether `body` tests a computed `time` or `interval` with a keyword:

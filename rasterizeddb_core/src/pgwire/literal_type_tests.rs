@@ -161,3 +161,118 @@ async fn bit_strings_beside_integers_and_as_literals() {
     ];
     all(&db, &mut s, "no table", &cases).await;
 }
+
+/// An untyped constant beside a typed operand is of the type the operator
+/// takes there, and so is one among a numeric function's arguments.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_untyped_constant_takes_the_operators_type() {
+    let db = db().await;
+    let mut s = session(&db);
+    for using in kinds() {
+        ok(&db, &mut s, "DROP TABLE IF EXISTS u").await;
+        ok(&db, &mut s, &format!("CREATE TABLE u (k int, b bigint, n numeric(8,2), iv interval, ts timestamp, d date, tm time, t text){using}")).await;
+        ok(
+            &db,
+            &mut s,
+            "INSERT INTO u VALUES (1, 10, 1.5, '1 day', '2024-01-01 10:00', '2024-01-01', '10:00', 'x'), \
+             (2, 20, 2.5, '2 days', '2024-02-01 10:00', '2024-02-01', '11:00', 'y')",
+        )
+        .await;
+        let cases = [
+            ("SELECT iv + '5 hours', '5 hours' + iv, iv - '5 hours' FROM u WHERE k = 1", Ok("1 day 05:00:00|1 day 05:00:00|1 day -05:00:00")),
+            ("SELECT ts + '5 hours', '5 hours' + ts FROM u WHERE k = 1", Ok("2024-01-01 15:00:00|2024-01-01 15:00:00")),
+            ("SELECT ts - '1 day' FROM u", Err("22007")),
+            ("SELECT tm + '5 hours', tm - '05:00' FROM u ORDER BY k", Ok("15:00:00|05:00:00 / 16:00:00|06:00:00")),
+            ("SELECT tm - '5 hours' FROM u", Err("22007")),
+            ("SELECT mod(k, '2'), mod('7', b), mod(n, '2') FROM u ORDER BY k", Ok("1|7|1.50 / 0|7|0.50")),
+            ("SELECT round(n, '1'), trunc(n, '1') FROM u ORDER BY k", Ok("1.5|1.5 / 2.5|2.5")),
+            ("SELECT k FROM u WHERE iv + '5 hours' > '1 day 6 hours'", Ok("2")),
+            ("SELECT k FROM u WHERE ts + '5 hours' > '2024-01-15'", Ok("2")),
+            ("SELECT k FROM u WHERE mod(k, '2') = 0", Ok("2")),
+            ("SELECT k FROM u WHERE mod(k, '2') = '1'", Ok("1")),
+            ("SELECT mod(k, '2'), count(*) FROM u GROUP BY 1 HAVING mod(k, '2') = 1", Ok("1|1")),
+            ("SELECT CASE WHEN mod(k, '2') = 1 THEN iv + '1 hour' END FROM u ORDER BY k", Ok("1 day 01:00:00 / NULL")),
+            ("SELECT a.k FROM u a JOIN u b ON mod(a.k, '2') = b.k", Ok("1")),
+            ("SELECT mod(k, 'x') FROM u", Err("22P02")),
+            ("UPDATE u SET k = mod(b, '7'), iv = iv + '1 hour' WHERE k = 1", Ok("")),
+            ("SELECT k, iv FROM u WHERE b = 10", Ok("3|1 day 01:00:00")),
+        ];
+        all(&db, &mut s, using, &cases).await;
+    }
+}
+
+/// `inet` with an integer, and two of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn addresses_are_moved_and_measured() {
+    let db = db().await;
+    let mut s = session(&db);
+    for using in kinds() {
+        ok(&db, &mut s, "DROP TABLE IF EXISTS a").await;
+        ok(&db, &mut s, &format!("CREATE TABLE a (k int, b bigint, i inet){using}")).await;
+        ok(&db, &mut s, "INSERT INTO a VALUES (1, 10, '10.0.0.5/24'), (2, 20, '10.0.0.9'), (3, 30, NULL)").await;
+        let cases = [
+            ("SELECT i - 1, i + 1, 1 + i FROM a ORDER BY k", Ok("10.0.0.4/24|10.0.0.6/24|10.0.0.6/24 / 10.0.0.8|10.0.0.10|10.0.0.10 / NULL|NULL|NULL")),
+            ("SELECT i - i, i - '10.0.0.1', i - inet '10.0.0.1' FROM a WHERE k < 3 ORDER BY k", Ok("0|4|4 / 0|8|8")),
+            ("SELECT i + b, i + '5' FROM a WHERE k = 1", Ok("10.0.0.15/24|10.0.0.10/24")),
+            ("SELECT k FROM a WHERE i + 1 = '10.0.0.6/24'", Ok("1")),
+            ("SELECT k FROM a WHERE i - '10.0.0.0'::inet > 5", Ok("2")),
+            ("SELECT max(i) + 1 FROM a", Ok("10.0.0.10")),
+            ("SELECT host(i + 1), pg_typeof(i + 1), pg_typeof(i - i) FROM a WHERE k = 1", Ok("10.0.0.6|inet|bigint")),
+            ("SELECT i + 1.5 FROM a", Err("42883")),
+            ("SELECT i * 2 FROM a", Err("42883")),
+            ("UPDATE a SET i = i + 1", Ok("")),
+            ("SELECT i FROM a ORDER BY k", Ok("10.0.0.6/24 / 10.0.0.10 / NULL")),
+        ];
+        all(&db, &mut s, using, &cases).await;
+    }
+    let cases = [
+        ("SELECT inet '10.0.0.5' - 1, inet '10.0.0.5' + 300, inet '10.0.0.5' - inet '10.0.0.9'", Ok("10.0.0.4|10.0.1.49|-4")),
+        ("SELECT inet '::1' + 1, inet '::ffff' - inet '::1', cidr '10.0.0.0/24' + 1", Ok("::2|65534|10.0.0.1/24")),
+        ("SELECT inet '10.0.0.5' - inet '::1'", Err("22023")),
+        ("SELECT inet '0.0.0.0' - 1", Err("22003")),
+    ];
+    all(&db, &mut s, "no table", &cases).await;
+}
+
+/// `f(a := 1)` is `f(a => 1)`, for PostgreSQL's functions and the user's.
+#[tokio::test]
+async fn arguments_are_given_by_name() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE n (k int, iv interval)").await;
+    ok(&db, &mut s, "INSERT INTO n VALUES (1, '2 days'), (2, '1 day')").await;
+    ok(&db, &mut s, "CREATE FUNCTION addf(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + 2 * b'").await;
+    let cases = [
+        ("SELECT make_interval(days := k), make_interval(hours := 5, mins := k) FROM n ORDER BY k", Ok("1 day|05:01:00 / 2 days|05:02:00")),
+        ("SELECT k FROM n WHERE iv > make_interval(days := k)", Ok("1")),
+        ("SELECT now() - make_interval(days := 3) < now()", Ok("t")),
+        ("SELECT make_date(year := 2024, month := 2, day := 3), make_date(day => 3, month => 2, year => 2024)", Ok("2024-02-03|2024-02-03")),
+        ("SELECT regexp_replace(string := 'abc', pattern := 'b', replacement := 'x')", Ok("axc")),
+        ("SELECT addf(a => 1, b => 2), addf(b := 1, a := 2), addf(1, b := 3)", Ok("5|4|7")),
+        ("SELECT addf(b := k, a := 0) FROM n ORDER BY k", Ok("2 / 4")),
+        ("SELECT k FROM n WHERE addf(b := k, a := 0) = 4", Ok("2")),
+        ("SELECT addf(b := addf(b := 1, a := 0), a := 1)", Ok("5")),
+        ("SELECT addf(a := 1, c := 2)", Err("42883")),
+        ("SELECT addf(a := 1, 2)", Err("42601")),
+        ("SELECT 'a := b', $$x := 1$$", Ok("a := b|x := 1")),
+    ];
+    all(&db, &mut s, "n", &cases).await;
+}
+
+/// `date_trunc` has no form for a time with a zone, a number or text.
+#[tokio::test]
+async fn date_trunc_refuses_what_has_no_date() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE dt (k int, tz timetz, t text)").await;
+    ok(&db, &mut s, "INSERT INTO dt VALUES (1, '10:20+02', '2024-01-01')").await;
+    let cases = [
+        ("SELECT date_trunc('hour', '10:20+02'::timetz)", Err("42883")),
+        ("SELECT date_trunc('hour', tz) FROM dt", Err("42883")),
+        ("SELECT date_trunc('day', k) FROM dt", Err("42883")),
+        ("SELECT date_trunc('day', t) FROM dt", Err("42883")),
+        ("SELECT date_trunc('hour', '10:20'::time), date_trunc('hour', '1 day 10:20'::interval)", Ok("10:00:00|1 day 10:00:00")),
+        ("SELECT date_trunc('hour', '2024-01-01 10:20'::timestamp)", Ok("2024-01-01 10:00:00")),
+    ];
+    all(&db, &mut s, "dt", &cases).await;
+}

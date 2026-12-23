@@ -169,6 +169,12 @@ fn tokenize(sql: &str) -> Vec<Tok> {
                 i += 2;
                 continue;
             }
+            // `days := $1` is `days => $1`.
+            b':' if bytes.get(i + 1) == Some(&b'=') => {
+                out.push(Tok::Op("=>".to_string()));
+                i += 2;
+                continue;
+            }
             b'<' | b'>' | b'=' | b'!' | b'~' | b'+' | b'-' | b'*' | b'/' | b'%' | b'|' | b'&' => {
                 let start = i;
                 while i < bytes.len()
