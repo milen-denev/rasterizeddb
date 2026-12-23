@@ -418,7 +418,7 @@ fn may_name_a_view(sql: &str) -> bool {
         memchr::memchr2_iter(word[0], word[0].to_ascii_uppercase(), b)
             .any(|i| b.len() - i >= word.len() && b[i..i + word.len()].eq_ignore_ascii_case(word))
     };
-    at(b"pg_") || at(b"information_schema.") || at(b"information_schema\"")
+    at(b"pg_") || at(b"__regclass_name") || at(b"information_schema.") || at(b"information_schema\"")
 }
 
 /// A schema equivalent to the one the materialised view will have, for
@@ -643,6 +643,8 @@ const READS_MODEL: &[&str] = &[
     "pg_relation_is_publishable",
     "pg_tablespace_size",
     "pg_stat_get_live_tuples",
+    // What `relation::regclass` over `pg_locks` is written as.
+    "__regclass_name",
 ];
 
 /// The system columns a statement asks a catalogue relation for. PostgreSQL
@@ -843,7 +845,7 @@ fn constraint_key_positions(sql: &str) -> Option<String> {
 /// a partitioned table's foreign keys through, is the one row `relid = oid`.
 /// A cast qualified by `pg_catalog.`, as `psql` 18 writes them
 /// (`'16384'::pg_catalog.regclass`), is the cast unqualified.
-fn rewrite_reg_casts(sql: &str) -> String {
+pub(crate) fn rewrite_reg_casts(sql: &str) -> String {
     let lower = sql.to_ascii_lowercase();
     if !lower.contains("::reg") && !lower.contains("pg_catalog.reg") && !lower.contains("pg_partition_ancestors") {
         return sql.to_string();

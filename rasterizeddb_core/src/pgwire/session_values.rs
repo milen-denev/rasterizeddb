@@ -720,6 +720,11 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         return None;
     }
     out.push_str(&sql[copied..]);
+    // `relation::regclass`, how every query on locks shows its table: these
+    // relations are no catalogue view, whose statements have it rewritten.
+    if contains_ignore_ascii_case(sql, b"pg_locks") && contains_ignore_ascii_case(sql, b"::") {
+        out = crate::core::rql::catalog_views::rewrite_reg_casts(&out);
+    }
     Some(out)
 }
 
@@ -851,11 +856,13 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
 /// - `pg_stat_replication`: empty. No PostgreSQL standby streams from this
 ///   server; its own peers replicate through the engine (`SHOW REPLICATION`).
 /// - `pg_stat_archiver`: nothing archived, since `archive_mode` is off.
-/// - `pg_locks`: the advisory locks held and waited for (`advisory::listed`),
-///   with PostgreSQL's columns: `classid` and `objid` are the key's high
-///   and low halves, `objsubid` 1 for a `bigint` key and 2 for a pair. A
-///   role that is no superuser sees its own database's. Table and row
-///   locks are not listed.
+/// - `pg_locks`: the locks held and waited for, with PostgreSQL's columns.
+///   Advisory ones (`advisory::listed`): `classid` and `objid` are the key's
+///   high and low halves, `objsubid` 1 for a `bigint` key and 2 for a pair.
+///   Table locks (`TableLocks::listed`). A wait for a row, once it has
+///   lasted a second, as PostgreSQL shows it: a wait for the transaction
+///   that wrote the row. `pid` is NULL for a lock no connection holds (the
+///   server's own work). A role that is no superuser sees its own database's.
 fn statistics_relation(name: &str, session: &Session) -> Option<String> {
     Some(match name {
         "rdb_sessions" => sessions_relation(session),
@@ -941,7 +948,7 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
             // database's locks are the session's.)
             let served = crate::core::database::catalog::served();
             let databases = served.as_ref().map(|c| c.all()).unwrap_or_default();
-            let rows = crate::pgwire::advisory::listed()
+            let mut rows: Vec<Vec<String>> = crate::pgwire::advisory::listed()
                 .into_iter()
                 .filter_map(|l| {
                     let name = match &served {
@@ -965,6 +972,45 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                     Some(row)
                 })
                 .collect();
+            let sessions = crate::core::cancel::lock_owners();
+            for db in databases.iter().filter(|d| session.superuser || d.name == session.database) {
+                let pid = |tx: u64| sessions.iter().find(|(_, name, acts_for)| *name == db.name && acts_for.contains(&tx)).map(|s| s.0);
+                let row = |kind: &str, tx: u64, mode: &str, granted: bool| {
+                    let mut row = vec!["NULL".to_string(); columns.len()];
+                    row[0] = literal(kind);
+                    row[1] = crate::core::rql::catalog_model::oid_of(&db.name).to_string();
+                    row[10] = literal(&format!("{}/{tx}", pid(tx).unwrap_or(0)));
+                    row[11] = pid(tx).map_or_else(|| "NULL".to_string(), |p| p.to_string());
+                    row[12] = literal(mode);
+                    row[13] = granted.to_string();
+                    row[14] = "false".to_string();
+                    row
+                };
+                for l in db.row_locks.table_locks().listed() {
+                    let mut held = row("relation", l.owner.id(), crate::core::database::table_for::mode_name(l.mode), l.granted);
+                    let name = db.resolve_key(&l.table).unwrap_or_else(|| l.table.to_string());
+                    held[2] = crate::core::rql::catalog_model::regclass_oid(&name).to_string();
+                    held[14] = l.fast.to_string();
+                    rows.push(held);
+                }
+                let waits = db.row_locks.listed_waits();
+                let mut waited_for: Vec<u64> = waits.iter().flat_map(|(_, blockers)| blockers.iter().copied()).collect();
+                waited_for.sort_unstable();
+                waited_for.dedup();
+                let on_transaction = |mut row: Vec<String>, tx: u64| {
+                    row[1] = "NULL".to_string();
+                    row[6] = tx.to_string();
+                    row
+                };
+                for tx in waited_for {
+                    rows.push(on_transaction(row("transactionid", tx, "ExclusiveLock", true), tx));
+                }
+                for (waiter, blockers) in waits {
+                    for blocker in blockers {
+                        rows.push(on_transaction(row("transactionid", waiter, "ShareLock", false), blocker));
+                    }
+                }
+            }
             typed_relation(&columns, rows)
         }
         "pg_stat_database" => {

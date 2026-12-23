@@ -673,3 +673,34 @@ async fn equal_values_of_other_bytes_are_one_key() {
         assert_eq!(shown(&db, &mut s, sql).await, rows, "{sql}");
     }
 }
+
+/// A stored document's text is the engine's to work out, wherever a text may
+/// be: also in what an INSERT reads, which has no copy to fall back on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_documents_text_is_read_by_the_engine() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE dt (id INT NOT NULL, b JSONB) USING column_only").await;
+    ok(&db, &mut s, r#"INSERT INTO dt VALUES (1, '{"b": 1.50, "a": [1, null, "x"]}'), (2, NULL), (3, 'null'), (4, '"é"'), (5, '{"a": "x"}')"#).await;
+    for sql in ["SELECT id, b::text FROM dt ORDER BY id", "SELECT id FROM dt WHERE b::text LIKE '%x%'", "SELECT b::text, count(*) FROM dt GROUP BY 1"] {
+        assert!(engine_takes(&db, sql).await, "{sql}");
+    }
+    for grouped in [false, true] {
+        if grouped {
+            super::declared_partition_statements::analytics::move_waiting(&db, "dt").await.unwrap();
+        }
+        for (sql, rows) in [
+            ("SELECT b::text FROM dt ORDER BY id", r#"{"a": [1, null, "x"], "b": 1.50} /  / null / "é" / {"a": "x"}"#),
+            ("SELECT id FROM dt WHERE b::text LIKE '%x%' ORDER BY id", "1 / 5"),
+            ("SELECT id FROM dt WHERE b::text = 'null'", "3"),
+            ("SELECT id FROM dt WHERE b::text IS NULL", "2"),
+            ("SELECT max(length(b::text)) FROM dt", "32"),
+        ] {
+            assert_eq!(shown(&db, &mut s, sql).await, rows, "{sql}, in groups: {grouped}");
+        }
+        ok(&db, &mut s, "CREATE TABLE dt_as (id INT, b TEXT) USING column_only").await;
+        ok(&db, &mut s, "INSERT INTO dt_as SELECT id, b::text FROM dt").await;
+        assert_eq!(shown(&db, &mut s, "SELECT b FROM dt_as WHERE id = 5").await, r#"{"a": "x"}"#);
+        ok(&db, &mut s, "DROP TABLE dt_as").await;
+    }
+}

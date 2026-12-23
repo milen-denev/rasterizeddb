@@ -692,8 +692,8 @@ async fn dumped_options(db: &Arc<Database>, name: &str) -> String {
 /// that they reference gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dump_carries_the_rule_and_the_restored_table_waits() {
-    const RULE: &str = "note = 'it''s \"done\"' OR made < now() - INTERVAL '1 day'";
-    const OPTION: &str = r#"{"settle_when=note = 'it''s \"done\"' OR made < now() - INTERVAL '1 day'"}"#;
+    const RULE: &str = "note = 'it''s \"done\"' OR made < now() - '1 day'::interval";
+    const OPTION: &str = r#"{"settle_when=note = 'it''s \"done\"' OR made < now() - '1 day'::interval"}"#;
     const ROWS: &str = "INSERT INTO carts VALUES (1, 'it''s \"done\"', now()), (2, 'open', now()), (3, NULL, now() - INTERVAL '3 days')";
     let first = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&first);
@@ -760,9 +760,9 @@ async fn the_view_of_both_sides_can_be_renamed() {
     assert_eq!(one(&db, &mut s, named).await, "carts_all");
     ok(&db, &mut s, "ALTER VIEW carts_all RENAME TO carts_whole").await;
     assert_eq!(one(&db, &mut s, named).await, "carts_whole");
-    ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN note TEXT DEFAULT 'none'").await;
+    ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN note TEXT").await;
     assert_eq!(tag(&db, &mut s, "SETTLE TABLE carts").await, "SETTLE 1");
-    assert_eq!(column(&db, &mut s, "SELECT id FROM carts_whole WHERE note = 'none' ORDER BY id").await, ["1", "2"]);
+    assert_eq!(column(&db, &mut s, "SELECT id FROM carts_whole WHERE note IS NULL ORDER BY id").await, ["1", "2"]);
     failed(&db, &mut s, "SELECT * FROM carts_all").await;
     assert!(dumped_options(&db, "carts").await.contains("whole_view=carts_whole"));
 }

@@ -3474,6 +3474,7 @@ mod tests {
         }
         let taken = [
             ("shown", Plan::Project { input: rows(), exprs: vec![held(), BE::null(Ty::Opaque, DbType::ARRAY)] }),
+            ("a document's text", Plan::Project { input: rows(), exprs: vec![BE::new(K::Cast(Box::new(BE::col(1, Ty::Opaque, DbType::JSONB))), Ty::Str)] }),
             ("NULL or not", Plan::Filter { input: rows(), pred: null(held()) }),
             ("counted", agg(AggF::Count, held(), None, false)),
             ("picked by another", agg(AggF::Pick { max: true }, held(), Some(id()), false)),

@@ -4584,6 +4584,21 @@ fn typed_constants(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> Result
             let comparison = matches!(&clause[start..i], "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=")
                 && !(start > 0 && matches!(bytes[start - 1], b'-' | b'#' | b'@' | b'&' | b'|' | b'~' | b'^'));
             let at = past_blanks(i);
+            // `column = 3.6::integer`, a number under a cast.
+            if comparison
+                && bytes.get(at).is_some_and(|b| b.is_ascii_digit() || matches!(b, b'\'' | b'(' | b'-' | b'+' | b'.'))
+                && let Some(end) = operand_end(clause, at)
+                && clause[at..end].contains("::")
+                && let Some((_, field)) = column_before(&clause[..start], schema)
+                && let Some(text) = plain_number(clause[at..end].trim_end(), &field.literal_type())?
+            {
+                let end = at + clause[at..end].trim_end().len();
+                out.push_str(&clause[copied..at]);
+                out.push_str(&text);
+                copied = end;
+                i = end;
+                continue;
+            }
             if !comparison || !starts_with_keyword(&clause[at..], "CAST") {
                 continue;
             }
@@ -4798,6 +4813,117 @@ fn cast_literal(item: &str) -> Option<(&str, crate::core::db_type::DbType)> {
     Some((&item[..end], crate::core::rql::expr::cast_target(name)?))
 }
 
+/// A constant cast to an integer type or to `numeric`, compared with a column
+/// that is a number, as the number it is: `3.6::integer` is `4`,
+/// `CAST('7' AS bigint)` is `7`. `None` for anything else.
+///
+/// Left as they were written, a list and a row comparison read some of these
+/// as their text: `id IN (3.6::integer)` found no row where PostgreSQL finds
+/// 4, `'99999999999'::integer` was no error, and `CAST(…)` was worked out for
+/// every row, so that a key's index was not used. An integer, or a `numeric`,
+/// equals a column's value exactly when the plain number does; a `real` does
+/// not (`0.1::real` is not `0.1`) and is left.
+fn plain_number(item: &str, own: &crate::core::db_type::DbType) -> Result<Option<String>, String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{eval, parse, Expr, Value};
+    let integer = matches!(
+        own,
+        DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::I128
+            | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64 | DbType::U128
+    );
+    if !integer && !matches!(own, DbType::DECIMAL | DbType::F32 | DbType::F64) {
+        return Ok(None);
+    }
+    // `'7'::integer`, which a client writes thousands of, is not parsed.
+    if let Some((literal, ty)) = cast_literal(item) {
+        let digits = &literal[1..literal.len() - 1];
+        let unsigned = digits.strip_prefix('-').unwrap_or(digits);
+        let plain = !unsigned.is_empty()
+            && unsigned.bytes().all(|b| b.is_ascii_digit())
+            && (unsigned == "0" && digits == "0" || !unsigned.starts_with('0'));
+        let fits = plain
+            && match ty {
+                DbType::I16 => digits.parse::<i16>().is_ok(),
+                DbType::I32 => digits.parse::<i32>().is_ok(),
+                DbType::I64 => digits.parse::<i64>().is_ok(),
+                _ => false,
+            };
+        if fits {
+            return Ok(Some(digits.to_string()));
+        }
+    }
+    fn constant(e: &Expr) -> bool {
+        match e {
+            Expr::Literal { .. } | Expr::Null => true,
+            Expr::Cast(value, _) | Expr::NumericCast { value, .. } | Expr::TypmodCast { value, .. } => constant(value),
+            Expr::Arith(a, _, b) => constant(a) && constant(b),
+            _ => false,
+        }
+    }
+    let Ok(expr) = parse(item, &[]) else {
+        return Ok(None);
+    };
+    if !constant(&expr) {
+        return Ok(None);
+    }
+    // A text that is no number of the type, or one out of its range, fails
+    // the statement, as PostgreSQL does while planning.
+    let value = match eval(&expr, &crate::core::row::row::Row::default(), &[]) {
+        Ok(value) => value,
+        Err(e) if crate::pgwire::sqlstate_for(&e).starts_with("22") => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Value::Data { bytes, db_type } = value else {
+        return Ok(Some("NULL".to_string()));
+    };
+    if !matches!(db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL) {
+        return Ok(None);
+    }
+    let Some(text) = crate::core::rql::subquery::value_to_literal(&db_type, &bytes) else {
+        return Ok(None);
+    };
+    let unsigned = text.strip_prefix('-').unwrap_or(&text);
+    // `NaN` and `Infinity` have no digits: a literal of the column's type,
+    // where it has them.
+    if !unsigned.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Ok((!integer).then(|| format!("'{text}'")));
+    }
+    // A whole number without its places, which an integer column reads
+    // exactly at any size.
+    Ok(Some(match text.split_once('.') {
+        Some((whole, places)) if integer && places.bytes().all(|b| b == b'0') => whole.to_string(),
+        _ => text,
+    }))
+}
+
+/// Where the operand that begins at `at` ends: at the next `AND`, `OR` or
+/// `THEN`, at a parenthesis that closes what it is in, or with the clause.
+/// `None` when a comma or another comparison comes first.
+fn operand_end(clause: &str, at: usize) -> Option<usize> {
+    use crate::core::sql_scan::{matching_close, skip_quoted, starts_with_keyword};
+    let bytes = clause.as_bytes();
+    let mut i = at;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => i = matching_close(clause, i)? + 1,
+            b')' => return Some(i),
+            b',' | b'=' | b'<' | b'>' | LIFTED_OPEN => return None,
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                if ["AND", "OR", "THEN"].iter().any(|k| starts_with_keyword(&clause[i..], k)) {
+                    return Some(i);
+                }
+                i += bytes[i..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+            }
+            _ => i += 1,
+        }
+    }
+    Some(bytes.len())
+}
+
 /// `item`, a constant under a cast (`CAST('…' AS uuid)`, `'10:00'::time
 /// without time zone`, `NULL::int`), as the plain literal `field` reads the
 /// same value from; `None` when it is read well enough as it is written.
@@ -4823,32 +4949,19 @@ fn typed_constant(item: &str, field: &SchemaField) -> Result<Option<String>, Str
         return Ok(cast.then(|| "NULL".to_string()));
     }
     let called = starts_with_keyword(item, "CAST");
+    let own = field.literal_type();
+    if (called || item.contains("::"))
+        && let Some(number) = plain_number(item, &own)?
+    {
+        return Ok(Some(number));
+    }
     if !called && !(item.starts_with('\'') && item.contains("::")) {
         return Ok(None);
     }
-    let own = field.literal_type();
     // `'…'::uuid` over a uuid, which the rewrite reads as the literal: a list
     // of thousands is not parsed item by item.
     if cast_literal(item).is_some_and(|(_, ty)| ty == own || EvaluatedOperand::compares(&ty)) {
         return Ok(None);
-    }
-    // `CAST('1' AS integer)` as `'1'::integer`, which a list reads as its
-    // value. As a call the list was worked out for every row, and a key's
-    // index was not used: 426 ms for 200 keys of 15,000 rows, and 3 ms so.
-    if called
-        && let Some(written) = crate::core::rql::executor::cast_call_as_suffix(item)
-        && let Some((value, name)) = written.rsplit_once("::")
-        && matches!(
-            crate::core::rql::expr::cast_target(name),
-            Some(DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL)
-        )
-    {
-        // `(-1)::bigint` is an expression to the list, `'-1'::bigint` is not.
-        let whole = value.strip_prefix("(-").and_then(|v| v.strip_suffix(')'));
-        return Ok(Some(match whole.filter(|v| v.bytes().all(|b| b.is_ascii_digit())) {
-            Some(digits) => format!("'-{digits}'::{name}"),
-            None => written,
-        }));
     }
     let Ok(expr) = parse(item, &[]) else {
         return Ok(None);
@@ -10982,10 +11095,14 @@ mod typed_constant_tests {
             (format!("id = ANY(ARRAY['{A}'::uuid, '{B}'])"), format!("id IN ('{A}', '{B}')")),
             (format!("id <> ALL (ARRAY[CAST('{A}' AS uuid)])"), format!("id NOT IN ('{A}')")),
             ("tm IN (CAST('10:00' AS time))".to_string(), "tm IN ('10:00:00')".to_string()),
-            ("n IN (CAST('1' AS int), 2)".to_string(), "n IN ('1'::int, 2)".to_string()),
-            ("n IN (CAST(-1 AS bigint), CAST(2 AS integer))".to_string(), "n IN ('-1'::bigint, 2::integer)".to_string()),
-            ("n IN (CAST(-1.5 AS integer))".to_string(), "n IN ((-1.5)::integer)".to_string()),
-            ("n IN (2::int, NULL::int)".to_string(), "n IN (2::int, NULL)".to_string()),
+            ("n IN (CAST('1' AS int), 2)".to_string(), "n IN (1, 2)".to_string()),
+            ("n IN (CAST(-1 AS bigint), CAST(2 AS integer))".to_string(), "n IN (-1, 2)".to_string()),
+            ("n IN (CAST(-1.5 AS integer))".to_string(), "n IN (-2)".to_string()),
+            ("n IN ('1'::int, 3.6::integer, 1.5::numeric)".to_string(), "n IN (1, 4, 1.5)".to_string()),
+            ("n IN (9007199254740993.0::numeric, ' 7 '::int, -(2::int))".to_string(), "n IN (9007199254740993, 7, -2)".to_string()),
+            ("(n = 3.6::integer AND k = 'x')".to_string(), "(n = 4 AND k = 'x')".to_string()),
+            ("n >= '5'::smallint OR n = (2.5)::int".to_string(), "n >= 5 OR n = 3".to_string()),
+            ("n IN (2::int, NULL::int)".to_string(), "n IN (2, NULL)".to_string()),
             ("k IN ('a', NULL::character varying(3))".to_string(), "k IN ('a', NULL)".to_string()),
         ] {
             assert_eq!(typed(&clause).as_deref(), Some(want.as_str()), "{clause}");
@@ -11001,7 +11118,10 @@ mod typed_constant_tests {
         for clause in [
             format!("id IN ('{A}'::uuid, '{B}'::uuid)"),
             format!("id IN ('{A}')"),
-            "n IN ('1'::int, 2)".to_string(),
+            "n IN ('1'::real, 2::float8)".to_string(),
+            "n = 1::int + n".to_string(),
+            "n + 1 = 2::int".to_string(),
+            "k IN ('1'::int)".to_string(),
             "k IN ('CAST(1 AS uuid)', 'x::uuid')".to_string(),
             format!("n + id IN (CAST('{A}' AS uuid))"),
             format!("k = 'x' || CAST('{A}' AS uuid)"),
@@ -11024,6 +11144,7 @@ mod typed_constant_tests {
             (format!("k IN (CAST('{A}' AS uuid))"), "operator does not exist: text = uuid"),
             (format!("n IN (CAST('{A}' AS uuid))"), "operator does not exist: integer = uuid"),
             ("id IN (CAST('10:00' AS time))".to_string(), "operator does not exist: uuid = time without time zone"),
+            ("n IN ('99999999999'::integer)".to_string(), "value \"99999999999\" is out of range for type integer"),
             ("id IN (CAST('bad' AS uuid))".to_string(), "invalid input syntax for type uuid: \"bad\""),
         ] {
             assert_eq!(typed_constants(&clause, &schema()).expect_err(&clause), want, "{clause}");

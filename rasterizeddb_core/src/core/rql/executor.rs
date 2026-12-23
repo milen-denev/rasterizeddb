@@ -13953,13 +13953,13 @@ async fn acquire_row_lock(
 }
 
 /// Takes the table locks a `LOCK TABLE` asks for, in the mode the statement
-/// names mapped to one of the four (never weaker; `PgLockMode::table_mode`),
+/// names mapped to one of the five (never weaker; `PgLockMode::table_mode`),
 /// for the block's owner, held until the block ends.
 ///
 /// Each relation is waited for through the table locks' one wait
 /// (`Database::lock_table`'s): no bound of its own under `lock_timeout = 0`,
 /// 55P03 past a positive one, 57014 on cancellation, 40P01 to a cycle's
-/// victim (an S or AE requester, which `LOCK TABLE` in those modes is, comes
+/// victim (an S, X or AE requester, which `LOCK TABLE` in those modes is, comes
 /// before any reader). `NOWAIT` asks once and fails with 55P03 (`could not
 /// obtain lock`) rather than queue. A partitioned table is locked by its
 /// logical name, which is what every statement on it locks.

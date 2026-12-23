@@ -270,7 +270,7 @@ For rows that change for a while and then stop, see [settling-tables.md](settlin
   `statement_timeout`, a cancel or the deadlock check (`40P01`), as any lock wait does.
 - **`LOCK TABLE`.** A lock on the table is a lock on every partition too. In `SHARE` mode and above it
   holds off every write, by `INSERT`, `COPY` or `IMPORT CRDB`, and every new partition. `ACCESS EXCLUSIVE`
-  holds off reads as well. While one is held, the background job drops no partition and turns none into
+  holds off reads as well, and no other mode does. While one is held, the background job drops no partition and turns none into
   a column-only one: it gives up after three seconds and tries again on its next run.
 
 ## Seeing what is stored

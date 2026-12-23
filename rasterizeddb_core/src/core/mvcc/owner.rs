@@ -448,7 +448,11 @@ pub fn under<F: Future>(
     kind: OwnerKind,
     fut: F,
 ) -> impl Future<Output = F::Output> {
-    match LockOwner::block(transactions.top_level(root)) {
+    let owner = LockOwner::block(transactions.top_level(root));
+    if let Some(owner) = owner {
+        crate::core::cancel::note_block(owner.id());
+    }
+    match owner {
         Some(owner) if !in_scope_of(transactions) => futures::future::Either::Right(SCOPE.scope(
             Some(OwnerScope {
                 kind,

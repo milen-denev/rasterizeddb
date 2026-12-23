@@ -100,6 +100,10 @@ pub struct StatementCancel {
     /// Set for an autocommit statement of a session that may hold advisory
     /// locks: told the statement's owner when it begins ([`note_owner`]).
     owner_cell: Option<OwnerCell>,
+    /// The lock owner the statement acts for: its block's transaction, or its
+    /// own once it has begun (0 until then). `pg_locks` finds a lock's
+    /// session by it.
+    acts_for: AtomicU64,
     /// The end of the statement's wire reply, held until its lock owner has
     /// released (pgwire's `ReplyHold`); `None` when nothing is held back.
     held_reply: Option<parking_lot::Mutex<HeldReply>>,
@@ -193,6 +197,7 @@ impl StatementCancel {
             ask_gone_from: None,
             lock_timeout_ms: 0,
             owner_cell: None,
+            acts_for: AtomicU64::new(crate::core::mvcc::transaction::NO_TX),
             held_reply: None,
             notices: None,
             started: Instant::now(),
@@ -336,6 +341,17 @@ impl StatementCancel {
     pub fn with_lock_timeout(mut self, ms: u64) -> Self {
         self.lock_timeout_ms = ms;
         self
+    }
+
+    /// The statement acts for the lock owner `id`: the first one said, as a
+    /// later scope's within it is another's.
+    fn act_for(&self, id: crate::core::mvcc::TxId) {
+        let _ = self.acts_for.compare_exchange(
+            crate::core::mvcc::transaction::NO_TX,
+            id,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 
     /// Tells `cell` the statement's lock owner once it has one.
@@ -570,6 +586,7 @@ pub async fn with_lock_timeout<F: std::future::Future>(ms: u64, fut: F) -> F::Ou
 /// statement's; a later scope's within it is another's.
 pub fn note_owner(id: crate::core::mvcc::TxId) {
     let _ = STATEMENT_CANCEL.try_with(|c| {
+        c.act_for(id);
         if let Some(cell) = &c.owner_cell {
             let mut owner = cell.lock();
             if owner.1 == crate::core::mvcc::transaction::NO_TX {
@@ -577,6 +594,33 @@ pub fn note_owner(id: crate::core::mvcc::TxId) {
             }
         }
     });
+}
+
+/// The current statement runs in the block whose transaction is `id`
+/// (`owner::under`), for [`lock_owners`].
+pub fn note_block(id: crate::core::mvcc::TxId) {
+    let _ = STATEMENT_CANCEL.try_with(|c| c.act_for(id));
+}
+
+/// Whom each connection's statements act for: the process id, the database,
+/// and the lock owners of its running statement and of its last one (an idle
+/// block's). An id that has ended owns nothing, so a stale one names no lock.
+pub fn lock_owners() -> Vec<(i32, String, [crate::core::mvcc::TxId; 2])> {
+    let sessions: Vec<Arc<SessionCancel>> =
+        registry().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    sessions
+        .into_iter()
+        .map(|s| {
+            let running = s
+                .current
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(crate::core::mvcc::transaction::NO_TX, |c| c.acts_for.load(Ordering::Relaxed));
+            let database = s.activity.lock().unwrap_or_else(|e| e.into_inner()).database.clone();
+            (s.pid, database, [running, s.acted_for.load(Ordering::Relaxed)])
+        })
+        .collect()
 }
 
 /// The current statement's `lock_timeout`; no bound outside a statement.
@@ -600,6 +644,8 @@ pub struct SessionCancel {
     /// The process id it is registered under; 0 for a native token's.
     pid: i32,
     current: std::sync::Mutex<Option<Arc<StatementCancel>>>,
+    /// Whom its last statement acted for: the owner of an idle block's locks.
+    acted_for: AtomicU64,
     /// The connection's own session, for a native token's: a statement run
     /// under a token is the connection's too, so `pg_stat_activity` shows it
     /// and `pg_cancel_backend` finds it.
@@ -680,6 +726,7 @@ impl SessionCancel {
             key,
             pid,
             current: std::sync::Mutex::new(None),
+            acted_for: AtomicU64::new(crate::core::mvcc::transaction::NO_TX),
             outer,
             terminated: std::sync::atomic::AtomicBool::new(false),
             reading: futures::task::AtomicWaker::new(),
@@ -958,7 +1005,11 @@ pub struct PublishedStatement {
 
 impl Drop for PublishedStatement {
     fn drop(&mut self) {
+        let owner = self.statement.acts_for.load(Ordering::Relaxed);
         for session in std::iter::once(&self.session).chain(self.session.outer.as_ref()) {
+            if owner != crate::core::mvcc::transaction::NO_TX {
+                session.acted_for.store(owner, Ordering::Relaxed);
+            }
             let mut slot = session.current.lock().unwrap_or_else(|e| e.into_inner());
             if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.statement)) {
                 *slot = None;

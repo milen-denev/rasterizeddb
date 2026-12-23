@@ -123,25 +123,27 @@ pub(crate) fn lock_error_message(error: LockError, table: &str, mode: TableMode)
     }
 }
 
-/// PostgreSQL's name for one of the four modes.
+/// PostgreSQL's name for one of the five modes.
 pub(crate) fn mode_name(mode: TableMode) -> &'static str {
     match mode {
         TableMode::AccessShare => "AccessShareLock",
         TableMode::RowExclusive => "RowExclusiveLock",
         TableMode::Share => "ShareLock",
+        TableMode::Exclusive => "ExclusiveLock",
         TableMode::AccessExclusive => "AccessExclusiveLock",
     }
 }
 
 /// The stronger of two modes a statement wants on one table. Lock sets hold
-/// AS, RX and AE only (S comes from `LOCK TABLE` alone), which this orders
-/// AS < RX < AE; S and RX together, which no set asks for, become AE, the
+/// AS, RX and AE only (S and X come from `LOCK TABLE`), which this orders
+/// AS < RX < X < AE; S and RX together, which no set asks for, become AE, the
 /// one mode that covers both.
 pub(crate) fn stronger(a: TableMode, b: TableMode) -> TableMode {
     use TableMode::*;
     match (a, b) {
         (x, y) if x == y => x,
         (AccessExclusive, _) | (_, AccessExclusive) => AccessExclusive,
+        (Exclusive, _) | (_, Exclusive) => Exclusive,
         (Share, RowExclusive) | (RowExclusive, Share) => AccessExclusive,
         (Share, _) | (_, Share) => Share,
         (RowExclusive, _) | (_, RowExclusive) => RowExclusive,
