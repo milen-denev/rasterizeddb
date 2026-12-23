@@ -10231,13 +10231,18 @@ async fn delete_using_join(
     for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
         if !batching || chunk.len() < 2 {
             deleted +=
-                delete_each(table, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx).await?;
+                delete_each(table, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx)
+                    .await
+                    .map_err(|e| lost_rows_noted(e, table, keyed && as_joined, &seen, database))?;
             continue;
         }
         let sql = format!("DELETE FROM {} WHERE {}", table, batch_key_filter(&key, chunk, shared.as_deref()));
         let response = run_per_row_write(sql.clone(), sql, as_joined, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             let failed = String::from_utf8_lossy(&response[1..]).to_string();
+            if is_conflict_text(&failed) {
+                return Err(lost_rows_noted(failed, table, keyed && as_joined, &seen, database));
+            }
             let mut ignored = Vec::new();
             delete_each(table, chunk, shared.as_deref(), "", false, &mut ignored, as_joined, database, depth, tx).await?;
             return Err(failed);
@@ -10707,14 +10712,19 @@ async fn update_from_join(
             written += update_each(
                 table, &columns, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx,
             )
-            .await?;
+            .await
+            .map_err(|e| lost_rows_noted(e, table, keyed && as_joined, &seen, database))?;
             continue;
         };
         let response = run_per_row_write(sql.clone(), sql, as_joined, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             // The rows one by one say which failed and why, as they always
-            // have; the statement fails either way.
+            // have; the statement fails either way. Not of a conflict: it
+            // wrote nothing and is replayed whole.
             let failed = String::from_utf8_lossy(&response[1..]).to_string();
+            if is_conflict_text(&failed) {
+                return Err(lost_rows_noted(failed, table, keyed && as_joined, &seen, database));
+            }
             let mut ignored = Vec::new();
             update_each(table, &columns, chunk, shared.as_deref(), "", false, &mut ignored, as_joined, database, depth, tx).await?;
             return Err(failed);
@@ -11114,6 +11124,35 @@ fn join_write_per_row_only(_table: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether `text` is the error of a write conflict that applied nothing.
+fn is_conflict_text(text: &str) -> bool {
+    text.ends_with(
+        crate::core::row::table::Table::<crate::core::storage_providers::file_sync::LocalStorageProvider>::CONFLICT_RETRYABLE,
+    )
+}
+
+/// `failed`, the error of a joined write. When it is a conflict of one that
+/// writes under the join's snapshot (`lockable`: and names its rows by a
+/// key), the rows it was to write are noted, and its next attempt locks them
+/// first (`lock_first`). Run again without, it lost every race to a writer
+/// that does not pause.
+fn lost_rows_noted(
+    failed: String,
+    table: &str,
+    lockable: bool,
+    named: &ahash::HashSet<Vec<u8>>,
+    database: &Arc<Database>,
+) -> String {
+    if lockable && is_conflict_text(&failed) {
+        // As the table is named where a writer marks its rows (`RowMarker`).
+        match database.schema_view(table) {
+            Some(view) => crate::core::rql::lock_first::note(&view.schema().name, named),
+            None => crate::core::rql::lock_first::note(table, named),
+        }
+    }
+    failed
 }
 
 /// Writes `chunk` back a statement per row, each with its recheck, as
@@ -17128,7 +17167,7 @@ async fn insert_values_tuples(
                 unreachable!("built as an InsertRow just above");
             };
             crate::owner_probe!(crate::core::mvcc::owner::probe::Site::BatchTuple, tx, database);
-            let (response, blocker) = crate::core::rql::conflict_wait::capture(Box::pin(insert_row_resolved(
+            let (response, met) = crate::core::rql::conflict_wait::capture(Box::pin(insert_row_resolved(
                 database,
                 &purpose,
                 tuple,
@@ -17143,7 +17182,7 @@ async fn insert_values_tuples(
             // The transaction that won has to end for this to clear: waited
             // for, in the graph, rather than slept on.
             let waiter = database.row_locks.owner_of(tx);
-            match pacing.pause(database, waiter, blocker, MAX_CONFLICT_RETRIES).await {
+            match pacing.pause(database, waiter, met.blocker, MAX_CONFLICT_RETRIES).await {
                 crate::core::rql::conflict_wait::Pause::Retry => {}
                 crate::core::rql::conflict_wait::Pause::GiveUp => break response,
                 crate::core::rql::conflict_wait::Pause::Fail(message) => break ddl_error(&message),
@@ -26995,6 +27034,10 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
     // Each conflict waits on the transaction it met, with a wait-for edge
     // from O (slice B6, finding L1): see `conflict_wait`.
     let mut pacing = crate::core::rql::conflict_wait::Pacing::new(crate::core::rql::conflict_wait::Site::Autocommit);
+    // The rows a joined write lost, which its next attempt locks before it
+    // reads (`lock_first`). None until such a write meets a conflict.
+    let mut lock_first: Option<Box<crate::core::rql::lock_first::Targets>> = None;
+    let mut _locked: Option<crate::core::rql::lock_first::EndIfDropped<'_>> = None;
     // Set when an attempt's outcome record went into the log ahead of its
     // commit (`mvcc::commit_ahead`): that attempt has to commit.
     let mut logged_ahead = false;
@@ -27005,6 +27048,30 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         };
         _alias = owner.map(|o| database.row_locks.owner_alias(tx, o));
         crate::owner_probe!(crate::core::mvcc::owner::probe::Site::Attempt, tx, database);
+
+        // Before the attempt's snapshot, which its first read takes.
+        if let Some(targets) = lock_first.as_mut() {
+            use crate::core::rql::conflict_wait::Pause;
+            use crate::core::rql::lock_first::{EndIfDropped, Taken};
+            _locked = Some(EndIfDropped::new(&database, tx));
+            match Box::pin(targets.lock(&database, tx)).await {
+                Taken::Rows(_) => {}
+                Taken::Busy(holder) => {
+                    // As after a conflict: nothing is held while it is waited for.
+                    crate::core::mvcc::owner::outlive(tx);
+                    database.abort_transaction(tx);
+                    let waiter = owner.map_or(tx, |o| o.id());
+                    match pacing.pause(&database, waiter, Some(holder), MAX_CONFLICT_RETRIES).await {
+                        Pause::Retry => continue,
+                        Pause::GiveUp => {
+                            break (tx, first_conflict.take().unwrap_or_else(|| ddl_error("write conflict")));
+                        }
+                        Pause::Fail(message) => break (tx, ddl_error(&message)),
+                    }
+                }
+                Taken::Failed(message) => break (tx, ddl_error(&message)),
+            }
+        }
 
         // The purpose is consumed by each attempt, so later ones re-read it
         // from the statement text. `retryable` already established that the
@@ -27036,14 +27103,14 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         // `execute_with_context` allocated and copied a future sized for every
         // statement arm, on the per-execution path of a statement whose whole
         // dispatch is a table lookup and the scan.
-        let (response, blocker) = {
+        let (response, met) = {
             use futures::FutureExt;
             // The blocker is read only to pace a replay, so a statement this
             // loop never replays (a read, DDL) runs without the capture's
             // task-local scope, which is entered and left on every poll
             // (slice B8b). A blocker noted inside it still reaches an
             // enclosing capture, as the capture would have passed it on.
-            let (caught, blocker) = match purpose {
+            let (caught, met) = match purpose {
                 QueryPurpose::PreparedRows(prepared) => (
                     std::panic::AssertUnwindSafe(Box::pin(execute_prepared_rows(
                         prepared,
@@ -27053,7 +27120,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
                     )))
                     .catch_unwind()
                     .await,
-                    None,
+                    crate::core::rql::conflict_wait::Met::default(),
                 ),
                 purpose if !retryable => (
                     std::panic::AssertUnwindSafe(Box::pin(execute_with_context(
@@ -27064,7 +27131,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
                     )))
                     .catch_unwind()
                     .await,
-                    None,
+                    crate::core::rql::conflict_wait::Met::default(),
                 ),
                 purpose => {
                     // An UPDATE or DELETE that waits for its sync may log
@@ -27103,7 +27170,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
                     ddl_error(panic_answer(&*payload))
                 }
             };
-            (response, blocker)
+            (response, met)
         };
         let conflicted = is_retryable_conflict(&response);
 
@@ -27136,7 +27203,11 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         // abort, so the attempt holds nothing anyone waits for), or backs
         // off when there is none to wait for.
         let waiter = owner.map_or(tx, |o| o.id());
-        match pacing.pause(&database, waiter, blocker, MAX_CONFLICT_RETRIES).await {
+        // Nor its rows' marks, which are the owner's: a locker of one waited
+        // for this statement, and this one may be about to wait for it.
+        database.row_locks.forget_ended_marks(waiter, &|t| database.transactions.unfinished(t));
+        lock_first = crate::core::rql::lock_first::next(&database, tx, lock_first.take(), met.targets);
+        match pacing.pause(&database, waiter, met.blocker, MAX_CONFLICT_RETRIES).await {
             crate::core::rql::conflict_wait::Pause::Retry => attempt += 1,
             crate::core::rql::conflict_wait::Pause::GiveUp => break (tx, response),
             crate::core::rql::conflict_wait::Pause::Fail(message) => break (tx, ddl_error(&message)),
@@ -27851,7 +27922,27 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         && tx != crate::core::mvcc::transaction::FROZEN_TX
         && !writes_at_most_one_row(&database, &retry_sql);
     let block = tx;
+    // As in `execute_autocommit_body`, with the conflict they were lost to.
+    let mut lock_first: Option<Box<crate::core::rql::lock_first::Targets>> = None;
+    let mut lost_to: Vec<u8> = Vec::new();
     loop {
+        let mut locked: Vec<Vec<u8>> = Vec::new();
+        if let Some(targets) = lock_first.as_mut() {
+            use crate::core::rql::conflict_wait::Pause;
+            use crate::core::rql::lock_first::Taken;
+            match Box::pin(targets.lock(&database, block)).await {
+                Taken::Rows(taken) => locked = taken,
+                Taken::Busy(holder) => {
+                    let waiter = database.row_locks.owner_of(block);
+                    match pacing.pause(&database, waiter, Some(holder), MAX_CONFLICT_RETRIES).await {
+                        Pause::Retry => continue,
+                        Pause::GiveUp => return strip_conflict_marker(lost_to),
+                        Pause::Fail(message) => return ddl_error(&message),
+                    }
+                }
+                Taken::Failed(message) => return ddl_error(&message),
+            }
+        }
         let tx = if in_savepoint {
             let own = database.transactions.begin_savepoint(block);
             applies_for(&database, block, own);
@@ -27867,7 +27958,7 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         let ledger_mark = crate::core::ledger_hooks::pending_mark(tx);
         // See `execute_with_sync`: a prepared `SELECT` skips the box sized for
         // every statement arm.
-        let (response, blocker) = match query {
+        let (response, met) = match query {
             QueryPurpose::PreparedRows(prepared) => {
                 crate::core::rql::conflict_wait::capture(Box::pin(execute_prepared_rows(
                     prepared,
@@ -27890,12 +27981,22 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
                 database.transactions.release_savepoint(tx);
             }
         }
+        if response.first() == Some(&3)
+            && let Some(targets) = &lock_first
+        {
+            targets.give_back(&database, locked, block);
+        }
         if !retryable || !is_retryable_conflict(&response) {
             return strip_conflict_marker(response);
         }
         // Until the transaction that won ends: a real wait, in the graph.
         let waiter = database.row_locks.owner_of(tx);
-        match pacing.pause(&database, waiter, blocker, MAX_CONFLICT_RETRIES).await {
+        lock_first = crate::core::rql::lock_first::next(&database, block, lock_first.take(), met.targets);
+        if lock_first.is_some() {
+            pacing.locks_first();
+            lost_to = response.clone();
+        }
+        match pacing.pause(&database, waiter, met.blocker, MAX_CONFLICT_RETRIES).await {
             crate::core::rql::conflict_wait::Pause::Retry => crate::core::ledger_hooks::rewind_pending(tx, ledger_mark),
             crate::core::rql::conflict_wait::Pause::GiveUp => return strip_conflict_marker(response),
             crate::core::rql::conflict_wait::Pause::Fail(message) => return ddl_error(&message),
