@@ -191,6 +191,8 @@ mod vacuum_snapshot_tests;
 mod set_operation_types_tests;
 #[cfg(test)]
 mod shape_repair_tests;
+#[cfg(test)]
+mod condition_round_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
