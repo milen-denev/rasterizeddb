@@ -276,3 +276,54 @@ async fn date_trunc_refuses_what_has_no_date() {
     ];
     all(&db, &mut s, "dt", &cases).await;
 }
+
+/// A `VALUES` list's columns have the types PostgreSQL gives them, alone and
+/// as a `FROM` item: a bare `'…'` takes its column's, and each number keeps
+/// its own scale.
+#[tokio::test]
+async fn a_values_list_has_typed_columns() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE bt (k int, ts timestamp)").await;
+    ok(&db, &mut s, "INSERT INTO bt VALUES (1, '2024-05-01'), (2, '2024-06-01')").await;
+    let cases = [
+        ("VALUES ('2026-01-01 10:00+02'::timestamptz)", Ok("2026-01-01 08:00:00+00")),
+        ("VALUES ('2026-01-01 10:00'::timestamp), ('2026-01-02 10:00')", Ok("2026-01-01 10:00:00 / 2026-01-02 10:00:00")),
+        ("VALUES ('2026-01-02 10:00+00'), ('2026-01-01 10:00+02'::timestamptz)", Ok("2026-01-02 10:00:00+00 / 2026-01-01 08:00:00+00")),
+        (
+            "SELECT pg_typeof(a), a FROM (VALUES ('2026-01-01 10:00'::timestamp), ('2026-01-02 10:00')) v(a)",
+            Ok("timestamp without time zone|2026-01-01 10:00:00 / timestamp without time zone|2026-01-02 10:00:00"),
+        ),
+        (
+            "SELECT pg_typeof(a), a FROM (VALUES ('2026-01-01'::date), ('2026-01-02 10:00'::timestamp)) v(a)",
+            Ok("timestamp without time zone|2026-01-01 00:00:00 / timestamp without time zone|2026-01-02 10:00:00"),
+        ),
+        ("SELECT pg_typeof(a), a FROM (VALUES (null::date), ('2026-01-02')) v(a)", Ok("date|NULL / date|2026-01-02")),
+        ("SELECT pg_typeof(a), a FROM (VALUES ('10:00'::time), ('11:00')) v(a)", Ok("time without time zone|10:00:00 / time without time zone|11:00:00")),
+        ("SELECT pg_typeof(a), a FROM (VALUES ('1 day'::interval), ('2 days')) v(a)", Ok("interval|1 day / interval|2 days")),
+        ("SELECT pg_typeof(a), a FROM (VALUES ('10.0.0.1'::inet), ('10.0.0.2')) v(a)", Ok("inet|10.0.0.1 / inet|10.0.0.2")),
+        ("SELECT pg_typeof(a), a FROM (VALUES ('{\"a\":1}'::jsonb), ('{\"b\": 2}')) v(a)", Ok("jsonb|{\"a\": 1} / jsonb|{\"b\": 2}")),
+        ("SELECT a, a[1] FROM (VALUES ('{1,2}'::int[]), ('{3}')) v(a)", Ok("{1,2}|1 / {3}|3")),
+        ("VALUES ('10:00+02'::timetz), ('11:00')", Ok("10:00:00+02 / 11:00:00+00")),
+        ("SELECT pg_typeof(a), a FROM (VALUES ('5'), (1)) v(a)", Ok("integer|5 / integer|1")),
+        ("SELECT pg_typeof(a), a FROM (VALUES (1), (2.5)) v(a)", Ok("numeric|1 / numeric|2.5")),
+        ("SELECT pg_typeof(a), a FROM (VALUES (null), ('x')) v(a)", Ok("text|NULL / text|x")),
+        ("VALUES (1.50, 'a'), (2, 'b')", Ok("1.50|a / 2|b")),
+        ("VALUES (1.50, 'a'), (2, 'b') ORDER BY 1 DESC", Ok("2|b / 1.50|a")),
+        ("SELECT n + 1 FROM (VALUES (1.50, 'a'), (2, 'b')) v(n, t) ORDER BY n", Ok("2.50 / 3")),
+        ("SELECT sum(n) FROM (VALUES (1.50, 'a'), (2, 'b')) v(n, t)", Ok("3.50")),
+        ("VALUES (1.10), (2.2), (-3), (1e3)", Ok("1.10 / 2.2 / -3 / 1000")),
+        ("VALUES ('1.50'), (2.5)", Ok("1.50 / 2.5")),
+        ("VALUES (1.5::numeric(5,2)), (2)", Ok("1.50 / 2")),
+        ("VALUES (now() > '2020-01-01'), (null)", Ok("t / NULL")),
+        (
+            "SELECT k, v.x FROM bt JOIN (VALUES (1, '2024-01-01 10:00+02'::timestamptz), (2, '2024-01-02')) v(y, x) ON v.y = bt.k ORDER BY k",
+            Ok("1|2024-01-01 08:00:00+00 / 2|2024-01-02 00:00:00+00"),
+        ),
+        ("SELECT k FROM bt JOIN (VALUES ('2024-05-01'::timestamp), ('2024-07-01')) v(x) ON v.x = bt.ts", Ok("1")),
+        ("VALUES (1), ('x')", Err("22P02")),
+        ("VALUES ('2026-01-01'::date), ('nope')", Err("22007")),
+        ("VALUES (1), (true)", Err("42804")),
+    ];
+    all(&db, &mut s, "VALUES", &cases).await;
+}
