@@ -134,6 +134,9 @@ fn note_sinks(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Vec<
 
 fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<LedgerReply, String> {
     let chain = store::chain(store_key)?;
+    // The anchors before the chain (`anchor::read_sinks`).
+    let left = note_sinks(g, store_key, req);
+    let sinks = anchor::read_sinks(store_key);
     let read = chain.lock().reread()?;
     let mut lines = Vec::new();
     match &read.broken {
@@ -144,8 +147,7 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
             read.entries.last().map_or_else(|| "(empty)".to_string(), |e| store::hex(&e.hash))
         )),
     }
-    let left = note_sinks(g, store_key, req);
-    lines.extend(anchor::verify_lines(store_key, &read));
+    lines.extend(anchor::verify_lines(sinks, &read));
     lines.extend(left.iter().map(|why| format!("WARNING   {why}")));
     for (table, rows) in &req.tables {
         let policy = g.policy(table)?;

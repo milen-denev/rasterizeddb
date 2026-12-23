@@ -390,11 +390,28 @@ fn parse(text: &str) -> Option<(u64, String, i64)> {
     Some((seq?, head?, time?))
 }
 
+/// What one sink holds: its name, and every anchor as [`read_sink`] gives them.
+pub type SinkRead = (String, Result<Vec<(u64, String, i64)>, String>);
+
+/// Every sink of `store_key` read, for [`verify_lines`]. Before the chain is:
+/// an entry is anchored only once it is in the chain, so a chain read after
+/// the anchors has every entry they name. Read before them, an entry written
+/// and anchored in between read as gone from the chain.
+pub fn read_sinks(store_key: &str) -> Vec<SinkRead> {
+    sinks_of(store_key)
+        .into_iter()
+        .map(|sink| {
+            let found = read_sink(&sink, store_key);
+            (sink, found)
+        })
+        .collect()
+}
+
 /// What `VERIFY LEDGER` says about each sink: the newest anchor it holds,
-/// and whether the chain still has that entry with that hash.
-pub fn verify_lines(store_key: &str, read: &store::ChainRead) -> Vec<String> {
+/// and whether the chain, read after them, still has that entry with that
+/// hash.
+pub fn verify_lines(sinks: Vec<SinkRead>, read: &store::ChainRead) -> Vec<String> {
     let mut lines = Vec::new();
-    let sinks = sinks_of(store_key);
     if sinks.is_empty() {
         lines.push(
             "WARNING   no anchors: the chain proves entries were not edited one by one, not that the whole \
@@ -407,8 +424,7 @@ pub fn verify_lines(store_key: &str, read: &store::ChainRead) -> Vec<String> {
     // A sink is a path or a bucket of the operator's: a tenant sees which
     // one by its number.
     let held = crate::server_names::held();
-    for (n, sink) in sinks.into_iter().enumerate() {
-        let found = read_sink(&sink, store_key);
+    for (n, (sink, found)) in sinks.into_iter().enumerate() {
         let sink = if held { (n + 1).to_string() } else { sink };
         match found {
             Err(_) if held => lines.push(format!("UNKNOWN   anchor {sink}: could not be read")),
@@ -497,11 +513,12 @@ const UNREAD: &str = "an anchor of this ledger could not be read, so nothing was
 /// the chain, and is itself anchored, for good.
 pub fn acknowledge_rollback(store_key: &str, reason: &str, role: &str) -> Result<Vec<String>, String> {
     let chain = store::chain(store_key)?;
+    let sinks = read_sinks(store_key);
     let read = chain.lock().reread()?;
     let mut orphaned = Vec::new();
-    for sink in sinks_of(store_key) {
+    for (sink, found) in sinks {
         // A customer is not told which path, bucket or host was asked.
-        let anchors = read_sink(&sink, store_key).map_err(|e| {
+        let anchors = found.map_err(|e| {
             if !crate::server_names::held() {
                 return e;
             }
@@ -748,10 +765,10 @@ mod tests {
         }
         anchor_now(key);
         let read = chain.lock().reread().unwrap();
-        assert!(verify_lines(key, &read).iter().any(|l| l.starts_with("OK        anchor")));
+        assert!(verify_lines(read_sinks(key), &read).iter().any(|l| l.starts_with("OK        anchor")));
         // A different chain under the same store: the anchor no longer matches.
         let other = store::read(&[]);
-        assert!(verify_lines(key, &other).iter().any(|l| l.starts_with("TAMPERED")));
+        assert!(verify_lines(read_sinks(key), &other).iter().any(|l| l.starts_with("TAMPERED")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
