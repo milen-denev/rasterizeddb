@@ -308,8 +308,12 @@ async fn a_statement_ended_while_it_reads_its_text_leaves_no_half() {
         for step in 0.. {
             assert!(step < 16, "no end to the statement's reads");
             let sql = match kind {
-                // A default has at most 256 bytes: the blanks make the text long.
-                0 => format!("ALTER TABLE wide ADD COLUMN c{step} TEXT {} DEFAULT (md5(random()::text))", " ".repeat(600)),
+                // The CHECK is as long as one may be, which is long enough to be counted.
+                0 => {
+                    let mut check = format!("c{step} <> '");
+                    check.push_str(&"x".repeat(511 - check.len()));
+                    format!("ALTER TABLE wide ADD COLUMN c{step} TEXT DEFAULT (md5(random()::text)) CHECK ({check}')")
+                }
                 _ => format!("CREATE TABLE twin AS SELECT id, t FROM wide WHERE t = '{long}'"),
             };
             let was = fingerprint(&db, "wide");
