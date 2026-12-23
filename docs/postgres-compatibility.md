@@ -93,7 +93,7 @@ the filter index entirely.
 | `TIMESTAMPTZ` | `i64` microseconds from the Unix epoch | little-endian, so it compares as a signed integer |
 | `TIMESTAMP` | the same eight bytes, flagged in the field record | a literal's zone is discarded, not applied (below) |
 | `BYTEA` | variable width, same mechanism as `TEXT` | distinguished only so the wire reports `bytea` |
-| `TEXT[]` | Postgres' binary array form, variable width | the element OID lives in the value, so one type serves arrays of anything |
+| `TEXT[]` | Postgres' binary array form, variable width | the element OID lives in the value, so one type serves arrays of anything. A `json[]` or `jsonb[]` column is stored as `text[]` (below) |
 
 ### `timestamp` and `timestamptz`
 
@@ -171,6 +171,11 @@ the fetch path and the in-place-update path need no knowledge of them; only the
 wire layer, which reports the declared type, tells them apart. Neither is
 indexed: they share `STRING`'s storage but have no comparator, so indexing them
 would store values no query could match.
+
+**`json[]` and `jsonb[]` columns are stored as `text[]`.** The elements are kept
+as the text they were written with, so they are compared as text: `{"a": 1}`
+and `{"a": 1.0}` are one value in a `jsonb` column and two in a `jsonb[]` one.
+To compare documents by value, keep the list as one `jsonb` array.
 
 ### `character(n)`, `character varying(n)` and cast modifiers
 
@@ -339,12 +344,22 @@ nothing at all, and point lookups improve ~18x.
   or over a join. `SUM` and `AVG` over an exact type stay exact rather than
   falling back to floating point, so a money column keeps its cents.
 
+  `GROUP BY`, `DISTINCT`, `DISTINCT ON` and `count(DISTINCT …)` treat values
+  that `=` calls equal as one: the intervals `1 day` and `24 hours`, the arrays
+  `{1.0}` and `{1}` of a `numeric[]`, the ranges `[1.0,2)` and `[1,2)`. A group
+  shows the value of its first row. `count(DISTINCT …)` of a `jsonb` column
+  counts equal documents once.
+
   `LIMIT` on an aggregate caps the *output*. It is deliberately not pushed into
   the scan: `enforce_limit_early` keys off the absence of an `ORDER BY`, so a
   limit reaching the scan would stop it after N input rows and return a
   plausible wrong count.
 - **Writes** — `INSERT` (single and multi-row), `UPDATE`, `DELETE`, and
-  `INSERT ... RETURNING`.
+  `INSERT ... RETURNING`. `INSERT … SELECT` copies ranges, bit strings,
+  geometric shapes and vectors as it copies the other types.
+- **A `WITH` item and a table of one name** — in `WITH k AS (…) DELETE FROM k`,
+  or an `UPDATE` or `INSERT` of `k`, the table written is the table `k`, as in
+  PostgreSQL. Reads of `k` in the statement are of the `WITH` item.
 - **Protocol** — the extended query protocol with bound parameters in text and
   binary format, which is how every driver and ORM actually talks.
 - **`pg_stat_statements`** — one row per statement shape, with `calls`,
@@ -570,6 +585,30 @@ silently: index DDL (the engine maintains its own indexes), extensions, schemas,
 type's or a domain's comment needs a superuser. The comment of an index, a
 constraint, a sequence, a function, a type, a trigger, a policy or a role is
 lost when that object is renamed.
+
+**Columns that a view reads.** This holds for views, materialized views and
+continuous views:
+
+- `RENAME COLUMN` rewrites the views that read the column. Each view keeps the
+  names of its own columns. A view written as `SELECT *` is stored with its
+  columns written out from then on.
+- The rename is refused (0A000) when a view's text does not say which table the
+  column is of: a `NATURAL JOIN`, a `USING` list with the old or the new name,
+  `(row).column`, or a new name that the view already groups by as an alias.
+  Drop the view and make it again after the rename. A rename beside other
+  actions in one `ALTER TABLE` is refused too: write it alone.
+- `DROP COLUMN` is refused (2BP01). With `CASCADE` the views go too.
+- `ALTER COLUMN … TYPE` is refused (0A000), as in PostgreSQL.
+
+`CREATE TABLE … (LIKE t [INCLUDING …])` copies names, types and `NOT NULL`, and
+with `INCLUDING` the defaults, generated expressions, identity, checks and
+indexes (primary and unique keys among them). Comments, statistics, storage and compression settings are accepted
+and not copied. A column of an enum type or a domain needs `INCLUDING
+CONSTRAINTS` or `INCLUDING ALL`: a plain `LIKE` copies it as its base type
+(`text` for an enum), without the labels or the checks.
+
+Table names made of `crdb_stage_`, an optional `p_` and 16 lower-case
+hexadecimal digits are reserved for the server (42939).
 
 `pg_dump` carries tables, views, sequences, functions, procedures, triggers,
 enum types, domains, row-level security and comments. It does not carry the
@@ -911,13 +950,12 @@ comparison (`CASE WHEN x * y > 0`). Stored into a `NUMERIC(p, s)` column the
 value is PostgreSQL's, rounded once more to `s`.
 
 An aggregate's NUMERIC argument is computed the same way (`sum(n * 2)` over a
-NUMERIC(10,4) is 24.0000), and so is arithmetic over an unconstrained column in
-a `WHERE` clause (the scan hands it to the expression evaluator). A value that
+NUMERIC(10,4) is 24.0000), and so are arithmetic in a `WHERE` or `HAVING` clause
+and a `GROUP BY` key computed by an expression. A value that
 needs more than the 38 digits an `i128` carries is refused (0A000 or 22003),
 never rounded — PostgreSQL's `numeric` has no such limit, so a product like a
 twenty-place value times `1e30` is refused here; one that ends within 38 places
-past a display scale of more than 38 is shown at 38. Not yet at PostgreSQL's
-digits: a `GROUP BY` key computed by an expression.
+past a display scale of more than 38 is shown at 38.
 
 #### Unconstrained NUMERIC storage (C6)
 
@@ -1358,6 +1396,11 @@ A read is sent this way only when each of its rows can be finished by itself:
 - it has no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window function or row
   lock. Computed columns are fine.
 
+A large answer that the columnar engine computes (preview), from a columnar or
+column-only table, is sent another way: it is written to a temporary file, and
+sent from it when the statement has ended. It does not take the server's
+memory, and an error comes before the first row.
+
 Every other result, and every result over the native, MySQL and SQL Server
 protocols, is gathered whole before it is sent.
 
@@ -1372,7 +1415,7 @@ Things to know:
   make the server hold most of a large result; read it with `LIMIT` and a key
   range if that matters.
 - **To turn it off,** start the server with `RDB_RESULT_STREAMING=0` in its
-  environment.
+  environment. This turns off both ways.
 
 ## Authentication and encrypted transport
 
@@ -1715,10 +1758,9 @@ source) all run now and are no longer gaps. What is still missing:
   (0A000) rather than sorted by the name. The same over an expression, a
   call or an earlier cast (`(a + 1)::regtype`, `f(a)::regtype`,
   `a::int::regtype`).
-- **DDL**: `CREATE TABLE … (LIKE t INCLUDING …)`, `UNIQUE NULLS NOT DISTINCT`,
-  and `UPDATE … SET a[1] = …`. `PARTITION BY RANGE`/`LIST` is built with
-  limits (one key column, no sub-partitioning, no key updates):
-  `docs/declarative-partitioning.md`.
+- **DDL**: `UNIQUE NULLS NOT DISTINCT`, and `UPDATE … SET a[1] = …`.
+  `PARTITION BY RANGE`/`LIST` is built with limits (key columns only, no
+  sub-partitioning): `docs/declarative-partitioning.md`.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; a string constant in the *first* branch beside a
@@ -1764,7 +1806,10 @@ source) all run now and are no longer gaps. What is still missing:
   relation, type, function or `TABLESAMPLE` method, a missing `FROM` entry,
   an ambiguous column, the literal an input error quotes. Its first use in
   the text is taken; where PostgreSQL points elsewhere (a syntax error, an
-  expression the reader cannot take) there is no position.
+  expression the reader cannot take) there is no position. The SQLSTATE is in
+  the code field alone. The message does not begin with it, as it did for some
+  errors up to 1.2.9 (`0A000: …`). The sharding codes `RDB02` and `RDB03` are
+  in the message too.
 - **Range types** (`int4range`, `int8range`, `numrange`, `daterange`,
   `tsrange`, `tstzrange`) read and print as PostgreSQL's, discrete ones
   canonical (`[1,5]` is `[1,6)`), and take the constructors
@@ -1772,7 +1817,9 @@ source) all run now and are no longer gaps. What is still missing:
   `upper_inc`, `lower_inf`, `upper_inf`, `range_merge`, the set operators
   `*`, `+`, `-` (a union or difference that is not one range is 22000), and
   `@>`, `<@`, `&&`, `<<`, `>>`, `&<`, `&>`, `-|-`. A lower bound above the
-  upper (`'[5,1)'`) is 22000, not `empty`. In a `WHERE`, a range column
+  upper (`'[5,1)'`) is 22000, not `empty`. Ranges are compared and sorted by
+  their bounds and by the kinds of their bounds, as in PostgreSQL: the
+  `numrange` `[1,2)` is not `(1,2)`. In a `WHERE`, a range column
   against a literal is the scan's own comparison; any other range operand
   (`int4range(lo, hi) @> 5`, `r * '[5,25)' = …`, `'[0,9)'::int4range @> r`)
   is read by the select list's evaluator, NULLs unknown under `NOT`. An
