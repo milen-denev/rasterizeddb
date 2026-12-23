@@ -573,9 +573,10 @@ fn ends_an_operand(token: &Token) -> bool {
 /// Where the one factor that ends just before `end` starts: a value, a call,
 /// a group, a `CASE … END`, a column's JSON path.
 fn factor_start(tokens: &[Token], end: usize) -> Option<usize> {
-    let last = end.checked_sub(1)?;
-    if last >= 2 && (tokens[last - 1].is_op("->") || tokens[last - 1].is_op("->>")) {
-        return factor_start(tokens, last - 1);
+    let (mut end, mut last) = (end, end.checked_sub(1)?);
+    while last >= 2 && (tokens[last - 1].is_op("->") || tokens[last - 1].is_op("->>")) {
+        end = last - 1;
+        last = end - 1;
     }
     if tokens[last].is_word("END") {
         let mut open = 0usize;
@@ -606,26 +607,28 @@ fn factor_start(tokens: &[Token], end: usize) -> Option<usize> {
 /// factor, its signs, and what binds closer than `DIV` (`^`, a JSON path).
 fn divisor_end(tokens: &[Token], i: usize) -> Option<usize> {
     let mut at = i;
-    while tokens.get(at).is_some_and(|t| t.is_op("-") || t.is_op("+") || t.is_op("~")) {
-        at += 1;
+    loop {
+        while tokens.get(at).is_some_and(|t| t.is_op("-") || t.is_op("+") || t.is_op("~")) {
+            at += 1;
+        }
+        let mut end = if tokens.get(at)?.is_word("CASE") {
+            let mut open = 0usize;
+            (at..tokens.len()).find(|&j| {
+                open += usize::from(tokens[j].is_word("CASE"));
+                open -= usize::from(tokens[j].is_word("END"));
+                open == 0
+            })?
+        } else {
+            operand_end(tokens, at)?
+        };
+        while tokens.get(end + 1).is_some_and(|o| o.is_op("->") || o.is_op("->>")) && end + 2 < tokens.len() {
+            end += 2;
+        }
+        if !tokens.get(end + 1).is_some_and(|o| o.is_op("^")) {
+            return Some(end);
+        }
+        at = end + 2;
     }
-    let mut end = if tokens.get(at)?.is_word("CASE") {
-        let mut open = 0usize;
-        (at..tokens.len()).find(|&j| {
-            open += usize::from(tokens[j].is_word("CASE"));
-            open -= usize::from(tokens[j].is_word("END"));
-            open == 0
-        })?
-    } else {
-        operand_end(tokens, at)?
-    };
-    while tokens.get(end + 1).is_some_and(|o| o.is_op("->") || o.is_op("->>")) && end + 2 < tokens.len() {
-        end += 2;
-    }
-    if tokens.get(end + 1).is_some_and(|o| o.is_op("^")) {
-        return divisor_end(tokens, end + 2);
-    }
-    Some(end)
 }
 
 /// `operand` as DIV reads it: a string by itself is the number it starts
