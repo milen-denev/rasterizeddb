@@ -157,6 +157,14 @@ fn with_written_aliases(list: &str, grouping: &str) -> Option<String> {
         let item = item.trim();
         let split = if may_have_bare_alias(item) { crate::core::rql::lexer_query::split_alias(item) } else { (item, None) };
         let (expr, Some(alias)) = split else {
+            // An alias `split_alias` does not see (`k + 1 total`) is lost
+            // here: only a last word that can be none stays.
+            let last = item.rfind(char::is_whitespace).map_or(item, |at| &item[at..]).trim();
+            let operand = item[..item.len() - last.len()].trim_end().ends_with(|c: char| "+-*/%^|&#<>=~,".contains(c));
+            let word = ["end", "null", "true", "false", "unknown"].iter().any(|w| last.eq_ignore_ascii_case(w));
+            if may_have_bare_alias(item) && !operand && !word {
+                return None;
+            }
             out.push(item.to_string());
             continue;
         };
@@ -806,6 +814,8 @@ mod tests {
             )
         );
         assert_eq!(rw("SELECT k::double precision FROM t GROUP BY k ORDER BY max(n)"), None);
+        assert_eq!(rw("SELECT k + 1 total FROM t GROUP BY k ORDER BY total"), None);
+        assert!(rw("SELECT k - j FROM t GROUP BY k, j ORDER BY max(n)").is_some());
         assert!(may_have_bare_alias("t.system_key k"));
         assert!(!may_have_bare_alias("t.system_key AS k"));
         assert!(!may_have_bare_alias("count(*)"));

@@ -3089,9 +3089,9 @@ fn parse_select_query(
                     // `NULLS FIRST`/`LAST` is carried through: the fold's
                     // sort reads NULL-ness from each output cell's type.
                     let label =
-                        resolve_output_label(&term.token, &select_items).ok_or_else(|| {
-                            format!("ORDER BY term '{}' is not in the SELECT list", term.token)
-                        })?;
+                        resolve_output_label(&term.token, &select_items)
+                            .or_else(|| crate::core::rql::aggregate::resolve_order_text(&term.token, columns_part, &select_items))
+                            .ok_or_else(|| format!("ORDER BY term '{}' is not in the SELECT list", term.token))?;
                     keys.push((label, term.descending, term.nulls_first));
                 }
                 keys

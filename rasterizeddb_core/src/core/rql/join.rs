@@ -7836,7 +7836,10 @@ fn build_aggregate_stage(
     let mut fold_order = Vec::with_capacity(order_by.len());
     let position_of = |argument: &str| -> Option<u64> {
         let (rel, field) = resolve(argument).ok()?;
-        items.iter().position(|i| i.reads_column() && i.rel == rel && i.field.write_order == field.write_order).map(|at| at as u64)
+        let at = items.iter().position(|i| i.reads_column() && i.rel == rel && i.field.write_order == field.write_order);
+        // A column the rows do not have is no item's: `sum(b.v)` is not the
+        // `sum(a.v)` of the same name.
+        Some(at.map_or(u64::MAX, |at| at as u64))
     };
     for term in order_by {
         // `ORDER BY 1`: the first output column, as PostgreSQL reads a
@@ -7853,6 +7856,7 @@ fn build_aggregate_stage(
                 })
                 .ok_or_else(|| format!("ORDER BY position {} is not in the select list, which has {} item(s)", n, fold_items.len()))?,
             None => crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items, &position_of)
+                .or_else(|| crate::core::rql::aggregate::resolve_order_text(&term.token, select_list, &fold_items))
                 .ok_or_else(|| format!("ORDER BY term '{}' is not in the SELECT list", term.token))?,
         };
         fold_order.push((label, term.descending, term.nulls_first));

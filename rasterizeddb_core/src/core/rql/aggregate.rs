@@ -1147,13 +1147,15 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem], position_of: &dyn 
 
     let bare = column_name(token);
     // `b.k` of a join is its own column, not an item `a.k` named `k`.
-    if bare.len() < token.trim().trim_matches('"').len()
-        && let Some(position) = position_of(token)
-        && let Some(at) = items.iter().position(|i| matches!(i, SelectItem::Column { field, .. } if field.write_order == position))
+    let column = if bare.len() < token.trim().trim_matches('"').len() { position_of(token) } else { None };
+    let is_column = |i: &SelectItem| matches!(i, SelectItem::Column { field, .. } if Some(field.write_order) == column);
+    if column.is_some()
+        && let Some(at) = items.iter().position(is_column)
     {
         return Some(key_of(at));
     }
-    if let Some(item) = items.iter().find(|i| i.label().eq_ignore_ascii_case(bare)) {
+    let another = |i: &SelectItem| column.is_some() && matches!(i, SelectItem::Column { .. });
+    if let Some(item) = items.iter().find(|i| i.label().eq_ignore_ascii_case(bare) && !another(i)) {
         return Some(item.label().to_string());
     }
 
@@ -1183,9 +1185,9 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem], position_of: &dyn 
             None => field.name.eq_ignore_ascii_case(column_name(argument)) || norm(&field.name) == norm(argument),
         },
     };
+    // `sum(x ORDER BY y)` is `sum(x)`: its item keeps no order (`build_call`).
+    let order = order.filter(|_| func.collects());
     let none = AggCall::default();
-    // Each item that is the call, and whether that is certain.
-    let mut found: Vec<(usize, bool)> = Vec::new();
     for under_casts in [false, true] {
         for (at, item) in items.iter().enumerate() {
             let extras = match item {
@@ -1208,63 +1210,59 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem], position_of: &dyn 
                 _ => continue,
             };
             let extras = extras.as_deref().unwrap_or(&none);
-            let (a, b) = (same_second_argument(second, extras.delimiter.as_deref()), same_order(order, &extras.order));
-            if a != Some(false) && b != Some(false) {
-                found.push((at, a.is_some() && b.is_some()));
+            if same_second_argument(second, extras.delimiter.as_deref()) && same_order(order, &extras.order) {
+                return Some(key_of(at));
             }
         }
-        if !found.is_empty() {
-            break;
-        }
     }
-    let matched = match (found.iter().find(|(_, certain)| *certain), found.as_slice()) {
-        (Some((at, _)), _) | (None, [(at, _)]) => *at,
-        _ => return None,
-    };
-    Some(key_of(matched))
+    None
+}
+
+/// The `order_by` key of the item of the select list `list` that `token` is
+/// written as: `sum(x) / count(*)` or `sum(x)::text`, selected and sorted by.
+/// For a term that [`resolve_order_label`] does not know.
+pub(crate) fn resolve_order_text(token: &str, list: &str, items: &[SelectItem]) -> Option<String> {
+    use crate::core::rql::distinct_on::norm;
+
+    let written = crate::core::rql::lexer_ct::split_definitions(list);
+    if written.len() != items.len() {
+        return None;
+    }
+    let term = norm(token);
+    let at = written.iter().position(|item| norm(crate::core::rql::lexer_query::split_alias(item.trim()).0) == term)?;
+    Some(output_position_key(at))
 }
 
 /// Whether the second argument written in a call is the one an item has
-/// ([`AggCall::delimiter`]); `None` when it cannot be told.
-fn same_second_argument(written: Option<&str>, delimiter: Option<&str>) -> Option<bool> {
+/// ([`AggCall::delimiter`]).
+fn same_second_argument(written: Option<&str>, delimiter: Option<&str>) -> bool {
     let (text, d) = match (written, delimiter) {
-        (None, d) => return Some(d.is_none()),
-        (Some(text), None) => return Some(text.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("NULL"))),
+        (None, d) => return d.is_none(),
+        (Some(text), None) => return text.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("NULL")),
         (Some(text), Some(d)) => (text, d),
     };
     if text.starts_with('\'') {
-        let end = crate::core::rql::expr::closing_quote(text)?;
-        return Some(crate::core::value_codec::unquote_sql(&text[..=end]) == d);
+        return crate::core::rql::expr::closing_quote(text)
+            .is_some_and(|end| crate::core::value_codec::unquote_sql(&text[..=end]) == d);
     }
-    Some(text.parse::<f64>().ok()? == d.parse::<f64>().ok()?)
+    matches!((text.parse::<f64>(), d.parse::<f64>()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Whether the `ORDER BY` written inside a call is the one an item has;
-/// `None` when a key is an expression, which is not kept as it was written.
-fn same_order(written: Option<&str>, keys: &[AggOrderKey]) -> Option<bool> {
-    let Some(written) = written else { return Some(keys.is_empty()) };
+/// Whether the `ORDER BY` written inside a call is the one an item has. Not
+/// where a key is an expression, which is not kept as it was written.
+fn same_order(written: Option<&str>, keys: &[AggOrderKey]) -> bool {
+    let Some(written) = written else { return keys.is_empty() };
     let terms = crate::core::rql::lexer_ct::split_definitions(written);
-    if terms.len() != keys.len() {
-        return Some(false);
-    }
-    let mut certain = true;
-    for (term, key) in terms.iter().zip(keys) {
-        let Some((expr, modifiers)) = crate::core::rql::distinct_on::sort_term(term) else { return Some(false) };
-        let descending = modifiers.starts_with(" DESC");
-        let nulls_first = if modifiers.contains("NULLS") { modifiers.ends_with("FIRST") } else { descending };
-        if descending != key.descending || nulls_first != key.nulls_first {
-            return Some(false);
-        }
-        match &key.expr {
-            crate::core::rql::expr::Expr::Column(f) => {
-                if !f.name.eq_ignore_ascii_case(crate::core::rql::lexer_query::column_name(expr)) {
-                    return Some(false);
-                }
-            }
-            _ => certain = false,
-        }
-    }
-    certain.then_some(true)
+    terms.len() == keys.len()
+        && terms.iter().zip(keys).all(|(term, key)| {
+            let Some((expr, modifiers)) = crate::core::rql::distinct_on::sort_term(term) else { return false };
+            let descending = modifiers.starts_with(" DESC");
+            let nulls_first = if modifiers.contains("NULLS") { modifiers.ends_with("FIRST") } else { descending };
+            descending == key.descending
+                && nulls_first == key.nulls_first
+                && matches!(&key.expr, crate::core::rql::expr::Expr::Column(f)
+                    if f.name.eq_ignore_ascii_case(crate::core::rql::lexer_query::column_name(expr)))
+        })
 }
 
 /// Whether `expr` is casts around the one aggregate it reads, of a value of
