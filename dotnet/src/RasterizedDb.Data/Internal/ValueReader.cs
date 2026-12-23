@@ -1453,12 +1453,12 @@ internal static class ValueReader
                 PgOid.BoolArray => ReadArray<bool?>(tag, raw),
                 PgOid.Int2Array => ReadArray<short?>(tag, raw),
                 PgOid.Int4Array => ReadArray<int?>(tag, raw),
-                PgOid.Int8Array => ReadArray<long?>(tag, raw),
+                PgOid.Int8Array or PgOid.OidArray => ReadArray<long?>(tag, raw),
                 PgOid.Float4Array => ReadArray<float?>(tag, raw),
                 PgOid.Float8Array => ReadArray<double?>(tag, raw),
                 PgOid.NumericArray => ReadArray<decimal?>(tag, raw),
                 PgOid.UuidArray => ReadArray<Guid?>(tag, raw),
-                PgOid.TextArray or PgOid.VarcharArray or PgOid.BpcharArray => ReadArray<string?>(tag, raw),
+                PgOid.TextArray or PgOid.VarcharArray or PgOid.BpcharArray or PgOid.NameArray or PgOid.CharArray => ReadArray<string?>(tag, raw),
                 _ => ReadString(tag, raw),
             };
         }
@@ -1531,12 +1531,12 @@ internal static class ValueReader
                 PgOid.BoolArray => typeof(bool?[]),
                 PgOid.Int2Array => typeof(short?[]),
                 PgOid.Int4Array => typeof(int?[]),
-                PgOid.Int8Array => typeof(long?[]),
+                PgOid.Int8Array or PgOid.OidArray => typeof(long?[]),
                 PgOid.Float4Array => typeof(float?[]),
                 PgOid.Float8Array => typeof(double?[]),
                 PgOid.NumericArray => typeof(decimal?[]),
                 PgOid.UuidArray => typeof(Guid?[]),
-                PgOid.TextArray or PgOid.VarcharArray or PgOid.BpcharArray => typeof(string[]),
+                PgOid.TextArray or PgOid.VarcharArray or PgOid.BpcharArray or PgOid.NameArray or PgOid.CharArray => typeof(string[]),
                 _ => typeof(string),
             };
         }
@@ -1601,6 +1601,7 @@ internal static class PgOid
 {
     public const uint Bool = 16;
     public const uint Bytea = 17;
+    public const uint Char = 18;
     public const uint Name_ = 19;
     public const uint Int8 = 20;
     public const uint Int2 = 21;
@@ -1611,6 +1612,8 @@ internal static class PgOid
     public const uint Float4 = 700;
     public const uint Float8 = 701;
     public const uint BoolArray = 1000;
+    public const uint CharArray = 1002;
+    public const uint NameArray = 1003;
     public const uint Int2Array = 1005;
     public const uint Int4Array = 1007;
     public const uint TextArray = 1009;
@@ -1619,6 +1622,7 @@ internal static class PgOid
     public const uint Int8Array = 1016;
     public const uint Float4Array = 1021;
     public const uint Float8Array = 1022;
+    public const uint OidArray = 1028;
     public const uint Bpchar = 1042;
     public const uint Varchar = 1043;
     public const uint Date = 1082;
@@ -1636,6 +1640,7 @@ internal static class PgOid
     {
         Bool => "boolean",
         Bytea => "bytea",
+        Char => "\"char\"",
         Name_ => "name",
         Int8 => "bigint",
         Int2 => "smallint",
@@ -1666,6 +1671,9 @@ internal static class PgOid
         TextArray => "text[]",
         VarcharArray => "character varying[]",
         BpcharArray => "character[]",
+        NameArray => "name[]",
+        CharArray => "\"char\"[]",
+        OidArray => "oid[]",
         _ => "text",
     };
 }
