@@ -686,6 +686,36 @@ pub struct ExplicitSequence {
     /// sequence read as a relation; it governs nothing here (`reserved`
     /// does).
     pub log_cnt: AtomicI64,
+    /// The transaction block whose `CREATE` or `ALTER SEQUENCE` made it, for
+    /// a counter that may be in use before its row is committed.
+    pub made_by: Option<MadeBy>,
+}
+
+/// See [`ExplicitSequence::made_by`].
+#[derive(Debug, Clone, Copy)]
+pub struct MadeBy {
+    /// The block's own transaction, not a savepoint's.
+    pub tx: u64,
+    /// By `CREATE`: no one else can see its row, nor use it.
+    pub created: bool,
+    /// `last` and `called` as the statement left them.
+    pub at: (i64, bool),
+}
+
+impl ExplicitSequence {
+    /// Whether its row is not to be written ahead yet, by a session whose
+    /// transactions are `own`: the block that made it is still open
+    /// (`running`), and either nobody but that block can have a value of it,
+    /// so a crash leaves none to repeat, or no value was taken at all. Its
+    /// own session would wait for itself; written by another, a new row would
+    /// not be found and count as written. A value another session took of an
+    /// altered one is waited with, as PostgreSQL waits for the `ALTER`.
+    pub fn held_back(&self, own: [Option<u64>; 2], running: impl FnOnce(u64) -> bool) -> bool {
+        self.made_by.is_some_and(|made| {
+            let untouched = made.at == (self.last.load(Ordering::SeqCst), self.called.load(Ordering::SeqCst));
+            (made.created || untouched || own.contains(&Some(made.tx))) && running(made.tx)
+        })
+    }
 }
 
 /// See [`ExplicitSequence::log_cnt`]: its value after a `nextval` that found

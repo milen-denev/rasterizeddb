@@ -13239,7 +13239,8 @@ where
         Ok(ran) => ran,
         ran => Box::pin(around.ended(database, state, stream, ran)).await,
     };
-    crate::core::rql::sequence_catalog::flush(database).await;
+    let open = [state.statement_tx, state.transaction.as_ref().map(|t| t.id)];
+    crate::core::rql::sequence_catalog::flush(database, open).await;
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
     }

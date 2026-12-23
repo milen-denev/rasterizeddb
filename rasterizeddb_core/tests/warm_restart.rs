@@ -195,6 +195,19 @@ fn a_planned_restart_keeps_what_a_crash_does_not() {
     assert_eq!(c.one("SELECT nextval('unused')"), "40");
     assert_eq!(c.one("SELECT nextval('placed')"), "20");
     assert_eq!(o.one("SELECT nextval('up')"), "2");
+    // Made and altered in a block, and used there. (The block waited for
+    // itself, for good, after an ALTER; the read timeout ends that.)
+    c.query("BEGIN");
+    c.query("CREATE SEQUENCE blocked");
+    for n in 1..=3 {
+        assert_eq!(c.one("SELECT nextval('blocked')"), n.to_string());
+        // Another session's statement must not take its row for written.
+        o.query("SELECT 1");
+        s.sql("postgres").query("SELECT 1");
+    }
+    c.query("ALTER SEQUENCE placed RESTART WITH 500");
+    assert_eq!(c.one("SELECT nextval('placed')"), "500");
+    c.query("COMMIT");
     drop((c, o));
 
     // A crash: nothing of the store, no total, and no value twice.
@@ -207,6 +220,10 @@ fn a_planned_restart_keeps_what_a_crash_does_not() {
     assert!((7..=6 + 33).contains(&up), "{up}");
     let down: i64 = c.one("SELECT nextval('down')").parse().unwrap();
     assert!(down <= -7 && down >= -4 - 33 * 3, "{down}");
+    let blocked: i64 = c.one("SELECT nextval('blocked')").parse().unwrap();
+    assert!((4..=3 + 33).contains(&blocked), "{blocked}");
+    let placed: i64 = c.one("SELECT nextval('placed')").parse().unwrap();
+    assert!((501..=500 + 33).contains(&placed), "{placed}");
     c.query("KV SET again 1");
     drop(c);
 
