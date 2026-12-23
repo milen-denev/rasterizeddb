@@ -1006,24 +1006,6 @@ fn operand_before(text: &str, at: usize) -> Option<usize> {
             }
             Some(with_concat_before(text, i))
         }
-        b']' => {
-            // A subscript, `tags[1]`: back to its bracket, then what it reads.
-            let mut depth = 0i32;
-            while i > 0 {
-                i -= 1;
-                match bytes[i] {
-                    b']' => depth += 1,
-                    b'[' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            operand_before(text, i)
-        }
         b'\'' => {
             // The literal ending here, found by reading literals forward:
             // backwards, `'it''s'` cannot be told from two literals.

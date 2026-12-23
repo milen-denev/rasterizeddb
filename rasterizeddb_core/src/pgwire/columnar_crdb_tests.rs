@@ -5,7 +5,7 @@
 
 use super::columnar_settle_tests::{failed, one, paused, tag, two_nodes, until};
 use super::correlated_subquery_tests::pg_rows;
-use super::owner_tests::{Session, ok, send, session};
+use super::owner_tests::{Session, ok, session};
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

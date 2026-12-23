@@ -1,7 +1,7 @@
 //! `.crdb` files beside what else keeps or carries rows: a dump, a change
 //! stream, another node, and `COPY` with the statements' own options.
 
-use super::columnar_settle_tests::{failed, one, tag};
+use super::columnar_settle_tests::{one, tag};
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
 use super::*;
