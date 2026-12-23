@@ -2687,7 +2687,8 @@ fn matching_paren_at(s: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// The comma-separated items of `inner`, split only at the top level.
+/// The comma-separated items of `inner`, split only at the top level: a comma
+/// inside `ARRAY[a, b]` is the array's.
 fn split_row_items(inner: &str) -> Vec<&str> {
     let bytes = inner.as_bytes();
     let mut out = Vec::new();
@@ -2704,8 +2705,8 @@ fn split_row_items(inner: &str) -> Vec<&str> {
             }
             None => match c {
                 b'\'' | b'"' => quote = Some(c),
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
                 b',' if depth == 0 => {
                     out.push(inner[start..i].trim());
                     start = i + 1;

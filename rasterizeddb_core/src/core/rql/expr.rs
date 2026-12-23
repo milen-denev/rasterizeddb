@@ -2317,13 +2317,13 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             let args: Vec<Expr> = if args_text.trim().is_empty() {
                 Vec::new()
             } else {
-                // A comparison is the boolean it yields, as a CASE arm's is
-                // (`json_build_object('big', n > 300)`): read so only where
-                // it is no expression.
+                // A condition is the boolean it yields, as a CASE arm's is
+                // (`json_build_object('big', n > 300)`, `coalesce(n IN (1,
+                // 2), false)`): read so only where it is no expression.
                 split_args(args_text)
                     .iter()
                     .map(|a| {
-                        parse(a, schema).or_else(|e| if top_level_comparison(a.trim()) { arm_value(a, schema) } else { Err(e) })
+                        parse(a, schema).or_else(|e| if top_level_comparison(a.trim()) || is_predicate(a) { arm_value(a, schema) } else { Err(e) })
                     })
                     .collect::<Result<_, _>>()?
             };
@@ -2942,12 +2942,13 @@ fn keyword_constant(text: &str) -> Option<Expr> {
 }
 
 /// `CASE WHEN <cond> THEN <expr> [WHEN …] [ELSE <expr>] END`
-/// A CASE arm's value: a comparison there is the boolean it yields
-/// (Directus's schema reader: `THEN pg_get_serial_sequence(…) != ''`), read
-/// as the CASE it means; anything else, an expression.
+/// A CASE arm's value: a condition there (`n > 1`, `n IN (1, 2)`, `a IS
+/// NULL`) is the boolean it yields (Directus's schema reader: `THEN
+/// pg_get_serial_sequence(…) != ''`), read as the CASE it means; anything
+/// else, an expression.
 fn arm_value(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     let t = text.trim();
-    if top_level_comparison(t) && !crate::core::sql_scan::starts_with_keyword(t, "CASE") {
+    if (top_level_comparison(t) || is_predicate(t)) && !crate::core::sql_scan::starts_with_keyword(t, "CASE") {
         return parse(&format!("CASE WHEN {t} THEN TRUE WHEN NOT ({t}) THEN FALSE END"), schema);
     }
     parse(text, schema)
