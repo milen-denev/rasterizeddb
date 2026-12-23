@@ -496,6 +496,21 @@ pub fn startup_params(rest: &[u8]) -> Vec<(String, String)> {
     out
 }
 
+/// The time zone a StartupMessage asks for, as a shard reads it: `TimeZone`
+/// in any case (libpq's `PGTZ` sends `timezone`), or `-c timezone=…` or
+/// `--timezone=…` inside `options`.
+pub fn startup_time_zone(params: &[(String, String)]) -> Option<&str> {
+    let named = |n: &str| params.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str());
+    named("timezone").or_else(|| {
+        // The first one of several, as the shard takes it.
+        named("options")?.split_ascii_whitespace().find_map(|word| {
+            let word = word.strip_prefix("--").or_else(|| word.strip_prefix("-c")).unwrap_or(word);
+            let (name, value) = word.split_once('=')?;
+            (name.eq_ignore_ascii_case("timezone") && !value.is_empty()).then_some(value)
+        })
+    })
+}
+
 /// A Parse message: `(statement name, query text, raw message)`.
 pub fn parse_parse(msg: &[u8]) -> Option<(&str, &str)> {
     let (name, rest) = cstr(body(msg))?;
@@ -855,6 +870,22 @@ mod tests {
         m.extend_from_slice(&((len + 4) as i32).to_be_bytes());
         m.resize(5 + len, t);
         m
+    }
+
+    #[test]
+    fn the_time_zone_a_client_asks_for() {
+        let zone = |params: &[(&str, &str)]| {
+            let params: Vec<(String, String)> = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            startup_time_zone(&params).map(str::to_string)
+        };
+        let athens = Some("Europe/Athens".to_string());
+        assert_eq!(zone(&[("user", "a"), ("TimeZone", "Europe/Athens")]), athens);
+        assert_eq!(zone(&[("timezone", "Europe/Athens")]), athens);
+        assert_eq!(zone(&[("options", "-c timezone=Europe/Athens")]), athens);
+        assert_eq!(zone(&[("options", "-c geqo=off -cTimeZone=Europe/Athens")]), athens);
+        assert_eq!(zone(&[("options", "--timezone=Europe/Athens --timezone=UTC")]), athens);
+        assert_eq!(zone(&[("options", "-c statement_timeout=5"), ("user", "timezone=x")]), None);
+        assert_eq!(zone(&[]), None);
     }
 
     /// Every message of `sent`, as `(type, bytes kept)`, `None` for one read

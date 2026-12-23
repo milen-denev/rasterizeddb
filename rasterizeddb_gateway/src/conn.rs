@@ -340,7 +340,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         ("client_encoding", get("client_encoding").as_deref().unwrap_or("UTF8")),
         ("DateStyle", "ISO, MDY"),
         ("IntervalStyle", "postgres"),
-        ("TimeZone", get("TimeZone").as_deref().unwrap_or("UTC")),
+        ("TimeZone", pg::startup_time_zone(&all).unwrap_or("UTC")),
         ("integer_datetimes", "on"),
         ("standard_conforming_strings", "on"),
         ("is_superuser", "off"),
