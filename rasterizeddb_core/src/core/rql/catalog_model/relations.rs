@@ -742,7 +742,8 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         "parameters" => {
             let mut rows = Vec::new();
             for p in model.procs.iter().filter(|p| model.callable_by_viewer(&p.key)) {
-                let arguments = p.arg_oids.iter().enumerate().map(|(i, oid)| ("IN", p.arg_names.get(i).cloned().unwrap_or_default(), *oid));
+                let mode = |i: usize| super::objects::mode_word(p.arg_modes.as_bytes().get(i).copied());
+                let arguments = p.arg_oids.iter().enumerate().map(|(i, oid)| (mode(i), p.arg_names.get(i).cloned().unwrap_or_default(), *oid));
                 let results = p.table_columns.iter().map(|(name, oid)| ("OUT", name.clone(), *oid));
                 for (i, (mode, name, oid)) in arguments.chain(results).enumerate() {
                     let mut values = type_columns(model, oid, -1);

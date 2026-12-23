@@ -11,10 +11,11 @@
 //!
 //! `[DECLARE name type [:= expr]; …] BEGIN … END`, with these statements:
 //! `NEW.col := expr` (or `=`), `var := expr`, `IF … THEN … [ELSIF … THEN …]
-//! [ELSE …] END IF`, `RETURN NEW | OLD | NULL`, `RAISE [EXCEPTION | NOTICE |
-//! WARNING | INFO | LOG | DEBUG] 'format' [, args]`, `PERFORM …`, `NULL`, and
-//! `INSERT`, `UPDATE`, `DELETE` and `SELECT` statements. Anything else is
-//! refused by name when the function is first fired, never skipped.
+//! [ELSE …] END IF`, `CASE`, the loops with their labels, `RETURN NEW | OLD |
+//! NULL`, `RAISE` in each of its forms, `ASSERT`, `GET [STACKED] DIAGNOSTICS`
+//! (`plpgsql_statements`), `CALL`, `PERFORM …`, `NULL`, `INSERT`, `UPDATE`,
+//! `DELETE`, `SELECT` and the utility statements. Anything else is refused by
+//! name when the function is first fired, never skipped.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,6 +23,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
+use crate::core::rql::plpgsql_statements;
 
 /// The system table triggers are kept in.
 pub const TRIGGER_TABLE: &str = "__rdb_triggers";
@@ -572,7 +574,26 @@ pub enum PlStmt {
     If { branches: Vec<(String, Vec<PlStmt>)>, otherwise: Vec<PlStmt> },
     /// `RETURN expr`, `None` for a bare `RETURN`.
     Return(Option<String>),
-    Raise { level: String, format: String, args: Vec<String>, errcode: Option<String> },
+    /// `RAISE`: a format and what its `%` places take, or a condition (its
+    /// name, or its five characters), and the `USING` options, each an
+    /// expression.
+    Raise { level: String, format: Option<String>, args: Vec<String>, condition: Option<String>, options: Vec<(String, String)> },
+    /// `RAISE` alone, in a handler: its error again.
+    Reraise,
+    /// `CALL procedure(…)`, as written.
+    Call(String),
+    Assert { condition: String, message: Option<String> },
+    /// `GET [STACKED] DIAGNOSTICS variable = ITEM, …`.
+    Diagnostics { stacked: bool, items: Vec<(String, String)> },
+    /// `CASE operand WHEN a, b THEN … END CASE`: the operand, worked out
+    /// once, and what each branch compares it with.
+    Case { operand: String, branches: Vec<(String, Vec<PlStmt>)>, otherwise: Vec<PlStmt> },
+    /// `DECLARE … BEGIN … END` inside a body: its variables, as
+    /// [`PlBlock::declarations`] has them, and its block.
+    Scoped { declarations: Vec<(String, String, Option<String>)>, block: Box<PlStmt> },
+    /// Statements an `EXIT label` leaves. A labelled loop's body is one more,
+    /// which is what a `CONTINUE label` leaves.
+    Named { label: String, body: Vec<PlStmt> },
     /// `PERFORM …`: a query run for its effects.
     Perform(String),
     /// An SQL statement.
@@ -593,11 +614,12 @@ pub enum PlStmt {
     /// Not PL/pgSQL: the whole body of a `LANGUAGE javascript` trigger
     /// function (`core::js::call_trigger_row`), the only statement of its block.
     JavaScript { function: String, body: String },
-    /// `EXIT [WHEN cond]`, and `CONTINUE [WHEN cond]` (`exit` false).
-    Leave { exit: bool, when: Option<String> },
-    /// `SELECT … INTO targets FROM …`: the query without its `INTO`, and
-    /// where its first row goes.
-    SelectInto { targets: Vec<String>, query: String },
+    /// `EXIT [WHEN cond]`, and `CONTINUE [WHEN cond]` (`exit` false). With
+    /// a label, the [`PlStmt::Named`] it leaves.
+    Leave { exit: bool, label: Option<String>, when: Option<String> },
+    /// `SELECT … INTO [STRICT] targets FROM …`: the query without its `INTO`,
+    /// and where its first row goes. `strict`: there must be one row.
+    SelectInto { targets: Vec<String>, query: String, strict: bool },
 }
 
 /// The statements of a block's text: split at `;` outside quotes,
@@ -607,27 +629,28 @@ fn statements(text: &str) -> Vec<String> {
 }
 
 /// The first word of `text`, uppercase.
-fn head(text: &str) -> String {
+pub(crate) fn head(text: &str) -> String {
     text.split(|c: char| c.is_whitespace() || c == '(' || c == ';').next().unwrap_or("").to_ascii_uppercase()
 }
 
 /// Where a top-level keyword `kw` starts in `text`, as a whole word, outside
 /// quotes and parentheses.
-fn keyword_at(text: &str, kw: &str) -> Option<usize> {
+pub(crate) fn keyword_at(text: &str, kw: &str) -> Option<usize> {
     crate::core::rql::join::find_keyword(text, kw, 0)
 }
 
 /// Parses a PL/pgSQL function body.
 pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
-    let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
     // Comments first: one before a statement was read as part of it
     // ("syntax error in PL/pgSQL: -- …"). The statement's own were taken
     // off before it got here, but not those inside its dollar-quoted body.
     let body = without_comments(body);
     let mut text = body.trim().trim_end_matches(';').trim_end().to_string();
     // A `<<label>>` before the block.
+    let mut label = None;
     if text.starts_with("<<") {
         if let Some(end) = text.find(">>") {
+            label = Some(ident(&text[2..end]));
             text = text[end + 2..].trim_start().to_string();
         }
     }
@@ -639,19 +662,7 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
             if decl.is_empty() {
                 continue;
             }
-            let (name, rest) = decl.split_once(char::is_whitespace).ok_or_else(|| ("42601", format!("bad declaration: {decl}")))?;
-            let rest = rest.trim();
-            let (ty, init) = match rest.find(":=").map(|a| (a, 2)).or_else(|| keyword_at(rest, "DEFAULT").map(|a| (a, 7))) {
-                Some((at, len)) => (rest[..at].trim(), Some(rest[at + len..].trim().to_string())),
-                None => (rest, None),
-            };
-            // A `record` takes the shape of the row assigned to it
-            // (`trigger_exec`). `%TYPE` and `%ROWTYPE` need the catalogue.
-            if ty.contains('%') {
-                return Err(unsupported("%TYPE and %ROWTYPE variables"));
-            }
-            let ty = ty.trim_start_matches("CONSTANT ").trim_start_matches("constant ");
-            declarations.push((ident(name), ty.trim().to_ascii_lowercase(), init));
+            declarations.push(plpgsql_statements::declaration(decl)?);
         }
         text = text[begin..].to_string();
     }
@@ -660,6 +671,7 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     }
     let mut flat: Vec<String> = statements(&text).into_iter().map(|s| s.trim().to_string()).collect();
     flat.retain(|s| !s.is_empty());
+    let flat = plpgsql_statements::opened(flat);
     let mut at = 1;
     let PlStmt::Block { body, handlers } = nested_block(&flat[0], &flat, &mut at)? else {
         return Err(("42601", "a PL/pgSQL body is BEGIN … END".to_string()));
@@ -670,6 +682,11 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     // A body with no handlers is its statements, as it always was; one with
     // an `EXCEPTION` section is the block that owns them.
     let body = if handlers.is_empty() { body } else { vec![PlStmt::Block { body, handlers }] };
+    // Its label matters only to an `EXIT` out of the whole body.
+    let body = match label {
+        Some(label) if crate::core::sql_scan::contains_ignore_ascii_case(&text, b"EXIT") => vec![PlStmt::Named { label, body }],
+        _ => body,
+    };
     Ok(PlBlock { declarations, body })
 }
 
@@ -731,7 +748,6 @@ impl Drop for Nested {
 /// `;` keeps them together); the rest of it is read from `items[*at..]`.
 fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
     let _level = Nested::enter()?;
-    let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
     match head(item).as_str() {
         "IF" => if_statement(item, items, at),
         "CASE" => case_statement(item, items, at),
@@ -745,11 +761,41 @@ fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Ref
             Ok(PlStmt::While { cond: Some(cond), body })
         }
         "LOOP" => Ok(PlStmt::While { cond: None, body: loop_body(item[4..].trim(), items, at)? }),
-        "DECLARE" => Err(unsupported("a nested DECLARE")),
-        _ if item.starts_with("<<") => Err(unsupported("a block or loop label")),
+        "DECLARE" => {
+            let mut declarations = Vec::new();
+            let first = item[7..].trim();
+            if !first.is_empty() {
+                declarations.push(plpgsql_statements::declaration(first)?);
+            }
+            loop {
+                let next = items.get(*at).ok_or_else(|| ("42601", "DECLARE without BEGIN".to_string()))?;
+                *at += 1;
+                if head(next) == "BEGIN" {
+                    return Ok(PlStmt::Scoped { declarations, block: Box::new(nested_block(next, items, at)?) });
+                }
+                declarations.push(plpgsql_statements::declaration(next)?);
+            }
+        }
+        _ if item.starts_with("<<") => {
+            let end = item.find(">>").ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?;
+            let label = ident(&item[2..end]);
+            let mut labelled = statement(item[end + 2..].trim_start(), items, at)?;
+            match &mut labelled {
+                PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } => {
+                    let turn = PlStmt::Named { label: format!("{label}{TURN}"), body: std::mem::take(body) };
+                    body.push(turn);
+                }
+                PlStmt::Block { .. } | PlStmt::Scoped { .. } => {}
+                _ => return Err(("42601", format!("syntax error in PL/pgSQL: {item}"))),
+            }
+            Ok(PlStmt::Named { label, body: vec![labelled] })
+        }
         _ => simple(item),
     }
 }
+
+/// What follows a loop's label in the name of its body, one turn of it.
+const TURN: &str = "/turn";
 
 /// `BEGIN … [EXCEPTION WHEN … THEN …] END`, from the item that opens it.
 fn nested_block(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
@@ -1000,7 +1046,8 @@ fn if_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStmt,
 }
 
 /// `CASE [operand] WHEN … THEN … [ELSE …] END CASE`, the statement: read as
-/// the `IF` it is. `CASE x WHEN a, b THEN` tests `x IN (a, b)`; with no
+/// the `IF` it is. `CASE x WHEN a, b THEN` tests `x IN (a, b)`; an operand
+/// that calls something is worked out once ([`PlStmt::Case`]). With no
 /// `ELSE`, a value no branch takes raises `case_not_found` (20000), as
 /// PostgreSQL does.
 fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
@@ -1009,6 +1056,7 @@ fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStm
     // `CASE operand WHEN …` or `CASE WHEN …`: the operand, if any.
     let when = keyword_at(first, "WHEN").ok_or_else(|| ("42601", format!("CASE without WHEN: {first}")))?;
     let operand = first[4..when].trim().to_string();
+    let once = operand.contains('(');
     let mut piece = &first[when..];
     loop {
         let mut stmts = Vec::new();
@@ -1016,7 +1064,7 @@ fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStm
             "WHEN" => {
                 let then = keyword_at(piece, "THEN").ok_or_else(|| ("42601", format!("WHEN without THEN: {piece}")))?;
                 let tested = piece[4..then].trim();
-                let cond = if operand.is_empty() { tested.to_string() } else { format!("({operand}) IN ({tested})") };
+                let cond = if operand.is_empty() || once { tested.to_string() } else { format!("({operand}) IN ({tested})") };
                 let tail = piece[then + 4..].trim();
                 if !tail.is_empty() {
                     stmts.push(statement(tail, items, at)?);
@@ -1041,8 +1089,11 @@ fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStm
         if next.to_ascii_uppercase().starts_with("END CASE") {
             let otherwise = match otherwise {
                 Some(stmts) => stmts,
-                None => vec![simple("RAISE EXCEPTION 'case not found' USING ERRCODE = '20000'")?],
+                None => vec![simple("RAISE EXCEPTION 'case not found' USING ERRCODE = '20000', HINT = 'CASE statement is missing ELSE part.'")?],
             };
+            if once {
+                return Ok(PlStmt::Case { operand, branches, otherwise });
+            }
             return Ok(PlStmt::If { branches, otherwise });
         }
         piece = next;
@@ -1053,10 +1104,8 @@ fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStm
 /// end at the clause that follows them.
 fn into_variables(item: &str, into: usize) -> Result<PlStmt, Refusal> {
     let after = item[into + 4..].trim_start();
-    let after = match head(after).as_str() {
-        "STRICT" => after[6..].trim_start(),
-        _ => after,
-    };
+    let strict = head(after) == "STRICT";
+    let after = if strict { after[6..].trim_start() } else { after };
     let end = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION"]
         .iter()
         .filter_map(|k| keyword_at(after, k))
@@ -1067,7 +1116,7 @@ fn into_variables(item: &str, into: usize) -> Result<PlStmt, Refusal> {
     if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
         return Err(("42601", format!("SELECT … INTO names no variable: {item}")));
     }
-    Ok(PlStmt::SelectInto { targets, query: format!("{} {}", item[..into].trim_end(), &after[end..]) })
+    Ok(PlStmt::SelectInto { targets, query: format!("{} {}", item[..into].trim_end(), &after[end..]), strict })
 }
 
 /// Where the `INTO` of a `SHOW` or an `EXPLAIN` that names variables stands:
@@ -1115,7 +1164,10 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             }
             PlStmt::Return((!rest.is_empty()).then(|| rest.to_string()))
         }
-        "RAISE" => raise(item)?,
+        "RAISE" => plpgsql_statements::raise(item)?,
+        "CALL" => PlStmt::Call(item.to_string()),
+        "ASSERT" => plpgsql_statements::assert(item)?,
+        "GET" => plpgsql_statements::diagnostics(item)?,
         "PERFORM" => PlStmt::Perform(format!("SELECT {}", item[7..].trim())),
         "NULL" => PlStmt::Null,
         "INSERT" | "UPDATE" | "DELETE" | "SELECT" | "WITH" => {
@@ -1133,16 +1185,14 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
                 && let Some(into) = keyword_at(&item[returning..], "INTO").map(|at| at + returning)
             {
                 let after = item[into + 4..].trim_start();
-                let after = match head(after).as_str() {
-                    "STRICT" => after[6..].trim_start(),
-                    _ => after,
-                };
+                let strict = head(after) == "STRICT";
+                let after = if strict { after[6..].trim_start() } else { after };
                 let targets: Vec<String> =
                     after.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
                 if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
                     return Err(("42601", format!("RETURNING … INTO names no variable: {item}")));
                 }
-                return Ok(PlStmt::SelectInto { targets, query: item[..into].trim_end().to_string() });
+                return Ok(PlStmt::SelectInto { targets, query: item[..into].trim_end().to_string(), strict });
             }
             PlStmt::Sql(item.to_string())
         }
@@ -1161,12 +1211,19 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
         word if is_utility(word) => PlStmt::Sql(item.to_string()),
         "EXIT" | "CONTINUE" => {
             let rest = item[first.len()..].trim();
+            let (label, rest) = match head(rest).as_str() {
+                "" | "WHEN" => (None, rest),
+                word => (Some(ident(&rest[..word.len()])), rest[word.len()..].trim()),
+            };
             let when = match head(rest).as_str() {
                 "" => None,
                 "WHEN" => Some(rest[4..].trim().to_string()),
-                _ => return Err(unsupported("a loop label")),
+                _ => return Err(("42601", format!("syntax error in PL/pgSQL: {item}"))),
             };
-            PlStmt::Leave { exit: first == "EXIT", when }
+            let exit = first == "EXIT";
+            // The next turn of a labelled loop: this one is left.
+            let label = label.map(|l| if exit { l } else { format!("{l}{TURN}") });
+            PlStmt::Leave { exit, label, when }
         }
         // The transaction's end, where the body may end it (`trigger_exec`);
         // `ROLLBACK TO` and `COMMIT PREPARED` are not PL/pgSQL.
@@ -1179,7 +1236,7 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             }
             PlStmt::Sql(item.to_string())
         }
-        "GET" | "OPEN" | "FETCH" | "CLOSE" | "CALL" | "ASSERT" => {
+        "OPEN" | "FETCH" | "CLOSE" => {
             return Err(unsupported(&first));
         }
         _ => assignment(item)?,
@@ -1198,37 +1255,6 @@ fn assignment(item: &str) -> Result<PlStmt, Refusal> {
         return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
     }
     Ok(PlStmt::Assign { target, expr: item[at + len..].trim().to_string() })
-}
-
-fn raise(item: &str) -> Result<PlStmt, Refusal> {
-    let rest = item[5..].trim();
-    let levels = ["EXCEPTION", "NOTICE", "WARNING", "INFO", "LOG", "DEBUG"];
-    let first = head(rest);
-    let (level, rest) = match levels.iter().find(|l| **l == first) {
-        Some(level) => (level.to_string(), rest[level.len()..].trim()),
-        None => ("EXCEPTION".to_string(), rest),
-    };
-    let (main, using) = match keyword_at(rest, "USING") {
-        Some(at) => (rest[..at].trim(), Some(rest[at + 5..].trim())),
-        None => (rest, None),
-    };
-    let mut errcode = None;
-    if let Some(using) = using {
-        for option in crate::core::sql_scan::split_top_level(using, b',') {
-            let (key, value) = option.split_once('=').unwrap_or((option, ""));
-            if key.trim().eq_ignore_ascii_case("ERRCODE") {
-                errcode = Some(value.trim().trim_matches('\'').to_string());
-            }
-        }
-    }
-    let parts = crate::core::sql_scan::split_top_level(main, b',');
-    let format = parts.first().map(|f| f.trim()).unwrap_or("");
-    if !format.starts_with('\'') {
-        return Err(("0A000", "RAISE without a format string is not supported yet".to_string()));
-    }
-    let format = format[1..format.len().saturating_sub(1)].replace("''", "'");
-    let args = parts.iter().skip(1).map(|a| a.trim().to_string()).collect();
-    Ok(PlStmt::Raise { level, format, args, errcode })
 }
 
 /// The columns that name one row of a table, and that `FOR UPDATE` locks it
@@ -1279,11 +1305,11 @@ mod tests {
         }
         assert_eq!(
             one("SHOW lock_timeout INTO v").unwrap(),
-            PlStmt::SelectInto { targets: vec!["v".into()], query: "SHOW lock_timeout ".into() }
+            PlStmt::SelectInto { targets: vec!["v".into()], query: "SHOW lock_timeout ".into(), strict: false }
         );
         assert_eq!(
             one("EXPLAIN INSERT INTO s VALUES (1) INTO v").unwrap(),
-            PlStmt::SelectInto { targets: vec!["v".into()], query: "EXPLAIN INSERT INTO s VALUES (1) ".into() }
+            PlStmt::SelectInto { targets: vec!["v".into()], query: "EXPLAIN INSERT INTO s VALUES (1) ".into(), strict: false }
         );
         for text in ["FOO BAR", "TABLE s", "ROLLBACK TO a", "COMMIT PREPARED 'x'"] {
             assert_eq!(one(text).unwrap_err().0, "42601", "{text}");
@@ -1360,12 +1386,19 @@ mod tests {
         // What is still refused, by name.
         for body in [
             "DECLARE x t.c%TYPE; BEGIN NULL; END",
-            "BEGIN <<outer>> LOOP EXIT outer; END LOOP; END",
             "BEGIN FOREACH x SLICE 1 IN ARRAY a LOOP NULL; END LOOP; END",
         ] {
             assert_eq!(parse_plpgsql(body).unwrap_err().0, "0A000", "{body}");
         }
         assert_eq!(parse_plpgsql("BEGIN LOOP NULL; END").unwrap_err().0, "42601");
+        // A label is what an EXIT leaves; a CONTINUE leaves the turn.
+        let block = parse_plpgsql("BEGIN <<o>> LOOP EXIT o; CONTINUE \"o\" WHEN n > 1; END LOOP o; END").unwrap();
+        let leave = |label: &str, when: Option<&str>, exit| PlStmt::Leave { exit, label: Some(label.into()), when: when.map(str::to_string) };
+        let turn = PlStmt::Named { label: "o/turn".into(), body: vec![leave("o", None, true), leave("o/turn", Some("n > 1"), false)] };
+        assert_eq!(block.body, vec![PlStmt::Named { label: "o".into(), body: vec![PlStmt::While { cond: None, body: vec![turn] }] }]);
+        // An operand that calls something is worked out once.
+        let block = parse_plpgsql("BEGIN CASE f(n) WHEN 1, 2 THEN NULL; END CASE; END").unwrap();
+        assert!(matches!(&block.body[0], PlStmt::Case { operand, branches, .. } if operand == "f(n)" && branches[0].0 == "1, 2"));
         // `CASE`, the statement, is the IF it reads as.
         let block = parse_plpgsql("BEGIN CASE k WHEN 'v', 'm' THEN n := 1; n := 2; WHEN 'r' THEN n := 3; ELSE n := 4; END CASE; END").unwrap();
         let PlStmt::If { branches, otherwise } = &block.body[0] else { panic!() };
@@ -1415,12 +1448,12 @@ mod tests {
                 targets: vec!["r".into()],
                 query: "SELECT a, 'LOOP; x' AS b FROM t WHERE a IN (SELECT 1)".into(),
                 dynamic: false,
-                body: vec![PlStmt::Leave { exit: false, when: Some("r.a IS NULL".into()) }, PlStmt::Leave { exit: true, when: None }],
+                body: vec![PlStmt::Leave { exit: false, label: None, when: Some("r.a IS NULL".into()) }, PlStmt::Leave { exit: true, label: None, when: None }],
             },
             PlStmt::ForRange { var: "i".into(), from: "10".into(), to: "1".into(), step: Some("2".into()), reverse: true, body: null() },
             PlStmt::ForQuery { targets: vec!["k".into(), "v".into()], query: "'SELECT 1, 2'".into(), dynamic: true, body: null() },
             PlStmt::While { cond: Some("n < 3".into()), body: vec![PlStmt::Assign { target: "n".into(), expr: "n + 1".into() }] },
-            PlStmt::While { cond: None, body: vec![PlStmt::Leave { exit: true, when: Some("n > 9".into()) }] },
+            PlStmt::While { cond: None, body: vec![PlStmt::Leave { exit: true, label: None, when: Some("n > 9".into()) }] },
         ]);
 
         // `SELECT … INTO` is the query without its targets.
@@ -1428,6 +1461,7 @@ mod tests {
         assert_eq!(block.body, vec![PlStmt::SelectInto {
             targets: vec!["total".into(), "label".into()],
             query: "SELECT sum(v), max(g) FROM src WHERE v > 0".into(),
+            strict: true,
         }]);
 
         // A loop inside an IF inside a handler, each closed by its own END.

@@ -1048,7 +1048,10 @@ fn routine_arguments(dm: &DumpModel, p: &catalog_model::ProcRow) -> String {
         let Some(ty) = known_type(dm, *oid, None) else {
             return p.arguments.clone();
         };
-        let mode = if p.kind == "p" { "IN " } else { "" };
+        let mode = match p.kind {
+            "p" => format!("{} ", catalog_model::mode_word(p.arg_modes.as_bytes().get(i).copied())),
+            _ => String::new(),
+        };
         out.push(match p.arg_names.get(i).filter(|n| !n.is_empty()) {
             Some(name) => format!("{mode}{} {ty}", ident(name)),
             None => format!("{mode}{ty}"),
@@ -1426,8 +1429,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("oid", s(p.oid)),
                     ("proname", s(&p.name)),
                     ("prolang", s(p.language_oid())),
-                    ("pronargs", s(p.arg_oids.len())),
-                    ("proargtypes", s(p.arg_oids.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))),
+                    ("pronargs", s(p.given_oids().len())),
+                    ("proargtypes", s(p.given_oids().iter().map(i64::to_string).collect::<Vec<_>>().join(" "))),
                     ("prorettype", s(p.result_oid)),
                     // Its grants are among `not_dumped`, with every other.
                     ("proacl", None),

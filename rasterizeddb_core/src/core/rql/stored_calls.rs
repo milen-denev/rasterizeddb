@@ -674,6 +674,7 @@ mod tests {
             name: name.to_string(),
             kind: RoutineKind::Function,
             arg_names: vec![arg.to_string()],
+            arg_modes: String::new(),
             arg_types: vec!["int".to_string()],
             return_type: "int".to_string(),
             returns_set: false,

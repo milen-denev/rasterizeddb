@@ -36,14 +36,26 @@ const MAX_LEN: usize = 64 * 1024;
 /// is not of the shape this writes as one expression.
 pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     let block = parse_plpgsql(body).ok()?;
-    let mut scope = Scope { values: Vec::new(), types: Vec::new() };
+    // `FOUND` is what the statement before it did, which nothing keeps here.
+    if reads_found(body) {
+        return None;
+    }
+    let mut scope = Scope { values: Vec::new(), types: Vec::new(), fixed: Vec::new() };
     for (name, ty, init) in &block.declarations {
         let name = name.to_ascii_lowercase();
+        let (ty, constant, not_null) = crate::core::rql::plpgsql_statements::plain_type(ty);
+        // An expression refuses no NULL.
+        if not_null {
+            return None;
+        }
+        if constant {
+            scope.fixed.push(name.clone());
+        }
         let value = match init {
             Some(e) => format!("CAST(({}) AS {ty})", substitute(e, &scope.values)),
             None => format!("CAST(NULL AS {ty})"),
         };
-        scope.types.push((name.clone(), ty.clone()));
+        scope.types.push((name.clone(), ty.to_string()));
         scope.values.push((name, value));
     }
     let statements: Vec<&PlStmt> = block.body.iter().collect();
@@ -52,12 +64,38 @@ pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     (expression.len() <= MAX_LEN).then(|| format!("({expression})"))
 }
 
+/// Whether `body` reads `FOUND`: the word outside strings, quoted names and
+/// comments, and no column's (`t.found`).
+fn reads_found(body: &str) -> bool {
+    use crate::core::sql_scan::{is_identifier_byte, skip_comment, skip_quoted};
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        if bytes[start..i].eq_ignore_ascii_case(b"found") && !(start > 0 && bytes[start - 1] == b'.') {
+            return true;
+        }
+        i = i.max(start + 1);
+    }
+    false
+}
+
 #[derive(Clone)]
 struct Scope {
     /// Each variable's current value, the latest binding last.
     values: Vec<(String, String)>,
     /// The declared type of each variable.
     types: Vec<(String, String)>,
+    /// The `CONSTANT` ones: an assignment to one is an error, which no
+    /// expression raises.
+    fixed: Vec<String>,
 }
 
 impl Scope {
@@ -87,17 +125,18 @@ fn compile(statements: &[&PlStmt], scope: &Scope, void: bool) -> Option<String> 
         PlStmt::Return(Some(e)) => Some(substitute(e, &scope.values)),
         PlStmt::Return(None) => void.then(|| "NULL".to_string()),
         PlStmt::Assign { target, expr } => {
-            let target = simple_name(target)?;
+            let target = simple_name(target).filter(|t| !scope.fixed.contains(t))?;
             let mut scope = scope.clone();
             let value = substitute(expr, &scope.values);
             scope.bind(&target, value);
             compile(rest, &scope, void)
         }
-        PlStmt::SelectInto { targets, query } => {
+        // (One row it must have, or an error no expression raises.)
+        PlStmt::SelectInto { targets, query, strict: false } => {
             let values = select_into(query, targets.len())?;
             let mut scope = scope.clone();
             for (target, value) in targets.iter().zip(values) {
-                let target = simple_name(target)?;
+                let target = simple_name(target).filter(|t| !scope.fixed.contains(t))?;
                 let value = substitute(&value, &scope.values);
                 scope.bind(&target, value);
             }
@@ -106,6 +145,14 @@ fn compile(statements: &[&PlStmt], scope: &Scope, void: bool) -> Option<String> 
         PlStmt::Block { body, handlers } if handlers.is_empty() => {
             let joined: Vec<&PlStmt> = body.iter().chain(rest.iter().copied()).collect();
             compile(&joined, scope, void)
+        }
+        // The operand is written in each branch, so it must answer alike there.
+        PlStmt::Case { operand, .. } if super::generated::is_volatile(operand) => None,
+        PlStmt::Case { operand, branches, otherwise } => {
+            let branches = branches.iter().map(|(tested, run)| (format!("({operand}) IN ({tested})"), run.clone())).collect();
+            let read = PlStmt::If { branches, otherwise: otherwise.clone() };
+            let statements: Vec<&PlStmt> = std::iter::once(&read).chain(rest.iter().copied()).collect();
+            compile(&statements, scope, void)
         }
         PlStmt::If { branches, otherwise } => {
             let mut out = String::from("CASE");
@@ -237,6 +284,9 @@ mod tests {
         // A literal and a qualified name keep the variable's name.
         let e = as_expression("DECLARE v text := 'a'; BEGIN RETURN 'v' || t.v || v; END", "text").expect("inlined");
         assert_eq!(e, "('v' || t.v || CAST(('a') AS text))");
+        // The word in a string is no `FOUND`; a constant is read as any other.
+        let e = as_expression("DECLARE c CONSTANT int := 2; BEGIN CASE abs(x) WHEN c THEN RETURN 'not found'; ELSE RETURN 'y'; END CASE; END", "text");
+        assert_eq!(e.as_deref(), Some("(CASE WHEN ((abs(x)) IN (CAST((2) AS int))) THEN ('not found') ELSE ('y') END)"));
     }
 
     #[test]
@@ -247,6 +297,10 @@ mod tests {
             "BEGIN RAISE EXCEPTION 'no'; END",
             "BEGIN IF x THEN RETURN 1; END IF; END",
             "BEGIN RETURN 1; EXCEPTION WHEN others THEN RETURN 2; END",
+            "DECLARE n int; BEGIN SELECT 1 INTO n FROM t; IF NOT FOUND THEN RETURN 0; END IF; RETURN n; END",
+            "DECLARE c CONSTANT int := 1; BEGIN c := 2; RETURN c; END",
+            "BEGIN CASE nextval('s') WHEN 1 THEN RETURN 1; ELSE RETURN 2; END CASE; END",
+            "DECLARE n int; BEGIN SELECT 1 INTO STRICT n FROM t; RETURN n; END",
         ] {
             assert_eq!(as_expression(body, "int"), None, "{body}");
         }

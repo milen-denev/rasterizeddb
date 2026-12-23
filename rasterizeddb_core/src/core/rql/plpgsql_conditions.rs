@@ -276,7 +276,16 @@ pub(crate) fn takes(condition: &str, code: &str) -> bool {
     NAMES.iter().any(|(name, named)| *name == condition && covers(named))
 }
 
-fn is_sqlstate(condition: &str) -> bool {
+/// The SQLSTATE of the condition a `RAISE` names, by its name or as its five
+/// characters; `None` for one PostgreSQL does not know.
+pub(crate) fn code_of(condition: &str) -> Option<&str> {
+    if is_sqlstate(condition) {
+        return Some(condition);
+    }
+    NAMES.iter().find(|(name, _)| *name == condition).map(|(_, code)| *code)
+}
+
+pub(crate) fn is_sqlstate(condition: &str) -> bool {
     condition.len() == 5 && condition.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
@@ -290,10 +299,16 @@ pub(crate) fn unknown_condition(body: &[PlStmt]) -> Option<(&'static str, String
         PlStmt::Block { body, handlers } => unknown_condition(body).or_else(|| {
             handlers.iter().find_map(|(conditions, run)| conditions.iter().find_map(|c| refusal(c)).or_else(|| unknown_condition(run)))
         }),
-        PlStmt::If { branches, otherwise } => {
+        PlStmt::If { branches, otherwise } | PlStmt::Case { branches, otherwise, .. } => {
             branches.iter().find_map(|(_, run)| unknown_condition(run)).or_else(|| unknown_condition(otherwise))
         }
-        PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } => unknown_condition(body),
+        PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } | PlStmt::Named { body, .. } => {
+            unknown_condition(body)
+        }
+        PlStmt::Scoped { block, .. } => unknown_condition(std::slice::from_ref(&**block)),
+        PlStmt::Raise { condition: Some(condition), .. } if code_of(condition).is_none() => {
+            Some(("42704", format!("unrecognized exception condition \"{condition}\"")))
+        }
         _ => None,
     })
 }
@@ -347,5 +362,8 @@ mod tests {
             assert_eq!(refused(body), Some("42704"), "{body}");
         }
         assert_eq!(refused("BEGIN NULL; EXCEPTION WHEN SQLSTATE '22' THEN NULL; END"), Some("42601"));
+        assert_eq!(refused("BEGIN RAISE no_such_thing; END"), Some("42704"));
+        assert_eq!(refused("BEGIN DECLARE BEGIN RAISE NOTICE others USING HINT = 'h'; END; END"), Some("42704"));
+        assert_eq!(refused("BEGIN RAISE unique_violation; RAISE SQLSTATE '45000'; END"), None);
     }
 }

@@ -7668,6 +7668,10 @@ async fn describe_query_text(
     if let Some(text) = set_config::described(stmt) {
         return Box::pin(describe_query(database, &text)).await;
     }
+    // `CALL p(…)`: the row of its `OUT` and `INOUT` parameters, if any.
+    if let Some(text) = crate::core::rql::functions::described_call(database, stmt).await {
+        return Box::pin(describe_query(database, &text)).await;
+    }
     // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries that run.
     if let Some(Ok(text)) = crate::core::rql::analytics::as_query(database, stmt) {
         return Box::pin(describe_query(database, &text)).await;
@@ -9283,9 +9287,11 @@ where
         }
         None => (sqlstate, message),
     };
+    // A `RAISE`'s own words, which are nothing the engine said.
+    let raised = crate::core::notice::raised(message).is_some();
     // A name that is no column or function, which the engine's readers word
     // their own way: PostgreSQL's 42703 or 42883 (`undefined_names`).
-    let diagnosed = undefined_names::subject(message).and_then(|function| {
+    let diagnosed = undefined_names::subject(message).filter(|_| !raised).and_then(|function| {
         let database = state.catalog.get(&state.database_name)?;
         let columns_of = |table: &str| -> Option<Vec<(String, String)>> {
             let view = database.schema_view(table)?;
@@ -9309,7 +9315,7 @@ where
         None => (sqlstate, message),
     };
     // `WHERE CURRENT OF c` with no cursor open was read as a column `c`.
-    let no_cursor = matches!(sqlstate, "42703" | "42601")
+    let no_cursor = (!raised && matches!(sqlstate, "42703" | "42601"))
         .then(|| cursors::current_of(&state.error_text))
         .flatten()
         .map(|name| format!("cursor \"{name}\" does not exist"));
@@ -9351,7 +9357,7 @@ where
     // `SIMILAR TO` matcher refuses is PostgreSQL's `2201B` instead.
     // Likewise a LIKE pattern ending in its escape (`22025`) and an ESCAPE
     // clause that is not one character (`22019`).
-    let sqlstate = refine_syntax_sqlstate(sqlstate, message);
+    let sqlstate = if raised { sqlstate } else { refine_syntax_sqlstate(sqlstate, message) };
     // Whatever read the text when the stack ran out, and what it said
     // around it ("the subquery for 'z' failed: …"): PostgreSQL's words.
     let (sqlstate, message) = if sqlstate != "54001" && message.contains(crate::core::stack_limit::MESSAGE)
@@ -9362,7 +9368,7 @@ where
         (sqlstate, message)
     };
     // An undefined column in PostgreSQL's words (`error_position::pg_wording`).
-    let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
+    let worded = if sqlstate == "42703" && !raised { error_position::pg_wording(&state.error_text, message) } else { None };
     let message = worded.as_deref().unwrap_or(message);
     let position = state.error_base.and_then(|base| error_position::find(&state.error_text, message).map(|p| p + base));
     send_error_response_at(stream, sqlstate, message, position).await
@@ -13639,7 +13645,7 @@ where
         return Box::pin(type_statements::handle_domain_statement(database, state, stream, parsed)).await;
     }
     if let Some(parsed) = crate::core::rql::functions::parse_routine_statement(stmt) {
-        return routine_statements::handle_routine_statement(database, state, stream, parsed).await;
+        return routine_statements::handle_routine_statement(database, state, stream, parsed, result_formats, omit_description).await;
     }
     if let Some(parsed) = crate::core::rql::triggers::parse_trigger_statement(stmt) {
         return trigger_exec::handle_trigger_statement(database, state, stream, parsed).await;
@@ -23304,11 +23310,16 @@ where
     for (field, value) in [
         (b'S', notice.severity),
         (b'V', notice.severity),
-        (b'C', notice.sqlstate),
+        (b'C', &*notice.sqlstate),
         (b'M', &*field_text(&notice.message)),
     ] {
         payload.push(field);
         payload.extend_from_slice(value.as_bytes());
+        payload.push(0);
+    }
+    for (field, value) in &notice.fields {
+        payload.push(*field);
+        payload.extend_from_slice(field_text(value).as_bytes());
         payload.push(0);
     }
     payload.push(0);
@@ -23392,6 +23403,8 @@ where
     let message: &str = &message;
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
     // Minimal set: Severity (S), SQLSTATE (C), Message (M)
+    // What a `RAISE` said beside its message.
+    let raised = crate::core::notice::raised(message);
     let mut payload = Vec::new();
 
     payload.push(b'S');
@@ -23405,11 +23418,11 @@ where
     // A foreign key's violation as PostgreSQL lays it out: the key in DETAIL
     // (`Key (a)=(20) is not present in table "p".`), and the referencing
     // table and its schema as fields of their own, which ORMs read.
-    let fk = (sqlstate == "23503").then(|| foreign_key_fields(message)).flatten();
+    let fk = (sqlstate == "23503" && raised.is_none()).then(|| foreign_key_fields(message)).flatten();
     // A declared precision's overflow as PostgreSQL lays it out: `numeric
     // field overflow`, and the field's limit in DETAIL (`A field with
     // precision 5, scale 2 must round to an absolute value less than 10^3.`).
-    let overflow_detail = (sqlstate == "22003")
+    let overflow_detail = (sqlstate == "22003" && raised.is_none())
         .then(|| message.strip_prefix("numeric field overflow: a field with "))
         .flatten()
         .map(|rest| format!("A field with {}.", rest.trim_end_matches('.')));
@@ -23442,10 +23455,16 @@ where
         payload.push(0);
     }
 
+    for (field, value) in raised.iter().flat_map(|(_, fields)| fields) {
+        payload.push(*field);
+        payload.extend_from_slice(field_text(value).as_bytes());
+        payload.push(0);
+    }
     // The constraint an integrity error names, as its own field: what an ORM
     // maps the error to a key or a check by (node-postgres's `constraint`,
     // Npgsql's `ConstraintName`).
     if sqlstate.starts_with("23")
+        && raised.is_none()
         && let Some(name) = quoted_constraint(message)
     {
         payload.push(b'n');

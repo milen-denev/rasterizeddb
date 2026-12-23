@@ -418,6 +418,8 @@ pub(crate) struct ProcRow {
     pub arguments: String,
     pub arg_oids: Vec<i64>,
     pub arg_names: Vec<String>,
+    /// `Routine::arg_modes`: empty when every parameter is `IN`.
+    pub arg_modes: String,
     /// The columns of `RETURNS TABLE (…)`: name and type.
     pub table_columns: Vec<(String, i64)>,
     pub returns_set: bool,
@@ -428,7 +430,23 @@ pub(crate) struct ProcRow {
     pub volatility: char,
 }
 
+/// The mode a procedure's parameter is written with, `mode` one of
+/// `Routine::arg_modes`.
+pub(crate) fn mode_word(mode: Option<u8>) -> &'static str {
+    match mode {
+        Some(b'o') => "OUT",
+        Some(b'b') => "INOUT",
+        _ => "IN",
+    }
+}
+
 impl ProcRow {
+    /// The types of the parameters a call gives a value: not the `OUT` ones.
+    pub(crate) fn given_oids(&self) -> Vec<i64> {
+        let given = |n: usize| self.arg_modes.as_bytes().get(n) != Some(&b'o');
+        self.arg_oids.iter().enumerate().filter(|(n, _)| given(*n)).map(|(_, oid)| *oid).collect()
+    }
+
     pub(crate) fn language_oid(&self) -> i64 {
         if self.language.eq_ignore_ascii_case("plpgsql") {
             PLPGSQL
@@ -516,9 +534,10 @@ pub(super) async fn procs(
                 .arg_names
                 .iter()
                 .zip(r.arg_types.iter())
-                .map(|(name, ty)| {
+                .enumerate()
+                .map(|(n, (name, ty))| {
                     let ty = types.printed(ty);
-                    let mode = if procedure { "IN " } else { "" };
+                    let mode = if procedure { format!("{} ", mode_word(r.arg_modes.as_bytes().get(n).copied())) } else { String::new() };
                     if name.is_empty() { format!("{mode}{ty}") } else { format!("{mode}{} {ty}", quote_ident(name)) }
                 })
                 .collect::<Vec<_>>()
@@ -564,6 +583,8 @@ pub(super) async fn procs(
                 kind: if procedure { "p" } else { "f" },
                 result,
                 result_oid: match table_columns.as_slice() {
+                    // `record`, of what it answers with.
+                    _ if procedure && !r.arg_modes.is_empty() => 2249,
                     _ if procedure => 0,
                     [] => types.oid_named(&r.return_type),
                     [(_, only)] => *only,
@@ -573,6 +594,7 @@ pub(super) async fn procs(
                 arguments,
                 arg_oids: r.arg_types.iter().map(|t| types.oid_named(t)).collect(),
                 arg_names: r.arg_names.clone(),
+                arg_modes: r.arg_modes.clone(),
                 table_columns,
                 returns_set: r.returns_set || lower.starts_with("table("),
                 language: r.language.clone(),

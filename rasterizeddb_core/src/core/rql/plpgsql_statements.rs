@@ -1,0 +1,448 @@
+//! Reading the PL/pgSQL statements that have a syntax of their own: `RAISE`,
+//! `GET DIAGNOSTICS`, `ASSERT`, a variable's declaration, and the empty
+//! blocks and branches `rql::triggers` reads as `NULL;`.
+
+use std::ops::Range;
+
+use crate::core::rql::triggers::{PlStmt, Refusal, head, keyword_at, name_of};
+use crate::core::sql_scan;
+
+/// The pieces of a body (its text split at `;`) with each block and branch
+/// that holds no statement given a `NULL`: `BEGIN END` has no `;` between its
+/// words, so both stood in one piece, and `END` was read as the block's first
+/// statement. `IF c THEN ELSE x := 1` is two pieces for the same reason.
+pub(crate) fn opened(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        // `start..at` is what opens blocks and branches, one inside another.
+        let (mut start, mut at) = (0, 0);
+        loop {
+            let Some(length) = opening(&item[at..]) else {
+                out.push(item[start..].to_string());
+                break;
+            };
+            let after = at + length;
+            let tail = item[after..].trim_start();
+            if tail.is_empty() {
+                out.push(item[start..].to_string());
+                break;
+            }
+            let next = item.len() - tail.len();
+            if head(&item[at..]) == "DECLARE" {
+                // `DECLARE BEGIN`: a section with nothing in it.
+                if head(tail) != "BEGIN" {
+                    out.push(item[start..].to_string());
+                    break;
+                }
+                out.push(item[start..after].to_string());
+                start = next;
+            } else if closes(tail) {
+                out.push(format!("{} NULL", &item[start..after]));
+                start = next;
+            }
+            at = next;
+        }
+    }
+    out
+}
+
+/// How much of `text` opens a block, a loop or a branch; `None` when it opens
+/// with a plain statement.
+fn opening(text: &str) -> Option<usize> {
+    if text.starts_with("<<") {
+        return text.find(">>").map(|at| at + 2);
+    }
+    let word = head(text);
+    if text[word.len()..].trim_start().starts_with([':', '=']) {
+        return None;
+    }
+    let past = |keyword: &str, from: usize| crate::core::rql::join::find_keyword(text, keyword, from).map(|at| at + keyword.len());
+    match word.as_str() {
+        "BEGIN" | "ELSE" | "LOOP" | "DECLARE" => Some(word.len()),
+        "IF" | "ELSIF" | "ELSEIF" | "WHEN" | "EXCEPTION" => past("THEN", 0),
+        "CASE" => past("THEN", past("WHEN", 0)?),
+        "WHILE" | "FOR" | "FOREACH" => past("LOOP", 0),
+        _ => None,
+    }
+}
+
+/// Whether `text` ends the block or branch it stands in, rather than being
+/// its first statement.
+fn closes(text: &str) -> bool {
+    let word = head(text);
+    ["END", "ELSIF", "ELSEIF", "ELSE", "WHEN", "EXCEPTION"].contains(&word.as_str())
+        && !text[word.len()..].trim_start().starts_with([':', '='])
+}
+
+/// One variable's declaration: its name, its type and its first value. The
+/// type keeps `CONSTANT` before it and `NOT NULL` after it ([`plain_type`]).
+pub(crate) fn declaration(decl: &str) -> Result<(String, String, Option<String>), Refusal> {
+    let decl = decl.trim();
+    let bad = || ("42601", format!("bad declaration: {decl}"));
+    let end = if decl.starts_with('"') {
+        sql_scan::quoted_end(decl.as_bytes(), 0, b'"')
+    } else {
+        decl.find(char::is_whitespace).ok_or_else(bad)?
+    };
+    let (name, rest) = (&decl[..end], decl[end..].trim());
+    // `:=`, `=` or `DEFAULT`, whichever comes first.
+    let sign = rest.find('=').map(|at| if rest[..at].ends_with(':') { (at - 1, 2) } else { (at, 1) });
+    let word = keyword_at(rest, "DEFAULT").map(|at| (at, 7));
+    let (ty, init) = match [sign, word].into_iter().flatten().min() {
+        Some((at, len)) => (rest[..at].trim(), Some(rest[at + len..].trim().to_string())),
+        None => (rest, None),
+    };
+    // A `record` takes the shape of the row assigned to it
+    // (`trigger_exec`). `%TYPE` and `%ROWTYPE` need the catalogue.
+    if ty.contains('%') {
+        return Err(("0A000", "PL/pgSQL %TYPE and %ROWTYPE variables is not supported yet".to_string()));
+    }
+    let ty = ty.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    if plain_type(&ty).0.is_empty() {
+        return Err(bad());
+    }
+    Ok((name_of(name), ty, init))
+}
+
+/// A declared type without its `CONSTANT` and `NOT NULL`, and whether it has
+/// each of them.
+pub(crate) fn plain_type(ty: &str) -> (&str, bool, bool) {
+    let (ty, constant) = match ty.strip_prefix("constant ") {
+        Some(ty) => (ty.trim(), true),
+        None => (ty, ty == "constant"),
+    };
+    match ty.strip_suffix(" not null") {
+        Some(ty) => (ty.trim(), constant, true),
+        None => (if ty == "constant" { "" } else { ty }, constant, false),
+    }
+}
+
+/// The options `RAISE … USING` takes.
+const OPTIONS: [&str; 9] = ["MESSAGE", "DETAIL", "HINT", "ERRCODE", "COLUMN", "CONSTRAINT", "DATATYPE", "TABLE", "SCHEMA"];
+
+/// `RAISE [level] ['format' [, args] | condition | SQLSTATE '…'] [USING
+/// option = value, …]`, or `RAISE` alone, which raises a handler's error
+/// again.
+pub(crate) fn raise(item: &str) -> Result<PlStmt, Refusal> {
+    let syntax = |near: &str| ("42601", format!("syntax error at or near \"{near}\""));
+    let rest = item[5..].trim();
+    if rest.is_empty() {
+        return Ok(PlStmt::Reraise);
+    }
+    let first = head(rest);
+    let (level, rest) = match ["EXCEPTION", "NOTICE", "WARNING", "INFO", "LOG", "DEBUG"].iter().find(|l| **l == first) {
+        Some(level) => (level.to_string(), rest[level.len()..].trim()),
+        None => ("EXCEPTION".to_string(), rest),
+    };
+    let (main, using) = match keyword_at(rest, "USING") {
+        Some(at) => (rest[..at].trim(), Some(rest[at + 5..].trim())),
+        None if head(rest) == "USING" => ("", Some(rest[5..].trim())),
+        None => (rest, None),
+    };
+    let mut options = Vec::new();
+    for option in using.map(|u| sql_scan::split_top_level(u, b',')).unwrap_or_default() {
+        let option = option.trim();
+        let at = option.find('=').ok_or_else(|| syntax(option))?;
+        let key = option[..at].trim_end_matches(':').trim().to_ascii_uppercase();
+        if !OPTIONS.contains(&key.as_str()) {
+            return Err(("42601", format!("unrecognized RAISE statement option at or near \"{}\"", option[..at].trim_end_matches(':').trim())));
+        }
+        options.push((key, option[at + 1..].trim().to_string()));
+    }
+    let none = |condition| PlStmt::Raise { level: level.clone(), format: None, args: Vec::new(), condition, options: options.clone() };
+    if main.is_empty() {
+        return if options.is_empty() { Err(syntax(";")) } else { Ok(none(None)) };
+    }
+    if head(main) == "SQLSTATE" {
+        let code = main[8..].trim();
+        let code = code.strip_prefix('\'').and_then(|c| c.strip_suffix('\'')).unwrap_or("");
+        if !crate::core::rql::plpgsql_conditions::is_sqlstate(code) {
+            return Err(("42601", "invalid SQLSTATE code".to_string()));
+        }
+        return Ok(none(Some(code.to_string())));
+    }
+    // The format is a literal; one in any of PostgreSQL's quotes is read as
+    // `'…'`.
+    let quoted = main.starts_with(['\'', '$']) || (main.starts_with(['e', 'E']) && main[1..].starts_with('\''));
+    if !quoted {
+        let name = name_of(main);
+        if !main.starts_with('"') && !main.bytes().all(sql_scan::is_identifier_byte) {
+            return Err(syntax(main));
+        }
+        return Ok(none(Some(name)));
+    }
+    let main = sql_scan::normalize_string_literals(main).map_err(|e| ("42601", e))?;
+    let end = sql_scan::string_literal_end(main.as_bytes(), 0, false);
+    let tail = main[end.min(main.len())..].trim_start();
+    if end < 2 || !(tail.is_empty() || tail.starts_with(',')) {
+        return Err(syntax(tail));
+    }
+    let format = main[1..end - 1].replace("''", "'");
+    let args: Vec<String> = match tail.strip_prefix(',') {
+        Some(list) => sql_scan::split_top_level(list, b',').iter().map(|a| a.trim().to_string()).collect(),
+        None => Vec::new(),
+    };
+    let places = pieces(&format).len() - 1;
+    if places != args.len() {
+        let many = if places > args.len() { "few" } else { "many" };
+        return Err(("42601", format!("too {many} parameters specified for RAISE")));
+    }
+    Ok(PlStmt::Raise { level, format: Some(format), args, condition: None, options })
+}
+
+/// A `RAISE` format's text around its `%` places, `%%` read as a `%`: one
+/// piece more than it has places.
+pub(crate) fn pieces(format: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.last_mut().expect("never empty").push(c);
+        } else if chars.next_if_eq(&'%').is_some() {
+            out.last_mut().expect("never empty").push('%');
+        } else {
+            out.push(String::new());
+        }
+    }
+    out
+}
+
+/// `GET [CURRENT | STACKED] DIAGNOSTICS variable = item, …`.
+pub(crate) fn diagnostics(item: &str) -> Result<PlStmt, Refusal> {
+    let syntax = || ("42601", format!("syntax error in PL/pgSQL: {item}"));
+    let mut rest = item[3..].trim_start();
+    let stacked = head(rest) == "STACKED";
+    if stacked || head(rest) == "CURRENT" {
+        rest = rest[7..].trim_start();
+    }
+    if head(rest) != "DIAGNOSTICS" {
+        return Err(syntax());
+    }
+    let mut items = Vec::new();
+    for piece in sql_scan::split_top_level(&rest["DIAGNOSTICS".len()..], b',') {
+        let at = piece.find('=').ok_or_else(syntax)?;
+        let target = name_of(piece[..at].trim_end().trim_end_matches(':'));
+        let what = piece[at + 1..].trim().to_ascii_uppercase();
+        let known: &[&str] = if stacked {
+            &[
+                "RETURNED_SQLSTATE", "MESSAGE_TEXT", "COLUMN_NAME", "CONSTRAINT_NAME", "PG_DATATYPE_NAME", "TABLE_NAME", "SCHEMA_NAME",
+                "PG_EXCEPTION_DETAIL", "PG_EXCEPTION_HINT", "PG_EXCEPTION_CONTEXT",
+            ]
+        } else {
+            &["ROW_COUNT"]
+        };
+        if !known.contains(&what.as_str()) {
+            return Err(match what.as_str() {
+                "PG_CONTEXT" | "PG_ROUTINE_OID" if !stacked => ("0A000", format!("GET DIAGNOSTICS {what} is not supported yet")),
+                _ => ("42601", format!("unrecognized GET DIAGNOSTICS item at or near \"{}\"", piece[at + 1..].trim())),
+            });
+        }
+        items.push((target, what));
+    }
+    Ok(PlStmt::Diagnostics { stacked, items })
+}
+
+/// `ASSERT condition [, message]`.
+pub(crate) fn assert(item: &str) -> Result<PlStmt, Refusal> {
+    let parts = sql_scan::split_top_level(&item["ASSERT".len()..], b',');
+    let part = |n: usize| parts.get(n).map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    match (part(0), parts.len()) {
+        (Some(condition), 1 | 2) => Ok(PlStmt::Assert { condition, message: part(1) }),
+        _ => Err(("42601", format!("syntax error in PL/pgSQL: {item}"))),
+    }
+}
+
+/// The names a statement writes to, which no variable of the same name
+/// stands for: the columns of an `INSERT` and of an `ON CONFLICT`, and each
+/// column an `UPDATE`'s `SET` assigns. `INSERT INTO t (id) VALUES (id)` puts
+/// the variable `id` into the column `id`. In the order they stand.
+#[derive(Default)]
+pub(crate) struct Written {
+    pub places: Vec<Range<usize>>,
+    /// The columns `SET` assigns, lowercase: a bare name that is a variable's
+    /// and one of these is ambiguous beside them, as PostgreSQL says.
+    pub assigned: Vec<String>,
+}
+
+impl Written {
+    pub(crate) fn holds(&self, at: usize) -> bool {
+        self.places.iter().any(|p| p.contains(&at))
+    }
+}
+
+pub(crate) fn written_names(text: &str) -> Written {
+    let mut written = Written::default();
+    if !["INSERT", "SET", "CONFLICT"].iter().any(|w| sql_scan::contains_ignore_ascii_case(text, w.as_bytes())) {
+        return written;
+    }
+    // Words, quoted names and marks, each with how deep in parentheses it is.
+    let bytes = text.as_bytes();
+    let mut tokens: Vec<(Range<usize>, usize)> = Vec::new();
+    let (mut i, mut depth) = (0, 0usize);
+    while i < bytes.len() {
+        let start = i;
+        if let Some(end) = sql_scan::skip_comment(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'"' {
+            i = sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+        } else if let Some(end) = sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+        } else if sql_scan::is_identifier_byte(bytes[i]) {
+            while i < bytes.len() && sql_scan::is_identifier_byte(bytes[i]) {
+                i += 1;
+            }
+        } else {
+            i += 1;
+            if bytes[start].is_ascii_whitespace() {
+                continue;
+            }
+            if bytes[start] == b')' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        tokens.push((start..i.min(bytes.len()), depth));
+        if bytes[start] == b'(' {
+            depth += 1;
+        }
+    }
+    let word = |n: usize| tokens.get(n).map_or("", |(r, _)| &text[r.clone()]);
+    let is = |n: usize, w: &str| word(n).eq_ignore_ascii_case(w);
+    let named = |n: usize| word(n).bytes().next().is_some_and(|b| b == b'"' || sql_scan::is_identifier_byte(b));
+    // The parenthesis that closes the one at `n`.
+    let closing = |n: usize| (n + 1..tokens.len()).find(|m| word(*m) == ")" && tokens[*m].1 == tokens[n].1);
+    for n in 0..tokens.len() {
+        if is(n, "INSERT") {
+            let mut at = n + 1;
+            if is(at, "INTO") {
+                at += 1;
+                while named(at) || word(at) == "." {
+                    at += 1;
+                }
+            }
+            if word(at) == "("
+                && let Some(close) = closing(at)
+                && ["VALUES", "SELECT", "OVERRIDING", "DEFAULT", "WITH", "TABLE", "("].iter().any(|w| is(close + 1, w))
+            {
+                written.places.push(tokens[at].0.start..tokens[close].0.end);
+            }
+        } else if is(n, "CONFLICT") && word(n + 1) == "(" {
+            if let Some(close) = closing(n + 1) {
+                written.places.push(tokens[n + 1].0.start..tokens[close].0.end);
+            }
+        } else if is(n, "SET") && n > 0 {
+            let depth = tokens[n].1;
+            let mut target = true;
+            let mut at = n + 1;
+            while let Some((range, deep)) = tokens.get(at) {
+                if *deep < depth || (*deep == depth && ["FROM", "WHERE", "RETURNING", "WHEN"].iter().any(|w| is(at, w))) {
+                    break;
+                }
+                if *deep == depth && target {
+                    target = false;
+                    if word(at) == "(" {
+                        let close = closing(at).unwrap_or(at);
+                        written.places.push(range.start..tokens[close].0.end);
+                        written.assigned.extend((at + 1..close).filter(|m| named(*m)).map(|m| name_of(word(m))));
+                        at = close;
+                    } else if named(at) {
+                        written.places.push(range.clone());
+                        written.assigned.push(name_of(word(at)));
+                    }
+                } else if *deep == depth && word(at) == "," {
+                    target = true;
+                }
+                at += 1;
+            }
+        }
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::rql::triggers::parse_plpgsql;
+
+    #[test]
+    fn an_empty_block_or_branch_is_a_null() {
+        let pieces = |text: &str| opened(crate::pgwire::split_statements(text));
+        assert_eq!(pieces("BEGIN END"), ["BEGIN NULL", "END"]);
+        assert_eq!(pieces("IF a THEN ELSE x := 1; END IF"), ["IF a THEN NULL", "ELSE x := 1", "END IF"]);
+        assert_eq!(pieces("BEGIN IF a THEN END IF; END"), ["BEGIN IF a THEN NULL", "END IF", "END"]);
+        assert_eq!(pieces("CASE x WHEN 1 THEN WHEN 2 THEN NULL; END CASE"), ["CASE x WHEN 1 THEN NULL", "WHEN 2 THEN NULL", "END CASE"]);
+        assert_eq!(pieces("BEGIN ending := 1; END"), ["BEGIN ending := 1", "END"]);
+        for body in [
+            "BEGIN END",
+            "DECLARE BEGIN END",
+            "BEGIN LOOP END LOOP; END",
+            "BEGIN FOR i IN 1..2 LOOP END LOOP; WHILE false LOOP END LOOP; END",
+            "BEGIN NULL; EXCEPTION WHEN others THEN END",
+            "BEGIN BEGIN END; IF true THEN ELSIF false THEN ELSE END IF; END",
+            "BEGIN DECLARE BEGIN END; DECLARE x int; y int := 2; BEGIN x := y; END; END",
+            "BEGIN <<a>> LOOP EXIT a; END LOOP a; <<b>> BEGIN EXIT b; END b; END",
+        ] {
+            assert!(parse_plpgsql(body).is_ok(), "{body}: {:?}", parse_plpgsql(body));
+        }
+        for body in ["BEGIN IF true THEN END; END", "BEGIN BEGIN END", "BEGIN ELSE END"] {
+            assert!(parse_plpgsql(body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_raise_is_read_in_each_of_its_forms() {
+        let read = |text: &str| raise(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        assert_eq!(read("RAISE"), PlStmt::Reraise);
+        let PlStmt::Raise { level, format, args, condition, options } = read("raise notice 'it''s % of 100%%', f(a, 'b,c') using hint = 'x, y', ERRCODE := '22012'")
+        else {
+            panic!()
+        };
+        assert_eq!((level.as_str(), format.as_deref(), condition), ("NOTICE", Some("it's % of 100%%"), None));
+        assert_eq!(args, ["f(a, 'b,c')"]);
+        assert_eq!(options, [("HINT".to_string(), "'x, y'".to_string()), ("ERRCODE".to_string(), "'22012'".to_string())]);
+        let condition = |text: &str| match read(text) {
+            PlStmt::Raise { level, condition, format: None, .. } => (level, condition),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(condition("RAISE division_by_zero"), ("EXCEPTION".into(), Some("division_by_zero".into())));
+        assert_eq!(condition("RAISE WARNING SQLSTATE '45000'"), ("WARNING".into(), Some("45000".into())));
+        assert_eq!(condition("RAISE USING message = 'm'"), ("EXCEPTION".into(), None));
+        assert_eq!(condition("RAISE NOTICE USING message = 'm'"), ("NOTICE".into(), None));
+        for (text, message) in [
+            ("RAISE NOTICE 'a %'", "too few parameters specified for RAISE"),
+            ("RAISE NOTICE 'a %%', 1", "too many parameters specified for RAISE"),
+            ("RAISE 'a' USING bogus = 1", "unrecognized RAISE statement option at or near \"bogus\""),
+            ("RAISE SQLSTATE '22'", "invalid SQLSTATE code"),
+            ("RAISE NOTICE", "syntax error at or near \";\""),
+        ] {
+            assert_eq!(raise(text), Err(("42601", message.to_string())), "{text}");
+        }
+        assert_eq!(pieces("a%%b%c%"), ["a%b", "c", ""]);
+    }
+
+    #[test]
+    fn a_declaration_keeps_what_it_says_of_its_type() {
+        let read = |text: &str| declaration(text).unwrap();
+        assert_eq!(read("x int = 4"), ("x".into(), "int".into(), Some("4".into())));
+        assert_eq!(read("s  text  DEFAULT 'a := b'"), ("s".into(), "text".into(), Some("'a := b'".into())));
+        let (_, ty, _) = read("\"My Var\" CONSTANT numeric(5, 2) NOT NULL := 1.5");
+        assert_eq!(plain_type(&ty), ("numeric(5, 2)", true, true));
+        assert_eq!(plain_type("int"), ("int", false, false));
+        assert!(declaration("x").is_err() && declaration("x constant").is_err());
+    }
+
+    #[test]
+    fn written_columns_are_no_variables() {
+        let names = |text: &str| written_names(text).places.into_iter().map(|p| text[p].to_string()).collect::<Vec<_>>();
+        assert_eq!(names("INSERT INTO a.t AS x (id, v) VALUES (id, v)"), ["(id, v)"]);
+        assert_eq!(names("INSERT INTO t VALUES (id)"), Vec::<String>::new());
+        assert_eq!(
+            names("INSERT INTO t (id) SELECT id FROM s ON CONFLICT (id) DO UPDATE SET v = excluded.v, n = (n + 1) WHERE t.n = n"),
+            ["(id)", "(id)", "v", "n"]
+        );
+        assert_eq!(names("UPDATE t SET (a, \"B\") = (1, 2), c = f(a, b) WHERE c = 1"), ["(a, \"B\")", "c"]);
+        assert_eq!(written_names("UPDATE t SET (a, \"B\") = (1, 2), c = 3").assigned, ["a", "B", "c"]);
+        assert!(written_names("SELECT 'INSERT INTO t (a) VALUES' || a").places.is_empty());
+    }
+}

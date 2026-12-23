@@ -6108,7 +6108,7 @@ mod tests {
         .await;
         assert_eq!(out[0], 0, "VACUUM FULL failed: {}", String::from_utf8_lossy(&out[1..]));
         assert_eq!(notices.len(), 1, "no warning that the space was not returned");
-        assert_eq!((notices[0].severity, notices[0].sqlstate), ("WARNING", "01000"));
+        assert_eq!((notices[0].severity, &*notices[0].sqlstate), ("WARNING", "01000"));
         assert!(notices[0].message.contains("could not return the space"), "{:?}", notices[0]);
         let table = db.table_for_tests("t").unwrap();
         assert_eq!(table.vacuum_stats().unwrap().full_untruncated.load(Ordering::Relaxed), 1);
