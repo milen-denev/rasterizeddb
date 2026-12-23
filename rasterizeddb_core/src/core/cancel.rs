@@ -171,6 +171,9 @@ pub struct StatementCancel {
     aside_on: std::sync::atomic::AtomicUsize,
     /// How many times it is published now ([`SessionCancel::publish`]).
     published: std::sync::atomic::AtomicU32,
+    /// Its database's limit on a statement holds for it as that is now, and
+    /// not as it was when it began ([`Self::held_to_limit`]).
+    held_to_limit: bool,
 }
 
 /// What a statement's client leaving means for it.
@@ -297,7 +300,15 @@ impl StatementCancel {
             aside_at: AtomicU64::new(0),
             aside_on: std::sync::atomic::AtomicUsize::new(0),
             published: std::sync::atomic::AtomicU32::new(0),
+            held_to_limit: false,
         }
+    }
+
+    /// `held`: the statement is a customer's, and ends too when its database
+    /// is given less time than it has run already (`core::tenant_limits`).
+    pub(crate) fn held_to_limit(mut self, held: bool) -> Self {
+        self.held_to_limit = held;
+        self
     }
 
     /// Stops when `outer` does, by its timeout, its client or a cancel: for
@@ -1807,6 +1818,31 @@ pub(crate) fn running_by_database() -> Vec<(String, Arc<StatementCancel>)> {
     out
 }
 
+/// Ends what has run longer than its database allows a statement now
+/// ([`StatementCancel::held_to_limit`]): `limit` is what one allows, in
+/// milliseconds. A statement has the end it was given when it began, which a
+/// limit set since does not move. A front end's loop that sends its session
+/// nothing is among them.
+pub(crate) fn end_past_limits(limit: impl Fn(&str) -> Option<u64>) {
+    let mut running: Vec<(String, Arc<StatementCancel>)> = Vec::new();
+    let mut look = |session: &SessionCancel| {
+        for slot in [&session.whole, &session.current] {
+            let Some(statement) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() else { continue };
+            if statement.held_to_limit && statement.asked().is_none() {
+                running.push((session.activity.lock().unwrap_or_else(|e| e.into_inner()).database.clone(), statement));
+            }
+        }
+    };
+    registry().lock().unwrap_or_else(|e| e.into_inner()).values().for_each(|s| look(s));
+    tokens().lock().unwrap_or_else(|e| e.into_inner()).values().for_each(|s| look(s));
+    // Asked for with no lock of this module held: the policy has its own.
+    for (database, statement) in running {
+        if limit(&database).is_some_and(|ms| ms > 0 && statement.started.elapsed().as_millis() > u128::from(ms)) {
+            statement.flag(CancelReason::Timeout);
+        }
+    }
+}
+
 /// The client of the connection of `session` has left, as a gateway tells it:
 /// what the connection runs, under a token too ([`register_token`]), and what
 /// it still starts, ends, but for a write, which is finished
@@ -2425,6 +2461,36 @@ mod token_tests {
             assert_eq!(next.tripped(), Some(CancelReason::ClientWentAway), "one it starts afterwards");
         })
         .await;
+    }
+
+    /// A limit set while a statement runs ends it once it has run that long;
+    /// the operator's, and another database's, go on.
+    #[test]
+    fn a_limit_set_meanwhile_ends_what_runs() {
+        let session = |key: [u8; 4], database: &str| {
+            let registration = register_session(key);
+            registration.session.activity.lock().unwrap().database = database.to_string();
+            registration
+        };
+        let (shop, other, operator) = (session(*b"lim1", "limit_shop"), session(*b"lim2", "limit_other"), session(*b"lim3", "limit_shop"));
+        let signal = |held: bool| Arc::new(StatementCancel::new(None).held_to_limit(held));
+        let (mine, theirs, exempt) = (signal(true), signal(true), signal(false));
+        let _published = [
+            shop.session.publish(mine.clone()),
+            other.session.publish(theirs.clone()),
+            operator.session.publish(exempt.clone()),
+        ];
+        // Sent to the session by nobody: a loop of a front end's own.
+        let looping = signal(true);
+        shop.session.set_whole(Some(looping.clone()));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let limit = |ms: u64| move |database: &str| (database == "limit_shop").then_some(ms);
+        end_past_limits(limit(60_000));
+        end_past_limits(limit(0));
+        assert_eq!((mine.tripped(), looping.tripped()), (None, None), "within the limit, and with none");
+        end_past_limits(limit(10));
+        assert_eq!((mine.tripped(), looping.tripped()), (Some(CancelReason::Timeout), Some(CancelReason::Timeout)));
+        assert_eq!((theirs.tripped(), exempt.tripped()), (None, None));
     }
 
     /// A gateway that says its client left ends what the client's own

@@ -1379,6 +1379,12 @@ ALTER TENANT acme SET LIMITS (…);   MOVE TENANT acme TO SHARD 5;   DROP TENANT
 SHOW TENANTS;
 ```
 
+A changed limit holds at once, for sessions that are open too. A shorter
+`statement_timeout` also ends, within about a second, a statement that has run
+that long already; a longer one begins with the next statement. A smaller
+`connections` closes no session: new ones are refused until the count is under
+it.
+
 `CREATE TENANT` creates the database on the chosen shard. It seeds **only**
 `acme_admin`: a database-scoped administrator who may manage roles and
 grants inside `acme` and nothing else. Today's `CREATE DATABASE` copies every

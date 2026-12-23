@@ -577,6 +577,8 @@ pub(crate) struct PgBridge {
     limit_ms: Option<u64>,
     /// What the front end runs as one ([`Self::begin_whole`]).
     whole: Option<StdArc<StatementCancel>>,
+    /// When that began.
+    whole_began: std::time::Instant,
     /// When all of it must have ended, whatever its statements are given.
     whole_ends: Option<std::time::Instant>,
     /// Why it was stopped: nothing more of it runs.
@@ -664,6 +666,7 @@ impl PgBridge {
             told,
             limit_ms: None,
             whole: None,
+            whole_began: std::time::Instant::now(),
             whole_ends: None,
             stopped: None,
             looked: std::time::Instant::now(),
@@ -738,7 +741,7 @@ impl PgBridge {
 
     /// A signal that ends at `deadline`, and when the client has gone.
     fn signal(&self, deadline: Option<std::time::Instant>) -> StdArc<StatementCancel> {
-        let signal = StatementCancel::new(deadline);
+        let signal = StatementCancel::new(deadline).held_to_limit(!self.login.superuser);
         StdArc::new(match self.watch.clone() {
             Some(watch) => signal.watching(Box::new(move || watch.gone())),
             None => signal,
@@ -755,9 +758,9 @@ impl PgBridge {
         if self.whole.is_some() {
             return false;
         }
-        self.whole_ends = self.tenant_ms().and_then(ends_in);
         self.stopped = None;
         self.looked = std::time::Instant::now();
+        self.whole_began = self.looked;
         self.begin_statement();
         true
     }
@@ -768,9 +771,13 @@ impl PgBridge {
         if self.stopped.is_some() {
             return;
         }
-        let deadline = sooner(self.own_deadline(), self.whole_ends);
+        // The database's limit as it is now, from when all of it began.
+        let ends = self.tenant_ms().filter(|ms| *ms > 0);
+        let ends = ends.and_then(|ms| self.whole_began.checked_add(std::time::Duration::from_millis(ms)));
+        let moved = std::mem::replace(&mut self.whole_ends, ends) != ends;
+        let deadline = sooner(self.own_deadline(), ends);
         // With no limit to begin again, the signal there is goes on.
-        if deadline == self.whole_ends && self.whole.is_some() {
+        if deadline == ends && !moved && self.whole.is_some() {
             return;
         }
         let signal = self.signal(deadline);
@@ -794,6 +801,7 @@ impl PgBridge {
     /// (`USE` in a procedure).
     pub(crate) fn go_on_from(&mut self, old: &mut PgBridge) {
         self.whole = old.whole.take();
+        self.whole_began = old.whole_began;
         self.whole_ends = old.whole_ends.take();
         self.stopped = old.stopped.take();
         self.looked = old.looked;
@@ -1145,6 +1153,7 @@ impl PgBridge {
             told: Default::default(),
             limit_ms: None,
             whole: None,
+            whole_began: std::time::Instant::now(),
             whole_ends: None,
             stopped: None,
             looked: std::time::Instant::now(),

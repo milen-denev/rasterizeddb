@@ -1187,9 +1187,9 @@ impl Session {
         if let Some(Value::Int(ms)) = self.vars.get("max_execution_time")
             && *ms > 0
         {
-            // Not past the limit of the database this session is of.
-            let cap = crate::core::policy_hooks::tenancy().limits(self.database_name()).statement_timeout_ms;
-            let ms = crate::pgwire::bounded_timeout(Some(*ms as u64), cap).unwrap_or(*ms as u64);
+            // As the client set it: the database's own limit bounds each
+            // statement, as it is when that starts.
+            let ms = *ms as u64;
             replay.push(format!("SET statement_timeout = {ms}"));
             limit = Some(ms);
         }
@@ -2863,12 +2863,8 @@ impl Session {
                             .text()
                             .and_then(|t| t.parse::<u64>().ok())
                             .ok_or_else(|| wrong_value(&name, &value))?;
-                        // Not past the database's own limit, 0 (none)
-                        // included.
-                        let cap = crate::core::policy_hooks::tenancy()
-                            .limits(self.database_name())
-                            .statement_timeout_ms;
-                        let ms = crate::pgwire::bounded_timeout(Some(ms), cap).unwrap_or(ms);
+                        // The database's own limit bounds it where a
+                        // statement starts, 0 (none) included.
                         self.silent(&format!("SET statement_timeout = {ms}"))
                             .await
                             .map_err(engine_error)?;

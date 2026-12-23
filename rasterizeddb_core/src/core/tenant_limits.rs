@@ -20,7 +20,10 @@
 //!   the broker's) are given one from the files the process may open
 //!   ([`unnumbered`]).
 //! - **Statement time** is a ceiling: [`Opened::statement_timeout_ms`] is
-//!   what the session's own `statement_timeout` is held under.
+//!   what the session's own `statement_timeout` is held under. It is asked
+//!   for as each statement starts, and what is running already is held to a
+//!   shorter one too (`cancel::end_past_limits`); a longer one begins with
+//!   the next statement.
 //! - **Bytes** are measured in the background ([`start`]), more often the
 //!   nearer a database is to its limit. A write asks one flag that is set
 //!   while any database is past its own; only then is the session's looked
@@ -339,6 +342,9 @@ const FILL_RATE: u64 = 200 << 20;
 
 /// How often one is measured whose statements write as it nears its limit.
 const WRITING: Duration = Duration::from_secs(1);
+/// How often what runs is held against its database's statement time as it is
+/// now: a limit set while a statement runs ends it this much later at most.
+const LOWERED: Duration = Duration::from_secs(1);
 
 /// When a database that holds `bytes` of `limit` is measured again: before
 /// it could have filled what is left. `writing`: a statement adds to it now.
@@ -358,6 +364,8 @@ pub fn start(catalog: Arc<DatabaseCatalog>) {
     if !policy_hooks::installed() {
         return;
     }
+    // On its own: a look at the files of many databases takes a while.
+    tokio::spawn(hold_running());
     tokio::spawn(async move {
         let mut last = Measured::new();
         loop {
@@ -365,6 +373,14 @@ pub fn start(catalog: Arc<DatabaseCatalog>) {
             tokio::time::sleep(WRITING).await;
         }
     });
+}
+
+/// Holds what runs to the time its database gives a statement now.
+pub async fn hold_running() {
+    loop {
+        tokio::time::sleep(LOWERED).await;
+        crate::core::cancel::end_past_limits(|name| policy_hooks::tenancy().limits(name).statement_timeout_ms);
+    }
 }
 
 async fn measure(catalog: &Arc<DatabaseCatalog>, last: &mut Measured) {

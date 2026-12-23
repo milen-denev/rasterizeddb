@@ -2702,11 +2702,14 @@ where
     // The session is established; from here a quiet client is an idle
     // session, bounded (if at all) by the idle timeouts instead.
     context.handshake_finished.store(true, Ordering::Release);
+    let shared = crate::core::policy_hooks::installed();
     let startup_timeout = (
         // The database's own limit bounds it where a statement starts
-        // (`SessionState::statement_limit_ms`), in place of the server's.
+        // (`SessionState::statement_limit_ms`), in place of the server's,
+        // which is asked for there too: a limit comes and goes while a
+        // session is open.
         startup_statement_timeout(parameters)
-            .or_else(|| if opened.statement_timeout_ms.is_some() { None } else { default_statement_timeout() }),
+            .or_else(|| if shared && !principal.superuser { None } else { default_statement_timeout() }),
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
@@ -4698,6 +4701,9 @@ impl SessionState {
             return bounded_timeout(self.statement_timeout_ms, self.tenant_timeout_ms);
         }
         let cap = self.tenant_timeout_ms.or_else(|| tenant_timeout_cap(&self.database_name, false));
+        if cap.is_none() && self.statement_timeout_ms.is_none() && crate::core::policy_hooks::installed() {
+            return default_statement_timeout();
+        }
         bounded_timeout(self.statement_timeout_ms, cap)
     }
 
@@ -5607,6 +5613,12 @@ fn statement_deadline(state: &SessionState) -> Option<std::time::Instant> {
     }
 }
 
+/// Whether a limit its database is given while the statement runs ends it, as
+/// one that was there when it began does ([`statement_deadline`]).
+fn limit_holds(state: &SessionState) -> bool {
+    state.tenant_held && !state.transaction.as_ref().is_some_and(|t| t.failed)
+}
+
 /// The signal a statement's text is read under outside the statement's run:
 /// the session's `statement_timeout` and `statement_memory`, a
 /// `CancelRequest` and the client leaving end it as they end the statement.
@@ -5618,7 +5630,9 @@ fn text_signal(state: &SessionState, text: &str) -> Option<StdArc<crate::core::c
     }
     let deadline = statement_deadline(state);
     // Read for a write, it is read to the end as the write is run.
-    let mut signal = crate::core::cancel::StatementCancel::new(deadline).finishing(crate::core::cancel::writes(cursors::query_of(text)));
+    let mut signal = crate::core::cancel::StatementCancel::new(deadline)
+        .finishing(crate::core::cancel::writes(cursors::query_of(text)))
+        .held_to_limit(limit_holds(state));
     if let Some(bytes) = state.statement_memory {
         signal = signal.with_memory_budget(bytes);
     }
@@ -10560,6 +10574,7 @@ where
             .within(outer)
             // One run for another ends with it (`within`), not for its client.
             .finishing(writes || nested)
+            .held_to_limit(limit_holds(state))
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
             .with_owner_cell(state.advisory.begin_statement(database, state.transaction.as_ref().map(|t| t.id)))
             .with_reserved(state.text_room);
