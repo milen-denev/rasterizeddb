@@ -174,6 +174,24 @@ pub fn branch_types(
             }
         }
     }
+    // A `NULL` item is a NULL over a join or a grouped query too.
+    if (types.is_empty() || types.iter().any(Option::is_none))
+        && let Some((_, list, _)) = branch_list(whole)
+    {
+        let items = crate::core::rql::lexer_ct::split_definitions(list);
+        let null = |item: &String| {
+            let value = crate::core::rql::lexer_query::split_alias(item.trim()).0;
+            crate::core::sql_scan::without_outer_parentheses(value).eq_ignore_ascii_case("NULL")
+        };
+        if items.iter().any(null) && !items.iter().any(|item| item.trim_end().ends_with('*')) {
+            types.resize(types.len().max(items.len()), None);
+            for (held, item) in types.iter_mut().zip(&items) {
+                if held.is_none() && null(item) {
+                    *held = Some(DbType::NULL);
+                }
+            }
+        }
+    }
     types
 }
 

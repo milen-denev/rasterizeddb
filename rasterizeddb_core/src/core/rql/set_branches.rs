@@ -202,6 +202,40 @@ fn values_as_select(branch: &str, number: usize) -> Option<String> {
     })
 }
 
+/// The rows of `branch`, which `temp` holds under `labels`, read from it. Its
+/// `NULL`s and quoted constants stay as written: they take the type the other
+/// branches give the column, where a relation's column has one of its own.
+fn read_from(branch: &str, temp: &str, alias: &str, labels: &[String]) -> String {
+    use crate::core::rql::cte::{select_list_of, without_set_quantifier};
+    let items = select_list_of(branch)
+        .map(|list| crate::core::rql::lexer_ct::split_definitions(without_set_quantifier(list)))
+        .unwrap_or_default();
+    let values: Vec<Option<&str>> = items
+        .iter()
+        .map(|item| {
+            let value = crate::core::rql::lexer_query::split_alias(item.trim()).0;
+            let value = crate::core::sql_scan::without_outer_parentheses(value);
+            let quoted = value.starts_with('\'') && skip_quoted(value.as_bytes(), 0) == Some(value.len());
+            (quoted || value.eq_ignore_ascii_case("NULL")).then_some(value)
+        })
+        .collect();
+    if values.len() != labels.len() || values.iter().all(Option::is_none) {
+        return format!("SELECT * FROM {temp} {alias}");
+    }
+    let shown: Vec<String> = values
+        .iter()
+        .zip(labels)
+        .map(|(value, label)| {
+            let name = crate::core::rql::views::quote_ident(label);
+            match value {
+                Some(value) => format!("{value} AS {name}"),
+                None => format!("{alias}.{name}"),
+            }
+        })
+        .collect();
+    format!("SELECT {} FROM {temp} {alias}", shown.join(", "))
+}
+
 /// Each branch of the set operation `sql` is, or holds, with its derived
 /// tables, `LATERAL` items and computed windows made into relations, named in
 /// `temps`; and then each whose column is of a type its text does not tell,
@@ -243,7 +277,9 @@ pub(crate) async fn materialize(
         let alias = format!("__ub{n}");
         match Box::pin(cte::materialize_query(&query[a..b], &alias, sql, database, tx)).await {
             Ok(temp) => {
-                query = format!("{}SELECT * FROM {temp} {alias}{}", &query[..a], &query[b..]);
+                let labels = cte::relation_labels(&temp, database).unwrap_or_default();
+                let read = read_from(&query[a..b], &temp, &alias, &labels);
+                query = format!("{}{read}{}", &query[..a], &query[b..]);
                 temps.push(temp);
                 changed = true;
             }
@@ -281,6 +317,17 @@ mod tests {
         );
         assert_eq!(each("SELECT keep FROM t UNION SELECT keep FROM u", &mark), None);
         assert_eq!(each("SELECT a", &mark).as_deref(), Some("SELECT a LIMIT 1"));
+    }
+
+    #[test]
+    fn constants_of_a_branch_keep_no_type() {
+        let labels = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            read_from("SELECT f(a) x, NULL, ('b, c') AS d FROM t", "tmp", "__ub1", &labels(&["x", "?column?", "d"])),
+            "SELECT __ub1.\"x\", NULL AS \"?column?\", 'b, c' AS \"d\" FROM tmp __ub1"
+        );
+        assert_eq!(read_from("SELECT f(a) FROM t", "tmp", "u", &labels(&["f"])), "SELECT * FROM tmp u");
+        assert_eq!(read_from("SELECT t.*, NULL FROM t", "tmp", "u", &labels(&["a", "b", "c"])), "SELECT * FROM tmp u");
     }
 
     #[test]
