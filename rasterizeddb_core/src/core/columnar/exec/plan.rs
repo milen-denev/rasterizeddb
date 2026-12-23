@@ -2741,7 +2741,7 @@ fn and_all(v: Vec<BE>) -> Option<BE> {
 
 /// The name PostgreSQL gives an output column without an alias, and how firm
 /// it is: a type's or `case` (1) gives way to one from inside.
-fn output_name(e: &Expr) -> (String, u8) {
+pub(super) fn output_name(e: &Expr) -> (String, u8) {
     let inner = |e: &Expr, or: &dyn Fn() -> String| match output_name(e) {
         (n, 2) => (n, 2),
         _ => (or(), 1),

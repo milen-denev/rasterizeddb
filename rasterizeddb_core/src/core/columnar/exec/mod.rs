@@ -860,8 +860,13 @@ fn prepare_set(s: &mut SetExpr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx)
                 prepare_table(t, ctes, planner, ctx)?;
             }
             for it in sel.items.iter_mut() {
-                if let SelectItem::Expr { expr, .. } = it {
+                if let SelectItem::Expr { expr, alias } = it {
+                    // Named by what it was written as, not by the constant.
+                    let name = (alias.is_none() && expr.has_subquery()).then(|| plan::output_name(expr).0);
                     prepare_expr(expr, ctes, planner, ctx)?;
+                    if let Some(text) = name {
+                        *alias = Some(Ident { text, quoted: true });
+                    }
                 }
             }
             for e in sel.selection.iter_mut().chain(&mut sel.having).chain(&mut sel.qualify) {
@@ -1000,6 +1005,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
             DbType::BOOL => "BOOLEAN",
             DbType::DATE => "DATE",
             DbType::TIMESTAMP => "TIMESTAMP",
+            DbType::DATETIME => "TIMESTAMPTZ",
             _ => return l,
         };
         return Expr::Cast { expr: Box::new(l), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
@@ -1015,9 +1021,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
         _ => {}
     }
     // An instant stays one: a bare timestamp is a wall clock.
-    if let (Scalar::Int(v), Ty::Ts, DbType::DATETIME) = (s, ty, db)
-        && !crate::core::session_zone::current().is_utc()
-    {
+    if let (Scalar::Int(v), Ty::Ts, DbType::DATETIME) = (s, ty, db) {
         let text = Expr::Literal(Literal::Str(crate::core::value_codec::format_timestamptz_us(*v)));
         return Expr::Cast { expr: Box::new(text), ty: TypeName { name: "TIMESTAMPTZ".into(), modifiers: Vec::new() } };
     }
