@@ -674,4 +674,40 @@ async fn a_change_of_a_parent_waits_as_any_lock_does() {
 
 /// A reader of a view that waited for a column the view names to be renamed
 /// `REFRESH` in the block that wrote the source kept the rows from before
+/// the write as the view's, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_in_the_block_that_wrote_leaves_the_view_right() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (at, (write, want)) in [
+        ("INSERT INTO {t} VALUES ('2025-01-01 00:00:00+00', 1)", Some("2")),
+        ("INSERT INTO {t} VALUES ('2025-01-09 00:00:00+00', 1)", Some("2")),
+        ("DELETE FROM {t}", None),
+        ("TRUNCATE {t}", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = format!("rf{at}");
+        for sql in [
+            "CREATE ANALYTICS TABLE {t} (ts TIMESTAMPTZ NOT NULL, u INT)",
+            "CREATE MATERIALIZED VIEW {t}_m WITH (refresh = 'continuous') AS SELECT u, count(*) AS c FROM {t} GROUP BY 1",
+            "INSERT INTO {t} VALUES ('2025-01-01 00:00:00+00', 1)",
+            "REFRESH MATERIALIZED VIEW {t}_m",
+            "BEGIN",
+            write,
+            "REFRESH MATERIALIZED VIEW {t}_m",
+        ] {
+            ok(&db, &mut s, &sql.replace("{t}", &t)).await;
+        }
+        let want: Vec<Vec<Option<String>>> = want.into_iter().map(|n| vec![Some(n.to_string())]).collect();
+        let read = format!("SELECT c::text FROM {t}_m");
+        assert_eq!(pg_rows(&db, &mut s, &read).await, want, "in the block: {write}");
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(pg_rows(&db, &mut s, &read).await, want, "after it: {write}");
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {t}_m")).await;
+        assert_eq!(pg_rows(&db, &mut s, &read).await, want, "refreshed again: {write}");
+    }
+}
+
 /// An enum or domain column of a partition is of its type when the partition
