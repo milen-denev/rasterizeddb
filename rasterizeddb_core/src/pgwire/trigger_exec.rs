@@ -521,7 +521,12 @@ fn substitute(
                 if let Some((_, ty, value)) = vars.iter().rev().find(|(name, _, _)| *name == word) {
                     if bytes.get(j) != Some(&b'.') {
                         if written.assigned.contains(&word) {
-                            return Err(("42702".into(), format!("column reference \"{word}\" is ambiguous")));
+                            let detail = "It could refer to either a PL/pgSQL variable or a table column.";
+                            return Err(plpgsql_statements::refused_with(
+                                "42702",
+                                &format!("column reference \"{word}\" is ambiguous"),
+                                (b'D', detail),
+                            ));
                         }
                         if ty == RECORD {
                             return Err(("0A000".into(), format!("record \"{word}\" as a whole value is not supported yet")));
@@ -552,7 +557,13 @@ fn substitute(
                             None if vars.iter().any(|(name, _, _)| name.starts_with(&prefix)) => {
                                 return Err(("42703".into(), format!("record \"{word}\" has no field \"{column}\"")));
                             }
-                            None => return Err(("55000".into(), format!("record \"{word}\" is not assigned yet"))),
+                            None => {
+                                return Err(plpgsql_statements::refused_with(
+                                    "55000",
+                                    &format!("record \"{word}\" is not assigned yet"),
+                                    (b'D', "The tuple structure of a not-yet-assigned record is indeterminate."),
+                                ));
+                            }
                         }
                         i = k;
                         continue;
@@ -912,6 +923,14 @@ async fn run_statements(
                     Err(e) => return Ok(Err(failure(e))),
                 };
                 let any = !found.rows.is_empty();
+                // A query without rows makes its target NULL; an array without
+                // elements (`triggers::foreach_loop`) leaves it.
+                if !any
+                    && !source.starts_with(triggers::ELEMENTS_OF)
+                    && let Err(e) = Box::pin(plpgsql_statements::put_row(database, state, vars, targets, &found.names, &found.types, None)).await?
+                {
+                    return Ok(Err(e));
+                }
                 for row in found.rows {
                     if let Err(e) = Box::pin(plpgsql_statements::put_row(database, state, vars, targets, &found.names, &found.types, Some(row))).await? {
                         return Ok(Err(e));
@@ -919,7 +938,13 @@ async fn run_statements(
                     match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
                         Ok(None) | Ok(Some(Returned::Leave { exit: false, label: None })) => {}
                         Ok(Some(Returned::Leave { exit: true, label: None })) => break,
-                        other => return Ok(other),
+                        other => {
+                            // Left for an outer label, the loop has ended too.
+                            if other.is_ok() {
+                                plpgsql_statements::set_found(vars, any);
+                            }
+                            return Ok(other);
+                        }
                     }
                 }
                 plpgsql_statements::set_found(vars, any);
@@ -977,10 +1002,12 @@ async fn run_statements(
                 if let Some(at) = own(vars) {
                     vars.remove(at);
                 }
+                if !matches!(outcome, Some(Err(_))) {
+                    plpgsql_statements::set_found(vars, any);
+                }
                 if let Some(other) = outcome {
                     return Ok(other);
                 }
-                plpgsql_statements::set_found(vars, any);
             }
             PlStmt::While { cond, body } => loop {
                 if let Some(cond) = cond {
@@ -1215,7 +1242,7 @@ async fn run_handled_block(
     let Some((_, stmts)) = handler else {
         return Ok(Err((code, message)));
     };
-    let fields = plpgsql_statements::error_fields(&code, &message);
+    let (message, fields) = plpgsql_statements::told(&code, &message);
     // The error was handled: it is not the statement's. Cleared before the
     // savepoint is rolled back to, which would otherwise be reported as
     // failing with it.
@@ -1538,7 +1565,7 @@ pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, b
         Ok(block) => block,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
-    if let Some((code, message)) = crate::core::rql::plpgsql_conditions::unknown_condition(&block.body) {
+    if let Some((code, message)) = crate::core::rql::plpgsql_conditions::refused_body(&block.body) {
         return Ok(Err((code.to_string(), message)));
     }
     let own_block = state.transaction.is_none() && fits_a_block(&block.body);

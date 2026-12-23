@@ -303,7 +303,7 @@ async fn empty_blocks_labels_and_what_a_statement_did() {
             ("CREATE TABLE t (id int PRIMARY KEY, v text, n int)", &[]),
             ("DO $$ DECLARE id int := 1; v text := 'a'; BEGIN INSERT INTO t (id, v) VALUES (id, v); END $$", &[]),
             ("SELECT id, v FROM t", &["1|a"]),
-            ("DO $$ DECLARE v text := 'b'; BEGIN UPDATE t SET v = v; END $$", &["ERROR 42702 column reference \"v\" is ambiguous"]),
+            ("DO $$ DECLARE v text := 'b'; BEGIN UPDATE t SET v = v; END $$", &["ERROR 42702 column reference \"v\" is ambiguous D:It could refer to either a PL/pgSQL variable or a table column."]),
             (
                 "DO $$ DECLARE w text := 'b'; BEGIN UPDATE t SET v = w WHERE t.id = 1; IF FOUND THEN RAISE NOTICE 'f1'; END IF; \
                  UPDATE t SET v = w WHERE t.id = 9; IF NOT FOUND THEN RAISE NOTICE 'nf'; END IF; END $$",
@@ -326,6 +326,145 @@ async fn empty_blocks_labels_and_what_a_statement_did() {
                 "DO $$ DECLARE x int; BEGIN SELECT t.id INTO STRICT x FROM t; END $$",
                 &["ERROR P0003 query returned more than one row H:Make sure the query returns a single row, or use LIMIT 1."],
             ),
+        ],
+    )
+    .await;
+}
+
+/// What a block or a loop leaves behind it: its variables, `FOUND`, and what
+/// an `EXIT` may leave.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_and_a_loop_when_they_end() {
+    let server = TestServer::start().await.expect("server");
+    let (c, notices) = connect(&server).await;
+    check(
+        &c,
+        &notices,
+        &[
+            (
+                "DO $$ DECLARE r record; BEGIN SELECT 1 AS a INTO r; DECLARE r record; BEGIN SELECT 2 AS a INTO r; RAISE NOTICE '%', r.a; END; \
+                 RAISE NOTICE '%', r.a; END $$",
+                &["NOTICE 00000 2", "NOTICE 00000 1"],
+            ),
+            (
+                "DO $$ DECLARE r record; BEGIN SELECT 1 AS a INTO r; DECLARE r record; BEGIN RAISE NOTICE '%', r.a; END; END $$",
+                &["ERROR 55000 record \"r\" is not assigned yet D:The tuple structure of a not-yet-assigned record is indeterminate."],
+            ),
+            (
+                "DO $$ DECLARE r record; BEGIN SELECT 1 AS a INTO r; DECLARE x int := r.a + 1; r record; BEGIN SELECT 5 AS a INTO r; \
+                 RAISE NOTICE '% %', x, r.a; END; END $$",
+                &["NOTICE 00000 2 5"],
+            ),
+            // A declaration that fails leaves none of its block's variables.
+            (
+                "DO $$ DECLARE x int := 1; BEGIN BEGIN DECLARE x int := 2; y int := 1/0; BEGIN NULL; END; \
+                 EXCEPTION WHEN others THEN RAISE NOTICE 'x=%', x; END; RAISE NOTICE 'x=%', x; END $$",
+                &["NOTICE 00000 x=1", "NOTICE 00000 x=1"],
+            ),
+            ("DO $$ BEGIN <<a>> LOOP FOR i IN 1..2 LOOP EXIT a; END LOOP; END LOOP; RAISE NOTICE '%', FOUND; END $$", &["NOTICE 00000 t"]),
+            (
+                "DO $$ DECLARE r record; BEGIN PERFORM 1 WHERE false; <<a>> LOOP FOR r IN SELECT 1 AS k LOOP EXIT a; END LOOP; END LOOP; \
+                 RAISE NOTICE '%', FOUND; END $$",
+                &["NOTICE 00000 t"],
+            ),
+            // A query with no rows, and an array with no elements.
+            (
+                "DO $$ DECLARE x int := 7; BEGIN FOR x IN SELECT 1 WHERE false LOOP NULL; END LOOP; RAISE NOTICE '% %', x, FOUND; END $$",
+                &["NOTICE 00000 <NULL> f"],
+            ),
+            (
+                "DO $$ DECLARE x int := 7; BEGIN FOREACH x IN ARRAY '{}'::int[] LOOP NULL; END LOOP; RAISE NOTICE '% %', x, FOUND; END $$",
+                &["NOTICE 00000 7 f"],
+            ),
+            (
+                "CREATE FUNCTION f9() RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXIT; END $$",
+                &["ERROR 42601 EXIT cannot be used outside a loop, unless it has a label"],
+            ),
+            ("DO $$ BEGIN CONTINUE; END $$", &["ERROR 42601 CONTINUE cannot be used outside a loop"]),
+            ("DO $$ BEGIN <<b>> BEGIN CONTINUE b; END; END $$", &["ERROR 42601 block label \"b\" cannot be used in CONTINUE"]),
+            ("DO $$ <<o>> BEGIN LOOP CONTINUE o; END LOOP; END $$", &["ERROR 42601 block label \"o\" cannot be used in CONTINUE"]),
+            ("DO $$ <<o>> BEGIN LOOP EXIT o; END LOOP; END $$", &[]),
+            (
+                "DO $$ BEGIN LOOP EXIT zz; END LOOP; END $$",
+                &["ERROR 42601 there is no label \"zz\" attached to any block or loop enclosing this statement"],
+            ),
+            (
+                "DO $$ BEGIN <<b>> BEGIN PERFORM 1/0; EXCEPTION WHEN others THEN EXIT b; END; RAISE NOTICE 'z'; END $$",
+                &["NOTICE 00000 z"],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// The engine's own errors in a handler: the message, and beside it what the
+/// client reads as fields.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handler_reads_a_constraints_error_as_a_client_does() {
+    let server = TestServer::start().await.expect("server");
+    let (c, notices) = connect(&server).await;
+    check(
+        &c,
+        &notices,
+        &[
+            ("CREATE TABLE pa (a int PRIMARY KEY)", &[]),
+            ("CREATE TABLE ch (a int CONSTRAINT ch_fk REFERENCES pa (a), n numeric(5,2))", &[]),
+            (
+                "DO $$ DECLARE d text; t text; k text; BEGIN INSERT INTO ch VALUES (20, 1); EXCEPTION WHEN others THEN \
+                 GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL, t = TABLE_NAME, k = CONSTRAINT_NAME; \
+                 RAISE NOTICE '% | % | % | %', SQLERRM, d, t, k; RAISE; END $$",
+                &[
+                    "NOTICE 00000 insert or update on table \"ch\" violates foreign key constraint \"ch_fk\" | \
+                     Key (a)=(20) is not present in table \"pa\". | ch | ch_fk",
+                    "ERROR 23503 insert or update on table \"ch\" violates foreign key constraint \"ch_fk\" \
+                     D:Key (a)=(20) is not present in table \"pa\". n:ch_fk t:ch s:public",
+                ],
+            ),
+            (
+                "DO $$ DECLARE d text; BEGIN INSERT INTO ch VALUES (NULL, 12345); EXCEPTION WHEN others THEN \
+                 GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL; RAISE NOTICE '% | %', SQLERRM, d; RAISE; END $$",
+                &[
+                    "NOTICE 00000 numeric field overflow | \
+                     A field with precision 5, scale 2 must round to an absolute value less than 10^3.",
+                    "ERROR 22003 numeric field overflow D:A field with precision 5, scale 2 must round to an absolute value less than 10^3.",
+                ],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// The length or precision of a parameter's or a result's type is not kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routines_types_have_no_length() {
+    let server = TestServer::start().await.expect("server");
+    let (c, notices) = connect(&server).await;
+    check(
+        &c,
+        &notices,
+        &[
+            (
+                "CREATE FUNCTION l1(a varchar(2), b char, c numeric(4,1)) RETURNS TABLE (p varchar(2), q char(2), r numeric(4,1), s char(2)) \
+                 LANGUAGE sql AS $$ SELECT a, b, c, 'xyz' $$",
+                &[],
+            ),
+            ("SELECT * FROM l1('abcd', 'efgh', 1.2345)", &["abcd|efgh|1.2345|xyz"]),
+            (
+                "CREATE FUNCTION l2(a varchar(2)) RETURNS varchar(2) LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN v := 1; RETURN a; END $$",
+                &[],
+            ),
+            ("SELECT l2('abcd')", &["abcd"]),
+            // The same types, so no other result.
+            (
+                "CREATE OR REPLACE FUNCTION l2(a varchar) RETURNS varchar LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN v := 1; RETURN a || 'x'; END $$",
+                &[],
+            ),
+            ("SELECT l2('abcd')", &["abcdx"]),
+            (
+                "CREATE PROCEDURE l3(INOUT a varchar(2), INOUT n numeric(4,1)) LANGUAGE plpgsql AS $$ BEGIN a := a || 'zz'; n := n + 0.123; END $$",
+                &[],
+            ),
+            ("CALL l3('abcd', 1.5)", &["abcdzz|1.623"]),
         ],
     )
     .await;

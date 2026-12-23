@@ -67,6 +67,12 @@ fn refused(code: &str, message: &str, hint: Option<&str>) -> Failure {
     (code.to_string(), message.to_string())
 }
 
+/// [`refused`] with another field than the hint.
+pub(super) fn refused_with(code: &str, message: &str, (field, value): (u8, &str)) -> Failure {
+    notice::raise(code, message, vec![(field, value.to_string())]);
+    (code.to_string(), message.to_string())
+}
+
 /// Runs a body where what it raises is kept with all its fields, also for a
 /// client whose session collects no notices.
 pub(super) async fn keeping<F: std::future::Future>(run: F) -> F::Output {
@@ -300,7 +306,30 @@ pub(super) async fn put_first(
     Ok(put_row(database, state, vars, targets, &names, &types, first).await?.map(|()| count))
 }
 
-/// Adds a block's declared variables, each with its first value.
+/// Before a record's fields while a block inside declares its name anew. No
+/// text a body is written in holds one.
+const HIDDEN: char = '\0';
+
+/// The fields of the record `name`, hidden while an inner variable has its
+/// name, and once deeper for those hidden before.
+fn hide_fields(vars: &mut Vars, name: &str) {
+    let prefix = format!("{name}.");
+    for (n, _, _) in vars.iter_mut().filter(|(n, _, _)| n.trim_start_matches(HIDDEN).starts_with(&prefix)) {
+        n.insert(0, HIDDEN);
+    }
+}
+
+/// [`hide_fields`] undone: the inner variable's own fields go.
+fn show_fields(vars: &mut Vars, name: &str) {
+    let prefix = format!("{name}.");
+    vars.retain(|(n, _, _)| !n.starts_with(&prefix));
+    for (n, _, _) in vars.iter_mut().filter(|(n, _, _)| n.trim_start_matches(HIDDEN).starts_with(&prefix)) {
+        n.remove(0);
+    }
+}
+
+/// Adds a block's declared variables, each with its first value. A block
+/// whose declaration fails leaves none of them.
 pub(super) async fn declare(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -308,6 +337,24 @@ pub(super) async fn declare(
     declarations: &[(String, String, Option<String>)],
     rows: (Option<&Values>, Option<&Values>),
     vars: &mut Vars,
+) -> io::Result<Result<(), Failure>> {
+    let mut made = 0;
+    let done = declare_each(database, state, ctx, declarations, rows, vars, &mut made).await?;
+    if done.is_err() {
+        undeclare(vars, &declarations[..made]);
+    }
+    Ok(done)
+}
+
+/// `made`: how many of them are added.
+async fn declare_each(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    ctx: &Context<'_>,
+    declarations: &[(String, String, Option<String>)],
+    rows: (Option<&Values>, Option<&Values>),
+    vars: &mut Vars,
+    made: &mut usize,
 ) -> io::Result<Result<(), Failure>> {
     for (name, ty, init) in declarations {
         let (ty, constant, not_null) = plain_type(ty);
@@ -327,7 +374,9 @@ pub(super) async fn declare(
         if not_null && value.is_none() {
             return Ok(Err(("22004".into(), format!("null value cannot be assigned to variable \"{name}\" declared NOT NULL"))));
         }
+        hide_fields(vars, name);
         vars.push((name.clone(), ty.to_string(), value));
+        *made += 1;
         for (said, mark) in [(constant, CONSTANT), (not_null, NOT_NULL)] {
             if said {
                 vars.push((mark.to_string(), String::new(), None));
@@ -343,12 +392,8 @@ pub(super) fn undeclare(vars: &mut Vars, declarations: &[(String, String, Option
     for (name, _, _) in declarations.iter().rev() {
         if let Some(at) = vars.iter().rposition(|(n, _, _)| n == name) {
             let marks = vars[at + 1..].iter().take_while(|(n, _, _)| n == CONSTANT || n == NOT_NULL).count();
-            let record = vars[at].1 == RECORD;
             vars.drain(at..=at + marks);
-            if record {
-                let prefix = format!("{name}.");
-                vars.retain(|(n, _, _)| !n.starts_with(&prefix));
-            }
+            show_fields(vars, name);
         }
     }
 }
@@ -495,12 +540,21 @@ pub(super) fn untake(vars: &mut Vars, names: Vec<String>) {
     }
 }
 
-/// The further fields of the error `message`: what a `RAISE` gave it, or what
-/// the client is told of a broken constraint.
-pub(super) fn error_fields(code: &str, message: &str) -> notice::Fields {
+/// The error `message` as a client is told it (`send_error_response_at`): its
+/// message, and the further fields a `RAISE` gave it or a broken constraint
+/// and a number too large have.
+pub(super) fn told(code: &str, message: &str) -> (String, notice::Fields) {
     if let Some((_, fields)) = notice::raised(message) {
-        return fields;
+        return (message.to_string(), fields);
     }
+    let message = without_code(message, code);
+    if code == "22003"
+        && let Some(rest) = message.strip_prefix("numeric field overflow: a field with ")
+    {
+        let detail = format!("A field with {}.", rest.trim_end_matches('.'));
+        return ("numeric field overflow".to_string(), vec![(b'D', detail)]);
+    }
+    let mut shown = message;
     let mut fields = Vec::new();
     if code.starts_with("23")
         && let Some(name) = quoted_constraint(message)
@@ -515,8 +569,9 @@ pub(super) fn error_fields(code: &str, message: &str) -> notice::Fields {
         if let Some(detail) = fk.detail {
             fields.push((b'D', detail));
         }
+        shown = fk.message;
     }
-    fields
+    (shown.to_string(), fields)
 }
 
 /// The value the innermost handler kept under `name`.
@@ -818,9 +873,10 @@ async fn procedure_body(
     })
 }
 
-/// An `EXIT` or a `CONTINUE` that found nothing to leave.
+/// An `EXIT` or a `CONTINUE` that found nothing to leave, in a body kept
+/// before `plpgsql_conditions::refused_body` was asked.
 pub(super) fn outside_a_loop(exit: bool) -> Failure {
-    ("42601".into(), format!("{} cannot be used outside a loop", if exit { "EXIT" } else { "CONTINUE" }))
+    ("42601".into(), plpgsql_conditions::outside_a_loop(exit).to_string())
 }
 
 #[cfg(test)]
@@ -848,6 +904,40 @@ mod tests {
         undeclare(&mut vars, &inner);
         assert_eq!(vars.len(), 3);
         assert_eq!(vars[settable(&vars, "x").unwrap()].2.as_deref(), Some("outer"));
+    }
+
+    #[test]
+    fn a_record_keeps_its_fields_through_an_inner_one_of_its_name() {
+        let text = |n: &str, v: &str| (n.to_string(), "text".to_string(), Some(v.to_string()));
+        let declared = [("r".to_string(), RECORD.to_string(), None)];
+        let mut vars = vec![("r".to_string(), RECORD.to_string(), None), text("r.a", "outer"), text("rr.a", "other")];
+        for depth in ["middle", "inner"] {
+            hide_fields(&mut vars, "r");
+            vars.push(declared[0].clone());
+            assert_eq!(taken(&vars, "r.a"), None, "{depth}");
+            vars.push(text("r.a", depth));
+        }
+        undeclare(&mut vars, &declared);
+        assert_eq!(taken(&vars, "r.a"), Some("middle"));
+        undeclare(&mut vars, &declared);
+        assert_eq!((taken(&vars, "r.a"), vars.len()), (Some("outer"), 3));
+        assert_eq!(taken(&vars, "rr.a"), Some("other"));
+    }
+
+    #[test]
+    fn an_error_is_told_as_the_client_reads_it() {
+        assert_eq!(
+            told("22003", "numeric field overflow: a field with precision 5, scale 2 must round to an absolute value less than 10^3"),
+            (
+                "numeric field overflow".to_string(),
+                vec![(b'D', "A field with precision 5, scale 2 must round to an absolute value less than 10^3.".to_string())]
+            )
+        );
+        let (message, fields) =
+            told("23503", r#"insert or update on table "c" violates foreign key constraint "f": key (a)=(20) is not present in table "p""#);
+        assert_eq!(message, r#"insert or update on table "c" violates foreign key constraint "f""#);
+        assert!(fields.contains(&(b'n', "f".into())) && fields.contains(&(b'D', r#"Key (a)=(20) is not present in table "p"."#.into())));
+        assert_eq!(told("22012", "22012: division by zero"), ("division by zero".to_string(), Vec::new()));
     }
 
     #[test]

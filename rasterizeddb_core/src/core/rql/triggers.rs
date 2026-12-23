@@ -682,9 +682,11 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     // A body with no handlers is its statements, as it always was; one with
     // an `EXCEPTION` section is the block that owns them.
     let body = if handlers.is_empty() { body } else { vec![PlStmt::Block { body, handlers }] };
-    // Its label matters only to an `EXIT` out of the whole body.
+    // Its label matters only to an `EXIT` out of the whole body, and to a
+    // `CONTINUE` that may not name it.
+    let names_it = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(&text, word);
     let body = match label {
-        Some(label) if crate::core::sql_scan::contains_ignore_ascii_case(&text, b"EXIT") => vec![PlStmt::Named { label, body }],
+        Some(label) if names_it(b"EXIT") || names_it(b"CONTINUE") => vec![PlStmt::Named { label, body }],
         _ => body,
     };
     Ok(PlBlock { declarations, body })
@@ -795,7 +797,11 @@ fn statement(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Ref
 }
 
 /// What follows a loop's label in the name of its body, one turn of it.
-const TURN: &str = "/turn";
+pub(crate) const TURN: &str = "/turn";
+
+/// How the query of a `FOREACH` begins, told by its two spaces from a query
+/// loop over `unnest`: one without rows leaves the loop's variable as it is.
+pub(crate) const ELEMENTS_OF: &str = "SELECT  unnest(";
 
 /// `BEGIN … [EXCEPTION WHEN … THEN …] END`, from the item that opens it.
 fn nested_block(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
@@ -950,7 +956,7 @@ fn foreach_loop(item: &str, items: &[String], at: &mut usize) -> Result<PlStmt, 
     // loop's, and what follows it the array expression.
     let array = source[5..].trim();
     let body = loop_body(item[loop_at + 4..].trim(), items, at)?;
-    Ok(PlStmt::ForQuery { targets, query: format!("SELECT unnest({array})"), dynamic: false, body })
+    Ok(PlStmt::ForQuery { targets, query: format!("{ELEMENTS_OF}{array})"), dynamic: false, body })
 }
 
 /// Where the `..` of an integer `FOR` range is, outside quotes and

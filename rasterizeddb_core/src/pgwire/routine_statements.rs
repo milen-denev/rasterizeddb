@@ -117,7 +117,7 @@ where
             if routine.language == "plpgsql"
                 && state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
                 && let Ok(block) = crate::core::rql::triggers::parse_plpgsql(&routine.body)
-                && let Some((code, message)) = crate::core::rql::plpgsql_conditions::unknown_condition(&block.body)
+                && let Some((code, message)) = crate::core::rql::plpgsql_conditions::refused_body(&block.body)
             {
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
