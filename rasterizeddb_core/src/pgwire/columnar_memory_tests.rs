@@ -286,6 +286,41 @@ async fn a_statement_stops_when_its_time_is_up() {
     assert_eq!(line(&db, &mut s, "SELECT count(*) FROM kso").await, "20000");
 }
 
+/// Numbering and running totals over all rows as one partition: through files
+/// the rows go by one batch after another.
+#[tokio::test(flavor = "multi_thread")]
+async fn running_windows_answer_as_postgresql() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    numbers(&db, &mut s, "kr", 20_000).await;
+    let queries = [
+        ("SELECT sum(n), min(n), max(n) FROM (SELECT row_number() OVER (ORDER BY a DESC, id) * id AS n FROM {t}) z", "1996251856570|97|400000000"),
+        (
+            "SELECT sum(r), max(r), sum(d), max(d) FROM (SELECT rank() OVER (ORDER BY a) r, dense_rank() OVER (ORDER BY a) d FROM {t}) z",
+            "199802799|19795|10113041|1001",
+        ),
+        ("SELECT sum(v), max(v), count(v) FROM (SELECT sum(a) OVER (ORDER BY a) AS v FROM {t}) z", "67335866080|9887041|20000"),
+        (
+            "SELECT sum(v), max(v), count(v) FROM (SELECT sum(a) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS v FROM {t}) z",
+            "98647453874|9887041|20000",
+        ),
+        ("SELECT count(*), sum(v), count(v) FROM (SELECT lag(a, 3) OVER (ORDER BY id) AS v FROM {t}) z", "20000|9885062|19791"),
+        ("SELECT sum(v) FROM (SELECT lag(id, 1000, -1) OVER (ORDER BY id DESC) AS v FROM {t}) z", "199508500"),
+        (
+            "SELECT min(f), max(f), sum(length(m)), sum(n) FROM (SELECT first_value(id) OVER (ORDER BY a, id) f, max(s) OVER (ORDER BY s) m, min(a) OVER (ORDER BY id) n FROM {t}) z",
+            "1000|1000|40000|1851",
+        ),
+        (
+            "SELECT sum(c), sum(k), round(sum(v), 4) FROM (SELECT count(*) OVER (ORDER BY s) c, count(a) OVER (ORDER BY s, id) k, avg(a) OVER (ORDER BY s) v FROM {t}) z",
+            "220000000|197950701|9972255.2027",
+        ),
+        ("SELECT string_agg(v::text, ',') FROM (SELECT id, sum(a) OVER (ORDER BY id) v FROM {t} ORDER BY id LIMIT 5) z", "7,21,42,70,105"),
+        ("SELECT count(*) FROM (SELECT id, row_number() OVER (ORDER BY id) n FROM {t}) z WHERE id = n", "20000"),
+        ("SELECT sum(length(l)) FROM (SELECT lag(s, 2, 'none') OVER (ORDER BY a, id) l FROM {t}) z", "40004"),
+    ];
+    answers(&db, &mut s, "kr", &queries).await;
+}
+
 /// A statement that would hold far more than there is room for, in an
 /// operator that has no file to go to, is refused with 53200; the next one
 /// answers, and so does a small one beside it. One that has a file to go to
@@ -306,7 +341,8 @@ async fn a_statement_that_holds_too_much_is_refused_alone() {
     for (q, answer) in [
         (format!("SELECT length(string_agg(x.s, ',')) {from}"), None),
         (format!("SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x.id + y.id) {from}"), None),
-        (format!("SELECT max(v) FROM (SELECT sum(x.id) OVER (ORDER BY x.id, y.id) AS v {from}) z"), None),
+        (format!("SELECT max(v) FROM (SELECT sum(x.id) OVER (ORDER BY x.id, y.id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS v {from}) z"), None),
+        (format!("SELECT max(v) FROM (SELECT sum(x.id) OVER (ORDER BY x.id, y.id) AS v {from}) z"), Some("12000600000")),
         (format!("SELECT count(DISTINCT x.id * 100 + y.id) {from}"), Some("1200000")),
     ] {
         let (big, beside) = tokio::join!(send(&db, &mut s, &q), line(&db, &mut other, small));

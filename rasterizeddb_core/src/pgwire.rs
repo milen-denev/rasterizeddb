@@ -139,6 +139,8 @@ mod columnar_compare_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_types_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_queries_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_memory_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_parts_tests;
@@ -13548,6 +13550,7 @@ where
             database,
             stmt,
             state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
+            crate::core::row::row_stream::enabled() && !state.native_capture && !state.defer_conflict,
         ))
         .await;
     }
@@ -13583,11 +13586,22 @@ where
     if let Some(answer) = answer {
         return match answer {
             Ok(d) => {
+                let rows = match d.rows {
+                    crate::core::columnar::exec::Rows::Whole(rows) => rows,
+                    crate::core::columnar::exec::Rows::Chunks(rows) => {
+                        let under = result_stream::Description {
+                            fields: Some(std::borrow::Cow::Owned(d.fields)),
+                            scales: Some(std::borrow::Cow::Owned(d.scales)),
+                            of: None,
+                        };
+                        return Box::pin(result_stream::send_answer(state, stream, stmt, rows, under, result_formats, omit_description)).await;
+                    }
+                };
                 send_engine_response(
                     state,
                     stream,
                     stmt,
-                    d.rows,
+                    rows,
                     PurposeKind::QueryRows,
                     Some(std::borrow::Cow::Owned(d.fields)),
                     Some(&d.scales),

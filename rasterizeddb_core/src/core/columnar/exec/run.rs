@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use hashbrown::HashMap;
 
 use super::held::More;
-use super::expr::{BE, K, eval, eval_col, scalar_cmp};
+use super::expr::{BE, K, ends_cmp, eval, eval_col};
 use super::keys::{Groups, IntTable, NONE, Pairs, RowTable, any_null, eval_cols, hash_rows, keep};
 use super::plan::{AggF, AggSpec, JoinKind, Plan, TableMeta};
 use super::prune::plain;
@@ -121,6 +121,65 @@ pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     Ok(out)
 }
 
+/// `b`, or what `exprs` make of it, to `sink`.
+fn shown(b: Batch, exprs: Option<&[BE]>, wide: bool, sink: &mut Sink<'_>) -> Result<(), String> {
+    match exprs {
+        Some(exprs) => in_halves(b, wide, &|b| computed(b, exprs), &mut |b, x| sink(projected(b, exprs, x)?)),
+        None => sink(b),
+    }
+}
+
+/// The rows of a statement's whole plan, in their order, to `out`: written
+/// out as they are made where the plan gives them so, and not held.
+pub fn run_out(plan: &Plan, ctx: &Ctx, out: &super::answer::Writer) -> Result<(), String> {
+    let held = room::Frame::begin();
+    if tracing() || RAW.load(Ordering::Relaxed) {
+        out.all(run(plan, ctx)?)?;
+        return held.end(&[]);
+    }
+    let (below, exprs) = match plan {
+        Plan::Project { input, exprs } => (&**input, Some(exprs.as_slice())),
+        p => (p, None),
+    };
+    if let Plan::Sort { input, keys } = below {
+        let wide = exprs.is_some_and(|e| e.iter().any(BE::widens));
+        match to_sort(input, keys, ctx)? {
+            ToSort::Held(batches) => {
+                let all = Batch::concat(batches, &input.shape());
+                let sorted = sort::sort(&all, keys)?;
+                drop(all);
+                if wide {
+                    let mut lot = out.lot(0);
+                    shown(sorted, exprs, wide, &mut |b| lot.put(b))?;
+                    lot.done()?;
+                } else {
+                    shown(sorted, exprs, wide, &mut |b| out.all(vec![b]))?;
+                }
+            }
+            ToSort::Runs(runs) => {
+                let mut lot = out.lot(0);
+                runs.finish(&mut |b| shown(b, exprs, wide, &mut |b| lot.put(b)))?;
+                lot.done()?;
+            }
+        }
+    } else if streams(plan) {
+        let s = stream(plan, ctx, Vec::new())?;
+        try_par((0..s.pieces).collect(), |i| {
+            let mut lot = out.lot(i);
+            (s.make)(i, &mut |b| lot.put(b))?;
+            lot.done()
+        })?;
+        if let Some(tail) = &s.tail {
+            let mut lot = out.lot(s.pieces);
+            tail(&mut |b| lot.put(b))?;
+            lot.done()?;
+        }
+    } else {
+        out.all(run(plan, ctx)?)?;
+    }
+    held.end(&[])
+}
+
 fn traced(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     if !tracing() {
         return run_node(plan, ctx);
@@ -198,7 +257,9 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 return collect(&stream(plan, ctx, Vec::new())?, &plan.shape());
             }
             let batches = run(input, ctx)?;
-            try_par(batches, |b| filter_batch(&b, pred))
+            let wide = pred.widens();
+            let kept = try_par(batches, |b| all_halves(b, wide, &|b| passes(b, pred), &|b, pass| Ok(b.filter(&pass))))?;
+            Ok(kept.into_iter().flatten().collect())
         }
         Plan::Project { input, exprs } => {
             if let Plan::Shared { key, plan } = &**input {
@@ -215,7 +276,9 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 return collect(&stream(plan, ctx, Vec::new())?, &plan.shape());
             }
             let batches = run(input, ctx)?;
-            try_par(batches, |b| project(b, exprs))
+            let wide = exprs.iter().any(BE::widens);
+            let made = try_par(batches, |b| all_halves(b, wide, &|b| computed(b, exprs), &|b, out| projected(b, exprs, out)))?;
+            Ok(made.into_iter().flatten().collect())
         }
         Plan::Union { inputs, .. } => {
             let mut out = Vec::new();
@@ -316,6 +379,9 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 Ok(made.into_iter().flatten().collect())
             }
         },
+        Plan::Window { .. } if !RAW.load(Ordering::Relaxed) && streams(plan) => {
+            collect(&stream(plan, ctx, Vec::new())?, &plan.shape())
+        }
         Plan::Window { input, parts, order, funcs } => {
             let shape = input.shape();
             let all = Batch::concat(run(input, ctx)?, &shape);
@@ -675,6 +741,58 @@ fn mask_of(c: &Col) -> Result<Vec<bool>, String> {
     })
 }
 
+/// `f` of `b`, handed to `sink` with it: at once, or, where a text it
+/// computes grows past a worker's part of the room, of fewer rows at a time.
+/// (`wide`: whether one may, [`BE::widens`].)
+fn in_halves<T>(
+    b: Batch,
+    wide: bool,
+    f: &dyn Fn(&Batch) -> Result<T, String>,
+    sink: &mut dyn FnMut(Batch, T) -> Result<(), String>,
+) -> Result<(), String> {
+    if !wide || b.rows < 2 {
+        let made = f(&b)?;
+        return sink(b, made);
+    }
+    if let Some(made) = room::narrow(|| f(&b)) {
+        return sink(b, made?);
+    }
+    // (A column nobody wants may be empty.)
+    let part = |from: usize, rows: usize| Batch {
+        cols: b.cols.iter().map(|c| if c.len() == 0 { c.clone() } else { c.slice(from, rows) }).collect(),
+        rows,
+    };
+    let half = b.rows / 2;
+    let (first, last) = (part(0, half), part(half, b.rows - half));
+    drop(b);
+    in_halves(first, wide, f, sink)?;
+    in_halves(last, wide, f, sink)
+}
+
+/// [`in_halves`] into batches of their own, held while they are gathered.
+fn all_halves<T>(
+    b: Batch,
+    wide: bool,
+    f: &dyn Fn(&Batch) -> Result<T, String>,
+    made: &dyn Fn(Batch, T) -> Result<Batch, String>,
+) -> Result<Vec<Batch>, String> {
+    let mut out = Vec::new();
+    in_halves(b, wide, f, &mut |b, x| {
+        let b = made(b, x)?;
+        if wide {
+            room::grown(b.bytes())?;
+        }
+        out.push(b);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// The rows of `b` that `pred` is true for.
+fn passes(b: &Batch, pred: &BE) -> Result<Vec<bool>, String> {
+    mask_of(&*eval_col(pred, b)?)
+}
+
 fn filter_batch(b: &Batch, pred: &BE) -> Result<Batch, String> {
     let m = eval_col(pred, b)?;
     Ok(b.filter(&mask_of(&m)?))
@@ -683,20 +801,27 @@ fn filter_batch(b: &Batch, pred: &BE) -> Result<Batch, String> {
 /// The batch's columns an expression list names: a column named once is
 /// moved out, not copied.
 fn project(b: Batch, exprs: &[BE]) -> Result<Batch, String> {
+    let made = computed(&b, exprs)?;
+    projected(b, exprs, made)
+}
+
+/// The columns of [`project`] that are computed, `None` for the others.
+fn computed(b: &Batch, exprs: &[BE]) -> Result<Vec<Option<Col>>, String> {
+    let one = |e: &BE| match e.k {
+        K::Col(_) => Ok(None),
+        _ => Ok(Some(eval(e, b)?.into_col(b.rows))),
+    };
+    exprs.iter().map(one).collect()
+}
+
+/// [`project`], what it computes being `out`.
+fn projected(b: Batch, exprs: &[BE], out: Vec<Option<Col>>) -> Result<Batch, String> {
     let rows = b.rows;
     let mut uses = vec![0usize; b.cols.len()];
     for e in exprs {
         if let K::Col(i) = e.k {
             uses[i] += 1;
         }
-    }
-    // Computed values first, while the batch is whole.
-    let mut out: Vec<Option<Col>> = Vec::with_capacity(exprs.len());
-    for e in exprs {
-        out.push(match e.k {
-            K::Col(_) => None,
-            _ => Some(eval(e, &b)?.into_col(rows)),
-        });
     }
     let mut src: Vec<Option<Col>> = b.cols.into_iter().map(Some).collect();
     let mut cols = Vec::with_capacity(exprs.len());
@@ -974,6 +1099,7 @@ fn streams(plan: &Plan) -> bool {
         Plan::Filter { input, .. } | Plan::Project { input, .. } => streams(input),
         Plan::Join { kind: JoinKind::Full | JoinKind::Cross, .. } => true,
         Plan::Union { inputs, .. } => inputs.iter().any(streams),
+        Plan::Window { parts, order, funcs, .. } => super::window::looks_back(parts, order, funcs),
         Plan::Join { left, right, kind, rkeys, .. } => {
             keyed_agg(right, rkeys).is_none()
                 && match kind {
@@ -1007,7 +1133,10 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, tests: Vec<KeyTest>) -> Result<Strea
                 // (A column handed on as it is keeps what is known of it.)
                 let mut below = stream(input, ctx, tests)?;
                 let ranges = below.ranges.take();
-                let mut out = below.then(|b| project(b, exprs));
+                let wide = exprs.iter().any(BE::widens);
+                let mut out = below.into_each(move |b, sink| {
+                    in_halves(b, wide, &|b| computed(b, exprs), &mut |b, out| sink(projected(b, exprs, out)?))
+                });
                 out.ranges = ranges.map(|of| -> Ranges<'a> {
                     Box::new(move |col| match exprs.get(col)?.k {
                         K::Col(from) => of(from),
@@ -1094,7 +1223,10 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
         Plan::Filter { input, pred } => {
             let mut below = stream(input, ctx, tests)?;
             let ranges = below.ranges.take();
-            let mut out = below.then(|b| filter_batch(&b, pred));
+            let wide = pred.widens();
+            let mut out = below.into_each(move |b, sink| {
+                in_halves(b, wide, &|b| passes(b, pred), &mut |b, pass| sink(b.filter(&pass)))
+            });
             out.ranges = ranges;
             out
         }
@@ -1247,6 +1379,39 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
                     Ok(())
                 })),
             }
+        }
+        // Functions that look back, over all rows as one partition: where
+        // there is not room for these, one after another from the files they
+        // were put in order in.
+        Plan::Window { input, parts, order, funcs } if super::window::looks_back(parts, order, funcs) => {
+            let s = match to_sort(input, order, ctx)? {
+                ToSort::Held(batches) => {
+                    let all = Batch::concat(batches, &input.shape());
+                    let made = super::window::window(&all, parts, order, funcs)?;
+                    drop(all);
+                    room::take(made.bytes() as i64);
+                    const PIECE: usize = 1 << 16;
+                    if made.rows <= PIECE {
+                        pieces_of(vec![made])
+                    } else {
+                        Stream::new(made.rows.div_ceil(PIECE), move |i, sink| {
+                            let from = i * PIECE;
+                            sink(made.slice(from, PIECE.min(made.rows - from)))
+                        })
+                    }
+                }
+                ToSort::Runs(runs) => {
+                    log::debug!("columnar: a running window over rows put in order in files");
+                    let runs = Mutex::new(Some(runs));
+                    Stream::new(1, move |_, sink| {
+                        let runs = runs.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("rows taken twice")?;
+                        let mut over = super::window::Running::new(order, funcs);
+                        runs.finish(&mut |b| over.take(b, sink))?;
+                        over.finish(sink)
+                    })
+                }
+            };
+            s.then(move |b| Ok(emitted(b, &emit)))
         }
         _ => return Err("a plan that does not come in pieces".into()),
     })
@@ -1580,6 +1745,7 @@ pub(super) fn stream_rows(plan: &Plan) -> usize {
         Plan::Join { left, right, kind: JoinKind::Cross, .. } => stream_rows(left).max(1).saturating_mul(stream_rows(right).max(1)),
         Plan::Join { left, right, .. } => stream_rows(left).max(stream_rows(right)),
         Plan::Union { inputs, .. } => inputs.iter().map(stream_rows).sum(),
+        Plan::Window { input, .. } if streams(plan) => stream_rows(input),
         _ => 0,
     }
 }
@@ -1625,6 +1791,7 @@ fn likely_rows(plan: &Plan) -> f64 {
             .max(1.0)
         }
         Plan::Union { inputs, .. } => inputs.iter().map(likely_rows).sum(),
+        Plan::Window { input, .. } if streams(plan) => likely_rows(input),
         _ => 1.0,
     }
 }
@@ -2425,15 +2592,10 @@ fn scan_group(
         }
         // (Not `Batch::new`: the columns not wanted are empty.)
         let b = Batch { cols: out, rows: len };
-        let b = match &pred {
-            Some(p) => {
-                let pass = mask_of(&*eval_col(p, &b)?)?;
-                emitted(b, emit).filter(&pass)
-            }
-            None => emitted(b, emit),
-        };
-        if b.rows > 0 {
-            sink(b)?;
+        let mut hand_on = |b: Batch| if b.rows > 0 { sink(b) } else { Ok(()) };
+        match &pred {
+            Some(p) => in_halves(b, p.widens(), &|b| passes(b, p), &mut |b, pass| hand_on(emitted(b, emit).filter(&pass)))?,
+            None => hand_on(emitted(b, emit))?,
         }
     }
     Ok(())
@@ -3114,12 +3276,53 @@ impl LeftTable {
 
 // ------------------------------------------------------------ aggregate
 
+/// The groups that were given a value that is no finite number: nothing,
+/// until one is. An infinite sum of any other group is one past the range.
+#[derive(Default)]
+struct Endless(Vec<bool>);
+
+impl Endless {
+    fn note(&mut self, gid: &[u32], c: &Col) {
+        let Data::F64(x) = &c.data else { return };
+        // (A NULL's place may hold anything: looked at only then.)
+        if x.iter().all(|x| x.is_finite()) {
+            return;
+        }
+        for (i, g) in gid.iter().enumerate() {
+            if !x[i].is_finite() && !c.is_null(i) {
+                self.mark(*g as usize);
+            }
+        }
+    }
+
+    fn mark(&mut self, g: usize) {
+        if self.0.len() <= g {
+            self.0.resize(g + 1, false);
+        }
+        self.0[g] = true;
+    }
+
+    fn has(&self, g: usize) -> bool {
+        self.0.get(g).is_some_and(|x| *x)
+    }
+
+    /// Refuses an infinite sum of finite numbers, as PostgreSQL does.
+    fn check(&self, sums: &[f64]) -> Result<(), String> {
+        if sums.iter().enumerate().any(|(g, v)| v.is_infinite() && !self.has(g)) {
+            return Err(OVERFLOW.into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) const OVERFLOW: &str = "22003: value out of range: overflow";
+
 enum Acc {
     Count(Vec<i64>),
     SumI(Vec<i128>, Vec<bool>),
-    SumF(Vec<f64>, Vec<bool>),
+    SumF(Vec<f64>, Vec<bool>, Endless),
     AvgI(Vec<i128>, Vec<i64>),
-    AvgF(Vec<f64>, Vec<i64>),
+    AvgF(Vec<f64>, Vec<i64>, Endless),
     /// MIN or (`max`) MAX of integers, dates and decimals: the value, and
     /// whether there is one.
     Ends { max: bool, v: Vec<i128>, seen: Vec<bool> },
@@ -3159,6 +3362,8 @@ struct Moments {
     sx: f64,
     sxx: f64,
     past: bool,
+    /// A value that is no finite number was among them.
+    endless: bool,
 }
 
 impl Moments {
@@ -3174,6 +3379,7 @@ impl Moments {
     fn add_float(&mut self, x: f64) {
         let before = self.n as f64;
         self.n += 1;
+        self.endless |= !x.is_finite();
         self.sx += x;
         if before > 0.0 {
             let n = before + 1.0;
@@ -3197,6 +3403,7 @@ impl Moments {
         self.n += o.n;
         self.sum += o.sum;
         self.past |= o.past;
+        self.endless |= o.endless;
         match self.squares.checked_add(o.squares) {
             Some(s) => self.squares = s,
             None => self.past = true,
@@ -3224,12 +3431,18 @@ impl Moments {
         Ok(Some(if root { v.sqrt_at(v.s).ok_or_else(past)? } else { v }))
     }
 
-    fn float(&self, root: bool, sample: bool) -> Option<f64> {
+    fn float(&self, root: bool, sample: bool) -> Result<Option<f64>, String> {
         if self.n == 0 || (sample && self.n == 1) {
-            return None;
+            return Ok(None);
+        }
+        if self.endless {
+            return Ok(Some(f64::NAN));
         }
         let v = self.sxx / if sample { self.n as f64 - 1.0 } else { self.n as f64 };
-        Some(if root { v.sqrt() } else { v })
+        if !v.is_finite() {
+            return Err(OVERFLOW.into());
+        }
+        Ok(Some(if root { v.sqrt() } else { v }))
     }
 }
 
@@ -3249,9 +3462,9 @@ impl Acc {
             AggF::Sum | AggF::Avg if own => {
                 Acc::Nums { avg: matches!(s.f, AggF::Avg), v: Vec::new(), n: Vec::new(), past: false }
             }
-            AggF::Sum if float => Acc::SumF(Vec::new(), Vec::new()),
+            AggF::Sum if float => Acc::SumF(Vec::new(), Vec::new(), Endless::default()),
             AggF::Sum => Acc::SumI(Vec::new(), Vec::new()),
-            AggF::Avg if float => Acc::AvgF(Vec::new(), Vec::new()),
+            AggF::Avg if float => Acc::AvgF(Vec::new(), Vec::new(), Endless::default()),
             AggF::Avg => Acc::AvgI(Vec::new(), Vec::new()),
             AggF::Min | AggF::Max => {
                 let max = matches!(s.f, AggF::Max);
@@ -3269,9 +3482,9 @@ impl Acc {
         match self {
             Acc::Count(v) => v.capacity() * 8,
             Acc::SumI(v, s) => v.capacity() * 16 + s.capacity(),
-            Acc::SumF(v, s) => v.capacity() * 8 + s.capacity(),
+            Acc::SumF(v, s, e) => v.capacity() * 8 + s.capacity() + e.0.capacity(),
             Acc::AvgI(v, c) => v.capacity() * 16 + c.capacity() * 8,
-            Acc::AvgF(v, c) => v.capacity() * 8 + c.capacity() * 8,
+            Acc::AvgF(v, c, e) => v.capacity() * 8 + c.capacity() * 8 + e.0.capacity(),
             Acc::Ends { v, seen, .. } => v.capacity() * 16 + seen.capacity(),
             Acc::EndsAny { v, .. } => Scalar::bytes_of(v),
             Acc::Spread(v) => v.capacity() * size_of::<Moments>(),
@@ -3288,7 +3501,7 @@ impl Acc {
                 v.resize(n, 0);
                 s.resize(n, false)
             }
-            Acc::SumF(v, s) => {
+            Acc::SumF(v, s, _) => {
                 v.resize(n, 0.0);
                 s.resize(n, false)
             }
@@ -3296,7 +3509,7 @@ impl Acc {
                 v.resize(n, 0);
                 c.resize(n, 0)
             }
-            Acc::AvgF(v, c) => {
+            Acc::AvgF(v, c, _) => {
                 v.resize(n, 0.0);
                 c.resize(n, 0)
             }
@@ -3435,14 +3648,16 @@ impl Acc {
                     }
                     return;
                 }
-                (Acc::SumF(v, seen), Data::F64(x)) => {
+                (Acc::SumF(v, seen, endless), Data::F64(x)) => {
+                    endless.note(gid, c);
                     for (g, x) in gid.iter().zip(x) {
                         v[*g as usize] += *x;
                         seen[*g as usize] = true;
                     }
                     return;
                 }
-                (Acc::AvgF(v, n), Data::F64(x)) => {
+                (Acc::AvgF(v, n, endless), Data::F64(x)) => {
+                    endless.note(gid, c);
                     for (g, x) in gid.iter().zip(x) {
                         v[*g as usize] += *x;
                         n[*g as usize] += 1;
@@ -3480,7 +3695,8 @@ impl Acc {
                 }
                 _ => {}
             },
-            (Acc::SumF(v, seen), Some(c)) => {
+            (Acc::SumF(v, seen, endless), Some(c)) => {
+                endless.note(gid, c);
                 if let Data::F64(x) = &c.data {
                     for (i, g) in gid.iter().enumerate() {
                         if !c.is_null(i) {
@@ -3505,7 +3721,8 @@ impl Acc {
                     n[*g as usize] += 1;
                 }
             }
-            (Acc::AvgF(v, n), Some(c)) => {
+            (Acc::AvgF(v, n, endless), Some(c)) => {
+                endless.note(gid, c);
                 if let Data::F64(x) = &c.data {
                     for (i, g) in gid.iter().enumerate() {
                         if !c.is_null(i) {
@@ -3579,7 +3796,7 @@ impl Acc {
                 for (i, g) in gid.iter().enumerate().filter(|(i, _)| !c.is_null(*i)) {
                     let x = c.scalar(i);
                     let slot = &mut v[*g as usize];
-                    if slot.is_null() || scalar_cmp(&x, slot, padded(&c.db)) == Some(better) {
+                    if slot.is_null() || ends_cmp(&x, slot, padded(&c.db)) == Some(better) {
                         *slot = x;
                     }
                 }
@@ -3631,7 +3848,10 @@ impl Acc {
                 a[to] += b[from];
                 sa[to] |= sb[from];
             }
-            (Acc::SumF(a, sa), Acc::SumF(b, sb)) => {
+            (Acc::SumF(a, sa, ea), Acc::SumF(b, sb, eb)) => {
+                if eb.has(from) {
+                    ea.mark(to);
+                }
                 a[to] += b[from];
                 sa[to] |= sb[from];
             }
@@ -3639,7 +3859,10 @@ impl Acc {
                 a[to] += b[from];
                 na[to] += nb[from];
             }
-            (Acc::AvgF(a, na), Acc::AvgF(b, nb)) => {
+            (Acc::AvgF(a, na, ea), Acc::AvgF(b, nb, eb)) => {
+                if eb.has(from) {
+                    ea.mark(to);
+                }
                 a[to] += b[from];
                 na[to] += nb[from];
             }
@@ -3660,7 +3883,7 @@ impl Acc {
             }
             (Acc::EndsAny { max, v: a }, Acc::EndsAny { v: b, .. }) => {
                 let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
-                if !b[from].is_null() && (a[to].is_null() || scalar_cmp(&b[from], &a[to], pad) == Some(better)) {
+                if !b[from].is_null() && (a[to].is_null() || ends_cmp(&b[from], &a[to], pad) == Some(better)) {
                     a[to] = b[from].clone();
                 }
             }
@@ -3689,7 +3912,10 @@ impl Acc {
                 };
                 (data, none(&seen))
             }
-            Acc::SumF(v, seen) => (Data::F64(v), none(&seen)),
+            Acc::SumF(v, seen, endless) => {
+                endless.check(&v)?;
+                (Data::F64(v), none(&seen))
+            }
             Acc::AvgI(v, n) => {
                 let s = match spec.arg.as_ref().map(|a| a.ty) {
                     Some(Ty::Dec(s)) => s,
@@ -3703,7 +3929,7 @@ impl Acc {
                 let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
                 for m in &v {
                     let s = match of {
-                        Some(Ty::F64) => m.float(root, sample).map(Scalar::F64),
+                        Some(Ty::F64) => m.float(root, sample)?.map(Scalar::F64),
                         Some(Ty::Dec(s)) => m.exact(root, sample, s)?.map(Scalar::Num),
                         _ => m.exact(root, sample, 0)?.map(Scalar::Num),
                     };
@@ -3716,7 +3942,8 @@ impl Acc {
                 let v = if avg { quotients(v.into_iter(), &n)? } else { v };
                 (Data::Num(v), no_rows(&n))
             }
-            Acc::AvgF(v, n) => {
+            Acc::AvgF(v, n, endless) => {
+                endless.check(&v)?;
                 let avg = |(v, n): (&f64, &i64)| if *n == 0 { 0.0 } else { *v / *n as f64 };
                 (Data::F64(v.iter().zip(&n).map(avg).collect()), no_rows(&n))
             }
@@ -4166,7 +4393,21 @@ fn aggregate_inner(
     let int_key = keys.len() == 1 && matches!(keys[0].ty, Ty::Int | Ty::Date | Ty::Ts);
     // Arithmetic the arguments share (`price * (1 - disc)` in two sums) is
     // computed once per batch, as extra columns.
-    let (shared, cse_aggs) = share_args(&aggs, width);
+    let (mut shared, mut cse_aggs) = share_args(&aggs, width);
+    // What may grow long is computed beside them, all of it before any group
+    // is changed: of fewer rows at a time where it does.
+    let mut keys_in = keys.to_vec();
+    if width > 0 {
+        let args = cse_aggs.iter_mut().flat_map(|a| a.arg.iter_mut().chain(a.by.iter_mut()));
+        for e in keys_in.iter_mut().chain(args) {
+            if e.widens() {
+                let to = BE::col(width + shared.len(), e.ty, e.db.clone());
+                shared.push(std::mem::replace(e, to));
+            }
+        }
+    }
+    let wide = shared.iter().any(BE::widens);
+    let keys: &[BE] = &keys_in;
     let aggs_in: &[AggSpec] = &cse_aggs;
     // MIN and MAX share one accumulator kind; which one is the spec's.
     //
@@ -4196,17 +4437,12 @@ fn aggregate_inner(
         let mut rows = 0;
         let mut elsewhere = false;
         // A morsel at a time: what each one computes stays in cache.
-        make(i, &mut |piece| {
-          for mut b in morsels(piece) {
+        let mut one = |b: Batch, large: bool| -> Result<(), String> {
             rows += b.rows;
-            if rows >= every {
+            if rows >= every || large {
                 rows = 0;
                 shares.say(&mut p, global)?;
                 room::check()?;
-            }
-            for e in &shared {
-                let c = eval(e, &b)?.into_col(b.rows);
-                b.cols.push(c);
             }
             let kc = eval_cols(&b, keys)?;
             let gid: Vec<u32> = if global {
@@ -4217,7 +4453,7 @@ fn aggregate_inner(
                 if shares.full.load(Ordering::Relaxed) || wide_ok && scattered(v) {
                     shares.take(&mut held, kc, None, &b)?;
                     elsewhere = true;
-                    continue;
+                    return Ok(());
                 }
                 p.int_gids(&kc[0], v)
             } else if !shares.full.load(Ordering::Relaxed)
@@ -4266,7 +4502,7 @@ fn aggregate_inner(
                 if shares.full.load(Ordering::Relaxed) || wide_ok && shares.many(&p) {
                     shares.take(&mut held, kc, Some(hashes), &b)?;
                     elsewhere = true;
-                    continue;
+                    return Ok(());
                 }
                 let gid = p.keys.of_hashed(&kc, None, &hashes);
                 p.seen += b.rows;
@@ -4281,8 +4517,25 @@ fn aggregate_inner(
                 let by = spec.by.as_ref().map(|a| eval_col(a, &b)).transpose()?;
                 acc.update(&gid, arg.as_deref(), by.as_deref(), few.as_ref());
             }
-          }
-          Ok(())
+            Ok(())
+        };
+        make(i, &mut |piece| {
+            for mut b in morsels(piece) {
+                if wide {
+                    in_halves(b, true, &|b| beside(b, &shared), &mut |mut b, more| {
+                        let large = more.iter().map(|c| c.data.bytes()).sum::<usize>() >= 1 << 20;
+                        b.cols.extend(more);
+                        one(b, large)
+                    })?;
+                    continue;
+                }
+                for e in &shared {
+                    let c = eval(e, &b)?.into_col(b.rows);
+                    b.cols.push(c);
+                }
+                one(b, false)?;
+            }
+            Ok(())
         })?;
         shares.say(&mut p, global)?;
         if held.rows > 0 {
@@ -4465,6 +4718,8 @@ fn scattered(v: &[i64]) -> bool {
 struct Held {
     batches: Vec<Batch>,
     rows: usize,
+    /// Of texts of its own: computed ones may be long.
+    text: usize,
 }
 
 /// Groups kept once for all workers, in parts by their key. A worker gathers
@@ -4576,8 +4831,10 @@ impl<'a> Shares<'a> {
             keys.push(eval_col(a, b)?.into_owned());
         }
         held.rows += b.rows;
-        held.batches.push(Batch::new(keys, b.rows));
-        if held.rows + MORSEL > Self::ROWS {
+        let b = Batch::new(keys, b.rows);
+        held.text += b.cols.iter().map(|c| if let Data::Str(v) = &c.data { v.own_text() } else { 0 }).sum::<usize>();
+        held.batches.push(b);
+        if held.rows + MORSEL > Self::ROWS || held.text >= room::piece_most() {
             self.fold(std::mem::take(held), Self::PARTS)?;
         }
         Ok(())
@@ -4816,6 +5073,18 @@ impl<'a> Shares<'a> {
         })?;
         Ok(Some(out))
     }
+}
+
+/// `exprs` as columns to stand after those of `b`, each written over these
+/// and the ones before it.
+fn beside(b: &Batch, exprs: &[BE]) -> Result<Vec<Col>, String> {
+    let mut all = b.clone();
+    let own = all.cols.len();
+    for e in exprs {
+        let c = eval(e, &all)?.into_col(all.rows);
+        all.cols.push(c);
+    }
+    Ok(all.cols.split_off(own))
 }
 
 /// The arithmetic subexpressions found more than once among `aggs`'

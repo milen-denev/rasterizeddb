@@ -66,8 +66,9 @@ pub enum Ty {
     /// A stored value whose bytes do not tell which of two is the greater,
     /// nor always whether they are equal (an array, `jsonb`, a range, an
     /// `interval`: the same value may be written in several ways). The engine shows it,
-    /// carries it and tells whether it is NULL; what would look inside it is
-    /// refused ([`super::plan::sound`]), and the row executor's.
+    /// carries it and tells whether it is NULL, and compares some of them in a
+    /// condition as the row executor does (`expr::K::CellCmp`); what else would
+    /// look inside it is refused ([`super::plan::sound`]), and the row executor's.
     Opaque,
 }
 
@@ -88,7 +89,8 @@ pub enum Raw {
     Time,
     /// A stored NUMERIC cell passed through as it is, past 38 digits too
     /// (`wide_numeric`): only a plain read of a table's columns plans it
-    /// (`mod::plain_read`), as its bytes do not order as its values do.
+    /// (`mod::plain_read`), and a DELETE's condition, which compares it as it
+    /// does a [`Ty::Opaque`] one: its bytes do not order as its values do.
     Numeric,
 }
 
@@ -126,6 +128,12 @@ impl Raw {
 impl Ty {
     pub fn numeric(self) -> bool {
         matches!(self, Ty::Int | Ty::Dec(_) | Ty::Num | Ty::F64)
+    }
+
+    /// Whether its values are carried as stored cells whose bytes do not
+    /// compare as the values do.
+    pub fn only_shown(self) -> bool {
+        matches!(self, Ty::Opaque | Ty::Raw(Raw::Numeric))
     }
 
     /// The storage type a computed value of this type goes out as.
@@ -419,6 +427,11 @@ impl StrVec {
         }
     }
 
+    /// The bytes of its text, none of it shared with another column's.
+    pub fn own_text(&self) -> usize {
+        if let Form::Plain { bytes, .. } = &self.form { bytes.len() } else { 0 }
+    }
+
     /// What it holds beside the texts in `seen`, to which its own are added:
     /// rows gathered from one column share its text, and all of them
     /// together hold it once.
@@ -643,7 +656,8 @@ fn fits(bytes: usize) {
 
 #[cold]
 fn too_much_text() -> ! {
-    panic!("a column of more than 4 GiB of text in one batch")
+    // (Said as an error: `exec::ended`.)
+    panic!("53200: out of memory: a column of more than 4 GiB of text")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -967,6 +981,11 @@ impl ColBuilder {
         }
     }
 
+    /// The bytes of the text built so far.
+    pub fn text(&self) -> usize {
+        if let Data::Str(v) = &self.data { v.own_text() } else { 0 }
+    }
+
     pub fn push_from(&mut self, c: &Col, i: usize) {
         if c.is_null(i) {
             self.push(&Scalar::Null);
@@ -1267,7 +1286,8 @@ pub fn put_rows(out: &mut Vec<u8>, b: &Batch) {
     parts.iter().for_each(|p| out.extend_from_slice(p));
 }
 
-fn put_some(out: &mut Vec<u8>, b: &Batch, rows: std::ops::Range<usize>) {
+/// Rows `rows` of [`put_rows`].
+pub(super) fn put_some(out: &mut Vec<u8>, b: &Batch, rows: std::ops::Range<usize>) {
     #[cfg(feature = "enable_long_row")]
     const LEN: usize = 8;
     #[cfg(not(feature = "enable_long_row"))]

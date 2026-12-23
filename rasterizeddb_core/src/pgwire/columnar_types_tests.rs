@@ -10,7 +10,7 @@ use super::*;
 
 /// Where a table's rows lie.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Lie {
+pub(super) enum Lie {
     /// In the row groups of a column-only table.
     Groups,
     /// In its row files: written one statement at a time.
@@ -21,10 +21,10 @@ enum Lie {
     Columnar,
 }
 
-const ALL: [Lie; 4] = [Lie::Groups, Lie::Files, Lie::Both, Lie::Columnar];
+pub(super) const ALL: [Lie; 4] = [Lie::Groups, Lie::Files, Lie::Both, Lie::Columnar];
 
 /// The table `name` of `rows` (each a `VALUES` row), lying as `lie` says.
-async fn placed(db: &Arc<Database>, s: &mut Session, name: &str, columns: &str, rows: &[String], lie: Lie) {
+pub(super) async fn placed(db: &Arc<Database>, s: &mut Session, name: &str, columns: &str, rows: &[String], lie: Lie) {
     let first = match lie {
         Lie::Files => 0,
         Lie::Both => rows.len().div_ceil(2),
@@ -50,19 +50,19 @@ async fn placed(db: &Arc<Database>, s: &mut Session, name: &str, columns: &str, 
     }
 }
 
-fn rows_of(rows: &[&str]) -> Vec<String> {
+pub(super) fn rows_of(rows: &[&str]) -> Vec<String> {
     rows.iter().map(|r| r.to_string()).collect()
 }
 
 /// An answer as `psql -At` prints it, a row after ` / `.
-async fn shown(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn shown(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     let rows = pg_rows(db, s, sql).await;
     let line = |r: &Vec<Option<String>>| r.iter().map(|c| c.clone().unwrap_or_default()).collect::<Vec<_>>().join("|");
     rows.iter().map(line).collect::<Vec<_>>().join(" / ")
 }
 
 /// Runs `sql` and gives its CommandComplete tag, or the error.
-async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String, String> {
+pub(super) async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String, String> {
     use tokio::io::AsyncReadExt;
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
     loop {
@@ -79,7 +79,7 @@ async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String, S
 }
 
 /// Each of `cases` over a table of `rows`, wherever they lie.
-async fn everywhere(columns: &str, rows: &[&str], cases: &[(&str, &str)]) {
+pub(super) async fn everywhere(columns: &str, rows: &[&str], cases: &[(&str, &str)]) {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for lie in ALL {
@@ -94,7 +94,7 @@ async fn everywhere(columns: &str, rows: &[&str], cases: &[(&str, &str)]) {
 /// `DELETE FROM t WHERE …`, each in a block that is rolled back: how many
 /// rows PostgreSQL takes, and whether a column-only table with row groups
 /// refuses it (its rows stay).
-async fn deletes(columns: &str, rows: &[&str], cases: &[(&str, usize, bool)]) {
+pub(super) async fn deletes(columns: &str, rows: &[&str], cases: &[(&str, usize, bool)]) {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     for lie in ALL {
@@ -172,13 +172,13 @@ async fn arrays_and_documents_are_not_compared_as_their_stored_bytes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_delete_by_a_value_with_no_byte_order_takes_the_right_rows_or_none() {
+async fn a_delete_by_a_value_with_no_byte_order_takes_the_right_rows() {
     deletes(
         WHOLE,
         &WHOLE_ROWS,
         &[
-            ("a <> '{1,2,3}'", 1, true),
-            (r#"jb <> '{"a": 10}'"#, 1, true),
+            ("a <> '{1,2,3}'", 1, false),
+            (r#"jb <> '{"a": 10}'"#, 1, false),
             (r"bb = '\x61'", 1, false),
             (r"bb <> '\x61'", 2, false),
             (r"bb IN ('\x61', '\x00ff')", 2, false),
@@ -218,9 +218,16 @@ async fn conditions_on_arrays_and_documents_count_as_postgresql() {
             assert_eq!(shown(&db, &mut s, &sql).await, want.to_string(), "{lie:?}: {cond}");
         }
         if lie == Lie::Groups {
-            for cond in [r#"j <> '{"k":5}'"#, "a <> '{26,27}'", r#"j IS DISTINCT FROM '{"k":5}'"#, "a NOT IN ('{26,27}', '{1,2}')"] {
-                let e = tag(&db, &mut s, &format!("DELETE FROM t WHERE {cond}")).await.expect_err(cond);
-                assert!(e.contains("0A000"), "{cond}: {e}");
+            for (cond, want) in [
+                (r#"j <> '{"k":5}'"#, 9000),
+                ("a <> '{26,27}'", 8999),
+                (r#"j IS DISTINCT FROM '{"k":5}'"#, 9001),
+                ("a NOT IN ('{26,27}', '{1,2}')", 8998),
+            ] {
+                ok(&db, &mut s, "BEGIN").await;
+                let got = tag(&db, &mut s, &format!("DELETE FROM t WHERE {cond}")).await;
+                assert_eq!(got, Ok(format!("DELETE {want}")), "{cond}");
+                ok(&db, &mut s, "ROLLBACK").await;
             }
             assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM t").await, "9002");
         }
@@ -229,8 +236,7 @@ async fn conditions_on_arrays_and_documents_count_as_postgresql() {
 }
 
 /// A partitioned table with one column-only partition: its rows and those of
-/// the row partition are compared alike, and a `DELETE` that one partition
-/// refuses takes no row of the other.
+/// the row partition are compared alike, and a `DELETE` takes those of both.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_column_only_partition_answers_as_the_others() {
     let db = crate::replication::test_support::in_memory_database().await;
@@ -263,9 +269,8 @@ async fn one_column_only_partition_answers_as_the_others() {
     ] {
         assert_eq!(shown(&db, &mut s, sql).await, want, "{sql}");
     }
-    let e = tag(&db, &mut s, "DELETE FROM pp WHERE a <> '{1,2,3}'").await.expect_err("a condition its row groups are not tested for");
-    assert!(e.contains("0A000"), "{e}");
-    assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM pp").await, "4");
+    assert_eq!(tag(&db, &mut s, "DELETE FROM pp WHERE a <> '{1,2,3}'").await, Ok("DELETE 2".into()));
+    assert_eq!(shown(&db, &mut s, "SELECT id FROM pp ORDER BY id").await, "1 / 2");
 }
 
 /// A `cidr` is compared with an `inet`, and joined by one.
@@ -345,7 +350,7 @@ async fn a_delete_by_a_time_takes_the_rows_of_that_time() {
             ("tm <> '11:00'", 3, false),
             ("tm NOT IN ('11:00', '09:00')", 2, false),
             ("tm IS NULL", 1, false),
-            ("iv > '2 days'", 1, true),
+            ("iv > '2 days'", 1, false),
             ("iv IS NOT NULL AND id > 1", 3, false),
         ],
     )

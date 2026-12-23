@@ -11,9 +11,11 @@ use rasterizeddb_asm::vec64;
 
 use crate::simds::cpu::kernels;
 
+use super::room;
 use super::value::*;
 use crate::core::session_zone::SessionZone;
 use crate::core::columnar::sql::ast::{BinOp, Expr, Ident, Literal, TypeName, UnOp};
+use crate::core::columnar::sql::parser::{LABEL_AT, LABEL_OF};
 use crate::core::db_type::DbType;
 
 const DAY_US: i64 = 86_400_000_000;
@@ -91,6 +93,16 @@ pub enum Field {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bits {
+    And,
+    Or,
+    Xor,
+    Not,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Func {
     Upper,
     Lower,
@@ -98,6 +110,12 @@ pub enum Func {
     Length,
     Coalesce,
     Round,
+    /// `trunc(x, places)`: cut toward zero, no rounding.
+    Cut,
+    /// `x LIKE pattern`, the pattern each row's own.
+    LikeBy,
+    /// An operator of the bits of integers, and the bytes of its answer.
+    Bit(Bits, u32),
     Trim,
     Ltrim,
     Rtrim,
@@ -193,6 +211,7 @@ fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFun
         | "SINH" | "COSH" | "TANH" | "ASINH" | "ACOSH" | "ATANH" | "DEGREES" | "RADIANS" | "PI" => Ty::F64,
         "LOG" if n == 1 => Ty::F64,
         "REGEXP_LIKE" => Ty::Bool,
+        "MAKE_DATE" => Ty::Date,
         _ => return None,
     };
     let f = match name {
@@ -247,6 +266,8 @@ fn engine_value(v: crate::core::rql::expr::Value, ty: Ty) -> Result<Scalar, Stri
         (Ty::Str | Ty::Raw(Raw::Bytea), _) => Scalar::Str(bytes),
         (Ty::Bool, _) => Scalar::Bool(bytes.first().is_some_and(|b| *b != 0)),
         (Ty::F64, 8) if db_type == DbType::F64 => Scalar::F64(f64::from_le_bytes(le(8).unwrap())),
+        // (Big-endian, as [`row_value`] writes one.)
+        (Ty::Date, 4) => Scalar::Int(i32::from_be_bytes(le(4).unwrap()[..4].try_into().unwrap()) as i64),
         (Ty::F64, 4) if db_type == DbType::F32 => Scalar::F64(f32::from_le_bytes(le(4).unwrap()[..4].try_into().unwrap()) as f64),
         (Ty::Int, 8) => Scalar::Int(i64::from_le_bytes(le(8).unwrap())),
         (Ty::Int, 4) => Scalar::Int(i32::from_le_bytes(le(4).unwrap()[..4].try_into().unwrap()) as i64),
@@ -279,6 +300,9 @@ pub enum K {
     /// A date or timestamp moved by an interval (signed).
     Shift { e: Box<BE>, months: i64, days: i64, micros: i64 },
     Cmp(Cmp, Box<BE>, Box<BE>),
+    /// Two stored cells of the type `db` ([`Ty::only_shown`]), compared as the
+    /// row executor compares them: each a column or a constant.
+    CellCmp { cmp: Cmp, db: DbType, l: Box<BE>, r: Box<BE> },
     And(Vec<BE>),
     Or(Vec<BE>),
     Not(Box<BE>),
@@ -336,7 +360,7 @@ impl BE {
                 }
             }
             K::Lit(_) => {}
-            K::Arith(_, a, b) | K::Cmp(_, a, b) | K::Concat(a, b) => {
+            K::Arith(_, a, b) | K::Cmp(_, a, b) | K::CellCmp { l: a, r: b, .. } | K::Concat(a, b) => {
                 a.columns(out);
                 b.columns(out);
             }
@@ -362,26 +386,42 @@ impl BE {
         }
     }
 
-    /// Whether it does with an [`Ty::Opaque`] value what the engine cannot:
-    /// anything but show it, pick it (a CASE's branch, all of them of one
-    /// type) and tell whether it is NULL.
+    /// Whether it does with a value that is [only shown](Ty::only_shown) what
+    /// the engine cannot: anything but show it, pick it (a CASE's branch, all
+    /// of them of one type), tell whether it is NULL and compare it as a cell.
     pub fn looks_inside(&self) -> bool {
-        let held = |e: &BE| e.ty == Ty::Opaque || e.looks_inside();
+        let held = |e: &BE| e.ty.only_shown() || e.looks_inside();
         match &self.k {
             K::Col(_) => false,
-            K::Lit(s) => self.ty == Ty::Opaque && !s.is_null(),
+            K::Lit(s) => self.ty.only_shown() && !s.is_null(),
+            K::CellCmp { l, r, .. } => [l, r].into_iter().any(|e| !e.is_const() && e.looks_inside()),
             K::IsNull(e, _) => e.looks_inside(),
             K::Case(arms, otherwise) => {
-                let of = |v: &BE| v.looks_inside() || (v.ty == Ty::Opaque) != (self.ty == Ty::Opaque);
+                let of = |v: &BE| v.looks_inside() || v.ty.only_shown() != self.ty.only_shown();
                 arms.iter().any(|(c, v)| held(c) || of(v)) || otherwise.as_ref().is_some_and(|o| of(o))
             }
-            _ if self.ty == Ty::Opaque => true,
+            _ if self.ty.only_shown() => true,
             K::Arith(_, a, b) | K::Cmp(_, a, b) | K::Concat(a, b) => held(a) || held(b),
             K::Shift { e, .. } | K::Fit { e, .. } | K::Not(e) | K::InList(e, _, _) | K::Like(e, _, _) | K::Cast(e) | K::Extract(_, e)
             | K::Neg(e) => held(e),
             K::And(v) | K::Or(v) | K::Func(_, v) => v.iter().any(held),
             K::Substr(a, b, c) => held(a) || held(b) || c.as_ref().is_some_and(|c| held(c)),
         }
+    }
+
+    /// Whether a text it computes may be much longer than those it is of.
+    pub fn widens(&self) -> bool {
+        if matches!(self.k, K::Concat(..) | K::Func(Func::Replace | Func::Row(_), _)) {
+            return true;
+        }
+        let mut found = false;
+        if !matches!(self.k, K::Col(_) | K::Lit(_)) {
+            self.map(&mut |e| {
+                found |= e.widens();
+                BE::null(e.ty, e.db.clone())
+            });
+        }
+        found
     }
 
     /// The expression with every column index mapped through `f`.
@@ -408,6 +448,7 @@ impl BE {
             K::Lit(s) => K::Lit(s.clone()),
             K::Arith(o, a, b) => K::Arith(*o, r(a), r(b)),
             K::Cmp(o, a, b) => K::Cmp(*o, r(a), r(b)),
+            K::CellCmp { cmp, db, l: a, r: b } => K::CellCmp { cmp: *cmp, db: db.clone(), l: r(a), r: r(b) },
             K::Concat(a, b) => K::Concat(r(a), r(b)),
             K::Shift { e, months, days, micros } => K::Shift { e: r(e), months: *months, days: *days, micros: *micros },
             K::Fit { e, digits, places } => K::Fit { e: r(e), digits: *digits, places: *places },
@@ -686,7 +727,12 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             let mut x = bind(expr, env)?;
             let items = list;
             let list = items.iter().map(|item| bind(item, env)).collect::<Result<Vec<_>, _>>()?;
-            not_opaque(&x, "IN")?;
+            // Each value compared as `=` compares the two.
+            if x.ty.only_shown() {
+                let any = list.into_iter().map(|b| compare(Cmp::Eq, x.clone(), b)).collect::<Result<Vec<_>, _>>()?;
+                let any = BE::new(K::Or(any), Ty::Bool);
+                return Ok(if *negated { BE::new(K::Not(Box::new(any)), Ty::Bool) } else { any });
+            }
             // One item is a plain comparison, in the type `=` compares the
             // two in; several are of the one type they all have in common.
             if let ([item], [b]) = (&items[..], &list[..])
@@ -694,6 +740,21 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             {
                 let (l, r) = to_compare(x, expr, b.clone(), item, env)?;
                 return compare(if *negated { Cmp::Ne } else { Cmp::Eq }, l, r);
+            }
+            // Those that are no constants are each compared as `=` compares
+            // the two, beside the list of the rest.
+            if !list.iter().all(BE::is_const) {
+                let mut any = Vec::new();
+                let constants: Vec<Expr> = items.iter().zip(&list).filter(|(_, b)| b.is_const()).map(|(i, _)| i.clone()).collect();
+                if !constants.is_empty() {
+                    any.push(bind(&Expr::InList { expr: expr.clone(), list: constants, negated: false }, env)?);
+                }
+                for (item, b) in items.iter().zip(list).filter(|(_, b)| !b.is_const()) {
+                    let (l, r) = to_compare(x.clone(), expr, b, item, env)?;
+                    any.push(compare(Cmp::Eq, l, r)?);
+                }
+                let any = BE::new(K::Or(any), Ty::Bool);
+                return Ok(if *negated { BE::new(K::Not(Box::new(any)), Ty::Bool) } else { any });
             }
             if is_real(&x) && list.iter().all(|b| b.ty != Ty::F64 || is_real(b)) {
                 let values = list.into_iter().map(|b| match to_real(b)?.k {
@@ -729,7 +790,17 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 x = cast(x, Ty::Str).map_err(|_| "LIKE on a value with no text".to_string())?;
             }
             let p = bind(pattern, env)?;
-            let K::Lit(Scalar::Str(p)) = &p.k else { return Err("LIKE with a non-constant pattern".into()) };
+            let K::Lit(Scalar::Str(p)) = &p.k else {
+                if p.ty != Ty::Str {
+                    return Err("LIKE with a pattern that is no string".into());
+                }
+                let mut both = vec![filled(x), as_text(p)];
+                if *case_insensitive {
+                    both = both.into_iter().map(|e| BE::new(K::Func(Func::Lower, vec![e]), Ty::Str)).collect();
+                }
+                let like = BE::new(K::Func(Func::LikeBy, both), Ty::Bool).folded();
+                return Ok(if *negated { BE::new(K::Not(Box::new(like)), Ty::Bool).folded() } else { like });
+            };
             if *case_insensitive {
                 // ILIKE: both sides lowered.
                 let lowered = String::from_utf8_lossy(p).to_lowercase().into_bytes();
@@ -816,6 +887,13 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             }
             let (l, r) = in_one_zone(l, r)?;
             arith(Arith::Sub, epoch(l), epoch(r))
+        }
+        // Sunday is the seventh there, and 0 for DOW.
+        Expr::Extract { field, expr } if field == "ISODOW" => {
+            let dow = Expr::Extract { field: "DOW".into(), expr: expr.clone() };
+            let int = |v| Expr::Literal(Literal::Int(v));
+            let sunday = Expr::Binary { op: BinOp::Eq, left: dow.clone().boxed(), right: int(0).boxed() };
+            bind(&Expr::Case { operand: None, whens: vec![(sunday, int(7))], otherwise: Some(dow.boxed()) }, env)
         }
         Expr::Extract { field, expr } => {
             let x = bind(expr, env)?;
@@ -923,8 +1001,13 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 "LENGTH" | "CHAR_LENGTH" => Func::Length,
                 "COALESCE" => Func::Coalesce,
                 "ROUND" => Func::Round,
+                "TRUNC" => Func::Cut,
                 "TRIM" | "BTRIM" => Func::Trim,
                 "TO_TIMESTAMP" if args.len() == 1 => Func::ToTimestamp,
+                "__BIT_AND" => Func::Bit(Bits::And, 0),
+                "__BIT_OR" => Func::Bit(Bits::Or, 0),
+                "__BIT_XOR" => Func::Bit(Bits::Xor, 0),
+                "__BIT_NOT" => Func::Bit(Bits::Not, 0),
                 "__INET_WITHIN_EQ" => Func::InetWithin { strict: false, reversed: false },
                 "__INET_WITHIN" => Func::InetWithin { strict: true, reversed: false },
                 "__INET_CONTAINS_EQ" => Func::InetWithin { strict: false, reversed: true },
@@ -933,6 +1016,9 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     let Some((rf, ty)) = row_function(n, args.len()) else { return Err(format!("function {n}")) };
                     let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
                     bound.iter().try_for_each(|b| not_opaque(b, n))?;
+                    if n == "MAKE_DATE" && bound.iter().any(|b| b.ty != Ty::Int && !matches!(b.k, K::Lit(Scalar::Null))) {
+                        return Err("MAKE_DATE of a non-integer".into());
+                    }
                     if ty == Ty::F64 {
                         // Of doubles: a decimal is PostgreSQL's numeric form,
                         // left to the row executor.
@@ -1063,6 +1149,27 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     db = Some(DbType::DATETIME);
                     Ty::Ts
                 }
+                // `<<` and `>>` between integers move bits. (The count is an
+                // `integer`: PostgreSQL has no operator with a wider one.)
+                Func::InetWithin { strict: true, reversed } if bound.len() == 2 && bound.iter().all(|b| b.ty == Ty::Int) => {
+                    if int_width(&bound[1].db) > 4 {
+                        return Err("bits moved by a bigint".into());
+                    }
+                    let width = int_width(&bound[0].db);
+                    f = Func::Bit(if reversed { Bits::Right } else { Bits::Left }, width);
+                    db = Some(int_db(width));
+                    Ty::Int
+                }
+                Func::Bit(op, _) => {
+                    let takes = if op == Bits::Not { 1 } else { 2 };
+                    if bound.len() != takes || bound.iter().any(|b| b.ty != Ty::Int) {
+                        return Err("bits of a non-integer".into());
+                    }
+                    let width = bound.iter().map(|b| int_width(&b.db)).max().unwrap_or(8);
+                    f = Func::Bit(op, width);
+                    db = Some(int_db(width));
+                    Ty::Int
+                }
                 Func::InetWithin { .. } => {
                     if bound.len() != 2 {
                         return Err("inet containment arguments".into());
@@ -1082,13 +1189,14 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     db = Some(DbType::BOOL);
                     Ty::Bool
                 }
-                Func::Round => match bound.first().map(|b| b.ty) {
+                Func::LikeBy => return Err(format!("function {name}")),
+                Func::Round | Func::Cut => match bound.first().map(|b| b.ty) {
                     Some(Ty::F64) if bound.len() == 1 => Ty::F64,
                     Some(Ty::Int | Ty::Dec(_) | Ty::Num) => {
                         let places = match bound.get(1).map(|b| &b.k) {
                             None => 0,
                             Some(K::Lit(Scalar::Int(p))) => (*p).clamp(-100, 100),
-                            _ => return Err("ROUND arguments".into()),
+                            _ => return Err("ROUND or TRUNC arguments".into()),
                         };
                         // To the places asked for, be they more than it has.
                         let ty = if bound[0].ty != Ty::Num && places <= DEC_SCALE as i64 { Ty::Dec(places.max(0) as u8) } else { Ty::Num };
@@ -1097,11 +1205,12 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                         bound.insert(0, x);
                         ty
                     }
-                    _ => return Err("ROUND of a non-number".into()),
+                    _ => return Err("ROUND or TRUNC of a non-number".into()),
                 },
                 Func::Coalesce | Func::Greatest | Func::Least => {
-                    if f != Func::Coalesce && bound.iter().any(|b| matches!(b.ty, Ty::Str | Ty::Raw(_))) {
-                        return Err("GREATEST or LEAST of strings".into());
+                    let ordered = |b: &BE| !matches!(b.ty, Ty::Raw(_)) && !matches!(b.db, DbType::JSON | DbType::JSONTEXT);
+                    if f != Func::Coalesce && !bound.iter().all(ordered) {
+                        return Err("GREATEST or LEAST of these types".into());
                     }
                     bound.iter().try_for_each(|b| not_opaque(b, "COALESCE, GREATEST or LEAST"))?;
                     let mut ty = None;
@@ -1124,7 +1233,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if matches!(f, Func::Upper | Func::Lower | Func::Length | Func::Trim) && (bound.len() != 1 || bound[0].ty != Ty::Str) {
                 return Err(format!("{f:?} arguments"));
             }
-            if matches!(f, Func::Round | Func::Abs) && bound.len() > 1 + (f == Func::Round) as usize {
+            if matches!(f, Func::Round | Func::Cut | Func::Abs) && bound.len() > 1 + (f != Func::Abs) as usize {
                 return Err(format!("{f:?} arguments"));
             }
             let db = match f {
@@ -1152,10 +1261,14 @@ fn means(name: &str, args: &[Expr], env: &mut dyn Env) -> Result<Option<Expr>, S
             let mut all: Option<Expr> = None;
             for a in args {
                 let b = bind(a, env)?;
-                if b.ty == Ty::Bool {
-                    return Err("CONCAT of a boolean".into());
-                }
-                let text = Expr::Cast { expr: a.clone().boxed(), ty: TypeName { name: "TEXT".into(), modifiers: Vec::new() } };
+                let text = if b.ty == Ty::Bool {
+                    // As a boolean is shown, which is not its text (`true`).
+                    let says = |s: &str| Expr::Literal(Literal::Str(s.into()));
+                    let not = Expr::Unary { op: UnOp::Not, expr: a.clone().boxed() };
+                    Expr::Case { operand: None, whens: vec![(a.clone(), says("t")), (not, says("f"))], otherwise: None }
+                } else {
+                    Expr::Cast { expr: a.clone().boxed(), ty: TypeName { name: "TEXT".into(), modifiers: Vec::new() } }
+                };
                 // (Unlike `||`, it shows a `character(n)`'s blanks.)
                 let text = match b.db {
                     DbType::BPCHAR(0) => return Err("CONCAT of a character of no length".into()),
@@ -1177,6 +1290,11 @@ fn means(name: &str, args: &[Expr], env: &mut dyn Env) -> Result<Option<Expr>, S
         ("NULLIF", [a, b]) => {
             let same = Expr::Binary { op: BinOp::Eq, left: a.clone().boxed(), right: b.clone().boxed() };
             Some(Expr::Case { operand: None, whens: vec![(same, Expr::Literal(Literal::Null))], otherwise: Some(a.clone().boxed()) })
+        }
+        (LABEL_AT | LABEL_OF, [x, labels @ ..]) => {
+            let place = |i: usize| Expr::Literal(Literal::Int(i as i128 + 1));
+            let whens = labels.iter().enumerate().map(|(i, l)| if name == LABEL_AT { (l.clone(), place(i)) } else { (place(i), l.clone()) });
+            Some(Expr::Case { operand: Some(x.clone().boxed()), whens: whens.collect(), otherwise: None })
         }
         ("MOD", [a, b]) => Some(Expr::Binary { op: BinOp::Mod, left: a.clone().boxed(), right: b.clone().boxed() }),
         _ => None,
@@ -1215,7 +1333,12 @@ pub fn literal(l: &Literal) -> Result<BE, String> {
             Err(_) => number(PgNum::int(*n)),
         },
         // With the places it is written with: `1.50` has two.
-        Literal::Number(s) => number(crate::core::rql::pg_numeric::parse_text(s).ok_or("bad number")?),
+        Literal::Number(s) => match crate::core::rql::pg_numeric::parse_text(s) {
+            Some(n) => number(n),
+            // Past the digits the engine computes with: only compared with a
+            // column read as it is stored.
+            None => BE { k: K::Lit(Scalar::Str(cell_of(s, &DbType::DECIMAL)?)), ty: Ty::Raw(Raw::Numeric), db: DbType::DECIMAL },
+        },
         Literal::Float(v) => BE::lit(Scalar::F64(*v), Ty::F64),
         // An untyped string: a string until compared with something typed.
         Literal::Str(s) => BE::lit(Scalar::Str(s.as_bytes().to_vec()), Ty::Str),
@@ -1223,7 +1346,8 @@ pub fn literal(l: &Literal) -> Result<BE, String> {
         Literal::Null => BE::lit(Scalar::Null, Ty::Str),
         Literal::Date(s) => BE::lit(Scalar::Int(parse_date(s)?), Ty::Date),
         Literal::Timestamp(s) => BE::lit(Scalar::Int(parse_ts(s)?), Ty::Ts),
-        Literal::Interval { .. } => return Err("a bare interval".into()),
+        // Beside a stored interval, or one computed.
+        Literal::Interval { months, days, micros } => interval_cell(*months, *days, *micros)?,
     })
 }
 
@@ -1252,6 +1376,12 @@ pub const SOME_STRING: &str = "__SOME_STRING";
 
 /// `b::t`.
 fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
+    // (To no other number: PostgreSQL has no such cast.)
+    if b.ty == Ty::Bool && matches!(t.name.as_str(), "INT" | "INTEGER" | "INT4") && t.modifiers.is_empty() {
+        let int = |v| BE { k: K::Lit(Scalar::Int(v)), ty: Ty::Int, db: DbType::I32 };
+        let not = BE::new(K::Not(Box::new(b.clone())), Ty::Bool);
+        return Ok(BE { k: K::Case(vec![(b, int(1)), (not, int(0))], None), ty: Ty::Int, db: DbType::I32 });
+    }
     let (ty, db) = match t.name.as_str() {
         "INT" | "INTEGER" | "INT4" => (Ty::Int, DbType::I32),
         "BIGINT" | "INT8" => (Ty::Int, DbType::I64),
@@ -1310,6 +1440,27 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
         "MACADDR8" => (Ty::Raw(Raw::Mac8), DbType::MACADDR8),
         "BYTEA" => (Ty::Raw(Raw::Bytea), DbType::BYTEA),
         "TIME" => (Ty::Raw(Raw::Time), DbType::TIME),
+        // Of a constant, to be compared with a stored one; or of one that is
+        // of the type already.
+        "JSONB" | "INTERVAL" | "TIMETZ" | "INT4RANGE" | "INT8RANGE" | "NUMRANGE" | "TSRANGE" | "TSTZRANGE" | "DATERANGE"
+            if t.modifiers.is_empty() =>
+        {
+            let db = match t.name.as_str() {
+                "JSONB" => DbType::JSONB,
+                "INTERVAL" => DbType::INTERVAL,
+                "TIMETZ" => DbType::TIMETZ,
+                "INT4RANGE" => DbType::INT4RANGE,
+                "INT8RANGE" => DbType::INT8RANGE,
+                "NUMRANGE" => DbType::NUMRANGE,
+                "TSRANGE" => DbType::TSRANGE,
+                "TSTZRANGE" => DbType::TSTZRANGE,
+                _ => DbType::DATERANGE,
+            };
+            if matches!(b.k, K::Lit(Scalar::Null)) {
+                return Ok(BE::null(Ty::Opaque, db));
+            }
+            return as_cell(b, &db);
+        }
         n => return Err(format!("cast to {n}")),
     };
     if !t.modifiers.is_empty() {
@@ -1789,6 +1940,9 @@ fn between(l: BE, r: BE) -> Result<BE, String> {
 /// `x <op> INTERVAL …` of an interval `x`: compared by PostgreSQL's sort key
 /// (a month thirty days, a day 24 hours), which for `x` is its microseconds.
 fn compared_with_interval(op: BinOp, x: BE, months: i64, days: i64, micros: i64) -> Result<BE, String> {
+    if x.ty == Ty::Opaque {
+        return binary(op, x, interval_cell(months, days, micros)?);
+    }
     if x.ty != Ty::Iv {
         return Err(format!("{:?} compared with an interval", x.ty));
     }
@@ -1797,8 +1951,8 @@ fn compared_with_interval(op: BinOp, x: BE, months: i64, days: i64, micros: i64)
     binary(op, x, BE::lit(Scalar::Int(key), Ty::Iv))
 }
 
-/// Binds `date ± INTERVAL …`: the parser's interval literal never reaches
-/// [`literal`]; the planner calls this for it.
+/// Binds `date ± INTERVAL …`: the interval is not a value there, and never
+/// reaches [`literal`].
 pub fn shift(e: BE, sign: i64, months: i64, days: i64, micros: i64) -> Result<BE, String> {
     if !matches!(e.ty, Ty::Date | Ty::Ts) {
         return Err("interval arithmetic on a non-date".into());
@@ -1851,6 +2005,9 @@ pub fn compare(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
     if matches!(l.k, K::Lit(Scalar::Null)) || matches!(r.k, K::Lit(Scalar::Null)) {
         return Ok(BE::lit(Scalar::Null, Ty::Bool));
     }
+    if l.ty.only_shown() || r.ty.only_shown() {
+        return compare_cells(c, l, r);
+    }
     let (l, r) = in_one_zone(l, r)?;
     // A date compared with a timestamp constant: compared as dates, the
     // bound moved to the day that keeps the answer (the column stays a date,
@@ -1874,6 +2031,107 @@ pub fn compare(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
     // Constants on the right, so evaluation has one shape to look for.
     let (c, l, r) = if l.is_const() && !r.is_const() { (c.flip(), r, l) } else { (c, l, r) };
     Ok(BE::new(K::Cmp(c, Box::new(l), Box::new(r)), Ty::Bool).folded())
+}
+
+/// Whether two cells of the type `db` are compared, for `=` and `<`, as
+/// PostgreSQL compares the values (`concurrent_processor::compare_bytes_as_type`).
+/// The others have no order there, or no `=` of their own: the shapes, a
+/// `tsvector`, the vectors.
+fn cells_compare(db: &DbType) -> bool {
+    matches!(
+        db,
+        DbType::DECIMAL
+            | DbType::ARRAY
+            | DbType::ARRAYOF(_)
+            | DbType::JSONB
+            | DbType::BIT
+            | DbType::VARBIT
+            | DbType::INTERVAL
+            | DbType::TIMETZ
+            | DbType::INT4RANGE
+            | DbType::INT8RANGE
+            | DbType::NUMRANGE
+            | DbType::TSRANGE
+            | DbType::TSTZRANGE
+            | DbType::DATERANGE
+    )
+}
+
+/// The cell a column of the type `db` would hold for a constant's `text`.
+fn cell_of(text: &str, db: &DbType) -> Result<Vec<u8>, String> {
+    use crate::core::value_codec as vc;
+    let bad = || {
+        let why = vc::refusal_message(db, text);
+        match db {
+            // (A range whose bounds cross has a code of its own, told by its
+            // words.)
+            _ if why == crate::core::range_ops::CROSSED_BOUNDS => why,
+            _ if why.starts_with("date/time field value") => format!("22008: {why}"),
+            DbType::INTERVAL | DbType::TIMETZ => format!("22007: {why}"),
+            _ => format!("22P02: {why}"),
+        }
+    };
+    match db {
+        DbType::DECIMAL => vc::own_scale_cell_any(text),
+        DbType::ARRAYOF(code) => {
+            let raw = vc::parse_array_literal(text).ok_or_else(bad)?;
+            let held = vc::hold_array_elements(&raw, &DbType::from_byte(*code)).map_err(|e| format!("22P02: {e}"))?;
+            Some(held.unwrap_or(raw))
+        }
+        db => vc::encode_literal(db, text),
+    }
+    .ok_or_else(bad)
+}
+
+/// An `interval` constant as a stored cell.
+fn interval_cell(months: i64, days: i64, micros: i64) -> Result<BE, String> {
+    let small = |v: i64| i32::try_from(v).map_err(|_| "22008: interval out of range".to_string());
+    let iv = crate::core::pg_types::Interval { months: small(months)?, days: small(days)?, micros };
+    let cell = crate::core::pg_types::encode_interval(iv);
+    Ok(BE { k: K::Lit(Scalar::Str(cell)), ty: Ty::Opaque, db: DbType::INTERVAL })
+}
+
+/// `b` as a cell of the type `db`: a column of that type, or a constant.
+fn as_cell(b: BE, db: &DbType) -> Result<BE, String> {
+    let array = |t: &DbType| matches!(t, DbType::ARRAY | DbType::ARRAYOF(_));
+    if b.ty.only_shown() {
+        // (`varbit` beside `bit` is compared as one, as in PostgreSQL.)
+        let bits = |t: &DbType| matches!(t, DbType::BIT | DbType::VARBIT);
+        let same = b.db == *db || array(&b.db) && array(db) || bits(&b.db) && bits(db);
+        return if same { Ok(b) } else { Err(format!("a {} compared with a {db}", b.db)) };
+    }
+    let text = match &b.k {
+        K::Lit(Scalar::Str(t)) if b.ty == Ty::Str => std::str::from_utf8(t).map_err(|_| "literal is not UTF-8")?.to_string(),
+        K::Lit(s) if *db == DbType::DECIMAL && matches!(b.ty, Ty::Int | Ty::Dec(_) | Ty::Num) => scalar_text(s, b.ty, b.db.clone()),
+        // An interval computed of constants.
+        K::Lit(Scalar::Int(v)) if *db == DbType::INTERVAL && b.ty == Ty::Iv => return interval_cell(0, 0, *v),
+        // Beside a column that was read as numbers: as it is stored, then.
+        _ if *db == DbType::DECIMAL && b.ty.numeric() => return Err(crate::core::rql::expr::PAST_38_DIGITS.into()),
+        _ => return Err(format!("{:?} compared with a {db}", b.ty)),
+    };
+    let ty = if *db == DbType::DECIMAL { Ty::Raw(Raw::Numeric) } else { Ty::Opaque };
+    Ok(BE { k: K::Lit(Scalar::Str(cell_of(&text, db)?)), ty, db: db.clone() })
+}
+
+/// [`compare`] where a side is [only shown](Ty::only_shown).
+fn compare_cells(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
+    let (c, l, r) = if l.is_const() && !r.is_const() { (c.flip(), r, l) } else { (c, l, r) };
+    // An interval that was computed: by the microseconds it counts, which is
+    // what an interval is compared by.
+    if l.ty == Ty::Iv
+        && let K::Lit(Scalar::Str(cell)) = &r.k
+        && r.db == DbType::INTERVAL
+    {
+        let iv = crate::core::pg_types::decode_interval(cell).ok_or("an interval that cannot be read")?;
+        let key = i64::try_from(crate::core::pg_types::interval_sort_key(iv)).map_err(|_| "22008: interval out of range")?;
+        return Ok(BE::new(K::Cmp(c, Box::new(l), Box::new(BE::lit(Scalar::Int(key), Ty::Iv))), Ty::Bool).folded());
+    }
+    let db = if l.ty.only_shown() { l.db.clone() } else { r.db.clone() };
+    if !cells_compare(&db) {
+        return Err(format!("a comparison of a {db}"));
+    }
+    let (l, r) = (Box::new(as_cell(l, &db)?), Box::new(as_cell(r, &db)?));
+    Ok(BE::new(K::CellCmp { cmp: c, db, l, r }, Ty::Bool).folded())
 }
 
 impl BE {
@@ -2025,6 +2283,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         K::Col(i) => V::Col(b.cols[*i].clone()),
         K::Lit(s) => V::Const(s.clone(), e.ty, e.db.clone()),
         K::Cmp(c, l, r) => V::Col(eval_cmp(*c, l, r, b)?),
+        K::CellCmp { cmp, db, l, r } => V::Col(eval_cells(*cmp, db, l, r, b)?),
         K::And(parts) | K::Or(parts) => {
             let and = matches!(e.k, K::And(_));
             // Three-valued: value and null per row.
@@ -2033,6 +2292,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             for p in parts {
                 let v = match eval_col(p, b) {
                     Ok(v) => v,
+                    Err(e) if room::too_wide() => return Err(e),
                     // An error in rows an earlier part has decided is none.
                     Err(_) => {
                         let undecided: Vec<bool> = val.iter().zip(&null).map(|(v, n)| *v == and || *n).collect();
@@ -2327,6 +2587,10 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                         None => *null = true,
                     }
                 }
+                if text.len() > room::TEXT_MOST {
+                    return Err(room::TEXT_TOO_LONG.into());
+                }
+                room::growing(i, n, out.bytes() + text.len())?;
                 out.push(if *null { b"" } else { &text });
             }
             let any = nulls.contains(&true);
@@ -2416,13 +2680,14 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         K::Func(f @ (Func::Greatest | Func::Least), args) => {
             // NULLs are passed over.
             let want = if *f == Func::Greatest { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+            let pad = blank_padded(&e.db);
             let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
             let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
             for i in 0..n {
                 let mut best = Scalar::Null;
                 for v in &vals {
                     let s = v.scalar(i);
-                    if !s.is_null() && (best.is_null() || scalar_order(&s, &best)? == want) {
+                    if !s.is_null() && (best.is_null() || scalar_order(&s, &best, pad)? == want) {
                         best = s;
                     }
                 }
@@ -2451,6 +2716,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 if turned && let (Scalar::F64(x), Scalar::F64(v)) = (vals[0].scalar(i), &out) {
                     in_range(*v, x.is_finite(), x != 0.0)?;
                 }
+                room::growing(i, n, bld.text() + out.bytes())?;
                 bld.push(&out);
             }
             V::Col(bld.finish())
@@ -2459,7 +2725,9 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
             let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
             for i in 0..n {
-                bld.push(&func1(*f, &vals, i)?);
+                let out = func1(*f, &vals, i)?;
+                room::growing(i, n, bld.text() + out.bytes())?;
+                bld.push(&out);
             }
             let c = bld.finish();
             if let (Func::Abs, Data::I64(v)) = (f, &c.data) {
@@ -2474,8 +2742,10 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
 /// what cannot be computed of them (a division by zero that the CASE around
 /// it keeps away) is no error.
 fn eval_where(e: &BE, b: &Batch, mask: &[bool]) -> Result<V, String> {
-    if let Ok(v) = eval(e, b) {
-        return Ok(v);
+    match eval(e, b) {
+        Err(e) if room::too_wide() => return Err(e),
+        Err(_) => {}
+        made => return made,
     }
     let rows: Vec<u32> = (0u32..).zip(mask).filter(|(_, m)| **m).map(|(i, _)| i).collect();
     let mut read = Vec::new();
@@ -2615,7 +2885,7 @@ const BIGINT: &str = "22003: bigint out of range";
 /// Two doubles as PostgreSQL orders them: the two zeros are equal, and NaN
 /// is equal to itself and greater than any other.
 #[inline]
-fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
+pub(super) fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
     x.partial_cmp(&y).unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
 }
 
@@ -2632,8 +2902,10 @@ fn in_range(v: f64, finite: bool, nonzero: bool) -> Result<(), String> {
 }
 
 /// Two values of one type, neither NULL.
-fn scalar_order(a: &Scalar, b: &Scalar) -> Result<std::cmp::Ordering, String> {
+fn scalar_order(a: &Scalar, b: &Scalar, pad: bool) -> Result<std::cmp::Ordering, String> {
     Ok(match (a, b) {
+        (Scalar::Str(a), Scalar::Str(b)) if pad => trim_pad(a).cmp(trim_pad(b)),
+        (Scalar::Str(a), Scalar::Str(b)) => a.cmp(b),
         (Scalar::Int(a), Scalar::Int(b)) => a.cmp(b),
         (Scalar::Dec(a), Scalar::Dec(b)) => a.cmp(b),
         (Scalar::Bool(a), Scalar::Bool(b)) => a.cmp(b),
@@ -2843,6 +3115,50 @@ fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
             Scalar::Bool(inet_within(inner, outer, strict))
         }
         (Func::Ceil, Scalar::Dec(x)) => Scalar::Dec(x + (-x).rem_euclid(DEC_ONE)),
+        (Func::LikeBy, Scalar::Str(s)) => {
+            let Scalar::Str(p) = vals[1].scalar(i) else { return Ok(Scalar::Null) };
+            if p.iter().rev().take_while(|b| **b == b'\\').count() % 2 == 1 {
+                return Err("LIKE pattern must not end with escape character".into());
+            }
+            Scalar::Bool(Like::compile(&p).matches(&s))
+        }
+        (Func::Bit(op, width), Scalar::Int(a)) => {
+            let b = match vals.get(1).map(|v| v.scalar(i)) {
+                Some(Scalar::Int(b)) => b,
+                _ => 0,
+            };
+            // (Moved out of its width a bit is gone, and the count goes round.)
+            Scalar::Int(match (op, width) {
+                (Bits::And, _) => a & b,
+                (Bits::Or, _) => a | b,
+                (Bits::Xor, _) => a ^ b,
+                (Bits::Not, _) => !a,
+                (Bits::Left, 2) => i64::from((a as i32).wrapping_shl(b as u32) as i16),
+                (Bits::Left, 4) => i64::from((a as i32).wrapping_shl(b as u32)),
+                (Bits::Left, _) => a.wrapping_shl(b as u32),
+                (Bits::Right, 2 | 4) => i64::from((a as i32).wrapping_shr(b as u32)),
+                (Bits::Right, _) => a.wrapping_shr(b as u32),
+            })
+        }
+        (Func::Cut, x) => {
+            let places = match vals.get(1).map(|v| v.scalar(i)) {
+                Some(Scalar::Int(p)) => p,
+                _ => 0,
+            };
+            match x {
+                Scalar::F64(v) => Scalar::F64(v.trunc()),
+                Scalar::Num(v) => {
+                    let places = places.clamp(-100, 100) as i32;
+                    Scalar::Num(v.trunc_places(places).ok_or("22003: value overflows numeric format")?)
+                }
+                Scalar::Dec(v) if places >= DEC_SCALE as i64 => Scalar::Dec(v),
+                Scalar::Dec(v) => {
+                    let unit = 10i128.pow((DEC_SCALE as i64 - places.max(-20)) as u32);
+                    Scalar::Dec(v / unit * unit)
+                }
+                _ => Scalar::Null,
+            }
+        }
         (Func::Round, x) => {
             let places = match vals.get(1).map(|v| v.scalar(i)) {
                 Some(Scalar::Int(p)) => p,
@@ -2895,6 +3211,15 @@ fn str_eq(a: &[u8], b: &[u8], pad: bool) -> bool {
     if pad { trim_pad(a) == trim_pad(b) } else { a == b }
 }
 
+/// [`scalar_cmp`] for a choice of one of two values: -0 comes before 0, so
+/// that the one taken does not depend on which was met first.
+pub(super) fn ends_cmp(a: &Scalar, b: &Scalar, pad: bool) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Scalar::F64(x), Scalar::F64(y)) if *x == 0.0 && *y == 0.0 => Some(x.total_cmp(y)),
+        _ => scalar_cmp(a, b, pad),
+    }
+}
+
 pub fn scalar_cmp(a: &Scalar, b: &Scalar, pad: bool) -> Option<std::cmp::Ordering> {
     Some(match (a, b) {
         (Scalar::Null, _) | (_, Scalar::Null) => return None,
@@ -2903,7 +3228,7 @@ pub fn scalar_cmp(a: &Scalar, b: &Scalar, pad: bool) -> Option<std::cmp::Orderin
         (Scalar::Num(x), Scalar::Num(y)) => x.cmp_value(*y),
         (Scalar::Int(x), Scalar::Dec(y)) => (*x as i128 * DEC_ONE).cmp(y),
         (Scalar::Dec(x), Scalar::Int(y)) => x.cmp(&(*y as i128 * DEC_ONE)),
-        (Scalar::F64(x), Scalar::F64(y)) => x.total_cmp(y),
+        (Scalar::F64(x), Scalar::F64(y)) => float_order(*x, *y),
         (Scalar::Str(x), Scalar::Str(y)) => {
             if pad {
                 trim_pad(x).cmp(trim_pad(y))
@@ -3038,6 +3363,55 @@ fn eval_cmp(c: Cmp, l: &BE, r: &BE, b: &Batch) -> Result<Col, String> {
         }
     }
     Ok(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls })
+}
+
+/// [`K::CellCmp`]: NULL where a side is.
+fn eval_cells(c: Cmp, db: &DbType, l: &BE, r: &BE, b: &Batch) -> Result<Col, String> {
+    use crate::core::{pg_types, value_codec};
+    fn cell<'x>(o: &'x Opnd<'_>, i: usize) -> Option<&'x [u8]> {
+        match o {
+            Opnd::Col(c) => match &c.data {
+                Data::Str(v) if !c.is_null(i) => Some(v.get(i)),
+                _ => None,
+            },
+            Opnd::Const(Scalar::Str(s), ..) => Some(s.as_slice()),
+            Opnd::Const(..) => None,
+        }
+    }
+    let n = b.rows;
+    let (mut lv, mut rv) = (operand(l, b)?, operand(r, b)?);
+    // An array's cells say of which type its elements are: a constant's are
+    // read as that, and refused as PostgreSQL refuses them.
+    let as_beside = |of: &mut Opnd<'_>, by: &Opnd<'_>| -> Result<(), String> {
+        let Opnd::Const(Scalar::Str(raw), ..) = of else { return Ok(()) };
+        let elements = (0..n).filter_map(|i| cell(by, i)).find_map(value_codec::array_element_type);
+        if let Some(elements) = elements
+            && let Some(held) = value_codec::hold_array_elements(raw, &elements).map_err(|e| format!("22P02: {e}"))?
+        {
+            *raw = held;
+        }
+        Ok(())
+    };
+    if matches!(db, DbType::ARRAY | DbType::ARRAYOF(_)) {
+        as_beside(&mut rv, &lv)?;
+        as_beside(&mut lv, &rv)?;
+    }
+    let range = pg_types::range_element(db).is_some();
+    let mut out = vec![false; n];
+    let mut nulls = vec![false; n];
+    for i in 0..n {
+        let (Some(x), Some(y)) = (cell(&lv, i), cell(&rv, i)) else {
+            nulls[i] = true;
+            continue;
+        };
+        // (A stored range that cannot be read is no value to compare.)
+        if range && [x, y].iter().any(|x| pg_types::range_sort_key(db, x).is_none()) {
+            return Err(format!("a stored {db} cannot be read"));
+        }
+        out[i] = c.holds(crate::core::processor::concurrent_processor::compare_bytes_as_type(db.clone(), x, y));
+    }
+    let any = nulls.contains(&true);
+    Ok(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: any.then_some(nulls) })
 }
 
 /// An operand of [`eval_arith`]: a constant, or a column (the batch's own

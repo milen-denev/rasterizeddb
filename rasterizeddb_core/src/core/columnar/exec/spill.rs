@@ -137,6 +137,7 @@ impl Parts {
         let mut out = Vec::with_capacity(all.bytes() / 2 + 64);
         all.cols.iter().for_each(|c| put_col(&mut out, c));
         let at = self.end.fetch_add(out.len() as u64, Ordering::Relaxed);
+        super::room::to_file(out.len() as u64)?;
         write_at(&self.file, &out, at).map_err(failed)?;
         super::room::SPILLED.fetch_add(out.len() as u64, Ordering::Relaxed);
         if let Some(s) = &self.spilled {
@@ -188,6 +189,59 @@ impl Parts {
     }
 }
 
+/// A file of bytes put one after another, by any worker: an answer's.
+pub struct Loose {
+    file: File,
+    end: AtomicU64,
+    spilled: Option<Arc<super::room::Spilled>>,
+}
+
+impl Loose {
+    pub fn new() -> Result<Loose, String> {
+        let room = super::room::current();
+        let file = nameless(room.as_ref().and_then(|r| r.dir.as_deref())).map_err(failed)?;
+        let spilled = room.as_ref().and_then(|r| r.spilled.clone());
+        if let Some(s) = &spilled {
+            s.files.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(Loose { file, end: AtomicU64::new(0), spilled })
+    }
+
+    /// Writes `bytes`; where they lie.
+    pub fn put(&self, bytes: &[u8]) -> Result<u64, String> {
+        let n = bytes.len() as u64;
+        super::room::to_file(n)?;
+        let at = self.end.fetch_add(n, Ordering::Relaxed);
+        write_at(&self.file, bytes, at).map_err(failed)?;
+        super::room::SPILLED.fetch_add(n, Ordering::Relaxed);
+        if let Some(s) = &self.spilled {
+            s.bytes.fetch_add(n, Ordering::Relaxed);
+        }
+        Ok(at)
+    }
+
+    pub fn read(&self, at: u64, len: usize) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0u8; len];
+        read_at(&self.file, &mut bytes, at).map_err(|e| format!("could not read a temporary file: {e}"))?;
+        Ok(bytes)
+    }
+}
+
+/// Where the files lie of a statement whose database is kept at `dir`.
+pub fn dir_of(dir: Option<&Path>) -> std::path::PathBuf {
+    match (given_dir(), dir) {
+        (Some(given), _) => given.to_path_buf(),
+        (None, Some(dir)) => dir.to_path_buf(),
+        (None, None) => std::env::temp_dir(),
+    }
+}
+
+/// `RDB_SPILL_DIR`: the directory of every such file.
+fn given_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("RDB_SPILL_DIR").map(Into::into)).as_deref()
+}
+
 fn failed(e: std::io::Error) -> String {
     // As PostgreSQL says it (53100 for a full disk, by this text).
     format!("could not write to a temporary file: {e}")
@@ -220,14 +274,7 @@ fn nameless(dir: Option<&Path>) -> std::io::Result<File> {
         std::fs::remove_file(&path)?;
         Ok(f)
     };
-    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    if let Some(given) = DIR.get_or_init(|| std::env::var_os("RDB_SPILL_DIR").map(Into::into)) {
-        return made(given);
-    }
-    match dir {
-        Some(dir) => made(dir),
-        None => made(&std::env::temp_dir()),
-    }
+    made(&dir_of(dir))
 }
 
 #[cfg(unix)]

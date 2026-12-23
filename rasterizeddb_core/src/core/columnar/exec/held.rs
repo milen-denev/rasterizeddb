@@ -8,8 +8,9 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 
 use super::keys::hash_rows;
-use super::expr::scalar_cmp;
+use super::expr::{ends_cmp, scalar_cmp};
 use super::plan::{AggF, AggSpec, BitOp, PairF};
+use super::room;
 use super::value::*;
 
 const NONE: u32 = u32::MAX;
@@ -180,6 +181,8 @@ impl More {
                     if let Scalar::Str(t) = arg.scalar(i) {
                         *n += t.len();
                         match &mut v[*g as usize] {
+                            // (One too long goes no further: `finish` says so.)
+                            Some(held) if held.len() > room::TEXT_MOST => {}
                             Some(held) => {
                                 *n += d.len();
                                 held.extend_from_slice(d);
@@ -233,6 +236,7 @@ impl More {
                     let Some(more) = &b[*f as usize] else { continue };
                     *n += more.len();
                     match &mut a[*t as usize] {
+                        Some(held) if held.len() > room::TEXT_MOST => {}
                         Some(held) => {
                             *n += d.len();
                             held.extend_from_slice(d);
@@ -272,6 +276,9 @@ impl More {
                 Ok(b.finish())
             }
             More::Texts(v, ..) => {
+                if v.iter().flatten().any(|t| t.len() > room::TEXT_MOST) {
+                    return Err(room::TEXT_TOO_LONG.into());
+                }
                 let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
                 v.into_iter().for_each(|t| b.push(&t.map_or(Scalar::Null, Scalar::Str)));
                 Ok(b.finish())
@@ -601,7 +608,7 @@ impl Pick {
                 || (o == Ordering::Equal && {
                     let x = arg.scalar(i);
                     let held = if fresh { self.v[g].clone() } else { arg.scalar(self.row[g] as usize) };
-                    scalar_cmp(&x, &held, pad) == Some(Ordering::Less)
+                    ends_cmp(&x, &held, pad) == Some(Ordering::Less)
                 });
             if take {
                 if fresh {
@@ -634,7 +641,7 @@ impl Pick {
                 (Scalar::Null, _) => b.by[f].cmp(&self.by[t]),
                 (x, y) => scalar_cmp(x, y, false).unwrap_or(Ordering::Equal),
             };
-            if o == want || (o == Ordering::Equal && scalar_cmp(&b.v[f], &self.v[t], pad) == Some(Ordering::Less)) {
+            if o == want || (o == Ordering::Equal && ends_cmp(&b.v[f], &self.v[t], pad) == Some(Ordering::Less)) {
                 self.by[t] = b.by[f];
                 self.any[t] = b.any[f].clone();
                 self.v[t] = b.v[f].clone();
