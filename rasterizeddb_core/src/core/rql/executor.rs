@@ -14971,6 +14971,8 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                 || literal_arithmetic(trimmed)
                 || concatenation
                 || leads_with_clock
+                // `'xyz'::varchar(1)`, folded as `CAST('xyz' AS varchar(1))` is.
+                || crate::core::tokenizer::predicate_rewrite::literal_with_modifier(trimmed)
                 || typed_literal_arithmetic(trimmed))
         {
             return operand.to_string();
@@ -15755,20 +15757,44 @@ fn boolean_literal_term(term: &str) -> Option<String> {
 /// match", and `WHERE 'true'::boolean` as "Unexpected end of token stream".
 /// A term that evaluates to NULL is left as it is: under `NOT` it is neither.
 fn constant_cast_term(term: &str) -> Option<String> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, starts_with_keyword};
     let trimmed = term.trim().trim_end_matches(';').trim_end();
-    if !trimmed.contains('\'') || !trimmed.contains("::") {
+    if !trimmed.contains('\'') {
+        return None;
+    }
+    // `CAST('10 days' AS interval) > '3 days'`, as a correlated subquery's
+    // outer value is written: each side folded alone lost its type, and the
+    // two were compared as text. Not asked of a term that opens with a name.
+    let opens_constant = trimmed.starts_with(|c: char| c == '\'' || c == '(' || c.is_ascii_digit())
+        || ["CAST", "ARRAY", "NOT"].iter().any(|k| starts_with_keyword(trimmed, k));
+    if !trimmed.contains("::")
+        && !(opens_constant
+            && contains_ignore_ascii_case(trimmed, b"cast")
+            // Neither is answered once for every row.
+            && !crate::core::rql::generated::moves_a_sequence(trimmed)
+            && !crate::core::rql::replicated_values::calls_volatile(trimmed))
+    {
         return None;
     }
     // The evaluator reads conditions inside CASE, not bare: 1 when the term
     // holds, 0 when it does not, NULL when it is neither.
-    let probe = format!("CASE WHEN {trimmed} THEN 1 WHEN NOT ({trimmed}) THEN 0 END");
-    let expr = crate::core::rql::expr::parse(&probe, &[]).ok()?;
     let empty = crate::core::row::row::Row {
         position: 0,
         length: 0,
         columns: smallvec::SmallVec::new(),
     };
-    let value = crate::core::rql::expr::eval_output(&expr, &empty, &[]).ok()?;
+    let answer = |probe: String| {
+        let expr = crate::core::rql::expr::parse(&probe, &[]).ok()?;
+        crate::core::rql::expr::eval_output(&expr, &empty, &[]).ok()
+    };
+    let value = match answer(format!("CASE WHEN {trimmed} THEN 1 WHEN NOT ({trimmed}) THEN 0 END")) {
+        Some(value) => value,
+        // Arrays: the condition reader takes a bare `@>` for the documents'.
+        None if opens_constant && ["@>", "<@", "&&"].iter().any(|op| trimmed.contains(op)) => {
+            answer(format!("CASE WHEN ({trimmed}) = true THEN 1 WHEN ({trimmed}) = false THEN 0 END"))?
+        }
+        None => return None,
+    };
     let replacement = match value {
         crate::core::rql::expr::Value::Data { bytes, .. } if !bytes.is_empty() => {
             if bytes.iter().any(|b| *b != 0) { "1=1" } else { "1=0" }

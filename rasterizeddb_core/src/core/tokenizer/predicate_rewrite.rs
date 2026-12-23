@@ -3677,9 +3677,10 @@ fn arithmetic_over(text: &str, schema: &SmallVec<[SchemaField; 20]>, wanted: imp
 
 /// Whether `text` has arithmetic outside quotes; a leading sign is none.
 fn has_arithmetic(text: &str) -> bool {
+    let bytes = text.as_bytes();
     let mut quote: Option<u8> = None;
     let mut operand = false;
-    for &c in text.as_bytes() {
+    for (i, &c) in bytes.iter().enumerate() {
         match quote {
             Some(q) if c == q => quote = None,
             Some(_) => {}
@@ -3688,6 +3689,8 @@ fn has_arithmetic(text: &str) -> bool {
                     quote = Some(c);
                     operand = true;
                 }
+                // `->`, `->>` and `#-` reach into a document; no minus.
+                b'-' if bytes.get(i + 1) == Some(&b'>') || (i > 0 && bytes[i - 1] == b'#') => operand = false,
                 b'+' | b'-' | b'*' | b'/' | b'%' if operand => return true,
                 b'(' | b',' | b'=' | b'<' | b'>' => operand = false,
                 c if c.is_ascii_whitespace() || c == b'+' || c == b'-' => {}
@@ -3857,16 +3860,49 @@ fn timestamp_columns_arithmetic(text: &str, schema: &SmallVec<[SchemaField; 20]>
 /// The gate for [`quoted_against_arithmetic`]: a quoted literal and an
 /// arithmetic operator both outside quotes.
 fn quoted_and_arithmetic(text: &str) -> bool {
-    let (mut quoted, mut arith, mut inside) = (false, false, false);
-    for c in text.bytes() {
-        if c == b'\'' {
-            inside = !inside;
-            quoted = true;
-        } else if !inside && matches!(c, b'+' | b'*' | b'/') {
-            arith = true;
+    memchr::memchr(b'\'', text.as_bytes()).is_some() && computes(text)
+}
+
+/// Whether `text` holds `+`, `*`, `/` or a subtraction outside quotes. A `-`
+/// is one with an operand before it, not in `->`, `#-`, `-|-` or `<->`, and
+/// not before a quoted constant: `ts - '1 day'::interval` is lifted for its
+/// cast, and stays the lifted operand it was.
+fn computes(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut operand = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, q);
+                operand = true;
+                continue;
+            }
+            b'+' | b'*' | b'/' => return true,
+            b'-' => {
+                let symbol = matches!(bytes.get(i + 1), Some(b'>' | b'|' | b'-')) || (i > 0 && matches!(bytes[i - 1], b'#' | b'|' | b'@' | b'?'));
+                if operand && !symbol && !text[i + 1..].trim_start().starts_with('\'') {
+                    return true;
+                }
+                operand = false;
+            }
+            b'(' | b',' | b'=' | b'<' | b'>' | b'[' => operand = false,
+            c if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] >= 0x80) {
+                    i += 1;
+                }
+                operand = !["AND", "OR", "NOT", "IN", "BETWEEN", "WHEN", "THEN", "ELSE", "LIKE", "FROM"]
+                    .iter()
+                    .any(|k| text[start..i].eq_ignore_ascii_case(k));
+                continue;
+            }
+            b')' | b']' => operand = true,
+            _ => {}
         }
+        i += 1;
     }
-    quoted && arith
+    false
 }
 
 /// Whether `body` compares a quoted literal with arithmetic (`a + 1 > '5'`):
@@ -3925,21 +3961,284 @@ fn compares_conditions(body: &str) -> bool {
 }
 
 fn quoted_against_arithmetic(body: &str) -> bool {
+    let Some((at, end, keyword)) = comparison_operator(body) else {
+        return false;
+    };
+    // Also under an integer's cast (`k + 0 = '5'::int`), which the lexer
+    // drops: the scan met the computed integer with the text.
+    let quoted = |t: &str| {
+        let t = t.trim();
+        t.len() >= 2 && t.starts_with('\'') && {
+            let close = crate::core::sql_scan::quoted_end(t.as_bytes(), 0, b'\'');
+            close == t.len()
+                || t[close..].trim_start().strip_prefix("::").is_some_and(|name| {
+                    use crate::core::db_type::DbType;
+                    matches!(crate::core::rql::expr::db_type_of_cast(name.trim()), Some(DbType::I16 | DbType::I32 | DbType::I64))
+                })
+        }
+    };
+    let left = body[..at].trim();
+    if keyword {
+        // `k + 1 BETWEEN '0' AND '3'`. An operand that is lifted anyway
+        // keeps its own form.
+        return between_bounds(&body[at..]).is_some_and(|(low, high)| quoted(low) || quoted(high))
+            && computes(left)
+            && !needs_evaluator(left);
+    }
+    let right = body[end..].trim();
+    (quoted(left) && computes(right)) || (quoted(right) && computes(left))
+}
+
+/// The two bounds of `rest`, `[NOT] BETWEEN a AND b`; `None` for any other
+/// form, `BETWEEN SYMMETRIC` among them.
+fn between_bounds(rest: &str) -> Option<(&str, &str)> {
+    use crate::core::sql_scan::starts_with_keyword;
+    let mut rest = rest.trim_start();
+    if starts_with_keyword(rest, "NOT") {
+        rest = rest[3..].trim_start();
+    }
+    if !starts_with_keyword(rest, "BETWEEN") {
+        return None;
+    }
+    let bounds = &rest["BETWEEN".len()..];
+    if starts_with_keyword(bounds.trim_start(), "SYMMETRIC") {
+        return None;
+    }
+    let (s, e) = top_level_words(bounds).into_iter().find(|&(s, e)| bounds[s..e].eq_ignore_ascii_case("AND"))?;
+    Some((&bounds[..s], &bounds[e..]))
+}
+
+/// Whether `side` is a float constant that is not finite, `'Infinity'::float8`
+/// or `'NaN'::real`: a literal the scan has no number for.
+fn nonfinite_float_constant(side: &str) -> bool {
+    let side = side.trim();
+    if !side.starts_with('\'') {
+        return false;
+    }
+    let close = crate::core::sql_scan::quoted_end(side.as_bytes(), 0, b'\'');
+    let Some(name) = side[close..].trim_start().strip_prefix("::") else {
+        return false;
+    };
+    let mut words = name.split_ascii_whitespace();
+    let float = match (words.next(), words.next(), words.next()) {
+        (Some(w), None, None) => ["float8", "float4", "float", "real"].iter().any(|t| w.eq_ignore_ascii_case(t)),
+        (Some(w), Some(p), None) => w.eq_ignore_ascii_case("double") && p.eq_ignore_ascii_case("precision"),
+        _ => false,
+    };
+    float && close >= 2 && crate::core::value_codec::parse_float8(side[1..close - 1].trim()).is_some_and(|v| !v.is_finite())
+}
+
+/// The gate for [`nonfinite_beside_expression`]: a quoted literal that spells
+/// no finite number, under a cast.
+fn mentions_nonfinite_float(text: &str) -> bool {
+    if !text.contains("::") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if !matches!(q, b'\'' | b'"') {
+            i += 1;
+            continue;
+        }
+        let end = crate::core::sql_scan::quoted_end(bytes, i, q);
+        if q == b'\'' && end >= i + 2 && text[end..].trim_start().starts_with("::") {
+            let inner = text[i + 1..end - 1].trim().trim_start_matches(['-', '+']);
+            if ["nan", "inf", "infinity"].iter().any(|w| inner.eq_ignore_ascii_case(w)) {
+                return true;
+            }
+        }
+        i = end;
+    }
+    false
+}
+
+/// Whether `body` compares a number the row computes with a float constant
+/// that is not finite (`f * 2 = 'Infinity'::float8`, `abs(n) < 'inf'::real`),
+/// or a number column with a range that has one for a bound. The scan compared
+/// the computed number with the constant's text: `f * 2 = 'Infinity'::float8`
+/// found nothing. A bare column's comparison is read by the scan.
+fn nonfinite_beside_expression(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{parse, static_type};
+    if !mentions_nonfinite_float(body) {
+        return false;
+    }
+    let Some((at, end, keyword)) = comparison_operator(body) else {
+        return false;
+    };
+    let number = |side: &str| {
+        parse(side.trim(), schema).is_ok_and(|e| {
+            matches!(static_type(&e), DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64)
+        })
+    };
+    let left = &body[..at];
+    if keyword {
+        return between_bounds(&body[at..]).is_some_and(|(low, high)| nonfinite_float_constant(low) || nonfinite_float_constant(high))
+            && !float_column(left, schema)
+            && number(left);
+    }
+    let right = &body[end..];
+    let computed = |side: &str| resolve_column(side.trim(), schema).is_none() && number(side);
+    (nonfinite_float_constant(right) && computed(left)) || (nonfinite_float_constant(left) && computed(right))
+}
+
+/// Whether `side` is a bare `real` or `double precision` column.
+fn float_column(side: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    resolve_column(side.trim(), schema)
+        .is_some_and(|name| schema.iter().any(|f| !f.is_deleted && f.name == name && matches!(f.db_type, DbType::F32 | DbType::F64)))
+}
+
+/// Whether `text` writes a number a double may not hold: a fraction of more
+/// than fifteen digits, or one with an exponent. The gate for
+/// [`inexact_beside_integers`].
+fn mentions_long_decimal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"') => i = crate::core::sql_scan::quoted_end(bytes, i, q),
+            c if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) => {
+                let (mut digits, mut point) = (0usize, false);
+                while let Some(&c) = bytes.get(i).filter(|c| c.is_ascii_digit() || **c == b'.') {
+                    point |= c == b'.';
+                    digits += usize::from(c.is_ascii_digit() && (digits > 0 || c != b'0'));
+                    i += 1;
+                }
+                let exponent = matches!(bytes.get(i), Some(b'e' | b'E'))
+                    && bytes.get(i + 1).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'+' | b'-'));
+                if exponent || (point && digits > f64::DIGITS as usize) {
+                    return true;
+                }
+                // `0x1f`, `1abc`: a word, not another number.
+                while bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                    i += 1;
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 => {
+                while bytes.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'.') || *c >= 0x80) {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Whether `body` compares an exact number computed from an integer column
+/// (`l + 0`, a `CASE`) with a number a double may not hold: the scan compares
+/// such a pair as doubles, and `l + 0 = 9007199254740992.5` held for
+/// 9007199254740992. A bare column is [`integers_for_the_scan`]'s.
+fn inexact_beside_integers(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{columns_of, parse, static_type};
+    if !mentions_long_decimal(body) {
+        return false;
+    }
+    let Some((at, end, keyword)) = comparison_operator(body) else {
+        return false;
+    };
+    let integer = |ty: &DbType| {
+        matches!(
+            ty,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64
+        )
+    };
+    let bare = |side: &str| resolve_column(side.trim(), schema).is_some();
+    let number = |side: &str| crate::core::rql::expr::is_plain_number(side.trim());
+    // Whether the side is exact, and whether it reads an integer column.
+    let exact = |side: &str| -> Option<bool> {
+        if number(side) {
+            return Some(false);
+        }
+        let e = parse(side.trim(), schema).ok()?;
+        let ty = static_type(&e);
+        (integer(&ty) || ty == DbType::DECIMAL).then(|| columns_of(&e).iter().any(|f| integer(&f.db_type)))
+    };
+    let left = &body[..at];
+    if keyword {
+        let list = {
+            let rest = &body[at..];
+            let rest = if crate::core::sql_scan::starts_with_keyword(rest, "NOT") { rest[3..].trim_start() } else { rest };
+            crate::core::sql_scan::starts_with_keyword(rest, "IN") || crate::core::sql_scan::starts_with_keyword(rest, "BETWEEN")
+        };
+        return list && !bare(left) && exact(left) == Some(true);
+    }
+    if !matches!(&body[at..end], "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=") {
+        return false;
+    }
+    let right = &body[end..];
+    if (bare(left) && (number(right) || bare(right))) || (bare(right) && number(left)) {
+        return false;
+    }
+    matches!((exact(left), exact(right)), (Some(l), Some(r)) if l || r)
+}
+
+/// The condition of `(condition) IS [NOT] TRUE | FALSE | UNKNOWN`, and the
+/// test after it.
+fn truth_tested_group(body: &str) -> Option<(&str, &str)> {
+    if !body.starts_with('(') {
+        return None;
+    }
+    let close = matching_paren_at(body, 0)?;
+    let test = body[close + 1..].trim();
+    let mut words = test.split_ascii_whitespace();
+    let is = |w: Option<&str>, k: &str| w.is_some_and(|w| w.eq_ignore_ascii_case(k));
+    if !is(words.next(), "IS") {
+        return None;
+    }
+    let mut value = words.next();
+    if is(value, "NOT") {
+        value = words.next();
+    }
+    (["TRUE", "FALSE", "UNKNOWN"].iter().any(|k| is(value, k)) && words.next().is_none()).then_some((&body[1..close], test))
+}
+
+/// Whether `body` tests for NULL an operand whose type a `WHERE` does not
+/// compare: an array (`array_append(a, 1) IS NOT NULL`), a document
+/// (`to_jsonb(n) IS NULL`). The lifted operand was refused for its type,
+/// which the test never asks about.
+fn tests_uncompared_for_null(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::rql::expr::{parse, static_type, Expr};
+    let Some((at, _, true)) = comparison_operator(body) else {
+        return false;
+    };
+    is_null_test(&body[at..])
+        && parse(body[..at].trim(), schema).is_ok_and(|e| {
+            !matches!(e, Expr::Column(_)) && !crate::core::processor::transformer::EvaluatedOperand::compares(&static_type(&e))
+        })
+}
+
+/// Whether `body` is `@>`, `<@` or `&&` with an array the row computes on
+/// either side (`array_append(a, n) @> ARRAY[3]`, `a @> ARRAY[n]`): the scan
+/// reads a column on the left, and a column or a constant on the right.
+fn contains_over_a_computed_array(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::rql::expr::{columns_of, parse, static_type, Expr};
+    if !mentions_containment(body) {
+        return false;
+    }
     let Some((at, end, false)) = comparison_operator(body) else {
         return false;
     };
+    if !matches!(&body[at..end], "@>" | "<@" | "&&") {
+        return false;
+    }
     let (left, right) = (body[..at].trim(), body[end..].trim());
-    let quoted = |t: &str| t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') && !t[1..t.len() - 1].replace("''", "").contains('\'');
-    let arithmetic = |t: &str| {
-        let mut inside = false;
-        t.bytes().any(|c| {
-            if c == b'\'' {
-                inside = !inside;
-            }
-            !inside && matches!(c, b'+' | b'*' | b'/')
-        })
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let (Ok(l), Ok(r)) = (parse(left, schema), parse(right, schema)) else {
+        return false;
     };
-    (quoted(left) && arithmetic(right)) || (quoted(right) && arithmetic(left))
+    if !is_array_type(&static_type(&l)) {
+        return false;
+    }
+    let written = right.starts_with('\'') || crate::core::sql_scan::starts_with_keyword(right, "ARRAY");
+    let read = matches!(r, Expr::Column(_)) || (written && columns_of(&r).is_empty());
+    !(matches!(l, Expr::Column(_)) && read)
 }
 
 /// Whether a quoted literal and a number meet across a comparison anywhere
@@ -4299,6 +4598,9 @@ fn needs_evaluator(text: &str) -> bool {
                     // reads the wall clock at each call): the evaluator's,
                     // as in a select list. Refused as an unknown keyword.
                     || word.eq_ignore_ascii_case("CLOCK_TIMESTAMP") && text[end..].trim_start().starts_with('(')
+                    // `make_interval(days => k)`, whose named arguments keep
+                    // it out of the function list; refused as a column.
+                    || word.eq_ignore_ascii_case("MAKE_INTERVAL") && text[end..].trim_start().starts_with('(')
                     || word.bytes().all(|b| b.is_ascii_digit() || b == b'.')
                         && literal_cast_in_arithmetic(text, i, end)
                 {
@@ -4509,6 +4811,8 @@ pub fn lift_evaluated_operands(
         && !mentions_containment(clause)
         && !mentions_compared_groups(clause)
         && !null_tests_arithmetic(clause)
+        && !mentions_nonfinite_float(clause)
+        && !mentions_long_decimal(clause)
     {
         return Ok(clause.to_string());
     }
@@ -4958,6 +5262,9 @@ fn typed_constant(item: &str, field: &SchemaField) -> Result<Option<String>, Str
     if !called && !(item.starts_with('\'') && item.contains("::")) {
         return Ok(None);
     }
+    if !called && literal_with_modifier(item) && let Some(text) = modified_constant(item, &own)? {
+        return Ok(Some(text));
+    }
     // `'…'::uuid` over a uuid, which the rewrite reads as the literal: a list
     // of thousands is not parsed item by item.
     if cast_literal(item).is_some_and(|(_, ty)| ty == own || EvaluatedOperand::compares(&ty)) {
@@ -5009,6 +5316,65 @@ fn typed_constant(item: &str, field: &SchemaField) -> Result<Option<String>, Str
         return Err(format!("operator does not exist: {} = {}", operator_type_of(field), operator_type_name(&ty)));
     }
     Ok(None)
+}
+
+/// Whether `text` is a quoted literal under a cast that may change its value
+/// for a length or a precision: `'xyz'::varchar(1)`, `'10'::numeric(12,3)`,
+/// `'xyz'::char` (which is `char(1)`).
+pub(crate) fn literal_with_modifier(text: &str) -> bool {
+    let text = text.trim();
+    if !text.starts_with('\'') {
+        return false;
+    }
+    let end = crate::core::sql_scan::quoted_end(text.as_bytes(), 0, b'\'');
+    let Some(name) = text[end..].trim_start().strip_prefix("::").map(str::trim) else {
+        return false;
+    };
+    let word = name.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+    let is = |names: &[&str]| names.iter().any(|n| word.eq_ignore_ascii_case(n));
+    if word.len() == name.len() {
+        return is(&["char", "character"]);
+    }
+    name.contains('(')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_ (),".contains(&b))
+        && is(&[
+            "char", "character", "varchar", "bpchar", "numeric", "decimal", "time", "timetz", "timestamp", "timestamptz",
+            "interval",
+        ])
+}
+
+/// [`literal_with_modifier`]'s value as a plain literal of the column's type
+/// `own`, for text beside text and a timestamp beside a timestamp; `None` for
+/// any other pair. (A comparison's constant is folded so before the predicate
+/// is read; that fold reads no list.)
+fn modified_constant(item: &str, own: &crate::core::db_type::DbType) -> Result<Option<String>, String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{eval, parse, static_type, Value};
+    let text = |ty: &DbType| matches!(ty, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_));
+    let stamp = |ty: &DbType| matches!(ty, DbType::DATETIME | DbType::TIMESTAMP);
+    let Ok(expr) = parse(item, &[]) else {
+        return Ok(None);
+    };
+    let ty = static_type(&expr);
+    if !(text(own) && text(&ty) || stamp(own) && stamp(&ty) && crate::core::session_zone::current().is_utc()) {
+        return Ok(None);
+    }
+    let value = match eval(&expr, &crate::core::row::row::Row::default(), &[]) {
+        Ok(value) => value,
+        Err(e) if crate::pgwire::sqlstate_for(&e).starts_with("22") => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let Value::Data { bytes, db_type } = value else {
+        return Ok(Some("NULL".to_string()));
+    };
+    let literal = crate::core::rql::subquery::value_to_literal(&db_type, &bytes);
+    // `character(n)` beside text is read without its padding.
+    if text(&ty) && crate::core::rql::expr::yields_bpchar(&expr) {
+        return Ok(literal.map(|l| {
+            crate::core::value_codec::quote_sql(crate::core::value_codec::unquote_sql(&l).trim_end_matches(' '))
+        }));
+    }
+    Ok(literal)
 }
 
 /// A type's name in PostgreSQL's "operator does not exist".
@@ -5490,14 +5856,19 @@ fn lift_term(
         }
         (inner.starts_with('(') && matching_paren_at(inner, 0) == Some(inner.len() - 1)) || compares_an_array(inner, schema)
     };
+    // `(a = b) IS NOT TRUE`, or `NOT` over it, is read below as a group is.
+    let array_truth = plain && may_compare_an_array(term, schema) && term.trim_end().ends_with(|c: char| c.is_ascii_alphabetic());
     if plain
         && !array
+        && !array_truth
         && !mentions_distinct_from(term)
         && !mentions_range(term)
         && !in_after_non_column(term)
         && !mentions_containment(term)
         && !mentions_compared_groups(term)
         && !null_tests_arithmetic(term)
+        && !mentions_nonfinite_float(term)
+        && !mentions_long_decimal(term)
     {
         return Ok(term.to_string());
     }
@@ -5514,6 +5885,15 @@ fn lift_term(
     }
     let lifted = if body.starts_with('(') && matching_paren_at(body, 0) == Some(body.len() - 1) {
         format!("({})", lift_condition(&body[1..body.len() - 1], schema, depth + 1)?)
+    } else if let Some((condition, test)) = truth_tested_group(body).filter(|_| plain && may_compare_an_array(body, schema)) {
+        // `(tags <> ARRAY['x']) IS NOT TRUE`: the comparison inside is lifted,
+        // as one alone is, and the test is expanded over it.
+        format!("({}) {test}", lift_condition(condition, schema, depth + 1)?)
+    } else if contains_over_a_computed_array(body, schema) {
+        // Compared with `true`, so that the condition reader takes the
+        // operator for the arrays' own and not for the documents'.
+        let case = format!("CASE WHEN (({body}) = true) THEN true WHEN NOT (({body}) = true) THEN false END");
+        format!("{} = true", lift_operand(&case, schema, true)?)
     } else if quantified_over_array(body)
         || quantified_over_expression(body)
         || distinct_from_expression(body, schema)
@@ -5525,11 +5905,15 @@ fn lift_term(
         || compares_a_computed_range(body, schema)
         || compares_a_computed_jsonb(body, schema)
         || contains_over_a_computed_side(body, schema)
-        || (plain && in_over_non_column(body, schema))
+        || (in_over_non_column(body, schema)
+            && (plain || comparison_operator(body).is_some_and(|(at, ..)| !evaluated(&body[..at], schema))))
         || mixed_numeric_columns(body, schema)
         || constant_mixed_comparison(body)
         || quoted_against_arithmetic(body)
         || compares_conditions(body)
+        || nonfinite_beside_expression(body, schema)
+        || inexact_beside_integers(body, schema)
+        || ((!plain || tests_arithmetic_for_null(body)) && tests_uncompared_for_null(body, schema))
     {
         // An array compared with a literal that is no array is PostgreSQL's
         // 22P02. The evaluator reads such a literal as text, unequal to
@@ -5582,7 +5966,8 @@ fn distinct_from_expression(body: &str, schema: &SmallVec<[SchemaField; 20]>) ->
     let right = body[words[from].1..].trim();
     // A call is no one word (`CAST(1 AS int)`, `lower(x)`): the token rewrite
     // below would take its name as the value and stop at its parenthesis.
-    let one_word = |side: &str| top_level_words(side).len() == 1 && !side.contains('(');
+    // Nor is an array, `ARRAY['a']`.
+    let one_word = |side: &str| top_level_words(side).len() == 1 && !side.contains(['(', '[']);
     let column_left = one_word(left) && resolve_column(left, schema).is_some();
     let simple_right = one_word(right) || right.starts_with('-') && one_word(right[1..].trim_start());
     !(column_left && simple_right)
@@ -5613,6 +5998,11 @@ fn in_after_non_column(text: &str) -> bool {
                 before = before[..before.len() - 3].trim_end();
             }
             if before.ends_with(|c: char| c.is_ascii_digit() || c == '\'' || c == ')') {
+                return true;
+            }
+            // `2 * k IN (…)`: arithmetic that ends in a column.
+            let word = before.rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '$'))).map_or(0, |at| past_char_at(before, at));
+            if before[..word].trim_end().ends_with(['+', '*', '/', '-']) {
                 return true;
             }
         }
@@ -5713,7 +6103,7 @@ fn compares_a_computed_jsonb(body: &str, schema: &SmallVec<[SchemaField; 20]>) -
 /// Whether `text` holds a containment operator: only the gate;
 /// [`contains_over_a_computed_side`] decides each term.
 fn mentions_containment(text: &str) -> bool {
-    text.contains("@>") || text.contains("<@")
+    text.contains("@>") || text.contains("<@") || text.contains("&&")
 }
 
 /// Whether `body` is a containment (`@>`, `<@`) with a document on the left
@@ -6607,6 +6997,7 @@ fn floats_for_the_scan(toks: Vec<Tok>, schema: &SmallVec<[SchemaField; 20]>, sca
     let toks = real_columns_against_doubles(toks, schema);
     let toks = if scan { numeric_columns_against_float_columns(toks, schema) } else { toks };
     let toks = if scan { date_columns_against_timestamp_columns(toks, schema) } else { toks };
+    let toks = if scan { integers_for_the_scan(toks, schema) } else { toks };
     if !toks.iter().any(|t| matches!(t, Tok::Float { .. })) {
         return Ok(toks);
     }
@@ -6781,6 +7172,8 @@ fn floats_for_the_scan(toks: Vec<Tok>, schema: &SmallVec<[SchemaField; 20]>, sca
     Ok(exact_columns_against_floats(own_scale_against_floats(toks, schema, scan), schema, scan)
         .into_iter()
         .map(|t| match t {
+            // One that is not finite is its quoted literal, read as any is.
+            Tok::Float { number, .. } if number.starts_with('\'') => Tok::Str(number),
             Tok::Float { number, .. } => Tok::Word(number),
             other => other,
         })
@@ -6814,6 +7207,303 @@ fn exact_column(name: &str, schema: &SmallVec<[SchemaField; 20]>) -> Option<(Str
         _ => return None,
     };
     Some((name.to_string(), scale, lo, hi))
+}
+
+/// The least and greatest value of the integer column `name` names.
+fn integer_column(name: &str, schema: &SmallVec<[SchemaField; 20]>) -> Option<(i128, i128)> {
+    use crate::core::db_type::DbType;
+    let (_, _, lo, hi) = exact_column(name, schema)?;
+    let resolved = resolve_column(name, schema)?;
+    let field = schema.iter().find(|f| !f.is_deleted && f.name == resolved)?;
+    (field.db_type != DbType::DECIMAL).then_some((lo, hi))
+}
+
+/// Whether `text`, a number as written, has a point or an exponent.
+fn is_decimal_literal(text: &str) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    digits.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+        && digits.bytes().any(|b| b.is_ascii_digit())
+        && digits.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
+        && digits.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+}
+
+/// The greatest integer not above the decimal `text`, and whether `text` is
+/// that integer. Read from the digits, at any length; a number past every
+/// integer type is held at the ends of an `i128`.
+fn decimal_floor(text: &str) -> Option<(i128, bool)> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (mantissa, exponent) = match digits.find(['e', 'E']) {
+        Some(at) => (&digits[..at], digits[at + 1..].parse::<i32>().ok()?),
+        None => (digits, 0),
+    };
+    let (whole, places) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digit = |at: usize| if at < whole.len() { whole.as_bytes()[at] } else { places.as_bytes()[at - whole.len()] };
+    let count = whole.len() + places.len();
+    if count == 0 || !(0..count).all(|at| digit(at).is_ascii_digit()) {
+        return None;
+    }
+    let Some(first) = (0..count).find(|&at| digit(at) != b'0') else {
+        return Some((0, true));
+    };
+    // Where the point falls among the digits.
+    let point = whole.len() as i64 + i64::from(exponent);
+    if point - first as i64 > 38 {
+        return Some((if negative { i128::MIN } else { i128::MAX }, true));
+    }
+    let mut value: i128 = 0;
+    for at in first as i64..point {
+        value = value * 10 + if (at as usize) < count { i128::from(digit(at as usize) - b'0') } else { 0 };
+    }
+    let exact = (point.max(first as i64) as usize..count).all(|at| digit(at) == b'0');
+    Some((if negative { -value - i128::from(!exact) } else { value }, exact))
+}
+
+/// `column op text` over an integer column of values `lo..=hi`, for a decimal
+/// `text`: the comparison with an integer that holds for the same values, NULL
+/// for NULL. `l < 9007199254740992.5` is `l <= 9007199254740992`; read as a
+/// double, the literal was 9007199254740992, and `=` found that row.
+fn against_decimal(op: &str, text: &str, lo: i128, hi: i128) -> Option<(&'static str, i128)> {
+    if !is_decimal_literal(text) {
+        return None;
+    }
+    let (floor, exact) = decimal_floor(text)?;
+    let (all, none) = (("<=", hi), (">", hi));
+    let below = matches!(op, "<" | "<=");
+    let above = matches!(op, ">" | ">=");
+    if !(below || above || matches!(op, "=" | "<>" | "!=")) {
+        return None;
+    }
+    if floor > hi || (floor == hi && !exact) {
+        return Some(if below || matches!(op, "<>" | "!=") { all } else { none });
+    }
+    if floor < lo {
+        return Some(if above || matches!(op, "<>" | "!=") { all } else { none });
+    }
+    Some(match op {
+        "=" if exact => ("=", floor),
+        "=" => none,
+        "<>" | "!=" if exact => ("<>", floor),
+        "<>" | "!=" => all,
+        "<" if exact => ("<", floor),
+        ">=" if exact => (">=", floor),
+        "<" | "<=" => ("<=", floor),
+        _ => (">", floor),
+    })
+}
+
+/// An integer spelled as PostgreSQL 16 reads one and the scan does not:
+/// `0x1F`, `0o17`, `0b11`, `1_000`.
+fn spelled_integer(text: &str) -> Option<i128> {
+    let digits = text.trim().trim_start_matches(['-', '+']);
+    (digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits.bytes().any(|b| matches!(b, b'x' | b'X' | b'o' | b'O' | b'b' | b'B' | b'_')))
+    .then(|| crate::core::rql::expr::pg_integer_text(text))
+    .flatten()
+}
+
+/// The constants integer columns are compared with, as integers the scan
+/// reads exactly:
+///
+/// - a decimal, in a comparison or an `IN` list ([`against_decimal`]); an item
+///   of a list that is no integer equals no value and is left out;
+/// - a quoted integer in one of PostgreSQL 16's spellings, `i = '0x10'`, and a
+///   bare one (`i = 1_000`) wherever it stands.
+///
+/// Only a bare column beside a bare constant: a neighbour that binds tighter
+/// makes either an operand of more. The two bounds of a `BETWEEN` are read
+/// where it is written out.
+fn integers_for_the_scan(toks: Vec<Tok>, schema: &SmallVec<[SchemaField; 20]>) -> Vec<Tok> {
+    // Asked of every clause, without a copy: nothing to do for `id = 5`.
+    let may = |t: &Tok| match t {
+        Tok::Word(w) => {
+            w.trim_start_matches('-').starts_with(|c: char| c.is_ascii_digit() || c == '.')
+                && !w.trim_start_matches('-').bytes().all(|b| b.is_ascii_digit())
+        }
+        Tok::Str(s) => {
+            s.trim_start_matches(['\'', ' ', '-', '+']).starts_with(|c: char| c.is_ascii_digit())
+                && s.bytes().any(|b| matches!(b, b'x' | b'X' | b'o' | b'O' | b'b' | b'B' | b'_'))
+        }
+        _ => false,
+    };
+    if !toks.iter().any(may) {
+        return toks;
+    }
+    fn comparison(t: Option<&Tok>) -> Option<&str> {
+        match t {
+            Some(Tok::Sym(op)) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") => Some(op.as_str()),
+            _ => None,
+        }
+    }
+    let bare = |t: &Tok| match t {
+        Tok::Word(w) if may(t) => spelled_integer(w).map_or_else(|| t.clone(), |v| Tok::Word(v.to_string())),
+        other => other.clone(),
+    };
+    let binds = |t: Option<&Tok>| match t {
+        Some(Tok::Sym(op)) => !matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">="),
+        Some(Tok::Word(w)) => w.eq_ignore_ascii_case("between") || w.eq_ignore_ascii_case("collate"),
+        _ => false,
+    };
+    // Where a term may start: a sign there is the number's own.
+    let starts = |i: usize| match i.checked_sub(1).map(|k| &toks[k]) {
+        None | Some(Tok::LPar) => true,
+        Some(t) => t.is_keyword("and") || t.is_keyword("or") || t.is_keyword("not"),
+    };
+    let column_at = |i: usize| -> Option<(&str, i128, i128)> {
+        let Some(Tok::Word(w)) = toks.get(i) else { return None };
+        integer_column(w, schema).map(|(lo, hi)| (w.as_str(), lo, hi))
+    };
+    // A decimal constant and the index after it, its sign a token of its own
+    // or not.
+    let decimal_at = |i: usize| -> Option<(std::borrow::Cow<str>, usize)> {
+        match (toks.get(i)?, toks.get(i + 1)) {
+            (Tok::Word(w), _) if is_decimal_literal(w) => Some((w.as_str().into(), i + 1)),
+            (Tok::Sym(sign), Some(Tok::Word(w))) if matches!(sign.as_str(), "-" | "+") && !w.starts_with('-') && is_decimal_literal(w) => {
+                Some((format!("{sign}{w}").into(), i + 2))
+            }
+            _ => None,
+        }
+    };
+    let quoted_at = |i: usize, lo: i128, hi: i128| -> Option<Tok> {
+        let Some(Tok::Str(s)) = toks.get(i) else { return None };
+        // One the column cannot hold is refused as it is written.
+        spelled_integer(s.strip_prefix('\'')?.strip_suffix('\'')?)
+            .filter(|v| (lo..=hi).contains(v))
+            .map(|v| Tok::Word(v.to_string()))
+    };
+    let mirror = |op: &str| match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        "=" => "=",
+        _ => "<>",
+    };
+    let written = |column: &str, (op, value): (&'static str, i128)| {
+        [Tok::Word(column.to_string()), Tok::Sym(op.to_string()), Tok::Word(value.to_string())]
+    };
+    let mut out: Vec<Tok> = Vec::with_capacity(toks.len());
+    let mut i = 0usize;
+    while i < toks.len() {
+        // column op constant
+        if let Some(op) = comparison(toks.get(i + 1))
+            && !binds(i.checked_sub(1).and_then(|k| toks.get(k)))
+        {
+            if let Some((number, next)) = decimal_at(i + 2)
+                && !binds(toks.get(next))
+                && let Some((column, lo, hi)) = column_at(i)
+                && let Some(compared) = against_decimal(op, &number, lo, hi)
+            {
+                out.extend(written(column, compared));
+                i = next;
+                continue;
+            }
+            if matches!(toks.get(i + 2), Some(t @ Tok::Str(_)) if may(t))
+                && !binds(toks.get(i + 3))
+                && let Some((_, lo, hi)) = column_at(i)
+                && let Some(value) = quoted_at(i + 2, lo, hi)
+            {
+                out.extend([toks[i].clone(), toks[i + 1].clone(), value]);
+                i += 3;
+                continue;
+            }
+        }
+        // constant op column
+        if starts(i) {
+            if let Some((number, next)) = decimal_at(i)
+                && let Some(op) = comparison(toks.get(next))
+                && !binds(toks.get(next + 2))
+                && let Some((column, lo, hi)) = column_at(next + 1)
+                && let Some(compared) = against_decimal(mirror(op), &number, lo, hi)
+            {
+                out.extend(written(column, compared));
+                i = next + 2;
+                continue;
+            }
+            if may(&toks[i])
+                && comparison(toks.get(i + 1)).is_some()
+                && !binds(toks.get(i + 3))
+                && let Some((_, lo, hi)) = column_at(i + 2)
+                && let Some(value) = quoted_at(i, lo, hi)
+            {
+                out.extend([value, toks[i + 1].clone(), toks[i + 2].clone()]);
+                i += 3;
+                continue;
+            }
+        }
+        // column [NOT] IN (…)
+        let negated = toks.get(i + 1).is_some_and(|t| t.is_keyword("not"));
+        let open = i + 2 + usize::from(negated);
+        if toks.get(open - 1).is_some_and(|t| t.is_keyword("in"))
+            && matches!(toks.get(open), Some(Tok::LPar))
+            && !binds(i.checked_sub(1).and_then(|k| toks.get(k)))
+            && let Some((column, lo, hi)) = column_at(i)
+        {
+            let mut items: Vec<Tok> = Vec::new();
+            let mut changed = false;
+            let mut at = open + 1;
+            // A list holding a float compares as floats, which the passes
+            // after this one do; one holding anything nested is left too.
+            let closed = loop {
+                let mut item: Vec<Tok> = Vec::new();
+                let mut dropped = false;
+                if let Some((number, next)) = decimal_at(at)
+                    && matches!(toks.get(next), Some(Tok::Comma | Tok::RPar))
+                    && let Some((op, value)) = against_decimal("=", &number, lo, hi)
+                {
+                    changed = true;
+                    if op == "=" {
+                        item.push(Tok::Word(value.to_string()));
+                    } else {
+                        dropped = true;
+                    }
+                    at = next;
+                } else {
+                    while let Some(t) = toks.get(at).filter(|t| !matches!(t, Tok::Comma | Tok::RPar | Tok::LPar | Tok::Float { .. })) {
+                        item.push(match quoted_at(at, lo, hi) {
+                            Some(value) => {
+                                changed = true;
+                                value
+                            }
+                            None => bare(t),
+                        });
+                        at += 1;
+                    }
+                }
+                if !(dropped || item.is_empty()) {
+                    if !items.is_empty() {
+                        items.push(Tok::Comma);
+                    }
+                    items.extend(item);
+                }
+                match toks.get(at) {
+                    Some(Tok::Comma) => at += 1,
+                    Some(Tok::RPar) => break true,
+                    _ => break false,
+                }
+            };
+            if closed && changed {
+                if items.is_empty() {
+                    // No item is an integer: IN holds for no value, NOT IN
+                    // for every one, and neither for NULL.
+                    out.push(Tok::LPar);
+                    out.extend(written(column, if negated { ("<=", hi) } else { (">", hi) }));
+                    out.push(Tok::RPar);
+                } else {
+                    out.extend(toks[i..=open].iter().cloned());
+                    out.extend(items);
+                    out.push(Tok::RPar);
+                }
+                i = at + 1;
+                continue;
+            }
+        }
+        out.push(bare(&toks[i]));
+        i += 1;
+    }
+    out
 }
 
 /// The first `m` in `lo..=hi` where the monotone `holds` is true, searched
@@ -7033,7 +7723,10 @@ fn real_columns_against_doubles(toks: Vec<Tok>, schema: &SmallVec<[SchemaField; 
         };
         let rd = f64::from(r);
         let c = || Tok::Word(column.to_string());
-        let cmp = |op: &str| vec![c(), Tok::Sym(op.to_string()), Tok::Word(format!("{r}"))];
+        // An infinite one as the quoted literal a `real` column reads: `inf`
+        // was taken for a column's name.
+        let bound = || if r.is_infinite() { Tok::Str(if r > 0.0 { "'Infinity'" } else { "'-Infinity'" }.to_string()) } else { Tok::Word(format!("{r}")) };
+        let cmp = |op: &str| vec![c(), Tok::Sym(op.to_string()), bound()];
         let never = || vec![c(), Tok::Sym("<>".into()), c(), Tok::Word("AND".into()), c(), Tok::Sym("=".into()), c()];
         let always = || vec![c(), Tok::Sym("=".into()), c(), Tok::Word("OR".into()), c(), Tok::Sym("<>".into()), c()];
         let inner = if rd == v {
@@ -8389,6 +9082,29 @@ fn is_literal_item(item: &str) -> bool {
     ["NULL", "TRUE", "FALSE"].iter().any(|k| base.eq_ignore_ascii_case(k))
 }
 
+/// `item` without the parentheses around it, when they hold one constant or
+/// one name: `(-2)`, `(('a'))`, `('a'::text)`. `None` for anything else, a row
+/// or a subquery among them.
+fn bracketed_item(item: &str) -> Option<&str> {
+    let mut inner = item.trim();
+    while inner.starts_with('(') && matching_paren_at(inner, 0) == Some(inner.len() - 1) {
+        inner = inner[1..inner.len() - 1].trim();
+    }
+    let one = if inner.starts_with('\'') {
+        let rest = inner[crate::core::sql_scan::quoted_end(inner.as_bytes(), 0, b'\'')..].trim();
+        rest.is_empty()
+            || rest
+                .strip_prefix("::")
+                // A comma outside a type's own parentheses makes a row of it.
+                .is_some_and(|name| {
+                    name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_ (),[]".contains(&b)) && split_row_items(name).len() == 1
+                })
+    } else {
+        is_literal_item(inner) || is_lone_name(inner)
+    };
+    one.then_some(inner)
+}
+
 /// `x IN (n / 10, 2)` as `(x = n / 10 OR x = 2)`, and `x NOT IN (…)` as
 /// `(x <> … AND x <> …)`, when `x` is one name and the list holds anything
 /// but literals ("unexpected factor: Op("/")"). The same under SQL's three
@@ -8483,6 +9199,20 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                     || !integer_column(name)
                     || !items.iter().all(|item| integer_arithmetic(item))
                 {
+                    // `k IN ((-2), '1')`: a bracketed constant is the
+                    // constant. Its parenthesis read as a subquery's.
+                    if items.iter().any(|item| item.trim_start().starts_with('('))
+                        && let Some(plain) = items
+                            .iter()
+                            .map(|item| if item.trim_start().starts_with('(') { bracketed_item(item) } else { Some(*item) })
+                            .collect::<Option<Vec<&str>>>()
+                    {
+                        out.push_str(&clause[copied..=i]);
+                        out.push_str(&plain.join(", "));
+                        copied = close;
+                        i = close + 1;
+                        continue;
+                    }
                     i += 1;
                     continue;
                 }
@@ -8625,6 +9355,18 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
             if let Some(col) = resolve_column(raw, schema) {
                 // Look past the column at what follows.
                 let next = toks.get(i + 1);
+                // `col op value`, an integer column's against a decimal as
+                // [`against_decimal`] has it.
+                let compared_exactly = |op: &str, value: &str| -> String {
+                    let exact = (scan && is_decimal_literal(value))
+                        .then(|| integer_column(&col, schema))
+                        .flatten()
+                        .and_then(|(lo, hi)| against_decimal(op, value, lo, hi));
+                    match exact {
+                        Some((op, integer)) => format!("{col} {op} {integer}"),
+                        None => format!("{col} {op} {value}"),
+                    }
+                };
 
                 // `col ISNULL` / `col NOTNULL`, PostgreSQL's one-word
                 // spellings of `IS NULL` and `IS NOT NULL`.
@@ -8741,15 +9483,11 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                             continue;
                         }
 
+                        let compared = compared_exactly(if negated { "=" } else { "!=" }, &value);
                         out.push(match nullable::flag_field(&col, schema) {
-                            Some(flag) if negated => {
-                                format!("({} = 0 AND {} = {})", flag.name, col, value)
-                            }
-                            Some(flag) => {
-                                format!("({} = 1 OR {} != {})", flag.name, col, value)
-                            }
-                            None if negated => format!("{} = {}", col, value),
-                            None => format!("{} != {}", col, value),
+                            Some(flag) if negated => format!("({} = 0 AND {})", flag.name, compared),
+                            Some(flag) => format!("({} = 1 OR {})", flag.name, compared),
+                            None => compared,
                         });
                         i = after_value;
                         continue;
@@ -8896,7 +9634,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                     // `c` is NULL, and `a BETWEEN b AND c` never does then.
                     let half = |op: &str, bound: &str| match resolve_column(bound, schema) {
                         Some(c) => guard(&c, &format!("{} {} {}", col, op, c), schema),
-                        None => format!("{} {} {}", col, op, bound),
+                        None => compared_exactly(op, bound),
                     };
                     let fragment = if negated {
                         format!("({} OR {})", half("<", &lo), half(">", &hi))
@@ -10832,6 +11570,46 @@ mod lifted_operand_tests {
         }
     }
 
+    /// An integer column stays beside an integer, which its index is read
+    /// with.
+    #[test]
+    fn a_decimal_beside_an_integer_column_is_an_integer() {
+        for (clause, same) in [
+            ("age = 5.0", "age = 5"),
+            ("5.0 > age", "age < 5"),
+            ("age < 5.5", "age <= 5"),
+            ("age >= 5.5", "age > 5"),
+            ("age = 5.5", "age > 2147483647"),
+            ("age <> 5.5", "age <= 2147483647"),
+            ("age IN (5.0, 5.5, 0x10)", "age IN (5, 16)"),
+        ] {
+            assert_eq!(rewrite_scan_where(clause, &schema()), rewrite_scan_where(same, &schema()), "{clause}");
+        }
+        assert_eq!(rewrite_scan_where("age BETWEEN 0.5 AND 7.5", &schema()).as_deref(), Ok("(age > 0 AND age <= 7)"));
+    }
+
+    #[test]
+    fn the_floor_of_a_decimal_is_read_from_its_digits() {
+        for (text, want) in [
+            ("9007199254740992.5", Some((9007199254740992, false))),
+            ("-0.5", Some((-1, false))),
+            ("-3.000", Some((-3, true))),
+            ("0.0e5", Some((0, true))),
+            (".5", Some((0, false))),
+            ("5.", Some((5, true))),
+            ("1.25e1", Some((12, false))),
+            ("1.25e2", Some((125, true))),
+            ("125e-2", Some((1, false))),
+            ("1e-40", Some((0, false))),
+            ("1e40", Some((i128::MAX, true))),
+            ("-1e40", Some((i128::MIN, true))),
+            ("1.2.3", None),
+            ("", None),
+        ] {
+            assert_eq!(decimal_floor(text), want, "{text}");
+        }
+    }
+
     /// No stage after the lift may find a value, a comparison or a keyword
     /// inside a lifted operand: its text has no digit, quote or operator.
     #[test]
@@ -11102,6 +11880,9 @@ mod typed_constant_tests {
             ("n IN (9007199254740993.0::numeric, ' 7 '::int, -(2::int))".to_string(), "n IN (9007199254740993, 7, -2)".to_string()),
             ("(n = 3.6::integer AND k = 'x')".to_string(), "(n = 4 AND k = 'x')".to_string()),
             ("n >= '5'::smallint OR n = (2.5)::int".to_string(), "n >= 5 OR n = 3".to_string()),
+            ("n = '0x10'::int".to_string(), "n = 16".to_string()),
+            ("n IN ('1_000'::int, 1)".to_string(), "n IN (1000, 1)".to_string()),
+            ("k IN ('xyz'::varchar(1), 'a')".to_string(), "k IN ('x', 'a')".to_string()),
             ("n IN (2::int, NULL::int)".to_string(), "n IN (2, NULL)".to_string()),
             ("k IN ('a', NULL::character varying(3))".to_string(), "k IN ('a', NULL)".to_string()),
         ] {
