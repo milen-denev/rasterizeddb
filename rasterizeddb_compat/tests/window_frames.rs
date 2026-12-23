@@ -58,6 +58,27 @@ async fn frames_hold_the_rows_postgresql_puts_in_them() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_query_in_brackets_has_windows_of_its_own() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&server).await;
+    rows(&client, "CREATE TABLE f (id int PRIMARY KEY, n int)").await;
+    rows(&client, "INSERT INTO f SELECT i, i FROM generate_series(1, 5) i").await;
+    for (sql, want) in [
+        ("SELECT max(s) FROM (SELECT sum(n) OVER w AS s FROM f WINDOW w AS (ORDER BY id)) x", "15"),
+        ("WITH x AS (SELECT sum(n) OVER w AS s FROM f WINDOW w AS (ORDER BY id)) SELECT min(s) FROM x", "1"),
+        ("SELECT sum(s) OVER w FROM (SELECT sum(n) OVER w AS s FROM f WINDOW w AS (ORDER BY id DESC)) x WINDOW w AS (ORDER BY s) LIMIT 1", "5"),
+    ] {
+        assert_eq!(rows(&client, sql).await, [want], "{sql}");
+    }
+    // An outer window is not a subquery's.
+    let error = client
+        .simple_query("SELECT sum(s) OVER w FROM (SELECT sum(n) OVER w AS s FROM f) x WINDOW w AS (ORDER BY s)")
+        .await
+        .expect_err("no window w in the subquery");
+    assert!(error.code().is_some(), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_long_frame_does_not_cost_its_length_for_every_row() {
     let server = TestServer::start().await.expect("server");
     let client = connect(&server).await;

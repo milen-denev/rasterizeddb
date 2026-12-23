@@ -1370,15 +1370,74 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
 /// one, and the clause dropped: `OVER w … WINDOW w AS (ORDER BY x)` is
 /// `OVER (ORDER BY x)`, and `OVER (w ROWS …)` extends it as `OVER (ORDER BY
 /// x ROWS …)`. A window may name an earlier one (`WINDOW a AS (PARTITION BY
-/// p), b AS (a ORDER BY x)`). The clause of the outermost SELECT only.
+/// p), b AS (a ORDER BY x)`). Each query in brackets (a derived table, a CTE,
+/// a subquery) has a clause of its own, which names nothing outside it.
 ///
 /// `Ok(None)` when there is none; 42P20's message for an `OVER` naming a
 /// window the clause does not define.
 pub fn named_windows(sql: &str) -> Result<Option<String>, String> {
-    use crate::core::rql::join::find_keyword;
     if !contains_ignore_ascii_case(sql, b"over") {
         return Ok(None);
     }
+    if !contains_ignore_ascii_case(sql, b"window") {
+        return outer_named_windows(sql);
+    }
+    let inner = bracketed_named_windows(sql, 0)?;
+    Ok(outer_named_windows(inner.as_deref().unwrap_or(sql))?.or(inner))
+}
+
+/// [`named_windows`] of each query in brackets, the innermost first. One
+/// nested deeper than anyone writes is left as it is.
+fn bracketed_named_windows(sql: &str, depth: usize) -> Result<Option<String>, String> {
+    if depth > 64 {
+        return Ok(None);
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let word = sql[i + 1..].trim_start();
+        let is_query = ["SELECT", "WITH"].iter().any(|k| {
+            word.len() > k.len()
+                && word.as_bytes()[..k.len()].eq_ignore_ascii_case(k.as_bytes())
+                && !is_identifier_byte(word.as_bytes()[k.len()])
+        });
+        let close = if is_query { matching_close(sql, i) } else { None };
+        let Some(close) = close else {
+            i += 1;
+            continue;
+        };
+        let query = &sql[i + 1..close];
+        if contains_ignore_ascii_case(query, b"over") && contains_ignore_ascii_case(query, b"window") {
+            let inner = bracketed_named_windows(query, depth + 1)?;
+            let whole = outer_named_windows(inner.as_deref().unwrap_or(query))?.or(inner);
+            if let Some(text) = whole {
+                out.push_str(&sql[copied..=i]);
+                out.push_str(&text);
+                copied = close;
+            }
+        }
+        i = close + 1;
+    }
+    if copied == 0 {
+        return Ok(None);
+    }
+    out.push_str(&sql[copied..]);
+    Ok(Some(out))
+}
+
+/// [`named_windows`] of the outermost SELECT only.
+fn outer_named_windows(sql: &str) -> Result<Option<String>, String> {
+    use crate::core::rql::join::find_keyword;
     // With no clause, an `OVER name` still names a window that does not
     // exist (42P20, as PostgreSQL).
     let (at, clause_end) = match find_keyword(sql, "WINDOW", 0) {
