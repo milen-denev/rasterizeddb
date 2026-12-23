@@ -234,7 +234,12 @@ fn split_from(from: &str) -> Option<Vec<Joined>> {
 
 /// `sql` with each bare word in `merged` replaced by its expression, outside
 /// quotes, never a qualified name's part, a call's name or an alias after AS.
-fn replace_bare(sql: &str, merged: &[(String, String)]) -> String {
+/// In a subquery only where its own relations have no column of the name.
+fn replace_bare(sql: &str, merged: &[(String, String)], columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> String {
+    crate::core::stack_limit::must();
+    if merged.is_empty() {
+        return sql.to_string();
+    }
     let bytes = sql.as_bytes();
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut out = String::with_capacity(sql.len() + 16);
@@ -245,6 +250,21 @@ fn replace_bare(sql: &str, merged: &[(String, String)]) -> String {
             let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
             out.push_str(&sql[i..end]);
             i = end.max(i + 1);
+            continue;
+        }
+        if let Some(end) = crate::core::sql_scan::skip_comment(bytes, i) {
+            out.push_str(&sql[i..end]);
+            i = end.max(i + 1);
+            continue;
+        }
+        if b == b'('
+            && ["SELECT", "WITH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql[i + 1..].trim_start(), w))
+            && let Some(close) = crate::core::sql_scan::matching_close(sql, i)
+        {
+            out.push('(');
+            out.push_str(&replace_in_query(&sql[i + 1..close], merged, columns_of));
+            out.push(')');
+            i = close + 1;
             continue;
         }
         let quoted = b == b'"';
@@ -288,6 +308,167 @@ fn replace_bare(sql: &str, merged: &[(String, String)]) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
+    out
+}
+
+/// Where each set operator of `query` starts, and where the branch after it
+/// does: past `UNION`, `INTERSECT` or `EXCEPT` and its `ALL` or `DISTINCT`.
+fn set_operators(query: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for word in ["UNION", "INTERSECT", "EXCEPT"] {
+        let mut at = 0;
+        while let Some(start) = find_keyword(query, word, at) {
+            at = start + word.len();
+            let rest = query[at..].trim_start();
+            let quantifier = ["ALL", "DISTINCT"].iter().find(|q| crate::core::sql_scan::starts_with_keyword(rest, q));
+            let next = query.len() - rest.len() + quantifier.map_or(0, |q| q.len());
+            out.push((start, if quantifier.is_some() { next } else { at }));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Every name a query's `FROM` list, `source`, has: its relations' columns,
+/// and the relations themselves. `None` when one's columns are not known.
+fn names_read(source: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Vec<String>> {
+    let (plain, hidden) = hide_derived(source, columns_of).unwrap_or_else(|| (source.to_string(), Vec::new()));
+    let relations = crate::core::rql::join_write::source_relations(&plain);
+    // `generate_series(1, 3) g` and `unnest(…) g` have the one column `g`.
+    let lowered = plain.to_ascii_lowercase();
+    let series: usize = ["generate_series", "unnest"].iter().map(|f| lowered.matches(f).count()).sum();
+    let one_column = series == relations.iter().filter(|r| r.table.is_none()).count();
+    let mut out = Vec::new();
+    for r in relations {
+        let mut columns = match r.table.as_deref() {
+            Some(table) => match hidden.iter().find(|h| h.name == table) {
+                Some(h) => h.columns.clone()?,
+                None => columns_of(table)?,
+            },
+            None if one_column || !r.columns.is_empty() => Vec::new(),
+            None => return None,
+        };
+        // `t (a, b)` names the first columns.
+        for (at, name) in r.columns.iter().enumerate() {
+            match columns.get_mut(at) {
+                Some(column) => *column = name.clone(),
+                None => columns.push(name.clone()),
+            }
+        }
+        out.append(&mut columns);
+        out.push(r.label);
+        out.extend(r.table);
+    }
+    Some(out)
+}
+
+/// `query`, a subquery, with the names of `merged` it reads of the statement
+/// around it replaced. A name its own relations have is its own: `id IN
+/// (SELECT id FROM c)` over `a JOIN b USING (id)` was read as `IN (SELECT a.id
+/// FROM c)`, true of every row, and `(SELECT max(id) FROM c)` was the outer
+/// row's `id`. With a relation whose columns are not known here every name
+/// stays as written: one that is the outer query's is refused where it is
+/// resolved, not mistaken.
+fn replace_in_query(
+    query: &str,
+    merged: &[(String, String)],
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> String {
+    crate::core::stack_limit::must();
+    if crate::core::sql_scan::starts_with_keyword(query.trim_start(), "WITH") {
+        return query.to_string();
+    }
+    let operators = set_operators(query);
+    let in_set = !operators.is_empty();
+    let mut out = String::with_capacity(query.len() + 16);
+    let mut start = 0usize;
+    for (end, next) in operators.into_iter().chain([(query.len(), query.len())]) {
+        let branch = &query[start..end];
+        match find_keyword(branch, "FROM", 0) {
+            None => out.push_str(&replace_bare(branch, merged, columns_of)),
+            Some(from) => {
+                let (list, after) = (&branch[..from], &branch[from + "FROM".len()..]);
+                let ends = CLAUSE_ENDS.iter().filter_map(|k| find_keyword(after, k, 0)).min().unwrap_or(after.len());
+                let (source, tail) = after.split_at(ends);
+                match names_read(source, columns_of) {
+                    None => out.push_str(branch),
+                    Some(own) => {
+                        let seen: Vec<(String, String)> =
+                            merged.iter().filter(|(name, _)| !own.contains(name)).cloned().collect();
+                        out.push_str(&replace_bare(list, &seen, columns_of));
+                        out.push_str(&branch[from..from + "FROM".len()]);
+                        out.push_str(&replace_bare(source, &seen, columns_of));
+                        out.push_str(&replace_tail(tail, &seen, &aliases_of(list), in_set, columns_of));
+                    }
+                }
+            }
+        }
+        out.push_str(&query[end..next]);
+        start = next;
+    }
+    out
+}
+
+/// The names a select list gives its items with an alias. (`SELECT` may stand
+/// before the first.)
+fn aliases_of(list: &str) -> Vec<String> {
+    let list = list.trim();
+    let list = if crate::core::sql_scan::starts_with_keyword(list, "SELECT") { &list["SELECT".len()..] } else { list };
+    crate::core::sql_scan::split_top_level(crate::core::rql::cte::without_set_quantifier(list), b',')
+        .into_iter()
+        .filter_map(|item| crate::core::rql::lexer_query::split_alias(item).1)
+        .collect()
+}
+
+/// `tail`, what follows a query's `FROM` list, with the bare names of
+/// `merged` replaced, but not an `ORDER BY` term that is one of `outputs`:
+/// alone there, a name is the output column's before it is a table's. (`SELECT
+/// -v AS id … ORDER BY id` was sorted by the tables' `id`.) The `ORDER BY`
+/// after a set operation (`in_set`) names nothing but outputs.
+fn replace_tail(
+    tail: &str,
+    merged: &[(String, String)],
+    outputs: &[String],
+    in_set: bool,
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> String {
+    let by = find_keyword(tail, "ORDER", 0).and_then(|at| Some((at, find_keyword(tail, "BY", at)? + "BY".len())));
+    let Some((order, terms_at)) = by else { return replace_bare(tail, merged, columns_of) };
+    let end = ["LIMIT", "OFFSET", "FETCH", "FOR"]
+        .iter()
+        .filter_map(|k| find_keyword(tail, k, terms_at))
+        .min()
+        .unwrap_or(tail.len());
+    let mut out = replace_bare(&tail[..order], merged, columns_of);
+    if in_set {
+        out.push_str(&tail[order..end]);
+    } else {
+        let terms: Vec<String> = crate::core::sql_scan::split_top_level(&tail[terms_at..end], b',')
+            .into_iter()
+            .map(|term| {
+                let name_end = if term.starts_with('"') {
+                    crate::core::sql_scan::quoted_end(term.as_bytes(), 0, b'"')
+                } else {
+                    term.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(term.len())
+                };
+                let after = term[name_end..].trim_start();
+                let alone = after.is_empty()
+                    || ["ASC", "DESC", "NULLS", "USING"].iter().any(|k| crate::core::sql_scan::starts_with_keyword(after, k));
+                if alone && outputs.contains(&unquote(&term[..name_end])) {
+                    term.to_string()
+                } else {
+                    replace_bare(term, merged, columns_of)
+                }
+            })
+            .collect();
+        out.push_str(&tail[order..terms_at]);
+        out.push(' ');
+        out.push_str(&terms.join(", "));
+        if end < tail.len() {
+            out.push(' ');
+        }
+    }
+    out.push_str(&replace_bare(&tail[end..], merged, columns_of));
     out
 }
 
@@ -341,7 +522,7 @@ pub(crate) fn rewrite_statement(
     }
 }
 
-/// Each parenthesised `SELECT` in `sql` with its USING rewritten
+/// Each parenthesised query or write in `sql` with its USING rewritten
 /// ([`rewrite_statement`]); `None` when none changed.
 fn rewrite_subqueries(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Result<Option<String>, Refusal> {
     let bytes = sql.as_bytes();
@@ -357,7 +538,8 @@ fn rewrite_subqueries(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
         if bytes[i] == b'(' {
             let inner_start = i + 1;
             let rest = sql[inner_start..].trim_start();
-            if rest.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+            // (`WITH d AS (DELETE … USING a JOIN b USING (id) …)` too.)
+            if ["SELECT", "UPDATE", "DELETE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(rest, w)) {
                 if let Some(close) = crate::core::sql_scan::matching_close(sql, i) {
                     let inner = &sql[inner_start..close];
                     if let Some(rewritten) = rewrite_statement(inner, columns_of) {
@@ -389,7 +571,12 @@ fn rewrite_subqueries(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
 /// (`join (select s.r, … as nspname from generate_series(…) as s(r)) as r
 /// using (nspname)`), and it was "JOIN of '__cte_r_…' is missing its ON
 /// condition". `None` for anything else.
-fn qualified_using(sql: &str, from_start: usize, from_end: usize) -> Option<String> {
+fn qualified_using(
+    sql: &str,
+    from_start: usize,
+    from_end: usize,
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Option<String> {
     let from_text = &sql[from_start..from_end];
     let join = find_keyword(from_text, "JOIN", 0)?;
     if find_keyword(from_text, "JOIN", join + 4).is_some() {
@@ -435,7 +622,7 @@ fn qualified_using(sql: &str, from_start: usize, from_end: usize) -> Option<Stri
     // Nothing reads a merged column bare, and no bare `*` would list both.
     let outside = format!("{} {}", &sql[..from_start], &sql[from_end..]);
     let sentinel: Vec<(String, String)> = columns.iter().map(|c| (c.clone(), "\u{1}".to_string())).collect();
-    if replace_bare(&outside, &sentinel).contains('\u{1}') {
+    if replace_bare(&outside, &sentinel, columns_of).contains('\u{1}') {
         return None;
     }
     // (Up to the word `FROM`: with it, no `*` was the last of its item, and
@@ -760,12 +947,193 @@ fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Op
     Some(Ok(Item { text: from_out, columns, merged }))
 }
 
-/// [`rewrite_statement`] for the statement's own FROM.
+/// Each comma-separated item of a `FROM` list, joined on its own, its merged
+/// columns its own: `a, c RIGHT JOIN b USING (id)` was "JOIN of 'b' is missing
+/// its ON condition". `true` beside them when the columns of one are not
+/// known. `None` when one cannot be read here.
+fn read_items(from_text: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Result<(Vec<Item>, bool), Refusal>> {
+    let mut read = Vec::new();
+    let mut unknown = false;
+    for item in crate::core::sql_scan::split_top_level(from_text, b',') {
+        match join_item(item, columns_of) {
+            Some(Ok(item)) => read.push(item),
+            Some(Err(refusal)) => return Some(Err(refusal)),
+            None => {
+                read.push(unjoined_item(item)?);
+                unknown = true;
+            }
+        }
+    }
+    Some(Ok((read, unknown)))
+}
+
+/// The merged names a statement over `items` may read bare. A name merged in
+/// one item that another item has too is ambiguous read bare: left as
+/// written, it is refused so.
+fn merged_names(items: &[Item]) -> Vec<(String, String)> {
+    items
+        .iter()
+        .enumerate()
+        .flat_map(|(k, r)| r.merged.iter().map(move |m| (k, m)))
+        .filter(|(k, (name, _))| !items.iter().enumerate().any(|(o, r)| o != *k && r.columns.iter().any(|(n, _)| n == name)))
+        .map(|(_, m)| m.clone())
+        .collect()
+}
+
+/// An item of a select or `RETURNING` list: `*` as `star`, a merged column
+/// under its own name, and what an expression reads of one replaced.
+fn listed_item(
+    item: &str,
+    star: &str,
+    merged: &[(String, String)],
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> String {
+    let item = item.trim();
+    if item == "*" {
+        return star.to_string();
+    }
+    let (expr, alias) = crate::core::rql::lexer_query::split_alias(item);
+    if alias.is_none() && expr.trim().bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'"') {
+        let name = unquote(expr);
+        if let Some((_, e)) = merged.iter().find(|(n, _)| *n == name) {
+            return format!("{e} AS {}", quote(&name));
+        }
+    }
+    replace_bare(item, merged, columns_of)
+}
+
+/// Every column of `items` as a select list, each under its own name.
+fn star_of(items: &[Item]) -> String {
+    items
+        .iter()
+        .flat_map(|item| &item.columns)
+        .map(|(n, e)| if n.is_empty() { e.clone() } else { format!("{e} AS {}", quote(n)) })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// [`rewrite_statement`] for the statement's own FROM, that of each branch
+/// when it is a set operation: a `USING` in the second one was "missing its ON
+/// condition".
 fn rewrite_top(
     sql: &str,
     columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
 ) -> Option<Result<String, Refusal>> {
     let trimmed = sql.trim().trim_end_matches(';').trim_end();
+    let query = trimmed.starts_with('(') || crate::core::sql_scan::starts_with_keyword(trimmed, "SELECT");
+    if !query {
+        return rewrite_write(trimmed, columns_of);
+    }
+    let operators = set_operators(trimmed);
+    if operators.is_empty() {
+        return rewrite_select(trimmed, false, columns_of);
+    }
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    let mut changed = false;
+    let mut start = 0usize;
+    for (end, next) in operators.into_iter().chain([(trimmed.len(), trimmed.len())]) {
+        match rewrite_select(&trimmed[start..end], true, columns_of) {
+            Some(Ok(branch)) => {
+                changed = true;
+                out.push(' ');
+                out.push_str(&branch);
+                out.push(' ');
+            }
+            Some(Err(refusal)) => return Some(Err(refusal)),
+            None => out.push_str(&trimmed[start..end]),
+        }
+        out.push_str(&trimmed[end..next]);
+        start = next;
+    }
+    changed.then(|| Ok(out.trim().to_string()))
+}
+
+/// An `UPDATE … FROM` or a `DELETE … USING` whose list joins by `USING` or
+/// `NATURAL`: the list as `ON` joins, and the merged columns by what they are
+/// in the values, the condition and `RETURNING`. A bare merged column in the
+/// condition was read as the target's when a row was rechecked, and refused.
+/// `None` for any other statement, and for a list not known here.
+fn rewrite_write(text: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Result<String, Refusal>> {
+    let (body, returning) = match crate::core::rql::lexer_ir::returning_split(text) {
+        Some((body, list)) => (body, Some(list)),
+        None => (text, None),
+    };
+    let write = crate::core::rql::policies::write_target(body)?;
+    let sources = write.joined?;
+    if find_keyword(sources, "USING", 0).is_none() && find_keyword(sources, "NATURAL", 0).is_none() {
+        return None;
+    }
+    let (plain, hidden) = hide_derived(sources, columns_of).unwrap_or_else(|| (sources.to_string(), Vec::new()));
+    let named = |name: &str| match hidden.iter().find(|h| h.name == name) {
+        Some(h) => h.columns.clone(),
+        None => columns_of(name),
+    };
+    let items = match read_items(&plain, &named)? {
+        Ok((items, false)) => items,
+        // One of unknown columns may have the merged name as well.
+        Ok((_, true)) => return None,
+        // (Names read off a text, as in `rewrite_select`.)
+        Err(_) if !hidden.is_empty() => return None,
+        Err(refusal) => return Some(Err(refusal)),
+    };
+    // A name the target has too is ambiguous bare, and refused so where the
+    // write's names are read (`join_write::Names`).
+    let target = columns_of(&unquote(crate::core::sql_scan::last_name_segment(write.text.split_whitespace().next()?)))?;
+    let merged: Vec<(String, String)> = merged_names(&items).into_iter().filter(|(name, _)| !target.contains(name)).collect();
+    let mut source = items.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(", ");
+    for h in &hidden {
+        crate::core::cancel::text_read(source.len());
+        source = source.replacen(&format!("{} {}", h.name, h.label), &h.text, 1);
+    }
+    let sources_at = sources.as_ptr() as usize - body.as_ptr() as usize;
+    let mut out = String::with_capacity(text.len() + 64);
+    if write.set.is_empty() {
+        out.push_str(&body[..sources_at]);
+    } else {
+        // The assigned column is the target's, whatever its name.
+        let set_at = write.set.as_ptr() as usize - body.as_ptr() as usize;
+        let values: Vec<String> = crate::core::sql_scan::split_top_level(write.set, b',')
+            .into_iter()
+            .map(|assignment| match crate::core::sql_scan::split_top_level(assignment, b'=').first() {
+                Some(column) if column.len() < assignment.len() => {
+                    format!("{column}{}", replace_bare(&assignment[column.len()..], &merged, columns_of))
+                }
+                _ => assignment.to_string(),
+            })
+            .collect();
+        out.push_str(&body[..set_at]);
+        out.push(' ');
+        out.push_str(&values.join(", "));
+        out.push(' ');
+        out.push_str(&body[set_at + write.set.len()..sources_at]);
+    }
+    if !out.ends_with(char::is_whitespace) {
+        out.push(' ');
+    }
+    out.push_str(&source);
+    out.push(' ');
+    out.push_str(replace_bare(&body[sources_at + sources.len()..], &merged, columns_of).trim());
+    if let Some(list) = returning {
+        // PostgreSQL lists the target's columns first.
+        let star = format!("{}.*, {}", write.qualifier, star_of(&items));
+        let list: Vec<String> = crate::core::sql_scan::split_top_level(list, b',')
+            .into_iter()
+            .map(|item| listed_item(item, &star, &merged, columns_of))
+            .collect();
+        out.truncate(out.trim_end().len());
+        out.push_str(" RETURNING ");
+        out.push_str(&list.join(", "));
+    }
+    Some(Ok(out.trim_end().to_string()))
+}
+
+/// [`rewrite_top`] for one `SELECT`; `in_set` for a set operation's branch.
+fn rewrite_select(
+    sql: &str,
+    in_set: bool,
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Option<Result<String, Refusal>> {
+    let trimmed = sql.trim();
     if !trimmed
         .get(..6)
         .is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
@@ -795,52 +1163,30 @@ fn rewrite_top(
         // spelling of a column). A refusal over them is not PostgreSQL's: the
         // join is left for the pass that sees the built relation, which
         // refuses it if the column is really missing.
-        let mut done = rewrite_top(&text, &named)?.ok()?;
+        let mut done = rewrite_select(&text, in_set, &named)?.ok()?;
         for h in &hidden {
             crate::core::cancel::text_read(done.len());
             done = done.replacen(&format!("{} {}", h.name, h.label), &h.text, 1);
         }
         return Some(Ok(done));
     }
-    // Each comma-separated item is joined on its own, its merged columns
-    // its own: `a, c RIGHT JOIN b USING (id)` was "JOIN of 'b' is missing its
-    // ON condition".
-    let mut read = Vec::new();
-    let mut unknown = false;
-    for item in crate::core::sql_scan::split_top_level(from_text, b',') {
-        match join_item(item, columns_of) {
-            Some(Ok(item)) => read.push(item),
-            Some(Err(refusal)) => return Some(Err(refusal)),
-            None => match unjoined_item(item) {
-                Some(item) => {
-                    unknown = true;
-                    read.push(item);
-                }
-                None => return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok),
-            },
-        }
-    }
+    let (read, unknown) = match read_items(from_text, columns_of) {
+        Some(Ok(read)) => read,
+        Some(Err(refusal)) => return Some(Err(refusal)),
+        None => return qualified_using(trimmed, from + 4, from + 4 + end, columns_of).map(Ok),
+    };
     // A merged name read bare may be the unknown item's as well, which is
     // ambiguous: left for the pass that knows its columns.
     if unknown {
         let sentinel: Vec<(String, String)> =
             read.iter().flat_map(|r| &r.merged).map(|(name, _)| (name.clone(), "\u{1}".to_string())).collect();
         let outside = format!("{} {}", &trimmed[..from], &after[end..]);
-        if replace_bare(&outside, &sentinel).contains('\u{1}') {
-            return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok);
+        if replace_bare(&outside, &sentinel, columns_of).contains('\u{1}') {
+            return qualified_using(trimmed, from + 4, from + 4 + end, columns_of).map(Ok);
         }
     }
     let from_out = read.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(", ");
-    // A name merged in one item that another item has too is ambiguous read
-    // bare: left as written, it is refused so.
-    let merged: Vec<(String, String)> = read
-        .iter()
-        .enumerate()
-        .flat_map(|(k, r)| r.merged.iter().map(move |m| (k, m)))
-        .filter(|(k, (name, _))| !read.iter().enumerate().any(|(o, r)| o != *k && r.columns.iter().any(|(n, _)| n == name)))
-        .map(|(_, m)| m.clone())
-        .collect();
-    let columns: Vec<(String, String)> = read.into_iter().flat_map(|r| r.columns).collect();
+    let merged = merged_names(&read);
     // The select list: `*` as the merged list; a bare merged column under its
     // own name.
     let list_start = {
@@ -858,33 +1204,18 @@ fn rewrite_top(
             }
     };
     let list = &trimmed[list_start..from];
+    let star = star_of(&read);
     let items: Vec<String> = crate::core::sql_scan::split_top_level(list, b',')
         .into_iter()
-        .map(|item| {
-            let item = item.trim();
-            if item == "*" {
-                return columns
-                    .iter()
-                    .map(|(n, e)| if n.is_empty() { e.clone() } else { format!("{e} AS {}", quote(n)) })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-            }
-            let (expr, alias) = crate::core::rql::lexer_query::split_alias(item);
-            let name = unquote(expr);
-            if alias.is_none()
-                && merged.iter().any(|(n, _)| *n == name)
-                && expr
-                    .trim()
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'"')
-            {
-                let (_, e) = merged.iter().find(|(n, _)| *n == name).expect("found");
-                return format!("{e} AS {}", quote(&name));
-            }
-            replace_bare(item, &merged)
-        })
+        .map(|item| listed_item(item, &star, &merged, columns_of))
         .collect();
-    let tail = replace_bare(&after[end..], &merged);
+    // What ORDER BY finds among the outputs: an item's alias, and a merged
+    // column that is computed. (Any other is sorted by what it is.)
+    let mut outputs = aliases_of(list);
+    outputs.extend(merged.iter().filter(|(name, e)| {
+        e.starts_with("COALESCE(") && crate::core::sql_scan::split_top_level(list, b',').iter().any(|i| i.trim() == "*" || unquote(i) == *name)
+    }).map(|(name, _)| name.clone()));
+    let tail = replace_tail(&after[end..], &merged, &outputs, in_set, columns_of);
     Some(Ok(format!(
         "{} {} FROM {} {}",
         trimmed[..list_start].trim_end(),
@@ -1032,6 +1363,94 @@ mod tests {
         ] {
             assert!(rewrite_statement(left, &cols).is_none(), "{left}");
         }
+    }
+
+    /// `ub.id`-style names of an inner query are its own. Breaks when every
+    /// bare `id` is replaced: `IN (SELECT sa.id FROM se)` holds of every row.
+    #[test]
+    fn a_subquerys_own_column_is_not_the_merged_one() {
+        let from = "FROM sa sa JOIN sb sb ON sa.id = sb.id";
+        for (written, expected) in [
+            ("id IN (SELECT k FROM sc WHERE z > id)", "sa.id IN (SELECT k FROM sc WHERE z > sa.id)"),
+            ("id IN (SELECT id FROM sb WHERE w = 1)", "sa.id IN (SELECT id FROM sb WHERE w = 1)"),
+            ("v = (SELECT max(id) FROM sb)", "v = (SELECT max(id) FROM sb)"),
+            ("EXISTS (SELECT 1 FROM sc AS q (id) WHERE id = 1)", "EXISTS (SELECT 1 FROM sc AS q (id) WHERE id = 1)"),
+            ("EXISTS (SELECT 1 FROM generate_series(1, id) g WHERE g = id)", "EXISTS (SELECT 1 FROM generate_series(1, sa.id) g WHERE g = sa.id)"),
+            ("EXISTS (SELECT 1 FROM (SELECT k AS id FROM sc) d WHERE id = 1)", "EXISTS (SELECT 1 FROM (SELECT k AS id FROM sc) d WHERE id = 1)"),
+            ("EXISTS (SELECT 1 FROM (SELECT z FROM sc) d WHERE z = id)", "EXISTS (SELECT 1 FROM (SELECT z FROM sc) d WHERE z = sa.id)"),
+            // Each branch reads its own relations.
+            ("id IN (SELECT id FROM sb UNION SELECT z + id FROM sc)", "sa.id IN (SELECT id FROM sb UNION SELECT z + sa.id FROM sc)"),
+            // Not known here whose it is: as written.
+            ("id IN (SELECT id FROM w)", "sa.id IN (SELECT id FROM w)"),
+            ("'id (SELECT id' = id", "'id (SELECT id' = sa.id"),
+            ("v = 'ä' AND id = 1", "v = 'ä' AND sa.id = 1"),
+        ] {
+            assert_eq!(rw(&format!("SELECT v FROM sa JOIN sb USING (id) WHERE {written}")), format!("SELECT v {from} WHERE {expected}"));
+        }
+        assert_eq!(
+            rw("SELECT id, (SELECT max(id) FROM sb) AS m FROM sa JOIN sb USING (id)"),
+            format!("SELECT sa.id AS id, (SELECT max(id) FROM sb) AS m {from}")
+        );
+    }
+
+    /// Breaks when a name alone in ORDER BY is a column of the tables before
+    /// it is an output: `SELECT -v AS id … ORDER BY id` was sorted by `sa.id`.
+    #[test]
+    fn order_by_names_an_output_first() {
+        let from = "FROM sa sa JOIN sb sb ON sa.id = sb.id";
+        assert_eq!(rw("SELECT -v AS id FROM sa JOIN sb USING (id) ORDER BY id DESC LIMIT 2"), format!("SELECT -v AS id {from} ORDER BY id DESC LIMIT 2"));
+        assert_eq!(rw("SELECT -v AS id FROM sa JOIN sb USING (id) ORDER BY id + 1, w"), format!("SELECT -v AS id {from} ORDER BY sa.id + 1, w"));
+        assert_eq!(
+            rw("SELECT id, count(*) FROM sa FULL JOIN sb USING (id) GROUP BY id ORDER BY id"),
+            "SELECT COALESCE(sa.id, sb.id) AS id, count(*) FROM sa sa FULL JOIN sb sb ON sa.id = sb.id \
+             GROUP BY COALESCE(sa.id, sb.id) ORDER BY id"
+        );
+        assert!(rw("SELECT v FROM sa FULL JOIN sb USING (id) ORDER BY id").ends_with("ORDER BY COALESCE(sa.id, sb.id)"));
+    }
+
+    /// Each branch of a set operation is joined, and the ORDER BY after the
+    /// last names the result's columns.
+    #[test]
+    fn a_set_operations_branches_are_joined() {
+        assert_eq!(
+            rw("SELECT id FROM sc UNION ALL SELECT id FROM sa JOIN sb USING (id) ORDER BY id"),
+            "SELECT id FROM sc UNION ALL SELECT sa.id AS id FROM sa sa JOIN sb sb ON sa.id = sb.id ORDER BY id"
+        );
+        assert_eq!(
+            rw("SELECT id FROM sa JOIN sb USING (id) EXCEPT SELECT id FROM sb WHERE id = 1"),
+            "SELECT sa.id AS id FROM sa sa JOIN sb sb ON sa.id = sb.id EXCEPT SELECT id FROM sb WHERE id = 1"
+        );
+    }
+
+    #[test]
+    fn a_joined_writes_sources_are_joined_by_using() {
+        let columns = |name: &str| match name {
+            "t" => Some(["tid", "v", "n"].map(String::from).to_vec()),
+            other => cols(other),
+        };
+        let write = |sql: &str| rewrite_statement(sql, &columns).unwrap().unwrap();
+        let from = "sa sa JOIN sb sb ON sa.id = sb.id AND sa.k = sb.k";
+        assert_eq!(
+            write("UPDATE t SET n = id + 1, v = 'id' FROM sa JOIN sb USING (id, k) WHERE tid = id AND k > 1"),
+            format!("UPDATE t SET n = sa.id + 1, v = 'id' FROM {from} WHERE tid = sa.id AND sa.k > 1")
+        );
+        assert_eq!(
+            write("UPDATE t AS x SET n = 1 FROM sa NATURAL JOIN sb WHERE x.tid = id RETURNING *"),
+            format!("UPDATE t AS x SET n = 1 FROM {from} WHERE x.tid = sa.id RETURNING x.*, sa.id AS id, sa.k AS k, sa.v AS v, sb.w AS w")
+        );
+        assert_eq!(
+            write("DELETE FROM t USING sa RIGHT JOIN sb USING (id) WHERE tid = id RETURNING id, w"),
+            "DELETE FROM t USING sa sa RIGHT JOIN sb sb ON sa.id = sb.id WHERE tid = sb.id RETURNING sb.id AS id, w"
+        );
+        assert_eq!(
+            write("WITH d AS (DELETE FROM t USING sa JOIN sb USING (id) WHERE tid = id RETURNING tid) SELECT * FROM d"),
+            "WITH d AS (DELETE FROM t USING sa sa JOIN sb sb ON sa.id = sb.id WHERE tid = sa.id RETURNING tid) SELECT * FROM d"
+        );
+        // The target's column of the name: left to be refused as ambiguous.
+        let both = write("UPDATE sc SET z = 1 FROM sa JOIN sb USING (id, k) WHERE k = 1");
+        assert!(both.ends_with("WHERE k = 1"), "{both}");
+        // An assigned column is the target's.
+        assert!(write("UPDATE sc SET k = k FROM sa JOIN sb USING (id) WHERE sc.z = id").contains("SET k = k FROM"));
     }
 
     #[test]
