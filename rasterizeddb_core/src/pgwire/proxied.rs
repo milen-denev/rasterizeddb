@@ -149,7 +149,8 @@ pub(crate) struct ClientEnd {
 
 /// How long an ended connection has to say so to its client and give back
 /// what it holds, before it is cut: a client that does not read would keep it.
-const ENDING: std::time::Duration = std::time::Duration::from_secs(5);
+/// Well within the five seconds `DROP DATABASE … FORCE` waits for it.
+const ENDING: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl ClientEnd {
     /// Ends the connection, and with it its sessions.

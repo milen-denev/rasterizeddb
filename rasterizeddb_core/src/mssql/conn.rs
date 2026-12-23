@@ -5936,6 +5936,9 @@ impl Session {
                 crate::pgwire::proxied::reaches(&me, &a.user, &a.database)
             };
             let (host, app, peer) = (self.host.clone(), self.app.clone(), self.peer.parse::<std::net::SocketAddr>().ok());
+            // It is `active` all through its batch, which says nothing of a
+            // transaction.
+            let open = self.trancount > 0 || self.in_user_block();
             x.sessions = crate::core::cancel::activities()
                 .into_iter()
                 .filter(|(pid, a)| *pid == own || a.state != "starting" && (superuser || reaches(a)))
@@ -5951,7 +5954,7 @@ impl Session {
                         address: if me { peer.map(|p| p.ip().to_string()) } else { a.client_addr.map(|i| i.to_string()) },
                         port: if me { peer.map(|p| p.port()) } else { a.client_port },
                         running,
-                        in_transaction: a.xact_start.is_some() && a.state != "active" || a.state.starts_with("idle in"),
+                        in_transaction: me && open || a.xact_start.is_some() && a.state != "active" || a.state.starts_with("idle in"),
                         command: if me {
                             "SELECT".to_string()
                         } else {

@@ -5408,6 +5408,12 @@ async fn tiberius_client_ends_with_its_session() {
         assert!(next.is_err(), "{sql}: the connection is closed");
         sessions_end(&pg, own, sql).await;
     }
+    // Its own transaction is counted, though its batch is at work.
+    for (sql, open) in [("BEGIN TRAN", 1), ("ROLLBACK", 0)] {
+        batch(&mut killer, sql).await.unwrap();
+        let count = "SELECT open_transaction_count FROM sys.dm_exec_sessions WHERE session_id = @@SPID";
+        assert_eq!(batch(&mut killer, count).await.unwrap()[0][0].get::<i32, _>(0), Some(open), "after {sql}");
+    }
     let own_id: i16 = batch(&mut killer, "SELECT CAST(@@SPID AS smallint)").await.unwrap()[0][0].get(0).unwrap();
     for (sql, code) in [(format!("KILL {own_id}"), 6104), ("KILL 2000000000".to_string(), 6106)] {
         let e = batch(&mut killer, &sql).await.unwrap_err();
