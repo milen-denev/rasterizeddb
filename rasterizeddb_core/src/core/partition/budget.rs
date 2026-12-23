@@ -586,8 +586,10 @@ static OPENING: AtomicUsize = AtomicUsize::new(0);
 /// The table files open when the descriptors were last counted.
 static FILES_AT_COUNT: AtomicU64 = AtomicU64::new(0);
 /// While a catalogue opens, the count waits for this many more table files:
-/// the reserve that stands for what the last count did not see.
-const RECOUNT_FILES: u64 = RESERVE;
+/// half the reserve that stands for what the last count did not see, so the
+/// other half is left for what opens until the new count has landed, and for
+/// the logs and files that are not counted as tables'.
+const RECOUNT_FILES: u64 = RESERVE / 2;
 
 /// Held while a catalogue opens its databases. A server that opens thousands
 /// of tables listed its descriptors every second meanwhile, each listing
