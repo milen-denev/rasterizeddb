@@ -4970,10 +4970,11 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
                     let word = &text[i..word_end];
                     if from_at.is_none() && word.eq_ignore_ascii_case("FROM") {
                         from_at = Some(word_end);
-                    } else if from_at.is_some()
-                        && ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "WINDOW", "FOR"]
-                            .iter()
-                            .any(|k| word.eq_ignore_ascii_case(k))
+                    } else if ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FOR"]
+                        .iter()
+                        .any(|k| word.eq_ignore_ascii_case(k))
+                        // (`unnest(a) AS order`, a label.)
+                        && !(from_at.is_none() && lower[..i].trim_end().ends_with(" as"))
                     {
                         list_end = i;
                         break;
@@ -4987,9 +4988,19 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
             }
             i += 1;
         }
+        // `SELECT unnest(ARRAY[1, 2]) AS a, unnest(ARRAY[3]) AS b`: over one
+        // row. One alone is read as a FROM item (`table_functions`).
+        let Some(from_at) = from_at else {
+            if !several {
+                return None;
+            }
+            let end = text[..list_end].trim_end().trim_end_matches(';').len();
+            text.insert_str(end, " FROM (SELECT 1 AS __one) AS __eo ");
+            continue;
+        };
         // One series for all the arrays of a SELECT, whose elements stand
         // side by side, NULL past the end of the shorter ones.
-        let known = expansion_in(&text, from_at?, list_end);
+        let known = expansion_in(&text, from_at, list_end);
         let alias = known.as_ref().map(|(alias, _)| alias.clone()).unwrap_or_else(|| {
             counter += 1;
             format!("__ea{counter}")
@@ -5768,6 +5779,13 @@ fn unnest_items(sql: &str) -> Option<String> {
     }
     let bytes = sql.as_bytes();
     let lower = sql.to_ascii_lowercase();
+    // A whole item, the first of a `SELECT DISTINCT` too.
+    let whole = |start: usize, end: usize| {
+        let word = "distinct".len();
+        let before = lower[..start].trim_end().as_bytes();
+        let distinct = before.ends_with(b"distinct") && before.len() > word && !is_identifier_byte(before[before.len() - word - 1]);
+        whole_select_item(sql, if distinct { before.len() - word } else { start }, end)
+    };
     // For each depth, the last of SELECT / FROM seen at it.
     let mut last: Vec<Option<bool>> = vec![None];
     let mut out = String::with_capacity(sql.len() + 64);
@@ -5808,7 +5826,7 @@ fn unnest_items(sql: &str) -> Option<String> {
                     let close = matching_close(sql, open)?;
                     out.push_str(&sql[copied..i]);
                     out.push_str(&format!("(information_schema._pg_expandarray({})).x", &sql[open + 1..close]));
-                    if whole_select_item(sql, i, close + 1) {
+                    if whole(i, close + 1) {
                         out.push_str(" AS unnest");
                     }
                     copied = close + 1;
@@ -5832,7 +5850,7 @@ fn unnest_items(sql: &str) -> Option<String> {
                         } else {
                             format!("((information_schema._pg_expandarray({array})).n + 0)")
                         });
-                        if whole_select_item(sql, i, close + 1) {
+                        if whole(i, close + 1) {
                             out.push_str(" AS generate_subscripts");
                         }
                         copied = close + 1;
@@ -8741,6 +8759,15 @@ mod tool_spelling_tests {
             "SELECT (i.indkey)[__ea1.__ean] AS n, (__ea1.__ean - 1) AS ord FROM pg_index i CROSS JOIN LATERAL \
              generate_series(1, array_length(i.indkey, 1)) AS __ea1(__ean) "
         );
+        // With no FROM, and as the first item of a DISTINCT.
+        assert_eq!(
+            read("SELECT unnest(ARRAY[1, 2]) AS a, unnest(ARRAY[3]) AS b ORDER BY 1"),
+            "SELECT (ARRAY[1, 2])[__ea1.__ean] AS a, (ARRAY[3])[__ea1.__ean] AS b FROM (SELECT 1 AS __one) AS __eo CROSS JOIN LATERAL \
+             generate_series(1, greatest(array_length(ARRAY[1, 2], 1), array_length(ARRAY[3], 1))) AS __ea1(__ean) ORDER BY 1"
+        );
+        assert_eq!(expand_array_calls("SELECT unnest(ARRAY[1, 2])"), None);
+        assert!(read("SELECT DISTINCT unnest(a) FROM t").contains("AS unnest FROM t"));
+        assert!(read("SELECT unnest(a) AS x FROM t EXCEPT SELECT 1").ends_with("AS __ea1(__ean) EXCEPT SELECT 1"));
         // Each SELECT has its own.
         let two = read("SELECT unnest(a) AS x FROM t UNION ALL SELECT unnest(b) AS x FROM u");
         assert_eq!(two.matches("CROSS JOIN LATERAL").count(), 2);
