@@ -1103,6 +1103,27 @@ async fn run_subquery_scaled(
     Box::pin(run_subquery_scaled_body(sql, database, tx, need, normalize)).await
 }
 
+/// For a query that holds an aggregate left to the columnar engine
+/// (`more_syntax::rewrite_in`): the engine's response, or, where it declines,
+/// the query as the row executor reads it. Neither for any other query.
+async fn columnar_or_respelled(sql: &str, database: &Arc<Database>, tx: TxId) -> (Option<Vec<u8>>, Option<String>) {
+    #[cfg(feature = "columnar")]
+    if crate::core::columnar::exec::may_answer(sql)
+        && crate::core::rql::more_syntax::left_for_columnar(sql)
+        && crate::core::rql::join::split_union(sql).is_none()
+    {
+        let scales = recognize_query_purpose(sql).and_then(|purpose| query_output_scales(&purpose, database));
+        return match Box::pin(crate::core::columnar::exec::try_run(database, sql, tx, scales)).await {
+            Some(Ok(rows)) => (Some(rows), None),
+            Some(Err(e)) => (Some(ddl_error(&e)), None),
+            None => (None, crate::core::rql::more_syntax::rewrite(sql)),
+        };
+    }
+    #[cfg(not(feature = "columnar"))]
+    let _ = (sql, database, tx);
+    (None, None)
+}
+
 /// [`run_subquery_scaled`] over a statement whose derived tables are
 /// relations by now.
 async fn run_subquery_scaled_body(
@@ -1159,6 +1180,8 @@ async fn run_subquery_scaled_body(
             found.inner_sql.trim()
         ));
     }
+    let (answered, respelled) = columnar_or_respelled(sql, database, tx).await;
+    let sql = respelled.as_deref().unwrap_or(sql);
 
     // A subquery with no FROM — `(SELECT 7)`, `(SELECT now())` — is its one
     // row, evaluated as the top level evaluates it (`rql::no_from`).
@@ -1184,7 +1207,10 @@ async fn run_subquery_scaled_body(
     // materialised into a temporary table read back as empty, and an empty
     // scalar subquery becomes `''`, which then failed to compare against a
     // typed column.
-    let response = Box::pin(execute_with_need(purpose, database.clone(), 0, tx, need)).await;
+    let response = match answered {
+        Some(response) => response,
+        None => Box::pin(execute_with_need(purpose, database.clone(), 0, tx, need)).await,
+    };
     match response.first() {
         Some(2) => {}
         Some(3) => {
@@ -1481,6 +1507,8 @@ async fn run_subquery_serialized(
     } else {
         sql
     };
+    let (answered, respelled) = columnar_or_respelled(sql, database, tx).await;
+    let sql = respelled.as_deref().unwrap_or(sql);
     // A subquery with no FROM, as [`run_subquery_scaled`] answers it.
     if recognize_query_purpose(sql).is_none() {
         if let Some(parsed) = crate::core::rql::no_from::parse(sql) {
@@ -1496,8 +1524,10 @@ async fn run_subquery_serialized(
     if !matches!(purpose, QueryPurpose::QueryRows(_)) {
         return Err("only a SELECT may appear as a subquery".to_string());
     }
-    let mut response =
-        Box::pin(execute_with_need(purpose, database.clone(), 0, tx, SubqueryNeed::All)).await;
+    let mut response = match answered {
+        Some(response) => response,
+        None => Box::pin(execute_with_need(purpose, database.clone(), 0, tx, SubqueryNeed::All)).await,
+    };
     match response.first() {
         Some(2) => {
             response.remove(0);

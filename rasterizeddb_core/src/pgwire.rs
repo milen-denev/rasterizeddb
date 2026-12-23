@@ -7394,6 +7394,12 @@ pub(crate) async fn describe_query(
     {
         return Ok(Some((fields, true)));
     }
+    // Nor does the engine take it: the aggregates left to it are described as
+    // the row executor reads them.
+    #[cfg(feature = "columnar")]
+    let respelled = if crate::core::columnar::exec::may_answer(stmt) { crate::core::rql::more_syntax::rewrite(stmt) } else { None };
+    #[cfg(feature = "columnar")]
+    let stmt = respelled.as_deref().unwrap_or(stmt);
     let grouping_sets = match crate::core::rql::grouping_sets::rewrite_statement(stmt) {
         Some(Ok(text)) => Some(text),
         _ => None,
@@ -13794,7 +13800,20 @@ where
     #[cfg(feature = "columnar")]
     let spared;
     #[cfg(feature = "columnar")]
-    let stmt = if crate::core::columnar::exec::wants(database, stmt) {
+    let whole = crate::core::columnar::exec::wants(database, stmt);
+    // An aggregate left to the engine (`regr_count`, `corr`), as the row
+    // executor reads it: declined for something beside it, it was "not
+    // supported yet".
+    #[cfg(feature = "columnar")]
+    let respelled = if asked { crate::core::rql::more_syntax::rewrite(stmt) } else { None };
+    #[cfg(feature = "columnar")]
+    if respelled.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    #[cfg(feature = "columnar")]
+    let stmt = respelled.as_deref().unwrap_or(stmt);
+    #[cfg(feature = "columnar")]
+    let stmt = if whole {
         match relational_rewrites(stmt, database) {
             Ok(None) => stmt,
             Ok(Some(text)) => {
