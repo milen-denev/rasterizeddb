@@ -331,6 +331,9 @@ fn work<'a>(
     parsed: Result<Statement, Failure>,
 ) -> analytics::Boxed<'a, io::Result<Result<String, Failure>>> {
     Box::pin(async move {
+        // What it says is said with its answer, as `crdb::work` does: the
+        // COMMIT of its own block dropped it, so it came inside BEGIN only.
+        let _notices = crate::core::notice::hold();
         let statement = match parsed {
             Ok(statement) => statement,
             Err(failure) => return Ok(Err(failure)),
