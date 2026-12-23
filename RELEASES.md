@@ -49,6 +49,7 @@ This release keeps the databases of different customers on one server further ap
 
 ### Queries
 
+- **A search for `c++`, `c#`, `notepad++` or `.net` finds those words.** The punctuation was dropped, so `c++` found every text with a `c`, and `notepad++` every `notepad`. `+` and `#` after a word and a dot before it now count, in a phrase and after a minus too. Indexes and stored columns do not change ([docs/search.md](docs/search.md)).
 - **Quoted names may hold any punctuation** (`"a]b"`, `"a.b"`, `"a-b"`, `"a""b"`, `"a'b"`, `"a,b"`, `"a(b"`, `"9a"`, and `a$b` without quotes): columns, tables, indexes, constraints, views, functions, types, sequences. A condition on such a column was refused if the column may be NULL (`unknown identifier '__null_a'`), and some characters were refused everywhere.
 - A column name with letters outside ASCII works in a join's `WHERE`, and `RENAME COLUMN` accepts one as the new name.
 - **An `UPDATE` or `DELETE` of a partitioned table that reads the same table reads it as it was before the statement**, in every partition, as in PostgreSQL: `UPDATE p SET v = v + (SELECT sum(v) FROM p)` adds one sum to every row. In a conflict with another writer the statement is run again, up to four times, and then fails with 40001.

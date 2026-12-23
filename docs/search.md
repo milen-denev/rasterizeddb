@@ -78,6 +78,7 @@ reads it:
 | `dark kni` | the last word is taken as unfinished: `knight`, `knife` |
 | `"dark knight"` | the two words side by side |
 | `dark -batman` | rows with `dark` and without `batman` |
+| `c++`, `c#`, `notepad++`, `.net` | the word with that punctuation: `+` and `#` after a word and a dot before it are part of it. `notepad` finds both |
 
 Options follow the text, by name:
 
@@ -129,7 +130,8 @@ further sort keys after the score. A search by words and meaning together
 by the words, several pages deep, and the nearest by meaning, each then
 scored by both. A row that is neither among the best by its words nor among
 the nearest by its meaning is not looked at, as in any search that joins
-the two. A search with a quoted phrase reads the rows its index proposes, as
+the two. A search with a quoted phrase, or with a word such as `c++`, reads the
+rows its index proposes, as
 does a statement that counts or has no `LIMIT`.
 
 | setting | |
