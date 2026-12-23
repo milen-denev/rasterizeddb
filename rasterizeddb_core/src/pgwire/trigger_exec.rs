@@ -4262,7 +4262,8 @@ async fn tuples_of_insert(
         }
         let mut out = Vec::new();
         for (select, defaulted) in selects.iter().zip(defaults) {
-            let rows = match query_resolved(database, state, select).await? {
+            let read = Box::pin(query_resolved(database, state, select));
+            let rows = match crate::core::rql::statement_snapshot::under(read_under.clone(), read).await? {
                 Ok(rows) => rows,
                 Err(e) => return Ok(Err(failure(e))),
             };
