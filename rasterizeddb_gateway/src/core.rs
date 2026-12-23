@@ -945,6 +945,42 @@ mod idle_tests {
         assert_ne!(core.session_id(), 0, "the session asked for is nobody's");
     }
 
+    /// A shard that is down keeps its own closes waiting, and nothing else a
+    /// core does each second.
+    #[tokio::test]
+    async fn a_shard_that_is_down_holds_up_no_other_work() {
+        let mut cfg = Config::default();
+        cfg.session_pool = 8;
+        cfg.session_pool_idle = Duration::ZERO;
+        cfg.shard_down_wait = Duration::from_secs(60);
+        let shared = Arc::new(crate::probe_shared(cfg));
+        let info = rasterizeddb_router::ShardInfo { id: 0, addr: "127.0.0.1:1".into(), standbys: vec![] };
+        shared.map.install(shared.map.get().with_shard_info(info).unwrap()).unwrap();
+        let core = Rc::new(Core::new(0, shared));
+        let link = core.link(0).unwrap();
+        link.circuit.set(Circuit::Down { until: Instant::now() + Duration::from_secs(60), backoff: Duration::from_secs(5) });
+        let login = core.shared.ended.now();
+        let route = crate::hooks::RouteWatch::new();
+        let kept = |id: u64| {
+            let seen = route.subscribe();
+            assert!(core.keep_idle(key("shop", id), id, 1, id, Some((route.clone(), seen)), login));
+        };
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                kept(7);
+                crate::each_second(&core);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(route.pooled(), 1, "its close waits for the shard");
+                // The next second comes all the same.
+                kept(8);
+                crate::each_second(&core);
+                assert!(core.expired_idle().is_empty(), "taken out, to be closed");
+                assert_eq!(route.pooled(), 2);
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn a_call_given_up_while_it_waits_is_counted_as_ended() {
         let mut cfg = Config::default();

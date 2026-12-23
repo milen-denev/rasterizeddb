@@ -14,6 +14,8 @@ use crate::core::sql_scan::{is_identifier_byte, matching_close, skip_comment, sk
 pub(crate) struct Prepared {
     pub types: Vec<String>,
     pub body: String,
+    /// Its place among what the session keeps, where that is counted.
+    pub _kept: Option<std::sync::Arc<crate::core::kept::Kept>>,
 }
 
 /// What a statement of this family asks for.
@@ -204,6 +206,7 @@ mod tests {
         let p = Prepared {
             types: vec!["bigint".into(), "bigint".into(), "bigint".into()],
             body: "SELECT id FROM t WHERE n < $1 ORDER BY id LIMIT $2 OFFSET $3".into(),
+            _kept: None,
         };
         assert_eq!(
             bind("p", &p, &["5".into(), "8".into(), "2".into()]).unwrap(),
@@ -215,7 +218,7 @@ mod tests {
             "SELECT id FROM t WHERE n < CAST(5 AS bigint) ORDER BY id LIMIT CAST('8' AS bigint) OFFSET 2"
         );
         // A column whose name ends in "limit" is not the keyword.
-        let q = Prepared { types: vec!["int".into()], body: "SELECT * FROM t WHERE ratelimit = $1".into() };
+        let q = Prepared { types: vec!["int".into()], body: "SELECT * FROM t WHERE ratelimit = $1".into(), _kept: None };
         assert_eq!(after_row_count_keyword("WHERE ratelimit "), false);
         assert_eq!(bind("q", &q, &["3".into()]).unwrap(), "SELECT * FROM t WHERE ratelimit = CAST(3 AS int)");
     }
@@ -236,18 +239,18 @@ mod tests {
 
     #[test]
     fn arguments_go_in_for_their_parameters() {
-        let p = Prepared { types: vec!["int".into(), "text".into()], body: "SELECT $1 + 1, '$1', $2".into() };
+        let p = Prepared { types: vec!["int".into(), "text".into()], body: "SELECT $1 + 1, '$1', $2".into(), _kept: None };
         assert_eq!(bind("p", &p, &["4".into(), "'x'".into()]).unwrap(), "SELECT CAST(4 AS int) + 1, '$1', 'x'");
         // A string for a text parameter goes in as written, so an operand
         // that reads a literal (a JSON key) takes it; anything else is cast.
-        let key = Prepared { types: vec!["text".into(), "varchar(2)".into()], body: "SELECT d -> $1 ->> 'k', $2".into() };
+        let key = Prepared { types: vec!["text".into(), "varchar(2)".into()], body: "SELECT d -> $1 ->> 'k', $2".into(), _kept: None };
         assert_eq!(
             bind("k", &key, &["'0'".into(), "'abc'".into()]).unwrap(),
             "SELECT d -> '0' ->> 'k', CAST('abc' AS varchar(2))"
         );
         assert_eq!(bind("k", &key, &["upper('a')".into(), "'x'".into()]).unwrap(), "SELECT d -> CAST(upper('a') AS text) ->> 'k', CAST('x' AS varchar(2))");
         assert_eq!(bind("p", &p, &["4".into()]).unwrap_err().0, "42601");
-        let untyped = Prepared { types: vec![], body: "SELECT $2".into() };
+        let untyped = Prepared { types: vec![], body: "SELECT $2".into(), _kept: None };
         assert_eq!(bind("u", &untyped, &["1".into()]).unwrap_err().0, "42P02");
     }
 }

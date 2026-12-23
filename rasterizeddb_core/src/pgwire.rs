@@ -3827,6 +3827,8 @@ struct SessionState {
     definer_caller: Option<(Principal, Option<Principal>)>,
     /// `PREPARE`d statements by name (`sql_prepare`).
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
+    /// What its prepared statements take, where that has a limit.
+    kept: crate::core::kept::Account,
     /// What a `pg_dump` session's catalogue queries are answered from
     /// (`pg_dump`), built once for the transaction it reads in.
     dump_model: Option<(TxId, StdArc<pg_dump::DumpModel>)>,
@@ -4359,6 +4361,7 @@ impl SessionState {
             settings_undo: None,
             definer_caller: None,
             sql_prepared: HashMap::new(),
+            kept: Default::default(),
             dump_model: None,
             branch_ddl: Vec::new(),
             error_text: String::new(),
@@ -4649,6 +4652,45 @@ struct StatementInfo {
     /// rather than by tokenizing the statement twice per Bind. Keyed like a
     /// [`DescribeCacheEntry`]: the generation is read before the inference.
     text_slots: Option<(u64, Box<[bool]>)>,
+    /// Its place among what the session keeps, where that is counted.
+    kept: Option<crate::core::kept::Kept>,
+}
+
+impl StatementInfo {
+    /// Counts what it was described as with it.
+    fn count_described(&mut self) -> Result<(), crate::core::kept::Full> {
+        let Some(kept) = self.kept.as_mut() else { return Ok(()) };
+        let columns = |f: &statement_intern::Fields| f.iter().map(|(name, _)| 48 + name.len() as u64).sum::<u64>();
+        let mut bytes = kept_bytes(self.sql.len(), self.param_oids.len(), kept.limited());
+        bytes += self.described.as_ref().map_or(0, |told| columns(&told.fields));
+        for entry in &self.describe_cache {
+            bytes += entry.text.as_ref().map_or(0, |t| t.len() as u64) + columns(&entry.fields);
+        }
+        kept.resize(bytes)
+    }
+}
+
+/// Whether a prepared text is no statement: empty, or blanks, comments and
+/// semicolons alone.
+fn holds_no_statement(sql: &str) -> bool {
+    let mut rest = crate::core::sql_scan::after_leading_comments(sql);
+    while let Some(after) = rest.strip_prefix(';') {
+        rest = crate::core::sql_scan::after_leading_comments(after);
+    }
+    rest.is_empty()
+}
+
+/// The unnamed statement is one for each session and goes with the next
+/// Parse: it is counted from this length on, in the database's total alone,
+/// and as its text, so that a large `INSERT` that could be sent is taken.
+const COUNTED_UNNAMED: usize = 64 << 10;
+
+/// What a statement counts as.
+fn kept_bytes(text: usize, params: usize, named: bool) -> u64 {
+    match named {
+        true => crate::core::kept::statement_bytes(text, params),
+        false => text as u64,
+    }
 }
 
 /// The column list a `Describe` gave the client, and how it was computed.
@@ -4922,22 +4964,37 @@ where
         }
         _ => (Vec::new(), PreparedSelect::Unknown, None),
     };
-    state.statements.insert(
-        stmt_name,
-        StatementInfo {
-            described: None,
-            shape_refused: false,
-            // Shared with every other session that prepared the same text.
-            sql: statement_intern::sql(&query),
-            param_oids,
-            value_free: value_free_shape(&query),
-            write: learned_write::Learned::default(),
-            describe_cache,
-            inferred_oids: None,
-            text_slots,
-            prepared,
-        },
-    );
+    let named = !stmt_name.is_empty();
+    let kept = match named || query.len() >= COUNTED_UNNAMED {
+        true => {
+            let bytes = kept_bytes(query.len(), param_oids.len(), named);
+            state.kept.keep(&state.database_name, bytes, named)
+        }
+        false => Ok(None),
+    };
+    let kept = match kept {
+        Ok(kept) => kept,
+        Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
+    };
+    let mut info = StatementInfo {
+        described: None,
+        shape_refused: false,
+        // Shared with every other session that prepared the same text.
+        sql: statement_intern::sql(&query),
+        param_oids,
+        value_free: value_free_shape(&query),
+        write: learned_write::Learned::default(),
+        describe_cache,
+        inferred_oids: None,
+        text_slots,
+        prepared,
+        kept,
+    };
+    // What was learned is counted again with it, or forgotten.
+    if !info.describe_cache.is_empty() && info.count_described().is_err() {
+        info.describe_cache.clear();
+    }
+    state.statements.insert(stmt_name, info);
     // ParseComplete
     send_message(stream, b'1', &[]).await
 }
@@ -5363,6 +5420,14 @@ where
         .await;
     };
 
+    // An empty text has no parameters to infer and no columns.
+    if holds_no_statement(&sql) {
+        if kind == b'S' {
+            send_parameter_description(stream, &param_oids).await?;
+        }
+        return send_message(stream, b'n', &[]).await;
+    }
+
     // Describing reads the text as running it does (`large_memory`).
     let _for_text = match crate::core::large_memory::text_need(sql.as_bytes()) {
         0 => None,
@@ -5442,6 +5507,11 @@ where
                 fields: fields.clone(),
             });
             info.shape_refused = false;
+            if let Err(full) = info.count_described() {
+                info.described = None;
+                info.describe_cache.clear();
+                return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await;
+            }
         }
         describing(database, &sql, send_row_description(stream, &fields, &result_formats)).await?;
         return Ok(());
@@ -5589,6 +5659,10 @@ async fn description_with(
                     text: cache_text.map(Box::from),
                     fields: fields.clone(),
                 });
+                // An `Execute` describes too: no room is no error there.
+                if info.count_described().is_err() {
+                    info.describe_cache.clear();
+                }
             }
         }
     }
@@ -6463,14 +6537,16 @@ where
             info.sql.clone(),
             info.described.clone().map(|t| (state.shape_change.resolved_for(info), t)),
         ),
-        None => (StdArc::from(""), None),
+        None => {
+            let message = format!("prepared statement \"{stmt_name}\" does not exist");
+            return fail_statement(state, stream, "26000", &message).await;
+        }
     };
     let query: &str = &sql;
 
-    if query.trim().is_empty() {
-        state.error_in_batch = true;
-        send_error_response(stream, "26000", "prepared statement does not exist").await?;
-        return Ok(());
+    // EmptyQueryResponse, as a simple query's empty text is answered.
+    if holds_no_statement(query) {
+        return send_message(stream, b'I', &[]).await;
     }
 
     // What the client was told this statement returns, by its last
@@ -6560,9 +6636,7 @@ where
     let query = match inlined {
         Ok(q) => q,
         Err(e) => {
-            state.error_in_batch = true;
-            send_error_response(stream, "08P01", &e).await?;
-            return Ok(());
+            return fail_statement(state, stream, "08P01", &e).await;
         }
     };
 
@@ -18261,15 +18335,24 @@ where
             if state.sql_prepared.contains_key(&name) {
                 return fail_statement(state, stream, "42P05", &format!("prepared statement \"{name}\" already exists")).await;
             }
-            state.sql_prepared.insert(name, sql_prepare::Prepared { types, body });
+            let text = body.len() + types.iter().map(String::len).sum::<usize>();
+            let bytes = crate::core::kept::statement_bytes(text, types.len());
+            let kept = match state.kept.keep(&state.database_name, bytes, true) {
+                Ok(kept) => kept.map(StdArc::new),
+                Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
+            };
+            state.sql_prepared.insert(name, sql_prepare::Prepared { types, body, _kept: kept });
             send_command_complete(stream, "PREPARE").await
         }
         SqlPrepare::Deallocate { name: None } => {
             state.sql_prepared.clear();
+            // Those of the protocol too, but for the unnamed one, as in
+            // PostgreSQL: a pool ends a client's statements with this.
+            state.statements.retain(|name, _| name.is_empty());
             send_command_complete(stream, "DEALLOCATE ALL").await
         }
         SqlPrepare::Deallocate { name: Some(name) } => {
-            if state.sql_prepared.remove(&name).is_none() {
+            if state.sql_prepared.remove(&name).is_none() && state.statements.remove(&name).is_none() {
                 return fail_statement(state, stream, "26000", &format!("prepared statement \"{name}\" does not exist")).await;
             }
             send_command_complete(stream, "DEALLOCATE").await
@@ -24162,6 +24245,107 @@ mod index_store_wire_tests {
             assert_eq!(got.iter().any(|(tag, _)| *tag == b'E'), fails, "{got:?}");
             let mut probe = super::owner_tests::session(&db);
             assert_eq!(super::owner_tests::ok(&db, &mut probe, "SELECT id FROM t").await, rows, "fails: {fails}");
+        }
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+
+    #[test]
+    fn a_text_without_a_statement_is_told_from_one_with() {
+        for none in ["", "  \n", ";", " ; ;", "-- a note", "-- a\n;", "/* a */ ; /* b */"] {
+            assert!(holds_no_statement(none), "{none:?}");
+        }
+        for one in ["SELECT 1", "-- a\nSELECT 1", ";SELECT 1", "/* a */ 1", "-"] {
+            assert!(!holds_no_statement(one), "{one:?}");
+        }
+    }
+
+    /// An empty text prepared, and what a session's prepared statements may
+    /// take together.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_and_too_many_prepared_statements() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::try_new_named(&dir.path().to_string_lossy(), false, "pg_kept").await.unwrap());
+        let catalog = DatabaseCatalog::single(db.clone());
+        let auth = AuthConfig {
+            method: crate::auth::AuthMethod::Trust,
+            ..AuthConfig::default()
+        };
+        let principal = Principal {
+            name: "rasterized".to_string(),
+            superuser: true,
+            authenticated: false,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = PgSock::Tcp(server);
+        let session_db = db.clone();
+        let session = tokio::spawn(async move {
+            let mut state = SessionState::new(catalog, session_db.name.clone(), auth, principal, ConnectionLimits::default());
+            state.kept.most = Some(20_000);
+            run_message_loop_inner(&session_db, &mut state, &mut server).await
+        });
+        let frame = |tag: u8, body: &[u8]| {
+            let mut f = vec![tag];
+            f.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            f.extend_from_slice(body);
+            f
+        };
+        let parse = |name: &str, text: &str| frame(b'P', format!("{name}\0{text}\0\0\0").as_bytes());
+
+        for text in ["", ";", "-- a note", "/* a */ ;"] {
+            let mut bytes = parse("", text);
+            bytes.extend(frame(b'D', b"S\0"));
+            bytes.extend(frame(b'B', b"\0\0\0\0\0\0\0\0"));
+            bytes.extend(frame(b'D', b"P\0"));
+            bytes.extend(frame(b'E', b"\0\0\0\0\0"));
+            bytes.extend(frame(b'S', b""));
+            client.write_all(&bytes).await.unwrap();
+            let got = frames(&mut client).await;
+            let tags: String = got.iter().map(|(tag, _)| *tag as char).collect();
+            assert_eq!(tags, "1tn2nIZ", "{text:?}: {got:?}");
+        }
+
+        // Two of these fit, and a third when one is closed.
+        let text = format!("SELECT '{}'", "x".repeat(2000));
+        let refused = |got: &[(u8, Vec<u8>)]| got.iter().any(|(tag, p)| *tag == b'E' && String::from_utf8_lossy(p).contains("53400"));
+        let close = [frame(b'C', b"Sa\0"), frame(b'S', b"")].concat();
+        for (name, closes, fails) in [("a", false, false), ("b", false, false), ("c", false, true), ("c", true, false)] {
+            if closes {
+                client.write_all(&close).await.unwrap();
+                frames(&mut client).await;
+            }
+            let bytes = [parse(name, &text), frame(b'S', b"")].concat();
+            client.write_all(&bytes).await.unwrap();
+            let got = frames(&mut client).await;
+            assert_eq!(refused(&got), fails, "{name}: {got:?}");
+            assert_eq!(got.iter().any(|(tag, _)| *tag == b'1'), !fails, "{name}: {got:?}");
+        }
+        // PREPARE counts with them, DEALLOCATE ends those of the protocol
+        // too, and DISCARD ALL gives all of it back.
+        for (sql, fails) in [
+            (format!("PREPARE d AS {text}"), true),
+            ("DEALLOCATE b".to_string(), false),
+            (format!("PREPARE d AS {text}"), false),
+            (format!("PREPARE e AS {text}"), true),
+            ("DEALLOCATE ALL".to_string(), false),
+            (format!("PREPARE d AS {text}"), false),
+            (format!("PREPARE g AS {text}"), false),
+            (format!("PREPARE h AS {text}"), true),
+            ("DISCARD ALL".to_string(), false),
+            (format!("PREPARE d AS {text}"), false),
+            (format!("PREPARE e AS {text}"), false),
+            (format!("PREPARE f AS {text}"), true),
+            ("DEALLOCATE d".to_string(), false),
+            (format!("PREPARE f AS {text}"), false),
+        ] {
+            send_query(&mut client, &sql).await;
+            let got = frames(&mut client).await;
+            assert_eq!(refused(&got), fails, "{:.20}: {got:?}", sql);
+            assert_eq!(got.iter().any(|(tag, _)| *tag == b'E'), fails, "{:.20}: {got:?}", sql);
         }
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(5), session).await;

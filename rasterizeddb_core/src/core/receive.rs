@@ -53,7 +53,7 @@ fn held() -> std::sync::MutexGuard<'static, Vec<Arc<Held>>> {
 
 /// The most one database's buffers may hold together under a tenancy
 /// policy: an eighth of what the server may use.
-fn database_total() -> u64 {
+pub(crate) fn database_total() -> u64 {
     large_memory::limit().map_or(256 << 20, |l| (l / 8).max(2 * SHARED_QUERY as u64))
 }
 

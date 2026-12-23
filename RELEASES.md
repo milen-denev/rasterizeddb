@@ -31,7 +31,8 @@ This release keeps the databases of different customers on one server further ap
 - **An address that a database's firewall rule refuses is answered as a wrong password**, not with 28000 (`401` instead of `403` from `POST /v1/sql`). Monitoring that looks for 28000 has to change. `GET /v1/firewall/{database}` counts the refusals.
 - **Sessions end with their database.** When a tenant is dropped or a database loses its last route, its open sessions end with 57P01. A session whose role was given a new password goes on until it needs a new session on the shard, then ends with 57P01 and has to log in again.
 - **Port forwards bound their new connections.** Those of the last 10 seconds are at most 256 for one client address (or `max_logins_per_address`, when that is less; 0 turns both limits off) and 1024 for one forward.
-- **A statement ends when its client disconnects**, behind the gateway too.
+- **A query ends when its client disconnects**, behind the gateway too. A write is finished, as at the server's own port, and the session's place is given back when it is over.
+- **Answers of the native protocol count in `database_reply_memory`** until the client has read them. One that finds no memory is answered with 53200, after its statement ran.
 - **The gateway raises its limit on open files** to the hard limit at the start: a client needs two of them now.
 - **A route can be created without replacing one**: `PUT` of a route with `If-None-Match: *` answers 412 when the database has a route.
 - **A large message or a login that stops arriving ends its connection**, and one database's clients can hold only their share of `large_message_memory`.
@@ -46,8 +47,9 @@ This release keeps the databases of different customers on one server further ap
 - **One tenant's long computation no longer holds up the others.** Logins and cancel requests are answered while statements use every worker. `RDB_RUNTIME_PULSE=0` in the server's environment turns this off; `RDB_RUNTIME_PULSE=1` turns it on for a server without a policy.
 - **When memory runs out, the tenant that holds the most loses its statements first.**
 - **A statement may nest 1,000 levels and 100 subqueries**, and 64 function calls (54001). A chain of `+`, `-`, `*`, `/`, `%` or `||` may have some 6,000 parts. Lists, and conditions joined by `AND` or `OR`, are not affected.
-- **A query ends when its client leaves**, also one that sends it and closes at once, or closes its sending side while it waits for the answer. So do `DO`, `CALL` and functions called in a query. A statement that writes goes on to its end at the server's own port, as in PostgreSQL, within its `statement_timeout`; a tenant's that has none goes on for 60 seconds at most.
+- **A query ends when its client leaves**, also one that sends it and closes at once, or closes its sending side while it waits for the answer. So do `DO`, `CALL` and functions called in a query. A statement that writes goes on to its end, as in PostgreSQL, within its `statement_timeout`; a tenant's that has none goes on for 60 seconds at most.
 - **A session's settings are bounded**: 1 MB for a value (54000) and 4 MB for all of them (53400). A MySQL session's `@variables` may take 16 MB together.
+- **A session's prepared statements are bounded**: 64 MB together (53400; 1461 for MySQL, 701 for SQL Server), a statement counting as about 1 KB and four times its text, and one tenant's sessions share a total. Closing a statement, `DEALLOCATE` and `DISCARD ALL` give it back; `DEALLOCATE` now also ends statements prepared through the protocol, as in PostgreSQL.
 - **Connections that have not logged in are counted by address**: 256 at a time, with 10 seconds to log in. They no longer use up the server's connections.
 - **How long a login takes does not say whether a database exists.** Passwords are checked a few at a time for each database name and client address.
 - **Redis**: a value may have 64 MB, a command or a reply of several values 128 MB. A subscriber that falls 32 MB behind is disconnected, and the stores of all tenants together have a limit.
@@ -67,6 +69,9 @@ This release keeps the databases of different customers on one server further ap
 - **`IMPORT CRDB` refuses a row group of more than 122,880 rows**, which the format does not allow, and counts the memory it unpacks to.
 - **Password checks run off the network threads**, a few at a time.
 - **A long statement asks for the memory that reading it takes**, by what is in it, and fails with 53200 when there is none. A long value in quotes takes a few times its size, a long list of items hundreds of times.
+- **A long chain of operators takes time by its length** and no longer by its square: 5,000 parts took tens of seconds.
+- **An empty statement in the extended protocol** is answered with EmptyQueryResponse, as in PostgreSQL. It was an error (26000).
+- **An `Execute` followed by a `Flush` is committed at the `Sync`**, so an error before that undoes it.
 - **`pg_notify` takes any expression** (`pg_notify('jobs', new.id::text)`), and a statement refused inside a trigger or function keeps its error code.
 - **Whoever creates a table owns it** when its name has a space or a column is called `temp`: such a table had no owner, and its creator was refused. For one made before, run `ALTER TABLE … OWNER TO …` as a superuser. `GRANT … ON ALL TABLES IN SCHEMA` leaves out the role table.
 

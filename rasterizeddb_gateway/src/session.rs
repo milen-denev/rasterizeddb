@@ -964,6 +964,42 @@ impl Session {
         }
     }
 
+    /// The client left while `shard` runs its statement in `vs`: that session
+    /// is closed there, which ends a query at once and lets a write finish
+    /// within its limits. Waits for that (`answer`), so that the session's
+    /// place and the statement's turn are given back when it is over.
+    async fn left_running<F>(&self, link: &crate::core::Link, shard: u32, vs: VSession, answer: std::pin::Pin<&mut F>) -> F::Output
+    where
+        F: Future<Output = Result<Result<Response, CallError>, std::time::Duration>>,
+    {
+        let grace = std::time::Duration::from_secs(5);
+        let close = Request::CloseSession { session: vs.id }.encode();
+        let (first, _) = tokio::join!(answer, tokio::time::timeout(grace, link.call(&self.core, &close)));
+        if first.is_err() {
+            // Past `shard_statement_timeout_secs`: a write ends too.
+            let cancel = Request::Cancel { backend_key: vs.backend_key }.encode();
+            let _ = tokio::time::timeout(grace, link.call(&self.core, &cancel)).await;
+        }
+        if let Ok(mut t) = self.login.cancel.lock() {
+            t.retain(|&(s, k)| (s, k) != (shard, vs.backend_key));
+        }
+        first
+    }
+
+    /// Whether a statement of the batch `msgs` may be one that writes.
+    fn may_write(&self, msgs: &[u8]) -> bool {
+        pg::messages(msgs).any(|(t, m)| match t {
+            b'Q' => pg::parse_query(m).is_some_and(is_write),
+            b'P' => pg::cstr(pg::body(m)).and_then(|(_, rest)| pg::cstr(rest)).is_some_and(|(text, _)| is_write(text)),
+            b'B' => pg::cstr(pg::body(m))
+                .and_then(|(_, rest)| pg::cstr(rest))
+                .and_then(|(name, _)| self.statements.get(name))
+                .is_some_and(|s| is_write(&s.text)),
+            b'c' => true,
+            _ => false,
+        })
+    }
+
     pub(crate) fn error_ready(&mut self, sqlstate: &str, message: &str) {
         // A shard forgot one of this session's virtual sessions: outside a
         // transaction every one is reopened on next use, so the error is not
@@ -2509,6 +2545,7 @@ impl Session {
             }
         }
         let mut parsed_now: Vec<(String, u64)> = Vec::new();
+        let mut prepared = Vec::new();
         if let Some(vs) = self.vs.get(&shard) {
             // Each re-Parse once, however often the batch names it: the text
             // sent again for each would be the batch's length squared.
@@ -2519,7 +2556,7 @@ impl Session {
                     // holds from before a Close the gateway did not send
                     // there: close it first.
                     if !name.is_empty() && vs.parsed.contains_key(name) && !self.statements.contains_key(name) {
-                        push_close(&mut payload, name);
+                        push_close(&mut prepared, name);
                         filter.skip.push_back(b'3');
                     }
                     continue;
@@ -2529,10 +2566,10 @@ impl Session {
                     continue;
                 }
                 if !name.is_empty() && vs.parsed.contains_key(name) {
-                    push_close(&mut payload, name);
+                    push_close(&mut prepared, name);
                     filter.skip.push_back(b'3');
                 }
-                stmt.put_parse(name, &mut payload);
+                stmt.put_parse(name, &mut prepared);
                 filter.skip.push_back(b'1');
                 parsed_now.push((name.clone(), stmt.generation));
             }
@@ -2542,32 +2579,72 @@ impl Session {
         }
         // The ParseCompletes that come before the first of the client's own.
         let ahead = parsed_now.len() + usize::from(self.unasked_parse);
-        payload.extend_from_slice(msgs);
+        put_batch(&mut payload, &prepared, msgs);
         Request::finish_pg(&mut payload);
         let req = payload;
         let limit = self.core.shared.cfg.shard_statement_timeout;
-        let core = &self.core;
-        let answer = async {
-            let call = link.call(core, &req);
-            match limit {
-                None => Ok(call.await),
-                Some(limit) => tokio::time::timeout(limit, call).await.map_err(|_| limit),
+        let core = self.core.clone();
+        let mut left = false;
+        let first = {
+            let mut answer = std::pin::pin!(async {
+                let call = link.call(&core, &req);
+                match limit {
+                    None => Ok(call.await),
+                    Some(limit) => tokio::time::timeout(limit, call).await.map_err(|_| limit),
+                }
+            });
+            let first = tokio::select! {
+                biased;
+                first = answer.as_mut() => Some(first),
+                _ = self.watch.left() => None,
+            };
+            // A write whose block is still open is waited for first: the end
+            // of the block may have been sent already, and closing the
+            // session undoes it.
+            let open = self.txn.status != b'I' || self.part.is_some() || msgs.ends_with(&[b'H', 0, 0, 0, 4]);
+            let waits = first.is_none() && open && self.may_write(msgs);
+            let first = match first {
+                None if waits => tokio::time::timeout(LEFT_WRITE_FOR, answer.as_mut()).await.ok(),
+                first => first,
+            };
+            match first {
+                Some(first) => first,
+                None => {
+                    left = true;
+                    log::debug!("database {}: a client left while shard {shard} ran its statement", self.login.database);
+                    match self.drop_vs(shard) {
+                        Some(vs) => {
+                            // It had its time, and its block is rolled back.
+                            if waits {
+                                let cancel = Request::Cancel { backend_key: vs.backend_key }.encode();
+                                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), link.call(&core, &cancel)).await;
+                            }
+                            self.left_running(&link, shard, vs, answer).await
+                        }
+                        None => answer.await,
+                    }
+                }
             }
-        };
-        let first = tokio::select! {
-            biased;
-            first = answer => Some(first),
-            _ = self.watch.left() => None,
         };
         self.core.give_back(req);
-        let first = match first {
-            Some(Ok(r)) => r,
-            Some(Err(limit)) => return Ok(self.statement_timed_out(&link, shard, limit).await),
-            None => {
-                log::debug!("database {}: a client left while shard {shard} ran its statement; it is stopped", self.login.database);
-                self.stop_on(&link, shard).await;
+        if left {
+            // What the client sent before it left is still run, as at a
+            // shard's own port: on a new session, so only where the
+            // statement left nothing open.
+            let whole = match &first {
+                Ok(Ok(Response::PgReply { more, status, .. })) => !more && *status == b'I',
+                // The session was closed before the statement reached it:
+                // nothing ran, and it is sent again on a new one.
+                Ok(Ok(Response::Refused(r))) => r.before_effect && r.sqlstate == rshard::SESSION_GONE,
+                _ => false,
+            };
+            if !whole || self.txn.status != b'I' || self.part.is_some() {
                 return Ok(Outcome::Close);
             }
+        }
+        let first = match first {
+            Ok(r) => r,
+            Err(limit) => return Ok(self.statement_timed_out(&link, shard, limit).await),
         };
 
         let mut resp = match first {
@@ -2747,8 +2824,10 @@ impl Session {
                     }
                     self.flush(conn).await?;
                     // Done: the bookkeeping that follows the reply.
+                    // A re-Parse the shard skipped, as after a COPY that
+                    // failed, is not there: it is sent again next time.
                     if let Some(vs) = self.vs.get_mut(&shard) {
-                        for (n, g) in parsed_now {
+                        for (n, g) in parsed_now.into_iter().take(parses) {
                             vs.parsed.insert(n, g);
                         }
                     }
@@ -3598,6 +3677,20 @@ fn is_plain_read(text: &str) -> bool {
     true
 }
 
+/// How long the gateway waits for a departed client's write in an open block
+/// before it closes the shard's session: what a shard gives one without a
+/// limit of its own.
+const LEFT_WRITE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `text` is a statement to finish though its client left, as its
+/// shard decides it: no read, and nothing that is interpreted.
+fn is_write(text: &str) -> bool {
+    !is_plain_read(text)
+        && sql_words(text)
+            .next()
+            .is_some_and(|w| !is_one_of(w, &["select", "table", "values", "do", "call", "explain", "fetch", "describe", "desc", "summarize"]))
+}
+
 pub(crate) fn next_global_txn(gateway: &str) -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3615,6 +3708,19 @@ fn needs_key() -> Target {
 
 fn no_key() -> (&'static str, String) {
     ("0A000", "statement needs a route key in cluster mode".into())
+}
+
+/// The client's batch with the gateway's own Closes and Parses (`prepared`)
+/// before it. The end of a COPY the batch begins with stays first: a shard
+/// that is in the COPY takes any other message for the client giving it up.
+fn put_batch(out: &mut Vec<u8>, prepared: &[u8], msgs: &[u8]) {
+    let copy_end = match pg::messages(msgs).next() {
+        Some((b'c' | b'f', m)) if !prepared.is_empty() => m.len(),
+        _ => 0,
+    };
+    out.extend_from_slice(&msgs[..copy_end]);
+    out.extend_from_slice(prepared);
+    out.extend_from_slice(&msgs[copy_end..]);
 }
 
 fn push_close(out: &mut Vec<u8>, name: &str) {
@@ -3646,6 +3752,61 @@ mod tests {
         drop(client);
         tokio::time::timeout(soon * 4, watch.left()).await.expect("the client left");
         assert!(tokio::time::timeout(soon, ClientWatch::default().left()).await.is_err(), "nobody to ask after");
+    }
+
+    /// The end of a COPY is the shard's next message, whatever the gateway
+    /// prepares for the statements after it, and the answers to what it
+    /// prepared are still told from the client's.
+    #[test]
+    fn a_parse_of_the_gateways_own_comes_after_the_end_of_a_copy() {
+        let tags = |b: &[u8]| pg::messages(b).map(|(t, _)| t as char).collect::<String>();
+        let mut prepared = Vec::new();
+        push_close(&mut prepared, "s");
+        pg::put(&mut prepared, b'P', b"s\0SELECT 1\0\0\0");
+        let batch = |first: Option<u8>| {
+            let mut b = Vec::new();
+            if let Some(t) = first {
+                let why: &[u8] = if t == b'f' { b"no\0" } else { b"" };
+                pg::put(&mut b, t, why);
+            }
+            pg::put(&mut b, b'B', b"\0s\0\0\0\0\0\0\0");
+            pg::encode_sync(&mut b);
+            b
+        };
+        for (first, prepared, want) in [
+            (Some(b'c'), &prepared[..], "cCPBS"),
+            (Some(b'f'), &prepared[..], "fCPBS"),
+            (None, &prepared[..], "CPBS"),
+            (Some(b'c'), &[][..], "cBS"),
+        ] {
+            let mut out = Vec::new();
+            put_batch(&mut out, prepared, &batch(first));
+            assert_eq!(tags(&out), want);
+        }
+
+        let answered = |tags: &[u8]| {
+            let mut filter = ReplyFilter::none();
+            filter.skip.extend([b'3', b'1']);
+            let mut reply = Vec::new();
+            for t in tags {
+                pg::put(&mut reply, *t, b"");
+            }
+            let mut out = Vec::new();
+            filter.apply(&reply, &mut out);
+            out
+        };
+        assert_eq!(tags(&answered(b"C312Z")), "C2Z", "the COPY's own answer first");
+        assert_eq!(tags(&answered(b"EZ")), "EZ", "a COPY that failed");
+    }
+
+    #[test]
+    fn a_departed_clients_write_is_told_from_a_query() {
+        for text in ["INSERT INTO t VALUES (1)", "with x as (delete from t returning id) select id from x", "COMMIT", "UPDATE t SET a = 1"] {
+            assert!(is_write(text), "{text}");
+        }
+        for text in ["SELECT 1", "SELECT * FROM t FOR UPDATE", "DO $$ BEGIN LOOP END LOOP; END $$", "CALL p()", "EXPLAIN ANALYZE SELECT 1", ""] {
+            assert!(!is_write(text), "{text}");
+        }
     }
 
     #[test]

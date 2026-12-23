@@ -412,6 +412,48 @@ async fn flushed_pipelines_are_answered_message_for_message() {
     sound(s, 106, "4").await;
 }
 
+/// A write whose client sends it and closes at once is finished, and so is
+/// the one sent after it; a query ends, and gives its place back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_is_finished_for_a_client_that_left() {
+    use tokio::io::AsyncWriteExt;
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let c = Cluster::start("left", core);
+    let admin = c.client().await;
+    admin.simple_query("CREATE TABLE restart_t (id BIGINT PRIMARY KEY, who INT)").await.unwrap();
+    let holder = c.client().await;
+    holder.simple_query("BEGIN").await.unwrap();
+    holder.simple_query("LOCK TABLE restart_t IN ACCESS EXCLUSIVE MODE").await.unwrap();
+    let mut a = raw(&c).await;
+    let insert = |id: u32| simple(&format!("INSERT INTO restart_t (id, who) VALUES ({id}, 1)"));
+    a.write_all(&[insert(1), insert(2)].concat()).await.unwrap();
+    drop(a);
+    // The first waits for the lock until the gateway has seen that its
+    // client is gone.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    holder.simple_query("COMMIT").await.unwrap();
+    let mut b = raw(&c).await;
+    b.write_all(&simple("SELECT pg_sleep(600)")).await.unwrap();
+    drop(b);
+    let until = Instant::now() + Duration::from_secs(30);
+    while count(&admin).await < 2 {
+        assert!(Instant::now() < until, "a write was lost with its client");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    loop {
+        let rows = admin.simple_query("SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'SELECT pg_sleep%'").await.unwrap();
+        let running = rows.iter().any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(r) if r.get(0) != Some("0")));
+        if !running {
+            break;
+        }
+        assert!(Instant::now() < until, "the query runs on for nobody");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// What is sent right after LISTEN was answered is delivered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_listen_is_in_force_when_it_is_answered() {

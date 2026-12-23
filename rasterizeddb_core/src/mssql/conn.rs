@@ -264,6 +264,8 @@ struct ParamCtx {
 struct Prepared {
     sql: String,
     decls: Vec<Decl>,
+    /// Its place among what the session keeps, where that is counted.
+    _kept: Option<StdArc<crate::core::kept::Kept>>,
 }
 
 /// What ends with a batch, a piece of dynamic SQL or a procedure.
@@ -353,6 +355,8 @@ struct Session {
     creating: Option<String>,
     error_number: i32,
     prepared: HashMap<i32, Prepared>,
+    /// What its prepared handles take, where that has a limit.
+    kept: crate::core::kept::Account,
     next_handle: i32,
     /// Inside an RPC: statement results end with DONEINPROC.
     in_rpc: bool,
@@ -518,6 +522,7 @@ pub(crate) async fn serve_connection(
         creating: None,
         error_number: 0,
         prepared: HashMap::new(),
+        kept: Default::default(),
         next_handle: 1,
         in_rpc: false,
         last_done: None,
@@ -3995,8 +4000,21 @@ impl Session {
             "sp_prepare" | "sp_prepexec" => {
                 let decl = text(params.get(1));
                 let sql = text(params.get(2));
-                match parse_declarations(&decl) {
-                    Ok(decls) => {
+                // A handle handed in is one this statement replaces: a driver
+                // sends it instead of an sp_unprepare.
+                if let Some(old) = int(params.first()) {
+                    self.prepared.remove(&old);
+                }
+                let database = self.bridge().database_name.clone();
+                let read = parse_declarations(&decl).and_then(|decls| {
+                    let bytes = crate::core::kept::statement_bytes(sql.len() + decl.len(), decls.len());
+                    match self.kept.keep(&database, bytes, true) {
+                        Ok(kept) => Ok((decls, kept.map(StdArc::new))),
+                        Err(full) => Err(TsqlError::new(701, full.message())),
+                    }
+                });
+                match read {
+                    Ok((decls, kept)) => {
                         let handle = self.next_handle;
                         self.next_handle += 1;
                         self.prepared.insert(
@@ -4004,6 +4022,7 @@ impl Session {
                             Prepared {
                                 sql: sql.clone(),
                                 decls: decls.clone(),
+                                _kept: kept,
                             },
                         );
                         let r = if name == "sp_prepexec" {

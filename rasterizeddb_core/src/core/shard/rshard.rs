@@ -535,29 +535,29 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
             // any, rolls back as a dropped direct connection's does.
             let native = conn.natives.lock().unwrap().remove(&session);
             if let Some(n) = native {
-                // A statement still running in it stops: the gateway gave up
-                // on it (`shard_statement_timeout_secs`) or its client left.
-                if n.connection.stop_running() {
-                    log::warn!("native session {session} closed by its gateway while a statement ran: stopped");
+                // A query still running in it stops, a write is finished
+                // under its own limits: the gateway gave up on it
+                // (`shard_statement_timeout_secs`) or its client left. The
+                // request holds the last of the session until then.
+                if n.connection.client_left() {
+                    log::debug!("native session {session} closed by its gateway while a statement ran");
                 }
                 return Response::Closed { session };
             }
             conn.rooms.lock().unwrap().remove(&session);
             let gone = conn.sessions.lock().unwrap().remove(&session);
             let target = conn.targets.lock().unwrap().remove(&session);
-            match gone.map(StdArc::try_unwrap) {
-                Some(Ok(s)) => s.into_inner().bridge.terminate().await,
-                // A request of it still runs: the gateway gave up on it or
-                // its client left. Its statement stops, and the session ends
-                // with the request, which holds the last of it.
-                Some(Err(_)) => {
-                    if let Some(running) = target.and_then(crate::core::cancel::session_by_pid)
-                        && crate::core::cancel::stop_connection(&running, crate::core::cancel::CancelReason::ClientWentAway)
-                    {
-                        log::debug!("session {session} closed by its gateway while a statement ran: stopped");
-                    }
-                }
-                None => {}
+            // What it runs ends as at the direct port: a query at once, a
+            // write when it is done.
+            if let Some(s) = target.and_then(crate::core::cancel::session_by_pid)
+                && crate::core::cancel::client_left(&s)
+            {
+                log::debug!("session {session} closed by its gateway while a statement ran");
+            }
+            // With a request of it still running, the session ends with that
+            // request, which holds the last of it, its place and its room.
+            if let Some(Ok(s)) = gone.map(StdArc::try_unwrap) {
+                s.into_inner().bridge.terminate().await;
             }
             Response::Closed { session }
         }

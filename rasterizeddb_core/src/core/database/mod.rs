@@ -7494,14 +7494,12 @@ impl NativeConnection {
 }
 
 impl NativeConnection {
-    /// Stops the statement the connection is running, if any, as a client
-    /// that has gone (57014): a gateway closed the session it belonged to
-    /// (rshard `CloseSession`). Without it the statement ran on with nobody
-    /// to answer, holding its locks.
-    pub(crate) fn stop_running(&self) -> bool {
-        self.activity
-            .get()
-            .is_some_and(|a| crate::core::cancel::stop_connection(&a.session, crate::core::cancel::CancelReason::ClientWentAway))
+    /// The connection's client has gone: a gateway closed the session it
+    /// belonged to (rshard `CloseSession`). The statement it runs ends
+    /// (57014), but for a write, which is finished
+    /// ([`crate::core::cancel::client_left`]). Whether one was running.
+    pub(crate) fn client_left(&self) -> bool {
+        self.activity.get().is_some_and(|a| crate::core::cancel::client_left(&a.session))
     }
 
     /// Whether the connection's session holds an open transaction block.
@@ -7827,7 +7825,7 @@ async fn serve_native_request(
     let viewer = crate::core::cancel::Viewer { user: principal.user.clone(), superuser: principal.superuser };
     // Its statements are published in the connection's slot: what
     // `pg_cancel_backend` and a gateway's `CloseSession` stop
-    // (`NativeConnection::stop_running`).
+    // (`NativeConnection::client_left`).
     let answer = crate::pgwire::with_session_cancel(
         activity.clone(),
         crate::core::cancel::VIEWER.scope(viewer, process_native_request_for(context, principal, Some(session), request_vec, notices)),

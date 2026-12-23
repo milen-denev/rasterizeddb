@@ -75,6 +75,8 @@ pub mod tenant_limits;
 pub mod arrivals;
 /// Large commands still being received are counted, and may be closed.
 pub mod receive;
+/// What sessions keep (prepared statements, variables) has a total.
+pub(crate) mod kept;
 pub mod mvcc;
 pub mod pg_ops;
 pub mod pg_types;

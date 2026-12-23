@@ -251,7 +251,8 @@ fn end_statements(step: Step, shared: bool) -> usize {
         return if ended == 0 { receive::close(None, false) } else { ended };
     }
     let running = cancel::running_by_database();
-    let buffers = receive::by_database();
+    let mut buffers = receive::by_database();
+    count_kept(&mut buffers, &running, crate::core::kept::by_database());
     let Some(database) = largest_database(&running, &buffers) else { return 0 };
     let mine: Vec<Statement> = running.into_iter().filter(|(d, _)| *d == database).map(|(_, s)| s).collect();
     if step == Step::Database {
@@ -265,6 +266,21 @@ fn end_statements(step: Step, shared: bool) -> usize {
         }
     }
     end_among(mine, false)
+}
+
+/// Adds what sessions keep (`core::kept`) to the databases that have
+/// something to end: one with idle sessions alone would be chosen for
+/// nothing, over and over.
+fn count_kept(
+    totals: &mut std::collections::HashMap<String, u64>,
+    running: &[(String, Statement)],
+    kept: std::collections::HashMap<String, u64>,
+) {
+    for (database, bytes) in kept {
+        if totals.contains_key(&database) || running.iter().any(|(d, _)| *d == database) {
+            *totals.entry(database).or_insert(0) += bytes;
+        }
+    }
 }
 
 /// The database whose statements and buffers hold the most, an ended
@@ -520,6 +536,11 @@ mod tests {
         // What a connection is sending counts too.
         let sending = std::collections::HashMap::from([("single".to_string(), 20 << 20)]);
         assert_eq!(largest_database(&running, &sending).as_deref(), Some("single"));
+        // And what its sessions keep, for one that has something to end.
+        let mut held = std::collections::HashMap::new();
+        let kept = std::collections::HashMap::from([("single".to_string(), 20 << 20), ("idle".to_string(), 90 << 20)]);
+        count_kept(&mut held, &running, kept);
+        assert_eq!(largest_database(&running, &held).as_deref(), Some("single"));
         // Nothing counted: the oldest statement's.
         let old = Arc::new(StatementCancel::new(None));
         std::thread::sleep(Duration::from_millis(5));

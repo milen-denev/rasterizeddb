@@ -554,6 +554,40 @@ fn serve_here(core: &Rc<core::Core>, balance: &Arc<Balance>, id: usize, stream: 
     });
 }
 
+/// What a core does about once a second. It waits for no shard: whatever
+/// asks one has a task of its own, so that one that is down holds up neither
+/// the counters nor another shard's links and sessions.
+fn each_second(core: &Rc<crate::core::Core>) {
+    core.publish();
+    // Links with nothing to say are kept open: a transaction may wait on one.
+    for link in core.quiet_links() {
+        let core = core.clone();
+        tokio::task::spawn_local(async move { link.keep_alive(&core).await });
+    }
+    // Idle shard sessions kept too long are closed, each shard's in turn.
+    let mut by_shard: std::collections::HashMap<u32, Vec<_>> = std::collections::HashMap::new();
+    for (shard, id, route) in core.expired_idle() {
+        by_shard.entry(shard).or_default().push((id, route));
+    }
+    for (shard, sessions) in by_shard {
+        let core = core.clone();
+        tokio::task::spawn_local(async move {
+            let mut down = false;
+            for (id, route) in sessions {
+                // A shard that cannot be reached has closed them itself, with
+                // the connection they were opened on.
+                if !down && let Ok(link) = core.link(shard) {
+                    let closed = link.call(&core, &Request::CloseSession { session: id }.encode()).await;
+                    down = matches!(closed, Err(crate::core::CallError::Down(_)));
+                }
+                if let Some(w) = route {
+                    w.pool(false);
+                }
+            }
+        });
+    }
+}
+
 /// One core: its runtime, its listeners and its sessions.
 fn worker(
     id: usize,
@@ -615,23 +649,7 @@ fn worker(
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     tick.tick().await;
-                    core.publish();
-                    // Links with nothing to say are kept open: a transaction
-                    // may wait on one. On tasks of their own, as a shard may
-                    // take its time.
-                    for link in core.quiet_links() {
-                        let core = core.clone();
-                        tokio::task::spawn_local(async move { link.keep_alive(&core).await });
-                    }
-                    // Idle shard sessions kept too long are closed.
-                    for (shard, id, route) in core.expired_idle() {
-                        if let Ok(link) = core.link(shard) {
-                            let _ = link.call(&core, &Request::CloseSession { session: id }.encode()).await;
-                        }
-                        if let Some(w) = route {
-                            w.pool(false);
-                        }
-                    }
+                    each_second(&core);
                 }
             });
         }

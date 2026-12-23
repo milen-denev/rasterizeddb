@@ -1001,11 +1001,12 @@ impl TcpServer {
     ///
     /// Every `run*` method is this one, so there is exactly one path from an
     /// accepted socket to a served request.
-    async fn serve_connections<M, H, Fut>(&self, open: M) -> Result<(), RastcpError>
+    async fn serve_connections<M, H, Fut, R>(&self, open: M) -> Result<(), RastcpError>
     where
         M: Fn(Arc<Principal>, &ConnectionInfo, &ConnectionCloser) -> H + Send + Sync + Clone + 'static,
         H: Fn(Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
-        Fut: Future<Output = Vec<u8>> + Send + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: AsRef<[u8]> + Send + Sync + 'static,
     {
         let acceptor = self.acceptor.clone();
         let handshake_timeout = self.handshake_timeout;
@@ -1163,7 +1164,12 @@ impl TcpServer {
     /// [`TcpServer::run_with_session`], with the session also handed the
     /// connection's [`ConnectionCloser`]: what a session that must end its
     /// own connection (a gateway whose client's account moved, say) keeps.
-    pub async fn run_with_closable_session<A, S, O, F, Fut>(
+    ///
+    /// An answer may be any type that gives its bytes. It is dropped once it
+    /// has been written (one of 16 KiB or less: once it is copied to be),
+    /// or when the connection ends before that. So one that counts its memory
+    /// in its `Drop` counts it for as long as the client does not read it.
+    pub async fn run_with_closable_session<A, S, O, F, Fut, R>(
         &self,
         context: A,
         open: O,
@@ -1174,7 +1180,8 @@ impl TcpServer {
         S: Send + Sync + 'static,
         O: Fn(&A, &Arc<Principal>, &ConnectionInfo, ConnectionCloser) -> S + Send + Sync + Clone + 'static,
         F: Fn(A, Arc<Principal>, Arc<S>, Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
-        Fut: Future<Output = Vec<u8>> + Send + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: AsRef<[u8]> + Send + Sync + 'static,
     {
         self.serve_connections(move |principal, connection, closer| {
             let session = Arc::new(open(&context, &principal, connection, closer.clone()));
@@ -1288,7 +1295,7 @@ impl TcpServer {
 
     /// The request loop of a plain (`rastcp/1`) connection: requests are
     /// handled one at a time, and answered in the order they arrived.
-    async fn serve_in_order<H, Fut>(
+    async fn serve_in_order<H, Fut, R>(
         tls_stream: &mut ServerStream,
         guard: &mut Guard,
         peer_addr: Peer,
@@ -1298,7 +1305,8 @@ impl TcpServer {
         handler_timeout: Option<(Duration, bool)>,
     ) where
         H: Fn(Vec<u8>) -> Fut + Send + Sync,
-        Fut: Future<Output = Vec<u8>> + Send,
+        Fut: Future<Output = R> + Send,
+        R: AsRef<[u8]> + Send + Sync,
     {
         let mut reader = FrameReader::new();
         let mut writer = FrameWriter::new();
@@ -1376,13 +1384,14 @@ impl TcpServer {
                     }
                 };
 
-                debug!("Replying with {} bytes to {}", response.len(), peer_addr);
+                let body: &[u8] = response.as_ref();
+                debug!("Replying with {} bytes to {}", body.len(), peer_addr);
 
-                let queued = match writer.queue(&response) {
+                let queued = match writer.queue(body) {
                     Ok(true) if !writer.is_full() => Ok(()),
                     Ok(true) => Self::send_replies(guard, &mut writer, tls_stream).await,
                     Ok(false) => guard
-                        .run(writer.send_large(tls_stream, &response), false)
+                        .run(writer.send_large(tls_stream, body), false)
                         .await
                         .unwrap_or(Err(RastcpError::ConnectionTimeout)),
                     Err(e) => Err(e),
@@ -1447,15 +1456,15 @@ impl TcpServer {
     /// that finished, or — when `reading` — a request that arrived.
     ///
     /// Finished handlers first: a reply that is ready is a caller waiting.
-    fn poll_event(
+    fn poll_event<R: Send + 'static>(
         reader: &mut FrameReader,
         tls_stream: &mut ServerStream,
-        in_flight: &mut InFlight,
-        local: &mut Option<Local>,
+        in_flight: &mut InFlight<R>,
+        local: &mut Option<Local<R>>,
         cx: &mut std::task::Context<'_>,
         reading: bool,
         max_message_size: usize,
-    ) -> std::task::Poll<Event> {
+    ) -> std::task::Poll<Event<R>> {
         if !in_flight.is_empty() {
             if let std::task::Poll::Ready(Some(done)) = in_flight.poll_join_next_with_id(cx) {
                 return std::task::Poll::Ready(Event::Done(done));
@@ -1503,7 +1512,7 @@ impl TcpServer {
     /// [`TcpServerBuilder::inline_handlers`] for when that is and is not a
     /// good idea.
     #[allow(clippy::too_many_arguments)]
-    async fn serve_multiplexed<H, Fut>(
+    async fn serve_multiplexed<H, Fut, R>(
         tls_stream: &mut ServerStream,
         guard: &mut Guard,
         peer_addr: Peer,
@@ -1516,7 +1525,8 @@ impl TcpServer {
         drive_alone: bool,
     ) where
         H: Fn(Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
-        Fut: Future<Output = Vec<u8>> + Send + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: AsRef<[u8]> + Send + Sync + 'static,
     {
         let mut reader = FrameReader::requests();
         let mut writer = FrameWriter::new();
@@ -1609,7 +1619,7 @@ impl TcpServer {
                                 // future is proven `Send` at the coercion, as
                                 // shallow as it can be (see [`Local`]).
                                 call: {
-                                    let erased: std::pin::Pin<Box<dyn Future<Output = Vec<u8>> + Send>> =
+                                    let erased: std::pin::Pin<Box<dyn Future<Output = R> + Send>> =
                                         Box::pin(handler(data));
                                     Box::pin(within_limit(handler_timeout, erased))
                                 },
@@ -1631,8 +1641,8 @@ impl TcpServer {
                         }
                     }
                     Event::Local(id, Some(Some(response))) => {
-                        debug!("Replying with {} bytes to {}", response.len(), peer_addr);
-                        Self::reply(guard, &mut writer, tls_stream, Tag::data(id), &response).await
+                        debug!("Replying with {} bytes to {}", response.as_ref().len(), peer_addr);
+                        Self::reply(guard, &mut writer, tls_stream, Tag::data(id), response.as_ref()).await
                     }
                     Event::Local(id, Some(None)) => {
                         error!("Handler timed out for {}", peer_addr);
@@ -1655,7 +1665,7 @@ impl TcpServer {
                         match first {
                             Some(response) => {
                                 cell.set(None);
-                                Self::reply(guard, &mut writer, tls_stream, tag, &response).await
+                                Self::reply(guard, &mut writer, tls_stream, tag, response.as_ref()).await
                             }
                             None => {
                                 let mut call = std::mem::replace(&mut cell, Box::pin(None));
@@ -1674,8 +1684,8 @@ impl TcpServer {
                     }
                     Event::Done(Ok((task, (id, Some(response))))) => {
                         ids.remove(&task);
-                        debug!("Replying with {} bytes to {}", response.len(), peer_addr);
-                        Self::reply(guard, &mut writer, tls_stream, Tag::data(id), &response).await
+                        debug!("Replying with {} bytes to {}", response.as_ref().len(), peer_addr);
+                        Self::reply(guard, &mut writer, tls_stream, Tag::data(id), response.as_ref()).await
                     }
                     Event::Done(Ok((task, (id, None)))) => {
                         ids.remove(&task);
@@ -1837,7 +1847,7 @@ impl TcpServer {
     }
 
     /// One accepted socket, from handshake to close.
-    async fn serve_connection<M, H, Fut>(
+    async fn serve_connection<M, H, Fut, R>(
         stream: Accepted,
         peer_addr: Peer,
         acceptor: Option<TlsAcceptor>,
@@ -1857,7 +1867,8 @@ impl TcpServer {
     where
         M: Fn(Arc<Principal>, &ConnectionInfo, &ConnectionCloser) -> H,
         H: Fn(Vec<u8>) -> Fut + Send + Sync + Clone + 'static,
-        Fut: Future<Output = Vec<u8>> + Send + 'static,
+        Fut: Future<Output = R> + Send + 'static,
+        R: AsRef<[u8]> + Send + Sync + 'static,
     {
         // Before TLS takes the stream: a second handle on the socket, for a
         // handler to ask whether its client is still there (`peer`).
@@ -1900,7 +1911,7 @@ impl TcpServer {
                 // The peer is told by the exchange itself, which has already
                 // written whatever it wants to say; all that is left is to
                 // close cleanly instead of dropping the socket.
-                let _ = tls_stream.shutdown().await;
+                let _ = tokio::time::timeout(auth_timeout, tls_stream.shutdown()).await;
                 return Ok(());
             }
         };
@@ -1959,9 +1970,13 @@ impl TcpServer {
         // handler of it still running holds its own reference.
         drop(handler);
 
-        // Explicit shutdown to ensure clean TLS termination
-        if let Err(e) = tls_stream.shutdown().await {
-            debug!("TLS shutdown error with {}: {}", peer_addr, e);
+        // Explicit shutdown to ensure clean TLS termination. It writes, so a
+        // peer that reads nothing has the time of any write for it: without
+        // that its connection stayed, and its place with it.
+        match tokio::time::timeout(request_timeout, tls_stream.shutdown()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => debug!("TLS shutdown error with {}: {}", peer_addr, e),
+            Err(_) => debug!("{} did not take the end of its connection in time", peer_addr),
         }
 
         debug!("Connection handler completed for {}", peer_addr);
@@ -2024,38 +2039,38 @@ impl Drop for OpenConnection {
 /// a lost peer, an error, a panic — so a request that was begun is finished,
 /// as the handler of a plain connection is finished before a lost peer is
 /// even noticed.
-struct InFlight(JoinSet<(u32, Option<Vec<u8>>)>);
+struct InFlight<R: Send + 'static>(JoinSet<(u32, Option<R>)>);
 
-impl Drop for InFlight {
+impl<R: Send + 'static> Drop for InFlight<R> {
     fn drop(&mut self) {
         self.0.detach_all();
     }
 }
 
-impl std::ops::Deref for InFlight {
-    type Target = JoinSet<(u32, Option<Vec<u8>>)>;
+impl<R: Send + 'static> std::ops::Deref for InFlight<R> {
+    type Target = JoinSet<(u32, Option<R>)>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl std::ops::DerefMut for InFlight {
+impl<R: Send + 'static> std::ops::DerefMut for InFlight<R> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
 }
 
 /// What a multiplexed connection wakes up for.
-enum Event {
+enum Event<R> {
     /// A request, or the reason there will be no more.
     Frame(Result<(Tag, Vec<u8>), RastcpError>),
     /// A handler finished, or panicked.
-    Done(Result<(tokio::task::Id, (u32, Option<Vec<u8>>)), tokio::task::JoinError>),
+    Done(Result<(tokio::task::Id, (u32, Option<R>)), tokio::task::JoinError>),
     /// The request the connection was driving itself (`drive_alone`)
     /// finished: its id, and `Some(answer)` (`None` inside when it timed
     /// out), or `None` when it panicked.
-    Local(u32, Option<Option<Vec<u8>>>),
+    Local(u32, Option<Option<R>>),
 }
 
 /// The one request a multiplexed connection drives on its own task
@@ -2066,12 +2081,12 @@ enum Event {
 /// then does not carry the handler's whole future type inside it, which
 /// took the compiler past its recursion limit proving that the database
 /// server's future is `Send`.
-struct Local {
+struct Local<R> {
     id: u32,
-    call: LocalCall,
+    call: LocalCall<R>,
 }
 
-type LocalCall = std::pin::Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send + 'static>>;
+type LocalCall<R> = std::pin::Pin<Box<dyn Future<Output = Option<R>> + Send + 'static>>;
 
 /// `call`'s answer, or `None` when it ran past `limit`. No limit waits for
 /// the answer, and costs no timer.
@@ -2086,9 +2101,9 @@ async fn within_limit<F: Future>(limit: Option<Duration>, call: F) -> Option<F::
 /// it (a lost peer, an error, a panic of the connection's task), it lets the
 /// request finish as a task rather than cancelling it wherever it waits, as
 /// [`InFlight`] lets its tasks go.
-struct LocalSlot(Option<Local>);
+struct LocalSlot<R: Send + 'static>(Option<Local<R>>);
 
-impl Drop for LocalSlot {
+impl<R: Send + 'static> Drop for LocalSlot<R> {
     fn drop(&mut self) {
         if let Some(Local { call, .. }) = self.0.take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {

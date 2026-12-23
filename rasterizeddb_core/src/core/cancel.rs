@@ -433,6 +433,32 @@ impl StatementCancel {
         u128::from(now.saturating_sub(first)) >= span.as_millis()
     }
 
+    /// Its client has left, told by whoever holds the connection (a gateway):
+    /// it ends or goes on as one whose own client is seen to be gone.
+    fn client_left(&self) {
+        match self.when_left {
+            // One that has just begun may be done within the moment
+            // ([`PEER_ASK_AFTER`]): the writes beside it are kept then.
+            WhenLeft::Ends if self.started.elapsed() < PEER_ASK_AFTER => self.left_at.store(1, Ordering::Relaxed),
+            WhenLeft::Ends => self.flag(CancelReason::ClientWentAway),
+            // Its span starts now.
+            WhenLeft::GoesOnFor(_) => {
+                self.ends_left();
+            }
+            WhenLeft::GoesOn => {}
+        }
+    }
+
+    /// Whether it ends now for a client it was told has left
+    /// ([`Self::client_left`]).
+    fn told_to_end(&self) -> bool {
+        match self.when_left {
+            WhenLeft::Ends => self.started.elapsed() >= PEER_ASK_AFTER,
+            WhenLeft::GoesOnFor(_) => self.ends_left(),
+            WhenLeft::GoesOn => false,
+        }
+    }
+
     /// A signal that never trips, for callers with nothing to enforce.
     pub fn disabled() -> Arc<Self> {
         Arc::new(Self::new(None))
@@ -485,6 +511,10 @@ impl StatementCancel {
             if Instant::now() >= at {
                 return Some(CancelReason::Timeout);
             }
+        }
+        // A write whose client is known to have left has its span and no more.
+        if self.left_at.load(Ordering::Relaxed) != 0 && self.told_to_end() {
+            return Some(CancelReason::ClientWentAway);
         }
         match &self.gone {
             Some(check)
@@ -955,6 +985,9 @@ pub struct SessionCancel {
     /// For a statement run under a token ([`register_token`]): the
     /// connection's own session, whose client it is.
     within: std::sync::Weak<SessionCancel>,
+    /// Its client has left ([`client_left`]): so it has for every statement
+    /// that starts now.
+    left: std::sync::atomic::AtomicBool,
     /// How this session's next aggregate fold ends, for a shard taking part
     /// in a cluster fan-out (sharding-plan.md B1c). Set by the shard's
     /// rshard endpoint between statements, read by the fold.
@@ -1218,6 +1251,24 @@ impl SessionCancel {
         self.whole.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.deadline)
     }
 
+    /// Whether the client of this session, or of the connection it is
+    /// within, has left ([`client_left`]).
+    fn has_left(&self) -> bool {
+        self.left.load(Ordering::Acquire) || self.within.upgrade().is_some_and(|outer| outer.left.load(Ordering::Acquire))
+    }
+
+    /// Tells what runs now that its client has left. Whether anything runs.
+    fn tell_left(&self) -> bool {
+        let mut any = false;
+        for slot in [&self.whole, &self.current] {
+            if let Some(statement) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                statement.client_left();
+                any = true;
+            }
+        }
+        any
+    }
+
     /// The statement running, or what it is a part of.
     fn running(&self) -> Option<Arc<StatementCancel>> {
         let whole = self.whole.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1236,6 +1287,11 @@ impl SessionCancel {
         let stopped = self.whole.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.asked());
         if let Some(reason) = stopped {
             statement.flag(reason);
+        }
+        // After the slot is set: `client_left` finds the statement there, or
+        // the statement finds that the client has left.
+        if self.has_left() {
+            statement.client_left();
         }
         PublishedStatement {
             session: self.clone(),
@@ -1321,16 +1377,19 @@ pub(crate) fn running_by_database() -> Vec<(String, Arc<StatementCancel>)> {
     out
 }
 
-/// Stops whatever the connection of `session` is running, under a token too
-/// ([`register_token`]). Whether anything was.
-pub(crate) fn stop_connection(session: &Arc<SessionCancel>, reason: CancelReason) -> bool {
-    let mut stopped = session.flag_current(reason);
+/// The client of the connection of `session` has left, as a gateway tells it:
+/// what the connection runs, under a token too ([`register_token`]), and what
+/// it still starts, ends, but for a write, which is finished
+/// ([`StatementCancel::finishing`]). Whether anything was running.
+pub(crate) fn client_left(session: &Arc<SessionCancel>) -> bool {
+    session.left.store(true, Ordering::Release);
+    let mut running = session.tell_left();
     for inner in tokens().lock().unwrap_or_else(|e| e.into_inner()).values() {
         if std::ptr::eq(inner.within.as_ptr(), Arc::as_ptr(session)) {
-            stopped |= inner.flag_current(reason);
+            running |= inner.tell_left();
         }
     }
-    stopped
+    running
 }
 
 fn registry() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<SessionCancel>>> {
@@ -1351,6 +1410,7 @@ pub fn register_session(key: [u8; 4]) -> CancelRegistration {
         whole: std::sync::Mutex::new(None),
         activity: std::sync::Mutex::new(Activity::started()),
         within: std::sync::Weak::new(),
+        left: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "sharding")]
         fold: std::sync::Mutex::new(Fold::Normal),
         #[cfg(feature = "sharding")]
@@ -1490,6 +1550,7 @@ pub fn register_token(database: u64, user: &str, token: &str) -> Option<TokenReg
         whole: std::sync::Mutex::new(None),
         activity: std::sync::Mutex::new(activity),
         within: outer.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        left: std::sync::atomic::AtomicBool::new(false),
         #[cfg(feature = "sharding")]
         fold: std::sync::Mutex::new(Fold::Normal),
         #[cfg(feature = "sharding")]
@@ -1781,12 +1842,73 @@ mod token_tests {
             let _published = token.session().publish(statement.clone());
             let running = running_by_database();
             assert!(running.iter().any(|(db, s)| db == "token_shop" && Arc::ptr_eq(s, &statement)));
-            assert!(!stop_connection(&other.session, CancelReason::ClientWentAway), "another connection's");
+            assert!(!client_left(&other.session), "another connection's");
             assert_eq!(statement.tripped(), None);
-            assert!(stop_connection(&connection.session, CancelReason::ClientWentAway));
+            assert!(client_left(&connection.session));
+            std::thread::sleep(PEER_ASK_AFTER * 2);
             assert_eq!(statement.tripped(), Some(CancelReason::ClientWentAway));
+            let next = Arc::new(StatementCancel::new(None));
+            let _published = token.session().publish(next.clone());
+            std::thread::sleep(PEER_ASK_AFTER * 2);
+            assert_eq!(next.tripped(), Some(CancelReason::ClientWentAway), "one it starts afterwards");
         })
         .await;
+    }
+
+    /// A gateway that says its client left ends what the client's own
+    /// connection would: a query, never a write under way or still to start.
+    #[test]
+    fn a_write_is_finished_for_a_client_a_gateway_says_has_left() {
+        let connection = register_session([9; 4]);
+        let write = || {
+            let mut write = StatementCancel::new(None);
+            write.when_left = WhenLeft::GoesOn;
+            write
+        };
+        let running = Arc::new(write());
+        let published = connection.session.publish(running.clone());
+        assert!(client_left(&connection.session));
+        assert_eq!(running.tripped(), None, "a write under way");
+        drop(published);
+        assert!(!client_left(&connection.session), "nothing runs");
+
+        let later = Arc::new(write());
+        let published = connection.session.publish(later.clone());
+        assert_eq!(later.tripped(), None, "a write of the same batch");
+        later.flag(CancelReason::UserRequest);
+        assert_eq!(later.tripped(), Some(CancelReason::UserRequest), "a cancel ends it");
+        drop(published);
+
+        // A query between two writes that is done at once undoes neither.
+        let mut brief = StatementCancel::new(None);
+        brief.started = Instant::now() + std::time::Duration::from_secs(60);
+        let brief = Arc::new(brief);
+        let published = connection.session.publish(brief.clone());
+        assert_eq!(brief.tripped(), None, "a query that has only begun");
+        drop(published);
+
+        let query = Arc::new(StatementCancel::new(None).finishing(false));
+        let _published = connection.session.publish(query.clone());
+        std::thread::sleep(PEER_ASK_AFTER * 2);
+        assert_eq!(query.tripped(), Some(CancelReason::ClientWentAway), "a query of the same batch");
+    }
+
+    /// Where customers share the server, a write without a limit of its own
+    /// goes on for its span and no longer.
+    #[test]
+    fn a_write_whose_client_left_has_its_span() {
+        let connection = register_session([10; 4]);
+        let span = std::time::Duration::from_millis(300);
+        let mut write = StatementCancel::new(None);
+        write.when_left = WhenLeft::GoesOnFor(span);
+        let write = Arc::new(write);
+        let _published = connection.session.publish(write.clone());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(write.tripped(), None, "its client is there");
+        assert!(client_left(&connection.session));
+        assert_eq!(write.tripped(), None);
+        std::thread::sleep(span + std::time::Duration::from_millis(50));
+        assert_eq!(write.tripped(), Some(CancelReason::ClientWentAway));
     }
 }
 

@@ -134,15 +134,20 @@ async fn room_to_read(sql: &[u8], mode: Mode) -> Result<Option<crate::core::larg
 /// The most a session's `@variables` may take together.
 const MOST_USER_VARS: usize = 16 << 20;
 
+/// What the variables take together once `name` is `value`.
+fn user_vars_with(vars: &HashMap<String, Value>, name: &str, value: &Value) -> usize {
+    let size = |name: &str, value: &Value| 64 + name.len() + if let Value::Str(s) = value { s.len() } else { 0 };
+    let held: usize = vars.iter().filter(|(k, _)| k.as_str() != name).map(|(k, v)| size(k, v)).sum();
+    held + size(name, value)
+}
+
 /// Whether `name` set to `value` would take the variables past what they may.
 fn user_vars_full(vars: &HashMap<String, Value>, name: &str, value: &Value) -> bool {
-    let size = |name: &str, value: &Value| 64 + name.len() + if let Value::Str(s) = value { s.len() } else { 0 };
     // One that takes nothing is always taken: it is how room is made.
     if !matches!(value, Value::Str(_)) && vars.contains_key(name) {
         return false;
     }
-    let held: usize = vars.iter().filter(|(k, _)| k.as_str() != name).map(|(k, v)| size(k, v)).sum();
-    held + size(name, value) > MOST_USER_VARS
+    user_vars_with(vars, name, value) > MOST_USER_VARS
 }
 
 /// A prepared statement.
@@ -163,6 +168,10 @@ struct Prepared {
     /// The parameter types the client last bound.
     param_types: Vec<(u8, bool)>,
     long_data: HashMap<u16, Vec<u8>>,
+    /// The statement's place among what the session keeps, and its long
+    /// data's, where that is counted.
+    _kept: Option<crate::core::kept::Kept>,
+    long_kept: Option<crate::core::kept::Kept>,
 }
 
 /// How a statement's rows reach the client.
@@ -208,7 +217,11 @@ pub(crate) struct Session {
     user_vars: HashMap<String, Value>,
     /// `PREPARE name FROM '…'`: the session's SQL-level prepared statements,
     /// by lowercased name, as their text.
-    sql_prepared: HashMap<String, String>,
+    sql_prepared: HashMap<String, (String, Option<crate::core::kept::Kept>)>,
+    /// What its prepared statements and variables take, where that has a
+    /// limit; and the variables' place in it.
+    kept: crate::core::kept::Account,
+    vars_kept: Option<crate::core::kept::Kept>,
     last_insert_id: u64,
     found_rows: u64,
     row_count: i64,
@@ -342,6 +355,8 @@ pub(crate) async fn serve_connection(
         vars: admin::initial_variables(tls, port),
         user_vars: HashMap::new(),
         sql_prepared: HashMap::new(),
+        kept: Default::default(),
+        vars_kept: None,
         last_insert_id: 0,
         found_rows: 0,
         row_count: -1,
@@ -955,6 +970,17 @@ impl Session {
         if crate::core::policy_hooks::installed() && user_vars_full(&self.user_vars, &name, &value) {
             return Err(MyError::new(1038, "HY001", "this session's user variables take all the memory they may: set some of them to NULL first"));
         }
+        if crate::core::policy_hooks::installed() {
+            let bytes = user_vars_with(&self.user_vars, &name, &value) as u64;
+            let counted = match &mut self.vars_kept {
+                Some(kept) => kept.resize(bytes),
+                none => {
+                    let database = self.bridge.as_ref().map_or("", |b| b.database_name.as_str());
+                    self.kept.keep(database, bytes, false).map(|kept| *none = kept)
+                }
+            };
+            counted.map_err(|full| MyError::new(1038, "HY001", full.message()))?;
+        }
         self.user_vars.insert(name, value);
         Ok(())
     }
@@ -1111,12 +1137,19 @@ impl Session {
                     let mut r = Reader::new(body);
                     if let (Ok(id), Ok(param)) = (r.u32(), r.u16()) {
                         let data = r.rest().to_vec();
+                        let database = self.bridge.as_ref().map_or("", |b| b.database_name.as_str());
                         if let Some(p) = self.statements.get_mut(&id) {
                             // Bounded: the pieces are kept until the
                             // statement runs, and nothing else limits how
                             // many a client sends.
                             let held: usize = p.long_data.values().map(Vec::len).sum();
-                            if held + data.len() <= 1 << 30 {
+                            let bytes = held + data.len();
+                            let place = bytes <= 1 << 30
+                                && match &mut p.long_kept {
+                                    Some(kept) => kept.resize(bytes as u64).is_ok(),
+                                    none => self.kept.keep(database, bytes as u64, false).map(|kept| *none = kept).is_ok(),
+                                };
+                            if place {
                                 p.long_data
                                     .entry(param)
                                     .or_default()
@@ -1126,7 +1159,13 @@ impl Session {
                                 // error, and binding part of a value would be
                                 // a silent wrong one: the statement goes, and
                                 // its execute says it is unknown.
-                                self.statements.remove(&id);
+                                let gone = self.statements.remove(&id);
+                                if let Some(name) = gone.and_then(|p| p.engine_name) {
+                                    let b = self.bridge();
+                                    b.close(b'S', &name);
+                                    b.sync();
+                                    let _ = self.drain_to_ready().await;
+                                }
                             }
                         }
                     }
@@ -1152,6 +1191,7 @@ impl Session {
                     match self.statements.get_mut(&id) {
                         Some(p) => {
                             p.long_data.clear();
+                            p.long_kept = None;
                             self.ok(0, 0, "");
                         }
                         None => self.err(&MyError::new(1243, "HY000", format!("Unknown prepared statement handler ({id}) given to mysqld_stmt_reset"))),
@@ -1230,6 +1270,7 @@ impl Session {
         let port = self.shown_port();
         self.vars = admin::initial_variables(tls, port);
         self.user_vars.clear();
+        self.vars_kept = None;
         self.sql_prepared.clear();
         self.warnings.clear();
         self.deferred_fks.clear();
@@ -3712,6 +3753,14 @@ impl Session {
             .iter()
             .filter(|t| matches!(t.tok, Tok::Param(_)))
             .count();
+        let database = self.database_name().to_string();
+        let kept = match self.kept.keep(&database, crate::core::kept::statement_bytes(sql.len(), params), true) {
+            Ok(kept) => kept,
+            Err(full) => {
+                self.err(&MyError::new(1461, "42000", full.message()));
+                return Ok(());
+            }
+        };
         let id = self.next_statement;
         self.next_statement = self.next_statement.wrapping_add(1).max(1);
         let (action, _) = admin::classify(&tokens);
@@ -3725,6 +3774,8 @@ impl Session {
             retyped: 0,
             param_types: Vec::new(),
             long_data: HashMap::new(),
+            _kept: kept,
+            long_kept: None,
         };
         let mut columns: Vec<MyColumn> = Vec::new();
         // `@v` and `@@v` are read at each execute in MySQL; their values are
@@ -3868,6 +3919,7 @@ impl Session {
             }
         };
         prepared.long_data.clear();
+        prepared.long_kept = None;
         self.warnings.clear();
         match self.retype_for_numbers(&mut prepared, &values).await {
             Ok(None) => {}
@@ -4594,7 +4646,16 @@ impl Session {
                 self.err(&e);
                 return Some(Ok(false));
             }
-            self.sql_prepared.insert(name, text);
+            // The one it replaces is given back first.
+            self.sql_prepared.remove(&name);
+            let database = self.database_name().to_string();
+            match self.kept.keep(&database, crate::core::kept::statement_bytes(text.len(), 0), true) {
+                Ok(kept) => self.sql_prepared.insert(name, (text, kept)),
+                Err(full) => {
+                    self.err(&MyError::new(1461, "42000", full.message()));
+                    return Some(Ok(false));
+                }
+            };
             self.ok_more(more);
             return Some(Ok(true));
         }
@@ -4609,7 +4670,7 @@ impl Session {
         }
         if kw(tokens, 0, "EXECUTE") {
             let name = name_at(1)?;
-            let Some(text) = self.sql_prepared.get(&name).cloned() else {
+            let Some(text) = self.sql_prepared.get(&name).map(|(text, _)| text.clone()) else {
                 self.err(&MyError::new(1243, "HY000", format!("Unknown prepared statement handler ({name}) given to EXECUTE")));
                 return Some(Ok(false));
             };
