@@ -641,6 +641,15 @@ impl<'a> Reader<'a> {
     fn i128(&mut self) -> Result<i128, String> {
         Ok(i128::from_le_bytes(self.take(16)?.try_into().unwrap()))
     }
+    /// How many runs `rows` rows are in: none is empty. (Values of no bits
+    /// take no bytes, so the payload's length does not bound the count.)
+    fn runs(&mut self, rows: usize) -> Result<usize, String> {
+        let n = self.u32()? as usize;
+        if n > rows {
+            return Err("more runs than the chunk has rows".into());
+        }
+        Ok(n)
+    }
     fn packed(&mut self, n: usize, width: u8) -> Result<Vec<u64>, String> {
         if width > 64 {
             return Err(format!("bit width {width}"));
@@ -964,6 +973,26 @@ pub fn verify(chunk: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// What a chunk's offsets, of 32 bits, cannot count.
+const TOO_LONG: &str = "values longer together than a column chunk holds";
+
+/// The bytes the chunk's values are decoded to when that is not bounded by
+/// the chunk's own length: a constant's and a dictionary's, which say each
+/// value once. 0 for the others. Nothing of that size is allocated here.
+pub fn repeated_bytes(chunk: &[u8]) -> Result<u64, String> {
+    let h = header(chunk)?;
+    let rows = h.rows as u64;
+    let Some((values, codes)) = DictReader::open(chunk, true)? else { return Ok(0) };
+    match (&values.data, h.encoding) {
+        (Data::Fixed { width, .. }, _) => Ok(rows * *width as u64),
+        (Data::Var { bytes, .. }, Encoding::Const) => Ok(rows * bytes.len() as u64),
+        (Data::Var { offsets, .. }, _) => {
+            Ok(codes.range(0, h.rows)?.iter().map(|c| (offsets[*c as usize + 1] - offsets[*c as usize]) as u64).sum())
+        }
+        _ => Ok(0),
+    }
+}
+
 /// Decodes a chunk [`encode`] wrote. Checks its CRC and every length.
 pub fn decode(chunk: &[u8]) -> Result<Column, String> {
     verify(chunk)?;
@@ -1014,7 +1043,7 @@ pub fn decode_checked(chunk: &[u8]) -> Result<Column, String> {
                     out
                 }
                 Encoding::Rle => {
-                    let runs = r.u32()? as usize;
+                    let runs = r.runs(rows)?;
                     let vals = r.for_values(runs)?;
                     let w = r.u8()?;
                     let lens = r.packed(runs, w)?;
@@ -1087,6 +1116,9 @@ pub fn decode_checked(chunk: &[u8]) -> Result<Column, String> {
             Encoding::Const => {
                 let n = r.u32()? as usize;
                 let v = r.take(n)?;
+                if n as u64 * rows as u64 > u32::MAX as u64 {
+                    return Err(TOO_LONG.into());
+                }
                 let bytes = v.repeat(rows);
                 let offsets = (0..=rows).map(|i| (i * n) as u32).collect();
                 Data::Var { offsets, bytes }
@@ -1120,6 +1152,9 @@ pub fn decode_checked(chunk: &[u8]) -> Result<Column, String> {
                         return Err("dictionary code out of range".into());
                     }
                     bytes.extend_from_slice(&dbytes[doff[c] as usize..doff[c + 1] as usize]);
+                    if bytes.len() > u32::MAX as usize {
+                        return Err(TOO_LONG.into());
+                    }
                     offsets.push(bytes.len() as u32);
                 }
                 Data::Var { offsets, bytes }
@@ -1212,6 +1247,103 @@ mod tests {
         let mut cells: Vec<Option<Vec<u8>>> = vec![None; 1000];
         cells[777] = Some(b"here".to_vec());
         round_trip(c, &cells);
+    }
+
+    /// Sets a chunk's checksum right again after its bytes were changed.
+    fn sealed(mut chunk: Vec<u8>) -> Vec<u8> {
+        let mut h = crc32fast::Hasher::new();
+        h.update(&chunk[..20]);
+        h.update(&chunk[HEADER_LEN..]);
+        chunk[20..24].copy_from_slice(&h.finalize().to_le_bytes());
+        chunk
+    }
+
+    /// Chunks whose checksum is right and whose content is not: each reader
+    /// answers or refuses, and takes no more memory than the rows are worth.
+    #[test]
+    fn a_made_up_chunk_ends_no_reader() {
+        let int = Class::Int { width: 8, signed: true, big_endian: false };
+        let mut s = 41u64;
+        let int_cell = |v: i64| Some(v.to_le_bytes().to_vec());
+        let mut samples: Vec<(Class, Vec<Option<Vec<u8>>>)> = vec![
+            (int, (0..500).map(|_| int_cell(7)).collect()),
+            (int, (0..500).map(|i| int_cell(1000 + i * 3)).collect()),
+            (int, (0..500).map(|i| int_cell(i / 100)).collect()),
+            (int, (0..500).map(|i| (i % 5 != 0).then(|| (i % 90).to_le_bytes().to_vec())).collect()),
+            (Class::Fixed(8), (0..500).map(|i| Some((i as f64 / 100.0).to_le_bytes().to_vec())).collect()),
+            (Class::Fixed(8), (0..500).map(|i| Some([1.0f64, 2.5, f64::MAX][i % 3].sqrt().to_le_bytes().to_vec())).collect()),
+            (Class::Var, (0..500).map(|i| Some(["AIR", "MAIL", "", "TRUCK"][i % 4].as_bytes().to_vec())).collect()),
+            (Class::Var, vec![Some(b"same".to_vec()); 500]),
+        ];
+        samples.push((Class::Var, (0..500).map(|_| Some(format!("a comment of {} words", rng(&mut s)).into_bytes())).collect()));
+        for (class, cells) in samples {
+            let mut b = ColumnBuilder::new(class, cells.len());
+            cells.iter().for_each(|c| b.push(c.as_deref()).unwrap());
+            let good = encode(class, &b.finish()).unwrap().bytes;
+            for _ in 0..3000 {
+                let mut bad = good.clone();
+                for _ in 0..1 + rng(&mut s) % 3 {
+                    // (Rows past a group's are refused where a file is read.)
+                    let at = match rng(&mut s) as usize % (bad.len() - 6) {
+                        at if at < 2 => 2 + at,
+                        at if at < 8 => at,
+                        at => at + 6,
+                    };
+                    let at = if (10..12).contains(&at) { 8 } else { at.min(bad.len() - 1) };
+                    bad[at] = match rng(&mut s) % 3 {
+                        0 => 0xff,
+                        1 => 0,
+                        _ => rng(&mut s) as u8,
+                    };
+                }
+                let bad = sealed(bad);
+                if header(&bad).is_ok_and(|h| h.rows > 122_880) {
+                    continue;
+                }
+                let big = repeated_bytes(&bad);
+                _ = text_layout(&bad);
+                _ = decode_ints(&bad);
+                _ = IntReader::open(&bad);
+                _ = FloatReader::open(&bad);
+                _ = DictReader::open(&bad, false);
+                if big.is_ok_and(|n| n < 1 << 28) {
+                    _ = decode(&bad);
+                }
+            }
+        }
+    }
+
+    /// Runs of no bits take no bytes, so their count is held to the rows.
+    #[test]
+    fn a_count_of_runs_is_held_to_the_rows() {
+        let int = Class::Int { width: 8, signed: true, big_endian: false };
+        let mut b = ColumnBuilder::new(int, 1000);
+        (0..1000i64).for_each(|i| b.push(Some(&(i / 100).to_le_bytes())).unwrap());
+        let e = encode(int, &b.finish()).unwrap();
+        assert_eq!(e.encoding, Encoding::Rle);
+        let mut payload = u32::MAX.to_le_bytes().to_vec();
+        payload.extend([0u8; 17]);
+        payload.push(0);
+        let mut bad = e.bytes[..HEADER_LEN].to_vec();
+        bad[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        bad.extend(payload);
+        let bad = sealed(bad);
+        for e in [decode(&bad).err(), decode_ints(&bad).err(), IntReader::open(&bad).err()] {
+            assert!(e.unwrap().contains("more runs"));
+        }
+    }
+
+    #[test]
+    fn what_a_short_chunk_repeats_is_known_before_it_is_read() {
+        let of = |cells: &[Option<Vec<u8>>]| {
+            let mut b = ColumnBuilder::new(Class::Var, cells.len());
+            cells.iter().for_each(|c| b.push(c.as_deref()).unwrap());
+            encode(Class::Var, &b.finish()).unwrap()
+        };
+        let same = of(&vec![Some(vec![b'x'; 100]); 1000]);
+        assert_eq!((same.encoding, repeated_bytes(&same.bytes)), (Encoding::Const, Ok(100_000)));
+        let few = of(&(0..1000).map(|i| Some(vec![b'a' + (i % 2) as u8; 10 + i % 2])).collect::<Vec<_>>());
+        assert_eq!((few.encoding, repeated_bytes(&few.bytes)), (Encoding::Dict, Ok(10_500)));
     }
 
     #[test]
@@ -1389,7 +1521,7 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
             out
         }
         Encoding::Rle => {
-            let runs = r.u32()? as usize;
+            let runs = r.runs(rows)?;
             let Some(vals) = offsets(&mut r, runs)? else { return Ok(None) };
             let w = r.u8()?;
             let lens = r.packed(runs, w)?;
@@ -1697,7 +1829,7 @@ impl<'a> IntReader<'a> {
                 IntKind::Dict { dict, packed: r.take(bits::packed_len(rows, w))?, w }
             }
             Encoding::Rle => {
-                let n = r.u32()? as usize;
+                let n = r.runs(rows)?;
                 let base = r.i128()?;
                 let vw = r.u8()?;
                 let Some(b) = fits(base) else { return Ok(None) };
