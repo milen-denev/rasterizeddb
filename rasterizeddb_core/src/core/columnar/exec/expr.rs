@@ -1428,14 +1428,20 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
             return Ok(BE { k: K::Lit(Scalar::Str(s.to_vec())), ty: Ty::Str, db: DbType::BPCHAR(n) });
         }
         "DATE" => (Ty::Date, DbType::DATE),
-        "TIMESTAMP" => (Ty::Ts, DbType::TIMESTAMP),
-        "TIMESTAMPTZ" => {
-            if let K::Lit(Scalar::Str(s)) = &b.k {
+        "TIMESTAMP" | "TIMESTAMPTZ" => {
+            let zoned = t.name == "TIMESTAMPTZ";
+            let db = if zoned { DbType::DATETIME } else { DbType::TIMESTAMP };
+            // A text's zone counts for an instant and is dropped for a wall
+            // clock; one without a zone is in the session's.
+            if let K::Lit(Scalar::Str(s)) = &b.k
+                && t.modifiers.is_empty()
+            {
+                use crate::core::value_codec::{parse_timestamp_local_us, parse_timestamp_us};
                 let s = std::str::from_utf8(s).map_err(|_| "literal is not UTF-8")?;
-                let us = crate::core::value_codec::parse_timestamp_us(s).ok_or_else(|| format!("bad timestamp {s:?}"))?;
-                return Ok(BE { k: K::Lit(Scalar::Int(us)), ty: Ty::Ts, db: DbType::DATETIME });
+                let us = if zoned { parse_timestamp_us(s) } else { parse_timestamp_local_us(s) }.ok_or_else(|| format!("bad timestamp {s:?}"))?;
+                return Ok(BE { k: K::Lit(Scalar::Int(us)), ty: Ty::Ts, db });
             }
-            (Ty::Ts, DbType::DATETIME)
+            (Ty::Ts, db)
         }
         "TEXT" | "VARCHAR" | "CHARACTER VARYING" | SOME_STRING => (Ty::Str, DbType::STRING),
         "BOOLEAN" | "BOOL" => (Ty::Bool, DbType::BOOL),
