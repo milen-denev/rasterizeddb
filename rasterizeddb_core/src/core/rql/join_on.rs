@@ -25,7 +25,7 @@
 //! relations, a relation whose columns are not known here (a CTE, a derived
 //! table), a comma-separated `FROM`, and a statement other than `SELECT`.
 
-use crate::core::rql::join::{find_keyword, parse_from_clause, split_conjuncts};
+use crate::core::rql::join::{JoinKind, RelationRef, find_keyword, parse_from_clause, split_conjuncts};
 use crate::core::rql::window_join::{is_bare_reference, matching_paren, replace_references};
 
 const CLAUSE_ENDS: &[&str] = &[
@@ -144,29 +144,62 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
                 terms.push(term.to_string());
                 continue;
             }
-            let owners = sides.map(|side| owner(side, &all_known));
+            let owners = sides.map(|side| owner(side, &all_known).and_then(|at| relations.iter().position(|r| r.label == all_known[at].0)));
             let mut rewritten = [sides[0].to_string(), sides[1].to_string()];
+            // Not a name a relation already has: one materialised from an
+            // earlier rewrite carries its `__j0` (`lateral`, two items keyed
+            // on one outer relation).
+            let mut fresh = || loop {
+                let candidate = format!("__j{next}");
+                next += 1;
+                if !all_known.iter().any(|(_, cols)| cols.iter().any(|c| c.eq_ignore_ascii_case(&candidate))) {
+                    break candidate;
+                }
+            };
+            // An operand with a value for a row its relation has none of:
+            // `y.r` is NULL where an earlier `LEFT JOIN y` matched nothing,
+            // and `coalesce(y.r, 3)` is 3 there, which no row of y's copy
+            // can hold.
+            let mut without_row: Option<(usize, String)> = None;
+            let computes = |k: usize| match (owners[k], owners[1 - k]) {
+                (Some(rel), Some(other)) => rel != other && !is_bare_reference(sides[k]) && known[rel].1.is_some(),
+                _ => false,
+            };
+            let of_no_row = |k: usize| {
+                let rel = owners[k].filter(|&rel| computes(k) && may_be_padded(&relations, rel, i))?;
+                may_have_a_value_for_null(sides[k]).then(|| (rel, sides[k]))
+            };
+            if let (Some(_), Some(_)) = (of_no_row(0), of_no_row(1)) {
+                terms.push(term.to_string());
+                continue;
+            }
             for k in 0..2 {
-                let (Some(rel), Some(other)) = (owners[k], owners[1 - k]) else { continue };
-                if rel == other || is_bare_reference(sides[k]) || known[rel].1.is_none() {
+                if !computes(k) {
                     continue;
                 }
-                // Not a name a relation already has: one materialised from an
-                // earlier rewrite carries its `__j0` (`lateral`, two items
-                // keyed on one outer relation).
-                let taken = |n: &str| all_known.iter().any(|(_, cols)| cols.iter().any(|c| c.eq_ignore_ascii_case(n)));
-                let name = loop {
-                    let candidate = format!("__j{next}");
-                    next += 1;
-                    if !taken(&candidate) {
-                        break candidate;
-                    }
-                };
+                let Some(rel) = owners[k] else { continue };
+                if of_no_row(k).is_some() {
+                    // The value for no row stands in the relation being
+                    // joined, which has one wherever the condition is asked.
+                    let (Some(_), Some(value)) = (known[i].1.as_ref(), over_nulls(sides[k], &all_known)) else {
+                        return None;
+                    };
+                    let (present, constant) = (fresh(), fresh());
+                    computed[rel].push(format!("1 AS {present}"));
+                    computed[i].push(format!("{value} AS {constant}"));
+                    without_row =
+                        Some((k, format!("{}.{present} IS NULL AND {{}} = {}.{constant}", relations[rel].label, relations[i].label)));
+                }
+                let name = fresh();
                 computed[rel].push(format!("{} AS {name}", sides[k]));
                 rewritten[k] = format!("{}.{name}", relations[rel].label);
                 changed = true;
             }
-            terms.push(format!("{} = {}", rewritten[0], rewritten[1]));
+            let equal = format!("{} = {}", rewritten[0], rewritten[1]);
+            terms.push(match without_row {
+                Some((k, otherwise)) => format!("({equal} OR ({}))", otherwise.replacen("{}", &rewritten[1 - k], 1)),
+                None => equal,
+            });
         }
         if changed {
             conditions[i] = Some(terms.join(" AND "));
@@ -275,6 +308,39 @@ fn row_equality_as_pairs(term: String) -> Vec<String> {
         }
     }
     vec![expanded]
+}
+
+/// Whether the rows the `ON` of relation `at` is asked for may have none of
+/// `rel`: the optional side of a join before it.
+fn may_be_padded(relations: &[RelationRef], rel: usize, at: usize) -> bool {
+    let kind = |r: usize| relations[r].join.as_ref().map(|j| j.kind);
+    rel < at
+        && (matches!(kind(rel), Some(JoinKind::Left | JoinKind::Full))
+            || (rel + 1..at).any(|r| matches!(kind(r), Some(JoinKind::Right | JoinKind::Full))))
+}
+
+/// Whether `side` can be other than NULL while every column in it is: it has
+/// one of the forms that read a NULL. (Arithmetic, casts and the other
+/// functions give NULL for one.)
+fn may_have_a_value_for_null(side: &str) -> bool {
+    side.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|word| {
+        [
+            "coalesce", "case", "is", "concat", "concat_ws", "format", "greatest", "least", "isnull", "notnull", "ifnull",
+            "nvl", "num_nulls", "num_nonnulls", "or", "and", "array", "row",
+        ]
+        .iter()
+        .any(|w| word.eq_ignore_ascii_case(w))
+    })
+}
+
+/// `side` with NULL for each of its columns.
+fn over_nulls(side: &str, known: &[(String, Vec<String>)]) -> Option<String> {
+    let mut refs = Vec::new();
+    let mut text = replace_references(side, known, &mut refs)?;
+    for at in (0..refs.len()).rev() {
+        text = text.replace(&format!("__w{at}"), "NULL");
+    }
+    Some(text)
 }
 
 fn quote(name: &str) -> String {
@@ -448,6 +514,27 @@ mod tests {
         ] {
             assert_eq!(rewrite_statement(sql, &columns), None, "{sql}");
         }
+    }
+
+    /// `coalesce(b.v, 'n')` is `'n'` where no `b` matched, which b's copy has
+    /// no row for; `lower(b.v)` is NULL there, and matches nothing.
+    #[test]
+    fn an_operand_over_the_optional_side_keeps_its_value_for_no_row() {
+        let sql = |kind: &str, side: &str| {
+            format!("SELECT a.id FROM t a {kind} JOIN u b ON a.id = b.id LEFT JOIN w ON w.k = {side}")
+        };
+        assert_eq!(
+            rewrite_statement(&sql("LEFT", "coalesce(b.v, 'n')"), &columns).unwrap(),
+            "SELECT a.id FROM t a LEFT JOIN (SELECT \"id\", \"v\", 1 AS __j0, coalesce(b.v, 'n') AS __j2 FROM u b) b ON a.id = b.id \
+             LEFT JOIN (SELECT \"k\", coalesce(NULL, 'n') AS __j1 FROM w) w \
+             ON (w.k = b.__j2 OR (b.__j0 IS NULL AND w.k = w.__j1))"
+        );
+        for (kind, side) in [("LEFT", "lower(b.v)"), ("INNER", "coalesce(b.v, 'n')"), ("RIGHT", "coalesce(b.v, 'n')")] {
+            let got = rewrite_statement(&sql(kind, side), &columns).unwrap();
+            assert!(got.ends_with("LEFT JOIN w ON w.k = b.__j0"), "{got}");
+        }
+        let got = rewrite_statement(&sql("RIGHT", "coalesce(a.g, 'n')"), &columns).unwrap();
+        assert!(got.ends_with("ON (w.k = a.__j2 OR (a.__j0 IS NULL AND w.k = w.__j1))"), "{got}");
     }
 
     #[test]

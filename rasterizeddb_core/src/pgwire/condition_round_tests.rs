@@ -318,3 +318,27 @@ async fn a_scalar_subquery_keeps_the_time_zone() {
         assert_eq!((names.join(","), joined(&rows)), ("id,q".into(), "1|2024-01-01 00:00:00+00".into()), "{using}");
     }
 }
+
+/// `coalesce(y.r, 3)` in the `ON` of a later join is 3 where no `y` matched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_operand_over_the_optional_side_has_its_value_for_no_row() {
+    for using in kinds() {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in ["CREATE TABLE jx (id int, g int)", "CREATE TABLE jy (id int, r int)", "CREATE TABLE jl (id int, t text)"] {
+            ok(&db, &mut s, &format!("{sql}{using}")).await;
+        }
+        ok(&db, &mut s, "INSERT INTO jx VALUES (1, 1), (2, 2), (3, 9)").await;
+        ok(&db, &mut s, "INSERT INTO jy VALUES (1, 1), (2, NULL)").await;
+        ok(&db, &mut s, "INSERT INTO jl VALUES (1, 'a'), (3, 'c'), (4, NULL)").await;
+        for (join, operand, expected) in [
+            ("LEFT JOIN", "coalesce(y.r, 3)", "1|a / 2|c / 3|c"),
+            ("JOIN", "coalesce(y.r, 3)", "1|a / 2|c / 3|c"),
+            ("JOIN", "CASE WHEN y.id IS NULL THEN 4 ELSE y.id END", "1|a / 3|NULL"),
+            ("JOIN", "y.r + 2", "1|c"),
+        ] {
+            let sql = format!("SELECT x.id, l.t FROM jx x LEFT JOIN jy y ON x.g = y.id {join} jl l ON l.id = {operand} ORDER BY 1");
+            assert_eq!(joined(&ok(&db, &mut s, &sql).await), expected, "{using}: {sql}");
+        }
+    }
+}
