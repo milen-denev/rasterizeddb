@@ -11,6 +11,27 @@
 - **A PL/pgSQL function with loops, writes, `EXECUTE` or `RAISE EXCEPTION` is refused in a `DEFAULT`, a `CHECK`, a generated column and an index** (0A000). 1.2.9 ran it once, when the table was declared, and used that value for every row. A dump with such a table stops there: write the function in `LANGUAGE sql` or `LANGUAGE javascript`, or set the value in a `BEFORE INSERT` trigger.
 - **`__rdb_js` in a statement is refused** (42883). Call a JavaScript function by its name. In a `CREATE TABLE` of a 1.2.9 dump it is read as that call.
 
+### JavaScript functions (preview)
+
+- **They run in worker processes**, one for each database and role that calls them. A crash, an endless loop or too much memory ends one statement and not the server. See [Worker processes](docs/javascript-functions.md#worker-processes).
+- **New setting `js.workers`**: the most worker processes at once. 0, the default, is twice the cores, from 4 to 64. A call that finds no free worker in time fails with 53000.
+- **On Linux a worker can open no file and no connection.** On macOS and Windows it contains crashes, loops and memory only.
+- **systemd units of your own need `OOMPolicy=continue`.** The units we ship have it. For Kubernetes see the page above.
+- **An application that embeds the server** and uses JavaScript functions must call `rasterizeddb_embedded::js_worker()` first in `main`. 1.2.9 did not need it.
+- **A call that is stopped says why**: 57014 for `statement_timeout` or a cancel request, 40P01 for a deadlock, 53200 for the memory guard. It was 38000.
+- **`--memory-limit` counts the workers**, and ends idle ones first.
+- **New metrics**: `rdb_js_workers`, `rdb_js_calls_total` and `rdb_js_workers_ended_total`.
+- **A quoted parameter name that is no JavaScript name**, such as `"my arg"`, is `$1` in the body and no longer `my_0x20_arg`. `Date` is in UTC.
+- **A quoted column name in `RETURNS TABLE` keeps its case and its blanks**, for SQL functions too.
+- **A trigger function sees a `timestamptz` with its offset**, so `new Date(NEW.at)` is that instant, and a column it does not change keeps its value to the letter. A number for a `boolean` column is refused (42804).
+
+### Functions and values
+
+- **Enum types, domains, `oid` and `name` work as a function's parameter and result types.** The call failed. The value is held to the type's labels (22P02) and the domain's checks (23514).
+- **`CALL` takes named arguments**: `CALL p(1, b => 'x')`. A `CALL` that fits no procedure names the argument types it was given, as PostgreSQL does.
+- **`'x' || value` writes the value's text for `time`, `timetz`, `interval`, `inet`, `cidr`, `macaddr`, bit strings, geometric types, vectors, ranges and arrays.** It wrote the stored bytes. The same goes for `concat()` and `format()`.
+- **A NUL in an error or a notice no longer breaks the connection.** It is shown as `\0`.
+
 ### Triggers
 
 - **Foreign key actions fire the triggers of the table they write**: `ON DELETE` and `ON UPDATE` with `CASCADE`, `SET NULL` or `SET DEFAULT`, over the native protocol too, and after an `ON CONFLICT … DO UPDATE` that moves a referenced key. They fired none.

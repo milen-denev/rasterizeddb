@@ -59,6 +59,13 @@ NUL character is refused, as everywhere in SQL.
 A function's clock and time zone are UTC, whatever the host's or the
 session's: `new Date(…)` of a string without an offset reads it as UTC.
 
+A parameter, a result or a column of `RETURNS TABLE` may be of an enum type or
+a domain: it is bound and read as `text`, or as the type the domain is over. A
+value that is no label is refused (22P02), one a domain does not allow as well
+(23514, 23502). A function that returns a domain with a `CHECK` has to be
+`IMMUTABLE` or `STABLE`, because the check reads the value a second time. The
+elements of an array of such a type are not checked.
+
 ## Limits
 
 | Setting | Default | |
@@ -162,8 +169,9 @@ SELECT jt.id, p.label FROM jt JOIN pairs(2) p ON p.k = jt.id;
 
 `RETURNS TABLE (…)` and `RETURNS SETOF <table>` read each row from an object
 by its columns' names (an unquoted name in any case: `orderId` is `orderid`);
-a member that is missing is NULL. In a `RETURNS TABLE (…)` an element that is
-not an object is an error. `RETURNS SETOF <type>` reads each element as the
+a member that is missing is NULL. A quoted column name is the member's name to
+the letter (`"OrderId"` reads `OrderId`). An element that is not an object is
+an error there. `RETURNS SETOF <type>` reads each element as the
 type, in a column named as the alias (or the function). Each value is read as
 the table above says, `NaN`, large integers and BigInts included. A function that returns one value can be called in a `FROM`
 list too, as one row. A set-returning function is called in a `FROM` list
@@ -172,7 +180,8 @@ only.
 ## Procedures
 
 `CREATE PROCEDURE p(a int) LANGUAGE javascript AS '…'` and `CALL p(1)`: the
-body runs once and what it returns is dropped; an exception is the `CALL`'s
+body runs once and what it returns is dropped. Arguments may be named,
+`CALL p(a => 1)`; an exception is the `CALL`'s
 error. A procedure cannot run SQL, so it is of use for a check that throws.
 
 ## Triggers
@@ -216,7 +225,8 @@ writes `NEW` as the body left it. An exception fails the statement. What an
 
 In a row, integers and floats are numbers (an integer past ±2^53 and a
 numeric of more than 15 digits are strings), booleans are booleans,
-`json`/`jsonb` columns are parsed, and everything else is a string.
+`json`/`jsonb` columns are parsed, and everything else is a string, a
+`timestamptz` with its offset: `new Date(NEW.at)` is that instant.
 
 ## Only through CREATE FUNCTION
 

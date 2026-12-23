@@ -622,6 +622,7 @@ mod tests {
             body: body.to_string(),
             strict: false,
             volatility: 'v',
+            types: StdArc::default(),
         }
     }
 

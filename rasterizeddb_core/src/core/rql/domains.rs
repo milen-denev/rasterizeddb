@@ -61,6 +61,25 @@ pub struct Domain {
 }
 
 impl Domain {
+    /// An enum type as [`checked`] holds a value to it: a domain over `text`
+    /// whose one check, by its name an enum's, has the labels for its
+    /// expression, a line each as `__rdb_types` keeps them. Read once, not
+    /// put in for each label.
+    pub(crate) fn of_enum(def: &crate::core::rql::user_types::EnumType) -> Domain {
+        Domain {
+            name: def.name.clone(),
+            base: "text".to_string(),
+            not_null: false,
+            default: None,
+            checks: vec![(crate::core::rql::user_types::CONSTRAINT_PREFIX.to_string(), def.labels.join("\n"))],
+        }
+    }
+
+    /// Whether a check of its own reads the value beside the value itself.
+    pub(crate) fn reads_again(&self) -> bool {
+        self.checks.iter().any(|(name, _)| !name.starts_with(crate::core::rql::user_types::CONSTRAINT_PREFIX))
+    }
+
     /// The definition as stored: what follows `AS`.
     pub fn definition(&self) -> String {
         let mut out = self.base.clone();
@@ -748,14 +767,7 @@ fn checked_cast(
         (head.len() - 4, close + 1, sql[open + 1..cast_at].trim())
     };
     let _ = type_at;
-    // The operand is read once per check: one whose value changes between
-    // readings would be checked as one value and answer another.
-    if crate::core::rql::replicated_values::calls_volatile(operand) {
-        return Err(refusal(
-            "0A000",
-            format!("a cast of a volatile expression to the domain {} is not supported yet", d.name),
-        ));
-    }
+    refuse_volatile(operand, d)?;
     // A `::` operand is a primary expression (`::` binds tightest), written
     // bare so `$1::int` still types its parameter; a CAST's may be any
     // expression, and is parenthesised.
@@ -764,27 +776,65 @@ fn checked_cast(
     } else {
         format!("(({operand})::{})", d.base)
     };
-    let mut call = format!(
-        "__rdb_domain_value({value}, {}, {}",
-        crate::core::value_codec::quote_sql(&crate::core::rql::user_types::display_name(&d.name)),
-        if d.not_null { "TRUE" } else { "FALSE" }
-    );
-    for (name, expr) in &d.checks {
-        // As a CASE: a condition is no function argument here. A NULL check
-        // passes, as a CHECK constraint's does: `NOT NULL` is NULL, the ELSE.
-        call.push_str(&format!(
-            ", {}, CASE WHEN NOT ({}) THEN 0 ELSE 1 END",
-            crate::core::value_codec::quote_sql(name),
-            value_as(expr, &value)
-        ));
-    }
-    call.push(')');
+    let mut call = check_call(&value, d);
     // A whole select item is named for its type, as PostgreSQL names a cast
     // (`posint`), not for the call that checks it.
     if crate::core::sql_scan::whole_select_item(sql, start, end) {
         call.push_str(&format!(" AS {}", crate::core::rql::user_types::display_name(&d.name)));
     }
     Ok(Some((start, end, call)))
+}
+
+/// The value is read once per check: one that changes between readings would
+/// be checked as one value and answer another.
+fn refuse_volatile(value: &str, d: &Domain) -> Result<(), Refusal> {
+    if crate::core::rql::replicated_values::calls_volatile(value) {
+        return Err(refusal(
+            "0A000",
+            format!("a cast of a volatile expression to the domain {} is not supported yet", d.name),
+        ));
+    }
+    Ok(())
+}
+
+/// `value`, an expression of `d`'s base type, held to what `d` asks of it:
+/// as it is when that is nothing.
+pub(crate) fn checked(value: &str, d: &Domain) -> Result<String, Refusal> {
+    if d.checks.is_empty() && !d.not_null {
+        return Ok(value.to_string());
+    }
+    if d.reads_again() {
+        refuse_volatile(value, d)?;
+    }
+    Ok(check_call(value, d))
+}
+
+/// The call that answers `value` or fails: see the module's comment.
+fn check_call(value: &str, d: &Domain) -> String {
+    let mut call = format!(
+        "__rdb_domain_value({value}, {}, {}",
+        crate::core::value_codec::quote_sql(&crate::core::rql::user_types::display_name(&d.name)),
+        if d.not_null { "TRUE" } else { "FALSE" }
+    );
+    for (name, expr) in &d.checks {
+        if name.starts_with(crate::core::rql::user_types::CONSTRAINT_PREFIX) {
+            call.push_str(&format!(
+                ", {}, {}",
+                crate::core::value_codec::quote_sql(name),
+                crate::core::value_codec::quote_sql(expr)
+            ));
+            continue;
+        }
+        // As a CASE: a condition is no function argument here. A NULL check
+        // passes, as a CHECK constraint's does: `NOT NULL` is NULL, the ELSE.
+        call.push_str(&format!(
+            ", {}, CASE WHEN NOT ({}) THEN 0 ELSE 1 END",
+            crate::core::value_codec::quote_sql(name),
+            value_as(expr, value)
+        ));
+    }
+    call.push(')');
+    call
 }
 
 /// Where the operand of the `::` at `at` begins: a literal, a quoted or

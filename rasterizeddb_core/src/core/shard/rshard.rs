@@ -1633,6 +1633,7 @@ fn simple_query_text(bytes: &[u8]) -> Option<String> {
 
 /// A backend ErrorResponse then ReadyForQuery, as whole messages.
 fn error_reply(code: &str, message: &str, status: u8) -> Vec<u8> {
+    let message = &*crate::pgwire::field_text(message);
     let mut body = Vec::new();
     for (k, v) in [(b'S', "ERROR"), (b'V', "ERROR"), (b'C', code), (b'M', message)] {
         body.push(k);

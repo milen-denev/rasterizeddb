@@ -95,7 +95,8 @@ where
                     .await
                     .map(|()| None);
                 }
-                if existing.return_type != routine.return_type {
+                // Without the case: 1.2.9 kept a quoted name in lowercase.
+                if !existing.return_type.eq_ignore_ascii_case(&routine.return_type) {
                     return fail_statement(state, stream, "42P13", "cannot change return type of existing function").await.map(|()| None);
                 }
             }
@@ -239,9 +240,9 @@ where
         }
         RoutineStatement::Call { name, args } => {
             let found = functions::load(database, Some(&name), tx).await.unwrap_or_default();
-            let Some(routine) = found.into_iter().find(|r| r.kind == RoutineKind::Procedure && r.arg_types.len() == args.len())
-            else {
-                return fail_statement(state, stream, "42883", &format!("procedure {name}() does not exist")).await.map(|()| None);
+            let (routine, mut args) = match functions::called_procedure(&name, &found, &args) {
+                Ok(called) => called,
+                Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),
             };
             if !state.principal.may_administer() && state.role_rights() {
                 // Unreadable, refused: no checks are skipped (R0).
@@ -260,11 +261,14 @@ where
                 Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &key),
                 Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None),
             };
-            let mut args = args;
             if definer {
                 for (n, arg) in args.iter_mut().enumerate() {
                     let ty = routine.arg_types.get(n).map(String::as_str).filter(|t| !t.is_empty()).unwrap_or("text");
-                    match Box::pin(super::trigger_exec::value_of(database, state, &format!("CAST(({arg}) AS {ty})"))).await? {
+                    let cast = match functions::cast_as(&routine, arg, ty) {
+                        Ok(cast) => cast,
+                        Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),
+                    };
+                    match Box::pin(super::trigger_exec::value_of(database, state, &cast)).await? {
                         Ok(value) => *arg = super::trigger_exec::literal(&value, None),
                         Err((code, message)) => return fail_statement(state, stream, &code, &message).await.map(|()| None),
                     }

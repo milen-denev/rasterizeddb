@@ -33,6 +33,7 @@ use rclite::Arc;
 
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
+use crate::core::rql::domains::{self, Domain};
 
 /// The system table routines are kept in.
 pub const FUNCTION_TABLE: &str = "__rdb_functions";
@@ -87,6 +88,10 @@ pub struct Routine {
     pub strict: bool,
     /// `i` immutable, `s` stable, `v` volatile (the default).
     pub volatility: char,
+    /// The enum types and domains its declaration names, and those a domain
+    /// among them is over, as they are when it is read ([`load`]). A call
+    /// casts to what they are kept as ([`cast_as`]).
+    pub types: std::sync::Arc<Vec<Domain>>,
 }
 
 impl Routine {
@@ -106,6 +111,13 @@ impl Routine {
             _ => {}
         }
         code
+    }
+
+    /// The columns of `RETURNS TABLE (…)`, each with its type.
+    fn table_columns(&self) -> Result<Option<Vec<(String, String)>>, Refusal> {
+        let Some(list) = self.return_type.strip_prefix("table(").filter(|_| self.returns_set) else { return Ok(None) };
+        let (names, types) = parameters(list.strip_suffix(')').unwrap_or(list))?;
+        Ok(Some(names.into_iter().zip(types).collect()))
     }
 
     /// The key a routine is stored under: its name and argument count.
@@ -218,13 +230,55 @@ fn routine_name(word: &str) -> String {
     ident(crate::core::sql_scan::last_name_segment(word.trim()))
 }
 
-/// A type as written, normalised for comparison: lowercase, single spaces.
+/// A type as written, or a list of columns with theirs, normalised for
+/// comparison: lowercase, single spaces. A quoted name is kept to the letter.
 fn type_text(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut blank = false;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            blank = true;
+            i += 1;
+            continue;
+        }
+        if std::mem::take(&mut blank) && !out.is_empty() {
+            out.push(' ');
+        }
+        let end = if bytes[i] == b'"' {
+            crate::core::sql_scan::quoted_end(bytes, i, b'"')
+        } else {
+            bytes[i..].iter().position(|b| b.is_ascii_whitespace() || *b == b'"').map_or(bytes.len(), |n| i + n)
+        };
+        let piece = &text[i..end];
+        out.push_str(&if bytes[i] == b'"' { piece.to_string() } else { piece.to_ascii_lowercase() });
+        i = end;
+    }
+    out
 }
 
 /// The words a parameter may open with that are not its name.
 const ARG_MODES: &[&str] = &["in", "out", "inout", "variadic"];
+
+/// The words of `piece`, a quoted name one of them, blanks and all.
+fn words_of(piece: &str) -> Vec<&str> {
+    let bytes = piece.as_bytes();
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i = if bytes[i] == b'"' { crate::core::sql_scan::quoted_end(bytes, i, b'"') } else { i + 1 };
+        }
+        words.push(&piece[start..i]);
+    }
+    words
+}
 
 /// `(a int, b text DEFAULT 'x')` read as names and types. A parameter with
 /// one word is a type with no name.
@@ -240,7 +294,7 @@ fn parameters(list: &str) -> Result<(Vec<String>, Vec<String>), Refusal> {
         if upper.contains(" DEFAULT ") || upper.contains('=') {
             return Err(("0A000", "parameter defaults are not supported yet".to_string()));
         }
-        let mut words: Vec<&str> = piece.split_whitespace().collect();
+        let mut words = words_of(piece);
         if words.first().is_some_and(|w| ARG_MODES.iter().any(|m| w.eq_ignore_ascii_case(m))) {
             let mode = words.remove(0).to_ascii_lowercase();
             if mode != "in" {
@@ -467,6 +521,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         body: body.trim().to_string(),
         strict,
         volatility,
+        types: std::sync::Arc::default(),
     };
     Ok(RoutineStatement::Create { routine, or_replace, security_definer })
 }
@@ -553,7 +608,7 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
         return Ok(Vec::new());
     }
     let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
-    Ok(rows
+    let mut routines: Vec<Routine> = rows
         .into_iter()
         .map(|row| {
             let text = |i: usize| {
@@ -580,9 +635,115 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 returns_set: flag(5),
                 language: text(6),
                 body: text(7),
+                types: std::sync::Arc::default(),
             }
         })
-        .collect())
+        .collect();
+    read_types(database, &mut routines, tx).await?;
+    Ok(routines)
+}
+
+/// Reads the enum types and domains `routines` are declared with, as `tx`
+/// sees them ([`Routine::types`]).
+async fn read_types(database: &Arc<Database>, routines: &mut [Routine], tx: Option<TxId>) -> Result<(), String> {
+    use crate::core::rql::user_types;
+    user_types::ensure_loaded(database).await;
+    domains::ensure_loaded(database).await;
+    if database.types.is_empty() && database.domains.is_empty() {
+        return Ok(());
+    }
+    let known = |ty: &str| {
+        let name = type_name(ty);
+        (database.types.contains(&name) || database.domains.contains(&name)).then_some(name)
+    };
+    let mut declared: Vec<Vec<String>> = Vec::with_capacity(routines.len());
+    for routine in routines.iter() {
+        let columns = routine.table_columns().ok().flatten().unwrap_or_default();
+        let named = routine.arg_types.iter().chain(std::iter::once(&routine.return_type)).chain(columns.iter().map(|(_, ty)| ty));
+        declared.push(named.filter_map(|ty| known(ty)).collect());
+    }
+    let mut wanted: Vec<String> = declared.iter().flatten().cloned().collect();
+    wanted.sort();
+    wanted.dedup();
+    let mut found: Vec<Domain> = Vec::new();
+    while !wanted.is_empty() {
+        let mut below: Vec<String> = Vec::new();
+        for domain in domains::load(database, Some(&wanted), tx).await? {
+            below.extend(known(&domain.base));
+            found.push(domain);
+        }
+        found.extend(user_types::load(database, Some(&wanted), tx).await?.iter().map(Domain::of_enum));
+        below.sort();
+        below.dedup();
+        below.retain(|name| !found.iter().any(|d| d.name == *name));
+        wanted = below;
+    }
+    for (routine, mut names) in routines.iter_mut().zip(declared) {
+        let mut at = 0;
+        let mut own: Vec<Domain> = Vec::new();
+        while at < names.len() {
+            if let Some(d) = found.iter().find(|d| d.name == names[at]) {
+                let base = type_name(&d.base);
+                if !names.contains(&base) {
+                    names.push(base);
+                }
+                own.push(d.clone());
+            }
+            at += 1;
+        }
+        if !own.is_empty() {
+            routine.types = std::sync::Arc::new(own);
+        }
+    }
+    Ok(())
+}
+
+/// The name of a declared type, without its schema and an array's brackets.
+fn type_name(ty: &str) -> String {
+    routine_name(ty.split('[').next().unwrap_or(ty))
+}
+
+/// What the engine keeps a value of the declared type `ty` as: an enum type
+/// is text, a domain what it is over.
+fn base_type(types: &[Domain], ty: &str) -> String {
+    let mut base = ty.to_string();
+    for _ in 0..MAX_DEPTH {
+        if types.is_empty() {
+            break;
+        }
+        let name = type_name(&base);
+        let Some(d) = types.iter().find(|d| d.name == name) else { break };
+        base = format!("{}{}", type_text(&d.base), if base.contains('[') { "[]" } else { "" });
+    }
+    base
+}
+
+/// `value` cast to `ty`, a type `routine` is declared with. The engine has no
+/// cast to an enum type or a domain: a cast to what it is kept as, held to
+/// its labels or checks. (The elements of an array of one are not.)
+pub(crate) fn cast_as(routine: &Routine, value: &str, ty: &str) -> Result<String, Refusal> {
+    fn through(types: &[Domain], value: &str, ty: &str, depth: usize) -> Result<String, Refusal> {
+        let named = if types.is_empty() || ty.contains('[') {
+            None
+        } else {
+            let name = type_name(ty);
+            types.iter().find(|d| d.name == name)
+        };
+        match named.filter(|_| depth < MAX_DEPTH) {
+            Some(d) => domains::checked(&through(types, value, &d.base, depth + 1)?, d),
+            None => {
+                let ty = base_type(types, ty);
+                // Kept as these, and with no cast of their own.
+                let ty = match ty.as_str() {
+                    "oid" => "bigint",
+                    "name" => "text",
+                    other => other,
+                };
+                Ok(format!("CAST(({value}) AS {ty})"))
+            }
+        }
+    }
+    through(&routine.types, value, ty, 0)
 }
 
 /// Makes the table the routines are kept in, when there is none yet.
@@ -882,12 +1043,12 @@ fn calls_in(sql: &str, names: &dyn Fn(&str) -> bool) -> Vec<Call> {
 /// `body` with each parameter replaced by its argument: `$n`, and a named
 /// parameter wherever it stands as a bare word outside literals and quoted
 /// identifiers (not after a `.`, which makes it a column of a relation).
-fn substitute(body: &str, routine: &Routine, args: &[String]) -> String {
-    let typed: Vec<String> = args
+fn substitute(body: &str, routine: &Routine, args: &[String]) -> Result<String, Refusal> {
+    let typed = args
         .iter()
         .zip(&routine.arg_types)
-        .map(|(arg, ty)| format!("CAST(({arg}) AS {ty})"))
-        .collect();
+        .map(|(arg, ty)| cast_as(routine, arg, ty))
+        .collect::<Result<Vec<String>, Refusal>>()?;
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len() + 16);
     let mut i = 0;
@@ -937,7 +1098,7 @@ fn substitute(body: &str, routine: &Routine, args: &[String]) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
 /// A call of a PL/pgSQL function that is run rather than inlined (its body
@@ -1077,7 +1238,10 @@ fn one_query_body(database: &Arc<Database>, routine: &Routine) -> Option<String>
             let [one] = statements.as_slice() else { return None };
             let one = one.trim().trim_end_matches(';').trim_end();
             let by_position: Vec<String> = (1..=routine.arg_types.len()).map(|n| format!("${n}")).collect();
-            crate::core::sql_scan::starts_with_keyword(one, "SELECT").then(|| format!("({})", substitute(one, routine, &by_position)))
+            if !crate::core::sql_scan::starts_with_keyword(one, "SELECT") {
+                return None;
+            }
+            substitute(one, routine, &by_position).ok().map(|query| format!("({query})"))
         }
         _ => None,
     }
@@ -1347,7 +1511,7 @@ pub(super) fn call_text(routine: &Routine, args: &[String], in_from: bool, alias
     if body.contains(';') {
         return Err(("0A000", format!("function {}: a body of several statements is not supported yet", routine.name)));
     }
-    let body = substitute(&body, routine, args);
+    let body = substitute(&body, routine, args)?;
     if in_from {
         // Aliased by the statement (`f(1) AS x`), or by its own name.
         return Ok(if alias.is_empty() {
@@ -1381,7 +1545,7 @@ pub(super) fn call_text(routine: &Routine, args: &[String], in_from: bool, alias
     if routine.return_type == "void" {
         return Ok(format!("(({value}) IS NULL AND NULL)"));
     }
-    Ok(format!("CAST(({value}) AS {})", routine.return_type))
+    cast_as(routine, &value, &routine.return_type)
 }
 
 /// What a call in a `FROM` list is written with, beyond the call: the name
@@ -1395,29 +1559,73 @@ pub(super) struct FromCall {
 }
 
 /// `core::js::CALL_FUNCTION` over the function's shape, its source and the
-/// arguments, each cast to its parameter's type.
-fn js_call(routine: &Routine, args: &[String], rows: bool) -> String {
-    let attributes = crate::core::js::Attributes { strict: routine.strict, immutable: routine.volatility == 'i', rows };
+/// arguments, each cast to its parameter's type. `columns`: those of the
+/// rows a set-returning function answers, if it names any.
+fn js_call(routine: &Routine, args: &[String], columns: Option<&[(String, String)]>) -> Result<String, Refusal> {
+    let base = |ty: &str| base_type(&routine.types, ty);
+    let attributes = crate::core::js::Attributes {
+        strict: routine.strict,
+        immutable: routine.volatility == 'i',
+        rows: routine.returns_set,
+    };
+    let returns = match columns {
+        Some(columns) => {
+            let list: Vec<String> =
+                columns.iter().map(|(name, ty)| format!("\"{}\" {}", name.replace('"', "\"\""), base(ty))).collect();
+            format!("table({})", list.join(", "))
+        }
+        None => base(&routine.return_type),
+    };
+    let arguments: Vec<String> = routine.arg_types.iter().map(|ty| base(ty)).collect();
     let source = crate::core::js::encode_source(&routine.name, &routine.arg_names, &routine.body);
     crate::core::js::register(&source);
     let mut call = format!(
         "{}('{}', '{}'",
         crate::core::js::CALL_FUNCTION,
-        crate::core::js::shape(&routine.return_type, &routine.arg_types, attributes),
+        crate::core::js::shape(&returns, &arguments, attributes),
         source
     );
     for (arg, ty) in args.iter().zip(&routine.arg_types) {
-        call.push_str(&format!(", CAST(({arg}) AS {ty})"));
+        call.push_str(", ");
+        call.push_str(&cast_as(routine, arg, ty)?);
     }
     call.push(')');
-    call
+    Ok(call)
+}
+
+/// A JavaScript function's answer cast to its return type, a `void` one's
+/// NULL.
+fn js_value(routine: &Routine, args: &[String]) -> Result<String, Refusal> {
+    // A domain's check reads the value a second time, and so calls the
+    // function again.
+    let mut ty = type_name(&routine.return_type);
+    for _ in 0..routine.types.len() {
+        let Some(d) = routine.types.iter().find(|d| d.name == ty) else { break };
+        if d.reads_again() && routine.volatility == 'v' {
+            return Err((
+                "0A000",
+                format!(
+                    "javascript function {} returns the domain {ty}, whose CHECK reads the value again: declare the \
+                     function IMMUTABLE or STABLE",
+                    routine.name
+                ),
+            ));
+        }
+        ty = type_name(&d.base);
+    }
+    let call = js_call(routine, args, None)?;
+    if routine.return_type == "void" {
+        return Ok(format!("(({call}) IS NULL AND NULL)"));
+    }
+    cast_as(routine, &call, &routine.return_type)
 }
 
 /// A call of a `LANGUAGE javascript` function. As a value: the call, cast
-/// to the return type. In a `FROM` list: the elements of the array it
-/// returns as rows, `(SELECT … FROM jsonb_array_elements(…) AS e(value))`,
-/// a `RETURNS TABLE (…)` or `SETOF <table>` row read from an object by its
-/// columns' names, a `SETOF <type>` row the element itself.
+/// to the return type. In a `FROM` list: one row of that value, or for a
+/// set the elements of the array it returns,
+/// `(SELECT … FROM jsonb_array_elements(…) AS e(value))`: a `RETURNS TABLE
+/// (…)` or `SETOF <table>` row read from an object by its columns' names, a
+/// `SETOF <type>` row the element itself.
 fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, from: &FromCall) -> Result<String, Refusal> {
     use crate::core::rql::views::quote_ident;
     if let Some(refusal) = crate::core::js::refusal() {
@@ -1430,27 +1638,28 @@ fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, 
         if routine.returns_set {
             return Err(("0A000", format!("set-returning function {} must be called in a FROM list here", routine.name)));
         }
-        let call = js_call(routine, args, false);
-        if routine.return_type == "void" {
-            return Ok(format!("(({call}) IS NULL AND NULL)"));
-        }
-        return Ok(format!("CAST(({call}) AS {})", routine.return_type));
+        return js_value(routine, args);
     }
+    let aliased = |relation: String| {
+        if alias.is_empty() { relation } else { format!("{relation} AS {}", quote_ident(alias)) }
+    };
+    let column = quote_ident(if from.name.is_empty() { &routine.name } else { &from.name });
     // One row of one column for a function that returns a value, as
     // PostgreSQL reads a scalar function in a FROM list.
-    let call = if routine.returns_set {
-        js_call(routine, args, true)
-    } else {
-        format!("jsonb_build_array(CAST(({}) AS {}))", js_call(routine, args, false), routine.return_type)
-    };
-    let columns: Option<Vec<(String, String)>> = match routine.return_type.strip_prefix("table(") {
-        Some(list) if routine.returns_set => {
-            let (names, types) = parameters(list.strip_suffix(')').unwrap_or(list))?;
-            Some(names.into_iter().zip(types).collect())
+    if !routine.returns_set {
+        return Ok(aliased(format!("(SELECT {} AS {column})", js_value(routine, args)?)));
+    }
+    let columns = routine.table_columns()?.or_else(|| from.table_columns.clone());
+    let call = js_call(routine, args, columns.as_deref())?;
+    // An expression over the element, cast: bare where nothing holds it to more.
+    let cast = |value: &str, ty: &str| {
+        if routine.types.is_empty() && !matches!(ty, "oid" | "name") {
+            Ok(format!("CAST({value} AS {ty})"))
+        } else {
+            cast_as(routine, value, ty)
         }
-        _ if routine.returns_set => from.table_columns.clone(),
-        _ => None,
     };
+    let is_document = |ty: &str| matches!(base_type(&routine.types, ty).as_str(), "json" | "jsonb");
     let relation = match columns {
         Some(columns) => {
             let list: Vec<String> = columns
@@ -1459,31 +1668,40 @@ fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, 
                     let path = crate::auth::quote(&format!("{{{}}}", name.replace('\\', "\\\\").replace('"', "\\\"")));
                     // A document column keeps its document; any other is
                     // read from the member's text.
-                    if matches!(ty.as_str(), "json" | "jsonb") {
-                        format!("CAST(e.value #> {path} AS {ty}) AS {}", quote_ident(name))
-                    } else {
-                        format!("CAST(e.value #>> {path} AS {ty}) AS {}", quote_ident(name))
-                    }
+                    let member = format!("e.value {} {path}", if is_document(ty) { "#>" } else { "#>>" });
+                    Ok(format!("{} AS {}", cast(&member, ty)?, quote_ident(name)))
                 })
-                .collect();
+                .collect::<Result<_, Refusal>>()?;
             format!("(SELECT {} FROM jsonb_array_elements(CAST(({call}) AS jsonb)) AS e(value))", list.join(", "))
         }
         None => {
-            let column = quote_ident(if from.name.is_empty() { &routine.name } else { &from.name });
-            if matches!(routine.return_type.as_str(), "json" | "jsonb") {
-                format!(
-                    "(SELECT CAST(e.value AS {}) AS {column} FROM jsonb_array_elements(CAST(({call}) AS jsonb)) AS e(value))",
-                    routine.return_type
-                )
-            } else {
-                format!(
-                    "(SELECT CAST(e.value AS {}) AS {column} FROM jsonb_array_elements_text(CAST(({call}) AS jsonb)) AS e(value))",
-                    routine.return_type
-                )
-            }
+            let elements =
+                if is_document(&routine.return_type) { "jsonb_array_elements" } else { "jsonb_array_elements_text" };
+            format!(
+                "(SELECT {} AS {column} FROM {elements}(CAST(({call}) AS jsonb)) AS e(value))",
+                cast("e.value", &routine.return_type)?
+            )
         }
     };
-    Ok(if alias.is_empty() { relation } else { format!("{relation} AS {}", quote_ident(alias)) })
+    Ok(aliased(relation))
+}
+
+/// The name of the type of `field`, a column of `schema`, for a cast to it.
+fn column_type_name(field: &crate::core::row::schema::SchemaField, schema: &crate::core::row::schema::TableSchema) -> String {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::catalog_model;
+    match field.db_type {
+        DbType::JSONB => "jsonb".to_string(),
+        DbType::DATETIME if !field.without_time_zone => "timestamptz".to_string(),
+        DbType::ARRAY => catalog_model::format_type(catalog_model::column_type_oid(field, schema), None)
+            .filter(|name| {
+                let element = name.trim_end_matches("[]");
+                // `character` alone is `character(1)`.
+                !element.starts_with("character") && crate::core::rql::expr::cast_target(element).is_some()
+            })
+            .unwrap_or_else(|| "text[]".to_string()),
+        _ => crate::core::value_codec::pg_input_type_name(&field.literal_type()).to_string(),
+    }
 }
 
 /// The alias written after a `FROM` item that ends at `end`: `f(1) AS x`,
@@ -1602,14 +1820,7 @@ pub async fn inline_calls(
                             written.table_columns = Some(
                                 fields
                                     .iter()
-                                    .map(|f| {
-                                        let ty = if f.db_type == crate::core::db_type::DbType::JSONB {
-                                            "jsonb"
-                                        } else {
-                                            crate::core::value_codec::pg_input_type_name(&f.db_type)
-                                        };
-                                        (f.name.clone(), ty.to_string())
-                                    })
+                                    .map(|f| (f.name.clone(), column_type_name(f, view.schema())))
                                     .collect(),
                             );
                         }
@@ -1642,6 +1853,98 @@ pub async fn inline_calls(
     Err(("54001", "stack depth limit exceeded: a function calls itself".to_string()))
 }
 
+/// An argument written `name => value` or `name := value`: its name, as
+/// [`ident`] reads it, and the value.
+fn named_argument(arg: &str) -> Option<(String, &str)> {
+    let bytes = arg.as_bytes();
+    let end = match bytes.first()? {
+        b'"' => crate::core::sql_scan::quoted_end(bytes, 0, b'"'),
+        b if b.is_ascii_digit() => return None,
+        _ => bytes
+            .iter()
+            .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || *b >= 0x80))
+            .unwrap_or(bytes.len()),
+    };
+    let rest = arg[end..].trim_start();
+    let value = rest.strip_prefix("=>").or_else(|| rest.strip_prefix(":="))?;
+    (end > 0).then(|| (ident(&arg[..end]), value.trim()))
+}
+
+/// What PostgreSQL calls the type of an argument in `procedure p(integer,
+/// unknown) does not exist`.
+fn argument_type(arg: &str) -> String {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr;
+    let bytes = arg.as_bytes();
+    let quoted = bytes.first() == Some(&b'\'') && crate::core::sql_scan::string_literal_end(bytes, 0, false) == bytes.len();
+    if quoted || arg.eq_ignore_ascii_case("null") {
+        return "unknown".to_string();
+    }
+    if arg.eq_ignore_ascii_case("true") || arg.eq_ignore_ascii_case("false") {
+        return "boolean".to_string();
+    }
+    let digits = arg.strip_prefix(['-', '+']).unwrap_or(arg);
+    if digits.bytes().next().is_some_and(|b| b.is_ascii_digit() || b == b'.')
+        && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return match (arg.parse::<i32>(), arg.parse::<i64>()) {
+            (Ok(_), _) => "integer",
+            (_, Ok(_)) => "bigint",
+            _ => "numeric",
+        }
+        .to_string();
+    }
+    let Ok(parsed) = expr::parse(arg, &[]) else { return "unknown".to_string() };
+    match expr::static_type(&parsed) {
+        DbType::DATETIME => "timestamp with time zone",
+        DbType::TIMESTAMP => "timestamp without time zone",
+        DbType::TIME => "time without time zone",
+        DbType::JSONB => "jsonb",
+        other => crate::core::value_codec::pg_input_type_name(&other),
+    }
+    .to_string()
+}
+
+/// The procedure `CALL name(args)` means among `found`, and the arguments in
+/// the order of its parameters: those written `name => value` go to the
+/// parameter of that name, after the ones given by place.
+pub fn called_procedure(name: &str, found: &[Routine], args: &[String]) -> Result<(Routine, Vec<String>), Refusal> {
+    let mut by_place: Vec<&str> = Vec::new();
+    let mut by_name: Vec<(String, &str)> = Vec::new();
+    for arg in args {
+        match named_argument(arg) {
+            Some((name, _)) if by_name.iter().any(|(n, _)| *n == name) => {
+                return Err(("42601", format!("argument name \"{name}\" used more than once")));
+            }
+            Some(named) => by_name.push(named),
+            None if !by_name.is_empty() => {
+                return Err(("42601", "positional argument cannot follow named argument".to_string()));
+            }
+            None => by_place.push(arg),
+        }
+    }
+    for routine in found.iter().filter(|r| r.kind == RoutineKind::Procedure && r.arg_types.len() == args.len()) {
+        let mut ordered = by_place.clone();
+        for parameter in routine.arg_names.iter().skip(by_place.len()) {
+            match by_name.iter().find(|(n, _)| n == parameter) {
+                Some((_, value)) => ordered.push(value),
+                None => break,
+            }
+        }
+        if ordered.len() == args.len() {
+            return Ok((routine.clone(), ordered.into_iter().map(str::to_string).collect()));
+        }
+    }
+    let types: Vec<String> = by_place
+        .iter()
+        .map(|arg| argument_type(arg))
+        .chain(by_name.iter().map(|(name, value)| {
+            format!("{} => {}", crate::core::rql::user_types::display_name(name), argument_type(value))
+        }))
+        .collect();
+    Err(("42883", format!("procedure {name}({}) does not exist", types.join(", "))))
+}
+
 /// A procedure's statements with `args` put in for its parameters, for
 /// `CALL`.
 pub fn procedure_statements(routine: &Routine, args: &[String]) -> Result<Vec<String>, Refusal> {
@@ -1653,17 +1956,71 @@ pub fn procedure_statements(routine: &Routine, args: &[String]) -> Result<Vec<St
         if let Some(refusal) = crate::core::js::refusal() {
             return Err(refusal);
         }
-        return Ok(vec![format!("SELECT ({}) IS NULL", js_call(routine, args, false))]);
+        return Ok(vec![format!("SELECT ({}) IS NULL", js_call(routine, args, None)?)]);
     }
     if routine.language != "sql" {
         return Err(("0A000", format!("procedure {}: only LANGUAGE sql and javascript procedures can be called yet", routine.name)));
     }
-    Ok(crate::pgwire::split_statements(&substitute(&routine.body, routine, args)))
+    Ok(crate::pgwire::split_statements(&substitute(&routine.body, routine, args)?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_calls_named_arguments_go_to_their_parameters() {
+        let found = [create("CREATE PROCEDURE p(a int, b text, \"My C\" int) LANGUAGE sql AS 'SELECT 1'")];
+        let call = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            called_procedure("p", &found, &args).map(|(_, ordered)| ordered)
+        };
+        assert_eq!(call(&["1", "'x'", "2"]).unwrap(), ["1", "'x'", "2"]);
+        assert_eq!(call(&["1", "\"My C\" => 2", "B := 'a => b'"]).unwrap(), ["1", "'a => b'", "2"]);
+        assert_eq!(call(&["a => 1", "2"]).unwrap_err().0, "42601");
+        assert_eq!(call(&["a => 1", "A => 2", "b => 3"]).unwrap_err(), ("42601", "argument name \"a\" used more than once".into()));
+        // `a` is given by its place already.
+        assert_eq!(
+            call(&["1", "a => 2", "c => 'x'"]).unwrap_err(),
+            ("42883", "procedure p(integer, a => integer, c => unknown) does not exist".into())
+        );
+        assert_eq!(call(&["3000000000", "1.5"]).unwrap_err().1, "procedure p(bigint, numeric) does not exist");
+    }
+
+    #[test]
+    fn a_quoted_name_keeps_its_case_and_its_blanks() {
+        let f = create("CREATE FUNCTION f(\"My Arg\"  INT) RETURNS TABLE (\"OrderId\" INT, \"My  Col\"  Text) LANGUAGE sql AS 'SELECT 1'");
+        assert_eq!((f.arg_names[0].as_str(), f.arg_types[0].as_str()), ("My Arg", "int"));
+        assert_eq!(f.return_type, "table(\"OrderId\" int, \"My  Col\" text)");
+        let columns = f.table_columns().unwrap().unwrap();
+        assert_eq!(columns, [("OrderId".to_string(), "int".to_string()), ("My  Col".to_string(), "text".to_string())]);
+        assert_eq!(type_text(" DOUBLE\n  Precision "), "double precision");
+    }
+
+    #[test]
+    fn a_type_of_the_users_is_cast_to_what_it_is_kept_as() {
+        let mut f = create("CREATE FUNCTION f(m mood, n small, o oid) RETURNS mood[] LANGUAGE sql AS 'SELECT 1'");
+        assert_eq!(cast_as(&f, "$1", "int").unwrap(), "CAST(($1) AS int)");
+        let domain = |name: &str, base: &str, checks: Vec<(String, String)>| Domain {
+            name: name.to_string(),
+            base: base.to_string(),
+            not_null: false,
+            default: None,
+            checks,
+        };
+        let labels = crate::core::rql::user_types::CONSTRAINT_PREFIX.to_string();
+        f.types = std::sync::Arc::new(vec![
+            domain("mood", "text", vec![(labels, "sad\nok".to_string())]),
+            domain("small", "posint", Vec::new()),
+            domain("posint", "INTEGER", vec![("posint_check".to_string(), "VALUE > 0".to_string())]),
+        ]);
+        let mood = cast_as(&f, "$1", "mood").unwrap();
+        assert!(mood.starts_with("__rdb_domain_value(CAST(($1) AS text), 'mood', FALSE, '") && mood.contains("sad\nok"), "{mood}");
+        assert!(cast_as(&f, "$2", "small").unwrap().contains("posint_check"));
+        assert_eq!(cast_as(&f, "$3", "oid").unwrap(), "CAST(($3) AS bigint)");
+        assert_eq!(cast_as(&f, "$1", "mood[]").unwrap(), "CAST(($1) AS text[])");
+        assert_eq!((base_type(&f.types, "small"), base_type(&f.types, "small[]")), ("integer".into(), "integer[]".into()));
+    }
 
     fn create(sql: &str) -> Routine {
         match parse_routine_statement(sql).expect("a routine statement").expect("parses") {

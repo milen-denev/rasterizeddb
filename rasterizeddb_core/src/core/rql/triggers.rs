@@ -587,7 +587,7 @@ pub enum PlStmt {
     /// `WHILE cond LOOP … END LOOP`; a bare `LOOP` has no condition.
     While { cond: Option<String>, body: Vec<PlStmt> },
     /// Not PL/pgSQL: the whole body of a `LANGUAGE javascript` trigger
-    /// function (`core::js::call_trigger`), the only statement of its block.
+    /// function (`core::js::call_trigger_row`), the only statement of its block.
     JavaScript { function: String, body: String },
     /// `EXIT [WHEN cond]`, and `CONTINUE [WHEN cond]` (`exit` false).
     Leave { exit: bool, when: Option<String> },

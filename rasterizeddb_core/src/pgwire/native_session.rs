@@ -443,12 +443,13 @@ pub(crate) fn simple_complete(tag: &str) -> Vec<u8> {
 /// A simple-query answer holding one `ErrorResponse` and a `ReadyForQuery`
 /// with `status`.
 pub(crate) fn simple_error(sqlstate: &str, message: &str, status: u8) -> Vec<u8> {
+    let message = super::field_text(message);
     let mut body = Vec::with_capacity(message.len() + 24);
     for (field, value) in [
         (b'S', "ERROR"),
         (b'V', "ERROR"),
         (b'C', sqlstate),
-        (b'M', message),
+        (b'M', &*message),
     ] {
         body.push(field);
         body.extend_from_slice(value.as_bytes());

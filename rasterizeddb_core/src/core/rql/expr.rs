@@ -4029,7 +4029,7 @@ fn common_timestamp<'a>(branches: impl Iterator<Item = &'a Expr>) -> bool {
 
 /// A timestamp's text with the `+00` a `timestamptz` shows, before the era of
 /// a year before Christ.
-fn with_utc_offset(text: String) -> String {
+pub(crate) fn with_utc_offset(text: String) -> String {
     match text.strip_suffix(" BC") {
         Some(ad) => format!("{ad}+00 BC"),
         None => text + "+00",
@@ -5208,10 +5208,46 @@ pub(crate) fn as_text(value: &Value) -> String {
                 }
             }
             DbType::UUID => crate::core::value_codec::format_uuid(bytes),
+            DbType::CIDR => crate::core::value_codec::format_cidr(bytes)
+                .unwrap_or_else(|| String::from_utf8_lossy(bytes).to_string()),
             // A number with a fraction has no integer reading, and its raw
             // bytes are not text: `'r' || 1.5` concatenated the float's eight
             // bytes.
-            DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::DATE | DbType::DATETIME => {
+            // So with every type kept in a layout of its own.
+            DbType::DECIMAL
+            | DbType::F32
+            | DbType::F64
+            | DbType::DATE
+            | DbType::DATETIME
+            | DbType::TIMESTAMP
+            | DbType::TIME
+            | DbType::TIMETZ
+            | DbType::INTERVAL
+            | DbType::I128
+            | DbType::U64
+            | DbType::U128
+            | DbType::INET
+            | DbType::MACADDR
+            | DbType::MACADDR8
+            | DbType::BIT
+            | DbType::VARBIT
+            | DbType::POINT
+            | DbType::LINE
+            | DbType::LSEG
+            | DbType::BOX
+            | DbType::PATH
+            | DbType::POLYGON
+            | DbType::CIRCLE
+            | DbType::VECTOR
+            | DbType::HALFVEC
+            | DbType::SPARSEVEC
+            | DbType::INT4RANGE
+            | DbType::INT8RANGE
+            | DbType::NUMRANGE
+            | DbType::TSRANGE
+            | DbType::TSTZRANGE
+            | DbType::DATERANGE
+            | DbType::ARRAY => {
                 crate::core::rql::subquery::value_to_literal(db_type, bytes)
                     .map(|text| crate::core::value_codec::unquote_sql(&text).to_string())
                     .unwrap_or_else(|| String::from_utf8_lossy(bytes).to_string())
@@ -9613,6 +9649,11 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                     let text = as_text(v);
                     if matches!(v, Value::Data { db_type: DbType::DATETIME, .. }) && !yields_timestamp(e) {
                         return with_utc_offset(text);
+                    }
+                    // An address beside text is its cast to text, which has
+                    // the netmask of a single host too.
+                    if matches!(v, Value::Data { db_type: DbType::INET, .. }) && !text.contains('/') {
+                        return format!("{text}/{}", if text.contains(':') { 128 } else { 32 });
                     }
                     text
                 };

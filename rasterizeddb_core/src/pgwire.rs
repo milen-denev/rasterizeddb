@@ -15709,7 +15709,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("null value not allowed for object key") {
         return "22004";
     }
-    if has("malformed array literal") {
+    if has("malformed array literal") || has("invalid input value for enum") {
         return "22P02";
     }
     // `TRUNCATE` of a table another table's foreign key references, that
@@ -21618,6 +21618,13 @@ where
     send_message(stream, b'C', &payload).await
 }
 
+/// `text` as a field of an ErrorResponse or a NoticeResponse holds it: the
+/// field ends at a NUL, so one inside the text, which ended the message early
+/// and lost the client its place in the stream, is written out.
+pub(crate) fn field_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') { text.replace('\0', "\\0").into() } else { text.into() }
+}
+
 /// A `NoticeResponse` for a notice the engine raised: severity (localised
 /// `S` and non-localised `V`), SQLSTATE and message.
 async fn send_engine_notice<S>(stream: &mut S, notice: &crate::core::notice::Notice) -> io::Result<()>
@@ -21629,7 +21636,7 @@ where
         (b'S', notice.severity),
         (b'V', notice.severity),
         (b'C', notice.sqlstate),
-        (b'M', notice.message.as_str()),
+        (b'M', &*field_text(&notice.message)),
     ] {
         payload.push(field);
         payload.extend_from_slice(value.as_bytes());
@@ -21709,9 +21716,7 @@ where
     }
     // A name stored with its spaces stood in for, as the client wrote it.
     let message = crate::core::sql_scan::shown_spaces(message);
-    // Each field ends at a NUL: one inside the text ended the message early
-    // and the client lost its place in the stream.
-    let message = if message.contains('\0') { std::borrow::Cow::Owned(message.replace('\0', "\\0")) } else { message };
+    let message = field_text(&message);
     let message: &str = &message;
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
     // Minimal set: Severity (S), SQLSTATE (C), Message (M)
@@ -21810,7 +21815,7 @@ where
     payload.push(0);
 
     payload.push(b'M');
-    payload.extend_from_slice(message.as_bytes());
+    payload.extend_from_slice(field_text(message).as_bytes());
     payload.push(0);
 
     payload.push(0);
@@ -22309,7 +22314,7 @@ where
     payload.push(0);
 
     payload.push(b'M');
-    payload.extend_from_slice(message.as_bytes());
+    payload.extend_from_slice(field_text(message).as_bytes());
     payload.push(0);
 
     payload.push(0);

@@ -95,6 +95,10 @@ impl TypeRegistry {
         self.names.insert(name.to_string(), ());
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
     /// Whether the database has had a type of this name.
     pub(crate) fn contains(&self, name: &str) -> bool {
         self.names.contains_key(name)

@@ -1984,7 +1984,19 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         if args[0].is_null() && bool_argument(&args[2]).unwrap_or(false) {
             return Err(format!("domain {domain} does not allow null values"));
         }
+        let prefix = crate::core::rql::user_types::CONSTRAINT_PREFIX;
         for pair in args[3..].chunks(2) {
+            // An enum type's labels, a line each (`domains::Domain::of_enum`).
+            if matches!(&pair[0], Value::Data { bytes, .. } if bytes.starts_with(prefix.as_bytes())) {
+                if args[0].is_null() {
+                    continue;
+                }
+                let value = text_of(&args[0]);
+                if !text_of(&pair[1]).split('\n').any(|label| label == value) {
+                    return Err(format!("invalid input value for enum {domain}: \"{value}\""));
+                }
+                continue;
+            }
             if !pair[1].is_null() && !bool_argument(&pair[1])? {
                 return Err(format!("value for domain {domain} violates check constraint \"{}\"", text_of(&pair[0])));
             }

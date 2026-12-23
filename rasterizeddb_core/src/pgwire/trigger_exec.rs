@@ -1505,7 +1505,10 @@ pub(super) async fn run_plpgsql_calls(
         let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
             "NULL".to_string()
         } else {
-            format!("CAST({} AS {})", literal(&value, None), call.routine.return_type)
+            match crate::core::rql::functions::cast_as(&call.routine, &literal(&value, None), &call.routine.return_type) {
+                Ok(cast) => cast,
+                Err((code, message)) => return Ok(Err((code.to_string(), message))),
+            }
         };
         let replacement = if call.bare {
             format!("{replacement} AS {}", crate::core::rql::views::quote_ident(&call.routine.name))
@@ -1632,7 +1635,8 @@ async fn fire_body(
 
 /// A row as the JSON object a JavaScript trigger function sees: a column
 /// a member, its value a boolean, a number (one a double holds exactly; a
-/// longer one stays a string), a document, or the value's text.
+/// longer one stays a string), a document, or the value's text. A
+/// `timestamptz` shows its offset, as an argument of a function does.
 fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]) -> serde_json::Value {
     use crate::core::db_type::DbType;
     use serde_json::Value as J;
@@ -1659,6 +1663,13 @@ fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]
                 text.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or_else(string, J::Number)
             }
             Some((DbType::JSONB, _)) | Some((DbType::STRING, true)) => serde_json::from_str(text).unwrap_or_else(|_| string()),
+            Some((DbType::DATETIME, _))
+                if text.contains(' ')
+                    && !names_a_zone(text.strip_suffix(" BC").unwrap_or(text))
+                    && field(fields, name).is_some_and(|f| !f.without_time_zone) =>
+            {
+                J::String(crate::core::rql::expr::with_utc_offset(text.clone()))
+            }
             _ => string(),
         };
         object.insert(member, json);
@@ -1666,56 +1677,39 @@ fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]
     J::Object(object)
 }
 
-/// Whether a member a body returned is the one it was given. Both numbers as
-/// a double, which is what the body read: 9007199254740993 inside a document
-/// comes back as ...992, 1.500 as 1.5. The JSON reader may be one step off
-/// the double a text names, so a neighbour counts as the same.
-fn same_member(given: &serde_json::Value, returned: &serde_json::Value) -> bool {
-    use serde_json::Value as J;
-    match (given, returned) {
-        (J::Number(a), J::Number(b)) => match (a.as_f64(), b.as_f64()) {
-            (Some(a), Some(b)) => {
-                a == b || a.is_sign_negative() == b.is_sign_negative() && a.to_bits().abs_diff(b.to_bits()) <= 1
-            }
-            _ => a == b,
-        },
-        (J::Array(a), J::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_member(a, b)),
-        (J::Object(a), J::Object(b)) => {
-            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_member(v, w)))
-        }
-        _ => given == returned,
-    }
-}
-
-/// The value a member a JavaScript body set gives column `f`: a document's
-/// is the JSON itself, a string's quotes included; anywhere else a string is
-/// the value's text. A number is no boolean, as a function that returns one
+/// The value a member a JavaScript body set gives column `f`: a document
+/// column its JSON, a string's quotes included; any other its text. A number
+/// is no boolean and an object no bytea, as a function that returns one
 /// refuses it.
 fn javascript_value(
     function: &str,
-    name: &str,
     f: Option<&crate::core::row::schema::SchemaField>,
-    member: &serde_json::Value,
+    member: crate::core::js::ChangedMember,
 ) -> Result<Option<String>, Failure> {
     use crate::core::db_type::DbType;
-    use serde_json::Value as J;
-    let document = f.is_some_and(|f| f.db_type == DbType::JSONB || f.json_text);
-    Ok(match member {
-        J::Null => None,
-        _ if document => Some(member.to_string()),
-        J::String(s) => Some(s.clone()),
-        J::Bool(b) => Some(if *b { "t" } else { "f" }.to_string()),
-        J::Number(n) if f.is_some_and(|f| f.db_type == DbType::BOOL) => {
-            return Err((
-                "42804".to_string(),
-                format!(
-                    "column \"{}\" is of type boolean but javascript trigger function {function}() gave it the number {n}",
-                    crate::core::sql_scan::shown_spaces(name)
-                ),
-            ));
-        }
-        other => Some(other.to_string()),
-    })
+    let Some(text) = member.text else {
+        return Ok(None);
+    };
+    let Some(f) = f else {
+        return Ok(Some(text));
+    };
+    let refused = |of: &str, gave: String| {
+        Err((
+            "42804".to_string(),
+            format!("column \"{}\" is of type {of} but javascript trigger function {function}() gave it {gave}", member.name),
+        ))
+    };
+    if f.db_type == DbType::JSONB || f.json_text {
+        return Ok(Some(member.json));
+    }
+    match (&f.db_type, member.json.as_bytes().first()) {
+        (DbType::BOOL, _) if member.json == "true" => Ok(Some("t".to_string())),
+        (DbType::BOOL, _) if member.json == "false" => Ok(Some("f".to_string())),
+        // Neither a string nor a document: a number (`NaN` is `null` as JSON).
+        (DbType::BOOL, first) if !matches!(first, Some(b'"' | b'{' | b'[')) => refused("boolean", format!("the number {text}")),
+        (DbType::BYTEA, Some(b'{')) => refused("bytea", "an object".to_string()),
+        _ => Ok(Some(text)),
+    }
 }
 
 /// Runs a `LANGUAGE javascript` trigger function over the row, as
@@ -1723,9 +1717,9 @@ fn javascript_value(
 /// for a column gives the column's value, a column it does not name keeps
 /// the one it had. `null` skips the row of a `BEFORE … FOR EACH ROW` trigger.
 ///
-/// Only a member that is not as it was given is read: a column the body left
-/// alone keeps its value to the letter, which a trip through JSON did not
-/// (`1.500`, a long number or the JSON `null` in a document).
+/// Only a member the body changed is read: a column it left alone keeps its
+/// value to the letter, which a trip through JavaScript does not (`1.500`, a
+/// timestamp's microseconds, or the JSON `null` in a document).
 fn fire_javascript(
     trigger: &TriggerDef,
     function: &str,
@@ -1735,12 +1729,13 @@ fn fire_javascript(
     new: Option<Values>,
     old: Option<Values>,
 ) -> Result<Option<Values>, Failure> {
-    let given = [&new, &old].map(|row| row.as_ref().map(|row| javascript_row(row, fields)));
+    use crate::core::js::TriggerRow;
+    let given = |row: &Option<Values>| row.as_ref().map(|row| javascript_row(row, fields).to_string());
     let call = crate::core::js::TriggerCall {
         function,
         body,
-        new: given[0].as_ref().map(|row| row.to_string()),
-        old: given[1].as_ref().map(|row| row.to_string()),
+        new: given(&new),
+        old: given(&old),
         op: event.word(),
         name: &trigger.name,
         table: &trigger.table,
@@ -1748,37 +1743,34 @@ fn fire_javascript(
         level: if trigger.row_level { "ROW" } else { "STATEMENT" },
         args: &trigger.args,
     };
-    let returned = crate::core::js::call_trigger(&call).map_err(failure)?;
+    let returned = crate::core::js::call_trigger_row(&call).map_err(failure)?;
     if !(trigger.timing == Timing::Before && trigger.row_level) {
         return Ok(new.or(old));
     }
-    let Some(text) = returned else {
-        return Ok(None);
+    let mut changed = match returned {
+        TriggerRow::Skip => return Ok(None),
+        TriggerRow::NotARow => {
+            return Err((
+                "39P01".to_string(),
+                format!("javascript trigger function {function}() must return a row (an object) or null"),
+            ));
+        }
+        TriggerRow::Row(changed) => changed,
     };
-    let rows = [new.clone(), old.clone()];
-    let Some(mut row) = new.or(old) else {
+    let Some(mut row) = new.or_else(|| old.clone()) else {
         return Ok(None);
-    };
-    let serde_json::Value::Object(object) = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| failure(e.to_string()))? else {
-        return Err((
-            "39P01".to_string(),
-            format!("javascript trigger function {function}() must return a row (an object) or null"),
-        ));
     };
     for (name, value) in &mut row {
-        let shown = crate::core::sql_scan::shown_spaces(name).into_owned();
-        let Some(member) = object.get(&shown) else {
+        let shown = crate::core::sql_scan::shown_spaces(name);
+        let Some(at) = changed.iter().position(|m| m.name == *shown) else {
             continue;
         };
-        // NEW's as it was given, else OLD's (`return OLD`, `NEW.a = OLD.a`):
-        // that row's own value.
-        let kept = given.iter().zip(&rows).find_map(|(given, row)| {
-            given.as_ref()?.get(&shown).filter(|given| same_member(given, member))?;
-            row.as_ref()?.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
-        });
+        let member = changed.swap_remove(at);
+        // `NEW.at = OLD.at`: the old row's own value.
+        let kept = old.as_ref().filter(|_| member.same_as_old).and_then(|old| old.iter().find(|(n, _)| n == name));
         *value = match kept {
-            Some(kept) => kept,
-            None => javascript_value(function, name, field(fields, name), member)?,
+            Some((_, kept)) => kept.clone(),
+            None => javascript_value(function, field(fields, name), member)?,
         };
     }
     Ok(Some(row))
@@ -3675,7 +3667,7 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{javascript_value, keyed, literal, names_a_zone, same_member};
+    use super::{javascript_row, javascript_value, keyed, literal, names_a_zone};
     use crate::core::db_type::DbType;
     use crate::core::row::schema::SchemaField;
 
@@ -3688,30 +3680,43 @@ mod tests {
         assert_eq!(written("maybe"), "CAST('maybe' AS boolean)");
     }
 
-    /// A member a JavaScript body did not change is told from one it did
-    /// through the doubles it reads numbers as.
+    /// A changed member is read by its column's type: a document's JSON, any
+    /// other's text, and no number for a boolean.
     #[test]
-    fn a_member_a_body_left_alone_is_the_same() {
-        let read = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
-        for (given, returned) in [
-            (r#"{"id":12345678901234567890}"#, r#"{"id":12345678901234567000}"#),
-            (r#"{"b":1,"a":1.10}"#, r#"{"a":1.1,"b":1}"#),
-            ("9007199254740993", "9007199254740992"),
-            ("-0.0", "0"),
-            ("3.0", "3"),
-            ("null", "null"),
-        ] {
-            assert!(same_member(&read(given), &read(returned)), "{given} {returned}");
-        }
-        for (given, returned) in [("1.5", "1.6"), ("\"5\"", "5"), ("[1,2]", "[1]"), (r#"{"a":1}"#, r#"{"b":1}"#), ("null", "0")] {
-            assert!(!same_member(&read(given), &read(returned)), "{given} {returned}");
-        }
-        let column = |kind: DbType| SchemaField::new("c".into(), kind, 0, 0, 0, true);
-        let value = |kind: DbType, text: &str| javascript_value("f", "c", Some(&column(kind)), &read(text));
-        assert_eq!(value(DbType::JSONB, "\"abc\"").unwrap().as_deref(), Some("\"abc\""));
-        assert_eq!(value(DbType::STRING, "\"abc\"").unwrap().as_deref(), Some("abc"));
-        assert_eq!(value(DbType::BOOL, "true").unwrap().as_deref(), Some("t"));
-        assert_eq!(value(DbType::BOOL, "5").unwrap_err().0, "42804");
+    fn a_javascript_member_is_read_by_its_column() {
+        let value = |kind: DbType, text: Option<&str>, json: &str| {
+            let column = SchemaField::new("c".into(), kind, 0, 0, 0, true);
+            let member = crate::core::js::ChangedMember {
+                name: "c".to_string(),
+                text: text.map(str::to_string),
+                json: json.to_string(),
+                same_as_old: false,
+            };
+            javascript_value("f", Some(&column), member)
+        };
+        assert_eq!(value(DbType::JSONB, Some("abc"), "\"abc\"").unwrap().as_deref(), Some("\"abc\""));
+        assert_eq!(value(DbType::STRING, Some("abc"), "\"abc\"").unwrap().as_deref(), Some("abc"));
+        assert_eq!(value(DbType::STRING, None, "null").unwrap(), None);
+        assert_eq!(value(DbType::F64, Some("NaN"), "null").unwrap().as_deref(), Some("NaN"));
+        assert_eq!(value(DbType::BOOL, Some("true"), "true").unwrap().as_deref(), Some("t"));
+        assert_eq!(value(DbType::BOOL, Some("yes"), "\"yes\"").unwrap().as_deref(), Some("yes"));
+        assert_eq!(value(DbType::BOOL, Some("5"), "5").unwrap_err().0, "42804");
+        assert_eq!(value(DbType::BOOL, Some("NaN"), "null").unwrap_err().0, "42804");
+        assert_eq!(value(DbType::BYTEA, Some("{}"), "{}").unwrap_err().0, "42804");
+    }
+
+    /// A `timestamptz` is shown with its offset, a `timestamp` without one.
+    #[test]
+    fn an_instant_is_shown_with_its_offset() {
+        let shown = |text: &str, without_time_zone: bool| {
+            let mut column = SchemaField::new("c".into(), DbType::DATETIME, 0, 0, 0, true);
+            column.without_time_zone = without_time_zone;
+            javascript_row(&vec![("c".to_string(), Some(text.to_string()))], &[column])["c"].clone()
+        };
+        assert_eq!(shown("2026-12-23 00:11:22.5", false), "2026-12-23 00:11:22.5+00");
+        assert_eq!(shown("2026-12-23 00:11:22+00", false), "2026-12-23 00:11:22+00");
+        assert_eq!(shown("0044-03-15 00:00:00 BC", false), "0044-03-15 00:00:00+00 BC");
+        assert_eq!(shown("2026-12-23 00:11:22.5", true), "2026-12-23 00:11:22.5");
     }
 
     #[test]
