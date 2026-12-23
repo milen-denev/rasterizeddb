@@ -699,7 +699,8 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
         DbType::INTERVAL => "INTERVAL",
         DbType::MACADDR => "MACADDR",
         DbType::MACADDR8 => "MACADDR8",
-        DbType::BIT => "BIT",
+        // `BIT` alone is one bit in a cast.
+        DbType::BIT => "\"bit\"",
         DbType::VARBIT => "VARBIT",
         DbType::POINT => "POINT",
         DbType::LINE => "LINE",

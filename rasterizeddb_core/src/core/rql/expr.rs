@@ -228,6 +228,11 @@ fn cast_typmod(target: &str, db_type: &DbType) -> Result<Option<CastTypmod>, Str
         });
     }
     if matches!(db_type, DbType::BIT | DbType::VARBIT) {
+        // A bare `bit` is `bit(1)`; quoted, `"bit"` is the type with no
+        // length, as the engine writes it where it keeps every bit.
+        if *db_type == DbType::BIT && target.trim().eq_ignore_ascii_case("bit") {
+            return Ok(Some(CastTypmod::Bits(1)));
+        }
         return match crate::core::rql::type_modifier::parse_bit_typmod(target) {
             Some(Ok(crate::core::rql::type_modifier::TextTypmod::Bits(n))) => Ok(Some(CastTypmod::Bits(n))),
             Some(Err(e)) => Err(e),
@@ -904,6 +909,8 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
         if base.trim().eq_ignore_ascii_case("double") || cast_target(base).is_none() {
             return Err(format!("type \"{}[]\" does not exist", base.trim().to_ascii_lowercase()));
         }
+        // `bit[]` is `bit(1)[]`, as a bare `bit` is `bit(1)`.
+        let target = if base.trim().eq_ignore_ascii_case("bit") { "bit(1)[]" } else { target };
         // The tag: the element type's code, then the whole element value
         // when it holds a modifier (`'{1.234}'::numeric(5,2)[]` is {1.23},
         // `'{abcdef}'::varchar(3)[]` is {abc}); empty for text.

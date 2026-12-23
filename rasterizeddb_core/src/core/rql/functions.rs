@@ -738,7 +738,7 @@ pub(crate) fn cast_as(routine: &Routine, value: &str, ty: &str) -> Result<String
                 let ty = match ty.as_str() {
                     "oid" => "bigint",
                     "name" => "text",
-                    other => other,
+                    other => crate::core::rql::type_modifier::without_bit_length(other),
                 };
                 Ok(format!("CAST(({value}) AS {ty})"))
             }
@@ -1686,7 +1686,7 @@ fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, 
     // An expression over the element, cast: bare where nothing holds it to more.
     let cast = |value: &str, ty: &str| {
         if routine.types.is_empty() && !matches!(ty, "oid" | "name") {
-            Ok(format!("CAST({value} AS {ty})"))
+            Ok(format!("CAST({value} AS {})", crate::core::rql::type_modifier::without_bit_length(ty)))
         } else {
             cast_as(routine, value, ty)
         }

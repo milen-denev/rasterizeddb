@@ -245,7 +245,8 @@ is kept to, and is not shown, as with every array.
 
 A cast applies its modifier as PostgreSQL's explicit
 cast does: `'abcd'::varchar(2)` is `ab`, `::char(n)` pads (and cuts),
-`::bit(n)` fills with zeros at the right (and cuts),
+`::bit(n)` fills with zeros at the right (and cuts), a bare `::bit` is
+`::bit(1)` (it kept every bit before 1.2.10; `::"bit"` keeps them),
 `::timestamp(p)`, `::timestamptz(p)`, `::time(p)`, `::timetz(p)` and
 `::interval(p)` round half away from zero (a timestamp on PostgreSQL's epoch,
 so `1999-12-31 23:59:59.5::timestamp(0)` is `23:59:59`). `WHERE tm::time(0) =

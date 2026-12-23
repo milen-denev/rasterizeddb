@@ -1371,7 +1371,8 @@ fn common_type(types: &[DbType]) -> Result<DbType, String> {
 pub(crate) fn values_sql_type(ty: &DbType, scale: Option<u32>) -> String {
     match ty {
         DbType::TIMETZ => "TIMETZ".into(),
-        DbType::BIT => "BIT".into(),
+        // `BIT` alone is one bit in a cast.
+        DbType::BIT => "\"bit\"".into(),
         DbType::VARBIT => "VARBIT".into(),
         DbType::MACADDR => "MACADDR".into(),
         DbType::MACADDR8 => "MACADDR8".into(),

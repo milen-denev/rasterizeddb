@@ -212,3 +212,32 @@ async fn a_string_constant_beside_a_boolean_is_one() {
     ])
     .await;
 }
+
+const BITS: &[&str] = &[
+    "CREATE TABLE bs (id int, v varbit, t text){u}",
+    "INSERT INTO bs VALUES (1, '101', '110'), (2, '011', '01'), (3, NULL, NULL)",
+    "CREATE FUNCTION whole(b bit) RETURNS varbit LANGUAGE sql AS 'SELECT b::varbit'",
+];
+
+/// A cast to a bare `bit` is one to `bit(1)`; `"bit"` keeps every bit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_bit_cast_keeps_one_bit() {
+    answers(BITS, &[
+        ("SELECT B'101'::bit, '101'::bit, CAST('110' AS bit), CAST(B'011' AS bit)", "1|1|1|0"),
+        ("SELECT id, v::bit, v::bit(2), t::bit, t::bit(2) FROM bs ORDER BY id", "1|1|10|1|11 / 2|0|01|0|01 / 3|NULL|NULL|NULL|NULL"),
+        ("SELECT '{101,011}'::bit[], ARRAY['101', '011']::bit[], ARRAY[B'101']::bit(2)[]", "{1,0}|{1,0}|{10}"),
+        ("SELECT '1011'::bit = B'1', '1011'::bit || '0', length('1011'::bit), 5::bit, 6::bit", "t|10|1|1|0"),
+        ("SELECT id FROM bs WHERE v::bit = '1'", "1"),
+        ("SELECT id FROM bs WHERE t::bit = '0'", "2"),
+        ("SELECT id FROM bs WHERE v::bit(2) = '10'", "1"),
+        ("SELECT id FROM bs WHERE v::varbit(2) = B'01' AND id < 3", "2"),
+        ("SELECT id FROM bs WHERE v::bit = '1011'::bit", "1"),
+        ("SELECT id FROM bs WHERE v = '1011'::bit", ""),
+        ("SELECT v::bit, count(*) FROM bs GROUP BY v::bit ORDER BY 1", "0|1 / 1|1 / NULL|1"),
+        ("SELECT bit '101', '101'::\"bit\", '{101}'::\"bit\"[]", "101|101|{101}"),
+        ("SELECT x FROM (VALUES (B'101'), (B'01')) q(x)", "101 / 01"),
+        ("SELECT l.b FROM bs, LATERAL (SELECT v || B'1') l(b) WHERE id = 1", "1011"),
+        ("SELECT whole(B'101')", "101"),
+    ])
+    .await;
+}
