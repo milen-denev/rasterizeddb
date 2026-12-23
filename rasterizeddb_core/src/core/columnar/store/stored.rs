@@ -1,0 +1,196 @@
+//! The rows a column-only table holds, looked at one by one, in its row
+//! groups and in its row files, for an `ALTER TABLE` that promises something
+//! of all of them (`SET NOT NULL`, `ADD CHECK`).
+//!
+//! Not a query: the engine declines some conditions, the copy the row
+//! executor would then read has a limit, and what a write is judged by is
+//! neither. A promise is made over the rows as the next write will be judged,
+//! or not at all.
+
+use std::io;
+
+use super::{class_for, group, groups_seen, held, left_out, pointers, read_group, refuse_left_out, refuse_relaid};
+use crate::core::columnar::chunk::{Column, cell_bytes};
+use crate::core::db_type::DbType;
+use crate::core::mvcc::Visibility;
+use crate::core::row::row::{self, Row};
+use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
+use crate::core::row::schema::SchemaField;
+use crate::core::row::table::Table;
+use crate::core::rql::nullable;
+use crate::core::storage_providers::traits::StorageIO;
+use crate::memory_pool::{MEMORY_POOL, MemoryBlock};
+
+/// How many rows are handed over at once, and pointers read at once.
+const ROWS_AT_ONCE: usize = 1024;
+const SLOTS_AT_ONCE: u64 = 16 << 10;
+
+/// Whether a row that `visibility` sees is still in `table`'s row files.
+pub async fn any_waiting<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<bool> {
+    // As `store::view`: nothing moves a row while it is looked at.
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let mut at = 0;
+    while at < slots {
+        let n = (slots - at).min(SLOTS_AT_ONCE);
+        if pointers(table, at, n as usize).await?.iter().any(|p| visibility.visible(p.deleted, p.xmin, p.xmax)) {
+            return Ok(true);
+        }
+        at += n;
+    }
+    Ok(false)
+}
+
+/// Whether a row of `table` that `visibility` sees is NULL in `field`. A
+/// group tells it by its count of NULLs, and one written before the column
+/// was added has nothing else in it.
+pub async fn holds_null<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field: &SchemaField) -> io::Result<bool> {
+    let Some(flag) = nullable::flag_field(&field.name, &table.schema.fields).cloned() else {
+        return Ok(false);
+    };
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let _segment = held(table).await;
+    refuse_relaid(table, visibility)?;
+    let groups = groups_seen(table, visibility).await?;
+    if let Some(field) = left_out([field], &groups) {
+        return Err(refuse_left_out(&table.schema.name, field));
+    }
+    for g in groups.iter().filter(|g| g.rows > 0) {
+        match g.fields.iter().position(|o| *o == field.write_order).and_then(|k| g.columns.get(k)) {
+            Some(chunk) if chunk.stats.nulls == 0 => {}
+            _ => return Ok(true),
+        }
+    }
+    /// Whether one of these rows, of the flag alone, has it set.
+    fn flagged(rows: &[Row]) -> Result<bool, String> {
+        Ok(rows.iter().any(|r| r.columns.first().is_some_and(|c| nullable::flag_is_set(c.data.into_slice()))))
+    }
+    let mut look = flagged;
+    waiting_rows(table, visibility, &[flag], &mut look).await
+}
+
+/// Hands `look` every row of `table` that `visibility` sees, some at a time,
+/// with the values of `fields` and their NULL flags, laid out as a write's
+/// row is for its checks. Until it answers `true`: whether it did.
+pub async fn each_row<S: StorageIO, F>(table: &Table<S>, visibility: &Visibility, fields: &[SchemaField], mut look: F) -> io::Result<bool>
+where
+    F: FnMut(&[Row]) -> Result<bool, String> + Send,
+{
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let _segment = held(table).await;
+    refuse_relaid(table, visibility)?;
+    let groups = groups_seen(table, visibility).await?;
+    if let Some(field) = left_out(fields, &groups) {
+        return Err(refuse_left_out(&table.schema.name, field));
+    }
+    let flags: Vec<Option<SchemaField>> =
+        fields.iter().map(|f| nullable::flag_field(&f.name, &table.schema.fields).cloned()).collect();
+    for g in &groups {
+        let bytes = read_group(&table.io_schema, g).await?;
+        // A column the group was written without reads NULL.
+        let mut columns: Vec<Option<Column>> = Vec::with_capacity(fields.len());
+        for f in fields {
+            columns.push(match g.fields.iter().position(|o| *o == f.write_order) {
+                Some(k) => Some(group::decode_column(&bytes, &g.columns[k]).map_err(io::Error::other)?),
+                None => None,
+            });
+        }
+        drop(bytes);
+        let all = g.rows as usize;
+        let mut at = 0;
+        while at < all {
+            let end = (at + ROWS_AT_ONCE).min(all);
+            let rows: Vec<Row> = (at..end).map(|i| grouped_row(fields, &flags, &columns, i)).collect();
+            if look(&rows).map_err(io::Error::other)? {
+                return Ok(true);
+            }
+            drop(rows);
+            pause().await?;
+            at = end;
+        }
+    }
+    let mut wanted: Vec<SchemaField> = fields.to_vec();
+    wanted.extend(flags.into_iter().flatten());
+    waiting_rows(table, visibility, &wanted, &mut look).await
+}
+
+/// Row `i` of a group's `columns`, as the row files would hold it.
+fn grouped_row(fields: &[SchemaField], flags: &[Option<SchemaField>], columns: &[Option<Column>], i: usize) -> Row {
+    let mut row = Row::default();
+    let mut cell = Vec::new();
+    for ((field, flag), column) in fields.iter().zip(flags).zip(columns) {
+        cell.clear();
+        let present = column.as_ref().is_some_and(|c| cell_bytes(class_for(field), c, i, &mut cell));
+        if !present && !field.db_type.is_variable_width() {
+            cell.resize(field.size as usize, 0);
+        }
+        // (A NULL with no flag to say so is said by the cell's type.)
+        let null_by_type = !present && flag.is_none();
+        row.columns.push(row::Column {
+            schema_id: row::schema_id_of(field.write_order),
+            data: block(&cell),
+            column_type: if null_by_type { DbType::NULL } else { field.db_type.physical() },
+        });
+        if let Some(flag) = flag {
+            row.columns.push(row::Column {
+                schema_id: row::schema_id_of(flag.write_order),
+                data: block(&nullable::flag_bytes(!present)),
+                column_type: flag.db_type.physical(),
+            });
+        }
+    }
+    row
+}
+
+fn block(bytes: &[u8]) -> MemoryBlock {
+    if bytes.is_empty() {
+        return MemoryBlock::default();
+    }
+    let mut b = MEMORY_POOL.acquire(bytes.len());
+    b.into_slice_mut().copy_from_slice(bytes);
+    b
+}
+
+/// [`each_row`] for the rows still in the row files. The caller holds them
+/// where they are.
+async fn waiting_rows<S: StorageIO, F>(table: &Table<S>, visibility: &Visibility, fields: &[SchemaField], look: &mut F) -> io::Result<bool>
+where
+    F: FnMut(&[Row]) -> Result<bool, String> + Send,
+{
+    let fetch = crate::core::rql::join::fetch_for(fields, &table.schema.fields);
+    let io_rows = table.io_rows()?.clone();
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let mut rows: Vec<Row> = Vec::new();
+    let mut at = 0;
+    while at < slots {
+        let n = (slots - at).min(SLOTS_AT_ONCE);
+        for p in pointers(table, at, n as usize).await? {
+            if !visibility.visible(p.deleted, p.xmin, p.xmax) {
+                continue;
+            }
+            rows.push(p.fetch_row(io_rows.clone(), &fetch).await.map_err(io::Error::from)?);
+            if rows.len() == ROWS_AT_ONCE {
+                if look(&rows).map_err(io::Error::other)? {
+                    return Ok(true);
+                }
+                rows.clear();
+                pause().await?;
+            }
+        }
+        at += n;
+    }
+    if rows.is_empty() { Ok(false) } else { look(&rows).map_err(io::Error::other) }
+}
+
+/// Lets others run, and ends a statement that was cancelled or is past its
+/// time.
+async fn pause() -> io::Result<()> {
+    tokio::task::yield_now().await;
+    match crate::core::cancel::tripped() {
+        Some(reason) => Err(io::Error::other(reason.eval_error().as_str())),
+        None => Ok(()),
+    }
+}

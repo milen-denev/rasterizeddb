@@ -45,11 +45,11 @@ async fn a_failed_add_column_leaves_a_column_only_table_as_it_was() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE ref_of (id INT PRIMARY KEY)").await;
-    for (n, what) in [
-        "ADD COLUMN u BIGINT CHECK (u > 0)",
-        "ADD COLUMN u BIGINT UNIQUE",
-        "ADD COLUMN u INT REFERENCES ref_of (id)",
-        "ADD COLUMN a INT, ADD COLUMN u INT CHECK (false)",
+    for (n, (what, code)) in [
+        ("ADD COLUMN u BIGINT CHECK (u IS NOT NULL)", "C23514"),
+        ("ADD COLUMN u BIGINT UNIQUE", "C0A000"),
+        ("ADD COLUMN u INT REFERENCES ref_of (id)", "C0A000"),
+        ("ADD COLUMN a INT, ADD COLUMN u INT CHECK (u IS NOT NULL)", "C23514"),
     ]
     .into_iter()
     .enumerate()
@@ -59,7 +59,7 @@ async fn a_failed_add_column_leaves_a_column_only_table_as_it_was() {
             ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, v INT) USING column_only")).await;
             put(&db, &mut s, &t, &ROWS, lie).await;
             let e = failed(&db, &mut s, &format!("ALTER TABLE {t} {what}")).await;
-            assert!(e.contains("C0A000"), "{t}: {what}: {e}");
+            assert!(e.contains(code), "{t}: {what}: {e}");
             assert!(s.state.transaction.is_none(), "{t}: no block is left open");
             assert_eq!(read(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await, "1|10;2|20;3|30;4|40", "{t}: {what}");
             failed(&db, &mut s, &format!("SELECT u FROM {t}")).await;
@@ -85,7 +85,7 @@ async fn a_failed_add_column_after_a_text_column_makes_up_no_value() {
         let t = format!("tx_{}", format!("{lie:?}").to_lowercase());
         ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, name TEXT, v INT) USING column_only")).await;
         put(&db, &mut s, &t, &["(1, 'one', 10)", "(2, NULL, 20)", "(3, 'three', NULL)", "(4, '', 40)"], lie).await;
-        failed(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN u TEXT CHECK (u <> '')")).await;
+        failed(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN u TEXT CHECK (u IS NOT NULL)")).await;
         assert_eq!(read(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await, "1|one|10;2||20;3|three|;4||40", "{lie:?}");
         // In a block of the client's, and back with its ROLLBACK.
         ok(&db, &mut s, "BEGIN").await;
@@ -229,7 +229,7 @@ async fn a_message_reaches_the_client_without_its_code_in_front() {
     // Refused by the table, and by a partition of the table named.
     ok(&db, &mut s, "CREATE ANALYTICS TABLE oc (ts TIMESTAMPTZ NOT NULL, v BIGINT) WITH (partition_interval = '1 month', column_only_after = '0')").await;
     ok(&db, &mut s, "INSERT INTO oc VALUES ('2026-01-06 00:00:00+00', 5)").await;
-    for sql in ["UPDATE dz SET v = 0", "UPDATE oc SET v = 0 WHERE v = 5", "ALTER TABLE dz ADD COLUMN u INT CHECK (u > 0)"] {
+    for sql in ["UPDATE dz SET v = 0", "UPDATE oc SET v = 0 WHERE v = 5", "ALTER TABLE dz ADD COLUMN u INT DEFAULT 5"] {
         let (code, message) = code_and_message(&failed(&db, &mut s, sql).await);
         assert_eq!(code, "0A000", "{sql}: {message}");
         assert!(!message.starts_with("0A000"), "{sql}: {message}");
@@ -508,4 +508,303 @@ async fn a_dump_with_counted_columns_is_restored() {
         );
         assert_eq!(read(&db, &mut s, &format!("SELECT count(*), count(DISTINCT id) FROM {t}")).await, "102|102", "{t}");
     }
+}
+
+/// `COPY table FROM STDIN` of `data`: the tag, or the error.
+async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, data: &str) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut frames = vec![b'd'];
+    frames.extend_from_slice(&((data.len() + 4) as i32).to_be_bytes());
+    frames.extend_from_slice(data.as_bytes());
+    frames.push(b'c');
+    frames.extend_from_slice(&4i32.to_be_bytes());
+    s.client.write_all(&frames).await.unwrap();
+    let sql = format!("COPY {table} FROM STDIN");
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, &sql, &[], false, None)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'C' => return Ok(String::from_utf8_lossy(&body).trim_end_matches('\0').to_string()),
+            b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// Every way of writing `(id, v)` into `t` is refused with `code`, and
+/// stores nothing. `bad` is the value of `v`, `\N` for NULL.
+async fn takes_no(db: &Arc<Database>, s: &mut Session, t: &str, bad: &str, code: &str) {
+    let count = format!("SELECT count(*) FROM {t}");
+    let before = read(db, s, &count).await;
+    let value = if bad == "\\N" { "NULL" } else { bad };
+    for sql in [
+        format!("INSERT INTO {t} (id, v) VALUES (9001, {value})"),
+        format!("INSERT INTO {t} (id, v) VALUES (9001, 1), (9002, {value})"),
+        format!("INSERT INTO {t} (id, v) SELECT g, CASE WHEN g = 9003 THEN {value} ELSE 1 END FROM generate_series(9001, 9004) g"),
+    ] {
+        assert_eq!(code_of(db, s, &sql).await, code, "{sql}");
+        assert_eq!(read(db, s, &count).await, before, "{sql}");
+    }
+    let e = copy_in(db, s, &format!("{t} (id, v)"), &format!("9001\t1\n9002\t{bad}\n")).await.expect_err("the row is bad");
+    assert_eq!(code_and_message(&e).0, code, "COPY {t}: {e}");
+    assert_eq!(read(db, s, &count).await, before, "COPY {t}");
+    ok(db, s, "DROP TABLE IF EXISTS bad_src, bad_file").await;
+    ok(db, s, "CREATE TABLE bad_src (id INT, v INT) USING column_only").await;
+    ok(db, s, &format!("INSERT INTO bad_src VALUES (9001, 1), (9002, {value})")).await;
+    ok(db, s, "EXPORT CRDB FROM bad_src INTO bad_file").await;
+    let sql = format!("IMPORT CRDB INTO {t} FROM bad_file");
+    assert_eq!(code_of(db, s, &sql).await, code, "{sql}");
+    assert_eq!(read(db, s, &count).await, before, "{sql}");
+}
+
+/// Where the row is that a promise about every row meets.
+const PLACES: [&str; 4] = ["group", "waiting", "later", "none"];
+
+/// A thousand rows in row groups and three behind them, `bad` the value of
+/// `v` in one of them: in a group, in a row file, or in a group behind the
+/// first.
+async fn thousand(db: &Arc<Database>, s: &mut Session, t: &str, bad: &str, place: &str) {
+    let of = |at: i32, place_of: &str| if place == place_of { format!("CASE WHEN g = {at} THEN {bad} ELSE g END") } else { "g".to_string() };
+    ok(db, s, &format!("CREATE TABLE {t} (id INT, v INT) USING column_only")).await;
+    ok(db, s, &format!("INSERT INTO {t} SELECT g, {} FROM generate_series(1, 500) g", of(400, "group"))).await;
+    ok(db, s, &format!("INSERT INTO {t} SELECT g, {} FROM generate_series(501, 1000) g", of(777, "later"))).await;
+    declared_partition_statements::analytics::move_waiting(db, t).await.map_err(|e| e.1.clone()).unwrap();
+    for id in 1001..=1003 {
+        let v = if place == "waiting" && id == 1002 { bad.to_string() } else { id.to_string() };
+        ok(db, s, &format!("INSERT INTO {t} VALUES ({id}, {v})")).await;
+    }
+}
+
+/// `SET NOT NULL` over a NULL is refused wherever the NULL is, and over none
+/// it holds from then on for every way of writing, after a restart too.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_not_null_is_true_of_every_row() {
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().to_string();
+    let db = Arc::new(Database::new_named(&root, false, "all_not_null").await);
+    let mut s = session(&db);
+    for place in PLACES {
+        let t = format!("nn_{place}");
+        thousand(&db, &mut s, &t, "NULL", place).await;
+        let set = format!("ALTER TABLE {t} ALTER COLUMN v SET NOT NULL");
+        let nulls = format!("SELECT count(*), count(v) FROM {t}");
+        if place != "none" {
+            let (code, message) = code_and_message(&failed(&db, &mut s, &set).await);
+            assert_eq!((code.as_str(), message), ("23502", format!("column \"v\" of relation \"{t}\" contains null values")), "{place}");
+            assert_eq!(read(&db, &mut s, &nulls).await, "1003|1002", "{place}");
+            // The column takes a NULL as before.
+            ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1004, NULL)")).await;
+            assert_eq!(read(&db, &mut s, &nulls).await, "1004|1002", "{place}");
+            continue;
+        }
+        // Undone, it is not there.
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &set).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1004, NULL)")).await;
+        assert_eq!(code_of(&db, &mut s, &set).await, "23502");
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE v IS NULL")).await;
+        ok(&db, &mut s, &set).await;
+        assert_eq!(read(&db, &mut s, &nulls).await, "1003|1003");
+        takes_no(&db, &mut s, &t, "\\N", "23502").await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1004, 1004)")).await;
+    }
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&root);
+    let db = Arc::new(Database::new_named(&root, false, "all_not_null").await);
+    let mut s = session(&db);
+    assert_eq!(code_of(&db, &mut s, "INSERT INTO nn_none VALUES (1005, NULL)").await, "23502");
+    assert_eq!(read(&db, &mut s, "SELECT count(*), count(v), sum(v) FROM nn_none").await, "1004|1004|504510");
+    assert_eq!(read(&db, &mut s, "SELECT count(*), count(v) FROM nn_group").await, "1004|1002");
+}
+
+/// A group written before the column was added has no value of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_added_behind_the_rows_is_null_in_them() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for lie in LIES {
+        let t = format!("ab_{}", format!("{lie:?}").to_lowercase());
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, v INT) USING column_only")).await;
+        put(&db, &mut s, &t, &ROWS, lie).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN u INT")).await;
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN u SET NOT NULL")).await, "23502", "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ADD CHECK (u IS NOT NULL)")).await, "23514", "{t}");
+        // A NULL is no reason to refuse a comparison.
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD CHECK (u > 0)")).await;
+        ok(&db, &mut s, &format!("DELETE FROM {t}")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN u SET NOT NULL")).await;
+        assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 50, 0)")).await, "23514", "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 50, NULL)")).await, "23502", "{t}");
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 50, 1)")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT * FROM {t}")).await, "5|50|1", "{t}");
+    }
+}
+
+/// `DROP NOT NULL` keeps every value, and the table the kind it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_not_null_keeps_the_rows() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for lie in LIES {
+        let t = format!("dn_{}", format!("{lie:?}").to_lowercase());
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, name TEXT NOT NULL, v INT NOT NULL) USING column_only")).await;
+        put(&db, &mut s, &t, &["(1, 'one', 10)", "(2, '', 0)", "(3, 'three', 30)", "(4, 'four', 40)"], lie).await;
+        let all = format!("SELECT id, name, v, v IS NULL FROM {t} ORDER BY id");
+        let rows = "1|one|10|f;2||0|f;3|three|30|f;4|four|40|f";
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN v DROP NOT NULL")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 'five', NULL)")).await;
+        assert_eq!(read(&db, &mut s, &all).await, format!("{rows};5|five||t"), "{t}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
+        assert_eq!(code_of(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, 'five', NULL)")).await, "23502", "{t}");
+
+        for name in ["name", "v"] {
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN {name} DROP NOT NULL")).await;
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (5, NULL, NULL)")).await;
+        assert_eq!(read(&db, &mut s, &all).await, format!("{rows};5|||t"), "{t}");
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(*), count(name), count(v), sum(v) FROM {t}")).await, "5|4|4|80", "{t}");
+        let kind = format!("SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = '{t}'");
+        assert_eq!(read(&db, &mut s, &kind).await, "column_only");
+        // And back.
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN v SET NOT NULL")).await, "23502", "{t}");
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE id = 5")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ALTER COLUMN v SET NOT NULL, ALTER COLUMN name SET NOT NULL")).await;
+        assert_eq!(read(&db, &mut s, &all).await, rows, "{t}");
+    }
+}
+
+/// `ADD CHECK` over a row that breaks it is refused wherever the row is, and
+/// leaves no constraint; over none it holds from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn add_check_is_true_of_every_row() {
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().to_string();
+    let db = Arc::new(Database::new_named(&root, false, "all_checked").await);
+    let mut s = session(&db);
+    for place in PLACES {
+        let t = format!("ck_{place}");
+        thousand(&db, &mut s, &t, "-1", place).await;
+        let add = format!("ALTER TABLE {t} ADD CONSTRAINT v_up CHECK (v >= 0)");
+        if place != "none" {
+            let (code, message) = code_and_message(&failed(&db, &mut s, &add).await);
+            assert_eq!(
+                (code.as_str(), message),
+                ("23514", format!("check constraint \"v_up\" of relation \"{t}\" is violated by some row")),
+                "{place}"
+            );
+            assert_eq!(read(&db, &mut s, &format!("SELECT count(*) FROM pg_constraint WHERE conname = 'v_up' AND conrelid = '{t}'::regclass")).await, "0");
+            ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1004, -1)")).await;
+            continue;
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &add).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1004, -1)")).await;
+        assert_eq!(code_of(&db, &mut s, &add).await, "23514");
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE v < 0")).await;
+        ok(&db, &mut s, &add).await;
+        takes_no(&db, &mut s, &t, "-1", "23514").await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1004, NULL)")).await;
+    }
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&root);
+    let db = Arc::new(Database::new_named(&root, false, "all_checked").await);
+    let mut s = session(&db);
+    assert_eq!(code_of(&db, &mut s, "INSERT INTO ck_none VALUES (1005, -1)").await, "23514");
+    assert_eq!(read(&db, &mut s, "SELECT count(*), count(v), min(v) FROM ck_none").await, "1004|1003|1");
+}
+
+/// The checks a query of row groups may decline, or reads by other means,
+/// are judged as they are for a write.
+#[tokio::test(flavor = "multi_thread")]
+async fn add_check_judges_every_kind_of_condition() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "id INT, n NUMERIC(10, 2), t TEXT, d DATE, at TIMESTAMPTZ, f FLOAT8, b BOOL";
+    let rows = [
+        "(1, 1.50, 'alpha', '2026-01-01', '2026-01-01 10:00+00', 0.5, true)",
+        "(2, 20.25, 'beta', '2026-02-01', '2026-02-01 10:00+00', -2, false)",
+        "(3, NULL, NULL, NULL, NULL, NULL, NULL)",
+        "(4, 99.99, 'Delta', '2026-04-01', '2026-04-01 10:00+00', 8, true)",
+    ];
+    for lie in LIES {
+        let t = format!("kc_{}", format!("{lie:?}").to_lowercase());
+        ok(&db, &mut s, &format!("CREATE TABLE {t} ({columns}) USING column_only")).await;
+        put(&db, &mut s, &t, &rows, lie).await;
+        for (check, holds) in [
+            ("n < 100", true),
+            ("n < 99.99", false),
+            ("t LIKE '%a'", true),
+            ("t LIKE '%ta'", false),
+            ("t IN ('alpha', 'beta', 'Delta')", true),
+            ("t IN ('alpha', 'beta')", false),
+            ("length(t) >= 4", true),
+            ("length(t) > 4", false),
+            ("d >= DATE '2026-01-01'", true),
+            ("d > DATE '2026-01-01'", false),
+            ("at < TIMESTAMPTZ '2026-04-01 10:00:01+00'", true),
+            ("at < TIMESTAMPTZ '2026-04-01 10:00:00+00'", false),
+            ("f > -3 AND f < 9", true),
+            ("f > -2 OR b", false),
+            ("coalesce(n, 0) < 100", true),
+            ("coalesce(n, 100) < 100", false),
+            ("n IS NOT NULL OR t IS NULL", true),
+            ("n IS NOT NULL", false),
+            ("CASE WHEN id = 3 THEN n IS NULL ELSE n > 1 END", true),
+            ("CASE WHEN id = 3 THEN n IS NULL ELSE n > 2 END", false),
+        ] {
+            let add = format!("ALTER TABLE {t} ADD CONSTRAINT k CHECK ({check})");
+            if holds {
+                ok(&db, &mut s, &add).await;
+                ok(&db, &mut s, &format!("ALTER TABLE {t} DROP CONSTRAINT k")).await;
+            } else {
+                assert_eq!(code_of(&db, &mut s, &add).await, "23514", "{t}: {check}");
+            }
+        }
+        assert_eq!(code_of(&db, &mut s, &format!("ALTER TABLE {t} ADD CHECK (10 / (id - 4) < 100)")).await, "22012", "{t}");
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(*), sum(n) FROM {t}")).await, "4|121.74", "{t}");
+    }
+}
+
+/// A block that keeps its first snapshot still answers for the rows that
+/// were committed since: it finds the bad one, and adds no column over rows
+/// it would leave behind in the old layout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_snapshot_hides_no_row_from_an_alter() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut b, "CREATE TABLE ks (id INT, v INT, w INT NOT NULL) USING column_only").await;
+    put(&db, &mut b, "ks", &["(1, 10, 1)", "(2, 20, 2)"], Lie::Waiting).await;
+    for (row, what, code) in [
+        ("(3, NULL, 3)", "ALTER COLUMN v SET NOT NULL", "23502"),
+        ("(4, -4, 4)", "ADD CHECK (v >= 0)", "23514"),
+        ("(5, 50, 5)", "ADD COLUMN u INT", "40001"),
+        ("(6, 60, 6)", "ALTER COLUMN w DROP NOT NULL", "40001"),
+    ] {
+        ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+        ok(&db, &mut a, "SELECT 1").await;
+        ok(&db, &mut b, &format!("INSERT INTO ks VALUES {row}")).await;
+        assert_eq!(code_of(&db, &mut a, &format!("ALTER TABLE ks {what}")).await, code, "{what}");
+        ok(&db, &mut a, "ROLLBACK").await;
+    }
+    assert_eq!(read(&db, &mut b, "SELECT * FROM ks ORDER BY id").await, "1|10|1;2|20|2;3||3;4|-4|4;5|50|5;6|60|6");
+
+    // A NULL that is gone since is still one to the snapshot that had it.
+    ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&db, &mut a, "SELECT 1").await;
+    ok(&db, &mut b, "DELETE FROM ks WHERE v IS NULL").await;
+    ok(&db, &mut b, "ALTER TABLE ks ALTER COLUMN v SET NOT NULL").await;
+    assert_eq!(code_of(&db, &mut a, "SELECT id FROM ks WHERE v IS NULL").await, "40001");
+    ok(&db, &mut a, "ROLLBACK").await;
+    assert_eq!(read(&db, &mut a, "SELECT count(*), count(v) FROM ks").await, "5|5");
 }

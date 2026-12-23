@@ -78,7 +78,8 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
 
 /// Whether an `ALTER TABLE` clause (`AlterAction::column_only_label`) leaves
 /// every row group as it is. A column added with no value for the rows there
-/// are reads NULL in a group without it, and one dropped is not asked for.
+/// are reads NULL in a group without it, and one dropped is not asked for;
+/// what is promised of every row is judged over them first (`store::stored`).
 fn alters_schema_alone(clause: &str) -> bool {
     clause.starts_with("RENAME")
         || matches!(
@@ -90,6 +91,10 @@ fn alters_schema_alone(clause: &str) -> bool {
                 | "ALTER COLUMN IDENTITY"
                 | "ALTER COLUMN SETTING"
                 | "DROP CONSTRAINT"
+                | "ADD CHECK"
+                | "VALIDATE CONSTRAINT"
+                | "SET NOT NULL"
+                | "DROP NOT NULL"
                 | "SET ACCESS METHOD"
         )
 }

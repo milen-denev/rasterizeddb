@@ -49,6 +49,8 @@ use crate::core::row::table::Table;
 use crate::core::storage_providers::traits::StorageIO;
 use crate::core::torn_tail::{sidecar_name, SidecarWrites};
 
+pub mod stored;
+
 /// Suffix of the segment sidecar after the schema file's stem.
 pub const SEG_SUFFIX: &str = "COLSEG.db";
 /// Suffix of the manifest sidecar after the schema file's stem.

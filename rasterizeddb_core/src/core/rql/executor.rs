@@ -19655,6 +19655,17 @@ impl CompiledCheck {
         }
     }
 
+    /// Whether the scan's predicate engine runs it, whose reads
+    /// [`Self::columns`] cannot list.
+    #[cfg(feature = "columnar")]
+    fn scans(&self) -> bool {
+        match self {
+            CompiledCheck::Scan { .. } => true,
+            CompiledCheck::Monotone(inner) => inner.scans(),
+            _ => false,
+        }
+    }
+
     /// The table's columns the check reads, a nullability companion counted
     /// as its column: `x IS NOT NULL` lowers to a test of `__null_x`, and is
     /// a check an assignment to `x` can break.
@@ -22288,6 +22299,69 @@ async fn compute_generated_column(
     }
 }
 
+/// Column-only `name`, whose ACCESS EXCLUSIVE the statement holds.
+#[cfg(feature = "columnar")]
+async fn held_column_only(
+    database: &Arc<Database>,
+    name: &str,
+) -> Result<Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>, String> {
+    match database.table_for(name, owner(), TableMode::AccessExclusive).await? {
+        Some(table) if table.schema.special.is_column_only() => Ok(table),
+        Some(_) => Err(format!("\"{name}\" is not a column-only table")),
+        None => Err(format!("relation '{name}' does not exist")),
+    }
+}
+
+/// Whether a row of column-only `table_name` breaks a check, each judged as
+/// a write of it would be. The rows are all that are committed now, and
+/// `tx`'s own, whatever snapshot it has pinned: the check is to hold for
+/// every one.
+#[cfg(feature = "columnar")]
+async fn breaks_check(
+    database: &Arc<Database>,
+    table_name: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    name: &str,
+    expression: &str,
+    tx: TxId,
+) -> Result<bool, String> {
+    use crate::core::rql::nullable;
+    let table = held_column_only(database, table_name).await?;
+    let (read, scans) = {
+        let compiled = compile_check_cached(expression, &schema.fields)?;
+        (compiled.columns(&schema.fields), compiled.scans())
+    };
+    // What the engine keeps beside a column is not in a row group.
+    let hidden = |f: &crate::core::row::schema::SchemaField| {
+        let flag = nullable::is_flag(&f.name)
+            && schema.fields.iter().any(|c| !c.is_deleted && nullable::is_flag_name_of(&f.name, &c.name));
+        let version = f.name == crate::core::rql::row_version::COLUMN && !expression.contains(f.name.as_str());
+        !f.is_deleted && nullable::is_hidden(&f.name) && !flag && !version
+    };
+    let unread = read
+        .iter()
+        .find(|f| nullable::is_hidden(&f.name))
+        .or_else(|| schema.fields.iter().find(|f| scans && hidden(f)));
+    if let Some(field) = unread {
+        return Err(format!(
+            "a CHECK that reads \"{}\" is not supported on column-only table \"{table_name}\" once it is made",
+            field.name
+        ));
+    }
+    let seen = table.visibility_now_for(tx);
+    crate::core::columnar::store::stored::each_row(&*table, &seen, &read, |rows| {
+        let compiled = compile_check_cached(expression, &schema.fields)?;
+        for row in rows {
+            if compiled.violated(row, &schema.fields, table_name, name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// `ALTER TABLE … ADD [CONSTRAINT name] CHECK (expression)`.
 ///
 /// As PostgreSQL does it: the expression must compile against the table, every
@@ -22349,6 +22423,28 @@ async fn add_check_constraint(
         }
         Ok(_) => false,
     };
+
+    // A column-only table's rows are judged one by one, as a write is: a
+    // query over them may be declined, and may read what a write is judged
+    // by otherwise. (A row the check could not judge is said there too.)
+    #[cfg(feature = "columnar")]
+    let judged = schema.special.is_column_only();
+    #[cfg(not(feature = "columnar"))]
+    let judged = false;
+    #[cfg(feature = "columnar")]
+    if judged && !unenforced {
+        match Box::pin(breaks_check(database, table_name, schema, &name, &expression, tx)).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return ddl_error(&format!(
+                    "check constraint \"{}\" of relation \"{}\" is violated by some row",
+                    name, table_name
+                ));
+            }
+            Err(e) => return ddl_error(&format!("could not check the existing rows against \"{}\": {}", name, e)),
+        }
+    }
+    let unenforced = unenforced || judged;
 
     // A row for which it is false (NULL is not false) refuses the statement.
     // A check kept unenforced judges no row, the stored ones included.
@@ -22633,10 +22729,44 @@ async fn move_ahead_of_layout(
     }
     // (After such a move, what is left is what `tx` itself wrote.)
     crate::core::columnar::store::move_waiting(table, tx).await.map_err(|e| e.to_string())?;
+    // Moved are the rows `tx` sees. One that was committed after a snapshot
+    // it has pinned is still there, and would be read under the new layout.
+    // (Where a Raft group keeps the rows in the row files, the caller has
+    // refused the change if there are any.)
+    let now = table.visibility_now_for(tx);
+    if rows_go_to_groups() && crate::core::columnar::store::stored::any_waiting(table, &now).await.map_err(|e| e.to_string())? {
+        return Err(format!(
+            "could not serialize access: rows were written to \"{name}\" after this transaction's snapshot; run it again"
+        ));
+    }
+    mark_layout(database, name, table, tx);
+    Ok(())
+}
+
+/// Whether rows that wait in a column-only table's row files are moved into
+/// its row groups. In a shard's Raft group they stay where they are.
+#[cfg(feature = "columnar")]
+fn rows_go_to_groups() -> bool {
+    #[cfg(feature = "sharding_raft")]
+    let stay = crate::core::shard::capture::active();
+    #[cfg(not(feature = "sharding_raft"))]
+    let stay = false;
+    !stay
+}
+
+/// Refuses `table` from now on to a snapshot older than `tx`, which changes
+/// what its row files are read by (`store::note_relaid`).
+#[cfg(feature = "columnar")]
+fn mark_layout(
+    database: &Arc<Database>,
+    name: &str,
+    table: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    tx: TxId,
+) {
     // Also when no row was moved now: the row files keep the rows moved
     // before until they are compacted.
     let key = crate::core::columnar::store::relaid_key(table);
-    if held {
+    if database.block_holds_rows(name) {
         database.block_relaid(name, &key, tx);
     } else {
         // Nothing takes the new layout back here, whatever becomes of `tx`:
@@ -22645,7 +22775,6 @@ async fn move_ahead_of_layout(
         database.transactions.commit(marked);
         crate::core::columnar::store::note_relaid(&key, marked);
     }
-    Ok(())
 }
 
 async fn execute_alter_table_action(
@@ -22682,10 +22811,8 @@ async fn execute_alter_table_action(
         // the row files are moved into groups, as this transaction.
         // (In a shard's Raft group its rows stay in the row files, whose
         // rewrite is refused while there are any: `rewrite_rows`.)
-        #[cfg(all(feature = "columnar", feature = "sharding_raft"))]
-        let in_groups = !crate::core::shard::capture::active();
-        #[cfg(all(feature = "columnar", not(feature = "sharding_raft")))]
-        let in_groups = true;
+        #[cfg(feature = "columnar")]
+        let in_groups = rows_go_to_groups();
         #[cfg(feature = "columnar")]
         let row_count = if in_groups && table.schema.special.is_column_only() && matches!(plan.action, AlterAction::AddColumn { .. }) {
             if let AlterAction::AddColumn { json, db_type, .. } = &plan.action
@@ -24451,14 +24578,41 @@ async fn execute_alter_table_action(
                     if currently_nullable {
                         return ddl_ok(0);
                     }
+                    // A column-only table: every group tells which of its
+                    // values are NULL by itself, so the companion is added
+                    // to the schema alone, once the rows that wait in the
+                    // row files are out of the way of the new layout. (A
+                    // rewrite of its row files would leave an empty table.)
+                    #[cfg(feature = "columnar")]
+                    let schema_alone = schema.special.is_column_only();
+                    #[cfg(not(feature = "columnar"))]
+                    let schema_alone = false;
+                    #[cfg(feature = "columnar")]
+                    if schema_alone {
+                        if !rows_go_to_groups() && row_count > 0 {
+                            return ddl_error(&format!(
+                                "0A000: ALTER TABLE … DROP NOT NULL is not supported on column-only table \"{}\" while rows wait in its \
+                                 row files: in a Raft group they are not moved into row groups",
+                                plan.table_name
+                            ));
+                        }
+                        let moved = match held_column_only(database, &plan.table_name).await {
+                            Ok(table) => Box::pin(move_ahead_of_layout(database, &plan.table_name, &table, tx)).await,
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = moved {
+                            return ddl_error(&format!("the rows waiting in \"{}\" could not be moved into its row groups: {e}", plan.table_name));
+                        }
+                    }
                     // An empty partitioned table: the companion is a
                     // metadata change, as ADD COLUMN on an empty table adds
                     // one. A populated one is rewritten below (phase 6 P8),
                     // every companion filled from its row: added as metadata
                     // alone, every existing row would read the column as
                     // NULL. Read under the ACCESS EXCLUSIVE the arm holds.
-                    if database.is_partitioned(&plan.table_name)
-                        && database.rows_len_held(&plan.table_name).await.is_ok_and(|len| len == 0)
+                    if schema_alone
+                        || database.is_partitioned(&plan.table_name)
+                            && database.rows_len_held(&plan.table_name).await.is_ok_and(|len| len == 0)
                     {
                         let flag = nullable::flag_column_name(&name);
                         return match database
@@ -24533,7 +24687,36 @@ async fn execute_alter_table_action(
                 // constraint, and so does this: accepting it while leaving
                 // nulls in place would make the schema claim something the
                 // data does not honour.
-                if row_count > 0 {
+                //
+                // A column-only table's rows are looked at where they are:
+                // its row files are empty when all of them are in groups.
+                #[cfg(feature = "columnar")]
+                let looked_at = schema.special.is_column_only();
+                #[cfg(not(feature = "columnar"))]
+                let looked_at = false;
+                #[cfg(feature = "columnar")]
+                if looked_at {
+                    let table = match held_column_only(database, &plan.table_name).await {
+                        Ok(table) => table,
+                        Err(e) => return ddl_error(&e),
+                    };
+                    let seen = table.visibility_now_for(tx);
+                    match Box::pin(crate::core::columnar::store::stored::holds_null(&*table, &seen, &field)).await {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            return ddl_error(&format!(
+                                "column \"{}\" of relation \"{}\" contains null values",
+                                name, plan.table_name
+                            ));
+                        }
+                        Err(e) => return ddl_error(&e.to_string()),
+                    }
+                    // A row deleted since an older snapshot was taken may
+                    // hold a NULL, which that one would read as a value of a
+                    // column that has none.
+                    mark_layout(database, &plan.table_name, &table, tx);
+                }
+                if row_count > 0 && !looked_at {
                     let probe = format!(
                         "SELECT {} FROM {} WHERE {} IS NULL",
                         name, plan.table_name, name
