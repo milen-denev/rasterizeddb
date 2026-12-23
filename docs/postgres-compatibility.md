@@ -513,9 +513,10 @@ default where the column has none. A violated check is PostgreSQL's 23514,
 a domain (`x::posint`, `CAST(x AS posint)`) is a cast to its base type
 checked against the domain's constraints, as PostgreSQL's: 23514 for a
 check, 23502 `domain d does not allow null values` for a NULL cast to a
-`NOT NULL` domain. `pg_typeof` and `CREATE TABLE … AS` keep the domain of a
-value as PostgreSQL does: a cast, a column, a `coalesce` or a `CASE` of
-nothing else. `ALTER COLUMN … TYPE <domain>` tests the rows stored.
+`NOT NULL` domain or stored in a column of one. `pg_typeof` and `CREATE
+TABLE … AS` keep the domain of a value as PostgreSQL does: a cast, a column,
+a `coalesce` or a `CASE` of nothing else. `ALTER COLUMN … TYPE <domain>`
+tests the rows stored.
 
 `ALTER DOMAIN name` changes the domain and every column of it, in one
 statement that a failure (or a block's `ROLLBACK`) takes back whole: `ADD
@@ -534,8 +535,6 @@ Where it differs from PostgreSQL:
 - `ALTER DOMAIN … SET SCHEMA` another schema is refused (0A000). A column
   whose own default is written the same as the domain's follows `SET
   DEFAULT` as if it had none.
-- A domain's `NOT NULL` reports the column's 23502 message, not `domain d
-  does not allow null values`.
 
 ### Cursors
 
@@ -579,8 +578,17 @@ What differs from PostgreSQL:
 - **A cursor can go backwards unless it is declared `NO SCROLL`** or its query
   locks rows. PostgreSQL also refuses it (`55000`) for some plans when `SCROLL`
   is not given.
-- **`UPDATE` and `DELETE … WHERE CURRENT OF`** are refused (`0A000`): select the
-  row's key and use it. `EXPLAIN DECLARE` is not supported.
+- **`UPDATE` and `DELETE … WHERE CURRENT OF`** find the cursor's row by its
+  table's key, which the `DECLARE` reads beside the columns asked for. The query
+  selects from one table, its columns and simple expressions of them, or joins
+  tables and locks them (`FOR UPDATE`); in any order, where PostgreSQL asks for
+  an index for it without the lock. Refused (`0A000`) where PostgreSQL takes it:
+  a cursor over a derived table, a `WITH` or a `UNION ALL`, one that calls a
+  function of the database's own, one of a role that may not read the whole
+  table, and a second write of a row whose key the first changed. In a table
+  without a key the row is found by its values, and refused where another row
+  holds the same.
+- `EXPLAIN DECLARE` is not supported.
 - **Through a gateway**, a `DECLARE` that reads a sharded table without its shard
   key is refused: it is not gathered from every shard. So `pg_dump --inserts`
   of sharded tables has to be run on each shard, or without `--inserts`.
@@ -1015,33 +1023,40 @@ CONSTRAINT <name>`) and add it again once the data holds.
 
 ### Writes in a WITH
 
-The parts of a `WITH` that write run once each, in the order they are written,
-and a part sees the rows the parts before it wrote:
-`WITH u AS (UPDATE t SET n = 10 WHERE id = 1 RETURNING id) SELECT n FROM t
-WHERE id = 1` answers 10. PostgreSQL runs every part, and the statement after
-them, on the snapshot the statement began with: it answers the old `n`, a row
-two parts write is written by one of them only, and a row one part inserts is
-not found by the next. The rule here is the same whether or not a table has
-triggers. A statement that reads the other parts by their `RETURNING` alone,
-and writes no row twice, answers the same on both.
+Every part of a `WITH`, and the statement after it, reads what was there when
+the statement began, as in PostgreSQL: a part sees what another wrote by its
+`RETURNING` alone, and a row two parts change is changed by the first to run.
+The statement after the `WITH` runs first, a part when the first that reads it
+does, and the parts that write and are read by none at the end, the last of
+them first. Foreign keys are asked, and their actions done, after all of them.
+(Up to 1.2.9 the parts ran in the order they are written and each saw what
+those before it wrote.) What differs:
+
+- A part runs whole when it is read; PostgreSQL takes its rows as they are
+  asked for. Row triggers of two such parts fire part by part, not in turns.
+- Refused (0A000) where one part writes a table another reads or writes: `FOR
+  UPDATE` in a part that reads it, a `MERGE` on it that is not the first to
+  run, and a `RETURNING` that names a joined table's columns. A row of it that
+  another transaction changes meanwhile, where the part has a subquery or a
+  join, fails the statement with 40001.
+- Over the library's own statement interface, without a server's session, the
+  parts still run in the order they are written.
 
 ### Triggers of the tables a statement reaches
 
 A foreign key's action (`CASCADE`, `SET NULL`, `SET DEFAULT`) fires the
 triggers of the table it writes. A table's statement-level triggers fire once
 for a client's statement, whatever number of rows, keys and `WITH` parts reach
-it: `BEFORE` when the first does, `AFTER` at the end. With actions nested two
-levels deep PostgreSQL fires the innermost table's `BEFORE` after the first
-table's `AFTER`; here every `BEFORE` comes first. Actions nested more than 16
-levels deep are refused (54001), and a child's row that a `BEFORE` trigger
-keeps fails the parent's write (23503), where PostgreSQL leaves it without a
-parent.
+it: `BEFORE` when the first does, `AFTER` at the end. As in PostgreSQL a
+statement's actions and its `AFTER` triggers wait in one queue until its rows
+are written, and what an action writes joins the end of it: a chain of actions
+may be of any length, and a cycle ends where its rows do. A child's row that a
+`BEFORE` trigger keeps (`RETURN NULL`), or whose key it puts back, stays as it
+is, without a parent.
 
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
 whether or not a row conflicts, and the row-level ones for each row it
-changes. For any write, an `AFTER … FOR EACH ROW` trigger runs right after its
-row is written; PostgreSQL runs them after the last row. An `ON CONFLICT` by a
-role whose new rows a row-level security policy checks is refused (0A000).
+changes.
 
 A role that writes a row needs `EXECUTE` on the functions called by the
 `DEFAULT`s it leaves columns to, as in PostgreSQL. For the functions of a
@@ -1676,7 +1691,15 @@ the native protocol, and the MySQL and SQL Server front ends.
     FORCE ROW LEVEL SECURITY`, with PostgreSQL's combination rules.
   - Predicates go in before the scan, so indexes still serve them.
   - New rows are checked as stored, defaults filled.
-  - A write to an RLS table inside a CTE or `MERGE` is refused.
+  - `INSERT … ON CONFLICT` checks each proposed row by the `INSERT`
+    policies, whether or not it conflicts, and by the `SELECT` ones when
+    the clause names a key or a constraint. `DO UPDATE` holds the row there
+    to the `UPDATE` policies' `USING` and the changed one to their `WITH
+    CHECK`; a row that fails either is an error (42501), not left out.
+  - A write in a `WITH`, or after one, is held as the same statement by
+    itself. The rows it adds or changes are written a row at a time.
+  - `MERGE` matches the rows the `SELECT` policies show. An `UPDATE` or a
+    `DELETE` of one the role may read and not write is an error (42501).
 - **Introspection:**
   - `pg_roles`, `pg_authid`, `pg_auth_members`, `pg_class.relacl` and
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,

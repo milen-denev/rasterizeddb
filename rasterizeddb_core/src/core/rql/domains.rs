@@ -23,9 +23,6 @@
 //! (`type_statements::alter_domain`) over the domain's row and its columns'
 //! constraints; a column that declared `NOT NULL` itself carries an
 //! [`OWN_NOT_NULL`] marker so the domain's `DROP NOT NULL` leaves it.
-//!
-//! Not done (docs/postgres-compatibility.md): a domain column's `NOT NULL`
-//! reports the column's 23502 message.
 
 use std::sync::atomic::Ordering;
 
@@ -667,6 +664,46 @@ pub fn violation(message: &str) -> Option<String> {
         "value for domain {} violates check constraint \"{check}\"",
         crate::core::rql::user_types::display_name(domain)
     ))
+}
+
+/// The column a not-null violation names, and its table: `null value in
+/// column "a" of relation "t" violates …`, `column "a" of relation "t"
+/// contains null values`.
+fn null_in(message: &str) -> Option<(&str, &str)> {
+    let rest = message.strip_prefix("null value in ").unwrap_or(message).strip_prefix("column \"")?;
+    let (column, rest) = rest.split_once("\" of relation \"")?;
+    let (table, what) = rest.rsplit_once('"')?;
+    matches!(what, " violates not-null constraint" | " contains null values").then_some((column, table))
+}
+
+/// A NULL a column refused, `message`, as PostgreSQL reports it when the
+/// column is of a domain that is `NOT NULL`: the value is refused as no value
+/// of the domain, before the column is asked. `sql` is the statement, which
+/// says the domain of a column it was adding. `None` for any other message,
+/// and for a column whose own `NOT NULL` it is.
+pub(crate) async fn null_violation(database: &Arc<Database>, message: &str, sql: &str, tx: Option<TxId>) -> Option<String> {
+    let (column, table) = null_in(message)?;
+    if !database.has_table(DOMAIN_TABLE) {
+        return None;
+    }
+    let declared = database.schema_view(table).and_then(|view| {
+        view.schema().checks.iter().filter(|c| !c.is_deleted).find_map(|check| {
+            let (domain, rest) = check.name.strip_prefix(CONSTRAINT_PREFIX)?.split_once("__")?;
+            rest.strip_prefix(column)?.starts_with("__").then(|| domain.to_string())
+        })
+    });
+    let domain = declared.or_else(|| {
+        let found = crate::core::rql::user_types::column_definitions(sql)?;
+        found.definitions.iter().find_map(|&(start, end)| {
+            let (name, type_start) = crate::core::rql::user_types::column_name_and_type(sql, start, end)?;
+            (name == column).then(|| name_at(&sql[type_start..end])).flatten().map(|(ty, _)| ty)
+        })
+    })?;
+    let defined = load(database, Some(std::slice::from_ref(&domain)), tx).await.ok()?;
+    defined
+        .iter()
+        .any(|d| d.name == domain && d.not_null)
+        .then(|| format!("domain {} does not allow null values", crate::core::rql::user_types::display_name(&domain)))
 }
 
 // ---------------------------------------------------------------------------

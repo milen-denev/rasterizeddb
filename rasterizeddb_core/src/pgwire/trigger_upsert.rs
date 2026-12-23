@@ -84,7 +84,7 @@ pub(super) fn read<'a>(
 
 /// A cell as the column `f` stores it, for an expression to read: a NUMERIC
 /// at its scale, as `1.254` conflicts as 1.25 in a `NUMERIC(10,2)`.
-fn stored(f: &SchemaField, value: &Option<String>) -> String {
+pub(super) fn stored(f: &SchemaField, value: &Option<String>) -> String {
     let numeric = match value {
         Some(_) if f.db_type == crate::core::db_type::DbType::DECIMAL => {
             crate::core::rql::executor::stored_numeric_literal(&literal(value, None), f)
@@ -127,6 +127,56 @@ fn with_excluded(text: &str, of: &dyn Fn(&str) -> Option<String>, most: usize, w
     Ok(out)
 }
 
+/// The row `row`, proposed for insertion, with each generated column that
+/// `read` names: the row was not stored, so it has no value of one.
+pub(super) async fn with_generated(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    schema: &TableSchema,
+    fields: &[SchemaField],
+    mut row: Values,
+    read: &str,
+) -> io::Result<Result<Values, Failure>> {
+    for g in schema.generated.iter().filter(|g| !g.is_deleted) {
+        let Some(f) = field(fields, &g.column) else { continue };
+        if !crate::core::sql_scan::contains_ignore_ascii_case(read, g.column.to_ascii_lowercase().as_bytes()) {
+            continue;
+        }
+        let expression = match g.current(Some(database.id)) {
+            Ok(expression) if crate::core::session_zone::current().is_utc() => expression.into_owned(),
+            // The engine computes the column under UTC; this query runs
+            // in the session's zone, so its bare constants say theirs.
+            Ok(expression) => crate::core::session_zone::in_utc(|| {
+                let instant = |name: &str| crate::core::rql::check::is_instant(fields, name);
+                crate::core::sql_scan::literals_as_instants(&expression, &instant).into_owned()
+            }),
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        let expression = match cast_of(f) {
+            Some(cast) => format!("CAST(({expression}) AS {cast})"),
+            None => expression,
+        };
+        let expression = if crate::core::session_zone::current().is_utc() {
+            expression
+        } else {
+            format!("__rdb_in_zone({expression}, 'UTC')")
+        };
+        let cells: Vec<String> = row
+            .iter()
+            .filter_map(|(c, v)| Some(format!("{} AS {}", stored(field(fields, c)?, v), quote_ident(c))))
+            .collect();
+        let sql = format!("SELECT {expression} FROM (SELECT {}) AS rdb_proposed", cells.join(", "));
+        let value = match query_resolved(database, state, &sql).await? {
+            Ok(rows) => rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        if let Some(cell) = row.iter_mut().find(|(c, _)| *c == f.name) {
+            cell.1 = value;
+        }
+    }
+    Ok(Ok(row))
+}
+
 impl DoUpdate<'_> {
     /// The row proposed for insertion with its generated columns, which the
     /// row not stored has no value of, computed where the clause reads one.
@@ -136,48 +186,14 @@ impl DoUpdate<'_> {
         state: &mut SessionState,
         schema: &TableSchema,
         fields: &[SchemaField],
-        mut row: Values,
+        row: Values,
     ) -> io::Result<Result<Values, Failure>> {
-        for g in schema.generated.iter().filter(|g| !g.is_deleted) {
-            let Some(f) = field(fields, &g.column) else { continue };
-            let read = crate::core::sql_scan::contains_ignore_ascii_case(&self.text, g.column.to_ascii_lowercase().as_bytes())
-                || self.arbiters.iter().any(|(key, _)| key.iter().any(|c| c.eq_ignore_ascii_case(&g.column)));
-            if !read {
-                continue;
-            }
-            let expression = match g.current(Some(database.id)) {
-                Ok(expression) if crate::core::session_zone::current().is_utc() => expression.into_owned(),
-                // The engine computes the column under UTC; this query runs
-                // in the session's zone, so its bare constants say theirs.
-                Ok(expression) => crate::core::session_zone::in_utc(|| {
-                    let instant = |name: &str| crate::core::rql::check::is_instant(fields, name);
-                    crate::core::sql_scan::literals_as_instants(&expression, &instant).into_owned()
-                }),
-                Err(e) => return Ok(Err(failure(e))),
-            };
-            let expression = match cast_of(f) {
-                Some(cast) => format!("CAST(({expression}) AS {cast})"),
-                None => expression,
-            };
-            let expression = if crate::core::session_zone::current().is_utc() {
-                expression
-            } else {
-                format!("__rdb_in_zone({expression}, 'UTC')")
-            };
-            let cells: Vec<String> = row
-                .iter()
-                .filter_map(|(c, v)| Some(format!("{} AS {}", stored(field(fields, c)?, v), quote_ident(c))))
-                .collect();
-            let sql = format!("SELECT {expression} FROM (SELECT {}) AS rdb_proposed", cells.join(", "));
-            let value = match query_resolved(database, state, &sql).await? {
-                Ok(rows) => rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
-                Err(e) => return Ok(Err(failure(e))),
-            };
-            if let Some(cell) = row.iter_mut().find(|(c, _)| *c == f.name) {
-                cell.1 = value;
-            }
+        let mut read = self.text.clone();
+        for column in self.arbiters.iter().flat_map(|(key, _)| key) {
+            read.push(' ');
+            read.push_str(column);
         }
-        Ok(Ok(row))
+        with_generated(database, state, schema, fields, row, &read).await
     }
 
     /// The row `proposed` conflicts with, locked where a key names it;
@@ -219,7 +235,9 @@ impl DoUpdate<'_> {
 
     /// What the `SET` list makes of the row `old`; `None` when the clause's
     /// `WHERE` is not true of it. `from` is the table as the statement knows
-    /// it, `with` the clause its queries read.
+    /// it, `with` the clause its queries read, and `began` the snapshot they
+    /// read under; `from` is then the row itself, as the table's is another
+    /// there.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn updated(
         &self,
@@ -231,6 +249,7 @@ impl DoUpdate<'_> {
         with: &str,
         proposed: &Values,
         old: &Values,
+        began: Option<crate::core::mvcc::Visibility>,
     ) -> io::Result<Result<Option<Values>, Failure>> {
         let sql = {
             let of = |column: &str| {
@@ -256,7 +275,14 @@ impl DoUpdate<'_> {
                 key_match(schema, fields, old)
             )
         };
-        let (types, row) = match read_fresh(database, state, &sql).await? {
+        let read = match began {
+            Some(began) => {
+                let read = Box::pin(query_resolved(database, state, &sql));
+                crate::core::rql::statement_snapshot::under(Some(began), read).await?
+            }
+            None => read_fresh(database, state, &sql).await?,
+        };
+        let (types, row) = match read {
             Ok(rows) => (rows.types, rows.rows.into_iter().next()),
             Err(e) => return Ok(Err(failure(e))),
         };

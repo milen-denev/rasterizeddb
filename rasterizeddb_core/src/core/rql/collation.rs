@@ -625,17 +625,9 @@ pub fn apply_to_create(
         // own collation made unique (an `'ABC'` child finds an `'abc'`
         // parent, as SQL Server's CI key does). The parent's column must
         // have the same collation (its companion is named for it). An action
-        // that writes the child's key column — SET NULL, SET DEFAULT, ON
-        // UPDATE CASCADE — would write the companion, which only the column
-        // itself may set: refused for now.
+        // finds its rows by the companion and writes the column itself
+        // ([`base_of_key`]), which the companion follows.
         for fk in ct.foreign_keys.iter_mut().filter(|fk| fk.has_column(&name)) {
-            use crate::core::rql::foreign_key::ReferentialAction as A;
-            let writes_child = |a: &A| matches!(a, A::SetNull | A::SetDefault);
-            if writes_child(&fk.on_delete) || writes_child(&fk.on_update) || matches!(fk.on_update, A::Cascade) {
-                return unsupported(&format!(
-                    "ON DELETE/UPDATE SET NULL, SET DEFAULT or ON UPDATE CASCADE on a foreign key over column \"{name}\""
-                ));
-            }
             let Some(at) = fk.columns.iter().position(|c| c.eq_ignore_ascii_case(&name)) else { continue };
             let companion = companion_name(&name, strength).expect("nondeterministic");
             fk.columns[at] = companion;
@@ -1362,14 +1354,8 @@ pub fn constraint_on_keys(
             return Err("a foreign key over a case-insensitive column needs its referenced column list".to_string());
         };
         let mut parent = names(parent_span);
-        let tail = &upper[parent_span.1..];
-        // SET NULL / SET DEFAULT write the column itself, its companion
-        // following (`collation::base_of_key`). ON UPDATE CASCADE would copy
-        // the parent's key, folded, not its value: refused.
-        let _ = tail;
-        if find("UPDATE", parent_span.1).is_some_and(|u| upper[u..].trim_start_matches("UPDATE").trim_start().starts_with("CASCADE")) {
-            return Err("ON UPDATE CASCADE on a foreign key over a column with a case-insensitive collation is not supported yet".to_string());
-        }
+        // An action writes the column itself, its companion following
+        // (`collation::base_of_key`).
         for (k, c) in child.iter_mut().enumerate() {
             let strength = of(c, fields);
             if strength.is_binary() {

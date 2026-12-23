@@ -2,7 +2,8 @@
 //! query of an `INSERT … SELECT` into a partitioned table, `COPY`, `MERGE`,
 //! `EXPLAIN ANALYZE`, `CREATE TABLE … AS`, a materialized view, a routine's
 //! body and an `UPDATE` that moves a row to another partition. Each result
-//! is PostgreSQL 18's, but for the refusals said to be this engine's.
+//! is PostgreSQL 18's, but for the refusals said to be this engine's. So are
+//! an upsert, a `MERGE` and a write in a `WITH`.
 
 use super::owner_tests::{Session, ok, send, session};
 use super::*;
@@ -107,39 +108,304 @@ async fn copy_gives_out_the_roles_rows_and_takes_none_in() {
     assert_eq!(column(&db, &mut s, "COPY docs (id) TO STDOUT").await.len(), 3);
 }
 
-/// PostgreSQL runs these `MERGE`s held to the policies; here they are
-/// refused, and one that reads no guarded table runs.
+/// A `MERGE` reads its source, its target and what its conditions call as the
+/// role may: a row that is hidden is not matched, one it may not write is an
+/// error, and the rows it stores are held to the policies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn merge_is_refused_where_a_policy_holds_the_role() {
+async fn a_merge_is_held_to_the_policies_of_what_it_reads_and_writes() {
     let (db, mut s) = guarded().await;
     for sql in [
         "CREATE TABLE plain (id INT PRIMARY KEY, body TEXT)",
         "CREATE TABLE src (id INT PRIMARY KEY, body TEXT)",
         "INSERT INTO src VALUES (2, 'm'), (9, 'm')",
         "GRANT SELECT, INSERT, UPDATE, DELETE ON plain, src TO ra",
-        "CREATE VIEW all_docs AS SELECT id, body FROM docs",
-        "GRANT SELECT ON all_docs TO ra",
         "CREATE FUNCTION n_docs() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM docs'",
     ] {
         ok(&db, &mut s, sql).await;
     }
-    let merges = [
-        "MERGE INTO docs d USING src s ON d.id = s.id WHEN MATCHED THEN UPDATE SET body = s.body",
-        "MERGE INTO plain p USING docs d ON p.id = d.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (d.id, d.body)",
-        "MERGE INTO plain p USING all_docs d ON p.id = d.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (d.id, d.body)",
-        "MERGE INTO plain p USING src s ON p.id = s.id WHEN NOT MATCHED AND n_docs() > 2 THEN INSERT (id, body) VALUES (s.id, s.body)",
-    ];
     act_as(&mut s, Some("ra"));
-    for sql in merges {
-        let e = refused(&db, &mut s, sql).await;
-        assert!(e.contains("MERGE is not supported here"), "{sql}: {e}");
-    }
+    let matched = "MERGE INTO docs d USING src s ON d.id = s.id WHEN MATCHED THEN UPDATE SET body = s.body";
+    ok(&db, &mut s, matched).await;
+    ok(&db, &mut s, "MERGE INTO plain p USING docs d ON p.id = d.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (d.id, d.body)").await;
+    assert_eq!(column(&db, &mut s, "SELECT id FROM plain ORDER BY id").await, ["1", "3"]);
+    ok(&db, &mut s, "MERGE INTO plain p USING src s ON p.id = s.id WHEN NOT MATCHED AND n_docs() > 2 THEN INSERT (id, body) VALUES (s.id, s.body)").await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM plain").await, 2, "the function counts the role's rows");
     ok(&db, &mut s, "MERGE INTO plain p USING src s ON p.id = s.id WHEN NOT MATCHED THEN INSERT (id, body) VALUES (s.id, s.body)").await;
-    assert_eq!(ok(&db, &mut s, "SELECT id FROM plain").await, 2);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM plain").await, 4);
     act_as(&mut s, None);
-    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'm'").await, 0);
-    ok(&db, &mut s, merges[0]).await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'm'").await, 0, "a hidden row is not matched");
+    ok(&db, &mut s, matched).await;
     assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'm'").await, 1, "a superuser is exempt");
+}
+
+/// `rl`, of which `ra` may read its own rows and those that say `seen`, make
+/// its own and gifts, and write its own but `locked` ones, never into `bad`.
+async fn by_command(using: &str) -> (Arc<Database>, Session) {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let table = format!("CREATE TABLE rl (id INT PRIMARY KEY, who TEXT, body TEXT){using}");
+    for sql in [
+        "CREATE ROLE ra LOGIN PASSWORD 'pw'",
+        table.as_str(),
+        "INSERT INTO rl VALUES (1, 'ra', 'a'), (2, 'rb', 'b'), (3, 'ra', 'c'), (4, 'rb', 'seen'), (5, 'ra', 'locked')",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON rl TO ra",
+        "ALTER TABLE rl ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON rl FOR SELECT USING (who = current_user OR body = 'seen')",
+        "CREATE POLICY i ON rl FOR INSERT WITH CHECK (who = current_user OR body = 'gift')",
+        "CREATE POLICY u ON rl FOR UPDATE USING (who = current_user AND body <> 'locked') WITH CHECK (body <> 'bad')",
+        "CREATE POLICY d ON rl FOR DELETE USING (who = current_user AND body <> 'locked')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    (db, s)
+}
+
+/// The rows of `rl` as a superuser reads them, the session's role kept.
+async fn all_rows(db: &Arc<Database>, s: &mut Session) -> Vec<String> {
+    act_as(s, None);
+    let rows = column(db, s, "SELECT id || ' ' || who || ' ' || body FROM rl ORDER BY id").await;
+    act_as(s, Some("ra"));
+    rows
+}
+
+const NEW_ROW: &str = "new row violates row-level security policy for table \"rl\"";
+const THERE: &str = "new row violates row-level security policy (USING expression) for table \"rl\"";
+const TARGET: &str = "target row violates row-level security policy (USING expression) for table \"rl\"";
+
+async fn fails_with(db: &Arc<Database>, s: &mut Session, cases: &[(&str, &str)]) {
+    for (sql, message) in cases {
+        let e = refused(db, s, sql).await;
+        assert!(e.contains(message) && e.contains("42501"), "{sql}: {e}");
+    }
+}
+
+async fn upserts_are_held(using: &str) {
+    let (db, mut s) = by_command(using).await;
+    // The row there is not told of, and stays.
+    ok(&db, &mut s, "INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT DO NOTHING").await;
+    ok(&db, &mut s, "INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO NOTHING").await;
+    // One that names no key reads nothing: the new row need not be readable.
+    ok(&db, &mut s, "INSERT INTO rl VALUES (20, 'rb', 'gift') ON CONFLICT DO NOTHING").await;
+    let to_own = "INSERT INTO rl VALUES (1, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET";
+    assert_eq!(column(&db, &mut s, &format!("{to_own} body = EXCLUDED.body RETURNING body")).await, ["x"]);
+    let (bad, gives, shows) = (format!("{to_own} body = 'bad'"), format!("{to_own} who = 'rb'"), format!("{to_own} who = 'rb', body = 'seen'"));
+    fails_with(
+        &db,
+        &mut s,
+        &[
+            // The proposed row, conflicting or not.
+            ("INSERT INTO rl VALUES (2, 'rb', 'x') ON CONFLICT DO NOTHING", NEW_ROW),
+            ("INSERT INTO rl VALUES (9, 'rb', 'x') ON CONFLICT (id) DO NOTHING", NEW_ROW),
+            ("INSERT INTO rl VALUES (1, 'rb', 'x') ON CONFLICT (id) DO UPDATE SET body = 'y'", NEW_ROW),
+            // One the role may make and not read, where the table is read.
+            ("INSERT INTO rl VALUES (21, 'rb', 'gift') ON CONFLICT (id) DO NOTHING", NEW_ROW),
+            ("INSERT INTO rl VALUES (21, 'rb', 'gift') ON CONFLICT ON CONSTRAINT rl_pkey DO UPDATE SET body = 'q'", NEW_ROW),
+            ("INSERT INTO rl VALUES (21, 'rb', 'gift') ON CONFLICT DO NOTHING RETURNING id", NEW_ROW),
+            // The row there: another's, one it may read alone, a locked one.
+            ("INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body", THERE),
+            ("INSERT INTO rl VALUES (4, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body", THERE),
+            ("INSERT INTO rl VALUES (5, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body", THERE),
+            ("INSERT INTO rl VALUES (30, 'ra', 'n'), (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = 'z'", THERE),
+            // Said before the clause reads it: an error there tells its value.
+            ("INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = 'z' WHERE rl.body = 'nope'", THERE),
+            ("INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = 'z' WHERE rl.body::int = 1", THERE),
+            ("INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = rl.body::int::text", THERE),
+            // The changed row.
+            (bad.as_str(), NEW_ROW),
+            (gives.as_str(), NEW_ROW),
+        ],
+    )
+    .await;
+    // Another's from now on, and one the role still reads.
+    ok(&db, &mut s, &shows).await;
+    assert_eq!(all_rows(&db, &mut s).await, ["1 rb seen", "2 rb b", "3 ra c", "4 rb seen", "5 ra locked", "20 rb gift"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_is_held_to_the_policies() {
+    upserts_are_held("").await;
+}
+
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_of_a_columnar_table_is_held_to_the_policies() {
+    upserts_are_held(" USING columnar").await;
+}
+
+/// A row that breaks a policy and a constraint of the table breaks the
+/// policy, which PostgreSQL asks first; in a block and out of one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_is_asked_before_a_constraint() {
+    let (db, mut s) = by_command("").await;
+    let cases = [
+        ("INSERT INTO rl VALUES (2, 'rb', 'x')", NEW_ROW),
+        ("INSERT INTO rl VALUES (NULL, 'rb', 'x')", NEW_ROW),
+        ("INSERT INTO rl VALUES (40, 'ra', 'x'), (2, 'rb', 'x')", NEW_ROW),
+        ("UPDATE rl SET id = 2, body = 'bad' WHERE id = 1", NEW_ROW),
+    ];
+    fails_with(&db, &mut s, &cases).await;
+    ok(&db, &mut s, "BEGIN").await;
+    fails_with(&db, &mut s, &cases[..1]).await;
+    let e = refused(&db, &mut s, "SELECT 1").await;
+    assert!(e.contains("25P02"), "the block has failed: {e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    for (sql, code) in [
+        ("INSERT INTO rl VALUES (2, 'ra', 'x')", "23505"),
+        ("INSERT INTO rl VALUES (NULL, 'ra', 'x')", "23502"),
+        ("UPDATE rl SET id = 2 WHERE id = 1", "23505"),
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains(code), "{sql}: {e}");
+    }
+    assert_eq!(all_rows(&db, &mut s).await, ["1 ra a", "2 rb b", "3 ra c", "4 rb seen", "5 ra locked"]);
+}
+
+/// The policies read the row the triggers and the engine make of it: what a
+/// `BEFORE` trigger changed, a default, a generated column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_is_checked_with_its_defaults_and_triggers() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE g (id INT PRIMARY KEY, who TEXT DEFAULT 'ra', n INT, twice INT GENERATED ALWAYS AS (n * 2) STORED)",
+        "GRANT SELECT, INSERT, UPDATE ON g TO ra",
+        "ALTER TABLE g ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON g USING (who = current_user AND twice < 10)",
+        "INSERT INTO g (id, n) VALUES (1, 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    let upsert = "ON CONFLICT (id) DO UPDATE SET n = EXCLUDED.n";
+    ok(&db, &mut s, &format!("INSERT INTO g (id, n) VALUES (1, 3), (2, 4) {upsert}")).await;
+    let e = refused(&db, &mut s, &format!("INSERT INTO g (id, n) VALUES (1, 7) {upsert}")).await;
+    assert!(e.contains("new row violates row-level security policy for table \"g\""), "{e}");
+    refused(&db, &mut s, "INSERT INTO g (id, n) VALUES (1, 7) ON CONFLICT DO NOTHING").await;
+    assert_eq!(column(&db, &mut s, "SELECT n FROM g ORDER BY id").await, ["3", "4"]);
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE FUNCTION mine() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.who := 'ra'; RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER m BEFORE INSERT ON g FOR EACH ROW EXECUTE FUNCTION mine()").await;
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, &format!("INSERT INTO g VALUES (3, 'rb', 1), (1, 'rb', 2) {upsert}")).await;
+    assert_eq!(column(&db, &mut s, "SELECT n FROM g ORDER BY id").await, ["2", "4", "1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_into_a_partition_is_held_to_the_policies() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE pt (id INT PRIMARY KEY, who TEXT, body TEXT) PARTITION BY RANGE (id)",
+        "CREATE TABLE pt_a PARTITION OF pt FOR VALUES FROM (0) TO (50)",
+        "CREATE TABLE pt_b PARTITION OF pt FOR VALUES FROM (50) TO (100)",
+        "INSERT INTO pt VALUES (1, 'ra', 'a'), (2, 'rb', 'b'), (60, 'rb', 'c')",
+        "GRANT SELECT, INSERT, UPDATE ON pt TO ra",
+        "ALTER TABLE pt ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON pt USING (who = current_user)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "INSERT INTO pt VALUES (1, 'ra', 'n') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body").await;
+    for sql in [
+        "INSERT INTO pt VALUES (60, 'ra', 'n') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body",
+        "INSERT INTO pt VALUES (1, 'rb', 'n') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("violates row-level security policy"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "SELECT body FROM pt ORDER BY id").await, ["n", "b", "c"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_asks_the_policies_of_each_command() {
+    let (db, mut s) = by_command("").await;
+    let merge = |id: i32, then: &str| format!("MERGE INTO rl USING (SELECT {id} AS id) s ON rl.id = s.id {then}");
+    let own = merge(1, "WHEN MATCHED THEN UPDATE SET body = 'm1' RETURNING rl.body");
+    assert_eq!(column(&db, &mut s, &own).await, ["m1"]);
+    for then in [
+        "WHEN MATCHED THEN DO NOTHING",
+        "WHEN MATCHED AND rl.who = 'ra' THEN DELETE",
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'ra', 'x')",
+    ] {
+        ok(&db, &mut s, &merge(4, then)).await;
+    }
+    let hidden = merge(2, "WHEN MATCHED THEN UPDATE SET body = 'm' WHEN NOT MATCHED THEN DO NOTHING");
+    ok(&db, &mut s, &hidden).await;
+    let e = refused(&db, &mut s, &merge(2, "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'ra', 'x')")).await;
+    assert!(e.contains("23505"), "{e}");
+    // A row inserted is read where something is returned.
+    ok(&db, &mut s, &merge(20, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'rb', 'gift')")).await;
+    let cases = [
+        (merge(4, "WHEN MATCHED THEN UPDATE SET body = 'm'"), TARGET),
+        (merge(4, "WHEN MATCHED THEN DELETE"), TARGET),
+        (merge(5, "WHEN MATCHED THEN DELETE"), TARGET),
+        (merge(3, "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET body = 'q'"), TARGET),
+        (merge(1, "WHEN MATCHED THEN UPDATE SET who = 'rb'"), NEW_ROW),
+        (merge(1, "WHEN MATCHED THEN UPDATE SET body = 'bad'"), NEW_ROW),
+        (merge(21, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'rb', 'x')"), NEW_ROW),
+        (merge(21, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'rb', 'gift') RETURNING rl.id"), NEW_ROW),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(sql, message)| (sql.as_str(), *message)).collect();
+    fails_with(&db, &mut s, &cases).await;
+    assert_eq!(all_rows(&db, &mut s).await, ["1 ra m1", "2 rb b", "3 ra c", "4 rb seen", "5 ra locked", "20 rb gift"]);
+    // The next locking read is held to the UPDATE policies again.
+    assert_eq!(column(&db, &mut s, "SELECT id FROM rl ORDER BY id FOR UPDATE").await, ["1", "3"]);
+    ok(&db, &mut s, &merge(3, "WHEN MATCHED THEN DELETE")).await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM rl WHERE id = 3").await, 0);
+}
+
+/// A write in a `WITH`, and one after it, is held as it is by itself.
+async fn with_writes_are_held(using: &str) {
+    let (db, mut s) = by_command(using).await;
+    for (sql, rows) in [
+        ("WITH u AS (UPDATE rl SET body = body || 'w' RETURNING id, body) SELECT id || body FROM u ORDER BY 1", vec!["1aw", "3cw"]),
+        ("WITH d AS (DELETE FROM rl WHERE id IN (2, 3, 4, 5) RETURNING *) SELECT id FROM d", vec!["3"]),
+        ("WITH i AS (INSERT INTO rl VALUES (30, 'ra', 'i'), (31, 'ra', 'j') RETURNING *) SELECT body FROM i ORDER BY id", vec!["i", "j"]),
+        ("WITH i AS (INSERT INTO rl VALUES (32, 'rb', 'gift')) SELECT 1", vec!["1"]),
+        ("WITH s AS (SELECT 34 AS id) INSERT INTO rl SELECT id, 'ra', 'k' FROM s RETURNING id", vec!["34"]),
+        ("WITH s AS (SELECT 30 AS id) UPDATE rl SET body = 'z' FROM s WHERE rl.id = s.id RETURNING rl.body", vec!["z"]),
+        ("WITH s AS (SELECT 30 AS id) DELETE FROM rl USING s WHERE rl.id = s.id RETURNING rl.id", vec!["30"]),
+        (
+            "WITH u AS (INSERT INTO rl VALUES (31, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body RETURNING *) SELECT body FROM u",
+            vec!["x"],
+        ),
+        // Two writes of the one table: the second reads what was there.
+        (
+            "WITH a AS (UPDATE rl SET body = 'a1' WHERE id = 31 RETURNING id), b AS (SELECT body FROM rl WHERE id IN (2, 31)) SELECT body FROM b",
+            vec!["x"],
+        ),
+        // An item with the name of the table is not what is written.
+        ("WITH rl AS (SELECT 34 AS id) DELETE FROM rl WHERE id = 2 RETURNING id", vec![]),
+    ] {
+        assert_eq!(column(&db, &mut s, sql).await, rows, "{sql}");
+    }
+    fails_with(
+        &db,
+        &mut s,
+        &[
+            ("WITH u AS (UPDATE rl SET body = 'bad' WHERE id = 1) SELECT 1", NEW_ROW),
+            ("WITH u AS (UPDATE rl SET who = 'rb' WHERE id = 1) SELECT 1", NEW_ROW),
+            ("WITH i AS (INSERT INTO rl VALUES (40, 'rb', 'i')) SELECT 1", NEW_ROW),
+            ("WITH i AS (INSERT INTO rl VALUES (40, 'rb', 'gift') RETURNING id) SELECT 1", NEW_ROW),
+            ("WITH s AS (SELECT 40 AS id) INSERT INTO rl SELECT id, 'rb', 'k' FROM s", NEW_ROW),
+            ("WITH a AS (INSERT INTO rl VALUES (40, 'ra', 'k')), b AS (INSERT INTO rl VALUES (41, 'rb', 'k')) SELECT 1", NEW_ROW),
+            ("WITH u AS (INSERT INTO rl VALUES (2, 'ra', 'x') ON CONFLICT (id) DO UPDATE SET body = 'h') SELECT 1", THERE),
+        ],
+    )
+    .await;
+    assert_eq!(all_rows(&db, &mut s).await, ["1 ra aw", "2 rb b", "4 rb seen", "5 ra locked", "31 ra a1", "32 rb gift", "34 ra k"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_in_a_with_is_held_to_the_policies() {
+    with_writes_are_held("").await;
+}
+
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_in_a_with_to_a_columnar_table_is_held_to_the_policies() {
+    with_writes_are_held(" USING columnar").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -484,7 +750,8 @@ async fn a_body_written_as_table_t_is_asked_for_t() {
     }
     act_as(&mut s, Some("ra"));
     let merge = "MERGE INTO plain p USING (SELECT id FROM doc_ids()) d ON p.id = d.id WHEN NOT MATCHED THEN INSERT (id) VALUES (d.id)";
-    refused(&db, &mut s, merge).await;
+    ok(&db, &mut s, merge).await;
+    assert_eq!(column(&db, &mut s, "SELECT id FROM plain ORDER BY id").await, ["1", "3"]);
     act_as(&mut s, Some("rb"));
     // The owner holds nothing on `secret`: refused as it is made, or called.
     let made = send(&db, &mut s, "CREATE FUNCTION peek() RETURNS SETOF int LANGUAGE sql SECURITY DEFINER AS 'TABLE secret'").await;

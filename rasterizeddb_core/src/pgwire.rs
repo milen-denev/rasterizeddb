@@ -65,6 +65,7 @@ mod alter_objects;
 mod pg_dump;
 mod sql_prepare;
 mod cursors;
+mod current_row;
 mod policy_paths;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
@@ -189,6 +190,8 @@ mod partition_concurrency_tests;
 mod wide_numeric_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod triggered_write_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod write_answers_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod policy_rules_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -4164,6 +4167,9 @@ struct SessionState {
     /// relations its policies read, on which the role's own privileges are
     /// not asked again (`policies::Applied::reads`).
     policy_reads: std::collections::HashSet<String>,
+    /// While `MERGE` reads the rows it matches: a locking read is held to
+    /// the policies a read is (`policy_paths::LocksRead`).
+    locks_read: bool,
     /// What this session's temporary tables' real names are made unique by.
     temp_session: u64,
     /// A `COPY … FROM STDIN` ran: the `Sync` an extended-query client sent
@@ -4752,6 +4758,7 @@ impl SessionState {
             kept_ddl_locks: false,
             temp_tables: Vec::new(),
             policy_reads: std::collections::HashSet::new(),
+            locks_read: false,
             temp_session: fastrand::u64(..),
             copy_in_ran: false,
             settings: HashMap::new(),
@@ -5843,6 +5850,7 @@ where
         )
         .await;
     };
+    let sql = current_row::without_place(&sql).map_or(sql, StdArc::from);
 
     // A portal's parameters are already bound, so the statement is described
     // with them inlined. Described raw, `SELECT a FROM t WHERE a = $1` does not
@@ -6385,19 +6393,16 @@ async fn held_to_policies(
     let role = state.principal.name.clone();
     let actor = policies::Actor { role: &role, superuser: false };
     let context = match policies::context(database, stmt, &actor, state.current_tx()).await {
-        Ok(Some(context)) => context,
+        Ok(Some(mut context)) => {
+            context.locks_read = state.locks_read;
+            context
+        }
         Ok(None) => return Ok(Ok(policies::Applied::default())),
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     let applied = {
         let session: &SessionState = state;
-        let substitute = |pred: &str| -> String {
-            let probe = format!("SELECT {pred}");
-            match session_rewrite(session, &probe, None, database) {
-                Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
-                _ => pred.to_string(),
-            }
-        };
+        let substitute = |pred: &str| -> String { with_session_values(database, session, pred) };
         policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
     };
     let mut applied = match applied {
@@ -6426,6 +6431,15 @@ async fn held_to_policies(
     };
     applied.text = Some(joined.unwrap_or(text));
     Ok(Ok(applied))
+}
+
+/// `pred`, a policy's expression, with the session's values in it.
+fn with_session_values(database: &Database, state: &SessionState, pred: &str) -> String {
+    let probe = format!("SELECT {pred}");
+    match session_rewrite(state, &probe, None, database) {
+        Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
+        _ => pred.to_string(),
+    }
 }
 
 /// The session's temporary tables that have one of `names`, taken out of
@@ -9670,6 +9684,15 @@ where
         }
         None => (sqlstate, message),
     };
+    // And its NOT NULL. (Boxed as below: only a failure pays.)
+    let null_message = match state.catalog.get(&state.database_name) {
+        Some(database) if sqlstate == "23502" => {
+            let tx = state.current_tx();
+            Box::pin(crate::core::rql::domains::null_violation(&database, message, &state.error_text, tx)).await
+        }
+        _ => None,
+    };
+    let message = null_message.as_deref().unwrap_or(message);
     // A name that is no column or function, which the engine's readers word
     // their own way: PostgreSQL's 42703 or 42883 (`undefined_names`).
     let diagnosed = undefined_names::subject(message).and_then(|function| {
@@ -13637,11 +13660,15 @@ where
     if let Some(parsed) = cursors::parse(stmt) {
         return Box::pin(cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
     }
-    if !state.cursors.is_empty()
-        && let Some((code, message)) = cursors::current_of_refusal(state, stmt)
-    {
-        return fail_statement(state, stream, code, &message).await;
-    }
+    // `WHERE CURRENT OF c`: the row by what names it in its table.
+    let located = match !state.cursors.is_empty() {
+        true => match cursors::with_current_rows(database, state, stmt).await? {
+            Ok(text) => text,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        },
+        false => None,
+    };
+    let stmt = located.as_deref().unwrap_or(stmt);
     if !state.cursors.is_empty()
         && let Some(change) = cursors::table_change(state, stmt)
         && let Some((code, message)) = Box::pin(cursors::in_use(database, change)).await
@@ -14653,7 +14680,7 @@ where
     // predicates before the scan; new rows checked as they are stored, a
     // row at a time.
     let rls_text;
-    let mut rls_check: Option<(String, String)> = None;
+    let mut rls_checks: Vec<crate::core::rql::policies::RowChecks> = Vec::new();
     let mut policy_names = std::collections::HashSet::new();
     let mut policy_reads = std::collections::HashSet::new();
     let stmt = if role_scoped {
@@ -14667,7 +14694,9 @@ where
                 .is_some_and(|r| database.declared_partitions.contains(&r.name));
         match Box::pin(held_to_policies(database, state, stmt, &locked, !of_no_partition && !reads_later, &mut owned_tx, &mut source)).await? {
             Ok(applied) => {
-                rls_check = applied.check.filter(|_| !of_no_partition);
+                if !of_no_partition {
+                    rls_checks = applied.checks;
+                }
                 policy_names = applied.names;
                 policy_reads = applied.reads;
                 match applied.text {
@@ -14684,12 +14713,7 @@ where
     } else {
         stmt
     };
-    if let Some((table, check)) = rls_check {
-        let event = if stmt.trim_start().get(..6).is_some_and(|h| h.eq_ignore_ascii_case("INSERT")) {
-            crate::core::rql::triggers::Event::Insert
-        } else {
-            crate::core::rql::triggers::Event::Update
-        };
+    if !rls_checks.is_empty() {
         let hidden = take_temporaries(state, &policy_names);
         let around = std::mem::replace(&mut state.policy_reads, policy_reads);
         // Its privileges were asked of the parent it names: a role needs none
@@ -14697,7 +14721,7 @@ where
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         let ran = trigger_exec::run_triggered_write_checked(
-            database, state, stream, stmt, event, &table, result_formats, omit_description, check, source,
+            database, state, stream, stmt, &rls_checks, result_formats, omit_description, source,
         )
         .await;
         state.partition_internal = was_partition;
@@ -24178,6 +24202,37 @@ fn quoted_constraint(message: &str) -> Option<&str> {
     Some(&message[at..at + end]).filter(|n| !n.is_empty())
 }
 
+/// The schema (`s`), table (`t`), column (`c`) and domain (`d`) that the
+/// message of a not-null or check violation names; none for any other text,
+/// such as a function's own.
+fn violated(message: &str) -> Vec<(u8, String)> {
+    let quoted = |text: &str| text.split_once('"').map(|(name, rest)| (name.to_string(), rest.to_string()));
+    let of_relation = || {
+        let text = ["null value in column \"", "column \""].iter().find_map(|lead| message.strip_prefix(lead));
+        if let Some((column, rest)) = text.and_then(|t| quoted(t)) {
+            let (table, rest) = quoted(rest.strip_prefix(" of relation \"")?)?;
+            return matches!(rest.as_str(), " violates not-null constraint" | " contains null values")
+                .then(|| vec![(b't', table), (b'c', column)]);
+        }
+        if let Some(text) = message.strip_prefix("new row for relation \"") {
+            let (table, rest) = quoted(text)?;
+            return rest.starts_with(" violates check constraint \"").then(|| vec![(b't', table)]);
+        }
+        let (_, rest) = quoted(message.strip_prefix("check constraint \"")?)?;
+        let (table, rest) = quoted(rest.strip_prefix(" of relation \"")?)?;
+        (rest == " is violated by some row").then(|| vec![(b't', table)])
+    };
+    let of_domain = || {
+        let name = message
+            .strip_prefix("domain ")
+            .and_then(|m| m.strip_suffix(" does not allow null values"))
+            .or_else(|| Some(message.strip_prefix("value for domain ")?.split_once(" violates check constraint \"")?.0))?;
+        Some(vec![(b'd', crate::core::sql_scan::bare_name(name))])
+    };
+    let Some(named) = of_relation().or_else(of_domain) else { return Vec::new() };
+    std::iter::once((b's', "public".to_string())).chain(named).collect()
+}
+
 /// A foreign key violation's message split as PostgreSQL sends it.
 struct ForeignKeyFields<'m> {
     /// The message without the key.
@@ -24296,6 +24351,15 @@ where
         payload.push(b'P');
         payload.extend_from_slice(position.to_string().as_bytes());
         payload.push(0);
+    }
+
+    // What a NOT NULL or CHECK violation names, as fields of its own.
+    if matches!(sqlstate, "23502" | "23514") {
+        for (field, name) in violated(message) {
+            payload.push(field);
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+        }
     }
 
     // The constraint an integrity error names, as its own field: what an ORM

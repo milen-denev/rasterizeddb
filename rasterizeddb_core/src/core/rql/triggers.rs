@@ -488,6 +488,10 @@ pub(crate) async fn actions_may_fire(database: &Arc<Database>, table: &str, even
 pub(crate) struct HeldAction {
     /// The action as a statement on the child, its names quoted.
     pub statement: String,
+    /// The rows it is for: the child and the statement's `WHERE`.
+    pub rows: String,
+    /// `SET DEFAULT`, whose value may be a key that is gone too.
+    pub to_default: bool,
     pub parent: String,
     pub child: String,
     pub fk: crate::core::rql::foreign_key::ForeignKey,
@@ -499,15 +503,19 @@ pub(crate) struct HeldAction {
 tokio::task_local! {
     /// The actions the statement running has put off, under [`holding`]
     /// only: any other statement's run in the engine, as they always did.
-    static HELD: parking_lot::Mutex<Vec<HeldAction>>;
+    /// With `true` every action is, one on a table with no trigger too.
+    static HELD: (bool, parking_lot::Mutex<Vec<HeldAction>>);
 }
 
 /// Runs `write`, putting off the foreign key actions on tables with triggers
-/// for them, and gives those back with its answer.
-pub(crate) async fn holding<F: std::future::Future>(write: F) -> (F::Output, Vec<HeldAction>) {
-    HELD.scope(parking_lot::Mutex::new(Vec::new()), async move {
+/// for them, or all of them (`all`), and gives those back with its answer.
+///
+/// All of them for one row of several whose `AFTER` triggers are to come:
+/// the trigger of the first row sees the children of the second still there.
+pub(crate) async fn holding<F: std::future::Future>(all: bool, write: F) -> (F::Output, Vec<HeldAction>) {
+    HELD.scope((all, parking_lot::Mutex::new(Vec::new())), async move {
         let out = write.await;
-        let held = HELD.with(|held| std::mem::take(&mut *held.lock()));
+        let held = HELD.with(|(_, held)| std::mem::take(&mut *held.lock()));
         (out, held)
     })
     .await
@@ -521,6 +529,9 @@ pub(crate) fn is_holding() -> bool {
 /// Whether the action of `event` on `child` is to be put off: something is
 /// there to run it later, and the child has a trigger for it.
 pub(crate) async fn holds(database: &Arc<Database>, child: &str, event: Event, tx: TxId) -> Result<bool, String> {
+    if HELD.try_with(|(all, _)| *all).unwrap_or(false) {
+        return Ok(true);
+    }
     if !is_holding() || !may_have_triggers(database, child).await {
         return Ok(false);
     }
@@ -528,18 +539,72 @@ pub(crate) async fn holds(database: &Arc<Database>, child: &str, event: Event, t
 }
 
 pub(crate) fn hold(action: HeldAction) {
-    let _ = HELD.try_with(|held| held.lock().push(action));
+    let _ = HELD.try_with(|(_, held)| held.lock().push(action));
+}
+
+const KEYS_MARK: &str = " /*rdb:keys=";
+
+/// What of a statement's foreign keys the client's statement it is part of
+/// does later, as a peer is told it ([`marked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PutOff {
+    /// Which of its actions were put off, as [`holding`] is told it: the peer
+    /// is sent those as statements of their own.
+    pub actions: Option<bool>,
+    /// The client's statement whose writes the checks waited for, by a number
+    /// of its own; 0 when none did.
+    pub checks: u64,
+}
+
+/// A statement's text as a peer is sent it: with a mark after it when its
+/// foreign keys' actions or checks were put off. Run at once at the peer, a
+/// child row was gone there that a write before the action still found here,
+/// and a row was refused whose parent comes with the next statement. A
+/// comment, which a peer of an older release passes over.
+pub(crate) fn marked(sql: &str) -> std::borrow::Cow<'_, str> {
+    let put_off = PutOff {
+        actions: HELD.try_with(|(all, held)| (!held.lock().is_empty()).then_some(*all)).ok().flatten(),
+        checks: crate::core::rql::executor::checks_put_off(),
+    };
+    // A client's comment that reads as a mark is followed by one that says
+    // nothing was put off: the peer reads the last.
+    if put_off == PutOff::default() && unmarked(sql).0.len() == sql.len() {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let which = match put_off.actions {
+        None => "none",
+        Some(true) => "all",
+        Some(false) => "fired",
+    };
+    std::borrow::Cow::Owned(format!("{}{KEYS_MARK}{which}.{}*/", sql.trim_end().trim_end_matches(';'), put_off.checks))
+}
+
+/// What [`marked`] made, taken apart.
+pub(crate) fn unmarked(text: &str) -> (&str, PutOff) {
+    text.strip_suffix("*/")
+        .and_then(|t| t.rsplit_once(KEYS_MARK))
+        .and_then(|(sql, mark)| {
+            let (which, checks) = mark.split_once('.')?;
+            let actions = match which {
+                "none" => None,
+                "all" => Some(true),
+                "fired" => Some(false),
+                _ => return None,
+            };
+            Some((sql, PutOff { actions, checks: checks.parse().ok()? }))
+        })
+        .unwrap_or((text, PutOff::default()))
 }
 
 /// How many actions are put off so far, for [`forget_held`].
 pub(crate) fn held_mark() -> usize {
-    HELD.try_with(|held| held.lock().len()).unwrap_or(0)
+    HELD.try_with(|(_, held)| held.lock().len()).unwrap_or(0)
 }
 
 /// Drops the actions put off since `mark`: the attempt that asked for them
 /// was undone, and the next may find other rows.
 pub(crate) fn forget_held(mark: usize) {
-    let _ = HELD.try_with(|held| held.lock().truncate(mark));
+    let _ = HELD.try_with(|(_, held)| held.lock().truncate(mark));
 }
 
 /// Adds the tables with triggers `tx` sees to those writes are checked for
@@ -1350,6 +1415,19 @@ pub(crate) fn names_rows(schema: &crate::core::row::schema::TableSchema) -> bool
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peers_mark_is_read_back() {
+        use super::{PutOff, unmarked};
+        assert_eq!(unmarked("DELETE FROM t"), ("DELETE FROM t", PutOff::default()));
+        assert_eq!(unmarked("DELETE FROM t /*rdb:keys=all.7*/"), ("DELETE FROM t", PutOff { actions: Some(true), checks: 7 }));
+        assert_eq!(unmarked("DELETE FROM t /*rdb:keys=fired.0*/"), ("DELETE FROM t", PutOff { actions: Some(false), checks: 0 }));
+        // A client's comment is not taken for one.
+        let written = "DELETE FROM t /*rdb:keys=all.7*/";
+        assert_eq!(unmarked(&marked(written)), (written, PutOff::default()));
+        assert_eq!(marked("DELETE FROM t"), "DELETE FROM t");
+        assert_eq!(unmarked("SELECT 1 /*rdb:keys=x*/"), ("SELECT 1 /*rdb:keys=x*/", PutOff::default()));
+    }
+
     use super::*;
 
     #[test]

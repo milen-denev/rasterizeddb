@@ -2197,6 +2197,22 @@ impl TransactionManager {
         seen
     }
 
+    /// What `snapshot`'s transaction would see now without the savepoints it
+    /// has opened since: every commit so far, and of its own writes only those
+    /// `snapshot` already counts as its own. The parts of a `WITH` tell by it
+    /// what another transaction wrote from what the statement did itself.
+    pub(crate) fn snapshot_now_as_of(&self, snapshot: &Snapshot) -> Snapshot {
+        let inner = self.inner.read();
+        let family = match &snapshot.family {
+            Some(family) => (**family).clone(),
+            None => BTreeSet::from([snapshot.own]),
+        };
+        let running: BTreeSet<TxId> = inner.running.iter().copied().filter(|id| !family.contains(id)).collect();
+        let mut seen = Snapshot::at_with_family(inner.next_id, running, snapshot.own, family);
+        seen.registration = Some(self.snapshots.register(&seen));
+        seen
+    }
+
     /// Fixes `tx`'s snapshot for its whole life, rather than one per statement.
     ///
     /// This is `REPEATABLE READ`. Taken at the point it is called rather than at

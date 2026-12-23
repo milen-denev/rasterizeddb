@@ -813,6 +813,28 @@ pub(super) async fn apply_record(
         .expect("one record in, one outcome out")
 }
 
+/// Asks the foreign keys the statements of one client's statement left
+/// (`put_off`): those of the rows they wrote, then those a remaining child may
+/// hold. The latter not when its actions come as statements of their own,
+/// which may take such a child yet; where the statement ran they were asked
+/// after those.
+async fn keys_left(
+    database: &Arc<Database>,
+    keys: &mut crate::core::rql::executor::ChecksLeft,
+    put_off: crate::core::rql::triggers::PutOff,
+    tx: crate::core::mvcc::TxId,
+) -> Result<(), String> {
+    let mut keys = std::mem::take(keys);
+    if keys.is_empty() {
+        return Ok(());
+    }
+    Box::pin(keys.check_children(database, tx)).await?;
+    if put_off.actions.is_none() {
+        Box::pin(keys.check_parents(database, tx)).await?;
+    }
+    Ok(())
+}
+
 /// Applies one record into `group`, or explains why it was not applied. Its
 /// outcome is pushed onto `outcomes`.
 async fn apply_one(
@@ -1027,6 +1049,7 @@ async fn apply_one(
     // the statement on this node; never advanced past when the retries run
     // out, so the sender delivers it again.
     let mut tries = 0usize;
+    let mut keys_wait = true;
     let (tx, owner) = loop {
         // Partitions it makes that this node has made for rows of its own.
         // (Read again at each try: one of them may have been committed.)
@@ -1047,10 +1070,27 @@ async fn apply_one(
 
         let mut failure: Option<String> = None;
         let mut transient = false;
+        let mut by_keys = false;
+        // The foreign keys to ask once the statements one client's statement
+        // became have run (`triggers::marked`): a row may reference one that
+        // comes with the next.
+        let mut keys = crate::core::rql::executor::ChecksLeft::default();
+        let mut of_statement = crate::core::rql::triggers::PutOff::default();
         // The file being passed over: this node took the same one itself.
         let mut taken: Option<String> = None;
         for (at, statement) in record.statements.iter().enumerate() {
             let (statement, zone) = crate::core::session_zone::unmarked(statement);
+            let (statement, put_off) = crate::core::rql::triggers::unmarked(statement);
+            if put_off.checks != of_statement.checks {
+                if let Err(e) = keys_left(database, &mut keys, of_statement, tx).await {
+                    transient = lost_a_lock(&e);
+                    by_keys = !transient;
+                    failure = Some(e);
+                    break;
+                }
+                of_statement = put_off;
+            }
+            of_statement.actions = of_statement.actions.or(put_off.actions);
             if made_here.has(at) {
                 continue;
             }
@@ -1107,6 +1147,14 @@ async fn apply_one(
                 crate::core::mvcc::owner::OwnerKind::Replication,
                 execute_in_txn(purpose, database.clone(), tx),
             ));
+            let mut run: std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + '_>> = Box::pin(run);
+            if let Some(all) = put_off.actions {
+                // Its foreign keys' actions come as statements after it.
+                run = Box::pin(async move { crate::core::rql::triggers::holding(all, run).await.0 });
+            }
+            if put_off.checks != 0 && keys_wait {
+                run = Box::pin(crate::core::rql::executor::one_of_several_writes(None, &mut keys, run));
+            }
             // In the zone of the session that ran it, for the whole of it.
             let response = if zone.is_utc() {
                 run.await
@@ -1172,6 +1220,13 @@ async fn apply_one(
             }
         }
 
+        if failure.is_none()
+            && let Err(e) = keys_left(database, &mut keys, of_statement, tx).await
+        {
+            transient = lost_a_lock(&e);
+            by_keys = !transient;
+            failure = Some(e);
+        }
         if let Some(id) = taken.filter(|_| failure.is_none()) {
             failure = Some(format!("the transaction ends inside its import of file {id}, which this node imported itself"));
         }
@@ -1213,6 +1268,12 @@ async fn apply_one(
             warn!("Could not make the aborted outcome durable: {}", e);
         }
         owner.release();
+        // Where a statement that conflicts is passed over, the one a key
+        // refuses is found by asking after each.
+        if by_keys && matches!(policy, ConflictPolicy::Skip | ConflictPolicy::LastWriterWins) {
+            keys_wait = false;
+            continue;
+        }
         if transient {
             if tries < APPLY_LOCK_RETRIES {
                 tries += 1;
@@ -1636,6 +1697,65 @@ mod tests {
         assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
         assert_eq!(row_count(&database).await, 1);
         assert!(!database.has_table(&temp), "the temporary outlived the applied transaction");
+    }
+
+    /// A client's statement whose rows were written one by one: its keys are
+    /// asked once all are, and its actions left to the statements that follow
+    /// (`triggers::marked`). Those of the next client's statement are its own.
+    #[tokio::test]
+    async fn a_statement_that_came_as_several_has_its_keys_asked_at_its_end() {
+        let database = database().await;
+        for sql in [
+            "CREATE TABLE tree (id INTEGER PRIMARY KEY, up INTEGER REFERENCES tree(id))",
+            "CREATE TABLE kp (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE kc (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES kp(id) ON DELETE CASCADE)",
+            "INSERT INTO kp (id) VALUES (1), (2)",
+            "INSERT INTO kc (id, pid) VALUES (1, 1)",
+        ] {
+            let response = crate::core::rql::executor::execute(recognize_query_purpose(sql).unwrap(), database.clone()).await;
+            assert_ne!(response.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&response));
+        }
+        let replication = database.replication.clone();
+        let rows = async |sql: &str| -> usize {
+            let response = crate::core::rql::executor::execute(recognize_query_purpose(sql).unwrap(), database.clone()).await;
+            assert_eq!(response.first(), Some(&2), "{sql}");
+            crate::core::row::row::vec_into_rows(&response[1..]).map(|rows| rows.len()).unwrap_or(0)
+        };
+        let mut seq = 0;
+        let mut apply = async |statements: Vec<&str>| {
+            seq += 1;
+            let outcome = apply_record(&database, &replication, record(2, seq, statements), NO_SENDER).await;
+            if outcome.status != ApplyStatus::Applied {
+                seq -= 1;
+            }
+            outcome
+        };
+        let outcome = apply(vec![
+            "INSERT INTO tree (id, up) VALUES (1, 2) /*rdb:keys=none.7*/",
+            "INSERT INTO tree (id, up) VALUES (2, 1) /*rdb:keys=none.7*/",
+            // Another client's statement of the block takes them again.
+            "DELETE FROM tree WHERE id = 1 /*rdb:keys=none.8*/",
+            "DELETE FROM tree WHERE id = 2 /*rdb:keys=none.8*/",
+            "INSERT INTO tree (id, up) VALUES (3, 3)",
+        ])
+        .await;
+        assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+        assert_eq!(rows("SELECT id FROM tree WHERE 1 = 1").await, 1);
+        let outcome = apply(vec![
+            "INSERT INTO tree (id, up) VALUES (4, 5) /*rdb:keys=none.9*/",
+            "INSERT INTO tree (id, up) VALUES (6, 6)",
+        ])
+        .await;
+        assert_eq!(outcome.status, ApplyStatus::Conflict, "a key no row has");
+        // The child is given another parent before the action reaches it.
+        let outcome = apply(vec![
+            "DELETE FROM kp WHERE id = 1 /*rdb:keys=all.10*/",
+            "UPDATE kc SET pid = 2 WHERE id = 1",
+            "DELETE FROM kc WHERE pid IN (1)",
+        ])
+        .await;
+        assert_eq!(outcome.status, ApplyStatus::Applied, "{}", outcome.message);
+        assert_eq!(rows("SELECT id FROM kc WHERE pid = 2").await, 1);
     }
 
     /// Replication apply runs under a named owner, its transaction's root,

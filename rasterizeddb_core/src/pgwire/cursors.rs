@@ -464,6 +464,9 @@ struct Kept {
     text: bool,
     blocks: Vec<Block>,
     count: u64,
+    /// How many of the last columns are the cursor's own ([`RowsOf`]), and
+    /// no reader's.
+    hidden: usize,
     held: u64,
     file: Option<File>,
     on_files: Option<crate::core::temp_files::OnFiles>,
@@ -516,6 +519,29 @@ impl Kept {
         spans.iter().rev().for_each(|span| out.extend_from_slice(span));
         if step.back { step.hi = lo + 1 } else { step.lo = hi + 1 }
         Ok(out)
+    }
+
+    /// The columns a reader is sent, and `rows` with no others.
+    fn shown(&self, rows: Vec<u8>) -> Result<(&[(String, DbType)], Vec<u8>), String> {
+        let shown = self.fields.len().saturating_sub(self.hidden);
+        if self.hidden == 0 {
+            return Ok((&self.fields, rows));
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for span in serialized_rows(&rows) {
+            span.and_then(|span| crate::core::row::row::extend_retyped(span, &[], shown, true, &mut out))
+                .map_err(|e| format!("internal error: damaged result ({e})"))?;
+        }
+        Ok((&self.fields[..shown], out))
+    }
+
+    /// Row `at` (counted from 1), every column as text.
+    async fn values(&mut self, at: u64) -> Result<Vec<Option<String>>, String> {
+        let row = self.next(&mut Step { at, lo: at, hi: at + 1, back: false })?;
+        let mut sent = std::io::Cursor::new(Vec::<u8>::new());
+        send_serialized_rows(&mut sent, &self.fields, self.scales.as_deref(), &row, &[]).await.map_err(|e| e.to_string())?;
+        let read = trigger_exec::decode(&sent.into_inner());
+        read.rows.into_iter().next().ok_or_else(|| "a cursor's rows are missing".to_string())
     }
 
     /// The description for a reader that asked for `formats`.
@@ -918,6 +944,28 @@ struct Cursor {
     kept: Kept,
     /// A `FETCH` met its error: it is not read again.
     failed: bool,
+    rows_of: RowsOf,
+    /// Rows a `WHERE CURRENT OF` gave another key: what was kept of them
+    /// names them no more.
+    renamed: std::collections::BTreeSet<u64>,
+}
+
+/// What a cursor's rows are, for `WHERE CURRENT OF`.
+enum RowsOf {
+    /// None is one row of a table.
+    Made,
+    /// Not known: the reason.
+    Unknown(&'static str),
+    /// Each is a row of each of these.
+    Tables { tables: Vec<RowOf>, locked: bool },
+}
+
+/// Where a cursor's rows hold what names their row of a table: its key's
+/// columns, or all of them where it has none.
+struct RowOf {
+    table: String,
+    /// The columns, and their places among the rows'.
+    columns: Vec<(String, usize)>,
 }
 
 /// The cursors of a session, by name.
@@ -1050,17 +1098,219 @@ pub(super) fn portal_fetched(state: &SessionState, sql: &str) -> Option<statemen
     }
 }
 
-/// Why `stmt` is refused, if it writes `WHERE CURRENT OF` a cursor. Asked
-/// only of a session that has one.
-pub(super) fn current_of_refusal(state: &SessionState, stmt: &str) -> Option<Refusal> {
-    let name = current_of(stmt)?;
-    Some(match state.cursors.open.contains_key(&name) {
-        true => (
-            "0A000",
-            "WHERE CURRENT OF is not supported: select the row's key with the cursor and name the row by it".to_string(),
-        ),
-        false => ("34000", format!("cursor \"{name}\" does not exist")),
-    })
+/// Said of a cursor whose rows are not known to be a table's.
+const NOT_READ: &str = "select from one table, its columns and simple expressions of them alone";
+
+/// A cursor's query as it is run, and what is known of its rows.
+struct Rows {
+    /// The query with what names each row after its own columns.
+    query: Option<String>,
+    rows_of: RowsOf,
+    /// How many columns that is.
+    hidden: usize,
+}
+
+/// What `query` is run as, so that a row of its cursor can be written by
+/// `WHERE CURRENT OF`: a row is named by its table's key, or by every value
+/// it holds where there is none.
+/// (Its future's type is named, as [`run_query`]'s is.)
+fn rows_named<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    query: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Rows>> + Send + 'a>> {
+    Box::pin(name_rows(database, state, query))
+}
+
+async fn name_rows(database: &Arc<Database>, state: &mut SessionState, query: &str) -> io::Result<Rows> {
+    use crate::core::rql::views::quote_ident;
+    let as_it_is = |rows_of: RowsOf| Ok(Rows { query: None, rows_of, hidden: 0 });
+    let (sources, list_end, star, locked) = match current_row::shape(query) {
+        current_row::Shape::Made => return as_it_is(RowsOf::Made),
+        current_row::Shape::Unread => return as_it_is(RowsOf::Unknown(NOT_READ)),
+        current_row::Shape::Rows { sources, list_end, star, locked } => (sources, list_end, star, locked),
+    };
+    let mut tables = Vec::with_capacity(sources.len());
+    let mut more = String::new();
+    let mut hidden = 0;
+    for source in sources {
+        let table = real_name(database, state, &source.table);
+        let columns: Vec<String> = {
+            // A view, or a `WITH` item: no table's rows.
+            let Some(view) = database.schema_view(&table) else { return as_it_is(RowsOf::Made) };
+            let schema = view.schema();
+            crate::core::rql::triggers::key_columns(schema)
+                .unwrap_or_else(|| crate::core::rql::nullable::visible_fields(&schema.fields).into_iter().map(|f| f.name).collect())
+        };
+        // Its key is not every reader's to see.
+        if !star && !state.principal.may_administer() {
+            let asked = format!("SELECT has_table_privilege({}, 'SELECT')", trigger_exec::literal(&Some(quote_ident(&table)), None));
+            let may = Box::pin(trigger_exec::query_resolved(database, state, &asked)).await?;
+            let may = may.ok().and_then(|found| found.rows.into_iter().flatten().next().flatten()).is_some_and(|v| v == "t" || v == "true");
+            if !may {
+                return as_it_is(RowsOf::Unknown("its role may not read all of the table"));
+            }
+        }
+        if !star {
+            for column in &columns {
+                more.push_str(&format!(", {}.{} AS __row_{hidden}", quote_ident(&source.label), quote_ident(column)));
+                hidden += 1;
+            }
+        }
+        let first = hidden - if star { 0 } else { columns.len() };
+        tables.push(RowOf { table, columns: columns.into_iter().enumerate().map(|(i, c)| (c, first + i)).collect() });
+    }
+    let query = (!more.is_empty()).then(|| format!("{}{more}{}", &query[..list_end], &query[list_end..]));
+    Ok(Rows { query, rows_of: RowsOf::Tables { tables, locked }, hidden })
+}
+
+/// The table a statement of this session calls `name`.
+fn real_name(database: &Arc<Database>, state: &SessionState, name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    if let Some(table) = state.temp_tables.iter().find(|t| t.name == name || t.name == lower) {
+        return table.real.clone();
+    }
+    if database.has_table(name) { name.to_string() } else { lower }
+}
+
+/// `stmt` with each `WHERE CURRENT OF` a cursor as a condition on the row the
+/// cursor is on, or why it is refused. `None`: there is none. Asked only of a
+/// session that has a cursor. (Its future's type is named, as
+/// [`run_query`]'s is.)
+pub(super) fn with_current_rows<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    stmt: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Result<Option<String>, Refusal>>> + Send + 'a>> {
+    Box::pin(name_current_rows(database, state, stmt))
+}
+
+async fn name_current_rows(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+) -> io::Result<Result<Option<String>, Refusal>> {
+    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+        return Ok(Ok(None));
+    }
+    let mut text: Option<String> = None;
+    loop {
+        let place = match current_row::place(text.as_deref().unwrap_or(stmt)) {
+            None => break,
+            Some(Ok(place)) => place,
+            Some(Err(message)) => return Ok(Err(("42601", message))),
+        };
+        let condition = match Box::pin(current_condition(database, state, &place)).await? {
+            Ok(condition) => condition,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let mut next = text.take().unwrap_or_else(|| stmt.to_string());
+        next.replace_range(place.span, &format!("WHERE {condition}"));
+        text = Some(next);
+    }
+    if text.is_some() {
+        // The text the statement was prepared with is not what runs.
+        crate::core::rql::prepared::note_rewritten();
+        if let Some(capture) = state.write_capture.as_mut() {
+            capture.hand_off(None);
+        }
+    }
+    Ok(Ok(text))
+}
+
+/// The condition that finds the row `place`'s cursor is on.
+async fn current_condition(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    place: &current_row::Place,
+) -> io::Result<Result<String, Refusal>> {
+    use crate::core::rql::views::quote_ident;
+    let name = place.cursor.as_str();
+    state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
+    let table = real_name(database, state, &place.table);
+    let above = crate::core::rql::declared_partitions::parent_of(database, &table, state.current_tx()).await.ok().flatten();
+    let not_supported = |why: &str| Ok(Err(("0A000", format!("WHERE CURRENT OF is not supported for cursor \"{name}\": {why}"))));
+    let portal = names_portal(state, name);
+    let Some(cursor) = state.cursors.open.get_mut(name) else {
+        if portal {
+            return not_supported("it was not made by DECLARE");
+        }
+        return Ok(Err(("34000", format!("cursor \"{name}\" does not exist"))));
+    };
+    if cursor.block.is_none() {
+        return Ok(Err(("24000", format!("cursor \"{name}\" is held from a previous transaction"))));
+    }
+    let not_of_it = format!("cursor \"{name}\" is not a simply updatable scan of table \"{}\"", place.table);
+    let columns = match &cursor.rows_of {
+        RowsOf::Made => return Ok(Err(("24000", not_of_it))),
+        RowsOf::Unknown(why) => return not_supported(why),
+        RowsOf::Tables { tables, locked } => {
+            let mut of = tables.iter().filter(|t| t.table == table || above.as_ref().is_some_and(|above| t.table == *above));
+            match (of.next(), of.next()) {
+                (Some(row), None) => row.columns.clone(),
+                (Some(_), Some(_)) => {
+                    let message = format!("cursor \"{name}\" has multiple FOR UPDATE/SHARE references to table \"{}\"", place.table);
+                    return Ok(Err(("24000", message)));
+                }
+                (None, _) if *locked => {
+                    let message = format!("cursor \"{name}\" does not have a FOR UPDATE/SHARE reference to table \"{}\"", place.table);
+                    return Ok(Err(("24000", message)));
+                }
+                (None, _) => return Ok(Err(("24000", not_of_it))),
+            }
+        }
+    };
+    if cursor.at == 0 || cursor.at > cursor.kept.count {
+        return Ok(Err(("24000", format!("cursor \"{name}\" is not positioned on a row"))));
+    }
+    if cursor.renamed.contains(&cursor.at) {
+        return not_supported("its row was given another key since it was read");
+    }
+    let values = match cursor.kept.values(cursor.at).await {
+        Ok(values) => values,
+        Err(message) => return Ok(Err((code_of(&message), message))),
+    };
+    let at = cursor.at;
+    let row: trigger_exec::Values =
+        columns.iter().map(|(column, i)| (column.clone(), values.get(*i).cloned().flatten())).collect();
+    let (schema, fields) = {
+        let Some(view) = database.schema_view(&table) else { return Ok(Err(("24000", not_of_it))) };
+        let schema = view.schema().clone();
+        let fields = crate::core::rql::nullable::visible_fields(&schema.fields);
+        (schema, fields)
+    };
+    // As the row was read: by the key of the table the cursor reads, which a
+    // partition of it has too.
+    let keyed = crate::core::rql::triggers::key_columns(&schema);
+    if let Some(key) = &keyed
+        && !key.iter().all(|k| row.iter().any(|(c, _)| c.eq_ignore_ascii_case(k)))
+    {
+        return not_supported("the table's key is not its partitioned table's");
+    }
+    if keyed.is_none() {
+        // Named by its values, it has to be the one row that holds them, of
+        // those its role sees.
+        let count = format!("SELECT count(*) FROM {} WHERE {}", quote_ident(&table), trigger_exec::key_match(&schema, &fields, &row));
+        let found = match Box::pin(trigger_exec::query_resolved_as_caller(database, state, &count, &[])).await? {
+            Ok(found) => found.rows.into_iter().flatten().next().flatten().unwrap_or_default(),
+            Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+        };
+        match found.as_str() {
+            "1" => {}
+            "0" => return not_supported("the table has no primary key, and no row holds the values it read any more"),
+            _ => return not_supported("the table has no primary key, and several rows hold the values of the one it is on"),
+        }
+    }
+    let renames = match &keyed {
+        Some(key) => place.assigned.iter().any(|a| key.iter().any(|k| k.eq_ignore_ascii_case(a))),
+        None => !place.assigned.is_empty(),
+    };
+    if renames && let Some(cursor) = state.cursors.open.get_mut(name) {
+        cursor.renamed.insert(at);
+    }
+    // Beside another table its columns are told apart by its name.
+    let qualifier = if place.joined { format!("{}.", quote_ident(&place.label)) } else { String::new() };
+    Ok(Ok(trigger_exec::key_match_as(&schema, &fields, &row, &qualifier)))
 }
 
 /// A statement that changes tables beside open cursors, for [`in_use`].
@@ -1273,6 +1523,7 @@ where
         return fail_statement(state, stream, code, without_code(&e, code)).await;
     }
 
+    let Rows { query, mut rows_of, hidden } = rows_named(database, state, what.query).await?;
     let fill = StdArc::new(Mutex::new(Fill {
         room: state.cursors.room(),
         dir: database.location.as_ref().map(PathBuf::from),
@@ -1289,10 +1540,11 @@ where
     let kept_result = state.native_result.take();
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     // Its rows are the client's.
-    let with_blanks = crate::core::rql::char_blanks::of_query(database, what.query, &|name| {
+    let query = query.as_deref().unwrap_or(what.query);
+    let with_blanks = crate::core::rql::char_blanks::of_query(database, query, &|name| {
         state.temp_tables.iter().find(|t| t.name == name).map(|t| t.real.clone())
     });
-    let query = with_blanks.as_deref().unwrap_or(what.query);
+    let query = with_blanks.as_deref().unwrap_or(query);
     let (ran, late) = FILL
         .scope(
             fill.clone(),
@@ -1360,6 +1612,29 @@ where
     };
     kept.description = description;
     kept.failure = failure;
+    if hidden > 0 {
+        let columns = columns_at(&kept.description);
+        let shown = columns.len().saturating_sub(hidden);
+        // (Past the format, the last of what follows a column's name.)
+        kept.description.truncate(shown.checked_sub(1).map_or(2, |last| columns[last] + 18));
+        kept.description[..2].copy_from_slice(&(shown as u16).to_be_bytes());
+        kept.hidden = hidden;
+    }
+    // The columns a `*` gave are found by name.
+    if let RowsOf::Tables { tables, .. } = &mut rows_of
+        && kept.count > 0
+    {
+        let shown = kept.fields.len().saturating_sub(hidden);
+        for (column, at) in tables.iter_mut().flat_map(|t| &mut t.columns) {
+            *at = match hidden {
+                0 => kept.fields.iter().position(|(name, _)| name == column).unwrap_or(usize::MAX),
+                _ => shown + *at,
+            };
+        }
+        if tables.iter().flat_map(|t| &t.columns).any(|(_, at)| *at >= kept.fields.len()) {
+            rows_of = RowsOf::Unknown(NOT_READ);
+        }
+    }
     state.cursors.made += 1;
     let cursor = Cursor {
         statement: stmt.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).to_string(),
@@ -1372,6 +1647,8 @@ where
         at: 0,
         kept,
         failed: false,
+        rows_of,
+        renamed: Default::default(),
     };
     state.cursors.open.insert(what.name, cursor);
     send_command_complete(stream, "DECLARE CURSOR").await
@@ -1639,7 +1916,8 @@ where
     }
     while step.lo < step.hi {
         let rows = kept.next(&mut step)?;
-        if let Err(e) = send_serialized_rows(stream, &kept.fields, kept.scales.as_deref(), &rows, formats).await {
+        let (fields, rows) = kept.shown(rows)?;
+        if let Err(e) = send_serialized_rows(stream, fields, kept.scales.as_deref(), &rows, formats).await {
             return Err(match CellDecodeError::of(&e) {
                 Some(bad) => Stopped::Said("XX001", bad.to_string()),
                 None => Stopped::Io(e),
@@ -1655,7 +1933,8 @@ fn gather(kept: &mut Kept, mut step: Step) -> Result<Vec<u8>, String> {
     while step.lo < step.hi {
         let rows = kept.next(&mut step)?;
         cancel::charge(rows.len() as u64).map_err(|e| e.to_string())?;
-        answer.extend_from_slice(&rows);
+        answer.extend_from_slice(&kept.shown(rows)?.1);
     }
-    Ok(native_retag(answer, Some(&kept.fields), kept.scales.as_deref()))
+    let shown = kept.fields.len().saturating_sub(kept.hidden);
+    Ok(native_retag(answer, Some(&kept.fields[..shown]), kept.scales.as_deref()))
 }

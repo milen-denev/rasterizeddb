@@ -733,9 +733,9 @@ pub struct Applied {
     /// The statement with the read and write predicates in it; `None` when
     /// it needed none.
     pub text: Option<String>,
-    /// The table a write stores new rows into and the check they must
-    /// pass: the row-at-a-time path stores them.
-    pub check: Option<(String, String)>,
+    /// What the rows a write stores must pass, for each write of the
+    /// statement that stores some: the row-at-a-time path stores them.
+    pub checks: Vec<RowChecks>,
     /// Every name the policies' text writes, lowercased: what a later pass
     /// over that text must not read as the session's own.
     pub names: std::collections::HashSet<String>,
@@ -745,8 +745,41 @@ pub struct Applied {
     pub reads: std::collections::HashSet<String>,
 }
 
+/// The policies the rows one write stores are held to.
+pub struct RowChecks {
+    /// The `WITH` item that writes, by its place in the clause; `None` for
+    /// the statement itself.
+    pub part: Option<usize>,
+    pub table: String,
+    /// What a new row must pass, or a changed one of an `UPDATE`.
+    pub new: String,
+    /// An `INSERT … ON CONFLICT DO UPDATE`'s two more.
+    pub conflict: Option<ConflictChecks>,
+}
+
+/// What `ON CONFLICT DO UPDATE` holds the row it changes to. The client
+/// named that row by its key and gets an error, not a row left out: skipped,
+/// the statement would look as if it had written.
+pub struct ConflictChecks {
+    /// What the row there must pass before its values are read.
+    pub there: String,
+    /// What it must pass once changed.
+    pub updated: String,
+}
+
+impl RowChecks {
+    /// The text of each.
+    fn texts(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.new.as_str())
+            .chain(self.conflict.iter().flat_map(|c| [c.there.as_str(), c.updated.as_str()]))
+    }
+}
+
 /// What [`rewrite`] needs, read by [`context`]: the ACL and the policies.
 pub struct Context {
+    /// A locking read is held to what a read is, not to the UPDATE policies
+    /// too: `MERGE` locks the rows it matches and asks those itself.
+    pub locks_read: bool,
     rows: std::sync::Arc<Vec<AclRow>>,
     policies: Vec<Policy>,
     /// The policies (by table and name) this role's statements cannot be
@@ -935,6 +968,7 @@ pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx
     }
     let parents = parents_of(database, tx, references.iter().map(|r| r.name.as_str())).await.map_err(|e| ("XX000", e))?;
     let mut ctx = Context {
+        locks_read: false,
         rows,
         policies: Vec::new(),
         refused: std::collections::HashMap::new(),
@@ -1075,6 +1109,140 @@ pub fn rewrite_locked(
     rewrite_within(ctx, stmt, actor, substitute, locked, &mut Vec::new())
 }
 
+/// The policies of `table` for `command` (their `USING`) as a condition on
+/// one row of it, in [`Applied::text`], with the names it writes and the
+/// relations it reads; `None` when none holds `actor`.
+pub fn row_condition(
+    ctx: &Context,
+    table: &str,
+    actor: &Actor<'_>,
+    substitute: &dyn Fn(&str) -> String,
+    command: &str,
+) -> Result<Option<Applied>, Refusal> {
+    let governed = ctx.holding(actor, table);
+    if governed.is_empty() {
+        return Ok(None);
+    }
+    let text = policies_on(ctx, actor, substitute, &mut Vec::new(), &governed, table, command, false)?;
+    let names = names_written(std::iter::once(text.as_str()));
+    let reads = relations_read(std::iter::once(text.as_str()));
+    Ok(Some(Applied { text: Some(text), checks: Vec::new(), names, reads }))
+}
+
+/// Every name `texts` write, lowercased.
+fn names_written<'a>(texts: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    texts.flat_map(crate::core::rql::lock_set::named_words).map(|w| w.name.to_ascii_lowercase()).collect()
+}
+
+/// Every relation `texts` read.
+fn relations_read<'a>(texts: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    texts.flat_map(crate::core::rql::lock_set::relation_references).map(|r| r.name).collect()
+}
+
+/// The policies of `command` on the tables `governed`, `relation` being the
+/// one they hold, with the session's values in them and their own reads held.
+#[allow(clippy::too_many_arguments)]
+fn policies_on(
+    ctx: &Context,
+    actor: &Actor<'_>,
+    substitute: &dyn Fn(&str) -> String,
+    within: &mut Vec<String>,
+    governed: &[String],
+    relation: &str,
+    command: &str,
+    check: bool,
+) -> Result<String, Refusal> {
+    let mut all = Vec::with_capacity(governed.len());
+    for table in governed {
+        let pred = predicate(&ctx.policies_for(table, actor, command)?, &ctx.rows, actor, command, check);
+        let pred = substitute(&requalified(pred, table, &crate::core::rql::views::quote_ident(relation)));
+        if !crate::core::sql_scan::contains_ignore_ascii_case(&pred, b"SELECT") {
+            all.push(pred);
+            continue;
+        }
+        let key = table.to_ascii_lowercase();
+        if within.contains(&key) {
+            return Err(("42P17", format!("infinite recursion detected in policy for relation \"{table}\"")));
+        }
+        within.push(key);
+        let probe = format!("SELECT 1 WHERE {pred}");
+        let inner = rewrite_within(ctx, &probe, actor, substitute, &[], within);
+        within.pop();
+        all.push(match inner?.text {
+            Some(text) => text
+                .strip_prefix("SELECT 1 WHERE ")
+                .map(str::to_string)
+                .ok_or_else(|| ("0A000", format!("the policies of table \"{table}\" cannot be held to those of what they read")))?,
+            None => pred,
+        });
+    }
+    Ok(all.join(" AND "))
+}
+
+/// Where a write stands in a statement.
+struct WritePlace {
+    /// Its tokens, from its first word on.
+    toks: std::ops::Range<usize>,
+    /// The `WITH` item it is, by its place; `None` for the statement itself.
+    part: Option<usize>,
+}
+
+/// The write whose target stands at token `at`: the statement itself, the one
+/// after its `WITH`, or an item of that. `None` anywhere else (deeper, or
+/// under a `WITH` of the item's own), which nothing holds row by row.
+fn write_place(
+    toks: &[crate::core::rql::lock_set::Tok<'_>],
+    items: &[crate::core::rql::lock_set::CteItem],
+    at: usize,
+) -> Option<WritePlace> {
+    use crate::core::rql::lock_set::{is_kw, query_around, Tok};
+    let writes = |i: usize| toks.get(i).is_some_and(|t| ["INSERT", "UPDATE", "DELETE"].iter().any(|kw| is_kw(t, kw)));
+    let around = query_around(toks, at);
+    if !toks.first().is_some_and(|t| is_kw(t, "WITH")) {
+        return (around.start == 0 && writes(0)).then_some(WritePlace { toks: around, part: None });
+    }
+    // The first item is the statement's own: its last scope is what follows
+    // the clause.
+    let main = items.first()?.scopes.last()?.clone();
+    if around.start == 0 {
+        return (main.contains(&at) && writes(main.start)).then_some(WritePlace { toks: main, part: None });
+    }
+    let open = around.start.checked_sub(1)?;
+    let depth = toks[..open].iter().fold(0i64, |depth, t| match t {
+        Tok::Punct('(') => depth + 1,
+        Tok::Punct(')') => depth - 1,
+        _ => depth,
+    });
+    if depth != 0 || around.start >= main.start || !writes(around.start) {
+        return None;
+    }
+    let own = |item: &&crate::core::rql::lock_set::CteItem| item.scopes.last().is_some_and(|s| s.start == main.start);
+    let part = items.iter().filter(own).filter(|item| item.name_at < open).count().checked_sub(1)?;
+    Some(WritePlace { toks: around, part: Some(part) })
+}
+
+/// What an `INSERT`'s `ON CONFLICT` clause, if it has one among the tokens
+/// `query`, asks: whether it names the key or constraint (which reads the
+/// table, as PostgreSQL has it), and whether it may change a row.
+fn conflict_clause(toks: &[crate::core::rql::lock_set::Tok<'_>], query: std::ops::Range<usize>) -> (bool, bool) {
+    use crate::core::rql::lock_set::{find_at_depth, is_kw, Tok};
+    let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| is_kw(t, kw));
+    let clause = |i: usize| {
+        i > 0
+            && is(i, "CONFLICT")
+            && is(i - 1, "ON")
+            && (toks.get(i + 1) == Some(&Tok::Punct('(')) || is(i + 1, "ON") || is(i + 1, "DO"))
+    };
+    let (mut named, mut updates, mut from) = (false, false, query.start);
+    // A join's `ON conflict(…)` is taken for one too: held to more, not less.
+    while let Some(at) = find_at_depth(toks, from..query.end, clause) {
+        named |= !is(at + 1, "DO");
+        updates |= find_at_depth(toks, at + 1..query.end, |i| is(i, "DO") && is(i + 1, "UPDATE")).is_some();
+        from = at + 1;
+    }
+    (named, updates)
+}
+
 /// [`rewrite_locked`] inside the policies of the tables in `within`: a
 /// policy's expression is run with the querying role's rights, as in
 /// PostgreSQL, so a table it reads is held to that table's own policies, and
@@ -1106,39 +1274,13 @@ fn rewrite_within(
         // Its items may be read as such later on, and stand in for a table.
         return Err(("42601", "syntax error in the WITH clause".to_string()));
     }
-    let rows = &ctx.rows;
-    // The policies of `command` on `governed`, `r` being the relation they
-    // hold, with the session's values in them and their own reads held.
     let mut policy = |governed: &[String], relation: &str, command: &str, check: bool| -> Result<String, Refusal> {
-        let mut all = Vec::with_capacity(governed.len());
-        for table in governed {
-            let pred = predicate(&ctx.policies_for(table, actor, command)?, rows, actor, command, check);
-            let pred = substitute(&requalified(pred, table, &quote_ident(relation)));
-            if !crate::core::sql_scan::contains_ignore_ascii_case(&pred, b"SELECT") {
-                all.push(pred);
-                continue;
-            }
-            let key = table.to_ascii_lowercase();
-            if within.contains(&key) {
-                return Err(("42P17", format!("infinite recursion detected in policy for relation \"{table}\"")));
-            }
-            within.push(key);
-            let probe = format!("SELECT 1 WHERE {pred}");
-            let inner = rewrite_within(ctx, &probe, actor, substitute, &[], within);
-            within.pop();
-            all.push(match inner?.text {
-                Some(text) => text
-                    .strip_prefix("SELECT 1 WHERE ")
-                    .map(str::to_string)
-                    .ok_or_else(|| ("0A000", format!("the policies of table \"{table}\" cannot be held to those of what they read")))?,
-                None => pred,
-            });
-        }
-        Ok(all.join(" AND "))
+        policies_on(ctx, actor, substitute, within, governed, relation, command, check)
     };
-    let head = stmt.trim_start().split(|c: char| c.is_whitespace()).next().unwrap_or("").to_ascii_uppercase();
     let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    let mut check = None;
+    let mut checks: Vec<RowChecks> = Vec::new();
+    // The tables written, which are written again by their bare names.
+    let mut targets: Vec<String> = Vec::new();
     // The items a reference to a held table's name reads.
     let mut shadowing: Vec<usize> = Vec::new();
     for r in &references {
@@ -1173,7 +1315,10 @@ fn rewrite_within(
                     format!("a locking clause on table {} with row-level security is supported only in a query that reads it alone", r.name),
                 ));
             };
-            let pred = format!("{} AND {}", policy(&governed, &r.name, "SELECT", false)?, policy(&governed, &r.name, "UPDATE", false)?);
+            let mut pred = policy(&governed, &r.name, "SELECT", false)?;
+            if !ctx.locks_read {
+                pred = format!("{pred} AND {}", policy(&governed, &r.name, "UPDATE", false)?);
+            }
             let pred = own_rows(ctx, r, &alias, pred)?;
             match condition {
                 Some(at) => {
@@ -1192,7 +1337,7 @@ fn rewrite_within(
             let was_locked = locked.iter().any(|(name, of)| {
                 (*name == r.name && (alone || *of == label)) || governed.iter().any(|g| g == name && *g != r.name)
             });
-            if was_locked {
+            if was_locked && !ctx.locks_read {
                 pred = format!("{pred} AND {}", policy(&governed, &r.name, "UPDATE", false)?);
             }
             let quoted = quote_ident(&r.name);
@@ -1200,38 +1345,58 @@ fn rewrite_within(
             replaced.push((r.span.clone(), if r.aliased { derived } else { format!("{derived} AS {quoted}") }));
             continue;
         }
-        // The statement's own target, at its top level: anything else (a
-        // data-modifying CTE, MERGE) is refused rather than half held.
-        let top_level = matches!(head.as_str(), "INSERT" | "UPDATE" | "DELETE")
-            && references.iter().find(|x| x.is_written()).is_some_and(|x| x.span == r.span);
-        if !top_level {
+        // The target of the statement, or of an item of its WITH: anything
+        // else is refused rather than half held.
+        let place = write_place(&toks, &items, at).filter(|place| {
+            let first = references.iter().find(|x| x.is_written() && x.span.start >= spans[place.toks.start].start);
+            first.is_some_and(|x| x.span == r.span)
+        });
+        let Some(WritePlace { toks: write, part }) = place else {
             return Err((
                 "0A000",
-                format!("a write to table {} with row-level security here is supported only as the statement itself, not in a CTE or MERGE", r.name),
+                format!(
+                    "a write to table {} with row-level security is supported as the statement itself or an item of its WITH, \
+                     not under a WITH of that item's own",
+                    r.name
+                ),
             ));
-        }
-        let returning = find_at_depth(&toks, 0..toks.len(), |i| is_kw(&toks[i], "RETURNING"));
-        let end = returning.map_or(stmt.len(), |i| spans[i].start);
-        let target = write_target(&stmt[..end]);
+        };
+        targets.push(r.name.clone());
+        let head = ["INSERT", "UPDATE", "DELETE"].into_iter().find(|kw| is_kw(&toks[write.start], kw)).unwrap_or("");
+        let returning = find_at_depth(&toks, write.clone(), |i| is_kw(&toks[i], "RETURNING"));
+        // The write alone, and where its `RETURNING` or it ends.
+        let (began, ended) = (spans[write.start].start, spans.get(write.end).map_or(stmt.len(), |s| s.start));
+        let end = returning.map_or(ended, |i| spans[i].start);
+        let target = write_target(&stmt[began..end]);
         // The SELECT policies hold the rows a statement reads, and a new row
         // it could read back, as in PostgreSQL: one that reads no column of
         // the table needs no right to read it.
-        let reads = reads_target(ctx, r, target.as_ref(), stmt, returning.map(|i| spans[i].end));
-        let mut new_rows = |command: &str| -> Result<(String, String), Refusal> {
-            let mut pred = policy(&governed, &r.name, command, true)?;
+        let of_write = crate::core::rql::lock_set::RelationRef { span: r.span.start - began..r.span.end - began, ..r.clone() };
+        let mut reads =
+            reads_target(ctx, &of_write, target.as_ref(), &stmt[began..ended], returning.map(|i| spans[i].end - began));
+        let (named, updates) = if head == "INSERT" { conflict_clause(&toks, write.clone()) } else { (false, false) };
+        // The key it looks for is read, and the row a DO UPDATE changes.
+        reads |= named || updates;
+        let mut held = |command: &str, check: bool| -> Result<String, Refusal> {
+            let mut pred = policy(&governed, &r.name, command, check)?;
             if reads {
                 pred = format!("{pred} AND {}", policy(&governed, &r.name, "SELECT", false)?);
             }
-            Ok((r.name.clone(), pred))
+            Ok(pred)
         };
         if head == "INSERT" {
-            check = Some(new_rows("INSERT")?);
+            let new = held("INSERT", true)?;
+            let conflict = match updates {
+                true => Some(ConflictChecks { there: held("UPDATE", false)?, updated: held("UPDATE", true)? }),
+                false => None,
+            };
+            checks.push(RowChecks { part, table: r.name.clone(), new, conflict });
             continue;
         }
         if head == "UPDATE" {
-            check = Some(new_rows("UPDATE")?);
+            checks.push(RowChecks { part, table: r.name.clone(), new: held("UPDATE", true)?, conflict: None });
         }
-        let mut pred = policy(&governed, &r.name, &head, false)?;
+        let mut pred = policy(&governed, &r.name, head, false)?;
         if reads {
             // The rows it changes are rows it can see.
             pred = format!("{pred} AND {}", policy(&governed, &r.name, "SELECT", false)?);
@@ -1244,7 +1409,7 @@ fn rewrite_within(
             Some(target) if r.aliased => aliased_rows(ctx, r, &target.qualifier, pred)?,
             _ => pred,
         };
-        match find_at_depth(&toks, 0..returning.unwrap_or(toks.len()), |i| is_kw(&toks[i], "WHERE")) {
+        match find_at_depth(&toks, write.start..returning.unwrap_or(write.end), |i| is_kw(&toks[i], "WHERE")) {
             Some(at) => {
                 let after = spans[at].end;
                 replaced.push((after..after, format!(" {pred} AND (")));
@@ -1253,25 +1418,13 @@ fn rewrite_within(
             None => replaced.push((end..end, format!(" WHERE {pred} "))),
         }
     }
-    if replaced.is_empty() && check.is_none() && shadowing.is_empty() {
+    if replaced.is_empty() && checks.is_empty() && shadowing.is_empty() {
         return Ok(Applied::default());
     }
-    let mut names: std::collections::HashSet<String> = replaced
-        .iter()
-        .map(|(_, text)| text.as_str())
-        .chain(check.iter().map(|(_, text)| text.as_str()))
-        .flat_map(crate::core::rql::lock_set::named_words)
-        .map(|w| w.name.to_ascii_lowercase())
-        .collect();
-    let reads = replaced
-        .iter()
-        .map(|(_, text)| text.as_str())
-        .chain(check.iter().map(|(_, text)| text.as_str()))
-        .flat_map(crate::core::rql::lock_set::relation_references)
-        .map(|r| r.name)
-        .collect();
-    // The table written is written again by its bare name.
-    names.extend(check.iter().map(|(table, _)| table.to_ascii_lowercase()));
+    let added = || replaced.iter().map(|(_, text)| text.as_str()).chain(checks.iter().flat_map(RowChecks::texts));
+    let mut names = names_written(added());
+    let reads = relations_read(added());
+    names.extend(targets.iter().map(|table| table.to_ascii_lowercase()));
     replaced.extend(renamed_items(stmt, &toks, &spans, &references, &items, &names, &shadowing));
     // Every edit at its place in the original text, applied from the last:
     // a replacement may stand after the WHERE (a subquery in it) as well as
@@ -1281,7 +1434,7 @@ fn rewrite_within(
     for (span, value) in replaced {
         text.replace_range(span, &value);
     }
-    Ok(Applied { text: Some(text.trim_end().to_string()), check, names, reads })
+    Ok(Applied { text: Some(text.trim_end().to_string()), checks, names, reads })
 }
 
 /// The edits that give another name to each `WITH` item of `stmt` named

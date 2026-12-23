@@ -2626,12 +2626,15 @@ fn plan_into(
     // Each partition's statement works the items out again, over the same
     // rows: the same answer, unless an item asks for another each time.
     if statements.len() > 1
-        && items.iter().any(|(_, body, _)| crate::core::rql::replicated_values::calls_volatile(&stmt[body.clone()]))
+        && items.iter().any(|(_, body, _)| {
+            let body = &stmt[body.clone()];
+            crate::core::rql::replicated_values::calls_volatile(body) || crate::core::rql::generated::moves_a_sequence(body)
+        })
     {
         return Err(refuse(
             "0A000",
             format!(
-                "a WITH query that calls a volatile function (random(), clock_timestamp()) cannot feed an {verb} of the \
+                "a WITH query that calls a volatile function (random(), nextval()) cannot feed an {verb} of the \
                  partitioned table \"{}\": keep its rows in a temporary table first",
                 loaded.parent.name
             ),
@@ -3194,6 +3197,165 @@ fn whole_number(v: &str) -> bool {
     !digits.is_empty() && digits.len() <= 18 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The parenthesised queries of `text`, each between its parentheses, in the
+/// order they open; one inside another comes after it.
+fn queries_within(text: &str) -> Vec<std::ops::Range<usize>> {
+    use crate::core::sql_scan::{skip_comment, skip_quoted, starts_with_keyword};
+    let bytes = text.as_bytes();
+    let mut found: Vec<std::ops::Range<usize>> = Vec::new();
+    // For each parenthesis still open, where its query is in `found`.
+    let mut open: Vec<Option<usize>> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(end) = skip_comment(bytes, i) {
+            i = end;
+            continue;
+        }
+        if c == b'\'' || c == b'"' || (c == b'$' && crate::core::sql_scan::dollar_tag_len(bytes, i).is_some()) {
+            i = skip_quoted(bytes, i).unwrap_or(bytes.len());
+            continue;
+        }
+        if c == b'(' {
+            let body = text[i + 1..].trim_start();
+            let query = starts_with_keyword(body, "SELECT") || starts_with_keyword(body, "WITH");
+            open.push(query.then_some(found.len()));
+            if query {
+                found.push(i + 1..i + 1);
+            }
+        } else if c == b')'
+            && let Some(Some(at)) = open.pop()
+        {
+            found[at].end = i;
+        }
+        i += 1;
+    }
+    found.retain(|q| q.end > q.start);
+    found
+}
+
+/// Whether running `query` twice may give two answers, or change what the
+/// second reads: a volatile call, a sequence moved, rows locked.
+fn answers_anew(database: &Database, query: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case as holds;
+    crate::core::rql::replicated_values::calls_volatile(query)
+        || crate::core::rql::generated::moves_a_sequence(query)
+        || (holds(query, b" for ") && (holds(query, b"update") || holds(query, b"share")))
+        || (database.has_table(crate::core::rql::functions::FUNCTION_TABLE)
+            && crate::core::rql::stored_calls::calls_volatile(database.id, query))
+}
+
+/// The most rows a query worked out once is written back into its statement
+/// as.
+const ROWS_KEPT: usize = 10_000;
+
+/// `rows` as a query that gives them, with their names and types.
+fn as_constant_query(rows: &super::trigger_exec::Rows) -> String {
+    let casts: Vec<Option<String>> = rows
+        .types
+        .iter()
+        .map(|oid| match super::trigger_exec::cast_of_oid(*oid) {
+            Some(cast) => Some(cast.to_string()),
+            None => crate::pg_params::array_element_oid(*oid as i32)
+                .and_then(|element| super::trigger_exec::cast_of_oid(element as u32))
+                .map(|cast| format!("{cast}[]")),
+        })
+        .collect();
+    let row = |values: &[Option<String>]| -> Vec<String> {
+        values.iter().zip(&casts).map(|(value, cast)| literal(value, cast.as_deref())).collect()
+    };
+    let named = |values: Vec<String>| -> String {
+        values.iter().zip(&rows.names).map(|(v, name)| format!("{v} AS {}", quote_ident(name))).collect::<Vec<_>>().join(", ")
+    };
+    match rows.rows.as_slice() {
+        [] => format!("SELECT {} WHERE FALSE", named(row(&vec![None; rows.names.len()]))),
+        [one] => format!("SELECT {}", named(row(one))),
+        many => {
+            let places: Vec<String> = (1..=rows.names.len()).map(|n| format!("__c{n}")).collect();
+            let tuples = many.iter().map(|r| format!("({})", row(r).join(", "))).collect::<Vec<_>>().join(", ");
+            format!("SELECT {} FROM (VALUES {tuples}) AS __v({})", named(places.clone()), places.join(", "))
+        }
+    }
+}
+
+/// Works out once each query inside a fanned-out write that reads nothing of
+/// the row and answers anew each time it is run (`SET r = (SELECT
+/// random())`), and writes its rows in its place in every partition's
+/// statement: run by each, `r` had as many values as there are partitions.
+///
+/// The statements differ in their target's name alone, which stands before
+/// all of them: a place is told from the end.
+async fn work_out_once(database: &Arc<Database>, state: &mut SessionState, statements: &mut [String]) -> io::Result<Result<(), Failure>> {
+    let Some(first) = statements.first() else { return Ok(Ok(())) };
+    if statements.len() < 2 || !crate::core::sql_scan::contains_ignore_ascii_case(first, b"select") || !answers_anew(database, first) {
+        return Ok(Ok(()));
+    }
+    let first = first.clone();
+    let start = after_with(&first);
+    let (with, write) = first.split_at(start);
+    let queries = queries_within(write);
+    // With the row's columns that a query names bare told from its own.
+    let qualified = crate::core::rql::outer_columns::qualify_in(database, write);
+    let read = qualified.as_deref().unwrap_or(write);
+    let read_queries = queries_within(read);
+    if read_queries.len() != queries.len() {
+        return Ok(Ok(()));
+    }
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (query, as_read) in queries.iter().zip(&read_queries) {
+        if edits.last().is_some_and(|(done, _)| query.start < done.end) {
+            continue;
+        }
+        let body = &write[query.clone()];
+        if !answers_anew(database, body) || crate::core::rql::subquery::is_correlated(&read[as_read.clone()]) {
+            continue;
+        }
+        let sql = if with.is_empty() { body.trim().to_string() } else { format!("{with} SELECT * FROM ({body}) AS __q") };
+        let was = std::mem::replace(&mut state.partition_internal, true);
+        let ran = query_as_caller(database, state, &sql, &[]).await;
+        state.partition_internal = was;
+        let rows = match ran? {
+            Ok(rows) => rows,
+            Err(message) => {
+                let failure = match state.statement_sqlstate.clone() {
+                    Some(code) if code != "XX000" && state.statement_failed => (code, message),
+                    _ => engine(message),
+                };
+                return Ok(Err(failure));
+            }
+        };
+        if rows.rows.len() > ROWS_KEPT {
+            return Ok(Err(refuse(
+                "0A000",
+                format!(
+                    "a subquery that calls a volatile function (random(), nextval()) gives more than {ROWS_KEPT} rows to a write of a \
+                     partitioned table: keep its rows in a temporary table first"
+                ),
+            )));
+        }
+        edits.push((query.clone(), as_constant_query(&rows)));
+    }
+    if edits.is_empty() {
+        return Ok(Ok(()));
+    }
+    let tail = write.len() - edits[0].0.start;
+    for statement in statements.iter_mut() {
+        if statement.len() < tail || statement.as_bytes()[statement.len() - tail..] != write.as_bytes()[write.len() - tail..] {
+            return Ok(Err(refuse("0A000", "a subquery of this write of a partitioned table cannot be worked out once")));
+        }
+        let mut text = statement[..statement.len() - tail].to_string();
+        let mut at = edits[0].0.start;
+        for (range, constant) in &edits {
+            text.push_str(&write[at..range.start]);
+            text.push_str(constant);
+            at = range.end;
+        }
+        text.push_str(&write[at..]);
+        *statement = text;
+    }
+    Ok(Ok(()))
+}
+
 /// Runs the statements of a [`Rewrite::Many`] in one block and answers as
 /// the one statement they stand for: one description, every row, one count.
 pub(super) async fn run_many<S>(
@@ -3219,8 +3381,16 @@ where
     let mut out = Vec::<u8>::new();
     let mut described = false;
     let mut total: u64 = 0;
-    let mut result: Result<(), Failure> = Ok(());
+    let mut statements = statements;
+    // (An INSERT's rows are worked out before they are routed.)
+    let mut result: Result<(), Failure> = match verb {
+        "INSERT" => Ok(()),
+        _ => Box::pin(work_out_once(database, state, &mut statements[..counted])).await?,
+    };
     for (at_statement, sql) in statements.iter().enumerate() {
+        if result.is_err() {
+            break;
+        }
         let own_count = at_statement < counted;
         // Its time is up, or its client gone: asked here too, since a
         // partition's short statement may end before it asks.

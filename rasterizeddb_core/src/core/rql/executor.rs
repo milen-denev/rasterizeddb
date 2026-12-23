@@ -4217,11 +4217,82 @@ fn varying_in_operand(
     varying.then_some((from, to))
 }
 
-/// Depth limit for cascading writes.
+/// What a write to a referenced table still has to do for one foreign key,
+/// once its rows are written.
 ///
-/// A cycle of `ON DELETE CASCADE` would otherwise recurse without end. The
-/// limit is generous next to any real schema, so hitting it means a cycle.
-const MAX_CASCADE_DEPTH: usize = 16;
+/// PostgreSQL queues these as the referential triggers' events and runs them
+/// in turn when the statement's rows are done; what an action writes queues
+/// its own behind them. So here ([`run_key_actions`]): an action that reaches
+/// another table, or its own again, adds to the queue rather than running
+/// inside the one before it, and a chain of any length takes no more stack
+/// than one action. A cycle ends when its action finds no row left.
+pub(crate) enum KeyAction {
+    /// `ON DELETE` of `fk` on `child`: `keys` are the deleted ones as the
+    /// child's literals, a literal per column of the key.
+    Delete { parent: String, child: String, fk: crate::core::rql::foreign_key::ForeignKey, keys: Vec<Vec<String>> },
+    /// `ON UPDATE` of `fk` on `child`.
+    Update { parent: String, child: String, fk: crate::core::rql::foreign_key::ForeignKey, change: Arc<KeyChange> },
+    /// A blocking key of the table onto itself.
+    Left { table: String, check: SelfReference },
+}
+
+type KeyActionQueue = Arc<parking_lot::Mutex<std::collections::VecDeque<KeyAction>>>;
+
+tokio::task_local! {
+    /// The actions of the statement running, in the order they run.
+    static KEY_ACTIONS: KeyActionQueue;
+}
+
+/// Adds `actions` to the queue of the action running, and says whether there
+/// was one. They are left as they are when there was none.
+fn queue_key_actions(actions: &mut Vec<KeyAction>) -> bool {
+    KEY_ACTIONS.try_with(|queue| queue.lock().extend(actions.drain(..))).is_ok()
+}
+
+/// Runs `actions`, what a statement left ([`apply_on_delete`],
+/// [`apply_on_update`]), and all that they lead to, one after another.
+/// Each runs in the statement's transaction, one level below it.
+fn run_key_actions<'a>(
+    database: &'a Arc<Database>,
+    actions: Vec<KeyAction>,
+    depth: usize,
+    tx: TxId,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(async move {
+        let queue: KeyActionQueue = Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::from(actions)));
+        let running = queue.clone();
+        KEY_ACTIONS
+            .scope(queue, async move {
+                loop {
+                    let next = running.lock().pop_front();
+                    let Some(action) = next else { return Ok(()) };
+                    crate::core::cancel::step().await.map_err(|e| e.to_string())?;
+                    run_key_action(database, action, depth, tx).await?;
+                }
+            })
+            .await
+    })
+}
+
+/// One action of the queue. See [`KeyAction`].
+async fn run_key_action(database: &Arc<Database>, action: KeyAction, depth: usize, tx: TxId) -> Result<(), String> {
+    match action {
+        KeyAction::Delete { parent, child, fk, keys } => match fk.single().map(|(column, _)| column.to_string()) {
+            None => fk_composite::on_delete(database, &parent, &child, &fk, keys, depth, tx).await,
+            Some(column) => {
+                let literals = keys.into_iter().flatten().collect();
+                Box::pin(on_delete_of_one_column(database, &parent, child, fk, column, literals, depth, tx)).await
+            }
+        },
+        KeyAction::Update { parent, child, fk, change } => match fk.single().map(|(column, _)| column.to_string()) {
+            None => fk_composite::on_update(database, &parent, &child, &fk, &change, depth, tx).await,
+            Some(column) => Box::pin(on_update_of_one_column(database, &parent, child, fk, column, &change, depth, tx)).await,
+        },
+        KeyAction::Left { table, check } => {
+            Box::pin(check_self_references_left(database, &table, std::slice::from_ref(&check), tx)).await
+        }
+    }
+}
 
 /// A key value moved from one side of a foreign key to the other's column
 /// type (P4 round 3), as PostgreSQL compares a cross-type key: `literal`,
@@ -4698,8 +4769,8 @@ tokio::task_local! {
 /// `VALUES (2, 3), (3, 2)` two rows that are each other's. Each row's check
 /// ran before its row was written, so both were refused (23503). Only the
 /// references of a table onto itself wait, the rows a statement writes into
-/// the table it writes; a parent another table gets from the same statement
-/// (a writing CTE, a trigger) is still asked for at the row's own check.
+/// the table it writes. Where the wire runs one statement as several, all
+/// its checks wait for the last of them (`one_of_several_writes`).
 #[derive(Default)]
 pub(crate) struct DeferredSelfReferences {
     /// Each table a check waits on, with the schema its check reads.
@@ -4708,6 +4779,9 @@ pub(crate) struct DeferredSelfReferences {
     /// each column of the key)`: one pair for a one-column key, the whole
     /// tuple for a composite one.
     checks: Vec<(usize, Vec<(String, String)>)>,
+    /// Keys onto other tables wait too: another part of the statement may
+    /// write the parent ([`one_of_several_writes`]).
+    of_any_table: bool,
 }
 
 impl DeferredSelfReferences {
@@ -4729,12 +4803,13 @@ fn defer_self_reference(
     let Some(schema) = schema else {
         return false;
     };
-    if !fk.parent_table.eq_ignore_ascii_case(table_name) {
-        return false;
-    }
+    let onto_itself = fk.parent_table.eq_ignore_ascii_case(table_name);
     DEFERRED_SELF_REFERENCES
         .try_with(|deferred| {
             let mut deferred = deferred.borrow_mut();
+            if !onto_itself && !deferred.of_any_table {
+                return false;
+            }
             let at = match deferred.tables.iter().position(|(name, _)| name.eq_ignore_ascii_case(table_name)) {
                 Some(at) => at,
                 None => {
@@ -4743,8 +4818,9 @@ fn defer_self_reference(
                 }
             };
             deferred.checks.push((at, values));
+            true
         })
-        .is_ok()
+        .unwrap_or(false)
 }
 
 /// How many checks the open statement scope has deferred, `None` outside
@@ -5528,14 +5604,13 @@ fn same_columns(a: &[String], b: &[String]) -> bool {
 }
 
 /// A blocking foreign key (`NO ACTION`, `RESTRICT`) from `parent_table` to
-/// itself, checked once its `DELETE` has run ([`check_self_references`]).
+/// itself, checked once its `DELETE` has run ([`check_self_references_left`]).
 ///
 /// The rows referencing a deleted key are the table's own, and the same
 /// statement may be deleting them too: `DELETE FROM tree`, or `TRUNCATE
 /// tree`, takes every node with its children. Checked before the delete,
 /// they were found and the statement refused (23503) where PostgreSQL,
 /// checking at the end of the statement, deletes them all.
-#[derive(Clone)]
 pub(crate) struct SelfReference {
     fk_name: String,
     column: String,
@@ -5545,69 +5620,169 @@ pub(crate) struct SelfReference {
 }
 
 tokio::task_local! {
-    /// The table a `DELETE` is run on a row at a time, for its triggers, and
-    /// the checks of its rows' deletes so far ([`one_of_several_deletes`]).
-    static ROW_BY_ROW: (String, parking_lot::Mutex<Vec<SelfReference>>);
+    /// The table a write is run on a row at a time, for its triggers, or
+    /// `None` for a part of a statement that writes several, and the checks
+    /// put off so far ([`one_of_several_writes`]). Between them the number of
+    /// the client's statement ([`checks_put_off`]).
+    static ROW_BY_ROW: (Option<String>, u64, parking_lot::Mutex<Vec<KeyAction>>);
 }
 
-/// Runs `delete`, the `DELETE` of one row of `table` that is part of a
-/// client's statement: what it would check of the table's keys onto itself is
-/// put in `checks`, for [`check_self_references_left`] once the last row is
-/// gone. Checked after each, a row was refused while the row that references
-/// it was still to come.
-pub(crate) async fn one_of_several_deletes<F: std::future::Future>(
-    table: &str,
-    checks: &mut Vec<SelfReference>,
-    delete: F,
+/// What the foreign keys still have to be asked once every write a client's
+/// statement is made of is done ([`one_of_several_writes`]): PostgreSQL asks
+/// them at the statement's end, where a row may have the parent, or have lost
+/// the child, that another of the writes gave or took.
+#[derive(Default)]
+pub(crate) struct ChecksLeft {
+    /// Of the parent's side: whether a child still holds a key that is gone.
+    parents: Vec<KeyAction>,
+    /// Of the child's: keys no parent row had yet.
+    children: DeferredSelfReferences,
+    /// The client's statement, by a number of its own; 0 before its first
+    /// write.
+    statement: u64,
+}
+
+/// Runs `write`, one of the several a client's statement is made of: the
+/// write of one row of `table`, or, with `None`, of a part of a `WITH`. What
+/// it would check of the foreign keys is put in `checks` where another of the
+/// writes may still answer it: for one row the table's keys onto itself and,
+/// of a key that moved, whether a row has it again; for a part every key.
+/// Checked after each, a row was refused while the row that references it was
+/// still to come.
+pub(crate) async fn one_of_several_writes<F: std::future::Future>(
+    table: Option<&str>,
+    checks: &mut ChecksLeft,
+    write: F,
 ) -> F::Output {
-    let (out, put_off) = ROW_BY_ROW
-        .scope((table.to_string(), parking_lot::Mutex::new(Vec::new())), async move {
-            let out = delete.await;
-            let put_off = ROW_BY_ROW.with(|(_, held)| std::mem::take(&mut *held.lock()));
-            (out, put_off)
-        })
+    let mut children = std::mem::take(&mut checks.children);
+    children.of_any_table = table.is_none();
+    if checks.statement == 0 {
+        static STATEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        checks.statement = STATEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (out, put_off, children) = ROW_BY_ROW
+        .scope(
+            (table.map(str::to_string), checks.statement, parking_lot::Mutex::new(Vec::new())),
+            DEFERRED_SELF_REFERENCES.scope(std::cell::RefCell::new(children), async move {
+                let out = write.await;
+                let put_off = ROW_BY_ROW.with(|(_, _, held)| std::mem::take(&mut *held.lock()));
+                let children = DEFERRED_SELF_REFERENCES.with(|deferred| std::mem::take(&mut *deferred.borrow_mut()));
+                (out, put_off, children)
+            }),
+        )
         .await;
-    for check in put_off {
-        // One read for a key's every deleted value.
-        match checks.iter_mut().find(|c| c.fk_name == check.fk_name && c.column == check.column) {
-            Some(SelfReference { composite: Some((_, tuples)), .. }) => {
-                tuples.extend(check.composite.into_iter().flat_map(|(_, more)| more));
-            }
-            Some(same) => same.literals.extend(check.literals),
-            None => checks.push(check),
-        }
+    checks.children = children;
+    for action in put_off {
+        checks.add(action);
     }
     out
 }
 
-/// After the `DELETE` from `table` ran: its checks, or left to the statement
-/// it is one row of ([`one_of_several_deletes`]).
-async fn check_self_references(
-    database: &Arc<Database>,
-    table: &str,
-    deferred: &[SelfReference],
-    tx: TxId,
-) -> Result<(), String> {
-    let put_off = !deferred.is_empty()
-        && ROW_BY_ROW
-            .try_with(|(of, held)| {
-                let mine = of.eq_ignore_ascii_case(table);
-                if mine {
-                    held.lock().extend_from_slice(deferred);
-                }
-                mine
-            })
-            .unwrap_or(false);
-    if put_off {
-        return Ok(());
+impl ChecksLeft {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parents.is_empty() && self.children.is_empty()
     }
-    check_self_references_left(database, table, deferred, tx).await
+
+    fn add(&mut self, action: KeyAction) {
+        let (table, check) = match action {
+            KeyAction::Left { table, check } => (table, check),
+            other => return self.parents.push(other),
+        };
+        // One read for a key's every deleted value.
+        let same = self.parents.iter_mut().find_map(|a| match a {
+            KeyAction::Left { table: of, check: c } if *of == table && c.fk_name == check.fk_name && c.column == check.column => Some(c),
+            _ => None,
+        });
+        match same {
+            Some(SelfReference { composite: Some((_, tuples)), .. }) => {
+                tuples.extend(check.composite.into_iter().flat_map(|(_, more)| more));
+            }
+            Some(same) => same.literals.extend(check.literals),
+            None => self.parents.push(KeyAction::Left { table, check }),
+        }
+    }
+
+    /// Asks the child's side, once every row is written: a key no parent has
+    /// is the violation.
+    pub(crate) async fn check_children(&mut self, database: &Arc<Database>, tx: TxId) -> Result<(), String> {
+        if self.children.is_empty() {
+            return Ok(());
+        }
+        let children = std::mem::take(&mut self.children);
+        check_deferred_self_references_in_txn(database, children, tx).await
+    }
+
+    /// Asks the parent's side, once the actions have run.
+    pub(crate) async fn check_parents(&mut self, database: &Arc<Database>, tx: TxId) -> Result<(), String> {
+        if self.parents.is_empty() {
+            return Ok(());
+        }
+        let parents = std::mem::take(&mut self.parents);
+        let transactions = database.transactions.clone();
+        crate::core::mvcc::owner::under(
+            &transactions,
+            tx,
+            crate::core::mvcc::owner::OwnerKind::Block,
+            run_key_actions(database, parents, 1, tx),
+        )
+        .await
+    }
+}
+
+/// The number of the client's statement the one running has put checks off
+/// to the end of, or 0 (`triggers::marked`).
+pub(crate) fn checks_put_off() -> u64 {
+    ROW_BY_ROW
+        .try_with(|(_, statement, held)| {
+            let any = !held.lock().is_empty() || deferred_mark().is_some_and(|checks| checks > 0);
+            if any { *statement } else { 0 }
+        })
+        .unwrap_or(0)
+}
+
+/// How many checks are put off so far on each side, for [`forget_put_off`].
+fn put_off_mark() -> (Option<usize>, Option<usize>) {
+    (ROW_BY_ROW.try_with(|(_, _, held)| held.lock().len()).ok(), deferred_mark())
+}
+
+/// Drops the checks put off since `mark`, as `triggers::forget_held` does the
+/// actions.
+fn forget_put_off(mark: &(Option<usize>, Option<usize>)) {
+    if let Some(parents) = mark.0 {
+        let _ = ROW_BY_ROW.try_with(|(_, _, held)| held.lock().truncate(parents));
+    }
+    take_back_deferred(mark.1);
+}
+
+/// Whether the write running is a part of a statement that writes several
+/// tables, whose foreign keys are all asked at its end.
+fn every_check_waits() -> bool {
+    ROW_BY_ROW.try_with(|(of, _, _)| of.is_none()).unwrap_or(false)
+}
+
+/// Takes from `actions`, what a write of `parent_table` left, the checks that
+/// wait for the end of the statement it is part of ([`one_of_several_writes`]).
+fn put_off_checks(parent_table: &str, actions: &mut Vec<KeyAction>) {
+    let _ = ROW_BY_ROW.try_with(|(of, _, held)| {
+        let every = of.is_none();
+        if !every && !of.as_deref().is_some_and(|of| of.eq_ignore_ascii_case(parent_table)) {
+            return;
+        }
+        let waits = |action: &KeyAction| match action {
+            KeyAction::Left { .. } => true,
+            KeyAction::Update { fk, .. } => fk.on_update.blocks(),
+            KeyAction::Delete { fk, .. } => every && fk.on_delete.blocks(),
+        };
+        let (wait, now): (Vec<_>, Vec<_>) = std::mem::take(actions).into_iter().partition(waits);
+        held.lock().extend(wait);
+        *actions = now;
+    });
 }
 
 /// A deleted key a remaining row of `table` still references is the violation
 /// PostgreSQL reports at the end of the statement. Read as of now with `tx`'s
 /// own deletes applied.
-pub(crate) async fn check_self_references_left(
+async fn check_self_references_left(
     database: &Arc<Database>,
     table: &str,
     deferred: &[SelfReference],
@@ -5641,33 +5816,70 @@ fn held_names(child_table: &str, columns: &[String]) -> (String, Vec<String>) {
     (quote_ident(child_table), columns.iter().map(|c| quote_ident(base_of_key(c).trim_matches('"'))).collect())
 }
 
-/// `ON UPDATE CASCADE` into a column with a case-insensitive collation is
-/// known here by the companion's folded value alone, which is not what the
-/// child is to store.
-fn held_cascade_refusal(fk: &crate::core::rql::foreign_key::ForeignKey, child_table: &str) -> Option<String> {
-    fk.columns
-        .iter()
-        .any(|c| crate::core::rql::collation::companion_of(c.trim_matches('"')).is_some())
-        .then(|| {
-            format!(
-                "ON UPDATE CASCADE of foreign key \"{}\" is not supported: its column has a nondeterministic collation \
-                 and table \"{}\" has UPDATE triggers",
-                fk.name, child_table
-            )
-        })
+/// Whether `fk`'s child column `column` is a companion: the key of a column
+/// with a case-insensitive collation, compared by it and written through the
+/// column ([`crate::core::rql::collation::base_of_key`]).
+fn keyed_by_companion(column: &str) -> bool {
+    crate::core::rql::collation::companion_of(column.trim_matches('"')).is_some()
 }
 
-/// After a put-off action ran as a statement of its own: a child row that
-/// still holds a key that is gone fails the parent's write. One of the
-/// child's triggers kept it (`RETURN NULL`), or its default is such a key.
-/// PostgreSQL leaves a row a trigger kept as it is, referencing nothing;
-/// here the key holds.
+/// The order to run the moves of a cascade in, one statement each, so that a
+/// row one of them moved is not moved again by the next: the move away from
+/// a key comes before the one to it. `to[i]` is the place of the key that
+/// move `i` goes to among the keys moved away from. `None` for keys that
+/// change places, which no order can do.
+fn cascade_order(to: &[Option<usize>]) -> Option<Vec<usize>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Seen {
+        No,
+        OnPath,
+        Done,
+    }
+    let mut seen = vec![Seen::No; to.len()];
+    let mut out = Vec::with_capacity(to.len());
+    for start in 0..to.len() {
+        let mut path = Vec::new();
+        let mut at = Some(start);
+        while let Some(i) = at {
+            match seen[i] {
+                Seen::Done => break,
+                Seen::OnPath => return None,
+                Seen::No => {
+                    seen[i] = Seen::OnPath;
+                    path.push(i);
+                    // A key that stays the same, spelled otherwise, waits for none.
+                    at = to[i].filter(|next| *next != i);
+                }
+            }
+        }
+        while let Some(i) = path.pop() {
+            seen[i] = Seen::Done;
+            out.push(i);
+        }
+    }
+    Some(out)
+}
+
+/// What is said of keys [`cascade_order`] cannot order.
+fn keys_change_places(fk: &crate::core::rql::foreign_key::ForeignKey, child_table: &str) -> String {
+    format!(
+        "ON UPDATE CASCADE of foreign key \"{}\" is not supported for keys that change places: its column has a \
+         case-insensitive collation and table \"{}\" has UPDATE triggers",
+        fk.name, child_table
+    )
+}
+
+/// After a put-off `SET DEFAULT` ran as a statement of its own: a child row
+/// that still holds a key that is gone fails the parent's write, as its
+/// default is such a key. (A row that one of the child's `BEFORE` triggers
+/// kept from any other action stays as it is, referencing nothing, as in
+/// PostgreSQL.)
 pub(crate) async fn held_action_left(
     database: &Arc<Database>,
     action: &crate::core::rql::triggers::HeldAction,
     tx: TxId,
 ) -> Result<(), String> {
-    if action.keys.is_empty() {
+    if action.keys.is_empty() || !action.to_default {
         return Ok(());
     }
     let left = match action.fk.single() {
@@ -5687,8 +5899,10 @@ pub(crate) async fn held_action_left(
 }
 
 /// Applies each referencing table's `ON DELETE` action to the rows about to be
-/// removed from `parent_table`, and returns the checks of a table's foreign
-/// keys onto itself, which wait for the delete ([`SelfReference`]).
+/// removed from `parent_table`: returns what to do once they are
+/// ([`run_key_actions`]), nothing when the delete is itself an action, whose
+/// queue takes it. Keys that only refuse are asked at once, except a table's
+/// onto itself ([`SelfReference`]).
 ///
 /// `keys` holds, per referenced column, the values of those rows.
 ///
@@ -5706,21 +5920,13 @@ async fn apply_on_delete(
     // The transaction of the DELETE that triggered this. A cascade must land in
     // it, or the effect would be visible while its cause was not.
     tx: TxId,
-) -> Result<Vec<SelfReference>, String> {
+) -> Result<Vec<KeyAction>, String> {
     use crate::core::rql::foreign_key::ReferentialAction;
 
-    let mut deferred = Vec::new();
+    let mut actions = Vec::new();
     if keys.iter().all(|k| k.stored.is_empty()) {
-        return Ok(deferred);
+        return Ok(actions);
     }
-    if depth >= MAX_CASCADE_DEPTH {
-        return Err(format!(
-            "foreign key actions from \"{}\" nested more than {} levels deep, which suggests a \
-             cycle",
-            parent_table, MAX_CASCADE_DEPTH
-        ));
-    }
-
     for referenced in keys {
         for key in &referenced.stored {
             acquire_referenced_waiting(
@@ -5771,141 +5977,89 @@ async fn apply_on_delete(
         {
             continue;
         }
-        let Some((fk_column, _)) = fk.single() else {
-            fk_composite::on_delete(database, parent_table, &child_table, &fk, &referenced.tuples, depth, tx, &mut deferred)
-                .await?;
-            continue;
-        };
-        let fk_column = fk_column.to_string();
         // The keys at the child column's type (P4 round 3): a key no child
         // value can equal (`7.50` for an integer column) references nothing.
-        let child_literals: Vec<String> = parent_literals_for_child(database, &child_table, &fk, &referenced.literals)
-            .into_iter()
-            .flatten()
-            .collect();
-        if child_literals.is_empty() {
+        let child_keys: Vec<Vec<String>> = if fk.single().is_some() {
+            parent_literals_for_child(database, &child_table, &fk, &referenced.literals)
+                .into_iter()
+                .flatten()
+                .map(|literal| vec![literal])
+                .collect()
+        } else {
+            fk_composite::parent_tuples_for_child(database, &child_table, &fk, &referenced.tuples)
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        if child_keys.is_empty() {
             continue;
         }
-        let list = child_literals.join(", ");
-        let unchecked =
-            |e: String| format!("foreign key \"{}\" could not be checked: {}", fk.name, e);
-        let violation = || {
-            format!(
-                "update or delete on table \"{}\" violates foreign key constraint \"{}\" \
-                 on table \"{}\"",
-                parent_table, fk.name, child_table
-            )
-        };
-
-        if fk.on_delete.blocks() {
-            // The table onto itself: its referencing rows may be deleted by
-            // this same statement, so asked once it has run.
-            if child_table.eq_ignore_ascii_case(parent_table) {
-                deferred.push(SelfReference {
-                    fk_name: fk.name.clone(),
-                    column: fk_column.clone(),
-                    literals: child_literals,
-                    composite: None,
-                });
-                continue;
-            }
-            let referencing = referenced_values_now(
-                database,
-                &child_table,
-                &fk_column,
-                &child_literals,
-                tx,
-                Some(1),
-                KeySide::Child,
-            )
-            .await
-            .map_err(unchecked)?;
-            if !referencing.is_empty() {
-                return Err(violation());
-            }
+        // The table onto itself: its referencing rows may be deleted by
+        // this same statement, so asked once it has run.
+        if fk.on_delete.blocks() && child_table.eq_ignore_ascii_case(parent_table) {
+            let (column, literals, composite) = match fk.single() {
+                Some((column, _)) => (column.to_string(), child_keys.into_iter().flatten().collect(), None),
+                None => (String::new(), Vec::new(), Some((fk.clone(), child_keys))),
+            };
+            let check = SelfReference { fk_name: fk.name.clone(), column, literals, composite };
+            actions.push(KeyAction::Left { table: parent_table.to_string(), check });
             continue;
         }
+        actions.push(KeyAction::Delete { parent: parent_table.to_string(), child: child_table, fk, keys: child_keys });
+    }
 
-        // A child with triggers for the action: left to the listener, which
-        // fires them (`triggers::holding`).
-        let event = match fk.on_delete {
-            ReferentialAction::Cascade => crate::core::rql::triggers::Event::Delete,
-            _ => crate::core::rql::triggers::Event::Update,
-        };
-        if crate::core::rql::triggers::is_holding()
-            && Box::pin(crate::core::rql::triggers::holds(database, &child_table, event, tx)).await?
-        {
-            let (child, columns) = held_names(&child_table, &fk.columns);
-            let column = &columns[0];
-            crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
-                statement: match fk.on_delete {
-                    ReferentialAction::Cascade => format!("DELETE FROM {child} WHERE {column} IN ({list})"),
-                    ReferentialAction::SetNull => format!("UPDATE {child} SET {column} = NULL WHERE {column} IN ({list})"),
-                    _ => format!("UPDATE {child} SET {column} = DEFAULT WHERE {column} IN ({list})"),
-                },
-                parent: parent_table.to_string(),
-                child: child_table.clone(),
-                keys: child_literals.into_iter().map(|l| vec![l]).collect(),
-                fk,
-            });
-            continue;
+    put_off_checks(parent_table, &mut actions);
+    if queue_key_actions(&mut actions) {
+        return Ok(Vec::new());
+    }
+    // Nothing but refusals: made before the delete, which then has nothing to
+    // take back.
+    let refuses = |action: &KeyAction| match action {
+        KeyAction::Delete { fk, .. } => fk.on_delete.blocks(),
+        _ => true,
+    };
+    if actions.iter().all(refuses) {
+        let mut left = Vec::new();
+        for action in actions {
+            match action {
+                KeyAction::Left { .. } => left.push(action),
+                _ => run_key_action(database, action, depth, tx).await?,
+            }
         }
+        return Ok(left);
+    }
+    Ok(actions)
+}
 
-        let statement = match fk.on_delete {
-            ReferentialAction::Cascade => {
-                format!(
-                    "DELETE FROM {} WHERE {} IN ({})",
-                    child_table, fk_column, list
-                )
-            }
-            ReferentialAction::SetNull => {
-                format!(
-                    "UPDATE {} SET {} = NULL WHERE {} IN ({})",
-                    child_table,
-                    crate::core::rql::collation::base_of_key(&fk_column),
-                    fk_column,
-                    list
-                )
-            }
-            ReferentialAction::SetDefault => {
-                let column = crate::core::rql::collation::base_of_key(&fk_column);
-                let literal = default_literal_for(database, &child_table, &column);
-                format!(
-                    "UPDATE {} SET {} = {} WHERE {} IN ({})",
-                    child_table, column, literal, fk_column, list
-                )
-            }
-            // The blocking actions returned above.
-            _ => continue,
-        };
+/// `ON DELETE` of the one-column key `fk` for the deleted keys
+/// `child_literals`: refused while a child references one, or its action run
+/// as a statement on `child_table`.
+#[allow(clippy::too_many_arguments)]
+async fn on_delete_of_one_column(
+    database: &Arc<Database>,
+    parent_table: &str,
+    child_table: String,
+    fk: crate::core::rql::foreign_key::ForeignKey,
+    fk_column: String,
+    child_literals: Vec<String>,
+    depth: usize,
+    tx: TxId,
+) -> Result<(), String> {
+    use crate::core::rql::foreign_key::ReferentialAction;
 
-        let Some(purpose) = recognize_query_purpose(&statement) else {
-            return Err(format!("could not build the action for \"{}\"", fk.name));
-        };
-
-        // Recursion is what makes a cascade that triggers another cascade work,
-        // rather than a second mechanism.
-        let response = execute_with_context_boxed(
-            purpose,
-            database.clone(),
-            depth + 1,
-            tx,
+    let list = child_literals.join(", ");
+    let unchecked =
+        |e: String| format!("foreign key \"{}\" could not be checked: {}", fk.name, e);
+    let violation = || {
+        format!(
+            "update or delete on table \"{}\" violates foreign key constraint \"{}\" \
+             on table \"{}\"",
+            parent_table, fk.name, child_table
         )
-        .await;
-        if response.first() == Some(&3) {
-            let message = String::from_utf8_lossy(&response[1..]).to_string();
-            return Err(format!(
-                "foreign key \"{}\" action on \"{}\" failed: {}",
-                fk.name, child_table, message
-            ));
-        }
+    };
 
-        // The action ran through this transaction's snapshot. Under
-        // `REPEATABLE READ` that can predate a child committed while the key
-        // lock was being waited for, and the action then never saw it. Asked
-        // as of now, anything still referencing the keys is exactly such a
-        // row — refused, never left behind as an orphan.
-        let left = referenced_values_now(
+    if fk.on_delete.blocks() {
+        let referencing = referenced_values_now(
             database,
             &child_table,
             &fk_column,
@@ -5916,21 +6070,124 @@ async fn apply_on_delete(
         )
         .await
         .map_err(unchecked)?;
-        if !left.is_empty() {
-            return Err(match fk.on_delete {
-                // The declared default is itself one of the deleted keys.
-                ReferentialAction::SetDefault => violation(),
-                _ => format!(
-                    "could not serialize access: a row of \"{}\" referencing \"{}\" was \
-                     committed after this transaction's snapshot, so foreign key \"{}\" could \
-                     not act on it",
-                    child_table, parent_table, fk.name
-                ),
-            });
+        if !referencing.is_empty() {
+            return Err(violation());
         }
+        return Ok(());
     }
 
-    Ok(deferred)
+    // A child with triggers for the action: left to the listener, which
+    // fires them (`triggers::holding`).
+    let event = match fk.on_delete {
+        ReferentialAction::Cascade => crate::core::rql::triggers::Event::Delete,
+        _ => crate::core::rql::triggers::Event::Update,
+    };
+    if crate::core::rql::triggers::is_holding()
+        && Box::pin(crate::core::rql::triggers::holds(database, &child_table, event, tx)).await?
+    {
+        let (child, columns) = held_names(&child_table, &fk.columns);
+        let column = &columns[0];
+        crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
+            statement: match fk.on_delete {
+                ReferentialAction::Cascade => format!("DELETE FROM {child} WHERE {column} IN ({list})"),
+                ReferentialAction::SetNull => format!("UPDATE {child} SET {column} = NULL WHERE {column} IN ({list})"),
+                _ => format!("UPDATE {child} SET {column} = DEFAULT WHERE {column} IN ({list})"),
+            },
+            rows: format!("{child} WHERE {column} IN ({list})"),
+            to_default: fk.on_delete == ReferentialAction::SetDefault,
+            parent: parent_table.to_string(),
+            child: child_table.clone(),
+            keys: child_literals.into_iter().map(|l| vec![l]).collect(),
+            fk,
+        });
+        return Ok(());
+    }
+
+    let statement = match fk.on_delete {
+        ReferentialAction::Cascade => {
+            format!(
+                "DELETE FROM {} WHERE {} IN ({})",
+                child_table, fk_column, list
+            )
+        }
+        ReferentialAction::SetNull => {
+            format!(
+                "UPDATE {} SET {} = NULL WHERE {} IN ({})",
+                child_table,
+                crate::core::rql::collation::base_of_key(&fk_column),
+                fk_column,
+                list
+            )
+        }
+        ReferentialAction::SetDefault => {
+            let column = crate::core::rql::collation::base_of_key(&fk_column);
+            let literal = default_literal_for(database, &child_table, &column);
+            format!(
+                "UPDATE {} SET {} = {} WHERE {} IN ({})",
+                child_table, column, literal, fk_column, list
+            )
+        }
+        // The blocking actions returned above.
+        _ => return Ok(()),
+    };
+
+    let Some(purpose) = recognize_query_purpose(&statement) else {
+        return Err(format!("could not build the action for \"{}\"", fk.name));
+    };
+
+    // What this deletes or moves of a key referenced in turn joins the queue.
+    let response = execute_with_context_boxed(
+        purpose,
+        database.clone(),
+        depth + 1,
+        tx,
+    )
+    .await;
+    if response.first() == Some(&3) {
+        let message = String::from_utf8_lossy(&response[1..]).to_string();
+        // The declared default is itself one of the deleted keys, which the
+        // child's own check finds gone.
+        if fk.on_delete == ReferentialAction::SetDefault && message.contains("violates foreign key constraint") {
+            let default = default_literal_for(database, &child_table, &crate::core::rql::collation::base_of_key(&fk_column));
+            if child_literals.iter().any(|l| *l == default || (keyed_by_companion(&fk_column) && l.eq_ignore_ascii_case(&default))) {
+                return Err(violation());
+            }
+        }
+        return Err(format!(
+            "foreign key \"{}\" action on \"{}\" failed: {}",
+            fk.name, child_table, message
+        ));
+    }
+
+    // The action ran through this transaction's snapshot. Under
+    // `REPEATABLE READ` that can predate a child committed while the key
+    // lock was being waited for, and the action then never saw it. Asked
+    // as of now, anything still referencing the keys is exactly such a
+    // row — refused, never left behind as an orphan.
+    let left = referenced_values_now(
+        database,
+        &child_table,
+        &fk_column,
+        &child_literals,
+        tx,
+        Some(1),
+        KeySide::Child,
+    )
+    .await
+    .map_err(unchecked)?;
+    if !left.is_empty() {
+        return Err(match fk.on_delete {
+            // The declared default is itself one of the deleted keys.
+            ReferentialAction::SetDefault => violation(),
+            _ => format!(
+                "could not serialize access: a row of \"{}\" referencing \"{}\" was \
+                 committed after this transaction's snapshot, so foreign key \"{}\" could \
+                 not act on it",
+                child_table, parent_table, fk.name
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// The referenced values of the rows a `DELETE` is about to remove, one entry
@@ -6103,13 +6360,13 @@ fn key_literal(
 /// Read through the statement's snapshot, which the update then scans with, so
 /// no key changes unseen. See `keys_about_to_be_deleted`.
 pub(crate) struct KeyChanges {
-    columns: Vec<KeyChange>,
+    columns: Vec<Arc<KeyChange>>,
 }
 
 /// One referenced column's changes: every old value the update moves, and
 /// what it moves to (`None` for NULL). Unchanged values are left out — an
 /// `UPDATE` that rewrites a key to itself changes nothing a child can see.
-struct KeyChange {
+pub(crate) struct KeyChange {
     /// The referenced column; for a composite key, its columns' lock name
     /// (`fk_composite::lock_column`).
     column: String,
@@ -6124,6 +6381,10 @@ struct KeyChange {
     columns: Vec<String>,
     old_tuples: Vec<Vec<String>>,
     new_tuples: Vec<Vec<Option<String>>>,
+    /// What a cascade writes, index for index with `old_stored`, a literal
+    /// per column of the key: the new value, and for a key that is a
+    /// companion (`collation`) the new value of the column it stands for.
+    written: Vec<Vec<Option<String>>>,
 }
 
 impl KeyChange {
@@ -6464,9 +6725,30 @@ async fn keys_about_to_change(
             .map(|c| c.data.into_slice().to_vec())
     };
 
+    // The column a companion stands for, which is what a cascade writes.
+    let base_of = |field: &crate::core::row::schema::SchemaField| -> Option<crate::core::row::schema::SchemaField> {
+        let (base, _) = crate::core::rql::collation::companion_of(&field.name)?;
+        schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(base)).cloned()
+    };
+    // That column's value in `row`, and whether the statement changes it: one
+    // that only changes its case leaves the companion as it is, and still
+    // reaches the children, as in PostgreSQL.
+    let base_written = |row: &crate::core::row::row::Row,
+                        base: &crate::core::row::schema::SchemaField|
+     -> Result<(Option<String>, bool), String> {
+        let Some(old) = cell(row, base.write_order as u64) else {
+            return Err(format!("column \"{}\" is missing from a row read for ON UPDATE", base.name));
+        };
+        let flag = crate::core::rql::nullable::flag_field(&base.name, schema);
+        let new = updated_key_literal(plan, schema, row, base, flag, &old)?;
+        let changed = new.as_deref() != Some(key_literal(base, &old)?.as_str());
+        Ok((new, changed))
+    };
+
     let mut changes = Vec::with_capacity(columns.len());
     for field in columns {
         let flag = crate::core::rql::nullable::flag_field(&field.name, schema).cloned();
+        let base = base_of(&field);
         let mut change = KeyChange {
             column: field.name.clone(),
             old_stored: Vec::new(),
@@ -6475,6 +6757,7 @@ async fn keys_about_to_change(
             columns: Vec::new(),
             old_tuples: Vec::new(),
             new_tuples: Vec::new(),
+            written: Vec::new(),
         };
         let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
         for row in &rows {
@@ -6491,7 +6774,11 @@ async fn keys_about_to_change(
             // The new value, as the write path will compute it.
             let new_literal = updated_key_literal(plan, schema, row, &field, flag.as_ref(), &old)?;
             let old_literal = key_literal(&field, &old)?;
-            if new_literal.as_deref() == Some(old_literal.as_str()) {
+            let (written, base_changed) = match &base {
+                Some(base) => base_written(row, base)?,
+                None => (new_literal.clone(), false),
+            };
+            if !base_changed && new_literal.as_deref() == Some(old_literal.as_str()) {
                 continue;
             }
             match index.get(&old) {
@@ -6509,16 +6796,18 @@ async fn keys_about_to_change(
                     change.old_literals.push(old_literal);
                     change.old_stored.push(old);
                     change.new_literals.push(new_literal);
+                    change.written.push(vec![written]);
                 }
             }
         }
         if !change.old_stored.is_empty() {
-            changes.push(change);
+            changes.push(Arc::new(change));
         }
     }
     for fields in composites {
         let flags: Vec<Option<crate::core::row::schema::SchemaField>> =
             fields.iter().map(|f| crate::core::rql::nullable::flag_field(&f.name, schema).cloned()).collect();
+        let bases: Vec<Option<crate::core::row::schema::SchemaField>> = fields.iter().map(&base_of).collect();
         let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
         let mut change = KeyChange {
             column: fk_composite::lock_column(&names),
@@ -6528,13 +6817,16 @@ async fn keys_about_to_change(
             columns: names,
             old_tuples: Vec::new(),
             new_tuples: Vec::new(),
+            written: Vec::new(),
         };
         let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
         'rows: for row in &rows {
             let mut old_cells = Vec::with_capacity(fields.len());
             let mut old_tuple = Vec::with_capacity(fields.len());
             let mut new_tuple = Vec::with_capacity(fields.len());
-            for (field, flag) in fields.iter().zip(&flags) {
+            let mut written = Vec::with_capacity(fields.len());
+            let mut base_changed = false;
+            for ((field, flag), base) in fields.iter().zip(&flags).zip(&bases) {
                 let old_null = flag.as_ref().is_some_and(|f| {
                     cell(row, f.write_order as u64).is_some_and(|b| b.first().copied().unwrap_or(0) != 0)
                 });
@@ -6545,11 +6837,20 @@ async fn keys_about_to_change(
                 let Some(old) = cell(row, field.write_order as u64) else {
                     continue 'rows;
                 };
-                new_tuple.push(updated_key_literal(plan, schema, row, field, flag.as_ref(), &old)?);
+                let new = updated_key_literal(plan, schema, row, field, flag.as_ref(), &old)?;
+                written.push(match base {
+                    Some(base) => {
+                        let (value, changed) = base_written(row, base)?;
+                        base_changed |= changed;
+                        value
+                    }
+                    None => new.clone(),
+                });
+                new_tuple.push(new);
                 old_tuple.push(key_literal(field, &old)?);
                 old_cells.push(old);
             }
-            if new_tuple.iter().zip(&old_tuple).all(|(new, old)| new.as_deref() == Some(old.as_str())) {
+            if !base_changed && new_tuple.iter().zip(&old_tuple).all(|(new, old)| new.as_deref() == Some(old.as_str())) {
                 continue;
             }
             let key = fk_composite::lock_key(&old_cells);
@@ -6569,11 +6870,12 @@ async fn keys_about_to_change(
                     change.old_stored.push(key);
                     change.old_tuples.push(old_tuple);
                     change.new_tuples.push(new_tuple);
+                    change.written.push(written);
                 }
             }
         }
         if !change.old_stored.is_empty() {
-            changes.push(change);
+            changes.push(Arc::new(change));
         }
     }
     if changes.is_empty() {
@@ -6671,7 +6973,7 @@ async fn lock_keys_before_update(
         // the ones this statement repoints (`SET id = 10, p = 10` of a row
         // that is its own parent), so asked once it has written
         // (`apply_on_update`), as PostgreSQL asks at the statement's end.
-        if child_table.eq_ignore_ascii_case(parent_table) {
+        if child_table.eq_ignore_ascii_case(parent_table) || every_check_waits() {
             continue;
         }
         let Some(change) = changes.columns.iter().find(|c| c.of(&fk)) else {
@@ -6711,14 +7013,8 @@ async fn lock_keys_before_update(
 }
 
 /// After the `UPDATE` wrote: each referencing table's `ON UPDATE` action.
-///
-/// `NO ACTION` is checked here, at the end of the statement as PostgreSQL
-/// does, and only for old keys that no parent row still holds — an update that
-/// moves one row's key onto another's (a swap) leaves nothing orphaned.
-/// `CASCADE` rewrites every pair in one statement (`CASE`), so pairs that
-/// chain — one row's new key another's old one — are applied to the children
-/// as they were, not one after another. Afterwards, as for `ON DELETE`, anything still
-/// referencing a vanished key as of now is a row the action could not see.
+/// They run in turn ([`run_key_actions`]), or join the queue of the action
+/// this update is.
 async fn apply_on_update(
     database: &Arc<Database>,
     parent_table: &str,
@@ -6727,14 +7023,6 @@ async fn apply_on_update(
     tx: TxId,
 ) -> Result<(), String> {
     use crate::core::rql::foreign_key::ReferentialAction;
-
-    if depth >= MAX_CASCADE_DEPTH {
-        return Err(format!(
-            "foreign key actions from \"{}\" nested more than {} levels deep, which suggests a \
-             cycle",
-            parent_table, MAX_CASCADE_DEPTH
-        ));
-    }
 
     let referencing = referencing_keys(database, parent_table);
     // The children this update reaches, at once in name order (see
@@ -6758,6 +7046,7 @@ async fn apply_on_update(
         database.transactions.forbid_in_place(tx);
     }
 
+    let mut actions = Vec::new();
     for (child_table, fk) in referencing {
         let Some(change) = changes.columns.iter().find(|c| c.of(&fk)) else {
             continue;
@@ -6769,210 +7058,265 @@ async fn apply_on_update(
         {
             continue;
         }
-        let Some((fk_column, _)) = fk.single() else {
-            fk_composite::on_update(database, parent_table, &child_table, &fk, change, depth, tx).await?;
-            continue;
-        };
-        let fk_column = fk_column.to_string();
-        let unchecked =
-            |e: String| format!("foreign key \"{}\" could not be checked: {}", fk.name, e);
-        let violation = || {
-            format!(
-                "update or delete on table \"{}\" violates foreign key constraint \"{}\" on \
-                 table \"{}\"",
-                parent_table, fk.name, child_table
-            )
-        };
+        actions.push(KeyAction::Update {
+            parent: parent_table.to_string(),
+            child: child_table,
+            fk,
+            change: change.clone(),
+        });
+    }
+    put_off_checks(parent_table, &mut actions);
+    if actions.is_empty() || queue_key_actions(&mut actions) {
+        return Ok(());
+    }
+    run_key_actions(database, actions, depth, tx).await
+}
 
-        // Old keys no parent holds any more, as of now.
-        let present: std::collections::HashSet<Vec<u8>> = referenced_values_now(
-            database,
-            parent_table,
-            &change.column,
-            &change.old_literals,
-            tx,
-            None,
-            KeySide::Parent,
+/// `ON UPDATE` of the one-column key `fk` once the `UPDATE` has written.
+///
+/// `NO ACTION` is checked here, at the end of the statement as PostgreSQL
+/// does, and only for old keys that no parent row still holds — an update that
+/// moves one row's key onto another's (a swap) leaves nothing orphaned.
+/// `CASCADE` rewrites every pair in one statement (`CASE`), so pairs that
+/// chain — one row's new key another's old one — are applied to the children
+/// as they were, not one after another. Afterwards, as for `ON DELETE`, anything still
+/// referencing a vanished key as of now is a row the action could not see.
+#[allow(clippy::too_many_arguments)]
+async fn on_update_of_one_column(
+    database: &Arc<Database>,
+    parent_table: &str,
+    child_table: String,
+    fk: crate::core::rql::foreign_key::ForeignKey,
+    fk_column: String,
+    change: &KeyChange,
+    depth: usize,
+    tx: TxId,
+) -> Result<(), String> {
+    use crate::core::rql::foreign_key::ReferentialAction;
+
+    let unchecked =
+        |e: String| format!("foreign key \"{}\" could not be checked: {}", fk.name, e);
+    let violation = || {
+        format!(
+            "update or delete on table \"{}\" violates foreign key constraint \"{}\" on \
+             table \"{}\"",
+            parent_table, fk.name, child_table
         )
-        .await
-        .map_err(unchecked)?
-        .into_iter()
+    };
+
+    // Old keys a parent still holds, as of now.
+    let present: std::collections::HashSet<Vec<u8>> = referenced_values_now(
+        database,
+        parent_table,
+        &change.column,
+        &change.old_literals,
+        tx,
+        None,
+        KeySide::Parent,
+    )
+    .await
+    .map_err(unchecked)?
+    .into_iter()
+    .collect();
+    // An old key whose value a row still holds, spelled otherwise (1.0 set
+    // to 1.00), leaves no child without a parent. An action still runs
+    // for it, as PostgreSQL's does.
+    let gone = fk_composite::values_gone(database, parent_table, change, &present);
+    // Each old key at the child column's type (P4 round 3); one no child
+    // value can equal references nothing, and is left out.
+    let old_for_child = parent_literals_for_child(database, &child_table, &fk, &change.old_literals);
+    // `ON UPDATE RESTRICT` of a table onto itself, put off by
+    // `lock_keys_before_update`: every moved key, whether or not another
+    // row holds it now, as RESTRICT does not ask that.
+    let restrict_self =
+        fk.on_update == ReferentialAction::Restrict && child_table.eq_ignore_ascii_case(parent_table);
+    let vanished: Vec<usize> = (0..change.old_stored.len())
+        .filter(|&i| {
+            let moved = match fk.on_update {
+                ReferentialAction::NoAction => gone[i],
+                ReferentialAction::Restrict => restrict_self || !present.contains(&change.old_stored[i]),
+                // Also one another row of the parent has taken: the children
+                // follow the row they referenced.
+                _ => true,
+            };
+            moved && old_for_child[i].is_some()
+        })
         .collect();
-        // An old key whose value a row still holds, spelled otherwise (1.0 set
-        // to 1.00), leaves no child without a parent. An action still runs
-        // for it, as PostgreSQL's does.
-        let gone = fk_composite::values_gone(database, parent_table, change, &present);
-        // Each old key at the child column's type (P4 round 3); one no child
-        // value can equal references nothing, and is left out.
-        let old_for_child = parent_literals_for_child(database, &child_table, &fk, &change.old_literals);
-        // `ON UPDATE RESTRICT` of a table onto itself, put off by
-        // `lock_keys_before_update`: every moved key, whether or not another
-        // row holds it now, as RESTRICT does not ask that.
-        let restrict_self =
-            fk.on_update == ReferentialAction::Restrict && child_table.eq_ignore_ascii_case(parent_table);
-        let vanished: Vec<usize> = (0..change.old_stored.len())
-            .filter(|&i| {
-                let moved = if fk.on_update == ReferentialAction::NoAction {
-                    gone[i]
-                } else {
-                    restrict_self || !present.contains(&change.old_stored[i])
-                };
-                moved && old_for_child[i].is_some()
-            })
-            .collect();
-        if vanished.is_empty() {
-            continue;
-        }
-        let vanished_literals: Vec<String> =
-            vanished.iter().filter_map(|i| old_for_child[*i].clone()).collect();
+    if vanished.is_empty() {
+        return Ok(());
+    }
+    let vanished_literals: Vec<String> =
+        vanished.iter().filter_map(|i| old_for_child[*i].clone()).collect();
 
-        // Left to the listener when the child has UPDATE triggers, as
-        // `apply_on_delete` leaves its actions.
-        if !fk.on_update.blocks()
-            && crate::core::rql::triggers::is_holding()
-            && Box::pin(crate::core::rql::triggers::holds(
-                database,
-                &child_table,
-                crate::core::rql::triggers::Event::Update,
-                tx,
-            ))
-            .await?
-        {
-            let (child, columns) = held_names(&child_table, &fk.columns);
-            let column = &columns[0];
-            let value = match fk.on_update {
-                ReferentialAction::Cascade => {
-                    if let Some(refusal) = held_cascade_refusal(&fk, &child_table) {
-                        return Err(refusal);
-                    }
-                    let new_of = |i: usize| change.new_literals[i].clone().unwrap_or_else(|| "NULL".to_string());
-                    match vanished.as_slice() {
-                        [one] => new_of(*one),
-                        many => {
-                            let whens: String = many
-                                .iter()
-                                .map(|i| {
-                                    let was = old_for_child[*i].as_deref().unwrap_or("NULL");
-                                    format!(" WHEN {column} = {was} THEN {}", new_of(*i))
-                                })
-                                .collect();
-                            format!("CASE{whens} ELSE {column} END")
-                        }
-                    }
-                }
-                ReferentialAction::SetNull => "NULL".to_string(),
-                _ => "DEFAULT".to_string(),
-            };
-            crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
-                statement: format!("UPDATE {child} SET {column} = {value} WHERE {column} IN ({})", vanished_literals.join(", ")),
-                parent: parent_table.to_string(),
-                child: child_table.clone(),
-                // A key still held in another spelling is not gone.
-                keys: vanished.iter().filter(|&&i| gone[i]).filter_map(|&i| old_for_child[i].clone()).map(|l| vec![l]).collect(),
-                fk,
-            });
-            continue;
-        }
-
-        let statement = match fk.on_update {
-            // Restrict refused before the write, but onto the table itself.
-            ReferentialAction::NoAction | ReferentialAction::Restrict => None,
-            ReferentialAction::Cascade => {
-                let new_of = |i: usize| {
-                    change.new_literals[i]
-                        .clone()
-                        .unwrap_or_else(|| "NULL".to_string())
-                };
-                let set = if vanished.len() == 1 {
-                    new_of(vanished[0])
-                } else {
-                    let mut case = "CASE".to_string();
-                    for i in &vanished {
-                        case.push_str(&format!(
-                            " WHEN {} = {} THEN {}",
-                            fk_column,
-                            old_for_child[*i].as_deref().unwrap_or("NULL"),
-                            new_of(*i)
-                        ));
-                    }
-                    case.push_str(&format!(" ELSE {} END", fk_column));
-                    case
-                };
-                Some(format!(
-                    "UPDATE {} SET {} = {} WHERE {} IN ({})",
-                    child_table,
-                    fk_column,
-                    set,
-                    fk_column,
-                    vanished_literals.join(", ")
-                ))
-            }
-            ReferentialAction::SetNull => Some(format!(
-                "UPDATE {} SET {} = NULL WHERE {} IN ({})",
-                child_table,
-                crate::core::rql::collation::base_of_key(&fk_column),
-                fk_column,
-                vanished_literals.join(", ")
-            )),
-            ReferentialAction::SetDefault => {
-                let column = crate::core::rql::collation::base_of_key(&fk_column);
-                let literal = default_literal_for(database, &child_table, &column);
-                Some(format!(
-                    "UPDATE {} SET {} = {} WHERE {} IN ({})",
-                    child_table,
-                    column,
-                    literal,
-                    fk_column,
-                    vanished_literals.join(", ")
-                ))
-            }
-        };
-
-        if let Some(statement) = statement {
-            let Some(purpose) = recognize_query_purpose(&statement) else {
-                return Err(format!("could not build the action for \"{}\"", fk.name));
-            };
-            let response =
-                execute_with_context_boxed(purpose, database.clone(), depth + 1, tx).await;
-            if response.first() == Some(&3) {
-                let message = String::from_utf8_lossy(&response[1..]).to_string();
-                return Err(format!(
-                    "foreign key \"{}\" action on \"{}\" failed: {}",
-                    fk.name, child_table, message
-                ));
-            }
-        }
-
-        let gone_literals: Vec<String> = vanished
-            .iter()
-            .filter(|&&i| restrict_self || gone[i])
-            .filter_map(|&i| old_for_child[i].clone())
-            .collect();
-        if gone_literals.is_empty() {
-            continue;
-        }
-        let left = referenced_values_now(
+    // Left to the listener when the child has UPDATE triggers, as
+    // `apply_on_delete` leaves its actions.
+    if !fk.on_update.blocks()
+        && crate::core::rql::triggers::is_holding()
+        && Box::pin(crate::core::rql::triggers::holds(
             database,
             &child_table,
-            &fk_column,
-            &gone_literals,
+            crate::core::rql::triggers::Event::Update,
             tx,
-            Some(1),
-            KeySide::Child,
-        )
-        .await
-        .map_err(unchecked)?;
-        if !left.is_empty() {
-            return Err(match fk.on_update {
-                ReferentialAction::Cascade | ReferentialAction::SetNull => format!(
-                    "could not serialize access: a row of \"{}\" referencing \"{}\" was \
-                     committed after this transaction's snapshot, so foreign key \"{}\" could \
-                     not act on it",
-                    child_table, parent_table, fk.name
-                ),
-                _ => violation(),
-            });
+        ))
+        .await?
+    {
+        let (child, columns) = held_names(&child_table, &fk.columns);
+        let column = &columns[0];
+        let new_of = |i: usize| change.written[i][0].clone().unwrap_or_else(|| "NULL".to_string());
+        // A CASE would compare a column with a case-insensitive collation by
+        // its bytes: a statement per key, in an order that moves no row twice.
+        if fk.on_update == ReferentialAction::Cascade && keyed_by_companion(&fk_column) {
+            let places: std::collections::HashMap<&str, usize> =
+                vanished.iter().enumerate().map(|(at, i)| (change.old_literals[*i].as_str(), at)).collect();
+            let to: Vec<Option<usize>> = vanished
+                .iter()
+                .map(|i| change.new_literals[*i].as_deref().and_then(|new| places.get(new).copied()))
+                .collect();
+            let Some(order) = cascade_order(&to) else {
+                return Err(keys_change_places(&fk, &child_table));
+            };
+            for i in order.into_iter().map(|at| vanished[at]) {
+                let was = old_for_child[i].as_deref().unwrap_or("NULL");
+                crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
+                    statement: format!("UPDATE {child} SET {column} = {} WHERE {column} IN ({was})", new_of(i)),
+                    rows: format!("{child} WHERE {column} IN ({was})"),
+                    to_default: false,
+                    parent: parent_table.to_string(),
+                    child: child_table.clone(),
+                    keys: if gone[i] { vec![vec![was.to_string()]] } else { Vec::new() },
+                    fk: fk.clone(),
+                });
+            }
+            return Ok(());
         }
+        let value = match fk.on_update {
+            ReferentialAction::Cascade => {
+                match vanished.as_slice() {
+                    [one] => new_of(*one),
+                    many => {
+                        let whens: String = many
+                            .iter()
+                            .map(|i| {
+                                let was = old_for_child[*i].as_deref().unwrap_or("NULL");
+                                format!(" WHEN {column} = {was} THEN {}", new_of(*i))
+                            })
+                            .collect();
+                        format!("CASE{whens} ELSE {column} END")
+                    }
+                }
+            }
+            ReferentialAction::SetNull => "NULL".to_string(),
+            _ => "DEFAULT".to_string(),
+        };
+        crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
+            statement: format!("UPDATE {child} SET {column} = {value} WHERE {column} IN ({})", vanished_literals.join(", ")),
+            rows: format!("{child} WHERE {column} IN ({})", vanished_literals.join(", ")),
+            to_default: fk.on_update == ReferentialAction::SetDefault,
+            parent: parent_table.to_string(),
+            child: child_table.clone(),
+            // A key still held in another spelling is not gone.
+            keys: vanished.iter().filter(|&&i| gone[i]).filter_map(|&i| old_for_child[i].clone()).map(|l| vec![l]).collect(),
+            fk,
+        });
+        return Ok(());
+    }
+
+    let statement = match fk.on_update {
+        // Restrict refused before the write, but onto the table itself.
+        ReferentialAction::NoAction | ReferentialAction::Restrict => None,
+        ReferentialAction::Cascade => {
+            let new_of = |i: usize| change.written[i][0].clone().unwrap_or_else(|| "NULL".to_string());
+            // Found by its key, written through the column itself.
+            let column = crate::core::rql::collation::base_of_key(&fk_column);
+            let set = if vanished.len() == 1 {
+                new_of(vanished[0])
+            } else {
+                let mut case = "CASE".to_string();
+                for i in &vanished {
+                    case.push_str(&format!(
+                        " WHEN {} = {} THEN {}",
+                        fk_column,
+                        old_for_child[*i].as_deref().unwrap_or("NULL"),
+                        new_of(*i)
+                    ));
+                }
+                case.push_str(&format!(" ELSE {} END", column));
+                case
+            };
+            Some(format!(
+                "UPDATE {} SET {} = {} WHERE {} IN ({})",
+                child_table,
+                column,
+                set,
+                fk_column,
+                vanished_literals.join(", ")
+            ))
+        }
+        ReferentialAction::SetNull => Some(format!(
+            "UPDATE {} SET {} = NULL WHERE {} IN ({})",
+            child_table,
+            crate::core::rql::collation::base_of_key(&fk_column),
+            fk_column,
+            vanished_literals.join(", ")
+        )),
+        ReferentialAction::SetDefault => {
+            let column = crate::core::rql::collation::base_of_key(&fk_column);
+            let literal = default_literal_for(database, &child_table, &column);
+            Some(format!(
+                "UPDATE {} SET {} = {} WHERE {} IN ({})",
+                child_table,
+                column,
+                literal,
+                fk_column,
+                vanished_literals.join(", ")
+            ))
+        }
+    };
+
+    if let Some(statement) = statement {
+        let Some(purpose) = recognize_query_purpose(&statement) else {
+            return Err(format!("could not build the action for \"{}\"", fk.name));
+        };
+        let response =
+            execute_with_context_boxed(purpose, database.clone(), depth + 1, tx).await;
+        if response.first() == Some(&3) {
+            let message = String::from_utf8_lossy(&response[1..]).to_string();
+            return Err(format!(
+                "foreign key \"{}\" action on \"{}\" failed: {}",
+                fk.name, child_table, message
+            ));
+        }
+    }
+
+    let gone_literals: Vec<String> = vanished
+        .iter()
+        .filter(|&&i| restrict_self || gone[i])
+        .filter_map(|&i| old_for_child[i].clone())
+        .collect();
+    if gone_literals.is_empty() {
+        return Ok(());
+    }
+    let left = referenced_values_now(
+        database,
+        &child_table,
+        &fk_column,
+        &gone_literals,
+        tx,
+        Some(1),
+        KeySide::Child,
+    )
+    .await
+    .map_err(unchecked)?;
+    if !left.is_empty() {
+        return Err(match fk.on_update {
+            ReferentialAction::Cascade | ReferentialAction::SetNull => format!(
+                "could not serialize access: a row of \"{}\" referencing \"{}\" was \
+                 committed after this transaction's snapshot, so foreign key \"{}\" could \
+                 not act on it",
+                child_table, parent_table, fk.name
+            ),
+            _ => violation(),
+        });
     }
     Ok(())
 }
@@ -11684,16 +12028,19 @@ async fn update_from_join(
     // functions, and nothing that computes. The columns such an expression
     // reads are projected instead, and the expression is evaluated per row
     // once they are in hand.
-    let (target_schema, target_modifiers): (
+    let (target_schema, target_modifiers, default_reads_table): (
         Vec<crate::core::row::schema::SchemaField>,
         Vec<crate::core::rql::type_modifier::TypeModifier>,
+        bool,
     ) = {
         let entry = database.table_for(table, owner(), TableMode::RowExclusive).await?;
         let handle = entry
             .as_ref()
             .clone()
             .ok_or_else(|| format!("relation '{}' does not exist", table))?;
-        (handle.schema.fields.to_vec(), handle.schema.type_modifiers.clone())
+        let default_reads_table = assignments.iter().any(|(_, value)| value.eq_ignore_ascii_case("DEFAULT"))
+            && handle.schema.defaults.iter().any(|d| crate::core::rql::table_defaults::reads(database.id, d));
+        (handle.schema.fields.to_vec(), handle.schema.type_modifiers.clone(), default_reads_table)
     };
 
     let mut projection: Vec<String> = key.names().map(|k| format!("{}.{}", target_alias, k)).collect();
@@ -11718,6 +12065,10 @@ async fn update_from_join(
     });
 
     for (_, value) in &assignments {
+        if value.eq_ignore_ascii_case("DEFAULT") {
+            sources.push(AssignedValue::Default);
+            continue;
+        }
         let stripped = strip_qualifier(value, target_alias);
         let computed = if crate::core::rql::expr::needs_evaluation(&stripped)
             || crate::core::rql::lexer_query::looks_like_row_expression(&stripped)
@@ -11962,6 +12313,7 @@ async fn update_from_join(
         let mut values: Vec<String> = Vec::with_capacity(assignments.len());
         for source in &sources {
             let value = match source {
+                AssignedValue::Default => "DEFAULT".to_string(),
                 // A float is written as the float it is, so the assignment
                 // reads it as every other path does (`expr::from_engine_scale`,
                 // `pg_numeric::from_f64`): bare, its seventeen shortest digits
@@ -12042,7 +12394,9 @@ async fn update_from_join(
     // `RETURNING` keeps a statement per row, so its rows come back in the
     // join's order as they always have. So does any batch with a column
     // `batch_update_sql` cannot type (`batch_cast_type`).
-    let batching = returning.is_none() && !join_write_per_row_only(table);
+    // So does a `DEFAULT` that reads a table: it may be another value for
+    // each row.
+    let batching = returning.is_none() && !default_reads_table && !join_write_per_row_only(table);
     for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
         let batch = if batching && chunk.len() > 1 {
             batch_update_sql(table, &columns, chunk, shared.as_deref(), &key, &target_schema, &target_modifiers)
@@ -13771,6 +14125,9 @@ fn returning_can_fail(sql: &str) -> bool {
 
 /// Where one assigned value comes from once the join has run.
 enum AssignedValue {
+    /// The word `DEFAULT`: no value of the join's, but what the row's own
+    /// `UPDATE` gives the column.
+    Default,
     /// The join projected the value directly; this is its output slot.
     Slot(usize),
     /// The join could not compute it, so it is carried through as written and
@@ -13787,6 +14144,149 @@ enum AssignedValue {
         source_types: Vec<Option<String>>,
         source_at: usize,
     },
+}
+
+tokio::task_local! {
+    /// The keys of the rows a multi-row `INSERT … ON CONFLICT … DO UPDATE`
+    /// has written, each part as [`batch_key_part`] has it: a row that
+    /// conflicts with one of them is PostgreSQL's 21000.
+    static UPSERTED: std::cell::RefCell<std::collections::HashSet<Vec<Vec<u8>>>>;
+}
+
+/// Records the key of a row the statement wrote ([`UPSERTED`]).
+fn note_upserted(key: Option<Vec<Vec<u8>>>) {
+    if let Some(key) = key {
+        let _ = UPSERTED.try_with(|written| written.borrow_mut().insert(key));
+    }
+}
+
+/// The key a row of `values` has under the target `spec` names; `None` when
+/// it names none, when a part of the key equals nothing, or outside a
+/// statement of several rows, where nothing asks.
+fn upsert_key(
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+    values: &[(String, String)],
+) -> Option<Vec<Vec<u8>>> {
+    UPSERTED.try_with(|_| ()).ok()?;
+    upsert_key_columns(schema, table_name, spec)?
+        .iter()
+        .map(|column| {
+            let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
+            let written = values.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, l)| l.as_str());
+            let part = batch_key_part(written, field, &schema.defaults, &schema.generated)?;
+            // As the column's collation compares: `'A'` and `'a'` are one key
+            // of a case-insensitive one.
+            let strength = crate::core::rql::collation::of(&field.name, &schema.fields);
+            Some(match part.split_first() {
+                Some((1, text)) if !strength.is_binary() => {
+                    std::iter::once(1u8).chain(crate::core::rql::collation::key_bytes(text, strength)).collect()
+                }
+                _ => part,
+            })
+        })
+        .collect()
+}
+
+/// Whether `row` is outside the predicate of the partial index `spec` names:
+/// no other row conflicts with it there, whatever its key.
+fn outside_arbiter(
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+    row: &crate::core::row::row::RowWrite,
+) -> bool {
+    if UPSERTED.try_with(|_| ()).is_err() || schema.unique_keys.iter().all(|k| k.is_deleted || k.predicate.is_none()) {
+        return false;
+    }
+    let Some(columns) = upsert_key_columns(schema, table_name, spec) else { return false };
+    let Some(predicate) = arbiter_predicate(schema, &columns) else { return false };
+    schema
+        .unique_keys
+        .iter()
+        .find(|k| {
+            !k.is_deleted
+                && k.predicate.as_deref() == Some(predicate)
+                && k.columns.len() == columns.len()
+                && k.columns.iter().all(|c| columns.iter().any(|other| other.eq_ignore_ascii_case(c)))
+        })
+        .is_some_and(|k| matches!(crate::core::rql::unique_key::partial_check(k, &schema.fields, row), Ok(None)))
+}
+
+/// The columns of the one key `spec` names, by its columns or a constraint.
+fn upsert_key_columns(
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+) -> Option<Vec<String>> {
+    if spec.arbiter.is_empty() && spec.constraint.is_none() {
+        return None;
+    }
+    conflict_arbiters(schema, table_name, &spec.arbiter, spec.constraint.as_deref()).into_iter().next().map(|(columns, _)| columns)
+}
+
+/// Whether the `ON CONFLICT` clause `spec` has to be told what a proposed row
+/// takes by default in `column`: a part of the key it names, or an
+/// `EXCLUDED.<column>` whose default is no `constant`.
+fn conflict_update_reads(
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    column: &str,
+    constant: bool,
+) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    let named = |text: &str| contains_ignore_ascii_case(text, b"excluded") && contains_ignore_ascii_case(text, column.as_bytes());
+    match upsert_key_columns(schema, table_name, spec) {
+        None => return !constant,
+        Some(key) if key.iter().any(|c| c.eq_ignore_ascii_case(column)) => return true,
+        Some(_) => {}
+    }
+    // A generated column of the clause may read it in turn.
+    if constant {
+        return false;
+    }
+    !schema.generated.is_empty() || named(&spec.assignments) || spec.where_clause.as_deref().is_some_and(named)
+}
+
+/// The key the row `predicates` name has once `statement`, the `UPDATE` a
+/// conflict became, has run: another than `key` when its `SET` list assigns
+/// a part of it. Asked before the update, whose row it reads.
+async fn upserted_key_after(
+    database: &Arc<Database>,
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    spec: &crate::core::rql::lexer_s1::ConflictUpdate,
+    statement: &str,
+    predicates: &[String],
+    key: &Option<Vec<Vec<u8>>>,
+    tx: TxId,
+) -> Result<Option<Vec<Vec<u8>>>, String> {
+    let Some(columns) = upsert_key_columns(schema, table_name, spec).filter(|_| key.is_some()) else { return Ok(None) };
+    let assigned = crate::core::rql::lexer_ur::assignments_of_update(statement).unwrap_or_default();
+    let set = |column: &String| assigned.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, value)| value.trim());
+    if !columns.iter().any(|c| set(c).is_some()) {
+        return Ok(key.clone());
+    }
+    let items: Vec<String> = columns
+        .iter()
+        .map(|c| match set(c) {
+            Some(value) if value.eq_ignore_ascii_case("DEFAULT") => "NULL".to_string(),
+            Some(value) => value.to_string(),
+            None => crate::core::rql::ctas::quote_ident(c),
+        })
+        .collect();
+    let read = format!("SELECT {} FROM {} WHERE {}", items.join(", "), table_name, predicates.join(" AND "));
+    let rows = run_subquery(&read, database, tx).await?;
+    let Some(row) = rows.first() else { return Ok(key.clone()) };
+    let values: Vec<(String, String)> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !set(c).is_some_and(|value| value.eq_ignore_ascii_case("DEFAULT")))
+        .filter_map(|(at, c)| Some((c.clone(), joined_literal(row.columns.get(at)?, None, at)?)))
+        .collect();
+    Ok(upsert_key(schema, table_name, spec, &values))
 }
 
 /// Turns a conflicting `INSERT … ON CONFLICT … DO UPDATE` into the `UPDATE` it
@@ -13852,6 +14352,17 @@ async fn apply_conflict_update(
             .collect(),
         None => inserted,
     };
+
+    // The row it conflicts with may be one this statement wrote.
+    let proposed_key = target.as_ref().and_then(|t| upsert_key(&t.schema, table_name, spec, &inserted));
+    if let Some(key) = &proposed_key
+        && UPSERTED.try_with(|written| written.borrow().contains(key)).unwrap_or(false)
+    {
+        return ddl_error(
+            "ON CONFLICT DO UPDATE command cannot affect row a second time: ensure that no rows proposed for \
+             insertion within the same command have duplicate constrained values",
+        );
+    }
 
     let value_of = |column: &str| -> Option<String> {
         inserted
@@ -14126,12 +14637,33 @@ async fn apply_conflict_update(
     let Some(purpose) = recognize_query_purpose(&statement) else {
         return ddl_error(&format!("could not parse the rewritten {}", sql_literal(&statement)));
     };
+    let key_after = match target.as_ref() {
+        Some(entry) if proposed_key.is_some() => {
+            let after = Box::pin(upserted_key_after(
+                database, &entry.schema, table_name, spec, &statement, &predicates, &proposed_key, tx,
+            ));
+            match after.await {
+                Ok(key) => key,
+                Err(e) => return ddl_error(&e),
+            }
+        }
+        _ => None,
+    };
     // Marked at this depth, so a partitioned table refuses moving the row
     // (`execute_partitioned_update`), as PostgreSQL refuses it; statements
     // its foreign-key actions run, one level down, are not marked.
-    CONFLICT_UPDATE_DEPTH
+    let response = CONFLICT_UPDATE_DEPTH
         .scope(depth, execute_with_context_boxed(purpose, database.clone(), depth, tx))
-        .await
+        .await;
+    let wrote = match response.first() {
+        Some(0) => affected_by(&response).is_some_and(|n| n > 0),
+        Some(2) => response.len() > 1,
+        _ => false,
+    };
+    if wrote {
+        note_upserted(key_after);
+    }
+    response
 }
 
 /// A name in an `ON CONFLICT … DO UPDATE SET` that names nothing, found
@@ -14726,7 +15258,7 @@ async fn execute_lock_table(
     };
     let mode = statement.mode.table_mode();
 
-    for name in &statement.tables {
+    for (name, only) in statement.tables.iter().zip(&statement.only) {
         if !database.has_table(name) && !database.is_partitioned(name) {
             return ddl_error(&format!("relation '{}' does not exist", name));
         }
@@ -14736,8 +15268,8 @@ async fn execute_lock_table(
         // A parent made with PARTITION BY RANGE or LIST, with its partitions
         // (`rql::declared_partitions`), as PostgreSQL locks them: after it, as
         // every statement on it takes them. Those there are now, and this
-        // transaction's own.
-        if !database.declared_partitions.contains(name) {
+        // transaction's own. `ONLY` is the parent alone.
+        if *only || !database.declared_partitions.contains(name) {
             continue;
         }
         let mut partitions = Vec::new();
@@ -17286,7 +17818,7 @@ fn insert_alias(insert_sql: &str) -> Option<String> {
 /// [`default_is_constant`] for a column's declared default: one that calls a
 /// `CREATE FUNCTION` function is what the function gives now, which its kept
 /// text does not say (`stored_calls`).
-fn constant_default(default: &crate::core::rql::column_default::ColumnDefault) -> bool {
+pub(crate) fn constant_default(default: &crate::core::rql::column_default::ColumnDefault) -> bool {
     default.written.is_none() && default_is_constant(&default.expression)
 }
 
@@ -19033,12 +19565,18 @@ async fn insert_values_batch(
     // full query per row. What it verifies the per-row check then skips.
     let verified =
         prevalidate_foreign_keys(database, &row_data.table_name, &statements, tx).await;
-    FK_VERIFIED
-        .scope(
-            std::cell::RefCell::new(verified),
-            insert_values_tuples(row_data, statements, database, depth, tx),
-        )
-        .await
+    let tuples = FK_VERIFIED.scope(
+        std::cell::RefCell::new(verified),
+        insert_values_tuples(row_data, statements, database, depth, tx),
+    );
+    // Two rows of one `INSERT … ON CONFLICT DO UPDATE` that meet one row would
+    // update it twice, the second time as the first had just written it.
+    // PostgreSQL refuses the statement (21000) rather than let the order of
+    // the VALUES list decide the outcome.
+    match row_data.on_conflict_update {
+        Some(_) => Box::pin(UPSERTED.scope(Default::default(), tuples)).await,
+        None => tuples.await,
+    }
 }
 
 /// The per-tuple half of [`insert_values_batch`].
@@ -19049,51 +19587,6 @@ async fn insert_values_tuples(
     depth: usize,
     tx: TxId,
 ) -> Option<Vec<u8>> {
-    // Two rows of one `INSERT … ON CONFLICT DO UPDATE` with the same arbiter
-    // key would update one row twice, the second time the row the first had
-    // just written. PostgreSQL refuses the statement (21000) rather than let
-    // the order of the VALUES list decide the outcome; checked before any row
-    // is written, each key as its column stores it (`stored_key_bytes`).
-    if let Some(spec) = row_data.on_conflict_update.as_ref().filter(|s| !s.arbiter.is_empty()) {
-        if statements.len() > 1 {
-            // Compared as the column stores each key (`stored_numeric_literal`):
-            // as written, `(0.995, …), (1.00, …)` into a NUMERIC(10,2) were two
-            // keys, and `(5.0, …), (5.00, …)` applied last-wins.
-            let schema = database.schema_view(&row_data.table_name).map(|v| {
-                let schema = v.schema();
-                (schema.fields.clone(), schema.defaults.clone(), schema.generated.clone())
-            });
-            let mut seen: std::collections::HashSet<Vec<Vec<u8>>> = std::collections::HashSet::new();
-            for stmt in &statements {
-                let values = crate::core::rql::lexer_ir::assignments_of_insert(stmt).unwrap_or_default();
-                // Every type, not only numbers: `'A0EE…'` and `'a0ee…'` are
-                // one UUID, `'2020-01-01'` and `'2020-01-01 00:00:00'` one
-                // timestamp, `true` and `'t'` one boolean, and each pair
-                // applied last-wins. A row whose key has a part that equals
-                // nothing (`batch_key_part`) is left out.
-                let key: Option<Vec<Vec<u8>>> = spec
-                    .arbiter
-                    .iter()
-                    .map(|column| {
-                        let (fields, defaults, generated) = schema.as_ref()?;
-                        let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
-                        let written = values.iter().find(|(name, _)| name.eq_ignore_ascii_case(column)).map(|(_, l)| l.as_str());
-                        batch_key_part(written, field, defaults, generated)
-                    })
-                    .collect();
-                if let Some(key) = key {
-                    if !seen.insert(key) {
-                        return Some(ddl_error(
-                            "ON CONFLICT DO UPDATE command cannot affect row a second time: \
-                             ensure that no rows proposed for insertion within the same command \
-                             have duplicate constrained values",
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
     // Each tuple is written by a statement of its own, and a conflicting
     // one's `DO UPDATE` may overwrite its row in place, which the abort of a
     // later tuple's failure could not undo (`forbid_in_place`).
@@ -30939,13 +31432,16 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         && tx != crate::core::mvcc::transaction::FROZEN_TX
         && !writes_at_most_one_row(&database, &retry_sql);
     let block = tx;
-    // The foreign key actions an undone attempt put off are not the next's.
+    // The foreign key actions an undone attempt put off are not the next's,
+    // nor are its checks.
     let held_mark = crate::core::rql::triggers::held_mark();
+    let checks_mark = put_off_mark();
     // As in `execute_autocommit_body`, with the conflict they were lost to.
     let mut lock_first: Option<Box<crate::core::rql::lock_first::Targets>> = None;
     let mut lost_to: Vec<u8> = Vec::new();
     loop {
         crate::core::rql::triggers::forget_held(held_mark);
+        forget_put_off(&checks_mark);
         let mut locked: Vec<Vec<u8>> = Vec::new();
         if let Some(targets) = lock_first.as_mut() {
             use crate::core::rql::conflict_wait::Pause;
@@ -31303,6 +31799,25 @@ async fn insert_row_resolved(
         },
         None => (row_data, query),
     };
+    // And of one an `ON CONFLICT … DO UPDATE` reads, by its target or as
+    // `EXCLUDED`.
+    let upsert_rewrite = match (&row_data.on_conflict_update, target.as_ref().map(|t| t.schema())) {
+        (Some(spec), Some(schema)) if !schema.defaults.is_empty() => {
+            let reads = |name: &str, constant: bool| conflict_update_reads(spec, schema, &row_data.table_name, name, constant);
+            match crate::core::rql::table_defaults::supply_computed(database.id, row_data, schema, &reads) {
+                Ok(data) => data.map(|data| Box::new(QueryPurpose::InsertRow(data))),
+                Err(e) => return ddl_error(&e),
+            }
+        }
+        _ => None,
+    };
+    let (row_data, query) = match upsert_rewrite.as_deref() {
+        Some(purpose) => match purpose {
+            QueryPurpose::InsertRow(data) => (data, purpose),
+            _ => (row_data, query),
+        },
+        None => (row_data, query),
+    };
     let generated_rewrite =
         match supply_generated_values(row_data, target.as_ref().map(|t| t.schema()), &database) {
             Some(Ok(data)) => Some(QueryPurpose::InsertRow(data)),
@@ -31561,6 +32076,8 @@ async fn insert_row_resolved(
         // it on first write; the partition's own unique check is exact
         // because every unique key holds every key column (§1b). Boxed:
         // routing adds a materialization to this arm's future.
+        let outside =
+            row_data.on_conflict_update.as_ref().is_some_and(|spec| outside_arbiter(schema, table_name, spec, &insert_row));
         let outcome = match (&partitioned, foreign_key_error) {
             (Some(pt), _) => Box::pin(pt.insert_row_in_txn(insert_row, tx)).await,
             (None, None) => table.insert_row_in_txn(insert_row, tx).await,
@@ -31583,6 +32100,9 @@ async fn insert_row_resolved(
             take_back_deferred(deferred_at);
         }
         if outcome.is_ok() {
+            if let Some(spec) = row_data.on_conflict_update.as_ref().filter(|_| !outside) {
+                note_upserted(upsert_key(schema, table_name, spec, insert_assignments));
+            }
             // Recorded here, with the statement as it actually ran: by
             // this point a JSON rewrite has already happened and its
             // generated identifiers are literals in the text, so a
@@ -31704,7 +32224,14 @@ async fn insert_row_resolved(
         // A value the column cannot hold is reported as PostgreSQL
         // reports it — the reason, and through it the SQLSTATE — rather
         // than as the generic mismatch every refusal used to become.
-        if let Some(reason) = crate::core::rql::lexer_ir::take_refusal() {
+        if let Some(mut reason) = crate::core::rql::lexer_ir::take_refusal() {
+            // The row's reader knows no table: a default that gave NULL.
+            if reason.starts_with("null value in column \"")
+                && let Some(column) = reason.strip_suffix(" violates not-null constraint")
+                && !column.contains("\" of relation \"")
+            {
+                reason = format!("{column} of relation \"{table_name}\" violates not-null constraint");
+            }
             let mut result = vec![3u8];
             result.extend_from_slice(reason.as_bytes());
             return result;
@@ -33468,9 +33995,9 @@ async fn execute_with_need_inner(
                 return ddl_error(&e);
             }
 
-            // Referencing rows are dealt with before the parent goes, so a
-            // blocking action can still refuse and a cascade still has the
-            // parent's key to match on.
+            // The keys that go are read and locked before the rows are
+            // deleted, and a key that only refuses is asked; what an action
+            // does to the referencing rows comes after (`KeyAction`).
             // One snapshot for the statement when foreign keys point here: the
             // keys whose referencing rows are dealt with and the rows the scan
             // deletes must be the same rows. See `keys_about_to_be_deleted`.
@@ -33479,7 +34006,7 @@ async fn execute_with_need_inner(
             // row groups and its row files are read one after the other.)
             let referenced = !referencing_keys(&database, &table_name).is_empty();
             let put_off = !referenced && !table.schema.special.is_column_only();
-            let self_references: Vec<SelfReference>;
+            let key_actions: Vec<KeyAction>;
             let statement_visibility = statement_snapshot_for(depth, || {
                 if put_off { table.statement_visibility_deferred(tx) } else { table.statement_visibility(tx) }
             })
@@ -33500,7 +34027,7 @@ async fn execute_with_need_inner(
                 None => Ok(Vec::new()),
             } {
                 Ok(keys) => match apply_on_delete(&database, &table_name, &keys, depth, tx).await {
-                    Ok(checks) => self_references = checks,
+                    Ok(actions) => key_actions = actions,
                     Err(e) => {
                         error!("{}", e);
                         return ddl_error(&e);
@@ -33530,7 +34057,7 @@ async fn execute_with_need_inner(
             // As for an UPDATE: nothing after the write can fail it.
             // (Nor a column-only table's, whose row groups are dropped by a
             // write of their own.)
-            let _ahead = (depth == 0 && !referenced && !returning_wanted && self_references.is_empty() && !table.schema.special.is_column_only())
+            let _ahead = (depth == 0 && !referenced && !returning_wanted && key_actions.is_empty() && !table.schema.special.is_column_only())
                 .then(|| crate::core::mvcc::commit_ahead::arm(tx))
                 .flatten();
             match crate::core::row::table::delete_rows_routed(
@@ -33547,7 +34074,9 @@ async fn execute_with_need_inner(
             {
                 Ok(n) => {
                     info!("Deleted {} rows", n);
-                    if let Err(e) = check_self_references(&database, &table_name, &self_references, tx).await {
+                    if !key_actions.is_empty()
+                        && let Err(e) = run_key_actions(&database, key_actions, depth, tx).await
+                    {
                         error!("{}", e);
                         return ddl_error(&e);
                     }
@@ -34179,13 +34708,13 @@ async fn execute_partitioned_delete(
         }
     };
     let crate::core::rql::lexer_dr::DeleteRow { where_clause, query_row_fetch, written, .. } = delete_plan;
-    // Referencing rows first (phase 3 P4), as the plain arm deals with them:
-    // one snapshot for the statement when a foreign key points here, the
-    // keys the routed partitions are about to lose read under it, their
-    // referenced-key locks taken under the logical name and each child's
-    // action run, and the same snapshot handed to every partition's write.
+    // Referencing rows (phase 3 P4), as the plain arm deals with them: one
+    // snapshot for the statement when a foreign key points here, the keys the
+    // routed partitions are about to lose read under it, their referenced-key
+    // locks taken under the logical name, the same snapshot handed to every
+    // partition's write, and each child's action run after it.
     let referenced = !referencing_keys(database, table_name).is_empty();
-    let mut self_references: Vec<SelfReference> = Vec::new();
+    let mut key_actions: Vec<KeyAction> = Vec::new();
     let statement_visibility = statement_snapshot_for(depth, || pt.statement_visibility(tx))
         .or_else(|| referenced.then(|| pt.visibility_for(tx)));
     if let Some(visibility) = statement_visibility.as_ref().filter(|_| referenced) {
@@ -34200,7 +34729,7 @@ async fn execute_partitioned_delete(
             }
         };
         match apply_on_delete(database, table_name, &keys, depth, tx).await {
-            Ok(checks) => self_references = checks,
+            Ok(actions) => key_actions = actions,
             Err(e) => {
                 error!("{}", e);
                 return ddl_error(&e);
@@ -34215,7 +34744,7 @@ async fn execute_partitioned_delete(
         statement_visibility,
         returning_wanted.then_some(&mut before),
         // As for an UPDATE: nothing after a lone partition's write.
-        depth == 0 && !referenced && !returning_wanted && self_references.is_empty(),
+        depth == 0 && !referenced && !returning_wanted && key_actions.is_empty(),
         |part, visibility, collecting| {
             let (fetch, where_clause, written) = (query_row_fetch.clone(), &where_clause, written.as_ref());
             async move {
@@ -34230,7 +34759,9 @@ async fn execute_partitioned_delete(
     match outcome {
         Ok(n) => {
             info!("Deleted {} rows", n);
-            if let Err(e) = check_self_references(database, table_name, &self_references, tx).await {
+            if !key_actions.is_empty()
+                && let Err(e) = run_key_actions(database, key_actions, depth, tx).await
+            {
                 error!("{}", e);
                 return ddl_error(&e);
             }

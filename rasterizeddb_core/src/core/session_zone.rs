@@ -248,7 +248,9 @@ const MARK: &str = " /*rdb:zone=";
 /// of an older release passes over.
 pub fn marked(sql: &str) -> std::borrow::Cow<'_, str> {
     let zone = current();
-    if zone.is_utc() {
+    // (A client's comment that reads as a mark is followed by the zone too:
+    // the peer reads the last.)
+    if zone.is_utc() && unmarked(sql).0.len() == sql.len() {
         return std::borrow::Cow::Borrowed(sql);
     }
     std::borrow::Cow::Owned(format!("{}{MARK}{}*/", sql.trim_end().trim_end_matches(';'), zone.name()))
@@ -509,6 +511,9 @@ mod tests {
             assert!(sent.starts_with("INSERT"), "{sent}");
             assert_eq!(unmarked(&sent), (sql, zone), "{sent}");
         }
+        // A client's comment is not taken for one.
+        let written = "SELECT 1 /*rdb:zone=Asia/Tokyo*/";
+        assert_eq!(unmarked(&marked(written)), (written, SessionZone::Utc));
         let commented = "SELECT 1 /* a note */";
         assert_eq!(unmarked(commented), (commented, SessionZone::Utc));
     }

@@ -1,0 +1,386 @@
+//! What a write answers and leaves behind where PostgreSQL's rules are
+//! easily missed: a DEFAULT in a joined write, a row met twice, a cursor's
+//! row, and the order of what a statement does. Driven as a client drives it;
+//! the expected answers are PostgreSQL 18's.
+
+use rclite::Arc;
+
+use super::feature_round_tests::{Rows, db, ok, q};
+use super::owner_tests::{Session, session};
+use crate::core::database::Database;
+
+/// The kinds of table that take an UPDATE: a suffix for the names, and what
+/// follows the column list. The last is partitioned by `id`.
+#[cfg(feature = "columnar")]
+const KINDS: [(&str, &str); 3] = [("h", ""), ("c", " USING columnar"), ("p", " PARTITION BY RANGE (id)")];
+#[cfg(not(feature = "columnar"))]
+const KINDS: [(&str, &str); 2] = [("h", ""), ("p", " PARTITION BY RANGE (id)")];
+
+/// Makes `name (columns)` of a kind, its partitions with it: ids below 10,
+/// and from 10 to 1000.
+async fn make(db: &Arc<Database>, s: &mut Session, name: &str, columns: &str, kind: &str) {
+    ok(db, s, &format!("CREATE TABLE {name} ({columns}){kind}")).await;
+    if kind.contains("PARTITION") {
+        ok(db, s, &format!("CREATE TABLE {name}_1 PARTITION OF {name} FOR VALUES FROM (-1000) TO (10)")).await;
+        ok(db, s, &format!("CREATE TABLE {name}_2 PARTITION OF {name} FOR VALUES FROM (10) TO (1000)")).await;
+    }
+}
+
+/// The rows of `sql`, each as its cells with commas between.
+async fn cells(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    joined(ok(db, s, sql).await)
+}
+
+fn joined(rows: Rows) -> Vec<String> {
+    rows.iter()
+        .map(|r| r.iter().map(|c| c.clone().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join(","))
+        .collect()
+}
+
+/// The code and the message `sql` fails with.
+async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str) -> (String, String) {
+    let e = match q(db, s, sql).await {
+        Err(e) => e,
+        Ok(rows) => panic!("{sql}: answered {rows:?}"),
+    };
+    let field = |tag: char| e.split('\0').find_map(|f| f.strip_prefix(tag)).unwrap_or("").to_string();
+    (field('C'), field('M'))
+}
+
+/// `SET c = DEFAULT` beside a FROM is the column's default, each row's own
+/// where it is a sequence's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_in_an_update_from() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE src (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO src VALUES (1, 10), (2, 20), (30, 300)").await;
+    for (k, kind) in KINDS {
+        let t = format!("ud_{k}");
+        ok(&db, &mut s, &format!("CREATE SEQUENCE sq_{k}")).await;
+        let columns = format!("id INT PRIMARY KEY, a INT, b INT DEFAULT nextval('sq_{k}'), c TEXT DEFAULT 'dd', n INT");
+        make(&db, &mut s, &t, &columns, kind).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1, 100, 'x', 1), (2, 2, 200, 'y', 1), (30, 3, 300, 'z', 1), (4, 4, 400, 'k', 1)")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET c = DEFAULT, a = src.v, n = DEFAULT FROM src WHERE src.id = {t}.id")).await;
+        assert_eq!(
+            cells(&db, &mut s, &format!("SELECT id, a, b, c, n FROM {t} ORDER BY id")).await,
+            ["1,10,100,dd,NULL", "2,20,200,dd,NULL", "4,4,400,k,1", "30,300,300,dd,NULL"],
+            "{t}"
+        );
+        ok(&db, &mut s, &format!("UPDATE {t} SET b = DEFAULT, a = src.v + 1 FROM src WHERE src.id = {t}.id")).await;
+        assert_eq!(cells(&db, &mut s, &format!("SELECT b FROM {t} ORDER BY b")).await, ["1", "2", "3", "400"], "{t}");
+        let mut back = cells(&db, &mut s, &format!("UPDATE {t} x SET (c, a) = (DEFAULT, y.v) FROM src y WHERE y.id = x.id AND y.id > 1 RETURNING x.id, x.a, c, y.v")).await;
+        back.sort();
+        assert_eq!(back, ["2,20,dd,20", "30,300,dd,300"], "{t}");
+    }
+}
+
+/// `ON CONFLICT DO UPDATE` that meets a row the statement itself wrote is
+/// refused, whatever gave the row its key; one it did not write is updated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_meets_a_row_once() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (k, kind) in KINDS {
+        ok(&db, &mut s, &format!("CREATE SEQUENCE us_{k}")).await;
+        let t = format!("up_{k}");
+        // The partition key has to be part of the key.
+        let columns = format!("id INT DEFAULT abs(-3), k TEXT DEFAULT lower('ABC'), v INT, n INT DEFAULT nextval('us_{k}'), PRIMARY KEY (id, k)");
+        make(&db, &mut s, &t, &columns, kind).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} (v) VALUES (1)")).await;
+        let set = "ON CONFLICT (id, k) DO UPDATE SET v = excluded.v";
+        for rows in [
+            "(v) VALUES (3), (4)",
+            "(v) SELECT g FROM generate_series(5, 6) g",
+            "(id, k, v) VALUES (DEFAULT, DEFAULT, 9), (3, 'abc', 10)",
+            // Neither is there yet.
+            "(id, v) VALUES (4, 1), (4, 2)",
+        ] {
+            let (code, message) = refused(&db, &mut s, &format!("INSERT INTO {t} {rows} {set}")).await;
+            assert_eq!(code, "21000", "{t} {rows}: {message}");
+            assert!(message.starts_with("ON CONFLICT DO UPDATE command cannot affect row a second time"), "{message}");
+        }
+        assert_eq!(cells(&db, &mut s, &format!("SELECT id, k, v, n FROM {t}")).await, ["3,abc,1,1"], "{t}");
+        // A row whose WHERE left it alone was not written.
+        let twice = format!("INSERT INTO {t} (v) VALUES (7), (8) {set}");
+        assert_eq!(cells(&db, &mut s, &format!("{twice} WHERE excluded.v = 8 RETURNING id, k, v")).await, ["3,abc,8"], "{t}");
+        assert_eq!(refused(&db, &mut s, &format!("{twice} WHERE excluded.v = 7")).await.0, "21000", "{t}");
+        // `excluded` is the value the row took.
+        let row = cells(&db, &mut s, &format!("INSERT INTO {t} (v) VALUES (9) {set}, n = -excluded.n WHERE excluded.k = 'abc' RETURNING v, n < -1")).await;
+        assert_eq!(row, ["9,t"], "{t}");
+        assert!(cells(&db, &mut s, &format!("INSERT INTO {t} (v) VALUES (9), (10) ON CONFLICT DO NOTHING RETURNING v")).await.is_empty());
+    }
+    // A key the conflict itself moved, one named by its constraint, one a
+    // sequence gives, a constant, and one of a case-insensitive collation.
+    for sql in [
+        "CREATE TABLE mv (id INT PRIMARY KEY, b TEXT)",
+        "INSERT INTO mv VALUES (1, 'x'), (5, 'z')",
+        "CREATE TABLE ident (id INT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, v INT)",
+        "INSERT INTO ident VALUES (1, 1), (2, 2)",
+        "INSERT INTO ident (v) VALUES (11), (12) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        "CREATE TABLE cd (id INT DEFAULT 5 PRIMARY KEY, v INT)",
+        "INSERT INTO cd (v) VALUES (1)",
+        "INSERT INTO cd (v) VALUES (2) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        "CREATE TABLE cc (a TEXT COLLATE rdb_ci PRIMARY KEY, b TEXT)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "INSERT INTO mv VALUES (1, 'x'), (2, 'y') ON CONFLICT (id) DO UPDATE SET id = mv.id + 1",
+        "INSERT INTO mv VALUES (5, 'q'), (5.0, 'w') ON CONFLICT ON CONSTRAINT mv_pkey DO UPDATE SET b = excluded.b",
+        "INSERT INTO ident (id, v) VALUES (DEFAULT, 13), (3, 14) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+        "INSERT INTO cc VALUES ('A', 'x'), ('a', 'y') ON CONFLICT (a) DO UPDATE SET b = excluded.b",
+    ] {
+        assert_eq!(refused(&db, &mut s, sql).await.0, "21000", "{sql}");
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM mv ORDER BY id").await, ["1,x", "5,z"]);
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM ident ORDER BY id").await, ["1,11", "2,12"]);
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM cd").await, ["5,2"]);
+    // The key it left is free again.
+    ok(&db, &mut s, "INSERT INTO mv VALUES (1, 'a'), (1, 'b') ON CONFLICT (id) DO UPDATE SET id = 7").await;
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM mv ORDER BY id").await, ["1,b", "5,z", "7,x"]);
+}
+
+/// A row outside a partial index's predicate conflicts with none, and none
+/// with it, though it holds the same value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_over_a_partial_index() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE sd (id INT PRIMARY KEY, email TEXT, gone BOOLEAN)",
+        "CREATE UNIQUE INDEX sdu ON sd (email) WHERE NOT gone",
+        "INSERT INTO sd VALUES (1, 'a', false)",
+        "INSERT INTO sd VALUES (2, 'a', true), (3, 'a', false) ON CONFLICT (email) WHERE NOT gone DO UPDATE SET id = sd.id + 100",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT id, email FROM sd ORDER BY id").await, ["2,a", "101,a"]);
+    let twice = "INSERT INTO sd VALUES (4, 'b', true), (5, 'b', false), (6, 'b', false) \
+                 ON CONFLICT (email) WHERE NOT gone DO UPDATE SET id = sd.id + 100";
+    assert_eq!(refused(&db, &mut s, twice).await.0, "21000");
+}
+
+/// A NULL for a column of a `NOT NULL` domain is refused as the domain's, and
+/// for a column that is `NOT NULL` itself as the column's; the error's fields
+/// name what was violated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_domains_not_null_is_the_domains() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in ["CREATE DOMAIN dn AS INT NOT NULL", "CREATE DOMAIN dp AS INT CHECK (VALUE > 0)", "CREATE DOMAIN \"Big D\" AS INT NOT NULL"] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (k, kind) in KINDS {
+        let t = format!("dm_{k}");
+        make(&db, &mut s, &t, "id INT PRIMARY KEY, a dn, b INT", kind).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1, 1)")).await;
+        for sql in [
+            "INSERT INTO $t VALUES (2, NULL, 2)",
+            "INSERT INTO $t (id) VALUES (2)",
+            "INSERT INTO $t (id, a) VALUES (2, DEFAULT)",
+            "INSERT INTO $t VALUES (2, 2, 2), (3, NULL, 3)",
+            "INSERT INTO $t SELECT 5, NULLIF(b, 1), 5 FROM $t",
+            "INSERT INTO $t VALUES (1, 7, 1) ON CONFLICT (id) DO UPDATE SET a = NULL",
+            "UPDATE $t SET a = NULL",
+            "UPDATE $t SET a = NULLIF(b, 1)",
+            "UPDATE $t SET a = DEFAULT",
+        ] {
+            let sql = sql.replace("$t", &t);
+            assert_eq!(refused(&db, &mut s, &sql).await, ("23502".into(), "domain dn does not allow null values".into()), "{sql}");
+        }
+        assert_eq!(cells(&db, &mut s, &format!("SELECT * FROM {t}")).await, ["1,1,1"], "{t}");
+    }
+    for sql in [
+        "CREATE TABLE own (id INT, b dp NOT NULL, c INT NOT NULL, CONSTRAINT low CHECK (c < 100))",
+        "INSERT INTO own VALUES (1, 1, 1)",
+        "CREATE TABLE both_ (id INT, a dn NOT NULL, z \"Big D\")",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, fields) in [
+        ("INSERT INTO own VALUES (1, NULL, 1)", "C23502|Mnull value in column \"b\" of relation \"own\" violates not-null constraint|spublic|town|cb"),
+        ("UPDATE own SET c = NULL", "C23502|Mnull value in column \"c\" of relation \"own\" violates not-null constraint|spublic|town|cc"),
+        ("INSERT INTO own VALUES (1, 1, 200)", "C23514|Mnew row for relation \"own\" violates check constraint \"low\"|spublic|town|nlow"),
+        ("INSERT INTO own VALUES (1, -1, 1)", "C23514|Mvalue for domain dp violates check constraint \"dp_check\"|spublic|ddp|ndp_check"),
+        ("INSERT INTO both_ VALUES (1, NULL, 1)", "C23502|Mdomain dn does not allow null values|spublic|ddn"),
+        ("INSERT INTO both_ VALUES (1, 1, NULL)", "C23502|Mdomain \"Big D\" does not allow null values|spublic|dBig D"),
+        ("ALTER TABLE own ADD COLUMN z dn", "C23502|Mdomain dn does not allow null values|spublic|ddn"),
+    ] {
+        let e = q(&db, &mut s, sql).await.expect_err(sql);
+        let said: Vec<&str> = e.split('\0').filter(|f| f.starts_with(['C', 'M', 's', 't', 'c', 'd', 'n'])).collect();
+        assert_eq!(said.join("|"), fields, "{sql}");
+    }
+}
+
+/// A key's actions go as deep as the rows do, and a cycle ends where its
+/// rows do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_key_actions_of_any_depth() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE tr (id INT PRIMARY KEY, up INT REFERENCES tr ON DELETE CASCADE ON UPDATE CASCADE)").await;
+    ok(&db, &mut s, "CREATE INDEX tr_up ON tr (up)").await;
+    ok(&db, &mut s, "INSERT INTO tr SELECT g, NULLIF(g - 1, 0) FROM generate_series(1, 1000) g").await;
+    assert_eq!(cells(&db, &mut s, "DELETE FROM tr WHERE id = 1 RETURNING id, up").await, ["1,NULL"]);
+    assert_eq!(cells(&db, &mut s, "SELECT count(*) FROM tr").await, ["0"]);
+
+    // Two tables that reference each other, and rows that do.
+    for sql in [
+        "CREATE TABLE ca (id INT PRIMARY KEY, b INT)",
+        "CREATE TABLE cb (id INT PRIMARY KEY, a INT REFERENCES ca ON DELETE CASCADE)",
+        "ALTER TABLE ca ADD FOREIGN KEY (b) REFERENCES cb ON DELETE CASCADE",
+        "INSERT INTO ca VALUES (1, NULL), (2, NULL), (3, NULL)",
+        "INSERT INTO cb VALUES (1, 1), (2, 2)",
+        "UPDATE ca SET b = 2 WHERE id = 1",
+        "UPDATE ca SET b = 1 WHERE id = 2",
+        "DELETE FROM ca WHERE id = 1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM ca").await, ["3,NULL"]);
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM cb").await, Vec::<String>::new());
+
+    // A key that refuses is asked when the actions before it have run.
+    for sql in [
+        "CREATE TABLE o (id INT PRIMARY KEY)",
+        "CREATE TABLE e (id INT PRIMARY KEY, o INT REFERENCES o ON DELETE CASCADE, boss INT REFERENCES e)",
+        "INSERT INTO o VALUES (1)",
+        "INSERT INTO e VALUES (1, 1, NULL), (2, 1, 1)",
+        "DELETE FROM o WHERE id = 1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM e").await, Vec::<String>::new());
+
+    for sql in [
+        "CREATE TABLE l0 (id INT PRIMARY KEY)",
+        "CREATE TABLE l1 (id INT PRIMARY KEY REFERENCES l0 ON DELETE CASCADE ON UPDATE CASCADE)",
+        "CREATE TABLE l2 (id INT PRIMARY KEY REFERENCES l1 ON DELETE CASCADE ON UPDATE CASCADE)",
+        "CREATE TABLE l3 (id INT REFERENCES l2 ON DELETE SET NULL ON UPDATE CASCADE, k INT REFERENCES l0)",
+        "INSERT INTO l0 VALUES (1), (2), (9)",
+        "INSERT INTO l1 VALUES (1), (2)",
+        "INSERT INTO l2 VALUES (1), (2)",
+        "INSERT INTO l3 VALUES (1, NULL), (2, 9), (2, 1)",
+        "UPDATE l0 SET id = id + 1 WHERE id = 2",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM l3 ORDER BY id, k").await, ["1,NULL", "3,1", "3,9"]);
+    for sql in ["UPDATE l0 SET id = id + 10 WHERE id < 5", "DELETE FROM l0 WHERE id = 1"] {
+        assert_eq!(
+            refused(&db, &mut s, sql).await,
+            ("23503".into(), "update or delete on table \"l0\" violates foreign key constraint \"l3_k_fkey\" on table \"l3\"".into())
+        );
+    }
+    ok(&db, &mut s, "DELETE FROM l0 WHERE id = 3").await;
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM l3 ORDER BY id, k").await, ["1,NULL", "NULL,1", "NULL,9"]);
+}
+
+/// The children of a key that moves follow it, also where another row of the
+/// statement takes the key it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn children_follow_keys_that_shift() {
+    let db = db().await;
+    let mut s = session(&db);
+    for (k, kind) in KINDS {
+        let (p, c) = (format!("sp_{k}"), format!("sc_{k}"));
+        ok(&db, &mut s, &format!("CREATE TABLE {p} (id INT PRIMARY KEY)")).await;
+        make(&db, &mut s, &c, &format!("id INT PRIMARY KEY, r INT REFERENCES {p} ON UPDATE CASCADE ON DELETE SET NULL"), kind).await;
+        ok(&db, &mut s, &format!("INSERT INTO {p} VALUES (2), (1)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {c} VALUES (1, 1), (2, 2), (11, 2)")).await;
+        ok(&db, &mut s, &format!("UPDATE {p} SET id = id + 1")).await;
+        assert_eq!(cells(&db, &mut s, &format!("SELECT * FROM {c} ORDER BY id")).await, ["1,2", "2,3", "11,3"], "{c}");
+        ok(&db, &mut s, &format!("DELETE FROM {p} WHERE id = 3")).await;
+        assert_eq!(cells(&db, &mut s, &format!("SELECT * FROM {c} ORDER BY id")).await, ["1,2", "2,NULL", "11,NULL"], "{c}");
+    }
+    for sql in [
+        "CREATE TABLE tp (a INT, b INT, PRIMARY KEY (a, b))",
+        "CREATE TABLE tc (id INT, a INT, b INT, FOREIGN KEY (a, b) REFERENCES tp ON UPDATE CASCADE)",
+        "INSERT INTO tp VALUES (1, 2), (1, 1)",
+        "INSERT INTO tc VALUES (1, 1, 1), (2, 1, 2)",
+        "UPDATE tp SET b = b + 1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT * FROM tc ORDER BY id").await, ["1,1,2", "2,1,3"]);
+}
+
+/// The actions of a key over a column with a case-insensitive collation
+/// write the column as the parent spells it, with and without triggers on
+/// the child.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actions_of_a_case_insensitive_key() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    for triggered in [false, true] {
+        let k = if triggered { "t" } else { "n" };
+        for sql in [
+            "CREATE TABLE cp_$k (id INT PRIMARY KEY, a TEXT COLLATE rdb_ci UNIQUE)",
+            "CREATE TABLE cc_$k (id INT PRIMARY KEY, a TEXT COLLATE rdb_ci REFERENCES cp_$k (a) ON UPDATE CASCADE ON DELETE SET NULL)",
+            "CREATE TABLE cd_$k (id INT PRIMARY KEY, a TEXT COLLATE rdb_ci DEFAULT 'B')",
+            "ALTER TABLE cd_$k ADD FOREIGN KEY (a) REFERENCES cp_$k (a) ON DELETE SET DEFAULT ON UPDATE CASCADE",
+            "INSERT INTO cp_$k VALUES (2, 'b'), (1, 'A')",
+            "INSERT INTO cc_$k VALUES (1, 'a'), (2, 'A'), (3, 'B')",
+            "INSERT INTO cd_$k VALUES (1, 'a')",
+        ] {
+            ok(&db, &mut s, &sql.replace("$k", k)).await;
+        }
+        if triggered {
+            ok(&db, &mut s, "CREATE TRIGGER t1 BEFORE UPDATE ON cc_t FOR EACH ROW EXECUTE FUNCTION same()").await;
+            ok(&db, &mut s, "CREATE TRIGGER t1 BEFORE UPDATE ON cd_t FOR EACH ROW EXECUTE FUNCTION same()").await;
+        }
+        let children = format!("SELECT * FROM cc_{k} ORDER BY id");
+        ok(&db, &mut s, &format!("UPDATE cp_{k} SET a = 'Qq' WHERE id = 1")).await;
+        assert_eq!(cells(&db, &mut s, &children).await, ["1,Qq", "2,Qq", "3,B"], "{k}");
+        // The case alone.
+        ok(&db, &mut s, &format!("UPDATE cp_{k} SET a = upper(a)")).await;
+        assert_eq!(cells(&db, &mut s, &children).await, ["1,QQ", "2,QQ", "3,B"], "{k}");
+        // One key takes the place of another.
+        ok(&db, &mut s, &format!("UPDATE cp_{k} SET a = CASE WHEN id = 2 THEN 'Zed' ELSE 'b' END")).await;
+        assert_eq!(cells(&db, &mut s, &children).await, ["1,b", "2,b", "3,Zed"], "{k}");
+        assert_eq!(cells(&db, &mut s, &format!("SELECT id FROM cc_{k} WHERE a = 'ZED'")).await, ["3"], "{k}");
+        assert_eq!(cells(&db, &mut s, &format!("SELECT a FROM cd_{k}")).await, ["b"], "{k}");
+        ok(&db, &mut s, &format!("INSERT INTO cd_{k} VALUES (2, 'zed')")).await;
+        ok(&db, &mut s, &format!("DELETE FROM cp_{k} WHERE a = 'zED'")).await;
+        assert_eq!(cells(&db, &mut s, &children).await, ["1,b", "2,b", "3,NULL"], "{k}");
+        assert_eq!(cells(&db, &mut s, &format!("SELECT * FROM cd_{k} ORDER BY id")).await, ["1,b", "2,B"], "{k}");
+    }
+}
+
+/// A query inside a write of a partitioned table that reads nothing of the
+/// row is worked out once, not once for each partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subquery_of_a_write_over_partitions_runs_once() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE wo (id INT PRIMARY KEY, a INT, r FLOAT8) PARTITION BY RANGE (id)").await;
+    for (name, from, to) in [("wo1", 0, 10), ("wo2", 10, 20), ("wo3", 20, 30)] {
+        ok(&db, &mut s, &format!("CREATE TABLE {name} PARTITION OF wo FOR VALUES FROM ({from}) TO ({to})")).await;
+    }
+    ok(&db, &mut s, "INSERT INTO wo SELECT g, g, 0 FROM generate_series(0, 29) g").await;
+    ok(&db, &mut s, "CREATE TABLE wo_src (x INT)").await;
+    ok(&db, &mut s, "INSERT INTO wo_src VALUES (1), (2)").await;
+    ok(&db, &mut s, "CREATE SEQUENCE wo_seq").await;
+    for (write, left) in [
+        ("UPDATE wo SET r = (SELECT random())", "1"),
+        ("UPDATE wo SET r = (SELECT random() + x FROM wo_src WHERE x = 1)", "1"),
+        ("UPDATE wo SET r = s.v FROM (SELECT x, random() AS v FROM wo_src) s WHERE wo.id % 2 = s.x - 1", "2"),
+        ("WITH q AS (SELECT x FROM wo_src WHERE x = 2) UPDATE wo SET r = (SELECT random() + x FROM q)", "1"),
+        // One for each row, as before.
+        ("UPDATE wo SET r = random()", "30"),
+        ("UPDATE wo SET r = (SELECT random() + x FROM wo_src WHERE x = 1 AND a >= 0)", "30"),
+    ] {
+        ok(&db, &mut s, write).await;
+        assert_eq!(joined(ok(&db, &mut s, "SELECT count(DISTINCT r) FROM wo").await), [left], "{write}");
+    }
+    ok(&db, &mut s, "UPDATE wo SET a = (SELECT nextval('wo_seq'))").await;
+    assert_eq!(joined(ok(&db, &mut s, "SELECT count(DISTINCT a), max(a) FROM wo").await), ["1,1"]);
+    assert_eq!(joined(ok(&db, &mut s, "SELECT nextval('wo_seq')").await), ["2"]);
+    ok(&db, &mut s, "UPDATE wo SET a = -1 WHERE id IN (SELECT id FROM wo ORDER BY random() LIMIT 2)").await;
+    assert_eq!(joined(ok(&db, &mut s, "SELECT count(*) FROM wo WHERE a = -1").await), ["2"]);
+    ok(&db, &mut s, "DELETE FROM wo WHERE id = (SELECT floor(random() * 30)::int)").await;
+    ok(&db, &mut s, "DELETE FROM wo WHERE EXISTS (SELECT 1 FROM wo_src WHERE random() > 2)").await;
+    assert_eq!(joined(ok(&db, &mut s, "SELECT count(*) FROM wo").await), ["29"]);
+}
