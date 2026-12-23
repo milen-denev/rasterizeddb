@@ -114,6 +114,8 @@ pub struct RowPointerIterator<S: StorageIO> {
     /// of a few thousand candidates is cut finer so several workers share it;
     /// see `ConcurrentProcessor::spawn_batch_tasks`.
     batch_limit: Option<usize>,
+    /// The rows are wanted in the order they stand in: one worker reads them.
+    in_order: bool,
     /// `--data-checksums-verify`: every row a batch hands out is first read
     /// whole and compared with its checksum (`row_checksums::Verifier`).
     /// `None` when the knob is off or the table keeps no checksums.
@@ -164,6 +166,7 @@ impl<S: StorageIO> RowPointerIterator<S> {
             borrowed_chunk: None,
             candidates: None,
             batch_limit: None,
+            in_order: false,
             verifier: None,
         };
         iterator.verifier = crate::core::row_checksums::verifier_for(&*iterator.io);
@@ -200,6 +203,7 @@ impl<S: StorageIO> RowPointerIterator<S> {
             borrowed_chunk: None,
             candidates: None,
             batch_limit: None,
+            in_order: false,
             verifier,
         })
     }
@@ -258,6 +262,15 @@ impl<S: StorageIO> RowPointerIterator<S> {
     /// Hands out at most `limit` pointers per batch.
     pub fn set_batch_limit(&mut self, limit: usize) {
         self.batch_limit = Some(limit.max(1));
+    }
+
+    /// Asks for the rows in the order they stand in.
+    pub fn set_in_order(&mut self, in_order: bool) {
+        self.in_order = in_order;
+    }
+
+    pub fn in_order(&self) -> bool {
+        self.in_order
     }
 
     /// Whether the candidates are a slot list rather than a mask.

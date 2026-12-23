@@ -6493,6 +6493,7 @@ impl<S: StorageIO> Table<S> {
             let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
                 .await
                 .unwrap();
+            iterator.set_in_order(order_by.is_none() && crate::core::rql::cte::keeps_order(&self.schema.name));
             iterator.set_candidates(match ceiling {
                 Some(upto) => {
                     let mut mask = CandidateBitmap::leading(n_slots, upto);
@@ -7014,6 +7015,7 @@ impl<S: StorageIO> Table<S> {
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
+        iterator.set_in_order(order_by.is_none() && crate::core::rql::cte::keeps_order(&self.schema.name));
         iterator.set_candidates(candidates);
 
         let (bytes, overfetched) = self
@@ -7375,6 +7377,7 @@ impl<S: StorageIO> Table<S> {
         let mut iterator = RowPointerIterator::new_deferred(d.io_pointers.clone())
             .await
             .unwrap();
+        iterator.set_in_order(crate::core::rql::cte::keeps_order(&self.schema.name));
         iterator.set_candidates(self.candidates_unless_cached(d, query, None, cache_generation, false).await);
 
         self.concurrent_processor

@@ -1925,6 +1925,27 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
     format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash)
 }
 
+/// How the name of a temporary whose rows stand in an order ends: a series',
+/// or a query's with an `ORDER BY`. It is read in that order
+/// ([`keeps_order`]), as PostgreSQL reads one, where a scan otherwise gives a
+/// table's rows as its workers finish them.
+const IN_ORDER: &str = "__in_order";
+
+/// Whether the rows of the relation `name` are read in the order they stand
+/// in.
+pub(crate) fn keeps_order(name: &str) -> bool {
+    name.ends_with(IN_ORDER) && name.starts_with(TEMP_TABLE_PREFIX)
+}
+
+/// `temp`, the name of the relation `query`'s rows go to, marked when they
+/// come in an order: the query's own, or that of the one relation it reads.
+fn named_by_order(temp: String, query: &str) -> String {
+    use crate::core::rql::join::find_keyword;
+    let ordered = find_keyword(query, "ORDER", 0).is_some()
+        || (query.contains(IN_ORDER) && ["JOIN", "GROUP"].iter().all(|word| find_keyword(query, word, 0).is_none()));
+    if ordered { temp + IN_ORDER } else { temp }
+}
+
 /// What [`replace_relation_references`] expects of the next name.
 #[derive(Clone, Copy)]
 enum Reading {
@@ -2890,7 +2911,7 @@ async fn materialize_inner(
             query_labels(def, body, database).await?
         };
 
-        let temp = temp_name(&def.name, sql, index);
+        let temp = named_by_order(temp_name(&def.name, sql, index), body);
 
         // Timed from here rather than from the top of the loop: the body has
         // already run, and a body containing its own derived table has already
@@ -3925,7 +3946,7 @@ async fn build_derived(
         )
     })?;
 
-    let temp = temp_name(alias, statement, 0);
+    let temp = named_by_order(temp_name(alias, statement, 0), query);
     let mut created = false;
     let built = build_relation(
         query,
@@ -4443,6 +4464,19 @@ mod tests {
     }
 
     #[test]
+    fn a_relation_filled_in_an_order_is_named_so() {
+        let series = temp_name("g", "SELECT g FROM generate_series(1, 3) g", 100) + IN_ORDER;
+        assert!(keeps_order(&series));
+        let marked = |query: &str| keeps_order(&named_by_order(temp_name("q", query, 0), query));
+        assert!(marked("SELECT a FROM t ORDER BY a"));
+        assert!(marked(&format!("SELECT g * 2 AS x FROM {series} g WHERE g > 3")));
+        assert!(!marked("SELECT a FROM t"));
+        assert!(!marked("SELECT row_number() OVER (ORDER BY a) AS n FROM t"));
+        assert!(!marked(&format!("SELECT t.a FROM t JOIN {series} g ON g.g = t.a")));
+        assert!(!keeps_order("orders__in_order"));
+    }
+
+    #[test]
     fn a_with_clause_after_the_insert_target_is_moved_to_the_front() {
         assert_eq!(
             hoist_insert_with(
@@ -4643,7 +4677,7 @@ async fn materialize_derived_inner(
             }
             Err(e) => return Err(e),
         };
-        let temp = temp_name(&item.alias, &current, 100 + index);
+        let temp = temp_name(&item.alias, &current, 100 + index) + IN_ORDER;
         let definitions: Vec<String> = computed
             .columns
             .iter()
