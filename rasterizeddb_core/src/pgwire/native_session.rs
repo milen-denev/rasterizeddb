@@ -1057,6 +1057,23 @@ impl NativeSession {
         }
     }
 
+    /// What this connection's learned parses make of a `UNION ALL` of point
+    /// reads (`point_unions`), for a statement that has passed the native
+    /// path's gates.
+    pub(crate) fn point_union(&self, branches: &[super::point_unions::Branch<'_>]) -> super::PointUnion {
+        if !self.idle() || !super::text_shapes_on().load(Ordering::Relaxed) {
+            return super::PointUnion::Declined;
+        }
+        let shapes = self.text_shapes.lock().unwrap_or_else(|e| e.into_inner());
+        super::point_unions::ask(&self.database, &shapes, branches)
+    }
+
+    /// Counts a run of one branch by itself, which teaches its parse.
+    pub(crate) fn point_union_lesson(&self, branch: &super::point_unions::Branch<'_>) {
+        let mut shapes = self.text_shapes.lock().unwrap_or_else(|e| e.into_inner());
+        super::point_unions::note_lesson(&self.database, &mut shapes, branch);
+    }
+
     /// A learned parse met a table reshaped since (`prepared::STALE_PLAN`):
     /// its template is learned again.
     pub(crate) fn text_forget(&self, template: &str) {

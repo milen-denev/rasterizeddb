@@ -231,6 +231,8 @@ pub fn set_frontend_upstream(gateway: String) -> Result<(), String> {
 }
 mod result_stream;
 mod wire_out;
+mod point_unions;
+pub(crate) use point_unions::{Asked as PointUnion, branches as point_union_branches};
 
 pub(crate) use native_session::{NativeSession, NativeTemplate, NativeTextStep, begins_with_data_verb as native_begins_with_data_verb};
 pub(crate) use native_session::is_transaction_control as native_session_is_transaction_control;
@@ -10917,6 +10919,24 @@ enum Watched<'k> {
 struct TextShape {
     generations: std::sync::Weak<cacheguard::CacheGuard<std::sync::atomic::AtomicU64>>,
     prepared: PreparedSelect,
+    /// How often the statement was run to teach a `UNION ALL` it is a
+    /// branch of, at this schema generation (`point_unions`).
+    lessons: (u64, u8),
+    /// What the statement log keeps of a `UNION ALL` of this many of it.
+    #[cfg(feature = "query_stats")]
+    unions: Vec<(usize, StdArc<crate::core::query_stats::ShapeStats>)>,
+}
+
+impl TextShape {
+    fn new(database: &Database) -> Self {
+        Self {
+            generations: StdArc::downgrade(&database.schema_generation),
+            prepared: PreparedSelect::Unknown,
+            lessons: (0, 0),
+            #[cfg(feature = "query_stats")]
+            unions: Vec::new(),
+        }
+    }
 }
 
 /// Watched executions a statement gets to yield a template (`Retry`).
@@ -10943,10 +10963,7 @@ fn watched_slot<'s>(
         Watched::Text(template) => {
             let shape = state.text_shapes.get_mut(template)?;
             if !std::ptr::eq(shape.generations.as_ptr(), StdArc::as_ptr(&database.schema_generation)) {
-                *shape = TextShape {
-                    generations: StdArc::downgrade(&database.schema_generation),
-                    prepared: PreparedSelect::Unknown,
-                };
+                *shape = TextShape::new(database);
             }
             Some((&mut shape.prepared, template.clone()))
         }
@@ -10970,15 +10987,12 @@ fn text_shape_slot<'m>(
         }
         shapes.insert(
             template.into(),
-            TextShape { generations: StdArc::downgrade(&database.schema_generation), prepared: PreparedSelect::Unknown },
+            TextShape::new(database),
         );
     }
     let shape = shapes.get_mut(template).expect("the template's entry was made above");
     if !std::ptr::eq(shape.generations.as_ptr(), StdArc::as_ptr(&database.schema_generation)) {
-        *shape = TextShape {
-            generations: StdArc::downgrade(&database.schema_generation),
-            prepared: PreparedSelect::Unknown,
-        };
+        *shape = TextShape::new(database);
     }
     &mut shape.prepared
 }
@@ -11578,6 +11592,26 @@ where
     {
         fail_statement(state, stream, "57P03", e.trim_start_matches("57P03: ")).await?;
         return Ok(());
+    }
+
+    // A `UNION ALL` of point reads, each from its own learned parse.
+    if matches!(step, WatchStep::Text)
+        && !(names_a_temporary || names_a_catalogue || names_encrypted)
+        && crate::core::sql_scan::contains_ignore_ascii_case(query, b"UNION")
+        && let Some((answer, fields, scales)) = Box::pin(point_unions::answer(database, state, query)).await?
+    {
+        return send_engine_response(
+            state,
+            stream,
+            query,
+            answer,
+            PurposeKind::QueryRows,
+            fields.as_deref().map(std::borrow::Cow::Borrowed),
+            scales.as_deref(),
+            result_formats,
+            omit_description,
+        )
+        .await;
     }
 
     // A prepared keyed write (`learned_write`): the text path makes a

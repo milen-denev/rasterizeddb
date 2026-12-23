@@ -1954,6 +1954,13 @@ impl TransactionManager {
         inner
     }
 
+    /// A number that is the same at two moments only when a snapshot taken at
+    /// either sees the same ([`Self::lane_view`] says why).
+    #[inline]
+    pub(crate) fn lane_moment(&self) -> u64 {
+        self.lane_epoch.load(Ordering::SeqCst)
+    }
+
     /// A snapshot taken now outside any transaction, for a read that begins
     /// and ends on the calling thread within microseconds
     /// (`Table::express_point`): what [`Self::snapshot`]`(NO_TX)` sees, held

@@ -8599,7 +8599,10 @@ async fn run_native_query_learning(
         None => session.text_step(query, template),
     };
     match step {
-        NativeTextStep::Plain => run_native_query(query, database).await,
+        NativeTextStep::Plain => match Box::pin(run_native_point_union(query, &database, session)).await {
+            Some(answer) => answer,
+            None => run_native_query(query, database).await,
+        },
         NativeTextStep::Run {
             template,
             rows,
@@ -8634,6 +8637,45 @@ async fn run_native_query_learning(
             response
         }
     }
+}
+
+/// A `UNION ALL` of point reads, each from its own learned parse, as pgwire
+/// answers it (`pgwire::point_unions`); `None` for any other statement, and
+/// where one of them has none.
+async fn run_native_point_union(query: &str, database: &Arc<Database>, session: &crate::pgwire::NativeSession) -> Option<Vec<u8>> {
+    use crate::pgwire::PointUnion;
+    if !native_learned_lane_on() || !crate::core::rql::express::enabled() || crate::core::policy_hooks::installed() {
+        return None;
+    }
+    let branches = crate::pgwire::point_union_branches(query)?;
+    for _ in 0..branches.len() + 2 {
+        match session.point_union(&branches) {
+            PointUnion::Rows { answer, fields, scales, text_typed } => {
+                NATIVE_LEARNED_LANE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(match crate::pgwire::native_answer_needs_retag_given(&answer, text_typed) {
+                    true => crate::pgwire::native_retag(answer, fields.as_deref(), scales.as_deref()),
+                    false => answer,
+                });
+            }
+            PointUnion::Unlearned(n) => {
+                session.point_union_lesson(&branches[n]);
+                if run_native_branch(branches[n].text(), database.clone(), session).await.first() == Some(&3) {
+                    return None;
+                }
+            }
+            PointUnion::Declined => return None,
+        }
+    }
+    None
+}
+
+/// One branch run as a statement of its own, to learn its parse.
+fn run_native_branch<'a>(
+    branch: &'a str,
+    database: Arc<Database>,
+    session: &'a crate::pgwire::NativeSession,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + 'a>> {
+    Box::pin(run_native_query_learning(branch, database, session, None, None))
 }
 
 /// A learned parse with this statement's values, run as the plain path runs

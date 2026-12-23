@@ -776,3 +776,105 @@ const PLPGSQL_ROWS_REFUSED: &[Refusal] = &[
 async fn a_plpgsql_variable_holds_a_row() {
     everywhere("expression_shape_plpgsql_rows", PLPGSQL_ROWS, PLPGSQL_ROWS_REFUSED, &[]).await;
 }
+
+/// A statement sent as a client's simple query, with what the session has
+/// learned of its text: its rows, or its error.
+async fn asked(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Vec<String>, String> {
+    use tokio::io::AsyncReadExt;
+    Box::pin(execute_text_statement(db, &mut s.state, &mut s.server, sql)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut rows = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'D' => {
+                let mut at = 2;
+                let mut cells = Vec::new();
+                while at < body.len() {
+                    let n = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                    at += 4;
+                    let end = at + n.max(0) as usize;
+                    cells.push(if n < 0 { "NULL".to_string() } else { String::from_utf8_lossy(&body[at..end]).into_owned() });
+                    at = end;
+                }
+                rows.push(cells.join("|"));
+            }
+            b'C' => return Ok(rows),
+            b'E' => return Err(String::from_utf8_lossy(&body).into_owned()),
+            _ => {}
+        }
+    }
+}
+
+/// `UNION ALL` of reads by key: each answers from what the read learned
+/// alone, and the statement is the same as ever: its order, a key twice, a
+/// key that is not there, a change since, a block's own rows, a right taken
+/// away, a column added.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_union_of_point_reads_answers_as_the_reads_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "expression_shape_unions").await);
+    let mut s = session(&db);
+    let mut kinds = vec![("shape_union_heap", ""), ("shape_union_parts", " PARTITION BY HASH (id)")];
+    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+        kinds.extend([("shape_union_col", " USING columnar"), ("shape_union_only", " USING column_only")]);
+    }
+    for (table, kind) in kinds {
+        // A column-only table takes no key.
+        let key = if kind == " USING column_only" { "" } else { " PRIMARY KEY" };
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id int{key}, v text, n numeric(10,2)){kind}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} SELECT g, 'v' || g, g + 0.5 FROM generate_series(1, 50) g")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (60, NULL, NULL)")).await;
+        let two = |a: i32, b: i32| {
+            format!("SELECT v, n FROM {table} WHERE id = {a} UNION ALL SELECT v, n FROM {table} WHERE id = {b}")
+        };
+        for round in 0..3 {
+            for a in 1..=12 {
+                let b = 40 - a;
+                let want = vec![format!("v{a}|{a}.50"), format!("v{b}|{b}.50")];
+                assert_eq!(asked(&db, &mut s, &two(a, b)).await.unwrap(), want, "{table}, round {round}");
+            }
+        }
+        if table == "shape_union_heap" && crate::core::storage_providers::file_sync::MAPS_FILES {
+            let before = crate::core::rql::express::test_counters::answered_on(table);
+            assert_eq!(asked(&db, &mut s, &two(3, 4)).await.unwrap(), ["v3|3.50", "v4|4.50"]);
+            assert_eq!(crate::core::rql::express::test_counters::answered_on(table), before + 2, "one read a branch");
+        }
+        assert_eq!(asked(&db, &mut s, &two(5, 5)).await.unwrap(), ["v5|5.50", "v5|5.50"], "{table}");
+        assert_eq!(asked(&db, &mut s, &two(99, 7)).await.unwrap(), ["v7|7.50"], "{table}");
+        assert!(asked(&db, &mut s, &two(98, 99)).await.unwrap().is_empty(), "{table}");
+        assert_eq!(asked(&db, &mut s, &two(60, 7)).await.unwrap(), ["NULL|NULL", "v7|7.50"], "{table}");
+        let three = format!("{} UNION ALL SELECT v, n FROM {table} WHERE id = 1;", two(2, 3));
+        assert_eq!(asked(&db, &mut s, &three).await.unwrap(), ["v2|2.50", "v3|3.50", "v1|1.50"], "{table}");
+        ok(&db, &mut s, &format!("DELETE FROM {table} WHERE id = 7")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (7, 'new', 0)")).await;
+        assert_eq!(asked(&db, &mut s, &two(7, 8)).await.unwrap(), ["new|0.00", "v8|8.50"], "{table}");
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (70, 'mine', 1)")).await;
+        assert_eq!(asked(&db, &mut s, &two(70, 8)).await.unwrap(), ["mine|1.00", "v8|8.50"], "{table}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(asked(&db, &mut s, &two(70, 8)).await.unwrap(), ["v8|8.50"], "{table}");
+        let error = asked(&db, &mut s, &format!("SELECT v FROM {table} WHERE id = 1 UNION ALL SELECT v FROM {table} WHERE id = 'x'"))
+            .await
+            .expect_err("not a number");
+        assert!(error.contains("22P02"), "{table}: {error}");
+    }
+
+    ok(&db, &mut s, "ALTER TABLE shape_union_heap ADD COLUMN w int DEFAULT 9").await;
+    let all = "SELECT * FROM shape_union_heap WHERE id = 1 UNION ALL SELECT * FROM shape_union_heap WHERE id = 2";
+    for _ in 0..4 {
+        assert_eq!(asked(&db, &mut s, all).await.unwrap(), ["1|v1|1.50|9", "2|v2|2.50|9"]);
+    }
+    ok(&db, &mut s, "ALTER TABLE shape_union_heap DROP COLUMN w").await;
+    assert_eq!(asked(&db, &mut s, all).await.unwrap(), ["1|v1|1.50", "2|v2|2.50"]);
+
+    // A role without the right is refused what the session has learned.
+    ok(&db, &mut s, "CREATE ROLE shape_union_reader").await;
+    ok(&db, &mut s, "SET ROLE shape_union_reader").await;
+    let error = asked(&db, &mut s, all).await.expect_err("no right to read");
+    assert!(error.contains("42501"), "{error}");
+    ok(&db, &mut s, "RESET ROLE").await;
+    assert_eq!(asked(&db, &mut s, all).await.unwrap(), ["1|v1|1.50", "2|v2|2.50"]);
+}

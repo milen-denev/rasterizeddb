@@ -2509,3 +2509,43 @@ async fn a_default_is_no_way_to_read_a_table_over_native() {
     let taken = ask("INSERT INTO df (id) VALUES (3)").await;
     assert_ne!(taken.first(), Some(&3), "{}", text(&taken));
 }
+
+/// A `UNION ALL` of reads by key, over native: each branch from its own
+/// learned parse, the answer that of the statement path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_union_of_point_reads_answers_as_the_reads_do() {
+    let (_dir, database) = database().await;
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, false);
+    for sql in [
+        "CREATE TABLE native_union (id INT PRIMARY KEY, v TEXT, n NUMERIC(10,2))",
+        "INSERT INTO native_union (id, v, n) VALUES (1, 'a', 1.5), (2, 'b', 2.5), (3, NULL, 3.5), (4, 'd', NULL)",
+    ] {
+        let out = run_native_query(sql, database.clone()).await;
+        assert_ne!(out.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&out));
+    }
+    let cells = |answer: &[u8]| -> Vec<Vec<Option<String>>> {
+        assert_eq!(answer.first(), Some(&2), "{}", text(answer));
+        crate::core::row::row::vec_into_rows(&answer[1..])
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.columns
+                    .iter()
+                    .map(|c| crate::core::rql::subquery::value_to_literal(&c.column_type, c.data.into_slice()))
+                    .collect()
+            })
+            .collect()
+    };
+    for (a, b) in [(1, 2), (2, 3), (3, 4), (4, 4), (9, 1), (2, 1), (1, 4)] {
+        let sql = format!("SELECT v, n FROM native_union WHERE id = {a} UNION ALL SELECT v, n FROM native_union WHERE id = {b}");
+        let plain = run_native_query(&sql, database.clone()).await;
+        let learned = run_native_query_learning(&sql, database.clone(), &session, None, None).await;
+        assert_eq!(cells(&learned), cells(&plain), "{sql}");
+    }
+    if crate::core::storage_providers::file_sync::MAPS_FILES {
+        let before = crate::core::rql::express::test_counters::answered_on("native_union");
+        let sql = "SELECT v, n FROM native_union WHERE id = 1 UNION ALL SELECT v, n FROM native_union WHERE id = 2";
+        run_native_query_learning(sql, database.clone(), &session, None, None).await;
+        assert_eq!(crate::core::rql::express::test_counters::answered_on("native_union"), before + 2);
+    }
+}
