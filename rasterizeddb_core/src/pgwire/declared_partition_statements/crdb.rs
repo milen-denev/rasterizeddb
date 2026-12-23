@@ -54,6 +54,7 @@ use crate::core::columnar::{chunk, crdb, group, store};
 use crate::core::database::relation::Relation;
 use crate::core::mvcc::owner::{self, OwnerKind};
 use crate::core::row::table::Table;
+use crate::core::rql::executor;
 use crate::core::storage_providers::backend::DbStorageProvider;
 use tokio::sync::mpsc::Sender;
 
@@ -617,7 +618,8 @@ const BYTES_PER_INSERT: usize = 1 << 20;
 
 /// Carries the rows of `staging` into `table` by `INSERT … VALUES`
 /// statements, each row's values as their text: what a replica replays and a
-/// change stream reports. How many rows.
+/// change stream reports. `at` is the one instant of every row and every
+/// replica. How many rows.
 async fn carry_by_values(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -626,15 +628,14 @@ async fn carry_by_values(
     staging: &str,
     columns: &[String],
     set: &[(String, String)],
+    at: &str,
 ) -> io::Result<Result<u64, Failure>> {
     let mut targets: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-    // One instant for every row and every replica.
-    let at = settling::instant(crate::core::rql::analytics::now());
     let mut fixed = String::new();
     for (column, value) in set {
         targets.push(quote_ident(column));
         fixed.push_str(", ");
-        fixed.push_str(&settling::at_instant(value, &at));
+        fixed.push_str(&settling::at_instant(value, at));
     }
     let head = format!("INSERT INTO {} ({}) VALUES ", quote_ident(table), targets.join(", "));
     // Each value as the wire would write it in text, the form a dump
@@ -654,12 +655,12 @@ async fn carry_by_values(
     if response.first() != Some(&2) {
         return Ok(Ok(0));
     }
-    let rows = tri!(crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| engine(e.to_string())));
-    drop(response);
+    // Taken apart a row at a time: a decoded row takes over a kilobyte.
+    let mut rows = tri!(crate::core::rql::row_pieces::HeldRows::of_answer(response).map_err(engine));
     let mut carried = 0u64;
     let mut sql = head.clone();
     let mut held = 0usize;
-    for row in &rows {
+    while let Some(row) = tri!(rows.next_row().map_err(engine)) {
         if held > 0 {
             sql.push_str(", ");
         }
@@ -1272,6 +1273,9 @@ struct Plan {
     /// The table made for the statement, and the statement that carries its
     /// rows on.
     staged: Option<(String, String)>,
+    /// Whether the target has triggers. The rows go on in one statement
+    /// then: a statement's trigger fires once for an import.
+    fires: bool,
     /// The bound the staged rows have to meet ([`bound_on`]).
     bound: Option<String>,
     /// The file's columns that are carried, when the rows go on by their
@@ -1428,6 +1432,113 @@ pub(in crate::pgwire) struct Importer {
     passed: bool,
     /// How many tables the session's statement had made for itself before.
     had: usize,
+    carried: Carried,
+}
+
+/// How far the rows in the table made for an import went on into the target.
+#[derive(Default)]
+struct Carried {
+    /// Those in it now.
+    waiting: u64,
+    /// Whether any went on, and how many the target stored.
+    any: bool,
+    stored: u64,
+    /// The checks of the target's keys onto itself that wait for the last row.
+    deferred: Vec<executor::DeferredSelfReferences>,
+    /// What one `INSERT` works out once.
+    pieces: Option<executor::InsertPieces>,
+    /// The instant of every row, once one was asked.
+    at: Option<String>,
+}
+
+/// So many rows wait in the table made for an import before they go on: about
+/// a row group's, which is what is read of it at once.
+fn carried_at_once() -> u64 {
+    100 * crate::core::rql::row_pieces::piece_rows() as u64
+}
+
+/// Writes the rows that wait in the table made for the import into `table`.
+async fn carry_on(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    tx: TxId,
+    table: &str,
+    plan: &Plan,
+    set: &[(String, String)],
+    carried: &mut Carried,
+) -> io::Result<Result<(), Failure>> {
+    let Some((staging, _)) = &plan.staged else { return Ok(Ok(())) };
+    let rows = std::mem::take(&mut carried.waiting);
+    carried.any = true;
+    if let Some(bound) = &plan.bound {
+        // (As text: `dp::rows` gives a number's stored bytes.)
+        let sql = format!("SELECT count(*)::text FROM {} WHERE {bound}", quote_ident(staging));
+        let within = tri!(dp::rows(database, &sql, Some(tx)).await.map_err(engine));
+        if within.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok()) != Some(rows) {
+            return Ok(Err(refuse("23514", format!("new row for relation \"{table}\" violates partition constraint"))));
+        }
+    }
+    // What fires triggers holds every row of the statement, taken apart.
+    let mut room = crate::core::large_memory::Growth::default();
+    if plan.fires {
+        tri!(room.reach(rows.saturating_mul(plan.orders.len() as u64 * TRIGGERED_VALUE)).map_err(engine));
+    }
+    let at = carried.at.get_or_insert_with(|| settling::instant(crate::core::rql::analytics::now())).clone();
+    let mut run = carry(database, state, tx, table, plan, set, at);
+    if !plan.fires {
+        let known = carried.pieces.take().unwrap_or_else(|| executor::InsertPieces::of(vec![table.to_string()]));
+        let pieces = &mut carried.pieces;
+        run = Box::pin(async move {
+            let (ran, known) = executor::pieces_of_one_insert(known, run).await;
+            *pieces = Some(known);
+            ran
+        });
+    }
+    // A row may name one of a later group as its parent.
+    let ran = if database.may_reference_itself() {
+        match executor::statement_foreign_keys_scope(run).await {
+            Ok((ran, deferred)) => {
+                if !deferred.is_empty() {
+                    carried.deferred.push(deferred);
+                }
+                ran?
+            }
+            Err(ran) => ran?,
+        }
+    } else {
+        run.await?
+    };
+    let stored = tri!(ran);
+    // (A trigger may keep a row out, or a rule of its own put it
+    // elsewhere: what is counted is what was stored.)
+    if stored != rows && !has_triggers(database, table).await {
+        return Ok(Err(engine(format!("{rows} rows were read from the file and {stored} were stored in \"{table}\""))));
+    }
+    carried.stored += stored;
+    Ok(Ok(()))
+}
+
+/// About what one value takes in a statement whose rows fire triggers.
+const TRIGGERED_VALUE: u64 = 300;
+
+/// The statement, or the statements, of [`carry_on`]. Boxed with its type
+/// hidden, as [`copy_push`] is.
+fn carry<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    tx: TxId,
+    table: &'a str,
+    plan: &'a Plan,
+    set: &'a [(String, String)],
+    at: String,
+) -> analytics::Boxed<'a, io::Result<Result<u64, Failure>>> {
+    Box::pin(async move {
+        let Some((staging, carry)) = &plan.staged else { return Ok(Ok(0)) };
+        match &plan.by_values {
+            Some(columns) => carry_by_values(database, state, tx, table, staging, columns, set, &at).await,
+            None => Ok(run_internal(database, state, carry).await?.map(|tag| tag_count(&tag)).map_err(engine)),
+        }
+    })
 }
 
 /// Leaves `header` the columns `named`, in the file's order. Per column it
@@ -1487,7 +1598,7 @@ impl Importer {
             return Ok(Err(no_table(&table)));
         }
         let had = state.own_tables.len();
-        Ok(Ok(Importer { tx, table, columns, once, set, publish, reader: crdb::Reader::default(), plan: None, kept: None, rows: 0, passed: false, had }))
+        Ok(Ok(Importer { tx, table, columns, once, set, publish, reader: crdb::Reader::default(), plan: None, kept: None, rows: 0, passed: false, had, carried: Carried::default() }))
     }
 
     async fn push(&mut self, database: &Arc<Database>, state: &mut SessionState, bytes: &[u8]) -> io::Result<Result<(), Failure>> {
@@ -1537,6 +1648,15 @@ impl Importer {
         let plan = self.plan.as_ref().expect("a group follows the header");
         let mut encoded = Vec::with_capacity(groups.len());
         for g in &groups {
+            // The rows of a table that takes no groups go on when there are
+            // enough of them, and are gone from the table made for them.
+            if self.carried.waiting >= carried_at_once() && !plan.fires {
+                let added = owner::under(&database.transactions, tx, OwnerKind::Block, store::append(&plan.into, std::mem::take(&mut encoded), tx)).await;
+                tri!(added.map_err(io_failure));
+                tri!(carry_on(database, state, tx, table, plan, &self.set, &mut self.carried).await?);
+                let staging = plan.staged.as_ref().map_or("", |(staging, _)| staging);
+                tri!(run_own(database, state, staging, &format!("DELETE FROM {}", quote_ident(staging)), false).await?);
+            }
             for (order, name) in &plan.required {
                 let filled = g.chunks.iter().any(|c| plan.orders[c.column as usize] == *order && c.stats.nulls == 0);
                 if !filled && g.rows > 0 {
@@ -1549,6 +1669,7 @@ impl Importer {
                 tri!(note_group(database, tx, table, noted, &bytes, &fields, &metas, g.rows));
             }
             self.rows += g.rows as u64;
+            self.carried.waiting += if plan.staged.is_some() { g.rows as u64 } else { 0 };
             encoded.push(store::Encoded::from_parts(bytes, metas, g.rows, fields));
         }
         let added = owner::under(&database.transactions, tx, OwnerKind::Block, store::append(&plan.into, encoded, tx)).await;
@@ -1568,32 +1689,21 @@ impl Importer {
         if self.passed {
             return Ok(Ok(0));
         }
-        let Importer { tx, table, set, publish, reader, plan, mut rows, .. } = self;
+        let Importer { tx, table, set, publish, reader, plan, mut rows, mut carried, .. } = self;
         let table = table.as_str();
         let (header, sha256) = tri!(reader.finish().map_err(bad_file));
         debug_assert_eq!(header.rows, rows);
         let Some(plan) = plan else { return Ok(Err(bad_file("the file ends early".to_string()))) };
-        let Plan { into, staged, bound, by_values, remembered, .. } = plan;
+        if plan.staged.is_some() && (carried.waiting > 0 || !carried.any) {
+            tri!(carry_on(database, state, tx, table, &plan, &set, &mut carried).await?);
+        }
+        for deferred in std::mem::take(&mut carried.deferred) {
+            tri!(executor::check_deferred_self_references_in_txn(database, deferred, tx).await.map_err(engine));
+        }
+        let Plan { into, staged, remembered, .. } = plan;
         drop(into);
-        if let Some((staging, carry)) = staged {
-            if let Some(bound) = bound {
-                // (As text: `dp::rows` gives a number's stored bytes.)
-                let sql = format!("SELECT count(*)::text FROM {} WHERE {bound}", quote_ident(&staging));
-                let within = tri!(dp::rows(database, &sql, Some(tx)).await.map_err(engine));
-                if within.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok()) != Some(rows) {
-                    return Ok(Err(refuse("23514", format!("new row for relation \"{table}\" violates partition constraint"))));
-                }
-            }
-            let stored = match &by_values {
-                Some(columns) => tri!(carry_by_values(database, state, tx, table, &staging, columns, &set).await?),
-                None => tag_count(&tri!(run_internal(database, state, &carry).await?.map_err(engine))),
-            };
-            // (A trigger may keep a row out, or a rule of its own put it
-            // elsewhere: what is counted is what was stored.)
-            if stored != rows && !has_triggers(database, table).await {
-                return Ok(Err(engine(format!("{rows} rows were read from the file and {stored} were stored in \"{table}\""))));
-            }
-            rows = stored;
+        if let Some((staging, _)) = staged {
+            rows = carried.stored;
             tri!(run_own(database, state, &staging, &format!("DROP TABLE {}", quote_ident(&staging)), true).await?);
         }
         if let Some(id) = remembered {
@@ -2023,7 +2133,7 @@ async fn plan_for(
         let into = tri!(plain(database, tx, table, TableMode::RowExclusive).await);
         let required = taken.iter().filter(|f| not_null(&f.name)).map(|f| (f.write_order, f.name.clone())).collect();
         let noted = by_notes.then(|| taken.iter().map(|f| (*f).clone()).collect());
-        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None, bound: None, by_values: None, remembered, noted })));
+        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None, fires: false, bound: None, by_values: None, remembered, noted })));
     }
     let bound = if parent { None } else { tri!(bound_on(database, state, tx, table, header, set, &has_default).await) };
     let staging = staging_name();
@@ -2072,8 +2182,9 @@ async fn plan_for(
         values.join(", "),
         quote_ident(&staging)
     );
+    let fires = has_triggers(database, table).await;
     let by_values = sent_on.then(|| header.columns.iter().filter(|c| !is_set(&c.name)).map(|c| c.name.clone()).collect());
-    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)), bound, by_values, remembered, noted: None })))
+    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)), fires, bound, by_values, remembered, noted: None })))
 }
 
 #[cfg(test)]
