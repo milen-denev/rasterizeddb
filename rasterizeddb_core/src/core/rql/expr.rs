@@ -3434,7 +3434,8 @@ fn compared_once(text: &str, subject: &str, mut comparisons: Vec<&mut Condition>
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
     let number = Expr::Literal { bytes: (hasher.finish() as i64).to_le_bytes().to_vec(), db_type: DbType::I64 };
-    let again = vec![number.clone(), Expr::Cast(Box::new(Expr::Null), static_type(&read))];
+    let ty = if yields_timestamp(&read) { DbType::TIMESTAMP } else { static_type(&read) };
+    let again = vec![number.clone(), Expr::Cast(Box::new(Expr::Null), ty)];
     for (i, comparison) in comparisons.iter_mut().enumerate() {
         *comparison.left = if i == 0 {
             Expr::Call(TextFunc::Pg(PgFunc::Kept), vec![number.clone(), read.clone()])
@@ -4382,6 +4383,11 @@ pub fn yields_timestamp(expr: &Expr) -> bool {
             (more::is_of_its_second(*index) && args.get(1).is_some_and(yields_timestamp))
                 || (more::is_in_zone(*index) && args.first().is_some_and(yields_timestamp))
         }
+        // The kept value itself ([`compared_once`]).
+        Expr::Call(
+            TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::Kept | crate::core::rql::pg_functions::PgFunc::KeptAgain),
+            args,
+        ) => args.get(1).is_some_and(yields_timestamp),
         Expr::Call(TextFunc::Pg(func), _) => crate::core::rql::pg_functions::yields_timestamp(*func),
         Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => common_timestamp(args.iter()),
         Expr::NullIf(lhs, _) => yields_timestamp(lhs),
