@@ -99,6 +99,12 @@ internal sealed class Connector : IDisposable
 
     public bool NoticesEnabled { get; private set; }
 
+    /// <summary>Whether the other side said that its 57P03 always means that nothing of the statement ran.</summary>
+    public bool RefusalsExact;
+
+    /// <summary>Whether a request was answered. Until then a TLS session ticket may lie unread on the socket.</summary>
+    private bool _answered;
+
     /// <summary>Where this connection's notices go; set by whoever holds it.</summary>
     public Action<RasterizedDbNotice>? NoticeSink;
 
@@ -113,6 +119,33 @@ internal sealed class Connector : IDisposable
     }
 
     public long IdleMs => Environment.TickCount64 - LastUsed;
+
+    /// <summary>
+    /// Whether the other side has closed the connection, looked up without waiting. Between requests
+    /// nothing is on its way, so anything to read (a TLS goodbye, a last error) comes with a close too.
+    /// One answered within the last millisecond is not looked at.
+    /// </summary>
+    public bool Gone()
+    {
+        if (Broken)
+        {
+            return true;
+        }
+
+        if (!Settings.CheckConnection || IdleMs <= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            return _socket.Poll(0, SelectMode.SelectRead) && (_answered || _socket.Available == 0);
+        }
+        catch (Exception e) when (e is SocketException or ObjectDisposedException)
+        {
+            return true;
+        }
+    }
 
     // ------------------------------------------------------------------ opening
 
@@ -179,7 +212,12 @@ internal sealed class Connector : IDisposable
 
             if (e is OperationCanceledException && !cancellation.IsCancellationRequested)
             {
-                throw new RasterizedDbException(RasterizedDbErrorKind.Timeout, $"connecting to {settings.DataSourceName} timed out", inner: e);
+                throw new RasterizedDbException(RasterizedDbErrorKind.Timeout, $"connecting to {settings.DataSourceName} timed out", inner: e) { NotSent = true };
+            }
+
+            if (e is RasterizedDbException { Kind: RasterizedDbErrorKind.Transport or RasterizedDbErrorKind.Timeout } early)
+            {
+                early.NotSent = true;
             }
 
             if (e is RasterizedDbException or OperationCanceledException)
@@ -187,7 +225,7 @@ internal sealed class Connector : IDisposable
                 throw;
             }
 
-            throw new RasterizedDbException(RasterizedDbErrorKind.Transport, $"could not connect to {settings.DataSourceName}: {e.Message}", inner: e);
+            throw new RasterizedDbException(RasterizedDbErrorKind.Transport, $"could not connect to {settings.DataSourceName}: {e.Message}", inner: e) { NotSent = true };
         }
     }
 
@@ -249,6 +287,13 @@ internal sealed class Connector : IDisposable
 
     private static RasterizedDbException AuthFailed(string message) => new(RasterizedDbErrorKind.Authentication, message);
 
+    /// <summary>A login refused with a message of the server's: "not now" can be tried again, a wrong password cannot.</summary>
+    private static RasterizedDbException AuthRefused(string text)
+    {
+        var refusal = RasterizedDbException.FromServer(text);
+        return new RasterizedDbException(RasterizedDbErrorKind.Authentication, refusal.Message, refusal.SqlState) { NotSent = refusal.IsAway };
+    }
+
     private async ValueTask Authenticate(byte[]? binding, bool async, CancellationToken token)
     {
         var settings = Settings;
@@ -304,7 +349,7 @@ internal sealed class Connector : IDisposable
                 case ServerSasl:
                     throw AuthFailed("the server asks for a password: peer login needs a unix socket under --rdb-socket-auth peer");
                 default:
-                    throw AuthFailed(text);
+                    throw AuthRefused(text);
             }
         }
 
@@ -315,7 +360,7 @@ internal sealed class Connector : IDisposable
             case ServerOk:
                 throw AuthFailed("the server let the connection in without a password exchange, so it never proved who it is; log in with Login=Trust if that server is meant");
             default:
-                throw AuthFailed(text);
+                throw AuthRefused(text);
         }
 
         var scram = new ScramClient(settings.Username!, settings.Password!, binding ?? throw AuthFailed("this connection has no channel binding"));
@@ -327,7 +372,7 @@ internal sealed class Connector : IDisposable
         (tag, text) = await AuthReply(async, token).ConfigureAwait(false);
         if (tag != ServerContinue)
         {
-            throw AuthFailed(text);
+            throw AuthRefused(text);
         }
 
         // PBKDF2 over up to a million rounds: off the caller's thread pool turn when it can be.
@@ -341,7 +386,7 @@ internal sealed class Connector : IDisposable
         (tag, text) = await AuthReply(async, token).ConfigureAwait(false);
         if (tag != ServerOk)
         {
-            throw AuthFailed(text);
+            throw AuthRefused(text);
         }
 
         scram.Verify(text);
@@ -366,6 +411,28 @@ internal sealed class Connector : IDisposable
     }
 
     /// <summary>
+    /// The error of a request sent ahead of a statement (a setup request, a question about what the
+    /// server knows) when it says "not now": it tells nothing about the server's abilities, and the
+    /// statement it was sent for has not been sent.
+    /// </summary>
+    public static RasterizedDbException? Away(ReadOnlySpan<byte> answer, int at)
+    {
+        if (answer.Length <= at + 1 || answer[at] != Answer.Error)
+        {
+            return null;
+        }
+
+        var error = RasterizedDbException.FromServer(Encoding.UTF8.GetString(answer[(at + 1)..]));
+        if (!error.IsAway)
+        {
+            return null;
+        }
+
+        error.NotSent = true;
+        return error;
+    }
+
+    /// <summary>
     /// The requests a connection sends before any statement: the database or role of a connection that
     /// ran no exchange, then the request for notices.
     /// </summary>
@@ -383,6 +450,11 @@ internal sealed class Connector : IDisposable
                 var span = answer.Span;
                 if (span.Length == 0 || span[0] != Answer.Simple)
                 {
+                    if (Away(span, 0) is { } away)
+                    {
+                        throw away;
+                    }
+
                     var detail = span.Length > 1 && span[0] == Answer.Error ? Encoding.UTF8.GetString(span[1..]) : "an answer of another kind";
                     throw AuthFailed($"this server cannot {what} (it predates the request), so the connection was not used: {detail}");
                 }
@@ -391,8 +463,13 @@ internal sealed class Connector : IDisposable
                 {
                     throw error.SqlState == "0A000"
                         ? AuthFailed($"this server cannot {what}, so the connection was not used: {error.Message}")
-                        : new RasterizedDbException(RasterizedDbErrorKind.Authentication, error.Message, error.SqlState);
+                        : new RasterizedDbException(RasterizedDbErrorKind.Authentication, error.Message, error.SqlState)
+                        {
+                            NotSent = RasterizedDbException.Refused(error.Message, error.SqlState, false).IsAway,
+                        };
                 }
+
+                RefusalsExact |= SimpleAnswer.SaysExact(span[1..]);
             }
             finally
             {
@@ -409,6 +486,7 @@ internal sealed class Connector : IDisposable
             // A server that predates notices refuses the request without running anything, and simply
             // sends none.
             NoticesEnabled = answer.Length > 0 && answer.Span[0] == Answer.Simple && SimpleAnswer.FirstError(answer.Span[1..]) is null;
+            RefusalsExact |= NoticesEnabled && SimpleAnswer.SaysExact(answer.Span[1..]);
             answer.Return();
         }
 
@@ -538,6 +616,7 @@ internal sealed class Connector : IDisposable
             throw;
         }
 
+        _answered |= !plain;
         return new Response(body, size);
     }
 
@@ -552,7 +631,7 @@ internal sealed class Connector : IDisposable
     {
         if (Broken)
         {
-            throw new RasterizedDbException(RasterizedDbErrorKind.Transport, "the connection is closed");
+            throw new RasterizedDbException(RasterizedDbErrorKind.Transport, "the connection is closed") { NotSent = true };
         }
 
         var timeoutMs = timeoutSeconds <= 0 ? Timeout.Infinite : checked(timeoutSeconds * 1000 + AnswerGraceMs);

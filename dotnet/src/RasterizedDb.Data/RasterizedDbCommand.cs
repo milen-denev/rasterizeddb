@@ -380,6 +380,7 @@ public sealed class RasterizedDbCommand : DbCommand
                 var response = await connector.Exchange(async, 30, cancellation).ConfigureAwait(false);
                 var span = response.Span;
                 var at = connector.TakeNotices(span);
+                ThrowIfAway(ref response, at);
                 known = span.Length > at && span[at] == Answer.Rows;
                 response.Return();
                 source.SetCancelableSupported(known.Value);
@@ -409,6 +410,19 @@ public sealed class RasterizedDbCommand : DbCommand
     }
 
     private static long _probeSequence;
+
+    /// <summary>
+    /// A question answered "not now" says nothing about what the server knows, so nothing is concluded
+    /// from it, and the statement it was asked for has not been sent.
+    /// </summary>
+    private static void ThrowIfAway(ref Response response, int at)
+    {
+        if (Connector.Away(response.Span, at) is { } away)
+        {
+            response.Return();
+            throw away;
+        }
+    }
 
     /// <summary>
     /// The caller's token was cancelled while the statement runs on a connection of its own: the server
@@ -453,6 +467,7 @@ public sealed class RasterizedDbCommand : DbCommand
         var response = await connector.Exchange(async, 30, cancellation).ConfigureAwait(false);
         var span = response.Span;
         var at = connector.TakeNotices(span);
+        ThrowIfAway(ref response, at);
         var supported = span.Length > at && span[at] == Answer.Rows;
         response.Return();
         source.SetExecSupported(supported);
@@ -509,8 +524,14 @@ public sealed class RasterizedDbCommand : DbCommand
         {
             stoppable = await Build(connector, source, parsed, text, async, cancellation).ConfigureAwait(false) && cancellation.CanBeCanceled;
         }
-        catch
+        catch (Exception e)
         {
+            if (e is RasterizedDbException { Kind: RasterizedDbErrorKind.Transport or RasterizedDbErrorKind.Timeout } early)
+            {
+                // Lost on a question asked ahead of the statement, which has not been sent.
+                early.NotSent = true;
+            }
+
             connector.Writer.Reset();
             throw;
         }
@@ -549,7 +570,7 @@ public sealed class RasterizedDbCommand : DbCommand
         catch (RasterizedDbException e) when (wasInBlock && e.Kind is RasterizedDbErrorKind.Transport or RasterizedDbErrorKind.Timeout)
         {
             // The request may have been a COMMIT the server carried out before the connection went.
-            var unknown = text || parsed.Verb == TransactionVerb.End;
+            var unknown = !e.NotSent && (text || parsed.Verb == TransactionVerb.End);
             connection.TransactionLost();
             throw new RasterizedDbException(
                 RasterizedDbErrorKind.TransactionLost,
@@ -617,7 +638,26 @@ public sealed class RasterizedDbCommand : DbCommand
                 "Open a RasterizedDbConnection and use BeginTransaction.");
         }
 
-        var mux = await source.Mux(cancellation).ConfigureAwait(false);
+        var again = false;
+
+        while (true)
+        {
+            var mux = await source.Mux(cancellation).ConfigureAwait(false);
+            try
+            {
+                return await RunOn(mux, source, parsed, text, mode, behavior, cancellation).ConfigureAwait(false);
+            }
+            catch (RasterizedDbException e) when (e.NotSent && e.Kind == RasterizedDbErrorKind.Transport && !again)
+            {
+                // The shared connection closed before the statement left: it goes out once more, on
+                // the connection that takes its place.
+                again = true;
+            }
+        }
+    }
+
+    private async ValueTask<Outcome> RunOn(MuxConnector mux, RasterizedDbDataSource source, ParsedSql parsed, bool text, Mode mode, CommandBehavior behavior, CancellationToken cancellation)
+    {
         var timeout = _timeout ?? source.Settings.CommandTimeoutSeconds;
         Response response;
         var writer = new ByteWriter(512);
@@ -630,6 +670,7 @@ public sealed class RasterizedDbCommand : DbCommand
                 var probe = await mux.Exchange(writer, 30, cancellation).ConfigureAwait(false);
                 var answer = probe.Span;
                 var at = mux.Connector.TakeNotices(answer);
+                ThrowIfAway(ref probe, at);
                 exec = answer.Length > at && answer[at] == Answer.Rows;
                 probe.Return();
                 source.SetExecSupported(exec.Value);
@@ -645,6 +686,7 @@ public sealed class RasterizedDbCommand : DbCommand
                     var probe = await mux.Exchange(writer, 30, cancellation).ConfigureAwait(false);
                     var answer = probe.Span;
                     var at = mux.Connector.TakeNotices(answer);
+                    ThrowIfAway(ref probe, at);
                     known = answer.Length > at && answer[at] == Answer.Rows;
                     probe.Return();
                     source.SetCancelableSupported(known.Value);
@@ -710,7 +752,7 @@ public sealed class RasterizedDbCommand : DbCommand
         var kind = span[at];
         if (kind == Answer.Error)
         {
-            var error = RasterizedDbException.FromServer(Encoding.UTF8.GetString(span[(at + 1)..]));
+            var error = RasterizedDbException.FromServer(Encoding.UTF8.GetString(span[(at + 1)..]), connector.RefusalsExact);
             if (connector.InBlock)
             {
                 // A failed COMMIT has ended the block; any other failure leaves it open, and failed.
@@ -812,6 +854,16 @@ public sealed class RasterizedDbCommand : DbCommand
             throw new RasterizedDbException(RasterizedDbErrorKind.Protocol, "the server sent an empty answer");
         }
 
+        if (span[0] == Answer.Error
+            && RasterizedDbException.FromServer(Encoding.UTF8.GetString(span[1..]), connector.RefusalsExact) is { SqlState: { } code } refusal
+            && !code.StartsWith("42", StringComparison.Ordinal)
+            && !code.StartsWith("0A", StringComparison.Ordinal))
+        {
+            // A gateway's own error comes in this form whatever form was asked for.
+            connector.BlockFailed = connector.InBlock;
+            throw refusal;
+        }
+
         if (span[0] != Answer.Simple)
         {
             // The refusal of a server that predates the form: the prefix made the request two
@@ -839,6 +891,7 @@ public sealed class RasterizedDbCommand : DbCommand
             throw;
         }
 
+        connector.RefusalsExact |= scan.RefusalsExact;
         if (scan.Status != 0)
         {
             connector.InBlock = scan.Status != (byte)'I';
@@ -848,7 +901,7 @@ public sealed class RasterizedDbCommand : DbCommand
         if (scan.Error is { } error)
         {
             results.Clear();
-            throw new RasterizedDbException(RasterizedDbErrorKind.Server, error.Message, error.SqlState);
+            throw RasterizedDbException.Refused(error.Message, error.SqlState, connector.RefusalsExact);
         }
 
         var outcome = new Outcome { Affected = scan.Affected };
