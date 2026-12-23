@@ -6749,7 +6749,8 @@ async fn describe_for_wire(
     // statistics flush and scheduler).
     // A join's row lock, as the statement runs it: the join without the
     // clause (`join_lock_split`).
-    if Box::pin(view_locks::concerns(database, query)).await
+    if view_locks::may_lock(query)
+        && Box::pin(view_locks::concerns(database, query)).await
         && let Some(plain) = view_locks::unlocked(query)
     {
         return Box::pin(describe_for_wire(database, &plain)).await;
@@ -13680,8 +13681,11 @@ where
     if let Some((code, message)) = view_locks::named(stmt) {
         return fail_statement(state, stream, &code, &message).await;
     }
-    let locks_a_view = view_locks::concerns(database, stmt).await;
-    let mut join_locked = if locks_a_view { None } else { join_lock_split(database, stmt) };
+    let locks_a_view = view_locks::may_lock(stmt) && Box::pin(view_locks::concerns(database, stmt)).await;
+    // A role held to policies has them held by the split, where no view is read.
+    let split = !locks_a_view || policy_paths::held_role(state) && !crate::core::rql::views::names_a_known_view(database, stmt);
+    let mut join_locked = if split { join_lock_split(database, stmt) } else { None };
+    let locks_a_view = locks_a_view && join_locked.is_none();
     // The relations it locked, for a role held to policies.
     let mut locked: Vec<(String, String)> = Vec::new();
     if let Some((locks, plain)) = &mut join_locked

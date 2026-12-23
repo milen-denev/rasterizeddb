@@ -60,7 +60,7 @@ pub(super) struct Item {
 }
 
 /// Whether `stmt` may have a locking clause: all that another statement pays.
-fn may_lock(stmt: &str) -> bool {
+pub(super) fn may_lock(stmt: &str) -> bool {
     use crate::core::sql_scan::contains_ignore_ascii_case as has;
     has(stmt, b"for") && (has(stmt, b"update") || has(stmt, b"share"))
 }
@@ -194,6 +194,10 @@ fn parts(text: &str) -> Result<Option<Parts>, &'static str> {
     let from = lock_set::find_at_depth(&toks, list..end, |i| is(i, "FROM") && !is(i - 1, "DISTINCT"));
     let after = from.map_or(list, |f| f + 1);
     let tail = find(after, TAIL).unwrap_or(end);
+    // A derived table's own clause, under that of the query around it.
+    if find(tail, &["FOR"]).is_some() {
+        return Ok(None);
+    }
     if find(tail, &["GROUP"]).is_some() {
         return Err("GROUP BY clause");
     }
