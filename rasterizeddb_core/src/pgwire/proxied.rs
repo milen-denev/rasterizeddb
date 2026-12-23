@@ -1583,6 +1583,44 @@ mod reading_tests {
         root.terminate().await;
     }
 
+    /// What `DELETE` of a tenant relies on: a gateway keeps the session of a
+    /// client that is connected, and the DROP ends it there and goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forced_drop_ends_a_session_its_front_end_keeps() {
+        let catalog = DatabaseCatalog::open(None, "app").await.unwrap();
+        catalog.create("gone").await.unwrap();
+        let login = ProxiedLogin {
+            user: "root".into(),
+            superuser: true,
+            authenticated: false,
+            database: "gone".into(),
+            verifier: None,
+            bootstrap_user: None,
+            upstream_password: None,
+        };
+        let options = BridgeOptions {
+            login,
+            limits: ConnectionLimits::default(),
+            watch: None,
+            parameters: HashMap::new(),
+            lenient_booleans: false,
+            implicit_assignment: false,
+            room_given: false,
+            port: None,
+        };
+        let mut bridge = PgBridge::open(catalog.clone(), "gone", options).await.unwrap();
+        bridge.query("BEGIN");
+        while bridge.next().await.unwrap().tag != b'Z' {}
+        let dropped = catalog.drop_database_force("gone", "app");
+        tokio::time::timeout(std::time::Duration::from_secs(20), dropped).await.expect("the drop ends").unwrap();
+        assert!(catalog.get("gone").is_none());
+        bridge.query("SELECT 1");
+        // Told that it was ended, perhaps; then nothing.
+        while let Ok(frame) = bridge.next().await {
+            assert_eq!(frame.tag, b'E', "the session is gone");
+        }
+    }
+
     /// What a front end runs as one ends between two of its statements, with
     /// its time or a cancel. What puts it back still runs, and what follows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

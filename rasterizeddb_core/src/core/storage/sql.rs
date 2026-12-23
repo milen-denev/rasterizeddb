@@ -102,7 +102,8 @@ pub fn for_database(sql: &str) -> Option<(&str, String)> {
         let open = s[..s.len() - 1].rfind('"')?;
         (&s[..open], s[open + 1..s.len() - 1].to_string())
     } else {
-        let at = s.rfind(char::is_whitespace)?;
+        // SQL's own spaces, each one byte: a path may hold others (U+00A0).
+        let at = s.rfind(|c: char| c.is_ascii_whitespace())?;
         (&s[..at], s[at + 1..].to_ascii_lowercase())
     };
     if name.is_empty() {
@@ -120,7 +121,21 @@ pub fn for_database(sql: &str) -> Option<(&str, String)> {
     if rest.len() == before_for.len() || rest.is_empty() {
         return None;
     }
+    // The end of a path is no such tail: `'/mnt/x for database y'`.
+    if ends_in_quotes(rest) {
+        return None;
+    }
     Some((&head[..rest.len()], name))
+}
+
+/// Whether the end of `text` is inside a quoted value.
+fn ends_in_quotes(text: &str) -> bool {
+    text.bytes().fold(None, |open, b| match open {
+        Some(q) if q == b => None,
+        None if b == b'\'' || b == b'"' => Some(b),
+        _ => open,
+    })
+    .is_some()
 }
 
 /// The table `STORAGE MOVE TABLE <t> TO …` or `STORAGE PLACE TABLE <t> AT
@@ -153,7 +168,30 @@ fn unquote(value: &str) -> &str {
     value
 }
 
-/// Splits a statement into words, keeping a quoted run together.
+/// The text of a word [`words`] gave: without its quotes, and the quote
+/// written twice inside them as one.
+fn quoted_text(word: &str) -> String {
+    let bare = unquote(word);
+    match word.trim().chars().next() {
+        Some(quote @ ('\'' | '"')) if bare.len() + 2 == word.trim().len() => {
+            bare.replace(&format!("{quote}{quote}"), &quote.to_string())
+        }
+        _ => bare.to_string(),
+    }
+}
+
+/// The path a word names. In double quotes it came as a name does, its spaces
+/// and punctuation stood in for (`sql_scan::stored_identifiers`).
+fn path_text(word: &str) -> String {
+    let text = quoted_text(word);
+    if word.trim().starts_with('"') {
+        return crate::core::sql_scan::shown_spaces(&text).into_owned();
+    }
+    text
+}
+
+/// Splits a statement into words, keeping a quoted run together. A quote
+/// written twice inside one is part of it.
 ///
 /// A path is quoted and may contain spaces, so splitting on whitespace alone
 /// would cut `'/mnt/my disk'` in half — and the halves would be created as two
@@ -163,11 +201,15 @@ fn words(statement: &str) -> Vec<String> {
     let mut current = String::new();
     let mut quote: Option<char> = None;
 
-    for ch in statement.chars() {
+    let mut chars = statement.chars().peekable();
+    while let Some(ch) = chars.next() {
         match quote {
             Some(q) => {
                 current.push(ch);
-                if ch == q {
+                if ch == q && chars.peek() == Some(&q) {
+                    current.push(q);
+                    chars.next();
+                } else if ch == q {
                     quote = None;
                     out.push(std::mem::take(&mut current));
                 }
@@ -198,7 +240,7 @@ fn with_options(statement: &str) -> Result<Vec<(String, String)>, String> {
     let Some(at) = with_clause_at(statement) else {
         return Ok(Vec::new());
     };
-    let tail = statement[at + " WITH ".len()..].trim();
+    let tail = statement[at + " WITH".len()..].trim();
     let inner = tail
         .strip_prefix('(')
         .and_then(|rest| rest.strip_suffix(')'))
@@ -228,7 +270,9 @@ fn with_options(statement: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// The last ` WITH ` that is not inside a quoted value.
+/// The last ` WITH ` that is not inside a quoted value: on a line of its own
+/// and with nothing before its `(` too. Those were not seen, and the location
+/// was added without its options.
 ///
 /// A plain `rfind` finds one written *inside* a value — `SECRET_ACCESS_KEY =
 /// 'a WITH b'` — and cuts the statement there, which shifts every option after
@@ -250,7 +294,9 @@ fn with_clause_at(statement: &str) -> Option<usize> {
                 if byte == b'\'' || byte == b'"' {
                     quote = Some(byte);
                 } else if bytes[index..].len() >= 6
-                    && bytes[index..index + 6].eq_ignore_ascii_case(b" with ")
+                    && byte.is_ascii_whitespace()
+                    && bytes[index + 1..index + 5].eq_ignore_ascii_case(b"with")
+                    && (bytes[index + 5].is_ascii_whitespace() || bytes[index + 5] == b'(')
                 {
                     found = Some(index);
                 }
@@ -455,7 +501,8 @@ fn add_location(
 /// `STORAGE DROP LOCATION '<path>'`
 fn drop_location(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let path = location_argument(tokens, 2)?;
-    let removed = pool(database)?.drop_location(&path)?;
+    let pool = pool(database)?;
+    let removed = pool.drop_location(&pool.as_named(&path))?;
     Ok(vec![format!("{} is no longer a storage location", removed)])
 }
 
@@ -466,7 +513,8 @@ fn set_enabled(
     enabled: bool,
 ) -> Result<Vec<String>, String> {
     let path = location_argument(tokens, 2)?;
-    let changed = pool(database)?.set_enabled(&path, enabled)?;
+    let pool = pool(database)?;
+    let changed = pool.set_enabled(&pool.as_named(&path), enabled)?;
     Ok(vec![if enabled {
         format!("{} takes new tables again", changed)
     } else {
@@ -498,6 +546,7 @@ fn alter_location(
     let value = unquote(value);
 
     let pool = pool(database)?;
+    let path = pool.as_named(&path);
     match key.as_str() {
         "role" => {
             let role = LocationRole::parse(value)
@@ -635,6 +684,14 @@ fn own_directory(target: String, database: &Arc<Database>) -> String {
     target
 }
 
+/// `backend` with its directory under the name the pool has it by.
+fn as_named(pool: &StorageManager, backend: super::TableBackend) -> super::TableBackend {
+    match backend {
+        super::TableBackend::Directory(path) => super::TableBackend::Directory(pool.as_named(&path)),
+        other => other,
+    }
+}
+
 fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, String> {
     let (table, target) = table_and_path(tokens, "AT")?;
     if let Some(why) = super::table_name_refusal(&table, true) {
@@ -642,7 +699,7 @@ fn place_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String
     }
     let target = own_directory(target, database);
     let pool = pool(database)?;
-    let backend = super::TableBackend::parse(&target);
+    let backend = as_named(pool, super::TableBackend::parse(&target));
 
     // A partitioned table never takes a placement (§3.1): its partitions
     // open from their map entries. Refused for one whose schema could not be
@@ -758,7 +815,7 @@ async fn move_table(tokens: &[String], database: &Arc<Database>) -> Result<Vec<S
         return Err(why);
     }
     let target = own_directory(target, database);
-    let destination = super::TableBackend::parse(&target);
+    let destination = as_named(pool(database)?, super::TableBackend::parse(&target));
     database
         .refuse_partitioned(&table, "STORAGE MOVE TABLE (a partition moves with MOVE PARTITION, in a later version)")
         .map_err(|e| e.to_string())?;
@@ -804,7 +861,23 @@ fn location_argument(tokens: &[String], index: usize) -> Result<String, String> 
     let path = tokens
         .get(index)
         .ok_or("expected a path, as LOCATION '/mnt/disk2'")?;
-    Ok(unquote(path).to_string())
+    // What follows was passed over: `AS BACKUP` made a primary location, and
+    // the end of a path cut short was not missed.
+    if let Some(more) = tokens.get(index + 1)
+        && !(tokens.get(1).is_some_and(|verb| verb.eq_ignore_ascii_case("ALTER")) && more.eq_ignore_ascii_case("SET"))
+    {
+        return Err(format!(
+            "unexpected {more:?} after the path; a location's options are written WITH (ROLE = 'backup', WEIGHT = 2)"
+        ));
+    }
+    let path = path_text(path);
+    // The pool's file holds one path a line and keeps neither: another
+    // directory was made and used.
+    let whole = path.trim_end_matches(['/', '\\']);
+    if !whole.is_empty() && super::normalize(whole) != whole {
+        return Err(format!("a storage location's path cannot begin or end with a space or a quote: {path:?}"));
+    }
+    Ok(path)
 }
 
 /// Reads `TABLE <name> <keyword> '<path>'`.
@@ -822,7 +895,7 @@ fn table_and_path(tokens: &[String], keyword: &str) -> Result<(String, String), 
             keyword
         )
     })?;
-    let table = unquote(table).trim_matches('"').to_string();
+    let table = quoted_text(table).trim_matches('"').to_string();
 
     let at = tokens
         .iter()
@@ -832,7 +905,7 @@ fn table_and_path(tokens: &[String], keyword: &str) -> Result<(String, String), 
         .get(at + 1)
         .ok_or_else(|| format!("expected a path after {}", keyword))?;
 
-    Ok((table, unquote(path).to_string()))
+    Ok((table, path_text(path)))
 }
 
 // ---------------------------------------------------------------------------

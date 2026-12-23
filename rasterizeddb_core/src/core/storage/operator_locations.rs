@@ -67,13 +67,22 @@ fn real(path: &Path) -> PathBuf {
 }
 
 /// Whether one of two directories is, or is in, the other.
-fn overlap(a: &str, b: &str) -> bool {
+pub(super) fn overlap(a: &str, b: &str) -> bool {
     let (a, b) = (real(Path::new(a)), real(Path::new(b)));
     a.starts_with(&b) || b.starts_with(&a)
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a == b || real(Path::new(a)) == real(Path::new(b))
+/// Whether the directory `inner` is, or is in, `outer`.
+pub(super) fn within(inner: &str, outer: &str) -> bool {
+    real(Path::new(inner)).starts_with(real(Path::new(outer)))
+}
+
+/// Whether two paths are one directory: a link, a bind mount or another
+/// spelling is no other place.
+pub(super) fn same(a: &str, b: &str) -> bool {
+    a == b
+        || crate::core::partition::files::same_on_disk(Path::new(a), Path::new(b))
+        || real(Path::new(a)) == real(Path::new(b))
 }
 
 /// The directory the databases are in, for the one at `root`; `None` when
@@ -218,6 +227,26 @@ impl Neighbour {
         self.vouched.iter().any(|at| overlap(at, path))
     }
 
+    /// Whether it mirrors its tables into `path`, or into a directory in it
+    /// or around it, by what is there: a line alone moves no file, and one
+    /// nobody confirmed may name a directory its database never had.
+    fn copies_into(&self, path: &str) -> bool {
+        self.mirrors.iter().filter(|at| overlap(at, path)).any(|at| {
+            std::fs::read_dir(at).into_iter().flatten().flatten().any(|entry| {
+                let file = entry.file_name();
+                let Some(table) = file.to_str().and_then(|f| f.strip_suffix("_schema.db")) else { return false };
+                in_own_directory(&self.root, table) || self.tables.iter().any(|(_, name)| name == table)
+            })
+        })
+    }
+
+    /// Whether it has the table `name`, which its pool file places outside
+    /// its directory. One that is not open is believed.
+    fn has_in_catalogue(&self, name: &str) -> bool {
+        crate::core::database::catalog::open_at(&self.root)
+            .is_none_or(|db| !db.storage.was_a_line_only(name) || db.relation(name).is_some())
+    }
+
     /// Whether it keeps a table `name` in `path`, as far as can be told.
     fn keeps(&self, path: &str, name: &str) -> bool {
         if !self.known {
@@ -235,14 +264,23 @@ impl Neighbour {
 fn neighbours(root: &str, register: &Register) -> Vec<Neighbour> {
     let own = real(Path::new(root));
     let data = beside(root).unwrap_or_else(|| own.clone());
-    let id = identity::read(&own).ok().flatten();
+    databases_of(&data, &own, register)
+}
+
+/// The databases in `data` and the one it is, but for the one at `own`.
+fn databases_of(data: &Path, own: &Path, register: &Register) -> Vec<Neighbour> {
+    let id = identity::read(own).ok().flatten();
     let mut out = Vec::new();
     if data != own {
-        out.push(Neighbour::read(&data, true, register, id));
+        out.push(Neighbour::read(data, true, register, id));
     }
-    let Ok(entries) = std::fs::read_dir(&data) else { return out };
+    let Ok(entries) = std::fs::read_dir(data) else { return out };
     for entry in entries.flatten() {
         let dir = entry.path();
+        // A dropped one whose directory could not be removed yet has nothing.
+        if entry.file_name().to_string_lossy().starts_with(crate::core::database::catalog::DROPPED_PREFIX) {
+            continue;
+        }
         if dir.is_dir() && is_database(&dir) && real(&dir) != own {
             out.push(Neighbour::read(&dir, false, register, id));
         }
@@ -253,7 +291,7 @@ fn neighbours(root: &str, register: &Register) -> Vec<Neighbour> {
 /// Whether the files of the table `name` are in `dir` and the directory of
 /// its database, `root`, has none: they were created or moved there. A line
 /// alone moves no file.
-fn has_table(root: &str, dir: &str, name: &str) -> bool {
+pub(super) fn has_table(root: &str, dir: &str, name: &str) -> bool {
     let there = |file: String| Path::new(dir).join(file).exists();
     (there(format!("{name}_schema.db")) || there(format!("{name}_pointers.db"))) && !in_own_directory(root, name)
 }
@@ -265,7 +303,7 @@ pub(super) fn in_own_directory(root: &str, name: &str) -> bool {
 }
 
 /// The partitioned tables of the database at `root`, by the maps it keeps.
-fn own_uids(root: &str) -> HashSet<u64> {
+pub(super) fn own_uids(root: &str) -> HashSet<u64> {
     let mut out = HashSet::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         if let Some(PartFile::Map { uid, .. }) = entry.file_name().to_str().and_then(parse_name) {
@@ -273,6 +311,24 @@ fn own_uids(root: &str) -> HashSet<u64> {
         }
     }
     out
+}
+
+/// Whether the partitioned table `uid` is another database's of this server
+/// and not one of the database at `root`: by the maps, which a branch has of
+/// its parent's tables too.
+pub(super) fn is_anothers(root: &str, uid: u64) -> bool {
+    let own = real(Path::new(root));
+    if own_uids(root).contains(&uid) {
+        return false;
+    }
+    let data = beside(root).unwrap_or_else(|| own.clone());
+    let holds = |dir: &Path| real(dir) != own && own_uids(&dir.to_string_lossy()).contains(&uid);
+    holds(&data)
+        || std::fs::read_dir(&data)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| is_database(&entry.path()) && holds(&entry.path()))
 }
 
 fn has_partition(dir: &str, uids: &HashSet<u64>) -> bool {
@@ -296,8 +352,24 @@ fn register_beside(data: &Path) -> Register {
 /// are not its to delete, or `None`. On every server: two databases given one
 /// directory deleted each other's.
 pub(super) fn shared(root: &str, dir: &str) -> Option<String> {
-    let register = register_beside(&beside(root).unwrap_or_else(|| real(Path::new(root))));
-    neighbours(root, &register)
+    shared_among(&beside(root).unwrap_or_else(|| real(Path::new(root))), Path::new(root), dir)
+}
+
+/// [`shared`], among the databases in `data`; `root` need not be there.
+pub(super) fn shared_among(data: &Path, root: &Path, dir: &str) -> Option<String> {
+    let data = real(data);
+    #[cfg(feature = "tde")]
+    for entry in std::fs::read_dir(&data).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_dir()
+            && real(&entry.path()) != real(root)
+            && crate::core::tde::is_customer_controlled(&data, &name)
+            && crate::core::tde::unlocked(&data, &name).is_none()
+        {
+            return Some(format!("which directories the database {name:?} uses cannot be read: its key is not held"));
+        }
+    }
+    databases_of(&data, &real(root), &register_beside(&data))
         .iter()
         .find(|n| {
             !n.known
@@ -311,6 +383,14 @@ pub(super) fn shared(root: &str, dir: &str) -> Option<String> {
                 format!("which directories the database in {} uses cannot be read", n.root)
             }
         })
+}
+
+/// Another database that keeps a table `name` in `dir`, or whose pool file
+/// cannot be read to tell. On every server: one with a table of the name in
+/// `dir` lost its rows to the table moved there.
+pub(super) fn keeper(root: &str, dir: &str, name: &str) -> Option<String> {
+    let register = register_beside(&beside(root).unwrap_or_else(|| real(Path::new(root))));
+    neighbours(root, &register).into_iter().find(|n| n.keeps(dir, name)).map(|n| n.name)
 }
 
 /// Whether one of `locations`, those the customer's database at `root` has
@@ -340,7 +420,11 @@ pub(super) fn refusal(root: &str, path: &str, new: bool) -> Option<String> {
             n.was_given(path)
                 || (new
                     && n.dirs.iter().any(|at| overlap(at, path) && (n.kin || has_partition(at, &own_uids(&n.root)))))
-                || (new && n.tables.iter().any(|(at, table)| overlap(at, path) && has_table(&n.root, at, table)))
+                || (new && n.copies_into(path))
+                || (new
+                    && n.tables.iter().any(|(at, table)| {
+                        overlap(at, path) && has_table(&n.root, at, table) && n.has_in_catalogue(table)
+                    }))
         })
         .map(|n| format!("{path} is a storage location of another database, {:?}: each needs a directory of its own", n.name))
 }
@@ -674,6 +758,58 @@ mod tests {
         }
     }
 
+    /// Two that 1.2.9 gave one directory: each can leave it, and no table
+    /// moved there takes the place of the other's.
+    #[test]
+    fn a_shared_directory_can_be_left_and_keeps_the_others_tables() {
+        let server = Server::new(&["one", "two"]);
+        let disk = server.disk("d");
+        let (mine, theirs, nobodys) = (0x31u64, 0x32u64, 0x33u64);
+        for (name, uid) in [("one", mine), ("two", theirs)] {
+            std::fs::write(Path::new(&server.root(name)).join(format!("{PREFIX}{uid:016x}_map_0.db")), b"map").unwrap();
+        }
+        table_in(&disk, "same");
+        server.pool_file("one", &[&disk], &[]);
+        server.pool_file("two", &[&disk], &[(&disk, "same")]);
+        let data = |uid: u64| Path::new(&disk).join(format!("{PREFIX}{uid:016x}_00000000.db"));
+        std::fs::write(data(mine), b"rows").unwrap();
+        std::fs::write(data(theirs), b"rows").unwrap();
+
+        let one = StorageManager::try_open_as(&server.root("one"), false).unwrap();
+        assert_eq!(one.kept_by_another(&disk, "same").as_deref(), Some("two"));
+        assert_eq!(one.kept_by_another(&disk, "other"), None);
+        assert!(one.drop_location(&disk).unwrap_err().contains("1 partition file(s)"), "its own are still there");
+        std::fs::remove_file(data(mine)).unwrap();
+        // One no database has a map of may be its own.
+        std::fs::write(data(nobodys), b"rows").unwrap();
+        assert!(one.drop_location(&disk).is_err());
+        std::fs::remove_file(data(nobodys)).unwrap();
+        one.drop_location(&disk).unwrap();
+        assert!(data(theirs).exists());
+        close(one);
+        let _ = crate::core::wal::remove_for(&disk);
+    }
+
+    /// Two names of one directory are made one, and a partition whose map has
+    /// the other is found when the link has gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_partition_recorded_under_a_dropped_name_is_found_without_the_link() {
+        let server = Server::new(&["one"]);
+        let disk = server.disk("d");
+        let link = format!("{disk}-link");
+        std::os::unix::fs::symlink(&disk, &link).unwrap();
+        std::fs::write(Path::new(&server.root("one")).join(format!("{PREFIX}{:016x}_map_0.db", 0x41u64)), b"map").unwrap();
+        server.pool_file("one", &[&disk, &link], &[]);
+        let one = StorageManager::try_open_as(&server.root("one"), false).unwrap();
+        assert_eq!(one.all_paths().len(), 2);
+        close(one);
+        std::fs::remove_file(&link).unwrap();
+        let one = StorageManager::try_open_as(&server.root("one"), false).unwrap();
+        assert_eq!(one.partition_dir_now(&link).as_deref(), Some(disk.as_str()));
+        close(one);
+    }
+
     #[test]
     fn a_mirror_is_its_own_databases() {
         let server = Server::new(&["one", "two"]);
@@ -806,6 +942,44 @@ mod tests {
         assert!(shop.confirm_location(&disk).unwrap().is_some(), "the parent still can");
         assert!(shop.takes_tables(&disk));
         close(shop);
+    }
+
+    /// A mirror nobody confirmed, with copies in it, is not given to a third
+    /// database; a line for one that was never written keeps nothing.
+    #[test]
+    fn an_unconfirmed_mirror_with_copies_is_not_given_away() {
+        let server = Server::new(&["one", "two", "three"]);
+        let (disk, empty, others) = (server.disk("m"), server.disk("e"), server.disk("o"));
+        table_in(&server.root("two"), "orders");
+        table_in(&disk, "orders");
+        table_in(&others, "left");
+        server.pool_file("two", &[], &[]);
+        let file = Path::new(&server.root("two")).join(POOL_FILE);
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        for at in [&disk, &empty, &others] {
+            text.push_str(&format!("location\tbackup\t1\tenabled\t{at}\n"));
+        }
+        std::fs::write(&file, text).unwrap();
+        let three = server.open("three");
+        for at in [disk.clone(), format!("{disk}/deeper")] {
+            let refused = three.add_location(&at, LocationRole::Primary, 1, true).unwrap_err();
+            assert!(refused.contains("another database"), "{refused}");
+        }
+        three.add_location(&empty, LocationRole::Primary, 1, true).unwrap();
+        three.add_location(&others, LocationRole::Primary, 1, true).unwrap();
+        close(three);
+    }
+
+    #[test]
+    fn a_line_for_a_table_its_catalogue_does_not_have_is_known() {
+        let server = Server::new(&["one"]);
+        let disk = server.disk("d");
+        server.pool_file("one", &[&disk], &[(&disk, "real"), (&disk, "forged")]);
+        let one = StorageManager::try_open_as(&server.root("one"), false).unwrap();
+        assert!(!one.was_a_line_only("forged"), "nothing is known before the catalogue is");
+        one.note_catalogue(&HashSet::from(["real"]));
+        assert!(one.was_a_line_only("forged") && !one.was_a_line_only("real"));
+        close(one);
     }
 
     /// Two databases with tables in one directory: neither is copied with the

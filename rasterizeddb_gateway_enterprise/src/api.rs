@@ -6,7 +6,7 @@
 //! | GET | `/v1/shards/{id}/tenants[/{name}]` | the shard's tenants (`SHOW TENANTS`): owner, limits, features in force |
 //! | POST | `/v1/shards/{id}/tenants` | `{"name", "owner", "password", "limits"?, "features"?}`: `CREATE TENANT` |
 //! | PATCH | `/v1/shards/{id}/tenants/{name}` | `{"features"?: {"kv": false, "roles": null}, "limits"?: {…}}`: `ALTER TENANT`; what is named changes and the rest stays. `null` is the shard's default for a feature, and no such limit for a limit (`"limits": null`: none at all); live at the tenant's next statement |
-//! | DELETE | `/v1/shards/{id}/tenants/{name}` | `DROP TENANT`: the database and its data. Its sessions here end, and its limits, statistics and cached logins here are forgotten, unless it is routed to another shard (the old copy a failover left) |
+//! | DELETE | `/v1/shards/{id}/tenants/{name}` | `DROP TENANT … WITH (FORCE)`: the database and its data, whoever is connected. Its sessions end, and its limits, statistics and cached logins here are forgotten, unless it is routed to another shard (the old copy a failover left) |
 //! | PUT, DELETE | `/v1/shards/{id}/hosted/{database}/{role}` | `SHARD HOST` / `UNHOST ROLE`: whether the shard admits that login's pinned sessions (`*`: every role of the database) |
 //! | GET | `/v1/shards/{id}/routes` | the routes to this shard: state, sessions, sessions in a transaction |
 //! | PUT | `/v1/shards/{id}/routes/{database}/{role}` | `{"state": "open" \| "paused", "drain_secs"?: N}`: the route to this shard (from wherever it was). With `If-None-Match: *` only a database without a route gets one: 412 when it has any |
@@ -1396,7 +1396,10 @@ impl ApiExtension for EnterpriseApi {
                     if !plain_name(&name) {
                         return (400, json!({ "error": format!("{name:?} is not a tenant name") }));
                     }
-                    match self.tenant_statements(ctx, shard, &[format!("DROP TENANT {name}")]).await {
+                    // Its clients are connected through this gateway or
+                    // another, and what they ran holds shard sessions: ended
+                    // with it. A shard of 1.2.9 passes the words over.
+                    match self.tenant_statements(ctx, shard, &[format!("DROP TENANT {name} WITH (FORCE)")]).await {
                         Ok(_) => {
                             if was_in_use(&self.routes.entries(), &name, shard) {
                                 self.end_database(ctx, &name);

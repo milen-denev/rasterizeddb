@@ -339,6 +339,11 @@ impl DatabaseCatalog {
         catalogue.watch_keys();
         #[cfg(feature = "db_branching")]
         catalogue.sweep_branch_leftovers();
+        // Last: what the databases that are there use is known.
+        #[cfg(feature = "storage_pools")]
+        if let Some(root) = root {
+            crate::core::storage::dropped::finish_all(std::path::Path::new(root));
+        }
 
         info!(
             "Database catalogue open with {}: {}",
@@ -1091,6 +1096,9 @@ impl DatabaseCatalog {
         crate::core::cdc::drop_database(database_id);
         let database = entry.database.clone();
         drop(entry);
+        // What it has on other disks, asked while its catalogue is open.
+        #[cfg(feature = "storage_pools")]
+        let leaving = crate::core::storage::dropped::Leaving::of(name, &database);
 
         // Its replication stops first: its links end, and the listener's
         // router stops serving it with the name gone from the map below.
@@ -1175,10 +1183,28 @@ impl DatabaseCatalog {
             // ntfs-3g, and the directory behind.
             #[cfg(feature = "db_branching")]
             branch::released(&path).await;
+            // Written down before the directory goes, and deleted after it:
+            // see `storage::dropped`.
+            #[cfg(feature = "storage_pools")]
+            let elsewhere = leaving.and_then(|leaving| {
+                leaving.note(std::path::Path::new(root)).unwrap_or_else(|e| {
+                    warn!("the files of dropped database \"{name}\" in its other storage locations stay there: {e}");
+                    None
+                })
+            });
             // The database is gone as far as clients are concerned, so one
             // that cannot be removed yet is a disk-space matter, not a failed
             // statement: it is set aside and removed once it can be.
             remove_eventually(&path);
+            #[cfg(feature = "storage_pools")]
+            if let Some(record) = elsewhere {
+                let data = std::path::PathBuf::from(root);
+                let finished =
+                    tokio::task::spawn_blocking(move || crate::core::storage::dropped::finish(&data, &record)).await;
+                if let Err(e) = finished {
+                    warn!("deleting the files of dropped database \"{name}\" in its other storage locations stopped: {e}");
+                }
+            }
             // Its key goes after its directory: a record without a directory
             // is swept at the next start, a directory without its record
             // could never be read or told apart.
@@ -1248,6 +1274,20 @@ pub(crate) fn beside_default(database: &Arc<Database>, name: &str) -> Option<Opt
         }
     }
     None
+}
+
+/// The open database whose directory is `root`, of whichever catalogue has it.
+#[cfg(feature = "storage_pools")]
+pub(crate) fn open_at(root: &str) -> Option<Arc<Database>> {
+    let maps: Vec<StdArc<Databases>> = {
+        let open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+        open.iter().filter_map(|(weak, _)| weak.upgrade()).collect()
+    };
+    let databases: Vec<Arc<Database>> =
+        maps.iter().flat_map(|map| map.iter().map(|e| e.database.clone()).collect::<Vec<_>>()).collect();
+    databases
+        .into_iter()
+        .find(|db| db.storage.root().is_some_and(|at| crate::core::storage::same_place(at, root)))
 }
 
 /// In a database's directory: its `CREATE` is not yet recorded for the

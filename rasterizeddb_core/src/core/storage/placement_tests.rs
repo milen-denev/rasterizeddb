@@ -718,6 +718,101 @@ async fn a_bad_statement_says_what_is_wrong_with_it() {
     }
 }
 
+/// One directory is one location, whatever it is called, and a table is not
+/// moved from it to itself: the copy emptied what it was copying.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_is_one_location_under_every_name() {
+    let base = tempfile::tempdir().unwrap();
+    let path = |name: &str| base.path().join(name).to_string_lossy().into_owned();
+    let (disk, link) = (path("disk"), path("link"));
+    std::fs::create_dir(&disk).unwrap();
+    std::os::unix::fs::symlink(&disk, &link).unwrap();
+    let root = base.path().join("db");
+    std::fs::create_dir(&root).unwrap();
+    std::os::unix::fs::symlink(&root, base.path().join("dblink")).unwrap();
+
+    let db = open(&root).await;
+    exec(&db, &format!("STORAGE ADD LOCATION '{disk}'")).await.unwrap();
+    for (at, why) in [
+        (link.clone(), "already a storage location"),
+        (format!("{link}/deeper"), "overlaps"),
+        (path("dblink"), "own directory"),
+    ] {
+        let refused = exec(&db, &format!("STORAGE ADD LOCATION '{at}'")).await.unwrap_err();
+        assert!(refused.contains(why), "{at}: {refused}");
+    }
+    for name in ["first", "second"] {
+        db.add_table(create_statement(name)).await.unwrap();
+        insert(&db, name, 1, "kept").await;
+        exec(&db, &format!("STORAGE MOVE TABLE {name} TO '{disk}'")).await.unwrap();
+        let said = run(&db, &format!("STORAGE MOVE TABLE {name} TO '{link}'")).await;
+        assert!(said.iter().any(|l| l.contains("already on")), "{said:?}");
+    }
+    assert_eq!(db.storage.as_named(&link), disk);
+    close(db, &root, std::path::Path::new(&disk)).await;
+
+    // Both names, as 1.2.9 took them.
+    let file = root.join(super::POOL_FILE);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let line = format!("location\tprimary\t1\tenabled\t{disk}\n");
+    let text = text
+        .replace(&line, &format!("{line}location\tprimary\t1\tenabled\t{link}\n"))
+        .replace(&format!("table\t{disk}\tsecond"), &format!("table\t{link}\tsecond"));
+    assert_eq!(text.matches(&link).count(), 2, "{text}");
+    std::fs::write(&file, text).unwrap();
+    let db = open(&root).await;
+    assert_eq!(db.storage.all_paths().len(), 2);
+    for name in ["first", "second"] {
+        assert_eq!(db.storage.location_of(name).as_deref(), Some(disk.as_str()));
+        insert(&db, name, 2, "more").await;
+        let rows = String::from_utf8_lossy(&exec(&db, &format!("SELECT label FROM {name}")).await.unwrap()).into_owned();
+        assert!(rows.contains("kept") && rows.contains("more"), "{name}: {rows}");
+    }
+    assert!(!std::fs::read_to_string(&file).unwrap().contains(&link), "the file has one of them");
+    close(db, &root, std::path::Path::new(&disk)).await;
+}
+
+/// The directory made is the one written, or none is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locations_path_is_read_as_it_is_written() {
+    let root = tempfile::tempdir().unwrap();
+    let disks = tempfile::tempdir().unwrap();
+    let base = disks.path().to_string_lossy().into_owned();
+    let db = open(root.path()).await;
+
+    for (written, dir) in [
+        (format!("'{base}/it''s here'"), "it's here"),
+        // As a statement's double-quoted text arrives.
+        (format!("\"{base}/sp_0x20_ace\""), "sp ace"),
+        (format!("'{base}/stars*/'"), "stars*"),
+        (format!("'{base}/in\u{a0}side'"), "in\u{a0}side"),
+        (format!("'{base}/x for database y'"), "x for database y"),
+    ] {
+        exec(&db, &format!("STORAGE ADD LOCATION {written}")).await.unwrap();
+        let path = format!("{base}/{dir}");
+        assert_eq!(db.storage.role_of(&path), Some(LocationRole::Primary), "{written}");
+        assert!(disks.path().join(dir).is_dir(), "{written}");
+        exec(&db, &format!("STORAGE DROP LOCATION {written}")).await.unwrap();
+        assert_eq!(db.storage.role_of(&path), None, "{written}");
+    }
+    let made = std::fs::read_dir(disks.path()).unwrap().count();
+    assert_eq!(made, 5);
+    // Its options are read wherever they stand: it became one for tables.
+    exec(&db, &format!("STORAGE ADD LOCATION '{base}/stars*'\nWITH(ROLE = 'backup', WEIGHT = 2)")).await.unwrap();
+    assert_eq!(db.storage.role_of(&format!("{base}/stars*")), Some(LocationRole::Backup));
+    for (written, why) in [
+        (format!("'{base}/end\u{a0}'"), "cannot begin or end"),
+        (format!("'{base}/end '"), "cannot begin or end"),
+        (format!("'{base}/more' AS BACKUP"), "after the path"),
+        (format!("'{base}/more' WEIGHT 3"), "after the path"),
+    ] {
+        let refused = exec(&db, &format!("STORAGE ADD LOCATION {written}")).await.unwrap_err();
+        assert!(refused.contains(why), "{written}: {refused}");
+    }
+    assert_eq!(std::fs::read_dir(disks.path()).unwrap().count(), made, "a refused one makes no directory");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn moving_a_table_through_sql_takes_its_rows_with_it() {
     let root = tempfile::tempdir().unwrap();

@@ -173,6 +173,11 @@ already open are mirrored from the next restart — their providers were built
 before the location existed and cannot be swapped underneath a live table. The
 `STORAGE ADD LOCATION` output says so.
 
+Partitioned tables are not mirrored, and a database with a mirror opens none. So
+a database that has one is refused a backup location, whether it is added, turned
+into one, enabled or confirmed. Before 1.2.10 it was accepted, and the tables did
+not open after the next restart until it was dropped.
+
 ## S3 backups
 
 Snapshots and the archived log cover every primary location, not only the
@@ -289,6 +294,37 @@ and the next `STORAGE REBALANCE` re-plans from where it got to.
 - A location holding tables cannot be turned into a backup — it is written by
   mirroring, and would be overwritten.
 - A table cannot be moved into a backup location, for the same reason.
+- A directory is one location, whatever it is called. A link to it, another
+  spelling or a bind mount is refused as a second one, and the other `STORAGE`
+  statements take any of its names. A table is not moved onto the directory it is
+  in, nor over a table of the same name that another database has there.
+
+## Paths
+
+A path is taken as it is written between its quotes, single or double, and a
+quote inside is doubled: `'/mnt/it''s here'`. A path that begins or ends with a
+space or a quote is refused, and so is anything after the path that the statement
+does not know: `STORAGE ADD LOCATION '/mnt/b' AS BACKUP` is not
+`… WITH (ROLE = 'backup')`.
+
+## Dropping a database
+
+`DROP DATABASE` also deletes the files the database has in its additional
+locations: those of its tables placed there, its partitions, and its copies in a
+mirror, with the location's log when nothing else is left there. The directory
+itself stays, and so does every file that is not known to be the database's.
+
+Nothing there is deleted, and the log names the directory, when:
+
+- another database of the server names it too, or one whose locations cannot be
+  read might;
+- it is, or was, a database's own directory: a mirror that a server was started
+  on;
+- it waits for the operator's confirmation (below), or cannot be read.
+
+The names of the files are written to `.rdb_dropped_files` in the data directory
+first, and the next start finishes a drop that was interrupted. Until then no
+database is given the directory. 1.2.9 and older leave all these files.
 
 ## Per-database, not per-catalogue
 
@@ -345,10 +381,13 @@ The server's log names each such location at every start, and `SHOW STORAGE`
 marks it. `STORAGE DROP LOCATION` takes out one that is not yours.
 
 On such a server, each location belongs to one database: `ADD LOCATION` refuses
-a directory that is another database's or holds its tables. Where two databases
+a directory that is another database's or holds its tables or its mirror's
+copies, confirmed or not. A line of a pool file for a table that the database
+does not have counts for nothing. Where two databases
 were given one directory, only one can be confirmed; the other goes on with the
 tables it has there until you move them (`STORAGE MOVE TABLE`).
 That other one cannot be branched meanwhile: a branch copies whole directories.
 
 On every server, partition files are not cleaned up at start in a location that
-another database of the server names too.
+another database of the server names too. Such a database can leave the location
+once its own tables and partitions are moved out; the other's do not count.

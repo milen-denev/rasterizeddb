@@ -650,6 +650,12 @@ impl BehindMark {
     }
 }
 
+/// The file of the primary that `file`, one in a mirror, is a copy of or a
+/// mark for.
+pub(super) fn copied_name(file: &str) -> &str {
+    file.strip_prefix(BehindMark::PREFIX).unwrap_or(file)
+}
+
 /// In-place writes under a transaction that the backups have not had yet,
 /// per (primary directory, transaction), across every file of it: a
 /// transaction's writes to one file can be committed or aborted through
