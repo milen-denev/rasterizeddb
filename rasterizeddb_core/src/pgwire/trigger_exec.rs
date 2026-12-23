@@ -2497,10 +2497,10 @@ async fn fire_write(
     // statement's own rows are written: before that they took rows yet to
     // come, whose triggers then fired a second time.
     let mut onto_itself: Vec<triggers::HeldAction> = Vec::new();
-    while let Some(RowWrite { old, mut new, assigned, copies, fired }) = work.pop_front() {
+    while let Some(RowWrite { old, mut new, assigned, copies, fired: before_ran }) = work.pop_front() {
         // BEFORE row triggers, in name order, each over the last one's NEW;
         // for each of several equal rows.
-        if !fired {
+        if !before_ran {
             let before = row_triggers(Timing::Before);
             let mut made: Option<Option<Option<Values>>> = None;
             let times = if before.is_empty() { 0 } else { copies.unwrap_or(1) };

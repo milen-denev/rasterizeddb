@@ -648,6 +648,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     // An unnamed one is named once every check is read.
                     name: check_name.unwrap_or_default(),
                     expression,
+                    written: None,
                     is_deleted: false,
                 });
             }
