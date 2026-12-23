@@ -1787,6 +1787,35 @@ pub fn range_contains_key(db_type: &DbType, bytes: &[u8], key: i128) -> Option<b
     Some(true)
 }
 
+/// Whether a `numrange` contains the number in `cell`, a NUMERIC cell that
+/// says its own scale: compared by value, at every place both have.
+pub fn numrange_contains_cell(bytes: &[u8], cell: &[u8]) -> Option<bool> {
+    use std::cmp::Ordering;
+    let range = decode_range(&DbType::NUMRANGE, bytes)?;
+    if range.empty {
+        return Some(false);
+    }
+    let against = |bound: &[u8]| -> Option<Ordering> {
+        let bound = crate::core::value_codec::own_scale_cell_any(&decode_pg_numeric(bound)?)?;
+        crate::core::value_codec::numeric_cell_cmp(cell, &bound)
+    };
+    if let Some(lower) = &range.lower {
+        match against(lower)? {
+            Ordering::Less => return Some(false),
+            Ordering::Equal if !range.lower_inclusive => return Some(false),
+            _ => {}
+        }
+    }
+    if let Some(upper) = &range.upper {
+        match against(upper)? {
+            Ordering::Greater => return Some(false),
+            Ordering::Equal if !range.upper_inclusive => return Some(false),
+            _ => {}
+        }
+    }
+    Some(true)
+}
+
 /// The `(lower, upper)` keys of a range, with an infinite bound as the
 /// saturating end of the scale, for overlap and containment between ranges.
 pub fn range_bounds_key(db_type: &DbType, bytes: &[u8]) -> Option<(i128, i128, bool, bool)> {
