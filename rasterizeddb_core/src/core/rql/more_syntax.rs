@@ -751,9 +751,10 @@ fn filtered(tail: &str, condition: &str) -> String {
 }
 
 /// Whether token `i` begins a select item and `end` ends one with no name
-/// of its own: the item is then named as PostgreSQL names the call.
+/// of its own: the item is then named as PostgreSQL names the call. (An
+/// aggregate's `DISTINCT` begins no item.)
 fn names_itself(t: &Text, i: usize, end: usize) -> bool {
-    let begins = i > 0 && (t.is(i - 1, "SELECT") || t.is(i - 1, "DISTINCT") || (t.kind(i - 1) == Some(Kind::Comma) && in_select_list(t, i)));
+    let begins = i > 0 && (t.is(i - 1, "SELECT") || (i > 1 && t.is(i - 1, "DISTINCT") && t.is(i - 2, "SELECT")) || (t.kind(i - 1) == Some(Kind::Comma) && in_select_list(t, i)));
     let ends = end >= t.tokens.len()
         || matches!(t.kind(end), Some(Kind::Comma | Kind::Semicolon))
         || t.is(end, "FROM")

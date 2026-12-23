@@ -917,8 +917,41 @@ pub fn bare_regex_calls(text: &str) -> String {
     out
 }
 
+/// Where the `CASE` that the `END` ending at `at` closes starts.
+fn case_before(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let mut open = Vec::new();
+    let mut i = 0;
+    while i < at {
+        if matches!(bytes[i], b'\'' | b'"') {
+            i = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]);
+            continue;
+        }
+        if !part(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < at && part(bytes[i]) {
+            i += 1;
+        }
+        let word = &bytes[start..i];
+        if word.eq_ignore_ascii_case(b"CASE") {
+            open.push(start);
+        } else if word.eq_ignore_ascii_case(b"END") {
+            let case = open.pop();
+            if i == at {
+                return case;
+            }
+        }
+    }
+    None
+}
+
 /// Where the operand ending just before `at` starts: a name, a string
-/// literal, a parenthesised group or a call, with any `::type` cast.
+/// literal, a parenthesised group or a call, with any `::type` cast, an
+/// array's element (`tags[1]`) or a `CASE … END`.
 fn operand_before(text: &str, at: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut i = at;
@@ -928,8 +961,26 @@ fn operand_before(text: &str, at: usize) -> Option<usize> {
     if i == 0 {
         return None;
     }
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"';
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'"' || b >= 0x80;
     match bytes[i - 1] {
+        // An element: the operand is the array and its subscript.
+        b']' => {
+            let mut depth = 0i32;
+            while i > 0 {
+                i -= 1;
+                match bytes[i] {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return operand_before(text, i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
         b')' => {
             // Back to the matching parenthesis, then a call's name.
             let mut depth = 0i32;
@@ -969,6 +1020,10 @@ fn operand_before(text: &str, at: usize) -> Option<usize> {
                 j += 1;
             }
             start.map(|s| with_concat_before(text, s))
+        }
+        // `CASE … END ~ 'a'`: the whole block, not its last word.
+        b'D' | b'd' if i >= 3 && bytes[i - 3..i].eq_ignore_ascii_case(b"END") && (i == 3 || !word(bytes[i - 4])) => {
+            case_before(text, i).map(|start| with_concat_before(text, start))
         }
         b if word(b) => {
             while i > 0 && (word(bytes[i - 1]) || bytes[i - 1] == b':') {
