@@ -597,3 +597,18 @@ async fn tables_are_joined_without_an_equality() {
     }
     room::forced_for_tests().lock().unwrap().retain(|t| !t.starts_with("uneq_"));
 }
+
+/// What a table of columns alone has no answer for says so, with the code
+/// PostgreSQL gives to what is not supported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_only_table_locks_no_rows_and_has_no_xmin() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE gone (id INT, v TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO gone VALUES (1, 'a')").await;
+    for sql in ["SELECT * FROM gone FOR UPDATE", "SELECT * FROM gone FOR SHARE", "SELECT xmin, id FROM gone"] {
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains("0A000"), "{sql}: {e}");
+    }
+    assert_eq!(super::correlated_subquery_tests::pg_rows(&db, &mut s, "SELECT id FROM gone").await.len(), 1);
+}

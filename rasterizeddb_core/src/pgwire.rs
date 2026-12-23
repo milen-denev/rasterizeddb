@@ -15779,6 +15779,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("() is supported only as an item of a select with no from") {
         return "0A000";
     }
+    // `FOR UPDATE` of a table whose rows nothing names: feature_not_supported.
+    if has(" needs a unique column on ") && has(" to identify the rows it locks") {
+        return "0A000";
+    }
     if has("more than one row returned by a subquery used as an expression") {
         return "21000";
     }

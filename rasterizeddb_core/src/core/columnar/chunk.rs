@@ -1269,7 +1269,7 @@ mod tests {
             (int, (0..500).map(|_| int_cell(7)).collect()),
             (int, (0..500).map(|i| int_cell(1000 + i * 3)).collect()),
             (int, (0..500).map(|i| int_cell(i / 100)).collect()),
-            (int, (0..500).map(|i| (i % 5 != 0).then(|| (i % 90).to_le_bytes().to_vec())).collect()),
+            (int, (0..500).map(|i| (i % 5 != 0).then(|| (i % 90i64).to_le_bytes().to_vec())).collect()),
             (Class::Fixed(8), (0..500).map(|i| Some((i as f64 / 100.0).to_le_bytes().to_vec())).collect()),
             (Class::Fixed(8), (0..500).map(|i| Some([1.0f64, 2.5, f64::MAX][i % 3].sqrt().to_le_bytes().to_vec())).collect()),
             (Class::Var, (0..500).map(|i| Some(["AIR", "MAIL", "", "TRUCK"][i % 4].as_bytes().to_vec())).collect()),

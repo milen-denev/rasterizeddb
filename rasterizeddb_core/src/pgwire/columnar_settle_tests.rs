@@ -745,6 +745,28 @@ async fn a_dump_carries_the_rule_and_the_restored_table_waits() {
     assert_eq!(column(&first, &mut s, "SELECT id FROM carts").await, ["2"]);
 }
 
+/// The view of both sides is known by the name it was given last: a later
+/// column goes into it, and a dump names it. Rolled back, by the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_of_both_sides_can_be_renamed() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    ok(&db, &mut s, "INSERT INTO carts VALUES (1, true), (2, false)").await;
+    let named = "SELECT whole_view FROM pg_rdb_settling_tables";
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER VIEW carts_all RENAME TO carts_whole").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, named).await, "carts_all");
+    ok(&db, &mut s, "ALTER VIEW carts_all RENAME TO carts_whole").await;
+    assert_eq!(one(&db, &mut s, named).await, "carts_whole");
+    ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN note TEXT DEFAULT 'none'").await;
+    assert_eq!(tag(&db, &mut s, "SETTLE TABLE carts").await, "SETTLE 1");
+    assert_eq!(column(&db, &mut s, "SELECT id FROM carts_whole WHERE note = 'none' ORDER BY id").await, ["1", "2"]);
+    failed(&db, &mut s, "SELECT * FROM carts_all").await;
+    assert!(dumped_options(&db, "carts").await.contains("whole_view=carts_whole"));
+}
+
 /// What a dump's rule says is looked at when the table's owner lets it
 /// settle, and only then does it.
 #[tokio::test(flavor = "multi_thread")]

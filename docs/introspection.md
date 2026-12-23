@@ -167,9 +167,8 @@ wrong in the direction that matters.
 `SHOW CONFIG` returns `(section, key, value, hot_reload, set_with, help)`. The
 `hot_reload` column is the whole point of the statement: some knobs a running
 server can change and some it cannot, and the difference is not cosmetic.
-`batch_size` is read once into a `OnceLock` that every later reader assumes is
-stable, so there is no safe way to change it mid-flight — `SET CONFIG` refuses
-it and names the flag instead of failing obscurely.
+A key that is read once at start cannot change in a running server: `SET CONFIG`
+saves its value, and the next start applies it.
 
 `SET CONFIG` delegates every hot key to the subsystem that already owns it:
 
@@ -183,10 +182,12 @@ it and names the flag instead of failing obscurely.
 That is what keeps `SET CONFIG filter.max_f = 20` and `SET FILTER max_f = 20`
 from drifting into meaning different things.
 
-A change is **not persisted**. It takes effect immediately and is gone after a
-restart unless the matching command-line flag is added too — the same rule the
-replication surface already follows, so that what a node comes up as is always
-what its command line says.
+A change takes effect immediately and is saved in `rasterizeddb.conf` in the
+data directory, which is applied at every start. A flag given on the command
+line wins over a saved value, and a saved value over the default; the `source`
+column of `SHOW CONFIG` says which of the three a value is. Two kinds of key are
+not saved, because they act on one database: `replication.*` and
+`vacuum.enabled`.
 
 ## The schema map
 
