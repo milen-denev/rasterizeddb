@@ -1217,13 +1217,32 @@ fn path_over_expression(text: &str) -> Option<(&str, (crate::core::jsonb::PathEx
         i += 1;
     };
     let base = text[..at].trim_end();
-    if base.is_empty() || !is_path_operand(base) {
+    // `doc['k'] ->> 0`: what is subscripted may be a bare column.
+    let subscripted = subscripts_cut(base);
+    if base.is_empty() || !(is_path_operand(base) || subscripted.is_some_and(|b| is_lone_column(b) || is_path_operand(b))) {
         return None;
     }
     let operator = ["#>>", "#>", "->>", "->"].into_iter().find(|op| text[at..].starts_with(op))?;
     // The steps read by the one path parser, over a stand-in column.
     let path = crate::core::jsonb::parse_path_expression_any(&format!("x{}", &text[at..]))?;
     Some((base, (path, operator)))
+}
+
+/// `text` without the `[…]` groups it ends in; `None` when there is none.
+fn subscripts_cut(text: &str) -> Option<&str> {
+    let mut rest = text;
+    while rest.ends_with(']') {
+        let open = (1..rest.len())
+            .find(|&i| rest.as_bytes()[i] == b'[' && crate::core::sql_scan::matching_close(rest, i) == Some(rest.len() - 1))?;
+        rest = rest[..open].trim_end();
+    }
+    (rest.len() < text.len()).then_some(rest)
+}
+
+/// Whether `text` is a column's name, `doc`, `t.doc`, `"Doc"`.
+fn is_lone_column(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '"')
+        && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"'))
 }
 
 /// Whether `text` is an operand a path may follow without parentheses being
@@ -1329,6 +1348,19 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
         return Err("syntax error at or near \"[\"".to_string());
     }
     let base = parse(base_text, schema)?;
+    // `doc['k'][0]`: the document at that path, as `doc #> '{k,0}'`.
+    if static_type(&base) == DbType::JSONB {
+        let mut keys = Vec::with_capacity(groups.len());
+        for g in groups {
+            let nesting = Nesting::of(g);
+            let gb = g.as_bytes();
+            if (0..gb.len()).any(|i| gb[i] == b':' && nesting.top_level(i) && gb.get(i + 1) != Some(&b':') && (i == 0 || gb[i - 1] != b':')) {
+                return Err("jsonb subscript does not support slices".to_string());
+            }
+            keys.push(parse(g, schema)?);
+        }
+        return Ok(Some(Expr::DynamicPath { base: Box::new(base), keys, as_text: false }));
+    }
     // `ARRAYOF(code)`: an array whose element type is known, as a catalogue
     // column (`pg_index.indoption`) or a described derived table's column
     // has it. Refused, `SELECT a.v[1] FROM (SELECT t.k AS v …) a` was

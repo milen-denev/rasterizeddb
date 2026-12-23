@@ -4654,7 +4654,7 @@ fn needs_evaluator(text: &str) -> bool {
             // applies to what the path reaches.
             b')' if evaluated_cast_after(&text[i + 1..]) => {
                 let group = &text[group_open(bytes, i)..i];
-                if !group.contains("->") && !group.contains("#>") {
+                if !group.contains("->") && !group.contains("#>") || reaches_a_document(group) {
                     return true;
                 }
             }
@@ -4794,6 +4794,29 @@ fn group_open(bytes: &[u8], close: usize) -> usize {
 /// and a `WHERE` compares: an integer, a NUMERIC, a float, text, a boolean, a
 /// date or a timestamp. The other targets keep the comparison's own per-row
 /// conversion, which renders them correctly.
+/// Whether the last path operator of `group` is `->` or `#>`: what it reaches
+/// is a document, `(doc -> 'n')::int`, whose cast is not one of its bytes.
+fn reaches_a_document(group: &str) -> bool {
+    let bytes = group.as_bytes();
+    let mut document = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, q).max(i + 1);
+                continue;
+            }
+            b'-' | b'#' if bytes.get(i + 1) == Some(&b'>') => {
+                document = bytes.get(i + 2) != Some(&b'>');
+                i += 2;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    document
+}
+
 /// Whether `after` starts, past whitespace, with a path operator.
 fn path_operator_after(after: &str) -> bool {
     let after = after.trim_start();
@@ -9406,7 +9429,9 @@ fn unwrap_lone_names(clause: &str) -> String {
                         && (crate::core::jsonb::parse_path_expression_any(inner).is_some()
                             || crate::core::jsonb::parse_qualified_path_expression(inner).is_some())
                 };
-                if (is_lone_name(inner) || lone_path()) && !syntax && !attached {
+                // `(tags)[2]`, a subscript of the group.
+                let subscripted = || clause[close + 1..].trim_start().starts_with('[');
+                if (is_lone_name(inner) || lone_path()) && !syntax && !attached && !subscripted() {
                     out.push_str(&clause[copied..i]);
                     out.push(' ');
                     out.push_str(inner.trim());
