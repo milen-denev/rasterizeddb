@@ -274,7 +274,7 @@ transaction with ENVCHANGE; `SET IMPLICIT_TRANSACTIONS ON` and
 | `UPDATE a SET … FROM t a JOIN …`, `DELETE p FROM t AS p` | `UPDATE t AS a … FROM … WHERE`, `DELETE FROM t AS p` |
 | `ISNULL`, `LEN`, `GETDATE`, `DATEADD`, `DATEDIFF` (boundaries), `CONVERT(…, style)`, `IIF`, `CHARINDEX`, `COUNT` (an `int`), … | engine functions |
 | `WITH (UPDLOCK)`, `WITH (XLOCK)` on a `SELECT` | `FOR UPDATE` (since 1.2.3; it was dropped before): the rows read stay locked until the transaction ends, so a read-then-write cannot lose another transaction's write. Not applied with aggregates, `GROUP BY`, `DISTINCT` or set operations |
-| `WITH (HOLDLOCK)`, `WITH (REPEATABLEREAD)`, `WITH (SERIALIZABLE)` on a `SELECT` | `FOR SHARE` (since 1.2.3) |
+| `WITH (HOLDLOCK)`, `WITH (REPEATABLEREAD)`, `WITH (SERIALIZABLE)` on a `SELECT` | `FOR SHARE` (since 1.2.3). The login needs the `UPDATE` right on at least one column of the table, besides `SELECT` |
 | `WITH (NOLOCK)` and other hints, `OPTION (…)`, `ON [PRIMARY]`, `CLUSTERED` | dropped |
 | `sys.tables/columns/objects/indexes/types/schemas/databases`, `INFORMATION_SCHEMA.TABLES/COLUMNS`, `OBJECT_ID`, `SERVERPROPERTY`, `@@VERSION` | built from the catalogue |
 
