@@ -528,22 +528,22 @@ async fn the_switch_is_turned_off_and_the_files_are_an_older_servers_again() {
     let dir = tempfile::tempdir().unwrap();
     let db = on_disk(dir.path(), "marks_off").await;
     let mut s = session(&db);
-    let table = grouped(&db, &mut s, "of", 1000).await;
-    let sums = "SELECT count(*), sum(v) FROM of";
+    let table = grouped(&db, &mut s, "sw", 1000).await;
+    let sums = "SELECT count(*), sum(v) FROM sw";
     crate::core::columnar::marks::set_enabled(false);
-    assert_eq!(tag(&db, &mut s, "DELETE FROM of WHERE id = 1").await.unwrap(), "DELETE 1");
+    assert_eq!(tag(&db, &mut s, "DELETE FROM sw WHERE id = 1").await.unwrap(), "DELETE 1");
     assert!(!manifest(&table).await.marked);
     crate::core::columnar::marks::set_enabled(true);
-    assert_eq!(tag(&db, &mut s, "DELETE FROM of WHERE id = 2").await.unwrap(), "DELETE 1");
+    assert_eq!(tag(&db, &mut s, "DELETE FROM sw WHERE id = 2").await.unwrap(), "DELETE 1");
     assert!(manifest(&table).await.marked);
     crate::core::columnar::marks::set_enabled(false);
     assert_eq!(line(&db, &mut s, sums).await, "998|500497");
-    assert_eq!(tag(&db, &mut s, "DELETE FROM of WHERE id <= 3").await.unwrap(), "DELETE 1");
+    assert_eq!(tag(&db, &mut s, "DELETE FROM sw WHERE id <= 3").await.unwrap(), "DELETE 1");
     assert_eq!(line(&db, &mut s, sums).await, "997|500494");
     crate::core::columnar::marks::set_enabled(true);
-    assert_eq!(tag(&db, &mut s, "DELETE FROM of WHERE id = 4").await.unwrap(), "DELETE 1");
-    ok(&db, &mut s, "VACUUM FULL of").await;
-    let table = stored(&db, "of");
+    assert_eq!(tag(&db, &mut s, "DELETE FROM sw WHERE id = 4").await.unwrap(), "DELETE 1");
+    ok(&db, &mut s, "VACUUM FULL sw").await;
+    let table = stored(&db, "sw");
     let m = manifest(&table).await;
     assert!(!m.marked && m.live().count() == 1, "{} groups, marked: {}", m.live().count(), m.marked);
     assert_eq!(line(&db, &mut s, sums).await, "996|500490");
@@ -556,10 +556,10 @@ async fn the_switch_is_turned_off_and_the_files_are_an_older_servers_again() {
     assert_eq!(line(&db, &mut s, sums).await, "996|500490");
     // No id is given twice: the manifest is read again.
     for id in 2001..2006 {
-        ok(&db, &mut s, &format!("INSERT INTO of VALUES ({id}, 0)")).await;
-        move_now(&db, "of").await;
+        ok(&db, &mut s, &format!("INSERT INTO sw VALUES ({id}, 0)")).await;
+        move_now(&db, "sw").await;
     }
-    ok(&db, &mut s, "DELETE FROM of WHERE id = 2003").await;
+    ok(&db, &mut s, "DELETE FROM sw WHERE id = 2003").await;
     drop(s);
     drop(db);
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
