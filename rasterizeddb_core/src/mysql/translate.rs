@@ -2083,13 +2083,16 @@ pub(crate) fn rewrite_select(
             let mut terms = Vec::new();
             for term in split_commas(&rest[order + 2..stop]) {
                 let mut body = term.clone();
-                let mut direction = Vec::new();
-                if body
-                    .last()
-                    .is_some_and(|t| t.is_word("ASC") || t.is_word("DESC"))
-                {
-                    direction.push(body.pop().unwrap());
+                // `DESC NULLS LAST`: where NULLs go is written on every term
+                // that names none.
+                let mut at = body.len();
+                if at >= 2 && body[at - 2].is_word("NULLS") {
+                    at -= 2;
                 }
+                if at >= 1 && (body[at - 1].is_word("ASC") || body[at - 1].is_word("DESC")) {
+                    at -= 1;
+                }
+                let direction = body.split_off(at);
                 let mut probe = Cx::new(cx.env, cx.placeholders);
                 probe.relevance = true;
                 let text = render(&rewrite_expr(body, &mut probe)?)?;
@@ -5909,9 +5912,10 @@ mod tests {
     #[test]
     fn order_by_finds_its_item_by_text() {
         let e = env();
-        let got = tr(&e, "SELECT a + 1 AS x, a + 1 AS y FROM t ORDER BY a + 1 NULLS FIRST, b");
+        let got = tr(&e, "SELECT a + 1 AS x, a + 1 AS y FROM t ORDER BY a + 1 DESC, b");
         let order = got.split_once("ORDER BY ").unwrap().1;
-        assert!(!order.contains('y') && order.contains('b'), "{got}");
+        assert!(order.contains('x') && order.contains('b') && !order.contains('y') && !order.contains('+'), "{got}");
+        assert!(order.contains("DESC NULLS LAST"), "{got}");
         let got = tr(&e, "SELECT 1 AS a UNION SELECT 2 UNION ALL SELECT 3 ORDER BY 1");
         assert_eq!(got.matches("SELECT").count(), 3, "{got}");
         assert!(got.contains("UNION ALL SELECT 3"), "{got}");

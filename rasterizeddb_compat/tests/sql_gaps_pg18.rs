@@ -273,3 +273,51 @@ async fn lock_and_analyze_take_only() {
     assert_eq!(code(&c, "LOCK TABLE ONLY nope").await, "42P01");
     run(&c, "ROLLBACK").await;
 }
+
+/// The same where the text of the item is kept or read again: a view, a table
+/// made of a query, an array that a subquery gives, a prepared statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_array_is_named_without_as_wherever_its_text_is_kept() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    run(&c, "CREATE TABLE ua (id INT, tx TEXT, ia INT[]); INSERT INTO ua VALUES (1, '{7}', '{1,2}')").await;
+    for sql in [
+        "CREATE VIEW v1 AS SELECT id, tx::int[] z FROM ua",
+        "CREATE VIEW v2 AS SELECT id, (SELECT array_agg(b.id) FROM ua b) q FROM ua",
+        "CREATE MATERIALIZED VIEW v3 AS SELECT id, (SELECT array_agg(b.id) FROM ua b) q FROM ua",
+        "CREATE TABLE c1 AS SELECT ia::text[] x FROM ua",
+        "CREATE TABLE c2 AS SELECT id, (SELECT array_agg(b.id) FROM ua b) q FROM ua",
+        "CREATE TABLE c3 AS SELECT (SELECT array_agg(id) FROM ua) q",
+        "CREATE TABLE c4 (id INT, q INT[]); INSERT INTO c4 SELECT id, (SELECT array_agg(b.id) FROM ua b) q FROM ua",
+    ] {
+        run(&c, sql).await;
+    }
+    answers(
+        &c,
+        &[
+            ("SELECT * FROM v1", &["1|{7}"]),
+            ("SELECT * FROM v2", &["1|{1}"]),
+            ("SELECT * FROM v3", &["1|{1}"]),
+            ("SELECT x FROM c1", &["{1,2}"]),
+            ("SELECT * FROM c2", &["1|{1}"]),
+            ("SELECT q FROM c3", &["{1}"]),
+            ("SELECT * FROM c4", &["1|{1}"]),
+            ("WITH w AS (SELECT tx::int[] x FROM ua) SELECT * FROM w", &["{7}"]),
+            ("WITH w AS (SELECT array_agg(id)::text[] x FROM ua) SELECT * FROM w", &["{1}"]),
+        ],
+    )
+    .await;
+    // Described before it runs.
+    for (sql, names) in [
+        ("SELECT tx::int[] a FROM ua", &["a"][..]),
+        ("SELECT ia::text[] b, id c FROM ua", &["b", "c"]),
+        ("SELECT max(id) m, array_agg(id)::bigint[] x FROM ua", &["m", "x"]),
+        ("SELECT tx::int[] a FROM ua ORDER BY a", &["a"]),
+        ("SELECT '{1}'::int[] a", &["a"]),
+        ("SELECT id, tx::int[] z FROM ua GROUP BY id, tx::int[]", &["id", "z"]),
+    ] {
+        let rows = c.query(sql, &[]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows.len(), 1, "{sql}");
+        assert_eq!(rows[0].columns().iter().map(|c| c.name()).collect::<Vec<_>>(), names, "{sql}");
+    }
+}
