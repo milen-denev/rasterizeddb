@@ -110,6 +110,7 @@ This release keeps the databases of different customers on one server further ap
 - `UPDATE … FROM` computes with the source's dates, times and addresses (`SET d = s.d + 1`). `numrange` containment works for numbers with more than nine decimal places.
 - **A name without `AS` is read after any expression**, also in nested queries, `INSERT … SELECT`, `WITH` and `CREATE TABLE … AS`: `SELECT 'x' || a v`. Aliases with a dot, a quote, a comma or a parenthesis work, as Hasura and PostgREST write them.
 - **More of whole rows**: `count(t)`, `t IS NULL`, `jsonb_agg(DISTINCT t)`, `json_object_agg(k, t ORDER BY …)`, the rows of `USING` and `NATURAL` joins and of functions, `RETURNING t.*, x`, and `json_to_record` and `json_to_recordset`.
+- **asyncpg reads arrays, enums, domains and ranges**, also through SQLAlchemy. Its lookup of a type was answered in types it does not read, so any query with such a column or parameter failed.
 - **Drivers**: a cast parameter (`$1::time`, `$1::bytea`, `$1::jsonb`) has its type and binary form everywhere, arrays of enums and `oid[]` are described as arrays, `MOVE`, `FETCH` and `CLOSE` work on a cursor opened through the protocol (asyncpg's `cursor.forward()`), binary `COPY … TO STDOUT` works with psycopg's `copy.rows()`, and `percentile_cont(0.5::float8)` is accepted.
 
 ### Functions a table calls

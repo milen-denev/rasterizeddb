@@ -23842,6 +23842,20 @@ where
     send_message(stream, b'N', &payload).await
 }
 
+/// PostgreSQL's type of the column `name` of a driver's type lookup, where
+/// the driver takes no other. asyncpg asks `pg_type` for each type it does
+/// not know (`kind` beside `elemtype`) and has its own reading of `"char"`
+/// and `oid[]` alone: an `attrtypoids` said to be `int8[]` made it look up
+/// `int8[]` with the same question, without end, and a `kind` of `text` is
+/// never the byte it compares with, so no enum, domain or range was known.
+fn type_lookup_oid(is_lookup: bool, name: &str) -> Option<i32> {
+    match name {
+        "kind" if is_lookup => Some(18),
+        "attrtypoids" if is_lookup => Some(1028),
+        _ => None,
+    }
+}
+
 async fn send_row_description<S, N>(
     stream: &mut S,
     fields: &[(N, DbType)],
@@ -23893,6 +23907,9 @@ where
         .flatten()
         .filter(|o| o.len() == fields.len());
 
+    let named = |wanted: &str| fields.iter().any(|(name, _)| name.as_ref() == wanted);
+    let is_lookup = named("kind") && named("elemtype");
+
     for (i, (name, db_type)) in fields.iter().enumerate() {
         // field name, a quoted name's spaces as the client wrote them
         let name: &str = name.as_ref();
@@ -23911,6 +23928,7 @@ where
             Some(o) if oid == 25 && matches!(o.type_oid, 1043) => (o.type_oid, o.typmod),
             _ => (oid as i32, db_type.pg_typmod()),
         };
+        let type_oid = type_lookup_oid(is_lookup, name).unwrap_or(type_oid);
         // An unsigned byte keeps its mark whatever the catalogue's column
         // says (`db_type::U8_TYPMOD`): a SQL Server client reads a tinyint.
         let typmod = if *db_type == DbType::U8 { crate::core::db_type::U8_TYPMOD } else { typmod };

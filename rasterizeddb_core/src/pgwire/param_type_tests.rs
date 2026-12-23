@@ -369,3 +369,23 @@ async fn a_percentile_s_fraction_may_be_cast() {
         assert_eq!(column(&ok(&db, &mut s, &sql).await), ["1.5"], "{sql}");
     }
 }
+
+/// asyncpg looks a type up by a query of its own, whose answer it reads only
+/// as `"char"` and `oid[]`: anything else had it ask again without end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn asyncpgs_type_lookup_is_described_in_types_it_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    let sql = "WITH RECURSIVE typeinfo_tree(oid, kind, elemtype, attrtypoids, depth) AS (\
+               SELECT ti.oid, ti.kind, ti.elemtype, ti.attrtypoids, 0 FROM (SELECT t.oid AS oid, t.typtype AS kind, t.typelem AS elemtype, \
+               (CASE WHEN t.typtype = 'c' THEN (SELECT array_agg(ia.atttypid ORDER BY ia.attnum) FROM pg_attribute ia) ELSE NULL END) AS attrtypoids \
+               FROM pg_catalog.pg_type AS t) AS ti WHERE ti.oid = any($1::oid[])) \
+               SELECT DISTINCT * FROM typeinfo_tree ORDER BY depth DESC";
+    let (params, columns) = described(&db, &mut s, sql).await.unwrap();
+    assert_eq!(params, [1028]);
+    let oid = |name: &str| columns.as_ref().unwrap().iter().find(|(n, _)| n == name).unwrap().1;
+    assert_eq!((oid("kind"), oid("attrtypoids")), (18, 1028));
+    // A column of the name in another query is what it is.
+    let (_, columns) = described(&db, &mut s, "SELECT t AS kind FROM (SELECT 'x'::text AS t) q").await.unwrap();
+    assert_eq!(columns, Some(vec![("kind".to_string(), 25)]));
+}
