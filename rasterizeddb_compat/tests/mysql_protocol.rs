@@ -2278,9 +2278,25 @@ async fn mysql_a_date_beside_an_empty_string() {
     assert_eq!([cell(&row, 0), cell(&row, 1), cell(&row, 2)], ["0", "0", "0"]);
 }
 
-/// How many sessions the server has, asked over PostgreSQL.
-async fn sessions(pg: &tokio_postgres::Client) -> i64 {
-    pg.query_one("SELECT COUNT(*) FROM pg_stat_activity", &[]).await.unwrap().get(0)
+/// The process ids of the sessions in `database`, asked over PostgreSQL. A
+/// test counts those of a database of its own: every server of this process
+/// lists its sessions in one place.
+async fn sessions(pg: &tokio_postgres::Client, database: &str) -> Vec<i32> {
+    let sql = format!("SELECT pid FROM pg_stat_activity WHERE datname = '{database}' ORDER BY pid");
+    pg.query(sql.as_str(), &[]).await.unwrap().iter().map(|r| r.get(0)).collect()
+}
+
+/// Waits until `database` has no more than `count` sessions.
+async fn sessions_end(pg: &tokio_postgres::Client, database: &str, count: usize, what: &str) {
+    let since = std::time::Instant::now();
+    while sessions(pg, database).await.len() > count {
+        assert!(since.elapsed() < std::time::Duration::from_secs(20), "{what}: its session goes on");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+async fn mysql_in(s: &Servers, database: &str) -> sqlx::MySqlConnection {
+    sqlx::MySqlConnection::connect(&mysql_url(s, database, "required")).await.expect("mysql connect")
 }
 
 async fn postgres(s: &Servers) -> tokio_postgres::Client {
@@ -2336,12 +2352,13 @@ async fn mysql_call_ends_with_its_time() {
 async fn mysql_call_ends_with_a_kill_and_with_its_client() {
     let wait = std::time::Duration::from_secs(20);
     let s = start(MyAuth::Password);
-    let mut killer = mysql(&s).await;
-    endless(&mut killer).await;
     let pg = postgres(&s).await;
-    let before = sessions(&pg).await;
+    let own = "my_ends_with_its_client";
+    pg.batch_execute(&format!("CREATE DATABASE {own}")).await.unwrap();
+    let mut killer = mysql_in(&s, own).await;
+    endless(&mut killer).await;
     for name in ["e_loop", "e_handler"] {
-        let mut c = mysql(&s).await;
+        let mut c = mysql_in(&s, own).await;
         let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut c).await.unwrap();
         let running = tokio::spawn(async move {
             let ended = c.execute(sqlx::AssertSqlSafe(format!("CALL {name}()"))).await;
@@ -2355,18 +2372,103 @@ async fn mysql_call_ends_with_a_kill_and_with_its_client() {
         let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut c).await.unwrap();
         assert_eq!(one, 1);
         c.close().await.unwrap();
+        // The killer's alone.
+        sessions_end(&pg, own, 1, "a closed client").await;
 
-        let mut c = mysql(&s).await;
+        let mut c = mysql_in(&s, own).await;
         let call = c.execute(sqlx::AssertSqlSafe(format!("CALL {name}()")));
         assert!(tokio::time::timeout(std::time::Duration::from_millis(500), call).await.is_err(), "it runs");
-        assert!(sessions(&pg).await > before, "its session is there");
+        assert_eq!(sessions(&pg, own).await.len(), 2, "its session is there");
         drop(c);
-        let since = std::time::Instant::now();
-        while sessions(&pg).await > before {
-            assert!(since.elapsed() < wait, "{name} runs on without its client");
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        sessions_end(&pg, own, 1, name).await;
+    }
+}
+
+/// `pg_terminate_backend` and `DROP DATABASE … WITH (FORCE)` end a MySQL
+/// client wherever it is: its CALL stops, no handler goes on, its connection
+/// is closed and no session is opened for it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_client_ends_with_its_session() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start(MyAuth::Password);
+    let pg = postgres(&s).await;
+    let own = "my_ends_with_its_session";
+    pg.batch_execute(&format!("CREATE DATABASE {own}")).await.unwrap();
+    let mut maker = mysql_in(&s, own).await;
+    endless(&mut maker).await;
+    maker.close().await.unwrap();
+    sessions_end(&pg, own, 0, "a closed client").await;
+    for (name, forced) in [("e_loop", false), ("e_handler", false), ("e_sleeping", false), ("e_handler", true)] {
+        let mut c = mysql_in(&s, own).await;
+        // Kept as a table of the session's own: it goes with it.
+        c.execute("CREATE TEMPORARY TABLE mine (a INT)").await.unwrap();
+        let running = tokio::spawn(async move {
+            let ended = c.execute(sqlx::AssertSqlSafe(format!("CALL {name}()"))).await;
+            (ended.err(), c)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let pids = sessions(&pg, own).await;
+        assert_eq!(pids.len(), 1, "{name}");
+        let shown = format!("SELECT state, protocol FROM rdb_sessions WHERE pid = {}", pids[0]);
+        let row = pg.query_one(shown.as_str(), &[]).await.unwrap();
+        assert_eq!((row.get::<_, &str>(0), row.get::<_, &str>(1)), ("active", "mysql"), "{name}");
+        if forced {
+            let drop = format!("DROP DATABASE {own} WITH (FORCE)");
+            tokio::time::timeout(wait, pg.batch_execute(&drop)).await.expect("the drop ends").unwrap();
+        } else {
+            let end = format!("SELECT pg_terminate_backend({})", pids[0]);
+            let ended: bool = pg.query_one(end.as_str(), &[]).await.unwrap().get(0);
+            assert!(ended, "{name}");
+        }
+        let (e, mut c) = tokio::time::timeout(wait, running).await.expect("the CALL ends").unwrap();
+        let e = e.unwrap_or_else(|| panic!("{name} ended without an error"));
+        assert!(matches!(code(&e).0, Some(1317) | None), "{name}: {e}");
+        let next = tokio::time::timeout(wait, sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut c)).await;
+        assert!(next.expect("an answer").is_err(), "{name}: the connection is closed");
+        if !forced {
+            sessions_end(&pg, own, 0, name).await;
         }
     }
+}
+
+/// MySQL's process list has the sessions of the other protocols, and `KILL`
+/// takes them; a plain account sees and ends its own user's alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_kill_reaches_every_protocol() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start(MyAuth::Password);
+    let mut root = mysql(&s).await;
+    root.execute("CREATE USER 'clerk'@'%' IDENTIFIED BY 'pw1234'").await.unwrap();
+    let url = format!("mysql://clerk:pw1234@127.0.0.1:{}/postgres?ssl-mode=required", s.mysql_port);
+    let mut clerk = sqlx::MySqlConnection::connect(&url).await.unwrap();
+    let other = postgres(&s).await;
+    let pid: i32 = other.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+
+    async fn listed(c: &mut sqlx::MySqlConnection, pid: i32) -> usize {
+        let sql = format!("SELECT id FROM information_schema.processlist WHERE id = {pid}");
+        c.fetch_all(sqlx::AssertSqlSafe(sql)).await.unwrap().len()
+    }
+    assert_eq!(listed(&mut root, pid).await, 1);
+    assert_eq!(listed(&mut clerk, pid).await, 0, "another user's");
+    let kill = |id: i64| sqlx::AssertSqlSafe(format!("KILL {id}"));
+    let e = clerk.execute(kill(pid.into())).await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1095), "{e}");
+    let e = root.execute(kill(2_000_000_000)).await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1094), "{e}");
+    assert!(other.simple_query("SELECT 1").await.is_ok(), "it is still there");
+
+    root.execute(kill(pid.into())).await.unwrap();
+    let since = std::time::Instant::now();
+    while other.simple_query("SELECT 1").await.is_ok() {
+        assert!(since.elapsed() < wait, "the killed session goes on");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // An idle MySQL connection, by its own number.
+    let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut clerk).await.unwrap();
+    root.execute(kill(id)).await.unwrap();
+    let next = tokio::time::timeout(wait, sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut clerk)).await;
+    assert!(next.expect("an answer").is_err(), "the killed connection is closed");
 }
 
 /// More loops that wait for nothing than the server has threads: the other
