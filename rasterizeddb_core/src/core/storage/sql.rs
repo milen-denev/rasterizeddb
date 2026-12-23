@@ -240,7 +240,7 @@ fn with_options(statement: &str) -> Result<Vec<(String, String)>, String> {
     let Some(at) = with_clause_at(statement) else {
         return Ok(Vec::new());
     };
-    let tail = statement[at + " WITH ".len()..].trim();
+    let tail = statement[at + " WITH".len()..].trim();
     let inner = tail
         .strip_prefix('(')
         .and_then(|rest| rest.strip_suffix(')'))
@@ -270,7 +270,9 @@ fn with_options(statement: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// The last ` WITH ` that is not inside a quoted value.
+/// The last ` WITH ` that is not inside a quoted value: on a line of its own
+/// and with nothing before its `(` too. Those were not seen, and the location
+/// was added without its options.
 ///
 /// A plain `rfind` finds one written *inside* a value — `SECRET_ACCESS_KEY =
 /// 'a WITH b'` — and cuts the statement there, which shifts every option after
@@ -292,7 +294,9 @@ fn with_clause_at(statement: &str) -> Option<usize> {
                 if byte == b'\'' || byte == b'"' {
                     quote = Some(byte);
                 } else if bytes[index..].len() >= 6
-                    && bytes[index..index + 6].eq_ignore_ascii_case(b" with ")
+                    && byte.is_ascii_whitespace()
+                    && bytes[index + 1..index + 5].eq_ignore_ascii_case(b"with")
+                    && (bytes[index + 5].is_ascii_whitespace() || bytes[index + 5] == b'(')
                 {
                     found = Some(index);
                 }

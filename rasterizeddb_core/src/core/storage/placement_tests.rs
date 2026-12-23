@@ -798,6 +798,9 @@ async fn a_locations_path_is_read_as_it_is_written() {
     }
     let made = std::fs::read_dir(disks.path()).unwrap().count();
     assert_eq!(made, 5);
+    // Its options are read wherever they stand: it became one for tables.
+    exec(&db, &format!("STORAGE ADD LOCATION '{base}/stars*'\nWITH(ROLE = 'backup', WEIGHT = 2)")).await.unwrap();
+    assert_eq!(db.storage.role_of(&format!("{base}/stars*")), Some(LocationRole::Backup));
     for (written, why) in [
         (format!("'{base}/end\u{a0}'"), "cannot begin or end"),
         (format!("'{base}/end '"), "cannot begin or end"),
