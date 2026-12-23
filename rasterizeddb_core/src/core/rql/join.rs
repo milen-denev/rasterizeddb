@@ -8637,6 +8637,8 @@ fn pg_type_name(written: &str) -> String {
         "time" | "time without time zone" => "time",
         "timetz" | "time with time zone" => "timetz",
         "bit varying" => "varbit",
+        // `interval day to second`.
+        other if other.starts_with("interval ") => "interval",
         other => other,
     }
     .to_string()

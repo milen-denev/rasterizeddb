@@ -56,6 +56,7 @@ pub(crate) mod declared_indexes;
 pub(crate) mod join_using;
 pub(crate) mod join_write;
 pub(crate) mod delete_using;
+pub(crate) mod type_names;
 pub(crate) mod grouping_sets;
 pub(crate) mod grouped_select;
 pub(crate) mod assignment;

@@ -7832,6 +7832,7 @@ async fn describe_query_text(
         crate::core::rql::named_arguments::rewrite,
         crate::core::sql_scan::timezone_calls,
         crate::core::sql_scan::computed_reg_casts,
+        crate::core::rql::type_names::one_word,
         crate::core::rql::select_aliases::written,
         crate::core::sql_scan::constant_order_terms,
         crate::core::sql_scan::expand_array_calls,
@@ -7920,6 +7921,7 @@ async fn describe_query_text(
             expanded_views = session_values::stand_ins(&expanded_views).unwrap_or(expanded_views);
             // A view's row, whose columns its query now says.
             expanded_views = crate::core::rql::whole_rows::rewrite_in(database, &expanded_views).unwrap_or(expanded_views);
+            expanded_views = crate::core::rql::type_names::one_word(&expanded_views).unwrap_or(expanded_views);
             expanded_views.as_str()
         }
         _ => stmt,
@@ -12796,6 +12798,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `(…)::regclass` of a computed name (`sql_scan::computed_reg_casts`).
     if let Some(text) = crate::core::sql_scan::computed_reg_casts(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `x::double precision` as `x::float8` (`rql::type_names`): the readers
+    // of an alias below take the last word after a cast for one.
+    if let Some(text) = crate::core::rql::type_names::one_word(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `v > 0 applied`: a bare alias after an expression (`rql::select_aliases`).

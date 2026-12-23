@@ -3,6 +3,7 @@
 
 use super::feature_round_tests::{Rows, db, ok, q};
 use super::owner_tests::{Session, session};
+use super::param_type_tests::described;
 use super::*;
 
 /// The rows as text, `|` between columns and `;` between rows; an error as
@@ -108,4 +109,51 @@ async fn restrict_refuses_with_a_code_and_words_of_its_own() {
     )
     .await;
     ok(&db, &mut s, "DELETE FROM fp WHERE id IN (1, 2)").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_type_of_several_words_ends_where_postgresql_ends_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    for stored in STORED {
+        ok(&db, &mut s, &format!("CREATE TABLE tn (id int, w numeric, ts timestamptz, s text, b varbit){stored}")).await;
+        ok(
+            &db,
+            &mut s,
+            "INSERT INTO tn VALUES (1, 1.5, '2024-01-01 10:00:00.6+00', 'abcdef', b'10110'), (2, 2.5, '2024-01-02 10:00:00+00', 'xy', b'1')",
+        )
+        .await;
+        for (sql, answer) in [
+            ("SELECT w::double precision d, row_number() OVER (ORDER BY w::double precision) FROM tn", "1.5|1;2.5|2"),
+            ("SELECT w::double precision x, count(*) FROM tn GROUP BY w::double precision ORDER BY w::double precision", "1.5|1;2.5|1"),
+            ("SELECT ts::timestamp(0) with time zone p FROM tn ORDER BY id", "2024-01-01 10:00:01+00;2024-01-02 10:00:00+00"),
+            ("SELECT ts::timestamp with time zone - ts::timestamp with time zone d FROM tn ORDER BY id", "00:00:00;00:00:00"),
+            ("SELECT s::character varying(3) v, s::national character varying(2) n, b::bit varying(2) b2 FROM tn ORDER BY id", "abc|ab|10;xy|xy|1"),
+            ("SELECT q.d FROM (SELECT w::double precision d FROM tn UNION ALL SELECT 1::double precision) q ORDER BY 1", "1;1.5;2.5"),
+            ("SELECT '3'::interval hour, '3'::interval day d, '3:04'::interval minute to second m", "03:00:00|3 days|00:03:04"),
+        ] {
+            assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}{stored}");
+        }
+        for (sql, names) in [
+            ("SELECT w::double precision d, ts::timestamp(0) with time zone p FROM tn", "d:701 p:1184"),
+            ("SELECT w::double precision AS d, ts::timestamp without time zone AS p FROM tn", "d:701 p:1114"),
+            ("SELECT w::double precision, ts::timestamp with time zone, b::bit varying(2) FROM tn", "w:701 ts:1184 b:1562"),
+        ] {
+            let (_, columns) = described(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let shown: Vec<String> = columns.unwrap().iter().map(|(name, oid)| format!("{name}:{oid}")).collect();
+            assert_eq!(shown.join(" "), names, "{sql}{stored}");
+        }
+        ok(&db, &mut s, "CREATE TABLE tn2 AS SELECT w::double precision d, ts::timestamp with time zone t FROM tn").await;
+        assert_eq!(said(&db, &mut s, "SELECT d FROM tn2 ORDER BY 1").await, "1.5;2.5");
+        ok(&db, &mut s, "DROP TABLE tn, tn2").await;
+    }
+    let sql = "SELECT 1::double precision, 'x'::character varying(3), '10:00'::time without time zone, '1 day'::interval day to second";
+    let (_, columns) = described(&db, &mut s, sql).await.unwrap();
+    let names: Vec<String> = columns.unwrap().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["float8", "varchar", "time", "interval"]);
+    // A view keeps its text as it was written, and reads as the table does.
+    ok(&db, &mut s, "CREATE TABLE tv (w numeric)").await;
+    ok(&db, &mut s, "INSERT INTO tv VALUES (1.5)").await;
+    ok(&db, &mut s, "CREATE VIEW vv AS SELECT w::double precision d, w::character varying(2) c FROM tv").await;
+    assert_eq!(said(&db, &mut s, "SELECT d, c FROM vv").await, "1.5|1.");
 }
