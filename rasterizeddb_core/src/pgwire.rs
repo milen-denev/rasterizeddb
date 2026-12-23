@@ -22167,6 +22167,17 @@ fn encode_result_cell(
         col_meta.get(i).map(|(_, t)| t).unwrap_or(stored_type)
     };
 
+    // An integer that was computed in another width than the column is told
+    // to have (`1` beside a `bigint`): sent as it is, it was read as no value.
+    let fitted;
+    let data = match (db_type, stored_type) {
+        (DbType::I16 | DbType::I32 | DbType::I64, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64) if db_type != stored_type => {
+            fitted = integer_as(db_type, data);
+            fitted.as_deref().unwrap_or(data)
+        }
+        _ => data,
+    };
+
     let scale = scales.and_then(|s| s.get(i)).copied();
     let len_at = frame.len();
     frame.extend_from_slice(&[0u8; 4]);
@@ -22210,6 +22221,22 @@ fn encode_result_cell(
     };
     frame[len_at..len_at + 4].copy_from_slice(&len.to_be_bytes());
     Ok(())
+}
+
+/// The little-endian integer `data` in the width of `db_type`; `None` when it
+/// does not fit there.
+fn integer_as(db_type: &DbType, data: &[u8]) -> Option<smallvec::SmallVec<[u8; 8]>> {
+    let value = match *data {
+        [a] => i64::from(a as i8),
+        [a, b] => i64::from(i16::from_le_bytes([a, b])),
+        [a, b, c, d] => i64::from(i32::from_le_bytes([a, b, c, d])),
+        _ => i64::from_le_bytes(data.try_into().ok()?),
+    };
+    Some(match db_type {
+        DbType::I16 => smallvec::SmallVec::from_slice(&i16::try_from(value).ok()?.to_le_bytes()),
+        DbType::I32 => smallvec::SmallVec::from_slice(&i32::try_from(value).ok()?.to_le_bytes()),
+        _ => smallvec::SmallVec::from_slice(&value.to_le_bytes()),
+    })
 }
 
 /// A stored value of a result column that could not be decoded for the wire
@@ -22453,6 +22480,23 @@ mod serialized_result_tests {
             data,
             column_type: ty,
         }
+    }
+
+    #[test]
+    fn an_integer_is_sent_in_the_width_its_column_is_told_to_have() {
+        let sent = |told: DbType, stored: DbType, bytes: &[u8], format: i16| {
+            let mut frame = Vec::new();
+            encode_result_cell(&mut frame, 0, &stored, bytes, &[("n".to_string(), told)], None, &[format]).unwrap();
+            frame
+        };
+        let framed = |value: &[u8]| [&(value.len() as i32).to_be_bytes()[..], value].concat();
+        let five = 5i32.to_le_bytes();
+        assert_eq!(sent(DbType::I64, DbType::I32, &five, 1), framed(&5i64.to_be_bytes()));
+        assert_eq!(sent(DbType::I64, DbType::I32, &five, 0), framed(b"5"));
+        assert_eq!(sent(DbType::I64, DbType::I32, &(-5i32).to_le_bytes(), 1), framed(&(-5i64).to_be_bytes()));
+        assert_eq!(sent(DbType::I32, DbType::I64, &7i64.to_le_bytes(), 1), framed(&7i32.to_be_bytes()));
+        assert_eq!(sent(DbType::I16, DbType::I32, &five, 1), framed(&5i16.to_be_bytes()));
+        assert_eq!(sent(DbType::I32, DbType::I32, &five, 1), framed(&5i32.to_be_bytes()));
     }
 
     fn rows() -> Vec<Row> {
