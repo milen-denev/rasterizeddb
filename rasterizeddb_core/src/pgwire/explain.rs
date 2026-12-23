@@ -726,9 +726,7 @@ where
         let mut root = plan_tree(&lines);
         // How many rows a table has is for whoever may read it.
         if state.principal.may_administer()
-            || super::privilege_statements::check_role(database, &state.principal.name, state.current_tx(), &explain.statement)
-                .await
-                .is_none()
+            || super::privilege_statements::check(database, state, &explain.statement).await.is_none()
         {
             count_rows(database, &mut root).await;
         }

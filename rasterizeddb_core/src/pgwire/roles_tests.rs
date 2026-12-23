@@ -798,3 +798,47 @@ async fn the_table_of_a_select_into_is_its_makers() {
     // a block, one that makes a table is undone with it.
     assert_eq!(db.stored_names_in("SELECT 1 a INTO t").as_deref(), Some("CREATE TABLE t AS SELECT 1 a"));
 }
+
+/// Two underscores before its name do not open a role's table: only the
+/// engine's own relations are not asked for (`privileges::engine_relation`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_table_named_with_underscores_is_its_owners() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE TABLE __mine (id INT PRIMARY KEY, n INT)").await;
+    ok(&db, &mut s, "INSERT INTO __mine VALUES (1, 1)").await;
+    ok(&db, &mut s, "CREATE TEMP TABLE tmp (id INT)").await;
+    ok(&db, &mut s, "INSERT INTO tmp SELECT id FROM __mine").await;
+    ok(&db, &mut s, "WITH c AS (SELECT id FROM __mine) SELECT * FROM c JOIN tmp ON tmp.id = c.id").await;
+    ok(&db, &mut s, "SELECT relname FROM pg_class WHERE relkind = 'r'").await;
+    ok(&db, &mut s, "EXPLAIN (FORMAT JSON) SELECT * FROM tmp").await;
+    let held = s.state.temp_tables[0].real.clone();
+    act_as(&mut s, Some("bob"));
+    // Another's session: it holds none of the first one's temporary tables.
+    let temps = std::mem::take(&mut s.state.temp_tables);
+    for sql in [
+        "SELECT * FROM __mine".to_string(),
+        "INSERT INTO __mine VALUES (2, 2)".to_string(),
+        "UPDATE __mine SET n = 2".to_string(),
+        "DELETE FROM __mine".to_string(),
+        "CREATE TABLE copied AS SELECT * FROM __mine".to_string(),
+        "CREATE VIEW seen AS SELECT * FROM __mine".to_string(),
+        "SELECT (SELECT max(n) FROM __mine)".to_string(),
+        format!("SELECT * FROM {held}"),
+        format!("INSERT INTO {held} VALUES (3)"),
+    ] {
+        let e = refused(&db, &mut s, &sql).await;
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    s.state.temp_tables = temps;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob").await;
+    let listed = "SELECT count(*) FROM pg_class WHERE relname = '__mine'";
+    assert_eq!(first_cell(&db, &mut s, listed).await.as_deref(), Some("1"));
+    act_as(&mut s, Some("bob"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT n FROM __mine").await.as_deref(), Some("1"));
+    refused(&db, &mut s, "DELETE FROM __mine").await;
+}

@@ -781,7 +781,7 @@ fn exact_value(row: &SequenceDef, s: &ExplicitSequence) -> Option<(i64, bool)> {
 pub fn implicit_sequences(database: &Database) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     for table in database.relation_names() {
-        if table.starts_with("__") {
+        if crate::core::rql::catalog_views::is_internal(&table) {
             continue;
         }
         let Some(view) = database.schema_view(&table) else {

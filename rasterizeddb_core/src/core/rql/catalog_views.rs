@@ -3068,14 +3068,31 @@ pub(crate) async fn sequence_rows(
 
 /// Tables the engine keeps for itself, which PostgreSQL's catalogue would not
 /// list as user tables.
-/// The engine's own relations, which no catalogue view lists: the `__`
-/// ones, JSON shadow tables, and the role table every database holds (a
+/// The engine's own relations, which no catalogue view lists: its
+/// catalogues, a statement's and a session's temporary tables, the MySQL and
+/// SQL Server front ends' (`__rdb_tmp_`), what a transaction or a conversion
+/// sets aside, JSON shadow tables, and the role table every database holds (a
 /// client listing a new database's tables found `rdb_roles`, a table it never
 /// made; xorm, Doctrine and Liquibase diff against that list).
+///
+/// By their own prefixes, not by `__`: a client's `__t` is a table as any
+/// other, and `pg_dump`, which reads the list, left it out of the dump.
 pub(crate) fn is_internal(name: &str) -> bool {
-    name.starts_with("__")
-        || name.starts_with(crate::core::rql::json_map::SHADOW_TABLE_PREFIX)
-        || name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)
+    use crate::core::database::{PARTITION_FILE_PREFIX, block_ddl, rewrite};
+    name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)
+        || name.starts_with("__")
+            && [
+                "__rdb_",
+                crate::core::rql::cte::TEMP_TABLE_PREFIX,
+                TEMP_PREFIX,
+                crate::core::rql::json_map::SHADOW_TABLE_PREFIX,
+                PARTITION_FILE_PREFIX,
+                rewrite::BACKUP_PREFIX,
+                block_ddl::COPY_PREFIX,
+                block_ddl::ASIDE_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// Microseconds as a millisecond literal a `DOUBLE PRECISION` column accepts.
@@ -3265,7 +3282,10 @@ mod tests {
     fn the_engines_own_tables_are_not_user_tables() {
         assert!(is_internal("__cte_x_0_ab"));
         assert!(is_internal("__json_users_doc_1234"));
-        assert!(!is_internal("users"));
+        for own in ["__rdb_views", "__rdb_tmp_tds_1_2_t", "__cat_tables_1f", "__txd_3_1", "rdb_roles"] {
+            assert!(is_internal(own), "{own}");
+        }
+        assert!(!is_internal("users") && !is_internal("__users"));
     }
 
     #[test]

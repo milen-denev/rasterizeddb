@@ -378,7 +378,7 @@ async fn reindex(database: &Arc<Database>, state: &SessionState, what: What, nam
             database
                 .relation_names()
                 .into_iter()
-                .filter(|t| !privileges::is_protected_catalog(t) && !t.starts_with("__") && owns(state, &rows, t))
+                .filter(|t| !crate::core::rql::catalog_views::is_internal(t) && owns(state, &rows, t))
                 .collect()
         }
         (What::Table, Some(table)) => vec![table],

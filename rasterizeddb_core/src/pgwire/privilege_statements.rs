@@ -843,7 +843,7 @@ where
 /// Fails closed: an ACL that cannot be read refuses, and a relation with no
 /// owner is nobody's but a superuser's (`privileges::allows`). A name that is
 /// no relation (a CTE's, an alias) needs nothing, and the engine's own
-/// relations (`__…`, which only its rewrites write) are not asked about: the
+/// relations are not asked about (`privileges::engine_relation`): the
 /// catalogue guard keeps clients off its catalogues before this.
 pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
     if state.principal.may_administer() {
@@ -1116,7 +1116,7 @@ async fn check_reading(
     }
     let locking = locking_read(stmt);
     for r in crate::core::rql::lock_set::relation_references(stmt) {
-        if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
+        if privileges::engine_relation(rows, &r.name) || !relation_exists(database, &r.name, tx).await {
             continue;
         }
         // What this reference does, from the keyword written before it, so
@@ -1690,7 +1690,11 @@ fn view_owner_refusal<'a>(
             return None;
         }
         for r in crate::core::rql::lock_set::relation_references(&view.definition) {
-            if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
+            // (A view of a session's temporary table was made by who had it.)
+            if privileges::engine_relation(rows, &r.name)
+                || r.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+                || !relation_exists(database, &r.name, tx).await
+            {
                 continue;
             }
             if !privileges::allows(rows, owner, &r.name, privilege) {
@@ -1771,7 +1775,7 @@ pub(crate) async fn definer_refusal_of(
             // (`TABLE t` as the SELECT it is, or it named no relation.)
             let body = crate::core::sql_scan::statement_shorthands(&body);
             for r in crate::core::rql::lock_set::relation_references(&body) {
-                if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
+                if privileges::engine_relation(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                     continue;
                 }
                 if !privileges::allows(&rows, owner, &r.name, "SELECT") {
