@@ -222,7 +222,7 @@ const RESERVED: &[&str] = &[
     "DO", "CONFLICT",
 ];
 
-fn reserved(t: &Tok<'_>) -> bool {
+pub(crate) fn reserved(t: &Tok<'_>) -> bool {
     RESERVED.iter().any(|kw| is_kw(t, kw))
 }
 

@@ -38,7 +38,7 @@ use std::sync::{Arc as StdArc, LazyLock, Mutex, Weak};
 use dashmap::DashMap;
 use rclite::Arc;
 
-use super::functions::{self, FromCall, Routine, RoutineKind};
+use super::functions::{self, Routine, RoutineKind};
 use crate::core::database::Database;
 use crate::core::js::CALL_FUNCTION;
 use crate::core::mvcc::{TransactionManager, TxId};
@@ -123,12 +123,16 @@ fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option
         if calls.is_empty() {
             return Ok(changed.then_some(text));
         }
+        let mut put: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let names = super::call_scope::Text::new(&text);
         for call in calls.iter().rev() {
             let named = &routines[&call.name];
             let routine = named.iter().find(|r| r.arg_types.len() == call.args.len()).or_else(|| named.first());
             let Some(routine) = routine else { continue };
-            let value = functions::call_text(routine, &call.args, false, "", &FromCall::default()).map_err(|(_, e)| e)?;
-            text.replace_range(call.span.clone(), &value);
+            put.push((call.span.clone(), functions::stored_call_text(&names, call, routine).map_err(|(_, e)| e)?));
+        }
+        for (span, value) in put {
+            text.replace_range(span, &value);
         }
         changed = true;
     }

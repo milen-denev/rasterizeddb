@@ -264,17 +264,20 @@ where
                 Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &key),
                 Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None),
             };
-            if definer {
-                for (n, arg) in args.iter_mut().enumerate() {
-                    let ty = routine.arg_types.get(n).map(String::as_str).filter(|t| !t.is_empty()).unwrap_or("text");
-                    let cast = match functions::cast_as(&routine, arg, ty) {
-                        Ok(cast) => cast,
-                        Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),
-                    };
-                    match Box::pin(super::trigger_exec::value_of(database, state, &cast)).await? {
-                        Ok(value) => *arg = super::trigger_exec::literal(&value, None),
-                        Err((code, message)) => return fail_statement(state, stream, &code, &message).await.map(|()| None),
-                    }
+            // So is any procedure's argument that holds a query: put in the
+            // body, it read the rows the body writes.
+            for (n, arg) in args.iter_mut().enumerate() {
+                if !definer && !crate::core::rql::call_scope::holds_a_query(arg) {
+                    continue;
+                }
+                let ty = routine.arg_types.get(n).map(String::as_str).filter(|t| !t.is_empty()).unwrap_or("text");
+                let cast = match functions::cast_as(&routine, arg, ty) {
+                    Ok(cast) => cast,
+                    Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),
+                };
+                match Box::pin(super::trigger_exec::value_of(database, state, &cast)).await? {
+                    Ok(value) => *arg = super::trigger_exec::literal(&value, None),
+                    Err((code, message)) => return fail_statement(state, stream, &code, &message).await.map(|()| None),
                 }
             }
             let statements = match functions::procedure_statements(&routine, &args) {
