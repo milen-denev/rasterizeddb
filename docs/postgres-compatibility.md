@@ -232,8 +232,19 @@ path, and `ALTER COLUMN … TYPE` to a narrower precision rounds the stored
 values. A timestamp written with more than six fractional digits is rounded
 to the microsecond, ties to even, as PostgreSQL rounds it (it was cut).
 
+A `bit(n)` column takes bit strings of exactly `n` bits (22026) and a `bit
+varying(n)` one up to `n` (22001), on every write path; the length is in
+`format_type`, `information_schema` and a dump. A bare `bit` is `bit(1)` in
+PostgreSQL and has no length here, since an older dump says `bit` for every
+`bit(n)`; it is shown, and dumped, as `"bit"`, PostgreSQL's own spelling of a
+`bit` with no length. A `bit(n)` column created before 1.2.10 has none either:
+`ALTER TABLE … ALTER COLUMN c TYPE bit(n)` gives it one, and is refused while a
+stored value has another length. The length of an array's elements (`bit(3)[]`)
+is kept to, and is not shown, as with every array.
+
 A cast applies its modifier as PostgreSQL's explicit
 cast does: `'abcd'::varchar(2)` is `ab`, `::char(n)` pads (and cuts),
+`::bit(n)` fills with zeros at the right (and cuts),
 `::timestamp(p)`, `::timestamptz(p)`, `::time(p)`, `::timetz(p)` and
 `::interval(p)` round half away from zero (a timestamp on PostgreSQL's epoch,
 so `1999-12-31 23:59:59.5::timestamp(0)` is `23:59:59`). `WHERE tm::time(0) =

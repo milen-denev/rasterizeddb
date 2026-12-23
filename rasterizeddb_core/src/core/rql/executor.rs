@@ -22855,6 +22855,39 @@ async fn text_type_change(
         }
         return Ok(type_modifier::text_typmod_records(&field.name, wanted, &schema.type_modifiers));
     }
+    // A bit string column's length: a stored value of another one refuses the
+    // change, as PostgreSQL's assignment to the new type does.
+    if matches!(field.db_type, DbType::BIT | DbType::VARBIT) {
+        let wanted = match type_modifier::parse_bit_typmod(declared) {
+            Some(Ok(t)) => Some(t),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
+        if wanted == field.text_typmod() {
+            return Ok(Vec::new());
+        }
+        if let Some(TextTypmod::Bits(n)) = wanted
+            && row_count > 0
+        {
+            let fixed = field.db_type == DbType::BIT;
+            let column = format!("\"{}\"", field.name.replace('"', "\"\""));
+            let table = format!("\"{}\"", table_name.replace('"', "\"\""));
+            let probe = format!(
+                "SELECT {column} FROM {table} WHERE length({column}) {} {n} LIMIT 1",
+                if fixed { "<>" } else { ">" }
+            );
+            if let Some(cell) = Box::pin(run_subquery(&probe, database, tx)).await?.first().and_then(|r| r.columns.first()) {
+                crate::core::pg_types::check_bit_length(cell.data.into_slice(), n, fixed)?;
+                // The row says one does not fit, whatever form its cell came in.
+                return Err(if fixed {
+                    format!("bit string length does not match type bit({n})")
+                } else {
+                    format!("bit string too long for type bit varying({n})")
+                });
+            }
+        }
+        return Ok(type_modifier::text_typmod_records(&field.name, wanted, &schema.type_modifiers));
+    }
     // An array column's element type (`TextTypmod::Element`). On an empty
     // table only the record changes. With rows, the stored arrays would have
     // to be read again as the new type: from untyped (`text[]`) PostgreSQL

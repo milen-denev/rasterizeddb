@@ -274,7 +274,7 @@ fn array_literal(items: &[Value]) -> String {
         };
         let needs_quotes = text.is_empty()
             || text.eq_ignore_ascii_case("NULL")
-            || text.contains([',', '{', '}', '"', '\\', ' ']);
+            || text.contains([',', '{', '}', '"', '\\', ' ', '\t', '\n', '\r', '\x0b', '\x0c']);
         if needs_quotes {
             parts.push(format!(
                 "\"{}\"",

@@ -617,6 +617,8 @@ fn select_item_cast(cast: &str) -> Option<&'static str> {
         "timestamptz" | "timestamp with time zone" => "timestamptz",
         "uuid" => "uuid",
         "boolean" | "bool" => "boolean",
+        // `SELECT $1::interval` bound to `1 hour` sent that text, not 01:00:00.
+        "interval" => "interval",
         _ => return None,
     })
 }

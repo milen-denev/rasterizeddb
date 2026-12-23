@@ -408,7 +408,7 @@ fn octets(v: &Value) -> Vec<u8> {
 }
 
 fn bit_length(a: &[Value]) -> Result<Value, String> {
-    if let Value::Data { bytes, db_type: DbType::BIT } = &a[0] {
+    if let Value::Data { bytes, db_type: DbType::BIT | DbType::VARBIT } = &a[0] {
         return Ok(i32_value(bits_of(bytes).ok_or("could not read the bit string")?.0 as i32));
     }
     Ok(i32_value(octets(&a[0]).len() as i32 * 8))

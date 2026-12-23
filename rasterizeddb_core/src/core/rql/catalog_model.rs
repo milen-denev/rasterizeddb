@@ -460,6 +460,11 @@ fn user_type_display(oid: i64) -> Option<String> {
 /// names no type, which PostgreSQL shows as `???`.
 pub fn format_type(oid: i64, typmod: Option<i64>) -> Option<String> {
     let base = type_display(oid).or_else(|| user_type_display(oid))?;
+    // A `bit` column with no length, which `bit` alone, one bit to
+    // PostgreSQL, would not declare: a dump of it says `"bit"`.
+    if oid == 1560 && typmod.is_some_and(|m| m < 0) {
+        return Some("\"bit\"".to_string());
+    }
     let typmod = typmod.filter(|m| *m >= 0);
     let Some(m) = typmod else {
         return Some(base);
@@ -1134,6 +1139,7 @@ fn column_type(field: &SchemaField, schema: &TableSchema) -> (i64, i64, i64) {
             DbType::DATETIME | DbType::TIMESTAMP | DbType::TIME | DbType::TIMETZ | DbType::INTERVAL,
             Some(TextTypmod::Precision(p)),
         ) => (ty.pg_oid() as i64, (p & crate::core::rql::type_modifier::PRECISION_DIGITS) as i64),
+        (DbType::BIT | DbType::VARBIT, Some(TextTypmod::Bits(n))) => (ty.pg_oid() as i64, i64::from(n)),
         _ => (ty.pg_oid() as i64, -1),
     };
     let len = BUILTIN_TYPES
@@ -4151,6 +4157,12 @@ mod tests {
             format_type(1114, Some(3)).as_deref(),
             Some("timestamp(3) without time zone")
         );
+        assert_eq!(format_type(1560, Some(3)).as_deref(), Some("bit(3)"));
+        assert_eq!(format_type(1562, Some(5)).as_deref(), Some("bit varying(5)"));
+        assert_eq!(format_type(1562, Some(-1)).as_deref(), Some("bit varying"));
+        // With no length it is not the `bit(1)` that `bit` declares.
+        assert_eq!(format_type(1560, Some(-1)).as_deref(), Some("\"bit\""));
+        assert_eq!(format_type(1560, None).as_deref(), Some("bit"));
         assert_eq!(format_type(1007, None).as_deref(), Some("integer[]"));
         assert_eq!(format_type(20, Some(-1)).as_deref(), Some("bigint"));
         assert_eq!(format_type(3802, None).as_deref(), Some("jsonb"));

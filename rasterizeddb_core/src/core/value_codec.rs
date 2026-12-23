@@ -2368,10 +2368,11 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
                         _ => {}
                     }
                 }
-                // Quote when the value could otherwise be misread as syntax.
+                // Quote when the value could otherwise be misread as syntax:
+                // any white space `array_out` quotes, not the space alone.
                 let needs_quotes = value.is_empty()
                     || value.eq_ignore_ascii_case("NULL")
-                    || value.contains([',', '{', '}', '"', '\\', ' ']);
+                    || value.contains([',', '{', '}', '"', '\\', ' ', '\t', '\n', '\r', '\x0b', '\x0c']);
                 if needs_quotes {
                     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
                 } else {

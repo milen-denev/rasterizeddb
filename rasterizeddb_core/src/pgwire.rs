@@ -103,6 +103,10 @@ mod feature_round_tests;
 mod cursors_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod join_subquery_tests;
+#[cfg(test)]
+mod untyped_param_tests;
+#[cfg(test)]
+mod value_type_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
 #[cfg(all(test, feature = "vector"))]
@@ -4631,13 +4635,14 @@ struct StatementInfo {
     /// client declared none (`param_infer`). Bind decodes values as these: a
     /// client encodes each one as the type it was told.
     inferred_oids: Option<Vec<i32>>,
-    /// For each parameter, whether it stands, whole, where a text column
-    /// takes it (`param_infer`), with the schema generation that was read
-    /// under. Bind asks this of every untyped number-looking value, and the
-    /// answer is the text's and the schema's alone, so it is worked out once
-    /// rather than by tokenizing the statement twice per Bind. Keyed like a
-    /// [`DescribeCacheEntry`]: the generation is read before the inference.
-    text_slots: Option<(u64, Box<[bool]>)>,
+    /// For each parameter, the type an untyped number-looking value of it is
+    /// read as, 0 for the number (`param_infer::literal_types`), with the
+    /// schema generation that was read under. Bind asks this of every untyped
+    /// number-looking value, and the answer is the text's and the schema's
+    /// alone, so it is worked out once rather than by tokenizing the statement
+    /// per Bind. Keyed like a [`DescribeCacheEntry`]: the generation is read
+    /// before the inference.
+    text_slots: Option<(u64, Box<[i32]>)>,
 }
 
 /// The column list a `Describe` gave the client, and how it was computed.
@@ -5029,8 +5034,10 @@ where
     // into a text column is rendered as its value (`'007'` stored as `7`,
     // `'+15551234'` as `15551234`). A parameter's text is stored as sent, as
     // PostgreSQL stores an unknown-typed value in a text column, so one bound
-    // where a text column takes it is typed `text` and quoted. Only a client
-    // that declared no type and did not describe the statement (libpq's
+    // where a text column takes it is typed `text` and quoted. One beside an
+    // interval, a `real`, a date and every other type a bare number is not of
+    // is typed so too (`param_infer::literal_types`). Only a client that
+    // declared no type and did not describe the statement (libpq's
     // `PQexecParams`, psql's `\bind`) reaches here with OID 0; the position
     // is read only then.
     let untyped_number = |p: &BoundParam| {
@@ -5050,24 +5057,18 @@ where
         if let Some(info) = state.statements.get_mut(&stmt) {
             let known = matches!(&info.text_slots, Some((at, slots)) if *at == generation && slots.len() == params.len());
             if !known {
-                let placed = param_infer::infer_where_placed(database, cursors::query_of(&info.sql), &[]);
-                // Only where the parameter is the slot's whole value: an
-                // operand of an expression there (`$1 + 1`, `-$1`) is the
-                // expression's to type, and typed text it made `'007' + 1`
-                // refuse where base and PostgreSQL store 8.
-                let whole = param_infer::whole_value_params(cursors::query_of(&info.sql), params.len());
-                let slots = (0..params.len())
-                    .map(|idx| {
-                        whole.get(idx).copied().unwrap_or(false)
-                            && matches!(placed.get(idx).copied().flatten(), Some(25 | 1042 | 1043 | 19))
-                    })
-                    .collect();
+                let mut slots = param_infer::literal_types(database, cursors::query_of(&info.sql), params.len());
+                // MySQL and SQL Server compare their numbers by rules of their
+                // own: only a text column's value is read as text for them.
+                if PROXIED_SESSION.try_with(|_| ()).is_ok() {
+                    slots.iter_mut().filter(|oid| **oid != 25).for_each(|oid| *oid = 0);
+                }
                 info.text_slots = Some((generation, slots));
             }
             if let Some((_, slots)) = &info.text_slots {
-                for (p, text) in params.iter_mut().zip(slots.iter()) {
-                    if p.oid == 0 && *text {
-                        p.oid = 25;
+                for (p, &oid) in params.iter_mut().zip(slots.iter()) {
+                    if p.oid == 0 && (oid == 25 || (oid != 0 && untyped_number(p))) {
+                        p.oid = oid;
                     }
                 }
             }
@@ -16261,6 +16262,13 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     {
         return "0A000";
     }
+    // `extract`, `date_part` and `date_trunc` of a unit there is not.
+    // So with a length `varchar(n)`, `char(n)` or `bit(n)` cannot have.
+    if has(" not recognized for type ")
+        || (has("length for type ") && (has(" must be at least 1") || has(" cannot exceed ")))
+    {
+        return "22023";
+    }
     // A regular-expression flag PostgreSQL refuses: invalid_parameter_value,
     // also when a CHECK meets it.
     if has("regexp_like() does not support the") || has("invalid regular expression option") {
@@ -16524,7 +16532,12 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "42601"
     } else if has("already exists") {
         "42710"
-    } else if has("value too long for type character") || has("value too long for type bpchar") {
+    } else if has("bit string length") && has("does not match type bit") {
+        "22026"
+    } else if has("value too long for type character")
+        || has("value too long for type bpchar")
+        || has("bit string too long for type bit varying")
+    {
         // A value past a declared `character(n)` / `character varying(n)`
         // length (`type_modifier::TextTypmod::assign`).
         "22001"
