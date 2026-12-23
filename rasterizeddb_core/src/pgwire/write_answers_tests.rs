@@ -328,3 +328,39 @@ async fn actions_of_a_case_insensitive_key() {
         assert_eq!(cells(&db, &mut s, &format!("SELECT * FROM cd_{k} ORDER BY id")).await, ["1,b", "2,B"], "{k}");
     }
 }
+
+/// A query inside a write of a partitioned table that reads nothing of the
+/// row is worked out once, not once for each partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subquery_of_a_write_over_partitions_runs_once() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE wo (id INT PRIMARY KEY, a INT, r FLOAT8) PARTITION BY RANGE (id)").await;
+    for (name, from, to) in [("wo1", 0, 10), ("wo2", 10, 20), ("wo3", 20, 30)] {
+        ok(&db, &mut s, &format!("CREATE TABLE {name} PARTITION OF wo FOR VALUES FROM ({from}) TO ({to})")).await;
+    }
+    ok(&db, &mut s, "INSERT INTO wo SELECT g, g, 0 FROM generate_series(0, 29) g").await;
+    ok(&db, &mut s, "CREATE TABLE wo_src (x INT)").await;
+    ok(&db, &mut s, "INSERT INTO wo_src VALUES (1), (2)").await;
+    ok(&db, &mut s, "CREATE SEQUENCE wo_seq").await;
+    for (write, left) in [
+        ("UPDATE wo SET r = (SELECT random())", "1"),
+        ("UPDATE wo SET r = (SELECT random() + x FROM wo_src WHERE x = 1)", "1"),
+        ("UPDATE wo SET r = s.v FROM (SELECT x, random() AS v FROM wo_src) s WHERE wo.id % 2 = s.x - 1", "2"),
+        ("WITH q AS (SELECT x FROM wo_src WHERE x = 2) UPDATE wo SET r = (SELECT random() + x FROM q)", "1"),
+        // One for each row, as before.
+        ("UPDATE wo SET r = random()", "30"),
+        ("UPDATE wo SET r = (SELECT random() + x FROM wo_src WHERE x = 1 AND a >= 0)", "30"),
+    ] {
+        ok(&db, &mut s, write).await;
+        assert_eq!(joined(ok(&db, &mut s, "SELECT count(DISTINCT r) FROM wo").await), [left], "{write}");
+    }
+    ok(&db, &mut s, "UPDATE wo SET a = (SELECT nextval('wo_seq'))").await;
+    assert_eq!(joined(ok(&db, &mut s, "SELECT count(DISTINCT a), max(a) FROM wo").await), ["1,1"]);
+    assert_eq!(joined(ok(&db, &mut s, "SELECT nextval('wo_seq')").await), ["2"]);
+    ok(&db, &mut s, "UPDATE wo SET a = -1 WHERE id IN (SELECT id FROM wo ORDER BY random() LIMIT 2)").await;
+    assert_eq!(joined(ok(&db, &mut s, "SELECT count(*) FROM wo WHERE a = -1").await), ["2"]);
+    ok(&db, &mut s, "DELETE FROM wo WHERE id = (SELECT floor(random() * 30)::int)").await;
+    ok(&db, &mut s, "DELETE FROM wo WHERE EXISTS (SELECT 1 FROM wo_src WHERE random() > 2)").await;
+    assert_eq!(joined(ok(&db, &mut s, "SELECT count(*) FROM wo").await), ["29"]);
+}
