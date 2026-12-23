@@ -2578,7 +2578,24 @@ pub(crate) async fn database_bytes(db: &Arc<Database>) -> u64 {
 
 pub(crate) async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64, u64), String> {
     let totals = totals_of(database, name).await?;
-    Ok((totals.bytes, live_and_dead(&totals).0, totals.index_bytes))
+    let live = live_and_dead(&totals).0.saturating_add(grouped_rows(database, name).await);
+    Ok((totals.bytes, live, totals.index_bytes))
+}
+
+/// The rows of a column-only table that no pointer record counts: those in
+/// its row groups. 0 for any other table, and for one whose groups cannot be
+/// read, which a query of it reports.
+pub(crate) async fn grouped_rows(database: &Arc<Database>, name: &str) -> i64 {
+    #[cfg(feature = "columnar")]
+    if let Some(Relation::Plain(table)) = database.relation(name)
+        && table.schema.special.is_column_only()
+    {
+        let rows = crate::core::columnar::store::grouped_rows(&*table).await.unwrap_or(0);
+        return i64::try_from(rows).unwrap_or(i64::MAX);
+    }
+    #[cfg(not(feature = "columnar"))]
+    let _ = (database, name);
+    0
 }
 
 /// One relation's figures through its [`SchemaView`]'s stats accessor: no
@@ -2616,6 +2633,9 @@ async fn totals_of(database: &Arc<Database>, name: &str) -> Result<crate::core::
 ///         either clamped to slots
 /// dead  = slots - live
 /// ```
+///
+/// A column-only table's rows in row groups have no slot: they are added to
+/// `live` after the clamp ([`grouped_rows`]).
 ///
 /// # Why not from dead bytes
 ///
@@ -2685,6 +2705,7 @@ async fn tuple_counts(
 ) -> Result<(i64, i64, crate::core::database::RelationTotals), String> {
     let totals = totals_of(database, name).await?;
     let (live, dead) = live_and_dead(&totals);
+    let live = live.saturating_add(grouped_rows(database, name).await);
     Ok((live, dead, totals))
 }
 

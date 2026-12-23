@@ -896,6 +896,20 @@ pub async fn figures_seen<S: StorageIO>(table: &Table<S>, visibility: &Visibilit
     Ok(out)
 }
 
+/// The committed rows of a column-only table's groups: an estimate for the
+/// catalogue, which reads no pointer and no column's figures.
+pub async fn grouped_rows<S: StorageIO>(table: &Table<S>) -> io::Result<u64> {
+    let now = table.visibility_for(FROZEN_TX);
+    let mut state = table.columnar_changes.state.lock().await;
+    state.load(table).await?;
+    let mut rows = 0;
+    for g in state.live().iter().filter(|g| now.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX))) {
+        let gone: u64 = state.changed.get(&g.id).map_or(0, |c| c.gone.iter().map(|w| w.count_ones() as u64).sum());
+        rows += (g.rows as u64).saturating_sub(gone);
+    }
+    Ok(rows)
+}
+
 /// The figures of the groups `visibility` sees, of a table of `slots` slots.
 async fn figures_of<S: StorageIO>(table: &Table<S>, visibility: &Visibility, slots: u64) -> io::Result<Figures> {
     let mut state = table.columnar_changes.state.lock().await;

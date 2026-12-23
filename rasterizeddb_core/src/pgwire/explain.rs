@@ -598,7 +598,8 @@ async fn count_rows(database: &Arc<Database>, root: &mut Node) {
             let rows = totals
                 .swept_live
                 .unwrap_or_else(|| totals.ids_handed_out.saturating_sub(totals.deleted_since_open).min(totals.slots));
-            node.about.push(("Plan Rows", Value::Number(rows)));
+            let grouped = crate::core::rql::catalog_views::grouped_rows(database, &table).await.max(0) as u64;
+            node.about.push(("Plan Rows", Value::Number(rows.saturating_add(grouped))));
         }
         left.extend(node.inputs.iter_mut());
     }

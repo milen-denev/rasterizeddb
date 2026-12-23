@@ -937,6 +937,23 @@ async fn settled_rows_come_back_through_the_insert_triggers() {
 }
 
 /// The catalogue's row counts have the rows in row groups, which no slot of
+/// the row file holds: they were 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalogue_counts_the_rows_in_row_groups() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE co (id INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO co SELECT g FROM generate_series(1, 5000) g").await;
+    move_waiting(&db, "co").await.unwrap();
+    let live = "SELECT n_live_tup::bigint FROM pg_stat_user_tables WHERE relname = 'co'";
+    assert_eq!(one(&db, &mut s, "SELECT reltuples::bigint FROM pg_class WHERE relname = 'co'").await, "5000");
+    assert_eq!(one(&db, &mut s, live).await, "5000");
+    ok(&db, &mut s, "DELETE FROM co WHERE id <= 1000").await;
+    assert_eq!(one(&db, &mut s, live).await, "4000");
+    ok(&db, &mut s, "CREATE TABLE ce (id INT) USING column_only").await;
+    assert_eq!(one(&db, &mut s, "SELECT reltuples::bigint FROM pg_class WHERE relname = 'ce'").await, "0");
+}
+
 /// `GROUP BY` of computed keys named without an `AS`, in a continuous view.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_continuous_view_takes_a_name_without_an_as() {
