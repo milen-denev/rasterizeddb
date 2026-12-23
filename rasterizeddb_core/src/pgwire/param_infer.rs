@@ -451,6 +451,10 @@ fn in_list_column(toks: &[Tok], i: usize) -> Option<usize> {
 
 /// The OID a cast's type name stands for, `None` when it is not one of these.
 fn cast_oid(name: &str, array: bool) -> Option<i32> {
+    // `$1::oid[]`, which drivers send catalogue lookups with.
+    if array && name.eq_ignore_ascii_case("oid") {
+        return Some(1028);
+    }
     let base = match name.to_ascii_lowercase().as_str() {
         "int" | "int4" | "integer" => 23,
         "int8" | "bigint" => 20,
@@ -1378,6 +1382,13 @@ fn insert_columns(database: &Database, toks: &[Tok]) -> Option<(Vec<String>, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cast_to_an_array_of_oids_names_the_arrays_type() {
+        assert_eq!(cast_oid("oid", true), Some(1028));
+        assert_eq!(cast_oid("OID", true), Some(1028));
+        assert_eq!(cast_oid("int", true), Some(1007));
+    }
 
     #[test]
     fn tokens_see_through_quotes_and_comments() {

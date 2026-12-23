@@ -204,6 +204,30 @@ async fn declared_types_win_and_unknown_positions_are_text() {
     assert_eq!(stmt.params(), &[Type::TEXT, Type::TEXT]);
 }
 
+/// A cast to an array describes the parameter as that array, `oid[]` too:
+/// asyncpg looks types up with `ANY($1::oid[])` and binds a list to it.
+/// The text its pool resets a connection with runs as a whole.
+#[tokio::test]
+async fn array_casts_are_described_as_arrays() {
+    let server = TestServer::start().await.expect("server");
+    let client = tp(&server).await;
+    client.batch_execute(CREATE).await.expect("create");
+    for (sql, ty) in [
+        ("SELECT id FROM pi WHERE id = ANY($1::int[])", Type::INT4_ARRAY),
+        ("SELECT id FROM pi WHERE id = ANY($1::int4[])", Type::INT4_ARRAY),
+        ("SELECT typname FROM pg_catalog.pg_type WHERE oid = ANY($1::oid[])", Type::OID_ARRAY),
+    ] {
+        let stmt = client.prepare(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(stmt.params(), &[ty], "{sql}");
+    }
+    client.batch_execute("BEGIN; DECLARE held CURSOR WITH HOLD FOR SELECT 1; COMMIT").await.expect("a held cursor");
+    client
+        .batch_execute("SELECT pg_advisory_unlock_all();\nCLOSE ALL;\nUNLISTEN *;\nRESET ALL;")
+        .await
+        .expect("the reset");
+    assert!(client.batch_execute("FETCH 1 FROM held").await.is_err(), "CLOSE ALL closed it");
+}
+
 /// sqlx declares its types: nothing changes for it.
 #[tokio::test]
 async fn sqlx_is_unaffected() {
