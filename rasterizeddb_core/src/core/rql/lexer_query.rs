@@ -1752,6 +1752,11 @@ fn parse_constant(expr: &str) -> Option<(Vec<u8>, crate::core::db_type::DbType)>
         return None;
     }
 
+    // `integer` where it fits, as PostgreSQL's: a `bigint` made `sum(x)` over
+    // a derived table's `1 AS x` a numeric, and a typed driver refused it.
+    if let Ok(v) = text.parse::<i32>() {
+        return Some((v.to_le_bytes().to_vec(), DbType::I32));
+    }
     if let Ok(v) = text.parse::<i64>() {
         return Some((v.to_le_bytes().to_vec(), DbType::I64));
     }

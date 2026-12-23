@@ -4,12 +4,15 @@
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
+use super::param_type_tests::described;
 use super::*;
 
 /// The statement, and its rows: cells joined by `|`, rows by ` / `.
 type Answer = (&'static str, &'static str);
 /// The statement, its SQLSTATE and a part of its message.
 type Refusal = (&'static str, &'static str, &'static str);
+/// The statement, and its columns' types by their numbers.
+type Types = (&'static str, &'static [i32]);
 
 const T: &str = "CREATE TABLE t (id int, a int, b text, n numeric(10,2), js jsonb, d date, ok boolean, arr int[], ip inet)";
 const ROWS: [&str; 4] = [
@@ -46,8 +49,17 @@ async fn refusals(db: &Arc<Database>, s: &mut Session, cases: &[Refusal]) {
     }
 }
 
+/// What a client that describes the statement first is told of its columns.
+async fn types(db: &Arc<Database>, s: &mut Session, cases: &[Types]) {
+    for (sql, want) in cases {
+        let (_, columns) = described(db, s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got: Vec<i32> = columns.unwrap_or_default().iter().map(|c| c.1).collect();
+        assert_eq!(got, *want, "{sql}");
+    }
+}
+
 /// The statements over a table of each kind.
-async fn everywhere(name: &str, cases: &[Answer], refused: &[Refusal]) {
+async fn everywhere(name: &str, cases: &[Answer], refused: &[Refusal], described: &[Types]) {
     let mut kinds = vec![""];
     if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
         kinds.extend([" USING columnar", " USING column_only"]);
@@ -58,6 +70,7 @@ async fn everywhere(name: &str, cases: &[Answer], refused: &[Refusal]) {
         fill(&db, &mut s, kind, &[]).await;
         answers(&db, &mut s, cases).await;
         refusals(&db, &mut s, refused).await;
+        types(&db, &mut s, described).await;
     }
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, name).await);
@@ -69,6 +82,7 @@ async fn everywhere(name: &str, cases: &[Answer], refused: &[Refusal]) {
     fill(&db, &mut s, " PARTITION BY RANGE (id)", &parts).await;
     answers(&db, &mut s, cases).await;
     refusals(&db, &mut s, refused).await;
+    types(&db, &mut s, described).await;
 }
 
 const BRACKETED: &[Answer] = &[
@@ -94,5 +108,29 @@ const BRACKETED_REFUSED: &[Refusal] = &[
 
 #[tokio::test(flavor = "multi_thread")]
 async fn constants_in_parentheses_take_the_type_of_the_other_branches() {
-    everywhere("expression_shape_brackets", BRACKETED, BRACKETED_REFUSED).await;
+    everywhere("expression_shape_brackets", BRACKETED, BRACKETED_REFUSED, &[("SELECT (NULL) UNION ALL SELECT 2", &[23])]).await;
+}
+
+const CONSTANT_WINDOWS: &[Answer] = &[
+    ("SELECT sum(1) OVER () FROM t", "4 / 4 / 4 / 4"),
+    ("WITH c AS (SELECT n FROM one) SELECT sum(1) OVER () FROM c", "3 / 3 / 3"),
+    ("SELECT sum(1) OVER () FROM (SELECT n FROM one) c", "3 / 3 / 3"),
+    ("WITH c AS (SELECT n FROM one) SELECT max(1) OVER (), lag(1) OVER () FROM c", "1|NULL / 1|1 / 1|1"),
+    ("SELECT max(-1) OVER (), sum(-1) OVER () FROM one", "-1|-3 / -1|-3 / -1|-3"),
+    ("SELECT 1 FROM one UNION ALL SELECT count(*) FROM one", "1 / 1 / 1 / 3"),
+];
+const CONSTANT_TYPES: &[Types] = &[
+    ("SELECT sum(1) OVER () FROM t", &[20]),
+    ("WITH c AS (SELECT n FROM one) SELECT sum(1) OVER () FROM c", &[20]),
+    ("WITH c AS (SELECT n FROM one) SELECT max(1) OVER (), first_value(1) OVER () FROM c", &[23, 23]),
+    ("SELECT sum(x) FROM (SELECT 1 AS x FROM one) q", &[20]),
+    ("SELECT id, 1, -1, 3000000000, 1.5 FROM t", &[23, 23, 23, 20, 1700]),
+    ("SELECT count(*), 5 FROM t", &[20, 23]),
+    ("SELECT (SELECT count(*) FROM one), (SELECT n FROM one LIMIT 1) FROM t", &[20, 23]),
+    ("SELECT 1 FROM one UNION ALL SELECT count(*) FROM one", &[20]),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_integer_constant_over_a_table_is_an_integer() {
+    everywhere("expression_shape_constants", CONSTANT_WINDOWS, &[], CONSTANT_TYPES).await;
 }
