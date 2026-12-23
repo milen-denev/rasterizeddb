@@ -344,6 +344,17 @@ where
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a {}", kind.noun())).await;
     }
 
+    // What a rollup computes and keeps is made of its query's parts: they
+    // are in the engine's own types.
+    let query = if kind == ViewKind::Rollup {
+        match Box::pin(crate::core::rql::user_types::run_view(database, &query, tx)).await {
+            Ok(text) => text.unwrap_or(query),
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    } else {
+        query
+    };
+
     // Every relation the query names must exist, and must not be the view.
     let deps = views::query_deps(&query);
     if deps.iter().any(|d| d.eq_ignore_ascii_case(&name)) {
@@ -379,8 +390,12 @@ where
     };
 
     // The columns, as the query describes them.
-    let expanded = match views::expand(database, &query, tx, Default::default()).await {
+    let typed = match Box::pin(crate::core::rql::user_types::run_view(database, &query, tx)).await {
         Ok(text) => text.unwrap_or_else(|| query.clone()),
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
+    let expanded = match views::expand(database, &typed, tx, Default::default()).await {
+        Ok(text) => text.unwrap_or(typed),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
     let expanded = if kind == ViewKind::Rollup { crate::core::rql::rollups::counted(&expanded) } else { expanded };
@@ -826,8 +841,10 @@ pub(super) struct Followed {
 /// The columns `view`'s query is described with; `None` when it cannot be
 /// without running it.
 async fn described(database: &Arc<Database>, view: &ViewDef, tx: Option<TxId>) -> Option<Vec<String>> {
-    let expanded = views::expand(database, &view.definition, tx, Default::default()).await.ok()?;
-    let mut text = expanded.unwrap_or_else(|| view.definition.clone());
+    let typed = Box::pin(crate::core::rql::user_types::run_view(database, &view.definition, tx)).await.ok()?;
+    let typed = typed.unwrap_or_else(|| view.definition.clone());
+    let expanded = views::expand(database, &typed, tx, Default::default()).await.ok()?;
+    let mut text = expanded.unwrap_or(typed);
     if view.kind == ViewKind::Rollup {
         text = crate::core::rql::rollups::counted(&text);
     }

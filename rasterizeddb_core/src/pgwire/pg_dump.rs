@@ -592,6 +592,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
     }
     let names: Vec<String> = model.rels.iter().map(|r| r.name.clone()).collect();
     let functions = function_names(&model);
+    let enums = &model.types.enums;
     let mut view_map = HashMap::new();
     for def in &defs {
         let deps = def
@@ -599,7 +600,11 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             .iter()
             .filter_map(|d| model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(d)).map(|r| r.oid))
             .collect();
-        view_map.insert(catalog_model::oid_of(&def.name), (qualify_routines(&qualify_relations(&def.definition, &names), &functions), deps));
+        let typed = match enums.is_empty() {
+            true => std::borrow::Cow::Borrowed(def.definition.as_str()),
+            false => std::borrow::Cow::Owned(crate::core::rql::user_types::qualify_types(&def.definition, enums)),
+        };
+        view_map.insert(catalog_model::oid_of(&def.name), (qualify_routines(&qualify_relations(&typed, &names), &functions), deps));
     }
     let mut partitions = HashMap::new();
     for rel in model.rels.iter().filter(|r| r.kind == "p") {
