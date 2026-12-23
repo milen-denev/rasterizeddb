@@ -1005,10 +1005,47 @@ async fn run_subquery_for(
     };
     let (mut rows, _) = run_subquery_scaled(grouped.as_deref().unwrap_or(sql), database, tx, need, true).await?;
     if need != SubqueryNeed::Existence {
-        cells_as_declared(&mut rows, sql, database).await;
-        cells_of_kinds(&mut rows, sql, database).await?;
+        let mut told = ToldCells::default();
+        cells_as_declared(&mut rows, sql, database, &mut told).await;
+        cells_of_kinds_told(&mut rows, sql, database, &mut told).await?;
     }
     Ok(rows)
+}
+
+/// What is asked of a query once for all pieces of its rows.
+#[derive(Default)]
+struct ToldCells {
+    /// The first item's declared type, once it was asked.
+    first: Option<Option<crate::core::db_type::DbType>>,
+    /// The described columns, once they were asked.
+    described: Option<Vec<(String, crate::core::db_type::DbType)>>,
+}
+
+/// The rows [`run_subquery`] returns, held as they were answered and decoded
+/// some at a time.
+struct SourceRows {
+    held: crate::core::rql::row_pieces::HeldRows,
+    scales: Option<Vec<u32>>,
+    told: ToldCells,
+}
+
+impl SourceRows {
+    /// The next rows of `sql`, the query these are of; none after the last.
+    async fn next_piece(&mut self, sql: &str, database: &Arc<Database>) -> Result<Vec<crate::core::row::row::Row>, String> {
+        let mut rows = self.held.next_piece()?;
+        if let Some(scales) = &self.scales {
+            normalize_decimal_scales(&mut rows, scales);
+        }
+        cells_as_declared(&mut rows, sql, database, &mut self.told).await;
+        cells_of_kinds_told(&mut rows, sql, database, &mut self.told).await?;
+        Ok(rows)
+    }
+}
+
+/// [`run_subquery`] for a caller that takes the rows in pieces.
+async fn run_subquery_held(sql: &str, database: &Arc<Database>, tx: TxId) -> Result<SourceRows, String> {
+    let (held, scales) = run_query_rows_held(sql, database, tx).await?;
+    Ok(SourceRows { held, scales, told: ToldCells::default() })
 }
 
 /// For a session whose zone is not UTC: each `timestamp` cell of `rows`, what
@@ -1018,19 +1055,36 @@ async fn run_subquery_for(
 /// has to be a bare wall clock, the other to carry its offset
 /// (`subquery::value_to_literal`). A column whose kind cannot be told fails
 /// the statement: either reading of it may be another value.
-async fn cells_of_kinds(rows: &mut [crate::core::row::row::Row], sql: &str, database: &Arc<Database>) -> Result<(), String> {
+async fn cells_of_kinds(
+    rows: &mut [crate::core::row::row::Row],
+    sql: &str,
+    database: &Arc<Database>,
+) -> Result<(), String> {
+    cells_of_kinds_told(rows, sql, database, &mut ToldCells::default()).await
+}
+
+/// [`cells_of_kinds`] of some of the rows, with what the pieces before told.
+async fn cells_of_kinds_told(
+    rows: &mut [crate::core::row::row::Row],
+    sql: &str,
+    database: &Arc<Database>,
+    told: &mut ToldCells,
+) -> Result<(), String> {
     use crate::core::db_type::DbType;
     if crate::core::session_zone::current().is_utc()
         || !rows.iter().any(|r| r.columns.iter().any(|c| c.column_type == DbType::DATETIME))
     {
         return Ok(());
     }
-    let columns = described_columns(sql, database).await;
+    if told.described.is_none() {
+        told.described = Some(described_columns(sql, database).await);
+    }
+    let columns = told.described.as_deref().unwrap_or_default();
     if columns.is_empty() {
         return Err("could not tell whether a value a query returned is a timestamp or a timestamptz; cast it to the one it is".to_string());
     }
     for row in rows {
-        for (cell, (_, described)) in row.columns.iter_mut().zip(&columns) {
+        for (cell, (_, described)) in row.columns.iter_mut().zip(columns) {
             // (`CURRENT_DATE` is computed as its midnight.)
             if cell.column_type == DbType::DATETIME && matches!(described, DbType::TIMESTAMP | DbType::DATE) {
                 cell.column_type = DbType::TIMESTAMP;
@@ -1060,18 +1114,20 @@ fn zoned_scalar(rows: &[crate::core::row::row::Row], read: Option<bool>) -> Opti
 /// stored as strings, and `(SELECT v FROM t WHERE id = 1)` over an `int[]`
 /// was the array's stored bytes as text. The callers write a value by its
 /// cell's type. A document and a vector they tell apart themselves.
-async fn cells_as_declared(rows: &mut [crate::core::row::row::Row], sql: &str, database: &Arc<Database>) {
+async fn cells_as_declared(rows: &mut [crate::core::row::row::Row], sql: &str, database: &Arc<Database>, told: &mut ToldCells) {
     use crate::core::db_type::DbType;
     if !rows.iter().any(|r| r.columns.first().is_some_and(|c| c.column_type == DbType::STRING)) {
         return;
     }
-    let declared = match crate::core::rql::cte::declared_item_types(sql, database).into_iter().next().flatten() {
-        Some(declared) => Some(declared),
-        None => Box::pin(crate::core::rql::cte::first_item_type(sql, rows, database)).await,
-    };
-    let Some(declared) = declared else { return };
+    if told.first.is_none() {
+        told.first = Some(match crate::core::rql::cte::declared_item_types(sql, database).into_iter().next().flatten() {
+            Some(declared) => Some(declared),
+            None => Box::pin(crate::core::rql::cte::first_item_type(sql, rows, database)).await,
+        });
+    }
+    let Some(Some(declared)) = &told.first else { return };
     let own = matches!(declared, DbType::ARRAY | DbType::BYTEA | DbType::BIT | DbType::VARBIT | DbType::PATH | DbType::POLYGON)
-        || crate::core::rql::pg_functions::is_range(&declared);
+        || crate::core::rql::pg_functions::is_range(declared);
     if !own || declared.physical() != DbType::STRING {
         return;
     }
@@ -1158,6 +1214,34 @@ async fn run_subquery_scaled(
     need: SubqueryNeed,
     normalize: bool,
 ) -> Result<(Vec<crate::core::row::row::Row>, Option<Vec<u32>>), String> {
+    let (answer, scales) = run_subquery_answer(sql, database, tx, need).await?;
+    let mut rows = match answer {
+        SubqueryAnswer::Rows(rows) => rows,
+        SubqueryAnswer::Tagged(response) => crate::core::row::row::vec_into_rows(&response[1..])
+            .map_err(|e| format!("subquery result could not be read: {}", e))?,
+    };
+    if let Some(scales) = scales.as_ref().filter(|_| normalize) {
+        normalize_decimal_scales(&mut rows, scales);
+    }
+    Ok((rows, scales))
+}
+
+/// What a subquery gave, before anything reads it.
+enum SubqueryAnswer {
+    /// A result set as the engine answers one, its tag first.
+    Tagged(Vec<u8>),
+    /// The rows of a query without a `FROM`, which no scan gave.
+    Rows(Vec<crate::core::row::row::Row>),
+}
+
+/// [`run_subquery_scaled`] with the rows as they were answered, and their
+/// decimals at the scales returned.
+async fn run_subquery_answer(
+    sql: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+    need: SubqueryNeed,
+) -> Result<(SubqueryAnswer, Option<Vec<u32>>), String> {
     crate::core::stack_limit::check()?;
     crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
     // A derived table in the subquery's own `FROM` — `(SELECT …) t`,
@@ -1182,12 +1266,12 @@ async fn run_subquery_scaled(
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
             let result =
-                run_subquery_scaled_boxed(&materialized.rewritten, database, tx, need, normalize).await;
+                run_subquery_scaled_boxed(&materialized.rewritten, database, tx, need).await;
             crate::core::rql::cte::drop_temps(database, &materialized.temps, tx).await;
             return result;
         }
     }
-    run_subquery_scaled_boxed(sql, database, tx, need, normalize).await
+    run_subquery_scaled_boxed(sql, database, tx, need).await
 }
 
 /// [`run_subquery_scaled_body`], boxed and of an erased type: a statement
@@ -1198,9 +1282,8 @@ fn run_subquery_scaled_boxed<'a>(
     database: &'a Arc<Database>,
     tx: TxId,
     need: SubqueryNeed,
-    normalize: bool,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<crate::core::row::row::Row>, Option<Vec<u32>>), String>> + Send + 'a>> {
-    Box::pin(run_subquery_scaled_body(sql, database, tx, need, normalize))
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(SubqueryAnswer, Option<Vec<u32>>), String>> + Send + 'a>> {
+    Box::pin(run_subquery_scaled_body(sql, database, tx, need))
 }
 
 /// For a query that holds an aggregate left to the columnar engine
@@ -1231,8 +1314,7 @@ async fn run_subquery_scaled_body(
     database: &Arc<Database>,
     tx: TxId,
     need: SubqueryNeed,
-    normalize: bool,
-) -> Result<(Vec<crate::core::row::row::Row>, Option<Vec<u32>>), String> {
+) -> Result<(SubqueryAnswer, Option<Vec<u32>>), String> {
     // The inner query is executed exactly once, with no outer row in scope. A
     // correlated subquery would reference an outer column, which the inner
     // table's schema does not have, so it fails here by name rather than being
@@ -1288,12 +1370,7 @@ async fn run_subquery_scaled_body(
     if recognize_query_purpose(sql).is_none() {
         if let Some(parsed) = crate::core::rql::no_from::parse(sql) {
             let select = parsed?;
-            let mut rows = select.rows()?;
-            let scales = select.scales();
-            if normalize {
-                normalize_decimal_scales(&mut rows, &scales);
-            }
-            return Ok((rows, Some(scales)));
+            return Ok((SubqueryAnswer::Rows(select.rows()?), Some(select.scales())));
         }
     }
     let purpose =
@@ -1320,8 +1397,6 @@ async fn run_subquery_scaled_body(
         _ => return Err("subquery returned no result set".to_string()),
     }
 
-    let mut rows = crate::core::row::row::vec_into_rows(&response[1..])
-        .map_err(|e| format!("subquery result could not be read: {}", e))?;
     // The scales are the select list's and the table's: read off the query
     // without its row filter, which decides none of them and is parsed with
     // it otherwise. A filter decorrelated into `id IN (4,000 keys)` was
@@ -1336,10 +1411,7 @@ async fn run_subquery_scaled_body(
         .and_then(recognize_query_purpose)
         .and_then(|purpose| query_output_scales(&purpose, database))
         .or_else(|| recognize_query_purpose(sql).and_then(|purpose| query_output_scales(&purpose, database)));
-    if let Some(scales) = scales.as_ref().filter(|_| normalize) {
-        normalize_decimal_scales(&mut rows, scales);
-    }
-    Ok((rows, scales))
+    Ok((SubqueryAnswer::Tagged(response), scales))
 }
 
 /// What `read` makes of a branch's select list: of the branch without its row
@@ -1688,6 +1760,22 @@ pub(crate) async fn run_query_rows_scaled(
     run_subquery_scaled(sql, database, tx, SubqueryNeed::All, false).await
 }
 
+/// [`run_query_rows_scaled`] for a caller that stores the rows: they are held
+/// as they were answered, and read one after the other.
+pub(crate) async fn run_query_rows_held(
+    sql: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<(crate::core::rql::row_pieces::HeldRows, Option<Vec<u32>>), String> {
+    use crate::core::rql::row_pieces::HeldRows;
+    let (answer, scales) = run_subquery_answer(sql, database, tx, SubqueryNeed::All).await?;
+    let held = match answer {
+        SubqueryAnswer::Tagged(response) => HeldRows::of_answer(response)?,
+        SubqueryAnswer::Rows(rows) => HeldRows::of_rows(rows),
+    };
+    Ok((held, scales))
+}
+
 /// Runs a data-modifying statement and returns the rows its `RETURNING` clause
 /// produced.
 ///
@@ -1699,7 +1787,8 @@ pub(crate) async fn run_returning_rows(
     sql: &str,
     database: &Arc<Database>,
     tx: TxId,
-) -> Result<Vec<crate::core::row::row::Row>, String> {
+) -> Result<crate::core::rql::row_pieces::HeldRows, String> {
+    use crate::core::rql::row_pieces::HeldRows;
     crate::owner_probe!(crate::core::mvcc::owner::probe::Site::ReturningBody, tx, database);
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("cannot parse {}", sql_literal(sql)))?;
     // Runs inside the caller's transaction rather than opening its own. A
@@ -1714,10 +1803,9 @@ pub(crate) async fn run_returning_rows(
         Box::pin(execute_in_txn(purpose, database.clone(), tx)).await
     };
     match response.first() {
-        Some(2) => crate::core::row::row::vec_into_rows(&response[1..])
-            .map_err(|e| format!("could not read the RETURNING rows: {}", e)),
+        Some(2) => HeldRows::of_answer(response),
         Some(3) => Err(String::from_utf8_lossy(&response[1..]).to_string()),
-        _ => Ok(Vec::new()),
+        _ => Ok(HeldRows::of_rows(Vec::new())),
     }
 }
 
@@ -7400,14 +7488,14 @@ async fn read_rewrite_versions(
     fetch: &crate::core::row::row::RowFetch,
     name_of: &std::collections::HashMap<u64, String>,
     read_db: &Arc<Database>,
-) -> Result<Vec<RewrittenVersion>, String> {
+) -> Result<RewrittenVersions, String> {
     let horizon = old.version_horizon();
     let io_pointers = old.io_pointers().map_err(|e| e.to_string())?.clone();
     let io_rows = old.io_rows().map_err(|e| e.to_string())?.clone();
     let mut pointers = crate::core::row::row_pointer::RowPointerIterator::new(io_pointers)
         .await
         .map_err(|e| format!("could not read '{}' for rewrite: {}", old.schema.name, e))?;
-    let mut versions = Vec::new();
+    let mut versions = RewrittenVersions::default();
     while let Some((_, pointer)) = pointers
         .next_row_pointer_with_offset()
         .await
@@ -7442,7 +7530,7 @@ async fn read_rewrite_versions(
             xmin: pointer.xmin,
             xmax,
             values,
-        });
+        })?;
     }
     Ok(versions)
 }
@@ -7594,11 +7682,12 @@ async fn carry_rewrite_indexes(
 /// them `a=0, c=1, d=2`, so `c`'s bytes were written into `d`, and every
 /// later column shifted with it. That reported success and stored a corrupt
 /// row. Names survive the rewrite unchanged.
-struct RewrittenVersion {
-    xmin: TxId,
-    xmax: TxId,
-    values: Vec<(String, crate::memory_pool::MemoryBlock, DbTypeRef)>,
+pub(super) struct RewrittenVersion {
+    pub(super) xmin: TxId,
+    pub(super) xmax: TxId,
+    pub(super) values: Vec<(String, crate::memory_pool::MemoryBlock, DbTypeRef)>,
 }
+use super::rewritten_rows::RewrittenVersions;
 
 /// Rewrites every row of `table_name` under a new definition, as one reload
 /// under the ACCESS EXCLUSIVE the caller holds (`Database::rewrite_table`,
@@ -7630,8 +7719,8 @@ async fn rewrite_rows<F>(database: &Arc<Database>, table_name: &str, reader: TxI
 where
     F: FnOnce(
         &mut crate::core::rql::lexer_ct::CreateTable,
-        Vec<RewrittenVersion>,
-    ) -> Result<Vec<RewrittenVersion>, String>,
+        RewrittenVersions,
+    ) -> Result<RewrittenVersions, String>,
 {
     rewrite_rows_filling(database, table_name, reader, None, reshape).await
 }
@@ -7661,8 +7750,8 @@ async fn rewrite_rows_filling<F>(
 where
     F: FnOnce(
         &mut crate::core::rql::lexer_ct::CreateTable,
-        Vec<RewrittenVersion>,
-    ) -> Result<Vec<RewrittenVersion>, String>,
+        RewrittenVersions,
+    ) -> Result<RewrittenVersions, String>,
 {
     // The table's own name, not the statement's spelling of it: the rewrite
     // recreates files and the catalogue entry under this name, so `ALTER
@@ -7699,7 +7788,7 @@ where
     }
 
     struct Plan {
-        versions: Vec<RewrittenVersion>,
+        versions: RewrittenVersions,
         carried_indexes: Vec<(crate::core::index::IndexDecl, Vec<Option<String>>)>,
         carried_path_indexes: Vec<crate::core::rql::path_index::PathIndex>,
         defaults: Vec<crate::core::rql::column_default::ColumnDefault>,
@@ -7726,9 +7815,11 @@ where
                     let fetch = crate::core::rql::join::fetch_for(&ordered, schema);
                     let name_of: std::collections::HashMap<u64, String> =
                         schema.iter().map(|f| (f.write_order, f.name.clone())).collect();
-                    let mut versions = Vec::new();
+                    let mut versions = RewrittenVersions::default();
                     for part in &parts {
-                        versions.extend(read_rewrite_versions(part, &fetch, &name_of, &read_db).await?);
+                        for version in read_rewrite_versions(part, &fetch, &name_of, &read_db).await? {
+                            versions.push(version)?;
+                        }
                     }
                     let (mut definition, carried_indexes, carried_path_indexes) = rewrite_definition(&shell.schema, &ordered);
                     let versions = reshape(&mut definition, versions)?;
@@ -8971,9 +9062,9 @@ async fn retype_column(
         };
         let old_type = std::mem::replace(&mut declared.data_type, new_type.clone());
         let companion = nullable::flag_column_name(column);
-        for version in &mut versions {
+        versions.change(|version| {
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(column)) else {
-                continue;
+                return Ok(());
             };
             let stored = version.values[at].1.into_slice();
             // An object kept in a table of its own stays there: its reference,
@@ -9018,7 +9109,8 @@ async fn retype_column(
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(versions)
     })
     .await
@@ -9410,9 +9502,9 @@ async fn retype_by_cast(
             _ => {}
         }
         let companion = nullable::flag_column_name(&column);
-        for version in &mut versions {
+        versions.change(|version| {
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(&column)) else {
-                continue;
+                return Ok(());
             };
             let null = version
                 .values
@@ -9432,7 +9524,8 @@ async fn retype_by_cast(
             block.into_slice_mut().copy_from_slice(&converted);
             let name = version.values[at].0.clone();
             version.values[at] = (name, block, target_type.clone());
-        }
+            Ok(())
+        })?;
         unique_keys_hold(definition, &versions, &column, &table)?;
         Ok(versions)
     })
@@ -9663,9 +9756,9 @@ async fn retype_using(
             _ => {}
         }
         let companion = nullable::flag_column_name(&column);
-        for version in &mut versions {
+        versions.change(|version| {
             let Some(at) = version.values.iter().position(|(name, _, _)| name.eq_ignore_ascii_case(&column)) else {
-                continue;
+                return Ok(());
             };
             // The version as a row of the table it was read from: each value
             // under its column's write order, companions included, so the
@@ -9751,7 +9844,8 @@ async fn retype_using(
                 block.into_slice_mut().copy_from_slice(&bits);
                 flag.1 = block;
             }
-        }
+            Ok(())
+        })?;
         unique_keys_hold(definition, &versions, &column, &table)?;
         Ok(versions)
     })
@@ -9827,9 +9921,9 @@ async fn retype_legacy_char(
                 .find(|(n, _, _)| *n == flag)
                 .is_some_and(|(_, block, _)| nullable::flag_is_set(block.into_slice()))
         };
-        for version in &mut versions {
+        versions.change(|version| {
             let Some(at) = version.values.iter().position(|(name, _, _)| *name == column) else {
-                continue;
+                return Ok(());
             };
             let null = version
                 .values
@@ -9849,7 +9943,8 @@ async fn retype_legacy_char(
             let mut block = crate::memory_pool::MEMORY_POOL.acquire(held.len());
             block.into_slice_mut().copy_from_slice(held.as_bytes());
             version.values[at] = (column.clone(), block, crate::core::db_type::DbType::STRING);
-        }
+            Ok(())
+        })?;
         // Each unique constraint over the column, over the rows no one has
         // deleted: a key the new type makes one with another is 23505, as
         // PostgreSQL's rebuilt index refuses it. A partial one is judged over
@@ -14176,13 +14271,21 @@ tokio::task_local! {
     /// The keys of the rows a multi-row `INSERT … ON CONFLICT … DO UPDATE`
     /// has written, each part as [`batch_key_part`] has it: a row that
     /// conflicts with one of them is PostgreSQL's 21000.
-    static UPSERTED: std::cell::RefCell<std::collections::HashSet<Vec<Vec<u8>>>>;
+    static UPSERTED: std::cell::RefCell<Upserted>;
+}
+
+/// The keys of [`UPSERTED`]: of the pieces before this `VALUES`, where it is
+/// one of several, and its own. Apart, as one that is run again wrote nothing.
+#[derive(Default)]
+struct Upserted {
+    before: std::collections::HashSet<Vec<Vec<u8>>>,
+    now: std::collections::HashSet<Vec<Vec<u8>>>,
 }
 
 /// Records the key of a row the statement wrote ([`UPSERTED`]).
 fn note_upserted(key: Option<Vec<Vec<u8>>>) {
     if let Some(key) = key {
-        let _ = UPSERTED.try_with(|written| written.borrow_mut().insert(key));
+        let _ = UPSERTED.try_with(|written| written.borrow_mut().now.insert(key));
     }
 }
 
@@ -14382,7 +14485,12 @@ async fn apply_conflict_update(
     // The row it conflicts with may be one this statement wrote.
     let proposed_key = target.as_ref().and_then(|t| upsert_key(&t.schema, table_name, spec, &inserted));
     if let Some(key) = &proposed_key
-        && UPSERTED.try_with(|written| written.borrow().contains(key)).unwrap_or(false)
+        && UPSERTED
+            .try_with(|written| {
+                let written = written.borrow();
+                written.now.contains(key) || written.before.contains(key)
+            })
+            .unwrap_or(false)
     {
         return ddl_error(
             "ON CONFLICT DO UPDATE command cannot affect row a second time: ensure that no rows proposed for \
@@ -18098,7 +18206,16 @@ async fn insert_from_select(
         );
     }
 
-    let rows = match crate::core::rql::statement_snapshot::of_source(run_subquery(select_sql, database, tx)).await {
+    let mut source = match crate::core::rql::statement_snapshot::of_source(run_subquery_held(select_sql, database, tx)).await {
+        Ok(source) => source,
+        Err(e) => {
+            error!("INSERT … SELECT: {}", e);
+            return Some(ddl_error(&e));
+        }
+    };
+    // The rows are held as the query answered them. A few of them are all
+    // there are, and one `VALUES`; many are written piece by piece.
+    let rows = match source.next_piece(select_sql, database).await {
         Ok(rows) => rows,
         Err(e) => {
             error!("INSERT … SELECT: {}", e);
@@ -18129,9 +18246,6 @@ async fn insert_from_select(
         let declared = crate::core::rql::cte::declared_item_types(select_sql, database);
         if declared.is_empty() { star_output_types(select_sql, database) } else { declared }
     };
-    let erased = |t: &crate::core::db_type::DbType| {
-        t.physical() == crate::core::db_type::DbType::STRING && *t != crate::core::db_type::DbType::STRING
-    };
     // A `timestamptz` item's literal carries its `+00`, so a text column
     // takes PostgreSQL's text; a `timestamp` column reading it discards the
     // zone and keeps the value (`cte::zoned_timestamp_items`).
@@ -18153,8 +18267,176 @@ async fn insert_from_select(
                 .collect();
         }
     }
+    let statement_of = |rows: &[crate::core::row::row::Row]| -> Result<QueryPurpose, String> {
+        let rewritten = format!(
+            "{} VALUES {}{}",
+            prefix.trim_end(),
+            source_tuples(rows, &declared, &zoned, moved)?,
+            returning_tail
+                .map(|tail| format!(" RETURNING {}", tail))
+                .unwrap_or_default()
+        );
+        let mut purpose = recognize_query_purpose(&rewritten)
+            .ok_or_else(|| "could not parse the statement rewritten from INSERT … SELECT".to_string())?;
+        conflict.restore(&mut purpose);
+        Ok(purpose)
+    };
+    let first = match statement_of(&rows) {
+        Ok(first) => first,
+        Err(e) => return Some(ddl_error(&e)),
+    };
+    drop(rows);
+    if source.held.is_done() {
+        drop(source);
+        return Some(execute_with_context_boxed(first, database.clone(), depth, tx).await);
+    }
+    // (The statement may be a piece itself, of an import.)
+    let around = match &first {
+        QueryPurpose::InsertRow(data) => InsertPieces::around(&data.table_name),
+        _ => None,
+    };
+    let is_one = around.is_some();
+    let ran = INSERT_PIECES.scope(std::cell::RefCell::new(Some(around.unwrap_or_default())), async {
+        let response = insert_in_pieces(first, source, select_sql, &statement_of, database, depth, tx).await;
+        (response, INSERT_PIECES.with(|pieces| pieces.borrow_mut().take()))
+    });
+    let (response, pieces) = ran.await;
+    if is_one {
+        INSERT_PIECES.with(|around| *around.borrow_mut() = pieces);
+    }
+    Some(response)
+}
+
+/// What the pieces of one `INSERT … SELECT` share, as the tuples of one
+/// `VALUES` do.
+#[derive(Default)]
+pub(crate) struct InsertPieces {
+    /// The tables the pieces write, when they are several statements
+    /// ([`pieces_of_one_insert`]); empty for one table's pieces.
+    tables: Vec<String>,
+    /// The arbiter keys of the rows written so far, and about what they
+    /// take: a second row with one of them is refused (21000).
+    seen: std::collections::HashSet<Vec<Vec<u8>>>,
+    seen_bytes: u64,
+    /// The defaults that are one value for the whole statement.
+    kept_defaults: crate::core::rql::table_defaults::Kept,
+}
+
+tokio::task_local! {
+    /// Held while the pieces of an `INSERT … SELECT` are written, and taken
+    /// out by the `VALUES` that writes one ([`insert_values_batch`]): an
+    /// `INSERT` run from inside it, a function's or a trigger's, finds none.
+    static INSERT_PIECES: std::cell::RefCell<Option<InsertPieces>>;
+}
+
+impl InsertPieces {
+    /// For the statements one `INSERT` into a partitioned table became, one
+    /// or more for each of `tables`, or for those an import writes a table by.
+    pub(crate) fn of(tables: Vec<String>) -> Self {
+        let kept_defaults = crate::core::rql::table_defaults::Kept::of(tables.clone());
+        InsertPieces { tables, kept_defaults, ..Default::default() }
+    }
+
+    /// Adds the keys of the rows a piece wrote. (A key's hash, its lists and
+    /// what the allocator adds.)
+    fn learn(&mut self, keys: std::collections::HashSet<Vec<Vec<u8>>>) {
+        self.seen_bytes += keys.iter().map(|key| 64 + key.iter().map(|part| part.len() as u64 + 48).sum::<u64>()).sum::<u64>();
+        if self.seen.is_empty() {
+            self.seen = keys;
+        } else {
+            self.seen.extend(keys);
+        }
+    }
+
+    /// Those of the statement around this one, which writes `table`.
+    fn around(table: &str) -> Option<Self> {
+        let table = table.trim_matches('"');
+        INSERT_PIECES
+            .try_with(|pieces| {
+                pieces.borrow_mut().take_if(|p| p.tables.is_empty() || p.tables.iter().any(|t| t.eq_ignore_ascii_case(table)))
+            })
+            .ok()
+            .flatten()
+    }
+}
+
+/// Runs `run`, whose statements are pieces of one, so that they know of each
+/// other and of those `pieces` tells of; what they know then is returned.
+pub(crate) fn pieces_of_one_insert<'a, T: Send + 'a>(
+    pieces: InsertPieces,
+    run: std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+) -> std::pin::Pin<Box<dyn Future<Output = (T, InsertPieces)> + Send + 'a>> {
+    Box::pin(INSERT_PIECES.scope(std::cell::RefCell::new(Some(pieces)), async move {
+        let ran = run.await;
+        (ran, INSERT_PIECES.with(|pieces| pieces.borrow_mut().take()).unwrap_or_default())
+    }))
+}
+
+/// Writes `first` and then what is left of `source`, one `VALUES` after the
+/// other, as the one statement they are: every row was read before, and a
+/// piece that fails fails the statement, whose transaction, or the savepoint
+/// it runs in, takes back the pieces before it.
+async fn insert_in_pieces(
+    first: QueryPurpose,
+    mut source: SourceRows,
+    select_sql: &str,
+    statement_of: &(dyn Fn(&[crate::core::row::row::Row]) -> Result<QueryPurpose, String> + Send + Sync),
+    database: &Arc<Database>,
+    depth: usize,
+    tx: TxId,
+) -> Vec<u8> {
+    let mut inserted = 0u64;
+    let mut returned: Option<Vec<u8>> = None;
+    let mut next = Some(first);
+    while let Some(piece) = next.take() {
+        let response = execute_with_context_boxed(piece, database.clone(), depth, tx).await;
+        match response.first() {
+            Some(2) => returned.get_or_insert_with(|| vec![2u8]).extend_from_slice(&response[1..]),
+            Some(0) if response.len() >= 9 => {
+                inserted += u64::from_le_bytes(response[1..9].try_into().unwrap_or_default());
+            }
+            // (Not to be run again once a piece before it wrote a row.)
+            _ if inserted > 0 || returned.as_ref().is_some_and(|r| r.len() > 1) => return strip_conflict_marker(response),
+            _ => return response,
+        }
+        let seen = INSERT_PIECES.with(|pieces| pieces.borrow().as_ref().map_or(0, |p| p.seen_bytes));
+        let beside = seen + returned.as_ref().map_or(0, |r| r.len() as u64);
+        let rows = match source.held.reach(beside) {
+            Ok(()) => source.next_piece(select_sql, database).await,
+            Err(e) => Err(e),
+        };
+        match rows {
+            Ok(rows) if rows.is_empty() => break,
+            Ok(rows) => match statement_of(&rows) {
+                Ok(piece) => next = Some(piece),
+                Err(e) => return ddl_error(&e),
+            },
+            Err(e) => {
+                error!("INSERT … SELECT: {}", e);
+                return ddl_error(&e);
+            }
+        }
+    }
+    returned.unwrap_or_else(|| {
+        let mut result = vec![0u8];
+        result.extend_from_slice(&inserted.to_le_bytes());
+        result
+    })
+}
+
+/// `rows`, which the source of an `INSERT … SELECT` gave, as the tuples of a
+/// `VALUES`.
+fn source_tuples(
+    rows: &[crate::core::row::row::Row],
+    declared: &[Option<crate::core::db_type::DbType>],
+    zoned: &[Option<bool>],
+    moved: bool,
+) -> Result<String, String> {
+    let erased = |t: &crate::core::db_type::DbType| {
+        t.physical() == crate::core::db_type::DbType::STRING && *t != crate::core::db_type::DbType::STRING
+    };
     let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
-    for row in &rows {
+    for row in rows {
         let mut parts: Vec<String> = Vec::with_capacity(row.columns.len());
         for (at, column) in row.columns.iter().enumerate() {
             let column_type = match declared.get(at).cloned().flatten() {
@@ -18205,32 +18487,17 @@ async fn insert_from_select(
             // (No value of a range, a shape or a vector is without bytes.)
             let literal = literal.or_else(|| column.data.into_slice().is_empty().then(|| "NULL".to_string()));
             let Some(literal) = literal else {
-                return Some(ddl_error(&format!(
+                return Err(format!(
                     "INSERT … SELECT returned a {} value that cannot be written",
                     column.column_type
-                )));
+                ));
             };
             parts.push(literal);
         }
         tuples.push(format!("({})", parts.join(", ")));
     }
 
-    let rewritten = format!(
-        "{} VALUES {}{}",
-        prefix.trim_end(),
-        tuples.join(", "),
-        returning_tail
-            .map(|tail| format!(" RETURNING {}", tail))
-            .unwrap_or_default()
-    );
-
-    let Some(mut purpose) = recognize_query_purpose(&rewritten) else {
-        return Some(ddl_error(
-            "could not parse the statement rewritten from INSERT … SELECT",
-        ));
-    };
-    conflict.restore(&mut purpose);
-    Some(execute_with_context_boxed(purpose, database.clone(), depth, tx).await)
+    Ok(tuples.join(", "))
 }
 
 /// PostgreSQL's 42601 for an `INSERT … VALUES` into a table with `schema`
@@ -19575,7 +19842,14 @@ async fn insert_values_batch(
     depth: usize,
     tx: TxId,
 ) -> Option<Vec<u8>> {
-    let statements = match crate::core::rql::lexer_ir::split_values_tuples(&row_data.query)? {
+    // A piece of a large `INSERT … SELECT`, though it be of one row, knows
+    // of the pieces before it.
+    let mut pieces = InsertPieces::around(&row_data.table_name);
+    let statements = match crate::core::rql::lexer_ir::split_values_tuples(&row_data.query) {
+        None if pieces.is_some() => Ok(vec![row_data.query.clone()]),
+        split => split?,
+    };
+    let statements = match statements {
         Err(reason) => {
             error!("INSERT rejected: {}", reason);
             return Some(ddl_error(&format!(
@@ -19591,24 +19865,50 @@ async fn insert_values_batch(
     // full query per row. What it verifies the per-row check then skips.
     let verified =
         prevalidate_foreign_keys(database, &row_data.table_name, &statements, tx).await;
+    let several = statements.len() > 1 || pieces.is_some();
+    let mut alone = InsertPieces::default();
+    let known = pieces.as_mut().unwrap_or(&mut alone);
+    let before = std::mem::take(&mut known.seen);
     let tuples = FK_VERIFIED.scope(
         std::cell::RefCell::new(verified),
-        insert_values_tuples(row_data, statements, database, depth, tx),
+        insert_values_tuples(row_data, statements, several, &mut *known, database, depth, tx),
     );
     // Two rows of one `INSERT … ON CONFLICT DO UPDATE` that meet one row would
     // update it twice, the second time as the first had just written it.
     // PostgreSQL refuses the statement (21000) rather than let the order of
     // the VALUES list decide the outcome.
-    match row_data.on_conflict_update {
-        Some(_) => Box::pin(UPSERTED.scope(Default::default(), tuples)).await,
+    let response = match row_data.on_conflict_update {
+        Some(_) => {
+            let written = std::cell::RefCell::new(Upserted { before, now: Default::default() });
+            let (response, written) = Box::pin(UPSERTED.scope(written, async move {
+                let response = tuples.await;
+                (response, UPSERTED.with(|written| std::mem::take(&mut *written.borrow_mut())))
+            }))
+            .await;
+            known.seen = written.before;
+            // Only now: a statement that is run again after a conflict wrote
+            // nothing.
+            if response.as_ref().is_some_and(|r| r.first() != Some(&3)) {
+                known.learn(written.now);
+            }
+            response
+        }
         None => tuples.await,
+    };
+    if pieces.is_some() {
+        INSERT_PIECES.with(|held| *held.borrow_mut() = pieces);
     }
+    response
 }
 
-/// The per-tuple half of [`insert_values_batch`].
+/// The per-tuple half of [`insert_values_batch`]. `several`: the statement
+/// has more than one tuple, here or in the pieces beside this one.
+#[allow(clippy::too_many_arguments)]
 async fn insert_values_tuples(
     row_data: &crate::core::rql::lexer_s1::InsertRowData,
     statements: Vec<String>,
+    several: bool,
+    pieces: &mut InsertPieces,
     database: &Arc<Database>,
     depth: usize,
     tx: TxId,
@@ -19616,7 +19916,7 @@ async fn insert_values_tuples(
     // Each tuple is written by a statement of its own, and a conflicting
     // one's `DO UPDATE` may overwrite its row in place, which the abort of a
     // later tuple's failure could not undo (`forbid_in_place`).
-    if statements.len() > 1 && row_data.on_conflict_update.is_some() {
+    if several && row_data.on_conflict_update.is_some() {
         database.transactions.forbid_in_place(tx);
     }
 
@@ -19633,7 +19933,6 @@ async fn insert_values_tuples(
     };
 
     let mut inserted = 0u64;
-    let mut kept_defaults = crate::core::rql::table_defaults::Kept::default();
     let mut returned: Vec<u8> = Vec::new();
     let mut any_returning = false;
     // A tuple returned a row, so it wrote one: an inserted row or a `DO
@@ -19697,7 +19996,7 @@ async fn insert_values_tuples(
                 tuple,
                 target.clone(),
                 bound.as_deref(),
-                &mut kept_defaults,
+                &mut pieces.kept_defaults,
                 depth,
                 tx,
             )))
@@ -19891,7 +20190,7 @@ async fn convert_rows(
     reader: TxId,
 ) -> Result<(), String> {
     struct Plan {
-        versions: Vec<RewrittenVersion>,
+        versions: RewrittenVersions,
         carried_indexes: Vec<(crate::core::index::IndexDecl, Vec<Option<String>>)>,
         carried_path_indexes: Vec<crate::core::rql::path_index::PathIndex>,
         defaults: Vec<crate::core::rql::column_default::ColumnDefault>,
@@ -24771,7 +25070,7 @@ async fn retype_numeric(
                 .is_some_and(|(_, block, _)| nullable::flag_is_set(block.into_slice()))
         };
         let mut rounded_any = false;
-        for version in versions.iter_mut() {
+        versions.change(|version| {
             let null = is_null(&version.values, &column);
             for (name, block, _) in version.values.iter_mut() {
                 if !name.eq_ignore_ascii_case(&column) || block.into_slice().is_empty() {
@@ -24783,7 +25082,8 @@ async fn retype_numeric(
                 converted.into_slice_mut().copy_from_slice(&bytes);
                 *block = converted;
             }
-        }
+            Ok(())
+        })?;
         if rounded_any {
             if let Some(check) = &check_reading {
                 return Err(format!(
@@ -24809,7 +25109,7 @@ async fn retype_numeric(
 /// are one key now.
 fn unique_keys_hold(
     definition: &crate::core::rql::lexer_ct::CreateTable,
-    versions: &[RewrittenVersion],
+    versions: &RewrittenVersions,
     column: &str,
     table: &str,
 ) -> Result<(), String> {
@@ -25457,9 +25757,9 @@ async fn recompress(database: &Arc<Database>, table_name: &str, schema: &crate::
         }
         for (name, level) in &columns {
             let mut taken = 0usize;
-            let samples: Vec<&[u8]> = versions
+            let samples: Vec<Vec<u8>> = versions
                 .iter()
-                .filter_map(|v| v.values.iter().find(|(n, _, _)| n == name).map(|(_, b, _)| b.into_slice()))
+                .filter_map(|v| v.values.iter().find(|(n, _, _)| n == name).map(|(_, b, _)| b.into_slice().to_vec()))
                 .filter(|b| b.len() >= MIN_VALUE_BYTES)
                 .take_while(|b| {
                     taken += b.len();
@@ -25467,6 +25767,7 @@ async fn recompress(database: &Arc<Database>, table_name: &str, schema: &crate::
                 })
                 .take(SAMPLE_VALUES)
                 .collect();
+            let samples: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
             if let Some(dictionary) = train(&samples, *level) {
                 definition.type_modifiers.push(dictionary_marker(name, Some(dictionary.id)));
             }
