@@ -277,6 +277,22 @@ pub async fn reading(database: &Arc<Database>, rollup: &Rollup, tx: Option<TxId>
     };
     let kinds: Vec<(String, Option<Kind>)> = schema.schema().fields.iter().map(|f| (f.name.clone(), Kind::of(f))).collect();
     drop(schema);
+    // The store's rows were made in UTC. A day of the session's zone is not
+    // a day of UTC: the source is read then, and what the store alone has
+    // cannot be cut another way.
+    let zone = crate::core::session_zone::current();
+    if !zone.is_utc() && goes_by_the_zone(rollup, &kinds, zone) {
+        let kept = format!("SELECT part FROM {} WHERE kept LIMIT 1", quote_ident(&rollup.store));
+        let kept = crate::core::rql::statement_snapshot::apart(dp::rows(database, &kept, tx)).await.map_err(|e| refusal("XX000", e))?;
+        if !kept.is_empty() {
+            return Err(refusal(
+                "0A000",
+                "this continuous materialized view groups its rows by the session's time zone, and the rows it keeps of dropped \
+                 partitions are grouped in UTC: SET TIME ZONE 'UTC' to read it",
+            ));
+        }
+        return Ok(rollup.read(&[], &[(None, None)]));
+    }
     let kind_of = |key: &str| kinds.iter().find(|(n, _)| n.eq_ignore_ascii_case(key)).and_then(|(_, k)| *k);
     // A snapshot of some time ago is not what the marks tell of.
     let pinned = tx.is_some_and(|tx| database.transactions.has_pinned_snapshot(database.row_locks.txn_of(tx)));
@@ -307,6 +323,142 @@ pub async fn reading(database: &Arc<Database>, rollup: &Rollup, tx: Option<TxId>
     });
     let (stored, live) = split(&states);
     Ok(rollup.read(&stored, &live))
+}
+
+/// Whether a row of the store would be another one if it was made in `zone`
+/// and not in UTC. Said of anything not known to be the same.
+fn goes_by_the_zone(rollup: &Rollup, kinds: &[(String, Option<Kind>)], zone: crate::core::session_zone::SessionZone) -> bool {
+    // Whether an hour begins at the same instants in both: asked of every
+    // half year, as zones have changed.
+    let hours = std::cell::LazyCell::new(move || {
+        let half = 365 * analytics::DAY / 2;
+        (0..160).all(|n| zone.east_at(n * half) % 3600 == 0)
+    });
+    let texts = rollup.keys.iter().chain(&rollup.partials).chain(&rollup.filter);
+    let distinct = rollup.distinct.iter().flat_map(|d| std::iter::once(&d.value).chain(&d.filter));
+    texts.chain(distinct).any(|text| !same_in_every_zone(text, kinds, &|| *hours))
+}
+
+/// Whether a literal, in its quotes, names its zone.
+fn names_a_zone(literal: &str) -> bool {
+    let text = literal.trim_matches('\'').trim();
+    text.ends_with(['Z', 'z']) && text.len() > 10 || text.get(10..).is_some_and(|rest| rest.contains(['+', '-']))
+}
+
+/// Whether `text`, an expression over columns of `kinds`, has the same value
+/// in every session: each instant in it is taken as it is, compared with a
+/// literal that names its zone, or put into a bucket no zone moves. `hours`:
+/// the session's hours are UTC's.
+fn same_in_every_zone(text: &str, kinds: &[(String, Option<Kind>)], hours: &dyn Fn() -> bool) -> bool {
+    let (toks, spans) = lock_set::tokens_spanned(text);
+    let is = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let punct = |i: usize, c: char| toks.get(i) == Some(&Tok::Punct(c));
+    let quoted = |i: usize| (toks.get(i) == Some(&Tok::Other)).then(|| &text[spans[i].clone()]).filter(|t| t.starts_with('\''));
+    let zoned = |i: usize| quoted(i).is_some_and(names_a_zone);
+    // The group a position is in: where it opens.
+    let opens = |at: usize| {
+        let mut depth = 0usize;
+        (0..at).rev().find(|&i| match toks[i] {
+            Tok::Punct(')') => {
+                depth += 1;
+                false
+            }
+            Tok::Punct('(') if depth == 0 => true,
+            Tok::Punct('(') => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        })
+    };
+    let kind_of = |i: usize| match toks.get(i)? {
+        Tok::Word { text, .. } if !punct(i + 1, '(') && !punct(i + 1, '.') => {
+            kinds.iter().find(|(name, _)| name.eq_ignore_ascii_case(text)).and_then(|(_, kind)| *kind)
+        }
+        _ => None,
+    };
+    let dates = (0..toks.len()).any(|i| kind_of(i) == Some(Kind::Date));
+    // Of an instant `AT TIME ZONE '…'` makes a wall clock's time, which stays
+    // what it is; of a wall clock's time, or the second one, an instant again.
+    let one_zone = (0..toks.len()).filter(|&i| is(i, "ZONE")).count() == 1
+        && !(0..toks.len()).any(|i| matches!(kind_of(i), Some(Kind::Date | Kind::Timestamp)));
+    // The instant at `from..to`, and what is made of it.
+    let taken_as_it_is = |mut from: usize, mut to: usize| loop {
+        if from == 0 && to == toks.len() {
+            return true;
+        }
+        // On the clock of a zone it names.
+        if is(to, "AT") && is(to + 1, "TIME") && is(to + 2, "ZONE") {
+            return quoted(to + 3).is_some();
+        }
+        // IS NULL, IS NOT NULL.
+        if is(to, "IS") && (is(to + 1, "NULL") || is(to + 1, "NOT") && is(to + 2, "NULL")) {
+            return true;
+        }
+        if from >= 2 && is(from - 1, "FROM") && is(from - 2, "EPOCH") {
+            return true;
+        }
+        let compared = (to..to + 2).take_while(|&i| punct(i, '<') || punct(i, '>') || punct(i, '=')).count();
+        if compared > 0 {
+            let at = to + compared;
+            return zoned(at + is(at, "TIMESTAMPTZ") as usize);
+        }
+        let begins = from > 0 && (punct(from - 1, '(') || punct(from - 1, ','));
+        if !(begins && (punct(to, ')') || punct(to, ','))) {
+            return false;
+        }
+        let Some(open) = opens(from) else { return false };
+        let close = lock_set::past_parens(&toks, open);
+        match open.checked_sub(1).and_then(|i| toks.get(i)) {
+            // Brackets round it alone.
+            None | Some(Tok::Punct(_)) if from == open + 1 && to + 1 == close => (from, to) = (open, close),
+            Some(Tok::Word { text: name, quoted: false }) => {
+                let named = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(name));
+                let same = if named(&["count"]) {
+                    return true;
+                } else if named(&["time_bucket"]) {
+                    // (A third argument is an origin, in the session's zone.)
+                    to + 1 == close
+                } else if named(&["date_trunc"]) {
+                    let unit = quoted(open + 1).map(|u| u.trim_matches('\'').to_ascii_lowercase()).unwrap_or_default();
+                    from == open + 3
+                        && to + 1 == close
+                        && (matches!(unit.as_str(), "minute" | "second" | "milliseconds" | "microseconds") || unit == "hour" && hours())
+                } else {
+                    named(&["min", "max", "any_value", "arg_min", "arg_max", "min_by", "max_by", "first", "last"])
+                };
+                if !same {
+                    return false;
+                }
+                (from, to) = (open - 1, close);
+            }
+            _ => return false,
+        }
+    };
+    (0..toks.len()).all(|i| {
+        let Tok::Word { text: word, quoted: false } = &toks[i] else {
+            // (A quoted name is a column's, looked at below.)
+            return kind_of(i) != Some(Kind::TimestampTz) || taken_as_it_is(if i >= 2 && punct(i - 1, '.') { i - 2 } else { i }, i + 1);
+        };
+        if kind_of(i) == Some(Kind::TimestampTz) {
+            return taken_as_it_is(if i >= 2 && punct(i - 1, '.') { i - 2 } else { i }, i + 1);
+        }
+        let named = |names: &[&str]| names.iter().any(|n| n.eq_ignore_ascii_case(word));
+        if named(&["to_timestamp"]) && punct(i + 1, '(') {
+            // Of seconds: an instant. Of a text: read in the session's zone.
+            let close = lock_set::past_parens(&toks, i + 1);
+            let comma = (i + 2..close).any(|c| punct(c, ',') && opens(c) == Some(i + 1));
+            return !comma && taken_as_it_is(i, close);
+        }
+        if named(&["timestamptz"]) {
+            return zoned(i + 1) || i >= 3 && punct(i - 1, ':') && punct(i - 2, ':') && zoned(i - 3);
+        }
+        if named(&["zone"]) {
+            return one_zone && i >= 2 && is(i - 1, "TIME") && is(i - 2, "AT") && quoted(i + 1).is_some();
+        }
+        // (A date becomes an instant in the last two.)
+        !(named(&["timetz", "make_timestamptz"]) || dates && named(&["date_trunc", "date_bin"]))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1151,6 +1303,31 @@ mod tests {
         ] {
             assert!(matches!(read(sql).unwrap_err().0, "0A000" | "42803"), "{sql}");
         }
+    }
+
+    #[test]
+    fn what_a_zone_moves_is_told_from_what_it_does_not() {
+        let kinds: Vec<(String, Option<Kind>)> =
+            [("ts", Kind::TimestampTz), ("w", Kind::Timestamp), ("d", Kind::Date), ("v", Kind::Int)].map(|(n, k)| (n.to_string(), Some(k))).to_vec();
+        for same in [
+            "ts", "x.ts", "v", "v + 1", "count(*)", "min(ts)", "count(ts)", "(max(ts))", "arg_min(v, ts)", "time_bucket('1 day', ts)",
+            "time_bucket('1 hour', m.ts)", "date_trunc('minute', ts)", "extract(epoch FROM ts)", "ts IS NOT NULL",
+            "ts >= '2026-01-01 00:00:00+00'", "v > 1 AND ts < TIMESTAMPTZ '2026-01-01T00:00:00Z'", "ts > '2026-01-01 00:00+02'::timestamptz",
+            "(ts AT TIME ZONE 'UTC')::date", "date_trunc('month', ts AT TIME ZONE 'Europe/Sofia')", "time_bucket('7 days', d)",
+            "d", "d >= '2026-01-01'", "date_trunc('day', w)", "w::date", "to_timestamp(v / 1000)", "time_bucket('1 day', to_timestamp(v))",
+        ] {
+            assert!(same_in_every_zone(same, &kinds, &|| false), "{same}");
+        }
+        for moved in [
+            "date_trunc('day', ts)", "ts::date", "CAST(ts AS date)", "to_char(ts, 'HH24')", "extract(hour FROM ts)", "ts >= '2026-01-01'",
+            "ts + interval '1 day'", "time_bucket('1 day', ts)::date", "time_bucket('1 day', ts, '2026-01-01')", "w::timestamptz",
+            "date_trunc('month', d)", "(w AT TIME ZONE 'Europe/Athens')::date", "(ts AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Athens')::date",
+            "CAST(v AS timestamp with time zone)", "date_trunc('hour', ts)", "to_timestamp(v)::date", "\"ts\"::date",
+            "min(ts::date)", "coalesce(ts, '2026-01-01')", "w = ts",
+        ] {
+            assert!(!same_in_every_zone(moved, &kinds, &|| false), "{moved}");
+        }
+        assert!(same_in_every_zone("date_trunc('hour', ts)", &kinds, &|| true));
     }
 
     #[test]

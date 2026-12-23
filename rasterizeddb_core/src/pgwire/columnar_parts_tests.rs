@@ -778,3 +778,42 @@ async fn a_trigger_does_not_misplace_another_partitions_row() {
     ok(&db, &mut s, "UPDATE tm SET k = k + 1 WHERE k = 1").await;
     assert_eq!(lines(&db, &mut s, "SELECT * FROM tm ORDER BY v").await, "2|1 2|2 12|3");
 }
+
+/// The days of a view are those of the session that reads it, also of the
+/// rows the store has: it had made them of UTC's days, and one answer mixed
+/// the two.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuous_view_goes_by_the_time_zone_of_its_reader() {
+    use super::declared_partition_statements::analytics::pass_now;
+    let db = crate::replication::test_support::in_memory_database().await;
+    crate::core::session_zone::connection(async {
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE ANALYTICS TABLE zv (ts TIMESTAMPTZ NOT NULL, v INT) WITH (partition_interval = '1 day')").await;
+        // 23:00 of the first is 01:00 of the second in Athens.
+        ok(&db, &mut s, "INSERT INTO zv VALUES ('2026-01-01 10:00+00', 1), ('2026-01-01 23:00+00', 2), ('2026-01-02 10:00+00', 4)").await;
+        for (view, key) in [("zv_day", "date_trunc('day', ts)"), ("zv_date", "ts::date"), ("zv_hour", "date_trunc('hour', ts)"), ("zv_utc", "(ts AT TIME ZONE 'UTC')::date")] {
+            ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW {view} WITH (refresh = 'continuous') AS SELECT {key} AS d, sum(v) AS total FROM zv GROUP BY 1")).await;
+        }
+        let totals = |view: &str| format!("SELECT total FROM {view} ORDER BY d");
+        assert_eq!(lines(&db, &mut s, "SELECT d, total FROM zv_date ORDER BY d").await, "2026-01-01|3 2026-01-02|4");
+        // One partition's rows are read from the source, beside the stored.
+        ok(&db, &mut s, "INSERT INTO zv VALUES ('2026-01-02 23:30+00', 8)").await;
+        ok(&db, &mut s, "SET TIME ZONE 'Europe/Athens'").await;
+        assert_eq!(lines(&db, &mut s, "SELECT d, total FROM zv_date ORDER BY d").await, "2026-01-01|1 2026-01-02|6 2026-01-03|8");
+        assert_eq!(lines(&db, &mut s, &totals("zv_day")).await, "1 6 8");
+        assert_eq!(lines(&db, &mut s, &totals("zv_hour")).await, "1 2 4 8");
+        assert_eq!(lines(&db, &mut s, &totals("zv_utc")).await, "3 12");
+        ok(&db, &mut s, "SET TIME ZONE 'UTC'").await;
+        assert_eq!(lines(&db, &mut s, "SELECT d, total FROM zv_date ORDER BY d").await, "2026-01-01|3 2026-01-02|12");
+        // What only the store has cannot be cut into other days.
+        ok(&db, &mut s, "ALTER TABLE zv SET (retention = '1 day')").await;
+        pass_now(&db).await;
+        assert_eq!(lines(&db, &mut s, &totals("zv_day")).await, "3 12");
+        ok(&db, &mut s, "SET TIME ZONE 'Europe/Athens'").await;
+        let e = failed(&db, &mut s, &totals("zv_day")).await;
+        assert!(e.contains("0A000") && e.contains("TIME ZONE"), "{e}");
+        assert_eq!(lines(&db, &mut s, &totals("zv_hour")).await, "1 2 4 8");
+        assert_eq!(lines(&db, &mut s, &totals("zv_utc")).await, "3 12");
+    })
+    .await;
+}
