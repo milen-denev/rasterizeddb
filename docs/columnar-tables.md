@@ -1,15 +1,7 @@
 # Columnar tables (preview)
 
 > **Preview.** Columnar, column-only and analytics tables are new in 1.2.9, and their behaviour may
-> change between releases. Do not keep the only copy of important data in them yet. Known faults of
-> analytics tables in 1.2.9, to be fixed in 1.2.10:
->
-> - **A read during a load that creates partitions** can count only part of the load's rows. Have the
->   partitions made before the load.
-> - **Upserts of several rows into an analytics table with a primary key** can hang when the rows span
->   two partitions and one is being created. Keep each statement to one partition, and set a
->   `statement_timeout`.
-> - **`LOCK TABLE` on an analytics table** does not stop writers.
+> change between releases. Do not keep the only copy of important data in them yet.
 
 A columnar table stores its rows a column at a time, compressed, in groups of up to 122,880
 rows. Queries that read a few columns of many rows (sums, counts, `GROUP BY`, time ranges,
@@ -32,8 +24,11 @@ or an index cannot become column-only (`0A000`).
 Other ways to get one:
 
 - `PARTITION BY RANGE (…) USING columnar` (or `column_only`): the partitions made later are of
-  that kind. A hash-partitioned table does not take `USING columnar`.
+  that kind. A table partitioned `BY HASH` has row partitions: `USING columnar` is refused there
+  (`0A000`). To spread the values of a column over columnar partitions, use an
+  [analytics table](#analytics-tables) with `partition_by`.
 - `SET default_table_access_method = columnar`: tables created after it in the session are columnar.
+  A table partitioned `BY HASH` stays a row table, and a `NOTICE` says so.
 - `CREATE TABLE copy (LIKE t)` makes a normal row table, also with `INCLUDING ALL`. Add
   `USING columnar` or `USING column_only` after the brackets.
 - `CREATE TABLE … USING … AS SELECT` is a syntax error. Create the table, then `INSERT … SELECT`.
@@ -62,8 +57,7 @@ What it takes:
 - `INSERT` (single rows, `INSERT … SELECT`, `RETURNING`), `COPY`, `IMPORT CRDB`.
 - `DELETE`, with or without a `WHERE`, and `TRUNCATE`. Both can be rolled back.
 - `CHECK`, `NOT NULL`, `DEFAULT`, sequences, generated columns, and `BEFORE INSERT` triggers.
-- `ALTER TABLE … ADD COLUMN` of a nullable column with no default: earlier rows read NULL, and
-  nothing is rewritten. `RENAME COLUMN`, `RENAME TO` and `SET ACCESS METHOD`.
+- The `ALTER TABLE` clauses under [Changing the table](#changing-the-table).
 - `SELECT`, with the exceptions under [Queries](#queries).
 
 What it refuses (SQLSTATE `0A000` unless given):
@@ -72,26 +66,20 @@ What it refuses (SQLSTATE `0A000` unless given):
 - Primary keys, unique constraints, foreign keys and indexes. `ON CONFLICT` with a target
   (`42P10`): there is no key to conflict on.
 - `DELETE … RETURNING`, and a `DELETE` whose condition holds a correlated subquery (`XX000`) or
-  something the columnar engine does not compute, such as `random()` or a value inside a JSON
-  document. `DELETE … WHERE id IN (SELECT …)` works.
-- `DELETE … USING` (`XX000`) when the table has a column of a floating-point, JSON or array type.
-  With only integers, `NUMERIC`, text, booleans, dates, timestamps and UUIDs it works.
-- `ALTER TABLE` with `ADD COLUMN` that has a default, is `NOT NULL` or is of type `JSONB`, with
-  `DROP COLUMN`, `ALTER COLUMN` or `ADD CONSTRAINT`. Change the table to `heap` first.
+  something the columnar engine does not compute, such as `random()`, a value inside a JSON
+  document, or a comparison of a geometric, `tsvector` or vector column. Conditions on arrays,
+  `JSONB`, ranges, bit strings, `TIME` and `INTERVAL` work, and so does
+  `DELETE … WHERE id IN (SELECT …)`.
+- `DELETE … USING` (`XX000`) when the table has a column of a type other than integers, `NUMERIC`,
+  text, booleans, dates, timestamps and UUIDs.
+- `ALTER TABLE` that would rewrite the rows (see below).
 - Row triggers on `UPDATE` or `DELETE`.
-- `SELECT … FOR UPDATE` or `FOR SHARE` (`XX000`), the columns `ctid` (`42703`) and `xmin` (`XX000`),
-  and any read in a `SERIALIZABLE` transaction.
+- `SELECT … FOR UPDATE` or `FOR SHARE` (`XX000`), and the columns `ctid` (`42703`) and `xmin` (`XX000`).
 
-> **Do not use columns of type `TIME`, `TIMETZ`, `INTERVAL`, `POINT`, `LINE`, `LSEG`, `BOX` or
-> `CIRCLE` in a column-only table.** The table can be created and rows can be inserted, but no
-> query can read or filter the column (`0A000`, "column … not found"), and `pg_dump` of the
-> database stops with an error at the table. The same is true in a column-only partition of an
-> analytics table and in the settled side of a settling table. The values are not lost:
-> `ALTER TABLE t SET ACCESS METHOD heap` makes them readable again. A columnar table reads these
-> types.
-
-`JSON` and `JSONB` columns are stored and read like the others. They are refused only when the
-server keeps JSON in shadow tables (`--json-shadow-tables`).
+`JSON` and `JSONB` columns are stored and read like the others. On a server that keeps JSON in
+shadow tables (`--json-shadow-tables`), column-only and analytics tables still store their documents
+whole. A table that already keeps a JSON column in a shadow table cannot become column-only: make a
+new table and copy the rows.
 
 A `NUMERIC` of more than 38 digits is stored whole and read back whole, in both kinds of table.
 Arithmetic, sums and comparisons on such values are done by the row executor (see
@@ -108,12 +96,44 @@ as `WHERE id = '…'` (a number, a timestamp, a text or a uuid such as UUIDv7) r
 groups whose range can hold the value: usually one. Random ids (UUIDv4) fall in every
 group's range and every group is read.
 
+### Changing the table
+
+A column-only table takes these `ALTER TABLE` clauses. None of them rewrites the rows:
+
+- `ADD COLUMN` of a nullable column with no default, also of type `JSON` or `JSONB`. Earlier rows
+  read NULL.
+- `DROP COLUMN`, but not of the last column (`0A000`). The space of its values comes back when their
+  row groups are written again, not at once.
+- `SET DEFAULT` and `DROP DEFAULT`, `SET NOT NULL` and `DROP NOT NULL`.
+- `ADD CHECK`, `VALIDATE CONSTRAINT` and `DROP CONSTRAINT`.
+- `ADD GENERATED … AS IDENTITY`, `SET GENERATED` and `DROP IDENTITY`.
+- `SET STATISTICS`, `SET STORAGE` and `SET COMPRESSION`.
+- `RENAME COLUMN`, `RENAME TO` and `SET ACCESS METHOD`.
+
+`SET NOT NULL` and `ADD CHECK` look at the rows that are there first, and fail with `23502` or `23514`
+if one does not fit. `ADD CHECK` judges the rows one by one, so its time grows with their number.
+
+These are refused with `0A000`: `ADD COLUMN` with a default, `NOT NULL` or a generated value,
+`ALTER COLUMN … TYPE`, and adding a key, a unique constraint, a foreign key or an index. For a new
+column or another type, change the table to `heap` first, then change it back. An `ALTER TABLE` that
+fails changes nothing, also when it has several actions.
+
+A `REPEATABLE READ` or `SERIALIZABLE` transaction whose snapshot is older than an `ADD COLUMN`,
+`SET NOT NULL` or `DROP NOT NULL` gets `40001` when it reads the table afterwards. In a
+`REPEATABLE READ` block, `ADD COLUMN` and `DROP NOT NULL` fail with `40001` when another session wrote
+rows after the block's snapshot. Run the transaction again.
+
+Do not add a column whose name begins with two underscores to a column-only table that has rows: a
+statement that reads it, `SELECT *` among them, is refused (`0A000`). Name such a column in
+`CREATE TABLE`, or choose another name. `DROP COLUMN` removes it again.
+
 ### Deleting rows and disk space
 
 A `DELETE … WHERE` rewrites every column group that holds a matching row, without that row. A
 delete of a few rows spread over the whole table therefore rewrites the whole table. Two
 transactions that delete from the same groups at once: one fails with `40001` and can be tried
-again.
+again. In `REPEATABLE READ`, a `DELETE` can also fail with `40001` when the server moved waiting rows
+into column groups after the transaction began.
 
 **The disk space comes back later, not when the statement returns.** The new groups are written
 beside the old ones, so the table's file first grows. The old groups are given back in the
@@ -130,7 +150,9 @@ dropped, or export them with `EXPORT CRDB … DRAIN` ([crdb-files.md](crdb-files
 
 The columnar engine runs most queries itself. A `SELECT` it does not run, for example one with
 `array_agg`, `jsonb_agg` or `string_agg(… ORDER BY …)`, is run by the row executor over a copy
-of the columns the query names, with the row executor's answers and errors.
+of the columns the query names, with the row executor's answers and errors. So are `ORDER BY`,
+`GROUP BY`, `DISTINCT` and joins by an array, `JSONB`, range, bit string, `INTERVAL` or `TIMETZ` column.
+The engine itself runs a comparison of such a column with a value.
 
 - The copy is made for tables of up to `RDB_COLUMN_ONLY_FALLBACK_ROWS` rows (default five
   million). Over that, the query is refused with `0A000`, and the message says why. The rows of
@@ -141,12 +163,26 @@ of the columns the query names, with the row executor's answers and errors.
 - `array_agg` without an `ORDER BY` inside it gives the values in no fixed order. Write
   `array_agg(x ORDER BY y)`.
 
+Joins, functions and numbers:
+
+- `LEFT JOIN`, `FULL JOIN`, `EXISTS` and `NOT EXISTS` work without an equality in their condition. Each
+  row is then compared with every row of the other side, which is slow for two large tables.
+  PostgreSQL refuses a `FULL JOIN` by a comparison; here it is answered.
+- An enum column is compared and sorted by the order of its labels.
+- A result past the range of its type is an error, as in PostgreSQL: `22003` for the negation or
+  `abs()` of the least integer, and for `DOUBLE PRECISION` arithmetic, `exp()`, `sum` and `avg` that
+  overflow; `22012` for a division by zero.
+- `sum` of a `REAL` column is added up in double precision and shown as `REAL`. Its last digit can
+  differ from PostgreSQL's.
+- A transaction at `SERIALIZABLE` can read both kinds of table.
+
 ## Analytics tables
 
 `CREATE ANALYTICS TABLE` makes a table partitioned by time whose partitions become columnar
 as they age. The first `TIMESTAMPTZ`, `TIMESTAMP` or `DATE` column is the time;
-`time_column = 'name'` picks another. A table with none is refused (`42P16`). A row whose time is
-NULL is refused (`23514`).
+`time_column = 'name'` picks another. The time can also be a `BIGINT`, with
+[`time_unit`](#a-bigint-time-column). A table with no time column is refused (`42P16`). A row whose
+time is NULL is refused (`23514`).
 
 ```sql
 CREATE ANALYTICS TABLE events (
@@ -164,17 +200,18 @@ CREATE ANALYTICS TABLE events (
 | Option | Default | Meaning |
 |---|---|---|
 | `time_column` | the first time column | The column the table is partitioned by. Fixed when the table is made. |
-| `partition_interval` | chosen by the server | The time each partition covers (`'1 day'`, `'1 month'`, …), at least one minute, and whole days for a `DATE` column. Unset, the server starts at 7 days and picks a length from one hour to one year by how many rows arrive. Partitions are made as rows arrive, and stay if the statement that needed them is rolled back. |
+| `time_unit` | off | For a `BIGINT` time column: what it counts since 1970-01-01 UTC, `'seconds'`, `'milliseconds'` or `'microseconds'`. Fixed when the table is made. |
+| `partition_interval` | chosen by the server | The time each partition covers (`'1 day'`, `'1 month'`, …), at least one minute, whole days for a `DATE` column, and whole units of `time_unit`. Unset, the server starts at 7 days and picks a length from one hour to one year by how many rows arrive. Partitions are made as rows arrive, and stay if the statement that needed them is rolled back. |
 | `columnar_after` | `'7 days'` | A partition older than this has all its rows in the column copy (it stays updatable). Larger numbers of rows are written there sooner, at any age. |
 | `column_only_after` | off | A partition older than this becomes column-only. The age counts from the end of the time the partition covers. `'0'` makes every partition column-only from the moment it is made: loads are written straight into column groups and no row copy is ever kept. The table then takes no `UPDATE`, no key and no index. |
 | `retention` | off | A partition wholly older than this is dropped. |
-| `partition_by`, `partitions` | off, 8 | A second level under each time partition: rows are split by the hash of this column into this many parts (2 to 256). Use it for a tenant id. Fixed when the table is made. |
+| `partition_by`, `partitions` | off, 8 | A second level under each time partition: rows are split by the hash of this column into this many parts (2 to 256). Use it for a tenant id. The column is an integer, text or UUID. Fixed when the table is made. |
 | `row_group_size` | 122,880 | Rows per column group, 1,024 to 122,880. Smaller groups use less memory to write and are skipped more precisely; larger ones compress better. |
 | `store`, `store_after` | off | A partition older than `store_after` is moved to the named store (a directory or an S3 bucket, see [kv-storage.md](kv-storage.md)). Give both. The store's name is not checked here: a wrong one shows as `last_error` in `pg_rdb_analytics_jobs`. |
 
 The background job that does this runs every `analytics.job_secs` seconds (60 unless set; 0
-turns it off). A superuser sets it with `SET CONFIG analytics.job_secs = 60` in the `postgres`
-database; it is kept over a restart.
+turns it off), and for the first time five seconds after the server starts. A superuser sets it
+with `SET CONFIG analytics.job_secs = 60` in the `postgres` database; it is kept over a restart.
 
 Statements for these tables:
 
@@ -194,26 +231,32 @@ Once one partition is column-only, the limits of a column-only table hold for th
 
 An analytics table may have a primary key; the key must include the time column, and the
 `partition_by` column if there is one. But a column-only table has no keys. So `column_only_after`
-is refused (`0A000`) on a table with a primary key, a unique constraint, an index or a foreign key
-(or a JSON column kept in shadow tables, `--json-shadow-tables`), and adding one of these to a table
-that has `column_only_after` set is refused too.
+is refused (`0A000`) on a table with a primary key, a unique constraint, an index or a foreign key,
+and adding one of these to a table that has `column_only_after` set is refused too. It is also refused
+on a table that keeps a JSON column in a shadow table (`--json-shadow-tables`). Analytics tables made
+since 1.2.10 store their documents whole.
 `columnar_after` works with all of them.
 
 Leave the key out if the table is to become column-only.
 
-### The time column cannot be a BIGINT
+### A BIGINT time column
 
-A table whose time is a `BIGINT` (epoch seconds or milliseconds) is refused (`42P16`). Use a
-`TIMESTAMPTZ` and convert the value as it is loaded:
+A table whose time is a `BIGINT` needs `time_unit`, which says what the number counts:
 
 ```sql
-CREATE ANALYTICS TABLE hits (ts TIMESTAMPTZ NOT NULL, n INTEGER);
-INSERT INTO hits VALUES (to_timestamp(1767225600), 1);              -- from seconds
-INSERT INTO hits VALUES (to_timestamp(1767225600123 / 1000.0), 1);  -- from milliseconds
+CREATE ANALYTICS TABLE hits (ts BIGINT NOT NULL, n INTEGER) WITH (time_unit = 'milliseconds');
+INSERT INTO hits VALUES (1767225600123, 1);
 ```
 
-To keep the number too, store it in a second column beside the `TIMESTAMPTZ` and fill both when
-loading. A `GENERATED` column does not work as the time column.
+- Name the column with `time_column` when the table has more than one `BIGINT` column. Without
+  `time_unit`, a table whose only time is a `BIGINT` is refused (`42P16`), and so is a smaller integer.
+- `partition_interval`, `retention` and the other ages are written as for any analytics table. The
+  bounds of the partitions are numbers of the unit.
+- A time outside the years 1 to 9999 is refused (`22008`). This also catches many values that were
+  written in another unit.
+- Versions before 1.2.10 do not open a data directory that has such a table.
+
+A generated column cannot be the time column or the `partition_by` column (`42P17`).
 
 For rows that change for a while and then stop, see [settling-tables.md](settling-tables.md).
 
@@ -224,7 +267,7 @@ For rows that change for a while and then stop, see [settling-tables.md](settlin
 - **New partitions.** A partition a row needs is made and committed on its own, beside the statement,
   and stays when the statement fails. Other sessions can write to it at once. When several statements
   need new partitions of one table, they make them in turn. That wait ends by `lock_timeout`,
-  `statement_timeout`, a cancel or the deadlock check (40P01), as any lock wait does.
+  `statement_timeout`, a cancel or the deadlock check (`40P01`), as any lock wait does.
 - **`LOCK TABLE`.** A lock on the table is a lock on every partition too. In `SHARE` mode and above it
   holds off every write, by `INSERT`, `COPY` or `IMPORT CRDB`, and every new partition. `ACCESS EXCLUSIVE`
   holds off reads as well. While one is held, the background job drops no partition and turns none into
@@ -236,7 +279,7 @@ For rows that change for a while and then stop, see [settling-tables.md](settlin
 |---|---|
 | `pg_rdb_columnar_partitions` | One row for each partition of a partitioned table and for each columnar or column-only table: its time range, `storage`, `row_groups`, `rows_in_columns`, `rows_outside`, `columnar_bytes`, `total_bytes`. |
 | `pg_rdb_columnar_columns` | The stored columns. |
-| `pg_rdb_analytics_tables` | The analytics tables and their settings. |
+| `pg_rdb_analytics_tables` | The analytics tables and their settings, among them `column_only_after`, `partition_by`, `buckets` (the number of `partitions`), `row_group_size`, `store`, `store_after` and `time_unit`. |
 | `pg_rdb_analytics_jobs` | The background jobs, with `last_run`, `last_error` and `next_run`. |
 
 Two things to know about `pg_rdb_columnar_partitions`:
@@ -267,11 +310,13 @@ CREATE MATERIALIZED VIEW events_hourly WITH (refresh = 'continuous', refresh_eve
   - So a read is never stale.
 - **Refresh:** a background job refreshes changed partitions every `refresh_every`, or at every run of the job if it is not given. The job runs every `analytics.job_secs`, 60 seconds by default. `REFRESH MATERIALIZED VIEW events_hourly` refreshes them at once.
 - **Retention:** when `retention` drops a partition, the view keeps its partials, so the view still covers it. `ALTER TABLE … DROP PARTITIONS OLDER THAN` is different: it takes the partition's rows out of the view as well.
-- **Sources:** works on analytics tables partitioned by time alone, and on those that also set `partition_by`. The source cannot be dropped while the view exists.
-- **The query:** one table, with `GROUP BY` or an aggregate, and optional `WHERE` and `HAVING`.
-- **Aggregates it takes:** `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `every`, `count_if`, `arg_min`, `arg_max`, `min_by`, `max_by`, `first`, `last`, each with an optional `FILTER`.
-- **Refused:** `DISTINCT`, percentiles, `stddev`, `string_agg`, `array_agg`, joins, subqueries, `UNION`, `WITH`, `ORDER BY` and window functions.
-- **After a restart:** the view reads its source until the next refresh.
+- **Sources:** works on analytics tables partitioned by time alone, and on those that also set `partition_by`. The source cannot be dropped while the view exists. `RENAME COLUMN` on the source rewrites the view, which keeps its own column names. It is refused (`0A000`) when the view already groups by an alias with the new name. `DROP COLUMN` of a column the view reads is refused (`2BP01`); with `CASCADE` the view goes too.
+- **The query:** one table, with `GROUP BY` or an aggregate, and optional `WHERE` and `HAVING`; or `SELECT DISTINCT` of columns.
+- **Aggregates it takes:** `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `every`, `count_if`, `arg_min`, `arg_max`, `min_by`, `max_by`, `first`, `last`, `any_value`, `bit_and`, `bit_or`, `bit_xor`, `count(DISTINCT x)`, `sum(DISTINCT x)` and `avg(DISTINCT x)`, each with an optional `FILTER`.
+- **`DISTINCT` values take space:** for `count`, `sum` and `avg` of `DISTINCT` values the view stores each different value of each group once for each partition. A column with very many different values makes the view large. Versions before 1.2.10 do not open a data directory that has such a view.
+- **Refused:** `DISTINCT ON`, percentiles, `median`, `stddev`, `variance`, `approx_count_distinct`, `string_agg`, `array_agg`, joins, subqueries, `UNION`, `WITH`, `ORDER BY`, `LIMIT`, window functions, and functions whose value changes with time, such as `now()`.
+- **Time zones:** a view that groups by the days of the session's time zone (`date_trunc('day', ts)` or `ts::date` of a `TIMESTAMPTZ`) answers in the days of the reader's zone. In a session whose `TimeZone` is not UTC it is read from its source, which is slower, and it is refused (`0A000`) once `retention` has dropped partitions. Use `time_bucket` or `ts AT TIME ZONE 'UTC'` in the view to read it the same way from every session.
+- **After a restart:** the view reads its source until the background job has brought it up to date. The job's first run is five seconds after the start, whatever `refresh_every` says.
 
 ## Moving rows as files
 
@@ -283,26 +328,21 @@ have calls for both. See [crdb-files.md](crdb-files.md).
 
 | Setup | What happens to a column-only table |
 |---|---|
-| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements, and a drain as a `DELETE`. |
-| Shard with Raft ([high-availability.md](high-availability.md)) | Rows stay in the row files on every node and are not moved into column groups, so the table is correct on every node but takes the space of a normal table. `COPY` and `IMPORT CRDB` go row by row. `DELETE`, with or without a `WHERE`, and `EXPORT CRDB … DRAIN` are refused (the table has no key a follower could find the rows by): empty it with `TRUNCATE`, or drop a partition. |
+| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements. `EXPORT CRDB … DRAIN` is refused (`0A000`), because the table has no key to name the drained rows by. When several nodes write one analytics table, set `partition_interval`, so that they make the same partitions, and keep `retention` longer than the longest replication lag. |
+| Shard with Raft ([high-availability.md](high-availability.md)) | Rows stay in the row files on every node and are not moved into column groups, so the table is correct on every node but takes the space of a normal table. `COPY` and `IMPORT CRDB` go row by row. `DELETE`, with or without a `WHERE`, and `EXPORT CRDB … DRAIN` are refused (the table has no key a follower could find the rows by): empty it with `TRUNCATE`, or drop a partition. `ADD COLUMN` and `DROP NOT NULL` are refused (`0A000`) while the table has rows. |
 | Certified replication ([certified-replication.md](certified-replication.md)) | A column-only table cannot be written: certified replication writes only tables with a primary key or a unique column, and a column-only table has neither. Every `INSERT`, `COPY` and load fails at its commit with `0A000` and stores nothing. Use `USING columnar`, which keeps a key. |
-| Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` reports every row it deletes, read back from the column groups. |
+| Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` reports every row it deletes, read back from the column groups. Loads stay direct. The rows of one transaction are held in memory for the stream until it commits. |
 
-With a Raft shard or a change stream, loads into a column-only table take the row-by-row path
-and are several times slower than a direct load. With a replica by statements the load is
-direct on the node that runs it, and row by row on the replica.
+With a Raft shard, loads into a column-only table take the row-by-row path and are several times
+slower than a direct load. With a replica by statements the load is direct on the node that runs it,
+and row by row on the replica.
 
 ## Dump, backup and branches
 
-- **`pg_dump`** keeps the kind of each table, and an analytics table's settings and partitions.
-  These do not come back when the dump is restored:
-  - An analytics table with `partition_by`: attaching its partitions fails, so the restored table
-    is empty and its rows sit in separate tables. Create such a table by hand and load its rows
-    with `COPY` or a `.crdb` file.
-  - An identity column of a column-only table: the table comes back without the identity.
-  - Sometimes a continuous materialized view that uses `count_if` beside another aggregate: its
-    `CREATE` failed in our restore, and worked when run again afterwards.
-  - The rule of a settling table (see [settling-tables.md](settling-tables.md)).
+- **`pg_dump`** keeps the kind of each table, identity columns, continuous materialized views, and an
+  analytics table's settings and partitions, also with `partition_by`. The rule of a settling table
+  is kept too, and the restored table waits for its owner before it settles rows (see
+  [settling-tables.md](settling-tables.md)).
 - **`BACKUP DATABASE`, `BACKUP WAL` and `RESTORE DATABASE`** carry both kinds of table, including
   rows written and deleted between the backup and the `BACKUP WAL`.
 - **`CREATE BRANCH`** carries both kinds and analytics tables. A branch's diff, merge, reset and
@@ -316,7 +356,10 @@ None is needed in normal use. The variables are read from the environment at sta
 |---|---|---|
 | `RDB_COLUMNAR_EXEC=0` | on | Queries never use the columnar engine. **Column-only tables and partitions then cannot be read at all** (`0A000`). |
 | `RDB_COLUMNAR_THREADS` | every core | Threads one query may use. |
-| `RDB_COLUMNAR_MEMORY` | half of `--memory-limit`, or half of the machine's memory without one | Memory all columnar queries together may hold before they write to disk, such as `8GiB`, `512MB` or `25%`. |
+| `RDB_COLUMNAR_MEMORY` | half of `--memory-limit`, or half of the machine's memory without one | Memory all columnar queries together may hold before they write to disk, such as `8GiB`, `512MB` or `25%`. See [Memory and temporary files](#memory-and-temporary-files). |
+| `RDB_COLUMNAR_MEMORY_STOP=0` | on | No columnar query is refused for the memory it holds. `statement_memory` and the server's memory guard still apply. |
+| `RDB_COLUMNAR_TEMP_BYTES` | half of the free disk space | The most one statement may write to temporary files, such as `50GiB`; `0` means no limit. |
+| `RDB_RESULT_STREAMING=0` | on | A large answer is kept in memory and not sent from a temporary file. This also turns off the streaming of row tables. |
 | `RDB_COLUMNAR_GROUP_ROWS` | 122,880 | Rows per column group for tables that do not set `row_group_size`. |
 | `RDB_COLUMNAR_COMPRESS_TEXT=0` | on | New groups do not store long text by a table of its most common byte sequences, and take more space. |
 | `RDB_COLUMNAR_KEY_READS=0` | on | A lookup by a whole key on a columnar table does not go to the index. |
@@ -339,8 +382,26 @@ Some have a setting that works without a restart and is kept over one. A superus
 
 - A column-only table has no keys, so nothing stops the same row being inserted twice.
   `IMPORT CRDB … ONCE` refuses a file it has already taken.
-- `GROUP BY`, `DISTINCT`, joins, `ORDER BY` and window functions write to disk when they outgrow
-  their memory. The files are in the database's directory and are gone when the statement ends;
-  `temp_files` and `temp_bytes` in `pg_stat_database` count them.
-  Three things stay in memory: a window function without `PARTITION BY`, the rows of one single
-  window partition, and the answer itself.
+
+### Memory and temporary files
+
+`GROUP BY`, `DISTINCT`, joins, `ORDER BY` and window functions write to disk when they outgrow
+their memory. The files are in the database's directory and are gone when the statement ends;
+`temp_files` and `temp_bytes` in `pg_stat_database` count them. A statement that needs more than
+`RDB_COLUMNAR_TEMP_BYTES` is refused with `53400`.
+
+- **What stays in memory:** the values of `string_agg`, `percentile_cont`, `percentile_disc` and `mode`,
+  and the rows of one window partition. Without `PARTITION BY` that is the whole input, except for
+  `row_number`, `rank`, `dense_rank`, `lag` up to 1,024 rows back, `first_value` and running aggregates
+  with an `ORDER BY`: these keep only one group of equal rows.
+- **When it is too much:** a query that holds more than twice the memory for columnar queries
+  (`RDB_COLUMNAR_MEMORY`) in a step that cannot use a file is refused with `53200`. While the server
+  has no memory left, a query that holds a sixteenth of that amount or more is refused too. Smaller
+  ones go on.
+- **`string_agg`:** a text longer than 1 GB is refused with `54000`.
+- **`ORDER BY … LIMIT`** keeps only the first rows while it reads, up to 8,192 with the `OFFSET`. For
+  more, the rows are sorted, in files when there is not enough memory.
+- **Large answers:** over the PostgreSQL protocol, a large answer goes to a temporary file and is sent
+  from it. Over the native protocol the answer is held in memory.
+- `statement_timeout` and a cancel request stop a columnar query also in the middle of a join, a sort
+  or a window.
