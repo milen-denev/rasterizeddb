@@ -720,3 +720,61 @@ async fn a_continuous_view_counts_a_value_of_two_partitions_once() {
         ok(&db, &mut s, &format!("DROP TABLE {t}")).await;
     }
 }
+
+/// A `character(n)` key is the same value with and without its blanks, in a
+/// bound, in a row and in a condition.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blank_at_the_end_of_a_character_key_counts_for_nothing() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (t, using) in [("lh", ""), ("lc", "columnar"), ("lo", "column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (c CHAR(4), v INT) PARTITION BY LIST (c)")).await;
+        ok(&db, &mut s, &format!("CREATE TABLE {t}_a PARTITION OF {t} FOR VALUES IN ('ab  ')")).await;
+        ok(&db, &mut s, &format!("CREATE TABLE {t}_b PARTITION OF {t} FOR VALUES IN ('cd')")).await;
+        if !using.is_empty() {
+            for p in ["a", "b"] {
+                ok(&db, &mut s, &format!("ALTER TABLE {t}_{p} SET ACCESS METHOD {using}")).await;
+            }
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ('ab', 1), ('ab ', 2), ('cd  ', 4)")).await;
+        if !using.is_empty() {
+            group(&db, &format!("{t}_a")).await;
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {t}_a VALUES ('ab', 8), ('ab   ', 16)")).await;
+        assert_eq!(copy_in(&db, &mut s, t, "ab \t32\ncd\t64\n").await.unwrap(), "COPY 2");
+        misplaced(&format!("{t}_a"), &failed(&db, &mut s, &format!("INSERT INTO {t}_a VALUES ('cd', 0)")).await);
+        failed(&db, &mut s, &format!("CREATE TABLE {t}_x PARTITION OF {t} FOR VALUES IN ('ab')")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT sum(v) FROM {t}_a")).await, "59", "{t}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT sum(v) FROM {t}_b")).await, "68", "{t}");
+        for (condition, total) in [("c = 'ab '", "59"), ("c = 'ab'::text", "59"), ("c IN ('ab', 'cd ')", "127")] {
+            assert_eq!(one(&db, &mut s, &format!("SELECT sum(v) FROM {t} WHERE {condition}")).await, total, "{t}: {condition}");
+        }
+        if using != "column_only" {
+            ok(&db, &mut s, &format!("UPDATE {t} SET c = 'cd ' WHERE v = 1")).await;
+            assert_eq!(one(&db, &mut s, &format!("SELECT sum(v) FROM {t}_b")).await, "69", "{t}");
+        }
+    }
+}
+
+/// While a parent's UPDATE writes one partition, a trigger's UPDATE of
+/// another one by its own name is held to that one's bound: nothing would
+/// move its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_does_not_misplace_another_partitions_row() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE tm (k INT, v INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE tm_1 PARTITION OF tm FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE tm_2 PARTITION OF tm FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO tm VALUES (1, 1), (2, 2), (11, 3)",
+        "CREATE FUNCTION tmf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE tm_2 SET k = 5 WHERE v = 3; RETURN NULL; END $$",
+        "CREATE TRIGGER tmt AFTER UPDATE ON tm_1 FOR EACH ROW EXECUTE FUNCTION tmf()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    misplaced("tm_2", &failed(&db, &mut s, "UPDATE tm SET k = k + 1 WHERE k = 1").await);
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION tmf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE tm_2 SET k = k + 1 WHERE v = 3; RETURN NULL; END $$").await;
+    ok(&db, &mut s, "UPDATE tm SET k = k + 1 WHERE k = 1").await;
+    assert_eq!(lines(&db, &mut s, "SELECT * FROM tm ORDER BY v").await, "2|1 2|2 12|3");
+}

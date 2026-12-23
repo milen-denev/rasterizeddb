@@ -216,6 +216,9 @@ pub enum Kind {
     TimestampTz,
     /// `text` or `uuid`: `LIST` only.
     Text,
+    /// `character(n)`: blanks at the end are no part of the value, whichever
+    /// side has them.
+    Padded,
     Uuid,
 }
 
@@ -229,6 +232,7 @@ impl Kind {
             DbType::DATE => Kind::Date,
             DbType::DATETIME if field.without_time_zone => Kind::Timestamp,
             DbType::DATETIME => Kind::TimestampTz,
+            DbType::STRING if matches!(field.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_))) => Kind::Padded,
             DbType::STRING if !field.json_text => Kind::Text,
             DbType::UUID => Kind::Uuid,
             _ => return None,
@@ -237,7 +241,7 @@ impl Kind {
 
     /// Whether values of this kind have an order a range can use.
     pub fn ordered(self) -> bool {
-        !matches!(self, Kind::Text | Kind::Uuid)
+        !matches!(self, Kind::Text | Kind::Padded | Kind::Uuid)
     }
 
     /// The SQL type a value is cast to.
@@ -247,7 +251,7 @@ impl Kind {
             Kind::Date => "date",
             Kind::Timestamp => "timestamp",
             Kind::TimestampTz => "timestamptz",
-            Kind::Text => "text",
+            Kind::Text | Kind::Padded => "text",
             Kind::Uuid => "uuid",
         }
     }
@@ -396,6 +400,7 @@ impl Scalar {
             }
             Kind::Date | Kind::Timestamp | Kind::TimestampTz => parse_instant(text, kind).map(Scalar::Instant),
             Kind::Text => Some(Scalar::Text(text.to_string())),
+            Kind::Padded => Some(Scalar::Text(text.trim_end_matches(' ').to_string())),
             Kind::Uuid => {
                 let b = text.as_bytes();
                 let shaped = b.len() == 36
@@ -1721,7 +1726,7 @@ impl StoredKey {
                 .ok()
                 .map(|b| Scalar::Instant((i32::from_be_bytes(b) as i64 + days_from_civil(2000, 1, 1)).saturating_mul(86_400_000_000))),
             Kind::Timestamp | Kind::TimestampTz => bytes.try_into().ok().map(|b| Scalar::Instant(i64::from_le_bytes(b))),
-            Kind::Text => std::str::from_utf8(bytes).ok().map(|t| Scalar::Text(t.to_string())),
+            Kind::Text | Kind::Padded => std::str::from_utf8(bytes).ok().and_then(|t| Scalar::parse(self.kind, t)),
             Kind::Uuid => (bytes.len() == 16).then(|| Scalar::Text(crate::core::value_codec::format_uuid(bytes).to_ascii_lowercase())),
         };
         scalar.map(Some).ok_or(())
@@ -1843,13 +1848,11 @@ async fn read_rule(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Re
     }
     let Some(view) = database.schema_view(name) else { return Ok(None) };
     let mut kinds = Vec::with_capacity(keys.len());
-    let mut blank_padded = false;
     for key in &keys {
         let field = view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(key));
         let gone = || format!("the partition key column \"{key}\" of \"{name}\" is gone or retyped");
         let field = field.ok_or_else(gone)?;
         kinds.push(Kind::of(field).ok_or_else(gone)?);
-        blank_padded |= matches!(field.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(_)));
     }
     drop(view);
     let buckets = match keys.len() {
@@ -1864,16 +1867,7 @@ async fn read_rule(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Re
         bound_kinds[0] = Kind::Int;
     }
     let decode = |stored: &str| -> Result<Bound, String> {
-        let (mut bound, _) = decode_bound(strategy, &bound_kinds, stored).ok_or_else(unreadable)?;
-        // A `character(n)` value is kept without its trailing blanks.
-        if blank_padded && let Bound::List { values, .. } = &mut bound {
-            for value in values {
-                if let Scalar::Text(t) = value {
-                    t.truncate(t.trim_end_matches(' ').len());
-                }
-            }
-        }
-        Ok(bound)
+        decode_bound(strategy, &bound_kinds, stored).map(|(bound, _)| bound).ok_or_else(unreadable)
     };
     let own_bound = decode(bound)?;
     let default = own_bound == Bound::Default;
@@ -1937,18 +1931,28 @@ pub(crate) async fn row_bound(database: &Arc<Database>, schema: &TableSchema, tx
 }
 
 tokio::task_local! {
-    /// Set while an `UPDATE` of a parent runs on one of its partitions
-    /// ([`rows_may_move`]).
-    static MOVING: ();
+    /// The partition an `UPDATE` of its parent runs on ([`rows_may_move`]);
+    /// `None` inside when its name could not be read.
+    static MOVING: Option<String>;
     /// What the rows an `UPDATE` writes are held to ([`held_to`]).
     static UPDATED: Option<Arc<RowBound>>;
 }
 
 /// Runs `work`, the part of a parent's `UPDATE` that writes one partition:
 /// a row it gives another partition's key is moved there right after, so it
-/// may stand where it is until then.
-pub(crate) fn rows_may_move<F: std::future::Future>(work: F) -> impl std::future::Future<Output = F::Output> {
-    MOVING.scope((), work)
+/// may stand where it is until then. `sql` is that part. A trigger's `UPDATE`
+/// of another partition inside it is held to that one's bound: nothing moves
+/// its rows.
+pub(crate) fn rows_may_move<F: std::future::Future>(sql: &str, work: F) -> impl std::future::Future<Output = F::Output> + use<F> {
+    MOVING.scope(updated_table(sql), work)
+}
+
+/// The table an `UPDATE` writes, lowercased.
+fn updated_table(sql: &str) -> Option<String> {
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let at = (0..toks.len()).find(|&i| lock_set::is_kw(&toks[i], "UPDATE") && lock_set::depth_at(&toks, i) == 0)?;
+    let only = toks.get(at + 1).is_some_and(|t| lock_set::is_kw(t, "ONLY"));
+    name_at(&toks, at + 1 + only as usize).map(|(name, _)| name.to_ascii_lowercase())
 }
 
 /// [`row_bound`] for an `UPDATE` that assigns `updates`: `None` too when
@@ -1959,7 +1963,7 @@ pub(crate) async fn update_bound(
     updates: &[ColumnWritePayload],
     tx: TxId,
 ) -> Result<Option<Arc<RowBound>>, String> {
-    if MOVING.try_with(|_| ()).is_ok() {
+    if MOVING.try_with(|moving| moving.as_ref().is_none_or(|name| schema.name.eq_ignore_ascii_case(name))).unwrap_or(false) {
         return Ok(None);
     }
     let bound = row_bound(database, schema, tx).await?;
@@ -2380,6 +2384,8 @@ mod tests {
         assert_eq!(Scalar::parse(Kind::TimestampTz, "infinity"), None);
         assert_eq!(Scalar::parse(Kind::Int, "-12"), Some(Scalar::Int(-12)));
         assert_eq!(Scalar::parse(Kind::Int, "1e3"), None);
+        assert_eq!(Scalar::parse(Kind::Padded, " ab  "), Some(Scalar::Text(" ab".into())));
+        assert_eq!(Scalar::parse(Kind::Text, "ab "), Some(Scalar::Text("ab ".into())));
         assert_eq!(parse_instant("2000-03-01", Kind::Date), Some(11_017 * day));
     }
 

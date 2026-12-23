@@ -666,7 +666,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 };
                 // A `partition_by` column is not compared: its values' buckets are.
                 let bucketed = named.is_empty() && keys.len() == 2 && analytics.as_ref().is_some_and(|o| o.partitions.is_some());
-                if bucketed && !matches!(kind, Kind::Int | Kind::Text | Kind::Uuid) {
+                if bucketed && !matches!(kind, Kind::Int | Kind::Text | Kind::Padded | Kind::Uuid) {
                     return Ok(Err(refuse(
                         "42P16",
                         format!("the \"partition_by\" column \"{key}\" of an analytics table must be an integer, text or uuid column"),
@@ -1577,6 +1577,7 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
                         Kind::Date => to == "date",
                         Kind::Int => matches!(to.as_str(), "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint"),
                         Kind::Text => to == "text",
+                        Kind::Padded => matches!(to.as_str(), "text" | "bpchar"),
                         Kind::Uuid => to == "uuid",
                     };
                     if same { read_plain(kind, &inner) } else { None }
@@ -2760,7 +2761,7 @@ where
             crate::core::rql::statement_snapshot::apart(one).await
         } else if verb == "UPDATE" {
             // And until then one may stand where its new key does not belong.
-            dp::rows_may_move(one).await
+            dp::rows_may_move(sql, one).await
         } else {
             one.await
         };
