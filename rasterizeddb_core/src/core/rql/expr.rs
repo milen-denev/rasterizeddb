@@ -1349,7 +1349,7 @@ fn parse_subscript(text: &str, schema: &[SchemaField]) -> Result<Option<Expr>, S
     }
     let base = parse(base_text, schema)?;
     // `doc['k'][0]`: the document at that path, as `doc #> '{k,0}'`.
-    if static_type(&base) == DbType::JSONB {
+    if static_type(&base) == DbType::JSONB && !yields_json_text(&base) {
         let mut keys = Vec::with_capacity(groups.len());
         for g in groups {
             let nesting = Nesting::of(g);
@@ -1675,7 +1675,9 @@ pub(crate) fn is_predicate(text: &str) -> bool {
                 }
                 let start_ok = i == 0 || !operator_byte(bytes[i - 1]);
                 let op = &text[i..end];
-                if start_ok && i > 0 && matches!(op, "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "~" | "~*" | "!~" | "!~*") {
+                // After another operator a `~` turns the bits round: `6 & ~4`.
+                let prefix = op == "~" && text[..i].trim_end().bytes().next_back().is_some_and(operator_byte);
+                if start_ok && !prefix && i > 0 && matches!(op, "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "~" | "~*" | "!~" | "!~*") {
                     return true;
                 }
                 i = end;
