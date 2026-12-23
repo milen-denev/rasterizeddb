@@ -185,7 +185,8 @@ async fn no_more_run_at_once_than_asked_for() {
         .await
         .unwrap();
         assert_eq!(done.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(), all);
-        assert!(most.load(Ordering::SeqCst) <= at_once, "{} ran at once", most.load(Ordering::SeqCst));
+        let most = most.load(Ordering::SeqCst);
+        assert!(most <= at_once && (at_once == 1 || most > 1), "{most} ran at once of {at_once}");
         assert_eq!(now.load(Ordering::SeqCst), 0);
     }
 }

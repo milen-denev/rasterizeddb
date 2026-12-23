@@ -20,6 +20,9 @@ use rasterizeddb_core::core::rql::lexer_s1::recognize_query_purpose;
 use rclite::Arc;
 
 const DATABASES: usize = 50;
+/// The most ids a restart that was no clean stop leaves out
+/// (`row::table_serials`, `MOST_STEP`).
+const LARGEST_GAP: i64 = 1024;
 
 async fn run(database: &Arc<Database>, sql: &str) -> Vec<u8> {
     let purpose = recognize_query_purpose(sql).unwrap_or_else(|| panic!("unrecognised: {sql}"));
@@ -36,6 +39,10 @@ async fn rows(database: &Arc<Database>, sql: &str) -> Vec<Row> {
 
 fn int(row: &Row, column: usize) -> i64 {
     i64::from_le_bytes(row.columns[column].data.into_slice().try_into().expect("eight bytes"))
+}
+
+async fn contents(database: &Arc<Database>) -> Vec<(i64, i64)> {
+    rows(database, "SELECT id, n FROM t ORDER BY id").await.iter().map(|r| (int(r, 0), int(r, 1))).collect()
 }
 
 /// The most descriptors and resident bytes the process had while it lived.
@@ -105,6 +112,9 @@ async fn fifty_databases_open_at_once_as_they_do_in_turn() {
     }
     forget();
 
+    // What each table holds, as read back once written.
+    let mut held: Vec<Vec<(i64, i64)>> =
+        (0..DATABASES as i64).map(|n| (0..3).map(|k| (k + 1, n * 10 + k)).collect()).collect();
     let mut peaks = Vec::new();
     // In turn, eight at once, and what the server decides by itself.
     for (round, at_once) in [1, 8, 0].into_iter().enumerate() {
@@ -120,13 +130,18 @@ async fn fifty_databases_open_at_once_as_they_do_in_turn() {
 
         for (n, name) in names.iter().enumerate() {
             let db = catalogue.get(name).unwrap_or_else(|| panic!("{name} did not open"));
-            let found = rows(&db, "SELECT id, n FROM t ORDER BY id").await;
-            let mut wanted: Vec<(i64, i64)> = (0..3).map(|k| (k + 1, n as i64 * 10 + k)).collect();
-            // One more for each round before this one.
-            wanted.extend((0..round as i64).map(|r| (4 + r, 1000 + r)));
-            assert_eq!(found.iter().map(|r| (int(r, 0), int(r, 1))).collect::<Vec<_>>(), wanted, "{name}, {at_once} at once");
-            // The next id, not one that a row has or another database gave.
-            run(&db, &format!("INSERT INTO t (n) VALUES ({})", 1000 + round)).await;
+            assert_eq!(contents(&db).await, held[n], "{name}, {at_once} at once");
+            // The next id is above every id the table has had, and no further
+            // above than its own reservation: never one that a row has.
+            let value = 1000 + round as i64;
+            run(&db, &format!("INSERT INTO t (n) VALUES ({value})")).await;
+            let now = contents(&db).await;
+            let (id, stored) = *now.last().unwrap();
+            let last = held[n].last().unwrap().0;
+            assert!(last < id && id <= last + LARGEST_GAP + 1, "{name}, {at_once} at once: {id} after {last}");
+            assert_eq!((now.len(), stored), (held[n].len() + 1, value), "{name}, {at_once} at once");
+            assert_eq!(now[..held[n].len()], held[n][..], "{name}, {at_once} at once");
+            held[n] = now;
         }
         drop(catalogue);
         forget();
