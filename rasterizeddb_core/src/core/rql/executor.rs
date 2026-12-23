@@ -1103,6 +1103,27 @@ async fn run_subquery_scaled(
     Box::pin(run_subquery_scaled_body(sql, database, tx, need, normalize)).await
 }
 
+/// For a query that holds an aggregate left to the columnar engine
+/// (`more_syntax::rewrite_in`): the engine's response, or, where it declines,
+/// the query as the row executor reads it. Neither for any other query.
+async fn columnar_or_respelled(sql: &str, database: &Arc<Database>, tx: TxId) -> (Option<Vec<u8>>, Option<String>) {
+    #[cfg(feature = "columnar")]
+    if crate::core::columnar::exec::may_answer(sql)
+        && crate::core::rql::more_syntax::left_for_columnar(sql)
+        && crate::core::rql::join::split_union(sql).is_none()
+    {
+        let scales = recognize_query_purpose(sql).and_then(|purpose| query_output_scales(&purpose, database));
+        return match Box::pin(crate::core::columnar::exec::try_run(database, sql, tx, scales)).await {
+            Some(Ok(rows)) => (Some(rows), None),
+            Some(Err(e)) => (Some(ddl_error(&e)), None),
+            None => (None, crate::core::rql::more_syntax::rewrite(sql)),
+        };
+    }
+    #[cfg(not(feature = "columnar"))]
+    let _ = (sql, database, tx);
+    (None, None)
+}
+
 /// [`run_subquery_scaled`] over a statement whose derived tables are
 /// relations by now.
 async fn run_subquery_scaled_body(
@@ -1159,6 +1180,8 @@ async fn run_subquery_scaled_body(
             found.inner_sql.trim()
         ));
     }
+    let (answered, respelled) = columnar_or_respelled(sql, database, tx).await;
+    let sql = respelled.as_deref().unwrap_or(sql);
 
     // A subquery with no FROM — `(SELECT 7)`, `(SELECT now())` — is its one
     // row, evaluated as the top level evaluates it (`rql::no_from`).
@@ -1184,7 +1207,10 @@ async fn run_subquery_scaled_body(
     // materialised into a temporary table read back as empty, and an empty
     // scalar subquery becomes `''`, which then failed to compare against a
     // typed column.
-    let response = Box::pin(execute_with_need(purpose, database.clone(), 0, tx, need)).await;
+    let response = match answered {
+        Some(response) => response,
+        None => Box::pin(execute_with_need(purpose, database.clone(), 0, tx, need)).await,
+    };
     match response.first() {
         Some(2) => {}
         Some(3) => {
@@ -1481,6 +1507,8 @@ async fn run_subquery_serialized(
     } else {
         sql
     };
+    let (answered, respelled) = columnar_or_respelled(sql, database, tx).await;
+    let sql = respelled.as_deref().unwrap_or(sql);
     // A subquery with no FROM, as [`run_subquery_scaled`] answers it.
     if recognize_query_purpose(sql).is_none() {
         if let Some(parsed) = crate::core::rql::no_from::parse(sql) {
@@ -1496,8 +1524,10 @@ async fn run_subquery_serialized(
     if !matches!(purpose, QueryPurpose::QueryRows(_)) {
         return Err("only a SELECT may appear as a subquery".to_string());
     }
-    let mut response =
-        Box::pin(execute_with_need(purpose, database.clone(), 0, tx, SubqueryNeed::All)).await;
+    let mut response = match answered {
+        Some(response) => response,
+        None => Box::pin(execute_with_need(purpose, database.clone(), 0, tx, SubqueryNeed::All)).await,
+    };
     match response.first() {
         Some(2) => {
             response.remove(0);
@@ -9700,19 +9730,60 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         Err(e) => return ddl_error(&e),
     };
     combined.set_collations(collations);
+    // Each item's type: a column's as declared, and where that says nothing
+    // (an expression, an aggregate, a constant) the select list's own.
+    let declared: Vec<Vec<Option<crate::core::db_type::DbType>>> = parts
+        .branches
+        .iter()
+        .enumerate()
+        .map(|(at, b)| crate::core::rql::set_ops::branch_types(b, database, &[], at > 0))
+        .collect();
+    // Rows told apart or sorted: by each column's type, which a stored cell
+    // does not always say (`set_ops::Combined::set_types`). What the branches'
+    // texts leave open (a `*`, a join) a branch's description tells.
+    if compares || parts.order_by.is_some() {
+        let (mut types, mut whole) = crate::core::rql::set_ops::column_types(&parts.branches, &declared);
+        for (branch, own) in parts.branches.iter().zip(&declared) {
+            if whole {
+                break;
+            }
+            // One with no FROM makes its cells, which say their types; one
+            // whose every item is typed has said what it can.
+            let branch = crate::core::sql_scan::without_outer_parentheses(branch);
+            if crate::core::rql::join::find_keyword(branch, "FROM", 0).is_none()
+                || (!own.is_empty() && own.iter().all(Option::is_some) && !crate::core::rql::set_ops::has_star(branch))
+            {
+                continue;
+            }
+            // Without its row filter, which types nothing: describing answers
+            // the subqueries in the text, and a `nextval` in one was drawn
+            // twice. With one left, the column stays of no known type.
+            let unfiltered = if crate::core::rql::join::split_union(branch).is_some() { None } else { crate::pgwire::without_where(branch) };
+            let text = unfiltered.as_deref().unwrap_or(branch);
+            if crate::core::rql::subquery::find_scalar_subquery(text).is_some()
+                || crate::core::rql::subquery::find_in_subquery(text).is_some()
+                || crate::core::rql::subquery::find_exists(text).is_some()
+            {
+                continue;
+            }
+            let columns = described_columns(text, database).await;
+            if types.len() < columns.len() {
+                types.resize(columns.len(), None);
+            }
+            for (held, (_, t)) in types.iter_mut().zip(&columns) {
+                if held.is_none() && *t != crate::core::db_type::DbType::NULL {
+                    *held = Some(t.clone());
+                }
+            }
+            whole = !columns.is_empty() && types.iter().all(Option::is_some);
+        }
+        combined.set_types(&types);
+    }
     // A NUMERIC column whose branches keep different scales: each cell at
     // its own (`set_ops::union_decimal_scales`).
     {
-        // Each item's type: a column's as declared, and where that says
-        // nothing (an expression, an aggregate, a constant) the select
-        // list's own. A branch typed by neither is unknown, which a NUMERIC
-        // column cannot be resolved with (refused below, never mixed).
-        let declared: Vec<Vec<Option<crate::core::db_type::DbType>>> = parts
-            .branches
-            .iter()
-            .enumerate()
-            .map(|(at, b)| crate::core::rql::set_ops::branch_types(b, database, &[], at > 0))
-            .collect();
+        // A branch typed by neither is unknown, which a NUMERIC column cannot
+        // be resolved with (refused below, never mixed).
         if declared.iter().any(|d| d.iter().any(|t| *t == Some(crate::core::db_type::DbType::DECIMAL)))
             || parts.branches.len() > declared.iter().filter(|d| !d.is_empty()).count()
         {

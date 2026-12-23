@@ -1322,6 +1322,22 @@ pub fn rescale_in(col: &mut Col, scale: u32) {
     }
 }
 
+/// A `character(n)` column without the blanks its values are filled up with.
+pub fn without_padding(col: &mut Col) {
+    if !matches!(col.db, DbType::BPCHAR(_)) {
+        return;
+    }
+    let Data::Str(v) = &col.data else { return };
+    if !(0..v.len()).any(|i| v.get(i).last() == Some(&b' ')) {
+        return;
+    }
+    let mut out = StrVec::with_capacity(v.len());
+    for i in 0..v.len() {
+        out.push(super::expr::trim_pad(v.get(i)));
+    }
+    col.data = Data::Str(out);
+}
+
 /// A DECIMAL result column as the wire reads it at `scale` places: at that
 /// scale when those are the column's own, as cells that each say their
 /// places otherwise.

@@ -28,6 +28,8 @@ enum Place {
 pub struct Writer {
     /// The decimal places each column goes out with.
     scales: Vec<u32>,
+    /// Whether a computed `character(n)` goes out without its trailing blanks.
+    unpadded: bool,
     /// What may be held; the chunks past it go to the file.
     most: usize,
     held: AtomicUsize,
@@ -42,7 +44,15 @@ pub struct Writer {
 impl Writer {
     pub fn new(scales: Vec<u32>) -> Writer {
         let most = if room::forced() { 1 << 12 } else { (room::most() / 8) as usize };
-        Writer { scales, most, held: AtomicUsize::new(0), full: AtomicBool::new(false), file: OnceLock::new(), chunks: Mutex::default() }
+        Writer { scales, unpadded: false, most, held: AtomicUsize::new(0), full: AtomicBool::new(false), file: OnceLock::new(), chunks: Mutex::default() }
+    }
+
+    /// For a statement that takes the rows on (an INSERT, a set operation, a
+    /// CTE): a `character(n)` without its blanks, as it is stored. They are
+    /// no part of its value, and made another text of it there.
+    pub fn unpadded(mut self) -> Writer {
+        self.unpadded = true;
+        self
     }
 
     /// The rows of piece `piece`, which stand after those of the pieces
@@ -80,6 +90,9 @@ impl Writer {
     fn scale(&self, b: &mut Batch) {
         for (col, scale) in b.cols.iter_mut().zip(&self.scales) {
             value::rescale_out(col, *scale);
+        }
+        if self.unpadded {
+            b.cols.iter_mut().for_each(value::without_padding);
         }
     }
 

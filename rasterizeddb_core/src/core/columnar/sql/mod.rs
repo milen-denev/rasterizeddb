@@ -6,4 +6,4 @@ pub mod ast;
 pub mod lexer;
 pub mod parser;
 
-pub use parser::parse_query;
+pub use parser::{parse_answered, parse_query};

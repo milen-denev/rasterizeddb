@@ -8,8 +8,18 @@ use super::lexer::{lex, Tok};
 
 /// Parses one query. A trailing `;` is allowed; anything after it is not.
 pub fn parse_query(sql: &str) -> Result<Query, String> {
+    parsed(sql, false)
+}
+
+/// [`parse_query`] of a statement whose subqueries the row executor has
+/// answered: one of no row is written as the list `()`.
+pub fn parse_answered(sql: &str) -> Result<Query, String> {
+    parsed(sql, true)
+}
+
+fn parsed(sql: &str, empty_lists: bool) -> Result<Query, String> {
     let toks = lex(sql)?;
-    let mut p = Parser { toks, at: 0, windows: Vec::new() };
+    let mut p = Parser { toks, at: 0, windows: Vec::new(), empty_lists };
     let q = p.query()?;
     while p.eat_sym(";") {}
     if p.at != p.toks.len() {
@@ -31,6 +41,8 @@ struct Parser {
     /// The query's `WINDOW` clause: each name, with what stands for a call
     /// of no function over it.
     windows: Vec<(String, Expr)>,
+    /// Whether `x IN ()` is one ([`parse_answered`]).
+    empty_lists: bool,
 }
 
 /// Words that end an expression or a select item where an alias could stand.
@@ -709,6 +721,13 @@ impl Parser {
                 let q = self.query()?;
                 self.expect_sym(")")?;
                 return Ok(Expr::InSubquery { expr: l.boxed(), query: Box::new(q), negated });
+            }
+            // Of no value: false, and NOT IN true, for a NULL too. (The
+            // operand stays, for its column to be looked up.)
+            if self.empty_lists && self.eat_sym(")") {
+                let none = Expr::IsNull { expr: l.boxed(), negated: false };
+                let op = if negated { BinOp::Or } else { BinOp::And };
+                return Ok(Expr::Binary { op, left: none.boxed(), right: Expr::Literal(Literal::Bool(negated)).boxed() });
             }
             let mut list = Vec::new();
             loop {

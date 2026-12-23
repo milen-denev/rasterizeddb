@@ -192,7 +192,8 @@ An export has all rows of another session's statement or none, also from an anal
 is being loaded. An export with `DRAIN`, and an import, wait for a `LOCK TABLE` on the table.
 
 An import is all or nothing. A damaged, cut or extended file is refused (`22P04`) and nothing of it is
-stored.
+stored. So is one whose checksums are right but whose values cannot be read, or are not the ones its
+row groups say they hold: an import reads every column chunk once before it is stored.
 
 ## Replication
 
