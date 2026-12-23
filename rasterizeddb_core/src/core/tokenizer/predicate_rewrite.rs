@@ -6434,12 +6434,33 @@ fn compares_a_computed_range(body: &str, schema: &SmallVec<[SchemaField; 20]>) -
 /// into one, stays the scan's own comparison.
 fn compares_a_computed_jsonb(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
     use crate::core::rql::expr::{parse, static_type, Expr};
-    if !(body.contains("||") || subtracts_quoted(body) || crate::core::sql_scan::contains_ignore_ascii_case(body, b"json")) {
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    // A call over a document column or a subscript of one: `coalesce(doc,
+    // other) = '{}'`, `doc['k'] = '3'`.
+    let over_a_document = || {
+        body.contains(['(', '['])
+            && schema.iter().any(|f| {
+                !f.is_deleted
+                    && f.db_type == crate::core::db_type::DbType::JSONB
+                    && !f.name.is_empty()
+                    && contains_ignore_ascii_case(body, f.name.as_bytes())
+            })
+    };
+    if !(body.contains("||") || subtracts_quoted(body) || contains_ignore_ascii_case(body, b"json") || over_a_document()) {
         return false;
     }
-    let Some((at, end, false)) = comparison_operator(body) else {
+    let Some((at, end, keyword)) = comparison_operator(body) else {
         return false;
     };
+    // Of the keyword forms, `IN` and `BETWEEN`, plain or under `NOT`.
+    if keyword {
+        let rest = body[at..].trim_start();
+        let word = |t: &str, w: &str| crate::core::sql_scan::starts_with_keyword(t, w);
+        let rest = if word(rest, "NOT") { rest[3..].trim_start() } else { rest };
+        if !(word(rest, "IN") || word(rest, "BETWEEN")) {
+            return false;
+        }
+    }
     let computed = |side: &str| {
         let side = side.trim();
         !side.is_empty()
@@ -6452,7 +6473,7 @@ fn compares_a_computed_jsonb(body: &str, schema: &SmallVec<[SchemaField; 20]>) -
                 !plain && static_type(&e) == crate::core::db_type::DbType::JSONB
             })
     };
-    computed(&body[..at]) || computed(&body[end..])
+    computed(&body[..at]) || (!keyword && computed(&body[end..]))
 }
 
 /// Whether `text` holds a containment operator: only the gate;
