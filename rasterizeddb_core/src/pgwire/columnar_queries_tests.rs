@@ -396,3 +396,45 @@ async fn tables_are_joined_by_the_names_of_their_columns() {
         ok(&db, &mut s, "DROP TABLE b").await;
     }
 }
+
+/// Doubles and reals whose sum is past the range of a double: an error, as
+/// in PostgreSQL, unless an infinite value was among them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sum_of_doubles_past_the_range_is_an_error() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let rows = rows_of(&[
+        "(1, 1, 1e308)",
+        "(2, 1, 1e308)",
+        "(3, 2, 'Infinity')",
+        "(4, 2, 1e308)",
+        "(5, 2, 1e308)",
+        "(6, 3, 1.5)",
+        "(7, 3, NULL)",
+        "(8, 4, 'NaN')",
+        "(9, 4, 1)",
+    ]);
+    for lie in ALL {
+        placed(&db, &mut s, "t", "id int, g int, d float8", &rows, lie).await;
+        for sql in [
+            "SELECT sum(d) FROM t WHERE g = 1",
+            "SELECT avg(d) FROM t WHERE g = 1",
+            "SELECT g, sum(d) FROM t GROUP BY g ORDER BY g",
+            "SELECT g, avg(d) FROM t GROUP BY g ORDER BY g",
+            "SELECT id, sum(d) OVER (ORDER BY id) FROM t WHERE g IN (1, 3) ORDER BY id",
+            "SELECT id, avg(d) OVER (PARTITION BY g) FROM t WHERE g <> 2 ORDER BY id",
+            "SELECT stddev(d) FROM t WHERE g = 1",
+        ] {
+            let answer = tag(&db, &mut s, sql).await.expect_err(sql);
+            assert!(answer.contains("22003") && answer.contains("out of range: overflow"), "{lie:?}: {sql}: {answer}");
+        }
+        for (sql, want) in [
+            ("SELECT g, sum(d), avg(d) FROM t WHERE g > 1 GROUP BY g ORDER BY g", "2|Infinity|Infinity / 3|1.5|1.5 / 4|NaN|NaN"),
+            ("SELECT id, sum(d) OVER (ORDER BY id) FROM t WHERE g IN (2, 3) ORDER BY id", "3|Infinity / 4|Infinity / 5|Infinity / 6|Infinity / 7|Infinity"),
+            ("SELECT stddev(d) FROM t WHERE g = 2", "NaN"),
+        ] {
+            assert_eq!(shown(&db, &mut s, sql).await, want, "{lie:?}: {sql}");
+        }
+        ok(&db, &mut s, "DROP TABLE t").await;
+    }
+}

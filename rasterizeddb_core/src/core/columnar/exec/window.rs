@@ -218,6 +218,8 @@ struct Fold {
     /// the most of those still in it.
     places: Vec<u32>,
     float: f64,
+    /// Whether a value of `float`'s was no finite number.
+    endless: bool,
     /// Of a minimum or a maximum, the rows that are it now or will be once
     /// those before them have left the frame.
     best: std::collections::VecDeque<usize>,
@@ -230,7 +232,7 @@ impl Fold {
     }
 
     fn new_of(f: WinAgg) -> Fold {
-        Fold { f, n: 0, whole: 0, own: PgNum::int(0), places: Vec::new(), float: 0.0, best: Default::default() }
+        Fold { f, n: 0, whole: 0, own: PgNum::int(0), places: Vec::new(), float: 0.0, endless: false, best: Default::default() }
     }
 
     /// Whether [`Fold::remove`] can take a row out. A sum of doubles depends
@@ -299,7 +301,10 @@ impl Fold {
                     }
                     self.places[s] += 1;
                 }
-                Data::F64(v) => self.float += v[i],
+                Data::F64(v) => {
+                    self.endless |= !v[i].is_finite();
+                    self.float += v[i];
+                }
                 _ => return Err("a sum of what is no number".into()),
             },
             WinAgg::Min | WinAgg::Max => {
@@ -324,6 +329,9 @@ impl Fold {
             return Ok(Scalar::Null);
         }
         let of = f.arg.as_ref().map(|a| a.ty);
+        if self.float.is_infinite() && !self.endless {
+            return Err(super::run::OVERFLOW.into());
+        }
         Ok(match (self.f, of) {
             (WinAgg::Min | WinAgg::Max, _) => match (self.best.front(), arg) {
                 (Some(i), Some(arg)) => arg.scalar(*i),

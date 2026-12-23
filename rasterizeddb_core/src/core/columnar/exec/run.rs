@@ -3114,12 +3114,53 @@ impl LeftTable {
 
 // ------------------------------------------------------------ aggregate
 
+/// The groups that were given a value that is no finite number: nothing,
+/// until one is. An infinite sum of any other group is one past the range.
+#[derive(Default)]
+struct Endless(Vec<bool>);
+
+impl Endless {
+    fn note(&mut self, gid: &[u32], c: &Col) {
+        let Data::F64(x) = &c.data else { return };
+        // (A NULL's place may hold anything: looked at only then.)
+        if x.iter().all(|x| x.is_finite()) {
+            return;
+        }
+        for (i, g) in gid.iter().enumerate() {
+            if !x[i].is_finite() && !c.is_null(i) {
+                self.mark(*g as usize);
+            }
+        }
+    }
+
+    fn mark(&mut self, g: usize) {
+        if self.0.len() <= g {
+            self.0.resize(g + 1, false);
+        }
+        self.0[g] = true;
+    }
+
+    fn has(&self, g: usize) -> bool {
+        self.0.get(g).is_some_and(|x| *x)
+    }
+
+    /// Refuses an infinite sum of finite numbers, as PostgreSQL does.
+    fn check(&self, sums: &[f64]) -> Result<(), String> {
+        if sums.iter().enumerate().any(|(g, v)| v.is_infinite() && !self.has(g)) {
+            return Err(OVERFLOW.into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) const OVERFLOW: &str = "22003: value out of range: overflow";
+
 enum Acc {
     Count(Vec<i64>),
     SumI(Vec<i128>, Vec<bool>),
-    SumF(Vec<f64>, Vec<bool>),
+    SumF(Vec<f64>, Vec<bool>, Endless),
     AvgI(Vec<i128>, Vec<i64>),
-    AvgF(Vec<f64>, Vec<i64>),
+    AvgF(Vec<f64>, Vec<i64>, Endless),
     /// MIN or (`max`) MAX of integers, dates and decimals: the value, and
     /// whether there is one.
     Ends { max: bool, v: Vec<i128>, seen: Vec<bool> },
@@ -3159,6 +3200,8 @@ struct Moments {
     sx: f64,
     sxx: f64,
     past: bool,
+    /// A value that is no finite number was among them.
+    endless: bool,
 }
 
 impl Moments {
@@ -3174,6 +3217,7 @@ impl Moments {
     fn add_float(&mut self, x: f64) {
         let before = self.n as f64;
         self.n += 1;
+        self.endless |= !x.is_finite();
         self.sx += x;
         if before > 0.0 {
             let n = before + 1.0;
@@ -3197,6 +3241,7 @@ impl Moments {
         self.n += o.n;
         self.sum += o.sum;
         self.past |= o.past;
+        self.endless |= o.endless;
         match self.squares.checked_add(o.squares) {
             Some(s) => self.squares = s,
             None => self.past = true,
@@ -3224,12 +3269,18 @@ impl Moments {
         Ok(Some(if root { v.sqrt_at(v.s).ok_or_else(past)? } else { v }))
     }
 
-    fn float(&self, root: bool, sample: bool) -> Option<f64> {
+    fn float(&self, root: bool, sample: bool) -> Result<Option<f64>, String> {
         if self.n == 0 || (sample && self.n == 1) {
-            return None;
+            return Ok(None);
+        }
+        if self.endless {
+            return Ok(Some(f64::NAN));
         }
         let v = self.sxx / if sample { self.n as f64 - 1.0 } else { self.n as f64 };
-        Some(if root { v.sqrt() } else { v })
+        if !v.is_finite() {
+            return Err(OVERFLOW.into());
+        }
+        Ok(Some(if root { v.sqrt() } else { v }))
     }
 }
 
@@ -3249,9 +3300,9 @@ impl Acc {
             AggF::Sum | AggF::Avg if own => {
                 Acc::Nums { avg: matches!(s.f, AggF::Avg), v: Vec::new(), n: Vec::new(), past: false }
             }
-            AggF::Sum if float => Acc::SumF(Vec::new(), Vec::new()),
+            AggF::Sum if float => Acc::SumF(Vec::new(), Vec::new(), Endless::default()),
             AggF::Sum => Acc::SumI(Vec::new(), Vec::new()),
-            AggF::Avg if float => Acc::AvgF(Vec::new(), Vec::new()),
+            AggF::Avg if float => Acc::AvgF(Vec::new(), Vec::new(), Endless::default()),
             AggF::Avg => Acc::AvgI(Vec::new(), Vec::new()),
             AggF::Min | AggF::Max => {
                 let max = matches!(s.f, AggF::Max);
@@ -3269,9 +3320,9 @@ impl Acc {
         match self {
             Acc::Count(v) => v.capacity() * 8,
             Acc::SumI(v, s) => v.capacity() * 16 + s.capacity(),
-            Acc::SumF(v, s) => v.capacity() * 8 + s.capacity(),
+            Acc::SumF(v, s, e) => v.capacity() * 8 + s.capacity() + e.0.capacity(),
             Acc::AvgI(v, c) => v.capacity() * 16 + c.capacity() * 8,
-            Acc::AvgF(v, c) => v.capacity() * 8 + c.capacity() * 8,
+            Acc::AvgF(v, c, e) => v.capacity() * 8 + c.capacity() * 8 + e.0.capacity(),
             Acc::Ends { v, seen, .. } => v.capacity() * 16 + seen.capacity(),
             Acc::EndsAny { v, .. } => Scalar::bytes_of(v),
             Acc::Spread(v) => v.capacity() * size_of::<Moments>(),
@@ -3288,7 +3339,7 @@ impl Acc {
                 v.resize(n, 0);
                 s.resize(n, false)
             }
-            Acc::SumF(v, s) => {
+            Acc::SumF(v, s, _) => {
                 v.resize(n, 0.0);
                 s.resize(n, false)
             }
@@ -3296,7 +3347,7 @@ impl Acc {
                 v.resize(n, 0);
                 c.resize(n, 0)
             }
-            Acc::AvgF(v, c) => {
+            Acc::AvgF(v, c, _) => {
                 v.resize(n, 0.0);
                 c.resize(n, 0)
             }
@@ -3435,14 +3486,16 @@ impl Acc {
                     }
                     return;
                 }
-                (Acc::SumF(v, seen), Data::F64(x)) => {
+                (Acc::SumF(v, seen, endless), Data::F64(x)) => {
+                    endless.note(gid, c);
                     for (g, x) in gid.iter().zip(x) {
                         v[*g as usize] += *x;
                         seen[*g as usize] = true;
                     }
                     return;
                 }
-                (Acc::AvgF(v, n), Data::F64(x)) => {
+                (Acc::AvgF(v, n, endless), Data::F64(x)) => {
+                    endless.note(gid, c);
                     for (g, x) in gid.iter().zip(x) {
                         v[*g as usize] += *x;
                         n[*g as usize] += 1;
@@ -3480,7 +3533,8 @@ impl Acc {
                 }
                 _ => {}
             },
-            (Acc::SumF(v, seen), Some(c)) => {
+            (Acc::SumF(v, seen, endless), Some(c)) => {
+                endless.note(gid, c);
                 if let Data::F64(x) = &c.data {
                     for (i, g) in gid.iter().enumerate() {
                         if !c.is_null(i) {
@@ -3505,7 +3559,8 @@ impl Acc {
                     n[*g as usize] += 1;
                 }
             }
-            (Acc::AvgF(v, n), Some(c)) => {
+            (Acc::AvgF(v, n, endless), Some(c)) => {
+                endless.note(gid, c);
                 if let Data::F64(x) = &c.data {
                     for (i, g) in gid.iter().enumerate() {
                         if !c.is_null(i) {
@@ -3631,7 +3686,10 @@ impl Acc {
                 a[to] += b[from];
                 sa[to] |= sb[from];
             }
-            (Acc::SumF(a, sa), Acc::SumF(b, sb)) => {
+            (Acc::SumF(a, sa, ea), Acc::SumF(b, sb, eb)) => {
+                if eb.has(from) {
+                    ea.mark(to);
+                }
                 a[to] += b[from];
                 sa[to] |= sb[from];
             }
@@ -3639,7 +3697,10 @@ impl Acc {
                 a[to] += b[from];
                 na[to] += nb[from];
             }
-            (Acc::AvgF(a, na), Acc::AvgF(b, nb)) => {
+            (Acc::AvgF(a, na, ea), Acc::AvgF(b, nb, eb)) => {
+                if eb.has(from) {
+                    ea.mark(to);
+                }
                 a[to] += b[from];
                 na[to] += nb[from];
             }
@@ -3689,7 +3750,10 @@ impl Acc {
                 };
                 (data, none(&seen))
             }
-            Acc::SumF(v, seen) => (Data::F64(v), none(&seen)),
+            Acc::SumF(v, seen, endless) => {
+                endless.check(&v)?;
+                (Data::F64(v), none(&seen))
+            }
             Acc::AvgI(v, n) => {
                 let s = match spec.arg.as_ref().map(|a| a.ty) {
                     Some(Ty::Dec(s)) => s,
@@ -3703,7 +3767,7 @@ impl Acc {
                 let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
                 for m in &v {
                     let s = match of {
-                        Some(Ty::F64) => m.float(root, sample).map(Scalar::F64),
+                        Some(Ty::F64) => m.float(root, sample)?.map(Scalar::F64),
                         Some(Ty::Dec(s)) => m.exact(root, sample, s)?.map(Scalar::Num),
                         _ => m.exact(root, sample, 0)?.map(Scalar::Num),
                     };
@@ -3716,7 +3780,8 @@ impl Acc {
                 let v = if avg { quotients(v.into_iter(), &n)? } else { v };
                 (Data::Num(v), no_rows(&n))
             }
-            Acc::AvgF(v, n) => {
+            Acc::AvgF(v, n, endless) => {
+                endless.check(&v)?;
                 let avg = |(v, n): (&f64, &i64)| if *n == 0 { 0.0 } else { *v / *n as f64 };
                 (Data::F64(v.iter().zip(&n).map(avg).collect()), no_rows(&n))
             }
