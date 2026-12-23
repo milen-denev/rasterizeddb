@@ -44,14 +44,30 @@ use crate::core::database::Database;
 pub(crate) enum Value {
     Null,
     Int(i64),
+    /// A number with decimals, or one past an `i64`: its exact text.
+    Num(String),
     Str(String),
 }
 
 impl Value {
+    /// The value of a number written as `text`: digits, with a sign and a
+    /// point or without. Any other form stays a string.
+    pub(crate) fn number(text: String) -> Value {
+        if let Ok(n) = text.parse::<i64>() {
+            return Value::Int(n);
+        }
+        let digits = text.strip_prefix('-').unwrap_or(&text);
+        let plain = digits.bytes().any(|b| b.is_ascii_digit())
+            && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && digits.bytes().filter(|b| *b == b'.').count() <= 1;
+        if plain { Value::Num(text) } else { Value::Str(text) }
+    }
+
     pub(crate) fn token(&self) -> Token {
         match self {
             Value::Null => Token::word("NULL"),
             Value::Int(n) => Token::new(Tok::Num(n.to_string())),
+            Value::Num(n) => Token::new(Tok::Num(n.clone())),
             Value::Str(s) => Token::new(Tok::Str(s.as_bytes().to_vec())),
         }
     }
@@ -60,7 +76,7 @@ impl Value {
         match self {
             Value::Null => None,
             Value::Int(n) => Some(n.to_string()),
-            Value::Str(s) => Some(s.clone()),
+            Value::Num(s) | Value::Str(s) => Some(s.clone()),
         }
     }
 }

@@ -2395,6 +2395,62 @@ async fn mysql_loops_leave_the_threads_to_the_others() {
     }
 }
 
+/// A DECIMAL variable or parameter is a number with its own decimals,
+/// wherever its value came from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_decimals_of_a_procedure_are_numbers() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE dc (id INT PRIMARY KEY, b DECIMAL(12,2))").await.unwrap();
+    c.execute("INSERT INTO dc VALUES (1, 100)").await.unwrap();
+    for (name, body, expected) in [
+        ("d_set", "DECLARE c DECIMAL(12,2); SET c = 100; IF c < 30 THEN SET @r = 'less'; ELSE SET @r = c; END IF;", "100.00"),
+        (
+            "d_into",
+            "DECLARE c DECIMAL(12,2); SELECT b INTO c FROM dc WHERE id = 1; IF c < 30 THEN SET @r = 'less'; ELSE SET @r = c; END IF;",
+            "100.00",
+        ),
+        (
+            "d_param",
+            "DECLARE c DECIMAL(12,2); SELECT b INTO c FROM dc WHERE id = 1; IF c < amt THEN SET @r = 'less'; ELSE SET @r = c - amt; END IF;",
+            "70.00",
+        ),
+        (
+            "d_fetch",
+            "DECLARE c DECIMAL(12,2); DECLARE k CURSOR FOR SELECT b FROM dc; OPEN k; FETCH k INTO c; CLOSE k; \
+             IF c < 30 THEN SET @r = 'less'; ELSE SET @r = c; END IF;",
+            "100.00",
+        ),
+        (
+            "d_user",
+            "SELECT b INTO @held FROM dc WHERE id = 1; IF @held < 30 THEN SET @r = 'less'; ELSE SET @r = @held; END IF;",
+            "100.00",
+        ),
+        ("d_round", "DECLARE c DECIMAL(6,1); SET c = -2.25; SET @r = c;", "-2.3"),
+        (
+            "d_past",
+            "DECLARE c DECIMAL(4,2) DEFAULT 1; DECLARE CONTINUE HANDLER FOR 1264 SET @r = CONCAT('past ', c); SET c = 100;",
+            "past 1.00",
+        ),
+        (
+            "d_update",
+            "DECLARE c DECIMAL(12,2); SELECT b INTO c FROM dc WHERE id = 1; \
+             UPDATE dc SET b = b - amt WHERE id = 1 AND c >= amt; SELECT b INTO @r FROM dc WHERE id = 1;",
+            "70.00",
+        ),
+    ] {
+        let sql = format!("CREATE PROCEDURE {name}(amt DECIMAL(12,2)) BEGIN {body} END");
+        c.execute(sqlx::AssertSqlSafe(sql)).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+        c.execute("SET @r = NULL").await.unwrap();
+        let call = format!("CALL {name}(30)");
+        c.execute(sqlx::AssertSqlSafe(call)).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+        let r: Option<String> = sqlx::query_scalar("SELECT CAST(@r AS CHAR)").fetch_one(&mut c).await.unwrap();
+        assert_eq!(r.as_deref(), Some(expected), "{name}");
+    }
+    let e = c.execute("CALL d_set(100000000000)").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1264), "{e}");
+}
+
 /// An error in a handler's own body is not that handler's to handle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mysql_handler_does_not_handle_itself() {

@@ -145,7 +145,7 @@ const MOST_USER_VARS: usize = 16 << 20;
 
 /// What the variables take together once `name` is `value`.
 fn user_vars_with(vars: &HashMap<String, Value>, name: &str, value: &Value) -> usize {
-    let size = |name: &str, value: &Value| 64 + name.len() + if let Value::Str(s) = value { s.len() } else { 0 };
+    let size = |name: &str, value: &Value| 64 + name.len() + if let Value::Str(s) | Value::Num(s) = value { s.len() } else { 0 };
     let held: usize = vars.iter().filter(|(k, _)| k.as_str() != name).map(|(k, v)| size(k, v)).sum();
     held + size(name, value)
 }
@@ -153,7 +153,7 @@ fn user_vars_with(vars: &HashMap<String, Value>, name: &str, value: &Value) -> u
 /// Whether `name` set to `value` would take the variables past what they may.
 fn user_vars_full(vars: &HashMap<String, Value>, name: &str, value: &Value) -> bool {
     // One that takes nothing is always taken: it is how room is made.
-    if !matches!(value, Value::Str(_)) && vars.contains_key(name) {
+    if !matches!(value, Value::Str(_) | Value::Num(_)) && vars.contains_key(name) {
         return false;
     }
     user_vars_with(vars, name, value) > MOST_USER_VARS
@@ -2685,11 +2685,7 @@ impl Session {
             [t] if t.is_word("OFF") || t.is_word("FALSE") => return Ok(Some(Value::Int(0))),
             [t] => match &t.tok {
                 Tok::Num(n) => {
-                    return Ok(Some(
-                        n.parse::<i64>()
-                            .map(Value::Int)
-                            .unwrap_or_else(|_| Value::Str(n.clone())),
-                    ));
+                    return Ok(Some(Value::number(n.clone())));
                 }
                 Tok::Str(s) => {
                     return Ok(Some(Value::Str(String::from_utf8_lossy(s).into_owned())));
@@ -2724,14 +2720,7 @@ impl Session {
             Ok((fields, rows)) => {
                 let value = rows.first().and_then(|r| r.first().cloned()).flatten();
                 let oid = fields.first().map(|f| f.type_oid).unwrap_or(25);
-                Ok(Some(match value {
-                    None => Value::Null,
-                    Some(v) if matches!(oid, 20 | 21 | 23) => {
-                        v.parse().map(Value::Int).unwrap_or(Value::Str(v))
-                    }
-                    Some(v) if oid == 16 => Value::Int((v == "t") as i64),
-                    Some(v) => Value::Str(v),
-                }))
+                Ok(Some(value_of_cell(oid, value)))
             }
             Err(e) => Err(results::error_from_engine(&e)),
         }
@@ -2773,6 +2762,10 @@ impl Session {
                 let value = match self.evaluate(&a.value).await? {
                     Some(v) => v,
                     None => initial.get(&name).cloned().unwrap_or(Value::Null),
+                };
+                let value = match value {
+                    Value::Num(n) => Value::Str(n),
+                    other => other,
                 };
                 let engine_error = |e: PgNotice| results::error_from_engine(&e);
                 match name.as_str() {
@@ -4935,6 +4928,8 @@ impl Session {
 #[derive(Default)]
 struct ProcScope {
     vars: HashMap<String, Value>,
+    /// What each of `vars` is declared.
+    types: HashMap<String, super::routine::VarType>,
     cursors: HashMap<String, (Vec<Token>, Option<std::collections::VecDeque<Vec<Value>>>)>,
     handlers: Vec<(bool, Vec<super::routine::Condition>, super::routine::S)>,
 }
@@ -4944,6 +4939,8 @@ struct ProcCtx {
     text: Vec<u8>,
     scopes: Vec<ProcScope>,
     rows: Rows,
+    /// MySQL's strict mode: a value its variable cannot hold is an error.
+    strict: bool,
     /// The error a handler is running for (RESIGNAL).
     handling: Option<MyError>,
     /// For each handler running, the scopes from its own to the innermost
@@ -4972,6 +4969,11 @@ fn value_of_cell(oid: u32, text: Option<String>) -> Value {
             v.parse().map(Value::Int).unwrap_or(Value::Str(v))
         }
         Some(v) if oid == 16 => Value::Int((v == "t") as i64),
+        // A DECIMAL stays a number with its decimals.
+        Some(v) if oid == 1700 => match Value::number(v) {
+            Value::Int(n) => Value::Num(n.to_string()),
+            other => other,
+        },
         Some(v) => Value::Str(v),
     }
 }
@@ -4980,6 +4982,7 @@ fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Int(n) => *n != 0,
+        Value::Num(n) => n.bytes().any(|b| matches!(b, b'1'..=b'9')),
         Value::Str(s) => {
             let t = s.trim();
             t.parse::<f64>()
@@ -5543,6 +5546,10 @@ impl Session {
         }
         // Parameters: IN takes the argument's value; OUT and INOUT name the
         // user variable they are returned in.
+        let strict = self
+            .system_variable("sql_mode")
+            .and_then(|v| v.text())
+            .is_some_and(|m| m.to_ascii_uppercase().contains("STRICT_") || m.eq_ignore_ascii_case("TRADITIONAL"));
         let mut scope = ProcScope::default();
         let mut outs = Vec::new();
         for (k, (p, arg)) in def.params.iter().zip(&args).enumerate() {
@@ -5573,6 +5580,14 @@ impl Session {
                     }
                 }
             };
+            let value = match p.ty.keep(&p.name, value, strict) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.err(&e);
+                    return Ok(false);
+                }
+            };
+            scope.types.insert(p.name.clone(), p.ty);
             scope.vars.insert(p.name.clone(), value);
             if let Some(v) = out_var {
                 outs.push((p.name.clone(), v));
@@ -5582,6 +5597,7 @@ impl Session {
             text: text.into_bytes(),
             scopes: vec![scope],
             rows: rows_mode,
+            strict,
             handling: None,
             passed: Vec::new(),
         };
@@ -5618,7 +5634,10 @@ impl Session {
             .find_map(|s| s.vars.get(name).cloned())
     }
 
-    fn set_var(ctx: &mut ProcCtx, name: &str, value: Value) -> bool {
+    /// Sets the local variable `name`, in the form it is declared; `false`
+    /// when there is none.
+    fn set_var(ctx: &mut ProcCtx, name: &str, value: Value) -> Result<bool, MyError> {
+        let strict = ctx.strict;
         match ctx
             .scopes
             .iter_mut()
@@ -5626,10 +5645,14 @@ impl Session {
             .find(|s| s.vars.contains_key(name))
         {
             Some(s) => {
+                let value = match s.types.get(name) {
+                    Some(ty) => ty.keep(name, value, strict)?,
+                    None => value,
+                };
                 s.vars.insert(name.to_string(), value);
-                true
+                Ok(true)
             }
-            None => false,
+            None => Ok(false),
         }
     }
 
@@ -5676,7 +5699,7 @@ impl Session {
         if let Some(user) = name.strip_prefix('@') {
             return self.keep_user_var(user.to_string(), value);
         }
-        if Self::set_var(ctx, name, value) {
+        if Self::set_var(ctx, name, value)? {
             Ok(())
         } else {
             Err(MyError::new(
@@ -5837,13 +5860,19 @@ impl Session {
                         other => other,
                     })
                 }
-                S::Declare { names, default } => {
+                S::Declare { names, ty, default } => {
                     let v = match default {
                         Some(d) => eval!(d),
                         None => Value::Null,
                     };
+                    let name = names.first().map_or("", String::as_str);
+                    let v = match ty.keep(name, v, ctx.strict) {
+                        Ok(v) => v,
+                        Err(e) => return self.raise(ctx, e, true).await,
+                    };
                     let scope = ctx.scopes.last_mut().expect("a scope");
                     for n in names {
+                        scope.types.insert(n.clone(), *ty);
                         scope.vars.insert(n.clone(), v.clone());
                     }
                     Ok(Ctl::Next)
@@ -5880,7 +5909,9 @@ impl Session {
                         match local {
                             Some(n) => {
                                 let v = eval!(expr);
-                                Self::set_var(ctx, &n, v);
+                                if let Err(e) = Self::set_var(ctx, &n, v) {
+                                    return self.raise(ctx, e, true).await;
+                                }
                             }
                             None => {
                                 let mut t = vec![Token::word("SET")];
