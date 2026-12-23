@@ -1,0 +1,1214 @@
+//! SQL cursors: `DECLARE … CURSOR`, `FETCH`, `MOVE`, `CLOSE` and the
+//! `pg_cursors` view, kept per session.
+//!
+//! The query runs whole at its `DECLARE`, as the same statement would, and its
+//! rows are kept: so the cursor sees the snapshot of the `DECLARE`, holds no
+//! table and can go backwards. They are kept as the engine made them, and put
+//! in the format a `FETCH` asks for when it asks. The first [`MOST_HELD`]
+//! bytes stay in memory, what is past them goes to a file with no name in the
+//! database's directory: a plain read's rows arrive in chunks
+//! (`result_stream`), so a large table is not held whole.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use super::*;
+use crate::core::cancel;
+use crate::core::row::row::{Column, serialized_rows};
+use crate::core::sql_scan::{after_leading_comments, is_identifier_byte, skip_comment, starts_with_keyword};
+
+// ---------------------------------------------------------------- the text
+
+/// How a `FETCH` or `MOVE` goes; a count of `None` is `ALL`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Way {
+    Forward(Option<i64>),
+    Backward(Option<i64>),
+    Absolute(i64),
+    Relative(i64),
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Declare<'a> {
+    name: String,
+    binary: bool,
+    scroll: bool,
+    hold: bool,
+    query: &'a str,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Statement<'a> {
+    Declare(Declare<'a>),
+    Fetch { name: String, way: Way, moving: bool },
+    /// `CLOSE name`, or `CLOSE ALL` (`None`).
+    Close(Option<String>),
+}
+
+type Refusal = (&'static str, String);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Word,
+    Quoted,
+    Number,
+    Other,
+    End,
+}
+
+/// The text of a statement, read a token at a time.
+struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn blanks(&mut self) {
+        let bytes = self.text.as_bytes();
+        while self.at < bytes.len() {
+            if bytes[self.at].is_ascii_whitespace() {
+                self.at += 1;
+            } else if let Some(end) = skip_comment(bytes, self.at) {
+                self.at = end.max(self.at + 1).min(bytes.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// The next token and its text, not taken yet.
+    fn peek(&mut self) -> (Kind, &'a str) {
+        self.blanks();
+        let rest = &self.text[self.at..];
+        let bytes = rest.as_bytes();
+        let Some(first) = bytes.first() else { return (Kind::End, "") };
+        let run = |from: usize, more: &dyn Fn(u8) -> bool| from + bytes[from..].iter().take_while(|b| more(**b)).count();
+        match first {
+            b'"' => {
+                let mut i = 1;
+                while i < bytes.len() {
+                    match (bytes[i], bytes.get(i + 1)) {
+                        (b'"', Some(b'"')) => i += 2,
+                        (b'"', _) => return (Kind::Quoted, &rest[..=i]),
+                        _ => i += 1,
+                    }
+                }
+                (Kind::Other, rest)
+            }
+            b'0'..=b'9' => (Kind::Number, &rest[..run(1, &|b| is_identifier_byte(b) || b == b'.')]),
+            b'$' => (Kind::Other, &rest[..run(1, &is_identifier_byte)]),
+            b if is_identifier_byte(*b) => (Kind::Word, &rest[..run(1, &is_identifier_byte)]),
+            _ => (Kind::Other, &rest[..rest.chars().next().map_or(1, char::len_utf8)]),
+        }
+    }
+
+    fn take(&mut self) -> (Kind, &'a str) {
+        let token = self.peek();
+        self.at += token.1.len();
+        token
+    }
+
+    /// Takes the bare word `word` if it is next.
+    fn word(&mut self, word: &str) -> bool {
+        let (kind, text) = self.peek();
+        let is = kind == Kind::Word && text.eq_ignore_ascii_case(word);
+        if is {
+            self.at += text.len();
+        }
+        is
+    }
+
+    fn unexpected<T>(&mut self) -> Result<T, Refusal> {
+        Err(syntax(self.peek()))
+    }
+
+    fn expect(&mut self, word: &str) -> Result<(), Refusal> {
+        if self.word(word) { Ok(()) } else { self.unexpected() }
+    }
+
+    /// A cursor's name: a bare one lowercased, a quoted one as written.
+    fn name(&mut self) -> Result<String, Refusal> {
+        let (kind, text) = self.peek();
+        let name = match kind {
+            Kind::Word => text.to_ascii_lowercase(),
+            Kind::Quoted if text.len() > 2 => text[1..text.len() - 1].replace("\"\"", "\""),
+            _ => return self.unexpected(),
+        };
+        self.at += text.len();
+        Ok(name)
+    }
+
+    fn end(&mut self) -> Result<(), Refusal> {
+        if self.peek().0 == Kind::End { Ok(()) } else { self.unexpected() }
+    }
+
+    /// A signed `integer`, if one is next.
+    fn count(&mut self) -> Result<Option<i64>, Refusal> {
+        let (kind, text) = self.peek();
+        let negative = match (kind, text) {
+            (Kind::Number, _) => false,
+            (Kind::Other, "+" | "-") => {
+                self.at += 1;
+                text == "-"
+            }
+            _ => return Ok(None),
+        };
+        let (kind, text) = self.peek();
+        let Some(n) = (kind == Kind::Number).then(|| text.parse::<i32>().ok()).flatten() else {
+            return self.unexpected();
+        };
+        self.at += text.len();
+        Ok(Some(if negative { -i64::from(n) } else { i64::from(n) }))
+    }
+}
+
+fn syntax((kind, text): (Kind, &str)) -> Refusal {
+    let message = match kind {
+        Kind::End => "syntax error at end of input".to_string(),
+        _ => format!("syntax error at or near \"{text}\""),
+    };
+    ("42601", message)
+}
+
+/// `stmt` as one of the four, `None` for any other statement. Asked of every
+/// statement, so its first letter settles most.
+pub(super) fn parse(stmt: &str) -> Option<Result<Statement<'_>, Refusal>> {
+    let text = after_leading_comments(stmt);
+    if !matches!(text.as_bytes().first()? | 0x20, b'd' | b'f' | b'm' | b'c') {
+        return None;
+    }
+    let verb = ["DECLARE", "FETCH", "MOVE", "CLOSE"].into_iter().find(|w| starts_with_keyword(text, w))?;
+    let text = text.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    let mut from = Reader { text, at: verb.len() };
+    // `MOVE TENANT a TO 1` is the tenants' own.
+    if verb == "MOVE" && from.word("TENANT") && from.peek().0 == Kind::Word {
+        return None;
+    }
+    from.at = verb.len();
+    Some(match verb {
+        "DECLARE" => read_declare(&mut from).map(Statement::Declare),
+        "CLOSE" => read_close(&mut from),
+        _ => read_fetch(&mut from, verb == "MOVE"),
+    })
+}
+
+fn read_close(from: &mut Reader<'_>) -> Result<Statement<'static>, Refusal> {
+    let name = if from.word("ALL") { None } else { Some(from.name()?) };
+    from.end()?;
+    Ok(Statement::Close(name))
+}
+
+fn read_fetch(from: &mut Reader<'_>, moving: bool) -> Result<Statement<'static>, Refusal> {
+    let start = from.at;
+    let (kind, text) = from.peek();
+    let mut way = Way::Forward(Some(1));
+    if let Some(n) = from.count()? {
+        way = Way::Forward(Some(n));
+    } else if kind == Kind::Word {
+        let word = text.to_ascii_lowercase();
+        from.take();
+        // `FETCH next`, with nothing after it, is of a cursor named so.
+        let last = from.peek().0 == Kind::End && !matches!(word.as_str(), "from" | "in" | "all");
+        match word.as_str() {
+            _ if last => from.at = start,
+            "next" => {}
+            "prior" => way = Way::Backward(Some(1)),
+            "first" => way = Way::Absolute(1),
+            "last" => way = Way::Absolute(-1),
+            "all" => way = Way::Forward(None),
+            "absolute" | "relative" => {
+                let Some(n) = from.count()? else { return from.unexpected() };
+                way = if word == "absolute" { Way::Absolute(n) } else { Way::Relative(n) };
+            }
+            "forward" | "backward" => {
+                let count = match from.count()? {
+                    Some(n) => Some(n),
+                    None if from.word("ALL") => None,
+                    None => Some(1),
+                };
+                way = if word == "forward" { Way::Forward(count) } else { Way::Backward(count) };
+            }
+            // The name, or `FROM` before it.
+            _ => from.at = start,
+        }
+    }
+    let _ = from.word("FROM") || from.word("IN");
+    let name = from.name()?;
+    from.end()?;
+    Ok(Statement::Fetch { name, way, moving })
+}
+
+fn read_declare<'a>(from: &mut Reader<'a>) -> Result<Declare<'a>, Refusal> {
+    let name = from.name()?;
+    let (mut binary, mut scroll, mut no_scroll, mut insensitive, mut asensitive) = (false, false, false, false, false);
+    loop {
+        if from.word("BINARY") {
+            binary = true;
+        } else if from.word("INSENSITIVE") {
+            insensitive = true;
+        } else if from.word("ASENSITIVE") {
+            asensitive = true;
+        } else if from.word("SCROLL") {
+            scroll = true;
+        } else if from.word("NO") {
+            from.expect("SCROLL")?;
+            no_scroll = true;
+        } else {
+            break;
+        }
+    }
+    from.expect("CURSOR")?;
+    let mut hold = false;
+    if from.word("WITH") {
+        from.expect("HOLD")?;
+        hold = true;
+    } else if from.word("WITHOUT") {
+        from.expect("HOLD")?;
+    }
+    from.expect("FOR")?;
+    from.blanks();
+    let query = &from.text[from.at..];
+    let refuse = |code: &'static str, message: &str| Err((code, message.to_string()));
+    // A query, whatever stands in parentheses around it.
+    while from.peek().1 == "(" {
+        from.take();
+    }
+    let first = from.peek();
+    let is_query = |(kind, text): (Kind, &str)| {
+        kind == Kind::Word && ["SELECT", "VALUES", "WITH", "TABLE"].iter().any(|w| text.eq_ignore_ascii_case(w))
+    };
+    if !is_query(first) {
+        return Err(syntax(first));
+    }
+    if scroll && no_scroll {
+        return refuse("42P11", "cannot specify both SCROLL and NO SCROLL");
+    }
+    if insensitive && asensitive {
+        return refuse("42P11", "cannot specify both ASENSITIVE and INSENSITIVE");
+    }
+    if starts_with_keyword(query, "WITH")
+        && let Ok(Some((items, outer))) = crate::core::rql::cte::split_with(query)
+    {
+        let writes = |text: &str| {
+            let text = after_leading_comments(text);
+            ["INSERT", "UPDATE", "DELETE", "MERGE"].into_iter().find(|w| starts_with_keyword(text, w))
+        };
+        if let Some(verb) = writes(&outer) {
+            return Err(syntax((Kind::Word, verb)));
+        }
+        if items.iter().any(|item| writes(&item.body).is_some()) {
+            return refuse("0A000", "DECLARE CURSOR must not contain data-modifying statements in WITH");
+        }
+    }
+    use crate::core::rql::join::find_keyword;
+    if find_keyword(query, "INTO", 0).is_some() {
+        return refuse("42601", "SELECT ... INTO is not allowed here");
+    }
+    if let Some(clause) = row_lock(query) {
+        if hold {
+            return refuse("0A000", &format!("DECLARE CURSOR WITH HOLD ... {clause} is not supported"));
+        }
+        if scroll {
+            return refuse("0A000", &format!("DECLARE SCROLL CURSOR ... {clause} is not supported"));
+        }
+        if insensitive {
+            return refuse("42P11", &format!("DECLARE INSENSITIVE CURSOR ... {clause} is not valid"));
+        }
+        // As PostgreSQL's, which cannot lock its way back.
+        no_scroll = true;
+    }
+    Ok(Declare { name, binary, scroll: !no_scroll, hold, query })
+}
+
+/// The locking clause `query` ends in (`FOR UPDATE`), if it has one.
+fn row_lock(query: &str) -> Option<&'static str> {
+    use crate::core::rql::join::find_keyword;
+    let mut from = 0;
+    while let Some(at) = find_keyword(query, "FOR", from) {
+        let mut rest = Reader { text: query, at: at + 3 };
+        if rest.word("UPDATE") {
+            return Some("FOR UPDATE");
+        } else if rest.word("SHARE") {
+            return Some("FOR SHARE");
+        } else if rest.word("NO") {
+            return Some("FOR NO KEY UPDATE");
+        } else if rest.word("KEY") {
+            return Some("FOR KEY SHARE");
+        }
+        from = at + 3;
+    }
+    None
+}
+
+/// The query of a `DECLARE`, which says what its parameters are; any other
+/// statement as it is.
+pub(super) fn query_of(stmt: &str) -> &str {
+    match parse(stmt) {
+        Some(Ok(Statement::Declare(d))) => d.query,
+        _ => stmt,
+    }
+}
+
+/// The cursor an `UPDATE` or `DELETE … WHERE CURRENT OF` names.
+fn current_of(stmt: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let text = after_leading_comments(stmt);
+    if !(starts_with_keyword(text, "UPDATE") || starts_with_keyword(text, "DELETE") || starts_with_keyword(text, "WITH")) {
+        return None;
+    }
+    let mut rest = Reader { text, at: find_keyword(text, "WHERE", 0)? + "WHERE".len() };
+    if !(rest.word("CURRENT") && rest.word("OF")) {
+        return None;
+    }
+    rest.name().ok()
+}
+
+// ------------------------------------------------------------ where it goes
+
+/// What a `FETCH` or `MOVE` does to a cursor of `n` rows: where it is left,
+/// and the rows from `lo` up to `hi` (counted from 1), last first if `back`.
+#[derive(Debug, PartialEq)]
+struct Step {
+    at: u64,
+    lo: u64,
+    hi: u64,
+    back: bool,
+}
+
+/// PostgreSQL's `DoPortalRunFetch`. A cursor is at 0 before its first row, at
+/// a row's number on it, and at `n + 1` past the last. `None`: it would have
+/// to go back, and may not.
+fn step(way: Way, moving: bool, at: u64, n: u64, scroll: bool) -> Option<Step> {
+    let (at, n) = (at as i64, n as i64);
+    let end = n + 1;
+    let made = |to: i64, lo: i64, hi: i64, back: bool| Step { at: to as u64, lo: lo as u64, hi: hi.max(lo) as u64, back };
+    // On one row, or past either end with none.
+    let one = |to: i64| if (1..=n).contains(&to) { made(to, to, to + 1, false) } else { made(to, 1, 1, false) };
+    let stay = made(at, 1, 1, false);
+    let (count, back) = match way {
+        Way::Absolute(0) if at == 0 => return Some(stay),
+        Way::Absolute(0) => return scroll.then(|| one(0)),
+        Way::Absolute(c) if c > 0 => return (scroll || c > at).then(|| one(c.min(end))),
+        Way::Absolute(c) => return scroll.then(|| one((end + c).max(0))),
+        Way::Relative(c) if c > 0 => return Some(one((at + c).min(end))),
+        Way::Relative(c) if c < 0 => return scroll.then(|| one((at + c).max(0))),
+        Way::Relative(_) => (Some(0), false),
+        Way::Forward(c) => (c.map(i64::abs), c.is_some_and(|c| c < 0)),
+        Way::Backward(c) => (c.map(i64::abs), !c.is_some_and(|c| c < 0)),
+    };
+    // None of them: the row it is on, again.
+    if count == Some(0) {
+        return match (1..=n).contains(&at) {
+            true => (moving || scroll).then(|| one(at)),
+            false => Some(stay),
+        };
+    }
+    if !back {
+        let to = count.map_or(end, |k| (at + k).min(end));
+        return Some(made(to, at + 1, to.min(n) + 1, false));
+    }
+    if !scroll {
+        return (moving && count.is_none() && at == 0).then_some(stay);
+    }
+    let to = count.map_or(0, |k| (at - k).max(0));
+    Some(made(to, to.max(1), at, true))
+}
+
+// ---------------------------------------------------------------- the rows
+
+/// Bytes of rows that are kept, written and read together.
+const BLOCK: usize = 64 << 10;
+/// Bytes of its rows a cursor holds in memory, and all cursors of a session.
+const MOST_HELD: u64 = 1 << 20;
+const MOST_HELD_BY_SESSION: u64 = 8 << 20;
+/// Bytes taken in before the worker's other tasks have a turn.
+const TURN: usize = 1 << 20;
+
+enum Place {
+    Memory(StdArc<Vec<u8>>),
+    File(u64),
+}
+
+struct Block {
+    /// The rows before it, and its own.
+    first: u64,
+    rows: u64,
+    len: usize,
+    place: Place,
+}
+
+/// A cursor's rows, serialized as the engine makes them.
+#[derive(Default)]
+struct Kept {
+    fields: Vec<(String, DbType)>,
+    scales: Option<Vec<u32>>,
+    /// The query's `RowDescription`, whose format codes each reader sets.
+    description: Vec<u8>,
+    /// The values are text already, whatever type the description says.
+    text: bool,
+    blocks: Vec<Block>,
+    count: u64,
+    held: u64,
+    file: Option<File>,
+    /// Bytes written to `file`, and how many may be.
+    written: u64,
+    most: u64,
+    /// The block of the file read last: small fetches read it many times.
+    last: Option<(usize, StdArc<Vec<u8>>)>,
+}
+
+impl Kept {
+    fn block(&mut self, i: usize) -> Result<StdArc<Vec<u8>>, String> {
+        let at = match &self.blocks[i].place {
+            Place::Memory(bytes) => return Ok(bytes.clone()),
+            Place::File(at) => *at,
+        };
+        if let Some((_, bytes)) = self.last.as_ref().filter(|(read, _)| *read == i) {
+            return Ok(bytes.clone());
+        }
+        let mut bytes = vec![0u8; self.blocks[i].len];
+        let file = self.file.as_ref().ok_or("a cursor's temporary file is missing")?;
+        read_at(file, &mut bytes, at).map_err(|e| format!("could not read a temporary file: {e}"))?;
+        let bytes = StdArc::new(bytes);
+        self.last = Some((i, bytes.clone()));
+        Ok(bytes)
+    }
+
+    /// The next rows of `lo..hi` (counted from 1), as many as lie in one
+    /// block, and the bound moved past them.
+    fn next(&mut self, step: &mut Step) -> Result<Vec<u8>, String> {
+        if let Some(why) = cancel::tripped() {
+            return Err(why.eval_error().to_string());
+        }
+        let row = if step.back { step.hi - 2 } else { step.lo - 1 };
+        let i = self.blocks.partition_point(|b| b.first + b.rows <= row);
+        let (first, rows) = self.blocks.get(i).map(|b| (b.first, b.rows)).ok_or("a cursor's rows are missing")?;
+        let lo = (step.lo - 1).max(first);
+        let hi = (step.hi - 1).min(first + rows);
+        let bytes = self.block(i)?;
+        let mut out = Vec::new();
+        let mut spans: Vec<&[u8]> = Vec::new();
+        for span in serialized_rows(&bytes).skip((lo - first) as usize).take((hi - lo) as usize) {
+            let span = span.map_err(|e| format!("internal error: damaged result ({e})"))?;
+            if step.back { spans.push(span) } else { out.extend_from_slice(span) }
+        }
+        spans.iter().rev().for_each(|span| out.extend_from_slice(span));
+        if step.back { step.hi = lo + 1 } else { step.lo = hi + 1 }
+        Ok(out)
+    }
+
+    /// The description for a reader that asked for `formats`.
+    fn described(&self, formats: &[i16]) -> Vec<u8> {
+        let mut out = self.description.clone();
+        for (i, at) in columns_at(&self.description).into_iter().enumerate() {
+            out[at + 16..at + 18].copy_from_slice(&format_of(formats, i).to_be_bytes());
+        }
+        out
+    }
+
+    /// Whether `formats` asks for a binary form of a value there is only the
+    /// text of.
+    fn lacks(&self, formats: &[i16]) -> bool {
+        self.text
+            && columns_at(&self.description).into_iter().enumerate().any(|(i, at)| {
+                let oid = u32::from_be_bytes([
+                    self.description[at + 6],
+                    self.description[at + 7],
+                    self.description[at + 8],
+                    self.description[at + 9],
+                ]);
+                // text, name, varchar, bpchar, unknown, json: the same bytes.
+                format_of(formats, i) == 1 && !matches!(oid, 25 | 19 | 1043 | 1042 | 705 | 114)
+            })
+    }
+}
+
+fn format_of(formats: &[i16], i: usize) -> i16 {
+    match formats {
+        [] => 0,
+        [all] => *all,
+        each => each.get(i).copied().unwrap_or(0),
+    }
+}
+
+/// Where what follows each column's name starts in a `RowDescription`: the
+/// table (4 bytes), the column (2), the type (4), its size (2) and modifier
+/// (4), and the format (2).
+fn columns_at(description: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut at = 2;
+    while let Some(name) = description.get(at..).and_then(|rest| rest.iter().position(|b| *b == 0)) {
+        let fixed = at + name + 1;
+        if fixed + 18 > description.len() {
+            break;
+        }
+        out.push(fixed);
+        at = fixed + 18;
+    }
+    out
+}
+
+/// What the rows of the `DECLARE` running now go to.
+#[derive(Default)]
+struct Fill {
+    kept: Kept,
+    waiting: Vec<u8>,
+    rows: u64,
+    /// Bytes it may hold in memory.
+    room: u64,
+    dir: Option<PathBuf>,
+}
+
+impl Fill {
+    /// Takes rows of `bytes` from `at` on, a [`TURN`] of them; where it
+    /// stopped.
+    fn take(&mut self, bytes: &[u8], at: usize) -> Result<usize, String> {
+        let mut end = at;
+        for span in serialized_rows(&bytes[at..]) {
+            let span = span.map_err(|e| format!("internal error: damaged result ({e})"))?;
+            self.waiting.extend_from_slice(span);
+            self.rows += 1;
+            end += span.len();
+            if self.waiting.len() >= BLOCK {
+                self.put()?;
+            }
+            if end - at >= TURN {
+                return Ok(end);
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    /// Puts the waiting rows where they stay.
+    fn put(&mut self) -> Result<(), String> {
+        if self.rows == 0 {
+            return Ok(());
+        }
+        if let Some(why) = cancel::tripped() {
+            return Err(why.eval_error().to_string());
+        }
+        let mut bytes = std::mem::take(&mut self.waiting);
+        let rows = std::mem::take(&mut self.rows);
+        let len = bytes.len();
+        let kept = &mut self.kept;
+        let place = if kept.file.is_none() && kept.held + len as u64 <= self.room {
+            cancel::charge(len as u64).map_err(|e| e.to_string())?;
+            kept.held += len as u64;
+            bytes.shrink_to_fit();
+            Place::Memory(StdArc::new(bytes))
+        } else {
+            let failed = |e: io::Error| format!("could not write to a temporary file: {e}");
+            if kept.file.is_none() {
+                let dir = files_in(self.dir.as_deref());
+                kept.most = files_most(&dir);
+                kept.file = Some(nameless(&dir).map_err(failed)?);
+            }
+            let at = kept.written;
+            if at + len as u64 > kept.most {
+                return Err(format!(
+                    "53400: temporary files of this statement would hold more than {} MB (RDB_COLUMNAR_TEMP_BYTES)",
+                    kept.most >> 20
+                ));
+            }
+            if let Some(file) = &kept.file {
+                write_at(file, &bytes, at).map_err(failed)?;
+            }
+            kept.written += len as u64;
+            bytes.clear();
+            self.waiting = bytes;
+            Place::File(at)
+        };
+        kept.blocks.push(Block { first: kept.count, rows, len, place });
+        kept.count += rows;
+        Ok(())
+    }
+}
+
+tokio::task_local! {
+    static FILL: StdArc<Mutex<Fill>>;
+}
+
+/// The result format of a `DECLARE`'s query: its rows are not encoded for a
+/// client but handed to [`keep`]. No client's: outside a `DECLARE` it is read
+/// as any other.
+pub(super) const KEEP: &[i16] = &[i16::MIN + 49];
+
+fn locked(fill: &Mutex<Fill>) -> MutexGuard<'_, Fill> {
+    fill.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps `rows` for the `DECLARE` running now; `None` when there is none.
+pub(super) async fn keep(fields: &[(String, DbType)], scales: Option<&[u32]>, rows: &[u8]) -> Option<io::Result<()>> {
+    let fill = FILL.try_with(StdArc::clone).ok()?;
+    let mut at = 0;
+    loop {
+        let taken = {
+            let mut fill = locked(&fill);
+            if fill.kept.fields.is_empty() {
+                fill.kept.fields = fields.to_vec();
+                fill.kept.scales = scales.map(<[u32]>::to_vec);
+            }
+            fill.take(rows, at)
+        };
+        match taken {
+            Ok(next) if next >= rows.len() => return Some(Ok(())),
+            Ok(next) => at = next,
+            Err(message) => return Some(Err(io::Error::other(Refused(message)))),
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Why a `DECLARE`'s rows could not be kept, inside the error their sender
+/// returns: the statement's failure, not the connection's.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+pub(super) fn refused(e: &io::Error) -> Option<Refusal> {
+    let why = e.get_ref()?.downcast_ref::<Refused>()?;
+    Some((code_of(&why.0), why.0.clone()))
+}
+
+/// The SQLSTATE of `message`, a file's failure among them: `disk_full`, or
+/// `io_error`.
+fn code_of(message: &str) -> &'static str {
+    if !message.contains(" a temporary file: ") {
+        return sqlstate_for(message);
+    }
+    // ENOSPC, EDQUOT, and Windows's ERROR_DISK_FULL.
+    match ["(os error 28)", "(os error 122)", "(os error 112)"].iter().any(|e| message.ends_with(e)) {
+        true => "53100",
+        false => "58030",
+    }
+}
+
+/// A `DataRow` as a serialized row of text values.
+fn text_row(body: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let mut columns = crate::core::row::row::RowColumns::new();
+    let mut at = 2;
+    for _ in 0..u16::from_be_bytes([*body.first()?, *body.get(1)?]) {
+        let len = i32::from_be_bytes(body.get(at..at + 4)?.try_into().ok()?);
+        at += 4;
+        let (column_type, value) = match usize::try_from(len) {
+            Ok(len) => (DbType::STRING, body.get(at..at + len)?),
+            Err(_) => (DbType::NULL, &body[..0]),
+        };
+        at += value.len();
+        let mut data = crate::memory_pool::MEMORY_POOL.acquire(value.len());
+        data.into_slice_mut().copy_from_slice(value);
+        columns.push(Column { schema_id: 0, data, column_type });
+    }
+    Row { position: 0, columns, length: 0 }.extend_serialized(out);
+    Some(())
+}
+
+// ---------------------------------------------------------------- the file
+
+/// Where the files of a database kept at `dir` lie: with it, so what
+/// encrypts its files at rest encrypts them; `RDB_SPILL_DIR` says otherwise.
+fn files_in(dir: Option<&Path>) -> PathBuf {
+    match (std::env::var_os("RDB_SPILL_DIR"), dir) {
+        (Some(given), _) => given.into(),
+        (None, Some(dir)) => dir.to_path_buf(),
+        (None, None) => std::env::temp_dir(),
+    }
+}
+
+/// The most bytes a cursor writes, as the columnar engine's statements:
+/// `RDB_COLUMNAR_TEMP_BYTES` (0: no limit), or half of what is free.
+fn files_most(dir: &Path) -> u64 {
+    use crate::core::write_floor::{available_bytes, parse_size};
+    match std::env::var("RDB_COLUMNAR_TEMP_BYTES").ok().and_then(|v| parse_size(&v)) {
+        Some(0) => u64::MAX,
+        Some(most) => most,
+        None => available_bytes(&dir.to_string_lossy()).map_or(u64::MAX, |free| free / 2),
+    }
+}
+
+/// A file with no name in `dir`: gone with the cursor, however that ends.
+fn nameless(dir: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut how = std::fs::OpenOptions::new();
+        if let Ok(f) = how.read(true).write(true).mode(0o600).custom_flags(libc::O_TMPFILE).open(dir) {
+            return Ok(f);
+        }
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = dir.join(format!("rdb-spill-{}-c{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_DELETE_ON_CLOSE
+        how.custom_flags(0x0400_0000);
+    }
+    let f = how.open(&path)?;
+    #[cfg(unix)]
+    std::fs::remove_file(&path)?;
+    Ok(f)
+}
+
+#[cfg(unix)]
+fn write_at(f: &File, b: &[u8], at: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(f, b, at)
+}
+
+#[cfg(unix)]
+fn read_at(f: &File, b: &mut [u8], at: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, b, at)
+}
+
+#[cfg(windows)]
+fn write_at(f: &File, mut b: &[u8], mut at: u64) -> io::Result<()> {
+    while !b.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_write(f, b, at)?;
+        b = &b[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_at(f: &File, mut b: &mut [u8], mut at: u64) -> io::Result<()> {
+    while !b.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_read(f, b, at)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        b = &mut b[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------- the session
+
+struct Cursor {
+    statement: String,
+    hold: bool,
+    binary: bool,
+    scroll: bool,
+    created: std::time::SystemTime,
+    /// The transaction block it goes with; `None` once it outlives it.
+    block: Option<TxId>,
+    /// Its number among the session's, which a savepoint is told by.
+    made: u64,
+    at: u64,
+    kept: Kept,
+}
+
+/// The cursors of a session, by name.
+#[derive(Default)]
+pub(super) struct Cursors {
+    open: BTreeMap<String, Cursor>,
+    made: u64,
+}
+
+/// A row of `pg_cursors`.
+pub(crate) struct Listed {
+    pub name: String,
+    pub statement: String,
+    pub hold: bool,
+    pub binary: bool,
+    pub scroll: bool,
+    pub created: std::time::SystemTime,
+}
+
+impl Cursors {
+    pub(super) fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.open.clear();
+    }
+
+    /// Lets go of the cursors whose block has ended, `block` being the one
+    /// open now.
+    pub(super) fn sweep(&mut self, block: Option<TxId>) {
+        self.open.retain(|_, c| c.block.is_none() || c.block == block);
+    }
+
+    /// `block` committed: its `WITH HOLD` cursors are the session's now.
+    pub(super) fn committed(&mut self, block: TxId) {
+        self.open.retain(|_, c| c.block != Some(block) || c.hold);
+        self.open.values_mut().filter(|c| c.block == Some(block)).for_each(|c| c.block = None);
+    }
+
+    /// Whether `block` made a cursor that is to outlive it.
+    #[cfg(feature = "sharding_2pc")]
+    pub(super) fn holds_of(&self, block: TxId) -> bool {
+        self.open.values().any(|c| c.hold && c.block == Some(block))
+    }
+
+    /// Where a savepoint set now stands among them.
+    pub(super) fn mark(&self) -> u64 {
+        self.made
+    }
+
+    /// Lets go of the cursors `block` made after `mark`. One moved or closed
+    /// since stays so, as in PostgreSQL.
+    pub(super) fn rollback_to(&mut self, block: TxId, mark: u64) {
+        self.open.retain(|_, c| c.block != Some(block) || c.made <= mark);
+    }
+
+    pub(super) fn listed(&self, block: Option<TxId>) -> Vec<Listed> {
+        self.open
+            .iter()
+            .filter(|(_, c)| c.block.is_none() || c.block == block)
+            .map(|(name, c)| Listed {
+                name: name.clone(),
+                statement: c.statement.clone(),
+                hold: c.hold,
+                binary: c.binary,
+                scroll: c.scroll,
+                created: c.created,
+            })
+            .collect()
+    }
+
+    /// What a new cursor may hold in memory.
+    fn room(&self) -> u64 {
+        let held: u64 = self.open.values().map(|c| c.kept.held).sum();
+        MOST_HELD_BY_SESSION.saturating_sub(held).min(MOST_HELD)
+    }
+}
+
+/// What a `Describe` answers for a cursor statement: the `RowDescription` of
+/// a `FETCH`, or `None` for `NoData`. The outer `None`: `sql` is none.
+pub(super) fn describe(state: &SessionState, sql: &str, formats: &[i16]) -> Option<Result<Option<Vec<u8>>, Refusal>> {
+    Some(parse(sql)?.map(|statement| match statement {
+        Statement::Fetch { name, moving: false, .. } => state.cursors.open.get(&name).map(|c| c.kept.described(formats)),
+        _ => None,
+    }))
+}
+
+/// The `RowDescription` of the cursor `name`: PostgreSQL's cursors are
+/// portals, and psycopg describes one by its name.
+pub(super) fn describe_portal(state: &SessionState, name: &str) -> Option<Vec<u8>> {
+    let cursor = state.cursors.open.get(name)?;
+    let formats: &[i16] = if cursor.binary { &[1] } else { &[] };
+    Some(cursor.kept.described(formats))
+}
+
+/// Why `stmt` is refused, if it writes `WHERE CURRENT OF` a cursor. Asked
+/// only of a session that has one.
+pub(super) fn current_of_refusal(state: &SessionState, stmt: &str) -> Option<Refusal> {
+    let name = current_of(stmt)?;
+    Some(match state.cursors.open.contains_key(&name) {
+        true => (
+            "0A000",
+            "WHERE CURRENT OF is not supported: select the row's key with the cursor and name the row by it".to_string(),
+        ),
+        false => ("34000", format!("cursor \"{name}\" does not exist")),
+    })
+}
+
+/// Runs a cursor statement.
+pub(super) async fn run<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    parsed: Result<Statement<'_>, Refusal>,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // A prepared statement's text path is watched for a parse to run it from:
+    // the query's is not the statement's.
+    crate::core::rql::prepared::note_rewritten();
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
+    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+        let message = "current transaction is aborted, commands ignored until end of transaction block";
+        return fail_statement(state, stream, "25P02", message).await;
+    }
+    state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
+    match parsed {
+        Statement::Declare(what) => declare(database, state, stream, stmt, what).await,
+        Statement::Fetch { name, way, moving } => {
+            fetch(state, stream, name, way, moving, result_formats, omit_description).await
+        }
+        Statement::Close(None) => {
+            state.cursors.clear();
+            send_command_complete(stream, "CLOSE CURSOR ALL").await
+        }
+        Statement::Close(Some(name)) => {
+            if state.cursors.open.remove(&name).is_none() {
+                return fail_statement(state, stream, "34000", &format!("cursor \"{name}\" does not exist")).await;
+            }
+            send_command_complete(stream, "CLOSE CURSOR").await
+        }
+    }
+}
+
+async fn declare<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    what: Declare<'_>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let block = state.transaction.as_ref().map(|t| t.id);
+    if block.is_none() && !what.hold {
+        return fail_statement(state, stream, "25P01", "DECLARE CURSOR can only be used in transaction blocks").await;
+    }
+    if state.cursors.open.contains_key(&what.name) {
+        return fail_statement(state, stream, "42P03", &format!("cursor \"{}\" already exists", what.name)).await;
+    }
+    // The statement's text passed this as a `DECLARE`, which it does not read.
+    if let Err(e) = crate::core::column_crypto::guard(database, what.query) {
+        let code = sqlstate_for(&e);
+        return fail_statement(state, stream, code, without_code(&e, code)).await;
+    }
+
+    let fill = StdArc::new(Mutex::new(Fill {
+        room: state.cursors.room(),
+        dir: database.location.as_ref().map(PathBuf::from),
+        ..Fill::default()
+    }));
+    // An error's position is found in the query, and counted from the start
+    // of the whole.
+    let (whole, base) = (std::mem::take(&mut state.error_text), state.error_base);
+    let query_at = whole.find(what.query);
+    state.error_text = query_at.map_or_else(|| what.query.to_string(), |at| whole[at..].to_string());
+    state.error_base = base.zip(query_at).map(|(base, at)| base + whole[..at].chars().count());
+    let was_capturing = std::mem::replace(&mut state.native_capture, false);
+    let kept_result = state.native_result.take();
+    let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    let ran = FILL
+        .scope(
+            fill.clone(),
+            internal_run(Box::pin(run_statement(database, state, &mut sink, what.query, KEEP, false, None))),
+        )
+        .await;
+    state.native_capture = was_capturing;
+    state.native_result = kept_result;
+    state.error_text = whole;
+    state.error_base = base;
+    if let Err(e) = ran {
+        return match refused(&e) {
+            Some((code, message)) => fail_statement(state, stream, code, &message).await,
+            None => Err(e),
+        };
+    }
+
+    // What the query said: its notices and its error are the client's.
+    let said = sink.into_inner();
+    let mut description = None;
+    let mut texts: Vec<&[u8]> = Vec::new();
+    let mut failed = false;
+    let mut at = 0;
+    while let Some(&[a, b, c, d]) = said.get(at + 1..at + 5) {
+        let end = at + 1 + (u32::from_be_bytes([a, b, c, d]) as usize).max(4);
+        let body = said.get(at + 5..end).unwrap_or(&[]);
+        match said[at] {
+            b'N' => send_message(stream, b'N', body).await?,
+            b'E' => {
+                failed = true;
+                send_message(stream, b'E', &error_for_client(body)).await?;
+                stream.flush().await?;
+            }
+            b'T' => description = Some(body.to_vec()),
+            b'D' => texts.push(body),
+            _ => {}
+        }
+        at = end;
+    }
+    if failed || state.statement_failed {
+        if !failed {
+            let message = state.statement_error.clone().unwrap_or_else(|| "the query failed".to_string());
+            return fail_statement(state, stream, sqlstate_for(&message), &message).await;
+        }
+        return Ok(());
+    }
+    let Some(description) = description else {
+        return fail_statement(state, stream, "0A000", "the result of this statement cannot be read through a cursor").await;
+    };
+
+    let kept = {
+        let mut fill = locked(&fill);
+        let texts_kept = keep_texts(&mut fill, &texts, said.len(), columns_at(&description).len());
+        texts_kept.and_then(|()| fill.put()).map(|()| std::mem::take(&mut fill.kept))
+    };
+    let mut kept = match kept {
+        Ok(kept) => kept,
+        Err(message) => return fail_statement(state, stream, code_of(&message), &message).await,
+    };
+    kept.description = description;
+    state.cursors.made += 1;
+    let cursor = Cursor {
+        statement: stmt.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).to_string(),
+        hold: what.hold,
+        binary: what.binary,
+        scroll: what.scroll,
+        created: std::time::SystemTime::now(),
+        block,
+        made: state.cursors.made,
+        at: 0,
+        kept,
+    };
+    state.cursors.open.insert(what.name, cursor);
+    send_command_complete(stream, "DECLARE CURSOR").await
+}
+
+/// Keeps the rows a session's own answer (`SELECT version()`, `SHOW`) sent as
+/// text, `size` bytes of messages.
+fn keep_texts(fill: &mut Fill, texts: &[&[u8]], size: usize, columns: usize) -> Result<(), String> {
+    if texts.is_empty() {
+        return Ok(());
+    }
+    if fill.kept.count + fill.rows > 0 {
+        return Err("internal error: the query answered in two ways".to_string());
+    }
+    cancel::charge(size as u64).map_err(|e| e.to_string())?;
+    fill.kept.text = true;
+    fill.kept.fields = vec![(String::new(), DbType::STRING); columns];
+    fill.kept.scales = None;
+    for body in texts {
+        text_row(body, &mut fill.waiting).ok_or("internal error: a row of the query could not be read")?;
+        fill.rows += 1;
+        if fill.waiting.len() >= BLOCK {
+            fill.put()?;
+        }
+    }
+    Ok(())
+}
+
+/// An `ErrorResponse` written for the server's own use, whose message leads
+/// with its code, as a client is sent it.
+fn error_for_client(body: &[u8]) -> Vec<u8> {
+    let fields = || body.split(|b| *b == 0).filter(|f| !f.is_empty());
+    let code = fields().find(|f| f[0] == b'C').map(|f| String::from_utf8_lossy(&f[1..]).into_owned()).unwrap_or_default();
+    let mut out = Vec::with_capacity(body.len());
+    for field in fields() {
+        out.push(field[0]);
+        match (field[0], std::str::from_utf8(&field[1..])) {
+            (b'M', Ok(message)) => out.extend_from_slice(without_code(message, &code).as_bytes()),
+            _ => out.extend_from_slice(&field[1..]),
+        }
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// Why a `FETCH` stopped.
+enum Stopped {
+    Said(&'static str, String),
+    /// The connection failed.
+    Io(io::Error),
+}
+
+impl From<String> for Stopped {
+    fn from(message: String) -> Self {
+        Stopped::Said(code_of(&message), message)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    name: String,
+    way: Way,
+    moving: bool,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // Taken from the session while it is read, and put back below.
+    let Some(mut cursor) = state.cursors.open.remove(&name) else {
+        return fail_statement(state, stream, "34000", &format!("cursor \"{name}\" does not exist")).await;
+    };
+    let native = state.native_capture;
+    let mut answer = None;
+    // A `BINARY` cursor's rows are binary to a client that could not say which
+    // it wants.
+    let formats: &[i16] = if cursor.binary && !omit_description { &[1] } else { result_formats };
+    let ran = match step(way, moving, cursor.at, cursor.kept.count, cursor.scroll) {
+        None => Err(Stopped::Said("55000", "cursor can only scan forward".to_string())),
+        Some(step) if moving => Ok((step.at, step.hi - step.lo)),
+        Some(_) if !native && cursor.kept.lacks(formats) => Err(Stopped::Said(
+            "0A000",
+            "this cursor's values are kept as text: fetch them in the text format".to_string(),
+        )),
+        Some(step) => {
+            let reached = (step.at, step.hi - step.lo);
+            let sent = if native {
+                gather(&mut cursor.kept, step).map(|rows| answer = Some(rows)).map_err(Stopped::from)
+            } else {
+                send(&mut cursor.kept, stream, step, formats, omit_description).await
+            };
+            sent.map(|()| reached)
+        }
+    };
+    if let Ok((at, _)) = &ran {
+        cursor.at = *at;
+    }
+    state.cursors.open.insert(name, cursor);
+    match ran {
+        Ok((_, rows)) => {
+            if answer.is_some() {
+                state.native_result = answer;
+            }
+            send_command_complete(stream, &format!("{} {rows}", if moving { "MOVE" } else { "FETCH" })).await
+        }
+        Err(Stopped::Said(code, message)) => fail_statement(state, stream, code, &message).await,
+        Err(Stopped::Io(e)) => Err(e),
+    }
+}
+
+/// Sends the rows of `step`, a block at a time.
+async fn send<S>(kept: &mut Kept, stream: &mut S, mut step: Step, formats: &[i16], omit_description: bool) -> Result<(), Stopped>
+where
+    S: AsyncWrite + Unpin,
+{
+    if !omit_description {
+        send_message(stream, b'T', &kept.described(formats)).await.map_err(Stopped::Io)?;
+    }
+    while step.lo < step.hi {
+        let rows = kept.next(&mut step)?;
+        if let Err(e) = send_serialized_rows(stream, &kept.fields, kept.scales.as_deref(), &rows, formats).await {
+            return Err(match CellDecodeError::of(&e) {
+                Some(bad) => Stopped::Said("XX001", bad.to_string()),
+                None => Stopped::Io(e),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The rows of `step` as a native session's answer, which is sent whole.
+fn gather(kept: &mut Kept, mut step: Step) -> Result<Vec<u8>, String> {
+    let mut answer = vec![2u8];
+    while step.lo < step.hi {
+        let rows = kept.next(&mut step)?;
+        cancel::charge(rows.len() as u64).map_err(|e| e.to_string())?;
+        answer.extend_from_slice(&rows);
+    }
+    Ok(native_retag(answer, Some(&kept.fields), kept.scales.as_deref()))
+}

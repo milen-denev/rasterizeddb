@@ -1,0 +1,408 @@
+//! SQL cursors through a session (`cursors`). Every expected answer is
+//! PostgreSQL 18's unless a test says otherwise.
+
+use super::feature_round_tests::{Rows, column, db, ok, q};
+use super::owner_tests::{Session, session};
+use super::*;
+use tokio::io::AsyncReadExt;
+
+fn code(error: &str) -> &str {
+    error.split('\0').find_map(|field| field.strip_prefix('C')).unwrap_or("")
+}
+
+async fn refused(db: &Arc<Database>, s: &mut Session, sql: &str, want: &str) -> String {
+    match q(db, s, sql).await {
+        Ok(rows) => panic!("{sql}: expected {want}, got {rows:?}"),
+        Err(e) => {
+            assert_eq!(code(&e), want, "{sql}: {e}");
+            e
+        }
+    }
+}
+
+/// The messages up to the first of `ends` or an error.
+async fn frames(s: &mut Session, ends: &[u8]) -> Vec<(u8, Vec<u8>)> {
+    let mut out = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        out.push((kind, body));
+        if ends.contains(&kind) || kind == b'E' {
+            return out;
+        }
+    }
+}
+
+/// The tag of a simple query of one statement.
+async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    Box::pin(handle_simple_query(db, &mut s.state, &mut s.server, sql)).await.unwrap();
+    let said = frames(s, b"Z").await;
+    let done = said.iter().find(|(kind, _)| *kind == b'C').unwrap_or_else(|| panic!("{sql}: {said:?}"));
+    String::from_utf8_lossy(&done.1[..done.1.len() - 1]).into_owned()
+}
+
+/// `t`: ids 1 to 10.
+async fn ten(db: &Arc<Database>, s: &mut Session) {
+    ok(db, s, "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)").await;
+    ok(db, s, "INSERT INTO t SELECT n, 'v' || n FROM generate_series(1, 10) AS g(n)").await;
+}
+
+fn ids(rows: &Rows) -> String {
+    column(rows).join(",")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_goes_where_postgresql_goes() {
+    let db = db().await;
+    let mut s = session(&db);
+    ten(&db, &mut s).await;
+    assert_eq!(tag(&db, &mut s, "DECLARE h CURSOR WITH HOLD FOR SELECT id, v FROM t ORDER BY id").await, "DECLARE CURSOR");
+    let steps = [
+        ("FETCH h", "1"),
+        ("FETCH 2 FROM h", "2,3"),
+        ("MOVE 3 IN h", "MOVE 3"),
+        ("FETCH PRIOR FROM h", "5"),
+        ("FETCH BACKWARD 2 FROM h", "4,3"),
+        ("FETCH 0 FROM h", "3"),
+        ("FETCH ABSOLUTE 5 FROM h", "5"),
+        ("FETCH RELATIVE -2 h", "3"),
+        ("FETCH LAST IN h", "10"),
+        ("FETCH NEXT FROM h", ""),
+        ("FETCH PRIOR FROM h", "10"),
+        ("FETCH FIRST FROM h", "1"),
+        ("MOVE ALL IN h", "MOVE 9"),
+        ("MOVE BACKWARD ALL IN h", "MOVE 10"),
+        ("MOVE BACKWARD ALL IN h", "MOVE 0"),
+        ("FETCH ABSOLUTE -2 FROM h", "9"),
+        ("FETCH ABSOLUTE 0 FROM h", ""),
+        ("FETCH ABSOLUTE 99 FROM h", ""),
+        ("FETCH RELATIVE 0 FROM h", ""),
+        ("MOVE 0 FROM h", "MOVE 0"),
+        ("FETCH -2 FROM h", "10,9"),
+        ("FETCH FORWARD ALL FROM h", "10"),
+        ("FETCH BACKWARD ALL FROM h", "10,9,8,7,6,5,4,3,2,1"),
+        ("FETCH ALL FROM h", "1,2,3,4,5,6,7,8,9,10"),
+        ("FETCH ALL FROM h", ""),
+        ("MOVE LAST FROM h", "MOVE 1"),
+        ("MOVE FIRST FROM h", "MOVE 1"),
+        ("MOVE ABSOLUTE 3 FROM h", "MOVE 1"),
+        ("MOVE RELATIVE 2 FROM h", "MOVE 1"),
+        ("FETCH NEXT FROM h", "6"),
+    ];
+    for (sql, want) in steps {
+        let got = if sql.starts_with("MOVE") { tag(&db, &mut s, sql).await } else { ids(&ok(&db, &mut s, sql).await) };
+        assert_eq!(got, want, "{sql}");
+    }
+    assert_eq!(tag(&db, &mut s, "FETCH 3 FROM h").await, "FETCH 3");
+    refused(&db, &mut s, "DECLARE h CURSOR WITH HOLD FOR SELECT 1", "42P03").await;
+    assert_eq!(tag(&db, &mut s, "CLOSE h").await, "CLOSE CURSOR");
+    for sql in ["CLOSE h", "FETCH h", "MOVE h"] {
+        assert!(refused(&db, &mut s, sql, "34000").await.contains("cursor \"h\" does not exist"));
+    }
+    assert_eq!(tag(&db, &mut s, "CLOSE ALL").await, "CLOSE CURSOR ALL");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_that_may_not_go_back() {
+    let db = db().await;
+    let mut s = session(&db);
+    ten(&db, &mut s).await;
+    for declare in [
+        "DECLARE c NO SCROLL CURSOR FOR SELECT id FROM t ORDER BY id",
+        "DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id FOR UPDATE",
+    ] {
+        for back in ["FETCH PRIOR FROM c", "FETCH 0 FROM c", "MOVE BACKWARD ALL IN c", "FETCH ABSOLUTE 1 FROM c", "FETCH LAST FROM c"] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, declare).await;
+            assert_eq!(tag(&db, &mut s, "MOVE BACKWARD ALL IN c").await, "MOVE 0");
+            assert_eq!(ids(&ok(&db, &mut s, "FETCH 2 FROM c").await), "1,2");
+            assert_eq!(ids(&ok(&db, &mut s, "FETCH ABSOLUTE 4 FROM c").await), "4");
+            refused(&db, &mut s, back, "55000").await;
+            refused(&db, &mut s, "FETCH c", "25P02").await;
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_lasts_as_long_as_its_block() {
+    let db = db().await;
+    let mut s = session(&db);
+    ten(&db, &mut s).await;
+    refused(&db, &mut s, "DECLARE c CURSOR FOR SELECT id FROM t", "25P01").await;
+    // A string of statements is a block.
+    assert_eq!(ids(&ok(&db, &mut s, "DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id; FETCH 2 FROM c").await), "1,2");
+    refused(&db, &mut s, "FETCH c", "34000").await;
+
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE a CURSOR FOR SELECT id FROM t ORDER BY id").await;
+    ok(&db, &mut s, "DECLARE b CURSOR WITH HOLD FOR SELECT id FROM t ORDER BY id").await;
+    ok(&db, &mut s, "FETCH 3 FROM b").await;
+    ok(&db, &mut s, "COMMIT").await;
+    refused(&db, &mut s, "FETCH a", "34000").await;
+    assert_eq!(ids(&ok(&db, &mut s, "FETCH b").await), "4");
+
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE d CURSOR WITH HOLD FOR SELECT 1").await;
+    refused(&db, &mut s, "DISCARD ALL", "25001").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    refused(&db, &mut s, "FETCH d", "34000").await;
+
+    // A savepoint takes the cursors made after it, and moves none back.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id").await;
+    ok(&db, &mut s, "FETCH c").await;
+    ok(&db, &mut s, "SAVEPOINT one").await;
+    ok(&db, &mut s, "FETCH 2 FROM c").await;
+    ok(&db, &mut s, "DECLARE d CURSOR FOR SELECT 1").await;
+    ok(&db, &mut s, "CLOSE b").await;
+    ok(&db, &mut s, "ROLLBACK TO one").await;
+    assert_eq!(ids(&ok(&db, &mut s, "SELECT name FROM pg_cursors").await), "c");
+    assert_eq!(ids(&ok(&db, &mut s, "FETCH c").await), "4");
+    refused(&db, &mut s, "FETCH d", "34000").await;
+    ok(&db, &mut s, "ROLLBACK TO one").await;
+    ok(&db, &mut s, "DECLARE d CURSOR FOR SELECT 1").await;
+    ok(&db, &mut s, "RELEASE one").await;
+    assert_eq!(ids(&ok(&db, &mut s, "FETCH d").await), "1");
+    ok(&db, &mut s, "COMMIT").await;
+
+    ok(&db, &mut s, "DECLARE h CURSOR WITH HOLD FOR SELECT 1").await;
+    ok(&db, &mut s, "DISCARD TEMP").await;
+    assert_eq!(ids(&ok(&db, &mut s, "FETCH h").await), "1");
+    ok(&db, &mut s, "DISCARD ALL").await;
+    refused(&db, &mut s, "FETCH h", "34000").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_sees_its_declares_snapshot() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    ten(&db, &mut s).await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DELETE FROM t WHERE id = 1").await;
+    ok(&db, &mut s, "DECLARE c CURSOR FOR SELECT id FROM t ORDER BY id").await;
+    ok(&db, &mut other, "INSERT INTO t VALUES (11, 'x')").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (12, 'x')").await;
+    assert_eq!(ids(&ok(&db, &mut s, "FETCH ALL FROM c").await), "2,3,4,5,6,7,8,9,10");
+    ok(&db, &mut s, "COMMIT").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_declare_takes_and_refuses() {
+    let db = db().await;
+    let mut s = session(&db);
+    ten(&db, &mut s).await;
+    let takes = [
+        ("VALUES (1), (2)", "1,2"),
+        ("(SELECT 2 AS a UNION SELECT 1) ORDER BY a", "1,2"),
+        ("WITH w AS (SELECT id FROM t WHERE id > 8) SELECT id FROM w ORDER BY id", "9,10"),
+        ("SELECT id FROM t WHERE false", ""),
+        ("SELECT v FROM t WHERE v = ' FOR UPDATE ; INTO ' OR id = 3", "v3"),
+        ("SELECT 'žluť' /* ; */", "žluť"),
+        ("SELECT NULL::int", "NULL"),
+    ];
+    for (query, want) in takes {
+        ok(&db, &mut s, &format!("/* a note */ DECLARE \"My \"\"Č\" CURSOR WITH HOLD FOR {query};")).await;
+        assert_eq!(ids(&ok(&db, &mut s, "FETCH ALL FROM \"My \"\"Č\"").await), want, "{query}");
+        assert_eq!(ids(&ok(&db, &mut s, "SELECT name FROM pg_cursors").await), "My \"Č");
+        refused(&db, &mut s, "FETCH \"my \"\"Č\"", "34000").await;
+        ok(&db, &mut s, "CLOSE \"My \"\"Č\"").await;
+    }
+    // An answer of the session's own, kept as its text.
+    ok(&db, &mut s, "DECLARE v CURSOR WITH HOLD FOR SELECT version()").await;
+    assert_eq!(ok(&db, &mut s, "FETCH v").await, ok(&db, &mut s, "SELECT version()").await);
+    ok(&db, &mut s, "CLOSE v").await;
+
+    let refuses = [
+        ("DECLARE c SCROLL NO SCROLL CURSOR WITH HOLD FOR SELECT 1", "42P11"),
+        ("DECLARE c ASENSITIVE INSENSITIVE CURSOR WITH HOLD FOR SELECT 1", "42P11"),
+        ("DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t FOR SHARE", "0A000"),
+        ("DECLARE c CURSOR WITH HOLD FOR WITH x AS (DELETE FROM t RETURNING id) SELECT * FROM x", "0A000"),
+        ("DECLARE c CURSOR WITH HOLD FOR SELECT 1 INTO zz", "42601"),
+        ("DECLARE c CURSOR WITH HOLD FOR DELETE FROM t", "42601"),
+        ("DECLARE c CURSOR WITH HOLD FOR SELECT nosuch FROM t", "42703"),
+        ("DECLARE c CURSOR WITH HOLD FOR SELECT 1/0", "22012"),
+        ("DECLARE c CURSOR WITH HOLD", "42601"),
+        ("DECLARE c", "42601"),
+        ("FETCH 99999999999 FROM c", "42601"),
+        ("FETCH 1.5 FROM c", "42601"),
+        ("FETCH ABSOLUTE FROM c", "42601"),
+        ("CLOSE", "42601"),
+    ];
+    for (sql, want) in refuses {
+        refused(&db, &mut s, sql, want).await;
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT count(*) FROM t").await, vec![vec![Some("10".to_string())]]);
+    assert!(ok(&db, &mut s, "SELECT name FROM pg_cursors").await.is_empty());
+    // The error points into the statement as it was sent.
+    let e = refused(&db, &mut s, "DECLARE c CURSOR WITH HOLD FOR SELECT nosuch FROM t", "42703").await;
+    assert!(e.split('\0').any(|f| f == "P39"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg_cursors_lists_the_sessions_own() {
+    let db = db().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE a BINARY CURSOR FOR SELECT 'it''s'").await;
+    ok(&db, &mut s, "DECLARE b NO SCROLL CURSOR WITH HOLD FOR SELECT 1").await;
+    let sql = "SELECT name, statement, is_holdable, is_binary, is_scrollable, creation_time <= now() + interval '1 hour' \
+               FROM pg_catalog.pg_cursors ORDER BY name";
+    let text = |row: [&str; 6]| row.iter().map(|v| Some(v.to_string())).collect::<Vec<_>>();
+    assert_eq!(
+        ok(&db, &mut s, sql).await,
+        vec![
+            text(["a", "DECLARE a BINARY CURSOR FOR SELECT 'it''s'", "f", "t", "t", "t"]),
+            text(["b", "DECLARE b NO SCROLL CURSOR WITH HOLD FOR SELECT 1", "t", "f", "f", "t"]),
+        ]
+    );
+    // psycopg's question before it closes one.
+    assert_eq!(ids(&ok(&db, &mut s, "SELECT 1 FROM pg_catalog.pg_cursors WHERE name = 'a'").await), "1");
+    assert!(ok(&db, &mut other, sql).await.is_empty());
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(ids(&ok(&db, &mut s, "SELECT name FROM pg_cursors").await), "b");
+}
+
+/// PostgreSQL updates the row; here it is refused, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn where_current_of_is_refused() {
+    let db = db().await;
+    let mut s = session(&db);
+    ten(&db, &mut s).await;
+    ok(&db, &mut s, "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t").await;
+    ok(&db, &mut s, "FETCH c").await;
+    for sql in ["UPDATE t SET v = 'x' WHERE CURRENT OF c", "DELETE FROM t WHERE CURRENT OF c"] {
+        assert!(refused(&db, &mut s, sql, "0A000").await.contains("WHERE CURRENT OF is not supported"));
+    }
+    refused(&db, &mut s, "DELETE FROM t WHERE CURRENT OF d", "34000").await;
+    ok(&db, &mut s, "UPDATE t SET v = 'x' WHERE id = 1").await;
+}
+
+/// A role reads through a cursor what it reads without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_is_held_to_the_role() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE ROLE ra LOGIN PASSWORD 'pw'",
+        "CREATE TABLE docs (id INT PRIMARY KEY, owner_name TEXT)",
+        "CREATE TABLE secret (id INT PRIMARY KEY)",
+        "INSERT INTO docs VALUES (1, 'ra'), (2, 'rb'), (3, 'ra')",
+        "GRANT SELECT ON docs TO ra",
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON docs USING (owner_name = current_user)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    s.state.principal = Principal { name: "ra".to_string(), superuser: false, authenticated: true };
+    ok(&db, &mut s, "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM docs ORDER BY id").await;
+    assert_eq!(ids(&ok(&db, &mut s, "FETCH ALL FROM c").await), "1,3");
+    refused(&db, &mut s, "DECLARE d CURSOR WITH HOLD FOR SELECT id FROM secret", "42501").await;
+}
+
+/// More rows than a cursor holds in memory: read back from its file, both
+/// ways and from any place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_result_lies_in_a_file() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE big (id INT PRIMARY KEY, pad TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO big SELECT n, repeat('x', 200) FROM generate_series(1, 20000) AS g(n)").await;
+    ok(&db, &mut s, "DECLARE c CURSOR WITH HOLD FOR SELECT id, pad FROM big ORDER BY id").await;
+    let mut next = 1;
+    loop {
+        // Few enough for the test's pipe, which is read after the reply.
+        let rows = ok(&db, &mut s, "FETCH 1700 FROM c").await;
+        for row in &rows {
+            assert_eq!(row[0].as_deref(), Some(next.to_string().as_str()));
+            assert_eq!(row[1].as_deref().map(str::len), Some(200));
+            next += 1;
+        }
+        if rows.len() < 1700 {
+            break;
+        }
+    }
+    assert_eq!(next, 20_001);
+    let back: Vec<String> = (18_001..=20_000).rev().map(|n| n.to_string()).collect();
+    assert_eq!(column(&ok(&db, &mut s, "FETCH BACKWARD 2000 FROM c").await), back);
+    for at in [1, 319, 5_000, 12_345, 20_000] {
+        assert_eq!(ids(&ok(&db, &mut s, &format!("FETCH ABSOLUTE {at} FROM c")).await), at.to_string());
+    }
+    assert_eq!(tag(&db, &mut s, "MOVE BACKWARD ALL IN c").await, "MOVE 19999");
+    assert_eq!(tag(&db, &mut s, "MOVE ALL IN c").await, "MOVE 20000");
+}
+
+/// The extended protocol, as psycopg, asyncpg and postgres_fdw use it: a
+/// parameter in the `DECLARE`, a `FETCH` described before it runs, a cursor
+/// described by its name, and rows in the binary format.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cursor_over_the_extended_protocol() {
+    let db = db().await;
+    let mut s = session(&db);
+    ten(&db, &mut s).await;
+    ok(&db, &mut s, "BEGIN").await;
+
+    let parse = |sql: &str| [&b"\0"[..], sql.as_bytes(), &b"\0\0\0"[..]].concat();
+    let types = |description: &[u8]| -> Vec<(i32, i16)> {
+        let mut at = 2;
+        let mut out = Vec::new();
+        while at < description.len() {
+            at += description[at..].iter().position(|b| *b == 0).unwrap() + 1;
+            let oid = i32::from_be_bytes(description[at + 6..at + 10].try_into().unwrap());
+            out.push((oid, i16::from_be_bytes([description[at + 16], description[at + 17]])));
+            at += 18;
+        }
+        out
+    };
+
+    handle_parse(&db, &mut s.state, &mut s.server, &parse("DECLARE c CURSOR FOR SELECT id, v FROM t WHERE id > $1 ORDER BY id"))
+        .await
+        .unwrap();
+    frames(&mut s, b"1").await;
+    Box::pin(handle_describe(&db, &mut s.state, &mut s.server, b"S\0")).await.unwrap();
+    let said = frames(&mut s, b"nT").await;
+    assert_eq!(said[0], (b't', [&1i16.to_be_bytes()[..], &23i32.to_be_bytes()[..]].concat()));
+    assert_eq!(said[1].0, b'n');
+    // Bind: no portal or statement name, text parameters, `7`, text results.
+    let bind = b"\0\0\0\0\0\x01\0\0\0\x017\0\0".to_vec();
+    handle_bind(&db, &mut s.state, &mut s.server, bind).await.unwrap();
+    assert_eq!(frames(&mut s, b"2").await[0].0, b'2');
+    Box::pin(handle_execute(&db, &mut s.state, &mut s.server, b"\0\0\0\0\0")).await.unwrap();
+    assert_eq!(frames(&mut s, b"C").await, vec![(b'C', b"DECLARE CURSOR\0".to_vec())]);
+
+    Box::pin(handle_describe(&db, &mut s.state, &mut s.server, b"Pc\0")).await.unwrap();
+    let said = frames(&mut s, b"T").await;
+    assert_eq!(types(&said[0].1), vec![(23, 0), (25, 0)]);
+
+    handle_parse(&db, &mut s.state, &mut s.server, &parse("FETCH FORWARD 2 FROM c")).await.unwrap();
+    frames(&mut s, b"1").await;
+    // Every result column in the binary format.
+    handle_bind(&db, &mut s.state, &mut s.server, b"\0\0\0\0\0\0\0\x01\0\x01".to_vec()).await.unwrap();
+    frames(&mut s, b"2").await;
+    Box::pin(handle_describe(&db, &mut s.state, &mut s.server, b"P\0")).await.unwrap();
+    assert_eq!(types(&frames(&mut s, b"T").await[0].1), vec![(23, 1), (25, 1)]);
+    Box::pin(handle_execute(&db, &mut s.state, &mut s.server, b"\0\0\0\0\0")).await.unwrap();
+    let said = frames(&mut s, b"C").await;
+    assert_eq!(said[0], (b'D', b"\0\x02\0\0\0\x04\0\0\0\x08\0\0\0\x02v8".to_vec()));
+    assert_eq!(said[1], (b'D', b"\0\x02\0\0\0\x04\0\0\0\x09\0\0\0\x02v9".to_vec()));
+    assert_eq!(said[2], (b'C', b"FETCH 2\0".to_vec()));
+}
+
+/// What `pg_dump --inserts` sends for a table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dumps_cursor() {
+    let db = db().await;
+    let mut s = session(&db);
+    ten(&db, &mut s).await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").await;
+    ok(&db, &mut s, "DECLARE _pg_dump_cursor CURSOR FOR SELECT id, v FROM ONLY public.t").await;
+    assert_eq!(ok(&db, &mut s, "FETCH 100 FROM _pg_dump_cursor").await.len(), 10);
+    assert_eq!(ok(&db, &mut s, "FETCH 100 FROM _pg_dump_cursor").await.len(), 0);
+    ok(&db, &mut s, "CLOSE _pg_dump_cursor").await;
+    ok(&db, &mut s, "COMMIT").await;
+}

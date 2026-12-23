@@ -219,7 +219,10 @@ where
         Ok(()) => Ok(count),
         Err(e) => Err(match CellDecodeError::of(&e) {
             Some(bad) => Stopped::Damaged("XX001", bad.to_string()),
-            None => Stopped::Io(e),
+            None => match cursors::refused(&e) {
+                Some((code, message)) => Stopped::Damaged(code, message),
+                None => Stopped::Io(e),
+            },
         }),
     }
 }

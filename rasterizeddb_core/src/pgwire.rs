@@ -64,6 +64,7 @@ mod called_values;
 mod alter_objects;
 mod pg_dump;
 mod sql_prepare;
+mod cursors;
 mod policy_paths;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
@@ -98,6 +99,8 @@ mod temp_relation_tests;
 mod block_error_tests;
 #[cfg(test)]
 mod feature_round_tests;
+#[cfg(test)]
+mod cursors_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;
 #[cfg(all(test, feature = "vector"))]
@@ -3085,6 +3088,10 @@ where
             state.reported = Some(now);
         }
     }
+    // The cursors of a block that has ended go with it.
+    if !state.cursors.is_empty() {
+        state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
+    }
     let status = state.ready_status();
     send_ready_for_query(stream, status).await
 }
@@ -3821,6 +3828,8 @@ struct SessionState {
     settings_undo: Option<Box<set_config::SettingsUndo>>,
     /// `PREPARE`d statements by name (`sql_prepare`).
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
+    /// The cursors `DECLARE` made (`cursors`).
+    cursors: cursors::Cursors,
     /// What a `pg_dump` session's catalogue queries are answered from
     /// (`pg_dump`), built once for the transaction it reads in.
     dump_model: Option<(TxId, StdArc<pg_dump::DumpModel>)>,
@@ -4121,6 +4130,9 @@ struct Savepoint {
     /// Where it stands among the block's advisory locks (`advisory`):
     /// `ROLLBACK TO` lets go of the ones taken after.
     advisory: usize,
+    /// Where it stands among the session's cursors (`cursors`): `ROLLBACK
+    /// TO` closes the ones made after.
+    cursors: u64,
 }
 
 /// An open `BEGIN` block.
@@ -4299,6 +4311,7 @@ impl SessionState {
             settings_scope: false,
             settings_undo: None,
             sql_prepared: HashMap::new(),
+            cursors: cursors::Cursors::default(),
             dump_model: None,
             branch_ddl: Vec::new(),
             login_application_name: String::new(),
@@ -5033,12 +5046,12 @@ where
         if let Some(info) = state.statements.get_mut(&stmt) {
             let known = matches!(&info.text_slots, Some((at, slots)) if *at == generation && slots.len() == params.len());
             if !known {
-                let placed = param_infer::infer_where_placed(database, &info.sql, &[]);
+                let placed = param_infer::infer_where_placed(database, cursors::query_of(&info.sql), &[]);
                 // Only where the parameter is the slot's whole value: an
                 // operand of an expression there (`$1 + 1`, `-$1`) is the
                 // expression's to type, and typed text it made `'007' + 1`
                 // refuse where base and PostgreSQL store 8.
-                let whole = param_infer::whole_value_params(&info.sql, params.len());
+                let whole = param_infer::whole_value_params(cursors::query_of(&info.sql), params.len());
                 let slots = (0..params.len())
                     .map(|idx| {
                         whole.get(idx).copied().unwrap_or(false)
@@ -5066,7 +5079,7 @@ where
     {
         let placed: Vec<Option<i32>> = match &info.inferred_oids {
             Some(oids) => oids.iter().map(|o| (*o != 0).then_some(*o)).collect(),
-            None => param_infer::infer_where_placed(database, &info.sql, &[]),
+            None => param_infer::infer_where_placed(database, cursors::query_of(&info.sql), &[]),
         };
         for (idx, p) in params.iter_mut().enumerate() {
             if p.oid == 0
@@ -5142,6 +5155,10 @@ where
             // Not the unnamed portal: describing a name Bind never saw has to
             // say so, or the client caches the shape of some other statement.
             None => {
+                // A cursor is described by its name.
+                if let Some(description) = cursors::describe_portal(state, &name) {
+                    return send_message(stream, b'T', &description).await;
+                }
                 return fail_statement(
                     state,
                     stream,
@@ -5199,8 +5216,10 @@ where
         // inferred from where they stand. Reporting the declared list alone
         // told a client that declared nothing that there was nothing to bind.
         // Only a statement with an undeclared parameter has one to infer.
-        let scratch = if (param_oids.is_empty() || param_oids.contains(&0)) && has_placeholder(&sql) {
-            param_scratch_relations(database, &sql).await
+        // (A `DECLARE`'s parameters are its query's.)
+        let read = cursors::query_of(&sql);
+        let scratch = if (param_oids.is_empty() || param_oids.contains(&0)) && has_placeholder(read) {
+            param_scratch_relations(database, read).await
         } else {
             Vec::new()
         };
@@ -5208,15 +5227,22 @@ where
         // (`$1::posint` is int4): read after the domains' rewrite, where it is
         // `$1::int`. Unrewritten it was an unknown type, so text, and a client
         // binding an integer refused to send it.
-        let domain_free = match crate::core::rql::domains::rewrite(database, &sql, state.current_tx()).await {
+        let domain_free = match crate::core::rql::domains::rewrite(database, read, state.current_tx()).await {
             Ok(Some(text)) => std::borrow::Cow::Owned(text),
-            _ => std::borrow::Cow::Borrowed(&*sql),
+            _ => std::borrow::Cow::Borrowed(read),
         };
         let reported = param_infer::infer(database, &domain_free, &param_oids, &scratch);
         send_parameter_description(stream, &reported).await?;
         if let Some(info) = state.statements.get_mut(&stmt_name) {
             info.inferred_oids = (reported != param_oids).then_some(reported);
         }
+    }
+    // A `FETCH` is described as its cursor's query was, its fellows by nothing.
+    match cursors::describe(state, &sql, &result_formats) {
+        None => {}
+        Some(Ok(Some(description))) => return send_message(stream, b'T', &description).await,
+        Some(Ok(None)) => return send_message(stream, b'n', &[]).await,
+        Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
     }
     // After the parameters' types are known: a select item that is a
     // placeholder is described at its parameter's type.
@@ -12287,7 +12313,7 @@ where
 /// Whether other nodes run `stmt` from its text (`replicated_values`), so it
 /// may hold nothing that reads otherwise there or later.
 fn ships_its_text(database: &Database, stmt: &str) -> bool {
-    database.replication.is_active() && !crate::core::rql::statement_snapshot::is_read_only(stmt)
+    database.replication.is_active() && !crate::core::rql::statement_snapshot::is_read_only(cursors::query_of(stmt))
 }
 
 /// [`execute_single_statement_unscoped`], with this session's sequence values
@@ -12464,6 +12490,16 @@ where
     // rewrite, which would act on a `PREPARE`'s statement as if it ran now.
     if let Some(parsed) = sql_prepare::parse(stmt) {
         return run_sql_prepare(database, state, stream, parsed, result_formats, omit_description).await;
+    }
+    // `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (`cursors`): before any rewrite, as
+    // the query is run as a statement of its own.
+    if let Some(parsed) = cursors::parse(stmt) {
+        return Box::pin(cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
+    }
+    if !state.cursors.is_empty()
+        && let Some((code, message)) = cursors::current_of_refusal(state, stmt)
+    {
+        return fail_statement(state, stream, code, &message).await;
     }
     // `ALTER INDEX [IF EXISTS] a RENAME TO b`: an index's name is the
     // database's, so its table is found first, and the rename is that
@@ -15481,7 +15517,10 @@ where
                         let message = bad.to_string();
                         fail_statement(state, stream, "XX001", &message).await?;
                     }
-                    None => return Err(e),
+                    None => match cursors::refused(&e) {
+                        Some((code, message)) => fail_statement(state, stream, code, &message).await?,
+                        None => return Err(e),
+                    },
                 }
             }
         }
@@ -17060,6 +17099,7 @@ async fn commit_block(
     #[cfg(not(feature = "broker"))]
     let must_sync = false;
     let settings = t.settings.take();
+    let block = t.id;
     let committed = Box::pin(commit_block_inner(database, state, t, must_sync)).await;
     state.advisory.end_block();
     // A block that did not commit takes its settings back (08007 did).
@@ -17082,6 +17122,7 @@ async fn commit_block(
     // 08007 is a block that committed here and whose peers did not
     // acknowledge it in time: committed, so its notifications go.
     if committed.is_ok() || matches!(committed, Err(("08007", _))) {
+        state.cursors.committed(block);
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
         }
@@ -17753,6 +17794,10 @@ where
             fail_statement(state, stream, "0A000", "cannot PREPARE a transaction that has dropped tables").await?;
             return Ok(Some(true));
         }
+        if state.cursors.holds_of(tx.id) {
+            fail_statement(state, stream, "0A000", "cannot PREPARE a transaction that has created a cursor WITH HOLD").await?;
+            return Ok(Some(true));
+        }
         let mut t = state.transaction.take().expect("checked above");
         state.end_block_settings(&t);
         let notifies = std::mem::take(&mut t.notifies);
@@ -18334,6 +18379,7 @@ where
                     settings,
                     ddl_steps: database.block_ddl_len(t.id),
                     advisory: state.advisory.mark(),
+                    cursors: state.cursors.mark(),
                 });
                 send_command_complete(stream, "SAVEPOINT").await?;
             }
@@ -18394,6 +18440,8 @@ where
                         database.transactions.rollback_savepoint(target);
                         let advisory = t.savepoints[index].advisory;
                         state.advisory.rollback_to(advisory);
+                        let cursors = t.savepoints[index].cursors;
+                        state.cursors.rollback_to(t.id, cursors);
                         t.savepoints.truncate(index);
 
                         let parent = t.savepoints.last().map(|sp| sp.id).unwrap_or(t.id);
@@ -18405,6 +18453,7 @@ where
                             settings,
                             ddl_steps,
                             advisory,
+                            cursors,
                         });
 
                         // The block is usable again: rolling back to a savepoint
@@ -18798,6 +18847,7 @@ fn session_rewrite(
     database: &Database,
 ) -> Result<Option<String>, (&'static str, String)> {
     let setting = |key: &str| show_parameter(state, key);
+    let cursors = || state.cursors.listed(state.transaction.as_ref().map(|t| t.id));
     session_values::rewrite(
         sql,
         &session_values::Session {
@@ -18809,6 +18859,7 @@ fn session_rewrite(
             backend_pid: state.backend_pid,
             xact: state.current_tx().map_or_else(|| database.transactions.next_id(), |tx| database.transactions.top_level(tx)),
             setting: &setting,
+            cursors: &cursors,
         },
     )
 }
@@ -19126,6 +19177,7 @@ where
             state.statements.clear();
             state.portals.clear();
             state.sql_prepared.clear();
+            state.cursors.clear();
             "DISCARD ALL"
         }
         ["discard", "plans"] => {
@@ -20631,6 +20683,16 @@ where
         send_row_description(stream, col_meta, result_formats).await?;
     }
 
+    // A cursor's query: its rows are kept, not sent.
+    if result_formats == cursors::KEEP {
+        let mut kept = Vec::new();
+        rows.iter().for_each(|row| row.extend_serialized(&mut kept));
+        if let Some(done) = Box::pin(cursors::keep(col_meta, scales, &kept)).await {
+            done?;
+            return send_command_complete(stream, command_tag).await;
+        }
+    }
+
     // Each row is encoded straight into one reused frame — cells written in
     // place, lengths patched in after — and handed over as a single write.
     let mut frame: Vec<u8> = Vec::with_capacity(256);
@@ -20881,6 +20943,12 @@ async fn send_serialized_rows<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    // A cursor's query: its rows are kept, not sent.
+    if result_formats == cursors::KEEP
+        && let Some(kept) = Box::pin(cursors::keep(col_meta, scales, rows_bytes)).await
+    {
+        return kept;
+    }
     let invalid = |e: io::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
     // Planned from the first row; every row is still checked against it.
     let fixed_shape = crate::core::row::row::serialized_rows(rows_bytes)
