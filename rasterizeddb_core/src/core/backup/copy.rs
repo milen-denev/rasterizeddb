@@ -95,7 +95,19 @@ pub struct CopyStatus {
     /// The `updated_at` of the catalogue that was copied.
     pub catalogue_at: u64,
     pub objects: u64,
+    /// The marks in it, by name and sequence. A mark taken or dropped may
+    /// change nothing else, in the second the last copy was made.
+    pub marks: Vec<(String, u64)>,
 }
+
+/// The marks of a catalogue, for [`CopyStatus::marks`].
+fn marks_of(manifest: &Manifest) -> Vec<(String, u64)> {
+    manifest.marks.iter().map(|m| (m.name.clone(), m.segment_sequence)).collect()
+}
+
+/// How long `SHOW BACKUPS` waits for the copy's catalogue when no copy was
+/// made since the start.
+const READ_COPY_WITHIN: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct CopyState {
@@ -103,6 +115,9 @@ pub(super) struct CopyState {
     /// One copy at a time.
     running: tokio::sync::Mutex<()>,
     last: parking_lot::Mutex<Option<CopyStatus>>,
+    /// The objects the copy's catalogue names, by their keys in the backup;
+    /// `None` until a copy was made or its catalogue read.
+    held: parking_lot::Mutex<Option<Arc<HashSet<String>>>>,
 }
 
 impl CopyState {
@@ -144,6 +159,43 @@ const SETTLE: Duration = if cfg!(test) { Duration::from_millis(20) } else { Dura
 impl BackupService {
     pub fn copy_status(&self) -> Option<CopyStatus> {
         self.copy.last.lock().clone()
+    }
+
+    /// The objects the second copy holds, by their keys in the backup. Its
+    /// catalogue is read for it when no copy was made since the start.
+    /// `None`: no second copy is configured, or it did not answer.
+    pub async fn copy_holds(&self) -> Option<Arc<HashSet<String>>> {
+        let target = self.config.options.copy.as_ref()?;
+        if let Some(held) = self.copy.held.lock().clone() {
+            return Some(held);
+        }
+        let read = async {
+            let config = target.config(&self.config);
+            let there = BackupClient::new(&config)?;
+            let bytes = match there.get_object(&config.key(manifest::MANIFEST_KEY)).await {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+                Err(e) => return Err(e),
+            };
+            let copied = there.open_catalogue(&bytes).await?;
+            if copied.instance_id != self.instance_id {
+                return Err(io::Error::other("it holds the backup of another database"));
+            }
+            let here = copied.rebased(&config.normalized_prefix(), &self.config.normalized_prefix());
+            Ok::<_, io::Error>(here.object_keys().map(str::to_string).collect::<HashSet<String>>())
+        };
+        match tokio::time::timeout(READ_COPY_WITHIN, read).await {
+            // A copy made meanwhile knows better.
+            Ok(Ok(held)) => Some(self.copy.held.lock().get_or_insert_with(|| Arc::new(held)).clone()),
+            Ok(Err(e)) => {
+                debug!("The catalogue of the backup copy could not be read: {e}");
+                None
+            }
+            Err(_) => {
+                debug!("The catalogue of the backup copy did not arrive within {}s", READ_COPY_WITHIN.as_secs());
+                None
+            }
+        }
     }
 
     /// Brings the second copy up to this server's catalogue.
@@ -251,10 +303,12 @@ impl BackupService {
         }
         report.removed = doomed.len() as u64;
         report.objects = kept.len() as u64;
+        *self.copy.held.lock() = Some(Arc::new(manifest.object_keys().map(str::to_string).collect()));
         *self.copy.last.lock() = Some(CopyStatus {
             copied_at,
             catalogue_at: manifest.updated_at,
             objects: report.objects,
+            marks: marks_of(&manifest),
         });
         info!(
             "Backup copied to s3://{}/{}: {} object(s), {} new ({} bytes)",
@@ -377,11 +431,11 @@ impl BackupService {
 
     /// Whether the catalogue changed since the last copy of it.
     pub async fn copy_is_behind(&self) -> bool {
-        let (now, updated) = {
+        let (now, updated, marks) = {
             let manifest = self.manifest.lock().await;
-            (manifest.object_keys().collect::<HashSet<_>>().len() as u64, manifest.updated_at)
+            (manifest.object_keys().collect::<HashSet<_>>().len() as u64, manifest.updated_at, marks_of(&manifest))
         };
-        self.copy_status().is_none_or(|last| last.catalogue_at < updated || last.objects != now)
+        self.copy_status().is_none_or(|last| last.catalogue_at < updated || last.objects != now || last.marks != marks)
     }
 }
 

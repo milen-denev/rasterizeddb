@@ -25335,6 +25335,11 @@ mod describe_rowless_family_tests {
                 "uncompressed_bytes",
                 "compressed_bytes",
                 "detail",
+                "backup_type",
+                "stored_bytes",
+                "restored_bytes",
+                "sealed",
+                "in_second_copy",
             ],
             "the described columns must be the ones the executor emits"
         );

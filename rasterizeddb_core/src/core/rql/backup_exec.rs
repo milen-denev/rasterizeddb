@@ -29,6 +29,18 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
             ("uncompressed_bytes".to_string(), DbType::I64),
             ("compressed_bytes".to_string(), DbType::I64),
             ("detail".to_string(), DbType::STRING),
+            // `full` or `incremental` for a snapshot, `log` for a bundle.
+            ("backup_type".to_string(), DbType::STRING),
+            // What this backup itself put into the bucket: an incremental
+            // one's objects of earlier snapshots are not in it.
+            ("stored_bytes".to_string(), DbType::I64),
+            // What a restore writes from it, reused objects included.
+            ("restored_bytes".to_string(), DbType::I64),
+            // Whether every object it names is encrypted before upload.
+            ("sealed".to_string(), DbType::BOOL),
+            // Whether the second copy has all of it. NULL without one, or
+            // when it does not answer.
+            ("in_second_copy".to_string(), DbType::BOOL),
         ]),
         BackupStatement::Mark { .. } | BackupStatement::ShowMarks => Some(vec![
             ("name".to_string(), DbType::STRING),
@@ -467,8 +479,14 @@ fn mark_row(m: &backup::marks::BackupMark, archived: bool, restorable: bool) -> 
     ])
 }
 
-async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
+pub(crate) async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
+    let copied = service.copy_holds().await;
     let manifest = service.manifest_snapshot().await;
+    let in_copy = |keys: Vec<&str>| match &copied {
+        Some(held) => Cell::Flag(keys.iter().all(|key| held.contains(*key))),
+        None => Cell::Null,
+    };
+    let sealed = |key: &str| backup::crypt::key_id_of(key).is_some();
     let mut out = Vec::with_capacity(manifest.snapshots.len() + manifest.segments.len());
 
     for snapshot in manifest.snapshots_newest_first() {
@@ -490,6 +508,11 @@ async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
                 snapshot.key,
                 cold_note(snapshot)
             )),
+            Cell::Text(if snapshot.reuses().is_empty() { "full" } else { "incremental" }.to_string()),
+            Cell::Number(snapshot.compressed_bytes),
+            Cell::Number(snapshot.uncompressed_bytes),
+            Cell::Flag(snapshot.keys().all(sealed)),
+            in_copy(snapshot.keys().collect()),
         ]));
     }
 
@@ -508,6 +531,11 @@ async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
                 service.config().bucket,
                 segment.key
             )),
+            Cell::Text("log".to_string()),
+            Cell::Number(segment.compressed_bytes),
+            Cell::Number(segment.uncompressed_bytes),
+            Cell::Flag(sealed(&segment.key)),
+            in_copy(vec![segment.key.as_str()]),
         ]));
     }
 
@@ -579,6 +607,7 @@ fn require_service() -> Result<Arc<BackupService>, Vec<u8>> {
 enum Cell {
     Text(String),
     Number(u64),
+    Flag(bool),
     Null,
 }
 
@@ -591,6 +620,7 @@ fn row(cells: &[Cell]) -> Row {
                 crate::core::value_codec::count_as_bigint(*n).to_le_bytes().to_vec(),
                 DbType::I64,
             ),
+            Cell::Flag(b) => (vec![u8::from(*b)], DbType::BOOL),
             Cell::Null => (Vec::new(), DbType::NULL),
         };
         let mut block = MEMORY_POOL.acquire(bytes.len());

@@ -319,6 +319,21 @@ RESTORE DATABASE FROM SNAPSHOT 'snap-20260820T134737Z-b57e1f06' TO '/tmp/verify'
 RESTORE DATABASE FROM COPY TO '/tmp/verify';   -- from the second copy; VERIFY BACKUP takes it too
 ```
 
+`SHOW BACKUPS` answers, per snapshot (`kind` is `snapshot`) and bundle of log
+(`wal`): `id`, `created_at`, `start_lsn`, `end_lsn`, `uncompressed_bytes`,
+`compressed_bytes` and `detail`, and since 1.2.10 also
+
+| Column | What it says |
+|---|---|
+| `backup_type` | `full`, `incremental` (it names objects an earlier snapshot stored), or `log` |
+| `stored_bytes` | what this backup itself put into the bucket |
+| `restored_bytes` | what a restore writes from it, reused objects included |
+| `sealed` | whether all its objects are encrypted before upload (§10.18) |
+| `in_second_copy` | whether the second copy has all of it (§10.19); NULL without one, or while it does not answer |
+
+An `rdb-shard` older than 1.2.10 expects the first eight columns alone: use the
+one that came with the server for `backup` and `restore`.
+
 These work over both the rastcp protocol and pgwire, because both route through
 the same statement recogniser.
 
@@ -1041,6 +1056,9 @@ rasterizeddb_core --location /var/lib/rasterized \
   --s3-copy-bucket my-backups-dr --s3-copy-region eu-west-1 --s3-copy-prefix prod/orders \
   --restore-to /var/lib/rasterized-restored --restore-from-copy
 ```
+
+The copy's catalogue has the marks too, so `--restore-from-copy` takes
+`--restore-at-mark`, as it takes every other point.
 
 A restored server should back up to a prefix of its own. The bytes pass through
 this server, which reads every new object once more to do it: a full snapshot
