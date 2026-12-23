@@ -4039,7 +4039,7 @@ impl Session {
             .filter(|t| matches!(t.tok, Tok::Param(_)))
             .count();
         let database = self.database_name().to_string();
-        let kept = match self.kept.keep(&database, crate::core::kept::statement_bytes(sql.len(), params), true) {
+        let kept = match self.kept.keep_statement(&database, crate::core::kept::statement_bytes(sql.len(), params), true, None) {
             Ok(kept) => kept,
             Err(full) => {
                 self.err(&MyError::new(1461, "42000", full.message()));
@@ -5085,7 +5085,7 @@ impl Session {
             // The one it replaces is given back first.
             self.sql_prepared.remove(&name);
             let database = self.database_name().to_string();
-            match self.kept.keep(&database, crate::core::kept::statement_bytes(text.len(), 0), true) {
+            match self.kept.keep_statement(&database, crate::core::kept::statement_bytes(text.len(), 0), true, None) {
                 Ok(kept) => self.sql_prepared.insert(name, (text, kept)),
                 Err(full) => {
                     self.err(&MyError::new(1461, "42000", full.message()));

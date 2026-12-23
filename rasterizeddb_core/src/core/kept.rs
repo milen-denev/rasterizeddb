@@ -10,6 +10,15 @@
 //! A session counts under its own lock and takes its share of the database's
 //! total a quarter of a megabyte at a time, so small statements never meet at
 //! the total.
+//!
+//! A text many sessions prepared is in memory once (`pgwire::statement_intern`)
+//! and is once in the database's total, for as long as one of them has it: a
+//! pool of any size counts little more than its largest member. Each session's
+//! own limit counts it whole.
+//!
+//! A session that holds next to nothing is not refused a statement because
+//! the others filled the total: it could close nothing to make room. What it
+//! takes is counted beside the total ([`Pool::first`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,12 +29,21 @@ const MOST: u64 = 64 << 20;
 const STEP: u64 = 256 << 10;
 /// What a statement takes besides its text and its plan.
 const STATEMENT_ITSELF: u64 = 1 << 10;
+/// From this length on a text sessions share is counted once. A shorter one
+/// is not worth the look at the database's texts.
+const SHARED_FROM: usize = 256;
+/// The first statement of a session that holds nothing is taken up to this
+/// size, whatever the others hold.
+const FIRST: u64 = 1 << 20;
 
 /// Why something is not kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Full {
     Session,
     Database,
+    /// The session holds nothing it could close: the others' first
+    /// statements take what there is for those.
+    Others,
 }
 
 impl Full {
@@ -38,6 +56,10 @@ impl Full {
                 "the prepared statements and variables of this database's sessions take all the memory they may: close \
                  some of them first"
             }
+            Full::Others => {
+                "the statements of this database's other sessions take all the memory they may, and this one is a long \
+                 one: try again when some of them have ended"
+            }
         }
     }
 }
@@ -48,7 +70,34 @@ pub(crate) fn statement_bytes(text: usize, params: usize) -> u64 {
     STATEMENT_ITSELF + 4 * text as u64 + 8 * params as u64
 }
 
-static DATABASES: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+/// What of [`statement_bytes`] is there once though many sessions hold the
+/// text. The rest, half the text's length and what a statement takes itself,
+/// each has of its own: 4 KB of text prepared by one more session took some
+/// 3 KB.
+fn once(text: usize) -> u64 {
+    4 * text as u64 - text as u64 / 2
+}
+
+/// What one database's sessions keep.
+#[derive(Default)]
+struct Pool {
+    /// In steps of [`STEP`]; a session that keeps less than one is not in it.
+    claimed: u64,
+    /// The texts sessions share, by where each is: how many hold it, and what
+    /// it counts. Whoever is counted here keeps it in place.
+    texts: HashMap<usize, (u32, u64)>,
+    texts_bytes: u64,
+    /// What sessions that held nothing were given though the total was taken.
+    first: u64,
+}
+
+impl Pool {
+    fn full(&self, more: u64) -> bool {
+        self.claimed.saturating_add(self.texts_bytes).saturating_add(more) > database_total()
+    }
+}
+
+static DATABASES: Mutex<Option<HashMap<String, Pool>>> = Mutex::new(None);
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -56,37 +105,85 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// What one database's sessions may keep together: a quarter of what the
 /// server may use. A pool of 200 sessions with 100 statements of 4 KB each
-/// counts 350 MB, though equal texts are in memory once.
+/// counts 100 MB when the texts are the same, 350 MB when each has its own.
 fn database_total() -> u64 {
     crate::core::large_memory::limit().map_or(512 << 20, |l| (l / 4).max(512 << 20))
 }
 
-/// What each database's sessions keep, in steps of [`STEP`]; a session that
-/// keeps less than one is not in it.
+/// What each database's sessions keep.
 pub(crate) fn by_database() -> HashMap<String, u64> {
-    lock(&DATABASES).clone().unwrap_or_default()
+    let all = lock(&DATABASES);
+    let sum = |p: &Pool| p.claimed + p.texts_bytes + p.first;
+    all.iter().flatten().map(|(name, pool)| (name.clone(), sum(pool))).filter(|(_, bytes)| *bytes > 0).collect()
+}
+
+/// Runs `with` on what `database` keeps, which is forgotten when it is empty.
+fn pool<T>(database: &str, with: impl FnOnce(&mut Pool) -> T) -> T {
+    let mut all = lock(&DATABASES);
+    let all = all.get_or_insert_with(HashMap::new);
+    if !all.contains_key(database) {
+        all.insert(database.to_string(), Pool::default());
+    }
+    let pool = all.get_mut(database).expect("put there above");
+    let done = with(pool);
+    if pool.claimed == 0 && pool.first == 0 && pool.texts.is_empty() {
+        all.remove(database);
+    }
+    done
 }
 
 fn claim(database: &str, more: u64) -> Result<(), Full> {
-    let mut all = lock(&DATABASES);
-    let all = all.get_or_insert_with(HashMap::new);
-    let held = all.get(database).copied().unwrap_or(0);
-    if held.saturating_add(more) > database_total() {
-        return Err(Full::Database);
-    }
-    all.insert(database.to_string(), held + more);
-    Ok(())
+    pool(database, |p| {
+        if p.full(more) {
+            return Err(Full::Database);
+        }
+        p.claimed += more;
+        Ok(())
+    })
 }
 
 fn give_back(database: &str, less: u64) {
-    let mut all = lock(&DATABASES);
-    let Some(all) = all.as_mut() else { return };
-    if let Some(held) = all.get_mut(database) {
-        *held = held.saturating_sub(less);
-        if *held == 0 {
-            all.remove(database);
+    pool(database, |p| p.claimed = p.claimed.saturating_sub(less));
+}
+
+/// Counts a first statement as `now` bytes that was `was`.
+fn claim_first(database: &str, was: u64, now: u64) -> Result<(), Full> {
+    pool(database, |p| {
+        let first = p.first.saturating_sub(was).saturating_add(now);
+        if now > was && now > FIRST && first > database_total() / 2 {
+            return Err(Full::Others);
         }
-    }
+        p.first = first;
+        Ok(())
+    })
+}
+
+/// A shared text in one more statement. `few`: its session holds next to
+/// nothing, and has it also when the total is taken.
+fn hold_text(database: &str, text: usize, bytes: u64, few: bool) -> Result<(), Full> {
+    pool(database, |p| {
+        if let Some((holders, _)) = p.texts.get_mut(&text) {
+            *holders += 1;
+            return Ok(());
+        }
+        if !few && p.full(bytes) {
+            return Err(Full::Database);
+        }
+        p.texts.insert(text, (1, bytes));
+        p.texts_bytes += bytes;
+        Ok(())
+    })
+}
+
+fn let_go_of_text(database: &str, text: usize) {
+    pool(database, |p| {
+        let Some((holders, bytes)) = p.texts.get_mut(&text) else { return };
+        *holders -= 1;
+        if *holders == 0 {
+            p.texts_bytes -= *bytes;
+            p.texts.remove(&text);
+        }
+    });
 }
 
 /// One session's account.
@@ -107,8 +204,10 @@ struct Session {
 
 #[derive(Debug, Default)]
 struct Counted {
-    /// Everything kept.
+    /// Everything kept, shared texts and first statements included.
     bytes: u64,
+    /// What of it the session has to itself and in its database's total.
+    own: u64,
     /// The part of it the session's own limit is for.
     limited: u64,
     /// What was taken of the database's total for it.
@@ -132,11 +231,35 @@ impl Account {
     pub(crate) fn keep(&mut self, database: &str, bytes: u64, limited: bool) -> Result<Option<Kept>, Full> {
         match self.most() {
             None => Ok(None),
-            Some(most) => self.keep_counted(database, bytes, limited, most).map(Some),
+            Some(most) => self.keep_counted(database, bytes, limited, None, most).map(Some),
         }
     }
 
-    fn keep_counted(&mut self, database: &str, bytes: u64, limited: bool, most: u64) -> Result<Kept, Full> {
+    /// [`Self::keep`] for a prepared statement. `shared` is its text where
+    /// other sessions that prepared the same hold the same allocation.
+    #[inline]
+    pub(crate) fn keep_statement(
+        &mut self,
+        database: &str,
+        bytes: u64,
+        limited: bool,
+        shared: Option<&Arc<str>>,
+    ) -> Result<Option<Kept>, Full> {
+        match self.most() {
+            None => Ok(None),
+            Some(most) => self.keep_counted(database, bytes, limited, Some(shared), most).map(Some),
+        }
+    }
+
+    /// `statement`: it is one, with its text where that is shared.
+    fn keep_counted(
+        &mut self,
+        database: &str,
+        bytes: u64,
+        limited: bool,
+        statement: Option<Option<&Arc<str>>>,
+        most: u64,
+    ) -> Result<Kept, Full> {
         let session = match &self.session {
             // One that keeps something stays with its first database, also
             // when the session has gone to another: its limit is one.
@@ -147,10 +270,22 @@ impl Account {
                 new
             }
         };
-        let mut kept = Kept { session, bytes: 0, limited };
+        let mut kept = Kept { session, bytes: 0, limited, statement: statement.is_some(), first: false, text: None };
+        if let Some(text) = statement.flatten().filter(|t| t.len() >= SHARED_FROM) {
+            let shared = once(text.len()).min(bytes);
+            let few = lock(&kept.session.counted).bytes < STEP;
+            hold_text(&kept.session.database, at(text), shared, few)?;
+            // From here on its drop lets go of the text.
+            kept.text = Some((text.clone(), shared));
+        }
         kept.resize(bytes)?;
         Ok(kept)
     }
+}
+
+/// Where a shared text is, which tells it from every other while it is held.
+fn at(text: &Arc<str>) -> usize {
+    Arc::as_ptr(text).cast::<u8>() as usize
 }
 
 /// Something kept, counted until it is dropped.
@@ -159,6 +294,13 @@ pub(crate) struct Kept {
     session: Arc<Session>,
     bytes: u64,
     limited: bool,
+    /// A prepared statement, which a session that holds nothing is given.
+    statement: bool,
+    /// It was given so, and is in [`Pool::first`].
+    first: bool,
+    /// The text it shares, held so that it stays where it is, and what of
+    /// `bytes` is counted once for all who have it.
+    text: Option<(Arc<str>, u64)>,
 }
 
 impl Kept {
@@ -167,33 +309,62 @@ impl Kept {
         self.limited
     }
 
+    /// What of `bytes` is the session's own.
+    fn own(&self, bytes: u64) -> u64 {
+        bytes.saturating_sub(self.text.as_ref().map_or(0, |(_, shared)| *shared))
+    }
+
     /// Counts it as `bytes` from now on; an error leaves it as it was. To
     /// take less never fails.
     pub(crate) fn resize(&mut self, bytes: u64) -> Result<(), Full> {
-        let mut counted = lock(&self.session.counted);
+        let session = &self.session;
+        let mut counted = lock(&session.counted);
         let limited = match self.limited {
             true => counted.limited - self.bytes + bytes,
             false => counted.limited,
         };
-        if bytes > self.bytes && self.limited && limited > self.session.most {
+        if bytes > self.bytes && self.limited && limited > session.most {
             return Err(Full::Session);
         }
-        let all = counted.bytes - self.bytes + bytes;
-        let share = if all < STEP { 0 } else { all.next_multiple_of(STEP) };
-        if share > counted.claimed {
-            claim(&self.session.database, share - counted.claimed)?;
-            counted.claimed = share;
-        } else if share == 0 || counted.claimed - share > STEP {
-            // One step is kept, so that a statement prepared and closed over
-            // and over at the edge of one does not come back each time.
-            if counted.claimed > share {
-                give_back(&self.session.database, counted.claimed - share);
+        let others = counted.bytes - self.bytes;
+        let (was, now) = (self.own(self.bytes), self.own(bytes));
+        if self.first {
+            claim_first(&session.database, was, now)?;
+        } else {
+            let own = counted.own - was + now;
+            match counted.set_own(&session.database, own) {
+                Ok(()) => {}
+                Err(_) if self.statement && others < STEP => {
+                    claim_first(&session.database, 0, now)?;
+                    counted.own -= was;
+                    self.first = true;
+                }
+                Err(full) => return Err(full),
             }
-            counted.claimed = share;
         }
-        counted.bytes = all;
+        counted.bytes = others + bytes;
         counted.limited = limited;
         self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl Counted {
+    /// Takes what `own` bytes need of the database's total, or gives back.
+    fn set_own(&mut self, database: &str, own: u64) -> Result<(), Full> {
+        let share = if own < STEP { 0 } else { own.next_multiple_of(STEP) };
+        if share > self.claimed {
+            claim(database, share - self.claimed)?;
+            self.claimed = share;
+        } else if share == 0 || self.claimed - share > STEP {
+            // One step is kept, so that a statement prepared and closed over
+            // and over at the edge of one does not come back each time.
+            if self.claimed > share {
+                give_back(database, self.claimed - share);
+            }
+            self.claimed = share;
+        }
+        self.own = own;
         Ok(())
     }
 }
@@ -201,6 +372,9 @@ impl Kept {
 impl Drop for Kept {
     fn drop(&mut self) {
         let _ = self.resize(0);
+        if let Some((text, _)) = self.text.take() {
+            let_go_of_text(&self.session.database, at(&text));
+        }
     }
 }
 
@@ -241,17 +415,81 @@ mod tests {
 
     #[test]
     fn a_databases_sessions_have_a_total() {
-        let total = database_total();
+        let total = database_total() / STEP * STEP;
         let mut one = Account { most: Some(u64::MAX), ..Default::default() };
         let mut two = Account { most: Some(u64::MAX), ..Default::default() };
         let held = one.keep("kept_total", total - (1 << 20), true).unwrap();
         assert_eq!(two.keep("kept_total", 3 << 20, true).err(), Some(Full::Database));
         assert!(two.keep("kept_total", 1000, true).is_ok(), "a small one is not in it");
+
+        // A statement of a session that holds nothing is taken all the same,
+        // and one more after it is not.
+        let mut first = two.keep_statement("kept_total", 3 << 20, true, None).unwrap().unwrap();
+        assert_eq!(of("kept_total"), total + (2 << 20));
+        first.resize(4 << 20).unwrap();
+        assert_eq!(two.keep_statement("kept_total", 3 << 20, true, None).err(), Some(Full::Database));
+        assert_eq!(two.keep("kept_total", 3 << 20, true).err(), Some(Full::Database));
+        drop(first);
+        assert_eq!(of("kept_total"), total - (1 << 20));
         assert!(two.keep("kept_other", 3 << 20, true).is_ok(), "another database has its own");
         // Gone with the session.
         drop((held, one));
         assert!(two.keep("kept_total", 3 << 20, true).is_ok());
         assert_eq!(of("kept_total"), 0);
+    }
+
+    /// What sessions that hold nothing are given past the total has an end
+    /// for the long ones, and small ones are always taken.
+    #[test]
+    fn first_statements_are_bounded_together() {
+        let total = database_total() / STEP * STEP;
+        let mut all = Account { most: Some(u64::MAX), ..Default::default() };
+        let _held = all.keep("kept_first_ones", total, true).unwrap();
+        let mut sessions = Vec::new();
+        let mut take = |bytes: u64| -> Result<(), Full> {
+            let mut account = Account { most: Some(u64::MAX), ..Default::default() };
+            let kept = account.keep_statement("kept_first_ones", bytes, false, None)?;
+            sessions.push((account, kept));
+            Ok(())
+        };
+        assert_eq!(take(total / 2), Ok(()));
+        assert_eq!(take(2 << 20), Err(Full::Others));
+        assert_eq!(take(FIRST), Ok(()));
+        assert_eq!(of("kept_first_ones"), total + total / 2 + FIRST);
+        drop(sessions);
+        assert_eq!(of("kept_first_ones"), total);
+    }
+
+    /// Catches a text counted for each session that has it, and one that is
+    /// still counted when the last of them has let go.
+    #[test]
+    fn a_shared_text_counts_once() {
+        let texts: Vec<Arc<str>> = (0..100).map(|i| format!("{i:4096}").into()).collect();
+        let bytes = statement_bytes(4096, 5);
+        let mut pool = Vec::new();
+        for _ in 0..600 {
+            let mut account = Account { most: Some(MOST), ..Default::default() };
+            let kept: Vec<_> =
+                texts.iter().map(|t| account.keep_statement("kept_shared", bytes, true, Some(t)).unwrap()).collect();
+            pool.push((account, kept));
+        }
+        // Counted for each it would be 1 GB, past the total.
+        let (all, once) = (of("kept_shared"), once(4096) * 100);
+        assert!(all < 600 * 100 * bytes / 3, "{all}");
+        assert_eq!(all - once, 600 * (100 * (bytes - self::once(4096))).next_multiple_of(STEP));
+
+        let last = pool.pop().unwrap();
+        drop(pool);
+        assert!(of("kept_shared") > once, "one has them still");
+        drop(last);
+        assert_eq!(of("kept_shared"), 0);
+        assert!(texts.iter().all(|t| Arc::strong_count(t) == 1));
+
+        // The session's own limit counts it whole.
+        let mut account = Account { most: Some(bytes + 100), ..Default::default() };
+        let _one = account.keep_statement("kept_shared", bytes, true, Some(&texts[0])).unwrap();
+        assert_eq!(account.keep_statement("kept_shared", bytes, true, Some(&texts[0])).err(), Some(Full::Session));
+        assert_eq!(of("kept_shared"), self::once(4096));
     }
 
     /// What an ORM's pool keeps: 200 sessions, 100 statements of 4 KB each.

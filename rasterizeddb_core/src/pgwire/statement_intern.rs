@@ -120,6 +120,11 @@ pub(super) fn sql(text: &str) -> Arc<str> {
         .intern(hash, |t| t == text, || Arc::from(text))
 }
 
+/// Whether [`sql`] answers every session with the same copy of `text`.
+pub(super) fn shares(text: &str) -> bool {
+    text.len() <= LONGEST_TEXT
+}
+
 /// The shared copy of a described column list.
 pub(super) fn fields(list: &[(String, DbType)]) -> Fields {
     if list.len() > MOST_COLUMNS {

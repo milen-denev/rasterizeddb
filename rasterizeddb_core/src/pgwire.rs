@@ -5333,10 +5333,13 @@ where
         _ => (Vec::new(), PreparedSelect::Unknown, None),
     };
     let named = !stmt_name.is_empty();
+    // Shared with every other session that prepared the same text.
+    let sql = statement_intern::sql(&query);
     let kept = match named || query.len() >= COUNTED_UNNAMED {
         true => {
             let bytes = kept_bytes(query.len(), param_oids.len(), named);
-            state.kept.keep(&state.database_name, bytes, named)
+            let shared = (named && statement_intern::shares(&sql)).then_some(&sql);
+            state.kept.keep_statement(&state.database_name, bytes, named, shared)
         }
         false => Ok(None),
     };
@@ -5348,8 +5351,7 @@ where
         described: None,
         shape_refused: false,
         undescribed: false,
-        // Shared with every other session that prepared the same text.
-        sql: statement_intern::sql(&query),
+        sql,
         param_oids,
         value_free: value_free_shape(&query),
         write: learned_write::Learned::default(),
@@ -20021,7 +20023,7 @@ where
             }
             let text = body.len() + types.iter().map(String::len).sum::<usize>();
             let bytes = crate::core::kept::statement_bytes(text, types.len());
-            let kept = match state.kept.keep(&state.database_name, bytes, true) {
+            let kept = match state.kept.keep_statement(&state.database_name, bytes, true, None) {
                 Ok(kept) => kept.map(StdArc::new),
                 Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
             };
