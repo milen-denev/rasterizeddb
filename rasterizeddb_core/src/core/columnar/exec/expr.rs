@@ -635,6 +635,18 @@ fn in_one_type(ty: Ty, items: Vec<(BE, bool)>) -> Result<(Vec<BE>, DbType), Stri
         let items = items.into_iter().map(|(b, _)| to_real(b)).collect::<Result<_, _>>()?;
         return Ok((items, DbType::F32));
     }
+    // A `json` is beside others and untyped strings that are documents. Any
+    // other text has no type in common with it, which the row executor says.
+    if ty == Ty::Str && items.iter().any(|(b, _)| b.db == DbType::JSONTEXT) {
+        let read = |b: &BE| {
+            matches!(&b.k, K::Lit(Scalar::Str(t))
+                if std::str::from_utf8(t).is_ok_and(|t| crate::core::value_codec::check_json_text(t).is_ok()))
+        };
+        if !items.iter().all(|(b, bare)| null(b) || b.db == DbType::JSONTEXT || (*bare && read(b))) {
+            return Err("a json beside a text".into());
+        }
+        return Ok((items.into_iter().map(|(b, _)| b).collect(), DbType::JSONTEXT));
+    }
     if ty == Ty::Str && items.iter().any(|(b, _)| blank_padded(&b.db)) {
         let first = items.iter().find(|(b, _)| !null(b)).map(|(b, _)| b.db.clone());
         if let Some(db) = first
@@ -1597,6 +1609,10 @@ pub fn union_type(a: &(Ty, DbType), b: &(Ty, DbType)) -> Result<(Ty, DbType), St
         return Ok(a.clone());
     }
     let ty = unify(a.0, b.0)?;
+    // (Or a constant, which the row executor tells from a text.)
+    if (a.1 == DbType::JSONTEXT) != (b.1 == DbType::JSONTEXT) {
+        return Err("a UNION of a json and a text".into());
+    }
     Ok(match ty {
         Ty::Int => (ty, int_db(int_width(&a.1).max(int_width(&b.1)))),
         // One of a pair whose values are kept alike and shown apart.
