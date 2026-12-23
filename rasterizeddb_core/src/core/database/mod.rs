@@ -3,6 +3,9 @@ pub mod identity;
 pub mod generation;
 pub mod incompat;
 pub mod index_checkpoint;
+pub mod opening;
+#[cfg(test)]
+mod opening_tests;
 #[cfg(feature = "sharding_2pc")]
 mod prepared;
 #[cfg(feature = "sharding_2pc")]
@@ -1862,6 +1865,11 @@ impl Database {
             // its records describe, and the replay that runs once the cause is
             // cleared would put the older records back over them, silently. So
             // the open is refused, as the other fatal startup paths are.
+            //
+            // One at a time per directory: it may be a storage location of
+            // another database too (`opening.rs`).
+            let location_lock = opening::location_lock(location);
+            let _alone = location_lock.lock();
             match crate::core::wal::open_and_recover(location) {
                 Ok((w, stats)) => {
                     if stats.applied > 0 || stats.rolled_back > 0 {
