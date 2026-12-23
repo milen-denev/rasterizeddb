@@ -108,7 +108,37 @@ const BRANCHES: [(&str, &str, &str); 18] = [
     ),
 ];
 
-const OUTER: [(&str, &str, &str); 20] = [
+const OUTER: [(&str, &str, &str); 26] = [
+    (
+        "SELECT x.id, (SELECT count(*) FROM e2 k WHERE k.r = y.r) AS c, (SELECT max(k.id) FROM e2 k WHERE k.r = y.r) AS m FROM e1 x LEFT JOIN e2 y ON y.id = x.r AND x.id = 1",
+        "id|c|m",
+        "1|2|2 / 2|0|NULL / 3|0|NULL",
+    ),
+    (
+        "SELECT x.id, (SELECT coalesce(sum(k.n), 0) FROM e2 k WHERE k.id >= y.id) AS c FROM e1 x LEFT JOIN e2 y ON y.id = x.id AND x.id < 3",
+        "id|c",
+        "1|9.00 / 2|7.50 / 3|0",
+    ),
+    (
+        "SELECT (SELECT count(*) FROM e2 k WHERE k.r = y.r) AS c, count(*) FROM e1 x LEFT JOIN e2 y ON y.id = x.r GROUP BY y.r",
+        "c|count",
+        "0|2 / 2|1",
+    ),
+    (
+        "SELECT x.id FROM e1 x WHERE (x.id < ALL (SELECT k.b FROM e2 k WHERE k.id >= x.id)) IS NULL",
+        "id",
+        "1 / 2",
+    ),
+    (
+        "SELECT x.id FROM e1 x WHERE (x.id < ANY (SELECT k.b FROM e2 k WHERE k.id >= x.id)) = false",
+        "id",
+        "3",
+    ),
+    (
+        "SELECT x.id FROM e1 x WHERE x.id > 1 AND (x.id < ALL (SELECT k.b FROM e2 k WHERE k.id > x.id) OR x.id = 9)",
+        "id",
+        "2 / 3",
+    ),
     (
         "SELECT x.id, (SELECT count(*) FROM e2 k WHERE k.r = y.r) AS c FROM e1 x LEFT JOIN e2 y ON y.id = x.r",
         "id|c",
@@ -254,7 +284,12 @@ const GROUPS: [(&str, &str, &str); 8] = [
     ),
 ];
 
-const EVERY_KIND: [(&str, &str, &str); 8] = [
+const EVERY_KIND: [(&str, &str, &str); 9] = [
+    (
+        "SELECT upper(t) || '-', k * 2, count(*) FROM w GROUP BY upper(t), k",
+        "?column?|?column?|count",
+        "X-|10|1 / Y-|12|1 / Z-|14|1",
+    ),
     (
         "SELECT (k+1)*2, count(*) FROM w GROUP BY k+1",
         "?column?|count",
