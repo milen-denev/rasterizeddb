@@ -2702,7 +2702,8 @@ pub(crate) fn exists_over_set_operation(sql: &str) -> Option<String> {
 /// `x` is one column; bare, it is qualified with the outer relation (inside
 /// the subquery a bare name would be the subquery's own column), so only a
 /// statement with one outer relation is rewritten then. A subquery that
-/// groups, limits, orders or combines is left as written.
+/// groups, limits, orders or combines is read as a table of its rows first
+/// (`subquery_rows`).
 pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
     use crate::core::rql::join::{find_keyword, find_phrase};
     use crate::core::rql::subquery;
@@ -2723,13 +2724,12 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         }
         let inner = sub.inner_sql.trim();
         let outer = outer_relation_names_at(&current, sub.start);
-        let reads_outer = subquery::outer_refs(inner)
-            .iter()
-            .any(|(qualifier, _)| outer.iter().any(|o| o.eq_ignore_ascii_case(qualifier)))
-            || subquery::from_list_reads_outer(inner, &outer);
+        let reads_outer = subquery_reads_outer(inner, &outer);
         if !reads_outer {
             continue;
         }
+        let as_a_table = crate::core::rql::subquery_rows::as_a_table(inner);
+        let inner = as_a_table.as_deref().unwrap_or(inner);
         let Some(from_at) = find_keyword(inner, "FROM", 0) else { continue };
         if find_phrase(inner, &["GROUP", "BY"], 0).is_some()
             || find_phrase(inner, &["ORDER", "BY"], 0).is_some()
@@ -2832,7 +2832,16 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
             // A value (a select item, under a NOT, in a CASE): all three,
             // NULL when no row is equal and one may be.
             let (hit, miss) = if negated { ("FALSE", "TRUE") } else { ("TRUE", "FALSE") };
-            format!("(CASE WHEN {equal} THEN {hit} WHEN {maybe} THEN NULL ELSE {miss} END)")
+            let value = format!("(CASE WHEN {equal} THEN {hit} WHEN {maybe} THEN NULL ELSE {miss} END)");
+            // A whole select item keeps its name: a CASE has one of its own.
+            let before = current[..lhs_start].trim_end();
+            let after = current[sub.end..].trim_start();
+            let starts_item = before.ends_with(',') || before.len() >= 6 && before.as_bytes()[before.len() - 6..].eq_ignore_ascii_case(b"SELECT");
+            let whole_item = starts_item
+                && (after.starts_with(',') || crate::core::sql_scan::starts_with_keyword(after, "FROM"))
+                && find_keyword(&current, "FROM", 0).is_some_and(|f| f >= sub.end)
+                && crate::core::rql::expr::Nesting::of(&current).top_level(lhs_start);
+            if whole_item { format!("{value} AS \"?column?\"") } else { value }
         };
         current = format!("{}{}{}", &current[..lhs_start], exists, &current[sub.end..]);
         from = lhs_start + exists.len();
@@ -2854,7 +2863,8 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
 ///
 /// Read as one value, the subquery failed for its second row (21000). An
 /// aggregate with no groups is one value, and compared as that. A subquery
-/// that groups, limits or combines is left as written.
+/// that groups, limits or combines is read as a table of its rows first
+/// (`subquery_rows`).
 pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
     use crate::core::rql::join::{find_keyword, find_phrase};
     use crate::core::rql::subquery;
@@ -2878,13 +2888,13 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
         }
         let inner = found.inner_sql.trim();
         let outer = outer_relation_names_at(&current, found.start);
-        let reads_outer = subquery::outer_refs(inner)
-            .iter()
-            .any(|(qualifier, _)| outer.iter().any(|o| o.eq_ignore_ascii_case(qualifier)))
-            || subquery::from_list_reads_outer(inner, &outer);
+        let reads_outer = subquery_reads_outer(inner, &outer);
         if !reads_outer || !crate::core::sql_scan::starts_with_keyword(inner, "SELECT") {
             continue;
         }
+        let as_a_table = crate::core::rql::subquery_rows::as_a_table(inner)
+            .filter(|_| !answers_one_aggregated_row(inner));
+        let inner = as_a_table.as_deref().unwrap_or(inner);
         let Some(from_at) = find_keyword(inner, "FROM", 0) else { continue };
         if find_phrase(inner, &["GROUP", "BY"], 0).is_some()
             || ["HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW"]
@@ -2940,6 +2950,28 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
         changed = true;
     }
     changed.then_some(current)
+}
+
+/// Whether `inner` reads a column of one of `outer`, anywhere in it.
+fn subquery_reads_outer(inner: &str, outer: &[String]) -> bool {
+    use crate::core::rql::subquery;
+    // With no FROM of its own every relation it names is another's.
+    let without_from = crate::core::rql::join::find_keyword(inner, "FROM", 0).is_none().then(|| format!("{inner} FROM __none"));
+    subquery::outer_refs(without_from.as_deref().unwrap_or(inner))
+        .iter()
+        .any(|(qualifier, _)| outer.iter().any(|o| o.eq_ignore_ascii_case(qualifier)))
+        || subquery::from_list_reads_outer(inner, outer)
+}
+
+/// Whether `inner` is one aggregated row over what it reads: aggregates, and
+/// nothing that makes more rows, or fewer, of them.
+fn answers_one_aggregated_row(inner: &str) -> bool {
+    use crate::core::rql::join::find_keyword;
+    let Some(from_at) = find_keyword(inner, "FROM", 0) else { return false };
+    !crate::core::rql::lexer_query::find_aggregate_calls(&inner[..from_at]).is_empty()
+        && !["GROUP", "HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW"]
+            .iter()
+            .any(|k| find_keyword(inner, k, 0).is_some())
 }
 
 /// Where the operand ending `text` begins: back over names, numbers,
@@ -3171,6 +3203,15 @@ fn single_outer_alias(sql: &str) -> Option<String> {
             .unwrap_or(sql.len());
         sql[from..end].to_string()
     };
+    // One query under a name, which a partitioned table is by now.
+    let written = list.trim();
+    if written.starts_with('(') {
+        let close = crate::core::sql_scan::matching_close(written, 0)?;
+        let after = written[close + 1..].trim();
+        let alias = crate::core::rql::lexer_query::leading_word(after, "AS").unwrap_or(after).trim_matches('"');
+        let one_word = !alias.is_empty() && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80);
+        return one_word.then(|| alias.to_string());
+    }
     if list.contains(',') || find_keyword(&list, "JOIN", 0).is_some() || list.contains('(') {
         return None;
     }

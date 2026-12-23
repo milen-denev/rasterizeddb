@@ -203,3 +203,61 @@ async fn a_row_value_is_counted_by_its_fields() {
     let sql = "SELECT count(DISTINCT (a, b)) FROM (VALUES ('x,y', 'z'), ('x', 'y,z'), ('null', NULL), (NULL, 'null')) v(a, b)";
     assert_eq!(said(&db, &mut s, sql).await, "4");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_inside_a_subquery_over_the_outer_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE parted (id int, v int) PARTITION BY RANGE (id)").await;
+    ok(&db, &mut s, "CREATE TABLE parted1 PARTITION OF parted FOR VALUES FROM (0) TO (3)").await;
+    ok(&db, &mut s, "CREATE TABLE parted2 PARTITION OF parted FOR VALUES FROM (3) TO (100)").await;
+    ok(&db, &mut s, "CREATE TABLE i (id int PRIMARY KEY, v int)").await;
+    ok(&db, &mut s, "INSERT INTO i VALUES (1, 1), (2, 2), (3, 4)").await;
+    let mut tables = vec!["parted".to_string()];
+    for (n, stored) in STORED.iter().enumerate() {
+        ok(&db, &mut s, &format!("CREATE TABLE o{n} (id int PRIMARY KEY, v int){stored}")).await;
+        tables.push(format!("o{n}"));
+    }
+    let a = "WITH a AS (SELECT i.v * 10 AS x FROM i WHERE i.id = o.id)";
+    for table in &tables {
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (1, 10), (2, 20), (3, 30), (4, NULL)")).await;
+        for (sql, answer) in [
+            ("WHERE v IN ({a} SELECT x FROM a UNION SELECT 30)", "1;2;3"),
+            ("WHERE v NOT IN ({a} SELECT x FROM a UNION ALL SELECT 11)", "3"),
+            ("WHERE v NOT IN (SELECT i.v * 10 FROM i WHERE i.id = o.id)", "3;4"),
+            ("WHERE v IN ({a} SELECT * FROM a)", "1;2"),
+            ("WHERE v = ANY ({a} SELECT x FROM a EXCEPT SELECT 10)", "2"),
+            ("WHERE v IN (SELECT max(i.v) * 10 FROM i WHERE i.id <= o.id)", "1;2"),
+            ("WHERE v IN (SELECT i.v * 10 FROM i WHERE i.id <= o.id ORDER BY i.id DESC LIMIT 1)", "1;2"),
+            ("WHERE v IN (SELECT o.id * 10 EXCEPT SELECT 20)", "1;3"),
+            ("WHERE (id, v) IN (WITH a AS (SELECT i.id, i.v * 10 AS x FROM i WHERE i.id = o.id) SELECT id, x FROM a UNION SELECT 3, 30)", "1;2;3"),
+            ("WHERE v > ALL (WITH a AS (SELECT i.v * 5 AS x FROM i WHERE i.id = o.id) SELECT x FROM a UNION SELECT 10)", "2;3"),
+            ("WHERE v < ANY ({a} SELECT x FROM a UNION SELECT 11)", "1;3"),
+            ("WHERE EXISTS ({a} SELECT x FROM a WHERE x > 10)", "2;3"),
+            ("WHERE EXISTS ({a} SELECT x FROM a WHERE x > 10 UNION ALL SELECT 5 WHERE o.id = 1)", "1;2;3"),
+            ("WHERE ({a} SELECT max(x) FROM a) > 10", "2;3"),
+        ] {
+            let sql = format!("SELECT id FROM {table} o {} ORDER BY id", sql.replace("{a}", a));
+            assert_eq!(said(&db, &mut s, &sql).await, answer, "{sql}");
+        }
+        for (item, answer) in [
+            ("v IN ({a} SELECT x FROM a UNION SELECT 11)", "1|t;2|t;3|f;4|NULL"),
+            ("v >= ALL ({a} SELECT x FROM a UNION SELECT 11)", "1|f;2|t;3|f;4|NULL"),
+            ("({a}, b AS (SELECT sum(x) AS y FROM a) SELECT y FROM b)", "1|10;2|20;3|40;4|NULL"),
+            ("EXISTS ({a} SELECT x FROM a)", "1|t;2|t;3|t;4|f"),
+        ] {
+            let sql = format!("SELECT id, {} FROM {table} o ORDER BY id", item.replace("{a}", a));
+            assert_eq!(said(&db, &mut s, &sql).await, answer, "{sql}");
+        }
+        if table != "parted" {
+            let sql = format!("UPDATE {table} o SET v = v + 1 WHERE v IN ({a} SELECT x FROM a UNION SELECT 30) RETURNING id");
+            let mut wrote: Vec<String> = said(&db, &mut s, &sql).await.split(';').map(str::to_string).collect();
+            wrote.sort();
+            assert_eq!(wrote, ["1", "2", "3"], "{sql}");
+            ok(&db, &mut s, &format!("DELETE FROM {table} o WHERE v NOT IN (SELECT i.v * 10 + 1 FROM i WHERE i.id = o.id UNION SELECT 5)")).await;
+            assert_eq!(said(&db, &mut s, &format!("SELECT id, v FROM {table} ORDER BY id")).await, "1|11;2|21;4|NULL", "{table}");
+        }
+    }
+    let (_, columns) = described(&db, &mut s, "SELECT id, v IN (SELECT i.v FROM i WHERE i.id = o0.id) FROM o0").await.unwrap();
+    assert_eq!(columns.unwrap()[1].0, "?column?");
+}

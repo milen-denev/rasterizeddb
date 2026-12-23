@@ -122,6 +122,7 @@ pub(crate) mod select_aliases;
 pub(crate) mod set_branches;
 pub mod statement_snapshot;
 pub mod subquery;
+pub(crate) mod subquery_rows;
 pub mod type_modifier;
 /// Table-level and composite `UNIQUE` constraints.
 pub mod unique_key;
