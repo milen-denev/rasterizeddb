@@ -7680,7 +7680,7 @@ async fn serve_native_request(
             let place = crate::core::tenant_limits::place_soon(database, principal.superuser)
                 .await
                 .map_err(|refused| format!("{} (SQLSTATE {})", refused.message, refused.code))?;
-            Ok(admit_native(&context, database, &principal).await.map(|slot| (slot, place)))
+            Ok::<_, String>(admit_native(&context, database, &principal).await.map(|slot| (slot, place)))
         })
         .await;
     match admitted {

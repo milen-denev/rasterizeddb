@@ -384,6 +384,9 @@ pub(crate) struct Message {
     pub(crate) kind: u8,
     pub(crate) status: u8,
     pub(crate) payload: Vec<u8>,
+    /// Why its payload was read off unseen and is empty here: the server had
+    /// no room for it.
+    pub(crate) refused: Option<&'static str>,
 }
 
 /// Reads messages and writes replies.
@@ -519,8 +522,9 @@ impl Wire {
         Ok(self.rbuf[self.rpos])
     }
 
-    /// The next whole message. One the server has no room for ends the
-    /// connection, with the reason.
+    /// The next whole message. One the server has no room for is read to its
+    /// end and comes back [refused](Message::refused); a connection the
+    /// memory guard closes is told why.
     pub(crate) async fn read(&mut self) -> io::Result<Message> {
         let read = self.read_joined().await;
         // The statement asks for its own room when it runs.
@@ -538,6 +542,8 @@ impl Wire {
     async fn read_joined(&mut self) -> io::Result<Message> {
         let mut payload = Vec::new();
         let mut first: Option<(u8, u8)> = None;
+        let mut refused: Option<&'static str> = None;
+        let mut whole = 0usize;
         loop {
             self.fill(8).await?;
             let h = &self.rbuf[self.rpos..self.rpos + 8];
@@ -552,16 +558,23 @@ impl Wire {
             }
             self.rpos += 8;
             self.fill(len - 8).await?;
-            if payload.len() + len - 8 > self.max_message {
+            whole += len - 8;
+            if whole > self.max_message {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "TDS message too large",
                 ));
             }
-            self.receiving
-                .reserve(&mut payload, len - 8)
-                .map_err(|why| io::Error::new(io::ErrorKind::OutOfMemory, why))?;
-            payload.extend_from_slice(&self.rbuf[self.rpos..self.rpos + len - 8]);
+            if refused.is_none()
+                && let Err(why) = self.receiving.reserve_soon(&mut payload, len - 8).await
+            {
+                refused = Some(why);
+                payload = Vec::new();
+                self.receiving.let_go();
+            }
+            if refused.is_none() {
+                payload.extend_from_slice(&self.rbuf[self.rpos..self.rpos + len - 8]);
+            }
             self.rpos += len - 8;
             if first.is_none() {
                 first = Some((kind, status));
@@ -579,6 +592,7 @@ impl Wire {
             kind,
             status,
             payload,
+            refused,
         })
     }
 
@@ -2217,6 +2231,39 @@ pub(crate) fn read_params(r: &mut Reader<'_>) -> io::Result<Vec<Param>> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A message the server has no room for is read to its end, and the one
+    /// after it is whole.
+    #[tokio::test]
+    async fn a_message_without_room_comes_back_refused() {
+        use super::*;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut wire = Wire::new(TdsStream::Plain(Shim::new(Base::Tcp(server), Vec::new())));
+        wire.max_message = MAX_MESSAGE;
+        wire.receiving.refuse = true;
+        let packet = |status: u8, body: &[u8]| {
+            let mut out = vec![PT_SQL_BATCH, status];
+            out.extend_from_slice(&(body.len() as u16 + 8).to_be_bytes());
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(body);
+            out
+        };
+        let mut sent = packet(ST_RESET_CONNECTION, &[1; 32_000]);
+        for _ in 0..40 {
+            sent.extend(packet(0, &[1; 32_000]));
+        }
+        sent.extend(packet(ST_EOM, &[1; 10]));
+        sent.extend(packet(ST_EOM, b"next"));
+        let sends = tokio::spawn(async move { client.write_all(&sent).await.map(|()| client) });
+        let first = wire.read().await.unwrap();
+        assert!(first.refused.is_some() && first.payload.is_empty());
+        assert_eq!((first.kind, first.status), (PT_SQL_BATCH, ST_RESET_CONNECTION), "a pool's reset is not lost");
+        let next = wire.read().await.unwrap();
+        assert_eq!((next.refused, &next.payload[..]), (None, &b"next"[..]));
+        sends.await.unwrap().unwrap();
+    }
 
     /// VARCHAR parameters decoded by their collation's code page (Keycloak
     /// over mssql-jdbc with sendStringParametersAsUnicode=false).

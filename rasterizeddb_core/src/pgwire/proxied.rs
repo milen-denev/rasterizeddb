@@ -206,8 +206,9 @@ async fn serve_proxied<S>(
     limits: ConnectionLimits,
     stream: S,
     parameters: HashMap<String, String>,
-    // A MySQL or SQL Server client's own session, not a gateway's.
-    front_end: bool,
+    // The front end's, for a MySQL or SQL Server client's own session;
+    // `None` for a gateway's.
+    port: Option<&'static str>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -232,8 +233,9 @@ where
     // The database's own limits (T7). A gateway's session has its place
     // from the shard's side of the link (`core::shard::rshard`), which keeps
     // sessions between two clients.
-    let opened = if front_end {
-        tenant_limits::open(&database, &login.user, "proxied", login.superuser)
+    let opened = if let Some(name) = port {
+        let port = tenant_limits::Port { name, takes: limits.max_connections };
+        tenant_limits::open(&database, &login.user, "proxied", login.superuser, Some(port))
     } else {
         tenant_limits::admit(&database, &login.user, "proxied", login.superuser)
     };
@@ -316,6 +318,9 @@ pub(crate) struct BridgeOptions {
     /// The front end asks for a large message's memory itself, before the
     /// message reaches it (`core::large_memory`): the session does not.
     pub(crate) room_given: bool,
+    /// The port the client came to (`mysql`, `tds`); `None` for a gateway's
+    /// session.
+    pub(crate) port: Option<&'static str>,
 }
 
 /// Why a session could not be opened.
@@ -492,11 +497,12 @@ impl PgBridge {
             lenient_booleans,
             implicit_assignment,
             room_given,
+            port,
         } = options;
         // A front-end node (B4.7): the session runs on the cluster, and this
         // node's database is the copy of its schema the front end reads.
         if let Some(gateway) = upstream() {
-            let _ = (limits, watch, parameters, lenient_booleans, implicit_assignment, room_given);
+            let _ = (limits, watch, parameters, lenient_booleans, implicit_assignment, room_given, port);
             drop(guard);
             return Self::open_remote(gateway, database, database_name, login).await;
         }
@@ -506,7 +512,7 @@ impl PgBridge {
         let effective = login.clone();
         let (client, server) = tokio::io::duplex(BRIDGE_PIPE);
         let session = async move {
-            if let Err(e) = serve_proxied(catalog, guard, login, limits, server, parameters, implicit_assignment).await {
+            if let Err(e) = serve_proxied(catalog, guard, login, limits, server, parameters, port).await {
                 log::debug!("proxied session ended: {e}");
             }
         };

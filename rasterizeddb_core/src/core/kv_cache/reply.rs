@@ -104,19 +104,22 @@ pub struct Resp<'a> {
     /// reply that is not bounded: a write's, which is what the write took
     /// out of the store and what its peers are told of.
     pub(super) room: Option<&'a mut Receiving>,
+    /// Where the reply begins in `out`.
+    start: usize,
     /// A value found no room and was left out; see [`Resp::finish`].
-    full: bool,
+    pub(super) full: bool,
 }
 
 impl<'a> Resp<'a> {
     pub fn new(out: &'a mut Vec<u8>, v3: bool) -> Resp<'a> {
-        Resp { out, v3, room: None, full: false }
+        Resp { start: out.len(), out, v3, room: None, full: false }
     }
 
-    /// One whose large replies take room, and where customers share the
-    /// server are at most as large as a command may be.
+    /// One whose large replies are counted. Where customers share the server
+    /// they take room, and are at most as large as a command may be; but for
+    /// a reply that is one stored value, which is sent whatever its size.
     pub(super) fn bounded(out: &'a mut Vec<u8>, v3: bool, room: &'a mut Receiving) -> Resp<'a> {
-        Resp { out, v3, room: Some(room), full: false }
+        Resp { start: out.len(), out, v3, room: Some(room), full: false }
     }
 
     /// Whether `more` bytes have room in a buffer that is, or becomes, large.
@@ -124,9 +127,15 @@ impl<'a> Resp<'a> {
     #[inline(never)]
     pub(super) fn fits(&mut self, more: usize) -> bool {
         let Some(room) = &mut self.room else { return true };
-        let within = !crate::core::policy_hooks::installed() || self.out.len().saturating_add(more) <= SHARED_QUERY;
         // With what frames the value.
-        self.full |= !within || room.reserve(self.out, more.saturating_add(32)).is_err();
+        let framed = more.saturating_add(32);
+        let fits = if self.out.len() == self.start {
+            room.reserve_stored(self.out, framed).is_ok()
+        } else {
+            let within = !crate::core::policy_hooks::installed() || self.out.len().saturating_add(more) <= SHARED_QUERY;
+            within && room.reserve(self.out, framed).is_ok()
+        };
+        self.full |= !fits;
         !self.full
     }
 

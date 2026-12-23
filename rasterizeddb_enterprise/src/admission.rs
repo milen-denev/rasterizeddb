@@ -84,6 +84,16 @@ impl Capacity {
     }
 }
 
+/// A number of bytes as an operator writes it: `500MB`, `20 GB`.
+pub(crate) fn size(v: &str) -> Result<u64, String> {
+    let up = v.to_ascii_uppercase();
+    let (num, mul) = [("TB", 1u64 << 40), ("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10), ("B", 1)]
+        .iter()
+        .find_map(|(suf, m)| up.strip_suffix(suf).map(|n| (n.trim().to_string(), *m)))
+        .unwrap_or((up.clone(), 1));
+    num.parse::<u64>().map(|n| n * mul).map_err(|_| format!("storage = {v:?}"))
+}
+
 impl State {
     pub fn admits(&self, database: &str) -> bool {
         !self.locked || self.databases.contains(database)
@@ -120,7 +130,7 @@ impl State {
                     let (k, v) = item.split_once('=').ok_or_else(|| format!("{item:?}: write key=value"))?;
                     let n = |v: &str| v.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| format!("{k} = {v:?} is not a number above 0"));
                     match k {
-                        "storage" => c.storage_bytes = Some(crate::tenants::size(v).ok().filter(|n| *n > 0).ok_or_else(|| format!("storage = {v:?}"))?),
+                        "storage" => c.storage_bytes = Some(size(v).ok().filter(|n| *n > 0).ok_or_else(|| format!("storage = {v:?}"))?),
                         "connections" => c.connections = Some(n(v)?),
                         "databases" => c.databases = Some(n(v)?),
                         _ => return Err(format!("unknown capacity {k:?} (storage, connections, databases)")),

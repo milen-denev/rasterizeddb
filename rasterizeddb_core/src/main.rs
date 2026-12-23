@@ -2597,8 +2597,8 @@ fn main() -> std::io::Result<()> {
         // for a few seconds (`idle_trim`); `RDB_IDLE_TRIM=0` turns it off.
         rasterizeddb_core::idle_trim::server_runtime();
         rasterizeddb_core::idle_trim::spawn();
-        // A statement that computes holds up no other connection;
-        // `RDB_RUNTIME_PULSE=0` turns it off.
+        // With a tenancy policy, a statement that computes holds up no
+        // other connection; `RDB_RUNTIME_PULSE` (0 or 1) decides it.
         rasterizeddb_core::core::pulse::start();
 
         {

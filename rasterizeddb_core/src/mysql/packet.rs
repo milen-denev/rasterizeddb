@@ -140,6 +140,16 @@ pub(crate) struct Mark {
     flushes: u64,
 }
 
+/// A packet the server had no room for, read off unseen.
+struct Refused {
+    why: &'static str,
+    /// Its first byte: the command.
+    command: u8,
+}
+
+/// Answered with nothing, not even an error: the client reads no reply.
+const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
+
 /// What a client may send before it has authenticated.
 pub(crate) const MAX_LOGIN_PACKET: usize = 64 * 1024;
 
@@ -222,36 +232,95 @@ impl Packets {
     /// has no room for ends the connection, with the reason.
     pub(crate) async fn read(&mut self) -> io::Result<Vec<u8>> {
         let read = self.read_joined().await;
-        // The statement asks for its own room when it runs.
-        self.receiving.let_go();
-        if let Err(e) = &read
-            && e.kind() == io::ErrorKind::OutOfMemory
-        {
-            let error = super::translate::MyError::new(1041, "HY000", e.to_string());
-            super::results::write_err(self, &error);
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.flush()).await;
-        }
-        read
+        self.received(read).await
     }
 
-    async fn read_joined(&mut self) -> io::Result<Vec<u8>> {
-        let mut payload = Vec::new();
+    /// [`Self::read`] for a command: one the server has no room for fails,
+    /// and the connection goes on with the next, its transaction still open.
+    pub(crate) async fn read_command(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            match self.read_joined().await {
+                Ok(Err(refused)) if refused.command != COM_STMT_SEND_LONG_DATA => {
+                    self.receiving.let_go();
+                    self.no_room(refused.why);
+                    self.flush().await?;
+                }
+                read => return self.received(read).await,
+            }
+        }
+    }
+
+    async fn received(&mut self, read: io::Result<Result<Vec<u8>, Refused>>) -> io::Result<Vec<u8>> {
+        // The statement asks for its own room when it runs.
+        self.receiving.let_go();
+        let failed = match read {
+            Ok(Ok(payload)) => return Ok(payload),
+            Ok(Err(refused)) => io::Error::new(io::ErrorKind::OutOfMemory, refused.why),
+            Err(e) => e,
+        };
+        if failed.kind() == io::ErrorKind::OutOfMemory {
+            self.no_room(&failed.to_string());
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.flush()).await;
+        }
+        Err(failed)
+    }
+
+    fn no_room(&mut self, why: &str) {
+        super::results::write_err(self, &super::translate::MyError::new(1041, "HY000", why));
+    }
+
+    /// Reads `n` bytes and keeps none.
+    async fn discard(&mut self, mut n: usize) -> io::Result<()> {
+        while n > 0 {
+            self.fill(1).await?;
+            let took = n.min(self.rbuf.len() - self.rpos);
+            self.rpos += took;
+            n -= took;
+        }
+        Ok(())
+    }
+
+    /// The next packet, waiting for the room a large one takes; when there
+    /// is none, read to its end all the same.
+    async fn read_joined(&mut self) -> io::Result<Result<Vec<u8>, Refused>> {
+        let mut payload: Vec<u8> = Vec::new();
+        let mut refused: Option<Refused> = None;
+        let mut whole = 0usize;
         loop {
             self.fill(4).await?;
             let h = &self.rbuf[self.rpos..self.rpos + 4];
             let len = h[0] as usize | (h[1] as usize) << 8 | (h[2] as usize) << 16;
             self.seq = h[3].wrapping_add(1);
             self.rpos += 4;
-            if payload.len() + len > self.max_packet {
+            whole += len;
+            if whole > self.max_packet {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "packet larger than max_allowed_packet",
                 ));
             }
-            // This buffer's part and the joined payload's.
-            self.receiving
-                .hold(payload.len() + 2 * len)
-                .map_err(|why| io::Error::new(io::ErrorKind::OutOfMemory, why))?;
+            if refused.is_none()
+                // This buffer's part and the joined payload's.
+                && let Err(why) = self.receiving.hold_soon(payload.len() + 2 * len).await
+            {
+                let command = match payload.first() {
+                    Some(first) => *first,
+                    None => {
+                        self.fill(1).await?;
+                        self.rbuf[self.rpos]
+                    }
+                };
+                refused = Some(Refused { why, command });
+                payload = Vec::new();
+                self.receiving.let_go();
+            }
+            if refused.is_some() {
+                self.discard(len).await?;
+                if len < MAX_PAYLOAD {
+                    break;
+                }
+                continue;
+            }
             self.fill(len).await?;
             payload.reserve_exact(len);
             payload.extend_from_slice(&self.rbuf[self.rpos..self.rpos + len]);
@@ -264,9 +333,10 @@ impl Packets {
                 }
             }
             if len < MAX_PAYLOAD {
-                return Ok(payload);
+                break;
             }
         }
+        Ok(refused.map_or(Ok(payload), Err))
     }
 
     /// Whether unread bytes are buffered (a TLS upgrade must find none).
@@ -443,6 +513,40 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A statement the server has no room for fails; the connection, and
+    /// the transaction it is in, go on.
+    #[tokio::test]
+    async fn a_command_without_room_is_refused_and_the_next_one_read() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut io = Packets::new(MyStream::Tcp(server));
+        io.exact = false;
+        io.max_packet = MAX_ALLOWED_PACKET;
+        io.receiving.refuse = true;
+        // Split in two, a query and its rest; then a ping.
+        let mut sent = vec![0xff, 0xff, 0xff, 0, 0x03];
+        sent.resize(4 + MAX_PAYLOAD, b'x');
+        sent.extend_from_slice(&[2, 0, 0, 1, b'x', b'x', 1, 0, 0, 0, 0x0e]);
+        let asks = tokio::spawn(async move {
+            client.write_all(&sent).await.unwrap();
+            let mut head = [0u8; 7];
+            client.read_exact(&mut head).await.unwrap();
+            (head, client)
+        });
+        assert_eq!(io.read_command().await.unwrap(), [0x0e]);
+        let (head, mut client) = asks.await.unwrap();
+        assert_eq!((head[3], head[4]), (2, 0xff), "an error, in the command's sequence");
+        assert_eq!(u16::from_le_bytes([head[5], head[6]]), 1041);
+
+        // Nobody reads an answer to this one: it ends the connection.
+        let mut data = vec![0, 0, 0x10, 0, COM_STMT_SEND_LONG_DATA];
+        data.resize(4 + (1 << 20), 0);
+        let sends = tokio::spawn(async move { client.write_all(&data).await.map(|()| client) });
+        assert_eq!(io.read_command().await.unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+        let _ = sends.await;
+    }
 
     #[test]
     fn lenenc_round_trips() {

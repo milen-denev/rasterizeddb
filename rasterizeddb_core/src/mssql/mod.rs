@@ -284,7 +284,6 @@ async fn accept_loop(listener: MsListener, shared: StdArc<Shared>) {
         unix,
         ..
     } = listener;
-    crate::core::tenant_limits::port_takes(shared.config.limits.max_connections);
     let mut backoff = Duration::from_millis(50);
     loop {
         let accepted: io::Result<(tds::Base, String)> = tokio::select! {

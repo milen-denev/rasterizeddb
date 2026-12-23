@@ -13,20 +13,23 @@
 //!   nothing uses none. A superuser of a customer's database is the operator,
 //!   who set the limit; it takes no place and is never turned away.
 //!   A database with no number of its own may hold three quarters of what a
-//!   port takes ([`share`]) with the clients that connect to it directly, so
-//!   that it cannot shut the other databases out of it.
+//!   PostgreSQL, MySQL or SQL Server port takes ([`share`]), each port for
+//!   itself, so that it cannot shut the other databases out of it. The other
+//!   protocols' ports take any number, and have no such share.
 //! - **Statement time** is a ceiling: [`Opened::statement_timeout_ms`] is
 //!   what the session's own `statement_timeout` is held under.
 //! - **Bytes** are measured in the background ([`start`]), more often the
 //!   nearer a database is to its limit. A write asks one flag that is set
 //!   while any database is past its own; only then is the session's looked
 //!   up. Refused with `53100` are the statements the write floor refuses
-//!   (`core::write_floor`): what gives space back still runs.
+//!   (`core::write_floor`): what gives space back still runs. Files do not
+//!   shrink when a VACUUM frees rows in them, so what it freed for new rows
+//!   is taken off.
 //!
 //! Without a policy nothing here is counted.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -52,15 +55,25 @@ pub struct Opened {
 }
 
 /// The places taken in each database, by its id (a name can be used again).
-static PLACES: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+static PLACES: Taken = Mutex::new(BTreeMap::new());
 
-/// Those of them held by clients that came to a port of this server's own,
-/// of the databases with no number set. A gateway's do not use up a port.
-static AT_PORTS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+/// Those of them held by clients that came to a port with a number of
+/// connections, by the database and the port's name, of the databases with
+/// no number set. A gateway's do not use up a port.
+static AT_PORTS: Taken = Mutex::new(BTreeMap::new());
 
-type Taken = Mutex<BTreeMap<u64, u32>>;
+/// A database's id and a port's name (`""` in [`PLACES`]).
+type Key = (u64, &'static str);
+type Taken = Mutex<BTreeMap<Key, u32>>;
 
-fn lock(taken: &'static Taken) -> std::sync::MutexGuard<'static, BTreeMap<u64, u32>> {
+/// A port that takes so many connections, and its name.
+#[derive(Clone, Copy, Debug)]
+pub struct Port {
+    pub name: &'static str,
+    pub takes: usize,
+}
+
+fn lock(taken: &'static Taken) -> std::sync::MutexGuard<'static, BTreeMap<Key, u32>> {
     taken.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -72,7 +85,7 @@ pub struct Place {
 }
 
 #[derive(Debug)]
-struct Held(&'static Taken, u64);
+struct Held(&'static Taken, Key);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -86,29 +99,20 @@ impl Drop for Held {
     }
 }
 
-/// The connections the smallest of the PostgreSQL, MySQL and SQL Server
-/// ports takes; `usize::MAX` until one listens.
-static PORT_TAKES: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-/// Told by each of those ports as it starts to listen.
-pub(crate) fn port_takes(connections: usize) {
-    PORT_TAKES.fetch_min(connections, Ordering::Relaxed);
-}
-
 /// What a database with no number of its own may hold of a port that takes
 /// `connections`: all but a quarter, and never none.
-fn share(connections: usize) -> Option<u32> {
-    (connections != usize::MAX).then(|| u32::try_from(connections - connections / 4).unwrap_or(u32::MAX).max(1))
+fn share(connections: usize) -> u32 {
+    u32::try_from(connections - connections / 4).unwrap_or(u32::MAX).max(1)
 }
 
-fn take(taken: &'static Taken, id: u64, name: &str, max: Option<u32>) -> Result<Held, Refused> {
+fn take(taken: &'static Taken, key: Key, name: &str, max: Option<u32>) -> Result<Held, Refused> {
     let mut all = lock(taken);
-    let held = all.entry(id).or_insert(0);
+    let held = all.entry(key).or_insert(0);
     if let Some(max) = max
         && *held >= max
     {
         if *held == 0 {
-            all.remove(&id);
+            all.remove(&key);
         }
         return Err(Refused {
             code: "53300",
@@ -116,7 +120,7 @@ fn take(taken: &'static Taken, id: u64, name: &str, max: Option<u32>) -> Result<
         });
     }
     *held += 1;
-    Ok(Held(taken, id))
+    Ok(Held(taken, key))
 }
 
 /// A place for a session already admitted: one a gateway kept and hands to
@@ -126,14 +130,14 @@ pub fn place(database: &Database, superuser: bool) -> Result<Place, Refused> {
         return Ok(Place::default());
     }
     let max = policy_hooks::tenancy().limits(&database.name).max_connections;
-    Ok(Place { of: Some(take(&PLACES, database.id, &database.name, max)?), at_port: None })
+    Ok(Place { of: Some(take(&PLACES, (database.id, ""), &database.name, max)?), at_port: None })
 }
 
-/// [`place`], for a client that came to a port of this server's own.
-fn place_at_port(database: &Database, superuser: bool) -> Result<Place, Refused> {
+/// [`place`], for a client that came to a `port` of this server's own.
+fn place_at_port(database: &Database, superuser: bool, port: Port) -> Result<Place, Refused> {
     let mut place = place(database, superuser)?;
     if place.of.is_some() && policy_hooks::tenancy().limits(&database.name).max_connections.is_none() {
-        place.at_port = Some(take(&AT_PORTS, database.id, &database.name, share(PORT_TAKES.load(Ordering::Relaxed)))?);
+        place.at_port = Some(take(&AT_PORTS, (database.id, port.name), &database.name, Some(share(port.takes)))?);
     }
     Ok(place)
 }
@@ -164,10 +168,21 @@ pub fn admit(database: &Database, role: &str, protocol: &str, superuser: bool) -
 }
 
 /// Opens a session of `role`, which has logged in, in `database`: the policy
-/// admits it, and it takes one of the database's connections.
-pub fn open(database: &Database, role: &str, protocol: &str, superuser: bool) -> Result<Opened, Refused> {
+/// admits it, and it takes one of the database's connections, of `port`'s
+/// too where that has a number of them.
+pub fn open(
+    database: &Database,
+    role: &str,
+    protocol: &str,
+    superuser: bool,
+    port: Option<Port>,
+) -> Result<Opened, Refused> {
     let admitted = admit(database, role, protocol, superuser)?;
-    Ok(Opened { place: place_at_port(database, superuser)?, ..admitted })
+    let place = match port {
+        Some(port) => place_at_port(database, superuser, port)?,
+        None => place(database, superuser)?,
+    };
+    Ok(Opened { place, ..admitted })
 }
 
 // ----------------------------------------------------------------- bytes
@@ -231,7 +246,8 @@ async fn measure(catalog: &Arc<DatabaseCatalog>, due: &mut HashMap<u64, Instant>
 }
 
 /// What `database` holds on disk: its relations, as `pg_database_size`
-/// counts them, and its broker's topics.
+/// counts them, less what a VACUUM freed in them for new rows, and its
+/// broker's topics.
 async fn stored_bytes(database: &Arc<Database>) -> u64 {
     let mut bytes = 0u64;
     for name in database.relation_names() {
@@ -244,7 +260,7 @@ async fn stored_bytes(database: &Arc<Database>) -> u64 {
         if let Some(view) = database.schema_view(&name)
             && let Ok(totals) = view.stats().totals().await
         {
-            bytes = bytes.saturating_add(totals.bytes);
+            bytes = bytes.saturating_add(totals.bytes.saturating_sub(view.stats().reclaimable()));
         }
     }
     #[cfg(feature = "broker")]
@@ -281,8 +297,9 @@ pub fn refused_in(database: &str) -> Option<String> {
     let over = OVER.read().unwrap_or_else(PoisonError::into_inner);
     let (bytes, limit) = over.get(database)?;
     Some(format!(
-        "53100: database \"{database}\" holds {}, past its limit of {}: its writes are refused; reads continue, and \
-         DELETE, DROP TABLE, TRUNCATE and VACUUM still run to give space back",
+        "53100: database \"{database}\" holds {}, past its limit of {}: its writes are refused; reads continue. \
+         DELETE and then VACUUM make room for new rows, and DROP TABLE, TRUNCATE and VACUUM FULL give space back; \
+         writes are taken again some seconds later",
         crate::core::write_floor::human(*bytes),
         crate::core::write_floor::human(*limit)
     ))
@@ -313,13 +330,13 @@ mod tests {
 
     #[test]
     fn places_are_a_reservation_and_come_back() {
-        let id = u64::MAX - 56;
+        let id = (u64::MAX - 56, "");
         let first = take(&PLACES, id, "shop", Some(2)).unwrap();
         let second = take(&PLACES, id, "shop", Some(2)).unwrap();
         let refused = take(&PLACES, id, "shop", Some(2)).unwrap_err();
         assert_eq!(refused.code, "53300");
         assert_eq!(refused.message, "too many connections for database \"shop\" (its limit is 2)");
-        assert!(take(&PLACES, id - 1, "other", Some(1)).is_ok(), "another database has its own");
+        assert!(take(&PLACES, (id.0 - 1, ""), "other", Some(1)).is_ok(), "another database has its own");
         drop(first);
         let third = take(&PLACES, id, "shop", Some(2)).unwrap();
         assert!(take(&PLACES, id, "shop", None).is_ok(), "no limit");
@@ -336,20 +353,20 @@ mod tests {
     }
 
     /// Without a number of its own a database still leaves places at a port
-    /// to the others, and those are counted apart from the gateway's.
+    /// to the others, and those are counted apart from the gateway's and
+    /// from another port's.
     #[test]
     fn a_database_without_a_limit_has_a_share_of_a_port() {
-        assert_eq!(share(500), Some(375));
-        assert_eq!(share(1), Some(1));
-        assert_eq!(share(0), Some(1));
-        assert_eq!(share(usize::MAX), None, "no port listens");
-        let id = u64::MAX - 156;
+        assert_eq!((share(500), share(4), share(1), share(0)), (375, 3, 1, 1));
+        let id = (u64::MAX - 156, "");
+        let (pgwire, mysql) = ((id.0, "pgwire"), (id.0, "mysql"));
         let gateway: Vec<_> = (0..10).map(|_| take(&PLACES, id, "shop", None).unwrap()).collect();
-        let direct: Vec<_> = (0..3).map(|_| take(&AT_PORTS, id, "shop", share(4)).unwrap()).collect();
-        assert_eq!(take(&AT_PORTS, id, "shop", share(4)).unwrap_err().code, "53300");
+        let direct: Vec<_> = (0..3).map(|_| take(&AT_PORTS, pgwire, "shop", Some(share(4))).unwrap()).collect();
+        assert_eq!(take(&AT_PORTS, pgwire, "shop", Some(share(4))).unwrap_err().code, "53300");
+        assert!(take(&AT_PORTS, mysql, "shop", Some(share(4))).is_ok(), "another port has its own");
         assert!(take(&PLACES, id, "shop", None).is_ok());
         drop(direct);
-        assert!(!lock(&AT_PORTS).contains_key(&id));
+        assert!(!lock(&AT_PORTS).contains_key(&pgwire));
         assert_eq!(lock(&PLACES).get(&id), Some(&10));
         drop(gateway);
     }

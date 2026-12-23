@@ -1194,6 +1194,7 @@ impl Session {
             lenient_booleans: false,
             implicit_assignment: true,
             room_given: false,
+            port: Some("tds"),
         }
     }
 
@@ -1344,6 +1345,17 @@ impl Session {
                 tds::env_change_bytes(self.wire.reply(), 18, &[], &[]);
             }
             match message.kind {
+                // Read off unseen, for want of memory: the statement fails,
+                // and the session and its transaction go on.
+                kind if let Some(why) = message.refused => {
+                    self.in_rpc = false;
+                    if kind == tds::PT_BULK {
+                        self.bulk_target = None;
+                    }
+                    self.error_token(&TsqlError::new(701, why));
+                    self.statement_done(tds::DONE_ERROR, 0, 0);
+                    self.final_done();
+                }
                 tds::PT_SQL_BATCH => self.sql_batch(&message).await?,
                 tds::PT_RPC => self.rpc(&message).await?,
                 tds::PT_TM => self.transaction_manager(&message).await?,
@@ -2291,7 +2303,7 @@ impl Session {
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
         self.current_text.clear();
         self.current_text.push_str(text);
-        if let Some((_, message)) = crate::core::stack_limit::refuse_nesting_by(text.as_bytes(), lex::skip) {
+        if let Some((_, message)) = lex::refuse_nesting(text) {
             self.error_token(&TsqlError::new(191, message));
             self.statement_done(tds::DONE_ERROR, 0, 0);
             return Ok(Flow::Abort);
@@ -3625,7 +3637,7 @@ impl Session {
         sql: &str,
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
-        if let Some((_, message)) = crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), lex::skip) {
+        if let Some((_, message)) = lex::refuse_nesting(sql) {
             return Err(TsqlError::new(191, message));
         }
         let tokens = lex::lex(sql).map_err(|e| TsqlError::syntax(e.0))?;
@@ -3885,7 +3897,7 @@ impl Session {
             values,
             used: parking_lot::Mutex::new(Vec::new()),
         };
-        if let Some((_, message)) = crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), lex::skip) {
+        if let Some((_, message)) = lex::refuse_nesting(sql) {
             return Ok(Err(TsqlError::new(191, message)));
         }
         let tokens = match lex::lex(sql) {

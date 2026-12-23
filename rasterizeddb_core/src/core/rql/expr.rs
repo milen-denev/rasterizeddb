@@ -4120,8 +4120,8 @@ pub(crate) fn keys_test(expr: &Expr) -> Option<(&SchemaField, std::sync::Arc<cra
 }
 
 pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
-    crate::core::stack_limit::must();
     fn walk(expr: &Expr, out: &mut Vec<SchemaField>) {
+        crate::core::stack_limit::must();
         match expr {
             Expr::Column(field) => {
                 if !out.iter().any(|f| f.name == field.name) {

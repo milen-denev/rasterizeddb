@@ -4352,7 +4352,7 @@ mod tests {
         let many = |n: i64| call(PgFunc::Repeat, &[text_value("xy".to_string()), int_value(n)]);
         let Ok(Value::Data { bytes, .. }) = many(1 << 20) else { panic!("2 MB of text") };
         assert_eq!(bytes.len(), 2 << 20);
-        assert!(many(1 << 40).unwrap_err().contains("requested length too large"));
+        assert!(many(1 << 30).unwrap_err().contains("requested length too large"));
     }
 
     #[test]

@@ -78,13 +78,28 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'@' || b == b'#' || b >= 0x80
 }
 
+/// The words a statement of a batch begins with, which needs no semicolon
+/// before it (`SELECT` and `SET` begin a term in every dialect).
+const STATEMENTS: &[&str] = &[
+    "EXEC", "EXECUTE", "DECLARE", "PRINT", "IF", "WHILE", "BEGIN", "INSERT", "UPDATE", "DELETE", "MERGE", "RETURN",
+    "RAISERROR", "THROW", "CREATE", "ALTER", "DROP", "TRUNCATE", "COMMIT", "ROLLBACK", "SAVE", "FETCH", "OPEN", "CLOSE",
+    "DEALLOCATE", "WAITFOR", "GOTO", "USE",
+];
+
+/// `stack_limit::refuse_nesting` for a batch.
+pub(crate) fn refuse_nesting(sql: &str) -> Option<(&'static str, String)> {
+    crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), STATEMENTS, skip)
+}
+
 /// The end of the comment, string or quoted name (`[it's]` too) that opens
-/// at `i`, as [`lex`] reads them; `None` when none does. One that is not
-/// closed ends with the text.
+/// at `i`, as [`lex`] reads them, or of the variable or temporary table
+/// (`@id`, `##t`) that does; `None` when none does. One that is not closed
+/// ends with the text.
 pub(crate) fn skip(sql: &[u8], i: usize) -> Option<usize> {
     let close = match sql[i] {
         b'[' => b']',
         quote @ (b'\'' | b'"') => quote,
+        b'@' | b'#' => return Some(i + sql[i..].iter().take_while(|b| is_word_byte(**b)).count()),
         _ => return crate::core::sql_scan::skip_comment(sql, i),
     };
     let mut j = i + 1;
@@ -332,7 +347,18 @@ mod tests {
         assert_eq!(skip(b"a[1]", 0), None);
         let rows = ", (1, '2026-12-23 10:11:12')".repeat(2000);
         let text = format!("INSERT INTO [it's] VALUES (0, ''){rows}");
-        assert!(crate::core::stack_limit::refuse_nesting_by(text.as_bytes(), skip).is_none());
+        assert!(refuse_nesting(&text).is_none());
+    }
+
+    /// Statements that no semicolon parts are not one expression.
+    #[test]
+    fn a_long_batch_is_not_nested() {
+        assert_eq!(skip(b"@@rowcount = 1", 0), Some(10));
+        assert_eq!(skip(b"##t", 0), Some(3));
+        for line in ["EXEC dbo.Touch @id = 5\n", "EXECUTE Touch 5 + 1\n", "DECLARE @a INT = -1\n", "IF @a = 1 PRINT 'x' + 'y'\n"] {
+            assert!(refuse_nesting(&line.repeat(10_000)).is_none(), "{line}");
+        }
+        assert!(refuse_nesting(&format!("PRINT 1{}", " + @a".repeat(10_000))).is_some());
     }
 
     /// A byte no token starts with, then a multibyte character: the lexer

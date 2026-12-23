@@ -919,7 +919,6 @@ async fn serve_pgwire(
     // `max_connections` descriptors rather than whatever the storm sends.
     let rejecting = StdArc::new(AtomicUsize::new(0));
 
-    crate::core::tenant_limits::port_takes(limits.max_connections);
     let mut backoff = ACCEPT_BACKOFF_MIN;
     let mut failed_accepts: u64 = 0;
     let mut last_capacity_warning: Option<tokio::time::Instant> = None;
@@ -1858,10 +1857,12 @@ async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str,
 /// The catalogue guard (`privileges::catalog_refusal`) for a statement of
 /// this session: `None` for the engine's own sessions and a front end's
 /// announced catalogue statements, which alone may reach the catalogues.
+///
+/// How deep a statement nests is asked where its text comes from
+/// (`stack_limit::refuse_nesting`): at Parse and a simple query, of what a
+/// function or `DO` runs, and of what bodies and views made of it; not here,
+/// at every step of every run.
 fn catalogue_guard(state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
-    if let Some(refused) = crate::core::stack_limit::refuse_nesting(stmt.as_bytes()) {
-        return Some(refused);
-    }
     if state.system_catalog || state.system_statement {
         return None;
     }
@@ -2522,7 +2523,8 @@ where
     // A licensed tenancy policy admits the session, which takes one of its
     // database's connections, held until it ends, and runs no statement
     // longer than its database may (T7). Open by default.
-    let opened = match crate::core::tenant_limits::open(database, &principal.name, "pgwire", principal.superuser) {
+    let port = crate::core::tenant_limits::Port { name: "pgwire", takes: context.limits.max_connections };
+    let opened = match crate::core::tenant_limits::open(database, &principal.name, "pgwire", principal.superuser, Some(port)) {
         Ok(opened) => opened,
         Err(refused) => {
             send_fatal_error_response(stream, refused.code, &refused.message).await?;
@@ -12048,7 +12050,12 @@ where
     let resolved = std::mem::take(&mut state.names_resolved);
     // A statement run for another (a trigger's body, a view's query, a
     // `PREPARE`d text) is a client's text too, and meets the guard here.
-    if let Some((code, message)) = catalogue_guard(state, stmt) {
+    let new_text = INTERNAL_RUN.try_with(|_| ()).is_ok();
+    if let Some((code, message)) = new_text
+        .then(|| crate::core::stack_limit::refuse_nesting(stmt.as_bytes()))
+        .flatten()
+        .or_else(|| catalogue_guard(state, stmt))
+    {
         return fail_statement(state, stream, code, &message).await;
     }
     // The operator's deny-list and the features off for this database
@@ -12660,6 +12667,7 @@ where
     }
     // A PL/pgSQL function with more to its body than a RETURN, called with
     // constant arguments: run first, its value in the call's place.
+    let without_bodies = stmt;
     let plpgsql_ran;
     let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt).await? {
         Ok(None) => stmt,
@@ -12897,7 +12905,12 @@ where
         true => std::borrow::Cow::Owned(stmt.replace(crate::core::rql::rollups::STORE, "rollup_")),
         false => std::borrow::Cow::Borrowed(stmt),
     };
-    if let Some((code, message)) = catalogue_guard(state, &guarded) {
+    let grown = !std::ptr::eq(stmt, without_bodies);
+    if let Some((code, message)) = grown
+        .then(|| crate::core::stack_limit::refuse_nesting(stmt.as_bytes()))
+        .flatten()
+        .or_else(|| catalogue_guard(state, &guarded))
+    {
         return fail_statement(state, stream, code, &message).await;
     }
     let masked_roles;

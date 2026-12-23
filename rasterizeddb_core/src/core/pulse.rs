@@ -24,7 +24,10 @@
 //! needs none of this: a statement reads the clock itself.
 //!
 //! Nothing here touches a statement's path: the counters read are the ones
-//! the runtime keeps anyway. `RDB_RUNTIME_PULSE=0` leaves the thread out.
+//! the runtime keeps anyway. The thread wakes for as long as the server
+//! runs, and with every worker busy the server uses more threads than it was
+//! given, so it runs where customers share the server (a tenancy policy is
+//! installed). `RDB_RUNTIME_PULSE=1` starts it on any server, `=0` on none.
 
 use std::time::{Duration, Instant};
 
@@ -91,10 +94,22 @@ impl Workers {
     }
 }
 
-/// Starts the thread for the runtime this is called on, once per process.
+/// Whether the thread is to run: what `RDB_RUNTIME_PULSE` says, and else
+/// whether customers share the server.
+fn wanted(setting: Option<&str>, shared: bool) -> bool {
+    match setting {
+        Some("0") => false,
+        Some("1") => true,
+        _ => shared,
+    }
+}
+
+/// Starts the thread for the runtime this is called on, once per process,
+/// where it is [`wanted`]. Called after the policy is installed.
 pub fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
-    if std::env::var("RDB_RUNTIME_PULSE").is_ok_and(|v| v == "0") {
+    let setting = std::env::var("RDB_RUNTIME_PULSE").ok();
+    if !wanted(setting.as_deref(), crate::core::policy_hooks::installed()) {
         return;
     }
     let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
@@ -127,6 +142,12 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn the_thread_runs_where_customers_share_the_server_or_it_is_asked_for() {
+        assert!(!wanted(None, false) && wanted(None, true));
+        assert!(wanted(Some("1"), false) && !wanted(Some("0"), true));
+    }
 
     #[test]
     fn a_held_worker_wakes_a_sleeper_and_only_all_of_them_held_ask_statements() {

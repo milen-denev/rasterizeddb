@@ -1013,21 +1013,12 @@ fn parse_limits(s: &str) -> Result<TenantLimits, String> {
         let v = v.trim().trim_matches('\'');
         match k.trim().to_ascii_lowercase().as_str() {
             "connections" => l.max_connections = Some(v.parse().map_err(|_| format!("connections = {v:?}"))?),
-            "storage" => l.max_bytes = Some(size(v)?),
+            "storage" => l.max_bytes = Some(crate::admission::size(v)?),
             "statement_timeout" => l.statement_timeout_ms = Some(duration_ms(v)?),
             other => return Err(format!("unknown limit {other:?} (connections, storage, statement_timeout)")),
         }
     }
     Ok(l)
-}
-
-pub(crate) fn size(v: &str) -> Result<u64, String> {
-    let up = v.to_ascii_uppercase();
-    let (num, mul) = [("TB", 1u64 << 40), ("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10), ("B", 1)]
-        .iter()
-        .find_map(|(suf, m)| up.strip_suffix(suf).map(|n| (n.trim().to_string(), *m)))
-        .unwrap_or((up.clone(), 1));
-    num.parse::<u64>().map(|n| n * mul).map_err(|_| format!("storage = {v:?}"))
 }
 
 fn duration_ms(v: &str) -> Result<u64, String> {

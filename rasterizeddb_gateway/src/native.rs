@@ -770,6 +770,9 @@ impl Inner {
             }
             self.inflight.fetch_sub(1, Ordering::AcqRel);
             self.idle.notify_waiters();
+            if left {
+                return Ok(error("57014: canceling statement because the client closed the connection"));
+            }
             return Ok(error(&format!("57014: canceling statement: shard {shard} gave no answer within {limit} s (shard_statement_timeout_secs)")));
         };
         let answer = match answered {

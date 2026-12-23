@@ -1568,9 +1568,7 @@ impl Conn {
         for (spec, args) in specs.iter().zip(&queue) {
             let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
             let mark = r.out.len();
-            // The replies are held until the last: past what they may be
-            // together, the rest of the queue is refused and not run.
-            if mark >= crate::core::large_memory::LARGE && !r.fits(0) {
+            if passed_over(spec, r) {
                 r.finish(mark);
                 continue;
             }
@@ -1754,9 +1752,29 @@ fn push_header(r: &mut Resp<'_>, n: usize) {
     }
 }
 
+/// Whether a transaction's next command is refused and not run: its replies
+/// are held until the last, and have reached what they may be together. A
+/// command that writes always runs, for those before it did.
+fn passed_over(spec: &Spec, r: &mut Resp<'_>) -> bool {
+    !spec.is(WRITE) && r.out.len() >= crate::core::large_memory::LARGE && !r.fits(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transaction_without_reply_room_still_writes() {
+        let (get, set) = (commands::lookup(b"get").unwrap(), commands::lookup(b"set").unwrap());
+        let mut room = Receiving::default();
+        let mut out = Vec::new();
+        let mut r = Resp::bounded(&mut out, false, &mut room);
+        r.full = true;
+        assert!(!passed_over(get, &mut r), "a small reply asks for nothing");
+        r.out.resize(crate::core::large_memory::LARGE, 0);
+        assert!(passed_over(get, &mut r));
+        assert!(!passed_over(set, &mut r));
+    }
 
     fn parsed(buf: &[u8]) -> (Frame, Vec<Vec<u8>>) {
         let mut args = SmallVec::new();

@@ -7,7 +7,8 @@
 //! [`LOGIN_TIME`] to log in. One address may have [`EACH`] of them waiting;
 //! this machine and the gateways, which many clients come through, more, and
 //! on each protocol's port its own: silent sockets a gateway forwards to one
-//! do not close the others to its clients.
+//! do not close the others to its clients. All the other addresses together
+//! have [`ALL`] on a port.
 //!
 //! Without a policy nothing is counted.
 
@@ -25,12 +26,15 @@ pub fn login_time(configured: Duration) -> Duration {
     if crate::core::policy_hooks::installed() { configured.min(LOGIN_TIME) } else { configured }
 }
 
-/// Connections of one address not logged in.
-const EACH: u32 = 32;
+/// Connections of one address not logged in, on all ports: what a gateway
+/// gives one of its clients' too. An application server opens its pool at
+/// once, and several may share an address.
+const EACH: u32 = 256;
 /// And of a proxy's, on one port: this machine (a unix socket's peers too),
 /// a gateway. A gateway holds each of its own clients to fewer.
 const PROXY: u32 = 4096;
-/// Connections not logged in that one listener holds at most.
+/// Connections not logged in that one listener holds at most (a proxy's
+/// apart, where they are counted here: strangers do not shut a gateway out).
 pub(crate) const ALL: usize = 4 * PROXY as usize;
 
 tokio::task_local! {
@@ -47,10 +51,25 @@ pub(crate) fn from() -> Option<IpAddr> {
 /// port's name.
 type Key = (Option<IpAddr>, &'static str);
 
+/// How many addresses' refusals are logged.
+const MOST_TOLD: usize = 1024;
+
+/// Where a connection was counted: under its key, and among its port's when
+/// it is no proxy's.
+#[derive(Clone, Copy, Debug)]
+struct Counted {
+    key: Key,
+    port: Option<&'static str>,
+}
+
 #[derive(Default)]
 struct Waiting {
     by_address: HashMap<Key, u32>,
+    /// Those of no proxy, by port.
+    by_port: HashMap<&'static str, u32>,
     proxies: HashSet<IpAddr>,
+    /// Addresses a refusal was logged for.
+    told: HashSet<Option<IpAddr>>,
 }
 
 static WAITING: LazyLock<Mutex<Waiting>> = LazyLock::new(Default::default);
@@ -71,37 +90,51 @@ fn counted_as(peer: Option<IpAddr>) -> Option<IpAddr> {
 }
 
 impl Waiting {
-    /// The key a connection was counted under, if there was room.
-    fn enter(&mut self, address: Option<IpAddr>, port: &'static str) -> Option<Key> {
+    /// What a connection was counted under, if there was room.
+    fn enter(&mut self, address: Option<IpAddr>, port: &'static str) -> Option<Counted> {
         let proxy = address.is_none_or(|ip| self.proxies.contains(&ip));
         let (key, most) = if proxy { ((address, port), PROXY) } else { ((address, ""), EACH) };
-        let n = self.by_address.entry(key).or_insert(0);
-        let fits = *n < most;
-        if fits {
-            *n += 1;
+        let on_port = if proxy { 0 } else { self.by_port.get(port).copied().unwrap_or(0) };
+        if self.by_address.get(&key).copied().unwrap_or(0) >= most || on_port as usize >= ALL {
+            return None;
         }
-        fits.then_some(key)
+        *self.by_address.entry(key).or_insert(0) += 1;
+        if !proxy {
+            *self.by_port.entry(port).or_insert(0) += 1;
+        }
+        Some(Counted { key, port: (!proxy).then_some(port) })
     }
 
-    fn leave(&mut self, key: Key) {
-        if let Some(n) = self.by_address.get_mut(&key) {
+    fn leave(&mut self, counted: Counted) {
+        if let Some(n) = self.by_address.get_mut(&counted.key) {
             *n -= 1;
             if *n == 0 {
-                self.by_address.remove(&key);
+                self.by_address.remove(&counted.key);
             }
         }
+        if let Some(port) = counted.port
+            && let Some(n) = self.by_port.get_mut(port)
+        {
+            *n -= 1;
+        }
+    }
+
+    /// Whether a refusal of `address` is the first; past so many addresses
+    /// none is, for whoever has that many would fill the log.
+    fn first_refusal(&mut self, address: Option<IpAddr>) -> bool {
+        self.told.len() < MOST_TOLD && self.told.insert(address)
     }
 }
 
 /// A connection that has not logged in. Dropped when it has, or when it
 /// ends without.
 #[derive(Debug)]
-pub struct Arrival(Option<Key>);
+pub struct Arrival(Option<Counted>);
 
 impl Drop for Arrival {
     fn drop(&mut self) {
-        if let Some(key) = self.0 {
-            waiting().leave(key);
+        if let Some(counted) = self.0 {
+            waiting().leave(counted);
         }
     }
 }
@@ -113,7 +146,20 @@ pub fn arrive(peer: Option<IpAddr>, port: &'static str) -> Option<Arrival> {
     if !crate::core::policy_hooks::installed() {
         return Some(Arrival(None));
     }
-    waiting().enter(counted_as(peer), port).map(|key| Arrival(Some(key)))
+    let address = counted_as(peer);
+    let (counted, tell) = {
+        let mut w = waiting();
+        let counted = w.enter(address, port);
+        (counted, counted.is_none() && w.first_refusal(address))
+    };
+    if tell {
+        let from = address.map_or_else(|| "this machine".to_string(), |ip| ip.to_string());
+        log::warn!(
+            "closing new {port} connections from {from} unanswered: too many are open that have not logged in \
+             (logged once for an address)"
+        );
+    }
+    counted.map(|counted| Arrival(Some(counted)))
 }
 
 /// The address in a peer's name as the listeners keep it (`ip:port`, or a
@@ -139,25 +185,46 @@ mod tests {
         let mut w = Waiting::default();
         let one = counted_as(Some("203.0.113.7".parse().unwrap()));
         let other = counted_as(Some("203.0.113.8".parse().unwrap()));
+        let mut first = None;
         for i in 0..EACH {
-            assert!(w.enter(one, if i % 2 == 0 { "mysql" } else { "redis" }).is_some());
+            first = w.enter(one, if i % 2 == 0 { "redis" } else { "mysql" });
+            assert!(first.is_some());
         }
         assert!(w.enter(one, "mysql").is_none(), "one address has only so many, on all ports");
         assert!(w.enter(other, "mysql").is_some(), "and takes none of another's");
-        w.leave((one, ""));
+        w.leave(first.unwrap());
         assert!(w.enter(one, "mysql").is_some(), "one logged in, or left");
+        assert!(w.first_refusal(one) && !w.first_refusal(one), "said once");
         // A gateway's address, and this machine.
         w.proxies.insert(other.unwrap());
+        let mut here = Vec::new();
         for _ in 0..PROXY {
             assert!(w.enter(other, "mysql").is_some());
-            assert!(w.enter(None, "mysql").is_some());
+            here.push(w.enter(None, "mysql").unwrap());
         }
         assert!(w.enter(other, "mysql").is_none());
         assert!(w.enter(other, "redis").is_some(), "one port's silent sockets do not close another");
-        for _ in 0..PROXY {
-            w.leave((None, "mysql"));
-        }
+        here.into_iter().for_each(|counted| w.leave(counted));
         assert!(!w.by_address.contains_key(&(None, "mysql")), "nothing kept for nobody");
+    }
+
+    /// However many addresses there are, one port holds so many; a gateway's
+    /// clients and the other ports are not shut out by them.
+    #[test]
+    fn all_addresses_together_have_a_number_on_a_port() {
+        let mut w = Waiting::default();
+        let address = |i: usize| Some(IpAddr::from([198, 18, (i >> 8) as u8, i as u8]));
+        let mut last = None;
+        for i in 0..ALL {
+            last = w.enter(address(i / EACH as usize), "pgwire");
+            assert!(last.is_some());
+        }
+        let new = address(ALL);
+        assert!(w.enter(new, "pgwire").is_none());
+        assert!(w.enter(new, "mysql").is_some());
+        assert!(w.enter(None, "pgwire").is_some());
+        w.leave(last.unwrap());
+        assert!(w.enter(new, "pgwire").is_some());
     }
 
     #[test]

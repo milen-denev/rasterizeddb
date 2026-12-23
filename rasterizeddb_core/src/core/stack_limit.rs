@@ -195,16 +195,18 @@ const LONGEST_CHAIN: usize = 100_000;
 #[inline]
 pub fn refuse_nesting(text: &[u8]) -> Option<(&'static str, String)> {
     use crate::core::sql_scan::{skip_comment, skip_quoted};
-    refuse_nesting_by(text, |bytes, i| skip_comment(bytes, i).or_else(|| skip_quoted(bytes, i)))
+    refuse_nesting_by(text, &[], |bytes, i| skip_comment(bytes, i).or_else(|| skip_quoted(bytes, i)))
 }
 
 /// [`refuse_nesting`] for a dialect with comments and quotes of its own:
 /// `skip` is the end of the one that opens at a byte, if one does. A quote
 /// read by another dialect's rules swaps what is text and what is code from
-/// there on.
+/// there on. `starts` are the words, of at most ten letters, that begin a
+/// statement where none has to end with a semicolon; they are reserved there.
 #[inline]
 pub(crate) fn refuse_nesting_by(
     text: &[u8],
+    starts: &[&str],
     skip: impl Fn(&[u8], usize) -> Option<usize>,
 ) -> Option<(&'static str, String)> {
     // One level takes a byte at least, a subquery eight: "(select ".
@@ -212,7 +214,7 @@ pub(crate) fn refuse_nesting_by(
         return None;
     }
     let deepest = if crate::core::policy_hooks::installed() { DEEPEST_SHARED } else { DEEPEST };
-    if text.len() < deepest.terms.min(deepest.queries * 8) || !nests_past(text, deepest, skip) {
+    if text.len() < deepest.terms.min(deepest.queries * 8) || !nests_past(text, deepest, starts, skip) {
         return None;
     }
     Some((SQLSTATE, exceeded()))
@@ -223,7 +225,7 @@ pub(crate) fn refuse_nesting_by(
 /// level of the tree the readers make (`a + b + c`). `AND`, `OR`, a comma
 /// and a clause's keyword start a new term: a long list of conditions or
 /// values is flat, up to [`LONGEST_CHAIN`].
-fn nests_past(bytes: &[u8], deepest: Depths, skip: impl Fn(&[u8], usize) -> Option<usize>) -> bool {
+fn nests_past(bytes: &[u8], deepest: Depths, starts: &[&str], skip: impl Fn(&[u8], usize) -> Option<usize>) -> bool {
     use crate::core::sql_scan::is_identifier_byte;
     struct Level {
         operators: usize,
@@ -234,6 +236,9 @@ fn nests_past(bytes: &[u8], deepest: Depths, skip: impl Fn(&[u8], usize) -> Opti
     let fresh = |case| Level { operators: 0, joined: 0, case, query: false };
     let mut levels = vec![fresh(false)];
     let (mut terms, mut queries, mut chain) = (0usize, 0usize, 0usize);
+    // What the last code was: a semicolon, or the `END` of a statement or a
+    // `CASE`. The `CASE` of a routine's `END CASE` opens nothing.
+    let (mut semicolon, mut ended) = (false, false);
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -246,23 +251,34 @@ fn nests_past(bytes: &[u8], deepest: Depths, skip: impl Fn(&[u8], usize) -> Opti
             continue;
         }
         let top = levels.len() - 1;
+        let (after_semicolon, after_end) = (std::mem::take(&mut semicolon), std::mem::take(&mut ended));
         if is_identifier_byte(b) {
             let start = i;
             while i < bytes.len() && is_identifier_byte(bytes[i]) {
                 i += 1;
             }
             let word = &bytes[start..i];
-            if !(2..=6).contains(&word.len()) {
+            let longest = if starts.is_empty() { 6 } else { 10 };
+            if !(2..=longest).contains(&word.len()) {
                 continue;
             }
             let is = |k: &str| word.eq_ignore_ascii_case(k.as_bytes());
             if is("case") {
-                levels.push(fresh(true));
-                terms += 1;
-            } else if is("end") && levels[top].case {
-                terms -= 1 + levels[top].operators;
-                chain -= levels[top].joined;
-                levels.pop();
+                if !after_end {
+                    levels.push(fresh(true));
+                    terms += 1;
+                }
+            } else if is("end") {
+                ended = after_semicolon || levels[top].case;
+                if levels[top].case {
+                    terms -= 1 + levels[top].operators;
+                    chain -= levels[top].joined;
+                    queries -= usize::from(levels[top].query);
+                    levels.pop();
+                }
+            } else if starts.iter().any(|k| is(k)) {
+                terms -= std::mem::take(&mut levels[top].operators);
+                chain -= std::mem::take(&mut levels[top].joined);
             } else if ["select", "from", "where", "and", "or", "when", "then", "else", "set", "values", "on", "union", "join", "having"]
                 .iter()
                 .any(|k| is(k))
@@ -294,6 +310,7 @@ fn nests_past(bytes: &[u8], deepest: Depths, skip: impl Fn(&[u8], usize) -> Opti
                     }
                 }
                 b',' | b';' => {
+                    semicolon = b == b';';
                     terms -= std::mem::take(&mut levels[top].operators);
                     chain -= std::mem::take(&mut levels[top].joined);
                 }
@@ -382,7 +399,7 @@ mod tests {
     fn nesting_is_counted_and_lists_are_not() {
         use crate::core::sql_scan::{skip_comment, skip_quoted};
         let skip = |bytes: &[u8], i: usize| skip_comment(bytes, i).or_else(|| skip_quoted(bytes, i));
-        let shared = |text: &str| nests_past(text.as_bytes(), DEEPEST_SHARED, skip);
+        let shared = |text: &str| nests_past(text.as_bytes(), DEEPEST_SHARED, &[], skip);
         let n = 1200;
         for deep in [
             format!("select {}1{}", "(".repeat(n), ")".repeat(n)),
@@ -393,6 +410,7 @@ mod tests {
             format!("select {}1{}", "array[".repeat(n), "]".repeat(n)),
             format!("select {}1{}", "case when true then ".repeat(n), " end".repeat(n)),
             format!("select {}1{}", "(select ".repeat(150), ")".repeat(150)),
+            format!("select {}1{}", "case when true then (select ".repeat(150), ") end".repeat(150)),
         ] {
             assert!(shared(&deep), "{}", &deep[..40]);
         }
@@ -404,6 +422,9 @@ mod tests {
             format!("select '{}'", "(".repeat(20 * n)),
             format!("select 1 /* {} */", "(".repeat(20 * n)),
             format!("select 1{}", ", case when a > 1 then 2 else 3 end".repeat(n)),
+            // A routine's CASE statements, one after the other.
+            format!("begin {} end", "case v when 1 then select 1; end case; ".repeat(n)),
+            format!("begin {} end", "case v when 1 then begin select 1; end; else select 2; end case; ".repeat(n)),
         ] {
             assert!(!shared(&flat), "{}", &flat[..40]);
         }

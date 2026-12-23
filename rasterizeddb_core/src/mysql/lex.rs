@@ -582,7 +582,7 @@ mod tests {
     #[test]
     fn a_long_insert_with_an_escaped_quote_is_not_nested() {
         let refused = |sql: &str| {
-            crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), |b, i| skip(b, i, Mode::default())).is_some()
+            crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), &[], |b, i| skip(b, i, Mode::default())).is_some()
         };
         let rows = ",(2,'Rock \"n\" roll','2026-12-23 10:11:12.5')".repeat(2000);
         assert!(!refused(&format!("INSERT INTO `t` VALUES (1,'it\\'s','2026-12-23 10:11:12'){rows}; # it's")));

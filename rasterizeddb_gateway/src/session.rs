@@ -2832,8 +2832,9 @@ mod tests {
     use super::*;
 
     /// A client that closed is noticed while its statement runs, whatever
-    /// it sent before; one that is there is waited for.
-    #[cfg(unix)]
+    /// it sent before; one that is there is waited for. (Bytes left unread
+    /// hide the end of the connection anywhere but on Linux.)
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_client_that_left_is_noticed() {
         use std::os::fd::AsFd;

@@ -904,6 +904,7 @@ impl Session {
             lenient_booleans: true,
             implicit_assignment: true,
             room_given: false,
+            port: Some("mysql"),
         };
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
             Ok(bridge) => {
@@ -966,7 +967,7 @@ impl Session {
         loop {
             let registered = self.registered.clone();
             let packet = tokio::select! {
-                p = self.io.read() => match p {
+                p = self.io.read_command() => match p {
                     Ok(p) => p,
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
@@ -1845,7 +1846,7 @@ impl Session {
 
     async fn com_query(&mut self, sql: &[u8]) -> io::Result<()> {
         let mode = self.mode();
-        let nested = crate::core::stack_limit::refuse_nesting_by(sql, |text, i| lex::skip(text, i, mode));
+        let nested = crate::core::stack_limit::refuse_nesting_by(sql, &[], |text, i| lex::skip(text, i, mode));
         if let Some((_, message)) = nested {
             self.err(&MyError::new(1436, "HY000", message));
             return Ok(());
@@ -3018,6 +3019,7 @@ impl Session {
             lenient_booleans: true,
             implicit_assignment: true,
             room_given: false,
+            port: Some("mysql"),
         };
         let mut bridge = match PgBridge::open(self.shared.catalog.clone(), database, options).await
         {
@@ -3588,7 +3590,7 @@ impl Session {
 
     async fn com_prepare(&mut self, sql: &[u8]) -> io::Result<()> {
         let mode = self.mode();
-        let nested = crate::core::stack_limit::refuse_nesting_by(sql, |text, i| lex::skip(text, i, mode));
+        let nested = crate::core::stack_limit::refuse_nesting_by(sql, &[], |text, i| lex::skip(text, i, mode));
         if let Some((_, message)) = nested {
             self.err(&MyError::new(1436, "HY000", message));
             return Ok(());

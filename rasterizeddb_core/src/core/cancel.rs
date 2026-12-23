@@ -137,6 +137,10 @@ pub struct StatementCancel {
     /// has done so (counted in [`STEPPED_ASIDE`]).
     step_aside: std::sync::atomic::AtomicBool,
     stepped_aside: std::sync::atomic::AtomicBool,
+    /// When it last did (milliseconds since it began, and one), and on which
+    /// thread ([`this_thread`]).
+    aside_at: AtomicU64,
+    aside_on: std::sync::atomic::AtomicUsize,
 }
 
 /// What a statement over its `statement_memory` budget fails with.
@@ -203,6 +207,8 @@ impl StatementCancel {
             large_room: AtomicU64::new(0),
             step_aside: std::sync::atomic::AtomicBool::new(false),
             stepped_aside: std::sync::atomic::AtomicBool::new(false),
+            aside_at: AtomicU64::new(0),
+            aside_on: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -425,7 +431,34 @@ impl StatementCancel {
             return;
         }
         tokio::task::block_in_place(|| std::thread::sleep(std::time::Duration::from_micros(200)));
+        self.aside_at.store(self.ran_ms() + 1, Ordering::Relaxed);
+        self.aside_on.store(this_thread(), Ordering::Relaxed);
     }
+
+    fn ran_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Whether it gave its worker away on this thread within the last
+    /// [`ASIDE_AGAIN`] milliseconds: most likely it still computes on a
+    /// thread that is nobody's worker, and giving way costs a sleep.
+    fn is_aside(&self) -> bool {
+        let at = self.aside_at.load(Ordering::Relaxed);
+        at != 0 && self.ran_ms() < at + ASIDE_AGAIN && self.aside_on.load(Ordering::Relaxed) == this_thread()
+    }
+}
+
+/// How long one hand-over does for the next large values a statement
+/// computes on: a cheap function over ten thousand documents slept longer
+/// than it worked.
+const ASIDE_AGAIN: u64 = 10;
+
+/// A number for the running thread, while it lives.
+fn this_thread() -> usize {
+    thread_local! {
+        static HERE: u8 = const { 0 };
+    }
+    HERE.with(|here| std::ptr::from_ref(here) as usize)
 }
 
 impl Drop for StatementCancel {
@@ -558,7 +591,11 @@ pub fn long_work(bytes: usize) -> Result<(), String> {
 #[inline(never)]
 fn give_way_and_go_on() -> Result<(), String> {
     if crate::core::policy_hooks::installed() {
-        let _ = STATEMENT_CANCEL.try_with(|c| c.step_aside.store(true, Ordering::Release));
+        let _ = STATEMENT_CANCEL.try_with(|c| {
+            if !c.is_aside() {
+                c.step_aside.store(true, Ordering::Release);
+            }
+        });
     }
     go_on()
 }
@@ -1244,6 +1281,28 @@ mod peer_ask_tests {
         let from = cancel.ask_gone_from.expect("watching sets the moment");
         assert!(from >= before + PEER_ASK_AFTER);
         assert!(from <= Instant::now() + PEER_ASK_AFTER);
+    }
+}
+
+#[cfg(test)]
+mod step_aside_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_hand_over_does_for_the_next_values() {
+        let c = StatementCancel::new(None);
+        assert!(!c.is_aside());
+        c.step_aside.store(true, Ordering::Release);
+        assert_eq!(c.tripped(), None);
+        assert_ne!(c.aside_at.load(Ordering::Relaxed), 0, "it gave its worker away");
+        // As if that were this moment, whatever the machine is busy with.
+        c.aside_at.store(60_000, Ordering::Relaxed);
+        assert!(c.is_aside());
+        let elsewhere = std::thread::scope(|s| s.spawn(|| c.is_aside()).join().unwrap());
+        assert!(!elsewhere, "another thread is another worker");
+        c.aside_at.store(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(2 * ASIDE_AGAIN));
+        assert!(!c.is_aside(), "only for a while");
     }
 }
 

@@ -564,7 +564,7 @@ pub async fn login(
     let ctx = crate::core::policy_hooks::SessionContext { role: &role_name, database: &database.name, protocol, superuser };
     // Admitted, as one of the database's connections, as the PostgreSQL port
     // admits it. What these ports run has no statement timeout to bound.
-    let opened = crate::core::tenant_limits::open(&database, &role_name, protocol, superuser)
+    let opened = crate::core::tenant_limits::open(&database, &role_name, protocol, superuser, None)
         .map_err(|refused| LoginError::NotAdmitted(refused.message))?;
     logged_in();
     let process_admin = superuser
