@@ -181,6 +181,47 @@ async fn names_are_kept_apart_wherever_a_call_stands() {
     .await;
 }
 
+/// A key of a body that is what it answers and not a column it reads, and a
+/// parameter with the name a relation of the body would be given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_ordered_by_what_it_answers_stays_so() {
+    holds(&[
+        ("CREATE TABLE s(id int primary key, v int)", &[]),
+        ("CREATE TABLE u(id int primary key, v int)", &[]),
+        ("CREATE TABLE w(w int primary key, v int)", &[]),
+        ("INSERT INTO s VALUES (1,10),(2,20),(3,30)", &[]),
+        ("INSERT INTO u VALUES (1,300),(2,200)", &[]),
+        ("INSERT INTO w VALUES (1,3),(2,2),(3,1)", &[]),
+        ("CREATE FUNCTION o1(k int) RETURNS int LANGUAGE sql AS $$ SELECT v w FROM w WHERE w >= k ORDER BY w LIMIT 1 $$", &[]),
+        ("CREATE FUNCTION o2(k int) RETURNS int LANGUAGE sql AS $$ SELECT v AS s FROM u s WHERE s.id <= k ORDER BY s LIMIT 1 $$", &[]),
+        ("CREATE FUNCTION o3(k int) RETURNS int LANGUAGE sql AS $$ SELECT v AS w FROM w WHERE w >= k ORDER BY w DESC LIMIT 1 $$", &[]),
+        ("CREATE FUNCTION o4(s_1 int) RETURNS int LANGUAGE sql AS $$ SELECT v FROM s WHERE id = $1 $$", &[]),
+        ("SELECT w, o1(w) FROM w ORDER BY w", &["1|1", "2|1", "3|1"]),
+        ("SELECT id, o2(id) FROM s ORDER BY id", &["1|300", "2|200", "3|200"]),
+        ("SELECT w, o3(w) FROM w ORDER BY w", &["1|3", "2|2", "3|1"]),
+        ("SELECT id, o4(id) FROM s ORDER BY id", &["1|10", "2|20", "3|30"]),
+    ])
+    .await;
+}
+
+/// A query in an argument of a CALL is answered before the body runs. In
+/// PostgreSQL it is an error (0A000).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_in_an_argument_of_a_call_does_not_see_the_bodys_rows() {
+    holds(&[
+        ("CREATE TABLE s(id int primary key, v int)", &[]),
+        ("CREATE TABLE x(xid int primary key, z int)", &[]),
+        ("INSERT INTO s VALUES (1,10),(2,20),(3,30)", &[]),
+        ("INSERT INTO x VALUES (1,0),(2,0)", &[]),
+        ("CREATE PROCEDURE put(k int, n int) LANGUAGE sql AS $$ UPDATE s SET v = n WHERE id = k $$", &[]),
+        ("CALL put((SELECT max(xid) FROM x WHERE v = 10), 5)", &["ERROR 42703"]),
+        ("SELECT id, v FROM s ORDER BY id", &["1|10", "2|20", "3|30"]),
+        ("CALL put((SELECT max(xid) FROM x), 5)", &[]),
+        ("SELECT id, v FROM s ORDER BY id", &["1|10", "2|5", "3|30"]),
+    ])
+    .await;
+}
+
 /// A SECURITY DEFINER function is put in after the caller's own, for a role
 /// that does not administer.
 #[tokio::test(flavor = "multi_thread")]
@@ -241,6 +282,16 @@ async fn what_cannot_be_told_is_refused() {
         ("CREATE FUNCTION g_s(k int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT v FROM s WHERE id = k $$", &[]),
         // 42702 in PostgreSQL.
         ("SELECT g_s(id) FROM s JOIN u ON s.id = u.id", &["ERROR 0A000"]),
+        // An aggregate or a window call is over the caller's rows, and in the
+        // body would be over the body's. PostgreSQL: 30, and 30 and 60.
+        ("CREATE FUNCTION ag(k bigint) RETURNS numeric LANGUAGE sql AS $$ SELECT sum(v) * k FROM s $$", &[]),
+        ("SELECT ag(count(*)) FROM u WHERE id = 1", &["ERROR 0A000"]),
+        ("SELECT id, ag(row_number() OVER (ORDER BY id)) FROM u", &["ERROR 0A000"]),
+        ("SELECT id, ag(n) FROM (SELECT id, row_number() OVER (ORDER BY id) AS n FROM u) q ORDER BY id", &["1|30", "2|60"]),
+        // `s` is u where the call stands. PostgreSQL: 10.
+        ("CREATE TABLE x(xid int, z int)", &[]),
+        ("INSERT INTO x VALUES (1, 1)", &[]),
+        ("SELECT (SELECT g_s(z) FROM u s LIMIT 1) FROM x s", &["ERROR 0A000"]),
         // What a table keeps is evaluated beside no table: PostgreSQL takes
         // the first two.
         ("CREATE TABLE ck(id int, CHECK (g_s(id) > 0))", &["ERROR 0A000"]),

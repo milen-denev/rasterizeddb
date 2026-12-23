@@ -1995,7 +1995,8 @@ pub fn called_procedure(name: &str, found: &[Routine], args: &[String]) -> Resul
 }
 
 /// A procedure's statements with `args` put in for its parameters, for
-/// `CALL`.
+/// `CALL`. One that holds a query is computed before
+/// (`call_scope::holds_a_query`).
 pub fn procedure_statements(routine: &Routine, args: &[String]) -> Result<Vec<String>, Refusal> {
     if args.len() != routine.arg_types.len() {
         return Err(("42883", format!("procedure {}({} arguments) does not exist", routine.name, args.len())));
@@ -2014,10 +2015,7 @@ pub fn procedure_statements(routine: &Routine, args: &[String]) -> Result<Vec<St
     if routine.language != "sql" {
         return Err(("0A000", format!("procedure {}: only LANGUAGE sql and javascript procedures can be called yet", routine.name)));
     }
-    crate::pgwire::split_statements(&routine.body)
-        .iter()
-        .map(|statement| substitute(call_scope::body_beside(statement, args).as_deref().unwrap_or(statement), routine, args))
-        .collect()
+    Ok(crate::pgwire::split_statements(&substitute(&routine.body, routine, args)?))
 }
 
 #[cfg(test)]
