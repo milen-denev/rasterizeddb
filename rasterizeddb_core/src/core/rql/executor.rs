@@ -2419,6 +2419,99 @@ fn exists_used_as_value(sql: &str, start: usize, end: usize) -> bool {
         || matches!(before.as_bytes().last(), Some(b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'|'))
 }
 
+/// Whether the `[NOT] EXISTS (…)` at `start..end` of `sql`, under any
+/// parentheses of its own, is a side of a comparison (`EXISTS (…) = flag`,
+/// `flag IS DISTINCT FROM EXISTS (…)`), an item of an `IN` list or what a
+/// `CAST` reads.
+///
+/// Not for MySQL and SQL Server, which compare it with a number.
+fn exists_compared(sql: &str, start: usize, end: usize) -> bool {
+    use crate::core::sql_scan::starts_with_keyword;
+    if crate::core::statement_clock::front_end() {
+        return false;
+    }
+    let (mut before, mut after) = (sql[..start].trim_end(), sql[end..].trim_start());
+    let ends_with_word = |text: &str, word: &str| {
+        text.len() >= word.len()
+            && text.as_bytes()[text.len() - word.len()..].eq_ignore_ascii_case(word.as_bytes())
+            && !text[..text.len() - word.len()].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+    };
+    loop {
+        if matches!(after.as_bytes().first(), Some(b'=' | b'<' | b'>')) || after.starts_with("!=") {
+            return true;
+        }
+        if starts_with_keyword(after, "IS") {
+            let test = after[2..].trim_start();
+            let test = if starts_with_keyword(test, "NOT") { test[3..].trim_start() } else { test };
+            return starts_with_keyword(test, "DISTINCT");
+        }
+        // `->` reaches into a document, `=>` names an argument.
+        if before.ends_with(['=', '<', '>']) && !before.ends_with("->") && !before.ends_with("=>") {
+            return true;
+        }
+        if ends_with_word(before, "FROM") && ends_with_word(before[..before.len() - 4].trim_end(), "DISTINCT") {
+            return true;
+        }
+        let Some(outside) = before.strip_suffix('(').map(str::trim_end) else {
+            // `flag IN (true, EXISTS (…))`.
+            return before.ends_with(',') && in_list_before(sql, start);
+        };
+        if ends_with_word(outside, "IN") {
+            return true;
+        }
+        if ends_with_word(outside, "CAST") {
+            return starts_with_keyword(after, "AS");
+        }
+        // Its own parentheses, not a call's.
+        let Some(rest) = after.strip_prefix(')') else {
+            return false;
+        };
+        if outside.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '"'))
+            && !["AND", "OR", "NOT", "WHERE", "ON", "WHEN", "HAVING", "BY", "SELECT", "THEN", "ELSE", "FROM"]
+                .iter()
+                .any(|k| ends_with_word(outside, k))
+        {
+            return false;
+        }
+        (before, after) = (outside, rest.trim_start());
+    }
+}
+
+/// Whether the parenthesis `pos` is in opens an `IN` list.
+fn in_list_before(sql: &str, pos: usize) -> bool {
+    let bytes = sql.as_bytes();
+    let mut opens: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < pos.min(bytes.len()) {
+        match bytes[i] {
+            q @ (b'\'' | b'"') => {
+                i = crate::core::sql_scan::quoted_end(bytes, i, q);
+                continue;
+            }
+            b'(' => opens.push(i),
+            b')' => {
+                opens.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    opens.last().is_some_and(|&open| {
+        let head = sql[..open].trim_end();
+        head.len() > 2 && head.as_bytes()[head.len() - 2..].eq_ignore_ascii_case(b"IN") && head.as_bytes()[head.len() - 3].is_ascii_whitespace()
+    })
+}
+
+/// The condition written for an `EXISTS` that is compared, as one value:
+/// `1 = 1 = flag` reads as no comparison of `flag`.
+fn compared_value(predicate: &str) -> String {
+    match predicate.trim() {
+        "1 = 1" => "true".to_string(),
+        "1 = 0" => "false".to_string(),
+        other => format!("({other})"),
+    }
+}
+
 /// `sql` with each `[NOT] EXISTS (A UNION [ALL] B …)` written as its
 /// branches: `(EXISTS (A) OR EXISTS (B))`, and `(NOT EXISTS (A) AND NOT
 /// EXISTS (B))`. `None` when it has none.
@@ -3326,7 +3419,9 @@ pub async fn substitute_in_subqueries(
         if bounds.limit == Some(0) {
             // `LIMIT 0` returns nothing, for every outer row.
             let predicate = subquery::uncorrelated_exists_predicate(clause.negated, false);
-            let predicate = if exists_used_as_value(&current, clause.start, clause.end) {
+            let predicate = if exists_compared(&current, clause.start, clause.end) {
+                compared_value(predicate)
+            } else if exists_used_as_value(&current, clause.start, clause.end) {
                 format!("({predicate})")
             } else {
                 predicate.to_string()
@@ -3363,7 +3458,9 @@ pub async fn substitute_in_subqueries(
             // Parenthesised where it is a value: `EXISTS (…)::int + 1` became
             // `1 = 1::int + 1`, which reads as `1 = 2`, and answered false
             // where PostgreSQL answers 2.
-            let predicate = if exists_used_as_value(&current, clause.start, clause.end) {
+            let predicate = if exists_compared(&current, clause.start, clause.end) {
+                compared_value(predicate)
+            } else if exists_used_as_value(&current, clause.start, clause.end) {
                 format!("({predicate})")
             } else {
                 predicate.to_string()
@@ -3407,6 +3504,8 @@ pub async fn substitute_in_subqueries(
                 &exact,
                 !subquery::unknown_is_false(&current, clause.start, clause.end),
             )?;
+            let predicate =
+                if exists_compared(&current, clause.start, clause.end) { compared_value(&predicate) } else { predicate };
             current = format!(
                 "{}{}{}",
                 &current[..clause.start],
@@ -3456,6 +3555,9 @@ pub async fn substitute_in_subqueries(
             && let Some((outer_ref, _)) = replacement.split_once(" IN (SELECT ")
         {
             replacement = format!("({outer_ref} IS NOT NULL AND {replacement})");
+        }
+        if exists_compared(&current, clause.start, clause.end) {
+            replacement = compared_value(&replacement);
         }
         current = format!(
             "{}{}{}",
@@ -3706,6 +3808,12 @@ pub async fn substitute_in_subqueries(
     // pass over the statement as written could not see yet.
     if scalars_replaced
         && let Some(text) = crate::core::sql_scan::quantified_array_casts(&current)
+    {
+        current = text;
+    }
+    // `LIMIT array_length((SELECT …), 1)`, a constant expression by now.
+    if scalars_replaced
+        && let Some(text) = crate::core::tokenizer::pagination::constant_page_counts(&current)?
     {
         current = text;
     }
@@ -15000,7 +15108,7 @@ fn fold_where_constants_into(sql: &str, refused: &mut Option<String>) -> String 
     // A join's `ON` is a predicate too, and reaches the same tokenizer:
     // `ON n.nspname = current_schema()` arrived there as the identifier
     // `current_schema` and panicked the worker.
-    let sql = fold_on_clauses(sql, refused);
+    let sql = fold_having_constants(fold_on_clauses(sql, refused));
     let sql = sql.as_str();
 
     use crate::core::rql::join::find_keyword;
@@ -15423,10 +15531,13 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
     // Set by a term that ends in a `BETWEEN`'s lower bound: the term after
     // the `AND` that follows is its upper bound, not a condition.
     let mut upper_bound = false;
+    // The term before, whose `BETWEEN` this one may end.
+    let mut previous = "";
     for conjunct in split_boolean_terms(text) {
         match conjunct {
             BooleanPiece::Separator(sep) => out.push_str(sep),
             BooleanPiece::Term(term) => {
+                let before = std::mem::replace(&mut previous, term);
                 if std::mem::take(&mut upper_bound) && find_comparison(term).is_none() {
                     out.push_str(&fold_operand(term, refused, per_row));
                     continue;
@@ -15448,6 +15559,12 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                 // the whole fix rather than a new evaluation path.
                 if let Some(equivalent) = boolean_literal_term(term) {
                     out.push_str(&equivalent);
+                    continue;
+                }
+                if let Some(equivalent) = quoted_condition(term)
+                    && !crate::core::sql_scan::contains_ignore_ascii_case(before, b"between")
+                {
+                    out.push_str(equivalent);
                     continue;
                 }
                 if let Some(equivalent) = constant_cast_term(term) {
@@ -16025,16 +16142,132 @@ fn integer_arithmetic(text: &str) -> IntegerFold {
 /// bare keyword is the literal.
 fn boolean_literal_term(term: &str) -> Option<String> {
     let trimmed = term.trim();
-    let replacement = match trimmed.to_ascii_uppercase().as_str() {
-        "TRUE" => "1=1",
-        "FALSE" => "1=0",
-        _ => return None,
+    let replacement = if trimmed.eq_ignore_ascii_case("TRUE") {
+        "1=1"
+    } else if trimmed.eq_ignore_ascii_case("FALSE") {
+        "1=0"
+    } else if constant_null_condition(trimmed) {
+        "NULL"
+    } else {
+        return None;
     };
     // The surrounding whitespace belongs to the statement, not the term —
     // dropping it would run the substitution into the next keyword.
     let lead = &term[..term.len() - term.trim_start().len()];
     let tail = &term[term.trim_end().len()..];
     Some(format!("{}{}{}", lead, replacement, tail))
+}
+
+/// `WHERE 'true'`: an untyped literal where a condition stands is a
+/// boolean's text. MySQL and SQL Server read a number there.
+fn quoted_condition(term: &str) -> Option<&'static str> {
+    let quoted = term.trim().trim_end_matches(';').trim_end().strip_prefix('\'')?.strip_suffix('\'')?;
+    if crate::core::statement_clock::front_end() {
+        return None;
+    }
+    match quoted.trim().to_ascii_lowercase().as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Some(" 1=1 "),
+        "f" | "false" | "n" | "no" | "off" | "0" => Some(" 1=0 "),
+        _ => None,
+    }
+}
+
+/// Whether `term` is a NULL condition by a cast or under a `NOT`:
+/// `NULL::boolean`, `CAST(NULL AS bool)`, `NOT NULL::boolean`. The bare NULL
+/// it means is what a scan and a join read.
+fn constant_null_condition(term: &str) -> bool {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, starts_with_keyword};
+    if term.len() > 256 || !contains_ignore_ascii_case(term, b"null") {
+        return false;
+    }
+    let mut inner = term;
+    let mut negated = false;
+    loop {
+        if starts_with_keyword(inner, "NOT") {
+            inner = inner[3..].trim_start();
+            negated = true;
+        } else if let Some((_, group, _)) = parenthesised(inner) {
+            inner = group.trim();
+        } else {
+            break;
+        }
+    }
+    let boolean = |name: &str| ["boolean", "bool"].iter().any(|k| name.trim().eq_ignore_ascii_case(k));
+    if starts_with_keyword(inner, "NULL") {
+        let rest = inner[4..].trim_start();
+        return (negated && rest.is_empty()) || rest.strip_prefix("::").is_some_and(boolean);
+    }
+    if !starts_with_keyword(inner, "CAST") {
+        return false;
+    }
+    inner[4..]
+        .trim_start()
+        .strip_prefix('(')
+        .and_then(|t| t.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|t| starts_with_keyword(t, "NULL"))
+        .map(|t| t[4..].trim_start())
+        .filter(|t| starts_with_keyword(t, "AS"))
+        .is_some_and(|t| boolean(&t[2..]))
+}
+
+/// A `HAVING`'s terms that are constant (`true`, `1 = 0`, `NULL`), as a test
+/// of the group's count that means the same: a grouped query, one over a join
+/// and one without a `GROUP BY` all read a test of an aggregate, and none a
+/// constant. Terms under an `OR` are read where they stand.
+fn fold_having_constants(sql: String) -> String {
+    use crate::core::rql::join::find_keyword;
+    let Some(first) = find_keyword(&sql, "HAVING", 0) else {
+        return sql;
+    };
+    let constant = |term: &str| -> Option<bool> {
+        let term = term.trim().trim_end_matches(';').trim_end();
+        let opens = term.starts_with(|c: char| c.is_ascii_digit() || c == '\'')
+            || ["TRUE", "FALSE", "NULL", "NOT"].iter().any(|k| crate::core::sql_scan::starts_with_keyword(term, k));
+        if !opens || term.contains('(') {
+            return None;
+        }
+        let expr = crate::core::rql::expr::parse(&format!("CASE WHEN {term} THEN 1 ELSE 0 END"), &[]).ok()?;
+        match crate::core::rql::expr::eval_output(&expr, &crate::core::row::row::Row::default(), &[]).ok()? {
+            crate::core::rql::expr::Value::Data { bytes, .. } => Some(bytes.iter().any(|b| *b != 0)),
+            crate::core::rql::expr::Value::Null => None,
+        }
+    };
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut cursor = 0usize;
+    let mut next = Some(first);
+    while let Some(at) = next {
+        let start = at + "HAVING".len();
+        let body = &sql[start..];
+        let end = ["ORDER BY", "WINDOW", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]
+            .iter()
+            .chain(LOCKING_CLAUSES)
+            .filter_map(|k| find_keyword(body, k, 0))
+            .min()
+            .unwrap_or(body.len());
+        out.push_str(&sql[cursor..start]);
+        let body = &body[..end];
+        cursor = start + end;
+        next = find_keyword(&sql, "HAVING", cursor);
+        let pieces = split_boolean_terms(body);
+        let whole = find_keyword(body, "BETWEEN", 0).is_some()
+            || pieces.iter().any(|p| matches!(p, BooleanPiece::Separator(s) if s.trim().eq_ignore_ascii_case("OR")));
+        if whole {
+            out.push_str(body);
+            continue;
+        }
+        for piece in pieces {
+            match piece {
+                BooleanPiece::Separator(s) => out.push_str(s),
+                BooleanPiece::Term(term) => match constant(term) {
+                    Some(holds) => out.push_str(if holds { " count(*) >= 0 " } else { " count(*) < 0 " }),
+                    None => out.push_str(term),
+                },
+            }
+        }
+    }
+    out.push_str(&sql[cursor..]);
+    out
 }
 
 /// A predicate term with no column in it that casts a literal (`'1'::int =

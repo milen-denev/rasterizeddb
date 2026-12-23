@@ -1323,9 +1323,21 @@ fn condition(b: BE) -> Result<BE, String> {
     if b.ty == Ty::Bool { Ok(b) } else { Err("a condition is not boolean".into()) }
 }
 
-/// A bare NULL (a string until something types it) as a boolean one.
+/// A bare NULL (a string until something types it) as a boolean one, and a
+/// string that spells a boolean (`WHERE 'true'`) as that. MySQL and SQL Server
+/// read a number there.
 pub fn null_as_bool(b: BE) -> BE {
-    if matches!(b.k, K::Lit(Scalar::Null)) { BE::lit(Scalar::Null, Ty::Bool) } else { b }
+    match &b.k {
+        K::Lit(Scalar::Null) => BE::lit(Scalar::Null, Ty::Bool),
+        K::Lit(Scalar::Str(text)) if b.ty == Ty::Str && !crate::core::statement_clock::front_end() => {
+            match text.trim_ascii().to_ascii_lowercase().as_slice() {
+                b"t" | b"true" | b"y" | b"yes" | b"on" | b"1" => BE::lit(Scalar::Bool(true), Ty::Bool),
+                b"f" | b"false" | b"n" | b"no" | b"off" | b"0" => BE::lit(Scalar::Bool(false), Ty::Bool),
+                _ => b,
+            }
+        }
+        _ => b,
+    }
 }
 
 pub fn literal(l: &Literal) -> Result<BE, String> {
