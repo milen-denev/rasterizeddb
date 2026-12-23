@@ -36,8 +36,10 @@
 //!
 //! A declared parent (`PARTITION BY RANGE`, an analytics table) is dumped as
 //! PostgreSQL dumps one: its own `CREATE TABLE … PARTITION BY`, each
-//! partition a table with its rows, then `ATTACH PARTITION`. An index a
-//! partition has from its parent is left to the parent's.
+//! partition a table with its rows, then `ATTACH PARTITION`. A primary key
+//! or a UNIQUE constraint is the parent's and each partition's own, joined
+//! by `ALTER INDEX … ATTACH PARTITION`; a plain index a partition has from
+//! its parent is left to the parent's, whose `CREATE INDEX` makes both.
 //!
 //! **Functions, procedures, triggers, domains, row-level security and
 //! comments** are dumped as PostgreSQL dumps them. What is left out is said
@@ -857,6 +859,7 @@ fn ident(name: &str) -> String {
         "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "when",
         "where", "window", "with",
     ];
+    let name = &*crate::core::sql_scan::shown_spaces(name);
     let simple = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'$');
     if simple && !RESERVED.contains(&name) {
@@ -1611,13 +1614,19 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 };
                 for index in &rel.indexes {
                     let mine = named(rel, &index.keys);
-                    if above.is_some_and(|p| p.indexes.iter().any(|i| named(p, &i.keys) == mine)) {
-                        continue;
-                    }
                     let constraint = rel
                         .constraints
                         .iter()
                         .find(|c| matches!(c.contype, "p" | "u") && c.index == index.oid);
+                    // The parent's key this one is a part of: `pg_dump` adds
+                    // a constraint to the parent `ONLY`.
+                    let part_of = above.zip(constraint).and_then(|(p, own)| {
+                        let theirs = p.constraints.iter().filter(|c| c.contype == own.contype);
+                        theirs.filter_map(|c| p.indexes.iter().find(|i| i.oid == c.index)).find(|i| named(p, &i.keys) == mine)
+                    });
+                    if part_of.is_none() && above.is_some_and(|p| p.indexes.iter().any(|i| named(p, &i.keys) == mine)) {
+                        continue;
+                    }
                     let keys = index.keys.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
                     names.push(index.name.clone());
                     entries.push(index_row(
@@ -1628,12 +1637,13 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         &keys,
                         index.keys.len(),
                         constraint.map(|c| (c.contype, c.name.as_str(), c.oid, c.definition.as_str())),
+                        part_of.map_or(0, |i| i.oid),
                     ));
                 }
                 if let Some((oid, name, definition)) = partition_index(dm, rel) {
                     let keys = rel.partition_key.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
                     names.push(name.clone());
-                    entries.push(index_row(rel, oid, &name, &definition, &keys, rel.partition_key.len(), None));
+                    entries.push(index_row(rel, oid, &name, &definition, &keys, rel.partition_key.len(), None, 0));
                 }
                 let mut order: Vec<usize> = (0..entries.len()).collect();
                 order.sort_by(|a, b| names[*a].cmp(&names[*b]));
@@ -1837,6 +1847,7 @@ fn index_row(
     keys: &str,
     count: usize,
     constraint: Option<(&str, &str, i64, &str)>,
+    part_of: i64,
 ) -> Vec<(&'static str, Cell)> {
     vec![
         ("tableoid", s(PG_CLASS)),
@@ -1851,17 +1862,17 @@ fn index_row(
         ("indkey", s(keys)),
         ("indisclustered", flag(false)),
         ("contype", constraint.map(|c| c.0.to_string())),
-        ("conname", constraint.map(|c| c.1.to_string())),
+        ("conname", constraint.and_then(|c| s(c.1))),
         ("condeferrable", constraint.map(|_| "f".to_string())),
         ("condeferred", constraint.map(|_| "f".to_string())),
         ("contableoid", constraint.map(|_| PG_CONSTRAINT.to_string())),
         ("conoid", constraint.map(|c| c.2.to_string())),
-        ("condef", constraint.map(|c| c.3.to_string())),
+        ("condef", constraint.and_then(|c| s(c.3))),
         ("indattnames", None),
         ("tablespace", None),
         ("indreloptions", None),
         ("indisreplident", flag(false)),
-        ("parentidx", s(0)),
+        ("parentidx", s(part_of)),
         ("indnkeyatts", s(count)),
         ("indnatts", s(count)),
         ("indstatcols", None),
