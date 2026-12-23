@@ -592,6 +592,12 @@ fn payload_last(plan: Plan, keys: &[BE], aggs: &[AggSpec]) -> Plan {
     Plan::Join { left: Box::new(left), right: s, kind, lkeys, rkeys: rk2, residual: None }
 }
 
+/// The key, on both sides, of a join without an equality: one value, so that
+/// every row of a side is a partner of every row of the other.
+fn any_key() -> BE {
+    BE::lit(Scalar::Int(1), Ty::Int)
+}
+
 /// A relation of a FROM clause while joins are planned.
 struct Rel {
     plan: Plan,
@@ -664,7 +670,9 @@ fn plain_scan(p: &Plan) -> Option<(&std::sync::Arc<TableMeta>, Vec<usize>, Optio
 fn one_scan(plan: Plan) -> Plan {
     let Plan::Join { left, right, kind, lkeys, rkeys, residual } = plan else { return plan };
     let whole = |left, right, rkeys, residual| Plan::Join { left, right, kind, lkeys: lkeys.clone(), rkeys, residual };
-    if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+    // (Without an equality one match ends the search, where all the tests
+    // together would look at every pair.)
+    if !matches!(kind, JoinKind::Semi | JoinKind::Anti) || lkeys.iter().all(BE::is_const) {
         return whole(left, right, rkeys, residual);
     }
     let width = left.shape().len();
@@ -1004,7 +1012,7 @@ impl<'a> Planner<'a> {
             }
         }
         if lkeys.is_empty() {
-            return Err("LEFT JOIN without an equality".into());
+            (lkeys, rkeys) = (vec![any_key()], vec![any_key()]);
         }
         let both = side_by_side(&l.scope, &r.scope);
         // Every row of the left once, or as often as its key is on the right.
@@ -1045,7 +1053,7 @@ impl<'a> Planner<'a> {
             }
         }
         if lkeys.is_empty() {
-            return Err("FULL JOIN without an equality".into());
+            (lkeys, rkeys) = (vec![any_key()], vec![any_key()]);
         }
         let residual = and_all(residual);
         let (est, base) = (l.est + r.est, l.base.max(r.base));
@@ -1659,9 +1667,9 @@ impl<'a> Planner<'a> {
         match c {
             Expr::Exists { query, negated } => {
                 let (inner, keys, residual) = self.correlated(query, &rel.scope, ctes, false)?;
-                let (lkeys, rkeys): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
+                let (mut lkeys, mut rkeys): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
                 if lkeys.is_empty() {
-                    return Err("EXISTS without an equality correlation".into());
+                    (lkeys, rkeys) = (vec![any_key()], vec![any_key()]);
                 }
                 Ok(Rel {
                     plan: Plan::Join {
@@ -1798,10 +1806,13 @@ impl<'a> Planner<'a> {
             let (inner, lkeys, rkeys, negated) = match &e {
                 Expr::Exists { query, negated } => {
                     let (inner, keys, residual) = self.correlated(query, &outer, ctes, false)?;
-                    if residual.is_some() || keys.is_empty() {
+                    if residual.is_some() {
                         return Err("EXISTS under OR with more than equalities".into());
                     }
-                    let (l, r): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
+                    let (mut l, mut r): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
+                    if l.is_empty() {
+                        (l, r) = (vec![any_key()], vec![any_key()]);
+                    }
                     (inner.plan, l, r, *negated)
                 }
                 Expr::InSubquery { expr, query, .. } => {

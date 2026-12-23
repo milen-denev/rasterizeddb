@@ -535,3 +535,57 @@ async fn a_large_answer_is_sent_from_a_file() {
         }
     }
 }
+
+/// LEFT, FULL and EXISTS with no equality to join by, or no condition at
+/// all: each row is tried with every row of the other side. (PostgreSQL
+/// refuses the FULL JOIN of a comparison: its answer here is that of the
+/// parts it is made of.)
+#[tokio::test(flavor = "multi_thread")]
+async fn tables_are_joined_without_an_equality() {
+    use crate::core::columnar::exec::room;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let a = |i: i32| if i % 7 == 0 { "NULL".to_string() } else { (i % 50).to_string() };
+    let t: Vec<String> = (1..=300).map(|i| format!("({i}, {}, 's{}')", a(i), i % 5)).collect();
+    let u: Vec<String> = (1..=40).map(|i| format!("({i}, {})", i % 20)).collect();
+    for (round, lie) in ALL.into_iter().chain([Lie::Both]).enumerate() {
+        placed(&db, &mut s, "uneq_t", "id int, a int, s text", &t, lie).await;
+        placed(&db, &mut s, "uneq_u", "id int, b int", &u, lie).await;
+        // The last time as if little were left.
+        if round == ALL.len() {
+            room::forced_for_tests().lock().unwrap().extend(["uneq_t".to_string(), "uneq_u".to_string()]);
+        }
+        for (sql, want) in [
+            ("SELECT count(*), count(y.id) FROM t x LEFT JOIN t y ON y.id < x.id AND y.id <= 3 WHERE x.id <= 10", "25|24"),
+            ("SELECT count(*), count(y.id), sum(x.a) FROM t x LEFT JOIN u y ON x.a > y.b", "8156|8108|237480"),
+            ("SELECT count(*), count(y.id) FROM t x LEFT JOIN u y ON true", "12000|12000"),
+            ("SELECT count(*), count(y.id) FROM t x LEFT JOIN u y ON false", "300|0"),
+            ("SELECT count(*), count(y.id) FROM t x LEFT JOIN (SELECT * FROM u WHERE id < 0) y ON x.a <> y.b", "300|0"),
+            ("SELECT count(*), count(x.id) FROM u y RIGHT JOIN t x ON x.a < y.b AND x.id > 290", "337|337"),
+            (
+                "SELECT x.id, y.id FROM (SELECT * FROM t WHERE id <= 3) x LEFT JOIN (SELECT * FROM u WHERE id <= 3) y ON y.id > x.id ORDER BY 1, 2",
+                "1|2 / 1|3 / 2|3 / 3|",
+            ),
+            ("SELECT count(*) FROM t x WHERE x.id <= 10 AND EXISTS (SELECT 1 FROM t y WHERE y.id <= 3 AND y.id > x.id)", "2"),
+            ("SELECT count(*) FROM t x WHERE NOT EXISTS (SELECT 1 FROM u y WHERE y.b > x.a)", "201"),
+            ("SELECT count(*) FROM t x WHERE EXISTS (SELECT 1 FROM u y WHERE y.id = 40)", "300"),
+            ("SELECT count(*) FROM t x WHERE NOT EXISTS (SELECT 1 FROM u y WHERE y.id > 40)", "300"),
+            ("SELECT count(*) FROM t x WHERE x.id < 5 OR EXISTS (SELECT 1 FROM u y WHERE y.id > 40)", "4"),
+            (
+                "SELECT count(*) FROM t x WHERE EXISTS (SELECT 1 FROM u y WHERE y.b > x.a) AND EXISTS (SELECT 1 FROM u y WHERE y.id < x.id - 295)",
+                "1",
+            ),
+            ("SELECT count(*), count(x.id), count(y.id) FROM t x FULL JOIN u y ON x.a > y.b + 40", "732|710|478"),
+            ("SELECT count(*), count(x.id), count(y.id) FROM t x FULL JOIN u y ON true", "12000|12000|12000"),
+            ("SELECT count(*), count(x.id), count(y.id) FROM t x FULL JOIN (SELECT * FROM u WHERE id < 0) y ON true", "300|300|0"),
+        ] {
+            let sql = sql.replace("FROM t", "FROM uneq_t").replace("FROM u", "FROM uneq_u").replace("JOIN t", "JOIN uneq_t").replace("JOIN u", "JOIN uneq_u");
+            let sql = sql.replace("uneq_uneq_", "uneq_");
+            assert_eq!(shown(&db, &mut s, &sql).await, want, "{lie:?}: {sql}");
+            assert!(engine_takes(&db, &sql).await, "not the engine's: {sql}");
+        }
+        ok(&db, &mut s, "DROP TABLE uneq_t").await;
+        ok(&db, &mut s, "DROP TABLE uneq_u").await;
+    }
+    room::forced_for_tests().lock().unwrap().retain(|t| !t.starts_with("uneq_"));
+}
