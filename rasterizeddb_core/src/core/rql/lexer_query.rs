@@ -2424,6 +2424,45 @@ fn parse_select_query(
     };
     let mut where_combined: Option<String> = None;
     if let Some(split) = &having_split {
+        let selected = split_select_items(columns_part);
+        // The grouping expressions as written (`GROUP BY id % 3`, `GROUP
+        // BY 1`, `GROUP BY k` naming a select item): a term that reads
+        // columns only through them has one value per group too.
+        let group_exprs: Vec<String> = crate::core::rql::join::split_top_level_commas(group_by_raw.unwrap_or(""))
+            .iter()
+            .filter_map(|item| {
+                let item = item.trim();
+                let of_item = |text: &str| -> String {
+                    match crate::core::rql::join::find_keyword(text, "AS", 0) {
+                        Some(at) => text[..at].trim().to_string(),
+                        None => text.trim().to_string(),
+                    }
+                };
+                if let Ok(n) = item.parse::<usize>() {
+                    return selected.get(n.checked_sub(1)?).map(|t| of_item(t));
+                }
+                if !schema.iter().any(|f| f.name.eq_ignore_ascii_case(item.trim_matches('"'))) {
+                    for t in &selected {
+                        if let Some(at) = crate::core::rql::join::find_keyword(t, "AS", 0)
+                            && t[at + 2..].trim().trim_matches('"').eq_ignore_ascii_case(item.trim_matches('"'))
+                        {
+                            return Some(t[..at].trim().to_string());
+                        }
+                    }
+                }
+                Some(item.to_string())
+            })
+            .collect();
+        // The first column `text` reads that is neither one of `keys` nor
+        // inside a grouping expression.
+        let ungrouped = |text: &str, keys: &[&SchemaField]| -> Result<Option<String>, String> {
+            let terms = crate::core::rql::having::terms(text, &group_exprs)?;
+            Ok(terms.into_iter().flat_map(|t| t.columns).find(|c| {
+                let bare = column_name(c);
+                let named = |f: &SchemaField| f.name.eq_ignore_ascii_case(bare);
+                schema.iter().any(|f| !f.is_deleted && named(f)) && !keys.iter().any(|f| named(f))
+            }))
+        };
         // A column beside an aggregate has one value per group only when it
         // is a grouping key (or follows from one).
         if !split.key_columns.is_empty() {
@@ -2436,8 +2475,7 @@ fn parse_select_query(
                 })
                 .unwrap_or_default();
             if !keys.iter().any(|f| determines_its_relation(f, schema))
-                && let Some(column) =
-                    split.key_columns.iter().find(|c| !keys.iter().any(|f| f.name.eq_ignore_ascii_case(column_name(c))))
+                && let Some(column) = ungrouped(having_raw.unwrap_or(""), &keys)?
             {
                 return Err(format!(
                     "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
@@ -2454,7 +2492,6 @@ fn parse_select_query(
             };
             // `GROUP BY 2` groups by the second select item, so a plain
             // column there is a plain key here; its alias is not its name.
-            let selected = split_select_items(columns_part);
             let positional = |item: &str| -> Option<&SchemaField> {
                 let n: usize = item.trim().parse().ok()?;
                 let text = selected.get(n.checked_sub(1)?)?.trim();
@@ -2479,54 +2516,12 @@ fn parse_select_query(
             } else {
                 format!("({})", where_raw)
             };
-            // The grouping expressions as written (`GROUP BY id % 3`, `GROUP
-            // BY 1`, `GROUP BY k` naming a select item): a term that reads
-            // columns only through them has one value per group too.
-            let group_exprs: Vec<String> = crate::core::rql::join::split_top_level_commas(list)
-                .iter()
-                .filter_map(|item| {
-                    let item = item.trim();
-                    let of_item = |text: &str| -> String {
-                        match crate::core::rql::join::find_keyword(text, "AS", 0) {
-                            Some(at) => text[..at].trim().to_string(),
-                            None => text.trim().to_string(),
-                        }
-                    };
-                    if let Ok(n) = item.parse::<usize>() {
-                        return selected.get(n.checked_sub(1)?).map(|t| of_item(t));
-                    }
-                    if !schema.iter().any(|f| f.name.eq_ignore_ascii_case(item.trim_matches('"'))) {
-                        for t in &selected {
-                            if let Some(at) = crate::core::rql::join::find_keyword(t, "AS", 0)
-                                && t[at + 2..].trim().trim_matches('"').eq_ignore_ascii_case(item.trim_matches('"'))
-                            {
-                                return Some(t[..at].trim().to_string());
-                            }
-                        }
-                    }
-                    Some(item.to_string())
-                })
-                .collect();
             for term in &split.row_terms {
-                if term.columns.iter().any(|c| !plain.iter().any(|f| f.name.eq_ignore_ascii_case(column_name(c))))
-                    && reads_only_group_exprs(&term.text, &group_exprs, schema, &plain)
-                {
-                    if !text.is_empty() {
-                        text.push_str(" AND ");
-                    }
-                    text.push('(');
-                    text.push_str(&term.text);
-                    text.push(')');
-                    continue;
-                }
-                for column in &term.columns {
-                    let bare = column_name(column);
-                    if !plain.iter().any(|f| f.name.eq_ignore_ascii_case(bare)) {
-                        return Err(format!(
-                            "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
-                            column.trim_matches('"')
-                        ));
-                    }
+                if let Some(column) = ungrouped(&term.text, &plain)? {
+                    return Err(format!(
+                        "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+                        column.trim_matches('"')
+                    ));
                 }
                 if !text.is_empty() {
                     text.push_str(" AND ");
@@ -4733,96 +4728,4 @@ fn is_one_name(text: &str) -> bool {
                 }
             }
         })
-}
-
-
-/// Whether `term` reads table columns only inside one of `group_exprs` (or
-/// as a plain grouping column): each such expression has one value in a
-/// group, so the term does too. Compared without spaces and case-blind, an
-/// occurrence counting only where no identifier character touches it.
-fn reads_only_group_exprs(term: &str, group_exprs: &[String], schema: &[SchemaField], plain: &[&SchemaField]) -> bool {
-    fn squeeze(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut quote: Option<char> = None;
-        for c in text.chars() {
-            match quote {
-                Some(q) => {
-                    out.push(c);
-                    if c == q {
-                        quote = None;
-                    }
-                }
-                None if c == '\'' || c == '"' => {
-                    quote = Some(c);
-                    out.push(c);
-                }
-                None if c.is_whitespace() => {}
-                None => out.extend(c.to_lowercase()),
-            }
-        }
-        out
-    }
-    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
-    let mut text = squeeze(term);
-    let mut exprs: Vec<String> = group_exprs.iter().map(|g| squeeze(g)).filter(|g| !g.is_empty()).collect();
-    // Longest first, so `id % 3 * 2` is taken whole before `id % 3`.
-    exprs.sort_by_key(|g| std::cmp::Reverse(g.len()));
-    for g in &exprs {
-        let mut from = 0;
-        while let Some(at) = text[from..].find(g.as_str()).map(|i| i + from) {
-            let end = at + g.len();
-            let before = text[..at].chars().next_back();
-            let after = text[end..].chars().next();
-            let edge_ok = |c: Option<char>, inner: Option<char>| match (c, inner) {
-                (Some(c), Some(i)) => !(ident(c) && ident(i)),
-                _ => true,
-            };
-            if edge_ok(before, g.chars().next()) && edge_ok(after, g.chars().next_back()) {
-                text.replace_range(at..end, "0");
-                from = at + 1;
-            } else {
-                from = at + 1;
-            }
-        }
-    }
-    // What is left reads no column that is not a plain grouping column.
-    let mut quote: Option<char> = None;
-    let mut word = String::new();
-    let mut words: Vec<(String, Option<char>)> = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if let Some(q) = quote {
-            if c == q {
-                quote = None;
-            }
-            continue;
-        }
-        if c == '\'' {
-            quote = Some(c);
-            continue;
-        }
-        if ident(c) && c != '.' || (c == '.' && !word.is_empty()) {
-            word.push(c);
-            continue;
-        }
-        if !word.is_empty() {
-            words.push((std::mem::take(&mut word), Some(c)));
-        }
-        let _ = i;
-    }
-    if !word.is_empty() {
-        words.push((word, None));
-    }
-    for (w, next) in words {
-        if next == Some('(') || w.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-            continue;
-        }
-        let bare = w.rsplit('.').next().unwrap_or(&w).trim_matches('"');
-        if schema.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(bare))
-            && !plain.iter().any(|f| f.name.eq_ignore_ascii_case(bare))
-        {
-            return false;
-        }
-    }
-    true
 }

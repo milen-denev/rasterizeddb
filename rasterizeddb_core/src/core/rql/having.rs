@@ -694,17 +694,127 @@ fn split_conjuncts(toks: &[Token]) -> Vec<(usize, usize)> {
 /// `text`'s top-level conjuncts as written, split as [`parse`] splits a
 /// clause, each with whether it calls an aggregate.
 pub(crate) fn conjuncts(text: &str) -> Result<Vec<(String, bool)>, String> {
+    Ok(terms(text, &[])?.into_iter().map(|t| (t.text, t.aggregate)).collect())
+}
+
+/// A top-level conjunct, as [`terms`] reads it.
+pub(crate) struct Term {
+    /// The conjunct exactly as written.
+    pub text: String,
+    /// Whether it calls an aggregate.
+    pub aggregate: bool,
+    /// The names it reads outside its aggregates and outside the keys, as
+    /// written; one may be no column (`interval`).
+    pub columns: Vec<String>,
+}
+
+/// [`conjuncts`] with the columns each reads beside `keys`, the expressions
+/// of the `GROUP BY`: one of them has one value in a group, as has what is
+/// made of it.
+pub(crate) fn terms(text: &str, keys: &[String]) -> Result<Vec<Term>, String> {
     let toks = lex(text)?;
+    let keys: Vec<Vec<Token>> = keys
+        .iter()
+        .filter_map(|key| lex(crate::core::sql_scan::without_outer_parentheses(key)).ok())
+        .filter(|key| !key.is_empty())
+        .collect();
     let mut out = Vec::new();
     for (from, to) in split_conjuncts(&toks) {
         let part = &toks[from..to];
         if part.is_empty() {
             return Err("HAVING has an empty condition around AND".to_string());
         }
-        let has_aggregate = (0..part.len()).any(|i| is_aggregate_call(part, i));
-        out.push((text[part[0].start..part[part.len() - 1].end].to_string(), has_aggregate));
+        let (aggregate, columns) = columns_read(part, &keys)?;
+        out.push(Term { text: text[part[0].start..part[part.len() - 1].end].to_string(), aggregate, columns });
     }
     Ok(out)
+}
+
+/// Whether `part` calls an aggregate, and the names it reads outside of its
+/// aggregates and of `keys`.
+fn columns_read(part: &[Token], keys: &[Vec<Token>]) -> Result<(bool, Vec<String>), String> {
+    let mut aggregate = false;
+    let mut columns: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < part.len() {
+        if is_aggregate_call(part, i) {
+            aggregate = true;
+            i = aggregate_end(part, i)?;
+            continue;
+        }
+        if let Some(end) = key_end(part, i, keys) {
+            i = end;
+            continue;
+        }
+        if let Tk::Word(w) = &part[i].tk
+            && may_be_column(part, i)
+        {
+            columns.push(w.clone());
+        }
+        i += 1;
+    }
+    Ok((aggregate, columns))
+}
+
+/// Whether the word at `i` may name a column: it is no keyword, no call, and
+/// not the type of a cast or of a constant (`date '2026-01-01'`).
+fn may_be_column(part: &[Token], i: usize) -> bool {
+    let Tk::Word(w) = &part[i].tk else { return false };
+    let after_cast = i > 0 && matches!(&part[i - 1].tk, Tk::Sym(s) if s == "::");
+    let names_what_follows = matches!(part.get(i + 1).map(|t| &t.tk), Some(Tk::LPar | Tk::Str(_)));
+    !after_cast && !names_what_follows && !is_keyword(w)
+}
+
+/// How tightly the operator at `i` binds, as PostgreSQL ranks them; `None`
+/// for what is no operator.
+fn binding(toks: &[Token], i: usize) -> Option<u8> {
+    let adjoins = |a: usize, b: usize| matches!((toks.get(a), toks.get(b)), (Some(a), Some(b)) if a.end == b.start);
+    match &toks.get(i)?.tk {
+        Tk::Sym(s) => Some(match s.as_str() {
+            "::" => 5,
+            "^" => 4,
+            "*" | "/" | "%" => 3,
+            // (`->` is an operator of its own.)
+            "-" if adjoins(i, i + 1) && matches!(&toks[i + 1].tk, Tk::Op(op) if op.starts_with('>')) => 1,
+            "+" | "-" => 2,
+            _ => 1,
+        }),
+        // The rest of `->`, `->>`, `@>`.
+        Tk::Op(_) if i > 0 && adjoins(i - 1, i) && matches!(&toks[i - 1].tk, Tk::Sym(_) | Tk::Op(_)) => Some(1),
+        Tk::Op(_) => Some(0),
+        _ => None,
+    }
+}
+
+/// Past the longest of `keys` that stands at `i` as an operand of its own:
+/// `k + 1` does in `k + 1 > 2`, and not in `k + 1 * 2`.
+fn key_end(part: &[Token], i: usize, keys: &[Vec<Token>]) -> Option<usize> {
+    keys.iter()
+        .filter_map(|key| {
+            let end = i + key.len();
+            let same = part.get(i..end)?.iter().zip(key).all(|(a, b)| match (&a.tk, &b.tk) {
+                (Tk::Word(a), Tk::Word(b)) => a.eq_ignore_ascii_case(b),
+                (a, b) => a == b,
+            });
+            if !same {
+                return None;
+            }
+            let mut depth = 0usize;
+            let mut loosest = u8::MAX;
+            for (at, t) in key.iter().enumerate() {
+                match t.tk {
+                    Tk::LPar => depth += 1,
+                    Tk::RPar => depth = depth.saturating_sub(1),
+                    _ if depth == 0 => loosest = loosest.min(binding(key, at).unwrap_or(u8::MAX)),
+                    _ => {}
+                }
+            }
+            // Operators of one rank are taken from the left.
+            let before = i.checked_sub(1).and_then(|at| binding(part, at));
+            let after = binding(part, end);
+            (before.is_none_or(|b| b < loosest) && after.is_none_or(|a| a <= loosest)).then_some(end)
+        })
+        .max()
 }
 
 /// Parses a `HAVING` clause. See the module documentation for the contract.
@@ -727,24 +837,7 @@ pub fn parse(
             return Err("HAVING has an empty condition around AND".to_string());
         }
         // Classify: which aggregates, which bare columns.
-        let mut has_aggregate = false;
-        let mut columns: Vec<String> = Vec::new();
-        let mut i = 0usize;
-        while i < part.len() {
-            if is_aggregate_call(part, i) {
-                has_aggregate = true;
-                i = aggregate_end(part, i)?;
-                continue;
-            }
-            if let Tk::Word(w) = &part[i].tk {
-                let after_cast = i > 0 && matches!(&part[i - 1].tk, Tk::Sym(s) if s == "::");
-                let is_call = matches!(part.get(i + 1).map(|t| &t.tk), Some(Tk::LPar));
-                if !after_cast && !is_call && !is_keyword(w) {
-                    columns.push(w.clone());
-                }
-            }
-            i += 1;
-        }
+        let (has_aggregate, columns) = columns_read(part, &[])?;
 
         if !has_aggregate {
             let text_part = &text[part[0].start..part[part.len() - 1].end];
@@ -852,11 +945,10 @@ fn computed(
             let end = aggregate_end(part, i).ok()?;
             (text[part[i].start..part[end - 1].end].trim().to_string(), end)
         } else if let Tk::Word(w) = &part[i].tk {
-            let after_cast = i > 0 && matches!(&part[i - 1].tk, Tk::Sym(s) if s == "::");
-            let is_call = matches!(part.get(i + 1).map(|t| &t.tk), Some(Tk::LPar));
-            let column = !after_cast && !is_call && !is_keyword(w);
             // A word that is no column (`CASE`, `interval`) stays as written.
-            match column.then(|| format!("min({w})")).filter(|c| slot(c.clone()).is_some()) {
+            // A boolean has no `min`; `bool_and` of one value is that value.
+            let calls = if may_be_column(part, i) { vec![format!("min({w})"), format!("bool_and({w})")] } else { Vec::new() };
+            match calls.into_iter().find(|c| slot(c.clone()).is_some()) {
                 Some(call) => {
                     keys.push(w.clone());
                     (call, i + 1)
@@ -1729,6 +1821,28 @@ mod tests {
         assert!(split.having.is_some());
         // Mixed under OR is refused, not half-applied.
         assert!(parse("status = 'a' OR COUNT(*) > 1", &mut r).is_err());
+    }
+
+    #[test]
+    fn a_key_is_read_where_it_stands_as_an_operand() {
+        let read = |text: &str, key: &str| {
+            let mut terms = terms(text, &[key.to_string()]).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(terms.len(), 1, "{text}");
+            terms.remove(0).columns
+        };
+        for (text, key) in [
+            ("k + 1 > 2", "k + 1"),
+            ("k + 1 - 3 > 2", "(k + 1)"),
+            ("(K+1) * 2 = 4", "k + 1"),
+            ("upper(t) = 'B' OR max(a) > 100", "upper(t)"),
+            ("d = date '2026-01-01'", "d"),
+            ("j ->> 'a' = 'x'", "j ->> 'a'"),
+        ] {
+            assert!(read(text, key).is_empty(), "{text} by {key}");
+        }
+        for (text, key) in [("k + 1 * 2 = 3", "k + 1"), ("2 * k + 1 = 3", "k + 1"), ("k = 1 OR k + 1 = 3", "k + 1")] {
+            assert_eq!(read(text, key), ["k"], "{text} by {key}");
+        }
     }
 
     #[test]

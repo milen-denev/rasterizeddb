@@ -16,7 +16,7 @@ const P: [&str; 4] = [
     r#"INSERT INTO pk VALUES (1, '{"a":1}'), (2, '[]')"#,
 ];
 
-const UNIONS: [(&str, &str); 29] = [
+const UNIONS: [(&str, &str); 39] = [
     (
         "SELECT '{1.0}' UNION SELECT na FROM o WHERE k = 2",
         "{1.0}",
@@ -33,9 +33,24 @@ const UNIONS: [(&str, &str); 29] = [
         "SELECT ia FROM o WHERE k = 2 UNION SELECT na FROM o WHERE k IN (1, 2)",
         "{1}",
     ),
+    // Of equal rows PostgreSQL shows those of the side it takes for the
+    // smaller: `na`, two groups against three, once the table is analyzed.
+    // (Before, it guesses both alike and shows the left.)
     (
         "SELECT ia FROM o INTERSECT SELECT na FROM o ORDER BY 1",
-        "{1} / NULL",
+        "{1.0} / NULL",
+    ),
+    (
+        "SELECT ia FROM o WHERE k = 2 INTERSECT SELECT na FROM o",
+        "{1}",
+    ),
+    (
+        "SELECT na FROM o WHERE k = 1 INTERSECT SELECT ia FROM o",
+        "{1.0}",
+    ),
+    (
+        "SELECT ia FROM o INTERSECT SELECT na FROM o WHERE k = 1",
+        "{1.0}",
     ),
     (
         "SELECT '1' UNION SELECT k FROM o ORDER BY 1",
@@ -63,6 +78,34 @@ const UNIONS: [(&str, &str); 29] = [
     ),
     (
         "SELECT '1' UNION SELECT '2' INTERSECT SELECT k FROM o ORDER BY 1",
+        "1 / 2",
+    ),
+    (
+        "SELECT '1' UNION (SELECT '2' INTERSECT SELECT k FROM o) ORDER BY 1",
+        "1 / 2",
+    ),
+    (
+        "SELECT NULL UNION SELECT '2' INTERSECT SELECT k FROM o ORDER BY 1",
+        "2 / NULL",
+    ),
+    (
+        "SELECT '1' UNION SELECT NULL INTERSECT SELECT k FROM o ORDER BY 1",
+        "1",
+    ),
+    (
+        "SELECT '{1}' UNION SELECT '{1,2}' INTERSECT SELECT ia FROM o ORDER BY 1",
+        "{1} / {1,2}",
+    ),
+    (
+        "SELECT n FROM o UNION SELECT '2' INTERSECT SELECT k FROM o ORDER BY 1",
+        "1.5 / 2 / 2.5 / 10",
+    ),
+    (
+        "SELECT '7' UNION SELECT '2' INTERSECT SELECT k FROM o UNION SELECT n FROM o ORDER BY 1",
+        "1.5 / 2 / 2.5 / 7 / 10",
+    ),
+    (
+        "SELECT * FROM (SELECT '1' AS a UNION SELECT '2' INTERSECT SELECT k FROM o) q ORDER BY 1",
         "1 / 2",
     ),
     (

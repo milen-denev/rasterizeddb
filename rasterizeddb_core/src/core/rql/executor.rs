@@ -4013,6 +4013,13 @@ pub async fn substitute_in_subqueries(
     {
         current = text;
     }
+    // What a condition holds of the values is a constant now, and the scan
+    // reads those the fold leaves: `WHERE (SELECT flag …)` was the bare `true`
+    // it cannot compile, and `t = (SELECT id …)::text` a cast it compared
+    // with nothing. The statement was folded before the values were in it.
+    if scalars_replaced {
+        current = fold_where_constants_checked(&current)?;
+    }
     // `LIMIT array_length((SELECT …), 1)`, a constant expression by now.
     if scalars_replaced
         && let Some(text) = crate::core::tokenizer::pagination::constant_page_counts(&current)?
@@ -16586,21 +16593,28 @@ fn fold_having_constants(sql: String) -> String {
 /// reads a cast literal as a value to compare with a column, `WHERE '1'::int
 /// = 1` matched no row, `WHERE 1 = '1'::int` failed as "operand size does not
 /// match", and `WHERE 'true'::boolean` as "Unexpected end of token stream".
+/// A `true` or `false` is such a constant too: `WHERE true::boolean` was not
+/// read, and `true = 'true'` kept no row.
 /// A term that evaluates to NULL is left as it is: under `NOT` it is neither.
 fn constant_cast_term(term: &str) -> Option<String> {
     use crate::core::sql_scan::{contains_ignore_ascii_case, starts_with_keyword};
     let trimmed = term.trim().trim_end_matches(';').trim_end();
-    if !trimmed.contains('\'') {
+    let quoted = trimmed.contains('\'');
+    // MySQL and SQL Server read the words as numbers, which no text equals.
+    let truth = !crate::core::statement_clock::front_end()
+        && [b"true".as_slice(), b"false".as_slice()].iter().any(|word| contains_ignore_ascii_case(trimmed, word));
+    if !quoted && !truth {
         return None;
     }
     // `CAST('10 days' AS interval) > '3 days'`, as a correlated subquery's
     // outer value is written: each side folded alone lost its type, and the
     // two were compared as text. Not asked of a term that opens with a name.
     let opens_constant = trimmed.starts_with(|c: char| c == '\'' || c == '(' || c.is_ascii_digit())
-        || ["CAST", "ARRAY", "NOT"].iter().any(|k| starts_with_keyword(trimmed, k));
-    if !trimmed.contains("::")
+        || ["CAST", "ARRAY", "NOT", "TRUE", "FALSE"].iter().any(|k| starts_with_keyword(trimmed, k));
+    let casts = trimmed.contains("::");
+    if !(casts && quoted)
         && !(opens_constant
-            && contains_ignore_ascii_case(trimmed, b"cast")
+            && (casts || quoted && truth || contains_ignore_ascii_case(trimmed, b"cast"))
             // Neither is answered once for every row.
             && !crate::core::rql::generated::moves_a_sequence(trimmed)
             && !crate::core::rql::replicated_values::calls_volatile(trimmed))
