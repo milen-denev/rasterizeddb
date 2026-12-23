@@ -161,7 +161,8 @@ async fn a_late_row_refused_leaves_nothing_of_the_statement() {
 }
 
 /// A row may name one the statement writes later as its parent: the key is
-/// asked when the last is written.
+/// asked when the last is written. (The partitioned table's rows are of one
+/// partition: its key is asked in the partition alone.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_names_one_of_a_later_piece() {
     let db = crate::replication::test_support::in_memory_database().await;
@@ -170,12 +171,37 @@ async fn a_row_names_one_of_a_later_piece() {
     for (at, kind) in ["", " USING columnar", "partitioned"].into_iter().enumerate() {
         let up = format!("up{at}");
         table(&db, &mut s, kind, &up, &format!("a int PRIMARY KEY, up int REFERENCES {up} (a)")).await;
-        let chain = "SELECT * FROM (VALUES (1,9),(2,1),(3,2),(4,3),(5,4),(6,5),(7,6),(8,7),(9,8)) s(a, b)";
+        let chain = "SELECT * FROM (VALUES (11,19),(12,11),(13,12),(14,13),(15,14),(16,15),(17,16),(18,17),(19,18)) s(a, b)";
         assert_eq!(tag(&db, &mut s, &format!("INSERT INTO {up} {chain}")).await, "INSERT 0 9", "{kind}");
-        let broken = "SELECT * FROM (VALUES (11,1),(12,2),(13,3),(14,4),(15,5),(16,6),(17,99)) s(a, b)";
+        let broken = "SELECT * FROM (VALUES (21,11),(22,12),(23,13),(24,14),(25,15),(26,16),(27,99)) s(a, b)";
         assert!(failed(&db, &mut s, &format!("INSERT INTO {up} {broken}")).await.contains("23503"), "{kind}");
         assert_eq!(rows(&db, &mut s, &format!("SELECT count(*) FROM {up}")).await, ["9"], "{kind}");
     }
+}
+
+/// A default that reads a table is one value for the whole statement; one
+/// that reads the table written sees the rows of the pieces before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_that_reads_a_table_is_the_statements() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE cnt (a int)",
+            "INSERT INTO cnt VALUES (5)",
+            "CREATE TABLE dv (a int, b int, c int)",
+            "CREATE FUNCTION nx() RETURNS int LANGUAGE sql VOLATILE AS 'SELECT count(*)::int FROM dv'",
+            "CREATE FUNCTION fx() RETURNS int LANGUAGE sql STABLE AS 'SELECT max(a)::int FROM cnt'",
+            "ALTER TABLE dv ALTER COLUMN b SET DEFAULT fx()",
+            "ALTER TABLE dv ALTER COLUMN c SET DEFAULT nx()",
+        ],
+    )
+    .await;
+    let _small = SmallPieces::new();
+    let into = "INSERT INTO dv (a) SELECT g FROM generate_series(1, 8) g RETURNING a, b, c";
+    assert_eq!(rows(&db, &mut s, into).await, ["1|5|0", "2|5|1", "3|5|2", "4|5|3", "5|5|4", "6|5|5", "7|5|6", "8|5|7"]);
 }
 
 /// A statement's triggers fire once, whatever the rows were written in.

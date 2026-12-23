@@ -3073,6 +3073,7 @@ async fn route_insert(
     // they are, and which rows.
     let mut groups: Vec<(String, String, usize, Vec<u32>)> = Vec::new();
     let mut number = 0u32;
+    let most = ROWS_PER_INSERT.min(crate::core::rql::row_pieces::piece_rows());
     loop {
         if from_query {
             let mut taken = 0;
@@ -3134,7 +3135,7 @@ async fn route_insert(
                 numbers.push(number);
             }
             number = number.wrapping_add(1);
-            if from_query && (*count >= ROWS_PER_INSERT || tuples.len() >= ROUTED_BYTES) {
+            if from_query && (*count >= most || tuples.len() >= ROUTED_BYTES) {
                 let text = format!("{}{tuples} {tail}", head(name, &appended));
                 text_bytes += text.len() as u64;
                 statements.texts.push(text);

@@ -17757,7 +17757,8 @@ impl InsertPieces {
     /// For the statements one `INSERT` into a partitioned table became, one
     /// or more for each of `tables`, or for those an import writes a table by.
     pub(crate) fn of(tables: Vec<String>) -> Self {
-        InsertPieces { tables, ..Default::default() }
+        let kept_defaults = crate::core::rql::table_defaults::Kept::of(tables.clone());
+        InsertPieces { tables, kept_defaults, ..Default::default() }
     }
 
     /// Those of the statement around this one, which writes `table`.

@@ -12,6 +12,8 @@ use crate::memory_pool::MEMORY_POOL;
 /// The bytes one list of versions holds, about: what is written is let go of
 /// list by list.
 const CHUNK: usize = 1 << 20;
+/// And the first one, for a table of few rows.
+const FIRST_CHUNK: usize = 8 << 10;
 
 /// Versions in the order they were read.
 #[derive(Default)]
@@ -70,7 +72,8 @@ impl RewrittenVersions {
     pub(super) fn push(&mut self, version: RewrittenVersion) -> Result<(), String> {
         let size = 20 + version.values.iter().map(|(_, block, _)| 16 + block.into_slice().len()).sum::<usize>();
         if self.chunks.last().is_none_or(|c| c.capacity() - c.len() < size) {
-            let capacity = CHUNK.max(size);
+            // (A small table's list is small.)
+            let capacity = (self.held as usize).clamp(FIRST_CHUNK, CHUNK).max(size);
             self.held += capacity as u64;
             self.room.reach(self.held)?;
             self.chunks.push(Vec::with_capacity(capacity));

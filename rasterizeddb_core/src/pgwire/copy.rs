@@ -1163,6 +1163,10 @@ async fn select_into(
         Ok(wire) => wire,
         Err(e) => return Ok(Err((failed_with(state, &e), e))),
     };
+    let mut room = crate::core::large_memory::Growth::default();
+    if let Err(e) = room.reach(wire.len() as u64) {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
     let mut writer =
         Writer { copy, columns, head, pending: Vec::new(), written: 0, header_skipped: true, binary_header: false, ended: false, noting: None };
     let mut lane: Option<bulk::Lane> = None;
@@ -1711,6 +1715,11 @@ where
         Ok(rows) => rows,
         Err(e) => return Ok(Err((sqlstate_for(&e), e))),
     };
+    // Held until the last is sent, however slowly the client reads.
+    let mut room = crate::core::large_memory::Growth::default();
+    if let Err(e) = room.reach(wire.len() as u64) {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
     if rows.description.is_none() {
         return Ok(Err(refuse(
             "0A000",
