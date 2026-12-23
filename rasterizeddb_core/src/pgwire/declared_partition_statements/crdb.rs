@@ -46,7 +46,7 @@
 //! it runs (`SessionState::own_tables`), and gives it nothing else.
 
 use super::*;
-use crate::core::columnar::{chunk, crdb, store};
+use crate::core::columnar::{chunk, crdb, group, store};
 use crate::core::database::relation::Relation;
 use crate::core::mvcc::owner::{self, OwnerKind};
 use crate::core::row::table::Table;
@@ -456,7 +456,7 @@ macro_rules! tri {
 /// Whether what this database writes is sent on: to a replica as its
 /// statements, to a shard's Raft group as row images. Row groups written or
 /// dropped as they are reach neither, so a file's rows come and go by
-/// statements there. (A change stream is told of each row of a group as it
+/// statements there, run or noted ([`note_group`]). (A change stream is told of each row of a group as it
 /// is written or dropped: `store::append`.)
 fn sent_on(database: &Arc<Database>) -> bool {
     #[cfg(feature = "sharding_raft")]
@@ -510,7 +510,6 @@ async fn carry_by_values(
     columns: &[String],
     set: &[(String, String)],
 ) -> io::Result<Result<u64, Failure>> {
-    use crate::auth::quote;
     let mut targets: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
     // One instant for every row and every replica.
     let at = settling::instant(crate::core::rql::analytics::now());
@@ -553,16 +552,9 @@ async fn carry_by_values(
                 sql.push_str(", ");
             }
             match row.columns.get(i) {
-                Some(c) if c.column_type != DbType::NULL && (bytea[i] || c.column_type == DbType::BYTEA) => {
-                    sql.push_str("'\\x");
-                    sql.push_str(&hex(c.data.into_slice()));
-                    sql.push_str("'::bytea");
-                }
                 Some(c) if c.column_type != DbType::NULL => {
-                    let Some(text) = crate::pgwire::format_column_text_scaled(c.column_type.clone(), c.data.into_slice(), scales[i]) else {
-                        return Ok(Err(refuse("0A000", format!("a value of column \"{}\" has no text form to send on", columns[i]))));
-                    };
-                    sql.push_str(&quote(&text));
+                    let ty = if bytea[i] { DbType::BYTEA } else { c.column_type.clone() };
+                    tri!(push_value(&mut sql, ty, c.data.into_slice(), scales[i], &columns[i]));
                 }
                 _ => sql.push_str("NULL"),
             }
@@ -586,6 +578,73 @@ async fn carry_by_values(
         carried += tag_count(&tag);
     }
     Ok(Ok(carried))
+}
+
+/// Adds a value of column `name` to `sql` as a literal: its text, as the wire
+/// would write it.
+fn push_value(sql: &mut String, ty: DbType, bytes: &[u8], scale: Option<u32>, name: &str) -> Result<(), Failure> {
+    if ty == DbType::BYTEA {
+        sql.push_str("'\\x");
+        sql.push_str(&hex(bytes));
+        sql.push_str("'::bytea");
+        return Ok(());
+    }
+    let Some(text) = crate::pgwire::format_column_text_scaled(ty, bytes, scale) else {
+        return Err(refuse("0A000", format!("a value of column \"{name}\" has no text form to send on")));
+    };
+    sql.push_str(&crate::auth::quote(&text));
+    Ok(())
+}
+
+/// Keeps the rows of a row group that goes into `table` as it is, for the
+/// peers of a node that replicates by statements: the `INSERT`s that would
+/// have written them. `fields` are the file's columns; one the group has no
+/// chunk of (`orders`, `metas`) is NULL.
+#[allow(clippy::too_many_arguments)]
+fn note_group(
+    database: &Arc<Database>,
+    tx: TxId,
+    table: &str,
+    fields: &[SchemaField],
+    bytes: &[u8],
+    orders: &[u64],
+    metas: &[group::ChunkMeta],
+    rows: u32,
+) -> Result<(), Failure> {
+    let mut columns = Vec::with_capacity(fields.len());
+    for f in fields {
+        columns.push(match orders.iter().position(|o| *o == f.write_order) {
+            Some(at) => Some(group::decode_column(bytes, &metas[at]).map_err(bad_file)?),
+            None => None,
+        });
+    }
+    let names: Vec<String> = fields.iter().map(|f| quote_ident(&f.name)).collect();
+    let head = format!("INSERT INTO {} ({}) VALUES ", quote_ident(table), names.join(", "));
+    let mut sql = head.clone();
+    let mut held = 0usize;
+    let mut cell = Vec::new();
+    for i in 0..rows as usize {
+        sql.push_str(if held > 0 { ", (" } else { "(" });
+        for (k, (f, column)) in fields.iter().zip(&columns).enumerate() {
+            if k > 0 {
+                sql.push_str(", ");
+            }
+            cell.clear();
+            if column.as_ref().is_some_and(|c| chunk::cell_bytes(store::class_for(f), c, i, &mut cell)) {
+                push_value(&mut sql, f.literal_type(), &cell, f.scale, &f.name)?;
+            } else {
+                sql.push_str("NULL");
+            }
+        }
+        sql.push(')');
+        held += 1;
+        if held == ROWS_PER_INSERT || sql.len() >= BYTES_PER_INSERT || i + 1 == rows as usize {
+            database.replication.note_statement(tx, &sql, Some(table));
+            sql.truncate(head.len());
+            held = 0;
+        }
+    }
+    Ok(())
 }
 
 /// The count a command tag ends with.
@@ -1057,6 +1116,9 @@ struct Plan {
     by_values: Option<Vec<String>>,
     /// The row of [`FILES_TABLE`] an `ONCE` wrote.
     remembered: Option<String>,
+    /// The fields of the file's columns, when the groups go into the target
+    /// as they are and the peers are told of their rows ([`note_group`]).
+    noted: Option<Vec<SchemaField>>,
 }
 
 /// Makes the list of files taken, by a statement of its own: an empty table
@@ -1239,7 +1301,10 @@ async fn import(
                     }
                 }
                 let (bytes, metas) = g.stored();
-                let fields = g.chunks.iter().map(|c| plan.orders[c.column as usize]).collect();
+                let fields: Vec<u64> = g.chunks.iter().map(|c| plan.orders[c.column as usize]).collect();
+                if let Some(noted) = &plan.noted {
+                    tri!(note_group(database, tx, table, noted, &bytes, &fields, &metas, g.rows));
+                }
                 rows += g.rows as u64;
                 encoded.push(store::Encoded::from_parts(bytes, metas, g.rows, fields));
             }
@@ -1654,8 +1719,11 @@ async fn plan_for(
     let same = |f: &SchemaField, c: &crdb::FileColumn| {
         store::class_for(f) == c.class && crate::core::introspect::declared_type(f, &schema).eq_ignore_ascii_case(&c.sql_type)
     };
+    // (To peers as the statements noted for the groups as they pass. A
+    // shard's Raft group is given what the row files are.)
     let sent_on = sent_on(database);
-    let direct = !sent_on
+    let by_notes = sent_by_statements(database);
+    let direct = (!sent_on || by_notes)
         && !parent
         && schema.special.is_column_only()
         && set.is_empty()
@@ -1666,7 +1734,8 @@ async fn plan_for(
     if direct {
         let into = tri!(plain(database, tx, table, TableMode::RowExclusive).await);
         let required = taken.iter().filter(|f| not_null(&f.name)).map(|f| (f.write_order, f.name.clone())).collect();
-        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None, bound: None, by_values: None, remembered })));
+        let noted = by_notes.then(|| taken.iter().map(|f| (*f).clone()).collect());
+        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None, bound: None, by_values: None, remembered, noted })));
     }
     let bound = if parent { None } else { tri!(bound_on(database, state, tx, table, header, set, &has_default).await) };
     let staging = staging_name();
@@ -1713,7 +1782,7 @@ async fn plan_for(
         quote_ident(&staging)
     );
     let by_values = sent_on.then(|| header.columns.iter().filter(|c| !is_set(&c.name)).map(|c| c.name.clone()).collect());
-    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)), bound, by_values, remembered })))
+    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)), bound, by_values, remembered, noted: None })))
 }
 
 #[cfg(test)]

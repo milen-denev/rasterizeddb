@@ -251,3 +251,49 @@ async fn a_load_beside_a_change_stream_goes_into_row_groups() {
     assert_eq!(told.len(), 690);
     pg_rows(&db, &mut s, "SELECT pg_drop_replication_slot('loads')").await;
 }
+
+/// On a node that replicates by statements a file went row by row through a
+/// table of its own: its groups go in as they are, and the other node is sent
+/// the statements of their rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_goes_into_row_groups_on_a_replicating_node() {
+    let (first, second) = super::columnar_settle_tests::two_nodes().await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    let columns = "id BIGINT NOT NULL, v TEXT, n NUMERIC(10,2), b BYTEA, at TIMESTAMPTZ, d DATE, ok BOOLEAN, f DOUBLE PRECISION, u UUID";
+    ok(&first, &mut s, &format!("CREATE TABLE src ({columns}) USING column_only")).await;
+    ok(
+        &first,
+        &mut s,
+        "INSERT INTO src SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE 'it''s \\ ' || i END, i / 4.0, decode(lpad(to_hex(i), 4, '0'), 'hex'), \
+         '2026-01-02 03:04:05.678901+00'::timestamptz + i * interval '1 hour', '2026-01-02'::date + i, i % 2 = 0, i / 3.0::float8, \
+         ('00000000-0000-0000-0000-' || lpad(i::text, 12, '0'))::uuid FROM generate_series(1, 1200) i",
+    )
+    .await;
+    // (Its first groups were written before it had this column, which has a
+    // default since: their rows have NULL in it on every node.)
+    ok(&first, &mut s, "ALTER TABLE src ADD COLUMN late INT").await;
+    let file = answer(&first, &mut s, "COPY src TO STDOUT (FORMAT crdb)", None).await.data;
+    ok(&first, &mut s, &format!("CREATE TABLE got ({columns}, late INT DEFAULT 7) USING column_only")).await;
+    ok(&first, &mut s, "BEGIN").await;
+    assert_eq!(answer(&first, &mut s, "COPY got FROM STDIN (FORMAT crdb)", Some(&file)).await.end.unwrap(), "COPY 1200");
+    ok(&first, &mut s, "ROLLBACK").await;
+    assert_eq!(answer(&first, &mut s, "COPY got FROM STDIN (FORMAT crdb)", Some(&file)).await.end.unwrap(), "COPY 1200");
+    assert_eq!(outside(&first, &mut s, "got").await, "0");
+    ok(&first, &mut s, "CREATE TABLE done (id BIGINT PRIMARY KEY)").await;
+    super::columnar_settle_tests::until(&second, &mut t, "SELECT count(*) FROM done", "0").await;
+    for sql in [
+        "SELECT count(*), count(v), count(late), sum(id), sum(n), min(at), max(at), min(d), max(d), sum(f)::numeric(20,6) FROM got",
+        "SELECT * FROM got WHERE id IN (1, 2, 3, 600, 1200) ORDER BY id",
+        "SELECT count(*) FROM (SELECT * FROM got EXCEPT SELECT * FROM src) x",
+        "SELECT count(*) FROM (SELECT * FROM src EXCEPT SELECT * FROM got) x",
+    ] {
+        let want = pg_rows(&first, &mut s, sql).await;
+        assert_eq!(pg_rows(&second, &mut t, sql).await, want, "{sql}");
+        if sql.contains("EXCEPT") {
+            assert_eq!(want[0][0].as_deref(), Some("0"), "{sql}");
+        }
+    }
+    assert_eq!(one(&second, &mut t, "SELECT count(*) FROM got").await, "1200");
+    assert_eq!(one(&second, &mut t, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
+}
