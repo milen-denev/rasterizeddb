@@ -1194,6 +1194,9 @@ pub(crate) fn from_list_reads_outer(inner: &str, outer_relations: &[String]) -> 
     // A call opening an item only: the word after FROM, a comma, JOIN or
     // LATERAL, with its parenthesis. `ON (u.k = t.k)` and an alias's column
     // list `e(value)` are parentheses too, and name nothing a function reads.
+    // A query opening an item reads the outer row at any depth: it was taken
+    // for one that reads nothing around it and run on its own ("missing
+    // FROM-clause entry for table t").
     let bytes = list.as_bytes();
     let (mut depth, mut i, mut item_start) = (0usize, 0usize, true);
     while i < bytes.len() {
@@ -1204,6 +1207,20 @@ pub(crate) fn from_list_reads_outer(inner: &str, outer_relations: &[String]) -> 
                 continue;
             }
             b'(' => {
+                if item_start
+                    && depth == 0
+                    && ["SELECT", "WITH", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(list[i + 1..].trim_start(), w))
+                    && let Some(close) = crate::core::rql::expr::matching_paren(list, i)
+                {
+                    let query = &list[i + 1..close];
+                    let named = names_given_in(query);
+                    let reads = qualified_names(query).iter().any(|q| {
+                        outer_relations.iter().any(|o| o.eq_ignore_ascii_case(q)) && !named.iter().any(|n| n.eq_ignore_ascii_case(q))
+                    });
+                    if reads {
+                        return true;
+                    }
+                }
                 depth += 1;
                 item_start = false;
             }
@@ -1243,6 +1260,27 @@ pub(crate) fn from_list_reads_outer(inner: &str, outer_relations: &[String]) -> 
         i += 1;
     }
     false
+}
+
+/// Every name `query` gives a relation it reads, at any depth: a table's own
+/// and each alias. A qualifier among them is not a name around it.
+fn names_given_in(query: &str) -> Vec<String> {
+    use crate::core::rql::lock_set::{is_kw, relation_references, skip_alias, tokens_spanned, Tok};
+    let mut out: Vec<String> =
+        relation_references(query).into_iter().filter(|r| !r.aliased).map(|r| r.name).collect();
+    // A word an alias can be: after a relation's name or a parenthesis.
+    let toks = tokens_spanned(query).0;
+    // (`WHERE t.id` has a word before it too, and a dot behind.)
+    for i in 1..toks.len() {
+        let follows = matches!(&toks[i - 1], Tok::Word { .. } | Tok::Punct(')'));
+        let qualifies = toks.get(i + 1) == Some(&Tok::Punct('.'));
+        if follows && !qualifies && !is_kw(&toks[i], "AS") && skip_alias(&toks, i) > i {
+            if let Tok::Word { text, .. } = &toks[i] {
+                out.push(text.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Every qualifier `q` written as `q.column` in `text`, outside quotes.

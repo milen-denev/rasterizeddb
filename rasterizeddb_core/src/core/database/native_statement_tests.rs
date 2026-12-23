@@ -2365,3 +2365,46 @@ async fn an_error_names_its_code_once_over_native() {
     let e = refused(&c, "UPDATE dz SET v = 0").await;
     assert!(e.ends_with(" (SQLSTATE 0A000)") && !e.starts_with("0A000"), "{e}");
 }
+
+/// In a `BEGIN READ ONLY`, a sequence named by a column is refused as one
+/// named by a constant is, whichever form the request has. Breaks when a
+/// statement of an open block takes the autocommit path, which knows of no
+/// read-only block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_only_block_refuses_a_computed_nextval() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, false);
+    for sql in ["CREATE SEQUENCE sq", "CREATE TABLE names (n TEXT PRIMARY KEY)", "INSERT INTO names VALUES ('sq')"] {
+        let said = simple(&context, Some(&session), sql).await;
+        assert!(said.errors.is_empty(), "{sql}: {:?}", said.errors);
+    }
+    let plain = |sql: &'static str| {
+        process_native_request(
+            context.clone(),
+            std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+            Some(&session),
+            sql.as_bytes().to_vec(),
+        )
+    };
+    let refusal = "cannot execute nextval() in a read-only transaction";
+
+    let begun = simple(&context, Some(&session), "BEGIN READ ONLY").await;
+    assert!(begun.errors.is_empty(), "{:?}", begun.errors);
+    let said = simple(&context, Some(&session), "SELECT nextval(n) FROM names").await;
+    assert_eq!(said.errors.len(), 1, "{said:?}");
+    assert_eq!((said.errors[0].0.as_str(), said.errors[0].1.as_str()), ("25006", refusal));
+    simple(&context, Some(&session), "ROLLBACK").await;
+
+    let begun = plain("BEGIN READ ONLY").await;
+    assert_ne!(begun.first(), Some(&3), "{}", text(&begun));
+    let refused = plain("SELECT nextval(n) FROM names").await;
+    assert_eq!(refused.first(), Some(&3), "answered in a read-only block");
+    assert!(text(&refused).contains(refusal), "{}", text(&refused));
+    simple(&context, Some(&session), "ROLLBACK").await;
+
+    // Nothing was taken from the sequence, and outside a block it is read.
+    let said = simple(&context, Some(&session), "SELECT nextval(n) FROM names").await;
+    assert!(said.errors.is_empty(), "{:?}", said.errors);
+    assert_eq!(said.results[0].1[0][0].as_deref(), Some("1"));
+}

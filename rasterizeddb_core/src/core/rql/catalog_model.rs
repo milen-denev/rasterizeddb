@@ -1272,7 +1272,8 @@ pub(crate) struct ColumnOrigin {
 pub(crate) fn returning_origins(database: &Database, table: &str, sql: &str) -> Option<Vec<Option<ColumnOrigin>>> {
     let relation = database.relation(table)?;
     let schema = relation.schema();
-    let items = crate::core::rql::lexer_ir::returning_items(sql, &schema.fields)?.ok()?;
+    let sql = crate::core::rql::executor::returning_as_described(sql, database);
+    let items = crate::core::rql::lexer_ir::returning_items(&sql, &schema.fields)?.ok()?;
     let columns = origin_columns(&schema);
     Some(
         items

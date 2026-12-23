@@ -252,11 +252,9 @@ const CONFLICT_FORMS: [&str; 4] = [
 ///
 /// The number is how many of 100 must succeed against the tight loop. A
 /// form the row's own write cannot work out (an unqualified source column, a
-/// date, a subquery) is written under the join's snapshot: it fails with
-/// 40001 rather than lose the other session's change. How many of those get
-/// through a loop that never pauses is chance (0 of 100 was seen on a loaded
-/// machine), so they are held to losing nothing and to succeeding once the
-/// other session stops.
+/// date, a subquery) is written under the join's snapshot, where a row
+/// changed since is a conflict: autocommit, its next run locks the row first
+/// and gets through (`joined_write_constant_writer.rs`).
 const MIXED_FORMS: [(&str, u64); 6] = [
     ("UPDATE t SET v = v + s.d FROM step s WHERE s.id = t.id", 50),
     ("UPDATE t SET v = t.v + d FROM step s WHERE s.id = t.id", 0),
@@ -273,9 +271,7 @@ const MIXED_WIRE_FORMS: [&str; 2] = [
     "WITH q AS (SELECT id, d FROM step) UPDATE t SET v = v + q.d FROM q WHERE q.id = t.id",
 ];
 
-/// Rounds for a form held only to losing nothing: beside a loop that never
-/// pauses each loses up to `LOST_RACES` races before it is refused, 0.7 to
-/// 4 seconds a statement in a debug build.
+/// Rounds for a form written under the join's snapshot.
 const STARVED: u64 = 8;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -291,7 +287,7 @@ async fn an_assignment_reading_target_and_source_loses_no_increment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_assignment_written_under_the_joins_snapshot_loses_no_increment() {
     for (stmt, _) in MIXED_FORMS.into_iter().filter(|(_, least)| *least == 0) {
-        counts_every_increment(stmt, false, STARVED, 0).await;
+        counts_every_increment(stmt, false, STARVED, STARVED).await;
     }
 }
 

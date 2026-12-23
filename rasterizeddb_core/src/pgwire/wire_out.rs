@@ -522,10 +522,7 @@ pub(super) fn encode_cell_binary(
                 return false;
             };
             let us = i64::from_le_bytes(raw);
-            out.extend_from_slice(
-                &us.wrapping_sub(crate::core::value_codec::PG_EPOCH_OFFSET_US)
-                    .to_be_bytes(),
-            );
+            out.extend_from_slice(&crate::core::value_codec::timestamp_wire_us(us).to_be_bytes());
             true
         }
         DbType::JSONB => {

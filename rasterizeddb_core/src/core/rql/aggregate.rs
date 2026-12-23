@@ -2677,6 +2677,11 @@ impl Acc {
                 // A boolean is `t` or `f` in an array (`boolout`); its own
                 // text is `true`, and `array_agg(f)` printed `{true,false}`.
                 let boolean = matches!(elem.as_ref().map(|f| &f.db_type), Some(DbType::BOOL));
+                // Arrays of one shape make an array of a dimension more
+                // (`{{1,2},{3,4}}`), not one of their texts.
+                if matches!(elem.as_ref().map(|f| f.literal_type()), Some(DbType::ARRAY | DbType::ARRAYOF(_))) {
+                    return collected_arrays(values.iter().map(|(_, v)| v.as_deref())).map(Some);
+                }
                 let mut text = String::from("{");
                 for (i, (_, v)) in values.iter().enumerate() {
                     if i > 0 {
@@ -2711,13 +2716,18 @@ impl Acc {
                     return Ok(None);
                 }
                 let ty = elem.as_ref().map(|f| f.literal_type()).unwrap_or(DbType::NULL);
+                let array = matches!(ty, DbType::ARRAY | DbType::ARRAYOF(_));
                 let mut text = String::from("[");
                 for (i, (_, v)) in values.iter().enumerate() {
                     if i > 0 {
-                        text.push_str(", ");
+                        // `json_agg` starts a line for each array.
+                        text.push_str(if array { ", \n " } else { ", " });
                     }
                     match v {
                         None => text.push_str("null"),
+                        Some(bytes) if array => text.push_str(&crate::core::rql::pg_functions::more::array_json(
+                            &crate::core::rql::expr::Value::Data { bytes: bytes.clone(), db_type: DbType::ARRAY },
+                        )?),
                         Some(bytes) => {
                             let rendered = element(bytes)?;
                             match ty {
@@ -5565,6 +5575,40 @@ fn evaluated_argument(argument: &ArgExpression, declared: &SchemaField, row: &Ro
     })
 }
 
+/// `array_agg` over arrays, as PostgreSQL's `accumArrayResultArr`: every one
+/// of the same dimensions, none empty and none NULL.
+fn collected_arrays<'a>(values: impl Iterator<Item = Option<&'a [u8]>>) -> Result<Vec<u8>, String> {
+    use crate::core::value_codec::{build_array_dims, decode_array_dims};
+    let mut shape: Option<(i32, Vec<usize>)> = None;
+    let mut elements: Vec<Option<&[u8]>> = Vec::new();
+    let mut count = 0usize;
+    for value in values {
+        let (oid, dims, items) = decode_array_dims(value.ok_or("cannot accumulate null arrays")?).ok_or("could not read the array")?;
+        if dims.is_empty() {
+            return Err("cannot accumulate empty arrays".to_string());
+        }
+        match &mut shape {
+            None => {
+                if dims.len() >= 6 {
+                    return Err("number of array dimensions (7) exceeds the maximum allowed (6)".to_string());
+                }
+                shape = Some((oid, dims));
+            }
+            Some((_, first)) if *first != dims => {
+                return Err("cannot accumulate arrays of different dimensionality".to_string());
+            }
+            // Text when the elements' own types differ.
+            Some((first, _)) if *first != oid => *first = 25,
+            Some(_) => {}
+        }
+        elements.extend(items);
+        count += 1;
+    }
+    let (oid, inner) = shape.ok_or("array_agg over no arrays")?;
+    let dims: Vec<usize> = std::iter::once(count).chain(inner).collect();
+    Ok(build_array_dims(oid, &dims, elements.into_iter()))
+}
+
 /// One element of an array's text as PostgreSQL's `array_out` writes it:
 /// quoted when it is empty, spells `NULL`, or holds a brace, a comma, a
 /// quote, a backslash or whitespace, with quotes and backslashes escaped.
@@ -5591,6 +5635,10 @@ fn array_element_text(text: &str) -> String {
 /// the time, and the offset as `±HH:MM` (`2026-01-02T03:04:05+00:00`) where
 /// the text form has `+00`.
 pub(crate) fn json_timestamptz(rendered: &str) -> String {
+    // The era of a year before Christ ends the text, after the offset.
+    if let Some(ad) = rendered.strip_suffix(" BC") {
+        return json_timestamptz(ad) + " BC";
+    }
     let mut out = rendered.replacen(' ', "T", 1);
     let bytes = out.as_bytes();
     let n = bytes.len();

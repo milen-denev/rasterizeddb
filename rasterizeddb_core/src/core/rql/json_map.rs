@@ -246,7 +246,7 @@ fn looks_like_timestamp(text: &str) -> bool {
     {
         return false;
     }
-    value_codec::parse_timestamp_us(trimmed).is_some()
+    value_codec::parse_iso_timestamp(trimmed, true).is_some()
 }
 
 /// Whether a string is an address rather than text that happens to parse.
@@ -398,6 +398,15 @@ fn sidecar_name<S: crate::core::storage_providers::traits::StorageIO>(
     format!("{}_{}", schema_io.get_name().replace(".db", ""), "JSON.db")
 }
 
+/// Whether this process has met a JSON column kept as a `UUID`.
+static REFERENCES_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a `uuid` may be the reference a JSON column stores: a field does
+/// not say which of the two it is, and `doc = '{"a":1}'` is no bad uuid.
+pub fn references_seen() -> bool {
+    REFERENCES_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Reads a table's JSON column registrations.
 pub async fn load<S: crate::core::storage_providers::traits::StorageIO>(
     schema_io: rclite::Arc<S>,
@@ -427,6 +436,7 @@ pub async fn load<S: crate::core::storage_providers::traits::StorageIO>(
         }
         match JsonColumn::from_vec(&buffer) {
             Ok(entry) => {
+                REFERENCES_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
                 out.retain(|e| !e.column.eq_ignore_ascii_case(&entry.column));
                 if !entry.is_deleted {
                     out.push(entry);
@@ -457,6 +467,7 @@ pub fn stage<S: crate::core::storage_providers::traits::StorageIO>(
     writes: &mut crate::core::torn_tail::SidecarWrites,
     entry: &JsonColumn,
 ) -> std::io::Result<()> {
+    REFERENCES_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
     writes.add(crate::core::torn_tail::sidecar_name(schema_io, "JSON.db"), &entry.into_vec());
     Ok(())
 }

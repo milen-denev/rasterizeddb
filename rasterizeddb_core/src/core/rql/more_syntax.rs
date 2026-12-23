@@ -1014,7 +1014,7 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
             let (body, clauses) = json_clauses(inside, true);
             let (k, v) = key_and_value(&body)?;
             let tail = if clauses.keeps_nulls { tail } else { filtered(&tail, &format!("({v}) IS NOT NULL")) };
-            let call = object_agg(clauses.jsonb, clauses.unique, &format!("array_agg({k}){tail}"), &format!("array_agg({v}){tail}"));
+            let call = object_agg(clauses.jsonb, clauses.unique, &format!("array_agg({k}){tail}"), &format!("array_agg({}){tail}", json_value(v)));
             done(end, clauses.returned(call))
         }
         "arg_max" | "max_by" | "arg_min" | "min_by" => {
@@ -1022,7 +1022,11 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
             let order = if name.contains("max") { "DESC" } else { "ASC" };
             done(
                 end,
-                format!("(array_agg({x} ORDER BY {y} {order}){})[1]", filtered(&tail, &format!("({x}) IS NOT NULL AND ({y}) IS NOT NULL"))),
+                format!(
+                    "(array_agg({x} ORDER BY {y} {order}){})[{}]",
+                    filtered(&tail, &format!("({x}) IS NOT NULL AND ({y}) IS NOT NULL")),
+                    crate::core::rql::pg_functions::FIRST_COLLECTED
+                ),
             )
         }
         "range_intersect_agg" => done(end, format!("__rdb_range_intersect(any_value({inside}){tail}, array_agg({inside}){tail})")),
@@ -1033,7 +1037,7 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
             let (k, v) = (k.trim(), v.trim());
             let tail = if strict { filtered(&tail, &format!("({v}) IS NOT NULL")) } else { tail };
             let unique = name.contains("_unique");
-            let (keys, values) = (format!("array_agg({k}{order}){tail}"), format!("array_agg({v}{order}){tail}"));
+            let (keys, values) = (format!("array_agg({k}{order}){tail}"), format!("array_agg({}{order}){tail}", json_value(v)));
             done(end, object_agg(name.starts_with("jsonb"), unique, &keys, &values))
         }
         "corr" | "covar_pop" | "covar_samp" => regression(name, &args, &tail).and_then(|with| done(end, with)),
@@ -1047,6 +1051,18 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
 fn object_agg(jsonb: bool, unique: bool, keys: &str, values: &str) -> String {
     let (suffix, refusal) = if jsonb { ("_b", "field name must not be null") } else { ("", "null value not allowed for object key") };
     format!("__rdb_object_agg{suffix}('{refusal}', {unique}, {keys}, {values})")
+}
+
+/// The value `v` of an object aggregate as `array_agg` collects it: as JSON,
+/// which says what an array, a document or a row holds. A condition (`v IS
+/// NULL`, `t LIKE 'x%'`) is collected as the boolean it is: no function takes
+/// one written bare.
+fn json_value(v: &str) -> String {
+    use crate::core::rql::join::{find_keyword, in_a_case};
+    let condition = ["IS", "LIKE", "ILIKE", "SIMILAR", "IN", "BETWEEN", "NOT"]
+        .iter()
+        .any(|word| find_keyword(v, word, 0).is_some_and(|at| !in_a_case(v, at)));
+    if condition { v.to_string() } else { format!("to_json({v})") }
 }
 
 fn regression(name: &str, args: &[&str], tail: &str) -> Option<String> {
@@ -1611,7 +1627,7 @@ mod tests {
         );
         assert_eq!(
             r("SELECT arg_max(name, score) FROM t"),
-            "SELECT (array_agg(name ORDER BY score DESC) FILTER (WHERE (name) IS NOT NULL AND (score) IS NOT NULL))[1] AS arg_max FROM t"
+            "SELECT (array_agg(name ORDER BY score DESC) FILTER (WHERE (name) IS NOT NULL AND (score) IS NOT NULL))[-9223372036854775807] AS arg_max FROM t"
         );
         // The window functions of the same names.
         let sql = "SELECT rank() OVER (ORDER BY v), percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FROM t";

@@ -1420,6 +1420,16 @@ impl<'a, 'b> QueryParser<'a, 'b> {
             let bytes = crate::core::value_codec::coerce_literal(literal.into_slice(), from, to).ok_or_else(|| {
                 if *from == DbType::STRING {
                     let text = String::from_utf8_lossy(literal.into_slice());
+                    // A JSON column kept as a reference has a uuid's type
+                    // here, and the document it refers to is not at hand:
+                    // that is what is refused, not a bad uuid.
+                    if *to == DbType::UUID
+                        && text.trim_start().starts_with(['{', '['])
+                        && crate::core::rql::json_map::references_seen()
+                    {
+                        return "comparing a JSON column kept in a table of its own (--json-shadow-tables) with a document is not supported in a condition"
+                            .to_string();
+                    }
                     crate::core::value_codec::refusal_message(to, &crate::core::value_codec::quote_sql(&text))
                 } else {
                     format!("literal cannot be compared against a {} column", to)

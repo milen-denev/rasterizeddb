@@ -11,9 +11,11 @@
 //! The rewrite keeps the statement a join this engine reads: the `ON`
 //! equalities, `*` expanded into the merged list (each column under its own
 //! name), and every bare reference to a merged column replaced by what it
-//! is. A derived table's columns are the names of its select list. Left alone:
-//! a `FROM` with other parentheses, a statement other than a SELECT, and one
-//! whose columns are not known here (a CTE's, a view's, a `*`'s).
+//! is. A derived table's columns are the names of its select list. An item of
+//! the `FROM` list that has no join of its own may have columns nothing here
+//! knows (a function's, a CTE's): `*` lists it as `item.*`. Left alone: a
+//! statement other than a SELECT, and a join of a relation whose columns are
+//! not known here.
 
 use crate::core::rql::join::find_keyword;
 
@@ -300,6 +302,26 @@ pub(crate) fn rewrite_statement(
     if !(has(b"using") || has(b"natural")) {
         return None;
     }
+    // The query a WITH introduces, as one without it. The names it defines
+    // hide the relations of the same name; their own columns are known once
+    // they are built (`cte::materialize`, which asks again).
+    if crate::core::rql::cte::has_with_clause(sql) {
+        let (defs, rest) = crate::core::rql::cte::split_with(sql).ok()??;
+        let seen = |name: &str| {
+            if defs.iter().any(|d| d.name.eq_ignore_ascii_case(name)) { None } else { columns_of(name) }
+        };
+        let rest = rest.trim();
+        let prefix = sql.trim_end().strip_suffix(rest)?;
+        let definitions = match rewrite_subqueries(prefix, &seen) {
+            Ok(definitions) => definitions,
+            Err(refusal) => return Some(Err(refusal)),
+        };
+        return match rewrite_statement(rest, &seen) {
+            Some(Ok(main)) => Some(Ok(format!("{}{main}", definitions.as_deref().unwrap_or(prefix)))),
+            Some(Err(refusal)) => Some(Err(refusal)),
+            None => definitions.map(|definitions| Ok(format!("{definitions}{rest}"))),
+        };
+    }
     // A subquery's own USING first, innermost out: a derived table's
     // `(SELECT … JOIN t USING (c)) AS x` (WooCommerce's product counts) is
     // run on its own, past this rewrite, and was "JOIN of 't' is missing
@@ -415,11 +437,10 @@ fn qualified_using(sql: &str, from_start: usize, from_end: usize) -> Option<Stri
     if replace_bare(&outside, &sentinel).contains('\u{1}') {
         return None;
     }
-    let select_list = &sql[..from_start];
-    if select_list.split(',').any(|item| {
-        let t = item.trim();
-        t == "*" || t.ends_with(" *") || t.eq_ignore_ascii_case("SELECT *") || t.to_ascii_uppercase().ends_with("SELECT *")
-    }) {
+    // (Up to the word `FROM`: with it, no `*` was the last of its item, and
+    // `SELECT *` listed the merged column twice.)
+    let select_list = &sql[..from_start - "FROM".len()];
+    if select_list.split(',').any(|item| item.trim().strip_suffix('*').is_some_and(|before| !before.trim_end().ends_with('.'))) {
         return None;
     }
     let on: Vec<String> = columns.iter().map(|c| format!("{}.{} = {}.{}", quote(&left), quote(c), quote(&right), quote(c))).collect();
@@ -460,16 +481,68 @@ pub(crate) fn derived_columns(inner: &str) -> Option<Vec<String>> {
         .collect()
 }
 
+/// [`derived_columns`], and those a `*` or `t.*` in the list stands for where
+/// the derived table reads plain relations, or a `VALUES`' `column1`, ….
+fn known_derived_columns(inner: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Vec<String>> {
+    if let Some(columns) = derived_columns(inner) {
+        return Some(columns);
+    }
+    let inner = inner.trim();
+    if crate::core::sql_scan::starts_with_keyword(inner, "VALUES") {
+        let row = inner["VALUES".len()..].trim_start();
+        if !row.starts_with('(') {
+            return None;
+        }
+        let close = crate::core::sql_scan::matching_close(row, 0)?;
+        let width = crate::core::sql_scan::split_top_level(&row[1..close], b',').len();
+        return Some((1..=width).map(|n| format!("column{n}")).collect());
+    }
+    if !crate::core::sql_scan::starts_with_keyword(inner, "SELECT") {
+        return None;
+    }
+    let from = find_keyword(inner, "FROM", 0)?;
+    let source = &inner[from + 4..];
+    let end = CLAUSE_ENDS.iter().filter_map(|k| find_keyword(source, k, 0)).min().unwrap_or(source.len());
+    let source = &source[..end];
+    // Not over a merged column, nor names an alias gives (`t (a, b)`).
+    if source.contains('(') || find_keyword(source, "USING", 0).is_some() || find_keyword(source, "NATURAL", 0).is_some() {
+        return None;
+    }
+    let relations = crate::core::rql::join_write::source_relations(source);
+    let columns_in = |label: Option<&str>| -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for r in relations.iter().filter(|r| label.is_none_or(|l| r.label == l)) {
+            out.extend(columns_of(r.table.as_deref()?)?);
+        }
+        (!out.is_empty()).then_some(out)
+    };
+    let mut out = Vec::new();
+    for item in crate::core::sql_scan::split_top_level(crate::core::rql::cte::without_set_quantifier(&inner[6..from]), b',') {
+        match item.strip_suffix('*').map(str::trim_end) {
+            Some("") => out.extend(columns_in(None)?),
+            Some(qualifier) if qualifier.ends_with('.') => {
+                out.extend(columns_in(Some(&unquote(qualifier.trim_end_matches('.'))))?);
+            }
+            _ => out.extend(derived_columns(&format!("SELECT {item}"))?),
+        }
+    }
+    Some(out)
+}
+
 /// `from` with each derived table (`(SELECT …) [AS] d [(a, b)]`, first or
-/// after a JOIN) as a plain name, which [`split_from`] reads, and what each
-/// name stands for. `None` when it has none.
-fn hide_derived(from: &str) -> Option<(String, Vec<Hidden>)> {
-    let mut starts = vec![0usize];
+/// after a comma or a JOIN) as a plain name, which [`split_from`] reads, and
+/// what each name stands for. `None` when it has none.
+fn hide_derived(from: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<(String, Vec<Hidden>)> {
+    let mut starts: Vec<usize> = crate::core::sql_scan::split_top_level(from, b',')
+        .iter()
+        .map(|item| item.as_ptr() as usize - from.as_ptr() as usize)
+        .collect();
     let mut at = 0;
     while let Some(j) = find_keyword(from, "JOIN", at) {
         at = j + 4;
         starts.push(at);
     }
+    starts.sort_unstable();
     let mut out = String::with_capacity(from.len());
     let mut copied = 0usize;
     let mut hidden: Vec<Hidden> = Vec::new();
@@ -502,7 +575,7 @@ fn hide_derived(from: &str) -> Option<(String, Vec<Hidden>)> {
         }
         let label = unquote(&rest[..length]);
         let mut end = alias_at + length;
-        let mut columns = derived_columns(inner);
+        let mut columns = known_derived_columns(inner, columns_of);
         let listed = from[end..].trim_start();
         if listed.starts_with('(') {
             let list_at = from.len() - listed.len();
@@ -528,11 +601,29 @@ fn hide_derived(from: &str) -> Option<(String, Vec<Hidden>)> {
 }
 
 /// One comma-separated item of a FROM: its text with each USING an ON, its
-/// output columns (each name and what it reads), and those USING merged.
+/// output columns (each name and what it reads), and those USING merged. An
+/// item of unknown columns ([`unjoined_item`]) has one without a name, its
+/// `item.*`.
 struct Item {
     text: String,
     columns: Vec<(String, String)>,
     merged: Vec<(String, String)>,
+}
+
+/// An item that joins nothing and whose columns are not known: a function's,
+/// a CTE's name. It stands as written, and `*` lists it as `item.*`.
+fn unjoined_item(item: &str) -> Option<Item> {
+    if find_keyword(item, "JOIN", 0).is_some() {
+        return None;
+    }
+    match crate::core::rql::join_write::source_relations(item).as_slice() {
+        [one] if !one.written.is_empty() => Some(Item {
+            text: item.trim().to_string(),
+            columns: vec![(String::new(), format!("{}.*", one.written))],
+            merged: Vec::new(),
+        }),
+        _ => None,
+    }
 }
 
 /// `None` for an item this does not read, or of unknown columns.
@@ -690,7 +781,7 @@ fn rewrite_top(
     {
         return None;
     }
-    if let Some((plain, hidden)) = hide_derived(from_text) {
+    if let Some((plain, hidden)) = hide_derived(from_text, columns_of) {
         let text = format!("{}{}{}", &trimmed[..from + 4], plain, &after[end..]);
         let named = |name: &str| match hidden.iter().find(|h| h.name == name) {
             Some(h) => h.columns.clone(),
@@ -710,11 +801,28 @@ fn rewrite_top(
     // its own: `a, c RIGHT JOIN b USING (id)` was "JOIN of 'b' is missing its
     // ON condition".
     let mut read = Vec::new();
+    let mut unknown = false;
     for item in crate::core::sql_scan::split_top_level(from_text, b',') {
         match join_item(item, columns_of) {
             Some(Ok(item)) => read.push(item),
             Some(Err(refusal)) => return Some(Err(refusal)),
-            None => return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok),
+            None => match unjoined_item(item) {
+                Some(item) => {
+                    unknown = true;
+                    read.push(item);
+                }
+                None => return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok),
+            },
+        }
+    }
+    // A merged name read bare may be the unknown item's as well, which is
+    // ambiguous: left for the pass that knows its columns.
+    if unknown {
+        let sentinel: Vec<(String, String)> =
+            read.iter().flat_map(|r| &r.merged).map(|(name, _)| (name.clone(), "\u{1}".to_string())).collect();
+        let outside = format!("{} {}", &trimmed[..from], &after[end..]);
+        if replace_bare(&outside, &sentinel).contains('\u{1}') {
+            return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok);
         }
     }
     let from_out = read.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(", ");
@@ -752,7 +860,7 @@ fn rewrite_top(
             if item == "*" {
                 return columns
                     .iter()
-                    .map(|(n, e)| format!("{e} AS {}", quote(n)))
+                    .map(|(n, e)| if n.is_empty() { e.clone() } else { format!("{e} AS {}", quote(n)) })
                     .collect::<Vec<_>>()
                     .join(", ");
             }
@@ -832,6 +940,42 @@ mod tests {
         // `k` is `sc`'s too: ambiguous, so not read as the merged one.
         let bare = rw("SELECT k FROM sc, sa JOIN sb USING (id, k)");
         assert!(bare.starts_with("SELECT k FROM"), "{bare}");
+    }
+
+    /// `SELECT *` lists a merged column once whatever else the FROM list has.
+    /// Breaks when an item of unknown columns sends the statement to the form
+    /// that merges nothing: `id` came twice.
+    #[test]
+    fn a_star_beside_an_unjoined_item_lists_a_merged_column_once() {
+        let merged = "sa.id AS id, sa.k AS k, sa.v AS v, sb.w AS w";
+        let derived = rw("SELECT * FROM (SELECT * FROM sc) c, sa JOIN sb USING (id, k)");
+        assert_eq!(
+            derived,
+            format!("SELECT c.k AS k, c.z AS z, {merged} FROM (SELECT * FROM sc) c, sa sa JOIN sb sb ON sa.id = sb.id AND sa.k = sb.k")
+        );
+        let values = rw("SELECT * FROM (VALUES (1, 2)) x (p, q), sa JOIN sb USING (id, k)");
+        assert!(values.starts_with(&format!("SELECT x.p AS p, x.q AS q, {merged} FROM (VALUES (1, 2)) x (p, q),")), "{values}");
+        for item in ["generate_series(1, 2) g", "w AS g"] {
+            let text = rw(&format!("SELECT * FROM {item}, sa JOIN sb USING (id, k)"));
+            assert!(text.starts_with(&format!("SELECT g.*, {merged} FROM {item}, sa sa JOIN")), "{text}");
+        }
+        // Not known to be the merged one alone, so not read as it.
+        let bare = rewrite_statement("SELECT id FROM w, sa LEFT JOIN sb USING (id, k)", &cols);
+        assert!(bare.is_none(), "{bare:?}");
+        // One join, and a side of unknown columns: `*` waits for them.
+        assert!(rewrite_statement("SELECT * FROM sa JOIN w USING (id)", &cols).is_none());
+    }
+
+    /// Breaks when a definition's name is read as the table of that name, or
+    /// the query after a WITH is not read at all.
+    #[test]
+    fn the_query_after_a_with_is_rewritten() {
+        assert_eq!(
+            rw("WITH w AS (SELECT 1 AS n) SELECT * FROM sa JOIN sb USING (id, k)"),
+            "WITH w AS (SELECT 1 AS n) SELECT sa.id AS id, sa.k AS k, sa.v AS v, sb.w AS w \
+             FROM sa sa JOIN sb sb ON sa.id = sb.id AND sa.k = sb.k"
+        );
+        assert!(rewrite_statement("WITH sa AS (SELECT 1 AS id) SELECT * FROM sa JOIN sb USING (id)", &cols).is_none());
     }
 
     #[test]

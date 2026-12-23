@@ -788,11 +788,13 @@ pub(crate) fn lower_regex_operators(text: &str, function: &str) -> String {
         return text.to_string();
     }
     let mut out = text.to_string();
-    // Bounded: each pass removes one operator.
-    for _ in 0..64 {
+    // Each pass removes one operator, and the next goes on from what it
+    // wrote. (Stopped at 64, the rest reached the reader as `~`.)
+    let mut from = 0;
+    for _ in 0..text.matches('~').count() {
         let bytes = out.as_bytes();
         let mut found = None;
-        let mut i = 0;
+        let mut i = from;
         while i < bytes.len() {
             if bytes[i] == b'\'' {
                 i = crate::core::sql_scan::quoted_end(bytes, i, b'\'');
@@ -822,6 +824,7 @@ pub(crate) fn lower_regex_operators(text: &str, function: &str) -> String {
         }
         let Some((op_start, op_end, negated, starred)) = found else { break };
         let (Some(left), Some(right)) = (operand_before(&out, op_start), operand_after(&out, op_end)) else { break };
+        from = left;
         let flags = if starred { ", 'i'" } else { "" };
         let truth = if negated { "FALSE" } else { "TRUE" };
         out = format!(
@@ -854,11 +857,12 @@ pub(crate) fn lower_text_match(text: &str) -> String {
     let vector = |o: &str| call(o, &["to_tsvector"]);
     let query = |o: &str| call(o, &["to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery"]);
     let mut out = text.to_string();
-    // Bounded: each pass removes one operator.
-    for _ in 0..64 {
+    // As `lower_regex_operators` counts and goes on.
+    let mut from = 0;
+    for _ in 0..text.matches("@@").count() {
         let bytes = out.as_bytes();
         let mut found = None;
-        let mut i = 0;
+        let mut i = from;
         while i + 1 < bytes.len() {
             if bytes[i] == b'\'' {
                 i = crate::core::sql_scan::quoted_end(bytes, i, b'\'');
@@ -872,6 +876,7 @@ pub(crate) fn lower_text_match(text: &str) -> String {
         }
         let Some(at) = found else { break };
         let (Some(left), Some(right)) = (operand_before(&out, at), operand_after(&out, at + 2)) else { break };
+        from = left;
         let (mut l, mut r) = (out[left..at].trim().to_string(), out[at + 2..right].trim().to_string());
         if query(&l) && !query(&r) {
             std::mem::swap(&mut l, &mut r);

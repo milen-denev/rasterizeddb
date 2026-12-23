@@ -1865,8 +1865,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 let func = crate::core::rql::pg_functions::lookup("JSONB_DELETE", 2).expect("a known function")?;
                 return Ok(Expr::Call(TextFunc::Pg(func), vec![l, r]));
             }
-            let l = untyped_as_number(l, &r)?;
-            let r = untyped_as_number(r, &l)?;
+            let l = untyped_operand(l, op, &r)?;
+            let r = untyped_operand(r, op, &l)?;
             if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
                 return exact;
             }
@@ -2328,6 +2328,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 upper_name.as_str(),
                 "COALESCE" | "LEAST" | "GREATEST" | "NULLIF"
             ) {
+                infinite_literals(&mut args.iter_mut().collect::<Vec<_>>());
                 unify_literal_types(&mut args);
             }
             return match upper_name.as_str() {
@@ -2342,6 +2343,13 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 "NULLIF" => {
                     if args.len() != 2 {
                         return Err("NULLIF takes exactly two arguments".to_string());
+                    }
+                    if let [value, Expr::Literal { bytes, db_type: DbType::STRING }]
+                    | [Expr::Literal { bytes, db_type: DbType::STRING }, value] = args.as_slice()
+                        && certain_type(value)
+                        && let Some(refusal) = unreadable_literal(&literal_target(value), bytes)
+                    {
+                        return Err(refusal);
                     }
                     let mut it = args.into_iter();
                     Ok(Expr::NullIf(
@@ -2965,6 +2973,9 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         k += 2;
     }
 
+    infinite_literals(
+        &mut whens.iter_mut().map(|(_, e)| e).chain(otherwise.iter_mut().map(|b| b.as_mut())).collect::<Vec<_>>(),
+    );
     check_branch_types(
         "CASE",
         whens
@@ -3042,6 +3053,9 @@ pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
     if text.len() > 4 && text.as_bytes()[..3].eq_ignore_ascii_case(b"NOT") && text.as_bytes()[3] == b'(' {
         return Ok(Cond::Not(Box::new(parse_cond(&text[3..], schema)?)));
     }
+    if let Some(grouped) = tested_condition(text) {
+        return parse_cond(&grouped, schema);
+    }
     // A row comparison, `(a, b) < (c, d)`, as the comparisons it means,
     // which the WHERE path already spells out this way.
     if text.contains(',') {
@@ -3073,6 +3087,35 @@ pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
         Ok(condition) => Ok(Cond::Cmp(condition)),
         Err(e) => bare_boolean(text, schema).map(Cond::Cmp).ok_or(e),
     }
+}
+
+/// `a LIKE 'x%' IS NULL` as `(a LIKE 'x%') IS NULL`: `LIKE`, `IN` and
+/// `BETWEEN` bind tighter than `IS`, whose operand is the whole of them. Read
+/// from the left, `b BETWEEN 0 AND 5 IS NULL` had `5 IS NULL` for its upper
+/// bound, and answered FALSE for every row. `None` for any other text.
+fn tested_condition(text: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let mut at = None;
+    let mut from = 0;
+    while let Some(found) = find_keyword(text, "IS", from) {
+        at = Some(found);
+        from = found + 2;
+    }
+    let at = at?;
+    let words: Vec<String> = text[at + 2..].split_whitespace().map(str::to_ascii_uppercase).collect();
+    let truth = match words.as_slice() {
+        [truth] => truth,
+        [not, truth] if not == "NOT" => truth,
+        _ => return None,
+    };
+    if !matches!(truth.as_str(), "NULL" | "TRUE" | "FALSE" | "UNKNOWN") {
+        return None;
+    }
+    let before = text[..at].trim();
+    ["LIKE", "ILIKE", "SIMILAR", "IN", "BETWEEN"]
+        .iter()
+        .any(|word| find_keyword(before, word, 0).is_some_and(|p| p > 0))
+        .then(|| format!("({before}) {}", &text[at..]))
 }
 
 /// How many times `keyword` stands at the top level of `text`.
@@ -3576,6 +3619,12 @@ fn split_on_keyword(text: &str, keyword: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// Whether `text` holds an `AND` or `OR` between conditions of its own, not
+/// a `BETWEEN`'s.
+pub(crate) fn joins_conditions(text: &str) -> bool {
+    split_on_keyword(text, "OR").is_some() || split_on_keyword(text, "AND").is_some()
+}
+
 /// Evaluates a condition tree against a row.
 ///
 /// Two-valued, like [`eval_condition`]: a comparison with NULL is false, so
@@ -3645,6 +3694,11 @@ pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, 
     let text = text.trim();
     if let Some(at) = find_keyword(text, "IS", 0) {
         let tail = text[at + 2..].trim().to_ascii_uppercase();
+        // `a = 1 AND b IS NULL` is two conditions (`parse_cond`): the test is
+        // of `b` alone.
+        if joins_conditions(&text[..at]) {
+            return Err(format!("condition '{}' is not one comparison", text));
+        }
         // The operand may itself be a condition, `(s ~ 'x') IS NOT TRUE`,
         // `(a > 1 OR f) IS FALSE`: its value TRUE, FALSE or NULL.
         let left = Box::new(match parse(&text[..at], schema) {
@@ -3795,6 +3849,70 @@ pub(crate) fn is_input_error(message: &str) -> bool {
     message.starts_with("invalid input syntax for type ")
         || (message.starts_with("value \"") && message.contains("\" is out of range for type "))
         || (message.starts_with('"') && message.contains("\" is out of range for type "))
+        || message.starts_with("date/time field value out of range")
+}
+
+/// Why the quoted literal `bytes` is no value of `target`, a date, a time, a
+/// timestamp, an interval, a uuid or a jsonb: `None` when it is one, and for
+/// every other type, which this does not judge. Read as its own text beside
+/// such a value, `'nope' = d` answered false and `coalesce(d, 'nope')` sent
+/// the text's first bytes as a day.
+///
+/// MySQL and SQL Server read `''` beside a date as a value (`IFNULL(d, '')`,
+/// `ISNULL(d, '')`), so their statements are not refused here.
+fn unreadable_literal(target: &DbType, bytes: &[u8]) -> Option<String> {
+    if crate::core::statement_clock::front_end() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let readable = match target {
+        DbType::JSONB => crate::core::jsonb::encode_text(&text).is_ok(),
+        DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::DATETIME | DbType::TIMESTAMP | DbType::INTERVAL | DbType::UUID => {
+            crate::core::value_codec::encode_literal(target, text.trim_matches('\'')).is_some()
+        }
+        _ => true,
+    };
+    // Beside a JSON column kept as a reference, whose field says `uuid`, the
+    // literal is a document (`json_map::references_seen`).
+    if !readable
+        && *target == DbType::UUID
+        && crate::core::rql::json_map::references_seen()
+        && crate::core::jsonb::encode_text(&text).is_ok()
+    {
+        return None;
+    }
+    (!readable).then(|| crate::core::value_codec::refusal_message(target, &crate::core::value_codec::quote_sql(&text)))
+}
+
+/// `infinity` and `-infinity` among the branches of a `CASE`, `COALESCE`,
+/// `NULLIF`, `GREATEST` or `LEAST` over dates or timestamps, as the values
+/// they are. No reader takes them, no column storing one, and as text
+/// `coalesce(d, 'infinity')` showed the day its first bytes spell. The
+/// result is only shown or compared: an assignment refuses it
+/// ([`from_engine_scale`]).
+fn infinite_literals(branches: &mut [&mut Expr]) {
+    let typed = branches.iter().map(|e| static_type(e));
+    let Some(target) = typed.filter(|t| matches!(t, DbType::DATE | DbType::DATETIME)).max_by_key(|t| *t == DbType::DATETIME) else {
+        return;
+    };
+    for branch in branches.iter_mut() {
+        if let Expr::Literal { bytes, db_type } = &mut **branch
+            && *db_type == DbType::STRING
+            && let Some(value) = crate::core::date_input::infinite(&target, &String::from_utf8_lossy(bytes))
+        {
+            *bytes = value;
+            *db_type = target.clone();
+        }
+    }
+}
+
+/// The type a literal beside `expr` is read as: [`static_type`], with a
+/// `timestamp` told from a `timestamptz`.
+fn literal_target(expr: &Expr) -> DbType {
+    match static_type(expr) {
+        DbType::DATETIME if yields_timestamp(expr) => DbType::TIMESTAMP,
+        other => other,
+    }
 }
 
 /// A quoted literal compared with a number or a boolean, read as that type,
@@ -3893,7 +4011,20 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
                 _ => return Err(refuse()),
             }
         }
-        _ => return Ok(()),
+        // Read when it is compared; here only refused when it cannot be.
+        // An infinity is the end of a date's or a timestamp's range; an
+        // interval has none here, and is compared with it as before.
+        _ => match crate::core::date_input::infinite(&target, t) {
+            Some(value) => Expr::Literal { bytes: value, db_type: target.clone() },
+            None => {
+                let infinite = target == DbType::INTERVAL
+                    && matches!(t.trim_start_matches(['-', '+']).to_ascii_lowercase().as_str(), "infinity" | "inf");
+                return match unreadable_literal(&literal_target(other), bytes) {
+                    Some(refusal) if !infinite => Err(refusal),
+                    _ => Ok(()),
+                };
+            }
+        },
     };
     *literal = converted;
     Ok(())
@@ -4057,6 +4188,30 @@ fn zoned_timestamp_text(value: Value) -> Value {
             Value::Data { bytes: crate::core::value_codec::show_timestamptz_us(us).into_bytes(), db_type: DbType::STRING }
         }
         _ => value,
+    }
+}
+
+/// Each `timestamptz` a JSON builder is given, as the JSON it is there: with
+/// its offset (`"2026-01-02T03:04:05+00:00"`), which its value alone, stored
+/// as a `timestamp`'s is, cannot tell the function to write. Not the keys of
+/// `json_build_object`, which are text.
+fn instants_as_json(func: crate::core::rql::pg_functions::PgFunc, args: &[Expr], values: &mut [Value]) {
+    use crate::core::rql::pg_functions::PgFunc;
+    let keyed = matches!(func, PgFunc::JsonBuildObject | PgFunc::JsonBuildObjectText);
+    if !keyed && !matches!(func, PgFunc::JsonBuildArray | PgFunc::JsonBuildArrayText | PgFunc::ToJson | PgFunc::ToJsonText) {
+        return;
+    }
+    for (at, (value, arg)) in values.iter_mut().zip(args).enumerate() {
+        if keyed && at % 2 == 0 {
+            continue;
+        }
+        let Value::Data { bytes, db_type: DbType::DATETIME } = &*value else { continue };
+        let Ok(us) = <[u8; 8]>::try_from(bytes.as_slice()).map(i64::from_le_bytes) else { continue };
+        if crate::core::rql::zoned::is_wall(arg) {
+            continue;
+        }
+        let text = crate::core::rql::aggregate::json_timestamptz(&crate::core::value_codec::show_timestamptz_us(us));
+        *value = Value::Data { bytes: format!("\"{text}\"").into_bytes(), db_type: DbType::JSONTEXT };
     }
 }
 
@@ -4793,6 +4948,9 @@ pub(crate) fn arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> 
         )
     };
 
+    if let Some(answer) = infinite_arith(a, op, b) {
+        return answer;
+    }
     if matches!(a.db_type(), Some(DbType::DATE)) || matches!(b.db_type(), Some(DbType::DATE)) {
         return date_arith(a, op, b);
     }
@@ -5107,7 +5265,18 @@ fn concat_arrays(lhs: (&Expr, Value, bool), rhs: (&Expr, Value, bool)) -> Result
             _ => Err("could not make an array of the element beside ||".to_string()),
         }
     };
+    // Which side is an element: neither the array nor a literal of one.
+    let is_element = |(e, _, is_array): &(&Expr, Value, bool)| {
+        !*is_array && !matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. })
+    };
+    let (adds_right, adds_left) = (is_element(&rhs), is_element(&lhs));
     let (a, b) = (as_array(lhs)?, as_array(rhs)?);
+    if adds_right {
+        a.as_deref().map_or(Ok(()), crate::core::value_codec::takes_an_element)?;
+    }
+    if adds_left {
+        b.as_deref().map_or(Ok(()), crate::core::value_codec::takes_an_element)?;
+    }
     Ok(match (a, b) {
         (None, None) => Value::Null,
         (Some(only), None) | (None, Some(only)) => Value::Data { bytes: only, db_type: DbType::ARRAY },
@@ -5537,7 +5706,12 @@ pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, S
             let Some(us) = us else {
                 return Ok(Value::Null);
             };
-            let Some(truncated) = crate::core::value_codec::truncate_timestamp_us(us, &unit) else {
+            // An infinity truncates to itself.
+            let truncated = match us {
+                i64::MAX | i64::MIN => crate::core::value_codec::truncate_timestamp_us(0, &unit).map(|_| us),
+                _ => crate::core::value_codec::truncate_timestamp_us(us, &unit),
+            };
+            let Some(truncated) = truncated else {
                 return Err(format!(
                     "date_trunc does not know the unit '{}'; it takes microseconds, \
                      milliseconds, second, minute, hour, day, week, month, quarter or year",
@@ -7710,6 +7884,13 @@ pub(crate) fn to_engine_scale(value: Value, field: &SchemaField) -> Result<Value
 /// from zero, as its `numeric → int` cast does.
 pub(crate) fn from_engine_scale(mut value: Value, field: &SchemaField) -> Result<Value, String> {
     use crate::core::value_codec::DECIMAL_SCALE;
+    // No column stores an infinity: refused as its literal is.
+    if let Value::Data { bytes, db_type } = &value
+        && let Some(last) = crate::core::date_input::infinity_of(db_type, bytes)
+        && matches!(field.db_type, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
+    {
+        return Err(crate::core::value_codec::refusal_message(&field.db_type, if last { "infinity" } else { "-infinity" }));
+    }
     // A NUMERIC past 38 digits: stored whole where the column keeps each
     // value's own scale, rounded where it declares one, and as an integer or
     // a float what PostgreSQL's assignment cast makes of it.
@@ -8279,6 +8460,10 @@ fn date_value(days: i64) -> Result<Value, String> {
 /// A date or a timestamp as microseconds since the Unix epoch, which is how a
 /// timestamp is stored; a date is its midnight.
 fn instant_of(db_type: &DbType, bytes: &[u8]) -> Option<i64> {
+    // An infinite date is that infinity as a timestamp too.
+    if let Some(last) = crate::core::date_input::infinity_of(db_type, bytes) {
+        return Some(if last { i64::MAX } else { i64::MIN });
+    }
     match db_type {
         DbType::DATE => {
             let days = i32::from_be_bytes(bytes.try_into().ok()?);
@@ -8296,7 +8481,7 @@ fn instant_of(db_type: &DbType, bytes: &[u8]) -> Option<i64> {
 /// reads an untyped literal: `"lock" - '1'` (Nextcloud binds every amount as
 /// a string) was "'-' needs numeric operands", and its file locks were never
 /// released. Anything else is left as it is.
-fn untyped_as_number(expr: Expr, other: &Expr) -> Result<Expr, String> {
+fn untyped_operand(expr: Expr, op: ArithOp, other: &Expr) -> Result<Expr, String> {
     let Expr::Literal { db_type: DbType::STRING, .. } = &expr else {
         return Ok(expr);
     };
@@ -8309,9 +8494,68 @@ fn untyped_as_number(expr: Expr, other: &Expr) -> Result<Expr, String> {
         DbType::I64 | DbType::U32 | DbType::U64 => "bigint",
         DbType::F32 | DbType::F64 => "double precision",
         DbType::DECIMAL | DbType::I128 | DbType::U128 => "numeric",
+        // By PostgreSQL's operators: an unknown beside a value is first tried
+        // as the value's own type (`'2024-01-05' - d`, `ts - '2024-01-01'`,
+        // `i + '1 day'`), else as the one type an operator takes there
+        // (`ts + '1 day'`, `'2' * i`). `d + '1'` is ambiguous there too.
+        DbType::DATE if matches!(op, ArithOp::Sub) => "date",
+        DbType::DATETIME if matches!(op, ArithOp::Add) => "interval",
+        DbType::DATETIME if matches!(op, ArithOp::Sub) => {
+            if yields_timestamp(other) {
+                "timestamp"
+            } else {
+                "timestamptz"
+            }
+        }
+        DbType::INTERVAL if matches!(op, ArithOp::Add | ArithOp::Sub) => "interval",
+        DbType::INTERVAL if matches!(op, ArithOp::Mul | ArithOp::Div) => "double precision",
         _ => return Ok(expr),
     };
     cast_to(expr, target)
+}
+
+/// Arithmetic with an infinite date or timestamp, as PostgreSQL's operators:
+/// moved by days or an interval it stays infinite, and its distance to
+/// another time is refused (an `interval` has no infinity here). `None` when
+/// neither side is one.
+fn infinite_arith(a: &Value, op: ArithOp, b: &Value) -> Option<Result<Value, String>> {
+    let time = |v: &Value| matches!(v.db_type(), Some(DbType::DATE | DbType::DATETIME));
+    let infinity = |v: &Value| match v {
+        Value::Data { bytes, db_type } => crate::core::date_input::infinity_of(db_type, bytes),
+        Value::Null => None,
+    };
+    let (last, value, other) = match (infinity(a), infinity(b)) {
+        (None, None) => return None,
+        (Some(last), _) => (last, a, b),
+        (None, Some(last)) => (last, b, a),
+    };
+    if other.is_null() {
+        return Some(Ok(Value::Null));
+    }
+    if time(a) && time(b) {
+        if !matches!(op, ArithOp::Sub) {
+            return None;
+        }
+        let dates = a.db_type() == Some(&DbType::DATE) && b.db_type() == Some(&DbType::DATE);
+        return Some(Err(if dates { "cannot subtract infinite dates" } else { "interval out of range" }.to_string()));
+    }
+    let moved = match op {
+        ArithOp::Add => true,
+        ArithOp::Sub => infinity(a).is_some(),
+        _ => false,
+    };
+    // A date and an interval or a time of day make a timestamp.
+    let target = match (value.db_type(), other.db_type()) {
+        (Some(DbType::DATE), Some(DbType::INTERVAL | DbType::TIME | DbType::TIMETZ)) => DbType::DATETIME,
+        (Some(DbType::DATE), _) if as_i64(other).is_some() => DbType::DATE,
+        (Some(DbType::DATETIME), Some(DbType::INTERVAL)) => DbType::DATETIME,
+        _ => return None,
+    };
+    if !moved {
+        return None;
+    }
+    let bytes = crate::core::date_input::infinite_value(&target, last)?;
+    Some(Ok(Value::Data { bytes, db_type: target }))
 }
 
 fn date_operand(expr: Expr) -> Expr {
@@ -8985,6 +9229,16 @@ pub(crate) fn date_field_value(field: &str, value: &Value) -> Result<Option<crat
         _ => None,
     }
     .ok_or("a timestamp could not be read")?;
+    // Of an infinity PostgreSQL gives `Infinity` for what grows with time and
+    // NULL for the rest; a NUMERIC has no `Infinity` here.
+    if us == i64::MAX || us == i64::MIN {
+        return match field {
+            "YEAR" | "ISOYEAR" | "DECADE" | "CENTURY" | "MILLENNIUM" | "EPOCH" => {
+                Err(format!("the {} of an infinite date or timestamp is not supported", field.to_lowercase()))
+            }
+            _ => Ok(None),
+        };
+    }
     let days = us.div_euclid(DAY_US);
     let tod = us.rem_euclid(DAY_US) as i128;
     let (y, m, d) = crate::core::value_codec::civil_from_days(days);
@@ -9814,6 +10068,9 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             {
                 return Ok(value);
             }
+            if let TextFunc::Pg(func) = func {
+                instants_as_json(*func, args, &mut values);
+            }
             call(*func, &values, row)?
         }
         Expr::Arith(lhs, op, rhs) => {
@@ -10213,15 +10470,21 @@ pub fn check_branch_types<'a>(
         }
     }
     let mut first: Option<DbType> = None;
+    // The untyped literals, and the type they are read as once it is known.
+    let mut literals: Vec<&[u8]> = Vec::new();
+    let mut read_as: Option<DbType> = None;
     for e in branches {
         let ty = match e {
-            Expr::Null
-            | Expr::Literal {
-                db_type: DbType::STRING,
-                ..
-            } => continue,
+            Expr::Null => continue,
+            Expr::Literal { bytes, db_type: DbType::STRING } => {
+                literals.push(bytes);
+                continue;
+            }
             other => static_type(other),
         };
+        if read_as.is_none() && certain_type(e) {
+            read_as = Some(literal_target(e));
+        }
         match &first {
             None => first = Some(ty),
             Some(f) if category(f) == category(&ty) => {}
@@ -10233,6 +10496,11 @@ pub fn check_branch_types<'a>(
                     crate::core::value_codec::pg_input_type_name(&ty)
                 ));
             }
+        }
+    }
+    if let Some(target) = read_as {
+        if let Some(refusal) = literals.iter().find_map(|bytes| unreadable_literal(&target, bytes)) {
+            return Err(refusal);
         }
     }
     Ok(())
@@ -10531,6 +10799,14 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
     }
     if db_type == *target {
         return Ok(Value::Data { bytes, db_type });
+    }
+    // An infinite date is an infinite timestamp, and the other way round.
+    if matches!(target, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
+        && let Some(last) = crate::core::date_input::infinity_of(&db_type, &bytes)
+        && let Some(value) = crate::core::date_input::infinite_value(target, last)
+    {
+        let db_type = if *target == DbType::DATE { DbType::DATE } else { DbType::DATETIME };
+        return Ok(Value::Data { bytes: value, db_type });
     }
     // Between `vector`, `halfvec` and `real[]`: the numbers, re-stored at
     // the target's width (a value past a half's range is that error).

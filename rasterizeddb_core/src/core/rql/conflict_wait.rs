@@ -46,6 +46,7 @@ use std::time::{Duration, Instant};
 use crate::core::database::Database;
 use crate::core::mvcc::TxId;
 use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX};
+use crate::core::rql::lock_first::Targets;
 
 /// How long a statement's blind replays (no live blocker to wait on) may go
 /// on, from its first conflict: twelve doublings capped at 250 ms.
@@ -66,8 +67,15 @@ pub(crate) enum Site {
     Batch = 2,
 }
 
+/// What one attempt noted for its retry site.
+struct Noted {
+    blocker: Cell<TxId>,
+    /// The rows a joined write lost ([`note_targets`]).
+    targets: Cell<Option<Box<Targets>>>,
+}
+
 tokio::task_local! {
-    static LAST_BLOCKER: Cell<TxId>;
+    static NOTED: Noted;
 }
 
 /// Records the transaction a write conflict met: the `xmax` of the version it
@@ -78,25 +86,45 @@ pub(crate) fn note_blocker(tx: TxId) {
     if tx == NO_TX || tx == FROZEN_TX {
         return;
     }
-    let _ = LAST_BLOCKER.try_with(|slot| slot.set(tx));
+    let _ = NOTED.try_with(|noted| noted.blocker.set(tx));
 }
 
-/// Runs `fut` (one attempt), returning its output and the last blocker noted
-/// inside it. That blocker is noted in an enclosing capture too, so a retry
+/// Records the rows a joined write failed to write, for the retry site to
+/// lock before the next attempt (`lock_first`). A no-op outside a
+/// [`capture`].
+pub(crate) fn note_targets(targets: Box<Targets>) {
+    let _ = NOTED.try_with(|noted| noted.targets.set(Some(targets)));
+}
+
+/// What an attempt's conflict met, as [`capture`] read it.
+#[derive(Default)]
+pub(crate) struct Met {
+    /// The last blocker noted.
+    pub blocker: Option<TxId>,
+    /// The rows a joined write lost, to lock before the next attempt.
+    pub targets: Option<Box<Targets>>,
+}
+
+/// Runs `fut` (one attempt), returning its output and what was noted inside
+/// it. The last blocker is noted in an enclosing capture too, so a retry
 /// site further out (a block loop around a batch whose tuple gave up) still
-/// knows whom the conflict was with.
-pub(crate) async fn capture<F: Future>(fut: F) -> (F::Output, Option<TxId>) {
-    let (out, blocker) = LAST_BLOCKER
-        .scope(Cell::new(NO_TX), async {
+/// knows whom the conflict was with. The rows to lock are not: they are the
+/// statement's that lost them.
+pub(crate) async fn capture<F: Future>(fut: F) -> (F::Output, Met) {
+    let (out, met) = NOTED
+        .scope(Noted { blocker: Cell::new(NO_TX), targets: Cell::new(None) }, async {
             let out = fut.await;
-            (out, LAST_BLOCKER.with(Cell::get))
+            let met = NOTED.with(|noted| {
+                let blocker = noted.blocker.get();
+                Met { blocker: (blocker != NO_TX).then_some(blocker), targets: noted.targets.take() }
+            });
+            (out, met)
         })
         .await;
-    let blocker = (blocker != NO_TX).then_some(blocker);
-    if let Some(b) = blocker {
+    if let Some(b) = met.blocker {
         note_blocker(b);
     }
-    (out, blocker)
+    (out, met)
 }
 
 /// What a retry site does after a conflict, as [`Pacing::pause`] decides.
@@ -123,17 +151,28 @@ pub(crate) struct Pacing {
     ended: Option<TxId>,
     /// Races in a row lost to one finished writer after another.
     lost: usize,
+    /// The replays lock the rows they lost first ([`Pacing::locks_first`]).
+    locks_first: bool,
 }
 
 /// How many races in a row an autocommit write may lose before it is refused.
 /// Far more than chance gives a write that can win; but one that works its
 /// values out under a snapshot of its own never wins beside a writer that
-/// does not pause, and without a bound its statement never ended.
+/// does not pause, and without a bound its statement never ended. (A joined
+/// write locks the rows it lost, `lock_first`, and wins; one on a table with
+/// no key, or with a value from an uncorrelated subquery, does not.)
 const LOST_RACES: usize = 200;
 
 impl Pacing {
     pub(crate) fn new(site: Site) -> Pacing {
-        Pacing { site, since: None, blind: 0, ended: None, lost: 0 }
+        Pacing { site, since: None, blind: 0, ended: None, lost: 0, locks_first: false }
+    }
+
+    /// The statement's snapshot is not fixed and its next attempts lock the
+    /// rows they lost: a race lost to another writer than last time is a new
+    /// one in a block too.
+    pub(crate) fn locks_first(&mut self) {
+        self.locks_first = true;
     }
 
     /// After a conflict that `waiter` (an owner id: a block's root, an
@@ -188,7 +227,7 @@ impl Pacing {
                 // `ON CONFLICT DO UPDATE` answered on a loaded server). Not
                 // in a block, whose snapshot may be fixed: there every
                 // replay meets a newer winner and none can succeed.
-                if self.site == Site::Autocommit && known.is_some() && known != self.ended && self.lost < LOST_RACES {
+                if (self.site == Site::Autocommit || self.locks_first) && known.is_some() && known != self.ended && self.lost < LOST_RACES {
                     self.lost += 1;
                     self.ended = known;
                     self.blind = 0;

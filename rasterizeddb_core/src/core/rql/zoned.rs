@@ -15,7 +15,7 @@ use crate::core::row::row::Row;
 use crate::core::rql::aggregate::ScalarFunc;
 use crate::core::rql::expr::{ArithOp, Expr, TextFunc, Value, cast, yields_timestamp};
 use crate::core::rql::pg_functions::PgFunc;
-use crate::core::session_zone::SessionZone;
+use crate::core::session_zone::{SessionZone, is_infinite};
 
 /// Whether a `DATETIME` that `expr` gave is a wall clock and not an instant:
 /// a `timestamp`, or `CURRENT_DATE`, which is evaluated as its midnight.
@@ -125,6 +125,10 @@ fn written(us: i64, wall: bool) -> Value {
 /// which is how [`is_marked_instant`] knows it: a `timestamp` beside a quoted
 /// literal drops an offset, but takes a `timestamptz` as the instant it is.
 pub(crate) fn instant_text(us: i64) -> String {
+    // An infinity has no offset.
+    if is_infinite(us) {
+        return crate::core::value_codec::format_timestamp_us(us);
+    }
     let zone = crate::core::session_zone::current();
     let east = zone.east_at(us);
     let shown = crate::core::value_codec::format_timestamp_us(us.saturating_add(i64::from(east) * 1_000_000));
@@ -249,6 +253,10 @@ pub(crate) fn arith(
 }
 
 pub(crate) fn add_interval(us: i64, iv: Interval, zone: SessionZone) -> Result<i64, String> {
+    // An infinity stays one, whatever is added.
+    if is_infinite(us) {
+        return Ok(us);
+    }
     let out_of_range = || "timestamp out of range".to_string();
     let days_moved = if iv.months == 0 && iv.days == 0 {
         us
@@ -300,7 +308,8 @@ pub(crate) fn call(
     let plain = |values: &[Value]| crate::core::rql::expr::call(func, values, row);
     let walls = |values: &[Value]| -> Vec<Value> { values.iter().zip(exprs).map(|(v, e)| to_wall(v.clone(), e, zone)).collect() };
     let from_wall = |v: Value| micros(&v).map_or(v.clone(), |us| stamp(zone.to_utc(us)));
-    let instant = |i: usize| values.get(i).and_then(micros).filter(|_| !wall_value(&values[i], &exprs[i]));
+    // (An infinity has no wall clock: it is the plain function's to answer.)
+    let instant = |i: usize| values.get(i).and_then(micros).filter(|us| !is_infinite(*us) && !wall_value(&values[i], &exprs[i]));
     // Each timestamp in a text, an array or a range as its own kind: a wall
     // clock says it is one, so that it is written without an offset.
     let kinds = |values: &[Value]| -> Vec<Value> {

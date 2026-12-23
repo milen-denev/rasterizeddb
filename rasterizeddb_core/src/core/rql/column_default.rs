@@ -416,6 +416,14 @@ fn typed_text_literal(text: &str) -> Option<&str> {
     (text_type && whole && literal.len() >= 2).then_some(literal)
 }
 
+/// The refusal of a stored `DEFAULT 'today'`: the constant it means is the
+/// day the table was made, which a table made by an older build does not say.
+/// Read now it would be another day, stored in silence.
+fn unread_day(expression: &str, db_type: &DbType) -> Option<String> {
+    crate::core::date_input::freeze_words(expression, Some(db_type), &|_| None)?;
+    Some(crate::core::value_codec::refusal_message(db_type, strip_redundant_cast(expression.trim())))
+}
+
 /// The literal a default expression produces for one row about to be written
 /// into a table of database `database` ([`crate::core::database::Database::id`]).
 ///
@@ -431,6 +439,12 @@ pub fn evaluate(expression: &str, db_type: &DbType, database: u64) -> Result<Str
 /// row, as PostgreSQL's does: read as "no value", a default whose function
 /// threw, or `1 / 0`, was stored as the type's zero with nothing said.
 pub(crate) fn value_for_row(default: &ColumnDefault, db_type: &DbType, database: u64) -> Result<String, String> {
+    // The client's text: a function's body may say `'today'`, and means the
+    // day it is called.
+    let declared = default.written.as_deref().unwrap_or(&default.expression);
+    if let Some(refusal) = unread_day(declared, db_type) {
+        return Err(refusal);
+    }
     evaluate(&default.current(database)?, db_type, database)
 }
 

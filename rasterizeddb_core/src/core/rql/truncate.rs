@@ -18,6 +18,9 @@ pub struct Truncate {
     /// The tables as written, without quotes, schema or `*`; in order, each
     /// once.
     pub tables: Vec<String>,
+    /// Those of them written with `ONLY`, which PostgreSQL refuses for a
+    /// `PARTITION BY` table.
+    pub only: Vec<String>,
     /// `RESTART IDENTITY`: the tables' own sequences start again.
     pub restart_identity: bool,
     /// `CASCADE`: the tables whose foreign keys reference these are
@@ -45,6 +48,7 @@ pub fn parse(sql: &str) -> Option<Result<Truncate, String>> {
     }
 
     let mut tables: Vec<String> = Vec::new();
+    let mut only_named: Vec<String> = Vec::new();
     let mut restart_identity = false;
     let mut cascade = false;
     let last = pieces.len() - 1;
@@ -65,6 +69,9 @@ pub fn parse(sql: &str) -> Option<Result<Truncate, String>> {
         let name = name.rsplit('.').next().unwrap_or(name).trim_matches('"');
         if name.is_empty() {
             return Some(Err("syntax error at end of input".to_string()));
+        }
+        if only {
+            only_named.push(name.to_string());
         }
         if !tables.iter().any(|t| t == name) {
             tables.push(name.to_string());
@@ -103,6 +110,7 @@ pub fn parse(sql: &str) -> Option<Result<Truncate, String>> {
     }
     Some(Ok(Truncate {
         tables,
+        only: only_named,
         restart_identity,
         cascade,
     }))
@@ -149,6 +157,7 @@ mod tests {
         assert_eq!((t.tables, t.restart_identity, t.cascade), (vec!["a".to_string(), "b".to_string()], true, true));
         let t = ok("TRUNCATE a, ONLY b CONTINUE IDENTITY RESTRICT");
         assert_eq!((t.tables, t.restart_identity, t.cascade), (vec!["a".to_string(), "b".to_string()], false, false));
+        assert_eq!(t.only, vec!["b".to_string()]);
         let t = ok("TRUNCATE TABLE x*");
         assert_eq!(t.tables, vec!["x".to_string()]);
     }

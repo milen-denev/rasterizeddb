@@ -63,6 +63,13 @@ pub enum HavingCond {
         operand: HavingOperand,
         negated: bool,
     },
+    /// `(c) IS [NOT] TRUE | FALSE | UNKNOWN`: whether `c`'s value is `value`
+    /// (`None` for UNKNOWN). Never unknown itself.
+    Truth {
+        cond: Box<HavingCond>,
+        value: Option<bool>,
+        negated: bool,
+    },
     /// Folded at plan time: `SUM(x) = NULL` is unknown for every group.
     Const(Option<bool>),
     /// A conjunct the comparisons above do not cover (`SUM(a) * SUM(b) > 0`,
@@ -318,7 +325,7 @@ impl HavingCond {
     pub fn is_computed(&self) -> bool {
         match self {
             HavingCond::Computed(_) => true,
-            HavingCond::Not(a) => a.is_computed(),
+            HavingCond::Not(a) | HavingCond::Truth { cond: a, .. } => a.is_computed(),
             HavingCond::And(a, b) | HavingCond::Or(a, b) => a.is_computed() || b.is_computed(),
             HavingCond::Cmp { .. } | HavingCond::IsNull { .. } | HavingCond::Const(_) => false,
         }
@@ -354,6 +361,9 @@ impl HavingCond {
             HavingCond::Const(v) => *v,
             HavingCond::Computed(c) => c.eval(cells)?,
             HavingCond::Not(inner) => inner.eval(values, cells, bytes_cmp)?.map(|b| !b),
+            HavingCond::Truth { cond, value, negated } => {
+                Some((cond.eval(values, cells, bytes_cmp)? == *value) != *negated)
+            }
             HavingCond::And(a, b) => {
                 let x = a.eval(values, cells, bytes_cmp)?;
                 if x == Some(false) {
@@ -968,7 +978,39 @@ impl Parser<'_, '_> {
         Ok(false)
     }
 
+    /// A condition and the truth tests after it: `count(*) > 1 IS TRUE`,
+    /// `(max(b) BETWEEN 3 AND 4) IS NOT TRUE`. A comparison binds tighter
+    /// than `IS`.
     fn primary(&mut self) -> Result<HavingCond, String> {
+        let mut cond = self.condition()?;
+        while self.peek_word("IS") {
+            self.pos += 1;
+            let negated = self.peek_word("NOT");
+            self.pos += usize::from(negated);
+            let Some(value) = self.truth_value() else {
+                return Err("HAVING supports IS [NOT] NULL, TRUE, FALSE and UNKNOWN".to_string());
+            };
+            cond = HavingCond::Truth { cond: Box::new(cond), value, negated };
+        }
+        Ok(cond)
+    }
+
+    /// `TRUE`, `FALSE`, `UNKNOWN` or `NULL` at the cursor, read past.
+    fn truth_value(&mut self) -> Option<Option<bool>> {
+        let value = if self.peek_word("TRUE") {
+            Some(true)
+        } else if self.peek_word("FALSE") {
+            Some(false)
+        } else if self.peek_word("UNKNOWN") || self.peek_word("NULL") {
+            None
+        } else {
+            return None;
+        };
+        self.pos += 1;
+        Some(value)
+    }
+
+    fn condition(&mut self) -> Result<HavingCond, String> {
         if self.opens_group()? {
             self.pos += 1;
             let inner = self.or()?;
@@ -997,6 +1039,16 @@ impl Parser<'_, '_> {
             let negated = self.peek_word("NOT");
             if negated {
                 self.pos += 1;
+            }
+            // `bool_or(f) IS TRUE`: a test of the aggregate's own truth.
+            if let Raw::Agg(i) = left
+                && self.is_boolean(i)
+                && !self.peek_word("NULL")
+                && let Some(value) = self.truth_value()
+            {
+                let truth = Raw::Lit { text: "true".to_string(), quoted: false };
+                let cond = Box::new(self.compare(left, HavingOp::Eq, truth)?);
+                return Ok(HavingCond::Truth { cond, value, negated });
             }
             if !self.peek_word("NULL") {
                 return Err("HAVING supports IS [NOT] NULL only".to_string());
@@ -1076,15 +1128,7 @@ impl Parser<'_, '_> {
         // keeps the groups where it is true (NULL and false drop them), as
         // `= true` does.
         if let Raw::Agg(i) = left {
-            let boolean = matches!(
-                self.aggregates.get(i),
-                Some(SelectItem::Aggregate {
-                    func: crate::core::rql::aggregate::AggFunc::BoolAnd
-                        | crate::core::rql::aggregate::AggFunc::BoolOr
-                        | crate::core::rql::aggregate::AggFunc::Every,
-                    ..
-                })
-            );
+            let boolean = self.is_boolean(i);
             let ends = match self.peek() {
                 None => true,
                 Some(t) => matches!(t.tk, Tk::RPar) || t.is_word("AND") || t.is_word("OR"),
@@ -1109,6 +1153,19 @@ impl Parser<'_, '_> {
             ),
             None => "HAVING must compare an aggregate, as in `HAVING COUNT(*) > 1`".to_string(),
         })
+    }
+
+    /// Whether aggregate `i` is a boolean one, a condition on its own.
+    fn is_boolean(&self, i: usize) -> bool {
+        matches!(
+            self.aggregates.get(i),
+            Some(SelectItem::Aggregate {
+                func: crate::core::rql::aggregate::AggFunc::BoolAnd
+                    | crate::core::rql::aggregate::AggFunc::BoolOr
+                    | crate::core::rql::aggregate::AggFunc::Every,
+                ..
+            })
+        )
     }
 
     fn duplicate(&self, raw: &Raw) -> Raw {
@@ -1586,5 +1643,22 @@ mod tests {
         assert!(Having::single(AggFunc::Count, None, HavingOp::Gt, "'abc'").is_err());
         let h = Having::single(AggFunc::Count, None, HavingOp::Gt, "-1").unwrap();
         assert_eq!(eval(&h, &[int(0)]), Some(true));
+    }
+
+    #[test]
+    fn a_condition_in_brackets_is_tested_for_its_truth() {
+        for (sql, of_3, of_9, of_null) in [
+            ("(MAX(x) NOT BETWEEN 3 AND 4) IS TRUE", false, true, false),
+            ("(MAX(x) NOT BETWEEN 3 AND 4) IS NOT TRUE", true, false, true),
+            ("(MAX(x) > 3) IS FALSE", true, false, false),
+            ("(MAX(x) > 3) IS UNKNOWN", false, false, true),
+            ("MAX(x) > 3 IS NOT NULL", true, true, false),
+            ("NOT (MAX(x) > 3) IS TRUE", true, false, true),
+        ] {
+            let h = parse(sql, &mut resolver(schema())).unwrap_or_else(|e| panic!("{sql}: {e}")).having.expect("a condition");
+            for (value, expected) in [(int(3), of_3), (int(9), of_9), (None, of_null)] {
+                assert_eq!(eval(&h, &[value.clone()]), Some(expected), "{sql} of {value:?}");
+            }
+        }
     }
 }

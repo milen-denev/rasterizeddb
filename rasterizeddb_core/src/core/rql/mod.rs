@@ -41,6 +41,8 @@ pub mod having;
 pub mod column_default;
 /// Conflict retries waiting on the transaction they met (slice B6).
 pub(crate) mod conflict_wait;
+/// A joined write's lost rows, locked before its next attempt.
+pub(crate) mod lock_first;
 pub mod cte;
 pub(crate) mod ctas;
 pub(crate) mod distinct_on;
@@ -51,6 +53,7 @@ pub(crate) mod row_address;
 pub(crate) mod row_version;
 pub(crate) mod declared_indexes;
 pub(crate) mod join_using;
+pub(crate) mod join_write;
 pub(crate) mod grouping_sets;
 pub(crate) mod grouped_select;
 pub(crate) mod assignment;

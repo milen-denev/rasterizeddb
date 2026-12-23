@@ -182,13 +182,31 @@ pub(super) async fn prepare_statement(
 /// column's sequence, which has no ACL of its own here, is its table's: a
 /// write to the table lets it advance, a read lets it be read.
 async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, role: &str) -> Option<(&'static str, String)> {
-    use crate::core::rql::privileges;
     let calls = sequence_catalog::calls_in(stmt);
     if calls.is_empty() {
         return None;
     }
+    let asked = calls.clone();
+    match denied_calls(database, tx, calls, role).await {
+        Ok(denied) => asked
+            .into_iter()
+            .find(|call| denied.contains(call))
+            .map(|(_, name)| ("42501", format!("permission denied for sequence {name}"))),
+        Err(refusal) => Some(refusal),
+    }
+}
+
+/// Those of `calls` (a function and a sequence) that `role` may not make.
+async fn denied_calls(
+    database: &Arc<Database>,
+    tx: Option<TxId>,
+    calls: Vec<(&'static str, String)>,
+    role: &str,
+) -> Result<std::collections::HashSet<(&'static str, String)>, (&'static str, String)> {
+    use crate::core::rql::privileges;
+    let mut denied = std::collections::HashSet::new();
     let Ok(rows) = privileges::load_shared(database, tx).await else {
-        return Some(("42501", "permission denied: the privileges could not be read".to_string()));
+        return Err(("42501", "permission denied: the privileges could not be read".to_string()));
     };
     let mut implicit = None;
     for (func, name) in calls {
@@ -208,10 +226,10 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
             }
         };
         if !needs.iter().any(|p| privileges::allows(&rows, role, &relation, p)) {
-            return Some(("42501", format!("permission denied for sequence {name}")));
+            denied.insert((func, name));
         }
     }
-    None
+    Ok(denied)
 }
 
 /// [`prepare_statement`] for the calls a statement makes.
@@ -225,6 +243,15 @@ async fn prepare_calls(
     if !(lower_has(b"val(") || lower_has(b"val (") || lower_has(b"pg_get_serial_sequence")) {
         return Ok(None);
     }
+    // Answered first: `setval(pg_get_serial_sequence('t', 'id'), …)` names
+    // the sequence it is given.
+    let given = if lower_has(b"pg_get_serial_sequence") {
+        let explicit = sequence_catalog::load(database, None, tx).await.unwrap_or_default();
+        Some(fold_serial_sequence(database, &explicit, stmt))
+    } else {
+        None
+    };
+    let stmt = given.as_deref().unwrap_or(stmt);
     for name in sequence_catalog::named_in(stmt) {
         if !sequence_catalog::exists(database, &name, tx).await {
             return Err(("42P01", format!("relation \"{name}\" does not exist")));
@@ -245,13 +272,30 @@ async fn prepare_calls(
     }
     // `'s'::regclass`, as pg_dump and ORMs write a sequence argument: the
     // name it reads is the text's (`sequence::sequence_name_of`).
-    let without_regclass = strip_regclass_casts(stmt);
-    let stmt = without_regclass.as_deref().unwrap_or(stmt);
-    if !lower_has(b"pg_get_serial_sequence") {
-        return Ok(without_regclass);
+    let mut stripped = strip_regclass_casts(stmt);
+    if let Some(text) = strip_computed_regclass(stripped.as_deref().unwrap_or(stmt)) {
+        stripped = Some(text);
     }
-    let explicit = sequence_catalog::load(database, None, tx).await.unwrap_or_default();
-    Ok(Some(fold_serial_sequence(database, &explicit, stmt)))
+    // A name only the row holds: every sequence it can be is made ready, and
+    // those the role may not call are noted (`sequence::session::may_call`).
+    let computed = sequence_catalog::computes_a_name(stmt);
+    let mut denied = std::collections::HashSet::new();
+    if computed {
+        let mut names: Vec<String> = sequence::explicit_all(database.id).into_iter().map(|(name, _)| name).collect();
+        for (name, _, _) in sequence_catalog::owned_sequences(database) {
+            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| ("XX000", e))?;
+            names.push(name);
+        }
+        if let Some(role) = role {
+            let calls = names
+                .into_iter()
+                .flat_map(|name| ["nextval", "currval", "setval"].map(|func| (func, name.clone())))
+                .collect();
+            denied = denied_calls(database, tx, calls, role).await?;
+        }
+    }
+    sequence::session::note_computed(computed.then_some(denied));
+    Ok(stripped.or(given))
 }
 
 /// `stmt` with every `::regclass` that follows a string literal taken out;
@@ -285,6 +329,34 @@ fn strip_regclass_casts(stmt: &str) -> Option<String> {
     }
     out.push_str(&stmt[copied..]);
     Some(out)
+}
+
+/// `stmt` with the `::regclass` that ends a sequence call's computed argument
+/// (`nextval(n::regclass)`) taken out, as after a literal; `None` when none
+/// has one.
+fn strip_computed_regclass(stmt: &str) -> Option<String> {
+    let cast = "::regclass";
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, cast.as_bytes()) {
+        return None;
+    }
+    let mut ends: Vec<usize> = sequence_catalog::call_arguments(stmt)
+        .into_iter()
+        .filter(|(_, argument)| {
+            let text = stmt[argument.clone()].as_bytes();
+            text.len() > cast.len() && text[text.len() - cast.len()..].eq_ignore_ascii_case(cast.as_bytes())
+        })
+        .map(|(_, argument)| argument.end)
+        .collect();
+    if ends.is_empty() {
+        return None;
+    }
+    ends.sort_unstable_by_key(|end| std::cmp::Reverse(*end));
+    ends.dedup();
+    let mut text = stmt.to_string();
+    for end in ends {
+        text.replace_range(end - cast.len()..end, "");
+    }
+    Some(text)
 }
 
 /// `pg_get_serial_sequence('table', 'column')` as the literal it answers:

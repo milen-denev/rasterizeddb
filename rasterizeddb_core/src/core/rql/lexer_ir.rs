@@ -593,9 +593,9 @@ pub fn assignments_of_insert(sql: &str) -> Option<Vec<(String, String)>> {
 
     let columns_open = sql.find('(')?;
     let columns_close = matching_paren(sql, columns_open)?;
-    let columns: Vec<String> = sql[columns_open + 1..columns_close]
-        .split(',')
-        .map(|c| c.trim().trim_matches('"').to_string())
+    let columns: Vec<String> = column_items(&sql[columns_open + 1..columns_close])
+        .into_iter()
+        .map(|c| c.trim_matches('"').to_string())
         .filter(|c| !c.is_empty())
         .collect();
 
@@ -665,7 +665,7 @@ pub fn without_insert_assignments(sql: &str, names: &[String]) -> Option<String>
     let values_at = find_word(head, "VALUES", columns_close)?;
     let values_open = head[values_at..].find('(')? + values_at;
     let values_close = matching_paren(head, values_open)?;
-    let columns: Vec<&str> = head[columns_open + 1..columns_close].split(',').map(str::trim).collect();
+    let columns = column_items(&head[columns_open + 1..columns_close]);
     let values = split_values(&head[values_open + 1..values_close]);
     if columns.len() != values.len() {
         return None;
@@ -689,6 +689,13 @@ pub fn without_insert_assignments(sql: &str, names: &[String]) -> Option<String>
         out.push_str(returning);
     }
     Some(out)
+}
+
+/// The names of a column list, each as written and trimmed. A comma in
+/// quotes is part of a name (`"sel,ect"`): split at it, the name was two
+/// columns the table does not have.
+fn column_items(list: &str) -> Vec<&str> {
+    crate::core::sql_scan::split_top_level(list, b',')
 }
 
 /// Index of the parenthesis closing the one at `open`, ignoring quoted text
@@ -769,8 +776,9 @@ pub fn named_columns(sql: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(
-        list.split(',')
-            .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+        column_items(list)
+            .into_iter()
+            .map(|s| s.trim_matches('"').trim_matches('\'').to_string())
             .filter(|s| !s.is_empty())
             .collect(),
     )
@@ -797,11 +805,8 @@ pub fn canonical_column_list(sql: &str, schema: &[SchemaField]) -> Option<String
     let live = || schema.iter().filter(|f| !f.is_deleted);
     let mut out = String::new();
     let mut from = 0usize;
-    let mut at = open + 1;
-    for item in trimmed[open + 1..close].split(',') {
-        let span_start = at + (item.len() - item.trim_start().len());
-        let name = item.trim();
-        at += item.len() + 1;
+    for name in column_items(&trimmed[open + 1..close]) {
+        let span_start = name.as_ptr() as usize - trimmed.as_ptr() as usize;
         let bare = name.trim_matches('"').trim_matches('\'');
         if bare.is_empty() || live().any(|f| f.name == bare) {
             continue;
@@ -1760,10 +1765,8 @@ pub(crate) fn insert_row_text(
         };
         let values_str = &sql[val_start + 1..val_end];
 
-        // Parse columns (simple split since column names shouldn't contain commas)
-        let columns: SmallVec<[&str; 32]> = columns_str
-            .split(',')
-            .map(|s| s.trim())
+        let columns: SmallVec<[&str; 32]> = column_items(columns_str)
+            .into_iter()
             .filter(|s| !s.is_empty())
             .map(|s| s.trim_matches('"').trim_matches('\''))
             .collect();

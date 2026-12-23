@@ -5218,3 +5218,22 @@ async fn tiberius_a_column_name_with_a_bracket_takes_rows() {
     // predicate's own text writes a column's NULL flag without quotes.
     assert!(batch(&mut c, "SELECT [K] FROM [ck_m] WHERE [Va]]l] = 'X'").await.is_err());
 }
+
+/// `ISNULL(d, '')` over a date is no refusal here, though the PostgreSQL
+/// protocol refuses `coalesce(d, '')`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_date_beside_an_empty_string() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE ed (id int PRIMARY KEY, d date)").await.unwrap();
+    batch(&mut c, "INSERT INTO ed VALUES (1, '2024-01-02'), (2, NULL)").await.unwrap();
+    for sql in [
+        "SELECT ISNULL(d, '') FROM ed ORDER BY id",
+        "SELECT COALESCE(d, '') FROM ed ORDER BY id",
+        "SELECT IIF(d IS NULL, '', d) FROM ed ORDER BY id",
+        "SELECT NULLIF(d, '') FROM ed ORDER BY id",
+    ] {
+        let sets = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(sets[0].len(), 2, "{sql}");
+    }
+}

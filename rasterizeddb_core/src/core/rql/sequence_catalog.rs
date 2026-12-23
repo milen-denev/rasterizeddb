@@ -769,6 +769,45 @@ pub fn named_in(sql: &str) -> Vec<String> {
 /// Each `nextval`/`currval`/`setval` call a statement makes, as (the
 /// function, the sequence), once per pair.
 pub fn calls_in(sql: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for (func, argument) in call_arguments(sql) {
+        if let Some(name) = literal_name(&sql[argument]) {
+            let call = (func, name);
+            if !out.contains(&call) {
+                out.push(call);
+            }
+        }
+    }
+    out
+}
+
+/// The sequence an argument that is one literal (`'s'`, `'s'::regclass`)
+/// names; `None` for one that is computed (a column, `'a' || 'b'`).
+fn literal_name(argument: &str) -> Option<String> {
+    if !argument.starts_with('\'') {
+        return None;
+    }
+    let end = crate::core::sql_scan::quoted_end(argument.as_bytes(), 0, b'\'');
+    if end < 2 || !argument[..end].ends_with('\'') {
+        return None;
+    }
+    let cast = argument[end..].trim();
+    let plain = cast.is_empty()
+        || cast
+            .strip_prefix("::")
+            .is_some_and(|t| t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b' ')));
+    plain.then(|| sequence::sequence_name_of(&argument[1..end - 1].replace("''", "'")))
+}
+
+/// Whether a call names its sequence by an expression, which only running
+/// the statement tells.
+pub fn computes_a_name(sql: &str) -> bool {
+    call_arguments(sql).into_iter().any(|(_, argument)| literal_name(&sql[argument]).is_none())
+}
+
+/// Each `nextval`/`currval`/`setval` call a statement makes: the function,
+/// and where its first argument stands.
+pub fn call_arguments(sql: &str) -> Vec<(&'static str, std::ops::Range<usize>)> {
     use crate::core::sql_scan::{skip_comment, skip_quoted};
     let lower = sql.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -798,16 +837,10 @@ pub fn calls_in(sql: &str) -> Vec<(&'static str, String)> {
                 continue;
             }
             let open = sql.len() - rest.len();
-            let inner = &sql[open + 1..];
-            let arg_end = inner.find([',', ')']).unwrap_or(inner.len());
-            let arg = inner[..arg_end].trim();
-            let arg = arg.split("::").next().unwrap_or(arg).trim();
-            if arg.starts_with('\'') && arg.ends_with('\'') && arg.len() >= 2 {
-                let name = sequence::sequence_name_of(&arg[1..arg.len() - 1].replace("''", "'"));
-                let call = (func, name);
-                if !out.contains(&call) {
-                    out.push(call);
-                }
+            let close = crate::core::sql_scan::matching_close(sql, open).unwrap_or(sql.len());
+            if let Some(first) = crate::core::sql_scan::split_top_level(&sql[open + 1..close], b',').first() {
+                let start = first.as_ptr() as usize - sql.as_ptr() as usize;
+                out.push((func, start..start + first.len()));
             }
         }
     }
@@ -860,5 +893,9 @@ mod tests {
         // A call inside a string, a quoted name or a comment is text.
         assert!(named_in("SELECT 'nextval(''t_id_seq'')' AS d, \"currval('q')\" -- setval('r', 1)\n").is_empty());
         assert_eq!(named_in("SELECT 'x', nextval('s') /* currval('q') */"), vec!["s"]);
+        // Two literals joined are no name: read as one, it was `c'||'s`.
+        assert!(named_in("SELECT nextval('c'||'s'), setval(n, 5), nextval('c'::text || 's')").is_empty());
+        assert!(computes_a_name("SELECT nextval('c'||'s')") && computes_a_name("SELECT nextval((SELECT n FROM t))"));
+        assert!(!computes_a_name("SELECT nextval('s'::regclass), setval('t', 5, false), 'nextval(n)'"));
     }
 }

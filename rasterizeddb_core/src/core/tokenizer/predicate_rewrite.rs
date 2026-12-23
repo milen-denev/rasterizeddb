@@ -288,7 +288,7 @@ fn expand_truth_tests<'c>(
     let valued = upper.contains(')')
         && ((upper.contains("IS") && upper.contains("NULL"))
             || ((upper.contains('=') || upper.contains("<>")) && (upper.contains("TRUE") || upper.contains("FALSE"))));
-    if !maybe && !valued {
+    if !maybe && !valued && !(upper.contains("NULL") && nulls_a_comparison(&upper)) {
         return Ok(std::borrow::Cow::Borrowed(clause));
     }
     let (toks, grouped) = group_compared_truth_operands(lex(clause)?);
@@ -348,19 +348,43 @@ fn expand_truth_tests<'c>(
     })
 }
 
-/// `b = true IS TRUE` as `(b = true) IS TRUE`: a comparison binds tighter
-/// than `IS`, so the truth test's operand is the whole comparison back to the
-/// term's start (`AND`, `OR`, `NOT`, `WHERE` or an open parenthesis). It was a
-/// syntax error; parenthesised, [`parenthesised_truth_test`] reads it. The
-/// tokens and whether any were grouped.
+/// Whether an `IS [NOT] NULL` in `upper`, a clause in capitals, may stand
+/// after a comparison (`a LIKE 'x%' IS NULL`) rather than a column: asked
+/// before the clause is taken apart, as nearly every one is after a column.
+fn nulls_a_comparison(upper: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = upper[from..].find(" IS ").map(|a| a + from) {
+        from = at + 3;
+        let test = upper[from..].trim_start();
+        let test = test.strip_prefix("NOT ").unwrap_or(test).trim_start();
+        if !test.starts_with("NULL") {
+            continue;
+        }
+        let before = &upper[..at];
+        let term = [" AND ", " OR ", "("].iter().filter_map(|w| before.rfind(w).map(|p| p + w.len())).max().unwrap_or(0);
+        let term = &before[term..];
+        if before.contains("BETWEEN ") || term.contains(['=', '<', '>', '~']) || term.contains(" LIKE ") || term.contains(" ILIKE ") {
+            return true;
+        }
+    }
+    false
+}
+
+/// `b = true IS TRUE` as `(b = true) IS TRUE`: a comparison, `LIKE`, `IN` and
+/// `BETWEEN` bind tighter than `IS`, so the operand of the truth or NULL test
+/// is the whole comparison back to the term's start (`AND`, `OR`, `NOT`,
+/// `WHERE`, a comma or an open parenthesis). It was a syntax error;
+/// parenthesised, [`parenthesised_truth_test`] reads it. The tokens and
+/// whether any were grouped.
 fn group_compared_truth_operands(mut toks: Vec<Tok>) -> (Vec<Tok>, bool) {
-    const COMPARISONS: &[&str] = &["=", "<>", "!=", "<", ">", "<=", ">="];
+    const COMPARISONS: &[&str] = &["=", "<>", "!=", "<", ">", "<=", ">=", "~", "~*", "!~", "!~*"];
+    const WORDS: &[&str] = &["LIKE", "ILIKE", "SIMILAR", "IN", "BETWEEN"];
     let mut grouped = false;
     let mut i = 0usize;
     while i < toks.len() {
         let is_test = toks[i].is_keyword("IS") && {
             let at = i + 1 + usize::from(toks.get(i + 1).is_some_and(|t| t.is_keyword("NOT")));
-            toks.get(at).is_some_and(|t| t.is_keyword("TRUE") || t.is_keyword("FALSE") || t.is_keyword("UNKNOWN"))
+            toks.get(at).is_some_and(|t| ["TRUE", "FALSE", "UNKNOWN", "NULL"].iter().any(|k| t.is_keyword(k)))
         };
         if !is_test || i == 0 || matches!(toks[i - 1], Tok::RPar) && toks_open_at(&toks, i - 1).is_some_and(|o| group_starts_term(&toks, o)) {
             i += 1;
@@ -376,10 +400,20 @@ fn group_compared_truth_operands(mut toks: Vec<Tok>) -> (Vec<Tok>, bool) {
                 Tok::RPar => depth += 1,
                 Tok::LPar if depth == 0 => break,
                 Tok::LPar => depth -= 1,
+                // A `CASE … END` is one operand, whatever it compares.
+                _ if t.is_keyword("END") => depth += 1,
+                _ if depth > 0 && t.is_keyword("CASE") => depth -= 1,
                 // The `AND` of a `BETWEEN a AND b` is the comparison's own.
                 _ if depth == 0 && t.is_keyword("AND") && between_before(&toks, start - 1) => {}
-                _ if depth == 0 && t.is_keyword("BETWEEN") => compared = true,
-                _ if depth == 0 && ["AND", "OR", "NOT", "WHERE", "WHEN", "ON", "HAVING"].iter().any(|k| t.is_keyword(k)) => break,
+                _ if depth == 0 && (WORDS.iter().any(|k| t.is_keyword(k)) || t.is_keyword("EXISTS")) => compared = true,
+                // The `NOT` of `NOT LIKE`, `NOT IN` and `NOT BETWEEN` too.
+                _ if depth == 0 && t.is_keyword("NOT") && WORDS.iter().any(|k| toks[start].is_keyword(k)) => {}
+                Tok::Comma if depth == 0 => break,
+                _ if depth == 0
+                    && ["AND", "OR", "NOT", "WHERE", "WHEN", "THEN", "ELSE", "CASE", "ON", "HAVING"].iter().any(|k| t.is_keyword(k)) =>
+                {
+                    break
+                }
                 Tok::Sym(sym) if depth == 0 && COMPARISONS.contains(&sym.as_str()) => compared = true,
                 _ => {}
             }

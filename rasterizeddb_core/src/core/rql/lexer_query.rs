@@ -628,10 +628,19 @@ fn parse_select_items(
         // expression evaluator, which reads a path's NULL as PostgreSQL does.
         // Over an aggregate (`sum(v) IS NULL`) the computed path reads it.
         if let Some((test, alias)) = null_test_item(item).filter(|(test, _)| find_aggregate_calls(test).is_empty()) {
-            let parsed = crate::core::rql::expr::parse(
-                &format!("CASE WHEN {} THEN TRUE ELSE FALSE END", test),
-                schema,
-            )?;
+            // `a = 1 AND b IS NULL` can be NULL, which the CASE is not.
+            let joined = if crate::core::rql::expr::joins_conditions(&test) {
+                crate::core::rql::join::comparison_value(&test, schema)?
+            } else {
+                None
+            };
+            let parsed = match joined {
+                Some(parsed) => parsed,
+                None => crate::core::rql::expr::parse(
+                    &format!("CASE WHEN {} THEN TRUE ELSE FALSE END", test),
+                    schema,
+                )?,
+            };
             out.push(SelectItem::RowExpr {
                 db_type: crate::core::rql::expr::static_type(&parsed),
                 expr: parsed,
@@ -692,6 +701,8 @@ fn parse_select_items(
                 // function itself as unknown.
                 Err(e) if e.starts_with("function ") && e.ends_with(") does not exist") => return Err(e),
                 Err(e) if e.starts_with("round ") => return Err(e),
+                // A literal that is no value of the type it is read as.
+                Err(e) if crate::core::rql::expr::is_input_error(&e) => return Err(e),
                 Err(_) => {}
             }
         }
@@ -1040,7 +1051,7 @@ pub(crate) fn looks_like_row_expression(text: &str) -> bool {
                         .iter()
                         .rposition(|c| !c.is_ascii_whitespace())
                         .map(|j| bytes[j]);
-                    if matches!(prev, Some(c) if c.is_ascii_alphanumeric() || c == b'_' || c == b')' || c == b'"')
+                    if matches!(prev, Some(c) if c.is_ascii_alphanumeric() || c == b'_' || c == b')' || c == b'"' || c == b'\'')
                     {
                         return true;
                     }

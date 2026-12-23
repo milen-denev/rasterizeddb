@@ -205,6 +205,29 @@ impl Inner {
         rows_removed
     }
 
+    /// Drops every mark `owner` made ([`RowLocks::mark_row_writes`]).
+    fn forget_marks(&mut self, owner: TxId) {
+        self.table_marks.remove(&owner);
+        let Some(marked) = self.marked_by.remove(&owner) else {
+            return;
+        };
+        for (table, keys) in marked {
+            if let Some(rows) = self.row_marks.get_mut(&*table) {
+                for key in keys {
+                    if let Some(owners) = rows.get_mut(&key) {
+                        owners.retain(|o| *o != owner);
+                        if owners.is_empty() {
+                            rows.remove(&key);
+                        }
+                    }
+                }
+                if rows.is_empty() {
+                    self.row_marks.remove(&*table);
+                }
+            }
+        }
+    }
+
     /// Gives back memory a burst left behind. A single large `FOR UPDATE`
     /// would otherwise pin its high-water capacity for the life of the process.
     fn shrink(&mut self) {
@@ -784,7 +807,9 @@ impl RowLocks {
     ///
     /// Past [`ROW_MARKS_PER_TABLE`] rows of one table an owner's marks become
     /// one mark on the table. The mark lasts to the owner's end
-    /// ([`RowLocks::release_owner`]): the write is uncommitted until then.
+    /// ([`RowLocks::release_owner`]): the write is uncommitted until then. An
+    /// autocommit attempt that is replayed takes its marks with it
+    /// ([`RowLocks::forget_ended_marks`]).
     pub fn mark_row_writes(
         &self,
         table: &str,
@@ -874,6 +899,31 @@ impl RowLocks {
             .next()
     }
 
+    /// The transaction in progress that acts for `owner`: itself, or the
+    /// attempt aliased to it. `None` between an autocommit statement's
+    /// attempts. Walks the aliases, so only for a wait or a replay.
+    pub fn acting_for(&self, owner: TxId, is_live: &dyn Fn(TxId) -> bool) -> Option<TxId> {
+        if is_live(owner) {
+            return Some(owner);
+        }
+        if self.alias_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let attempts: SmallVec<[TxId; 2]> =
+            self.aliases.iter().filter(|entry| *entry.value() == owner).map(|entry| *entry.key()).collect();
+        attempts.into_iter().find(|tx| is_live(*tx))
+    }
+
+    /// Drops `owner`'s marks once nothing acts for it: its attempt was
+    /// aborted and it is about to wait and replay. What the marks guarded is
+    /// gone, and left to the statement's end they kept a locker of those rows
+    /// waiting for a statement that may be waiting for the locker.
+    pub fn forget_ended_marks(&self, owner: TxId, is_live: &dyn Fn(TxId) -> bool) {
+        if self.acting_for(owner, is_live).is_none() {
+            self.lock().forget_marks(owner);
+        }
+    }
+
     /// Gives back a row lock `tx` took and will not keep (a `SKIP LOCKED` or
     /// `NOWAIT` that met a fast-path writer after taking it).
     pub fn release_row(&self, table: &str, key: &[u8], tx: TxId) {
@@ -917,24 +967,7 @@ impl RowLocks {
         self.clear_waiting_owner(id);
         self.table_locks.release_owner(owner);
         let mut inner = self.lock();
-        inner.table_marks.remove(&id);
-        if let Some(marked) = inner.marked_by.remove(&id) {
-            for (table, keys) in marked {
-                if let Some(rows) = inner.row_marks.get_mut(&*table) {
-                    for key in keys {
-                        if let Some(owners) = rows.get_mut(&key) {
-                            owners.retain(|o| *o != id);
-                            if owners.is_empty() {
-                                rows.remove(&key);
-                            }
-                        }
-                    }
-                    if rows.is_empty() {
-                        inner.row_marks.remove(&*table);
-                    }
-                }
-            }
-        }
+        inner.forget_marks(id);
         if !inner.owned.contains_key(&id) {
             return;
         }
@@ -1380,6 +1413,21 @@ mod tests {
         assert_eq!(locks.row_writer_on("t", &[1], locker, &live), None);
         assert_eq!(locks.row_writer_on("t", &[2], locker, &live), None);
         assert!(locks.lock().row_marks.is_empty() && locks.lock().marked_by.is_empty());
+    }
+
+    /// Mutation: the marks go while an outer attempt of the owner runs.
+    #[test]
+    fn marks_go_with_the_last_attempt_acting_for_their_owner() {
+        let locks = RowLocks::default();
+        let (owner, attempt, locker) = (10, 11, 20);
+        let _alias = locks.owner_alias(attempt, LockOwner::block(owner).unwrap());
+        assert_eq!(locks.mark_row_writes("t", &[&[1u8][..]], attempt, LIVE), Ok(Marked::Rows));
+        let attempt_runs = |tx: TxId| tx == attempt;
+        assert_eq!(locks.acting_for(owner, &attempt_runs), Some(attempt));
+        locks.forget_ended_marks(owner, &attempt_runs);
+        assert_eq!(locks.row_writer_on("t", &[1], locker, LIVE), Some(owner));
+        locks.forget_ended_marks(owner, DEAD);
+        assert_eq!(locks.row_writer_on("t", &[1], locker, LIVE), None);
     }
 
     const LIVE: &dyn Fn(TxId) -> bool = &|_| true;

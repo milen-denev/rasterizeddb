@@ -257,6 +257,13 @@ pub fn unmarked(text: &str) -> (&str, SessionZone) {
         .unwrap_or((text, SessionZone::Utc))
 }
 
+/// Whether the microseconds are PostgreSQL's `infinity` or `-infinity`, the
+/// ends of the range: such a time is in no zone, and is never moved.
+#[inline]
+pub(crate) fn is_infinite(us: i64) -> bool {
+    us == i64::MAX || us == i64::MIN
+}
+
 impl SessionZone {
     /// The name `SHOW TimeZone` gives a zone no `SET` has spelled.
     pub fn name(self) -> String {
@@ -285,13 +292,16 @@ impl SessionZone {
     /// The wall clock at the instant `us`, as a `timestamp`.
     #[inline]
     pub fn to_local(self, us: i64) -> i64 {
-        if self.is_utc() { us } else { us.saturating_add(i64::from(self.east_at(us)) * 1_000_000) }
+        if self.is_utc() || is_infinite(us) { us } else { us.saturating_add(i64::from(self.east_at(us)) * 1_000_000) }
     }
 
     /// The instant at which the wall clock shows `wall`. A time a change of
     /// offset skipped or repeated is the later instant, as PostgreSQL's
     /// `DetermineTimeZoneOffset` has it.
     pub fn to_utc(self, wall: i64) -> i64 {
+        if is_infinite(wall) {
+            return wall;
+        }
         let east = match self {
             SessionZone::Utc => return wall,
             SessionZone::Fixed(east) => east,
@@ -443,6 +453,10 @@ mod tests {
         for us in [i64::MIN, -210_000_000_000_000_000, 9_000_000_000_000_000_000, i64::MAX] {
             sofia.to_local(us);
             sofia.to_utc(us);
+        }
+        // The infinities are not moved.
+        for us in [i64::MIN, i64::MAX] {
+            assert_eq!((sofia.to_local(us), sofia.to_utc(us)), (us, us));
         }
     }
 
