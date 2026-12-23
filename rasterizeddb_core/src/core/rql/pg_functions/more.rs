@@ -311,6 +311,9 @@ pub static MORE: &[More] = &[
     // What `more_syntax` writes its spellings to.
     f("__RDB_JULIAN", (1, 1), numeric_, julian),
     nullable("__RDB_RECORD_JSON", (0, ANY), json_, record_json),
+    // The first argument, evaluated in the zone the second names
+    // (`expr::in_its_own_zone`).
+    nullable("__RDB_IN_ZONE", (2, 2), as_first, |a| Ok(a[0].clone())),
     f("__RDB_OBJECT_AGG", (4, 4), |_| DbType::JSONTEXT, |a| object_agg(a, false)),
     f("__RDB_OBJECT_AGG_B", (4, 4), jsonb_, |a| object_agg(a, true)),
     f("__RDB_REGRESSION", (3, 3), f64_, regression),
@@ -371,6 +374,11 @@ pub fn name(index: u16) -> &'static str {
 /// Whether a call answers a timestamp when its second argument is one.
 pub fn is_of_its_second(index: u16) -> bool {
     matches!(MORE[index as usize].name, "DATE_BIN" | "TIME_BUCKET")
+}
+
+/// Whether this is `__rdb_in_zone(x, 'zone')`.
+pub fn is_in_zone(index: u16) -> bool {
+    MORE[index as usize].name == "__RDB_IN_ZONE"
 }
 
 pub fn eval(index: u16, args: &[Value]) -> Result<Value, String> {

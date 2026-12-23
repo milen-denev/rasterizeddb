@@ -4147,7 +4147,9 @@ pub fn yields_timestamp(expr: &Expr) -> bool {
         }
         Expr::Call(TextFunc::DateTrunc, args) => args.get(1).is_some_and(yields_timestamp),
         Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)), args) => {
-            crate::core::rql::pg_functions::more::is_of_its_second(*index) && args.get(1).is_some_and(yields_timestamp)
+            use crate::core::rql::pg_functions::more;
+            (more::is_of_its_second(*index) && args.get(1).is_some_and(yields_timestamp))
+                || (more::is_in_zone(*index) && args.first().is_some_and(yields_timestamp))
         }
         Expr::Call(TextFunc::Pg(func), _) => crate::core::rql::pg_functions::yields_timestamp(*func),
         Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => common_timestamp(args.iter()),
@@ -4364,6 +4366,29 @@ pub fn condition_columns(condition: &Condition) -> Vec<SchemaField> {
         }
     }
     out
+}
+
+/// `__rdb_in_zone(x, 'zone')`, which the engine alone writes: `x`, and the
+/// zone it is evaluated in, whatever the session's.
+fn in_its_own_zone<'a>(func: &TextFunc, args: &'a [Expr]) -> Option<(&'a Expr, crate::core::session_zone::SessionZone)> {
+    let TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)) = func else { return None };
+    if !crate::core::rql::pg_functions::more::is_in_zone(*index) {
+        return None;
+    }
+    let [inner, Expr::Literal { bytes, db_type: DbType::STRING }] = args else { return None };
+    let (zone, _) = crate::core::session_zone::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+    Some((inner, zone))
+}
+
+/// `expr`, evaluated under UTC whatever the session's zone.
+pub(crate) fn under_utc(expr: Expr) -> Expr {
+    match crate::core::rql::pg_functions::more::find("__RDB_IN_ZONE", 2) {
+        Some(Ok(index)) => Expr::Call(
+            TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)),
+            vec![expr, Expr::Literal { bytes: b"UTC".to_vec(), db_type: DbType::STRING }],
+        ),
+        _ => expr,
+    }
 }
 
 /// The column and the list of `__rdb_in_keys(column, n)`
@@ -7455,6 +7480,10 @@ pub(crate) fn pg_numeric(
                 )),
             }
         }
+        Expr::Call(func, args) if in_its_own_zone(func, args).is_some() => {
+            let Some((inner, zone)) = in_its_own_zone(func, args) else { return Ok(None) };
+            crate::core::session_zone::in_zone(zone, || pg_numeric(inner, row, schema))?
+        }
         // A function that yields NUMERIC (`sqrt`, `ceil`, `exp`, `power`, …)
         // over NUMERIC arguments computed here, exactly and at their display
         // scale. Through the engine `sqrt(1::numeric / 3)` read its argument
@@ -7472,7 +7501,17 @@ pub(crate) fn pg_numeric(
                     Some(Some(v)) => values.push(Value::Data { bytes: v.to_cell(), db_type: DbType::DECIMAL }),
                 }
             }
-            match crate::core::rql::pg_functions::call(*func, &values)? {
+            let zone = crate::core::session_zone::current();
+            let zoned = if zone.is_utc() {
+                None
+            } else {
+                crate::core::rql::zoned::call(TextFunc::Pg(*func), args, &values, row, zone)?
+            };
+            let value = match zoned {
+                Some(value) => value,
+                None => crate::core::rql::pg_functions::call(*func, &values)?,
+            };
+            match value {
                 Value::Null => Some(None),
                 Value::Data { bytes, db_type: DbType::DECIMAL } => decimal(&bytes, None).map(Some),
                 _ => None,
@@ -9998,6 +10037,9 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             }
         }
         Expr::Call(func, args) => {
+            if let Some((inner, zone)) = in_its_own_zone(func, args) {
+                return crate::core::session_zone::in_zone(zone, || eval(inner, row, schema));
+            }
             if let Some(answer) = distance_in_place(func, args, row, schema) {
                 return answer;
             }

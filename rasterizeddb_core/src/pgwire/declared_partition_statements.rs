@@ -276,7 +276,7 @@ fn read_plain(kind: Kind, inner: &str) -> Option<Scalar> {
 /// A `timestamptz` key's literal with no zone is a wall clock of the
 /// session's zone, as the engine reads it. `None` where the text's zone or
 /// time of day would be dropped by the type, and where the key's own values
-/// would be moved by the session's zone: the engine's to read.
+/// would be moved by the session's zone ([`wall_constraints`] reads those).
 fn compared_instant(key: Kind, literal: Kind, inner: &str) -> Option<Scalar> {
     match literal {
         Kind::TimestampTz => {}
@@ -294,6 +294,22 @@ fn compared_instant(key: Kind, literal: Kind, inner: &str) -> Option<Scalar> {
         (Kind::TimestampTz, _, Scalar::Instant(wall)) => Some(Scalar::Instant(zone.to_utc(wall))),
         (Kind::Timestamp, Kind::TimestampTz, _) => None,
         (_, _, read) => Some(read),
+    }
+}
+
+/// What `op` with a `timestamptz` says of a `timestamp` key's own values in a
+/// session whose zone is not UTC. The key's value is compared as the instant
+/// it is in that zone, so near a change of offset the bound is the widest one
+/// a matching value could have.
+fn wall_constraints(at: usize, op: &'static str, us: i64) -> [Option<KeyConstraint>; 2] {
+    let (least, greatest) = crate::core::session_zone::current().walls_of(us);
+    let bound = |op, wall| Some((at, op, Scalar::Instant(wall)));
+    match op {
+        "=" if least == greatest => [bound("=", least), None],
+        "=" => [bound(">=", least), bound("<=", greatest)],
+        ">" | ">=" => [bound(op, least), None],
+        "<" | "<=" => [bound(op, greatest), None],
+        _ => [None, None],
     }
 }
 
@@ -1715,6 +1731,15 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
             }
             let text = if c.negative { format!("-{}", c.literal) } else { c.literal.clone() };
             let inner = dp::plain_literal(&text)??;
+            if kind == Kind::Timestamp
+                && matches!(&c.wrapper, lock_set::Wrapper::Cast(to) if to == "timestamptz")
+                && !crate::core::session_zone::current().is_utc()
+            {
+                let Some(Scalar::Instant(us)) = compared_instant(Kind::TimestampTz, Kind::TimestampTz, &inner) else {
+                    return None;
+                };
+                return Some(wall_constraints(at, c.op, us));
+            }
             let value = match &c.wrapper {
                 lock_set::Wrapper::None if matches!(kind, Kind::TimestampTz | Kind::Timestamp) => compared_instant(kind, kind, &inner),
                 lock_set::Wrapper::None => read_plain(kind, &inner),
@@ -1743,8 +1768,10 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
                     if same { read_plain(kind, &inner) } else { None }
                 }
             };
-            value.map(|v| (at, c.op, v))
+            value.map(|v| [Some((at, c.op, v)), None])
         })
+        .flatten()
+        .flatten()
         .collect()
 }
 

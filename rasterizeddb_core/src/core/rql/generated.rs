@@ -216,6 +216,46 @@ pub fn expression_for<'a>(column: &str, generated: &'a [GeneratedColumn]) -> Opt
         .map(|g| g.expression.as_str())
 }
 
+/// What `text`, a constant written for the date or time column `field`,
+/// stores in a session of another zone than UTC, as a literal that says its
+/// type: `current_date`, `now()`, `'today'`. The generation expression is
+/// computed under UTC, where each may be another value. `None` under UTC, and
+/// for a plain literal, which is the same in every zone.
+fn read_in_this_zone(text: &str, field: &crate::core::row::schema::SchemaField) -> Option<String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{self, Value};
+    use crate::core::value_codec::{format_timestamp_us, format_timestamptz_us};
+    if crate::core::session_zone::current().is_utc() || text.eq_ignore_ascii_case("NULL") {
+        return None;
+    }
+    let ty = field.literal_type();
+    let bytes = text.as_bytes();
+    // A date without its quotes is no subtraction.
+    if bytes.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let plain = bytes.first() == Some(&b'\'')
+        && bytes.get(1).is_some_and(u8::is_ascii_digit)
+        && crate::core::sql_scan::quoted_end(bytes, 0, b'\'') == bytes.len();
+    if plain && matches!(ty, DbType::DATE | DbType::TIME) {
+        return None;
+    }
+    let parsed = expr::parse(text, &[]).ok()?;
+    let value = expr::eval(&parsed, &crate::core::row::row::Row::default(), &[]).ok()?;
+    let value = crate::core::rql::zoned::assigned(value, &parsed, &ty).ok()?;
+    let stamp = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
+    let ready = value.db_type().is_some_and(|t| *t == ty || stamp(t) && stamp(&ty));
+    let Value::Data { bytes, .. } = (if ready { value } else { expr::cast(value, &ty).ok()? }) else { return None };
+    let us = || <[u8; 8]>::try_from(bytes.as_slice()).ok().map(i64::from_le_bytes);
+    Some(match ty {
+        DbType::DATETIME => format!("'{}'::timestamptz", format_timestamptz_us(us()?)),
+        DbType::TIMESTAMP => format!("'{}'::timestamp", format_timestamp_us(us()?)),
+        DbType::DATE => format!("{}::date", crate::core::rql::subquery::value_to_literal(&ty, &bytes)?),
+        DbType::TIME => format!("{}::time", crate::core::rql::subquery::value_to_literal(&ty, &bytes)?),
+        _ => return None,
+    })
+}
+
 /// The literal an input column will actually hold once stored, for a
 /// generation expression to read.
 ///
@@ -254,6 +294,13 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
     // compared with it, anywhere in the expression, is read without its zone
     // and its text has no offset.
     if field.db_type == DbType::DATETIME && !text.eq_ignore_ascii_case("NULL") {
+        // `timestamptz '… 10:00+00'` for a `timestamp`: a wall clock of the
+        // session's zone, not the one written.
+        if !expr::is_one_literal(text)
+            && let Some(read) = read_in_this_zone(text, field)
+        {
+            return read;
+        }
         let bare = crate::core::rql::column_default::strip_redundant_cast(text);
         let unquoted = bare.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')).unwrap_or(bare);
         let ty = field.literal_type();
@@ -269,7 +316,25 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
             };
             return format!("'{shown}'::{name}");
         }
-        return literal.to_string();
+        return read_in_this_zone(text, field).unwrap_or_else(|| literal.to_string());
+    }
+    if matches!(field.db_type, DbType::DATE | DbType::TIME)
+        && let Some(read) = read_in_this_zone(text, field)
+    {
+        return read;
+    }
+    // `now()::text` is the session's text too.
+    if field.db_type == DbType::STRING
+        && !field.json_text
+        && !crate::core::session_zone::current().is_utc()
+        && !expr::is_one_literal(text)
+        && (text.contains(['(', ':']) || is_volatile(text))
+        && !moves_a_sequence(text)
+        && let Ok(Value::Data { bytes, db_type: DbType::STRING }) = expr::parse(text, &[])
+            .and_then(|e| expr::eval_into(&e, &crate::core::row::row::Row::default(), &[], field))
+        && let Ok(shown) = String::from_utf8(bytes)
+    {
+        return format!("{}::text", crate::core::value_codec::quote_sql(&shown));
     }
     // A `real` is read by the expression as the `real` it is, so `g FLOAT8
     // GENERATED ALWAYS AS (f4)` widens it (0.10000000149011612) as

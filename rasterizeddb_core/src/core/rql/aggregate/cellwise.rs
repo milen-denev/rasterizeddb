@@ -348,9 +348,12 @@ impl Node {
                     return None;
                 }
                 let c = Condition {
-                    left: Box::new(constant_folded(&c.left, schema)),
+                    left: Box::new(match &c.right {
+                        Some(r) => constant_beside(&c.left, r, schema),
+                        None => constant_folded(&c.left, schema),
+                    }),
                     cmp: c.cmp,
-                    right: c.right.as_ref().map(|r| Box::new(constant_folded(r, schema))),
+                    right: c.right.as_ref().map(|r| Box::new(constant_beside(r, &c.left, schema))),
                     wide: Default::default(),
                 };
                 if let Some(node) = Node::over_a_column(&c, slot_of) {
@@ -598,6 +601,37 @@ fn constant_folded(expr: &Expr, schema: &[SchemaField]) -> Expr {
             Expr::Literal { bytes, db_type }
         }
         _ => expr.clone(),
+    }
+}
+
+/// [`constant_folded`] for one side of a comparison. A folded timestamp no
+/// longer says whether it is a `timestamp` or a `timestamptz`, and is compared
+/// as the number it is. In a zone other than UTC the two kinds are different
+/// numbers, so beside the other kind the constant is converted here.
+fn constant_beside(expr: &Expr, other: &Expr, schema: &[SchemaField]) -> Expr {
+    use crate::core::rql::zoned::is_wall;
+    let folded = constant_folded(expr, schema);
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() || matches!(expr, Expr::Literal { .. }) {
+        return folded;
+    }
+    let Expr::Literal { bytes, db_type: DbType::DATETIME } = &folded else { return folded };
+    let Ok(us) = <[u8; 8]>::try_from(&bytes[..]).map(i64::from_le_bytes) else { return expr.clone() };
+    if crate::core::rql::expr::columns_of(other).is_empty() {
+        return expr.clone();
+    }
+    let other_is_wall = match crate::core::rql::expr::static_type(other) {
+        DbType::DATETIME => is_wall(other),
+        DbType::DATE => true,
+        _ => return expr.clone(),
+    };
+    match (is_wall(expr), other_is_wall) {
+        (true, false) => Expr::Literal { bytes: zone.to_utc(us).to_le_bytes().to_vec(), db_type: DbType::DATETIME },
+        // The column is converted, not the constant: where the clock goes
+        // forward, wall clocks and instants are not in one order. The cast
+        // says that the constant is an instant.
+        (false, true) => Expr::Cast(Box::new(folded), DbType::DATETIME),
+        _ => folded,
     }
 }
 
@@ -1140,5 +1174,39 @@ mod tests {
         })
         .collect();
         assert!(refused.is_empty(), "{}", refused.join("\n"));
+    }
+
+    /// A timestamp constant beside a column of the other kind is converted in
+    /// the session's zone, and still compared in a loop where it can be.
+    #[test]
+    fn a_timestamp_constant_is_compared_in_the_sessions_zone() {
+        use crate::core::statement_clock::{StatementClock, on_thread};
+        let mut schema: Vec<SchemaField> = ["w", "p"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| SchemaField::new(name.to_string(), DbType::DATETIME, 8, 0, i as u64, false))
+            .collect();
+        schema[1].without_time_zone = true;
+        let compiled = |zone: &str, text: &str| {
+            let zone = crate::core::session_zone::parse(zone).expect("a zone").0;
+            on_thread(Some(StatementClock { zone, ..Default::default() }), || {
+                let cond = crate::core::rql::expr::parse_cond(text, &schema).expect(text);
+                match Node::compile(&cond, &schema, &mut |order| order as usize).expect(text) {
+                    Node::Int { value, .. } => Some(value),
+                    _ => None,
+                }
+            })
+        };
+        const HOUR: i128 = 3_600_000_000;
+        let ten = crate::core::value_codec::parse_timestamp_local_us("2026-07-01 10:00").expect("a timestamp") as i128;
+        let (stamp, instant) = ("'2026-07-01 10:00'::timestamp", "'2026-07-01 10:00+00'::timestamptz");
+        for (zone, east) in [("UTC", 0), ("Europe/Sofia", 3)] {
+            assert_eq!(compiled(zone, &format!("w >= {stamp}")), Some(ten - east * HOUR), "{zone}");
+            assert_eq!(compiled(zone, &format!("{stamp} < w")), Some(ten - east * HOUR), "{zone}");
+            assert_eq!(compiled(zone, &format!("p >= {stamp}")), Some(ten), "{zone}");
+            assert_eq!(compiled(zone, &format!("w >= {instant}")), Some(ten), "{zone}");
+        }
+        assert_eq!(compiled("UTC", &format!("p >= {instant}")), Some(ten));
+        assert_eq!(compiled("Europe/Sofia", &format!("p >= {instant}")), None, "the column is converted");
     }
 }

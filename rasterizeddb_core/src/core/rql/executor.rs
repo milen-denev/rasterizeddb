@@ -7022,7 +7022,7 @@ impl AddedGenerated {
         let mut out = Vec::with_capacity(self.columns.len());
         for g in &self.columns {
             let Some(field) = schema.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&g.column)) else { continue };
-            let expression = crate::core::rql::generated::parse_expression(&g.expression, schema)
+            let expression = crate::core::session_zone::in_utc(|| crate::core::rql::generated::parse_expression(&g.expression, schema))
                 .map_err(|e| format!("could not compute the generated column \"{}\": {e}", g.column))?;
             let expression = if crate::core::rql::expr::static_type(&expression) == field.db_type {
                 expression
@@ -7058,8 +7058,10 @@ impl AddedGenerated {
         }
         for (field, expression) in computed {
             // Held to the column as an assigned value is
-            // (`Table::update_rows`'s expressions).
-            let value = crate::core::rql::expr::eval_into(expression, &read, schema, field).and_then(|value| {
+            // (`Table::update_rows`'s expressions), under UTC as every write
+            // computes it.
+            let value = crate::core::session_zone::in_utc(|| crate::core::rql::expr::eval_into(expression, &read, schema, field));
+            let value = value.and_then(|value| {
                 crate::core::rql::expr::check_declared_precision(&value, field, &self.modifiers)?;
                 crate::core::rql::expr::held_to_text_length(value, field)
             });
@@ -17723,6 +17725,50 @@ fn panic_answer(payload: &(dyn std::any::Any + Send)) -> &'static str {
     }
 }
 
+/// Whether the session's zone has a part in what is stored in `field`.
+fn is_dated(field: &crate::core::row::schema::SchemaField) -> bool {
+    use crate::core::db_type::DbType;
+    matches!(field.db_type, DbType::DATETIME | DbType::TIMESTAMP | DbType::DATE | DbType::TIME)
+}
+
+fn reads_dated(expression: &str, schema: &crate::core::row::schema::TableSchema) -> bool {
+    let read = expression_columns(expression, &schema.fields);
+    schema.fields.iter().any(|f| !f.is_deleted && is_dated(f) && read.iter().any(|r| r.eq_ignore_ascii_case(&f.name)))
+}
+
+/// An `UPDATE`'s assigned values for an expression computed under UTC: one a
+/// zone has a part in is evaluated in the session's, as the column assigned
+/// stores it.
+fn inputs_in_this_zone(inputs: &[(String, String)], schema: &crate::core::row::schema::TableSchema) -> Vec<(String, String)> {
+    use crate::core::db_type::DbType;
+    let zone = crate::core::value_codec::quote_sql(&crate::core::session_zone::current().name());
+    let instant = |name: &str| crate::core::rql::check::is_instant(&schema.fields, name);
+    inputs
+        .iter()
+        .map(|(name, value)| {
+            let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name));
+            let dated = field.is_some_and(is_dated);
+            if value.trim().eq_ignore_ascii_case("NULL") || !(dated || reads_dated(value, schema)) {
+                return (name.clone(), value.clone());
+            }
+            // The whole is parsed under UTC.
+            let said = crate::core::sql_scan::literals_as_instants(value, &instant);
+            let ty = field.map(|f| f.literal_type()).and_then(|t| match t {
+                DbType::DATETIME => Some("timestamptz"),
+                DbType::TIMESTAMP => Some("timestamp"),
+                DbType::DATE => Some("date"),
+                DbType::TIME => Some("time"),
+                _ => None,
+            });
+            let typed = match ty {
+                Some(ty) => format!("CAST(({said}) AS {ty})"),
+                None => format!("({said})"),
+            };
+            (name.clone(), format!("__rdb_in_zone({typed}, {zone})"))
+        })
+        .collect()
+}
+
 /// Adds to an `UPDATE`'s plan the generated columns it has to recompute.
 ///
 /// PostgreSQL computes a generated column from the row as updated. The plan's
@@ -17784,6 +17830,11 @@ fn recompute_generated_in_update(
         })
         .collect();
     let fields: Vec<crate::core::row::schema::SchemaField> = schema.fields.to_vec();
+    // Outside UTC, for a column that is or reads a date or time: the column is
+    // computed under UTC, as an INSERT computes it, from what the session
+    // stores in its inputs.
+    let elsewhere = !crate::core::session_zone::current().is_utc();
+    let zoned_inputs = if elsewhere { inputs_in_this_zone(&inputs, schema) } else { Vec::new() };
 
     for g in schema.generated.iter().filter(|g| !g.is_deleted) {
         if stored.iter().any(|s| s.eq_ignore_ascii_case(&g.column)) {
@@ -17809,7 +17860,9 @@ fn recompute_generated_in_update(
         }
 
         // Its functions as they are now (`stored_calls`).
-        let mut substituted = substitute_columns(&*g.current(Some(database))?, &inputs)?;
+        let current = g.current(Some(database))?;
+        let zoned = elsewhere && (is_dated(field) || reads_dated(&current, schema));
+        let mut substituted = substitute_columns(&current, if zoned { &zoned_inputs } else { &inputs })?;
         // The vector of a text that is assigned as it was (an upsert that
         // writes every column) is kept: dropped, the row was out of reach of
         // a search by meaning until it had been embedded again.
@@ -17824,7 +17877,8 @@ fn recompute_generated_in_update(
                 quote_ident(&g.column)
             );
         }
-        let expression = crate::core::rql::generated::parse_expression(&substituted, &fields)
+        let parse = || crate::core::rql::generated::parse_expression(&substituted, &fields);
+        let expression = if zoned { crate::core::session_zone::in_utc(parse) } else { parse() }
             .map_err(|reason| {
                 format!(
                     "the generated column \"{}\" could not be recomputed: {}",
@@ -17835,11 +17889,16 @@ fn recompute_generated_in_update(
         // value as. Arithmetic widens integers to int8 and folds into the
         // engine's decimal, and either stored raw in a narrower column is
         // another number.
-        let expression = if crate::core::rql::expr::static_type(&expression) == field.db_type {
+        let expression = if zoned && field.db_type == crate::core::db_type::DbType::DATETIME {
+            // Said to be of the column's kind, so that storing it does not
+            // convert it again.
+            crate::core::rql::expr::Expr::Cast(Box::new(expression), field.literal_type())
+        } else if crate::core::rql::expr::static_type(&expression) == field.db_type {
             expression
         } else {
             crate::core::rql::expr::Expr::Cast(Box::new(expression), field.db_type.clone())
         };
+        let expression = if zoned { crate::core::rql::expr::under_utc(expression) } else { expression };
 
         plan.expressions.retain(|(wo, _)| *wo != write_order);
         plan.expressions.push((write_order, expression));

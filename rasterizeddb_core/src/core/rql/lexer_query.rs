@@ -2944,7 +2944,8 @@ fn parse_select_query(
                 continue;
             }
             let row = crate::core::row::row::Row::default();
-            let (bytes, db_type) = match crate::core::rql::expr::eval(expr, &row, &[])? {
+            let value = crate::core::rql::expr::eval(expr, &row, &[])?;
+            let (bytes, db_type) = match crate::core::rql::zoned::kept(value, expr) {
                 crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
                 crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::db_type::DbType::NULL),
             };

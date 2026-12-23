@@ -228,11 +228,16 @@ pub fn set_session(zone: SessionZone) {
 /// `f` under UTC, whatever the session: for a value that is kept and has to
 /// be the same in every session (an index's expression, a generated column).
 pub fn in_utc<R>(f: impl FnOnce() -> R) -> R {
-    if current().is_utc() {
+    in_zone(SessionZone::Utc, f)
+}
+
+/// `f` under `zone`, whatever the session.
+pub fn in_zone<R>(zone: SessionZone, f: impl FnOnce() -> R) -> R {
+    if current() == zone {
         return f();
     }
-    let clock = crate::core::statement_clock::current().map(|c| crate::core::statement_clock::StatementClock { zone: SessionZone::Utc, ..c });
-    SESSION.sync_scope(std::cell::Cell::new(SessionZone::Utc), || crate::core::statement_clock::on_thread(clock, f))
+    let clock = crate::core::statement_clock::current().map(|c| crate::core::statement_clock::StatementClock { zone, ..c });
+    SESSION.sync_scope(std::cell::Cell::new(zone), || crate::core::statement_clock::on_thread(clock, f))
 }
 
 const MARK: &str = " /*rdb:zone=";
@@ -316,6 +321,31 @@ impl SessionZone {
         wall.saturating_sub(i64::from(east) * 1_000_000)
     }
 
+    /// The least and the greatest wall clock [`Self::to_utc`] can give `us`
+    /// for, as bounds: a wall clock whose instant is at or after `us` is not
+    /// before the first, one whose instant is at or before `us` not after the
+    /// second. They differ only near a change of offset, where the wall
+    /// clocks and their instants do not run in the same order.
+    pub fn walls_of(self, us: i64) -> (i64, i64) {
+        // More than a change can skip: no wall clock farther off is moved
+        // past `us`.
+        const AROUND: i64 = 3 * 86_400_000_000;
+        if self.is_utc() || is_infinite(us) {
+            return (us, us);
+        }
+        let first = self.east_at(us.saturating_sub(AROUND));
+        let (mut least, mut greatest) = (first, first);
+        if let SessionZone::Named(tz) = self {
+            let end = instant(us.saturating_add(AROUND));
+            for change in tz.0.following(instant(us.saturating_sub(AROUND))).take_while(|c| c.timestamp() <= end) {
+                least = least.min(change.offset().seconds());
+                greatest = greatest.max(change.offset().seconds());
+            }
+        }
+        let wall = |east: i32| us.saturating_add(i64::from(east) * 1_000_000);
+        (wall(least), wall(greatest))
+    }
+
     /// What `to_char`'s `TZ` prints at `us`: `EEST`, or an offset's digits.
     pub fn abbreviation_at(self, us: i64) -> String {
         match self {
@@ -385,6 +415,42 @@ mod tests {
         let ny = parse("America/New_York").unwrap().0;
         assert_eq!(ny.to_utc(wall("2024-03-10 02:30")), wall("2024-03-10 07:30"));
         assert_eq!(ny.to_utc(wall("2024-11-03 01:30")), wall("2024-11-03 06:30"));
+    }
+
+    #[test]
+    fn the_walls_of_an_instant_bound_every_wall_clock_on_its_side() {
+        const STEP: i64 = 30 * 60_000_000;
+        // Apia skipped a whole day; Lord Howe moves by half an hour.
+        for (name, change) in [
+            ("Europe/Sofia", "2026-03-29 01:00"),
+            ("Europe/Sofia", "2026-10-25 01:00"),
+            ("America/New_York", "2024-03-10 07:00"),
+            ("America/New_York", "2024-11-03 06:00"),
+            ("Pacific/Apia", "2011-12-30 10:00"),
+            ("Australia/Lord_Howe", "2026-04-04 15:00"),
+            ("5.5", "2026-04-04 15:00"),
+        ] {
+            let zone = parse(name).unwrap().0;
+            let change = wall(change);
+            let walls: Vec<(i64, i64)> = (-240..=240).map(|i| change + i * STEP).map(|w| (w, zone.to_utc(w))).collect();
+            for us in (-96..=96).map(|i| change + i * STEP) {
+                let (least, greatest) = zone.walls_of(us);
+                for &(w, at) in &walls {
+                    assert!(at < us || w >= least, "{name}: {w} is {at}, {us} starts at {least}");
+                    assert!(at <= us || w > least, "{name}: {w} is {at}, {us} starts at {least}");
+                    assert!(at > us || w <= greatest, "{name}: {w} is {at}, {us} ends at {greatest}");
+                    assert!(at >= us || w < greatest, "{name}: {w} is {at}, {us} ends at {greatest}");
+                }
+            }
+        }
+        // One wall clock where no change is near.
+        let sofia = parse("Europe/Sofia").unwrap().0;
+        for t in ["2026-02-10 00:00", "2026-07-01 00:00"] {
+            assert_eq!(sofia.walls_of(wall(t)), (sofia.to_local(wall(t)), sofia.to_local(wall(t))), "{t}");
+        }
+        for us in [i64::MIN, i64::MAX] {
+            assert_eq!(sofia.walls_of(us), (us, us));
+        }
     }
 
     #[test]

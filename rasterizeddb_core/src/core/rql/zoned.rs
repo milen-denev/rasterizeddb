@@ -98,6 +98,17 @@ pub(crate) fn assigned(value: Value, expr: &Expr, target: &DbType) -> Result<Val
     if matches!(target, DbType::DATE | DbType::TIME) { cast(moved, target) } else { Ok(moved) }
 }
 
+/// The constant `value`, which `expr` gave, kept without it: a `timestamp` is
+/// tagged one where the zone tells it from a `timestamptz`.
+pub(crate) fn kept(value: Value, expr: &Expr) -> Value {
+    match micros(&value) {
+        Some(us) if !crate::core::session_zone::current().is_utc() && yields_timestamp(expr) => {
+            Value::Data { bytes: us.to_le_bytes().to_vec(), db_type: DbType::TIMESTAMP }
+        }
+        _ => value,
+    }
+}
+
 /// One element of a `source[]` as an element of a `target[]`, the two being
 /// timestamps, dates or text.
 pub(crate) fn element_as(value: Value, source: &DbType, target: &DbType, zone: SessionZone) -> Result<Value, String> {

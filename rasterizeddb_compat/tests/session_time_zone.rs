@@ -281,6 +281,116 @@ async fn a_generated_timestamptz_does_not_follow_the_writers_zone() {
     assert_eq!(psql(&client, "SELECT DISTINCT w FROM g").await, ["2026-07-01 00:00:00+00"]);
 }
 
+/// The same for every other way a row is written, and for an expression that
+/// is another value under UTC than in the session: the generated column is
+/// computed under UTC from what the session stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_write_computes_a_generated_column_alike() {
+    use futures_util::SinkExt;
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute(
+            "CREATE TABLE s (id INT PRIMARY KEY, d DATE); INSERT INTO s VALUES (1, '2026-07-01'); \
+             CREATE TABLE g (id INT PRIMARY KEY, d DATE, ev TIMESTAMPTZ, w TIMESTAMPTZ GENERATED ALWAYS AS (d) STORED, \
+             p TIMESTAMP GENERATED ALWAYS AS (d) STORED, dy DATE GENERATED ALWAYS AS (ev) STORED, \
+             h INT GENERATED ALWAYS AS (extract(hour from ev)) STORED, late BOOLEAN GENERATED ALWAYS AS (ev > '2026-01-01 00:00') STORED); \
+             CREATE TABLE u (id INT PRIMARY KEY, d DATE, w TIMESTAMPTZ GENERATED ALWAYS AS (d) STORED, seen TIMESTAMPTZ); \
+             CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$; \
+             CREATE TRIGGER t BEFORE INSERT OR UPDATE ON u FOR EACH ROW EXECUTE FUNCTION same()",
+        )
+        .await
+        .expect("tables");
+    for (at, zone) in ["UTC", "Europe/Sofia", "America/St_Johns"].into_iter().enumerate() {
+        let id = |n: usize| at * 100 + n;
+        client.batch_execute(&format!("SET TIME ZONE '{zone}'")).await.expect("zone");
+        for sql in [
+            format!("INSERT INTO g (id, d) VALUES ({}, '2026-07-01'), ({}, date '2026-07-01')", id(1), id(2)),
+            format!("INSERT INTO g (id, d) SELECT {}, d FROM s", id(3)),
+            format!("INSERT INTO g (id, d) VALUES ({}, '2026-01-01')", id(4)),
+            format!("INSERT INTO g (id, d) VALUES ({}, '2026-07-01') ON CONFLICT (id) DO UPDATE SET d = excluded.d", id(4)),
+            format!("INSERT INTO g (id, d) VALUES ({}, '2026-01-01'), ({}, '2026-01-01')", id(5), id(6)),
+            format!("UPDATE g SET d = s.d FROM s WHERE g.id = {}", id(5)),
+            format!("MERGE INTO g USING s ON g.id = s.id + {} WHEN MATCHED THEN UPDATE SET d = s.d", id(5)),
+            format!("MERGE INTO g USING s ON g.id = s.id + {0} WHEN NOT MATCHED THEN INSERT (id, d) VALUES (s.id + {0}, s.d)", id(6)),
+            format!("INSERT INTO g (id, d) VALUES ({}, '2026-06-30')", id(8)),
+            format!("UPDATE g SET d = d + 1 WHERE id = {}", id(8)),
+            // The day of an instant is the session's.
+            format!("INSERT INTO g (id, d) VALUES ({}, '2026-06-30 23:00+00'::timestamptz::date)", id(10)),
+            format!("INSERT INTO g (id, ev) VALUES ({}, '2026-06-30 23:00+00')", id(11)),
+            format!("UPDATE g SET d = ev::date WHERE id = {}", id(11)),
+            // Of a day, a wall clock and an instant, each as it is stored.
+            format!("INSERT INTO g (id, ev) VALUES ({}, timestamp '2026-07-01 10:00')", id(12)),
+            format!("INSERT INTO g (id, ev) VALUES ({}, '2025-12-31 23:00+00')", id(13)),
+            format!("UPDATE g SET ev = ev + interval '30 minutes' WHERE id = {}", id(13)),
+            format!("UPDATE g SET ev = timestamp '2026-07-01 10:00' WHERE id = {}", id(3)),
+            format!("INSERT INTO u (id, d) VALUES ({}, '2026-07-01')", id(1)),
+            format!("INSERT INTO u (id, d) VALUES ({}, '2026-07-01') ON CONFLICT (id) DO UPDATE SET d = excluded.d, seen = excluded.w", id(1)),
+        ] {
+            client.batch_execute(&sql).await.unwrap_or_else(|e| panic!("{zone}: {sql}: {e:?}"));
+        }
+        let sink = client.copy_in("COPY g (id, d) FROM STDIN").await.expect("copy");
+        futures_util::pin_mut!(sink);
+        sink.send(bytes::Bytes::from(format!("{}\t2026-07-01\n", id(9)))).await.expect("send");
+        assert_eq!(sink.finish().await.expect("finish"), 1);
+        // The rows there are, each computed as the column is added.
+        client
+            .batch_execute(&format!("ALTER TABLE s ADD COLUMN w{at} TIMESTAMPTZ GENERATED ALWAYS AS (d) STORED"))
+            .await
+            .expect("column");
+    }
+    client.batch_execute("SET TIME ZONE 'UTC'").await.expect("zone");
+    assert_eq!(
+        psql(
+            &client,
+            "SELECT id, d, ev, w, p, dy, h, late FROM g WHERE w IS DISTINCT FROM d::timestamptz OR p IS DISTINCT FROM d::timestamp \
+             OR dy IS DISTINCT FROM ev::date OR h IS DISTINCT FROM extract(hour from ev)::int \
+             OR late IS DISTINCT FROM (ev > '2026-01-01 00:00') ORDER BY id"
+        )
+        .await,
+        Vec::<String>::new()
+    );
+    assert_eq!(psql(&client, "SELECT DISTINCT w FROM g WHERE id % 100 IN (1, 2, 3, 4, 5, 6, 7, 8, 9)").await, ["2026-07-01 00:00:00+00"]);
+    assert_eq!(
+        psql(&client, "SELECT id, d FROM g WHERE id % 100 IN (10, 11) ORDER BY id").await,
+        ["10|2026-06-30", "11|2026-06-30", "110|2026-07-01", "111|2026-07-01", "210|2026-06-30", "211|2026-06-30"]
+    );
+    assert_eq!(psql(&client, "SELECT DISTINCT w, seen FROM u").await, ["2026-07-01 00:00:00+00|2026-07-01 00:00:00+00"]);
+    assert_eq!(
+        psql(&client, "SELECT w0, w1, w2 FROM s").await,
+        ["2026-07-01 00:00:00+00|2026-07-01 00:00:00+00|2026-07-01 00:00:00+00"]
+    );
+}
+
+/// A constant of another type than its column's is read by the generation
+/// expression as the row stores it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_column_reads_a_converted_constant_as_stored() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute(
+            "CREATE TABLE k (id INT PRIMARY KEY, w TIMESTAMPTZ, p TIMESTAMP, x TEXT, w2 TIMESTAMPTZ GENERATED ALWAYS AS (w) STORED, \
+             p2 TIMESTAMP GENERATED ALWAYS AS (p) STORED, x2 TEXT GENERATED ALWAYS AS (lower(x)) STORED)",
+        )
+        .await
+        .expect("table");
+    client.batch_execute("SET TIME ZONE 'Europe/Sofia'").await.expect("zone");
+    client
+        .batch_execute(
+            "INSERT INTO k (id, w, p, x) VALUES \
+             (1, timestamp '2026-07-01 10:00+00', timestamptz '2026-07-01 10:00+00', '2026-07-01 10:00+00'::timestamptz::text), \
+             (2, '2026-07-01 10:00+00'::timestamp, '2026-07-01 10:00+00'::timestamptz, NULL)",
+        )
+        .await
+        .expect("rows");
+    let want = "2026-07-01 10:00:00+03|2026-07-01 10:00:00+03|2026-07-01 13:00:00|2026-07-01 13:00:00";
+    assert_eq!(
+        psql(&client, "SELECT id, w, w2, p, p2, x, x2 FROM k ORDER BY id").await,
+        [format!("1|{want}|2026-07-01 13:00:00+03|2026-07-01 13:00:00+03"), format!("2|{want}||")]
+    );
+}
+
 /// A large load into a columnar table goes by a lane of its own after the
 /// first 64 KiB: a time without an offset is the session's there too.
 #[tokio::test(flavor = "multi_thread")]
@@ -446,4 +556,88 @@ async fn writes_under_utc_are_as_they_were() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reads_convert_between_the_two_kinds() {
     answers_as_postgresql(READS, READ_ANSWERS, "UTC").await;
+}
+
+/// A timestamp constant beside a column of the other kind in what an
+/// aggregate evaluates: its argument, its FILTER, its order, a grouping key,
+/// HAVING, a window. Answers of PostgreSQL 18, in each zone.
+#[tokio::test(flavor = "multi_thread")]
+async fn aggregates_compare_the_two_kinds_in_the_sessions_zone() {
+    let cases = [
+        (
+            "SELECT count(*) FILTER (WHERE w >= timestamp '2026-07-01 10:00'), count(*) FILTER (WHERE p >= timestamptz '2026-07-01 10:00+00') FROM {t}",
+            ["6|7", "7|6", "5|8"],
+        ),
+        (
+            "SELECT count(*) FILTER (WHERE timestamp '2026-07-01 10:00' > w), count(*) FILTER (WHERE timestamptz '2026-07-01 10:00+00' > p) FROM {t}",
+            ["8|7", "7|8", "9|6"],
+        ),
+        (
+            "SELECT sum(CASE WHEN w >= timestamp '2026-07-01 10:00' THEN 1 ELSE 0 END), sum(CASE WHEN p >= timestamptz '2026-07-01 10:00+00' THEN id END) FROM {t}",
+            ["6|45", "7|44", "5|48"],
+        ),
+        (
+            "SELECT count(*) FILTER (WHERE w BETWEEN timestamp '2026-06-30 23:00' AND timestamp '2026-07-01 10:00'), count(*) FILTER (WHERE NOT p < timestamptz '2026-03-29 01:30+00') FROM {t}",
+            ["2|12", "3|12", "2|12"],
+        ),
+        (
+            "SELECT count(*) FILTER (WHERE w = timestamp '2026-07-01 13:00'), count(*) FILTER (WHERE w <> timestamp '2026-07-01' + interval '13 hours') FROM {t}",
+            ["1|13", "1|13", "0|14"],
+        ),
+        (
+            "SELECT count(*) FILTER (WHERE d >= timestamptz '2026-06-30 23:00+00'), count(*) FILTER (WHERE d < timestamp '2026-07-01 10:00') FROM {t}",
+            ["8|9", "5|9", "8|9"],
+        ),
+        (
+            "SELECT max(CASE WHEN w >= timestamp '2026-07-01 10:00' THEN w ELSE p END), min(CASE WHEN w >= timestamp '2026-07-01 10:00' THEN id END) FROM {t}",
+            ["2026-11-01 04:45:00+00|1", "2026-11-01 06:45:00+02|1", "2026-11-01 01:15:00-03:30|3"],
+        ),
+        (
+            "SELECT count(DISTINCT CASE WHEN w >= timestamp '2026-07-01 10:00' THEN g END), string_agg(id::text, ',' ORDER BY w >= timestamp '2026-07-01 10:00', id) FROM {t}",
+            ["3|2,4,5,6,9,10,14,15,1,3,7,8,11,12,13", "4|2,5,6,9,10,14,15,1,3,4,7,8,11,12,13", "3|1,2,4,5,6,9,10,14,15,3,7,8,11,12,13"],
+        ),
+        (
+            "SELECT g, count(*) FROM {t} GROUP BY g HAVING count(*) FILTER (WHERE w >= timestamp '2026-07-01 10:00') > 1 ORDER BY g",
+            ["1|3; 3|3; 4|3", "1|3; 3|3; 4|3", "3|3; 4|3"],
+        ),
+        (
+            "SELECT w >= timestamp '2026-07-01 10:00' AS late, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+            ["f|8; t|6; ~|1", "f|7; t|7; ~|1", "f|9; t|5; ~|1"],
+        ),
+        (
+            "SELECT DISTINCT w >= timestamp '2026-07-01 10:00' AS late FROM {t} ORDER BY 1",
+            ["f; t; ~", "f; t; ~", "f; t; ~"],
+        ),
+        (
+            "SELECT id, sum(CASE WHEN w >= timestamp '2026-07-01 10:00' THEN 1 ELSE 0 END) OVER (ORDER BY id) FROM {t} WHERE id < 5 ORDER BY id",
+            ["1|1; 2|1; 3|2; 4|2", "1|1; 2|1; 3|2; 4|3", "1|0; 2|0; 3|1; 4|1"],
+        ),
+    ];
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    let setup: std::collections::HashMap<&str, Vec<&str>> = blocks(READS).into_iter().collect();
+    for i in 0..=14 {
+        let sql = setup[format!("setup{i}").as_str()].join("\n");
+        client.batch_execute(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut wrong = Vec::new();
+    for (at, zone) in ["UTC", "Europe/Sofia", "America/St_Johns"].into_iter().enumerate() {
+        client.batch_execute(&format!("SET TIME ZONE '{zone}'")).await.expect("zone");
+        for (sql, want) in &cases {
+            // In rows, in columns, in partitions.
+            for table in ["r", "c", "q"] {
+                let sql = sql.replace("{t}", table);
+                let got = answered(&client, &sql).await.join("; ");
+                if got != want[at] {
+                    wrong.push(format!("{zone}: {sql}\n  want {}\n  got  {got}", want[at]));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} answers differ\n{}", wrong.len(), wrong.join("\n"));
+    // (In St. John's now.) A constant beside an aggregate keeps its kind.
+    for from in ["r", "r a JOIN rp b ON a.id = b.id"] {
+        let sql = format!("SELECT timestamp '2026-07-01 10:00', timestamptz '2026-07-01 10:00+00', count(*) > 0 FROM {from}");
+        assert_eq!(answered(&client, &sql).await, ["2026-07-01 10:00:00|2026-07-01 07:30:00-02:30|t"], "{from}");
+    }
 }

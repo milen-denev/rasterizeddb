@@ -7491,7 +7491,7 @@ fn build_aggregate_stage(
             if let Ok(parsed) = crate::core::rql::expr::parse(expr, &[]) {
                 let row = crate::core::row::row::Row::default();
                 if let Ok(value) = crate::core::rql::expr::eval(&parsed, &row, &[]) {
-                    let (bytes, db_type) = match value {
+                    let (bytes, db_type) = match crate::core::rql::zoned::kept(value, &parsed) {
                         crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
                         crate::core::rql::expr::Value::Null => (Vec::new(), crate::core::db_type::DbType::NULL),
                     };

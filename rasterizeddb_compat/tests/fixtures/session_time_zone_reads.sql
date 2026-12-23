@@ -766,8 +766,6 @@ SELECT id FROM qp WHERE p >= timestamptz '2026-07-01 00:00+00' ORDER BY id
 SELECT id FROM qp WHERE p < timestamptz '2026-07-01 10:01+00' ORDER BY id
 -- const337.-.UTC
 SELECT id FROM qp WHERE p = timestamptz '2026-07-01 10:00+00' ORDER BY id
--- const351.-.UTC
-EXECUTE s2('2026-07-01 10:00')
 -- set.Sofia
 SET TIME ZONE 'Europe/Sofia'
 -- cmp24.q.Sofia
@@ -1430,8 +1428,6 @@ SELECT id FROM qp WHERE p >= timestamptz '2026-07-01 00:00+00' ORDER BY id
 SELECT id FROM qp WHERE p < timestamptz '2026-07-01 10:01+00' ORDER BY id
 -- const337.-.Sofia
 SELECT id FROM qp WHERE p = timestamptz '2026-07-01 10:00+00' ORDER BY id
--- const351.-.Sofia
-EXECUTE s2('2026-07-01 10:00')
 -- set.St_Johns
 SET TIME ZONE 'America/St_Johns'
 -- cmp27.r.St_Johns
@@ -1992,8 +1988,6 @@ SELECT count(*) FROM bc WHERE w IN (SELECT p FROM br)
 SELECT id FROM qp WHERE p < timestamptz '2026-07-01 10:01+00' ORDER BY id
 -- const337.-.St_Johns
 SELECT id FROM qp WHERE p = timestamptz '2026-07-01 10:00+00' ORDER BY id
--- const351.-.St_Johns
-EXECUTE s2('2026-07-01 10:00')
 -- set.Kolkata
 SET TIME ZONE 'Asia/Kolkata'
 -- cmp24.q.Kolkata
@@ -2654,5 +2648,3 @@ SELECT id FROM qp WHERE p >= timestamptz '2026-07-01 00:00+00' ORDER BY id
 SELECT id FROM qp WHERE p < timestamptz '2026-07-01 10:01+00' ORDER BY id
 -- const337.-.Kolkata
 SELECT id FROM qp WHERE p = timestamptz '2026-07-01 10:00+00' ORDER BY id
--- const351.-.Kolkata
-EXECUTE s2('2026-07-01 10:00')

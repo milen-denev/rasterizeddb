@@ -156,6 +156,11 @@ impl DoUpdate<'_> {
                 Some(cast) => format!("CAST(({expression}) AS {cast})"),
                 None => expression,
             };
+            let expression = if crate::core::session_zone::current().is_utc() {
+                expression
+            } else {
+                format!("__rdb_in_zone({expression}, 'UTC')")
+            };
             let cells: Vec<String> = row
                 .iter()
                 .filter_map(|(c, v)| Some(format!("{} AS {}", stored(field(fields, c)?, v), quote_ident(c))))
