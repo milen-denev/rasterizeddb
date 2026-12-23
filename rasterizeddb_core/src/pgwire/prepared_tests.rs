@@ -1,0 +1,135 @@
+//! What a prepared transaction keeps until it is committed or rolled back,
+//! in this run of the server and in the next: its rows, what its savepoints
+//! wrote, and its locks.
+
+use super::correlated_subquery_tests::pg_rows;
+use super::owner_tests::{Session, ok, send, session};
+use super::*;
+
+async fn opened(dir: &std::path::Path, name: &str) -> Arc<Database> {
+    crate::replication::test_support::init_globals();
+    Arc::new(Database::new_named(&dir.to_string_lossy(), false, name).await)
+}
+
+async fn sums(db: &Arc<Database>, s: &mut Session, table: &str) -> String {
+    let rows = pg_rows(db, s, &format!("SELECT count(*), sum(v) FROM {table}")).await;
+    rows[0].iter().map(|c| c.clone().unwrap_or_default()).collect::<Vec<_>>().join("|")
+}
+
+/// `ALTER TABLE` waits for the prepared transaction, and so does whoever
+/// wants the row it locked. A writer of other rows does not.
+async fn locked(db: &Arc<Database>, tables: &[&str], when: &str) {
+    let mut s = session(db);
+    ok(db, &mut s, "SET lock_timeout = '200ms'").await;
+    for table in tables {
+        let e = send(db, &mut s, &format!("ALTER TABLE {table} ADD COLUMN x INT")).await.expect_err(table);
+        assert!(e.contains("55P03"), "{when}: {table}: {e}");
+        ok(db, &mut s, "BEGIN").await;
+        ok(db, &mut s, &format!("INSERT INTO {table} VALUES (500, 0)")).await;
+        ok(db, &mut s, "ROLLBACK").await;
+    }
+    let e = send(db, &mut s, "SELECT v FROM h WHERE id = 50 FOR UPDATE NOWAIT").await.expect_err("the row is locked");
+    assert!(e.contains("55P03"), "{when}: {e}");
+    ok(db, &mut s, "SELECT v FROM h WHERE id = 51 FOR UPDATE NOWAIT").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_transaction_keeps_its_savepoints_and_locks_across_a_restart() {
+    #[cfg(feature = "columnar")]
+    let tables: &[&str] = &["h", "c"];
+    #[cfg(not(feature = "columnar"))]
+    let tables: &[&str] = &["h"];
+    for (outcome, h, c) in [("COMMIT", "96|4946", "96|4936"), ("ROLLBACK", "100|5050", "100|5050")] {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("prepared_{}", outcome.to_ascii_lowercase());
+        let db = opened(dir.path(), &name).await;
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE TABLE h (id INT PRIMARY KEY, v INT)").await;
+        #[cfg(feature = "columnar")]
+        ok(&db, &mut s, "CREATE TABLE c (id INT, v INT) USING column_only").await;
+        for table in tables {
+            ok(&db, &mut s, &format!("INSERT INTO {table} SELECT i, i FROM generate_series(1, 100) i")).await;
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        for table in tables {
+            for sql in [
+                format!("INSERT INTO {table} VALUES (101, 1)"),
+                "SAVEPOINT a".to_string(),
+                format!("DELETE FROM {table} WHERE id BETWEEN 11 AND 20"),
+                "ROLLBACK TO SAVEPOINT a".to_string(),
+                "SAVEPOINT b".to_string(),
+                format!("DELETE FROM {table} WHERE id BETWEEN 21 AND 25"),
+                "RELEASE SAVEPOINT b".to_string(),
+            ] {
+                ok(&db, &mut s, &sql).await;
+            }
+        }
+        ok(&db, &mut s, "UPDATE h SET v = v + 1 WHERE id <= 10").await;
+        ok(&db, &mut s, "SELECT v FROM h WHERE id = 50 FOR UPDATE").await;
+        ok(&db, &mut s, "PREPARE TRANSACTION 'p'").await;
+        for table in tables {
+            assert_eq!(sums(&db, &mut s, table).await, "100|5050", "{table}: not yet");
+        }
+        locked(&db, tables, "before the restart").await;
+
+        drop(s);
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+        let db = opened(dir.path(), &name).await;
+        let mut s = session(&db);
+        for table in tables {
+            assert_eq!(sums(&db, &mut s, table).await, "100|5050", "{table}: not yet, after the restart");
+        }
+        locked(&db, tables, "after the restart").await;
+        ok(&db, &mut s, &format!("{outcome} PREPARED 'p'")).await;
+        for (table, want) in tables.iter().zip([h, c]) {
+            assert_eq!(sums(&db, &mut s, table).await, want, "{outcome}: {table}");
+        }
+        // Its locks are gone with it.
+        ok(&db, &mut s, "SET lock_timeout = '2s'").await;
+        ok(&db, &mut s, "SELECT v FROM h WHERE id = 50 FOR UPDATE NOWAIT").await;
+        for table in tables {
+            ok(&db, &mut s, &format!("ALTER TABLE {table} ADD COLUMN x INT")).await;
+        }
+
+        drop(s);
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+        let db = opened(dir.path(), &name).await;
+        let mut s = session(&db);
+        for (table, want) in tables.iter().zip([h, c]) {
+            assert_eq!(sums(&db, &mut s, table).await, want, "{outcome}, and a restart: {table}");
+        }
+        drop(s);
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+}
+
+/// A server that stopped after the outcome was recorded prepared, and before
+/// the global id was: nobody could name the transaction, so it is rolled back
+/// and holds nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transaction_no_global_id_names_is_rolled_back_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = opened(dir.path(), "prepared_unnamed").await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE h (id INT PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO h SELECT i, i FROM generate_series(1, 100) i").await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DELETE FROM h WHERE id <= 10").await;
+    ok(&db, &mut s, "PREPARE TRANSACTION 'p'").await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    std::fs::remove_file(dir.path().join("rdb_prepared")).unwrap();
+    let db = opened(dir.path(), "prepared_unnamed").await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "SET lock_timeout = '2s'").await;
+    assert_eq!(sums(&db, &mut s, "h").await, "100|5050");
+    assert_eq!(ok(&db, &mut s, "DELETE FROM h WHERE id <= 10 RETURNING id").await, 10);
+    ok(&db, &mut s, "ALTER TABLE h ADD COLUMN x INT").await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}

@@ -67,6 +67,9 @@ pub struct PreparedAt {
     pub database: String,
     pub gid: String,
     pub transaction: u64,
+    /// Its savepoints and locks, as the database's file has them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub held: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -186,8 +189,8 @@ impl BackupService {
                 let lsns = super::read_cut(&streams)?;
                 let mut prepared = Vec::new();
                 for (key, _) in streams.iter().filter(|(k, _)| !k.starts_with(LOCATION_KEY_PREFIX)) {
-                    for (gid, transaction) in prepared_in(&me.database_dir_of(key))? {
-                        prepared.push(PreparedAt { database: key.clone(), gid, transaction });
+                    for (gid, transaction, held) in prepared_in(&me.database_dir_of(key))? {
+                        prepared.push(PreparedAt { database: key.clone(), gid, transaction, held });
                     }
                 }
                 Ok((lsns, prepared))
@@ -303,13 +306,23 @@ fn with_prepares_held<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// What the prepared transactions keep beside their ids: a mark is restored
+/// by a server without them too.
+const HELD_FILE: &str = "rdb_prepared_held";
+
 #[cfg(feature = "sharding_2pc")]
-fn prepared_in(dir: &Path) -> io::Result<Vec<(String, u64)>> {
-    crate::core::database::prepared_in(dir).map(|all| all.into_iter().collect()).map_err(io::Error::other)
+fn prepared_in(dir: &Path) -> io::Result<Vec<(String, u64, String)>> {
+    use crate::core::database;
+    let all = database::prepared_in(dir).map_err(io::Error::other)?;
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut held = database::held_in(dir).map_err(io::Error::other)?;
+    Ok(all.into_iter().map(|(gid, tx)| (gid, tx, held.remove(&tx).unwrap_or_default())).collect())
 }
 
 #[cfg(not(feature = "sharding_2pc"))]
-fn prepared_in(_dir: &Path) -> io::Result<Vec<(String, u64)>> {
+fn prepared_in(_dir: &Path) -> io::Result<Vec<(String, u64, String)>> {
     Ok(Vec::new())
 }
 
@@ -322,9 +335,17 @@ pub(super) fn apply(target_dir: &Path, mark: &BackupMark, databases: &[String]) 
         if !dir.is_dir() {
             continue;
         }
-        let mut lines = String::new();
+        let (mut lines, mut held) = (String::new(), String::new());
         for p in mark.prepared.iter().filter(|p| p.database == *database) {
             lines.push_str(&format!("{} {}\n", p.gid, p.transaction));
+            if !p.held.is_empty() {
+                held.push_str(&format!("{}\n", p.held));
+            }
+        }
+        if held.is_empty() {
+            remove(&dir.join(HELD_FILE))?;
+        } else {
+            write_synced(&dir, HELD_FILE, held.as_bytes())?;
         }
         if lines.is_empty() {
             remove(&dir.join("rdb_prepared"))?;

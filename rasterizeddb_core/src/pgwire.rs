@@ -81,6 +81,8 @@ mod startup_tests;
 mod quiet_login_tests;
 #[cfg(test)]
 mod owner_tests;
+#[cfg(all(test, feature = "sharding_2pc", not(feature = "enable_long_row")))]
+mod prepared_tests;
 #[cfg(test)]
 mod roles_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -4519,6 +4521,14 @@ impl BlockOwner {
     fn release(mut self) {
         if let Some(release) = self.release.take() {
             release.release();
+        }
+    }
+
+    /// The transaction was prepared: its locks stay until it is finished.
+    #[cfg(feature = "sharding_2pc")]
+    fn keep_prepared(mut self) {
+        if let Some(release) = self.release.take() {
+            release.keep_prepared();
         }
     }
 
@@ -18961,7 +18971,7 @@ where
             }
         };
         database.block_ddl_commit(t.id).await;
-        t.owner.release();
+        t.owner.keep_prepared();
         let tag = if with_clock { format!("PREPARE TRANSACTION {clock}") } else { "PREPARE TRANSACTION".to_string() };
         send_command_complete(stream, &tag).await?;
         return Ok(Some(true));
