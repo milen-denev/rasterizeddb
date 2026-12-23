@@ -44,7 +44,7 @@ pub(super) struct Token {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Column {
     /// What the statement calls it.
-    name: String,
+    pub(super) name: String,
     /// Its key in the JSON object.
     key: String,
     not_null: bool,
@@ -64,25 +64,29 @@ impl Column {
     }
 }
 
-type ColumnsOf<'a> = &'a dyn Fn(&str) -> Option<Vec<Column>>;
+pub(super) type ColumnsOf<'a> = &'a dyn Fn(&str) -> Option<Vec<Column>>;
 
 /// A relation of a `FROM` list.
 #[derive(Clone)]
-struct Relation {
-    alias: String,
-    columns: Option<Vec<Column>>,
+pub(super) struct Relation {
+    pub(super) alias: String,
+    pub(super) columns: Option<Vec<Column>>,
+    /// The table or view it is, by its own name, and what that calls the
+    /// columns a list renames (`t AS x(a, b)`).
+    pub(super) table: Option<String>,
+    pub(super) own: Option<Vec<String>>,
     /// Its first token, and the parenthesis of a derived table.
     start: usize,
     open: usize,
     lateral: bool,
-    function: bool,
+    pub(super) function: bool,
     /// On the side of an outer join that may have no row.
     missing: bool,
     /// A derived table that always answers one row.
     one_row: bool,
 }
 
-struct With {
+pub(super) struct With {
     name: String,
     names: Option<Vec<String>>,
     lo: usize,
@@ -180,7 +184,7 @@ impl<'a> Text<'a> {
         open.is_empty().then_some(Text { sql, t })
     }
 
-    fn kind(&self, i: usize) -> Option<Kind> {
+    pub(super) fn kind(&self, i: usize) -> Option<Kind> {
         self.t.get(i).map(|t| t.kind)
     }
 
@@ -192,7 +196,7 @@ impl<'a> Text<'a> {
         self.kind(i) == Some(Kind::Word) && self.text(i).eq_ignore_ascii_case(word)
     }
 
-    fn is_any(&self, i: usize, words: &[&str]) -> bool {
+    pub(super) fn is_any(&self, i: usize, words: &[&str]) -> bool {
         self.kind(i) == Some(Kind::Word) && words.iter().any(|w| self.text(i).eq_ignore_ascii_case(w))
     }
 
@@ -250,7 +254,7 @@ impl<'a> Text<'a> {
     }
 
     /// The identifier at `i`, as the catalogue spells it.
-    fn name(&self, i: usize) -> Option<String> {
+    pub(super) fn name(&self, i: usize) -> Option<String> {
         match self.kind(i)? {
             Kind::Word => Some(self.text(i).to_ascii_lowercase()),
             Kind::Quoted => {
@@ -263,7 +267,7 @@ impl<'a> Text<'a> {
 
     /// The ranges around token `at`, innermost first: each one's bounds and
     /// the token in it that is, or holds, `at`.
-    fn levels(&self, at: usize) -> Vec<(usize, usize, usize)> {
+    pub(super) fn levels(&self, at: usize) -> Vec<(usize, usize, usize)> {
         let mut out = Vec::new();
         let mut at = at;
         loop {
@@ -285,7 +289,7 @@ impl<'a> Text<'a> {
 
     /// The `WITH` queries of the query in `lo..hi`, and where its main
     /// statement starts. `None` where there is no query.
-    fn main(&self, lo: usize, hi: usize) -> Option<(Vec<With>, usize)> {
+    pub(super) fn main(&self, lo: usize, hi: usize) -> Option<(Vec<With>, usize)> {
         let mut i = lo;
         if !self.opens_query(i) {
             // `CREATE TABLE … AS SELECT`, `EXPLAIN SELECT`.
@@ -336,9 +340,11 @@ impl<'a> Text<'a> {
 }
 
 /// A statement being read, and what tells a table's columns.
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     text: Text<'a>,
     columns_of: ColumnsOf<'a>,
+    /// The tokens met so far that name a relation or its alias.
+    pub(super) names: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// How deep the query being named is.
     depth: std::cell::Cell<u32>,
     /// The queries named so far, by their bounds: each is asked for wherever
@@ -354,6 +360,15 @@ impl<'a> std::ops::Deref for Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    pub(super) fn new(text: Text<'a>, columns_of: ColumnsOf<'a>) -> Self {
+        Reader { text, columns_of, names: Default::default(), depth: Default::default(), known: Default::default() }
+    }
+
+    /// The columns of the table `name`, as the catalogue has them.
+    pub(super) fn columns_of(&self, name: &str) -> Option<Vec<Column>> {
+        (self.columns_of)(name)
+    }
+
     /// The columns of the `WITH` query `name` means at token `at`; the outer
     /// `None` when there is none.
     fn with_query(&self, name: &str, at: usize) -> Option<Option<Vec<Column>>> {
@@ -491,7 +506,7 @@ impl<'a> Reader<'a> {
 
     /// The relations token `at` of the query in `lo..hi` sees there. `None`
     /// where there is no query.
-    fn relations(&self, lo: usize, hi: usize, at: usize) -> Option<Vec<Relation>> {
+    pub(super) fn relations(&self, lo: usize, hi: usize, at: usize) -> Option<Vec<Relation>> {
         let (_, main) = self.main(lo, hi)?;
         if at < main {
             return Some(Vec::new());
@@ -503,7 +518,8 @@ impl<'a> Reader<'a> {
                 return self.insert_target(main + 2).map(|r| vec![r]);
             }
             let end = conflict.map(|c| c - 1).or(returning).unwrap_or(hi);
-            let source = self.find(main, end, &["SELECT", "WITH"])?;
+            // `VALUES (…)` reads nothing but its subqueries.
+            let Some(source) = self.find(main, end, &["SELECT", "WITH"]) else { return Some(Vec::new()) };
             return if at < source { Some(Vec::new()) } else { self.relations(source, end, at) };
         }
         if self.is_any(main, &["UPDATE", "DELETE"]) {
@@ -518,7 +534,8 @@ impl<'a> Reader<'a> {
             }
             return Some(out);
         }
-        if !self.is(main, "SELECT") {
+        // (`(SELECT …) UNION SELECT …` too.)
+        if !self.is(main, "SELECT") && !self.paren(main) {
             return Some(Vec::new());
         }
         // The branch of a set operation.
@@ -562,7 +579,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The table of an `INSERT INTO`, its name at `i`.
-    fn insert_target(&self, i: usize) -> Option<Relation> {
+    pub(super) fn insert_target(&self, i: usize) -> Option<Relation> {
         let start = i;
         let mut i = i;
         let mut alias = self.name(i)?;
@@ -571,10 +588,13 @@ impl<'a> Reader<'a> {
             alias = self.name(i)?;
         }
         let columns = (self.columns_of)(&alias);
+        let table = Some(alias.clone());
+        self.names.borrow_mut().extend(start..=i);
         if self.is(i + 1, "AS") {
             alias = self.name(i + 2)?;
+            self.names.borrow_mut().insert(i + 2);
         }
-        Some(Relation { alias, columns, start, open: NONE, lateral: false, function: false, missing: false, one_row: false })
+        Some(Relation { alias, columns, table, own: None, start, open: NONE, lateral: false, function: false, missing: false, one_row: false })
     }
 
     fn joins(&self, i: usize) -> bool {
@@ -631,7 +651,7 @@ impl<'a> Reader<'a> {
             i += 1;
         }
         let mut r =
-            Relation { alias: String::new(), columns: None, start, open: NONE, lateral, function: false, missing, one_row: false };
+            Relation { alias: String::new(), columns: None, table: None, own: None, start, open: NONE, lateral, function: false, missing, one_row: false };
         if self.paren(i) {
             let mate = self.t[i].mate;
             if !self.opens_query(i + 1) {
@@ -645,6 +665,7 @@ impl<'a> Reader<'a> {
             r.one_row = self.answers_one_row(i + 1, mate);
             i = mate + 1;
         } else {
+            let first = i;
             let mut name = self.name(i)?;
             let mut schema = None;
             while self.kind(i + 1) == Some(Kind::Dot) {
@@ -653,6 +674,7 @@ impl<'a> Reader<'a> {
                 name = self.name(i)?;
             }
             i += 1;
+            self.names.borrow_mut().extend(first..i);
             if self.paren(i) {
                 r.function = true;
                 i = self.t[i].mate + 1;
@@ -668,13 +690,14 @@ impl<'a> Reader<'a> {
                 if self.kind(i) == Some(Kind::Star) {
                     i += 1;
                 }
-                r.columns = match schema.as_deref() {
-                    Some("information_schema" | "pg_catalog") => None,
-                    Some(_) => (self.columns_of)(&name),
-                    None => match self.with_query(&name, start) {
-                        Some(columns) => columns,
-                        None => (self.columns_of)(&name),
-                    },
+                let with = if schema.is_none() { self.with_query(&name, start) } else { None };
+                r.columns = match (schema.as_deref(), with) {
+                    (Some("information_schema" | "pg_catalog"), _) => None,
+                    (_, Some(columns)) => columns,
+                    (_, None) => {
+                        r.table = Some(name.clone());
+                        (self.columns_of)(&name)
+                    }
                 };
             }
             r.alias = name;
@@ -686,11 +709,16 @@ impl<'a> Reader<'a> {
         if named || self.kind(i) == Some(Kind::Quoted) || (self.kind(i) == Some(Kind::Word) && !self.is_any(i, NO_ALIAS)) {
             if let Some(alias) = self.name(i) {
                 r.alias = alias;
+                self.names.borrow_mut().insert(i);
                 i += 1;
             }
             if self.paren(i) {
+                self.names.borrow_mut().extend(i + 1..self.t[i].mate);
                 let names = self.split(i + 1, self.t[i].mate).into_iter().map(|(l, _)| self.name(l)).collect::<Option<Vec<_>>>()?;
                 // A function's own list says nothing of how it is read.
+                if r.table.is_some() {
+                    r.own = r.columns.as_ref().map(|c| c.iter().map(|c| c.name.clone()).collect());
+                }
                 if r.function { r.columns = None } else { r.columns = renamed(r.columns.take(), &names) }
                 r.one_row &= !r.function;
                 i = self.t[i].mate + 1;
@@ -1140,7 +1168,7 @@ pub(crate) fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Option<String> {
                     i += 1;
                 }
             }
-            let reader = Reader { text, columns_of, depth: Default::default(), known: Default::default() };
+            let reader = Reader::new(text, columns_of);
             let edits = reader.edits();
             if edits.is_empty() {
                 break;

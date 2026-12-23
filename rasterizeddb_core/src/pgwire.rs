@@ -110,6 +110,8 @@ mod value_type_tests;
 #[cfg(test)]
 mod whole_row_tests;
 #[cfg(test)]
+mod column_right_tests;
+#[cfg(test)]
 mod literal_type_tests;
 #[cfg(all(test, feature = "search"))]
 mod search_tests;

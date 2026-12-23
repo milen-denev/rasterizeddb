@@ -1586,10 +1586,14 @@ the native protocol, and the MySQL and SQL Server front ends.
     `PROCEDURE` and `ROUTINE`, with `WITH GRANT OPTION` and
     `REVOKE … CASCADE`. A REVOKE that would leave dependent grants is
     refused unless it says `CASCADE`.
-  - Column privileges (`GRANT SELECT (a, b) ON t`) are checked
-    conservatively. Any word naming a column of the table counts as a use
-    of it, and `*` needs the table-wide grant. An alias spelled like a
-    column can therefore refuse what PostgreSQL allows.
+  - Column privileges (`GRANT SELECT (a, b) ON t`) are checked by the
+    columns a statement reads, in a query and in what an INSERT, UPDATE or
+    DELETE reads (`WHERE`, a `SET` value, `ON CONFLICT`, `RETURNING`). A
+    role that may write a table but not read it needs SELECT on those
+    columns, as in PostgreSQL. `*` and a whole row (`to_jsonb(t)`) read
+    every column. `ON CONFLICT … DO UPDATE` needs UPDATE on what it sets.
+    `MERGE` needs SELECT on the whole target. Over the MySQL and SQL Server
+    protocols, what a write reads is not asked for.
   - `ALTER DEFAULT PRIVILEGES … ON TABLES|SEQUENCES|FUNCTIONS` applies to
     each new object of its kind.
   - A function runs with its caller's privileges, or its owner's when it
