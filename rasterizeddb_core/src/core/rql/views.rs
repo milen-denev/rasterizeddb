@@ -963,6 +963,47 @@ pub fn query_deps(query: &str) -> Vec<String> {
     out
 }
 
+/// A view's query with each bare constant it reads as a `timestamptz` given
+/// its offset in the current zone, as PostgreSQL reads it when the view is
+/// made: `w >= '2026-07-01'` found other rows for each reader's zone. The
+/// kinds are those of the tables it reads, through other views too; a name
+/// two of them give two kinds is left as written. With `utc` the constants
+/// are UTC's, those of a view a UTC session made.
+pub async fn constants_with_offsets(database: &Arc<Database>, query: &str, utc: bool, tx: Option<TxId>) -> Result<String, String> {
+    use crate::core::db_type::DbType;
+    if !query.contains('\'') {
+        return Ok(query.to_string());
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut left = query_deps(query);
+    let mut kinds: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    while let Some(name) = left.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        let columns: Option<Vec<(String, bool)>> = database.schema_view(&name).map(|table| {
+            let live = table.schema().fields.iter().filter(|f| !f.is_deleted);
+            live.map(|f| (f.name.to_ascii_lowercase(), f.literal_type() == DbType::DATETIME)).collect()
+        });
+        match columns {
+            Some(columns) => {
+                for (column, instant) in columns {
+                    kinds.entry(column).and_modify(|i| *i &= instant).or_insert(instant);
+                }
+            }
+            None => {
+                if let Some(view) = lookup(database, &name, tx).await? {
+                    left.extend(view.deps);
+                }
+            }
+        }
+        seen.push(name);
+    }
+    let instant = |name: &str| kinds.get(&name.to_ascii_lowercase()).copied().unwrap_or(false);
+    let read = || crate::core::sql_scan::literals_as_instants(query, &instant).into_owned();
+    Ok(if utc { crate::core::session_zone::in_utc(read) } else { read() })
+}
+
 /// The names the statement's own `WITH` clauses define, lowercased (every
 /// depth, read off the text: a CTE shadows a view of the same name).
 pub(crate) fn cte_names(sql: &str) -> Vec<String> {
@@ -1132,6 +1173,15 @@ pub async fn expand(
                     let query = computed.as_ref().unwrap_or(&view.definition);
                     let ordered = Box::pin(crate::core::rql::user_types::order_view(database, query, tx)).await?;
                     let query = ordered.as_ref().unwrap_or(query);
+                    // A constant kept without an offset is one of a view a
+                    // UTC session made.
+                    let said = if crate::core::session_zone::current().is_utc() {
+                        None
+                    } else {
+                        let read = Box::pin(constants_with_offsets(database, query, true, tx)).await;
+                        Some(read.map_err(|e| refusal("XX000", e))?)
+                    };
+                    let query = said.as_ref().unwrap_or(query);
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {

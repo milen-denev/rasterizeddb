@@ -1125,8 +1125,15 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
                     crate::core::value_codec::format_timestamp_us(us)
                 }
             });
+            // A `timestamp`'s own reader: a wall clock read in the session's
+            // zone is another number, and the raw text went in, offset and all.
+            let read = if oid == OID_TIMESTAMPTZ {
+                crate::core::value_codec::parse_timestamp_us
+            } else {
+                crate::core::value_codec::parse_timestamp_local_us
+            };
             match rendered {
-                Some(t) if crate::core::value_codec::parse_timestamp_us(&t) == us => push_quoted_literal(out, &t),
+                Some(t) if read(&t) == us => push_quoted_literal(out, &t),
                 _ => push_quoted_literal(out, text),
             }
         }
@@ -1751,6 +1758,20 @@ mod tests {
     }
 
     use super::*;
+
+    /// The same in a session of another zone: a `timestamp`'s offset is
+    /// dropped, where the raw text went in and was applied by the reader.
+    #[tokio::test]
+    async fn a_timestamp_text_parameter_drops_its_offset_in_any_zone() {
+        use crate::core::session_zone;
+        session_zone::connection(async {
+            session_zone::set_session(session_zone::parse("Europe/Sofia").unwrap().0);
+            let zoned = "2026-07-01 23:00+00";
+            assert_eq!(param_to_literal(&text(OID_TIMESTAMP, zoned)).unwrap(), "'2026-07-01 23:00:00'");
+            assert_eq!(param_to_literal(&text(OID_TIMESTAMPTZ, zoned)).unwrap(), "'2026-07-02 02:00:00+03'");
+        })
+        .await;
+    }
 
     /// A `timestamptz` value sent as text goes in as its UTC time and a
     /// `timestamp` one as its wall-clock time, neither with a zone left for

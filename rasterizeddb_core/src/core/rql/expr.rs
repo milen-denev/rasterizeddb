@@ -1365,6 +1365,13 @@ fn subscript_element(base: &Expr) -> Option<DbType> {
                 .map(static_type)
                 .map(|t| if int(&t) { DbType::I64 } else { t });
             let first = types.next()?;
+            // `ARRAY[p]` of a `timestamp` holds wall clocks in another zone.
+            if first == DbType::DATETIME
+                && !crate::core::session_zone::current().is_utc()
+                && elements.iter().all(|e| matches!(e, Expr::Null) || crate::core::rql::zoned::is_wall(e))
+            {
+                return Some(DbType::TIMESTAMP);
+            }
             if types.all(|t| t == first) { crate::core::value_codec::element_read_type(&first) } else { None }
         }
         Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCast), _) => typed_array_element(base)
@@ -3711,6 +3718,8 @@ pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, 
                 strip_trailing_spaces(&mut left);
                 blank_pad_varying(&mut left);
             }
+            marked_instant(&mut left);
+            marked_instant(&mut right);
             local_timestamp_literal(&left, &mut right);
             local_timestamp_literal(&right, &mut left);
             return Ok(Condition {
@@ -3919,6 +3928,18 @@ fn certain_type(expr: &Expr) -> bool {
             certain_type(lhs) && certain_type(rhs) && number(static_type(lhs)) && number(static_type(rhs))
         }
         _ => false,
+    }
+}
+
+/// A quoted literal the engine wrote for an instant (`zoned::instant_text`,
+/// in a session whose zone is not UTC), as the `timestamptz` it is.
+fn marked_instant(literal: &mut Expr) {
+    if crate::core::session_zone::current().is_utc() {
+        return;
+    }
+    let Expr::Literal { bytes, db_type: DbType::STRING } = &*literal else { return };
+    if crate::core::rql::zoned::is_marked_instant(String::from_utf8_lossy(bytes).trim_matches('\'')) {
+        *literal = Expr::Cast(Box::new(std::mem::replace(literal, Expr::Null)), DbType::DATETIME);
     }
 }
 
@@ -4304,6 +4325,7 @@ pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
 /// Only quoted literals move. A column's type is a fact, and a number is
 /// already typed.
 fn unify_literal_types(args: &mut [Expr]) {
+    args.iter_mut().for_each(marked_instant);
     // Beside timestamps a literal is read as their common type is: its zone
     // discarded for a `timestamp` (`coalesce(a, '… 10:00+02')`), applied for
     // a `timestamptz` (`common_timestamp`).
@@ -5214,7 +5236,7 @@ pub(crate) fn as_text(value: &Value) -> String {
             // A number with a fraction has no integer reading, and its raw
             // bytes are not text: `'r' || 1.5` concatenated the float's eight
             // bytes.
-            DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::DATE | DbType::DATETIME => {
+            DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP => {
                 crate::core::rql::subquery::value_to_literal(db_type, bytes)
                     .map(|text| crate::core::value_codec::unquote_sql(&text).to_string())
                     .unwrap_or_else(|| String::from_utf8_lossy(bytes).to_string())
@@ -7184,7 +7206,9 @@ pub(crate) fn pg_numeric(
         },
         Expr::Call(TextFunc::ExtractField, args) if args.len() == 2 => {
             let field = args.first().and_then(field_literal).ok_or("EXTRACT lost its field")?;
-            Some(date_field_value(field, &eval(&args[1], row, schema)?)?.map(AnyNum::N))
+            let value = eval(&args[1], row, schema)?;
+            let zone = crate::core::session_zone::current();
+            Some(if zone.is_utc() { date_field_value(field, &value)? } else { crate::core::rql::zoned::field(field, value, &args[1], zone)? }.map(AnyNum::N))
         }
         // The value rounded, at the places it had.
         Expr::Call(func @ (TextFunc::RoundKept | TextFunc::TruncKept), args) if static_type(expr) == DbType::DECIMAL => {
@@ -7853,7 +7877,10 @@ pub(crate) fn from_engine_scale(mut value: Value, field: &SchemaField) -> Result
                     .map(|bytes| Value::Data { bytes, db_type: DbType::DATETIME })
                     .ok_or_else(mismatch);
             }
-            return cast(value.clone(), &field.db_type).map_err(|_| mismatch());
+            // (A date's midnight in a `timestamp` column is that wall clock, not
+            // the instant it is in the session's zone.)
+            let target = if field.literal_type() == DbType::TIMESTAMP { &DbType::TIMESTAMP } else { &field.db_type };
+            return cast(value.clone(), target).map_err(|_| mismatch());
         }
     }
     // A document column takes a document, or text it can read as one; any
@@ -8884,7 +8911,7 @@ fn field_scale(field: &str) -> u32 {
 /// `field` of a timestamp, date (its midnight) or interval, exactly, at
 /// [`field_scale`]'s places; `None` for NULL. Timestamps are read in UTC,
 /// this engine's only time zone.
-fn date_field_value(field: &str, value: &Value) -> Result<Option<crate::core::rql::pg_numeric::PgNum>, String> {
+pub(crate) fn date_field_value(field: &str, value: &Value) -> Result<Option<crate::core::rql::pg_numeric::PgNum>, String> {
     use crate::core::rql::pg_numeric::PgNum;
     let Value::Data { bytes, db_type } = value else {
         return Ok(None);
@@ -9659,6 +9686,11 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                     {
                         return crate::core::value_codec::show_timestamptz_us(i64::from_le_bytes(raw));
                     }
+                    if let Value::Data { bytes, db_type: DbType::DATETIME } = v
+                        && let Ok(raw) = <[u8; 8]>::try_from(bytes.as_slice())
+                    {
+                        return crate::core::value_codec::format_timestamp_us(i64::from_le_bytes(raw));
+                    }
                     as_text(v)
                 };
                 let mut text = text_of(lhs, &a);
@@ -9790,7 +9822,14 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
         Expr::NullIf(a, b) => {
             let left = eval(a, row, schema)?;
             let right = eval(b, row, schema)?;
-            if compare(&left, &right) == Some(std::cmp::Ordering::Equal) {
+            let zone = crate::core::session_zone::current();
+            let equal = if zone.is_utc() || left.is_null() || right.is_null() {
+                compare(&left, &right)
+            } else {
+                let (x, y) = crate::core::rql::zoned::align(left.clone(), a, right, b, zone)?;
+                compare(&x, &y)
+            };
+            if equal == Some(std::cmp::Ordering::Equal) {
                 Value::Null
             } else {
                 to_common_type(expr, left)?

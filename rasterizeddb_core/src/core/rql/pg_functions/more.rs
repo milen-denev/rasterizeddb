@@ -1398,6 +1398,9 @@ fn element_json(oid: i32, e: &Option<&[u8]>) -> String {
         700 | 701 | 1700 if text.parse::<f64>().is_ok_and(f64::is_finite) => text.into_owned(),
         16 => if matches!(&*text, "t" | "true") { "true" } else { "false" }.to_string(),
         114 | 3802 => text.into_owned(),
+        1184 if !crate::core::session_zone::current().is_utc() => {
+            json_string(&crate::core::rql::aggregate::json_timestamptz(&codec::session_element(&text)))
+        }
         1114 | 1184 => json_string(&text.replacen(' ', "T", 1)),
         _ => json_string(&text),
     }

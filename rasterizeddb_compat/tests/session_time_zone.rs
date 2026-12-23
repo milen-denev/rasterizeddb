@@ -252,3 +252,88 @@ async fn a_foreign_key_on_a_timestamp_holds_in_any_zone() {
         assert_eq!(psql(&client, &same).await, ["1"], "{ty}");
     }
 }
+
+const WRITES: &str = include_str!("fixtures/session_time_zone_writes.sql");
+const READS: &str = include_str!("fixtures/session_time_zone_reads.sql");
+const READ_ANSWERS: &str = include_str!("fixtures/session_time_zone_reads.pg18");
+
+/// The blocks of a fixture: a line `-- name` and the lines after it.
+fn blocks(text: &'static str) -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut out: Vec<(&str, Vec<&str>)> = Vec::new();
+    for line in text.lines() {
+        match line.strip_prefix("-- ") {
+            Some(name) => out.push((name, Vec::new())),
+            None => out.last_mut().expect("a name before its lines").1.push(line),
+        }
+    }
+    out
+}
+
+/// A statement's rows, a NULL as `~`; an error as its SQLSTATE.
+async fn answered(client: &Client, sql: &str) -> Vec<String> {
+    match client.simple_query(sql).await {
+        Ok(messages) => messages
+            .iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(row) => {
+                    Some((0..row.len()).map(|i| row.get(i).unwrap_or("~")).collect::<Vec<_>>().join("|"))
+                }
+                _ => None,
+            })
+            .collect(),
+        Err(e) => vec![format!("ERROR {}", e.code().map_or("(connection)", |c| c.code()))],
+    }
+}
+
+/// Every statement of `script` answers what `answers` holds under its name,
+/// and nothing where that holds none (`name skip`: not compared).
+async fn answers_as_postgresql(script: &'static str, answers: &'static str, zone: &str) {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    let wanted: std::collections::HashMap<&str, Vec<&str>> = blocks(answers).into_iter().collect();
+    let mut wrong = Vec::new();
+    for (name, lines) in blocks(script) {
+        let sql = lines.join("\n").replace(":'zone'", &format!("'{zone}'"));
+        let got = answered(&client, &sql).await;
+        if wanted.contains_key(format!("{name} skip").as_str()) {
+            continue;
+        }
+        let want = wanted.get(name).cloned().unwrap_or_default();
+        if got != want {
+            wrong.push(format!("{name}: {sql}\n  want {want:?}\n  got  {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{zone}: {} statements differ\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Everything that writes a timestamp: INSERT of values and of a query,
+/// defaults, ON CONFLICT, UPDATE, DELETE, MERGE, CREATE TABLE AS, ALTER TYPE,
+/// checks, keys, partitions, triggers, views, arrays, ranges and documents,
+/// in row and columnar tables, with the hours a zone skips and repeats.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_convert_between_the_two_kinds_in_sofia() {
+    answers_as_postgresql(WRITES, include_str!("fixtures/session_time_zone_writes_sofia.pg18"), "Europe/Sofia").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_convert_between_the_two_kinds_in_st_johns() {
+    answers_as_postgresql(WRITES, include_str!("fixtures/session_time_zone_writes_st_johns.pg18"), "America/St_Johns").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_convert_between_the_two_kinds_in_kolkata() {
+    answers_as_postgresql(WRITES, include_str!("fixtures/session_time_zone_writes_kolkata.pg18"), "Asia/Kolkata").await;
+}
+
+/// The same script under UTC, where the two kinds are one number.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_under_utc_are_as_they_were() {
+    answers_as_postgresql(WRITES, include_str!("fixtures/session_time_zone_writes_utc.pg18"), "UTC").await;
+}
+
+/// Reads of row, columnar and partitioned tables that once compared or showed
+/// the raw number, each in the zones where it did, and under UTC.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_convert_between_the_two_kinds() {
+    answers_as_postgresql(READS, READ_ANSWERS, "UTC").await;
+}

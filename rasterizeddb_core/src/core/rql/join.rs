@@ -6207,6 +6207,7 @@ pub fn plan(
                             if field.write_order as usize == *position {
                                 field.db_type = db_type.clone();
                                 field.size = db_type.get_size();
+                                field.without_time_zone = without_zone && !crate::core::session_zone::current().is_utc();
                             }
                         }
                         // An expression over the grouping keys, echoed as
@@ -6224,6 +6225,7 @@ pub fn plan(
                                 if field.write_order as usize == *position {
                                     field.db_type = db_type.clone();
                                     field.size = db_type.get_size();
+                                    field.without_time_zone = without_zone && !crate::core::session_zone::current().is_utc();
                                 }
                             }
                         }
@@ -6774,8 +6776,11 @@ fn build_post_join_filter(
 
         match crate::core::tokenizer::predicate_rewrite::rewrite_where(&rewritten, &schema_sv) {
             Ok(clause)
-                if crate::core::tokenizer::query_tokenizer::try_tokenize(&clause, &schema_sv)
-                    .is_ok() =>
+                // (An operand the tokenizer computes, a `timestamp` beside a
+                // `timestamptz` in another zone than UTC, is the evaluator's.)
+                if crate::core::tokenizer::query_tokenizer::try_tokenize(&clause, &schema_sv).is_ok_and(|tokens| {
+                    !tokens.iter().any(|t| matches!(t, crate::core::tokenizer::query_tokenizer::Token::Evaluated(_)))
+                }) =>
             {
                 tokenizer_terms.push(clause);
             }
@@ -7042,6 +7047,7 @@ fn build_aggregate_stage(
             pos as u64,
             false,
         );
+        positioned.without_time_zone = field.without_time_zone && !crate::core::session_zone::current().is_utc();
         // The projected bytes are the column's own, at its declared scale. The
         // fold's `SUM`/`AVG`, `HAVING`'s literal coercion and the rendered
         // scale all read it from here; dropping it compared a `NUMERIC(10,2)`
@@ -7403,6 +7409,11 @@ fn build_aggregate_stage(
                 if ty == DbType::DECIMAL {
                     synth.scale = func.synthetic_scale(arg.as_ref());
                 }
+                // `max(b.p)::text` is a wall clock's, which another zone than
+                // UTC tells from an instant's.
+                synth.without_time_zone = matches!(func, AggFunc::Min | AggFunc::Max)
+                    && !crate::core::session_zone::current().is_utc()
+                    && arg.as_ref().is_some_and(|f| f.without_time_zone);
                 synth_schema.push(synth);
                 inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr: None, filter, call: extras, distinct });
                 rewritten.push_str(&synth_name);

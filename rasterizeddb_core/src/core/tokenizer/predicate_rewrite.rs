@@ -1978,6 +1978,25 @@ pub(crate) fn lex(clause: &str) -> Result<Vec<Tok>, String> {
                         break;
                     }
                 }
+                // In another zone than UTC a timestamp literal says which kind it
+                // is once its cast is gone: an instant by the form only the
+                // engine writes (`zoned::instant_text`), a `timestamp` bare.
+                if name.get(..9).is_some_and(|t| t.eq_ignore_ascii_case("timestamp"))
+                    && !crate::core::session_zone::current().is_utc()
+                    && let Some(Tok::Str(quoted)) = out.last_mut()
+                {
+                    let text = crate::core::value_codec::unquote_sql(quoted).to_string();
+                    let instant = name.eq_ignore_ascii_case("timestamptz")
+                        || clause[name_start + name.len()..i].trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("with "));
+                    let read = if instant {
+                        crate::core::value_codec::parse_timestamp_us(&text).map(crate::core::rql::zoned::instant_text)
+                    } else {
+                        crate::core::value_codec::parse_timestamp_local_us(&text).map(crate::core::value_codec::format_timestamp_us)
+                    };
+                    if let Some(read) = read {
+                        *quoted = crate::core::value_codec::quote_sql(&read);
+                    }
+                }
                 let name = if name.eq_ignore_ascii_case("double") { "float8" } else { name };
                 let single = ["float4", "real"].iter().any(|t| name.eq_ignore_ascii_case(t));
                 if single || ["float8", "double", "float"].iter().any(|t| name.eq_ignore_ascii_case(t)) {

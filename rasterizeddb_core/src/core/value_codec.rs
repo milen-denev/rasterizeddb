@@ -2024,15 +2024,22 @@ pub fn hold_array_elements_to(
     }
     let target = element.pg_oid() as i32;
     let mut held: Vec<Option<Vec<u8>>> = Vec::with_capacity(elements.len());
+    // A `timestamptz[]` held as another type: its elements on the session's
+    // clock, which that type then reads.
+    let shown = oid == 1184 && *element != DbType::DATETIME && !crate::core::session_zone::current().is_utc();
     for e in &elements {
         let Some(bytes) = e else {
             held.push(None);
             continue;
         };
         let text = std::str::from_utf8(bytes).map_err(|_| refusal_message(element, &String::from_utf8_lossy(bytes)))?;
+        let on_the_clock = shown.then(|| session_element(text));
+        let text = on_the_clock.as_deref().unwrap_or(text);
         let encoded = encode_element(element, text).ok_or_else(|| refusal_message(element, text))?;
+        // (Kept in UTC, so that one instant is one text whatever the session.)
         let mut canonical =
-            crate::pgwire::format_column_text_scaled(element.clone(), &encoded, None).unwrap_or_else(|| text.to_string());
+            crate::core::session_zone::in_utc(|| crate::pgwire::format_column_text_scaled(element.clone(), &encoded, None))
+                .unwrap_or_else(|| text.to_string());
         // A `numeric` keeps the places it was written with, as PostgreSQL's
         // does (`1.50` stays `1.50`, `01.0` is `1.0`); the formatter drops
         // trailing zeros.
@@ -2234,6 +2241,14 @@ pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
     parse_array_literal_as(&literal, target).ok_or_else(|| format!("malformed array literal: \"{literal}\""))
 }
 
+/// A `timestamptz[]`'s element, kept in UTC, as the session shows it.
+pub(crate) fn session_element(text: &str) -> String {
+    match crate::core::session_zone::in_utc(|| parse_timestamp_us(text)) {
+        Some(us) => show_timestamptz_us(us),
+        None => text.to_string(),
+    }
+}
+
 /// Renders the binary array representation back to `{a,b,NULL}`, nested as
 /// it has dimensions (`{{1,2},{3,4}}`).
 pub fn format_array(raw: &[u8]) -> Option<String> {
@@ -2245,12 +2260,16 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
     // inside an array; the element text kept is the spelling it came in as
     // (`array_agg(f)` printed `{true,false}`).
     let boolean = oid == 16;
+    let zoned = oid == 1184 && !crate::core::session_zone::current().is_utc();
     let rendered: Vec<String> = elements
         .iter()
         .map(|e| match e {
             None => "NULL".to_string(),
             Some(bytes) => {
                 let mut value = String::from_utf8_lossy(bytes).into_owned();
+                if zoned {
+                    value = session_element(&value);
+                }
                 if boolean {
                     match value.to_ascii_lowercase().as_str() {
                         "true" | "t" => value = "t".to_string(),

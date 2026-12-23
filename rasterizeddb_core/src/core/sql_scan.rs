@@ -6540,6 +6540,176 @@ pub fn has_zoned_timestamp_literal(text: &str) -> bool {
     false
 }
 
+/// `sql` with each bare literal that is read as a `timestamptz` given the
+/// offset it has in the current zone: one cast to it, and one compared with a
+/// column `is_instant` says is one (`w >= '…'`, `'…' < w`, `BETWEEN`, `IN`,
+/// `IS DISTINCT FROM`). PostgreSQL reads such a constant when a default, a
+/// check or a view is declared, so it means one instant whichever session
+/// uses it; kept as text it was read again in each session's zone.
+pub(crate) fn literals_as_instants<'a>(sql: &'a str, is_instant: &dyn Fn(&str) -> bool) -> Cow<'a, str> {
+    let bytes = sql.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(p) = memchr::memchr3(b'\'', b'"', b'$', &bytes[i..]).map(|p| i + p) else {
+            break;
+        };
+        if let Some(c) = first_comment_start(bytes, i, p) {
+            i = skip_comment(bytes, c).expect("a comment opens here");
+            continue;
+        }
+        i = p;
+        if bytes[i] != b'\'' || is_escape_string_quote(bytes, i) {
+            i = skip_quoted(bytes, i).unwrap_or(i + 1);
+            continue;
+        }
+        let end = string_literal_end(bytes, i, false);
+        if end > bytes.len() || end < i + 2 || bytes[end - 1] != b'\'' {
+            break;
+        }
+        let instant = || match timestamp_type_of_literal(sql, i, end) {
+            Some(with_zone) => with_zone,
+            None if sql[end..].trim_start().starts_with("::") => false,
+            None => column_compared(sql, i, end).is_some_and(is_instant),
+        };
+        if let Some(text) = bare_timestamp_as_instant(&sql[i + 1..end - 1]).filter(|_| instant()) {
+            let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 8));
+            o.push_str(&sql[copied..i + 1]);
+            o.push_str(&text);
+            copied = end - 1;
+        }
+        i = end;
+    }
+    match out {
+        None => Cow::Borrowed(sql),
+        Some(mut o) => {
+            o.push_str(&sql[copied..]);
+            Cow::Owned(o)
+        }
+    }
+}
+
+/// `body`, a timestamp written with no zone, as the instant it names in the
+/// current zone; `None` for one with a zone and for any other text.
+pub(crate) fn bare_timestamp_as_instant(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    let dated = trimmed.len() >= 8 && trimmed.starts_with(|c: char| c.is_ascii_digit()) && trimmed.contains('-');
+    let time = trimmed.find([' ', 'T']).map_or("", |at| &trimmed[at..]);
+    if !dated || trimmed.contains(['+', 'Z', 'z']) || time.contains('-') {
+        return None;
+    }
+    crate::core::value_codec::parse_timestamp_us(trimmed).map(crate::core::value_codec::show_timestamptz_us)
+}
+
+/// The name of the column the literal at `start..end` is compared with, as
+/// the last part of what is written (`t.w` is `w`); `None` when what stands
+/// beside it is not a plain column.
+fn column_compared(sql: &str, start: usize, end: usize) -> Option<&str> {
+    fn without_word<'t>(text: &'t str, word: &str) -> Option<&'t str> {
+        let text = text.trim_end();
+        let at = text.len().checked_sub(word.len())?;
+        let whole = text.is_char_boundary(at)
+            && text[at..].eq_ignore_ascii_case(word)
+            && (at == 0 || !is_identifier_byte(text.as_bytes()[at - 1]));
+        whole.then(|| &text[..at])
+    }
+    fn without_not(text: &str) -> &str {
+        without_word(text, "NOT").unwrap_or(text)
+    }
+    fn operator_end(b: u8) -> bool {
+        matches!(b, b'<' | b'>' | b'=' | b'!')
+    }
+    fn name_ending(text: &str) -> Option<&str> {
+        let mut text = text.trim_end();
+        while let Some(inner) = text.strip_suffix(')') {
+            let open = inner.rfind('(')?;
+            // `f(w)` is not the column.
+            if inner[..open].trim_end().bytes().last().is_some_and(|b| is_identifier_byte(b) || b == b'"') {
+                return None;
+            }
+            text = inner[open + 1..].trim_end();
+        }
+        let bytes = text.as_bytes();
+        let (name, mut at) = if let Some(inner) = text.strip_suffix('"') {
+            let open = inner.rfind('"')?;
+            (&inner[open + 1..], open)
+        } else {
+            let at = bytes.iter().rposition(|b| !is_identifier_byte(*b)).map_or(0, |p| p + 1);
+            (&text[at..], at)
+        };
+        while at > 0 && bytes[at - 1] == b'.' {
+            at -= 1;
+            at = match text[..at].strip_suffix('"') {
+                Some(inner) => inner.rfind('"')?,
+                None => bytes[..at].iter().rposition(|b| !is_identifier_byte(*b)).map_or(0, |p| p + 1),
+            };
+        }
+        let part_of_more = text[..at].trim_end().bytes().last().is_some_and(|b| matches!(b, b'+' | b'-' | b'*' | b'/' | b'|' | b':' | b'%'));
+        (!name.is_empty() && !part_of_more).then_some(name)
+    }
+    let before = sql[..start].trim_end();
+    let mut operand = None;
+    if before.bytes().last().is_some_and(operator_end) {
+        operand = Some(before.trim_end_matches(['<', '>', '=', '!']));
+    } else if let Some(rest) = without_word(before, "BETWEEN")
+        .or_else(|| without_word(before, "SYMMETRIC").and_then(|b| without_word(b, "BETWEEN")))
+    {
+        operand = Some(without_not(rest));
+    } else if let Some(rest) = without_word(before, "FROM").and_then(|b| without_word(b, "DISTINCT")) {
+        operand = without_word(without_not(rest), "IS");
+    } else if let Some(rest) = without_word(before, "AND") {
+        // The upper bound: the lower one is a literal just before it.
+        let low = rest.trim_end();
+        if let Some(open) = low.strip_suffix('\'').and_then(|l| l.rfind('\'')) {
+            let head = &low[..open];
+            operand = without_word(head, "BETWEEN")
+                .or_else(|| without_word(head, "SYMMETRIC").and_then(|b| without_word(b, "BETWEEN")))
+                .map(without_not);
+        }
+    } else if before.ends_with(['(', ',', '[']) {
+        // A list: back over its other literals to what opens it.
+        let mut list = before;
+        while let Some(rest) = list.strip_suffix(',') {
+            list = rest.trim_end();
+            list = match list.strip_suffix('\'').and_then(|l| l.rfind('\'')) {
+                Some(open) => list[..open].trim_end(),
+                None => return None,
+            };
+        }
+        operand = if let Some(rest) = list.strip_suffix('(') {
+            without_word(rest, "IN").map(without_not)
+        } else if let Some(rest) = list.strip_suffix('[') {
+            without_word(rest, "ARRAY")
+                .and_then(|r| r.trim_end().strip_suffix('('))
+                .and_then(|r| without_word(r, "ANY").or_else(|| without_word(r, "ALL")))
+                .map(|r| r.trim_end().trim_end_matches(['<', '>', '=', '!']))
+        } else {
+            None
+        };
+    }
+    if let Some(name) = operand.and_then(name_ending) {
+        return Some(name);
+    }
+    // `'…' <= w`.
+    let after = sql[end..].trim_start();
+    let right = after.trim_start_matches(['<', '>', '=', '!']);
+    if right.len() == after.len() {
+        return None;
+    }
+    let right = right.trim_start();
+    let mut stop = 0usize;
+    let bytes = right.as_bytes();
+    while stop < bytes.len() && (is_identifier_byte(bytes[stop]) || matches!(bytes[stop], b'.' | b'"')) {
+        stop += 1;
+    }
+    let more = right[stop..].trim_start();
+    if more.starts_with(['(', '+', '-', '*', '/', '|', ':', '%']) {
+        return None;
+    }
+    name_ending(&right[..stop])
+}
+
 /// `body` with its zone resolved away, or `None` when it has none to resolve
 /// (or is not a timestamp, or would not read back as the same instant).
 fn zone_free(body: &str, with_zone: bool) -> Option<String> {
@@ -7197,6 +7367,31 @@ mod tests {
             assert_eq!(t(sql), None, "{sql}");
         }
     }
+    /// A constant a declaration reads as a `timestamptz` gets its offset, by
+    /// its cast or by the column it is compared with; no other does.
+    #[test]
+    fn a_bare_constant_beside_a_timestamptz_gets_its_offset() {
+        let z = |sql: &str| super::literals_as_instants(sql, &|c| c.eq_ignore_ascii_case("w")).into_owned();
+        let (bare, said) = ("'2026-07-01 10:00'", "'2026-07-01 10:00:00+00'");
+        for form in [
+            "w >= #", "(w) = #", "t.w <> #", "\"t\".\"w\" < #", "# < w", "w IS DISTINCT FROM #", "w IS NOT DISTINCT FROM #",
+            "w BETWEEN # AND #", "w NOT BETWEEN # AND #", "w IN (#, #)", "w NOT IN (#)", "w = ANY (ARRAY[#, #])",
+            "#::timestamptz > now()", "TIMESTAMPTZ #", "p > now() AND w = #",
+        ] {
+            assert_eq!(z(&form.replace('#', bare)), form.replace('#', said), "{form}");
+        }
+        for form in [
+            "p >= #", "w::text = #", "p BETWEEN # AND #", "x IN (#)", "#::timestamp = w", "#::text = x", "f(w) = #", "# = x",
+            "w - p = #",
+        ] {
+            let written = form.replace('#', bare);
+            assert_eq!(z(&written), written);
+        }
+        for kept in ["w = '2026-07-01 10:00+02'", "w = '2026-07-01 10:00Z'", "w = 'now'", "w = '20260701'"] {
+            assert_eq!(z(kept), kept);
+        }
+    }
+
     /// Each spelling PostgreSQL types a literal with, rewritten to the value
     /// that type reads; everything else left byte for byte.
     #[test]

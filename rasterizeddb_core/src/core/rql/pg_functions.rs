@@ -2792,7 +2792,10 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             };
             if let Value::Data { bytes, db_type: DbType::ARRAY } = &args[0]
                 && let Some(source) = crate::core::value_codec::array_element_type(bytes)
-                && let Some(target) = tag.clone().or_else(|| (source == DbType::BOOL).then_some(DbType::STRING))
+                && let zone = crate::core::session_zone::current()
+                && let stamped = !zone.is_utc() && matches!(source, DbType::DATETIME | DbType::TIMESTAMP)
+                && let Some(target) =
+                    tag.clone().or_else(|| (source == DbType::BOOL || (stamped && source == DbType::DATETIME)).then_some(DbType::STRING))
                 && source != target
                 && let Some((_, dims, elements)) = crate::core::value_codec::decode_array_dims(bytes)
             {
@@ -2807,7 +2810,13 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                         Some(b) => Value::Data { bytes: b, db_type: source.clone() },
                         None => text_value(text.into_owned()),
                     };
-                    let converted = crate::core::rql::expr::cast(value, &target)?;
+                    // One kind of timestamp from the other is moved by the
+                    // session's zone.
+                    let converted = if stamped {
+                        crate::core::rql::zoned::element_as(value, &source, &target, zone)?
+                    } else {
+                        crate::core::rql::expr::cast(value, &target)?
+                    };
                     cast.push((!converted.is_null()).then(|| text_of(&converted).into_bytes()));
                 }
                 raw = crate::core::value_codec::build_array_dims(

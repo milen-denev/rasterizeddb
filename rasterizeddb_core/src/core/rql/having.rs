@@ -111,6 +111,9 @@ impl ComputedCond {
 pub enum HavingOperand {
     /// Index into [`Having::aggregates`].
     Aggregate(usize),
+    /// The same, a `timestamp` compared with a `timestamptz` in a session
+    /// whose zone is not UTC: as the instant it names there.
+    Instant(usize, crate::core::session_zone::SessionZone),
     /// A constant, already coerced against the aggregate it is compared with.
     Value(HValue),
 }
@@ -337,6 +340,13 @@ impl HavingCond {
                     .get(*i)
                     .cloned()
                     .ok_or_else(|| format!("HAVING reads aggregate {} that was not folded", i)),
+                HavingOperand::Instant(i, zone) => {
+                    let value = values.get(*i).ok_or_else(|| format!("HAVING reads aggregate {} that was not folded", i))?;
+                    let Some(HValue::Bytes { bytes, db_type }) = value else { return Ok(value.clone()) };
+                    let wall = <[u8; 8]>::try_from(bytes.as_slice()).map_err(|_| "a timestamp could not be read".to_string())?;
+                    let us = zone.to_utc(i64::from_le_bytes(wall));
+                    Ok(Some(HValue::Bytes { bytes: us.to_le_bytes().to_vec(), db_type: db_type.clone() }))
+                }
                 HavingOperand::Value(v) => Ok(Some(v.clone())),
             }
         };
@@ -1195,15 +1205,52 @@ impl Parser<'_, '_> {
         // cast's type name is read past.
         if matches!(self.peek().map(|t| &t.tk), Some(Tk::Sym(s)) if s == "::") {
             self.pos += 1;
-            if !matches!(self.peek().map(|t| &t.tk), Some(Tk::Word(_))) {
+            let Some(Tk::Word(name)) = self.peek().map(|t| &t.tk) else {
                 return Err("a cast in HAVING must name a type".to_string());
-            }
+            };
+            let name = name.to_ascii_lowercase();
+            // In another zone than UTC the constant keeps which timestamp it is.
+            let raw = match raw {
+                Raw::Lit { text, quoted: true } if !crate::core::session_zone::current().is_utc() => {
+                    use crate::core::value_codec::{format_timestamp_us, parse_timestamp_local_us, parse_timestamp_us};
+                    let read = match name.as_str() {
+                        "timestamptz" => parse_timestamp_us(&text).map(crate::core::rql::zoned::instant_text),
+                        "timestamp" => parse_timestamp_local_us(&text).map(format_timestamp_us),
+                        _ => None,
+                    };
+                    Raw::Lit { text: read.unwrap_or(text), quoted: true }
+                }
+                raw => raw,
+            };
             self.pos += 1;
             if matches!(self.peek().map(|t| &t.tk), Some(Tk::LPar)) {
                 self.pos = close_of(self.toks, self.pos)?;
             }
+            return Ok(raw);
         }
         Ok(raw)
+    }
+
+    /// Whether aggregate `at` is a `timestamp` (`Some(true)`) or a
+    /// `timestamptz`, asked only in a zone other than UTC, where the two are
+    /// compared as instants.
+    fn wall_clock(&self, at: usize) -> Option<bool> {
+        let stamp = !crate::core::session_zone::current().is_utc() && self.result_of(at).0 == DbType::DATETIME;
+        stamp.then(|| self.aggregates[at].reported_type() == DbType::TIMESTAMP)
+    }
+
+    /// Aggregate `at` beside the constant `text`: the operand to compare, and
+    /// the constant in the form its type reads as the same microseconds.
+    fn beside_constant(&self, at: usize, text: String, quoted: bool) -> (HavingOperand, String) {
+        let zone = crate::core::session_zone::current();
+        if !quoted || self.wall_clock(at) != Some(true) {
+            return (HavingOperand::Aggregate(at), text);
+        }
+        if crate::core::rql::zoned::is_marked_instant(&text) {
+            return (HavingOperand::Instant(at, zone), text);
+        }
+        let read = crate::core::value_codec::parse_timestamp_local_us(&text).map(crate::core::value_codec::format_timestamptz_us);
+        (HavingOperand::Aggregate(at), read.unwrap_or(text))
     }
 
     fn result_of(&self, at: usize) -> (DbType, u32) {
@@ -1224,26 +1271,30 @@ impl Parser<'_, '_> {
                         ta, tb
                     ));
                 }
-                HavingCond::Cmp {
-                    left: HavingOperand::Aggregate(a),
-                    op,
-                    right: HavingOperand::Aggregate(b),
-                }
+                let zone = crate::core::session_zone::current();
+                let (wa, wb) = (self.wall_clock(a), self.wall_clock(b));
+                let side = |at: usize, wall: Option<bool>, other: Option<bool>| match (wall, other) {
+                    (Some(true), Some(false)) => HavingOperand::Instant(at, zone),
+                    _ => HavingOperand::Aggregate(at),
+                };
+                HavingCond::Cmp { left: side(a, wa, wb), op, right: side(b, wb, wa) }
             }
             (Raw::Agg(a), Raw::Lit { text, quoted }) => {
                 let (ty, scale) = self.result_of(a);
+                let (left, text) = self.beside_constant(a, text, quoted);
                 HavingCond::Cmp {
-                    left: HavingOperand::Aggregate(a),
+                    left,
                     op,
                     right: HavingOperand::Value(coerce_constant(&text, quoted, &ty, scale)?),
                 }
             }
             (Raw::Lit { text, quoted }, Raw::Agg(b)) => {
                 let (ty, scale) = self.result_of(b);
+                let (right, text) = self.beside_constant(b, text, quoted);
                 HavingCond::Cmp {
                     left: HavingOperand::Value(coerce_constant(&text, quoted, &ty, scale)?),
                     op,
-                    right: HavingOperand::Aggregate(b),
+                    right,
                 }
             }
             (Raw::Lit { text: x, .. }, Raw::Lit { text: y, .. }) => {
