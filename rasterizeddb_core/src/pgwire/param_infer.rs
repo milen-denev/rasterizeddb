@@ -98,6 +98,12 @@ fn array_of(element: i32) -> Option<i32> {
     })
 }
 
+/// The type of the array a value of type `element` is compared with, `= ANY
+/// ($1)`: `text[]` for a `varchar`, which compares as text.
+fn compared_array_of(element: i32) -> Option<i32> {
+    array_of(if element == 1043 { TEXT } else { element })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     /// A name, possibly qualified: `(qualifier, name)`, unquoted as written.
@@ -1066,7 +1072,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             && prev(3).is_some_and(is_comparison)
         {
             let element = column_at(database, &rel, scratch, &toks, i.checked_sub(4));
-            let array = element.and_then(array_of);
+            let array = element.and_then(compared_array_of);
             if array.is_some() {
                 set(n, array, &mut oids);
                 continue;

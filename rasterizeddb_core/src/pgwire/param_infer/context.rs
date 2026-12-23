@@ -7,8 +7,8 @@
 //! ([`Context::type_of`]), as far as they say it; `None` where they do not.
 
 use super::{
-    Relations, Scratch, TEXT, Tok, array_of, column_at, column_oid, compared_after, compares, distinct_before,
-    insert_target_columns, type_at,
+    Relations, Scratch, TEXT, Tok, array_of, column_at, column_oid, compared_after, compared_array_of, compares,
+    distinct_before, insert_target_columns, type_at,
 };
 use crate::core::database::Database;
 use std::ops::Range;
@@ -29,6 +29,9 @@ const TIMESTAMP: i32 = 1114;
 const TIMESTAMPTZ: i32 = 1184;
 const INTERVAL: i32 = 1186;
 const TEXT_ARRAY: i32 = 1009;
+const BYTEA: i32 = 17;
+const BIT: i32 = 1560;
+const VARBIT: i32 = 1562;
 
 /// Expressions inside expressions are followed this far.
 const DEPTH: usize = 24;
@@ -123,14 +126,12 @@ fn operand_beside(op: &str, other: i32, right: bool) -> Option<(i32, Place)> {
         "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=" => return Some((other, Place::Value)),
         "@>" | "<@" | "&&" => return Some((other, Place::Value)),
         "+" => match other {
-            TIMESTAMP | TIMESTAMPTZ | TIME => INTERVAL,
-            INTERVAL if right => INTERVAL,
+            TIMESTAMP | TIMESTAMPTZ | TIME | INTERVAL => INTERVAL,
             _ if number => other,
             _ => return None,
         },
         "-" => match other {
-            TIMESTAMP | TIMESTAMPTZ | TIME | DATE => other,
-            INTERVAL if right => INTERVAL,
+            TIMESTAMP | TIMESTAMPTZ | TIME | DATE | INTERVAL => other,
             JSONB if right => TEXT,
             _ if number => other,
             _ => return None,
@@ -145,7 +146,8 @@ fn operand_beside(op: &str, other: i32, right: bool) -> Option<(i32, Place)> {
         "&" | "|" | "#" if number => other,
         "<<" | ">>" if number => INT4,
         "||" => match other {
-            JSONB => JSONB,
+            JSONB | BYTEA => other,
+            BIT | VARBIT => VARBIT,
             t if is_array(t) => t,
             _ => TEXT,
         },
@@ -169,6 +171,8 @@ fn result_of(op: &str, left: Option<i32>, right: Option<i32>) -> Option<i32> {
                 (Some(JSONB), _) | (_, Some(JSONB)) => Some(JSONB),
                 (Some(t), _) | (_, Some(t)) if is_array(t) => Some(t),
                 (None, None) => None,
+                (Some(BYTEA), _) | (_, Some(BYTEA)) => Some(BYTEA),
+                (Some(BIT | VARBIT), _) | (_, Some(BIT | VARBIT)) => Some(VARBIT),
                 _ => Some(TEXT),
             };
         }
@@ -597,6 +601,7 @@ impl Context<'_> {
             },
             "length" | "char_length" | "character_length" | "octet_length" | "position" | "strpos" | "ascii" | "array_length"
             | "cardinality" | "ntile" => INT4,
+            "substr" if argument(0) == Some(BYTEA) => BYTEA,
             // Of a range, its bound.
             "lower" | "upper" => match argument(0) {
                 Some(3904) => INT4,
@@ -750,7 +755,7 @@ impl Context<'_> {
             // `x + 1 = ANY($1)`.
             Some(name) if ["ANY", "ALL", "SOME"].iter().any(|w| name.eq_ignore_ascii_case(w)) => {
                 let end = open.checked_sub(3).filter(|_| compares(&toks[open - 2]))?;
-                value(self.type_of(self.left_operand(end, 5), 0).and_then(array_of))
+                value(self.type_of(self.left_operand(end, 5), 0).and_then(compared_array_of))
             }
             Some(name) => self.argument_place(name, position, &items, &fellows),
             None if items.len() > 1 => value(self.row_place(open, position)),

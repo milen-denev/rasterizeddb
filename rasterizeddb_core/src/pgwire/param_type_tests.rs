@@ -103,6 +103,9 @@ async fn an_untyped_parameter_is_described_by_what_it_stands_beside() {
         ("select t || $1 from w", &[25]),
         ("select arr || $1 from w", &[1007]),
         ("select j || $1 from w", &[3802]),
+        ("select $1 + iv from w", &[1186]),
+        ("select '\\x01'::bytea || $1", &[17]),
+        ("select t::varchar = any($1) from w", &[1009]),
         ("select j ->> $1 from w", &[25]),
         ("select j ?| $1 from w", &[1009]),
         ("select j @> $1 from w", &[3802]),
@@ -156,6 +159,8 @@ async fn an_untyped_number_beside_a_date_or_text_is_read_as_one() {
         ("select id from w where (t, id) = ($1, $2)", &["10", "1"], "1"),
         ("select id from w where $1 in (t, 'y')", &["10"], "1"),
         ("select coalesce(t, $1) from w order by id", &["5"], "10,x"),
+        ("select $1::interval < $2::interval", &["9 days", "10 days"], "t"),
+        ("select $1::date = $2::date", &["20240105", "2024-01-05"], "t"),
     ] {
         let rows = bound(&db, &mut s, sql, values).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(column(&rows).join(","), want, "{sql}");
