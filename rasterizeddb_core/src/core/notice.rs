@@ -119,7 +119,7 @@ pub fn within(doing: &str, error: &str) -> String {
             && !rest.is_empty()
     });
     match code {
-        Some((code, rest)) if raised(error).is_none() => format!("{code}: {doing}: {rest}"),
+        Some((code, rest)) if raised(error).is_none() && raised(bare).is_none() => format!("{code}: {doing}: {rest}"),
         _ => format!("{doing}: {error}"),
     }
 }
@@ -333,6 +333,10 @@ mod tests {
         collect(async {
             raise("P0001", "23505: said by a function", Fields::default());
             assert_eq!(within("a", "23505: said by a function"), "a: 23505: said by a function");
+            assert_eq!(
+                within("a", "subquery failed: 23505: said by a function"),
+                "a: subquery failed: 23505: said by a function"
+            );
         })
         .await;
         for (error, code) in [("53100: database \"d\" is full", "53100"), ("42501: not approved", "42501")] {
