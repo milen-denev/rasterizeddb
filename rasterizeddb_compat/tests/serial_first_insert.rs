@@ -244,6 +244,42 @@ async fn an_index_over_the_ids_saves_reading_the_table() {
     }
 }
 
+/// An index that cannot name the highest ids does not answer for them: one
+/// by hash, one with another column in front. The table is read. A
+/// partitioned table's ids go on from the highest in any partition.
+///
+/// Mutation: `largest_by_index` answering for an index it has no plan for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_index_that_cannot_say_leaves_the_table_to_be_read() {
+    let _alone = ALONE.lock().await;
+    let mut site = Site::start("cannot_say").await;
+    let mut c = site.connect().await;
+    let tables = [("by_hash", "USING hash (id)"), ("behind", "(v, id)")];
+    for (table, index) in tables {
+        run(&mut c, &format!("CREATE TABLE {table} (id BIGSERIAL, v BIGINT)")).await;
+        run(&mut c, &format!("CREATE INDEX {table}_i ON {table} {index}")).await;
+        run(&mut c, &format!("INSERT INTO {table} (id, v) SELECT 100000 + g, -g FROM generate_series(1, 9000) AS g")).await;
+    }
+    run(&mut c, "CREATE TABLE parts (id BIGSERIAL, v BIGINT) PARTITION BY RANGE (v)").await;
+    run(&mut c, "CREATE TABLE parts_low PARTITION OF parts FOR VALUES FROM (0) TO (100)").await;
+    run(&mut c, "CREATE TABLE parts_high PARTITION OF parts FOR VALUES FROM (100) TO (200)").await;
+    run(&mut c, "INSERT INTO parts (id, v) VALUES (100007, 1), (300, 101)").await;
+    drop(c);
+    site.restart(true).await;
+    let mut c = site.connect().await;
+    for (table, _) in tables {
+        site.indexes_ready(table).await;
+        let read = TABLES_READ.load(Ordering::Relaxed);
+        let id = number(&mut c, &format!("INSERT INTO {table} (v) VALUES (0) RETURNING id")).await;
+        assert_eq!(id, 109_001, "{table}");
+        assert_eq!(TABLES_READ.load(Ordering::Relaxed) - read, 1, "{table}: not read");
+    }
+    // Into the partition whose own rows are the lower ones.
+    assert_eq!(number(&mut c, "INSERT INTO parts (v) VALUES (150) RETURNING id").await, 100_008);
+    drop(c);
+    site.end();
+}
+
 /// Each counter of a table with several takes its own column's largest,
 /// whatever their widths and wherever they stand in the row.
 ///
@@ -274,8 +310,8 @@ async fn every_counter_of_a_table_takes_its_own_column() {
 /// A `nextval` waits for a table another session holds exclusively, and that
 /// session's own first insert goes on meanwhile.
 ///
-/// Mutation: `sequence::Reading` taken before the table's lock (both wait
-/// for ever).
+/// Mutations: `sequence::Reading` taken before the table's lock (both wait
+/// for ever); `prepare_statement` answering XX000 for a wait given up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nextval_waiting_for_the_table_does_not_stop_its_holders_insert() {
     let _alone = ALONE.lock().await;
@@ -289,6 +325,14 @@ async fn a_nextval_waiting_for_the_table_does_not_stop_its_holders_insert() {
     let mut holder = site.connect().await;
     run(&mut holder, "BEGIN").await;
     run(&mut holder, "LOCK TABLE x IN ACCESS EXCLUSIVE MODE").await;
+    // One that gives up says so by its code, as any statement does.
+    let mut hurried = site.connect().await;
+    run(&mut hurried, "SET statement_timeout = 300").await;
+    let gave_up = tokio::time::timeout(LIMIT, hurried.execute("SELECT nextval('x_id_seq')")).await.expect("still waiting");
+    let gave_up = gave_up.expect_err("the table is locked");
+    let code = gave_up.as_database_error().and_then(|e| e.code()).map(|c| c.into_owned());
+    assert_eq!(code.as_deref(), Some("57014"), "{gave_up}");
+    drop(hurried);
     let mut other = site.connect().await;
     let waiting = tokio::spawn(async move { number(&mut other, "SELECT nextval('x_id_seq')").await });
     tokio::time::sleep(Duration::from_millis(500)).await;

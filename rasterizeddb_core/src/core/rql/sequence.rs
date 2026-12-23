@@ -1348,7 +1348,8 @@ mod tests {
         assert!(is_read(DB, name, "rd") && is_floored(DB, name, "rd"));
         forget_table_floors(DB, "rd");
         assert!(!is_read(DB, name, "rd"));
-        restart(DB, name, 11);
+        // (No other test's: they share the database and end their own.)
+        restart(DB, name, 21);
         mark_read(DB, name, "rd");
         assert!(!is_read(DB, name, "rd"), "marked while the restart could still roll back");
         forget(DB, &[name.to_string()]);
