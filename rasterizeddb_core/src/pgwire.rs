@@ -178,6 +178,8 @@ mod columnar_settle_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_crdb_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod large_copy_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_files_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod partition_concurrency_tests;

@@ -11,7 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// What `sql` is answered with: each `CopyData` as it came, and the tag or
 /// the error.
-async fn copied(db: &Arc<Database>, s: &mut Session, sql: &str) -> (Vec<u8>, Result<String, String>) {
+pub(super) async fn copied(db: &Arc<Database>, s: &mut Session, sql: &str) -> (Vec<u8>, Result<String, String>) {
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     let mut data = Vec::new();
     loop {
@@ -29,7 +29,7 @@ async fn copied(db: &Arc<Database>, s: &mut Session, sql: &str) -> (Vec<u8>, Res
 }
 
 /// `COPY table FROM STDIN (FORMAT crdb)` of `file`.
-async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, file: &[u8]) -> Result<String, String> {
+pub(super) async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, file: &[u8]) -> Result<String, String> {
     // (What the client sends waits in the pipe until it is read.)
     s.client.write_u8(b'd').await.unwrap();
     s.client.write_i32(file.len() as i32 + 4).await.unwrap();
