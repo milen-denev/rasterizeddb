@@ -117,13 +117,13 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 
 /// Room to read a long text (`large_memory::text_need`), held while it is
 /// taken apart: the engine asks for its own once the statement is sent.
-async fn room_to_read(sql: &[u8], mode: Mode) -> Result<Option<crate::core::large_memory::Room>, MyError> {
-    use crate::core::large_memory::{room_for_text, text_need_by};
+async fn room_to_read(database: &str, sql: &[u8], mode: Mode) -> Result<Option<crate::core::large_memory::Room>, MyError> {
+    use crate::core::large_memory::{room_for_text_in, text_need_by};
     let need = text_need_by(sql, |text, i| lex::skip(text, i, mode));
     if need == 0 {
         return Ok(None);
     }
-    match Box::pin(room_for_text(sql.len() as u64, need)).await {
+    match Box::pin(room_for_text_in(database, sql.len() as u64, need)).await {
         Ok(room) => Ok(Some(room)),
         Err(e) => {
             Err(results::error_from_engine(&PgNotice { code: "53200".into(), message: e.to_string(), ..Default::default() }))
@@ -248,6 +248,7 @@ pub(crate) struct Session {
         (
             Vec<MyColumn>,
             std::collections::VecDeque<Vec<Option<String>>>,
+            crate::pgwire::proxied::KeptRows,
         ),
     >,
     /// The error last written, for a procedure's handlers.
@@ -1557,6 +1558,7 @@ impl Session {
         let mut error = None;
         let mut fields = Vec::new();
         let mut rows = Vec::new();
+        let mut kept = crate::pgwire::proxied::KeptRows::default();
         loop {
             let frame = match b.next().await {
                 Ok(f) => f,
@@ -1568,8 +1570,14 @@ impl Session {
             match frame.tag {
                 b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                 b'T' => fields = parse_row_description(frame.body).unwrap_or_default(),
+                b'D' if error.is_some() => {}
                 b'D' => {
                     if let Ok(cells) = data_row_cells(frame.body) {
+                        if let Err(full) = kept.keep(frame.body.len(), cells.len()) {
+                            rows = Vec::new();
+                            error = Some(full);
+                            continue;
+                        }
                         rows.push(
                             cells
                                 .iter()
@@ -1978,7 +1986,7 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn com_query(&mut self, sql: &[u8]) -> io::Result<()> {
-        let room = match room_to_read(sql, self.mode()).await {
+        let room = match room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), sql, self.mode()).await {
             Ok(room) => room,
             Err(e) => {
                 self.err(&e);
@@ -3724,7 +3732,7 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn com_prepare(&mut self, sql: &[u8]) -> io::Result<()> {
-        let room = match room_to_read(sql, self.mode()).await {
+        let room = match room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), sql, self.mode()).await {
             Ok(room) => room,
             Err(e) => {
                 self.err(&e);
@@ -4086,24 +4094,49 @@ impl Session {
             }
         }
         let began = failed.is_none();
-        let mut reader = super::load::Reader::new(spec.format.clone(), spec.ignore_lines);
+        // One statement, all of the file included: its time, a KILL and the
+        // client leaving end it.
+        let whole = began && self.bridge().begin_whole();
+        let mut open = began;
+        // A record has a slot for each column, of which a statement takes
+        // 65535.
+        let at_once = (60_000 / columns.len().max(1)).clamp(1, 1000);
+        let mut reader = super::load::Reader::new(spec.format.clone(), spec.ignore_lines, targets.len());
         let mut pending: Vec<Vec<Option<Vec<u8>>>> = Vec::new();
+        let mut pending_bytes = 0usize;
+        // What is here of the file, once it is much.
+        let mut held = crate::core::large_memory::Growth::default();
         let (mut records, mut inserted) = (0u64, 0u64);
         loop {
             // Every packet is read, an error or not: the client sends the
             // whole file and then an empty packet.
-            let chunk = self.io.read().await?;
+            let chunk = self.loaded_packet(open).await?;
             let done = chunk.is_empty();
-            let rows = if done {
-                reader.finish()
-            } else {
-                reader.feed(&chunk)
-            };
-            records += rows.len() as u64;
             if failed.is_none() {
+                // What came, and the values made of it.
+                let here = (reader.held() + chunk.len()) as u64 * 2;
+                if reader.held() + chunk.len() > super::load::LONGEST_LINE + (64 << 20) {
+                    failed = Some(MyError::new(1105, "HY000", "a line of the file is longer than 1 GB"));
+                } else if let Err(why) = held.reach(here) {
+                    failed = Some(MyError::new(1041, "HY000", why));
+                } else {
+                    reader.feed(&chunk);
+                }
+            }
+            drop(chunk);
+            while failed.is_none() {
+                if let Err(e) = self.step().await {
+                    failed = Some(e);
+                    break;
+                }
+                let rows = reader.records(done, at_once - pending.len());
+                records += rows.len() as u64;
+                pending_bytes += rows.iter().flatten().flatten().map(Vec::len).sum::<usize>();
                 pending.extend(rows);
-                if pending.len() >= 1000 || (done && !pending.is_empty()) {
+                let more = pending.len() == at_once;
+                if more || pending_bytes >= 4 << 20 || (done && !pending.is_empty()) {
                     let batch = std::mem::take(&mut pending);
+                    pending_bytes = 0;
                     match self
                         .insert_loaded(
                             &database,
@@ -4119,26 +4152,46 @@ impl Session {
                         Err(e) => failed = Some(e),
                     }
                 }
+                if !more {
+                    break;
+                }
+            }
+            if failed.is_some() {
+                // Undone now: the client may go on sending for long, and
+                // nothing is kept or locked for it meanwhile.
+                reader = super::load::Reader::new(Default::default(), 0, 1);
+                pending = Vec::new();
+                held = Default::default();
+                if std::mem::take(&mut open) {
+                    // Undone also when the statement was stopped.
+                    let _ = self.bridge().over();
+                    if in_block {
+                        let _ = self.silent("ROLLBACK TO SAVEPOINT rdb_mysql_load").await;
+                        let _ = self.silent("RELEASE SAVEPOINT rdb_mysql_load").await;
+                    } else {
+                        let _ = self.silent("ROLLBACK").await;
+                    }
+                }
+            } else if reader.held() == 0 && pending.is_empty() {
+                held = Default::default();
             }
             if done {
                 break;
             }
         }
-        if began {
-            let end = match (&failed, in_block, autocommit) {
-                (None, true, _) => Some("RELEASE SAVEPOINT rdb_mysql_load"),
-                (None, false, true) => Some("COMMIT"),
-                (None, false, false) => None,
-                (Some(_), true, _) => Some("ROLLBACK TO SAVEPOINT rdb_mysql_load"),
-                (Some(_), false, _) => Some("ROLLBACK"),
+        if whole {
+            self.bridge().end_whole();
+        }
+        if open {
+            let end = match (in_block, autocommit) {
+                (true, _) => Some("RELEASE SAVEPOINT rdb_mysql_load"),
+                (false, true) => Some("COMMIT"),
+                (false, false) => None,
             };
-            if let Some(end) = end {
-                if let Err(e) = self.silent(end).await {
-                    failed.get_or_insert(results::error_from_engine(&e));
-                }
-            }
-            if in_block && failed.is_some() {
-                let _ = self.silent("RELEASE SAVEPOINT rdb_mysql_load").await;
+            if let Some(end) = end
+                && let Err(e) = self.silent(end).await
+            {
+                failed = Some(results::error_from_engine(&e));
             }
         }
         if let Some(e) = failed {
@@ -4152,6 +4205,26 @@ impl Session {
         let warnings = self.warnings.len() as u16;
         results::write_ok(&mut self.io, inserted, 0, status, warnings, &info, false);
         Ok(true)
+    }
+
+    /// The next packet of the file. A client that sends nothing until the
+    /// statement's time is over ends its connection, as MySQL's
+    /// `net_read_timeout` does: what it wrote is locked until then.
+    async fn loaded_packet(&mut self, open: bool) -> io::Result<Vec<u8>> {
+        const LOOK: std::time::Duration = std::time::Duration::from_millis(250);
+        let read = self.io.read();
+        tokio::pin!(read);
+        loop {
+            if let Ok(read) = tokio::time::timeout(LOOK, &mut read).await {
+                return read;
+            }
+            if open
+                && let Some(bridge) = self.bridge.as_mut()
+                && let Err(why) = bridge.look()
+            {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, why.message));
+            }
+        }
     }
 
     /// One batch of a LOAD DATA's records as one INSERT.
@@ -4353,6 +4426,7 @@ impl Session {
         prepared: &Prepared,
         values: Vec<Option<ParamValue>>,
     ) -> Result<(), MyError> {
+        let mut kept = crate::pgwire::proxied::KeptRows::default();
         let (fields, rows) = match &prepared.engine_name {
             Some(name) => {
                 let params: Vec<(i16, Option<Vec<u8>>)> = values
@@ -4386,8 +4460,14 @@ impl Session {
                     match frame.tag {
                         b'E' if error.is_none() => error = Some(PgNotice::parse(frame.body)),
                         b'T' => fields = parse_row_description(frame.body).unwrap_or_default(),
+                        b'D' if error.is_some() => {}
                         b'D' => {
                             if let Ok(cells) = data_row_cells(frame.body) {
+                                if let Err(full) = kept.keep(frame.body.len(), cells.len()) {
+                                    rows = std::collections::VecDeque::new();
+                                    error = Some(full);
+                                    continue;
+                                }
                                 rows.push_back(
                                     cells
                                         .iter()
@@ -4432,6 +4512,10 @@ impl Session {
                     .fetch(&sql)
                     .await
                     .map_err(|e| results::error_from_engine(&e))?;
+                for row in &rows {
+                    let bytes: usize = row.iter().flatten().map(String::len).sum();
+                    kept.keep(bytes, row.len()).map_err(|e| results::error_from_engine(&e))?;
+                }
                 (fields, rows.into_iter().collect())
             }
         };
@@ -4450,7 +4534,7 @@ impl Session {
         } else {
             results::write_eof(&mut self.io, status, warnings);
         }
-        self.cursors.insert(id, (columns, rows));
+        self.cursors.insert(id, (columns, rows, kept));
         Ok(())
     }
 
@@ -4459,7 +4543,7 @@ impl Session {
         let id = r.u32().unwrap_or(0);
         let n = r.u32().unwrap_or(0).max(1) as usize;
         log::debug!("COM_STMT_FETCH statement {id}: {n} rows");
-        let Some((columns, mut rows)) = self.cursors.remove(&id) else {
+        let Some((columns, mut rows, kept)) = self.cursors.remove(&id) else {
             self.err(&MyError::new(
                 1421,
                 "HY000",
@@ -4486,7 +4570,7 @@ impl Session {
             results::write_eof(&mut self.io, status, warnings);
         }
         if !rows.is_empty() {
-            self.cursors.insert(id, (columns, rows));
+            self.cursors.insert(id, (columns, rows, kept));
         }
     }
 }
@@ -5305,6 +5389,10 @@ impl Session {
             // Every turn of a loop runs its body here, an empty one too.
             if let Err(e) = self.step().await {
                 return Ok(Ctl::Fail(e));
+            }
+            // Procedures that call each other add up.
+            if crate::core::stack_limit::low_for_a_statement() {
+                return Ok(Ctl::Fail(super::routine::too_deep()));
             }
             for s in list {
                 match self.run_s(ctx, s).await? {

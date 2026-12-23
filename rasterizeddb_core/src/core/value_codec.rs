@@ -2061,6 +2061,8 @@ pub fn compare_array_elements(oid: i32, x: &[u8], y: &[u8]) -> std::cmp::Orderin
 }
 
 fn element_order(typed: Option<&crate::core::db_type::DbType>, x: &[u8], y: &[u8]) -> std::cmp::Ordering {
+    // Both are read from their text.
+    crate::core::cancel::must_turn(128 + x.len() + y.len());
     if let Some(t) = typed
         && let (Ok(xs), Ok(ys)) = (std::str::from_utf8(x), std::str::from_utf8(y))
         && let (Some(xe), Some(ye)) = (encode_element(t, xs), encode_element(t, ys))

@@ -201,7 +201,12 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
             })
         } else {
             let all = implicit.get_or_insert_with(|| sequence_catalog::implicit_sequences(database));
-            match all.iter().find(|(s, _, _)| *s == name) {
+            // Its column's own table, by which it is named; not one that
+            // reads it too (`CREATE TABLE … (LIKE …)`), which may be
+            // another's.
+            let own = |(s, table, column): &&(String, String, String)| *s == format!("{table}_{column}_seq").to_ascii_lowercase();
+            let mut readers = all.iter().filter(|(s, _, _)| *s == name);
+            match readers.clone().find(own).or_else(|| readers.next()) {
                 Some((_, table, _)) => (table.clone(), if func == "currval" { &["SELECT"] } else { &["INSERT", "UPDATE"] }),
                 // Neither owned nor a column's: a superuser's alone.
                 None => (name.clone(), &["USAGE"]),

@@ -558,8 +558,8 @@ pub(crate) struct NativeSession {
     /// replaces it until the block ends.
     statement_timeout_ms: Option<u64>,
     /// What the database's tenant allows a statement, in milliseconds,
-    /// whatever the listener, the role or a `SET` says
-    /// ([`super::tenant_timeout_cap`]).
+    /// whatever the listener, the role or a `SET` says: for a test, in place
+    /// of what the policy gives now ([`super::tenant_timeout_cap`]).
     tenant_timeout_ms: Option<u64>,
 }
 
@@ -618,7 +618,6 @@ impl NativeSession {
         authenticated: bool,
         multiplexed: bool,
     ) -> Self {
-        let tenant_timeout_ms = super::tenant_timeout_cap(&database.name, superuser);
         Self {
             database,
             user: user.to_string(),
@@ -638,7 +637,7 @@ impl NativeSession {
             temp_session: fastrand::u64(..),
             text_shapes: std::sync::Mutex::new(std::collections::HashMap::new()),
             statement_timeout_ms: None,
-            tenant_timeout_ms,
+            tenant_timeout_ms: None,
         }
     }
 
@@ -1622,7 +1621,9 @@ impl NativeSession {
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
             None => super::native_statement_limit(listener),
         };
-        let timeout = match self.tenant_timeout_ms {
+        // Asked for each statement: a limit changed since holds here too.
+        let tenant = self.tenant_timeout_ms.or_else(|| super::tenant_timeout_cap(&self.database.name, self.superuser));
+        let timeout = match tenant {
             None => timeout,
             cap => super::bounded_timeout(timeout.map(|t| (t.as_millis() as u64).max(1)), cap)
                 .filter(|ms| *ms > 0)
@@ -1658,6 +1659,7 @@ impl NativeSession {
         );
         // Its tenant's bound, which no SET lifts.
         state.tenant_timeout_ms = self.tenant_timeout_ms;
+        state.tenant_held = !self.superuser;
         // The listener's bound on a statement; a block's own SET replaces it.
         if self.statement_timeout_ms.is_some() {
             state.statement_timeout_ms = self.statement_timeout_ms;
@@ -1776,6 +1778,8 @@ pub(super) struct NativeSink {
     scan: usize,
     /// The current result's rows kept so far.
     kept: u64,
+    /// The room `out` takes.
+    room: crate::core::large_memory::Growth,
 }
 
 /// What a simple query was sent with, past its header.
@@ -1795,6 +1799,7 @@ impl NativeSink {
             cap,
             scan: 1,
             kept: 0,
+            room: Default::default(),
         }
     }
 
@@ -1845,6 +1850,11 @@ impl AsyncWrite for NativeSink {
         _cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
+        // The answer is kept whole. (A failure is said as the statement's.)
+        let bytes = (self.out.len() + buf.len()) as u64;
+        if let Err(why) = self.room.reach(bytes) {
+            return std::task::Poll::Ready(Err(io::Error::new(io::ErrorKind::OutOfMemory, why)));
+        }
         self.out.extend_from_slice(buf);
         self.trim();
         std::task::Poll::Ready(Ok(buf.len()))

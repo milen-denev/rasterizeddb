@@ -1358,15 +1358,22 @@ pub async fn inline_calls(
     let mut cache: std::collections::HashMap<String, Vec<Routine>> = std::collections::HashMap::new();
     let mut text = sql.to_string();
     let mut changed = false;
+    let most = crate::core::stack_limit::most_text(sql.len());
     for _ in 0..MAX_DEPTH {
         let known = |n: &str| database.functions.names.contains_key(n);
         let found = calls_in(&text, &known);
         // The outermost calls this pass: one inside another's arguments is
         // put into that body and inlined by the next.
+        // They come by where they start, so one that ends no later than an
+        // outermost one before it is inside that one.
+        let mut reached = 0;
         let calls: Vec<Call> = found
-            .iter()
-            .filter(|c| !found.iter().any(|o| o.span != c.span && o.span.start <= c.span.start && c.span.end <= o.span.end))
-            .map(|c| Call { span: c.span.clone(), name: c.name.clone(), args: c.args.clone() })
+            .into_iter()
+            .filter(|c| {
+                let outermost = c.span.end > reached;
+                reached = reached.max(c.span.end);
+                outermost
+            })
             .collect();
         if calls.is_empty() {
             return Ok(changed.then_some(text));
@@ -1377,7 +1384,16 @@ pub async fn inline_calls(
             .map(|r| (r.span.start, r.aliased))
             .collect();
         let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        let mut grown = text.len();
         for call in &calls {
+            // The text before a call is read again for it, and a function
+            // that calls itself twice doubles the text in each pass.
+            crate::core::cancel::turn_async(crate::core::cancel::A_ROW + text.len())
+                .await
+                .map_err(|e| (crate::pgwire::sqlstate_for(&e), e))?;
+            if grown > most {
+                return Err(("54000", "the statement is too long once its functions are written out".to_string()));
+            }
             if !cache.contains_key(&call.name) {
                 let found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
                 cache.insert(call.name.clone(), found);
@@ -1455,6 +1471,7 @@ pub async fn inline_calls(
                 None if bare_select_item(&text, &call.span) => format!("{text_for} AS {}", crate::core::rql::views::quote_ident(&call.name)),
                 _ => text_for,
             };
+            grown += text_for.len();
             replaced.push((call.span.clone(), text_for));
         }
         if replaced.is_empty() {

@@ -757,6 +757,8 @@ pub struct Combined {
     /// Each output column's family, the type that set it, and whether that
     /// was a string constant ([`Combined::same_families`]).
     families: Vec<Option<(u8, DbType, bool)>>,
+    /// The memory the kept rows and keys take.
+    room: crate::core::large_memory::Growth,
 }
 
 impl Combined {
@@ -798,6 +800,7 @@ impl Combined {
             ops: parts.ops.iter().map(|op| op.kind).collect(),
             constant: parts.branches.iter().map(|b| constant_branch(b).is_some()).collect(),
             families: Vec::new(),
+            room: crate::core::large_memory::Growth::in_engine(),
         })
     }
 
@@ -819,6 +822,7 @@ impl Combined {
         let mut shown: Vec<bool> = Vec::new();
         for row in serialized_rows(rows) {
             let row = row.map_err(read)?;
+            crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
             for (position, cell) in serialized_cells(row).map_err(read)?.enumerate() {
                 let cell = cell.map_err(read)?;
                 if shown.len() <= position {
@@ -898,6 +902,7 @@ impl Combined {
                 break;
             }
             let row = row.map_err(|e| format!("a UNION branch's rows could not be read: {}", e))?;
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
             if distinct {
                 key.clear();
                 duplicate_key(row, &self.documents, rescale, &self.widen, &self.collations, &mut key)
@@ -926,6 +931,8 @@ impl Combined {
             } else {
                 self.out.extend_from_slice(row);
             }
+            // With the branch's rows, which are read meanwhile.
+            self.room.reach((rows.len() + self.out.capacity() + self.keys.capacity()) as u64)?;
         }
         Ok(())
     }
@@ -945,13 +952,19 @@ impl Combined {
             self.same_families(bytes, branch)?;
         }
         let mut sets: Vec<Vec<SetRow<'_>>> = Vec::with_capacity(leaves.len());
+        let mut room = crate::core::large_memory::Growth::in_engine();
+        let mut held = 0u64;
         for (branch, bytes) in leaves.iter().enumerate() {
             let rescale = self.rescale.as_ref().and_then(|r| r.get(branch)).map(Vec::as_slice);
             let mut rows = Vec::new();
             for row in serialized_rows(bytes) {
                 let row = row.map_err(read)?;
+                crate::core::cancel::turn(2 * crate::core::cancel::A_ROW + row.len())?;
                 let mut key = Vec::new();
                 duplicate_key(row, &self.documents, rescale, &self.widen, &self.collations, &mut key).map_err(read)?;
+                // Its key again where it is looked for among the others.
+                held += 2 * key.len() as u64 + 128;
+                room.reach(held)?;
                 rows.push(SetRow { branch, row, key });
             }
             sets.push(rows);
@@ -991,6 +1004,7 @@ impl Combined {
     /// Keeps one row of branch `branch` as it is, widened or rescaled as the
     /// column says.
     fn keep(&mut self, row: &[u8], branch: usize) -> Result<(), String> {
+        crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
         let rescale: Option<Vec<Option<u32>>> = self.rescale.as_ref().and_then(|r| r.get(branch)).cloned();
         self.starts.push(self.out.len());
         if self.widen.iter().any(Option::is_some) || rescale.is_some() {
@@ -999,12 +1013,17 @@ impl Combined {
         } else {
             self.out.extend_from_slice(row);
         }
-        Ok(())
+        self.room.reach(self.out.capacity() as u64)
     }
 
     /// The combined rows, sorted, offset and limited, after what `out` began
     /// with.
-    pub fn finish(self) -> Result<Vec<u8>, String> {
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        // Each row's cells while it is sorted, and the rows once more.
+        let again = if self.limit.is_some() { 0 } else { self.out.len() };
+        if !self.sort.is_empty() || self.offset > 0 {
+            self.room.reach((self.out.capacity() + self.keys.capacity() + again + 128 * self.starts.len()) as u64)?;
+        }
         let base = self.starts.first().copied().unwrap_or(self.out.len());
         let row_at = |i: usize| -> &[u8] {
             let end = self.starts.get(i + 1).copied().unwrap_or(self.out.len());
@@ -1015,6 +1034,7 @@ impl Combined {
             // Each row's sort cells, read once rather than once per comparison.
             let mut cells: Vec<Vec<Option<(DbType, &[u8])>>> = Vec::with_capacity(order.len());
             for i in 0..self.starts.len() {
+                crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
                 let mut row: Vec<Option<(DbType, &[u8])>> = Vec::new();
                 for cell in serialized_cells(row_at(i)).map_err(|e| e.to_string())? {
                     let cell = cell.map_err(|e| e.to_string())?;
@@ -1034,6 +1054,7 @@ impl Combined {
             // branches produced them in.
             order.sort_by(|&a, &b| {
                 for key in &self.sort {
+                    crate::core::cancel::must_turn(32);
                     let document = documents.get(key.position).copied().unwrap_or(false);
                     let ord = compare_cells(
                         cells[a][key.position].as_ref(),
@@ -1066,7 +1087,9 @@ impl Combined {
         let mut out = Vec::with_capacity(self.out.len());
         out.extend_from_slice(&self.out[..base]);
         for &i in picked {
-            out.extend_from_slice(row_at(i));
+            let row = row_at(i);
+            crate::core::cancel::turn(crate::core::cancel::A_ROW + row.len())?;
+            out.extend_from_slice(row);
         }
         Ok(out)
     }
@@ -1085,10 +1108,18 @@ struct SetRow<'a> {
     key: Vec<u8>,
 }
 
+impl SetRow<'_> {
+    /// One look at this row by its key: a turn of the statement's.
+    fn looked_at(&self) {
+        crate::core::cancel::must_turn(crate::core::cancel::A_ROW + self.key.len());
+    }
+}
+
 /// How many times each key appears in `rows`.
 fn key_counts(rows: &[SetRow<'_>]) -> std::collections::HashMap<Vec<u8>, usize> {
     let mut counts = std::collections::HashMap::with_capacity(rows.len());
     for r in rows {
+        r.looked_at();
         *counts.entry(r.key.clone()).or_insert(0) += 1;
     }
     counts
@@ -1101,7 +1132,12 @@ fn union_rows<'a>(mut a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<
         return a;
     }
     let mut seen = std::collections::HashSet::with_capacity(a.len());
-    a.into_iter().filter(|r| seen.insert(r.key.clone())).collect()
+    a.into_iter()
+        .filter(|r| {
+            r.looked_at();
+            seen.insert(r.key.clone())
+        })
+        .collect()
 }
 
 /// `a INTERSECT [ALL] b`: each row of `a` that `b` has, once; or as many
@@ -1116,16 +1152,20 @@ fn union_rows<'a>(mut a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<
 /// 2.2500. Counted here, where PostgreSQL estimates: a VALUES list, which it
 /// has no statistics for, it takes to have as many groups as rows.
 fn intersect_rows<'a>(a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<SetRow<'a>> {
-    let groups = |rows: &[SetRow<'a>]| rows.iter().map(|r| &r.key).collect::<std::collections::HashSet<_>>().len();
+    let groups = |rows: &[SetRow<'a>]| {
+        rows.iter().inspect(|r| r.looked_at()).map(|r| &r.key).collect::<std::collections::HashSet<_>>().len()
+    };
     if groups(&b) < groups(&a) {
         let mut from_b: std::collections::HashMap<Vec<u8>, std::collections::VecDeque<SetRow<'a>>> =
             std::collections::HashMap::with_capacity(b.len());
         for r in b {
+            r.looked_at();
             from_b.entry(r.key.clone()).or_default().push_back(r);
         }
         return a
             .into_iter()
             .filter_map(|r| {
+                r.looked_at();
                 let rows = from_b.get_mut(&r.key)?;
                 // Without ALL a key is taken once: its entry goes with it.
                 if all { rows.pop_front() } else { from_b.remove(&r.key).and_then(|mut rows| rows.pop_front()) }
@@ -1135,6 +1175,7 @@ fn intersect_rows<'a>(a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<
     let mut counts = key_counts(&b);
     let mut seen = std::collections::HashSet::new();
     a.into_iter()
+        .inspect(|r| r.looked_at())
         .filter(|r| match counts.get_mut(&r.key) {
             Some(n) if *n > 0 => {
                 if all {
@@ -1155,6 +1196,7 @@ fn except_rows<'a>(a: Vec<SetRow<'a>>, b: Vec<SetRow<'a>>, all: bool) -> Vec<Set
     let mut counts = key_counts(&b);
     let mut seen = std::collections::HashSet::new();
     a.into_iter()
+        .inspect(|r| r.looked_at())
         .filter(|r| match counts.get_mut(&r.key) {
             Some(n) if *n > 0 => {
                 if all {

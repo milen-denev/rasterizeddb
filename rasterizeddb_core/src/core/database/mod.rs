@@ -8493,7 +8493,7 @@ async fn run_native_query_in(
     // Room to read a long text, as the pgwire listener asks for it.
     let for_text = match crate::core::large_memory::text_need(query.as_bytes()) {
         0 => None,
-        need => match Box::pin(crate::core::large_memory::room_for_text(query.len() as u64, need)).await {
+        need => match Box::pin(crate::core::large_memory::room_for_text_in(&database.name, query.len() as u64, need)).await {
             Ok(room) => Some(room),
             Err(e) => return error_response(e),
         },

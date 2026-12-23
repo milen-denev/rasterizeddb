@@ -4017,6 +4017,53 @@ async fn a_conflicting_write_leaves_no_storage_transaction_open() {
     assert_eq!(run(&t, "").await.len(), rows_before, "nothing the failed statements did is visible");
 }
 
+/// An UPDATE whose statement is ended inside a computation that has no way to
+/// fail gives its storage transaction up as any other failed one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ended_computation_leaves_no_storage_transaction_open() {
+    use crate::core::cancel::{CancelReason, STATEMENT_CANCEL, StatementCancel};
+    use crate::core::mvcc::TransactionManager;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir_str = dir.path().to_string_lossy().to_string();
+    let wal = std::sync::Arc::new(crate::core::wal::Wal::open(dir.path().join(crate::core::wal::DEFAULT_WAL_NAME)).unwrap());
+    crate::core::wal::install_for(&dir_str, wal.clone());
+    let _logged = Logged(dir_str);
+
+    let t = open_table(dir.path(), "wp_ended_update").await;
+    let manager = std::sync::Arc::new(TransactionManager::in_memory());
+    t.enable_versioning(manager.clone());
+    for i in 0..200u64 {
+        // The first rows are written at once, the later ones take their time.
+        insert(&t, i, i as i32, if i < 5 { "" } else { "s" }).await;
+    }
+
+    let field = t.schema.fields.iter().find(|f| f.name == "cat").unwrap();
+    let count = crate::core::rql::expr::parse("regexp_count(repeat(label, 400000), 's')", t.schema.fields.as_slice()).unwrap();
+    let assigned = vec![(field.write_order as u32, count)];
+    let signal = std::sync::Arc::new(StatementCancel::new(None));
+    let ends = signal.clone();
+    let clock = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        ends.flag(CancelReason::Timeout);
+    });
+    let tx = manager.begin_autocommit();
+    let update = t.update_rows_with_expressions(
+        "id >= 0",
+        full_fetch(&t.schema.fields),
+        upd(&t.schema.fields, "cat", &0i32.to_le_bytes()),
+        &assigned,
+        None,
+        tx,
+    );
+    let e = STATEMENT_CANCEL.scope(signal, update).await.unwrap_err();
+    clock.join().unwrap();
+    manager.abort(tx);
+    assert!(e.to_string().contains("statement timeout"), "{e}");
+    assert_eq!(wal.pending_transactions(), 0, "the ended UPDATE left its transaction open");
+    assert!(wal.checkpoint().unwrap(), "the log can be checkpointed again");
+}
+
 /// COUNT(*) over a million rows written by many transactions, with the status
 /// log settled and not: what the settled lookup costs a scan.
 ///

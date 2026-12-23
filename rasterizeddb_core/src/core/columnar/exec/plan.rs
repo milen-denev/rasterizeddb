@@ -18,6 +18,7 @@ use rclite::Arc;
 
 use super::expr::{self, bind, Env, BE, K};
 use super::value::*;
+use crate::core::cancel::must_turn;
 use crate::core::columnar::group::GroupMeta;
 use crate::core::columnar::sql::ast::*;
 use crate::core::columnar::types::Class;
@@ -491,6 +492,7 @@ impl Env for SubstEnv<'_> {
     }
 
     fn special(&mut self, e: &Expr) -> Result<Option<BE>, String> {
+        must_turn(self.subst.len() * A_LOOK);
         for (x, b) in self.subst {
             if x == e {
                 return Ok(Some(b.clone()));
@@ -1280,7 +1282,7 @@ impl<'a> Planner<'a> {
                     e => e.clone(),
                 };
                 by_alias(&mut e, &items, &input_scope);
-                if !on.contains(&e) {
+                if !has(&on, &e) {
                     on.push(e);
                 }
             }
@@ -1322,7 +1324,7 @@ impl<'a> Planner<'a> {
                     if matches!(e, Expr::Window { .. }) || e.has_subquery() {
                         return Err("GROUP BY ALL of this item".into());
                     }
-                    if !key_exprs.contains(e) {
+                    if !has(&key_exprs, e) {
                         key_exprs.push(e.clone());
                     }
                 }
@@ -1377,7 +1379,7 @@ impl<'a> Planner<'a> {
             let mut groupings: Vec<Expr> = Vec::new();
             for e in items.iter().map(|(e, _)| e).chain(&s.having).chain(&after) {
                 e.walk(&mut |x| {
-                    if matches!(x, Expr::Function { name, .. } if name == "GROUPING") && !groupings.contains(x) {
+                    if matches!(x, Expr::Function { name, .. } if name == "GROUPING") && !has(&groupings, x) {
                         groupings.push(x.clone());
                     }
                 });
@@ -1441,6 +1443,7 @@ impl<'a> Planner<'a> {
             // Ordered by what it lists.
             let mut keys = Vec::with_capacity(sort_keys.len());
             for (k, e) in sort_keys.into_iter().zip(&order_exprs) {
+                must_turn(items.len() * A_LOOK);
                 let i = items.iter().position(|(x, _)| x == e);
                 let i = i.ok_or("42P10: for SELECT DISTINCT, ORDER BY expressions must appear in select list")?;
                 keys.push(SortKey { e: BE::col(i, k.e.ty, k.e.db.clone()), ..k });
@@ -1484,7 +1487,7 @@ impl<'a> Planner<'a> {
         let mut calls: Vec<Expr> = Vec::new();
         for e in items.iter().map(|(e, _)| e).chain(order) {
             e.walk(&mut |x| {
-                if matches!(x, Expr::Window { .. }) && !calls.contains(x) {
+                if matches!(x, Expr::Window { .. }) && !has(&calls, x) {
                     calls.push(x.clone());
                 }
             });
@@ -1637,7 +1640,7 @@ impl<'a> Planner<'a> {
                 }
                 // (NOT IN over a NULL is neither true nor false: not a mark.)
                 Expr::Exists { .. } | Expr::InSubquery { negated: false, .. } => {
-                    if !out.contains(e) {
+                    if !has(out, e) {
                         out.push(e.clone());
                     }
                     Ok(())
@@ -1990,7 +1993,7 @@ fn implied_or(c: &Expr, _k: usize, scope: &Scope) -> Option<Expr> {
 fn scalar_subqueries(c: &Expr) -> Option<Vec<Expr>> {
     let (mut subs, mut other) = (Vec::new(), false);
     c.walk(&mut |e| match e {
-        Expr::Subquery(_) if !subs.contains(e) => subs.push(e.clone()),
+        Expr::Subquery(_) if !has(&subs, e) => subs.push(e.clone()),
         Expr::Exists { .. } | Expr::InSubquery { .. } => other = true,
         _ => {}
     });
@@ -2550,10 +2553,20 @@ pub fn has_aggregate(e: &Expr) -> bool {
     found
 }
 
+/// What one expression costs a look through a list for another.
+const A_LOOK: usize = 16;
+
+/// Whether `list` holds `e`. A statement's own expressions are looked for
+/// among each other: with thousands of them that is a long time.
+fn has(list: &[Expr], e: &Expr) -> bool {
+    must_turn(list.len() * A_LOOK);
+    list.contains(e)
+}
+
 fn collect_aggs(e: &Expr, out: &mut Vec<Expr>) {
     e.walk(&mut |x| {
         if let Expr::Function { name, .. } = x {
-            if is_aggregate(name) && !out.contains(x) {
+            if is_aggregate(name) && !has(out, x) {
                 out.push(x.clone());
             }
         }
@@ -2572,6 +2585,7 @@ impl Env for WinEnv<'_> {
     }
 
     fn special(&mut self, e: &Expr) -> Result<Option<BE>, String> {
+        must_turn(self.calls.len() * A_LOOK);
         match self.calls.iter().find(|(c, _)| c == e) {
             Some((_, b)) => Ok(Some(b.clone())),
             None => self.under.special(e),
@@ -2917,6 +2931,7 @@ impl Env for AggEnv<'_> {
     }
 
     fn special(&mut self, e: &Expr) -> Result<Option<BE>, String> {
+        must_turn((self.keys.len() + self.groupings.len() + self.calls.len()) * A_LOOK);
         if let Some(k) = self.keys.iter().position(|k| k == e) {
             if !matches!(e, Expr::Column { .. }) {
                 let b = &self.key_be[k];

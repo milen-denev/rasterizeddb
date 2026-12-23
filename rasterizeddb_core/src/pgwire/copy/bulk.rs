@@ -556,7 +556,7 @@ impl Rows<'_> {
             }
             if escaped {
                 self.values.clear();
-                let (mut rows, _, _) = super::text_rows(b, copy, true).ok()?;
+                let (mut rows, _, _) = super::text_rows(b, copy, true, super::Most { rows: 2, fields: self.shape.columns.len(), header: false }).ok()?;
                 // An empty line is a row of one empty field.
                 let row = if rows.len() == 1 { rows.pop()? } else { return None };
                 for value in &row {
@@ -619,7 +619,7 @@ impl Rows<'_> {
             }
             // The rest of the block by the statement path's reader.
             self.values.clear();
-            let (rows, used, ended) = super::csv_rows(&bytes[start..], copy, last).ok()?;
+            let (rows, used, ended) = super::csv_rows(&bytes[start..], copy, last, super::Most::ALL).ok()?;
             if used != bytes.len() - start {
                 return None;
             }
@@ -637,7 +637,7 @@ impl Rows<'_> {
 
     fn binary(&mut self, bytes: &[u8]) -> Option<()> {
         let mut header = true;
-        let (rows, used, ended) = super::binary_rows(bytes, &mut header).ok()?;
+        let (rows, used, ended) = super::binary_rows(bytes, &mut header, super::Most::ALL).ok()?;
         if used != bytes.len() {
             return None;
         }

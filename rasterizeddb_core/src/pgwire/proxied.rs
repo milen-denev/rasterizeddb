@@ -293,14 +293,14 @@ where
     } else {
         tenant_limits::admit(&database, &login.user, "proxied", login.superuser)
     };
-    let opened = match opened {
+    // Its place is given back when the session ends.
+    let _opened = match opened {
         Ok(opened) => opened,
         Err(refused) => {
             send_fatal_error_response(&mut conn, refused.code, &refused.message).await?;
             return Ok(());
         }
     };
-    let tenant_timeout = opened.statement_timeout_ms;
     let mut key = [0u8; 4];
     crate::auth::fill_random(&mut key);
     let registration = crate::core::cancel::register_session(key);
@@ -317,13 +317,13 @@ where
     send_auth_ok(&mut conn).await?;
     let parameters = with_role_settings(&database, &login.user, &parameters).await.into_owned();
     let startup = (
-        bounded_timeout(startup_statement_timeout(&parameters), tenant_timeout),
+        startup_statement_timeout(&parameters),
         startup_lock_timeout(&parameters),
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
     );
     // Before the front end hears that the session is open.
-    let _ = told.set(SessionTold { cancel: registration.session.clone(), limit_ms: startup.0, tenant_ms: tenant_timeout });
+    let _ = told.set(SessionTold { cancel: registration.session.clone(), limit_ms: startup.0 });
     send_startup_responses(&mut conn, registration.pid, registration.key).await?;
     let principal = Principal {
         name: login.user,
@@ -374,8 +374,6 @@ struct SessionTold {
     cancel: StdArc<crate::core::cancel::SessionCancel>,
     /// The `statement_timeout` it starts with.
     limit_ms: Option<u64>,
-    /// Its database's own limit, which no setting of the session's lifts.
-    tenant_ms: Option<u64>,
 }
 
 /// What a front end asked for when it opened a session.
@@ -521,6 +519,23 @@ pub(crate) fn data_row_cells(body: &[u8]) -> io::Result<smallvec::SmallVec<[Opti
         }
     }
     Ok(cells)
+}
+
+/// The room of the rows a front end keeps of an answer (a cursor's, a
+/// procedure's) rather than pass on. With none left its caller lets go of
+/// them and reads the answer to its end, for the session to go on.
+#[derive(Default, Debug)]
+pub(crate) struct KeptRows {
+    room: crate::core::large_memory::Growth,
+    bytes: u64,
+}
+
+impl KeptRows {
+    /// Before a row of `cells` values that arrived as `body` bytes is kept.
+    pub(crate) fn keep(&mut self, body: usize, cells: usize) -> Result<(), PgNotice> {
+        self.bytes += (body + (cells + 1) * std::mem::size_of::<Vec<u8>>()) as u64;
+        self.room.reach(self.bytes).map_err(PgNotice::error)
+    }
 }
 
 /// The rows count at the end of a command tag (`INSERT 0 3`, `UPDATE 2`).
@@ -710,9 +725,14 @@ impl PgBridge {
     /// When a statement that starts now must have ended: the session's own
     /// limit, never past its database's.
     fn own_deadline(&self) -> Option<std::time::Instant> {
-        let told = self.told.get();
-        let asked = self.limit_ms.or_else(|| told.and_then(|t| t.limit_ms));
-        bounded_timeout(asked, told.and_then(|t| t.tenant_ms)).and_then(ends_in)
+        let asked = self.limit_ms.or_else(|| self.told.get().and_then(|t| t.limit_ms));
+        bounded_timeout(asked, self.tenant_ms()).and_then(ends_in)
+    }
+
+    /// The database's own limit as it is now, which no setting of the
+    /// session's lifts.
+    fn tenant_ms(&self) -> Option<u64> {
+        tenant_timeout_cap(&self.database_name, self.login.superuser)
     }
 
     /// A signal that ends at `deadline`, and when the client has gone.
@@ -734,7 +754,7 @@ impl PgBridge {
         if self.whole.is_some() {
             return false;
         }
-        self.whole_ends = self.told.get().and_then(|t| t.tenant_ms).and_then(ends_in);
+        self.whole_ends = self.tenant_ms().and_then(ends_in);
         self.stopped = None;
         self.looked = std::time::Instant::now();
         self.begin_statement();
@@ -1195,7 +1215,6 @@ impl PgBridge {
         let _ = bridge.told.set(SessionTold {
             cancel: remote.registration.session.clone(),
             limit_ms: None,
-            tenant_ms: tenant_timeout_cap(database_name, login.superuser),
         });
         bridge._remote = Some(remote);
         // The session runs on the cluster, where the local bridge's

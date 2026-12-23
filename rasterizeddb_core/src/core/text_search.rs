@@ -25,6 +25,10 @@
 //! PostgreSQL's other languages are in [`languages`].
 
 mod extra;
+
+// Asked in the loops below: a query and a document may each be megabytes, and
+// what a query does with a document grows with both. Most have no way to fail.
+use crate::core::cancel::must_turn;
 mod languages;
 pub use languages::{Config, LANGUAGE_DERIVE_VERSION};
 pub use extra::{headline, phrase_tsquery, query_nodes, query_tree, ts_rank_cd};
@@ -572,11 +576,13 @@ pub fn ts_rank(weights: [f32; 4], vector: &str, query: &str, method: i32) -> f32
             if i % 16 == 15 {
                 crate::core::cancel::must_go_on();
             }
+            must_turn(64 + lexemes.len() * 8);
             for entry in found(&items[i]) {
                 pos[i] = Some(entry);
                 for k in 0..i {
                     let Some(ct) = pos[k] else { continue };
                     for &(l, lw) in entry {
+                        must_turn(ct.len() * 16);
                         for &(p, pw) in ct {
                             let dist = (l - p).abs();
                             if dist != 0 {
@@ -596,6 +602,7 @@ pub fn ts_rank(weights: [f32; 4], vector: &str, query: &str, method: i32) -> f32
             if i % 16 == 15 {
                 crate::core::cancel::must_go_on();
             }
+            must_turn(64 + lexemes.len() * 8);
             for entry in found(item) {
                 let (mut resj, mut wjm, mut jm): (f32, f32, i32) = (0.0, -1.0, 0);
                 for (j, &(_, w)) in entry.iter().enumerate() {
@@ -663,6 +670,7 @@ impl CompiledQuery {
     fn compile(node: &Node) -> CompiledQuery {
         fn walk(node: &Node, terms: &mut Vec<(String, bool)>) -> CNode {
             crate::core::stack_limit::must();
+            must_turn(64 + terms.len() * 8);
             let mut term = |t: &String, prefix: bool| match terms.iter().position(|(x, p)| x == t && *p == prefix) {
                 Some(at) => CNode::Term(at),
                 None => {
@@ -689,6 +697,7 @@ impl CompiledQuery {
 
     #[inline]
     fn mark(&self, lexeme: &str, positions: &[u32], found: &mut [smallvec::SmallVec<[u32; 4]>]) {
+        must_turn(32 + self.terms.len() * 4);
         // A lexeme with no positions still occurs: it holds position 0, which
         // no phrase can follow from but presence reads.
         let mut add = |at: usize| {
@@ -715,6 +724,7 @@ impl CompiledQuery {
 
     fn evaluate(&self, node: &CNode, found: &[smallvec::SmallVec<[u32; 4]>]) -> bool {
         crate::core::stack_limit::must();
+        must_turn(16);
         match node {
             CNode::Term(at) => !found[*at].is_empty(),
             CNode::Not(inner) => !self.evaluate(inner, found),
@@ -741,6 +751,7 @@ impl CompiledQuery {
     /// for a node this does not place (`&`, `!`).
     fn spans(&self, node: &CNode, found: &[smallvec::SmallVec<[u32; 4]>]) -> Option<Vec<(u32, u32)>> {
         crate::core::stack_limit::must();
+        must_turn(32);
         Some(match node {
             CNode::Term(at) => found[*at].iter().filter(|&&p| p > 0).map(|&p| (p, p)).collect(),
             CNode::Or(a, b) => {
@@ -751,7 +762,9 @@ impl CompiledQuery {
             CNode::Followed(a, b, d) => {
                 let (left, right) = (self.spans(a, found)?, self.spans(b, found)?);
                 let mut out = Vec::new();
+                must_turn(left.len() * 8);
                 for &(ls, le) in &left {
+                    must_turn(right.len());
                     for &(rs, re) in &right {
                         if rs == le + u32::from(*d) {
                             out.push((ls, re));
@@ -844,6 +857,8 @@ fn render(node: &Node) -> String {
     }
     fn child(parent: &Node, node: &Node, right_of_phrase: bool) -> String {
         let text = render(node);
+        // Copied at every level above it.
+        must_turn(128 + text.len());
         let phrase_right = right_of_phrase && matches!(node, Node::Followed(..));
         if priority(node) < priority(parent) || phrase_right {
             format!("( {text} )")
@@ -938,6 +953,7 @@ const STOP: &str = "\u{0}stop";
 
 fn simplify(node: Node) -> Simplified {
     crate::core::stack_limit::must();
+    must_turn(128);
     let some = |node: Node| Simplified { node: Some(node), lead: 0, trail: 0 };
     let none = |span: u16| Simplified { node: None, lead: span, trail: span };
     match node {
@@ -1095,6 +1111,7 @@ impl Parser<'_> {
     fn parse_atom(&mut self) -> Result<Node, String> {
         // `a & b & …` is a tree as deep as it has terms.
         crate::core::stack_limit::spare(self.at)?;
+        crate::core::cancel::turn(256)?;
         match self.peek() {
             Some("(") => {
                 self.at += 1;

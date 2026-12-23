@@ -1999,11 +1999,11 @@ impl Session {
                 // In force before it is answered: what is sent from then on
                 // is delivered.
                 let own = self.login_shard();
-                if new && let Err(e) = Box::pin(crate::notify::in_force(&self.core, &database, own)).await {
+                if new && let Err((code, message)) = Box::pin(crate::notify::in_force(&self.core, &database, own)).await {
                     if let Some(l) = self.listener.as_mut() {
                         l.unlisten(&channel);
                     }
-                    self.error_ready("08006", &format!("LISTEN could not be put in force: {e}"));
+                    self.error_ready(&code, &message);
                     return Ok(Outcome::Done { error: true });
                 }
                 pg::command_complete(&mut self.out, "LISTEN");

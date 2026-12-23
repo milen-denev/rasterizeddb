@@ -36,6 +36,15 @@ impl Value {
         matches!(self, Value::Null)
     }
 
+    /// The memory it takes, itself included.
+    pub(crate) fn held(&self) -> u64 {
+        let bytes = match self {
+            Value::Data { bytes, .. } => bytes.capacity(),
+            Value::Null => 0,
+        };
+        (std::mem::size_of::<Value>() + bytes) as u64
+    }
+
     /// The type this value carries, or `None` for NULL.
     pub fn db_type(&self) -> Option<&DbType> {
         match self {
@@ -1704,6 +1713,7 @@ pub(crate) fn is_predicate(text: &str) -> bool {
 
 pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     crate::core::stack_limit::check()?;
+    crate::core::cancel::part_read(text.len());
     let text = text.trim();
     // Each step over a large text copies it again: one the memory guard
     // ended stops here. What takes this for no expression is stopped before
@@ -2911,6 +2921,8 @@ pub fn compare_key_values(
     directions: &[(bool, Option<bool>)],
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
+    // The comparison of the sorts by evaluated keys, which cannot fail.
+    crate::core::cancel::must_turn(A_STEP);
     for (i, (descending, nulls_first)) in directions.iter().enumerate() {
         let (Some(av), Some(bv)) = (a.get(i), b.get(i)) else {
             continue;
@@ -3117,6 +3129,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
 /// parentheses for grouping. `OR` binds loosest, so it is split first.
 pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
     crate::core::stack_limit::check()?;
+    crate::core::cancel::part_read(text.len());
     let text = text.trim();
     // `s ~ 'x'`, `!~`, `~*`, `!~*`: the `regexp_like` calls they mean, as a
     // WHERE lowers them; the condition grammar reads no `~`.
@@ -3658,6 +3671,7 @@ fn split_on_keyword(text: &str, keyword: &str) -> Option<Vec<String>> {
 /// `AND`/`OR` see plain booleans.
 pub fn eval_cond(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<bool, String> {
     crate::core::stack_limit::check()?;
+    crate::core::cancel::turn(A_STEP)?;
     Ok(match cond {
         Cond::Not(_) => eval_cond_3vl(cond, row, schema)? == Some(true),
         Cond::Cmp(c) => eval_condition(c, row, schema)?,
@@ -3689,6 +3703,7 @@ pub fn eval_cond(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<bool,
 /// where [`eval_cond`]'s two values read the first as FALSE.
 pub fn eval_cond_3vl(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<Option<bool>, String> {
     crate::core::stack_limit::check()?;
+    crate::core::cancel::turn(A_STEP)?;
     Ok(match cond {
         Cond::Not(inner) => eval_cond_3vl(inner, row, schema)?.map(|b| !b),
         Cond::Cmp(c) => eval_condition_3vl(c, row, schema)?,
@@ -3871,6 +3886,7 @@ fn text_against_number(left: &Expr, op: &str, right: &Expr) -> Result<(), String
 pub(crate) fn is_input_error(message: &str) -> bool {
     message == crate::core::stack_limit::MESSAGE
         || message == crate::core::large_memory::NO_ROOM
+        || message == crate::core::large_memory::NO_SHARE
         || message == crate::core::large_memory::TOO_LONG
         || message.starts_with("invalid input syntax for type ")
         || (message.starts_with("value \"") && message.contains("\" is out of range for type "))
@@ -5310,6 +5326,16 @@ pub(crate) fn call_on_values(func: TextFunc, args: &[Value]) -> Result<Value, St
 }
 
 fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
+    // A function goes over its arguments at least once, most of them more
+    // slowly than a byte a unit.
+    let size = |v: &Value| if let Value::Data { bytes, .. } = v { bytes.len() } else { 0 };
+    crate::core::cancel::turn(args.iter().map(size).fold(A_STEP * 4, |sum, n| sum.saturating_add(n.saturating_mul(4))))?;
+    let answer = answer_call(func, args, row)?;
+    crate::core::cancel::turn(size(&answer))?;
+    Ok(answer)
+}
+
+fn answer_call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
     if let TextFunc::Pg(func) = func {
         return crate::core::rql::pg_functions::call(func, args);
     }
@@ -7123,6 +7149,7 @@ pub(crate) fn pg_numeric(
     schema: &[SchemaField],
 ) -> Result<Option<Option<crate::core::rql::wide_numeric::AnyNum>>, String> {
     crate::core::stack_limit::check()?;
+    crate::core::cancel::turn(A_STEP * 4)?;
     use crate::core::rql::pg_numeric::{self as pgn, PgNum};
     use crate::core::rql::wide_numeric::AnyNum;
     let integer = |t: &DbType| {
@@ -7523,6 +7550,7 @@ fn exact_numeric(
     places: u32,
 ) -> Result<Option<Option<ExactNumber>>, String> {
     crate::core::stack_limit::check()?;
+    crate::core::cancel::turn(A_STEP)?;
     let integer = |t: &DbType| {
         matches!(
             t,
@@ -9215,6 +9243,7 @@ pub(crate) fn compare_total(a: &Value, b: &Value) -> Option<std::cmp::Ordering> 
     }
     // A NUMERIC past 38 digits against any number: exactly, or as a float
     // against a float (PostgreSQL casts the numeric to it).
+    crate::core::cancel::worked(ab.len().min(bb.len()));
     if let Value::Data { db_type: bt, .. } = b
         && ((*at == DbType::DECIMAL && crate::core::rql::wide_numeric::is_wide_cell(ab))
             || (*bt == DbType::DECIMAL && crate::core::rql::wide_numeric::is_wide_cell(bb)))
@@ -9667,6 +9696,9 @@ fn concat_values(
 ) -> Result<Value, String> {
     // `s := s || s` doubles a value at every turn.
     let bytes_of = |v: &Value| if let Value::Data { bytes, .. } = v { bytes.len() as u64 } else { 0 };
+    // A text's left side is added to in place; any other is read again.
+    let again = if joined && *lt == DbType::STRING { 0 } else { bytes_of(&a) };
+    crate::core::cancel::turn((again + bytes_of(&b)) as usize)?;
     let _room = crate::core::large_memory::room_for_value(bytes_of(&a) + bytes_of(&b), 0)?;
     let array_side = |t: &DbType, v: &Value| *t == DbType::ARRAY || matches!(v, Value::Data { db_type: DbType::ARRAY, .. });
     let (a_array, b_array) = (array_side(lt, &a), array_side(rt, &b));
@@ -9743,8 +9775,13 @@ fn concat_values(
     Ok(Value::Data { bytes, db_type: DbType::STRING })
 }
 
+/// What one step of an expression adds to the count of its statement's turns
+/// (`cancel::turn`): a row of a scan or a join may have thousands of them.
+const A_STEP: usize = 32;
+
 pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
     crate::core::stack_limit::check()?;
+    crate::core::cancel::turn(A_STEP)?;
     Ok(match expr {
         Expr::Null => Value::Null,
         Expr::Literal { bytes, db_type } => Value::Data {

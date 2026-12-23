@@ -1265,6 +1265,8 @@ pub fn key_exists(doc: &[u8], key: &str) -> Option<bool> {
         TAG_OBJ => Some(get_key(doc, key).is_some()),
         TAG_ARR => {
             let a = Composite::of(doc, ARR_ENTRY)?;
+            // Asked for each key of a list.
+            crate::core::cancel::must_turn(a.count * 8);
             for at in 0..a.count {
                 let element = a.element(doc, at)?;
                 if element.first() == Some(&TAG_STR)
@@ -1326,6 +1328,7 @@ impl Composite {
 /// containers.
 fn nested_contains(outer: &[u8], inner: &[u8]) -> Option<bool> {
     crate::core::stack_limit::must();
+    crate::core::cancel::must_turn(64);
     let (o, i) = (*outer.first()?, *inner.first()?);
     match (o, i) {
         (TAG_OBJ, TAG_OBJ) => object_contains(outer, inner),
@@ -1402,6 +1405,8 @@ fn array_contains(outer: &[u8], inner: &[u8]) -> Option<bool> {
 /// Whether an array holds an element equal to `scalar`. Only the scalar
 /// elements are candidates: `[[2]]` does not hold `2`.
 fn array_has_scalar(a: &Composite, outer: &[u8], scalar: &[u8]) -> Option<bool> {
+    // Asked for each scalar of the other side.
+    crate::core::cancel::must_turn(a.count * 8);
     for at in 0..a.count {
         let have = a.element(outer, at)?;
         if !is_container(*have.first()?) && scalar_eq(have, scalar)? {

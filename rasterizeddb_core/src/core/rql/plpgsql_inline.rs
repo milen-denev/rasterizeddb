@@ -30,6 +30,8 @@ use crate::core::rql::triggers::{PlStmt, parse_plpgsql};
 
 /// The longest expression a body is inlined as.
 const MAX_LEN: usize = 64 * 1024;
+/// And the most statements, one after the other, it is written from.
+const MAX_STATEMENTS: usize = 500;
 
 /// The expression `body` computes, its variables substituted; parameters
 /// are left as written, for the caller to substitute. `None` when the body
@@ -37,12 +39,17 @@ const MAX_LEN: usize = 64 * 1024;
 pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     let block = parse_plpgsql(body).ok()?;
     let mut scope = Scope { values: Vec::new(), types: Vec::new() };
+    let mut written = 0usize;
     for (name, ty, init) in &block.declarations {
         let name = name.to_ascii_lowercase();
         let value = match init {
             Some(e) => format!("CAST(({}) AS {ty})", substitute(e, &scope.values)),
             None => format!("CAST(NULL AS {ty})"),
         };
+        written += value.len();
+        if written > MAX_LEN {
+            return None;
+        }
         scope.types.push((name.clone(), ty.clone()));
         scope.values.push((name, value));
     }
@@ -72,6 +79,15 @@ impl Scope {
 
 /// The value the statements return, from the first on, in `scope`.
 fn compile(statements: &[&PlStmt], scope: &Scope, void: bool) -> Option<String> {
+    // A level for each statement, and what the next ones read written out in
+    // each: a body past the longest expression is run instead.
+    // (Each level keeps a copy of all values.)
+    if crate::core::stack_limit::low()
+        || statements.len() > MAX_STATEMENTS
+        || scope.values.iter().map(|(_, v)| v.len()).sum::<usize>() > MAX_LEN
+    {
+        return None;
+    }
     let Some((first, rest)) = statements.split_first() else {
         // The end with no RETURN: PostgreSQL's 2F005, unless it returns void.
         return void.then(|| "NULL".to_string());
@@ -184,6 +200,10 @@ fn substitute(text: &str, values: &[(String, String)]) -> String {
     let mut out = String::with_capacity(text.len() + 16);
     let mut i = 0;
     while i < bytes.len() {
+        // Past the longest expression already, which no caller goes on with.
+        if out.len() > MAX_LEN {
+            return out;
+        }
         let b = bytes[i];
         if b == b'\'' {
             let end = crate::core::sql_scan::string_literal_end(bytes, i, false);
@@ -237,6 +257,16 @@ mod tests {
         // A literal and a qualified name keep the variable's name.
         let e = as_expression("DECLARE v text := 'a'; BEGIN RETURN 'v' || t.v || v; END", "text").expect("inlined");
         assert_eq!(e, "('v' || t.v || CAST(('a') AS text))");
+    }
+
+    /// Each statement read takes a copy of the values before it: many long
+    /// ones are run instead, and a body of any length is.
+    #[test]
+    fn a_long_body_is_not_inlined() {
+        let body = |n: usize, value: &str| format!("DECLARE d text; BEGIN {} RETURN 1; END", format!("d := '{value}';").repeat(n));
+        assert!(as_expression(&body(100, "a"), "int").is_some());
+        assert_eq!(as_expression(&body(1_000, "a"), "int"), None);
+        assert_eq!(as_expression(&body(100, &"a".repeat(1_000)), "int"), None);
     }
 
     #[test]

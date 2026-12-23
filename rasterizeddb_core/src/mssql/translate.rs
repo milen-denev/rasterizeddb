@@ -84,6 +84,11 @@ impl TsqlError {
         TsqlError::new(102, message)
     }
 
+    /// SQL Server's 191 for a statement nested too deep.
+    pub(crate) fn too_deep() -> Self {
+        TsqlError::new(191, crate::core::stack_limit::MESSAGE)
+    }
+
     pub(crate) fn unsupported(what: impl Into<String>) -> Self {
         TsqlError::new(
             40000,
@@ -478,6 +483,11 @@ fn main_verb_is(tokens: &[Token], start: usize, end: usize, verb: &str) -> bool 
     head == "WITH" && find_top(&tokens[start..end], 0, &[verb]).is_some()
 }
 
+/// The deepest a batch's statements stand one inside the other. An `ELSE IF`
+/// is inside the `IF` before it, and generated scripts have long lists of
+/// those.
+const MAX_NESTING: u32 = 1000;
+
 /// Parses a batch into statements.
 pub(crate) fn parse_batch(tokens: &[Token]) -> Result<Vec<Stmt>, TsqlError> {
     let mut i = 0usize;
@@ -495,8 +505,11 @@ pub(crate) fn parse_batch(tokens: &[Token]) -> Result<Vec<Stmt>, TsqlError> {
 }
 
 fn parse_stmt(tokens: &[Token], i: usize) -> Result<(Stmt, usize), TsqlError> {
-    crate::core::stack_limit::must();
-    let head = tokens[i].upper().unwrap_or_default();
+    let _level = crate::core::stack_limit::inside(MAX_NESTING).map_err(|_| TsqlError::too_deep())?;
+    let Some(first) = tokens.get(i) else {
+        return Err(TsqlError::syntax("a statement was expected"));
+    };
+    let head = first.upper().unwrap_or_default();
     let next = tokens
         .get(i + 1)
         .and_then(|t| t.upper())
@@ -7925,6 +7938,9 @@ pub(crate) fn names_from_script(script: &str, env: &dyn Env) -> Result<Vec<Strin
     let tokens = super::lex::lex(&text).map_err(|e| TsqlError::syntax(e.0))?;
     let mut out = Vec::new();
     fn walk(stmts: &[Stmt], env: &dyn Env, out: &mut Vec<String>) -> Result<(), TsqlError> {
+        if crate::core::stack_limit::low() {
+            return Err(TsqlError::too_deep());
+        }
         for stmt in stmts {
             match stmt {
                 Stmt::Simple(tokens) => simple(tokens, env, out)?,
@@ -9439,6 +9455,32 @@ mod tests {
         assert!(order.contains('x') && !order.contains('y'), "{got}");
         let got = tr(&e, "SELECT 1 AS a UNION SELECT 2 UNION ALL SELECT 3");
         assert_eq!(got.matches("SELECT").count(), 3, "{got}");
+    }
+
+    #[test]
+    fn a_batch_nested_too_deep_is_refused() {
+        // A test's own thread has a small stack; the server's have 32 MB.
+        let run = || {
+            let nested = |n: usize, open: &str, close: &str| {
+                parse_batch(&lex(&format!("{}SELECT 1 {}", open.repeat(n), close.repeat(n))).unwrap()).map(|_| ())
+            };
+            for (open, close) in [
+                ("BEGIN ", "END "),
+                ("BEGIN TRY ", "END TRY BEGIN CATCH SELECT 2 END CATCH "),
+                ("IF 1 = 1 ", ""),
+                ("IF 1 = 0 SELECT 0 ELSE ", ""),
+                ("WHILE 1 = 0 ", ""),
+            ] {
+                assert!(nested(500, open, close).is_ok(), "{open}");
+                assert_eq!(nested(5_000, open, close).unwrap_err().number, 191, "{open}");
+                assert!(nested(500, open, close).is_ok(), "nothing is left behind: {open}");
+            }
+            // One after the other is not nested.
+            assert!(nested(1, &"BEGIN SELECT 1 END ".repeat(5_000), "").is_ok());
+        };
+        std::thread::Builder::new().stack_size(32 << 20).spawn(run).unwrap().join().unwrap();
+        // An IF with nothing after its ELSE.
+        assert_eq!(parse_batch(&lex("IF 1 = 1 SELECT 1 ELSE").unwrap()).unwrap_err().number, 102);
     }
 
     #[test]

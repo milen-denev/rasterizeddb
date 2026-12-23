@@ -1100,6 +1100,13 @@ impl BatchPrefilter {
         out: &mut [u64],
     ) {
         crate::core::stack_limit::must();
+        // A clause may have thousands of parts, each over the whole batch.
+        crate::core::cancel::must_turn(match node {
+            Node::And(_) | Node::Or(_) => 0,
+            Node::Text { col, .. } => m * 8 + texts[*col].bytes.len(),
+            Node::In { blocks, .. } => m * (8 + blocks.len() / 32),
+            _ => m * 8,
+        });
         match node {
             Node::All => {
                 out.iter_mut().for_each(|w| *w = u64::MAX);

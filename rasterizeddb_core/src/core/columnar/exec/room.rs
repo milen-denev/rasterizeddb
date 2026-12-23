@@ -174,7 +174,8 @@ pub fn current() -> Option<Arc<Room>> {
     ROOM.with(|r| r.borrow().clone())
 }
 
-/// `f` with `room` as this thread's.
+/// `f` with `room` as this thread's, and its statement's cancel signal with
+/// it: what the workers compute asks that (`cancel::turn`).
 pub fn within<R>(room: Option<Arc<Room>>, f: impl FnOnce() -> R) -> R {
     struct Back(Option<Arc<Room>>);
     impl Drop for Back {
@@ -182,8 +183,9 @@ pub fn within<R>(room: Option<Arc<Room>>, f: impl FnOnce() -> R) -> R {
             ROOM.with(|r| *r.borrow_mut() = self.0.take());
         }
     }
+    let signal = room.as_ref().and_then(|r| r.cancel.clone());
     let _back = Back(ROOM.with(|r| r.replace(room)));
-    f()
+    crate::core::cancel::on_thread(signal, f)
 }
 
 fn with<R>(f: impl FnOnce(&Room) -> R) -> Option<R> {
@@ -204,6 +206,24 @@ pub fn take(bytes: i64) {
             r.add(bytes);
         });
     }
+}
+
+/// [`take`], and whether the statement may go on: not past its budget, nor
+/// when the server has no memory left for it. Asked once a batch, and the
+/// server only when little is left.
+pub fn hold(bytes: usize) -> Result<(), String> {
+    take(bytes as i64);
+    enough(0)
+}
+
+/// Whether there is room for `need` bytes more.
+pub fn enough(need: usize) -> Result<(), String> {
+    check()?;
+    let scarce = memory() / 4;
+    if with(|_| process_left() <= scarce.saturating_add(need as u64)).unwrap_or(false) {
+        return crate::core::large_memory::still_fits(need as u64);
+    }
+    Ok(())
 }
 
 /// Whether `bytes` more would be too much to hold.

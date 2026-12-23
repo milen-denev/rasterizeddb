@@ -878,6 +878,7 @@ fn window_calls(expr: &str) -> Vec<(usize, usize)> {
 /// and rounded to [`WindowSpec::output_scale`], as a row expression's slot
 /// is, so the bytes agree with what the row description announced.
 pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, String> {
+    use crate::core::cancel::{A_ROW, turn};
     let values = assign(rows, spec)?;
     let Some(around) = &spec.around else {
         return Ok(values);
@@ -891,7 +892,10 @@ pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>
     let scale = crate::core::rql::expr::display_scale(&around.expr);
     let ty = spec.result_type();
     let mut out = Vec::with_capacity(rows.len());
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = slots.iter().map(|(_, values)| held_by(values)).sum::<u64>();
     for (k, row) in rows.iter().enumerate() {
+        turn(A_ROW * 4)?;
         let mut row = row.clone();
         for (slot, values) in &slots {
             let Some(Some(bytes)) = values.get(k) else { continue };
@@ -908,12 +912,19 @@ pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>
         let value = crate::core::rql::expr::eval_output_planned(&around.expr, wide, &row, &around.schema)
             .map(|v| crate::core::rql::expr::coerce_to(v, &ty))
             .and_then(|v| crate::core::rql::expr::at_display_scale(v, scale))?;
+        held += value.held();
+        room.reach(held)?;
         out.push(match value {
             crate::core::rql::expr::Value::Data { bytes, .. } => Some(bytes),
             crate::core::rql::expr::Value::Null => None,
         });
     }
     Ok(out)
+}
+
+/// The memory a window's values take.
+pub fn held_by(values: &[WindowValue]) -> u64 {
+    values.iter().map(|v| 24 + v.as_ref().map_or(0, |b| b.capacity() as u64)).sum()
 }
 
 /// `ROWS FIRST n` where a frame would be: not SQL, but what
@@ -1048,6 +1059,7 @@ pub type WindowValue = Option<Vec<u8>>;
 /// range`, `numeric field overflow`, the grouped aggregate's wording. It used
 /// to answer NULL, which a client cannot tell from an all-NULL frame.
 pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, String> {
+    use crate::core::cancel::{A_ROW, turn};
     // A document partitions by its value, as `=` compares it: `{"a":1}` and
     // `{"a":1.0}` are one partition. A NULL is its own key (`None`), apart
     // from every value: its cell holds the type's zeroes (the NULL lives in
@@ -1095,17 +1107,23 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
     let mut partitions: Vec<Vec<usize>> = Vec::new();
     let mut numbered: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
     let mut key: Vec<u8> = Vec::new();
+    // What the partitions' keys, and then the values, take.
+    let mut room = crate::core::large_memory::Growth::in_engine();
+    let mut held = 0u64;
     if spec.partition_by.is_empty() {
         if !rows.is_empty() {
             partitions.push((0..rows.len()).collect());
         }
     } else {
         for (index, row) in rows.iter().enumerate() {
+            turn(A_ROW)?;
             key.clear();
             key_of(row, &spec.partition_by, &mut key);
             match numbered.get(key.as_slice()) {
                 Some(&at) => partitions[at].push(index),
                 None => {
+                    held += key.len() as u64 + 96;
+                    room.reach(held)?;
                     numbered.insert(key.clone(), partitions.len());
                     partitions.push(vec![index]);
                 }
@@ -1113,6 +1131,7 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
         }
     }
     drop(numbered);
+    held = 24 * rows.len() as u64;
 
     let mut out: Vec<WindowValue> = vec![None; rows.len()];
     // `FILTER (WHERE …)`: whether each row of the input passes it, once.
@@ -1186,6 +1205,7 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
         };
 
         for (position, index) in members.iter().enumerate() {
+            turn(A_ROW)?;
             let (row_number, rank, dense) = ranks[position];
             if spec.first.is_some_and(|first| spec.func == WindowFunc::DenseRank && dense > first) {
                 break;
@@ -1234,7 +1254,17 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                 }
                 _ => {
                     let ctx = FrameCtx { ranks: &ranks, peer_end: &peer_end, keys: keys.as_deref() };
+                    // Every row's frame is read again, and one found by
+                    // value or by group is searched for in the partition.
+                    if spec.frame.mode != FrameMode::Rows {
+                        turn(count * 4)?;
+                    }
                     let (lo, hi) = frame_range(spec, position, count, &peers_with_previous, &ctx)?;
+                    let each = match spec.func {
+                        WindowFunc::FirstValue | WindowFunc::LastValue | WindowFunc::NthValue => 4,
+                        _ => 32,
+                    };
+                    turn((hi + 1).saturating_sub(lo) * each)?;
                     // `EXCLUDE`: the current row, its peers, or both, taken
                     // back out of the frame.
                     let peer_lo = (ranks[position].1 - 1).max(0) as usize;
@@ -1266,6 +1296,8 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                     }
                 }
             };
+            held += out[*index].as_ref().map_or(0, |v| v.capacity() as u64);
+            room.reach(held)?;
         }
     }
 
@@ -1342,6 +1374,8 @@ fn compare_by_order(
     order_by: &[(SchemaField, bool, bool)],
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
+    // Asked by sorts, which cannot fail, and for every row's peers.
+    crate::core::cancel::must_turn(32);
     for (field, descending, nulls_first) in order_by {
         // `None` for a NULL (typed NULL by the per-row retyping; its bytes
         // are the type's zeroes, which sorted it among the 0s).
@@ -1614,7 +1648,10 @@ fn argument_bytes(rows: &[Row], index: usize, spec: &WindowSpec) -> Option<Vec<u
     }
     // A text column's '' is a value, not a NULL: COUNT counts it and MIN
     // takes it, as PostgreSQL does.
-    Some(column.data.into_slice().to_vec())
+    let bytes = column.data.into_slice();
+    // A frame of long values copies each of them.
+    crate::core::cancel::must_turn(bytes.len());
+    Some(bytes.to_vec())
 }
 
 /// The aggregate and value functions, over the rows the frame selected.

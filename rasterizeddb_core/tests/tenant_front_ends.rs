@@ -19,6 +19,9 @@ use rasterizeddb_core::{mssql, mysql, pgwire::ConnectionLimits};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+/// The time a statement has in `later`, which the operator changes.
+static LATER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(60_000);
+
 /// As the strict policy of the licensed crate rules on these points.
 struct Strict;
 
@@ -35,7 +38,11 @@ impl TenancyPolicy for Strict {
     fn limits(&self, database: &str) -> TenantLimits {
         TenantLimits {
             max_connections: (database == "small").then_some(1),
-            statement_timeout_ms: (database == "timed").then_some(1_000),
+            statement_timeout_ms: match database {
+                "timed" => Some(1_000),
+                "later" => Some(LATER_MS.load(std::sync::atomic::Ordering::Relaxed)),
+                _ => None,
+            },
             ..TenantLimits::default()
         }
     }
@@ -254,7 +261,7 @@ async fn scenario(dir: &Path) {
     let default = catalog.get("postgres").unwrap();
     ensure_role_catalogue(&default, "root", Some("rootpw"), AuthMethod::ScramSha256).await.unwrap();
     // `clerk` is a role of acme and of small; `open` has no password.
-    for (database, roles) in [("acme", &["clerk", "open"][..]), ("globex", &["boss"][..]), ("small", &["clerk"][..]), ("timed", &["clerk"][..])] {
+    for (database, roles) in [("acme", &["clerk", "open"][..]), ("globex", &["boss"][..]), ("small", &["clerk"][..]), ("timed", &["clerk"][..]), ("later", &["clerk"][..])] {
         let database = catalog.create(database).await.unwrap();
         for name in roles {
             let role = Role {
@@ -383,6 +390,18 @@ async fn scenario(dir: &Path) {
         let answer = tokio::time::timeout(wait, timed.message()).await.expect(sql);
         assert!(has_error(&answer, 3980), "{sql}: {answer:?}");
     }
+
+    // A time that is changed holds for the sessions already open.
+    let mut later = MySql::login(&my, "clerk", "pw", "later").await.ok().expect("a login");
+    let (mut later_tds, _) = Tds::login(&ms, "clerk", "pw", "later").await;
+    assert!(later.query("SELECT pg_sleep(0.5)").await.is_ok());
+    LATER_MS.store(200, std::sync::atomic::Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    assert_eq!(later.refusal("SELECT pg_sleep(10)").await.0, 1317);
+    later_tds.send_batch("WHILE 1 = 1 BEGIN CONTINUE END").await;
+    let answer = tokio::time::timeout(wait, later_tds.message()).await.expect("the changed time");
+    assert!(has_error(&answer, 3980), "{answer:?}");
+    assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
 
     // An attention ends a batch that has no other end, and is acknowledged.
     let (mut tds, _) = Tds::login(&ms, "clerk", "pw", "acme").await;

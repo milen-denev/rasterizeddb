@@ -644,6 +644,11 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
         }
         // B4.3: the gateway's LISTEN hub.
         Request::Notifications { database, since } => match conn.catalog.get(&database) {
+            // A LISTEN there asks this first, and is answered as here.
+            Some(_) if since == u64::MAX && let Err(e) = listen_allowed(&database) => {
+                let (code, message) = crate::core::policy_hooks::refusal_parts(&e);
+                refuse(if code == "0A000" { *b"0A000" } else { *b"42501" }, true, message.to_string())
+            }
             Some(db) => {
                 let (next, lost, notes) = crate::pgwire::notify::outbox_since(db.id, since);
                 Response::Notifications { next, lost, notes: notes.into_iter().map(|n| (n.pid, n.channel, n.payload)).collect() }
@@ -651,6 +656,13 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
             None => refuse(*b"3D000", true, format!("database \"{database}\" does not exist")),
         },
     }
+}
+
+/// Whether a session of `database` may LISTEN: the statement gate asked for
+/// one that is no superuser.
+fn listen_allowed(database: &str) -> Result<(), String> {
+    let ctx = crate::core::policy_hooks::SessionContext { role: "", database, protocol: "rshard", superuser: false };
+    crate::core::policy_hooks::check_statement(&ctx, "LISTEN c")
 }
 
 /// The ownership a request routed at map epoch `theirs` is answered under:
@@ -907,18 +919,6 @@ fn login_stands(params: &mut Vec<(String, String)>, now: u64) -> bool {
     stands
 }
 
-/// Puts the statement timeout a session may start with into `params`: what
-/// the client asked for, or else what its role is set to (`settings`), and
-/// never more than `cap`.
-fn bound_timeout(params: &mut Vec<(String, String)>, settings: &[(String, String)], cap: Option<u64>) {
-    use crate::pgwire::role_startup_settings;
-    let asked = role_startup_settings(params).0.or_else(|| role_startup_settings(settings).0);
-    let Some(bound) = crate::pgwire::bounded_timeout(asked, cap) else { return };
-    // The parameter of its own is read before one inside `options`.
-    params.retain(|(name, _)| name != "statement_timeout");
-    params.push(("statement_timeout".to_string(), bound.to_string()));
-}
-
 /// What SCRAM needs, from `role` in `database`; never a password. An
 /// unknown role or a non-SCRAM verifier answers `found = false`.
 async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
@@ -1027,12 +1027,8 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         },
         false => Place::default(),
     };
-    // And its limit on a statement, whoever counts.
-    let cap = crate::pgwire::tenant_timeout_cap(database, r.is_superuser);
-    if cap.is_some() {
-        let settings = crate::auth::role_settings(guard.database(), &r.name).await;
-        bound_timeout(&mut params, &settings, cap);
-    }
+    // Its limit on a statement the session asks for with each of them
+    // (`SessionState::statement_limit_ms`).
     drop(guard);
     let options = BridgeOptions {
         login: ProxiedLogin {
@@ -1178,14 +1174,20 @@ fn last_tag(bytes: &[u8]) -> Option<u8> {
 /// How long a message that was given memory may take to come.
 const ROOM_KEPT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// The database whose turn a large message of `session` is; `""` while it
+/// is in the middle of a statement.
+fn database_of(session: &Mutex<VSession>) -> String {
+    session.try_lock().map(|s| s.database.clone()).unwrap_or_default()
+}
+
 /// Memory for a message of `bytes` bytes that `session` is about to be sent.
 async fn reserve(conn: &Conn, session: u64, bytes: u64) -> Response {
-    if session_of(conn, session).is_none() {
+    let Some(s) = session_of(conn, session) else {
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
-    }
+    };
     // One the session was given and did not use would be waited for.
     conn.rooms.lock().unwrap().remove(&session);
-    let room = match large_memory::room(bytes).await {
+    let room = match large_memory::room_in(&database_of(&s), bytes).await {
         Ok(room) => room,
         Err(e) => return refuse(*b"53200", true, e),
     };
@@ -1210,7 +1212,7 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
             let given = conn.rooms.lock().unwrap().remove(&session);
             match given {
                 Some(room) => Some(room),
-                None => match large_memory::room(bytes.len() as u64).await {
+                None => match large_memory::room_in(&session_of(conn, session).map(|s| database_of(&s)).unwrap_or_default(), bytes.len() as u64).await {
                     Ok(room) => Some(room),
                     Err(e) => return refuse(*b"53200", true, e),
                 },
@@ -2336,26 +2338,6 @@ mod login_epoch_tests {
         assert_eq!(open(&sent[..1], was), (true, 1));
         assert!(!open(&[(LOGIN_EPOCH, "x".to_string())], was).0);
         assert!(!open(&[(LOGIN_EPOCH, format!("{:016x}", was ^ 1)), sent[1].clone()], was).0);
-    }
-
-    /// The tenant's limit holds however the longer timeout was asked for.
-    #[test]
-    fn a_session_starts_within_its_tenants_timeout() {
-        let bound = |sent: &[(&str, &str)], role: &[(&str, &str)], cap: Option<u64>| {
-            let owned = |of: &[(&str, &str)]| of.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
-            let mut params = owned(sent);
-            bound_timeout(&mut params, &owned(role), cap);
-            crate::pgwire::role_startup_settings(&params).0
-        };
-        let cap = Some(1000);
-        assert_eq!(bound(&[], &[], cap), Some(1000));
-        assert_eq!(bound(&[("statement_timeout", "5s")], &[], cap), Some(1000));
-        assert_eq!(bound(&[("statement_timeout", "200")], &[], cap), Some(200));
-        assert_eq!(bound(&[("statement_timeout", "0")], &[], cap), Some(1000), "0 asks for none");
-        assert_eq!(bound(&[("options", "-c statement_timeout=5s")], &[], cap), Some(1000));
-        assert_eq!(bound(&[], &[("statement_timeout", "300ms")], cap), Some(300), "the role's shorter one stays");
-        assert_eq!(bound(&[], &[("statement_timeout", "1h")], cap), Some(1000));
-        assert_eq!(bound(&[("statement_timeout", "5s")], &[], None), Some(5000));
     }
 }
 

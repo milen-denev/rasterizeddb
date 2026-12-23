@@ -310,9 +310,13 @@ fn structural(
             let inner = crate::core::value_codec::format_array(right)?;
             let outer = array_elements(&outer);
             let inner = array_elements(&inner);
+            let held = |e: &String| {
+                crate::core::cancel::must_turn(outer.len() * 8);
+                outer.contains(e)
+            };
             Some(match op {
-                PgOp::Contains => inner.iter().all(|e| outer.contains(e)),
-                PgOp::Overlaps => inner.iter().any(|e| outer.contains(e)),
+                PgOp::Contains => inner.iter().all(held),
+                PgOp::Overlaps => inner.iter().any(held),
                 _ => return None,
             })
         }

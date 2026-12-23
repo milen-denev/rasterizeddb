@@ -191,16 +191,18 @@ const OTHER_SHARD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Before a LISTEN in `database` is answered, its session at the hub by
 /// then: every shard says where its notes stand, so one sent right after the
 /// answer is after that place. `Err` when `own`, the login's shard, does not
-/// say; another shard that is away is left to the poller.
-pub async fn in_force(core: &Core, database: &str, own: u32) -> Result<(), String> {
+/// say; another shard that is away is left to the poller. The login's shard
+/// is always asked: it refuses where the database has no LISTEN/NOTIFY.
+pub async fn in_force(core: &Core, database: &str, own: u32) -> Result<(), (String, String)> {
+    let away = |e: String| ("08006".to_string(), format!("LISTEN could not be put in force: {e}"));
     let shards: Vec<u32> = core.shared.map.get().shards().iter().map(|s| s.id).collect();
     for s in shards {
-        if started(database, s) {
+        if s != own && started(database, s) {
             continue;
         }
         let link = match core.link(s) {
             Ok(l) => l,
-            Err(e) if s == own => return Err(e),
+            Err(e) if s == own => return Err(away(e)),
             Err(_) => continue,
         };
         let req = Request::Notifications { database: database.to_string(), since: u64::MAX }.encode();
@@ -211,8 +213,14 @@ pub async fn in_force(core: &Core, database: &str, own: u32) -> Result<(), Strin
         };
         match said {
             Some(Ok(Response::Notifications { next, .. })) => start_at(database, s, next),
-            Some(Ok(Response::Refused(r))) if s == own => return Err(format!("shard {s}: {} {}", r.sqlstate_str(), r.message)),
-            Some(Err(e)) if s == own => return Err(format!("{e:?}")),
+            Some(Ok(Response::Refused(r))) if s == own => {
+                return Err(match r.sqlstate_str() {
+                    // Not to be had there: the statement's own error.
+                    code @ ("0A000" | "42501") => (code.to_string(), r.message.clone()),
+                    code => away(format!("shard {s}: {code} {}", r.message)),
+                });
+            }
+            Some(Err(e)) if s == own => return Err(away(format!("{e:?}"))),
             _ => log::warn!("LISTEN hub: shard {s} did not say where its notifications of {database} stand"),
         }
     }

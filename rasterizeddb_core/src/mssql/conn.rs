@@ -78,7 +78,7 @@ enum BatchEnd {
 /// table the batch only ALTERs is compiled as it was, so not deferred).
 fn batch_end(e: &TsqlError, stmt: &Stmt, created: &[String]) -> BatchEnd {
     match e.number {
-        102 | 156 | 170 | 195 | 402 | 4121 => BatchEnd::Compile,
+        102 | 156 | 170 | 191 | 195 | 402 | 4121 => BatchEnd::Compile,
         207 if !stmt_names_any(stmt, created) => BatchEnd::Compile,
         207 | 208 => BatchEnd::Stop,
         // 2714: an object of that name exists (rasterizeddb-ed's b32 against
@@ -1000,13 +1000,13 @@ impl Env for Scope<'_> {
 
 /// Room to read a long batch (`large_memory::text_need`), held while it is
 /// taken apart: the engine asks for its own once the statement is sent.
-async fn room_to_read(text: &str) -> Result<Option<crate::core::large_memory::Room>, TsqlError> {
-    use crate::core::large_memory::{room_for_text, text_need_by};
+async fn room_to_read(database: &str, text: &str) -> Result<Option<crate::core::large_memory::Room>, TsqlError> {
+    use crate::core::large_memory::{room_for_text_in, text_need_by};
     let need = text_need_by(text.as_bytes(), lex::skip);
     if need == 0 {
         return Ok(None);
     }
-    match Box::pin(room_for_text(text.len() as u64, need)).await {
+    match Box::pin(room_for_text_in(database, text.len() as u64, need)).await {
         Ok(room) => Ok(Some(room)),
         Err(e) => Err(error_from_engine(&PgNotice { code: "53200".into(), message: e.to_string(), ..Default::default() })),
     }
@@ -1790,6 +1790,7 @@ impl Session {
         let mut error = None;
         let mut fields = Vec::new();
         let mut rows = Vec::new();
+        let mut kept = crate::pgwire::proxied::KeptRows::default();
         let mut tag = String::new();
         loop {
             let frame = match answer(b, &mut self.wire).await {
@@ -1808,8 +1809,14 @@ impl Session {
                         String::from_utf8_lossy(frame.body.strip_suffix(&[0]).unwrap_or(frame.body))
                             .into_owned()
                 }
+                b'D' if error.is_some() => {}
                 b'D' => {
                     if let Ok(cells) = data_row_cells(frame.body) {
+                        if let Err(full) = kept.keep(frame.body.len(), cells.len()) {
+                            rows = Vec::new();
+                            error = Some(full);
+                            continue;
+                        }
                         rows.push(
                             cells
                                 .iter()
@@ -1888,6 +1895,7 @@ impl Session {
         // Numeric columns with no declared scale: rows held until their
         // scale is known.
         let mut held: Option<Vec<Vec<Option<Vec<u8>>>>> = None;
+        let mut kept = crate::pgwire::proxied::KeptRows::default();
         let mut count = 0u64;
         let mut identity: Option<i64> = None;
         let mut error: Option<PgNotice> = None;
@@ -1990,6 +1998,14 @@ impl Session {
                         .and_then(|(_, values)| values.get(count as usize - 1))
                         .map(|v| v.as_bytes().to_vec());
                     if let Some(rows) = held.as_mut() {
+                        if error.is_some() {
+                            continue;
+                        }
+                        if let Err(full) = kept.keep(frame.body.len(), cells.len()) {
+                            *rows = Vec::new();
+                            error = Some(full);
+                            continue;
+                        }
                         let mut row: Vec<Option<Vec<u8>>> =
                             cells.iter().map(|c| c.map(|v| v.to_vec())).collect();
                         if extra.is_some() {
@@ -2477,7 +2493,7 @@ impl Session {
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
         self.current_text.clear();
         self.current_text.push_str(text);
-        let room = match room_to_read(text).await {
+        let room = match room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), text).await {
             Ok(room) => room,
             Err(e) => {
                 self.error_token(&e);
@@ -2532,7 +2548,7 @@ impl Session {
             Ok(Err(e)) => {
                 // Only past a TRY (`try_depth`): whole statements were not
                 // classified, so only a plain compile error is undone.
-                self.batch_compile_error |= matches!(e.number, 102 | 156 | 170 | 195 | 4121);
+                self.batch_compile_error |= matches!(e.number, 102 | 156 | 170 | 191 | 195 | 4121);
                 self.error_token(&e);
                 self.statement_done(tds::DONE_ERROR, 0, 0);
                 Flow::Abort
@@ -2723,6 +2739,10 @@ impl Session {
         Box::pin(async move {
             if let Err(e) = self.step().await {
                 return Ok(Err(e));
+            }
+            // Procedures that run each other add up.
+            if crate::core::stack_limit::low_for_a_statement() {
+                return Ok(Err(TsqlError::too_deep()));
             }
             match stmt {
                 Stmt::Simple(tokens) => self.simple(text, tokens, params).await,
@@ -3863,7 +3883,7 @@ impl Session {
         sql: &str,
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
-        let room = room_to_read(sql).await?;
+        let room = room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), sql).await?;
         let tokens = self.tokens_of(sql)?;
         drop(room);
         self.refresh_routines_for(sql).await;
@@ -4141,7 +4161,7 @@ impl Session {
             values,
             used: parking_lot::Mutex::new(Vec::new()),
         };
-        let room = match room_to_read(sql).await {
+        let room = match room_to_read(self.bridge.as_ref().map_or("", |b| b.database.name.as_str()), sql).await {
             Ok(room) => room,
             Err(e) => return Ok(Err(e)),
         };
@@ -5309,7 +5329,18 @@ impl Session {
         Ok(Flow::Next)
     }
 
+    /// A bulk load is one statement: its time, an attention and the client
+    /// leaving end it.
     async fn bulk_load(&mut self, message: &Message) -> Result<u64, TsqlError> {
+        let whole = self.begin_whole();
+        let loaded = self.bulk_rows(message).await;
+        if whole {
+            self.bridge().end_whole();
+        }
+        loaded
+    }
+
+    async fn bulk_rows(&mut self, message: &Message) -> Result<u64, TsqlError> {
         self.verb = "INSERT";
         let table = self.bulk_target.take().ok_or_else(|| {
             TsqlError::new(
@@ -5317,16 +5348,21 @@ impl Session {
                 "Bulk load data was expected but not sent. The batch will be terminated.",
             )
         })?;
-        let (columns, rows) = tds::read_bulk(&message.payload).map_err(|e| {
+        let invalid = |e: io::Error| {
             TsqlError::new(
                 4815,
                 format!("Received an invalid column length from the bcp client: {e}"),
             )
-        })?;
+        };
+        // The message stays until its last row is written.
+        let mut held = crate::core::large_memory::Growth::default();
+        held.reach(message.payload.len() as u64).map_err(|why| TsqlError::new(701, why))?;
+        let (columns, mut left) = tds::read_bulk(&message.payload).map_err(invalid)?;
+        let per = (30_000 / columns.len().max(1)).max(1);
+        let mut rows = left.next(&columns, per).map_err(invalid)?;
         if rows.is_empty() {
             return Ok(0);
         }
-        let per = (30_000 / columns.len().max(1)).max(1);
         // One transaction, as SQL Server's batch is (BatchSize 0).
         let outer = self.bridge().in_block();
         self.silent(if outer {
@@ -5338,7 +5374,12 @@ impl Session {
         .map_err(|e| self.engine_error(&e))?;
         let mut total = 0u64;
         let mut failed = None;
-        for chunk in rows.chunks(per) {
+        while !rows.is_empty() {
+            if let Err(e) = self.step().await {
+                failed = Some(e);
+                break;
+            }
+            let chunk = &rows[..];
             let mut values = Vec::with_capacity(chunk.len());
             let mut bound = Vec::with_capacity(chunk.len() * columns.len());
             for row in chunk {
@@ -5379,11 +5420,20 @@ impl Session {
             match self.query_bound(&sql, &bound).await {
                 Ok((_, _, tag)) => total += tag_count(&tag).unwrap_or(0),
                 Err(e) => {
-                    failed = Some(e);
+                    failed = Some(self.engine_error(&e));
                     break;
                 }
             }
+            rows = match left.next(&columns, per) {
+                Ok(next) => next,
+                Err(e) => {
+                    failed = Some(invalid(e));
+                    break;
+                }
+            };
         }
+        // Kept or undone whole, also when the load was stopped.
+        let _ = self.bridge().over();
         let end = match (&failed, outer) {
             (None, true) => "RELEASE SAVEPOINT rdb_tds_bulk",
             (None, false) => "COMMIT",
@@ -5395,7 +5445,7 @@ impl Session {
             let _ = self.silent("RELEASE SAVEPOINT rdb_tds_bulk").await;
         }
         if let Some(e) = failed {
-            return Err(self.engine_error(&e));
+            return Err(e);
         }
         ended.map_err(|e| self.engine_error(&e))?;
         // SqlBulkCopy with KeepIdentity (and bcp -E) write the identity

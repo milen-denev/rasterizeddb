@@ -1475,12 +1475,13 @@ impl Session {
         self.core.counters.borrow_mut().fan_outs += 1;
         let ncols = columns.len();
         let header = copy.header;
+        let held = pg::Held::new(&self.core.shared.large).sharing(self.login.slot.limit().kept()).lasting();
         self.copy_split = Some(crate::copysplit::Split {
             copy,
             statement: text.trim().trim_end_matches(';').to_string(),
             key,
             family,
-            rows: crate::copysplit::Rows::new(),
+            rows: crate::copysplit::Rows::new().counted_in(held),
             header_line: None,
             header_pending: header,
             buffers: std::collections::BTreeMap::new(),
@@ -1571,6 +1572,10 @@ impl Session {
         if let Err(e) = result {
             let (code, msg) = e.split_once(": ").map(|(c, m)| (c.to_string(), m.to_string())).unwrap_or(("22P04".into(), e));
             split.failure = Some((code, msg));
+            // Nothing of it is loaded any more: the client may go on
+            // sending for long.
+            split.rows = crate::copysplit::Rows::new();
+            split.buffers.clear();
             return;
         }
         for (s, rows) in routed {

@@ -472,8 +472,16 @@ fn to_semicolon(tokens: &[Token], i: usize) -> usize {
     tokens.len()
 }
 
+/// The deepest a body's statements stand one inside the other.
+const MAX_NESTING: u32 = 256;
+
+/// The error of a body whose statements nest too deep.
+pub(crate) fn too_deep() -> MyError {
+    MyError::new(1436, "HY000", crate::core::stack_limit::MESSAGE)
+}
+
 fn parse_stmt(tokens: &[Token], i: usize) -> Result<(S, usize), MyError> {
-    crate::core::stack_limit::must();
+    let _level = crate::core::stack_limit::inside(MAX_NESTING).map_err(|_| too_deep())?;
     // `label:` before BEGIN / WHILE / REPEAT / LOOP.
     let (label, i) = if tokens.get(i).is_some_and(|t| t.ident().is_some())
         && tokens.get(i + 1).is_some_and(|t| t.is_op(":"))
@@ -893,6 +901,28 @@ mod tests {
         assert!(matches!(&body[2], S::While { label: Some(l), .. } if l == "l1"));
         assert!(matches!(&body[3], S::Repeat { .. }));
         assert!(matches!(&body[4], S::Sql(_)));
+    }
+
+    #[test]
+    fn a_body_nested_too_deep_is_refused() {
+        let run = || {
+            let nested = |n: usize, open: &str, close: &str| {
+                parse_body(&t(&format!("BEGIN {}SET @a = 1; {}END", open.repeat(n), close.repeat(n)))).map(|_| ())
+            };
+            for (open, close) in [
+                ("BEGIN ", "END; "),
+                ("IF 1 THEN ", "END IF; "),
+                ("CASE 1 WHEN 1 THEN ", "END CASE; "),
+                ("LOOP ", "END LOOP; "),
+                ("WHILE 1 DO ", "END WHILE; "),
+                ("BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION ", "END; "),
+            ] {
+                assert!(nested(100, open, close).is_ok(), "{open}");
+                assert_eq!(nested(5_000, open, close).unwrap_err().code, 1436, "{open}");
+                assert!(nested(100, open, close).is_ok(), "nothing is left behind: {open}");
+            }
+        };
+        std::thread::Builder::new().stack_size(32 << 20).spawn(run).unwrap().join().unwrap();
     }
 
     #[test]

@@ -399,14 +399,17 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
         catalog.insert(name, std::sync::Arc::new(meta));
     }
     let handle = tokio::runtime::Handle::current();
+    let signal = crate::core::cancel::current();
     let planned = tokio::task::spawn_blocking(move || {
-        let ctx = run::Ctx::new(handle);
-        let mut q = q;
-        let planner = Planner { catalog: &catalog, wanted };
-        prepare(&mut q, &[], &planner, &ctx).ok()?;
-        let planned = planner.query(&q, &[]).ok()?;
-        let shape = planned.plan.shape();
-        Some(planned.names.into_iter().zip(shape.into_iter().map(|(_, db)| db)).collect())
+        crate::core::cancel::on_thread(signal, move || {
+            let ctx = run::Ctx::new(handle);
+            let mut q = q;
+            let planner = Planner { catalog: &catalog, wanted };
+            prepare(&mut q, &[], &planner, &ctx).ok()?;
+            let planned = planner.query(&q, &[]).ok()?;
+            let shape = planned.plan.shape();
+            Some(planned.names.into_iter().zip(shape.into_iter().map(|(_, db)| db)).collect())
+        })
     });
     planned.await.ok()?
 }
@@ -573,11 +576,19 @@ async fn answer_taken(
         // Each batch written out and let go of in turn: the answer is not
         // held twice over.
         let mut out = vec![2u8];
+        let mut held = crate::core::large_memory::Growth::default();
         for mut b in batches {
+            let bytes = b.bytes();
+            // The rows, and the parts they are written in.
+            if let Err(e) = held.reach((out.len() + 2 * b.spread()) as u64) {
+                return Some(Err(e));
+            }
             for (col, scale) in b.cols.iter_mut().zip(&scales) {
                 value::rescale_out(col, *scale);
             }
             put_rows(&mut out, &b);
+            drop(b);
+            room::take(-(bytes as i64));
         }
         ANSWERED.fetch_add(1, Ordering::Relaxed);
         Some(Ok(Described { rows: out, fields, scales }))
@@ -997,7 +1008,9 @@ pub async fn matching_rows(
     let mut catalog = Catalog::new();
     catalog.insert(name.clone(), std::sync::Arc::new(meta));
     let handle = tokio::runtime::Handle::current();
+    let signal = crate::core::cancel::current();
     let joined = tokio::task::spawn_blocking(move || {
+        crate::core::cancel::on_thread(signal, move || {
         let ctx = run::Ctx::new(handle);
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };
@@ -1010,6 +1023,7 @@ pub async fn matching_rows(
             } else {
                 e
             }
+        })
         })
     })
     .await;

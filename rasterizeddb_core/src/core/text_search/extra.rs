@@ -73,6 +73,7 @@ pub fn ts_rank_cd(weights: [f32; 4], vector: &str, query: &str, method: i32) -> 
     for (lexeme, positions) in vector_entries(vector) {
         size += 1;
         length += positions.len().max(1);
+        must_turn(64 + compiled.terms.len() * 4);
         for (at, (term, prefix)) in compiled.terms.iter().enumerate() {
             if *term == *lexeme || (*prefix && lexeme.starts_with(term.as_str())) {
                 document.extend(positions.iter().map(|(p, w)| (*p, *w, smallvec::smallvec![at])));
@@ -265,6 +266,7 @@ fn tokens<'a>(configuration: &str, document: &'a str, compiled: Option<&Compiled
             if let Some(compiled) = compiled
                 && let Some(lexeme) = config.lexeme(text)
             {
+                must_turn(256 + compiled.terms.len() * 4);
                 for (at, (term, prefix)) in compiled.terms.iter().enumerate() {
                     if *term == lexeme || (*prefix && lexeme.starts_with(term.as_str())) {
                         terms.push(at);
@@ -307,6 +309,7 @@ fn locations(compiled: &CompiledQuery, node: &CNode, found: &Found) -> Option<Ve
                 one.iter()
                     .flat_map(|x| {
                         other.iter().map(move |y| {
+                            must_turn(64 + (x.len() + y.len()) * 16);
                             let mut all: Vec<(u32, u32)> = x.iter().chain(y).copied().collect();
                             all.sort();
                             all.dedup_by_key(|(p, _)| *p);
@@ -329,6 +332,8 @@ fn locations(compiled: &CompiledQuery, node: &CNode, found: &Found) -> Option<Ve
 fn cover(tokens: &[Token], compiled: &CompiledQuery, parts: &[Vec<(u32, u32)>], next: &mut u32) -> Option<(usize, usize)> {
     let mut from = *next;
     loop {
+        // Each goes over the document, and there may be one for every word.
+        must_turn(64 + tokens.len() + parts.iter().map(Vec::len).sum::<usize>());
         let mut end = None;
         for part in parts {
             let first = part.iter().map(|(p, _)| *p).find(|p| *p >= from)?;
@@ -495,6 +500,7 @@ fn fragments(tokens: &mut [Token], compiled: &CompiledQuery, parts: &[Vec<(u32, 
     let mut pieces: Vec<Piece> = Vec::new();
     let mut next = 0;
     while let Some((p, q)) = cover(tokens, compiled, parts, &mut next) {
+        must_turn(q.saturating_sub(p) * 8);
         // A long cover in pieces of at most `MaxWords`, each beginning and
         // ending at a found word.
         let mut begin = p;
@@ -520,6 +526,7 @@ fn fragments(tokens: &mut [Token], compiled: &CompiledQuery, parts: &[Vec<(u32, 
     }
     let mut any = false;
     for _ in 0..o.fragments {
+        must_turn(64 + pieces.len() * 4);
         let mut best: Option<usize> = None;
         let (mut most, mut fewest) = (0, usize::MAX);
         for (i, piece) in pieces.iter().enumerate().filter(|(_, p)| !p.done) {

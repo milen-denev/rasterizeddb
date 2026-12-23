@@ -201,6 +201,32 @@ pub fn must_spare(levels: usize) {
     }
 }
 
+thread_local! {
+    /// How many statements the one being parsed on this thread is inside.
+    static BLOCKS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// One statement of a program inside another (a block, a branch, a loop's
+/// body), left when dropped.
+pub(crate) struct Inside(());
+
+/// For the parser of a program's statements, at each: at most `most` of them
+/// one inside the other. What runs them takes far more stack a level than
+/// what parses them, and lets go of them again.
+pub(crate) fn inside(most: u32) -> Result<Inside, String> {
+    if BLOCKS.get() >= most || low() {
+        return Err(exceeded());
+    }
+    BLOCKS.set(BLOCKS.get() + 1);
+    Ok(Inside(()))
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        BLOCKS.set(BLOCKS.get() - 1);
+    }
+}
+
 /// The error a caught panic carries, when it is [`must`]'s or
 /// [`unwind_with`]'s; `None` for a real one.
 pub fn said(payload: &(dyn std::any::Any + Send)) -> Option<&str> {
@@ -223,6 +249,14 @@ pub(crate) fn error_of(payload: &(dyn std::any::Any + Send)) -> String {
 /// up on `Err`.
 pub(crate) fn caught<T, F: std::future::Future<Output = Result<T, String>>>(work: F) -> Caught<F> {
     Caught(work)
+}
+
+/// [`caught`] for a computation that waits for nothing: one made between a
+/// storage transaction's begin and its end, which must be given up on every
+/// way out.
+#[inline]
+pub(crate) fn caught_now<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| Err(error_of(&*payload)))
 }
 
 /// [`caught`] for a work that says its error in another way.

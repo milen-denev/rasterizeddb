@@ -7,7 +7,9 @@
 //! for a message that arrives in less. So a large message first asks here for
 //! the memory it will need ([`room`]): it waits, in order of arrival, while
 //! others hold it, and fails with `53200 out_of_memory`, having done nothing,
-//! when there is none in [`WAIT`].
+//! when there is none in [`WAIT`]. Where customers share the server their
+//! databases take turns, and one that holds room already leaves a part of it
+//! for those that hold none ([`Line`]).
 //!
 //! What is there to give is the server's memory limit (`--memory-limit`, else
 //! 80% of the memory this process may use) less what the server holds for
@@ -16,6 +18,7 @@
 //!
 //! Off with `RDB_LARGE_MESSAGE_ROOM=0`.
 
+use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -137,9 +140,48 @@ struct Ledger {
     values: u64,
     /// What the server held for itself when nothing was given out last.
     at_rest: u64,
+    /// What of `reserved` each database has. None is kept at zero.
+    by: BTreeMap<u64, u64>,
 }
 
+/// The part of the room, as a divisor, that a database which holds some
+/// leaves for those that hold none.
+const LEFT_FREE: u64 = 4;
+
 impl Ledger {
+    /// [`Self::take`] for a statement of `database` that has `mine` already.
+    /// `shared`: customers share the server.
+    fn take_for(&mut self, database: u64, mine: u64, need: u64, held: u64, limit: u64, shared: bool) -> bool {
+        let part = if shared && self.holds(database) > mine { self.part(held, limit) } else { 0 };
+        if !self.take(need, held, limit.saturating_sub(part)) {
+            return false;
+        }
+        *self.by.entry(database).or_insert(0) += need;
+        true
+    }
+
+    fn holds(&self, database: u64) -> u64 {
+        self.by.get(&database).copied().unwrap_or(0)
+    }
+
+    /// What a database that holds some leaves free of `limit`.
+    fn part(&mut self, held: u64, limit: u64) -> u64 {
+        self.rest(held);
+        limit.saturating_sub(self.at_rest) / LEFT_FREE
+    }
+
+    fn give_back(&mut self, bytes: u64, database: Option<u64>) {
+        self.reserved -= bytes;
+        if let Some(database) = database
+            && let Some(has) = self.by.get_mut(&database)
+        {
+            *has = has.saturating_sub(bytes);
+            if *has == 0 {
+                self.by.remove(&database);
+            }
+        }
+    }
+
     /// Whether `need` more fits under `limit` while the process holds `held`
     /// bytes; counted when it does.
     ///
@@ -182,7 +224,7 @@ impl Ledger {
     }
 }
 
-static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { reserved: 0, values: 0, at_rest: 0 });
+static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { reserved: 0, values: 0, at_rest: 0, by: BTreeMap::new() });
 
 fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
     LEDGER.lock().unwrap_or_else(PoisonError::into_inner)
@@ -193,17 +235,126 @@ fn freed() -> &'static tokio::sync::Notify {
     FREED.get_or_init(tokio::sync::Notify::new)
 }
 
+/// The statements that wait for room.
+///
+/// Those of one database wait in order of arrival. Where customers share the
+/// server the databases take turns: next is the one whose last turn is the
+/// longest ago. One that holds nothing and needs no more than the part left
+/// for such is not kept waiting behind another's large statement at all.
+struct Line(Mutex<Waiting>);
+
+#[derive(Default)]
+struct Waiting {
+    /// By turn, and so in order of arrival.
+    all: BTreeMap<u64, u64>,
+    turns: u64,
+    /// The turn each database was last given room at.
+    served: BTreeMap<u64, u64>,
+}
+
+impl Waiting {
+    fn join(&mut self, database: u64) -> u64 {
+        self.turns += 1;
+        self.all.insert(self.turns, database);
+        self.turns
+    }
+
+    /// Whether the one that waits at `turn` is next.
+    fn next(&self, turn: u64, shared: bool) -> bool {
+        if !shared {
+            return self.all.keys().next() == Some(&turn);
+        }
+        let first = self.all.iter().min_by_key(|(turn, of)| (self.served.get(of).copied().unwrap_or(0), **turn));
+        first.map(|(turn, _)| *turn) == Some(turn)
+    }
+
+    /// Whether no other of its database came before it.
+    fn first_of_its_own(&self, turn: u64, database: u64) -> bool {
+        !self.all.range(..turn).any(|(_, of)| *of == database)
+    }
+
+    fn given(&mut self, database: u64) {
+        // Only an order: forgotten when there are many.
+        if self.served.len() >= 4096 {
+            self.served.clear();
+        }
+        self.turns += 1;
+        self.served.insert(database, self.turns);
+    }
+}
+
+impl Line {
+    const fn new() -> Line {
+        Line(Mutex::new(Waiting { all: BTreeMap::new(), turns: 0, served: BTreeMap::new() }))
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A statement's place in a [`Line`], left when dropped.
+struct Place {
+    line: &'static Line,
+    turn: u64,
+    database: u64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut waiting = self.line.waiting();
+        waiting.all.remove(&self.turn);
+        let others = !waiting.all.is_empty();
+        drop(waiting);
+        if others {
+            freed().notify_waiters();
+        }
+    }
+}
+
+impl Place {
+    /// Whether it may ask for `need` bytes now, or another is to be first.
+    fn may_ask(&self, need: u64, mine: u64, limit: u64, shared: bool) -> bool {
+        let waiting = self.line.waiting();
+        if waiting.next(self.turn, shared) {
+            return true;
+        }
+        if !shared || !waiting.first_of_its_own(self.turn, self.database) {
+            return false;
+        }
+        drop(waiting);
+        let l = ledger();
+        l.holds(self.database) <= mine && need <= limit.saturating_sub(l.at_rest) / LEFT_FREE
+    }
+}
+
+/// What a database is counted as. (Two that were the same would share.)
+fn key(database: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    database.hash(&mut h);
+    h.finish()
+}
+
+/// The [`key`] of the running session's database.
+fn here() -> u64 {
+    crate::pgwire::current_session_cancel()
+        .map_or(0, |s| key(&s.activity.lock().unwrap_or_else(PoisonError::into_inner).database))
+}
+
 /// Memory set apart for one statement, given back when dropped.
 #[derive(Debug)]
 pub struct Room {
     bytes: u64,
     /// Counted in [`Ledger::values`].
     value: bool,
+    /// The database it is counted for.
+    of: Option<u64>,
 }
 
 impl Room {
     fn uncounted() -> Self {
-        Room { bytes: 0, value: false }
+        Room { bytes: 0, value: false, of: None }
     }
 
     pub fn bytes(&self) -> u64 {
@@ -218,7 +369,7 @@ impl Drop for Room {
             if self.value {
                 l.values -= self.bytes;
             } else {
-                l.reserved -= self.bytes;
+                l.give_back(self.bytes, self.of);
             }
             drop(l);
             freed().notify_waiters();
@@ -247,9 +398,19 @@ pub(crate) fn limit() -> Option<u64> {
 
 /// Memory for a message of `bytes` bytes, waiting for it when there is none.
 pub async fn room(bytes: u64) -> Result<Room, &'static str> {
-    // One at a time, in order of arrival (the mutex is fair).
-    static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    wait(bytes.saturating_mul(PER_BYTE), 0, Some(&QUEUE), None).await
+    room_for_message(here(), bytes).await
+}
+
+/// [`room`] for a message to a session of `database` that is read outside
+/// the session's own task.
+#[cfg_attr(not(feature = "sharding"), allow(dead_code))]
+pub(crate) async fn room_in(database: &str, bytes: u64) -> Result<Room, &'static str> {
+    room_for_message(key(database), bytes).await
+}
+
+async fn room_for_message(database: u64, bytes: u64) -> Result<Room, &'static str> {
+    static LINE: Line = Line::new();
+    wait(bytes.saturating_mul(PER_BYTE), 0, Some(&LINE), database, None).await
 }
 
 /// More memory, `need` bytes ([`text_need`]), for a statement that has
@@ -257,9 +418,18 @@ pub async fn room(bytes: u64) -> Result<Room, &'static str> {
 /// long to come, and a message that needs little passes it. The text has its
 /// [`room`] already when it is [`LARGE`].
 pub async fn room_for_text(text: u64, need: u64) -> Result<Room, &'static str> {
-    static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    room_for_text_of(here(), text, need).await
+}
+
+/// [`room_for_text`] for a session of `database`, outside its own task.
+pub(crate) async fn room_for_text_in(database: &str, text: u64, need: u64) -> Result<Room, &'static str> {
+    room_for_text_of(key(database), text, need).await
+}
+
+async fn room_for_text_of(database: u64, text: u64, need: u64) -> Result<Room, &'static str> {
+    static LINE: Line = Line::new();
     let mine = if text < LARGE as u64 { 0 } else { text.saturating_mul(PER_BYTE) };
-    wait(need, mine, Some(&QUEUE), None).await
+    wait(need, mine, Some(&LINE), database, None).await
 }
 
 /// Room for `statement` to read a row of `bytes` bytes, held until
@@ -285,7 +455,7 @@ async fn room_for(statement: &std::sync::Arc<StatementCancel>, need: u64) -> std
     if more == 0 {
         return Ok(());
     }
-    match wait(more, 0, None, Some(statement)).await {
+    match wait(more, 0, None, here(), Some(statement)).await {
         Ok(room) => {
             statement.hold(std::sync::Arc::new(room));
             Ok(())
@@ -308,12 +478,13 @@ pub(crate) fn take_now(bytes: u64) -> Option<Room> {
     let Some(held) = crate::core::memory_guard::own_bytes() else { return Some(Room::uncounted()) };
     // Made only when it was taken: a dropped one gives its bytes back.
     let taken = ledger().take(bytes, held, limit);
-    taken.then(|| Room { bytes, value: false })
+    taken.then(|| Room { bytes, value: false, of: None })
 }
 
 /// Memory for `bytes` bytes a statement makes as it runs, if the server has
-/// them ([`Ledger::take_value`]).
-fn take_value_now(bytes: u64) -> Option<Room> {
+/// them ([`Ledger::take_value`]). `patient`: with none there, what the
+/// allocator and the cache keep is handed back first, which takes a while.
+fn take_value_now(bytes: u64, patient: bool) -> Option<Room> {
     let Some(limit) = limit() else { return Some(Room::uncounted()) };
     if bytes > limit {
         return None;
@@ -322,10 +493,11 @@ fn take_value_now(bytes: u64) -> Option<Room> {
     loop {
         let Some(held) = crate::core::memory_guard::own_bytes() else { return Some(Room::uncounted()) };
         if ledger().take_value(bytes, held, limit) {
-            return Some(Room { bytes, value: true });
+            return Some(Room { bytes, value: true, of: None });
         }
         // Freed memory the allocator keeps is room too, and then the cache.
         match looked {
+            _ if !patient => return None,
             0 => {}
             1 if crate::cache::query_cache::cached_bytes() > 0 => crate::cache::query_cache::clear(),
             _ => return None,
@@ -375,18 +547,128 @@ fn room_for_large_value(value: u64, work: u64) -> Result<Option<Room>, String> {
     }
     crate::core::cancel::go_on()?;
     // The value, and the copy its caller makes of it.
-    take_value_now(value.saturating_mul(2).saturating_add(work)).map(Some).ok_or_else(|| NO_ROOM.to_string())
+    value_room(value.saturating_mul(2).saturating_add(work), crate::core::cancel::current()).map(Some)
 }
+
+/// [`take_value_now`], or why not. With no room left it is the statement
+/// that holds the most that ends, and not a small one of another customer
+/// that happens to ask next (`memory_guard::spares`).
+fn value_room(bytes: u64, statement: Option<std::sync::Arc<StatementCancel>>) -> Result<Room, String> {
+    if let Some(room) = take_value_now(bytes, true) {
+        return Ok(room);
+    }
+    if let (Some(s), Some(limit)) = (&statement, limit())
+        && let Some(room) = take_spared(bytes, limit)
+        && crate::core::memory_guard::spares(s, bytes, limit)
+    {
+        return Ok(room);
+    }
+    Err(NO_ROOM.to_string())
+}
+
+/// Memory past `limit` for a statement that is let go on: counted as any
+/// other, so that many of them at once do not all find the same memory.
+fn take_spared(bytes: u64, limit: u64) -> Option<Room> {
+    let Some(held) = crate::core::memory_guard::own_bytes() else { return Some(Room::uncounted()) };
+    let taken = ledger().take_value(bytes, held, crate::core::memory_guard::hard_line(limit));
+    taken.then(|| Room { bytes, value: true, of: None })
+}
+
+/// Whether the running statement may go on that made, or is to make, `need`
+/// bytes it has no [`Growth`] for (the columnar engine keeps its own
+/// account): one look, as [`Growth::reach`] takes.
+pub(crate) fn still_fits(need: u64) -> Result<(), String> {
+    let (Some(statement), Some(limit)) = (crate::core::cancel::current(), limit()) else { return Ok(()) };
+    if crate::core::memory_guard::past_share(&statement, limit) {
+        return Err(NO_SHARE.to_string());
+    }
+    let fits = crate::core::memory_guard::own_bytes().is_none_or(|held| held.saturating_add(need) <= limit);
+    if fits || crate::core::memory_guard::spares(&statement, need, limit) { Ok(()) } else { Err(NO_ROOM.to_string()) }
+}
+
+/// The message for a statement whose database holds its part of a shared
+/// server's memory already (`53200`).
+pub(crate) const NO_SHARE: &str = "out of memory: the server has no room for more of this database's statements now; \
+                                   narrow the statement, or run fewer at once";
 
 /// Memory that grows while something is collected (a DISTINCT set, a list of
 /// rows), taken in steps ahead of it and given back when dropped.
+///
+/// It is also what a statement charges ([`StatementCancel::charge`]) for what
+/// it holds: its budget, its database's part and the memory guard judge it by
+/// that.
 #[derive(Default, Debug)]
 pub(crate) struct Growth {
     rooms: Vec<Room>,
     have: u64,
+    /// Charged to `of`.
+    charged: u64,
+    /// The statement it was first charged to. Weak: a result may be kept
+    /// longer than its statement.
+    of: Option<std::sync::Weak<StatementCancel>>,
+    /// [`Growth::in_engine`].
+    in_engine: bool,
+}
+
+impl Drop for Growth {
+    fn drop(&mut self) {
+        self.charge(0);
+    }
 }
 
 impl Growth {
+    /// One charged to `statement`, for what is held outside its own task.
+    pub(crate) fn of(statement: &std::sync::Arc<StatementCancel>) -> Growth {
+        let mut growth = Growth::default();
+        growth.of = Some(std::sync::Arc::downgrade(statement));
+        growth
+    }
+
+    /// One for the executor's own steps, which the server's internal work
+    /// takes too: outside a client's statement (a peer's writes applied, the
+    /// catalogue read) it refuses nothing, as that work has nobody to tell.
+    pub(crate) fn in_engine() -> Growth {
+        let mut growth = Growth::default();
+        growth.in_engine = true;
+        growth
+    }
+
+    /// Has the statement charged for `bytes` in all.
+    fn charge(&mut self, bytes: u64) {
+        if bytes == self.charged {
+            return;
+        }
+        if self.of.is_none() {
+            self.of = crate::core::cancel::current().map(|s| std::sync::Arc::downgrade(&s));
+        }
+        if let Some(statement) = self.of.as_ref().and_then(|s| s.upgrade()) {
+            if bytes > self.charged {
+                statement.charge(bytes - self.charged);
+            } else {
+                statement.give_back(self.charged - bytes);
+            }
+        }
+        self.charged = bytes;
+    }
+
+    /// [`Self::reach`] for what is asked once per block of rows: charged to
+    /// the statement however small, since many small ones make a large one.
+    pub(crate) fn hold(&mut self, bytes: u64) -> Result<(), String> {
+        self.charge(bytes);
+        // Past its budget. Its clock is asked elsewhere.
+        if let Some(reason) = self.of.as_ref().and_then(|s| s.upgrade()).and_then(|s| s.asked()) {
+            return Err(reason.eval_error().as_str().to_string());
+        }
+        self.reach(bytes)
+    }
+
+    /// All of it was let go of.
+    pub(crate) fn clear(&mut self) {
+        self.charge(0);
+        self.rooms.clear();
+        self.have = 0;
+    }
+
     /// Asked with what is held now, before it grows further.
     #[inline]
     pub(crate) fn reach(&mut self, bytes: u64) -> Result<(), String> {
@@ -406,25 +688,62 @@ impl Growth {
     #[cold]
     #[inline(never)]
     fn more(&mut self, bytes: u64) -> Result<(), String> {
-        const STEP: u64 = 8 << 20;
+        const STEP: u64 = LARGE as u64;
         crate::core::cancel::go_on()?;
+        self.charge(bytes);
+        if self.in_engine && self.of.is_none() {
+            self.have = bytes.saturating_mul(2);
+            return Ok(());
+        }
+        // Past the statement's own budget.
+        crate::core::cancel::go_on()?;
+        let statement = self.of.as_ref().and_then(|s| s.upgrade());
+        if let (Some(s), Some(limit)) = (&statement, limit())
+            && crate::core::memory_guard::past_share(s, limit)
+        {
+            return Err(NO_SHARE.to_string());
+        }
         let short = bytes - self.have;
-        // Half as much again, so a large set asks seldom; near the limit
-        // only the next step.
-        let room = take_value_now(short + STEP.max(bytes / 2))
-            .or_else(|| take_value_now(short + STEP))
-            .ok_or_else(|| NO_ROOM.to_string())?;
-        self.have += if room.bytes == 0 { short + STEP } else { room.bytes };
+        // A quarter as much again, so a large set asks seldom; near the limit
+        // only the next step, and small ones where a budget is to be kept.
+        let ahead = match statement.as_ref().map_or(0, |s| s.memory_budget()) {
+            0 => STEP.max(bytes / 4),
+            budget => STEP.min(budget / 16).max(64 << 10),
+        };
+        let (took, room) = match take_value_now(short + ahead, false) {
+            Some(room) => (short + ahead, room),
+            None => (short + STEP.min(ahead), value_room(short + STEP.min(ahead), statement)?),
+        };
+        self.have += took;
         self.rooms.push(room);
         Ok(())
     }
+}
+
+/// What `rows` take, charged while the answer is kept; refused when there is
+/// no room for them. For who holds the rows of a query to do more with them.
+pub(crate) fn held_by(rows: &[crate::core::row::row::Row]) -> Result<Growth, String> {
+    let mut held = Growth::in_engine();
+    held.reach(rows_bytes(rows))?;
+    Ok(held)
+}
+
+/// What `rows` take in the memory of a relation made of them: their values,
+/// and a little for each row.
+pub(crate) fn stored_bytes(rows: &[crate::core::row::row::Row]) -> u64 {
+    rows.iter().map(|row| 64 + row.columns.iter().map(|c| c.data.len() as u64).sum::<u64>()).sum()
+}
+
+pub(crate) fn rows_bytes(rows: &[crate::core::row::row::Row]) -> u64 {
+    rows.iter().map(|row| row.approx_bytes() as u64).sum()
 }
 
 /// `mine`: what the statement holds already, which no wait gives back.
 async fn wait(
     need: u64,
     mine: u64,
-    queue: Option<&tokio::sync::Mutex<()>>,
+    line: Option<&'static Line>,
+    database: u64,
     statement: Option<&std::sync::Arc<StatementCancel>>,
 ) -> Result<Room, &'static str> {
     let Some(limit) = limit() else { return Ok(Room::uncounted()) };
@@ -432,14 +751,11 @@ async fn wait(
         return Err(NO_ROOM);
     }
     let began = Instant::now();
-    let _first = match queue {
-        None => None,
-        Some(queue) => match tokio::time::timeout(WAIT, queue.lock()).await {
-            Ok(first) => Some(first),
-            Err(_) => return Err(NO_ROOM),
-        },
-    };
+    let shared = crate::core::policy_hooks::installed();
+    let place = line.map(|line| Place { line, turn: line.waiting().join(database), database });
     let mut looked = 0u32;
+    // Since when nothing but the server itself was in its way.
+    let mut alone_since: Option<Instant> = None;
     loop {
         // Its client left, or cancelled it.
         if statement.is_some_and(|s| s.tripped().is_some()) {
@@ -447,14 +763,28 @@ async fn wait(
         }
         // Made before the look, so one that finishes in between is not missed.
         let next = freed().notified();
+        if place.as_ref().is_some_and(|p| !p.may_ask(need, mine, limit, shared)) {
+            if began.elapsed() >= WAIT {
+                return Err(NO_ROOM);
+            }
+            let _ = tokio::time::timeout(LOOK, next).await;
+            continue;
+        }
         let Some(held) = crate::core::memory_guard::own_bytes() else { return Ok(Room::uncounted()) };
         let alone = {
             let mut l = ledger();
-            if l.take(need, held, limit) {
-                return Ok(Room { bytes: need, value: false });
+            // One in no line may hold what another waits for: it leaves no
+            // part free.
+            if l.take_for(database, mine, need, held, limit, shared && place.is_some()) {
+                drop(l);
+                if let Some(place) = &place {
+                    place.line.waiting().given(database);
+                }
+                return Ok(Room { bytes: need, value: false, of: Some(database) });
             }
             l.reserved <= mine
         };
+        alone_since = if alone { alone_since.or_else(|| Some(Instant::now())) } else { None };
         // Freed memory the allocator keeps, and the cache, are room too.
         if looked.is_multiple_of(5) {
             let cached = crate::cache::query_cache::cached_bytes() > 0;
@@ -465,7 +795,7 @@ async fn wait(
         }
         looked += 1;
         let waited = began.elapsed();
-        if looked > 1 && waited >= if alone { WAIT_ALONE } else { WAIT } {
+        if looked > 1 && (waited >= WAIT || alone_since.is_some_and(|since| since.elapsed() >= WAIT_ALONE)) {
             log::warn!(
                 "a statement that needs {} MB found no room in {} s: the server holds {} MB of its {} MB",
                 need >> 20,
@@ -486,6 +816,28 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    /// What a list of rows is charged at follows what its cells hold.
+    #[test]
+    fn rows_are_charged_by_what_they_hold() {
+        let row = |bytes: usize| {
+            let mut data = crate::memory_pool::MEMORY_POOL.acquire(bytes);
+            data.into_slice_mut().fill(b'x');
+            crate::core::row::row::Row {
+                position: 0,
+                columns: smallvec::smallvec![crate::core::row::row::Column {
+                    schema_id: 0,
+                    data,
+                    column_type: crate::core::db_type::DbType::STRING,
+                }],
+                length: 0,
+            }
+        };
+        let rows: Vec<_> = (0..10).map(|_| row(100_000)).collect();
+        let bytes = rows_bytes(&rows);
+        assert!((1_000_000..1_010_000).contains(&bytes), "{bytes}");
+        assert_eq!(rows_bytes(&[]), 0);
+    }
 
     /// A long value costs its size a few times, a text of items many times:
     /// what is asked for is what reading it takes.
@@ -558,13 +910,81 @@ mod tests {
         assert!(l.take(1000 * MB, 250 * MB, 1600 * MB));
     }
 
+    /// Where customers share the server, one that has room leaves a quarter
+    /// for those that have none.
+    #[test]
+    fn a_database_that_holds_room_leaves_a_part_for_the_others() {
+        let (a, b) = (1, 2);
+        let mut l = Ledger::default();
+        // 200 at rest of 1000: 800 to give, 200 of them for others.
+        assert!(l.take_for(a, 0, 300 * MB, 200 * MB, 1000 * MB, true));
+        assert!(l.take_for(a, 0, 300 * MB, 200 * MB, 1000 * MB, true));
+        assert!(!l.take_for(a, 0, 100 * MB, 200 * MB, 1000 * MB, true));
+        assert!(l.take_for(b, 0, 150 * MB, 200 * MB, 1000 * MB, true));
+        assert!(!l.take_for(b, 0, 40 * MB, 200 * MB, 1000 * MB, true), "it holds some now");
+        l.give_back(300 * MB, Some(a));
+        l.give_back(300 * MB, Some(a));
+        l.give_back(150 * MB, Some(b));
+        assert_eq!((l.reserved, l.by.len()), (0, 0));
+        // One that holds none, or only the statement's own, may have it all.
+        assert!(l.take_for(a, 0, 100 * MB, 200 * MB, 1000 * MB, true));
+        assert!(l.take_for(a, 100 * MB, 700 * MB, 200 * MB, 1000 * MB, true));
+        // A server of one owner leaves nothing.
+        let mut l = Ledger::default();
+        assert!(l.take_for(a, 0, 400 * MB, 200 * MB, 1000 * MB, false));
+        assert!(l.take_for(a, 0, 400 * MB, 200 * MB, 1000 * MB, false));
+    }
+
+    #[test]
+    fn databases_take_turns_and_one_owner_waits_in_order() {
+        let (a, b, c) = (1, 2, 3);
+        let mut w = Waiting::default();
+        w.given(a);
+        let a1 = w.join(a);
+        let a2 = w.join(a);
+        let b1 = w.join(b);
+        let next = |w: &Waiting, shared: bool| -> Vec<u64> { w.all.keys().copied().filter(|t| w.next(*t, shared)).collect() };
+        assert_eq!(next(&w, false), [a1], "in order of arrival");
+        assert_eq!(next(&w, true), [b1], "the other had its turn");
+        assert!(w.first_of_its_own(a1, a) && !w.first_of_its_own(a2, a) && w.first_of_its_own(b1, b));
+        w.all.remove(&b1);
+        w.given(b);
+        let b2 = w.join(b);
+        assert_eq!(next(&w, true), [a1]);
+        w.all.remove(&a1);
+        w.given(a);
+        assert_eq!(next(&w, true), [b2]);
+        let c1 = w.join(c);
+        assert_eq!(next(&w, true), [c1], "one that never had a turn");
+        w.all.remove(&c1);
+        w.all.remove(&b2);
+        assert_eq!(next(&w, true), [a2]);
+    }
+
+    /// A place that is left, by a statement given up while it waited too,
+    /// holds up nobody.
+    #[tokio::test]
+    async fn a_place_in_the_line_is_left_when_its_statement_ends() {
+        static LINE: Line = Line::new();
+        let place = |database: u64| Place { line: &LINE, turn: LINE.waiting().join(database), database };
+        let first = place(1);
+        let given_up = tokio::time::timeout(Duration::from_millis(250), wait(LARGE as u64, 0, Some(&LINE), 1, None)).await;
+        if limit().is_some() {
+            assert!(given_up.is_err(), "behind another of its own");
+        }
+        assert_eq!(LINE.waiting().all.len(), 1);
+        drop(first);
+        assert!(wait(LARGE as u64, 0, Some(&LINE), 1, None).await.is_ok());
+        assert!(LINE.waiting().all.is_empty());
+    }
+
     #[tokio::test]
     async fn one_that_can_never_fit_is_refused_at_once() {
         let began = Instant::now();
         assert!(room(u64::MAX / 2).await.is_err());
         assert!(began.elapsed() < Duration::from_secs(1));
         // Nor one whose own room leaves too little for the rest.
-        assert!(wait(limit().unwrap_or(u64::MAX / 2), 1 << 20, None, None).await.is_err() || limit().is_none());
+        assert!(wait(limit().unwrap_or(u64::MAX / 2), 1 << 20, None, 0, None).await.is_err() || limit().is_none());
         let small = room(LARGE as u64).await.expect("room for a megabyte");
         drop(small);
         assert!(take_now(LARGE as u64).is_some());
@@ -585,5 +1005,45 @@ mod tests {
         if limit().is_some() {
             assert_eq!(growth.reach(u64::MAX / 4).unwrap_err(), NO_ROOM);
         }
+    }
+
+    /// The server's own work has no statement to refuse.
+    #[test]
+    fn internal_work_is_not_refused() {
+        let mut growth = Growth::in_engine();
+        growth.reach(u64::MAX / 4).expect("no statement");
+        assert_eq!((growth.charged, growth.rooms.len()), (u64::MAX / 4, 0));
+        let statement = std::sync::Arc::new(StatementCancel::new(None));
+        if limit().is_some() {
+            crate::core::cancel::on_thread(Some(statement), || {
+                assert_eq!(Growth::in_engine().reach(u64::MAX / 4).unwrap_err(), NO_ROOM);
+            });
+        }
+    }
+
+    /// What is collected is charged to the statement while it is held, and
+    /// ends it at its budget.
+    #[tokio::test]
+    async fn a_growing_set_is_charged_to_its_statement() {
+        let statement = std::sync::Arc::new(StatementCancel::new(None).with_memory_budget(8 * MB));
+        crate::core::cancel::STATEMENT_CANCEL
+            .scope(statement.clone(), async {
+                let mut small = Growth::default();
+                small.hold(1000).expect("little");
+                assert_eq!(statement.charged(), 1000, "however small");
+                let mut growth = Growth::default();
+                growth.reach(3 * MB).expect("room");
+                assert_eq!(statement.charged(), 3 * MB + 1000);
+                growth.hold(2 * MB).expect("less");
+                assert_eq!(statement.charged(), 2 * MB + 1000);
+                drop(growth);
+                small.clear();
+                assert_eq!(statement.charged(), 0);
+                assert_eq!(statement.tripped(), None);
+                let mut growth = Growth::default();
+                let refused = growth.reach(9 * MB).unwrap_err();
+                assert!(refused.contains("statement_memory"), "{refused}");
+            })
+            .await;
     }
 }

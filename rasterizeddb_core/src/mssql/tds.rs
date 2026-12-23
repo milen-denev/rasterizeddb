@@ -2087,11 +2087,9 @@ pub(crate) struct BulkColumn {
     type_info: Vec<u8>,
 }
 
-/// A bulk load's rows (a BulkLoadBCP message: COLMETADATA, ROW / NBCROW
-/// tokens, DONE), each cell as an RPC parameter's value and engine type.
-pub(crate) fn read_bulk(
-    payload: &[u8],
-) -> io::Result<(Vec<BulkColumn>, Vec<Vec<(ParamValue, u32)>>)> {
+/// A bulk load (a BulkLoadBCP message: COLMETADATA, ROW / NBCROW tokens,
+/// DONE): its columns, and its rows to be read some at a time.
+pub(crate) fn read_bulk(payload: &[u8]) -> io::Result<(Vec<BulkColumn>, BulkRows<'_>)> {
     let bad = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
     let mut r = Reader::new(payload);
     if r.u8()? != 0x81 {
@@ -2144,31 +2142,53 @@ pub(crate) fn read_bulk(
         let name = r.b_varchar()?;
         columns.push(BulkColumn { name, type_info });
     }
-    let mut rows = Vec::new();
-    while r.remaining() > 0 {
-        let token = r.u8()?;
-        match token {
-            0xd1 | 0xd2 => {
-                let nulls = if token == 0xd2 {
-                    r.bytes(count.div_ceil(8))?.to_vec()
-                } else {
-                    Vec::new()
-                };
-                let mut row = Vec::with_capacity(count);
-                for (k, c) in columns.iter().enumerate() {
-                    if token == 0xd2 && nulls[k / 8] & (1 << (k % 8)) != 0 {
-                        row.push((ParamValue::Null, 0));
-                        continue;
+    Ok((columns, BulkRows { r, ended: false }))
+}
+
+/// The rows of a bulk load that are not read yet.
+pub(crate) struct BulkRows<'a> {
+    r: Reader<'a>,
+    ended: bool,
+}
+
+impl BulkRows<'_> {
+    /// Up to `most` more rows, of a few MB: read, a row takes many times the
+    /// bytes it came in. None at the end.
+    pub(crate) fn next(&mut self, columns: &[BulkColumn], most: usize) -> io::Result<Vec<Vec<(ParamValue, u32)>>> {
+        const BYTES: usize = 4 << 20;
+        let r = &mut self.r;
+        let start = r.pos;
+        let mut rows = Vec::new();
+        while !self.ended && rows.len() < most && r.pos - start < BYTES && r.remaining() > 0 {
+            let token = r.u8()?;
+            match token {
+                0xd1 | 0xd2 => {
+                    let nulls = if token == 0xd2 {
+                        r.bytes(columns.len().div_ceil(8))?.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut row = Vec::with_capacity(columns.len());
+                    for (k, c) in columns.iter().enumerate() {
+                        if token == 0xd2 && nulls[k / 8] & (1 << (k % 8)) != 0 {
+                            row.push((ParamValue::Null, 0));
+                            continue;
+                        }
+                        row.push(read_bulk_cell(r, &c.type_info)?);
                     }
-                    row.push(read_bulk_cell(&mut r, &c.type_info)?);
+                    rows.push(row);
                 }
-                rows.push(row);
+                0xfd | 0xfe | 0xff => self.ended = true,
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("unexpected token {other:#04x} in a bulk load"),
+                    ));
+                }
             }
-            0xfd | 0xfe | 0xff => break,
-            other => return Err(bad(format!("unexpected token {other:#04x} in a bulk load"))),
         }
+        Ok(rows)
     }
-    Ok((columns, rows))
 }
 
 /// One cell of a bulk row: its value's bytes measured by its type, then
@@ -2389,7 +2409,17 @@ mod tests {
         b.extend_from_slice(&[4, 8, 0, 0, 0]);
         b.extend_from_slice(&[5, 0, 5, 0, 0, 0]); // -0.05
         b.extend_from_slice(&[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let (cols, rows) = read_bulk(&b).unwrap();
+        let (cols, mut left) = read_bulk(&b).unwrap();
+        // One at a time, as all at once.
+        let mut rows = Vec::new();
+        loop {
+            let next = left.next(&cols, 1).unwrap();
+            if next.is_empty() {
+                break;
+            }
+            assert_eq!(next.len(), 1);
+            rows.extend(next);
+        }
         assert_eq!(
             cols.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
             ["id", "name", "price"]

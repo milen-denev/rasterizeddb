@@ -20,6 +20,11 @@
 //! Before judging again it asks the allocator to hand freed pages back, so
 //! the memory an ended statement let go of counts as gone.
 //!
+//! A statement that collects much asks for the memory before it takes it
+//! (`large_memory::Growth`), and is refused at once when there is none. When
+//! it is a small one and another customer's holds the memory, it goes on and
+//! the largest is ended instead ([`spares`]).
+//!
 //! Two things keep it ahead of a statement that grows fast. Freed memory is
 //! handed back to the system whenever the resident size passes half the
 //! limit (at most every TRIM_EVERY), since glibc otherwise keeps up to its
@@ -37,8 +42,10 @@
 //! server sat at its limit at rest and the kernel's killer ended it while
 //! the guard had nothing to end.
 //!
-//! Off unless set; one thread reading `/proc/self/statm` (the working set on
-//! Windows) ten times a second when on. On Linux and Windows only:
+//! Off unless set, but on a server that customers share, which takes
+//! [`SHARED_LIMIT`]; one thread reading `/proc/self/statm` (the working set on
+//! Windows) ten times a second when on
+//! (more often over half of the limit). On Linux and Windows only:
 //! elsewhere the flag is accepted, a warning says the guard does not run,
 //! and nothing else happens.
 
@@ -62,8 +69,9 @@ pub fn set_drop_caches(on: bool) {
     DROP_CACHES.store(on, Ordering::Relaxed);
 }
 
-/// How often the resident size is read.
+/// How often the resident size is read, and over half of the limit.
 const SAMPLE: Duration = Duration::from_millis(100);
+const SAMPLE_NEAR: Duration = Duration::from_millis(10);
 /// How long one ended statement is given to free its memory before the
 /// guard ends the rest.
 const GRACE: Duration = Duration::from_secs(1);
@@ -114,8 +122,11 @@ pub fn start(limit: u64) {
         let mut acted_at_rss = 0u64;
         // When freed memory may next be handed back.
         let mut trim_after = Instant::now();
+        // When it last ended any, and past what no statement is spared.
+        let mut acted_when = Instant::now();
+        let line = hard_line(limit);
         loop {
-            std::thread::sleep(SAMPLE);
+            std::thread::sleep(if RSS.load(Ordering::Relaxed) > limit / 2 { SAMPLE_NEAR } else { SAMPLE });
             let Some(mut rss) = own_bytes() else { continue };
             if rss > limit / 2 && Instant::now() >= trim_after {
                 crate::release_freed_memory();
@@ -146,11 +157,23 @@ pub fn start(limit: u64) {
             }
             let now = Instant::now();
             let shared = crate::core::policy_hooks::installed();
+            // A statement that found no room had the largest ended just now.
+            if acted.is_none()
+                && let Some(at) = asked_to_end().filter(|at| at.elapsed() < GRACE)
+            {
+                acted = Some((at, Step::One));
+                acted_at_rss = rss;
+                acted_when = at;
+            }
             let step = match acted {
                 None => Step::One,
                 // Still climbing well past where a statement was ended: the
                 // ended one has not stopped, or others grow with it.
-                Some((_, last)) if last != Step::Everyone && rss >= acted_at_rss.saturating_add(limit / ESCALATE_GROWTH) => {
+                Some((_, last))
+                    if (last != Step::Everyone || rss > line)
+                        && rss >= acted_at_rss.saturating_add(limit / ESCALATE_GROWTH)
+                        && acted_when.elapsed() >= SAMPLE =>
+                {
                     last.next(shared)
                 }
                 Some((at, _)) if now.duration_since(at) < GRACE => continue,
@@ -170,8 +193,12 @@ pub fn start(limit: u64) {
                 }
             };
             let everyone = step == Step::Everyone;
-            let ended = end_statements(step, shared);
+            // The small ones hold nothing that would help, while there is any
+            // memory left past the limit.
+            let spared = if shared && rss <= line { limit / SMALL } else { 0 };
+            let ended = end_statements(step, shared, spared);
             acted_at_rss = rss;
+            acted_when = now;
             if ended > 0 {
                 CANCELS.fetch_add(ended as u64, Ordering::Relaxed);
                 log::error!(
@@ -189,12 +216,11 @@ pub fn start(limit: u64) {
             // limit under what the server holds at rest): looked at again in
             // ten seconds rather than trimmed every second.
             let next = if ended == 0 && everyone {
-                log::warn!(
-                    "resident memory {} is over the limit {} (--memory-limit) with no client statement running; \
-                     the limit may be below what this server holds at rest",
-                    human(rss),
-                    human(limit)
-                );
+                let why = match crate::core::cancel::running_statements().len() {
+                    0 => "no client statement running; the limit may be below what this server holds at rest".to_string(),
+                    n => format!("none of its {n} client statements left to end: they are stopping, or hold little"),
+                };
+                log::warn!("resident memory {} is over the limit {} (--memory-limit) with {why}", human(rss), human(limit));
                 now + IDLE_BACKOFF
             } else {
                 now
@@ -241,8 +267,15 @@ type Statement = std::sync::Arc<crate::core::cancel::StatementCancel>;
 /// Ends the client statement holding the most memory (the oldest when none
 /// charged any), or those of `step`; how many. A connection still sending a
 /// large command (`core::receive`) counts as a statement that holds it.
-fn end_statements(step: Step, shared: bool) -> usize {
+///
+/// One that holds less than `spared` stays when all are ended.
+fn end_statements(step: Step, shared: bool, spared: u64) -> usize {
     use crate::core::{cancel, receive};
+    if step == Step::Everyone && spared > 0 {
+        let mut large = cancel::running_statements();
+        large.retain(|s| s.holding() >= spared);
+        return end_among(large, true);
+    }
     if step == Step::Everyone {
         return end_among(cancel::running_statements(), true) + receive::close(None, true);
     }
@@ -266,6 +299,117 @@ fn end_statements(step: Step, shared: bool) -> usize {
         }
     }
     end_among(mine, false)
+}
+
+/// A statement that holds less than this part of the limit is small.
+const SMALL: u64 = 64;
+/// And one that holds this part of it is large.
+const LARGE_PART: u64 = 16;
+
+/// The size up to which small statements are let go on past the limit: half
+/// way to all the memory there is.
+pub(crate) fn hard_line(limit: u64) -> u64 {
+    static ALL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let all = *ALL.get_or_init(|| available_memory().unwrap_or(0));
+    limit + all.saturating_sub(limit) / 2
+}
+
+/// When a statement that found no room last had the largest one ended.
+static ASKED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+fn asked_to_end() -> Option<Instant> {
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Every client statement with its database; one name for all where the
+/// server has one owner.
+fn running_by_owner(shared: bool) -> Vec<(String, Statement)> {
+    use crate::core::cancel;
+    match shared {
+        true => cancel::running_by_database(),
+        false => cancel::running_statements().into_iter().map(|s| (String::new(), s)).collect(),
+    }
+}
+
+/// Asked for `mine`, which needs `need` bytes the server does not have under
+/// its `limit`: whether it goes on all the same, because others hold the
+/// memory and it is a small one. The one that holds the most is ended then.
+/// Otherwise `mine` is the one to fail, at once.
+pub(crate) fn spares(mine: &Statement, need: u64, limit: u64) -> bool {
+    let Some(rss) = own_bytes() else { return true };
+    if rss.saturating_add(need) > hard_line(limit) {
+        return false;
+    }
+    let shared = crate::core::policy_hooks::installed();
+    let running = running_by_owner(shared);
+    let mut held = std::collections::HashMap::new();
+    if shared {
+        held = crate::core::receive::by_database();
+        count_kept(&mut held, &running, crate::core::kept::by_database());
+    }
+    let Some(largest) = in_the_way(mine, need, &running, &held, limit) else { return false };
+    // What was only set apart, and not taken yet, ends nobody; nor does what
+    // a customer holds outside its statements, which the guard closes.
+    if rss.saturating_add(need) > limit / 10 * NEAR_TENTHS && largest.holding() > limit / SMALL && largest.tripped().is_none() {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        // One at a time: it takes a moment to let go of what it holds.
+        if asked.is_none_or(|at| at.elapsed() >= SAMPLE) {
+            *asked = Some(Instant::now());
+            largest.flag(crate::core::cancel::CancelReason::OutOfMemory);
+            CANCELS.fetch_add(1, Ordering::Relaxed);
+            log::error!(
+                "resident memory {} leaves no room under the limit {} (--memory-limit): ended the statement holding the most memory ({})",
+                human(rss),
+                human(limit),
+                human(largest.holding())
+            );
+        }
+    }
+    true
+}
+
+/// The statement that holds the memory `mine` found none of, or `None` when
+/// `mine` is the one, with the `need` bytes it asks for, or nobody holds much.
+fn in_the_way(
+    mine: &Statement,
+    need: u64,
+    running: &[(String, Statement)],
+    held: &std::collections::HashMap<String, u64>,
+    limit: u64,
+) -> Option<Statement> {
+    // Internal work, and what runs outside a session, is told apart from
+    // nobody: it fails as it did.
+    let of = &running.iter().find(|(_, s)| std::sync::Arc::ptr_eq(s, mine))?.0;
+    let database = largest_database(running, held)?;
+    let theirs: Vec<&Statement> = running.iter().filter(|(d, _)| *d == database).map(|(_, s)| s).collect();
+    let total = theirs.iter().map(|s| s.holding()).sum::<u64>() + held.get(&database).copied().unwrap_or(0);
+    if total < limit / LARGE_PART {
+        return None;
+    }
+    let largest = theirs.into_iter().max_by_key(|s| s.holding())?;
+    let holding = mine.holding().saturating_add(need);
+    let mine_is_large = *of == database || holding >= limit / LARGE_PART;
+    if mine_is_large && holding.saturating_mul(2) >= largest.holding() {
+        return None;
+    }
+    Some(largest.clone())
+}
+
+/// Whether the statements of `mine`'s database hold more than its part of
+/// `limit`, on a server customers share. Asked while the server is half
+/// empty, one may have it all.
+pub(crate) fn past_share(mine: &Statement, limit: u64) -> bool {
+    if RSS.load(Ordering::Relaxed) <= limit / 2 || !crate::core::policy_hooks::installed() {
+        return false;
+    }
+    over_share(mine, &crate::core::cancel::running_by_database(), limit)
+}
+
+fn over_share(mine: &Statement, running: &[(String, Statement)], limit: u64) -> bool {
+    let Some((of, _)) = running.iter().find(|(_, s)| std::sync::Arc::ptr_eq(s, mine)) else { return false };
+    // One told to stop is letting go of what it holds.
+    let theirs = running.iter().filter(|(d, s)| d == of && s.asked().is_none());
+    theirs.map(|(_, s)| s.holding()).sum::<u64>() > limit / 5 * 3
 }
 
 /// Adds what sessions keep (`core::kept`) to the databases that have
@@ -329,6 +473,17 @@ fn end_among(mut running: Vec<Statement>, everyone: bool) -> usize {
 pub fn stats() -> Option<(u64, u64, u64)> {
     let limit = LIMIT.load(Ordering::Relaxed);
     (limit > 0).then(|| (limit, RSS.load(Ordering::Relaxed), CANCELS.load(Ordering::Relaxed)))
+}
+
+/// The limit of a server that customers share and that was given none: one
+/// customer's statement must not end the server for the others. `0` given is
+/// none.
+pub const SHARED_LIMIT: &str = "80%";
+
+/// The `--memory-limit` to go by: what was `given`, else [`SHARED_LIMIT`] on
+/// a server that is `shared`.
+pub fn limit_or_default(given: Option<&str>, shared: bool) -> Option<&str> {
+    given.or_else(|| shared.then_some(SHARED_LIMIT))
 }
 
 /// `8GiB`, `512MB`, a byte count, or `N%` of the memory this process may
@@ -489,6 +644,9 @@ mod tests {
         assert_eq!(parse_limit("0"), Some(0));
         assert_eq!(parse_limit("lots"), None);
         assert_eq!(parse_limit("0%"), None);
+        assert_eq!(limit_or_default(None, false), None);
+        assert_eq!(limit_or_default(None, true), Some(SHARED_LIMIT));
+        assert_eq!(limit_or_default(Some("0"), true), Some("0"), "asked for none");
         assert_eq!(parse_limit("101%"), None);
         #[cfg(target_os = "linux")]
         {
@@ -502,6 +660,48 @@ mod tests {
             assert!(resident_bytes().is_some_and(|r| r > 0));
             assert!(parse_limit("90%").is_some_and(|l| l > 0));
         }
+    }
+
+    /// With no room left a small statement goes on and the largest is ended;
+    /// one that is large itself is refused, whoever else is.
+    #[test]
+    fn a_small_statement_is_spared_for_the_largest() {
+        let holding = |mb: u64| {
+            let s = Arc::new(StatementCancel::new(None));
+            s.charge(mb << 20);
+            s
+        };
+        let limit = 1600 << 20;
+        let (big, large, small) = (holding(900), holding(500), holding(3));
+        let own = holding(2);
+        let all = [
+            ("a".to_string(), big.clone()),
+            ("b".to_string(), large.clone()),
+            ("b".to_string(), small.clone()),
+            ("a".to_string(), own.clone()),
+        ];
+        let none = std::collections::HashMap::new();
+        let way = |s: &Statement| in_the_way(s, 1 << 20, &all, &none, limit);
+        assert!(way(&small).is_some_and(|s| Arc::ptr_eq(&s, &big)));
+        assert!(way(&own).is_some_and(|s| Arc::ptr_eq(&s, &big)), "a small one of the same customer");
+        assert!(way(&big).is_none());
+        assert!(way(&large).is_none(), "about as large");
+        assert!(way(&holding(1)).is_none(), "not a client's statement");
+        // Many of one customer's, none of them large: they are the ones.
+        let many: Vec<_> = (0..20).map(|_| ("a".to_string(), holding(60))).chain([("b".to_string(), small.clone())]).collect();
+        assert!(in_the_way(&many[3].1, 0, &many, &none, limit).is_none());
+        assert!(in_the_way(&small, 0, &many, &none, limit).is_some());
+        assert!(in_the_way(&small, 600 << 20, &all, &none, limit).is_none(), "what it asks for is large");
+        // Nobody holds much: whoever asks.
+        let few = [("b".to_string(), small.clone()), ("a".to_string(), own.clone())];
+        assert!(in_the_way(&small, 0, &few, &none, limit).is_none());
+
+        assert!(!over_share(&big, &all, limit));
+        big.charge(100 << 20);
+        assert!(over_share(&big, &all, limit) && over_share(&own, &all, limit));
+        assert!(!over_share(&large, &all, limit));
+        big.flag(CancelReason::OutOfMemory);
+        assert!(!over_share(&own, &all, limit), "it is ending");
     }
 
     /// The statement that charged the most is ended first, whatever its age.

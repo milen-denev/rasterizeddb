@@ -15,6 +15,7 @@ use super::keys::eval_cols;
 use super::plan::SortKey;
 use super::run::{par_map, threads};
 use super::value::*;
+use crate::core::cancel::must_turn;
 use rasterizeddb_asm::vec64;
 
 pub fn sort(b: &Batch, keys: &[SortKey]) -> Result<Batch, String> {
@@ -56,25 +57,38 @@ fn first<T: Copy + Send + Sync>(mut rows: Vec<T>, top: Option<usize>, cmp: impl 
         if n == 0 {
             return Vec::new();
         }
-        rows.select_nth_unstable_by(n - 1, cmp);
+        rows.select_nth_unstable_by(n - 1, compared(cmp));
         rows.truncate(n);
     }
     if rows.len() >= 2 * RUN && threads() > 1 {
         return in_parts(rows, &cmp);
     }
-    rows.sort_unstable_by(cmp);
+    rows.sort_unstable_by(compared(cmp));
     rows
 }
 
 /// Rows worth a worker's sort.
 const RUN: usize = 4096;
 
+/// `cmp`, asking every 256 comparisons whether the statement may go on: one of
+/// two numbers is less work than the asking.
+fn compared<T>(cmp: impl Fn(&T, &T) -> Ordering) -> impl Fn(&T, &T) -> Ordering {
+    let made = std::cell::Cell::new(0u8);
+    move |a: &T, b: &T| {
+        made.set(made.get().wrapping_add(1));
+        if made.get() == 0 {
+            must_turn(256 * 16);
+        }
+        cmp(a, b)
+    }
+}
+
 /// Sorted in parts, then merged two and two, each step over all workers.
 fn in_parts<T: Copy + Send + Sync>(rows: Vec<T>, cmp: &(impl Fn(&T, &T) -> Ordering + Sync)) -> Vec<T> {
     let per = rows.len().div_ceil(threads().min(rows.len() / RUN).next_power_of_two());
     let mut runs: Vec<Vec<T>> = par_map(rows.chunks(per).collect(), |c| {
         let mut v = c.to_vec();
-        v.sort_unstable_by(cmp);
+        v.sort_unstable_by(compared(cmp));
         v
     });
     while runs.len() > 1 {
@@ -101,6 +115,9 @@ fn in_parts<T: Copy + Send + Sync>(rows: Vec<T>, cmp: &(impl Fn(&T, &T) -> Order
             let mut out = Vec::with_capacity(a.len() + b.len());
             let (mut i, mut j) = (0, 0);
             while i < a.len() && j < b.len() {
+                if (i + j) % 1024 == 1023 {
+                    must_turn(1024 * 16);
+                }
                 if cmp(&b[j], &a[i]) == Ordering::Less {
                     out.push(b[j]);
                     j += 1;
@@ -197,7 +214,7 @@ fn width(most: u64) -> u32 {
 /// Each value's place among the distinct values.
 fn places(v: &[PgNum]) -> Ranks {
     let mut order: Vec<u32> = (0..v.len() as u32).collect();
-    order.sort_unstable_by(|a, b| v[*a as usize].cmp_value(v[*b as usize]));
+    order.sort_unstable_by(compared(|a: &u32, b: &u32| v[*a as usize].cmp_value(v[*b as usize])));
     let mut of = vec![0u64; v.len()];
     for w in 1..order.len() {
         let (a, b) = (order[w - 1] as usize, order[w] as usize);
@@ -250,7 +267,7 @@ fn ranks(c: &Col) -> Ranks {
                 && d.len() <= codes.len()
             {
                 let mut sorted: Vec<u32> = (0..d.len() as u32).collect();
-                sorted.sort_unstable_by(|a, b| at(d.get(*a as usize)).cmp(at(d.get(*b as usize))));
+                sorted.sort_unstable_by(compared(|a: &u32, b: &u32| at(d.get(*a as usize)).cmp(at(d.get(*b as usize)))));
                 let mut rank = vec![0u64; d.len()];
                 for w in 1..sorted.len() {
                     let (a, b) = (sorted[w - 1] as usize, sorted[w] as usize);
@@ -308,4 +325,23 @@ fn words(cols: &[&Col], keys: &[SortKey], rows: usize) -> (Vec<u128>, u32, bool)
         }
     }
     (out, 128 - left, true)
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    /// The comparisons of a sort hear the statement.
+    #[test]
+    fn a_sort_ends_with_its_statement() {
+        use crate::core::cancel::{StatementCancel, on_thread};
+        let ended = std::panic::catch_unwind(|| {
+            let past = std::sync::Arc::new(StatementCancel::new(Some(std::time::Instant::now())));
+            on_thread(Some(past), || {
+                let mut rows: Vec<u64> = (0..50_000u64).map(|n| n.wrapping_mul(6364136223846793005) >> 20).collect();
+                rows.sort_unstable_by(compared(|a: &u64, b: &u64| a.cmp(b)));
+            })
+        });
+        assert!(ended.is_err_and(|e| crate::core::stack_limit::said(&*e).is_some()));
+    }
 }

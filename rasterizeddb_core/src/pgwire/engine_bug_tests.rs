@@ -1140,6 +1140,61 @@ async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, data: &str) -
     }
 }
 
+/// A COPY whose data goes on arriving ends with the statement's time, keeps
+/// nothing of a line without an end, and the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_of_a_line_without_an_end_ends_in_time() {
+    use tokio::io::AsyncWriteExt;
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cl (id int, t text)").await;
+    ok(&db, &mut s, "SET statement_timeout = '300ms'").await;
+    let Session { client, state, server, .. } = &mut s;
+    let serve = Box::pin(execute_recorded(&db, state, server, "COPY cl FROM STDIN", &[], false, None));
+    let send = async {
+        let frame = |tag: u8, body: &[u8]| {
+            let mut out = vec![tag];
+            out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        };
+        client.write_all(&frame(b'd', b"1\ta\n2\t")).await.unwrap();
+        for _ in 0..100 {
+            client.write_all(&frame(b'd', &[b'x'; 1000])).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        client.write_all(&frame(b'd', b"\n")).await.unwrap();
+        client.write_all(&frame(b'c', b"")).await.unwrap();
+        loop {
+            let kind = client.read_u8().await.unwrap();
+            let len = client.read_i32().await.unwrap() as usize;
+            let mut body = vec![0u8; len - 4];
+            client.read_exact(&mut body).await.unwrap();
+            match kind {
+                b'E' => return String::from_utf8_lossy(&body).to_string(),
+                b'C' => panic!("the COPY outlived its time"),
+                _ => {}
+            }
+        }
+    };
+    let (served, error) = tokio::join!(serve, send);
+    served.unwrap();
+    assert_eq!(sqlstate_of(&error), "57014", "{error}");
+    ok(&db, &mut s, "SET statement_timeout = 0").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM cl").await, vec![r(&[Some("0")])]);
+}
+
+/// A line of nothing but delimiters is refused at the first field too many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_line_of_delimiters_is_refused() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE cd (id int, t text)").await;
+    let e = copy_in(&db, &mut s, "cd", &"\t".repeat(20_000)).await.expect_err("too many fields");
+    assert_eq!(sqlstate_of(&e), "22P04", "{e}");
+    assert_eq!(copy_in(&db, &mut s, "cd", "1\ta\n").await.as_deref(), Ok("COPY 1"));
+}
+
 /// `COPY` is one statement: a row may reference a row of a later batch
 /// (it inserts 500 rows a statement), and one missing parent anywhere
 /// refuses the whole copy.

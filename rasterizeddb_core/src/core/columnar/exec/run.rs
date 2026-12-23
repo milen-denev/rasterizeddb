@@ -191,12 +191,14 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                         let c = eval_col(e, b)?;
                         Ok(Col { db: e.db.clone(), ..c.into_owned() })
                     });
-                    Ok(Batch::new(cols.collect::<Result<_, String>>()?, b.rows))
+                    let out = Batch::new(cols.collect::<Result<_, String>>()?, b.rows);
+                    room::hold(out.bytes())?;
+                    Ok(out)
                 };
                 return try_par(shared(key, plan, ctx)?.iter().collect(), made);
             }
             let batches = run(input, ctx)?;
-            try_par(batches, |b| project(b, exprs))
+            projected(batches, exprs)
         }
         Plan::Union { inputs, .. } => {
             let mut out = Vec::new();
@@ -212,13 +214,18 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 return Ok(out);
             }
             let shape = sorted.shape();
-            let all = Batch::concat(run(sorted, ctx)?, &shape);
+            let all = joined(run(sorted, ctx)?, &shape)?;
             let top = (*offset as usize).saturating_add(*limit as usize);
             let idx = sort::order(&all, keys, Some(top))?;
             let idx: Vec<u32> = idx.into_iter().skip(*offset as usize).take(*limit as usize).collect();
             Ok(vec![all.gather(&idx)])
         }
         Plan::Limit { input, limit, offset } => {
+            // Long texts are made of the rows that are kept only.
+            let (input, exprs) = match &**input {
+                Plan::Project { input, exprs } if exprs.iter().any(BE::holds_made_text) => (&**input, Some(exprs)),
+                other => (other, None),
+            };
             let batches = run(input, ctx)?;
             let mut skip = *offset as usize;
             let mut left = limit.map_or(usize::MAX, |l| l as usize);
@@ -237,11 +244,14 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 left -= take;
                 skip = 0;
             }
-            Ok(out)
+            match exprs {
+                Some(exprs) => projected(out, exprs),
+                None => Ok(out),
+            }
         }
         Plan::Sort { input, keys } => match to_sort(input, keys, ctx)? {
             ToSort::Held(batches) => {
-                let all = Batch::concat(batches, &input.shape());
+                let all = joined(batches, &input.shape())?;
                 Ok(vec![sort::sort(&all, keys)?])
             }
             ToSort::Runs(runs) => {
@@ -259,7 +269,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
         // room for. A partition is never split between parts.
         Plan::Window { input, parts, order, funcs } if !parts.is_empty() => match build_side(input, ctx, Vec::new(), parts)? {
             Side::Whole(batches) => {
-                let all = Batch::concat(batches, &input.shape());
+                let all = joined(batches, &input.shape())?;
                 Ok(vec![super::window::window(&all, parts, order, funcs)?])
             }
             Side::Parts(w) => {
@@ -282,7 +292,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
         },
         Plan::Window { input, parts, order, funcs } => {
             let shape = input.shape();
-            let all = Batch::concat(run(input, ctx)?, &shape);
+            let all = joined(run(input, ctx)?, &shape)?;
             Ok(vec![super::window::window(&all, parts, order, funcs)?])
         }
         // Grouped by every column, with nothing to add up.
@@ -632,6 +642,25 @@ fn filter_batch(b: &Batch, pred: &BE) -> Result<Batch, String> {
     Ok(b.filter(&mask_of(&m)?))
 }
 
+/// [`project`] of every batch, whose columns are all held until the last.
+fn projected(batches: Vec<Batch>, exprs: &[BE]) -> Result<Vec<Batch>, String> {
+    try_par(batches, |b| {
+        let out = project(b, exprs)?;
+        room::hold(out.bytes())?;
+        Ok(out)
+    })
+}
+
+/// `batches` in one, with room for them written out and for the copy the
+/// operator makes of them.
+fn joined(batches: Vec<Batch>, shape: &[(Ty, crate::core::db_type::DbType)]) -> Result<Batch, String> {
+    let bytes: usize = batches.iter().map(Batch::spread).sum();
+    room::enough(bytes)?;
+    let all = Batch::concat(batches, shape);
+    room::hold(all.bytes())?;
+    Ok(all)
+}
+
 /// The batch's columns an expression list names: a column named once is
 /// moved out, not copied.
 fn project(b: Batch, exprs: &[BE]) -> Result<Batch, String> {
@@ -644,10 +673,16 @@ fn project(b: Batch, exprs: &[BE]) -> Result<Batch, String> {
     }
     // Computed values first, while the batch is whole.
     let mut out: Vec<Option<Col>> = Vec::with_capacity(exprs.len());
+    let (mut held, mut bytes) = (crate::core::large_memory::Growth::default(), 0);
     for e in exprs {
         out.push(match e.k {
             K::Col(_) => None,
-            _ => Some(eval(e, &b)?.into_col(rows)),
+            _ => {
+                let c = eval(e, &b)?.held_col(rows)?;
+                bytes += c.data.bytes() as u64;
+                held.reach(bytes)?;
+                Some(c)
+            }
         });
     }
     let mut src: Vec<Option<Col>> = b.cols.into_iter().map(Some).collect();
@@ -731,9 +766,14 @@ fn collect(s: &Stream<'_>, shape: &[(Ty, crate::core::db_type::DbType)]) -> Resu
     let mut made = try_par((0..s.pieces).collect(), |i| {
         let mut out = Vec::new();
         (s.make)(i, &mut |b| {
+            // Held until the frame around ends.
+            room::hold(b.bytes())?;
             out.push(b);
             Ok(())
         })?;
+        if out.len() > 1 {
+            room::enough(out.iter().map(Batch::spread).sum())?;
+        }
         Ok(Batch::concat(out, shape))
     })?;
     if let Some(tail) = &s.tail {
@@ -2486,7 +2526,11 @@ fn join(
         let mut li = Vec::new();
         let mut ri = Vec::new();
         for i in 0..left.rows {
+            crate::core::cancel::turn(8)?;
             for j in 0..right.rows {
+                if j % 1024 == 1023 {
+                    crate::core::cancel::turn(1024 * 8)?;
+                }
                 li.push(i as u32);
                 ri.push(j as u32);
             }
@@ -3019,6 +3063,7 @@ impl Acc {
     /// [`AggSpec::by`], and `few` the same rows by group, given when the
     /// groups are few.
     fn update(&mut self, gid: &[u32], arg: Option<&Col>, by: Option<&Col>, few: Option<&Few>) {
+        crate::core::cancel::must_turn(gid.len() * 2);
         if let Acc::More(m) = self {
             return m.update(gid, arg, by);
         }
@@ -3244,6 +3289,7 @@ impl Acc {
     /// Merges `other`'s group `from[i]` into this one's group `to[i]`, for
     /// every `i`.
     fn merge_all(&mut self, to: &[u32], other: &Acc, from: &[u32], pad: bool) {
+        crate::core::cancel::must_turn(from.len() * 8);
         let pairs = to.iter().zip(from).map(|(t, f)| (*t as usize, *f as usize));
         match (&mut *self, other) {
             (Acc::Count(a), Acc::Count(b)) => pairs.for_each(|(t, f)| a[t] += b[f]),
@@ -3678,16 +3724,30 @@ const MORSEL: usize = 4096;
 /// `b` cut into batches of [`MORSEL`] rows, each copied out as it is
 /// taken (`b` itself when it is no larger).
 fn morsels(b: Batch) -> impl Iterator<Item = Batch> {
+    morsels_for(b, false)
+}
+
+/// [`morsels`]; with `wide`, for one who makes long texts of them: few rows
+/// at first, and then as many as make a few megabytes.
+fn morsels_for(b: Batch, wide: bool) -> impl Iterator<Item = Batch> {
     let rows = b.rows;
-    let n = rows.div_ceil(MORSEL).max(1);
+    let mut size = if wide { super::expr::FIRST_PART } else { MORSEL };
+    let mut at = 0;
     let mut whole = Some(b);
-    (0..n).map(move |k| {
-        if n == 1 {
-            return whole.take().expect("one morsel");
+    std::iter::from_fn(move || {
+        if at == 0 && rows <= size {
+            return whole.take();
         }
-        let w = whole.as_ref().expect("the batch is kept until the last morsel");
-        let start = k * MORSEL;
-        w.slice(start, MORSEL.min(rows - start))
+        if at >= rows {
+            return None;
+        }
+        if wide && at > 0 {
+            size = super::expr::next_part(size).min(MORSEL);
+        }
+        let w = whole.as_ref()?;
+        let start = at;
+        at = rows.min(start + size);
+        Some(w.slice(start, at - start))
     })
 }
 
@@ -3740,10 +3800,12 @@ fn aggregate_stream(s: &Stream<'_>, width: usize, keys: &[BE], aggs: Folds<'_>) 
             let _off = Off(&left);
             return (s.make)(i, sink);
         }
-        // Pieces are taken in order: every other one is done or in hand.
+        // Pieces are taken in order: every other one is done or in hand, or
+        // was left when the statement was to stop.
         let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
         while *n > 0 {
-            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+            room::check()?;
+            n = left.1.wait_timeout(n, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
         }
         drop(n);
         tail(sink)
@@ -3840,6 +3902,8 @@ fn aggregate_inner(
     // integer keys of its own, which are final as they are (rows stored in
     // key order), nor where floats are added, whose sum is that of one order
     // of the pieces.
+    let wide = keys.iter().chain(&shared).any(BE::makes_text)
+        || aggs_in.iter().any(|a| [&a.arg, &a.by].into_iter().flatten().any(BE::makes_text));
     let floats = aggs_in.iter().any(|a| a.arg.as_ref().is_some_and(|x| x.ty == Ty::F64));
     // Groups of which there are many, met in no order, are kept once for all
     // workers instead.
@@ -3858,15 +3922,15 @@ fn aggregate_inner(
         let mut elsewhere = false;
         // A morsel at a time: what each one computes stays in cache.
         make(i, &mut |piece| {
-          for mut b in morsels(piece) {
+          for mut b in morsels_for(piece, wide) {
             rows += b.rows;
-            if rows >= 1 << 16 {
+            if rows >= 1 << 16 || wide {
                 rows = 0;
                 shares.say(&mut p, global);
-                room::check()?;
+                room::enough(0)?;
             }
             for e in &shared {
-                let c = eval(e, &b)?.into_col(b.rows);
+                let c = eval(e, &b)?.held_col(b.rows)?;
                 b.cols.push(c);
             }
             let kc = eval_cols(&b, keys)?;
@@ -4118,7 +4182,12 @@ fn scattered(v: &[i64]) -> bool {
 struct Held {
     batches: Vec<Batch>,
     rows: usize,
+    /// What their texts take in one.
+    bytes: usize,
 }
+
+/// What a worker holds of rows with long texts before it folds them.
+const HELD_TEXT: usize = 16 << 20;
 
 /// Groups kept once for all workers, in parts by their key. A worker gathers
 /// rows, splits them by part, and folds each part's under that part's lock:
@@ -4229,8 +4298,10 @@ impl<'a> Shares<'a> {
             keys.push(eval_col(a, b)?.into_owned());
         }
         held.rows += b.rows;
-        held.batches.push(Batch::new(keys, b.rows));
-        if held.rows + MORSEL > Self::ROWS {
+        let keys = Batch::new(keys, b.rows);
+        held.bytes += keys.spread();
+        held.batches.push(keys);
+        if held.rows + MORSEL > Self::ROWS || held.bytes >= HELD_TEXT {
             self.fold(std::mem::take(held), Self::PARTS)?;
         }
         Ok(())
@@ -4789,6 +4860,15 @@ mod tests {
     use super::super::expr::Arith;
     use super::*;
     use crate::core::db_type::DbType;
+
+    /// Rows that make long texts are taken few at a time, and every row once.
+    #[test]
+    fn wide_rows_are_taken_in_small_parts() {
+        let whole = Batch { rows: 5000, ..Default::default() };
+        let sizes: Vec<usize> = morsels_for(whole, true).map(|b| b.rows).collect();
+        assert_eq!(sizes[0], super::super::expr::FIRST_PART);
+        assert_eq!(sizes.iter().sum::<usize>(), 5000);
+    }
 
     /// What two sums have in common is computed once; one long chain is not
     /// searched for it, which took the square of its length in memory.

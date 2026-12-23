@@ -2558,8 +2558,10 @@ where
     // session, bounded (if at all) by the idle timeouts instead.
     context.handshake_finished.store(true, Ordering::Release);
     let startup_timeout = (
-        bounded_timeout(startup_statement_timeout(parameters), opened.statement_timeout_ms)
-            .or_else(default_statement_timeout),
+        // The database's own limit bounds it where a statement starts
+        // (`SessionState::statement_limit_ms`), in place of the server's.
+        startup_statement_timeout(parameters)
+            .or_else(|| if opened.statement_timeout_ms.is_some() { None } else { default_statement_timeout() }),
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
@@ -3111,9 +3113,9 @@ async fn run_message_loop<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let tenant_timeout = tenant_timeout_cap(&database.name, principal.superuser);
+    let tenant_held = !principal.superuser;
     let mut state = SessionState::new(catalog, database.name.clone(), auth, principal, limits);
-    state.tenant_timeout_ms = tenant_timeout;
+    state.tenant_held = tenant_held;
     state.backend_pid = backend_pid;
     state.advisory.set_pid(backend_pid);
     // Applied before the first statement, so a driver that set it at connection
@@ -3663,8 +3665,13 @@ struct SessionState {
     /// ([`tenant_timeout_cap`]). Kept beside the setting and applied where a
     /// statement starts ([`Self::statement_limit_ms`]), not where the setting
     /// is written: `SET`, `SET LOCAL`, `RESET`, `set_config`, a function's
-    /// `SET` clause and the end of a block all write it.
+    /// `SET` clause and the end of a block all write it. Set by a test, in
+    /// place of what the policy gives.
     tenant_timeout_ms: Option<u64>,
+    /// Whether the tenant's limit holds for this session: not the operator's,
+    /// nor one the engine runs for itself. The limit is asked for by each
+    /// statement, so one changed since the session opened holds.
+    tenant_held: bool,
     /// `SET lock_timeout` for this session, in milliseconds: how long one
     /// table-lock wait may last before it fails with 55P03. `None` never set
     /// and zero both mean no bound, PostgreSQL's default (§7: a bounded
@@ -4326,6 +4333,7 @@ impl SessionState {
             default_read_only: false,
             statement_timeout_ms: None,
             tenant_timeout_ms: None,
+            tenant_held: false,
             lock_timeout_ms: None,
             statement_memory: None,
             partition_trace: false,
@@ -4390,7 +4398,11 @@ impl SessionState {
     /// `statement_timeout`, and never more than its tenant is given. `None`
     /// and 0 are no limit.
     fn statement_limit_ms(&self) -> Option<u64> {
-        bounded_timeout(self.statement_timeout_ms, self.tenant_timeout_ms)
+        if !self.tenant_held {
+            return bounded_timeout(self.statement_timeout_ms, self.tenant_timeout_ms);
+        }
+        let cap = self.tenant_timeout_ms.or_else(|| tenant_timeout_cap(&self.database_name, false));
+        bounded_timeout(self.statement_timeout_ms, cap)
     }
 
     /// `RESET ALL`: every setting a `SET` stores back to its session
@@ -4788,6 +4800,8 @@ struct PortalInfo {
 struct SuspendedResult {
     bytes: Vec<u8>,
     at: usize,
+    /// The room `bytes` take while the portal keeps them.
+    room: Option<StdArc<crate::core::large_memory::Growth>>,
 }
 
 impl SuspendedResult {
@@ -4819,7 +4833,7 @@ impl SuspendedResult {
         bytes.push(0);
         // `at` is left at 0 and never advanced past this one message: every
         // later Execute replays it.
-        SuspendedResult { bytes, at: usize::MAX }
+        SuspendedResult { bytes, at: usize::MAX, room: None }
     }
 }
 
@@ -4829,6 +4843,10 @@ impl SuspendedResult {
 struct CaptureWrites<'a, S> {
     inner: &'a mut S,
     out: Vec<u8>,
+    /// The room `out` takes.
+    room: crate::core::large_memory::Growth,
+    /// Why nothing more is kept: there was no room for it.
+    full: Option<String>,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for CaptureWrites<'_, S> {
@@ -4847,7 +4865,17 @@ impl<S: Unpin> AsyncWrite for CaptureWrites<'_, S> {
         _cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        self.out.extend_from_slice(buf);
+        let this = &mut *self;
+        if this.full.is_none() {
+            match this.room.reach((this.out.len() + buf.len()) as u64) {
+                Ok(()) => this.out.extend_from_slice(buf),
+                Err(why) => {
+                    this.out = Vec::new();
+                    this.room.clear();
+                    this.full = Some(why);
+                }
+            }
+        }
         std::task::Poll::Ready(Ok(buf.len()))
     }
 
@@ -6681,6 +6709,8 @@ where
     let mut capture = CaptureWrites {
         inner: &mut *stream,
         out: Vec::new(),
+        room: Default::default(),
+        full: None,
     };
     let ran = with_shape_check(
         check.clone(),
@@ -6692,9 +6722,15 @@ where
     .await;
     finish_shape_check(state, &stmt_name, check.as_deref());
     ran?;
+    let CaptureWrites { out, room, full, .. } = capture;
+    if let Some(why) = full {
+        drop(room);
+        return fail_statement(state, stream, sqlstate_for(&why), &why).await;
+    }
     let mut result = SuspendedResult {
-        bytes: capture.out,
+        bytes: out,
         at: 0,
+        room: Some(StdArc::new(room)),
     };
     let next = if send_result_window(stream, &mut result, max_rows).await? {
         result
@@ -12345,6 +12381,113 @@ where
     Ok(false)
 }
 
+/// A statement's work, an unwind out of it (`stack_limit::said`) as `Err` of
+/// what it says. A real panic goes on.
+struct Unwinding<F>(F);
+
+impl<F: std::future::Future + Unpin> std::future::Future for Unwinding<F> {
+    type Output = Result<F::Output, String>;
+
+    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        let work = &mut self.get_mut().0;
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::future::Future::poll(std::pin::Pin::new(work), cx)
+        }));
+        match polled {
+            Ok(polled) => polled.map(Ok),
+            Err(payload) => match crate::core::stack_limit::said(&*payload).map(str::to_string) {
+                Some(message) => std::task::Poll::Ready(Err(message)),
+                None => std::panic::resume_unwind(payload),
+            },
+        }
+    }
+}
+
+/// What a statement run for another replaces in its session while it runs
+/// and puts back after: put back here where it unwound instead.
+struct AroundStatement {
+    transaction: Option<TxId>,
+    statement_tx: Option<TxId>,
+    principal: Principal,
+    session_user: Option<Principal>,
+    definer_caller: Option<(Principal, Option<Principal>)>,
+    view_internal: bool,
+    client_text: bool,
+    partition_internal: bool,
+    system_catalog: bool,
+    native_capture: bool,
+    policy_reads: std::collections::HashSet<String>,
+    triggers_suppressed: usize,
+    refreshing_materialized: Option<String>,
+}
+
+impl AroundStatement {
+    fn of(state: &SessionState) -> AroundStatement {
+        AroundStatement {
+            transaction: state.transaction.as_ref().map(|t| t.id),
+            statement_tx: state.statement_tx,
+            principal: state.principal.clone(),
+            session_user: state.session_user.clone(),
+            definer_caller: state.definer_caller.clone(),
+            view_internal: state.view_internal,
+            client_text: state.client_text,
+            partition_internal: state.partition_internal,
+            system_catalog: state.system_catalog,
+            native_capture: state.native_capture,
+            policy_reads: state.policy_reads.clone(),
+            triggers_suppressed: state.triggers_suppressed.len(),
+            refreshing_materialized: state.refreshing_materialized.clone(),
+        }
+    }
+
+    /// `ran`, or the failed statement an unwind with a message is: answered
+    /// as any other error, and the session goes on.
+    async fn ended<S>(
+        self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        stream: &mut S,
+        ran: Result<io::Result<()>, String>,
+    ) -> io::Result<()>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        let message = match ran {
+            Ok(ran) => return ran,
+            Err(message) => message,
+        };
+        match (self.transaction, state.transaction.as_ref().map(|t| t.id)) {
+            (before, now) if before == now => {}
+            // A block it opened for itself.
+            (None, Some(_)) => {
+                if let Some(t) = state.transaction.take() {
+                    state.end_block_settings(&t);
+                    database.block_ddl_abort(t.id).await;
+                    t.abort_unless_aborted(database);
+                    t.owner.release();
+                    state.advisory.end_block();
+                }
+            }
+            // The client's block is gone: nobody can say what is left of it.
+            _ => crate::core::stack_limit::unwind_with(message),
+        }
+        state.statement_tx = self.statement_tx;
+        state.principal = self.principal;
+        state.session_user = self.session_user;
+        state.definer_caller = self.definer_caller;
+        state.view_internal = self.view_internal;
+        state.client_text = self.client_text;
+        state.partition_internal = self.partition_internal;
+        state.system_catalog = self.system_catalog;
+        state.native_capture = self.native_capture;
+        state.native_result = None;
+        state.policy_reads = self.policy_reads;
+        state.triggers_suppressed.truncate(self.triggers_suppressed);
+        state.refreshing_materialized = self.refreshing_materialized;
+        fail_statement(state, stream, sqlstate_for(&message), &message).await
+    }
+}
+
 /// [`execute_single_statement_unscoped`], with this session's sequence values
 /// in reach of the statement's expressions (`nextval`, `currval`, a `DEFAULT
 /// nextval(…)`), and a sequence's reservation written ahead after it.
@@ -12380,6 +12523,7 @@ where
     // Who runs it, for the ledger's statements and a vault's read audit
     // (`ledger_hooks::session`).
     let who = (state.principal.name.clone(), state.principal.superuser);
+    let around = AroundStatement::of(state);
     let ran = crate::core::ledger_hooks::with_session(
         who.0,
         who.1,
@@ -12388,11 +12532,22 @@ where
             describing(
                 database,
                 stmt,
-                Box::pin(execute_single_statement_unscoped(database, state, stream, stmt, result_formats, omit_description)),
+                Unwinding(Box::pin(execute_single_statement_unscoped(
+                    database,
+                    state,
+                    stream,
+                    stmt,
+                    result_formats,
+                    omit_description,
+                ))),
             ),
         ),
     )
     .await;
+    let ran = match ran {
+        Ok(ran) => ran,
+        ran => Box::pin(around.ended(database, state, stream, ran)).await,
+    };
     crate::core::rql::sequence_catalog::flush(database).await;
     if !state.view_internal {
         temp_tables::end_of_transaction(database, state).await;
@@ -12422,6 +12577,31 @@ where
         }
     }
     ran
+}
+
+/// Drops the table `name`, which the statement running made before a later
+/// part of it failed, with its owner and grants.
+async fn undo_created(database: &Arc<Database>, state: &mut SessionState, name: &str) -> io::Result<()> {
+    state.statement_failed = false;
+    state.error_in_batch = false;
+    let drop = format!("DROP TABLE {}", crate::core::rql::views::quote_ident(name));
+    // Under a signal of its own: the statement's may be what ended it (its
+    // time, a cancel), and would end this too.
+    let unasked = || std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None));
+    let scope = &crate::core::cancel::STATEMENT_CANCEL;
+    match scope.scope(unasked(), Box::pin(view_statements::run_internal_ddl(database, state, &drop))).await? {
+        Ok(_) => {
+            if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
+                let filter = format!("relation = {}", crate::auth::quote(name));
+                let forget = Box::pin(crate::core::rql::privileges::delete_where(database, &filter, None));
+                if let Err(e) = scope.scope(unasked(), forget).await {
+                    log::warn!("the owner of \"{name}\", which was not made, stays recorded: {e}");
+                }
+            }
+        }
+        Err(e) => log::error!("the table \"{name}\" was made by a statement that failed, and could not be dropped: {e}"),
+    }
+    Ok(())
 }
 
 /// A table's DDL with the spaces of its quoted names as they are kept
@@ -12852,14 +13032,44 @@ where
     match like {
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
         Some(Ok((text, after))) => {
+            // The table made. One that is there already (`IF NOT EXISTS`) is
+            // not, and nothing is added to it.
+            let mut there = false;
+            let made = match crate::core::rql::views::table_ddl(&text) {
+                Some(crate::core::rql::views::TableDdl::Create { name, if_not_exists }) => {
+                    let temporary = text
+                        .split_whitespace()
+                        .nth(1)
+                        .is_some_and(|w| ["TEMP", "TEMPORARY", "GLOBAL", "LOCAL"].iter().any(|t| w.eq_ignore_ascii_case(t)));
+                    there = if_not_exists && !temporary && database.has_table(&name);
+                    Some(name)
+                }
+                _ => None,
+            };
+            let owned = if after.is_empty() || !state.role_rights() {
+                None
+            } else {
+                Box::pin(privilege_statements::about_to_create(database, state, &text)).await
+            };
             state.names_resolved = resolved;
             Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await?;
-            if !state.statement_failed {
-                for sql in after {
-                    if let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? {
-                        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-                    }
+            if there || state.statement_failed {
+                return Ok(());
+            }
+            // Its owner's before its indexes are made: only an owner may make
+            // them.
+            if let Some(name) = &owned {
+                Box::pin(privilege_statements::record_owner(database, state, name)).await;
+            }
+            for sql in after {
+                let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? else { continue };
+                // All of it or nothing. (A block's ROLLBACK undoes it there.)
+                if state.transaction.is_none()
+                    && let Some(made) = &made
+                {
+                    Box::pin(undo_created(database, state, made)).await?;
                 }
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
             return Ok(());
         }
@@ -14124,15 +14334,19 @@ where
                 // already there).
                 let mut failed_at = None;
                 for (i, s) in statements.iter().enumerate() {
-                    Box::pin(execute_single_statement_unscoped(
+                    // An unwind out of a step is its failure too: the steps
+                    // before it are undone below.
+                    let around = AroundStatement::of(state);
+                    let ran = Unwinding(Box::pin(execute_single_statement_unscoped(
                         database,
                         state,
                         stream,
                         s,
                         result_formats,
                         omit_description,
-                    ))
-                    .await?;
+                    )))
+                    .await;
+                    Box::pin(around.ended(database, state, stream, ran)).await?;
                     if state.statement_failed || state.transaction.as_ref().is_some_and(|t| t.failed) {
                         failed_at = Some(i);
                         break;
@@ -14492,11 +14706,13 @@ where
             | PurposeKind::CreateTableAs
             | PurposeKind::CreateIndex
             | PurposeKind::AlterTable
-    ) && crate::core::write_floor::is_low()
-    {
-        let refusal = crate::core::write_floor::refusal();
-        fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
-        return Ok(());
+    ) {
+        if crate::core::write_floor::is_low() {
+            let refusal = crate::core::write_floor::refusal();
+            fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
+            return Ok(());
+        }
+        crate::core::tenant_limits::adding();
     }
 
     if read_only {
@@ -15245,6 +15461,18 @@ where
         return Ok(());
     }
 
+    // The answer stays until the client has read it, which may be long. A
+    // write that returns rows is done: it answers whatever room there is, and
+    // is not to end by its own budget now.
+    let mut held = crate::core::large_memory::Growth::default();
+    let read = resp[0] == 2 && matches!(purpose_kind, PurposeKind::QueryRows);
+    if (read || crate::core::cancel::current().is_none_or(|s| s.memory_budget() == 0))
+        && let Err(e) = held.reach(resp.capacity() as u64)
+        && read
+    {
+        drop(resp);
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
     // A native-protocol session takes the engine's answer as it is
     // (`native_session`). A failure (3) still goes through
     // `fail_statement`, below, which is what fails the block.
@@ -15787,6 +16015,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     // The write floor (`core::write_floor`), wrapped the same way.
     if has("53100: this node refuses writes") {
+        return "53100";
+    }
+    // A write its database's storage limit ended (`core::tenant_limits`).
+    if has("passed its storage limit while the statement wrote") {
         return "53100";
     }
     if has("08007: transaction ") {
@@ -22394,26 +22626,10 @@ fn frontend_message_limit(tag: u8) -> u64 {
     }
 }
 
-/// Reads a message body of `len` bytes, growing the buffer as bytes arrive.
-///
-/// The length has passed the type's limit, but it is still only a claim: a
-/// client that claims 900 MB and sends nothing would otherwise pin 900 MB for
-/// as long as it keeps the socket open. The buffer starts small and grows by
-/// what has actually been read.
-/// The rest of a frame whose tag has been read: its length, checked against
+/// The length of a frame's body, whose tag has been read, checked against
 /// the type's limit before anything is allocated (as PostgreSQL does: a
 /// length is only a claim, and allocating whatever an authenticated client
-/// claims let one message pin up to 2 GB), then its body.
-async fn read_frame_body<S>(stream: &mut S, tag: u8) -> io::Result<Vec<u8>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let len = read_frame_len(stream, tag).await?;
-    read_message_body(stream, len).await
-}
-
-/// The length of a frame's body, whose tag has been read, checked against
-/// the type's limit.
+/// claims let one message pin up to 2 GB).
 async fn read_frame_len<S>(stream: &mut S, tag: u8) -> io::Result<usize>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -22553,6 +22769,12 @@ where
     }
 }
 
+/// Reads a message body of `len` bytes, growing the buffer as bytes arrive.
+///
+/// The length has passed the type's limit, but it is still only a claim: a
+/// client that claims 900 MB and sends nothing would otherwise pin 900 MB for
+/// as long as it keeps the socket open. The buffer starts small and grows by
+/// what has actually been read.
 async fn read_message_body<S>(stream: &mut S, len: usize) -> io::Result<Vec<u8>>
 where
     S: AsyncRead + Unpin,

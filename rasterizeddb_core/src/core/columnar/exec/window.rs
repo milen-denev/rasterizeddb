@@ -104,6 +104,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
         WinF::RowNumber => (1..=n as i64).for_each(|k| out.push(&Scalar::Int(k))),
         WinF::Rank | WinF::DenseRank | WinF::PercentRank | WinF::CumeDist => {
             for i in p.clone() {
+                crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
                 let (peer, new) = step(i);
                 dense += new as i64;
                 let before = (peer.start - p.start) as i64;
@@ -139,6 +140,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
             let mut held = p.start..p.start;
             let mut value: Option<Scalar> = None;
             for i in p.clone() {
+                crate::core::cancel::turn(crate::core::cancel::A_ROW)?;
                 let (peer, _) = step(i);
                 let start = match f.frame.start {
                     Bound::All => p.start,
@@ -166,6 +168,9 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
                 }
                 if frame.end > held.end {
                     for j in held.end..frame.end {
+                        if j % 256 == 255 {
+                            crate::core::cancel::turn(256 * 16)?;
+                        }
                         fold.add(arg, j)?;
                     }
                     held.end = frame.end;

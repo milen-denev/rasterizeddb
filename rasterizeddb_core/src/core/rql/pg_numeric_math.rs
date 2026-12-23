@@ -178,7 +178,9 @@ fn ln2(w: i64) -> Result<BigInt, String> {
 /// digits: each turn of a long one, whose step takes milliseconds, and
 /// now and then of a short one.
 fn look(w: i64, turn: u32) -> Result<(), String> {
-    if w > 2000 || turn % 256 == 0 { crate::core::cancel::go_on() } else { Ok(()) }
+    // A turn divides or multiplies numbers of `w` digits.
+    let w = w.max(0) as usize;
+    if w > 2000 || turn % 256 == 0 { crate::core::cancel::turn(1 << 16) } else { crate::core::cancel::turn(256 + w * 8 + w * w / 64) }
 }
 
 /// `ln(x)` at `w` places, for `x > 0` at `w` places: `x = 2^j · y` with `y`

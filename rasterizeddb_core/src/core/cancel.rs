@@ -49,6 +49,9 @@ pub enum CancelReason {
     /// The statement's charged memory passed its `statement_memory` budget
     /// ([`StatementCancel::charge`]).
     MemoryBudget,
+    /// Its database passed its storage limit while it wrote
+    /// (`core::tenant_limits`).
+    StorageLimit,
 }
 
 impl CancelReason {
@@ -61,6 +64,7 @@ impl CancelReason {
             CancelReason::Deadlock => EvalError::DistributedDeadlock,
             CancelReason::OutOfMemory => EvalError::OutOfMemory,
             CancelReason::MemoryBudget => EvalError::StatementMemory,
+            CancelReason::StorageLimit => EvalError::StorageLimit,
         }
     }
 }
@@ -134,8 +138,12 @@ pub struct StatementCancel {
     held: parking_lot::Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
     /// What its passes read of long texts ([`text_read`]).
     text_read: AtomicU64,
+    /// It adds rows or objects ([`note_adds`]).
+    adds: std::sync::atomic::AtomicBool,
     /// Steps under way that [`text_read`] may not end ([`unbroken`]).
     unbroken: std::sync::atomic::AtomicU32,
+    /// A [`turn`] was told to stop ([`stopped_short`]).
+    stopped: std::sync::atomic::AtomicBool,
     /// Relations made for this statement alone and not dropped yet
     /// ([`note_temporary`]).
     temporaries: parking_lot::Mutex<Vec<Temporary>>,
@@ -152,6 +160,8 @@ pub struct StatementCancel {
     /// thread ([`this_thread`]).
     aside_at: AtomicU64,
     aside_on: std::sync::atomic::AtomicUsize,
+    /// How many times it is published now ([`SessionCancel::publish`]).
+    published: std::sync::atomic::AtomicU32,
 }
 
 /// What a statement's client leaving means for it.
@@ -191,6 +201,11 @@ pub fn writes(sql: &str) -> bool {
     const READS: [&str; 10] = ["VALUES", "TABLE", "SHOW", "EXPLAIN", "DO", "CALL", "FETCH", "DESCRIBE", "DESC", "SUMMARIZE"];
     !sql.is_empty() && !READS.iter().any(|w| is(w))
 }
+
+/// What a write fails with whose database passed its storage limit meanwhile.
+pub const OVER_STORAGE: &str = "this database passed its storage limit while the statement wrote to it, and the \
+                                statement was undone; reads continue, and DELETE with VACUUM, DROP TABLE and \
+                                TRUNCATE make room";
 
 /// What a statement over its `statement_memory` budget fails with.
 pub const OVER_BUDGET: &str = "out of memory: this statement held more than its statement_memory budget \
@@ -255,7 +270,9 @@ impl StatementCancel {
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
             held: parking_lot::Mutex::new(Vec::new()),
             text_read: AtomicU64::new(0),
+            adds: std::sync::atomic::AtomicBool::new(false),
             unbroken: std::sync::atomic::AtomicU32::new(0),
+            stopped: std::sync::atomic::AtomicBool::new(false),
             temporaries: parking_lot::Mutex::new(Vec::new()),
             large_results: AtomicU64::new(0),
             large_room: AtomicU64::new(0),
@@ -263,7 +280,13 @@ impl StatementCancel {
             stepped_aside: std::sync::atomic::AtomicBool::new(false),
             aside_at: AtomicU64::new(0),
             aside_on: std::sync::atomic::AtomicUsize::new(0),
+            published: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    /// Whether it adds rows or objects ([`note_adds`]).
+    pub(crate) fn adds(&self) -> bool {
+        self.adds.load(Ordering::Relaxed)
     }
 
     /// Keeps `value` until the statement ends: a subquery's keys its scan
@@ -473,6 +496,7 @@ impl StatementCancel {
             CancelReason::Deadlock => 4,
             CancelReason::OutOfMemory => 5,
             CancelReason::MemoryBudget => 6,
+            CancelReason::StorageLimit => 7,
         };
         // First writer wins: the first reason is the true one, and a later
         // deadline should not relabel a client that had already gone.
@@ -492,6 +516,7 @@ impl StatementCancel {
             4 => Some(CancelReason::Deadlock),
             5 => Some(CancelReason::OutOfMemory),
             6 => Some(CancelReason::MemoryBudget),
+            7 => Some(CancelReason::StorageLimit),
             _ => None,
         }
     }
@@ -603,6 +628,8 @@ struct Temporary {
     /// Where it can be dropped: the last holder of the signal may be a thread
     /// of no runtime.
     runtime: tokio::runtime::Handle,
+    /// The room its rows take: they are in memory until it is dropped.
+    held: crate::core::large_memory::Growth,
 }
 
 /// The running statement is about to make the relation `name` for itself.
@@ -610,7 +637,20 @@ struct Temporary {
 pub(crate) fn note_temporary(database: &rclite::Arc<crate::core::database::Database>, name: &str) {
     let _ = STATEMENT_CANCEL.try_with(|c| {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            c.temporaries.lock().push(Temporary { database: database.clone(), name: name.to_string(), runtime });
+            c.temporaries.lock().push(Temporary { database: database.clone(), name: name.to_string(), runtime, held: Default::default() });
+        }
+    });
+}
+
+/// The rows of the relation `name` ([`note_temporary`]) take `held`: charged
+/// until it is dropped.
+pub(crate) fn temporary_holds(name: &str, held: crate::core::large_memory::Growth) {
+    let mut held = Some(held);
+    let _ = STATEMENT_CANCEL.try_with(|c| {
+        if let Some(t) = c.temporaries.lock().iter_mut().find(|t| t.name == name)
+            && let Some(held) = held.take()
+        {
+            t.held = held;
         }
     });
 }
@@ -668,10 +708,9 @@ tokio::task_local! {
     /// carry it, and the alternative — a registry keyed by transaction id —
     /// would outlive the statement if any exit path forgot to remove it.
     ///
-    /// It does **not** cross `task::spawn`, so anything reading it must do so
-    /// in the task executing the statement. The scan's batch dispatch loops run
-    /// there, which is why the check lives in them rather than in the workers
-    /// they spawn.
+    /// It does **not** cross `task::spawn`, nor a thread: what a statement
+    /// spawns is given it ([`inherit`], [`on_thread`]), or its loops hear
+    /// nothing.
     pub static STATEMENT_CANCEL: Arc<StatementCancel>;
 }
 
@@ -695,6 +734,12 @@ pub struct Viewer {
 /// database's, never another's.
 pub fn viewer() -> Option<Viewer> {
     VIEWER.try_with(Clone::clone).ok()
+}
+
+/// The running statement adds rows or objects: one its database's storage
+/// limit ends when it is passed.
+pub(crate) fn note_adds() {
+    let _ = STATEMENT_CANCEL.try_with(|c| c.adds.store(true, Ordering::Relaxed));
 }
 
 /// This statement's cancel signal, or `None` outside a statement.
@@ -740,6 +785,170 @@ pub fn go_on() -> Result<(), String> {
     match tripped() {
         Some(reason) => Err(reason.eval_error().as_str().to_string()),
         None => Ok(()),
+    }
+}
+
+// ------------------------------------------------------------------- turns
+
+/// What a loop over rows, pairs or values adds to its count for each: about
+/// a byte of work for a byte read or written, and this for one row however
+/// small.
+pub const A_ROW: usize = 64;
+/// Counted work after which the clock is read: some tens of microseconds of
+/// it, so a loop pays an addition a turn and a clock read every thousand.
+const LOOK_AFTER: usize = 64 << 10;
+/// Between two questions to the statement's signal on one thread.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(1);
+/// How long an async loop keeps its worker before it lets others have it.
+const GIVE_WAY_AFTER: std::time::Duration = std::time::Duration::from_millis(5);
+
+thread_local! {
+    /// Work counted on this thread since the clock was last read.
+    static WORKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// When the signal was last asked here, and a worker last given back.
+    static LOOKED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static GAVE_WAY: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// An async loop on this thread is to give its worker back.
+    static OWES_WAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline(always)]
+fn counted(work: usize) -> bool {
+    WORKED.with(|w| {
+        let now = w.get().saturating_add(work);
+        let look = now >= LOOK_AFTER;
+        w.set(if look { 0 } else { now });
+        look
+    })
+}
+
+/// Whether a millisecond has passed here since the signal was last asked.
+#[cold]
+#[inline(never)]
+fn due() -> bool {
+    let now = Instant::now();
+    if LOOKED.with(|l| l.get()).is_some_and(|at| now.saturating_duration_since(at) < LOOK_EVERY) {
+        return false;
+    }
+    LOOKED.with(|l| l.set(Some(now)));
+    match GAVE_WAY.with(|g| g.get()) {
+        None => GAVE_WAY.with(|g| g.set(Some(now))),
+        Some(at) if now.saturating_duration_since(at) >= GIVE_WAY_AFTER => OWES_WAY.with(|o| o.set(true)),
+        Some(_) => {}
+    }
+    true
+}
+
+/// One turn of a loop that works for a statement, of `work` units (a byte
+/// read or written, [`A_ROW`] for a row): about every millisecond of them
+/// the statement is asked whether it may go on, and its error is given when
+/// it may not. Everything that goes over rows, pairs or the parts of one
+/// value a client chose the number of calls this or [`must_turn`].
+#[inline(always)]
+pub fn turn(work: usize) -> Result<(), String> {
+    if counted(work) { look() } else { Ok(()) }
+}
+
+/// Counts `work` done by one step that ends soon but may be called for ever
+/// (a number read, an element compared), and cannot fail: the loop that
+/// calls it hears of it at its next [`turn`].
+#[inline(always)]
+pub fn worked(work: usize) {
+    WORKED.with(|w| w.set(w.get().saturating_add(work)));
+}
+
+#[cold]
+#[inline(never)]
+fn look() -> Result<(), String> {
+    if !due() {
+        return Ok(());
+    }
+    go_on().inspect_err(|_| {
+        let _ = STATEMENT_CANCEL.try_with(|c| c.stopped.store(true, Ordering::Relaxed));
+    })
+}
+
+/// The error of a statement whose loop was told to stop ([`turn`]), asked
+/// when it has an answer: a caller that took the error for something else
+/// ("this is no expression") would give one that is not whole.
+pub(crate) fn stopped_short() -> Option<String> {
+    STATEMENT_CANCEL.try_with(|c| c.stopped.load(Ordering::Relaxed)).unwrap_or(false).then(go_on)?.err()
+}
+
+/// [`turn`] for a loop that has no way to fail (a sort's comparisons): it
+/// unwinds to the statement, but not out of a step that is finished or
+/// undone by hand ([`unbroken`]).
+#[inline(always)]
+pub fn must_turn(work: usize) {
+    if counted(work) {
+        must_look();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn must_look() {
+    if due() && !STATEMENT_CANCEL.try_with(|c| c.unbroken.load(Ordering::Relaxed) != 0).unwrap_or(false) {
+        must_go_on();
+    }
+}
+
+/// [`turn`] in async code, whose worker others may wait for: it also gives
+/// the worker back every few milliseconds.
+#[inline(always)]
+pub async fn turn_async(work: usize) -> Result<(), String> {
+    turn(work)?;
+    if owes_way() {
+        give_way().await;
+    }
+    Ok(())
+}
+
+/// Whether this thread has worked for so long that an async loop is to call
+/// [`give_way`]. The turns are counted by what it calls, or by its own.
+#[inline(always)]
+pub fn owes_way() -> bool {
+    OWES_WAY.with(|o| o.get())
+}
+
+/// Lets the other tasks of this worker run.
+#[cold]
+pub async fn give_way() {
+    OWES_WAY.with(|o| o.set(false));
+    tokio::task::yield_now().await;
+    // The thread that took it up again may be another one.
+    GAVE_WAY.with(|g| g.set(Some(Instant::now())));
+    OWES_WAY.with(|o| o.set(false));
+}
+
+/// Runs `work`, a long computation that waits for nothing (a large sort, the
+/// frames of a window), off the async worker it is called on: the tasks
+/// behind it go to another thread. `large` is whether it is long enough for
+/// that to be worth it.
+pub fn computing<T>(large: bool, work: impl FnOnce() -> T) -> T {
+    let multi_thread = || {
+        tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    };
+    if large && multi_thread() { tokio::task::block_in_place(work) } else { work() }
+}
+
+/// `fut`, to be spawned, under the signal of the statement spawning it: what
+/// its rows are computed with asks the signal too ([`turn`]).
+pub fn inherit<F: std::future::Future>(fut: F) -> impl std::future::Future<Output = F::Output> {
+    use futures::future::Either;
+    match current() {
+        Some(signal) => Either::Left(STATEMENT_CANCEL.scope(signal, fut)),
+        None => Either::Right(fut),
+    }
+}
+
+/// `work`, run on a thread of its own, under `signal`: [`current`] as read on
+/// the thread that made it.
+pub fn on_thread<T>(signal: Option<Arc<StatementCancel>>, work: impl FnOnce() -> T) -> T {
+    match signal {
+        Some(signal) => STATEMENT_CANCEL.sync_scope(signal, work),
+        None => work(),
     }
 }
 
@@ -798,13 +1007,28 @@ pub fn text_read(bytes: usize) {
     }
 }
 
+/// [`text_read`] for the reader of an expression, which calls itself for each
+/// part: some nested forms are read again at every level, and take for ever
+/// with a text that is short. Not an error, which many callers take for "this
+/// is no expression" and go on.
+#[inline]
+pub fn part_read(bytes: usize) {
+    /// What reading a part costs beside its bytes.
+    const A_PART: usize = 1 << 10;
+    add_text(A_PART + bytes);
+}
+
 #[inline(never)]
 fn count_text(bytes: usize) {
+    #[cfg(test)]
+    unwind_tests::read();
+    add_text(bytes);
+}
+
+fn add_text(bytes: usize) {
     thread_local! {
         static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    #[cfg(test)]
-    unwind_tests::read();
     let read = READ.with(|r| {
         let read = r.get().saturating_add(bytes);
         r.set(if read < READ_STEP { read } else { 0 });
@@ -1283,7 +1507,8 @@ impl SessionCancel {
     /// still holds *this* statement, so a guard outliving its statement
     /// cannot clear its successor.
     pub fn publish(self: &Arc<Self>, statement: Arc<StatementCancel>) -> PublishedStatement {
-        *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(statement.clone());
+        statement.published.fetch_add(1, Ordering::Relaxed);
+        let around = self.current.lock().unwrap_or_else(|e| e.into_inner()).replace(statement.clone());
         let stopped = self.whole.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.asked());
         if let Some(reason) = stopped {
             statement.flag(reason);
@@ -1296,6 +1521,7 @@ impl SessionCancel {
         PublishedStatement {
             session: self.clone(),
             statement,
+            around: around.as_ref().map(Arc::downgrade),
         }
     }
 }
@@ -1305,13 +1531,20 @@ impl SessionCancel {
 pub struct PublishedStatement {
     session: Arc<SessionCancel>,
     statement: Arc<StatementCancel>,
+    /// The statement this one runs inside of: it is the session's again when
+    /// this one is done. With nothing put back it ran on unseen by a cancel
+    /// request and by the memory guard.
+    around: Option<std::sync::Weak<StatementCancel>>,
 }
 
 impl Drop for PublishedStatement {
     fn drop(&mut self) {
+        self.statement.published.fetch_sub(1, Ordering::Relaxed);
         let mut slot = self.session.current.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.statement)) {
-            *slot = None;
+            // One that has ended meanwhile is not the session's again.
+            let around = self.around.take().and_then(|s| s.upgrade());
+            *slot = around.filter(|s| s.published.load(Ordering::Relaxed) > 0);
         }
     }
 }
@@ -1678,6 +1911,117 @@ mod peer_ask_tests {
 }
 
 #[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    fn past() -> Arc<StatementCancel> {
+        Arc::new(StatementCancel::new(Some(Instant::now())))
+    }
+
+    /// Turns until one ends, of at most a second's worth.
+    fn turned() -> Result<(), String> {
+        let until = Instant::now() + std::time::Duration::from_secs(1);
+        while Instant::now() < until {
+            turn(LOOK_AFTER)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_loop_hears_its_statement() {
+        let said = STATEMENT_CANCEL.sync_scope(past(), turned).unwrap_err();
+        assert_eq!(said, CancelReason::Timeout.eval_error().as_str());
+        assert!(turn(LOOK_AFTER).is_ok(), "nothing ends it outside a statement");
+    }
+
+    /// A caller that took the error for something else and answered all the
+    /// same is found out.
+    #[test]
+    fn an_answer_cut_short_is_known() {
+        STATEMENT_CANCEL.sync_scope(past(), || {
+            assert_eq!(stopped_short(), None, "no loop was told to stop");
+            let _ = turned();
+            assert_eq!(stopped_short().as_deref(), Some(CancelReason::Timeout.eval_error().as_str()));
+        });
+    }
+
+    /// A long computation on the only worker leaves it to the other tasks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_long_computation_leaves_its_worker() {
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let statement = tokio::spawn(async move {
+            let other = ran.clone();
+            tokio::spawn(async move { other.store(true, Ordering::Relaxed) });
+            computing(true, || {
+                let until = Instant::now() + std::time::Duration::from_secs(10);
+                while !ran.load(Ordering::Relaxed) && Instant::now() < until {
+                    std::thread::sleep(LOOK_EVERY);
+                }
+                ran.load(Ordering::Relaxed)
+            })
+        });
+        assert!(statement.await.unwrap());
+    }
+
+    #[test]
+    fn a_loop_that_cannot_fail_unwinds_but_not_out_of_an_unbroken_step() {
+        STATEMENT_CANCEL.sync_scope(past(), || {
+            let step = unbroken();
+            for _ in 0..20 {
+                must_turn(LOOK_AFTER);
+                std::thread::sleep(LOOK_EVERY);
+            }
+            drop(step);
+            let ended = std::panic::catch_unwind(|| {
+                for _ in 0..1000 {
+                    must_turn(LOOK_AFTER);
+                    std::thread::sleep(LOOK_EVERY);
+                }
+            })
+            .unwrap_err();
+            assert!(crate::core::stack_limit::said(&*ended).is_some());
+        });
+    }
+
+    /// Reading short parts for ever ends too.
+    #[test]
+    fn an_expression_read_again_and_again_ends() {
+        let ended = std::panic::catch_unwind(|| {
+            STATEMENT_CANCEL.sync_scope(past(), || (0..1_000_000).for_each(|_| part_read(10)))
+        });
+        assert!(ended.is_err_and(|e| crate::core::stack_limit::said(&*e).is_some()));
+    }
+
+    /// What is spawned for a statement, and a thread of its own, hear it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_statement_goes_with_its_workers() {
+        let heard = STATEMENT_CANCEL
+            .scope(past(), async {
+                let signal = current();
+                let thread = std::thread::scope(|s| s.spawn(|| on_thread(signal, turned)).join().unwrap());
+                (tokio::spawn(inherit(async { turned() })).await.unwrap(), thread)
+            })
+            .await;
+        assert!(heard.0.is_err() && heard.1.is_err());
+        assert!(tokio::spawn(inherit(async { current().is_none() })).await.unwrap());
+    }
+
+    /// A loop that computes without a pause lets another task of its only
+    /// worker run.
+    #[tokio::test]
+    async fn an_async_loop_gives_its_worker_back() {
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = ran.clone();
+        tokio::spawn(async move { other.store(true, Ordering::Relaxed) });
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        while !ran.load(Ordering::Relaxed) && Instant::now() < until {
+            turn_async(LOOK_AFTER).await.unwrap();
+        }
+        assert!(ran.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
 mod step_aside_tests {
     use super::*;
 
@@ -1732,11 +2076,26 @@ mod cancel_request_tests {
         let reg = register_session([9, 9, 9, 9]);
         let a = Arc::new(StatementCancel::new(None));
         let b = Arc::new(StatementCancel::new(None));
-        let guard_a = reg.session.publish(a);
+        let guard_a = reg.session.publish(a.clone());
         let _guard_b = reg.session.publish(b.clone());
         drop(guard_a);
         assert!(cancel_request(reg.pid, reg.key), "b is still published");
         assert_eq!(b.tripped(), Some(CancelReason::UserRequest));
+        drop(_guard_b);
+        assert!(!cancel_request(reg.pid, reg.key), "a ended before b, and does not come back");
+    }
+
+    /// The statement around another is the session's again after it.
+    #[test]
+    fn the_statement_around_a_finished_one_is_found_again() {
+        let reg = register_session([9, 8, 9, 8]);
+        let outer = Arc::new(StatementCancel::new(None));
+        let published = reg.session.publish(outer.clone());
+        drop(reg.session.publish(Arc::new(StatementCancel::new(None))));
+        assert!(cancel_request(reg.pid, reg.key), "the outer one runs on");
+        assert_eq!(outer.tripped(), Some(CancelReason::UserRequest));
+        drop(published);
+        assert!(!cancel_request(reg.pid, reg.key));
     }
 
     /// A request that comes between two statements of a procedure stops the

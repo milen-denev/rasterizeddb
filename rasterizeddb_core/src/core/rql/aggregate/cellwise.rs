@@ -446,6 +446,7 @@ impl Node {
         two_valued: bool,
     ) -> Result<Vec<u8>, String> {
         let rows = chunk.rows;
+        crate::core::cancel::turn(rows * 4)?;
         Ok(match self {
             Node::Not(inner) => {
                 let mut mask = inner.mask(sources, chunk, wanted, false)?;
@@ -649,6 +650,8 @@ impl Choice {
                 None | Some(Expr::Null) => Some(Pick::Null),
                 Some(Expr::Column(f)) => (f.db_type == *ty).then(|| Pick::Column(slot_of(f.write_order))),
                 Some(constant) if crate::core::rql::expr::columns_of(constant).is_empty() && fixed_by_its_columns(constant) => {
+                    // Every branch is copied for each constant.
+                    crate::core::cancel::must_turn(256 * (whens.len() + 1));
                     // What the `CASE` gives when this branch is taken: the
                     // constant in the type of them all.
                     let one = || Box::new(Expr::Literal { bytes: 1i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
@@ -701,6 +704,7 @@ impl Choice {
             None => vec![1; rows],
         };
         for (node, pick) in &mut self.whens {
+            crate::core::cancel::turn(rows * 4)?;
             let mask = node.mask(sources, chunk, Some(&open), true)?;
             let taken: Vec<u8> = mask.iter().zip(&open).map(|(m, o)| (*m == TRUE && *o != 0) as u8).collect();
             put(&mut self.values, &mut self.nulls, self.width, pick, &taken, sources, chunk)?;
@@ -994,6 +998,7 @@ fn fold_extra(
     sources: &CellSources,
     chunk: &ColumnChunk,
 ) -> Result<(), String> {
+    crate::core::cancel::turn(chunk.rows * 4)?;
     let mask: Option<&[u8]> = extra.filter.map(|f| &masks[f][..]);
     let place = |r: usize| gids.map_or(0, |gids| gids[r] as usize * stride) + at;
     let Some(field) = input.arg else {
@@ -1046,6 +1051,9 @@ fn fold_extra(
     for r in 0..chunk.rows {
         if mask.is_some_and(|m| m[r] != TRUE) {
             continue;
+        }
+        if r % 256 == 255 {
+            crate::core::cancel::turn(256 * 32)?;
         }
         let acc = &mut accs[place(r)];
         match (&mut extra.arg, input.program, input.arg_expr) {

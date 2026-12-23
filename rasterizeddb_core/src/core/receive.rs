@@ -10,10 +10,12 @@
 //! ledger large statements take theirs from (`core::large_memory`); without
 //! one only a buffer past [`UNASKED`] does.
 //!
-//! A buffer under a megabyte costs a comparison when it grows and nothing
-//! when it does not.
+//! Under a policy the total has every buffer past [`COUNTED`] in it: many
+//! connections with just under a megabyte each are as much as one with all
+//! of it. A smaller buffer costs a comparison when it grows and nothing when
+//! it does not.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,6 +26,10 @@ use crate::core::large_memory::{self, LARGE, Room};
 /// policy is installed: what a single connection can make the server keep.
 pub const SHARED_BULK: usize = 64 << 20;
 pub const SHARED_QUERY: usize = 128 << 20;
+
+/// Under a tenancy policy a buffer past this size counts in its database's
+/// total, this much at a time. Ports start with buffers no larger.
+pub const COUNTED: usize = 64 << 10;
 
 /// What a buffer may take without a policy before it asks for room: the
 /// largest Redis value (512 MB) with what its buffer grows by. A server of
@@ -51,6 +57,33 @@ fn held() -> std::sync::MutexGuard<'static, Vec<Arc<Held>>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What each database's buffers past [`COUNTED`] hold together. One nobody
+/// counts in is forgotten when the next is made.
+static TOTALS: Mutex<BTreeMap<String, Arc<AtomicU64>>> = Mutex::new(BTreeMap::new());
+
+fn total_of(database: &str) -> Arc<AtomicU64> {
+    let mut all = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(total) = all.get(database) {
+        return total.clone();
+    }
+    all.retain(|_, total| Arc::strong_count(total) > 1);
+    let new = Arc::new(AtomicU64::new(0));
+    all.insert(database.to_string(), new.clone());
+    new
+}
+
+/// One buffer's part of its database's total.
+struct Counted {
+    of: Arc<AtomicU64>,
+    bytes: u64,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.of.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 /// The most one database's buffers may hold together under a tenancy
 /// policy: an eighth of what the server may use.
 pub(crate) fn database_total() -> u64 {
@@ -63,9 +96,14 @@ pub(crate) fn database_total() -> u64 {
 pub struct Receiving {
     database: String,
     large: Option<Large>,
+    /// Its part of the database's total, under a policy.
+    counted: Option<Counted>,
     /// A test's: there is no room for a large buffer.
     #[cfg(test)]
     pub(crate) refuse: bool,
+    /// A test's: a policy is installed, and this is a database's total.
+    #[cfg(test)]
+    total: Option<u64>,
 }
 
 struct Large {
@@ -85,6 +123,7 @@ impl Receiving {
     pub fn of(&mut self, database: &str) {
         if self.database != database {
             self.large = None;
+            self.counted = None;
             self.database = database.to_string();
         }
     }
@@ -93,7 +132,7 @@ impl Receiving {
     /// makes it large. An error leaves the buffer as it was.
     #[inline]
     pub fn reserve(&mut self, buf: &mut Vec<u8>, more: usize) -> Result<(), &'static str> {
-        if buf.capacity() - buf.len() >= more && self.large.is_none() {
+        if buf.capacity() - buf.len() >= more && self.large.is_none() && self.counted.is_none() {
             return Ok(());
         }
         self.reserve_large(buf, more, false)
@@ -119,7 +158,7 @@ impl Receiving {
     /// may move to another between two commands.
     #[inline]
     pub fn reserve_in(&mut self, database: &str, buf: &mut Vec<u8>, more: usize) -> Result<(), &'static str> {
-        if buf.capacity() - buf.len() >= more && self.large.is_none() {
+        if buf.capacity() - buf.len() >= more && self.large.is_none() && self.counted.is_none() {
             return Ok(());
         }
         self.of(database);
@@ -127,23 +166,70 @@ impl Receiving {
     }
 
     /// An empty buffer that one large command grew does not stay that size:
-    /// past 16 MB, or from [`LARGE`] on where customers share the server and
-    /// what one keeps counts against its total.
+    /// past 16 MB, or past twice [`COUNTED`] where customers share the server
+    /// and what one keeps counts against its total.
     pub fn shrink(&mut self, buf: &mut Vec<u8>, to: usize) {
         if buf.is_empty()
-            && buf.capacity() >= LARGE
-            && (buf.capacity() > 16 << 20 || crate::core::policy_hooks::installed())
+            && buf.capacity() > 2 * COUNTED.max(to)
+            && (buf.capacity() > 16 << 20 || self.database_limit().is_some())
         {
             *buf = Vec::with_capacity(to);
-            self.large = None;
+            self.let_go();
         }
+    }
+
+    /// The most the database's buffers may hold, under a policy.
+    fn database_limit(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.total.is_some() {
+            return self.total;
+        }
+        crate::core::policy_hooks::installed().then(database_total)
+    }
+
+    /// Makes this buffer's part of its database's total what `bytes` bytes
+    /// take. An error leaves it as it was; `stored`: one goes past the total
+    /// when the database has no other.
+    fn count(&mut self, bytes: u64, total: u64, stored: bool) -> Result<(), &'static str> {
+        if bytes <= COUNTED as u64 {
+            self.counted = None;
+            return Ok(());
+        }
+        let bytes = bytes.next_multiple_of(COUNTED as u64);
+        let database = &self.database;
+        let mine = self.counted.get_or_insert_with(|| Counted { of: total_of(database), bytes: 0 });
+        if bytes < mine.bytes {
+            mine.of.fetch_sub(mine.bytes - bytes, Ordering::Relaxed);
+        } else if bytes > mine.bytes {
+            // Counted before it is taken, so that two connections do not
+            // both find the last of the total.
+            let more = bytes - mine.bytes;
+            let before = mine.of.fetch_add(more, Ordering::Relaxed);
+            if before.saturating_add(more) > total && !(stored && before == mine.bytes) {
+                mine.of.fetch_sub(more, Ordering::Relaxed);
+                return Err(NO_ROOM);
+            }
+        }
+        mine.bytes = bytes;
+        Ok(())
     }
 
     fn reserve_large(&mut self, buf: &mut Vec<u8>, more: usize, stored: bool) -> Result<(), &'static str> {
         if buf.capacity() - buf.len() < more {
             let need = buf.len().saturating_add(more);
             if need < LARGE {
-                buf.reserve(more);
+                if let Some(total) = self.database_limit() {
+                    // Twice as large each time, as a `Vec` grows.
+                    let to = need.max((buf.capacity() * 2).min(LARGE - 1));
+                    if self.count(to as u64, total, stored).is_ok() {
+                        buf.reserve_exact(to - buf.len());
+                    } else {
+                        self.count(need as u64, total, stored)?;
+                        buf.reserve_exact(more);
+                    }
+                } else {
+                    buf.reserve(more);
+                }
             } else {
                 // A quarter more at a time, so that growing to a large
                 // command copies it a few times and not once per read.
@@ -157,12 +243,17 @@ impl Receiving {
         }
         if buf.capacity() < LARGE {
             self.large = None;
+            // The buffer was replaced by a smaller one.
+            if self.counted.as_ref().is_some_and(|c| c.bytes > (buf.capacity() as u64).next_multiple_of(COUNTED as u64)) {
+                self.count(buf.capacity() as u64, u64::MAX, stored)?;
+            }
         }
         Ok(())
     }
 
     /// Counts a buffer of `bytes` bytes, which a caller that keeps its own
-    /// buffer is about to make; one under [`LARGE`] is not counted.
+    /// buffer is about to make; one under [`LARGE`] only where a policy is
+    /// installed.
     pub fn hold(&mut self, bytes: usize) -> Result<(), &'static str> {
         self.hold_as(bytes, false)
     }
@@ -210,33 +301,31 @@ impl Receiving {
     }
 
     fn hold_as(&mut self, bytes: usize, stored: bool) -> Result<(), &'static str> {
+        let shared = self.database_limit();
         if bytes < LARGE {
             self.large = None;
-            return Ok(());
+            return match shared {
+                Some(total) => self.count(bytes as u64, total, stored),
+                None => Ok(()),
+            };
         }
         #[cfg(test)]
         if self.refuse {
             return Err(NO_ROOM);
         }
-        let unasked = stored || (bytes <= UNASKED && !crate::core::policy_hooks::installed());
+        let unasked = stored || (bytes <= UNASKED && shared.is_none());
         let bytes = (bytes as u64).next_multiple_of(LARGE as u64);
         let has = self.large.as_ref().map_or(0, |l| l.held.bytes.load(Ordering::Relaxed));
         if bytes <= has {
             return Ok(());
         }
         let more = bytes - has;
-        let total = crate::core::policy_hooks::installed().then(database_total);
-        // Counted before it is taken, under one lock, so that two
-        // connections do not both find the last of the total.
+        let counted = self.counted.as_ref().map_or(0, |c| c.bytes);
+        if let Some(total) = shared {
+            self.count(bytes, total, stored)?;
+        }
         {
             let mut all = held();
-            if let Some(total) = total {
-                let now: u64 = all.iter().filter(|h| h.database == self.database).map(|h| h.bytes.load(Ordering::Relaxed)).sum();
-                // One stored value goes to one reader at least.
-                if now.saturating_add(more) > total && !(stored && now == has) {
-                    return Err(NO_ROOM);
-                }
-            }
             match &self.large {
                 Some(large) => {
                     large.held.bytes.fetch_add(more, Ordering::Relaxed);
@@ -264,6 +353,9 @@ impl Receiving {
             }
             None => {
                 large.held.bytes.fetch_sub(more, Ordering::Relaxed);
+                if let Some(total) = shared {
+                    self.count(counted, total, stored)?;
+                }
                 Err(NO_ROOM)
             }
         }
@@ -272,6 +364,7 @@ impl Receiving {
     /// Nothing is held any more.
     pub fn let_go(&mut self) {
         self.large = None;
+        self.counted = None;
     }
 
     /// Waits for `read`, or fails when the memory guard closes the
@@ -348,6 +441,49 @@ mod tests {
         r.reserve(&mut buf, 2 * MB).unwrap();
         drop(r);
         assert_eq!(largest(Some("receive_small")), 0, "gone with its connection");
+    }
+
+    /// Where customers share the server, many buffers under a megabyte are
+    /// as much as a few large ones.
+    #[test]
+    fn small_buffers_have_a_total_together_under_a_policy() {
+        let shared = || {
+            let mut r = Receiving { total: Some(4 * MB as u64), ..Default::default() };
+            r.of("receive_many");
+            r
+        };
+        let mut all = Vec::new();
+        let refused = loop {
+            let (mut r, mut buf) = (shared(), Vec::new());
+            let made = r.reserve(&mut buf, 900 << 10);
+            if made.is_err() {
+                break buf;
+            }
+            all.push((r, buf));
+            assert!(all.len() < 10, "never refused");
+        };
+        assert_eq!((all.len(), refused.capacity()), (4, 0));
+        // Another database has its own, and a small buffer asks nothing.
+        let mut other = Receiving { total: Some(4 * MB as u64), ..Default::default() };
+        other.of("receive_many_other");
+        assert_eq!(other.hold(900 << 10), Ok(()));
+        let (mut r, mut buf) = (shared(), Vec::new());
+        r.reserve(&mut buf, COUNTED).unwrap();
+        assert!(r.counted.is_none());
+        // A command that was read gives its part back.
+        let (first, buf) = &mut all[0];
+        first.shrink(buf, 16 * 1024);
+        assert!(first.counted.is_none() && buf.capacity() < 900 << 10);
+        assert_eq!(r.hold(900 << 10), Ok(()));
+        // One that becomes large counts once, in the same total.
+        assert_eq!(r.hold(2 * MB), Err(NO_ROOM));
+        all.clear();
+        assert_eq!(r.hold(2 * MB), Ok(()));
+        assert_eq!(total_of("receive_many").load(Ordering::Relaxed), 2 * MB as u64);
+        assert_eq!(r.hold(100 << 10), Ok(()));
+        assert_eq!(total_of("receive_many").load(Ordering::Relaxed), 128 << 10);
+        r.let_go();
+        assert_eq!(total_of("receive_many").load(Ordering::Relaxed), 0);
     }
 
     #[test]

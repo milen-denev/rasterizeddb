@@ -714,14 +714,20 @@ impl JsonPath {
     }
 }
 
+// The walk asks after its statement with an unwind, not an error: a filter
+// takes an error for "unknown" and goes on.
+use crate::core::cancel::must_turn;
+
 fn elements(doc: &[u8]) -> Result<Vec<&[u8]>, String> {
     let a = Composite::of(doc, ARR_ENTRY).ok_or(UNREADABLE)?;
+    must_turn(a.count * 16);
     (0..a.count).map(|i| a.element(doc, i).ok_or(UNREADABLE.to_string())).collect()
 }
 
 /// An object's members in the order PostgreSQL keeps them.
 fn members(doc: &[u8]) -> Result<Vec<(&[u8], &[u8])>, String> {
     let o = Composite::of(doc, OBJ_ENTRY).ok_or(UNREADABLE)?;
+    must_turn(o.count * 32);
     let mut order = key_order(doc, &o);
     order.sort_unstable();
     order.iter().map(|rank| o.entry(doc, position(*rank)).ok_or(UNREADABLE.to_string())).collect()
@@ -768,6 +774,7 @@ impl<'a> Walk<'a> {
         'a: 'i,
     {
         crate::core::stack_limit::check()?;
+        must_turn(64);
         Ok(match expr {
             Expr::Root => vec![Cow::Borrowed(self.root)],
             Expr::Current => vec![Cow::Borrowed(here.current)],
@@ -873,6 +880,7 @@ impl<'a> Walk<'a> {
     }
 
     fn step_one<'x>(&self, step: &PathStep, doc: &'x [u8]) -> Result<Vec<Item<'x>>, String> {
+        must_turn(64);
         let is_object = doc.first() == Some(&TAG_OBJ);
         Ok(match step {
             PathStep::Member(name) => {
@@ -1180,6 +1188,7 @@ impl<'a> Walk<'a> {
 
 /// `x test y` over two items; unknown for kinds that have no order.
 fn holds(x: &[u8], test: Test, y: &[u8]) -> Option<bool> {
+    must_turn(64 + x.len().min(y.len()));
     let (tx, ty) = (*x.first()?, *y.first()?);
     let order = if is_number(x) && is_number(y) {
         compare_numbers(x, y)
@@ -1219,6 +1228,7 @@ pub fn without_keys(doc: &[u8], keys: &[String]) -> Result<Vec<u8>, String> {
             let mut kept = Vec::with_capacity(o.count);
             for i in 0..o.count {
                 let (k, v) = o.entry(doc, i).ok_or(UNREADABLE)?;
+                must_turn(16 + keys.len() * 4);
                 if !keys.iter().any(|key| key.as_bytes() == k) {
                     kept.push((k, Cow::Borrowed(v)));
                 }
@@ -1226,7 +1236,10 @@ pub fn without_keys(doc: &[u8], keys: &[String]) -> Result<Vec<u8>, String> {
             Ok(build_object(&kept))
         }
         Some(&TAG_ARR) => {
-            let is_one = |e: &[u8]| e.first() == Some(&TAG_STR) && read_len_prefixed(e).is_ok_and(|(t, _)| keys.iter().any(|k| k.as_bytes() == t));
+            let is_one = |e: &[u8]| {
+                must_turn(16 + keys.len() * 4);
+                e.first() == Some(&TAG_STR) && read_len_prefixed(e).is_ok_and(|(t, _)| keys.iter().any(|k| k.as_bytes() == t))
+            };
             Ok(build_array(&elements(doc)?.into_iter().filter(|e| !is_one(e)).map(Cow::Borrowed).collect::<Vec<_>>()))
         }
         _ => Err("cannot delete from scalar".to_string()),

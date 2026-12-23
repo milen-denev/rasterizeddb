@@ -655,7 +655,7 @@ async fn run_statements(
     // What the body raises is its statement's to send, whatever it runs
     // between raising it and ending (`notice::hold`).
     let _notices = crate::core::notice::hold();
-    if crate::core::stack_limit::low() {
+    if crate::core::stack_limit::low_for_a_statement() {
         return Ok(Err((crate::core::stack_limit::SQLSTATE.into(), crate::core::stack_limit::MESSAGE.into())));
     }
     // Every turn of a loop runs its body here, an empty one too.
