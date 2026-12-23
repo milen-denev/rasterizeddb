@@ -36,6 +36,9 @@ const MAX_LEN: usize = 64 * 1024;
 /// is not of the shape this writes as one expression.
 pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     let block = parse_plpgsql(body).ok()?;
+    if block.declarations.iter().any(|(name, ty, _)| is_row(name, ty, body)) {
+        return None;
+    }
     let mut scope = Scope { values: Vec::new(), types: Vec::new() };
     for (name, ty, init) in &block.declarations {
         let name = name.to_ascii_lowercase();
@@ -50,6 +53,16 @@ pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
     let void = return_type.eq_ignore_ascii_case("void");
     let expression = compile(&statements, &scope, void)?;
     (expression.len() <= MAX_LEN).then(|| format!("({expression})"))
+}
+
+/// Whether the variable `name` of type `ty` holds a row, or its type is one
+/// the catalogue still has to tell: the interpreter's to run.
+fn is_row(name: &str, ty: &str, body: &str) -> bool {
+    ty.contains('%')
+        || ty == "record"
+        // A table's name is a type too: `r t`, whose fields `body` reads.
+        || (crate::core::rql::expr::cast_target(ty.trim_end_matches("[]")).is_none()
+            && crate::core::sql_scan::contains_ignore_ascii_case(body, format!("{name}.").as_bytes()))
 }
 
 #[derive(Clone)]
@@ -93,7 +106,8 @@ fn compile(statements: &[&PlStmt], scope: &Scope, void: bool) -> Option<String> 
             scope.bind(&target, value);
             compile(rest, &scope, void)
         }
-        PlStmt::SelectInto { targets, query } => {
+        // (One that is `STRICT` may have to be refused.)
+        PlStmt::SelectInto { targets, query, strict: false } => {
             let values = select_into(query, targets.len())?;
             let mut scope = scope.clone();
             for (target, value) in targets.iter().zip(values) {
@@ -147,7 +161,8 @@ fn select_into(query: &str, targets: usize) -> Option<Vec<String>> {
     }
     let list_end = find("FROM").unwrap_or(q.len());
     let items = crate::core::sql_scan::split_top_level(&q[7..list_end], b',');
-    if items.len() != targets {
+    // (`*` is as many values as its tables have columns.)
+    if items.len() != targets || items.iter().any(|item| item.trim_end().ends_with('*')) {
         return None;
     }
     let tail = &q[list_end..];

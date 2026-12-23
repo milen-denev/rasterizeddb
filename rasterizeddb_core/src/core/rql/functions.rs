@@ -1719,7 +1719,7 @@ fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, 
 }
 
 /// The name of the type of `field`, a column of `schema`, for a cast to it.
-fn column_type_name(field: &crate::core::row::schema::SchemaField, schema: &crate::core::row::schema::TableSchema) -> String {
+pub(super) fn column_type_name(field: &crate::core::row::schema::SchemaField, schema: &crate::core::row::schema::TableSchema) -> String {
     use crate::core::db_type::DbType;
     use crate::core::rql::catalog_model;
     match field.db_type {
@@ -1826,7 +1826,12 @@ async fn inline_calls_of(
         read_view_columns(database, names.relations(), tx, &mut views).await;
         for call in &calls {
             if !cache.contains_key(&call.name) {
-                let found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+                let mut found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+                for routine in found.iter_mut().filter(|r| r.language == "plpgsql") {
+                    if let Some(body) = super::plpgsql_types::written(database, &routine.body) {
+                        routine.body = body;
+                    }
+                }
                 most = most.saturating_add(found.iter().map(|r| r.body.len().saturating_mul(16)).sum());
                 cache.insert(call.name.clone(), found);
             }

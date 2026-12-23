@@ -34,6 +34,9 @@ use crate::core::rql::triggers::{self, Event, PlBlock, PlStmt, Timing, TriggerDe
 mod trigger_whole;
 #[path = "trigger_upsert.rs"]
 mod trigger_upsert;
+#[path = "trigger_records.rs"]
+mod trigger_records;
+pub(super) use trigger_records::unknown_type;
 
 pub(super) type Values = Vec<(String, Option<String>)>;
 
@@ -415,11 +418,23 @@ fn substitute(
             // `to_jsonb(NEW)`, `NEW IS DISTINCT FROM OLD`, `SELECT NEW.*`.
             let star = text[j..].starts_with(".*");
             if !after_dot && (star || !matches!(bytes.get(j), Some(b'.' | b'('))) {
-                let record = |word: &str| held_record(word, ctx, new, old, vars);
+                let record = |word: &str| held_record(word, star, ctx, new, old, vars);
                 if let Some(held) = record(&word)
                     && let Some(end) = write_record(&mut out, text, i, if star { j + 2 } else { j }, star, &held, &record)
                 {
                     i = end;
+                    continue;
+                }
+                // The row as one value: `r::text`, `RETURN r`, `f(NEW)`.
+                if !star && let Some(held) = record(&word) && trigger_records::is_value(text, i, j) {
+                    match held {
+                        None => out.push_str("NULL"),
+                        Some(columns) => {
+                            let list: Vec<&str> = columns.iter().map(|c| c.shown.as_str()).collect();
+                            out.push_str(&format!("ROW({})", list.join(", ")));
+                        }
+                    }
+                    i = j;
                     continue;
                 }
             }
@@ -470,8 +485,11 @@ fn substitute(
                 // a handler's SQLERRM stand after the declared one they hide.
                 if let Some((_, ty, value)) = vars.iter().rev().find(|(name, _, _)| *name == word) {
                     if bytes.get(j) != Some(&b'.') {
+                        // The name of a table or an alias, as `FROM t r`.
                         if ty == RECORD {
-                            return Err(("0A000".into(), format!("record \"{word}\" as a whole value is not supported yet")));
+                            out.push_str(&text[i..j]);
+                            i = j;
+                            continue;
                         }
                         out.push_str(&variable_literal(ty, value));
                         i = j;
@@ -532,9 +550,11 @@ struct HeldColumn {
 type Held = Option<Vec<HeldColumn>>;
 
 /// The row `word` names in a function: `NEW` and `OLD` of a row trigger, and
-/// a `record` variable. `None` where it names none.
+/// a `record` variable. `None` where it names none. `listed`: its fields are
+/// asked for, which one that is NULL has too.
 fn held_record(
     word: &str,
+    listed: bool,
     ctx: &Context<'_>,
     new: Option<&Values>,
     old: Option<&Values>,
@@ -556,6 +576,9 @@ fn held_record(
     let (_, ty, _) = vars.iter().rev().find(|(name, _, _)| name == word)?;
     if ty != RECORD {
         return None;
+    }
+    if !listed && trigger_records::is_null_row(vars, word) {
+        return Some(None);
     }
     let columns: Vec<HeldColumn> = vars
         .iter()
@@ -776,6 +799,10 @@ fn variable_literal(ty: &str, value: &Option<String>) -> String {
         // LIKE '%x%')::text` did not read with one ("trailing text after
         // CAST(…)").
         "text" | "varchar" | "character varying" if value.is_some() => literal(value, None),
+        // (Held to its length when it was assigned.)
+        _ if value.is_some() && (ty.starts_with("varchar(") || ty.starts_with("character varying(")) && !ty.ends_with(']') => {
+            literal(value, None)
+        }
         "regclass" | "regtype" | "regproc" | "regprocedure" | "regnamespace" | "regrole" | "name" | "oid" => {
             literal(value, Some("text"))
         }
@@ -802,9 +829,7 @@ fn assign_row(
         let mut row = row.unwrap_or_else(|| vec![None; names.len()]);
         row.resize(names.len(), None);
         for ((name, oid), value) in names.iter().zip(types.iter().chain(std::iter::repeat(&0))).zip(row) {
-            let array = || crate::core::rql::catalog_model::format_type(i64::from(*oid), None).filter(|t| t.ends_with("[]"));
-            let cast = cast_of_oid(*oid).map(str::to_string).or_else(array).unwrap_or_default();
-            vars.push((format!("{prefix}{name}"), cast, value));
+            vars.push((format!("{prefix}{name}"), trigger_records::type_of_oid(*oid), value));
         }
         return Ok(());
     }
@@ -888,30 +913,8 @@ async fn run_statements(
                 return Ok(Err(("0A000".into(), format!("javascript function {function}() can only run as a trigger"))));
             }
             PlStmt::Assign { target, expr } => {
-                let text = match substitute(expr, ctx, new.as_ref(), old.as_ref(), vars) {
-                    Ok(text) => text,
-                    Err(e) => return Ok(Err(e)),
-                };
-                let value = match Box::pin(value_of(database, state, &text)).await? {
-                    Ok(v) => v,
-                    Err(e) => return Ok(Err(e)),
-                };
-                if let Some(column) = target.strip_prefix("new.") {
-                    let column = column.trim_matches('"');
-                    let Some(row) = new.as_mut() else {
-                        return Ok(Err(failure(format!("record \"NEW\" is not assigned in a {} trigger", ctx.event.word()))));
-                    };
-                    match row.iter_mut().find(|(name, _)| same_column(name, column)) {
-                        Some(cell) => cell.1 = value,
-                        None => return Ok(Err(("42703".into(), format!("record \"NEW\" has no field \"{column}\"")))),
-                    }
-                } else if target.starts_with("old.") {
-                    return Ok(Err(("0A000".into(), "assigning to OLD is not supported".into())));
-                } else {
-                    match vars.iter_mut().rev().find(|(name, _, _)| name == target) {
-                        Some(var) => var.2 = value,
-                        None => return Ok(Err(("42601".into(), format!("\"{target}\" is not a known variable")))),
-                    }
+                if let Err(e) = Box::pin(trigger_records::assign(database, state, ctx, target, expr, new, old.as_ref(), vars)).await? {
+                    return Ok(Err(e));
                 }
             }
             PlStmt::If { branches, otherwise } => {
@@ -964,6 +967,12 @@ async fn run_statements(
                         Returned::Row(old.clone().or_else(|| new.clone()))
                     }
                     Some(other) => {
+                        let expr = expr.as_deref().unwrap_or_default();
+                        match Box::pin(trigger_records::returned_row(database, state, ctx, expr, new.as_ref(), old.as_ref(), vars)).await? {
+                            Some(Ok(row)) => return Ok(Ok(Some(Returned::Row(row)))),
+                            Some(Err(e)) => return Ok(Err(e)),
+                            None => {}
+                        }
                         return Ok(Err(("0A000".into(), format!("a trigger function returns NEW, OLD or NULL, not {other}"))));
                     }
                 };
@@ -1017,24 +1026,24 @@ async fn run_statements(
                 }
             }
             PlStmt::ForQuery { targets, query: source, dynamic, body } => {
-                let text = match substitute(source, ctx, new.as_ref(), old.as_ref(), vars) {
-                    Ok(text) => text,
-                    Err(e) => return Ok(Err(e)),
-                };
                 let sql = if *dynamic {
-                    match Box::pin(value_of(database, state, &text)).await? {
-                        Ok(Some(sql)) => {
-                            if let Some(refusal) =
-                                dynamic_refusal(&sql).or_else(|| body_refusal(database, state, ctx, &sql, true, true))
-                            {
-                                return Ok(Err(refusal));
-                            }
-                            sql
-                        }
-                        Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
+                    let run = match Box::pin(trigger_records::dynamic(database, state, ctx, source, new.as_ref(), old.as_ref(), vars)).await? {
+                        Ok(run) => run,
                         Err(e) => return Ok(Err(e)),
+                    };
+                    let [sql] = run.texts.as_slice() else {
+                        let what = if run.texts.is_empty() { "empty query" } else { "multi-query plan" };
+                        return Ok(Err(("42P11".into(), format!("cannot open {what} as cursor"))));
+                    };
+                    if let Some(refusal) = dynamic_refusal(sql).or_else(|| body_refusal(database, state, ctx, sql, true, true)) {
+                        return Ok(Err(refusal));
                     }
+                    sql.clone()
                 } else {
+                    let text = match substitute(source, ctx, new.as_ref(), old.as_ref(), vars) {
+                        Ok(text) => text,
+                        Err(e) => return Ok(Err(e)),
+                    };
                     if let Some(refusal) = body_refusal(database, state, ctx, &text, false, true) {
                         return Ok(Err(refusal));
                     }
@@ -1047,7 +1056,9 @@ async fn run_statements(
                     Err(e) => return Ok(Err(failure(e))),
                 };
                 for row in found.rows {
-                    if let Err(e) = assign_row(database, vars, targets, &found.names, &found.types, Some(row)) {
+                    let placed =
+                        trigger_records::place_row(database, state, ctx, new, vars, targets, &found.names, &found.types, Some(row));
+                    if let Err(e) = Box::pin(placed).await? {
                         return Ok(Err(e));
                     }
                     match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
@@ -1149,7 +1160,7 @@ async fn run_statements(
                     return Ok(Ok(Some(Returned::Leave { exit: *exit })));
                 }
             }
-            PlStmt::SelectInto { targets, query: source } => {
+            PlStmt::SelectInto { targets, query: source, strict } => {
                 // (`SHOW x INTO v`: the setting's name is no variable.)
                 let utility = triggers::is_utility(first_word(source));
                 let text = if utility {
@@ -1167,52 +1178,54 @@ async fn run_statements(
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failure_of(state, e, utility))),
                 };
-                let first = found.rows.into_iter().next();
-                if let Err(e) = assign_row(database, vars, targets, &found.names, &found.types, first) {
+                let first = match trigger_records::one_row(found.rows, &text, *strict) {
+                    Ok(first) => first,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let placed = trigger_records::place_row(database, state, ctx, new, vars, targets, &found.names, &found.types, first);
+                if let Err(e) = Box::pin(placed).await? {
                     return Ok(Err(e));
                 }
             }
-            // `EXECUTE expr INTO target`: the dynamic query's first row.
-            // Its targets are split off before the variables are written
-            // in, or the target itself would be its own value.
-            PlStmt::Sql(sql)
-                if dynamic_execute(sql).is_some_and(|expr| crate::core::rql::join::find_keyword(expr, "INTO", 0).is_some()) =>
-            {
+            // `EXECUTE expr`: the statements it computes, each run in turn.
+            // `INTO` takes the first row of the last.
+            PlStmt::Sql(sql) if dynamic_execute(sql).is_some() => {
                 let expr = dynamic_execute(sql).expect("checked by the guard");
-                if crate::core::rql::join::find_keyword(expr, "USING", 0).is_some() {
-                    return Ok(Err(("0A000".into(), "EXECUTE … USING is not supported yet".into())));
-                }
-                let into = crate::core::rql::join::find_keyword(expr, "INTO", 0).expect("checked by the guard");
-                let after = expr[into + 4..].trim();
-                let after = if after.len() > 6 && after.as_bytes()[..6].eq_ignore_ascii_case(b"STRICT") && after.as_bytes()[6].is_ascii_whitespace() {
-                    after[6..].trim_start()
-                } else {
-                    after
-                };
-                let targets: Vec<String> = after.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
-                let text = match substitute(expr[..into].trim(), ctx, new.as_ref(), old.as_ref(), vars) {
-                    Ok(text) => text,
+                let run = match Box::pin(trigger_records::dynamic(database, state, ctx, expr, new.as_ref(), old.as_ref(), vars)).await? {
+                    Ok(run) => run,
                     Err(e) => return Ok(Err(e)),
                 };
-                let dynamic = match Box::pin(value_of(database, state, &text)).await? {
-                    Ok(Some(sql)) => sql,
-                    Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
+                if run.targets.is_empty() {
+                    let texts: Vec<PlStmt> = run.texts.into_iter().map(PlStmt::Computed).collect();
+                    match Box::pin(run_statements(database, state, ctx, &texts, new, old, vars)).await? {
+                        Ok(None) => {}
+                        other => return Ok(other),
+                    }
+                    continue;
+                }
+                let mut found = Rows { names: Vec::new(), types: Vec::new(), rows: Vec::new(), description: None, data: Vec::new() };
+                for text in &run.texts {
+                    if let Some(refusal) = dynamic_refusal(text).or_else(|| body_refusal(database, state, ctx, text, true, true)) {
+                        return Ok(Err(refusal));
+                    }
+                    found = match Box::pin(query_as_caller(database, state, text, &[])).await? {
+                        Ok(found) => found,
+                        Err(e) => return Ok(Err(failure_of(state, e, triggers::is_utility(first_word(text))))),
+                    };
+                }
+                let last = run.texts.last().map(String::as_str).unwrap_or_default();
+                let first = match trigger_records::one_row(found.rows, last, run.strict) {
+                    Ok(first) => first,
                     Err(e) => return Ok(Err(e)),
                 };
-                if let Some(refusal) = dynamic_refusal(&dynamic).or_else(|| body_refusal(database, state, ctx, &dynamic, true, true)) {
-                    return Ok(Err(refusal));
-                }
-                let found = match Box::pin(query_as_caller(database, state, &dynamic, &[])).await? {
-                    Ok(found) => found,
-                    Err(e) => return Ok(Err(failure_of(state, e, triggers::is_utility(first_word(&dynamic))))),
-                };
-                let first = found.rows.into_iter().next();
-                if let Err(e) = assign_row(database, vars, &targets, &found.names, &found.types, first) {
+                let placed = trigger_records::place_row(database, state, ctx, new, vars, &run.targets, &found.names, &found.types, first);
+                if let Err(e) = Box::pin(placed).await? {
                     return Ok(Err(e));
                 }
             }
-            PlStmt::Perform(sql) | PlStmt::Sql(sql) => {
-                let mut text = if triggers::is_utility(first_word(sql)) {
+            PlStmt::Perform(sql) | PlStmt::Sql(sql) | PlStmt::Computed(sql) => {
+                let dynamic = matches!(stmt, PlStmt::Computed(_));
+                let text = if dynamic || triggers::is_utility(first_word(sql)) {
                     // It reads no variables: `SET x = v` sets the text `v`.
                     sql.clone()
                 } else {
@@ -1221,25 +1234,8 @@ async fn run_statements(
                         Err(e) => return Ok(Err(e)),
                     }
                 };
-                let mut dynamic = false;
-                // `EXECUTE expr`: PL/pgSQL's dynamic statement, the text the
-                // expression computes (`EXECUTE format('…', x)`). Its
-                // `USING` is refused rather than dropped.
-                if matches!(stmt, PlStmt::Sql(_)) && let Some(expr) = dynamic_execute(&text) {
-                    if crate::core::rql::join::find_keyword(expr, "USING", 0).is_some() {
-                        return Ok(Err(("0A000".into(), "EXECUTE … USING is not supported yet".into())));
-                    }
-                    match Box::pin(value_of(database, state, expr)).await? {
-                        Ok(Some(sql)) => {
-                            if let Some(refusal) = dynamic_refusal(&sql) {
-                                return Ok(Err(refusal));
-                            }
-                            text = sql;
-                            dynamic = true;
-                        }
-                        Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
-                        Err(e) => return Ok(Err(e)),
-                    }
+                if dynamic && let Some(refusal) = dynamic_refusal(&text) {
+                    return Ok(Err(refusal));
                 }
                 if let Some(refusal) = body_refusal(database, state, ctx, &text, dynamic, dynamic) {
                     return Ok(Err(refusal));
@@ -1707,21 +1703,8 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: 
     };
     let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false, volatile: true };
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
-    for (name, ty, init) in &block.declarations {
-        let value = match init {
-            Some(expr) => {
-                let text = match substitute(expr, &ctx, None, None, &vars) {
-                    Ok(text) => text,
-                    Err(e) => return Ok(Err(e)),
-                };
-                match Box::pin(value_of(database, state, &text)).await? {
-                    Ok(v) => v,
-                    Err(e) => return Ok(Err(e)),
-                }
-            }
-            None => None,
-        };
-        vars.push((name.clone(), ty.clone(), value));
+    if let Err(e) = Box::pin(trigger_records::declare(database, state, &ctx, &block.declarations, None, None, &mut vars)).await? {
+        return Ok(Err(e));
     }
     let mut new_row = None;
     match Box::pin(run_statements(database, state, &ctx, &block.body, &mut new_row, &None, &mut vars)).await? {
@@ -1837,21 +1820,8 @@ async fn run_function_body(
     mut vars: Vec<(String, String, Option<String>)>,
     depth: (u32, u32),
 ) -> io::Result<Result<Option<String>, Failure>> {
-    for (name, ty, init) in &block.declarations {
-        let value = match init {
-            Some(expr) => {
-                let text = match substitute(expr, ctx, None, None, &vars) {
-                    Ok(text) => text,
-                    Err(e) => return Ok(Err(e)),
-                };
-                match Box::pin(value_of(database, state, &text)).await? {
-                    Ok(v) => v,
-                    Err(e) => return Ok(Err(e)),
-                }
-            }
-            None => None,
-        };
-        vars.push((name.clone(), ty.clone(), value));
+    if let Err(e) = Box::pin(trigger_records::declare(database, state, ctx, &block.declarations, None, None, &mut vars)).await? {
+        return Ok(Err(e));
     }
     let mut new_row = None;
     let ran = FUNCTION_DEPTH
@@ -2046,21 +2016,8 @@ async fn fire_body(
 ) -> io::Result<Result<Option<Values>, Failure>> {
     let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false, volatile: true };
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
-    for (name, ty, init) in &block.declarations {
-        let value = match init {
-            Some(expr) => {
-                let text = match substitute(expr, &ctx, new.as_ref(), old.as_ref(), &vars) {
-                    Ok(text) => text,
-                    Err(e) => return Ok(Err(e)),
-                };
-                match Box::pin(value_of(database, state, &text)).await? {
-                    Ok(v) => v,
-                    Err(e) => return Ok(Err(e)),
-                }
-            }
-            None => None,
-        };
-        vars.push((name.clone(), ty.clone(), value));
+    if let Err(e) = Box::pin(trigger_records::declare(database, state, &ctx, &block.declarations, new.as_ref(), old.as_ref(), &mut vars)).await? {
+        return Ok(Err(e));
     }
     let mut new_row = new;
     let returned = match OWNS_BLOCK.scope(false, Box::pin(run_statements(database, state, &ctx, &block.body, &mut new_row, &old, &mut vars))).await? {

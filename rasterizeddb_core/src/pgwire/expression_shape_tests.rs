@@ -711,3 +711,68 @@ async fn a_row_is_copied_as_text_and_in_its_binary_form() {
     let row = b"\0\x01\0\0\0\x21\0\0\0\x03\0\0\0\x17\0\0\0\x04\0\0\0\x01\0\0\0\x19\0\0\0\x01p\0\0\0\x17\xff\xff\xff\xff";
     assert!(sent.windows(row.len()).any(|w| w == row), "{sent:?}");
 }
+
+const PLPGSQL_ROWS: &[Answer] = &[
+    ("CREATE FUNCTION f1(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; BEGIN SELECT * INTO r FROM t WHERE id = k; RETURN r.id || ':' || coalesce(r.b, 'none') || ':' || coalesce(r.a, -1); END $$", ""),
+    ("SELECT f1(1), f1(3), f1(99)", "1:x:10|3:none:-1|NULL"),
+    ("CREATE FUNCTION f3() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r t%ROWTYPE; s int := 0; BEGIN FOR r IN SELECT * FROM t LOOP s := s + coalesce(r.a, 0); END LOOP; RETURN s; END $$", ""),
+    ("SELECT f3()", "40"),
+    ("CREATE FUNCTION f4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t; q t%ROWTYPE; BEGIN r.id := 77; r.b := 'zed'; r.a := r.id + 0.6; r.n := 1.239; q := r; RETURN q.id || q.b || q.a || q.n || (q.d IS NULL)::text; END $$", ""),
+    ("SELECT f4()", "77zed781.24true"),
+    ("CREATE FUNCTION f5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; s text; BEGIN s := (r IS NULL)::text || coalesce(r::text, '-'); r := ROW(1, 2, 3, 'x'::text); s := s || r::text; r := NULL; s := s || (r IS NULL)::text; r := (7, 8, 9, 'y'::text); RETURN s || r.w || to_json(r)::text; END $$", ""),
+    ("SELECT f5()", r#"true-(1,2,3,x)truey{"id":7,"tid":8,"v":9,"w":"y"}"#),
+    ("CREATE FUNCTION f6() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; q u%ROWTYPE; BEGIN SELECT id, w INTO r FROM u WHERE id = 1; r.w := 'n, w'; q := ROW(1, 2); RETURN r::text || q::text; END $$", ""),
+    ("SELECT f6()", r#"(1,"n, w")(1,2,,)"#),
+    ("CREATE FUNCTION f7() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x u.w%TYPE := 'init'; y x%TYPE; r u%ROWTYPE; q r%TYPE; n t.n%TYPE := 2.345; BEGIN y := x; q.w := y; q.id := 1; RETURN q || ' ' || n; END $$", ""),
+    ("SELECT f7()", "(1,,,init) 2.35"),
+    ("CREATE FUNCTION f8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; n int; BEGIN SELECT id, w INTO r.v, r.w FROM u WHERE id = 2; SELECT count(*) INTO n FROM u r; RETURN r || ' ' || n; END $$", ""),
+    ("SELECT f8()", "(,,2,q) 4"),
+    ("CREATE FUNCTION f9() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; BEGIN SELECT * INTO STRICT r FROM u WHERE id = 77; RETURN 'x'; EXCEPTION WHEN no_data_found THEN RETURN 'none'; END $$", ""),
+    ("SELECT f9()", "none"),
+    ("CREATE FUNCTION f10() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; b int; r record; o text := ''; BEGIN EXECUTE 'SELECT $1 || $2::text, $2 + 1' INTO a, b USING 'k', 4; FOR r IN EXECUTE 'SELECT id, w FROM u WHERE id <= $1 ORDER BY id' USING b - 3 LOOP o := o || r.w; END LOOP; EXECUTE 'UPDATE u SET w = w WHERE id = $1; SELECT w FROM u WHERE id = $1' USING 1 INTO a; RETURN a || b || o || '$1'; END $$", ""),
+    ("SELECT f10()", "p5pq$1"),
+    ("CREATE FUNCTION f11() RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN EXECUTE 'CREATE TABLE zz (a int); INSERT INTO zz VALUES (4)'; EXECUTE 'SELECT a FROM zz' INTO n; EXECUTE 'DROP TABLE zz; '; EXECUTE ''; RETURN n; END $$", ""),
+    ("SELECT f11()", "4"),
+    ("CREATE FUNCTION f12(k int) RETURNS text LANGUAGE plpgsql AS $$ DECLARE x t.b%TYPE; BEGIN x := 'v' || k; RETURN x; END $$", ""),
+    ("SELECT f12(id) FROM t ORDER BY id", "v1 / v2 / v3 / v4"),
+    ("CREATE VIEW vv AS SELECT id, w FROM u", ""),
+    ("CREATE FUNCTION f13() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r vv%ROWTYPE; BEGIN SELECT * INTO r FROM vv WHERE id = 1; RETURN r; END $$", ""),
+    ("SELECT f13()", "(1,p)"),
+    ("CREATE TABLE au (id int, what text)", ""),
+    ("CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; BEGIN r := NEW; r.w := r.w || '!'; SELECT max(v) INTO NEW.v FROM u; r.v := NEW.v; INSERT INTO au (id, what) VALUES (r.id, NEW::text); RETURN r; END $$", ""),
+    ("CREATE TRIGGER trg BEFORE INSERT ON u FOR EACH ROW EXECUTE FUNCTION tg()", ""),
+    ("INSERT INTO u VALUES (50, 1, 1, 'new')", ""),
+    ("SELECT * FROM u WHERE id = 50", "50|1|8|new!"),
+    ("SELECT * FROM au", "50|(50,1,8,new)"),
+    ("DROP TRIGGER trg ON u", ""),
+    ("DO $$ DECLARE r u%ROWTYPE; BEGIN SELECT * INTO r FROM u WHERE id = 1; r.id := 60; INSERT INTO u VALUES (r.*); r.id := 61; INSERT INTO u SELECT r.*; END $$", ""),
+    ("SELECT * FROM u WHERE id >= 60 ORDER BY id", "60|1|5|p / 61|1|5|p"),
+    ("CREATE FUNCTION g1() RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'UPDATE u SET v = 500 WHERE id = 1; SELECT 1/0'; RETURN 1; END $$", ""),
+    ("DO $$ BEGIN BEGIN EXECUTE 'UPDATE u SET v = 500 WHERE id = 1; SELECT 1/0'; EXCEPTION WHEN division_by_zero THEN NULL; END; END $$", ""),
+    ("SELECT v FROM u WHERE id = 1", "5"),
+    ("CREATE FUNCTION g2() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; BEGIN r.zork := 1; RETURN 1; END $$", ""),
+    ("CREATE FUNCTION g3() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN r.a := 1; RETURN 1; END $$", ""),
+    ("CREATE FUNCTION g4() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r u%ROWTYPE; BEGIN SELECT * INTO STRICT r FROM u; RETURN 1; END $$", ""),
+    ("CREATE FUNCTION g5() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN FOR r IN EXECUTE 'SELECT 1; SELECT 2' LOOP NULL; END LOOP; RETURN 1; END $$", ""),
+    ("CREATE FUNCTION g6() RETURNS text LANGUAGE plpgsql AS $$ BEGIN EXECUTE 'SELECT $3' USING 1; RETURN 1; END $$", ""),
+    ("CREATE FUNCTION g8() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x varchar(3); BEGIN x := 'abcdef'; RETURN x; END $$", ""),
+    ("CREATE FUNCTION g9() RETURNS int LANGUAGE plpgsql AS $$ DECLARE n int; BEGIN UPDATE u SET v = v WHERE id < 3 RETURNING id INTO n; RETURN n; END $$", ""),
+];
+const PLPGSQL_ROWS_REFUSED: &[Refusal] = &[
+    ("SELECT g1()", "22012", "division by zero"),
+    ("SELECT g2()", "42703", r#"record "r" has no field "zork""#),
+    ("SELECT g3()", "55000", r#"record "r" is not assigned yet"#),
+    ("SELECT g4()", "P0003", "query returned more than one row"),
+    ("SELECT g5()", "42P11", "cannot open multi-query plan as cursor"),
+    ("SELECT g6()", "42P02", "there is no parameter $3"),
+    ("CREATE FUNCTION g7() RETURNS int LANGUAGE plpgsql AS $$ DECLARE r nosuch%ROWTYPE; BEGIN RETURN 1; END $$", "42P01", r#"relation "nosuch" does not exist"#),
+    ("CREATE FUNCTION g7() RETURNS int LANGUAGE plpgsql AS $$ DECLARE x u.zork%TYPE; BEGIN RETURN 1; END $$", "42703", r#"column "zork" of relation "u" does not exist"#),
+    ("CREATE FUNCTION g7() RETURNS int LANGUAGE plpgsql AS $$ DECLARE x nosuch%TYPE; BEGIN RETURN 1; END $$", "42704", r#"variable "nosuch" does not exist"#),
+    ("SELECT g8()", "22001", "value too long for type character varying(3)"),
+    ("SELECT g9()", "P0003", "query returned more than one row"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plpgsql_variable_holds_a_row() {
+    everywhere("expression_shape_plpgsql_rows", PLPGSQL_ROWS, PLPGSQL_ROWS_REFUSED, &[]).await;
+}

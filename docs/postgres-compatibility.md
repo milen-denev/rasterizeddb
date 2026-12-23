@@ -1908,8 +1908,13 @@ source) all run now and are no longer gaps. What is still missing:
   `json_agg` and `to_json`. A table's row is described as `record` too, where
   PostgreSQL names the table's own type, and no column may be of one
   (`CREATE TABLE … AS SELECT t FROM t` is refused, 42P16). `NEW`, `OLD`
-  and `record` variables in PL/pgSQL are read as JSON, compared (`OLD.* IS DISTINCT FROM NEW.*`), tested for NULL and
-  written out (`NEW.*`), and elsewhere refused as whole values (0A000).
+  and row variables in PL/pgSQL (`record`, `t%ROWTYPE`, or a table's name as
+  the type) are values too, and are assigned a row, `NULL` or `ROW(a, b)`; a
+  subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
+  `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
+  text, with `INTO [STRICT]` and `USING`. PL/pgSQL has no `GET DIAGNOSTICS`,
+  `RETURN NEXT` or `RETURN QUERY`, and its functions return no table's row
+  type.
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
