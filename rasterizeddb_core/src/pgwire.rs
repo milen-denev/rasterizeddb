@@ -65,6 +65,7 @@ mod alter_objects;
 mod pg_dump;
 mod sql_prepare;
 mod cursors;
+mod current_row;
 mod policy_paths;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
@@ -5692,6 +5693,7 @@ where
         )
         .await;
     };
+    let sql = current_row::without_place(&sql).map_or(sql, StdArc::from);
 
     // A portal's parameters are already bound, so the statement is described
     // with them inlined. Described raw, `SELECT a FROM t WHERE a = $1` does not
@@ -13397,11 +13399,15 @@ where
     if let Some(parsed) = cursors::parse(stmt) {
         return Box::pin(cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
     }
-    if !state.cursors.is_empty()
-        && let Some((code, message)) = cursors::current_of_refusal(state, stmt)
-    {
-        return fail_statement(state, stream, code, &message).await;
-    }
+    // `WHERE CURRENT OF c`: the row by what names it in its table.
+    let located = match !state.cursors.is_empty() {
+        true => match cursors::with_current_rows(database, state, stmt).await? {
+            Ok(text) => text,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        },
+        false => None,
+    };
+    let stmt = located.as_deref().unwrap_or(stmt);
     if !state.cursors.is_empty()
         && let Some(change) = cursors::table_change(state, stmt)
         && let Some((code, message)) = Box::pin(cursors::in_use(database, change)).await

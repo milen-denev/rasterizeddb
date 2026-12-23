@@ -278,23 +278,116 @@ async fn pg_cursors_lists_the_sessions_own() {
     assert_eq!(ids(&ok(&db, &mut s, "SELECT name FROM pg_cursors").await), "b");
 }
 
-/// PostgreSQL updates the row; here it is refused, and says so.
+fn message(error: &str) -> &str {
+    error.split('\0').find_map(|field| field.strip_prefix('M')).unwrap_or("")
+}
+
+fn cells(rows: &Rows) -> Vec<String> {
+    rows.iter()
+        .map(|r| r.iter().map(|c| c.clone().unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join(","))
+        .collect()
+}
+
+/// `WHERE CURRENT OF` writes the row the cursor is on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn where_current_of_is_refused() {
+async fn where_current_of_writes_the_cursors_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    #[cfg(feature = "columnar")]
+    let kinds = [("h", ""), ("c", " USING columnar"), ("p", " PARTITION BY RANGE (id)")];
+    #[cfg(not(feature = "columnar"))]
+    let kinds = [("h", ""), ("p", " PARTITION BY RANGE (id)")];
+    for (k, kind) in kinds {
+        let t = format!("co_{k}");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, v TEXT){kind}")).await;
+        if k == "p" {
+            ok(&db, &mut s, &format!("CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM (0) TO (3)")).await;
+            ok(&db, &mut s, &format!("CREATE TABLE {t}_2 PARTITION OF {t} FOR VALUES FROM (3) TO (100)")).await;
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT g, 'v' || g FROM generate_series(1, 5) g")).await;
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE c SCROLL CURSOR FOR SELECT v FROM {t} ORDER BY id")).await;
+        ok(&db, &mut s, "SAVEPOINT a").await;
+        let write = format!("UPDATE {t} SET v = v || '!' WHERE CURRENT OF c RETURNING id, v");
+        assert_eq!(message(&refused(&db, &mut s, &write, "24000").await), "cursor \"c\" is not positioned on a row");
+        ok(&db, &mut s, "ROLLBACK TO a").await;
+        // The key is the cursor's own, and no reader's.
+        assert_eq!(cells(&ok(&db, &mut s, "FETCH 2 FROM c").await), ["v1", "v2"], "{t}");
+        assert_eq!(cells(&ok(&db, &mut s, &write).await), ["2,v2!"], "{t}");
+        assert_eq!(cells(&ok(&db, &mut s, &write).await), ["2,v2!!"], "{t}");
+        assert_eq!(cells(&ok(&db, &mut s, "FETCH c").await), ["v3"], "{t}");
+        let gone = format!("DELETE FROM {t} WHERE CURRENT OF c RETURNING id");
+        assert_eq!(cells(&ok(&db, &mut s, &gone).await), ["3"], "{t}");
+        assert!(ok(&db, &mut s, &gone).await.is_empty(), "{t}");
+        assert_eq!(cells(&ok(&db, &mut s, "FETCH PRIOR FROM c").await), ["v2"], "{t}");
+        let within = format!("WITH q AS (UPDATE {t} SET v = 'w' WHERE CURRENT OF c RETURNING id) SELECT * FROM q");
+        assert_eq!(cells(&ok(&db, &mut s, &within).await), ["2"], "{t}");
+        ok(&db, &mut s, "MOVE LAST IN c").await;
+        ok(&db, &mut s, "FETCH c").await;
+        refused(&db, &mut s, &gone, "24000").await;
+        ok(&db, &mut s, "ROLLBACK TO a").await;
+        ok(&db, &mut s, &format!("DECLARE d CURSOR FOR SELECT * FROM {t} WHERE id > 3 ORDER BY id FOR UPDATE")).await;
+        ok(&db, &mut s, "FETCH d").await;
+        ok(&db, &mut s, &format!("UPDATE {t} z SET v = 'four' FROM (SELECT 1 AS id) o WHERE CURRENT OF d")).await;
+        ok(&db, &mut s, "COMMIT").await;
+        assert_eq!(cells(&ok(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await), ["1,v1", "2,v2", "4,four", "5,v5"], "{t}");
+    }
+}
+
+/// What `WHERE CURRENT OF` cannot write, by PostgreSQL's codes and words; and
+/// what only this server refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn where_current_of_a_cursor_that_is_not_a_tables() {
     let db = db().await;
     let mut s = session(&db);
     ten(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE TABLE u (id INT, w INT)").await;
+    ok(&db, &mut s, "INSERT INTO u VALUES (1, 1), (2, 2), (2, 2)").await;
     // With no cursor open.
     for sql in ["UPDATE t SET v = 'x' WHERE CURRENT OF c", "DELETE FROM t WHERE CURRENT OF c"] {
         assert!(refused(&db, &mut s, sql, "34000").await.contains("cursor \"c\" does not exist"));
     }
-    ok(&db, &mut s, "DECLARE c CURSOR WITH HOLD FOR SELECT id FROM t").await;
-    ok(&db, &mut s, "FETCH c").await;
-    for sql in ["UPDATE t SET v = 'x' WHERE CURRENT OF c", "DELETE FROM t WHERE CURRENT OF c"] {
-        assert!(refused(&db, &mut s, sql, "0A000").await.contains("WHERE CURRENT OF is not supported"));
-    }
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE h CURSOR WITH HOLD FOR SELECT id FROM t").await;
+    ok(&db, &mut s, "FETCH h").await;
+    ok(&db, &mut s, "COMMIT").await;
+    let e = refused(&db, &mut s, "DELETE FROM t WHERE CURRENT OF h", "24000").await;
+    assert_eq!(message(&e), "cursor \"h\" is held from a previous transaction");
     refused(&db, &mut s, "DELETE FROM t WHERE CURRENT OF d", "34000").await;
-    ok(&db, &mut s, "UPDATE t SET v = 'x' WHERE id = 1").await;
+    for (query, write, code, said) in [
+        ("SELECT DISTINCT v FROM t", "DELETE FROM t WHERE CURRENT OF c", "24000", "cursor \"c\" is not a simply updatable scan of table \"t\""),
+        ("SELECT v FROM t", "DELETE FROM u WHERE CURRENT OF c", "24000", "cursor \"c\" is not a simply updatable scan of table \"u\""),
+        ("SELECT t.v FROM t JOIN u USING (id)", "DELETE FROM t WHERE CURRENT OF c", "24000", "cursor \"c\" is not a simply updatable scan of table \"t\""),
+        ("SELECT v FROM t FOR UPDATE", "DELETE FROM u WHERE CURRENT OF c", "24000", "cursor \"c\" does not have a FOR UPDATE/SHARE reference to table \"u\""),
+        ("SELECT v FROM t", "DELETE FROM t WHERE CURRENT OF c AND id = 1", "42601", "syntax error at or near \"AND\""),
+        // PostgreSQL writes these.
+        (
+            "SELECT v FROM t UNION ALL SELECT 'x'",
+            "DELETE FROM t WHERE CURRENT OF c",
+            "0A000",
+            "WHERE CURRENT OF is not supported for cursor \"c\": select from one table, its columns and simple expressions of them alone",
+        ),
+        (
+            "SELECT * FROM u WHERE id = 2",
+            "UPDATE u SET w = 5 WHERE CURRENT OF c",
+            "0A000",
+            "WHERE CURRENT OF is not supported for cursor \"c\": the table has no primary key, and several rows hold the values of the one it is on",
+        ),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE c CURSOR FOR {query}")).await;
+        ok(&db, &mut s, "FETCH c").await;
+        assert_eq!(message(&refused(&db, &mut s, write, code).await), said, "{query}: {write}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+    // By its values, and its key changed.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE c CURSOR FOR SELECT w FROM u WHERE id = 1").await;
+    ok(&db, &mut s, "FETCH c").await;
+    ok(&db, &mut s, "UPDATE u SET w = 7 WHERE CURRENT OF c").await;
+    assert_eq!(cells(&ok(&db, &mut s, "SELECT * FROM u ORDER BY id").await), ["1,7", "2,2", "2,2"]);
+    refused(&db, &mut s, "DELETE FROM u WHERE CURRENT OF c", "0A000").await;
+    ok(&db, &mut s, "ROLLBACK").await;
 }
 
 /// A role reads through a cursor what it reads without one.

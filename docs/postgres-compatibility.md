@@ -544,8 +544,17 @@ What differs from PostgreSQL:
 - **A cursor can go backwards unless it is declared `NO SCROLL`** or its query
   locks rows. PostgreSQL also refuses it (`55000`) for some plans when `SCROLL`
   is not given.
-- **`UPDATE` and `DELETE … WHERE CURRENT OF`** are refused (`0A000`): select the
-  row's key and use it. `EXPLAIN DECLARE` is not supported.
+- **`UPDATE` and `DELETE … WHERE CURRENT OF`** find the cursor's row by its
+  table's key, which the `DECLARE` reads beside the columns asked for. The query
+  selects from one table, its columns and simple expressions of them, or joins
+  tables and locks them (`FOR UPDATE`); in any order, where PostgreSQL asks for
+  an index for it without the lock. Refused (`0A000`) where PostgreSQL takes it:
+  a cursor over a derived table, a `WITH` or a `UNION ALL`, one that calls a
+  function of the database's own, one of a role that may not read the whole
+  table, and a second write of a row whose key the first changed. In a table
+  without a key the row is found by its values, and refused where another row
+  holds the same.
+- `EXPLAIN DECLARE` is not supported.
 - **Through a gateway**, a `DECLARE` that reads a sharded table without its shard
   key is refused: it is not gathered from every shard. So `pg_dump --inserts`
   of sharded tables has to be run on each shard, or without `--inserts`.

@@ -62,7 +62,8 @@ fn messages(bytes: &[u8]) -> Vec<(u8, &[u8])> {
     out
 }
 
-fn decode(output: &[u8]) -> Rows {
+/// The rows of a statement's answer.
+pub(super) fn decode(output: &[u8]) -> Rows {
     let mut rows = Rows { names: Vec::new(), types: Vec::new(), rows: Vec::new(), description: None, data: Vec::new() };
     for (kind, message) in messages(output) {
         match kind {
@@ -3822,11 +3823,11 @@ fn compared(f: &crate::core::row::schema::SchemaField, value: &Option<String>) -
 /// `column = value AND …` over every column of the row `old`: what names a
 /// row, and stands in for the lock on it, where no key does. A document or an
 /// array, which `=` compares otherwise or not at all, is compared as text.
-fn row_match(fields: &[crate::core::row::schema::SchemaField], old: &Values) -> String {
+fn row_match(fields: &[crate::core::row::schema::SchemaField], old: &Values, qualifier: &str) -> String {
     old.iter()
         .filter_map(|(c, was)| {
             let f = field(fields, c)?;
-            let column = quote_ident(c);
+            let column = format!("{qualifier}{}", quote_ident(c));
             let was = compared(f, was);
             Some(match (&was, cast_of(f)) {
                 (None, _) => format!("{column} IS NULL"),
@@ -3846,15 +3847,26 @@ fn row_match(fields: &[crate::core::row::schema::SchemaField], old: &Values) -> 
 /// `key = literal AND …` for the row `old`; every column where no key names
 /// each row (`row_match`), as a MERGE writes one.
 pub(super) fn key_match(schema: &crate::core::row::schema::TableSchema, fields: &[crate::core::row::schema::SchemaField], old: &Values) -> String {
+    key_match_as(schema, fields, old, "")
+}
+
+/// [`key_match`], each column with `qualifier` before it: nothing, or a
+/// relation's name and its point.
+pub(super) fn key_match_as(
+    schema: &crate::core::row::schema::TableSchema,
+    fields: &[crate::core::row::schema::SchemaField],
+    old: &Values,
+    qualifier: &str,
+) -> String {
     let Some(key) = key_columns(schema) else {
-        return row_match(fields, old);
+        return row_match(fields, old, qualifier);
     };
     key.iter()
         .map(|k| {
             let value = old.iter().find(|(c, _)| c.eq_ignore_ascii_case(k)).and_then(|(_, v)| v.clone());
             let f = field(fields, k);
             let value = f.map_or_else(|| value.clone(), |f| compared(f, &value));
-            format!("{} = {}", quote_ident(k), literal(&value, f.and_then(cast_of)))
+            format!("{qualifier}{} = {}", quote_ident(k), literal(&value, f.and_then(cast_of)))
         })
         .collect::<Vec<_>>()
         .join(" AND ")
