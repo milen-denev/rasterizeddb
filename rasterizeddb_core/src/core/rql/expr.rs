@@ -1762,7 +1762,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     // it, the `||` is the root. Read with the path first, both returned the
     // concatenation PostgreSQL never gives.
     if let Some(parts) = concat_chain(text) {
-        crate::core::stack_limit::spare(parts.len())?;
+        spare_for_chain(parts.len())?;
         let mut parts = parts.into_iter();
         let mut whole = parse(parts.next().unwrap_or_default(), schema)?;
         for part in parts {
@@ -1903,7 +1903,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         if operators.len() > 1 && reads_alike_when_cut(text) {
             // `a + b + c …`, read in one pass from the left: what the last
             // operator's left side comes to, and that one's, and so on.
-            crate::core::stack_limit::spare(operators.len())?;
+            spare_for_chain(operators.len())?;
             let end_of = |i: usize| operators.get(i).map_or(text.len(), |(at, _)| *at);
             let mut whole = parse(&text[..end_of(0)], schema)?;
             for (i, (at, op)) in operators.iter().enumerate() {
@@ -9280,6 +9280,13 @@ fn in_exponent(bytes: &[u8], at: usize) -> bool {
         j -= 1;
     }
     digits && (j == 0 || !(bytes[j - 1].is_ascii_alphanumeric() || bytes[j - 1] == b'_'))
+}
+
+/// Whether the tree of a chain of `operands` can be made. Not only let go of,
+/// which is all `stack_limit::spare` counts for: a level of it is cloned and
+/// printed too, by derived code that never asks, in frames of up to 2 KB.
+fn spare_for_chain(operands: usize) -> Result<(), String> {
+    crate::core::stack_limit::spare(operands.saturating_mul(8))
 }
 
 /// `l op r`, written as `text`, its operands resolved to each other.
