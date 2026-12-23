@@ -22914,7 +22914,8 @@ where
         let name: &str = name.as_ref();
         // (A relation numbers its unnamed columns, `rql::item_names`.)
         let unnamed = name.strip_prefix("?column?").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
-        payload.extend_from_slice(if unnamed { b"?column?" } else { crate::core::sql_scan::shown_spaces(name).as_bytes() });
+        let shown = if unnamed { std::borrow::Cow::Borrowed("?column?") } else { crate::core::sql_scan::shown_spaces(name) };
+        payload.extend_from_slice(shown.as_bytes());
         payload.push(0);
 
         let oid = db_type.pg_oid();
