@@ -1447,6 +1447,14 @@ pub(crate) fn encode_column_value(
                 None => value,
             }
         }
+        // `'10.0.0.1'::inet` is stored as its cast to text is: `10.0.0.1/32`.
+        DbType::STRING | DbType::CHAR => match crate::core::value_codec::address_constant_text(value) {
+            Some(text) => {
+                rendered_constant = crate::core::value_codec::quote_sql(&text);
+                &rendered_constant
+            }
+            None => value,
+        },
         _ => value,
     };
     // Arithmetic counts as well as a call: `VALUES (2147483647 + 1)` has

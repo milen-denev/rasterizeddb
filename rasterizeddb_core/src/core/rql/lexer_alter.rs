@@ -47,6 +47,8 @@ pub enum AlterAction {
     DropColumn {
         name: String,
         if_exists: bool,
+        /// The generated columns that read it go too.
+        cascade: bool,
     },
     RenameColumn {
         from: String,
@@ -661,7 +663,8 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             }
 
             let name = bare_name(rest.get(i).ok_or("DROP COLUMN names no column")?);
-            AlterAction::DropColumn { name, if_exists }
+            let cascade = rest_upper.get(i + 1).map(String::as_str) == Some("CASCADE");
+            AlterAction::DropColumn { name, if_exists, cascade }
         }
         "RENAME" => {
             let mut i = 1usize;
@@ -1970,7 +1973,16 @@ mod tests {
                 .action,
             AlterAction::DropColumn {
                 name: "c".into(),
-                if_exists: false
+                if_exists: false,
+                cascade: false
+            }
+        );
+        assert_eq!(
+            parse_alter_table("ALTER TABLE t DROP c CASCADE").unwrap().action,
+            AlterAction::DropColumn {
+                name: "c".into(),
+                if_exists: false,
+                cascade: true
             }
         );
         assert_eq!(
@@ -1979,7 +1991,8 @@ mod tests {
                 .action,
             AlterAction::DropColumn {
                 name: "c".into(),
-                if_exists: true
+                if_exists: true,
+                cascade: false
             }
         );
         assert_eq!(

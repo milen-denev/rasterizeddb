@@ -292,9 +292,12 @@ async fn alter_routine(
             format!("cannot rename function {name}: policy {} on table {} calls it by name", policy.name, policy.table),
         ));
     }
-    // And a table its declarations (`stored_calls`).
+    // And a table its declarations (`stored_calls`): those that call this
+    // one of the functions of the name.
+    let others = named.iter().filter(|r| r.kind == routine.kind).count() > 1;
+    let called = |args: usize| !others || args == routine.arg_types.len();
     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-    if let Some(user) = crate::core::rql::stored_calls::user_of(database, name, &going) {
+    if let Some(user) = crate::core::rql::stored_calls::user_of(database, name, &called, &going) {
         return Err(("0A000", format!("cannot rename function {name}: {user} calls it by name")));
     }
     functions::remove(database, &routine, tx).await.map_err(internal)?;

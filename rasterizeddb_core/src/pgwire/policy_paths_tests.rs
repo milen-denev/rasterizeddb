@@ -381,6 +381,50 @@ async fn table_ddl_run_by_another_statement_is_guarded() {
     assert!(e.contains("depend"), "{e}");
 }
 
+/// A `DROP TABLE` in a body in a transaction is put off to the commit, and
+/// is guarded before that: a view keeps the table, or goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drop_put_off_by_a_body_is_guarded() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE base (id INT PRIMARY KEY)",
+        "INSERT INTO base VALUES (7)",
+        "GRANT SELECT ON base TO ra",
+        "CREATE VIEW over_base AS SELECT id FROM base",
+        "CREATE FUNCTION away() RETURNS void LANGUAGE plpgsql AS 'BEGIN DROP TABLE base; END'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in ["DO $$ BEGIN DROP TABLE base; END $$", "DO $$ BEGIN EXECUTE '/* a note */ DROP TABLE base'; END $$", "SELECT away()"] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("2BP01"), "{sql}: {e}");
+        ok(&db, &mut s, "BEGIN").await;
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("2BP01"), "{sql} in a block: {e}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(column(&db, &mut s, "SELECT id FROM over_base").await, ["7"]);
+    }
+    ok(&db, &mut s, "BEGIN READ ONLY").await;
+    let e = refused(&db, &mut s, "DO $$ BEGIN DROP TABLE base CASCADE; END $$").await;
+    assert!(e.contains("25006"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    // Undone with its block, the view and the grant come back.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DO $$ BEGIN DROP TABLE base CASCADE; END $$").await;
+    refused(&db, &mut s, "SELECT id FROM over_base").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(column(&db, &mut s, "SELECT id FROM over_base").await, ["7"]);
+    act_as(&mut s, Some("ra"));
+    assert_eq!(column(&db, &mut s, "SELECT id FROM base").await, ["7"]);
+    act_as(&mut s, None);
+    // The next table of the name has none of its grants.
+    ok(&db, &mut s, "DO $$ BEGIN DROP TABLE base CASCADE; END $$").await;
+    ok(&db, &mut s, "CREATE TABLE base (id INT PRIMARY KEY)").await;
+    act_as(&mut s, Some("ra"));
+    let e = refused(&db, &mut s, "SELECT id FROM base").await;
+    assert!(e.contains("permission denied for table base"), "{e}");
+}
+
 /// The rows of a view its reader may read, not the table under it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_insert_into_a_partitioned_table_reads_a_view_by_its_own_grant() {

@@ -1168,7 +1168,10 @@ fn cast_block(source: &MemoryBlock, from: &DbType, to: &DbType) -> MemoryBlock {
     let bytes = source.into_slice();
     // A cast to text renders the value the way the client would see it, which
     // for the types stored in PostgreSQL's own layout is not their bytes.
-    let converted = if matches!(to, DbType::STRING) {
+    let converted = if matches!((from, to), (DbType::INET, DbType::STRING)) {
+        // An address's cast to text has the netmask of a single host too.
+        crate::core::value_codec::format_cidr(bytes).map(String::into_bytes)
+    } else if matches!(to, DbType::STRING) {
         crate::core::rql::subquery::value_to_literal(from, bytes).map(|literal| {
             crate::core::value_codec::unquote_sql(&literal)
                 .to_string()

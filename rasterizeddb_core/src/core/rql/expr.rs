@@ -10557,6 +10557,13 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
     if *target == DbType::STRING && db_type == DbType::BOOL {
         return Ok(Value::Data { bytes: bool_text(&bytes).as_bytes().to_vec(), db_type: DbType::STRING });
     }
+    // An address cast to text carries its netmask, a single host's too, though
+    // an `inet` prints without it (PostgreSQL's `network_show`).
+    if *target == DbType::STRING && db_type == DbType::INET {
+        if let Some(text) = crate::core::value_codec::format_cidr(&bytes) {
+            return Ok(Value::Data { bytes: text.into_bytes(), db_type: DbType::STRING });
+        }
+    }
     if *target == DbType::STRING {
         let rendered = crate::core::rql::subquery::value_to_literal(&db_type, &bytes)
             .ok_or_else(|| format!("{:?} cannot be rendered as text", db_type))?;

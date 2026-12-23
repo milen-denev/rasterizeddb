@@ -984,3 +984,244 @@ async fn execute_on_a_defaults_function_is_asked_of_the_writer() {
     act_as(&mut s, None);
     assert_eq!(cells(&db, &mut s, "SELECT id, v FROM d ORDER BY id").await, ["1|3", "2|7"]);
 }
+
+/// The triggers below: `st` says it ran, `ru` which row it saw, and adds to
+/// the value a `BEFORE` one leaves.
+async fn told(db: &Arc<Database>, s: &mut Session) {
+    ok(db, s, "CREATE TABLE lg (n serial PRIMARY KEY, m text)").await;
+    ok(
+        db,
+        s,
+        "CREATE FUNCTION st() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         INSERT INTO lg (m) VALUES (TG_NAME || ' ' || TG_OP); RETURN NULL; END $$",
+    )
+    .await;
+    ok(
+        db,
+        s,
+        "CREATE FUNCTION ru() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         INSERT INTO lg (m) VALUES (TG_NAME || ' ' || OLD.id || ':' || OLD.v || '>' || NEW.id || ':' || NEW.v); \
+         IF TG_WHEN = 'BEFORE' THEN NEW.v := NEW.v || '!'; END IF; RETURN NEW; END $$",
+    )
+    .await;
+}
+
+/// `ON CONFLICT … DO UPDATE` fires the `UPDATE` triggers: the statement ones
+/// whether or not a row conflicts, the row ones for each that does. The
+/// answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_fires_the_update_triggers() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    told(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE TABLE t (id int PRIMARY KEY, v text, n int DEFAULT 0)").await;
+    for sql in [
+        "CREATE TRIGGER bs BEFORE UPDATE ON t FOR EACH STATEMENT EXECUTE FUNCTION st()",
+        "CREATE TRIGGER br BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION ru()",
+        "CREATE TRIGGER ar AFTER UPDATE ON t FOR EACH ROW EXECUTE FUNCTION ru()",
+        "CREATE TRIGGER ast AFTER UPDATE ON t FOR EACH STATEMENT EXECUTE FUNCTION st()",
+        "INSERT INTO t VALUES (1, 'a')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert!(logged(&db, &mut s).await.is_empty());
+    let both = "INSERT INTO t VALUES (1, 'x'), (9, 'new') ON CONFLICT (id) DO UPDATE SET v = excluded.v || t.v, n = t.n + 1 RETURNING *";
+    assert_eq!(cells(&db, &mut s, both).await, ["1|xa!|1", "9|new|0"]);
+    assert_eq!(logged(&db, &mut s).await, ["bs UPDATE", "br 1:a>1:xa", "ar 1:a>1:xa!", "ast UPDATE"]);
+    for (sql, rows, fired) in [
+        ("INSERT INTO t VALUES (10, 'y') ON\nCONFLICT (id) DO UPDATE SET v = 'z' RETURNING id", &["10"][..], &["bs UPDATE", "ast UPDATE"][..]),
+        ("INSERT INTO t VALUES (1, 'y') ON CONFLICT (id) DO UPDATE SET v = 'z' WHERE false RETURNING id", &[][..], &["bs UPDATE", "ast UPDATE"][..]),
+        ("INSERT INTO t VALUES (1, 'y') ON CONFLICT DO NOTHING RETURNING id", &[][..], &[][..]),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, rows, "{sql}");
+        assert_eq!(logged(&db, &mut s).await, fired, "{sql}");
+    }
+    let e = send(&db, &mut s, "INSERT INTO t VALUES (1, 'y'), (1, 'z') ON CONFLICT (id) DO UPDATE SET v = excluded.v").await.expect_err("twice");
+    assert!(e.contains("21000"), "{e}");
+    assert_eq!(one(&db, &mut s, "SELECT v FROM t WHERE id = 1").await, "xa!");
+    logged(&db, &mut s).await;
+    // With an INSERT trigger too: its BEFORE comes first.
+    ok(&db, &mut s, "CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION st()").await;
+    let row = "INSERT INTO t VALUES (1, 'y', 5) ON CONFLICT (id) DO UPDATE SET (v, n) = (excluded.v, excluded.n + 1) RETURNING v, n";
+    assert_eq!(cells(&db, &mut s, row).await, ["y!|6"]);
+    assert_eq!(logged(&db, &mut s).await, ["bi INSERT", "bs UPDATE", "br 1:xa!>1:y", "ar 1:xa!>1:y!", "ast UPDATE"]);
+}
+
+/// A statement trigger's `UPDATE OF` and `WHEN` decide whether it fires.
+/// The answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_trigger_minds_its_columns_and_its_when() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    told(&db, &mut s).await;
+    for sql in [
+        "CREATE TABLE w (id int PRIMARY KEY, a int, b int)",
+        "INSERT INTO w VALUES (1, 1, 1)",
+        "CREATE TRIGGER s1 BEFORE UPDATE OF a ON w FOR EACH STATEMENT EXECUTE FUNCTION st()",
+        "CREATE TRIGGER s2 AFTER UPDATE OF b ON w FOR EACH STATEMENT EXECUTE FUNCTION st()",
+        "CREATE TRIGGER s3 AFTER UPDATE OR INSERT ON w FOR EACH STATEMENT WHEN (1 = 2) EXECUTE FUNCTION st()",
+        "CREATE TRIGGER s4 AFTER UPDATE ON w FOR EACH STATEMENT WHEN (1 = 1) EXECUTE FUNCTION st()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, fired) in [
+        ("UPDATE w SET a = 2", &["s1 UPDATE", "s4 UPDATE"][..]),
+        ("UPDATE w SET b = 2", &["s2 UPDATE", "s4 UPDATE"][..]),
+        ("INSERT INTO w VALUES (2, 2, 2)", &[][..]),
+        ("INSERT INTO w VALUES (2, 2, 2) ON CONFLICT (id) DO UPDATE SET b = 9", &["s2 UPDATE", "s4 UPDATE"][..]),
+    ] {
+        ok(&db, &mut s, sql).await;
+        assert_eq!(logged(&db, &mut s).await, fired, "{sql}");
+    }
+}
+
+/// What a function called in a `WHEN` writes is a statement of its own, with
+/// the statement triggers of its table. The answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_in_a_when_fires_its_own_triggers() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    logging(&db, &mut s).await;
+    for sql in [
+        "CREATE TABLE u (id int PRIMARY KEY)",
+        "CREATE TABLE t (id int PRIMARY KEY)",
+        "CREATE FUNCTION wr(i int) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN INSERT INTO u VALUES (i); RETURN true; END $$",
+        "CREATE TRIGGER b BEFORE INSERT ON u FOR EACH STATEMENT EXECUTE FUNCTION lgf()",
+        "CREATE TRIGGER a AFTER INSERT ON u FOR EACH STATEMENT EXECUTE FUNCTION lgf()",
+        "CREATE TRIGGER w BEFORE INSERT ON t FOR EACH ROW WHEN (wr(NEW.id)) EXECUTE FUNCTION lgf()",
+        "WITH a AS (INSERT INTO u VALUES (100) RETURNING id) INSERT INTO t SELECT 2 FROM a",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(
+        logged(&db, &mut s).await,
+        ["BEFORE INSERT u", "BEFORE INSERT u", "AFTER INSERT u", "BEFORE INSERT t", "AFTER INSERT u"]
+    );
+}
+
+/// A writing part of a `WITH` that has a `WITH` of its own, before the write
+/// or in the `INSERT`'s source: it runs, and fires the triggers. The answers
+/// are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_with_its_own_with_writes_and_fires() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    told(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE TABLE w (id int PRIMARY KEY, n text)").await;
+    ok(&db, &mut s, "CREATE TABLE bare (id int PRIMARY KEY, n text)").await;
+    ok(&db, &mut s, "CREATE TRIGGER s AFTER INSERT OR DELETE ON w FOR EACH STATEMENT EXECUTE FUNCTION st()").await;
+    for (table, fires) in [("w", true), ("bare", false)] {
+        for (sql, rows, fired) in [
+            (r#"WITH x AS (WITH "My CTE" AS (SELECT 5 AS a) INSERT INTO w SELECT a, 'q' FROM "My CTE" RETURNING *) SELECT * FROM x"#, "5|q", "s INSERT"),
+            ("WITH x AS (INSERT INTO w WITH y AS (SELECT 6 AS a) SELECT a, 'r' FROM y RETURNING id, n) SELECT * FROM x", "6|r", "s INSERT"),
+            ("WITH x AS (WITH y AS (SELECT 5 AS a) DELETE FROM w USING y WHERE w.id = y.a RETURNING w.id) SELECT * FROM x", "5", "s DELETE"),
+        ] {
+            let sql = sql.replace("INTO w ", &format!("INTO {table} ")).replace("FROM w ", &format!("FROM {table} ")).replace("w.id", &format!("{table}.id"));
+            assert_eq!(cells(&db, &mut s, &sql).await, [rows], "{sql}");
+            let expected: Vec<&str> = fires.then_some(fired).into_iter().collect();
+            assert_eq!(logged(&db, &mut s).await, expected, "{sql}");
+        }
+        assert_eq!(cells(&db, &mut s, &format!("SELECT id, n FROM {table}")).await, ["6|r"]);
+    }
+}
+
+/// A row no key names is found by its values, an address among them, whose
+/// cast to text is not what it prints as.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_with_an_address_and_no_key_is_written() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE a (ip inet, net cidr, n int, UNIQUE (ip, n))").await;
+    ok(&db, &mut s, "INSERT INTO a VALUES ('10.0.0.1', '10.0.0.1', 1), ('10.0.0.2/24', '10.0.0.0/8', 1)").await;
+    ok(&db, &mut s, "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER t BEFORE UPDATE ON a FOR EACH ROW EXECUTE FUNCTION same()").await;
+    ok(&db, &mut s, "UPDATE a SET n = n + 1").await;
+    assert_eq!(cells(&db, &mut s, "SELECT ip, net, n FROM a ORDER BY ip::text").await, ["10.0.0.1|10.0.0.1/32|2", "10.0.0.2/24|10.0.0.0/8|2"]);
+}
+
+/// A `DELETE` run a row at a time checks a `NO ACTION` key of the table onto
+/// itself after its last row, a cascade's and a client's own. The answers are
+/// PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_onto_the_table_itself_is_checked_after_the_last_row() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    logging(&db, &mut s).await;
+    for sql in [
+        "CREATE TABLE proj (id int PRIMARY KEY)",
+        "CREATE TABLE task (id int PRIMARY KEY, proj int REFERENCES proj ON DELETE CASCADE, up int REFERENCES task)",
+        "CREATE TRIGGER a AFTER DELETE ON task FOR EACH ROW EXECUTE FUNCTION lgf()",
+        "INSERT INTO proj VALUES (1), (2)",
+        "INSERT INTO task VALUES (1, 1, NULL), (2, 1, 1), (3, 2, NULL), (4, NULL, 3)",
+        "DELETE FROM proj WHERE id = 1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(logged(&db, &mut s).await, ["AFTER DELETE task", "AFTER DELETE task"]);
+    assert_eq!(cells(&db, &mut s, "SELECT id FROM task ORDER BY id").await, ["3", "4"]);
+    // One row that stays still references the row that goes.
+    for sql in ["DELETE FROM proj WHERE id = 2", "DELETE FROM task WHERE id = 3"] {
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains("23503") && e.contains("on table \"task\""), "{sql}: {e}");
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT id FROM task ORDER BY id").await, ["3", "4"]);
+    ok(&db, &mut s, "DELETE FROM task").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM task").await, "0");
+
+    // A key of two columns.
+    ok(&db, &mut s, "CREATE TABLE pair (a int, b int, ua int, ub int, PRIMARY KEY (a, b), FOREIGN KEY (ua, ub) REFERENCES pair (a, b))").await;
+    ok(&db, &mut s, "INSERT INTO pair VALUES (1, 1, NULL, NULL), (1, 2, 1, 1), (1, 3, 1, 2)").await;
+    ok(&db, &mut s, "CREATE TRIGGER a AFTER DELETE ON pair FOR EACH ROW EXECUTE FUNCTION lgf()").await;
+    let e = send(&db, &mut s, "DELETE FROM pair WHERE b < 3").await.expect_err("one is left");
+    assert!(e.contains("23503"), "{e}");
+    ok(&db, &mut s, "DELETE FROM pair").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pair").await, "0");
+}
+
+/// A number with a fraction is rounded into an integer column, as an
+/// assignment, before a trigger sees it. The answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fraction_is_rounded_into_an_integer_column() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE u (id int PRIMARY KEY, v int, s smallint, seen text)",
+        "CREATE FUNCTION see() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.seen := NEW.v::text; RETURN NEW; END $$",
+        "CREATE TRIGGER t BEFORE UPDATE ON u FOR EACH ROW EXECUTE FUNCTION see()",
+        "INSERT INTO u VALUES (1, 3, 1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, row) in [
+        ("INSERT INTO u VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = u.v * 1.5, s = 2.5::float8 RETURNING v, s, seen", "5|2|5"),
+        ("INSERT INTO u VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = u.v + 1.0 RETURNING v, s, seen", "6|2|6"),
+        ("UPDATE u SET v = v + 1.0, s = s * 1.5 RETURNING v, s, seen", "7|3|7"),
+        ("UPDATE u SET v = v * 1.5 WHERE id = 1 RETURNING v, s, seen", "11|3|11"),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, [row], "{sql}");
+    }
+    let e = send(&db, &mut s, "UPDATE u SET v = v * 1e12").await.expect_err("out of range");
+    assert!(e.contains("22003"), "{e}");
+    // Text is not a number.
+    let e = send(&db, &mut s, "UPDATE u SET v = '4.5'").await.expect_err("text");
+    assert!(e.contains("22P02"), "{e}");
+}
+
+/// The words of the clause in a value of its SET list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_that_writes_the_words_do_nothing_is_done() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    told(&db, &mut s).await;
+    for table in ["plain", "fired"] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, v int, note text)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (1, 1, 'a')")).await;
+    }
+    ok(&db, &mut s, "CREATE TRIGGER r AFTER UPDATE ON fired FOR EACH ROW EXECUTE FUNCTION ru()").await;
+    for table in ["plain", "fired"] {
+        let sql = format!("INSERT INTO {table} VALUES (1, 1, 'b') ON CONFLICT (id) DO UPDATE SET v = {table}.v + 1, note = 'do nothing'");
+        ok(&db, &mut s, &sql).await;
+        assert_eq!(cells(&db, &mut s, &format!("SELECT v, note FROM {table}")).await, ["2|do nothing"], "{table}");
+    }
+    assert_eq!(logged(&db, &mut s).await, ["r 1:1>1:2"]);
+}

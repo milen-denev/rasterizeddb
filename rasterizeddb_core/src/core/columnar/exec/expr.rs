@@ -1202,8 +1202,8 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
         (Scalar::Bool(b), _) => if *b { "true" } else { "false" }.into(),
         (Scalar::Str(b), Ty::Raw(raw)) => match raw {
             Raw::Uuid => crate::core::value_codec::format_uuid(b),
-            Raw::Inet => crate::core::value_codec::format_inet(b).unwrap_or_default(),
-            Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
+            // A cast to text shows the netmask of a single host too.
+            Raw::Inet | Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
             Raw::Mac | Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
             Raw::Bytea => crate::core::value_codec::format_bytea(b),
             Raw::Numeric => crate::core::rql::wide_numeric::read_cell(b, None).map(|v| v.to_text()).unwrap_or_default(),

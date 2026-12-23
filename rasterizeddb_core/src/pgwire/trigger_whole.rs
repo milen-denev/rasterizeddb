@@ -32,6 +32,9 @@ struct Fired {
     depth: usize,
     table: String,
     event: Event,
+    /// The columns its last write of an `UPDATE` sets: the `AFTER` triggers'
+    /// `UPDATE OF` is judged by that one, as in PostgreSQL.
+    assigned: Vec<String>,
     fields: Vec<crate::core::row::schema::SchemaField>,
     after: Triggers,
 }
@@ -58,28 +61,40 @@ impl StatementTriggers {
         }
     }
 
-    /// Notes that `event` is about to be done to `table`, whose triggers for
-    /// it are `all`. Whether this is the first time, and its `BEFORE`
-    /// statement triggers are to fire.
+    /// Notes that `event` is about to be done to `table`, whose triggers are
+    /// `all`, and to the columns `assigned`. Whether this is the first time,
+    /// and its `BEFORE` statement triggers are to fire.
+    ///
+    /// `first` is the event the same statement began with: an upsert's
+    /// `INSERT`, whose `AFTER` triggers come after its `UPDATE`'s.
     pub(super) fn begins(
         &self,
         table: &str,
         event: Event,
+        first: Option<Event>,
         fields: &[crate::core::row::schema::SchemaField],
         all: &[(TriggerDef, PlBlock)],
+        assigned: &[String],
     ) -> bool {
         let mut fired = self.fired.lock();
-        if fired.iter().any(|f| f.event == event && f.table == table) {
+        if let Some(begun) = fired.iter_mut().find(|f| f.event == event && f.table == table) {
+            begun.assigned = assigned.to_vec();
             return false;
         }
-        let after: Triggers = all.iter().filter(|(t, _)| !t.row_level && t.timing == Timing::After).cloned().collect();
-        fired.push(Fired {
-            depth: ACTION_DEPTH.try_with(|d| *d).unwrap_or(0),
-            table: table.to_string(),
-            event,
-            fields: if after.is_empty() { Vec::new() } else { fields.to_vec() },
-            after,
-        });
+        let after: Triggers =
+            all.iter().filter(|(t, _)| !t.row_level && t.timing == Timing::After && t.events.contains(&event)).cloned().collect();
+        let at = first.and_then(|first| fired.iter().position(|f| f.event == first && f.table == table)).unwrap_or(fired.len());
+        fired.insert(
+            at,
+            Fired {
+                depth: ACTION_DEPTH.try_with(|d| *d).unwrap_or(0),
+                table: table.to_string(),
+                event,
+                assigned: assigned.to_vec(),
+                fields: if after.is_empty() { Vec::new() } else { fields.to_vec() },
+                after,
+            },
+        );
         true
     }
 
@@ -101,14 +116,34 @@ impl StatementTriggers {
 
 /// The `AFTER` triggers of `fired`, in its order, to the first that fails.
 async fn fire_after(database: &Arc<Database>, state: &mut SessionState, fired: &[Fired]) -> io::Result<Result<(), Failure>> {
-    for Fired { event, fields, after, .. } in fired {
+    for Fired { event, assigned, fields, after, .. } in fired {
         for (trigger, block) in after {
-            if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, *event, fields, None, None))).await? {
+            if let Err(e) = Box::pin(fire_for_statement(database, state, trigger, block, *event, assigned, fields)).await? {
                 return Ok(Err(e));
             }
         }
     }
     Ok(Ok(()))
+}
+
+/// Fires the statement trigger `trigger`, when its `UPDATE OF` names one of
+/// the columns `assigned` and its `WHEN` is true.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fire_for_statement(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    trigger: &TriggerDef,
+    block: &PlBlock,
+    event: Event,
+    assigned: &[String],
+    fields: &[crate::core::row::schema::SchemaField],
+) -> io::Result<Result<(), Failure>> {
+    match Box::pin(applies(database, state, trigger, event, assigned, fields, None, None)).await? {
+        Ok(true) => {}
+        Ok(false) => return Ok(Ok(())),
+        Err(e) => return Ok(Err(e)),
+    }
+    Ok(fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, None, None))).await?.map(|_| ()))
 }
 
 /// The deepest actions go, as in the engine (`executor::MAX_CASCADE_DEPTH`):
@@ -180,7 +215,7 @@ fn set_columns(stmt: &str) -> Option<Vec<String>> {
 
 /// What follows the `SET` of an `INSERT`'s `ON CONFLICT … DO UPDATE`; `None`
 /// when it has none.
-fn conflict_set(stmt: &str) -> Option<&str> {
+pub(super) fn conflict_set(stmt: &str) -> Option<&str> {
     use crate::core::rql::join::find_keyword;
     let conflict = find_keyword(stmt, "CONFLICT", 0)?;
     let update = find_keyword(stmt, "UPDATE", conflict)?;
@@ -194,6 +229,28 @@ fn assigned_in(set: &str) -> Option<Vec<String>> {
     let assignments = crate::core::rql::lexer_ur::assignments_of_update(&format!("UPDATE t SET {set}"))?;
     let columns: Vec<String> = assignments.into_iter().map(|(column, _)| column).collect();
     columns.iter().all(|c| !c.starts_with('(')).then_some(columns)
+}
+
+/// The columns the `UPDATE` in `stmt` sets, itself one or an `INSERT`'s
+/// `ON CONFLICT … DO UPDATE`; none for any other event.
+pub(super) fn assigned_columns(event: Event, stmt: &str) -> Vec<String> {
+    if event != Event::Update {
+        return Vec::new();
+    }
+    let head = crate::core::rql::lexer_ir::returning_split(stmt).map_or(stmt, |(head, _)| head);
+    let set = match crate::core::rql::policies::write_target(head) {
+        Some(target) if event_of(crate::core::sql_scan::after_leading_comments(head)) == Some(Event::Update) => target.set.to_string(),
+        _ => conflict_set(head).unwrap_or("").to_string(),
+    };
+    let assignments = crate::core::rql::lexer_ur::assignments_of_update(&format!("UPDATE t SET {set}")).unwrap_or_default();
+    assignments
+        .into_iter()
+        // `(a, b) = (…)` sets each of them.
+        .flat_map(|(column, _)| match column.trim().strip_prefix('(') {
+            Some(list) => list.trim_end_matches(')').split(',').map(|c| c.trim().trim_matches('"').to_string()).collect::<Vec<_>>(),
+            None => vec![column],
+        })
+        .collect()
 }
 
 /// Runs the foreign key actions a write put off (`triggers::holding`), each
@@ -244,7 +301,7 @@ pub(super) async fn truncate_triggers(
     };
     let mut all = Vec::new();
     for table in crate::core::rql::truncate::emptied(database, &truncate) {
-        let triggers = triggers_for(database, state.current_tx(), &table, Event::Truncate).await?;
+        let triggers = triggers_for(database, state.current_tx(), &table, &[Event::Truncate]).await?;
         all.push((table, triggers));
     }
     Ok(all)
@@ -301,7 +358,7 @@ async fn fire_truncate(
     for (table, triggers) in all {
         let fields = database.schema_view(table).map(|view| visible_fields(view.schema())).unwrap_or_default();
         for (trigger, block) in triggers.iter().filter(|(t, _)| t.timing == timing) {
-            if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, Event::Truncate, &fields, None, None))).await? {
+            if let Err(e) = Box::pin(fire_for_statement(database, state, trigger, block, Event::Truncate, &[], &fields)).await? {
                 return Ok(Err(e));
             }
         }
@@ -699,5 +756,12 @@ mod tests {
         assert_eq!(upsert("INSERT INTO p VALUES (1, 'SET') ON CONFLICT (id) DO UPDATE SET id = 5 WHERE p.id = 1 RETURNING id"), named(&["id"]));
         assert_eq!(upsert("INSERT INTO p VALUES (1, 'x') ON CONFLICT (id) DO NOTHING"), None);
         assert_eq!(upsert("INSERT INTO p SELECT 1, conflict FROM q"), None);
+    }
+    #[test]
+    fn the_columns_a_statement_triggers_update_sets() {
+        let of = |sql: &str| assigned_columns(Event::Update, sql);
+        assert_eq!(of("UPDATE t SET a = 1, b = a + 1 WHERE c = 2 RETURNING d"), ["a", "b"]);
+        assert_eq!(of("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET b = excluded.b RETURNING a"), ["b"]);
+        assert!(assigned_columns(Event::Insert, "INSERT INTO t VALUES (1)").is_empty());
     }
 }

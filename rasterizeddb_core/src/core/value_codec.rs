@@ -261,6 +261,23 @@ pub fn format_cidr(raw: &[u8]) -> Option<String> {
     format_inet_as(raw, true)
 }
 
+/// The text a text column stores for the constant `'…'::inet` or `'…'::cidr`:
+/// the address with its netmask. `None` for anything else, and for an address
+/// that cannot be read.
+pub(crate) fn address_constant_text(value: &str) -> Option<String> {
+    let value = value.trim();
+    let at = value.len().checked_sub(4)?;
+    let (literal, name) = (value.get(..at)?, value.get(at..)?);
+    let cidr = name.eq_ignore_ascii_case("cidr");
+    if !cidr && !name.eq_ignore_ascii_case("inet") {
+        return None;
+    }
+    let literal = literal.trim_end().strip_suffix("::")?.trim_end();
+    let address = literal.strip_prefix('\'')?.strip_suffix('\'')?;
+    let raw = if cidr { parse_cidr(address).ok()? } else { parse_inet(address)? };
+    format_cidr(&raw)
+}
+
 /// Renders the 18-byte form back to text, omitting the prefix when it covers
 /// the whole address (a plain host, which is how it is usually written).
 pub fn format_inet(raw: &[u8]) -> Option<String> {
@@ -5496,5 +5513,16 @@ mod typed_array_tests {
         assert_eq!(array_order(&text("{z}"), &text("{a,b}")), Greater);
         assert_eq!(array_order(&text("{10}"), &text("{9}")), Less);
         assert_eq!(array_order(&int("{1,2}"), &int("{01,2}")), Equal);
+    }
+    #[test]
+    fn an_address_constant_is_its_cast_to_text() {
+        let read = |text: &str| address_constant_text(text);
+        assert_eq!(read("'10.0.0.1'::inet").as_deref(), Some("10.0.0.1/32"));
+        assert_eq!(read(" '10.0.0.1/24' :: INET ").as_deref(), Some("10.0.0.1/24"));
+        assert_eq!(read("'fe80::1'::inet").as_deref(), Some("fe80::1/128"));
+        assert_eq!(read("'10.0.0.0/8'::cidr").as_deref(), Some("10.0.0.0/8"));
+        for other in ["'10.0.0.1'", "'a::inet'", "'x'::inet", "'10.0.0.1/8'::cidr", "ip::inet", "inet", "é"] {
+            assert_eq!(read(other), None, "{other}");
+        }
     }
 }

@@ -1832,10 +1832,32 @@ pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> St
             i += 1;
             continue;
         }
-        if c == b'\'' || c == b'"' {
+        if c == b'\'' {
             quote = Some(c);
             out.push(c);
             i += 1;
+            continue;
+        }
+
+        // A name in quotes stands where a bare one does, and is that name
+        // exactly, or a bare one's in lower case.
+        if c == b'"' {
+            let start = i;
+            i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1);
+            let name = sql.get(start + 1..i - 1).unwrap_or("").replace("\"\"", "\"");
+            let relation = bytes.get(i) == Some(&b'.')
+                || matches!(previous_word.as_str(), "FROM" | "JOIN")
+                || (previous_word.as_str() == "USING" && !(start > 0 && bytes[start - 1] == b'('))
+                || relation_position;
+            let named = name == from || name == from.to_ascii_lowercase();
+            if named && relation && !(start > 0 && bytes[start - 1] == b'.') {
+                out.extend_from_slice(to.as_bytes());
+            } else {
+                out.extend_from_slice(&bytes[start..i]);
+            }
+            // An alias after it is no relation.
+            previous_word.clear();
+            relation_position = false;
             continue;
         }
 
@@ -1987,6 +2009,120 @@ pub(crate) fn hoist_nested_with(sql: &str) -> Option<String> {
     Some(format!("WITH {}{} {}", if recursive { "RECURSIVE " } else { "" }, clauses.join(", "), rest))
 }
 
+/// The `WITH` a writing part of a `WITH` statement has of its own, `x AS
+/// (WITH y AS (…) INSERT INTO t …)` or `x AS (INSERT INTO t WITH y AS (…)
+/// SELECT …)`, and that of the `INSERT` after the clause, moved to the
+/// statement's: only that one is run, and only a part that starts with its
+/// write is seen to be one. The definitions come before the part they were
+/// written in, under a fresh name where theirs is used outside it.
+///
+/// `None` when there is none, and for one this cannot move, which is refused
+/// when it is run.
+pub(crate) fn hoist_own_with(sql: &str) -> Option<String> {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    let sql = after_leading_comments(sql).trim_start();
+    if !starts_with_with(sql) {
+        return None;
+    }
+    // Two of the word, or none is inside.
+    let lower = sql.to_ascii_lowercase();
+    if memchr::memmem::find_iter(lower.as_bytes(), b"with").nth(1).is_none() {
+        return None;
+    }
+    let writes = |text: &str| ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| starts_with_keyword(text, w));
+    // A writing part's own definitions, and the write.
+    let own = |part: &str| -> Option<(Vec<CteDef>, String)> {
+        let part = after_leading_comments(part.trim());
+        let front = if writes(part) { Some(hoist_insert_with(part)?) } else { None };
+        let (own, write) = split_with(front.as_deref().unwrap_or(part)).ok()??;
+        let write = after_leading_comments(write.trim()).to_string();
+        // PostgreSQL takes a write in the outermost clause only.
+        let reads = own.iter().all(|d| !writes(after_leading_comments(d.body.trim())));
+        (writes(&write) && reads).then_some((own, write))
+    };
+    let (defs, rest) = split_with(sql).ok()??;
+    let parts: Vec<Option<(Vec<CteDef>, String)>> = defs.iter().map(|d| own(&d.body)).chain(std::iter::once(own(&rest))).collect();
+    if parts.iter().all(Option::is_none) {
+        return None;
+    }
+    let mut count = 0usize;
+    let mut fresh = |name: &str| loop {
+        count += 1;
+        let candidate = format!("{name}_{count}");
+        if !lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    };
+    // Written back as they were read, in quotes where they need them.
+    let plain = |name: &str| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    // Every part's text but the one at `at`.
+    let elsewhere = |at: usize, name: &str| {
+        let name = name.to_ascii_lowercase();
+        defs.iter().enumerate().any(|(i, d)| {
+            d.name.to_ascii_lowercase() == name || (i != at && d.body.to_ascii_lowercase().contains(&name))
+        }) || (at < defs.len() && rest.to_ascii_lowercase().contains(&name))
+    };
+    let mut moved: Vec<(Vec<CteDef>, Option<String>)> = Vec::new();
+    for (at, part) in parts.into_iter().enumerate() {
+        let Some((mut own, mut write)) = part else {
+            moved.push((Vec::new(), None));
+            continue;
+        };
+        let target = dml_target(&write);
+        for k in 0..own.len() {
+            let name = own[k].name.clone();
+            own[k].recursive = own[k].recursive && names_itself(&own[k].body, &name);
+            // One that reads the outer definition of its name needs another.
+            if !elsewhere(at, &name) {
+                continue;
+            }
+            // `DELETE FROM t` of a table named as the definition is: which of
+            // the two a word means is not told apart here.
+            if !plain(&name) || target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&name)) {
+                return None;
+            }
+            let new = fresh(&name);
+            let first = if own[k].recursive { k } else { k + 1 };
+            for reader in &mut own[first..] {
+                reader.body = replace_relation_references(&reader.body, &name, &new);
+            }
+            write = replace_relation_references(&write, &name, &new);
+            own[k].name = new;
+        }
+        moved.push((own, Some(write)));
+    }
+    let mut all: Vec<CteDef> = Vec::new();
+    let mut after = rest.clone();
+    for (at, (own, write)) in moved.into_iter().enumerate() {
+        all.extend(own);
+        match defs.get(at) {
+            Some(d) => all.push(CteDef {
+                name: d.name.clone(),
+                body: write.unwrap_or_else(|| d.body.clone()),
+                columns: d.columns.clone(),
+                recursive: d.recursive && names_itself(&d.body, &d.name),
+            }),
+            None => after = write.unwrap_or(after),
+        }
+    }
+    // As in `hoist_nested_with`: `RECURSIVE` is the whole clause's.
+    let recursive = all.iter().any(|d| d.recursive);
+    if recursive && all.iter().any(|d| !d.recursive && names_itself(&d.body, &d.name)) {
+        return None;
+    }
+    let clauses: Vec<String> = all
+        .iter()
+        .map(|d| {
+            let name = if plain(&d.name) { d.name.clone() } else { crate::core::rql::views::quote_ident(&d.name) };
+            let columns = d.columns.as_ref().map_or_else(String::new, |columns| {
+                format!(" ({})", columns.iter().map(|c| crate::core::rql::ctas::quote_ident(c)).collect::<Vec<_>>().join(", "))
+            });
+            format!("{name}{columns} AS ({})", d.body)
+        })
+        .collect();
+    Some(format!("WITH {}{} {after}", if recursive { "RECURSIVE " } else { "" }, clauses.join(", ")))
+}
+
 /// Takes the innermost `(WITH … SELECT …)` out of `text`, leaving its SELECT
 /// in the parentheses, and gives its definitions under fresh names. `None`
 /// when there is none [`hoist_nested_with`] may move.
@@ -2107,14 +2243,19 @@ pub fn hoist_insert_with(sql: &str) -> Option<String> {
         return None;
     }
     let (defs, rest) = split_with(source).ok()??;
+    // A name that needs its quotes has lost them.
+    let written = |name: &str| match name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        true => name.to_string(),
+        false => crate::core::rql::views::quote_ident(name),
+    };
     // Rebuilt with what the clause said beyond names and bodies: dropping
     // `RECURSIVE` ran a recursive body as a plain UNION over whatever table
     // shares the CTE's name, and dropping a column list renamed the columns.
     let clauses: Vec<String> = defs
         .iter()
         .map(|def| match &def.columns {
-            Some(columns) => format!("{} ({}) AS ({})", def.name, columns.join(", "), def.body),
-            None => format!("{} AS ({})", def.name, def.body),
+            Some(columns) => format!("{} ({}) AS ({})", written(&def.name), columns.join(", "), def.body),
+            None => format!("{} AS ({})", written(&def.name), def.body),
         })
         .collect();
     let recursive = if defs.iter().any(|d| d.recursive) { "RECURSIVE " } else { "" };
@@ -4226,5 +4367,33 @@ mod derived_tests {
         // PostgreSQL requires one. Inventing a name would point the rewritten
         // statement at something nobody wrote.
         assert!(next_derived_table("SELECT * FROM (SELECT 1)").is_none());
+    }
+    #[test]
+    fn a_parts_own_with_moves_to_the_statements() {
+        let moved = |sql: &str| hoist_own_with(sql);
+        assert_eq!(
+            moved("WITH x AS (WITH y AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM y RETURNING a) SELECT a FROM x").as_deref(),
+            Some("WITH y AS (SELECT 1 AS a), x AS (INSERT INTO t SELECT a FROM y RETURNING a) SELECT a FROM x")
+        );
+        // Under a fresh name where its own is used outside.
+        let two = moved("WITH y AS (SELECT 2 AS a), x AS (WITH y AS (SELECT 1 AS a) INSERT INTO t SELECT a FROM y RETURNING a) SELECT a FROM y").expect("moved");
+        assert!(two.contains("y_1 AS (SELECT 1 AS a)") && two.contains("SELECT a FROM y_1 RETURNING a"), "{two}");
+        assert!(two.ends_with("SELECT a FROM y"), "{two}");
+        for same in [
+            "SELECT 1",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "WITH x AS (INSERT INTO t VALUES (1) RETURNING a) SELECT * FROM x",
+            "WITH x AS (WITH y AS (SELECT 1) SELECT * FROM y) SELECT * FROM x",
+        ] {
+            assert_eq!(moved(same), None, "{same}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_name_of_a_relation_is_replaced() {
+        let read = |sql: &str| replace_relation_references(sql, "My CTE", "m");
+        assert_eq!(read(r#"SELECT "My CTE".a FROM "My CTE""#), "SELECT m.a FROM m");
+        // A label of that name is no relation, nor is text.
+        assert_eq!(read(r#"SELECT a AS "My CTE" FROM t WHERE v = '"My CTE"'"#), r#"SELECT a AS "My CTE" FROM t WHERE v = '"My CTE"'"#);
     }
 }

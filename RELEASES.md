@@ -6,7 +6,10 @@
 
 - **A `DEFAULT`, a `CHECK`, a generated column and an expression index call their function as it is now.** They kept the body it had when the table was declared, so `CREATE OR REPLACE FUNCTION` changed nothing for them, and a table with a replaced JavaScript function took no writes after a restart. `pg_dump` and the catalogue show the call as you wrote it.
 - **A `DEFAULT` that fails fails the `INSERT` or `COPY`.** It stored 0 or an empty text and said nothing.
-- **`DROP FUNCTION` is refused while a table calls the function** (2BP01), with `CASCADE` too, and `ALTER FUNCTION … RENAME` as well (0A000). Drop the default, constraint, column or index first.
+- **`DROP FUNCTION` is refused while a table calls the function** (2BP01), with `CASCADE` too, and `ALTER FUNCTION … RENAME` as well (0A000). Drop the default, constraint, column or index first. Of several functions with one name, the one with the number of arguments the table's call has is the one kept.
+- **`DROP COLUMN` of a column a generated column reads is refused** (2BP01), as in PostgreSQL. With `CASCADE` the generated column goes too. The column went alone, and the table took no more writes. An index over an expression goes with a column it reads.
+- **A column named only as an argument counts as read**, also when the function's body does not use it: for `DROP COLUMN`, `ALTER COLUMN … TYPE` and when a generated column is computed again.
+- **`UPDATE … SET v = DEFAULT` asks `random()` and a JavaScript function once for each row.** All rows got one value.
 - **A role needs `EXECUTE` on the functions its writes and reads call** (42501), as in PostgreSQL: on those of a `DEFAULT` it leaves a column to, and on those in a view it reads. `CREATE TRIGGER` needs `EXECUTE` on the trigger's function. Every role has it unless it was revoked from `PUBLIC`.
 - **A PL/pgSQL function with loops, writes, `EXECUTE` or `RAISE EXCEPTION` is refused in a `DEFAULT`, a `CHECK`, a generated column and an index** (0A000). 1.2.9 ran it once, when the table was declared, and used that value for every row. A dump with such a table stops there: write the function in `LANGUAGE sql` or `LANGUAGE javascript`, or set the value in a `BEFORE INSERT` trigger.
 - **`__rdb_js` in a statement is refused** (42883). Call a JavaScript function by its name. In a `CREATE TABLE` of a 1.2.9 dump it is read as that call.
@@ -30,20 +33,29 @@
 - **Enum types, domains, `oid` and `name` work as a function's parameter and result types.** The call failed. The value is held to the type's labels (22P02) and the domain's checks (23514).
 - **`CALL` takes named arguments**: `CALL p(1, b => 'x')`. A `CALL` that fits no procedure names the argument types it was given, as PostgreSQL does.
 - **`'x' || value` writes the value's text for `time`, `timetz`, `interval`, `inet`, `cidr`, `macaddr`, bit strings, geometric types, vectors, ranges and arrays.** It wrote the stored bytes. The same goes for `concat()` and `format()`.
+- **`inet::text` has the netmask of a single host**: `10.0.0.1/32`, as in PostgreSQL, also when an `inet` is stored in a text column. The value itself still prints as `10.0.0.1`. A comparison such as `ip::text = '10.0.0.1'` no longer matches: use `host(ip)` or `ip = '10.0.0.1'`. A generated column or an index over `ip::text` keeps the old text for rows already there until they are written again: `UPDATE t SET ip = ip`.
+- **`WITH "Name" AS (…)`**: a query may name the part in quotes, `FROM "Name"`. It was "relation does not exist".
+- **`ON CONFLICT … DO UPDATE SET note = 'do nothing'` updates the row.** The words in a value were read as `DO NOTHING`, and the row was left as it was without an error.
 - **A NUL in an error or a notice no longer breaks the connection.** It is shown as `\0`.
 
 ### Triggers
 
 - **Foreign key actions fire the triggers of the table they write**: `ON DELETE` and `ON UPDATE` with `CASCADE`, `SET NULL` or `SET DEFAULT`, over the native protocol too, and after an `ON CONFLICT … DO UPDATE` that moves a referenced key. They fired none.
+- **`INSERT … ON CONFLICT` works on a table with triggers.** `DO UPDATE` fires the `UPDATE` triggers for each row it changes, and the statement-level ones of `INSERT` and `UPDATE` once. It was refused (0A000) with `INSERT` triggers, and fired nothing with `UPDATE` triggers only. `AFTER … FOR EACH ROW` triggers run right after their row; PostgreSQL runs them after the last row.
+- **Statement-level triggers mind `WHEN (…)` and `UPDATE OF`.** They fired for every write.
 - **Writes in a `WITH` fire triggers**, and so does **every table a `TRUNCATE` empties**, those that `CASCADE` reaches included.
+- **A part of a `WITH` may have a `WITH` of its own before or inside its write**: `x AS (WITH y AS (…) INSERT INTO t …)`. It was refused.
 - **Statement-level triggers fire once for each table and event of a statement**, also when a foreign key's action reaches the table once for each parent row.
 - **A `BEFORE INSERT` trigger sees the defaults**, serial and identity values of the row. It saw NULL.
 - **`TRUNCATE` asks for its privilege on every table it empties** (42501), those that `CASCADE` reaches included.
+- **A `DELETE` on a table with row triggers checks a foreign key of the table onto itself after its last row.** It was refused (23503) when a row went before the one that references it, in a cascade too.
+- **`UPDATE … SET n = n * 1.5` on a table with row triggers rounds the value into an integer column**, as without triggers. It was refused (22P02).
 
 ### Known faults
 
-- `INSERT … ON CONFLICT` on a table with `INSERT` triggers is still refused (0A000). On a table that has `UPDATE` triggers only, the `DO UPDATE` runs and does not fire them.
+- `INSERT … ON CONFLICT` by a role whose new rows a row-level security policy checks is refused (0A000).
 - A child's row that a `BEFORE` trigger keeps fails the parent's `DELETE` or `UPDATE` (23503). PostgreSQL leaves it without a parent.
+- An `INSERT` or `UPDATE` of several rows on a table with row triggers is refused (23503) when a row references another of the same statement that is not written yet. Write the referenced row first.
 - Foreign key actions nested more than 16 levels deep are refused (54001).
 - `ON UPDATE CASCADE` into a column with a case-insensitive collation is refused when the child has `UPDATE` triggers.
 - The parts of a `WITH` see what the parts before them wrote, with or without triggers. PostgreSQL gives them all one snapshot. See [Writes in a WITH](docs/postgres-compatibility.md#writes-in-a-with).

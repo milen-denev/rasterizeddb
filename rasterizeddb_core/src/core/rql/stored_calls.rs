@@ -272,9 +272,10 @@ pub(crate) fn shown<'a>(expression: &'a str, written: Option<&'a str>) -> Cow<'a
 }
 
 /// The first declaration of a table of `database` that calls the function
-/// `name`, as PostgreSQL names such a dependant; `None` when none does.
-/// `going` are the tables the running block has dropped.
-pub(crate) fn user_of(database: &Database, name: &str, going: &[String]) -> Option<String> {
+/// `name` with a number of arguments `of` holds of, as PostgreSQL names such
+/// a dependant; `None` when none does. `going` are the tables the running
+/// block has dropped.
+pub(crate) fn user_of(database: &Database, name: &str, of: &dyn Fn(usize) -> bool, going: &[String]) -> Option<String> {
     let mut found: Option<String> = None;
     database.each_schema(|table, schema| {
         if found.is_some() || going.iter().any(|t| t.eq_ignore_ascii_case(table)) {
@@ -283,7 +284,7 @@ pub(crate) fn user_of(database: &Database, name: &str, going: &[String]) -> Opti
         let calls = |expression: &str, written: &Option<String>| {
             let text = shown(expression, written.as_deref());
             crate::core::sql_scan::contains_ignore_ascii_case(&text, name.as_bytes())
-                && !functions::outermost_or_nested_calls(&text, &|n: &str| n == name).is_empty()
+                && functions::outermost_or_nested_calls(&text, &|n: &str| n == name).iter().any(|call| of(call.args.len()))
         };
         if let Some(d) = schema.defaults.iter().find(|d| !d.is_deleted && calls(&d.expression, &d.written)) {
             found = Some(format!("default value for column {} of table {table}", d.column));

@@ -275,6 +275,7 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
         spaced_select_lists,
         reg_type_casts,
         nested_with_queries,
+        crate::core::rql::cte::hoist_own_with,
         crate::core::rql::cte::hoist_nested_with,
         schema_qualified_columns,
         scalar_functions_as_relations,

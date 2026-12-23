@@ -1,0 +1,298 @@
+//! `INSERT … ON CONFLICT` on a table with row triggers, a row at a time.
+//!
+//! Each row is inserted `ON CONFLICT … DO NOTHING`, with its `INSERT`
+//! triggers; one that was not inserted conflicts. `DO UPDATE` then finds the
+//! row it conflicts with, computes the `SET` list over it, and `fire_write`
+//! writes that as an `UPDATE` of one row, with its `UPDATE` triggers.
+
+use super::*;
+use crate::core::row::schema::{SchemaField, TableSchema};
+use crate::core::rql::join::find_keyword;
+
+/// An `INSERT`'s `ON CONFLICT` clause.
+pub(super) struct Upsert<'a> {
+    /// What each row's own `INSERT` ends with: `DO NOTHING` under the
+    /// clause's target.
+    pub(super) clause: String,
+    pub(super) update: Option<DoUpdate<'a>>,
+}
+
+/// Its `DO UPDATE`.
+pub(super) struct DoUpdate<'a> {
+    pub(super) list: SetList<'a>,
+    /// The keys the row may have conflicted on, each with a partial index's
+    /// predicate.
+    arbiters: Vec<(Vec<String>, Option<String>)>,
+    condition: Option<String>,
+    /// The `SET` list and the condition as written, for the columns they
+    /// name.
+    text: String,
+}
+
+/// The events whose triggers the write `stmt` fires, in the order their
+/// `BEFORE` statement triggers do: `ON CONFLICT … DO UPDATE` fires the
+/// `UPDATE` ones too, whether or not a row conflicts.
+pub(super) fn events_of(event: Event, stmt: &str) -> Vec<Event> {
+    match event {
+        Event::Insert if trigger_whole::conflict_set(stmt).is_some() => vec![Event::Insert, Event::Update],
+        _ => vec![event],
+    }
+}
+
+/// The `INSERT` `head`, which has no `RETURNING`, without its `ON CONFLICT`
+/// clause, and the clause; `None` when it has none.
+pub(super) fn read<'a>(
+    head: &str,
+    table: &str,
+    schema: &TableSchema,
+    fields: &'a [SchemaField],
+) -> Result<Option<(String, Upsert<'a>)>, Failure> {
+    let Some(at) = find_keyword(head, "CONFLICT", 0) else { return Ok(None) };
+    let (insert, nothing, update, target) = crate::core::rql::lexer_s1::split_on_conflict(head);
+    if !nothing && update.is_none() {
+        // The word may be a column's.
+        let before = head[..at].trim_end();
+        let clause = before.get(before.len().saturating_sub(2)..).is_some_and(|w| w.eq_ignore_ascii_case("ON"));
+        return if clause { Err(("42601".into(), "this INSERT's ON CONFLICT clause could not be read".into())) } else { Ok(None) };
+    }
+    let (columns, constraint) = match &update {
+        Some(update) => (&update.arbiter, &update.constraint),
+        None => (&target.columns, &target.constraint),
+    };
+    let kept = |c: &String| field(fields, c).map_or_else(|| quote_ident(c), |f| quote_ident(&f.name));
+    let named = match constraint {
+        Some(name) => format!(" ON CONSTRAINT {}", quote_ident(name)),
+        None if columns.is_empty() => String::new(),
+        None => format!(" ({})", columns.iter().map(kept).collect::<Vec<_>>().join(", ")),
+    };
+    let clause = format!(" ON CONFLICT{named} DO NOTHING");
+    let update = match update {
+        None => None,
+        Some(update) => {
+            // `SET (a, b) = (…)` as one assignment for each column.
+            let whole = format!("UPDATE t SET {}", update.assignments);
+            let whole = crate::core::sql_scan::row_assignments(&whole).map_err(failure)?.unwrap_or(whole);
+            let list = read_set(schema, fields, table, &whole)?;
+            let text = format!("{} {}", update.assignments, update.where_clause.as_deref().unwrap_or(""));
+            let arbiters =
+                crate::core::rql::executor::conflict_arbiters(schema, table, &update.arbiter, update.constraint.as_deref());
+            Some(DoUpdate { list, arbiters, condition: update.where_clause, text })
+        }
+    };
+    Ok(Some((insert, Upsert { clause, update })))
+}
+
+/// A cell as the column `f` stores it, for an expression to read: a NUMERIC
+/// at its scale, as `1.254` conflicts as 1.25 in a `NUMERIC(10,2)`.
+fn stored(f: &SchemaField, value: &Option<String>) -> String {
+    let numeric = match value {
+        Some(_) if f.db_type == crate::core::db_type::DbType::DECIMAL => {
+            crate::core::rql::executor::stored_numeric_literal(&literal(value, None), f)
+        }
+        _ => None,
+    };
+    // In parentheses: a minus before it would make a comment of its own.
+    numeric.map_or_else(|| literal(value, read_cast_of(f)), |n| format!("({n})"))
+}
+
+/// `text` with each `excluded.<column>` as the value `of` gives it.
+fn with_excluded(text: &str, of: &dyn Fn(&str) -> Option<String>) -> Result<String, Failure> {
+    // One spelling, which no statement has.
+    const ROW: &str = "\u{1}excluded";
+    let text = crate::core::sql_scan::respell_qualifier(text, "excluded", ROW);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(ROW) {
+        out.push_str(&rest[..at]);
+        let after = rest[at + ROW.len()..].strip_prefix('.').unwrap_or("");
+        let bytes = after.as_bytes();
+        let end = match bytes.first() {
+            Some(b'"') => crate::core::sql_scan::quoted_end(bytes, 0, b'"'),
+            _ => bytes.iter().position(|b| !crate::core::sql_scan::is_identifier_byte(*b)).unwrap_or(bytes.len()),
+        };
+        let column = match after[..end].strip_prefix('"') {
+            Some(name) => name.strip_suffix('"').unwrap_or(name).replace("\"\"", "\""),
+            None => after[..end].to_ascii_lowercase(),
+        };
+        let Some(value) = of(&column) else {
+            return Err(("42703".into(), format!("column excluded.{column} does not exist")));
+        };
+        out.push_str(&value);
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+impl DoUpdate<'_> {
+    /// The row proposed for insertion with its generated columns, which the
+    /// row not stored has no value of, computed where the clause reads one.
+    pub(super) async fn proposed(
+        &self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        schema: &TableSchema,
+        fields: &[SchemaField],
+        mut row: Values,
+    ) -> io::Result<Result<Values, Failure>> {
+        for g in schema.generated.iter().filter(|g| !g.is_deleted) {
+            let Some(f) = field(fields, &g.column) else { continue };
+            let read = crate::core::sql_scan::contains_ignore_ascii_case(&self.text, g.column.to_ascii_lowercase().as_bytes())
+                || self.arbiters.iter().any(|(key, _)| key.iter().any(|c| c.eq_ignore_ascii_case(&g.column)));
+            if !read {
+                continue;
+            }
+            let expression = match g.current(Some(database.id)) {
+                Ok(expression) => expression,
+                Err(e) => return Ok(Err(failure(e))),
+            };
+            let expression = match cast_of(f) {
+                Some(cast) => format!("CAST(({expression}) AS {cast})"),
+                None => expression.to_string(),
+            };
+            let cells: Vec<String> = row
+                .iter()
+                .filter_map(|(c, v)| Some(format!("{} AS {}", stored(field(fields, c)?, v), quote_ident(c))))
+                .collect();
+            let sql = format!("SELECT {expression} FROM (SELECT {}) AS rdb_proposed", cells.join(", "));
+            let value = match query_resolved(database, state, &sql).await? {
+                Ok(rows) => rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten(),
+                Err(e) => return Ok(Err(failure(e))),
+            };
+            if let Some(cell) = row.iter_mut().find(|(c, _)| *c == f.name) {
+                cell.1 = value;
+            }
+        }
+        Ok(Ok(row))
+    }
+
+    /// The row `proposed` conflicts with, locked where a key names it;
+    /// `None` when it is there no more.
+    pub(super) async fn conflicting(
+        &self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        quoted: &str,
+        schema: &TableSchema,
+        fields: &[SchemaField],
+        proposed: &Values,
+    ) -> io::Result<Result<Option<Values>, Failure>> {
+        let lock = if key_columns(schema).is_some() { " FOR UPDATE" } else { "" };
+        let columns = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
+        for (key, predicate) in &self.arbiters {
+            // A NULL in a key conflicts with nothing.
+            let holds: Option<Vec<String>> = key
+                .iter()
+                .map(|column| {
+                    let f = field(fields, column)?;
+                    let value = proposed.iter().find(|(c, _)| *c == f.name).map(|(_, v)| v).filter(|v| v.is_some())?;
+                    Some(format!("{} = {}", quote_ident(&f.name), stored(f, value)))
+                })
+                .collect();
+            let Some(mut holds) = holds else { continue };
+            holds.extend(predicate.iter().map(|p| format!("({p})")));
+            let sql = format!("SELECT {columns} FROM {quoted} WHERE {}{lock}", holds.join(" AND "));
+            let found = match read_fresh(database, state, &sql).await? {
+                Ok(rows) => rows.rows.into_iter().next(),
+                Err(e) => return Ok(Err(failure(e))),
+            };
+            if let Some(row) = found {
+                return Ok(Ok(Some(fields.iter().map(|f| f.name.clone()).zip(row).collect())));
+            }
+        }
+        Ok(Ok(None))
+    }
+
+    /// What the `SET` list makes of the row `old`; `None` when the clause's
+    /// `WHERE` is not true of it. `from` is the table as the statement knows
+    /// it, `with` the clause its queries read.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn updated(
+        &self,
+        database: &Arc<Database>,
+        state: &mut SessionState,
+        from: &str,
+        schema: &TableSchema,
+        fields: &[SchemaField],
+        with: &str,
+        proposed: &Values,
+        old: &Values,
+    ) -> io::Result<Result<Option<Values>, Failure>> {
+        let sql = {
+            let of = |column: &str| {
+                let (c, value) = proposed.iter().find(|(c, _)| same_column(c, column))?;
+                field(fields, c).map(|f| stored(f, value))
+            };
+            let condition = self.condition.as_ref().map_or_else(|| "1 = 1".to_string(), |c| format!("({c})"));
+            let whole = |expr: &String| with_excluded(expr, &of).map(|text| format!("({text})"));
+            let items = match self.list.set.iter().map(|(_, expr)| whole(expr)).collect::<Result<Vec<String>, Failure>>() {
+                Ok(items) => items,
+                Err(e) => return Ok(Err(e)),
+            };
+            let condition = match with_excluded(&condition, &of) {
+                Ok(condition) => condition,
+                Err(e) => return Ok(Err(e)),
+            };
+            let items: String = items.iter().enumerate().map(|(i, item)| format!("{item} AS __new_{i}, ")).collect();
+            format!(
+                "{with}SELECT {items}CASE WHEN {condition} THEN 1 ELSE 0 END AS __met FROM {from} WHERE {}",
+                key_match(schema, fields, old)
+            )
+        };
+        let (types, row) = match read_fresh(database, state, &sql).await? {
+            Ok(rows) => (rows.types, rows.rows.into_iter().next()),
+            Err(e) => return Ok(Err(failure(e))),
+        };
+        // Only a row no key names, and so not locked, can have changed.
+        let Some(row) = row else {
+            return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
+        };
+        if row.last().is_none_or(|met| met.as_deref() != Some("1")) {
+            return Ok(Ok(None));
+        }
+        let mut new = old.clone();
+        for (i, ((column, _), value)) in self.list.set.iter().zip(row).enumerate() {
+            let Some(f) = field(fields, column) else { continue };
+            let value = match as_assigned(database, state, f, types.get(i).copied().unwrap_or(0), value).await? {
+                Ok(value) => value,
+                Err(e) => return Ok(Err(e)),
+            };
+            if let Some(cell) = new.iter_mut().find(|(c, _)| c == column) {
+                cell.1 = value;
+            }
+        }
+        if let Err(e) = Box::pin(set_defaults(database, state, schema, &self.list.defaulted, &mut new)).await? {
+            return Ok(Err(e));
+        }
+        Ok(Ok(Some(new)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_is_the_proposed_row() {
+        let of = |column: &str| match column {
+            "v" => Some("'x'".to_string()),
+            "My C" => Some("(-1)".to_string()),
+            _ => None,
+        };
+        let read = |text: &str| with_excluded(text, &of);
+        assert_eq!(read("excluded.v || t.v").unwrap(), "'x' || t.v");
+        assert_eq!(read("t.n - EXCLUDED.\"My C\"").unwrap(), "t.n - (-1)");
+        assert_eq!(read("\"excluded\".\"v\"").unwrap(), "'x'");
+        assert_eq!(read("'excluded.v' || v").unwrap(), "'excluded.v' || v");
+        assert_eq!(read("excluded.nosuch").unwrap_err().0, "42703");
+    }
+
+    #[test]
+    fn an_upsert_fires_both_events() {
+        let of = |sql: &str| events_of(Event::Insert, sql);
+        assert_eq!(of("INSERT INTO t VALUES (1)"), [Event::Insert]);
+        assert_eq!(of("INSERT INTO t VALUES (1) ON CONFLICT DO NOTHING"), [Event::Insert]);
+        assert_eq!(of("INSERT INTO t VALUES (1) ON CONFLICT (id) DO UPDATE SET n = 1"), [Event::Insert, Event::Update]);
+        assert_eq!(events_of(Event::Update, "UPDATE t SET n = 1"), [Event::Update]);
+    }
+}

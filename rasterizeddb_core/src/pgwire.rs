@@ -15522,6 +15522,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("25006: this node refuses writes") {
         return "25006";
     }
+    // A write in a body run in a read-only transaction (`read_only_message`).
+    if m.starts_with("cannot execute ") && m.ends_with(" in a read-only transaction") {
+        return "25006";
+    }
     // The write floor (`core::write_floor`), wrapped the same way.
     if has("53100: this node refuses writes") {
         return "53100";

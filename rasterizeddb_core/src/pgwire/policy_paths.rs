@@ -165,6 +165,8 @@ pub(super) async fn run_client_statement(
     state: &mut SessionState,
     sql: &str,
 ) -> io::Result<Result<String, String>> {
+    // What it is is read from its first word.
+    let sql = crate::core::sql_scan::after_leading_comments(sql);
     let mut creating = None;
     if held_role(state) {
         if let Some((_, message)) = Box::pin(ddl_refusal(database, state, sql)).await {
@@ -210,13 +212,54 @@ async fn run_schema_change_in_block(
         return Ok(Err(e));
     }
     let mark = database.block_ddl_len(root);
-    let ran = view_statements::run_ddl_as_caller(database, state, sql).await?;
+    let ran = match Box::pin(drop_table_refusal(database, state, sql)).await? {
+        Some(message) => Err(message),
+        None => view_statements::run_ddl_as_caller(database, state, sql).await?,
+    };
     if let Err(message) = &ran {
         // A handler may take the error, and its savepoint must not drop a
         // table this statement did not make.
         database.block_ddl_unmade(root, mark, super::sqlstate_for(message));
     }
     Ok(ran)
+}
+
+/// What a body's `DROP TABLE` in a transaction is asked before it is put off
+/// to the commit, as a client's own in a block is: the drop itself never
+/// comes to the statement path, whose guards (`catalog_guards`) refuse it
+/// while a view reads the table, and take the table's owner, grants, policies
+/// and triggers with it. `None` lets it run.
+async fn drop_table_refusal(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Option<String>> {
+    // A temporary table by its real name.
+    let renamed = if state.names_resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, sql) };
+    let sql = renamed.as_deref().unwrap_or(sql);
+    if !matches!(views::table_ddl(sql), Some(views::TableDdl::Drop { .. })) {
+        return Ok(None);
+    }
+    let read_only = state.transaction.as_ref().is_some_and(|t| t.read_only);
+    if !read_only && of_own_temporaries(state, sql) {
+        return Ok(None);
+    }
+    // As `view_statements::run_held` runs a statement for another.
+    let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    let client_text = state.role_rights();
+    let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, client_text);
+    let was_capturing = std::mem::replace(&mut state.native_capture, false);
+    let kept_result = state.native_result.take();
+    let refused = if read_only {
+        internal_run(fail_statement(state, &mut sink, "25006", &read_only_message("DROP TABLE"))).await.map(|()| true)
+    } else {
+        internal_run(Box::pin(catalog_guards(database, state, &mut sink, sql))).await
+    };
+    state.native_capture = was_capturing;
+    state.native_result = kept_result;
+    state.view_internal = was_internal;
+    state.client_text = was_client;
+    if !refused? {
+        return Ok(None);
+    }
+    Ok(Some(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())))
 }
 
 /// Who the session was before a `SECURITY DEFINER` body made it the

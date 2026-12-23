@@ -156,6 +156,12 @@ fn encode_assignment(
         .then(|| crate::core::value_codec::integer_from_number_literal(trimmed))
         .flatten();
     let trimmed = rounded.as_deref().unwrap_or(trimmed);
+    // `SET t = '10.0.0.1'::inet` on a text column: the address's cast to text.
+    let address = matches!(field.db_type, DbType::STRING | DbType::CHAR)
+        .then(|| crate::core::value_codec::address_constant_text(trimmed))
+        .flatten()
+        .map(|text| crate::core::value_codec::quote_sql(&text));
+    let trimmed = address.as_deref().unwrap_or(trimmed);
     // An unconstrained NUMERIC that keeps each value's own scale takes the
     // number as written, every digit and its display scale.
     if crate::core::value_codec::keeps_own_scale(field) && !trimmed.eq_ignore_ascii_case("NULL") {

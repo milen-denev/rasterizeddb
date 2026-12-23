@@ -222,12 +222,13 @@ pub struct ConflictUpdate {
 /// uncorrelated one and ran it alone: "missing FROM-clause entry for table
 /// \"excluded\"").
 pub(crate) fn conflict_update_at(query: &str) -> Option<usize> {
-    if !crate::core::sql_scan::contains_ignore_ascii_case(query, b"ON CONFLICT") {
+    use crate::core::rql::join::find_phrase;
+    // Every INSERT asks: most hold the word nowhere.
+    if !crate::core::sql_scan::contains_ignore_ascii_case(query, b"CONFLICT") {
         return None;
     }
-    let upper = query.to_ascii_uppercase();
-    let at = find_top_level(&upper, "ON CONFLICT")?;
-    upper[at..].contains("DO UPDATE").then_some(at)
+    let at = find_phrase(query, &["ON", "CONFLICT"], 0)?;
+    find_phrase(query, &["DO", "UPDATE"], at).map(|_| at)
 }
 
 /// Splits a trailing `ON CONFLICT …` clause off an `INSERT`.
@@ -240,12 +241,15 @@ pub(crate) fn conflict_update_at(query: &str) -> Option<usize> {
 /// clause, so it is moved back onto the `INSERT`. Cutting at `ON CONFLICT` and
 /// discarding the rest would have dropped it, and the caller would have got no
 /// rows back from a statement that asked for them.
-fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUpdate>, ConflictTarget) {
+pub(crate) fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUpdate>, ConflictTarget) {
     // The clause is found as `ON CONFLICT` in the uppercased text; a statement
-    // that holds it nowhere, in any case, skips the copy. Every `INSERT` asks.
-    if !crate::core::sql_scan::contains_ignore_ascii_case(query, b"ON CONFLICT") {
+    // that holds the word nowhere, in any case, skips the copy. Every `INSERT`
+    // asks.
+    if !crate::core::sql_scan::contains_ignore_ascii_case(query, b"CONFLICT") {
         return (query.to_string(), false, None, ConflictTarget::default());
     }
+    let spaced = one_space_between(query, &[("ON", "CONFLICT"), ("ON", "CONSTRAINT"), ("DO", "UPDATE"), ("DO", "NOTHING")]);
+    let query = spaced.as_deref().unwrap_or(query);
     let upper = query.to_ascii_uppercase();
     let Some(at) = find_top_level(&upper, "ON CONFLICT") else {
         return (query.to_string(), false, None, ConflictTarget::default());
@@ -266,12 +270,16 @@ fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUpdate>, Conf
         None => head.to_string(),
     };
 
-    if let Some(do_at) = clause_upper.find("DO NOTHING") {
+    // Whichever comes first outside quotes: `DO UPDATE SET note = 'do
+    // nothing'` was read as a `DO NOTHING`, and the row was not updated.
+    let update_at = find_top_level(clause_upper, "DO UPDATE");
+    let nothing_at = find_top_level(clause_upper, "DO NOTHING").filter(|n| update_at.is_none_or(|u| *n < u));
+    if let Some(do_at) = nothing_at {
         let (columns, constraint) = conflict_target(clause[..do_at].trim());
         return (rebuilt, true, None, ConflictTarget { columns, constraint });
     }
 
-    let Some(do_at) = clause_upper.find("DO UPDATE") else {
+    let Some(do_at) = update_at else {
         // Neither form: leave the statement alone so it is reported rather than
         // silently treated as one of them.
         return (query.to_string(), false, None, ConflictTarget::default());
@@ -281,7 +289,7 @@ fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUpdate>, Conf
 
     let after_do = &clause[do_at + "DO UPDATE".len()..];
     let after_do_upper = &clause_upper[do_at + "DO UPDATE".len()..];
-    let Some(set_at) = after_do_upper.find("SET") else {
+    let Some(set_at) = find_top_level(after_do_upper, "SET") else {
         return (query.to_string(), false, None, ConflictTarget::default());
     };
     let body = &after_do[set_at + "SET".len()..];
@@ -306,6 +314,47 @@ fn split_on_conflict(query: &str) -> (String, bool, Option<ConflictUpdate>, Conf
         }),
         ConflictTarget::default(),
     )
+}
+
+/// `text` with one space between the two words of each of `pairs`, outside
+/// quotes: `ON\nCONFLICT` was not found, and the row was refused as a
+/// duplicate. `None` when they are written so.
+fn one_space_between(text: &str, pairs: &[(&str, &str)]) -> Option<String> {
+    use crate::core::sql_scan::{is_identifier_byte, skip_quoted, starts_with_keyword};
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let gap = bytes[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if gap == 0 || (gap == 1 && bytes[i] == b' ') || !text.is_char_boundary(i) {
+            continue;
+        }
+        let word = &bytes[start..i];
+        if pairs.iter().any(|(first, second)| word.eq_ignore_ascii_case(first.as_bytes()) && starts_with_keyword(&text[i + gap..], second)) {
+            out.push_str(&text[copied..i]);
+            out.push(' ');
+            copied = i + gap;
+        }
+        i += gap;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
 }
 
 /// The target of an `ON CONFLICT` clause, `arbiter_text` being the clause up
@@ -999,5 +1048,36 @@ mod statement_text_tests {
                 assert_eq!(text, first.query);
             }
         }
+    }
+    /// `ON` and `CONFLICT` may stand on two lines; a value may not be read as
+    /// the clause.
+    #[test]
+    fn a_conflict_clause_over_lines_is_read() {
+        let (head, nothing, update, target) = split_on_conflict("INSERT INTO t VALUES (1)\nON\n  CONFLICT (id)\nDO\tNOTHING");
+        assert_eq!(head.trim(), "INSERT INTO t VALUES (1)");
+        assert!(nothing && update.is_none());
+        assert_eq!(target.columns, ["id"]);
+        assert!(split_on_conflict("INSERT INTO t VALUES (1) ON CONFLICT (id) DO\nUPDATE SET v = 2").2.is_some());
+        let value = "INSERT INTO t VALUES ('é ON\nCONFLICT DO\nNOTHING')";
+        assert_eq!(split_on_conflict(value).0, value);
+    }
+
+    /// The words of the clause as values of its SET list or its WHERE.
+    #[test]
+    fn a_value_is_not_the_conflicts_action() {
+        let of = |tail: &str| split_on_conflict(&format!("INSERT INTO t VALUES (1) ON CONFLICT (id) {tail}"));
+        let (_, nothing, update, _) = of("DO UPDATE SET n = t.n + 1, note = 'do nothing' WHERE t.note <> 'do update set'");
+        let update = update.expect("DO UPDATE");
+        assert!(!nothing);
+        assert_eq!(update.arbiter, ["id"]);
+        assert_eq!(update.assignments, "n = t.n + 1, note = 'do nothing'");
+        assert_eq!(update.where_clause.as_deref(), Some("t.note <> 'do update set'"));
+        // In a partial index's predicate, before the action.
+        let (_, nothing, update, _) = of("WHERE note <> 'do update' DO NOTHING");
+        assert!(nothing && update.is_none());
+        let (_, nothing, update, _) = of("WHERE note <> 'do nothing' DO UPDATE SET n = 2");
+        assert!(!nothing && update.is_some_and(|u| u.assignments == "n = 2"));
+        assert!(conflict_update_at("INSERT INTO t VALUES (1) ON\nCONFLICT (id) DO\nUPDATE SET n = 2").is_some());
+        assert!(conflict_update_at("INSERT INTO t VALUES ('do update') ON CONFLICT DO NOTHING").is_none());
     }
 }

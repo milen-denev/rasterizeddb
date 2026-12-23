@@ -190,11 +190,14 @@ where
                     .map(|()| None);
                 }
                 // A table that calls it in a DEFAULT, a CHECK, a generated
-                // column or an index, unless another function of the name is
-                // left that it may be calling.
-                if kind == RoutineKind::Function && matching.len() == overloads {
+                // column or an index: by its number of arguments, which is
+                // how a call picks one of several, or as the last of the name.
+                if kind == RoutineKind::Function {
+                    let last = matching.len() == overloads;
+                    let called = |args: usize| last || matching.iter().any(|r| r.arg_types.len() == args);
                     let going = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-                    if let Some(user) = crate::core::rql::stored_calls::user_of(database, &name, &going) {
+                    let user = crate::core::rql::stored_calls::user_of(database, &name, &called, &going);
+                    if let Some(user) = user {
                         return fail_statement(
                             state,
                             stream,

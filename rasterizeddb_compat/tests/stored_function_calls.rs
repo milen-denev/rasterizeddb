@@ -355,3 +355,105 @@ async fn a_body_no_row_can_evaluate_is_refused_by_name() {
         assert!(message.contains("LANGUAGE sql") && message.contains("BEFORE INSERT trigger"), "{sql}: {message}");
     }
 }
+
+/// A column only the call names, as an argument the body did not use when the
+/// table was declared: the next body may use it. PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_argument_the_body_did_not_use_counts() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    run(
+        &pool,
+        "CREATE FUNCTION f(x int, y int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x'; \
+         CREATE FUNCTION fine(x int, y int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT x > 0'",
+    )
+    .await;
+    run(
+        &pool,
+        "CREATE TABLE g (id INT PRIMARY KEY, a INT, b INT DEFAULT 7, c INT, \
+         g INT GENERATED ALWAYS AS (f(a, b)) STORED, CONSTRAINT ok CHECK (fine(a, c)))",
+    )
+    .await;
+    run(&pool, "INSERT INTO g (id, a, b) VALUES (1, 1, 1)").await;
+    run(&pool, "CREATE OR REPLACE FUNCTION f(x int, y int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + y'").await;
+    run(&pool, "UPDATE g SET b = 5 WHERE id = 1").await;
+    run(&pool, "INSERT INTO g (id, a) VALUES (2, 1)").await;
+    assert_eq!(rows(&pool, "SELECT id::text, g::text FROM g ORDER BY id").await, ["1|6", "2|8"]);
+
+    let (code, message) = refused(&pool, "ALTER TABLE g DROP COLUMN b").await;
+    assert_eq!(code, "2BP01", "{message}");
+    assert!(message.contains("column g of table g depends on column b"), "{message}");
+    assert_eq!(refused(&pool, "ALTER TABLE g ALTER COLUMN b TYPE BIGINT").await.0, "0A000");
+    // A CHECK goes with a column it names, as every CHECK does.
+    run(&pool, "ALTER TABLE g DROP COLUMN c").await;
+    run(&pool, "CREATE OR REPLACE FUNCTION fine(x int, y int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT y > 0'").await;
+    run(&pool, "INSERT INTO g (id, a) VALUES (3, -1)").await;
+    run(&pool, "ALTER TABLE g DROP COLUMN b CASCADE").await;
+    run(&pool, "INSERT INTO g (id, a) VALUES (4, 4)").await;
+    assert_eq!(rows(&pool, "SELECT * FROM g WHERE id = 4").await.len(), 1);
+    assert_eq!(
+        rows(&pool, "SELECT string_agg(column_name, ',' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'g'").await,
+        ["id,a"]
+    );
+}
+
+/// An index over an expression goes with the column it reads; its hidden key
+/// stayed, and the table took no more rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expression_index_goes_with_its_column() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    run(&pool, "CREATE TABLE e (id INT PRIMARY KEY, v TEXT); CREATE UNIQUE INDEX e_v ON e (lower(v))").await;
+    run(&pool, "INSERT INTO e VALUES (1, 'A')").await;
+    assert_eq!(refused(&pool, "INSERT INTO e VALUES (2, 'a')").await.0, "23505");
+    run(&pool, "ALTER TABLE e DROP COLUMN v").await;
+    run(&pool, "INSERT INTO e VALUES (2)").await;
+    assert_eq!(rows(&pool, "SELECT count(*)::text FROM e").await, ["2"]);
+
+    // A DROP COLUMN that is refused leaves the index as it was; with CASCADE
+    // an index over the column and the generated one goes once.
+    run(&pool, "CREATE TABLE gx (id INT PRIMARY KEY, b TEXT, g TEXT GENERATED ALWAYS AS (b || 'x') STORED)").await;
+    run(&pool, "CREATE UNIQUE INDEX gx_b ON gx (lower(b))").await;
+    run(&pool, "CREATE INDEX gx_bg ON gx ((b || g))").await;
+    run(&pool, "INSERT INTO gx (id, b) VALUES (1, 'a')").await;
+    assert_eq!(refused(&pool, "ALTER TABLE gx DROP COLUMN b").await.0, "2BP01");
+    assert_eq!(refused(&pool, "INSERT INTO gx (id, b) VALUES (2, 'A')").await.0, "23505");
+    run(&pool, "ALTER TABLE gx DROP COLUMN b CASCADE").await;
+    run(&pool, "INSERT INTO gx VALUES (2)").await;
+    assert_eq!(rows(&pool, "SELECT id::text FROM gx ORDER BY id").await, ["1", "2"]);
+}
+
+/// `DROP FUNCTION` of the one of several that a table calls is refused, and
+/// of one it does not call is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_overload_a_table_calls_is_not_dropped() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    run(
+        &pool,
+        "CREATE FUNCTION d(x int) RETURNS int LANGUAGE sql AS 'SELECT x'; \
+         CREATE FUNCTION d(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y'; \
+         CREATE TABLE o (id INT PRIMARY KEY, v INT DEFAULT d(1))",
+    )
+    .await;
+    assert_eq!(refused(&pool, "DROP FUNCTION d(int)").await.0, "2BP01");
+    run(&pool, "DROP FUNCTION d(int, int)").await;
+    assert_eq!(refused(&pool, "DROP FUNCTION d(int)").await.0, "2BP01");
+    run(&pool, "INSERT INTO o (id) VALUES (1)").await;
+    assert_eq!(rows(&pool, "SELECT v::text FROM o").await, ["1"]);
+}
+
+/// `SET v = DEFAULT` asks a volatile default once for each row, as an
+/// `INSERT` does.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_to_a_volatile_default_draws_for_each_row() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    enable_javascript(&pool).await;
+    run(&pool, "CREATE FUNCTION rnd() RETURNS double precision LANGUAGE javascript AS 'return Math.random()'").await;
+    run(&pool, "CREATE TABLE r (id INT PRIMARY KEY, j DOUBLE PRECISION DEFAULT rnd(), s DOUBLE PRECISION DEFAULT random())").await;
+    run(&pool, "INSERT INTO r VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0)").await;
+    run(&pool, "UPDATE r SET j = DEFAULT, s = DEFAULT").await;
+    assert_eq!(rows(&pool, "SELECT count(DISTINCT j)::text, count(DISTINCT s)::text FROM r").await, ["3|3"]);
+}

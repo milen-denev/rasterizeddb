@@ -120,6 +120,13 @@ impl GeneratedColumn {
     pub(crate) fn current(&self, database: Option<u64>) -> Result<std::borrow::Cow<'_, str>, String> {
         super::stored_calls::current(database, &self.expression, self.written.as_deref())
     }
+
+    /// Whether either text is one `reads` holds of. A function's argument its
+    /// body does not use is in the client's text alone, and its next body may
+    /// use it.
+    pub(crate) fn either(&self, reads: impl Fn(&str) -> bool) -> bool {
+        reads(&self.expression) || self.written.as_deref().is_some_and(&reads)
+    }
 }
 
 fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {

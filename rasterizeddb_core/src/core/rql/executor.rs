@@ -4955,6 +4955,7 @@ fn same_columns(a: &[String], b: &[String]) -> bool {
 /// tree`, takes every node with its children. Checked before the delete,
 /// they were found and the statement refused (23503) where PostgreSQL,
 /// checking at the end of the statement, deletes them all.
+#[derive(Clone)]
 pub(crate) struct SelfReference {
     fk_name: String,
     column: String,
@@ -4963,10 +4964,70 @@ pub(crate) struct SelfReference {
     composite: Option<(crate::core::rql::foreign_key::ForeignKey, Vec<Vec<String>>)>,
 }
 
-/// After the `DELETE` from `table` ran: a deleted key a remaining row of
-/// `table` still references is the violation PostgreSQL reports at the end
-/// of the statement. Read as of now with `tx`'s own deletes applied.
+tokio::task_local! {
+    /// The table a `DELETE` is run on a row at a time, for its triggers, and
+    /// the checks of its rows' deletes so far ([`one_of_several_deletes`]).
+    static ROW_BY_ROW: (String, parking_lot::Mutex<Vec<SelfReference>>);
+}
+
+/// Runs `delete`, the `DELETE` of one row of `table` that is part of a
+/// client's statement: what it would check of the table's keys onto itself is
+/// put in `checks`, for [`check_self_references_left`] once the last row is
+/// gone. Checked after each, a row was refused while the row that references
+/// it was still to come.
+pub(crate) async fn one_of_several_deletes<F: std::future::Future>(
+    table: &str,
+    checks: &mut Vec<SelfReference>,
+    delete: F,
+) -> F::Output {
+    let (out, put_off) = ROW_BY_ROW
+        .scope((table.to_string(), parking_lot::Mutex::new(Vec::new())), async move {
+            let out = delete.await;
+            let put_off = ROW_BY_ROW.with(|(_, held)| std::mem::take(&mut *held.lock()));
+            (out, put_off)
+        })
+        .await;
+    for check in put_off {
+        // One read for a key's every deleted value.
+        match checks.iter_mut().find(|c| c.fk_name == check.fk_name && c.column == check.column) {
+            Some(SelfReference { composite: Some((_, tuples)), .. }) => {
+                tuples.extend(check.composite.into_iter().flat_map(|(_, more)| more));
+            }
+            Some(same) => same.literals.extend(check.literals),
+            None => checks.push(check),
+        }
+    }
+    out
+}
+
+/// After the `DELETE` from `table` ran: its checks, or left to the statement
+/// it is one row of ([`one_of_several_deletes`]).
 async fn check_self_references(
+    database: &Arc<Database>,
+    table: &str,
+    deferred: &[SelfReference],
+    tx: TxId,
+) -> Result<(), String> {
+    let put_off = !deferred.is_empty()
+        && ROW_BY_ROW
+            .try_with(|(of, held)| {
+                let mine = of.eq_ignore_ascii_case(table);
+                if mine {
+                    held.lock().extend_from_slice(deferred);
+                }
+                mine
+            })
+            .unwrap_or(false);
+    if put_off {
+        return Ok(());
+    }
+    check_self_references_left(database, table, deferred, tx).await
+}
+
+/// A deleted key a remaining row of `table` still references is the violation
+/// PostgreSQL reports at the end of the statement. Read as of now with `tx`'s
+/// own deletes applied.
+pub(crate) async fn check_self_references_left(
     database: &Arc<Database>,
     table: &str,
     deferred: &[SelfReference],
@@ -8108,7 +8169,7 @@ async fn retype_by_cast(
     let reads_column = |text: &str| {
         crate::core::rql::check::columns_read(text, &names).iter().any(|c| c.eq_ignore_ascii_case(&field.name))
     };
-    if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && (reads_column(&g.expression) || g.column.eq_ignore_ascii_case(&field.name))) {
+    if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && (g.either(reads_column) || g.column.eq_ignore_ascii_case(&field.name))) {
         return Err(format!(
             "cannot alter type of a column used by a generated column: column \"{}\" is used by generated \
              column \"{}\" (not supported)",
@@ -8134,8 +8195,8 @@ async fn retype_by_cast(
         ));
     }
     // The checks reading the column judge the rows as they will be.
-    for check in schema.checks.iter().filter(|c| !c.is_deleted && reads_column(&c.expression)) {
-        let normalized = crate::core::rql::check::normalize_expression(&check.expression);
+    for check in schema.checks.iter().filter(|c| !c.is_deleted && c.either(reads_column)) {
+        let normalized = crate::core::rql::check::normalize_expression(&check.current(Some(database.id))?);
         let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &format!("::{declared}"));
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
         match run_subquery(&probe, database, tx).await {
@@ -8364,7 +8425,7 @@ async fn retype_using(
     let reads_column = |text: &str| {
         crate::core::rql::check::columns_read(text, &names).iter().any(|c| c.eq_ignore_ascii_case(&field.name))
     };
-    if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && (reads_column(&g.expression) || g.column.eq_ignore_ascii_case(&field.name))) {
+    if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && (g.either(reads_column) || g.column.eq_ignore_ascii_case(&field.name))) {
         return Err(format!(
             "cannot alter type of a column used by a generated column: column \"{}\" is used by generated \
              column \"{}\" (not supported)",
@@ -8388,8 +8449,8 @@ async fn retype_using(
     // The checks reading the column judge the rows as they will be: the
     // column read as the transformed value.
     let transformed = format!("(({using})::{declared})");
-    for check in schema.checks.iter().filter(|c| !c.is_deleted && reads_column(&c.expression)) {
-        let normalized = crate::core::rql::check::normalize_expression(&check.expression);
+    for check in schema.checks.iter().filter(|c| !c.is_deleted && c.either(reads_column)) {
+        let normalized = crate::core::rql::check::normalize_expression(&check.current(Some(database.id))?);
         let judged = crate::core::rql::check::replace_column(&normalized, &field.name, &transformed);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
         match run_subquery(&probe, database, tx).await {
@@ -8586,11 +8647,13 @@ async fn retype_legacy_char(
     // they hold: the rewrite cannot be asked afterwards.
     let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
-        let reads = crate::core::rql::check::columns_read(&check.expression, &names);
-        if !reads.iter().any(|c| c.eq_ignore_ascii_case(&field.name)) {
+        let reads = |text: &str| {
+            crate::core::rql::check::columns_read(text, &names).iter().any(|c| c.eq_ignore_ascii_case(&field.name))
+        };
+        if !check.either(reads) {
             continue;
         }
-        let normalized = crate::core::rql::check::normalize_expression(&check.expression);
+        let normalized = crate::core::rql::check::normalize_expression(&check.current(Some(database.id))?);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1");
         if !run_subquery(&probe, database, tx).await?.is_empty() {
             return Err(format!(
@@ -8867,14 +8930,14 @@ fn checks_stay_enforced(
     let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
     let enforced = |compiled: &Result<CompiledCheck, String>| matches!(compiled, Ok(c) if !matches!(c, CompiledCheck::Unenforced(_)));
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
-        let reads = crate::core::rql::check::columns_read(&check.expression, &names);
-        if !reads.iter().any(|c| *c == retyped.name) {
+        if !check.either(|text| crate::core::rql::check::columns_read(text, &names).contains(&retyped.name)) {
             continue;
         }
-        if !enforced(&compile_check(&check.expression, &schema.fields)) {
+        let judged = check.current(None)?;
+        if !enforced(&compile_check(&judged, &schema.fields)) {
             continue;
         }
-        let why = match compile_check(&check.expression, &after) {
+        let why = match compile_check(&judged, &after) {
             Ok(CompiledCheck::Unenforced(why)) => why,
             Err(e) => e,
             Ok(_) => continue,
@@ -12684,30 +12747,10 @@ async fn apply_conflict_update(
     // outside it — the soft-deleted copies of an email — and the update would
     // have rewritten all of them. An ordinary key over the same columns
     // admits one row per value, so its presence makes the predicate moot.
-    if let Some(entry) = target.clone() {
-        let same_columns = |columns: &[String]| {
-            columns.len() == keys.len()
-                && columns.iter().all(|c| keys.iter().any(|k| k.eq_ignore_ascii_case(c)))
-        };
-        let schema = &entry.schema;
-        let full_key = schema.unique_keys.iter().any(|k| {
-            !k.is_deleted && k.predicate.is_none() && same_columns(&k.columns)
-        }) || (keys.len() == 1
-            && (schema.primary_key.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&keys[0]))
-                || schema
-                    .fields
-                    .iter()
-                    .any(|f| f.is_unique && !f.is_deleted && f.name.eq_ignore_ascii_case(&keys[0]))));
-        if !full_key {
-            if let Some(predicate) = schema
-                .unique_keys
-                .iter()
-                .find(|k| !k.is_deleted && same_columns(&k.columns))
-                .and_then(|k| k.predicate.as_deref())
-            {
-                predicates.push(format!("({})", predicate));
-            }
-        }
+    if let Some(entry) = target.clone()
+        && let Some(predicate) = arbiter_predicate(&entry.schema, &keys)
+    {
+        predicates.push(format!("({})", predicate));
     }
 
     // `EXCLUDED.<column>` of a column the INSERT does not write is the value
@@ -13089,6 +13132,58 @@ fn constraint_columns(
             default.eq_ignore_ascii_case(name)
         })
         .map(|f| vec![f.name.clone()])
+}
+
+/// The predicate of the partial unique index over exactly `keys`; `None` when
+/// a key over the whole table has those columns.
+fn arbiter_predicate<'a>(schema: &'a crate::core::row::schema::TableSchema, keys: &[String]) -> Option<&'a str> {
+    let same_columns = |columns: &[String]| {
+        columns.len() == keys.len()
+            && columns.iter().all(|c| keys.iter().any(|k| k.eq_ignore_ascii_case(c)))
+    };
+    let full_key = schema.unique_keys.iter().any(|k| {
+        !k.is_deleted && k.predicate.is_none() && same_columns(&k.columns)
+    }) || (keys.len() == 1
+        && (schema.primary_key.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&keys[0]))
+            || schema
+                .fields
+                .iter()
+                .any(|f| f.is_unique && !f.is_deleted && f.name.eq_ignore_ascii_case(&keys[0]))));
+    if full_key {
+        return None;
+    }
+    schema.unique_keys.iter().find(|k| !k.is_deleted && same_columns(&k.columns)).and_then(|k| k.predicate.as_deref())
+}
+
+/// The keys a row an `INSERT … ON CONFLICT` did not write may have
+/// conflicted on, each as its columns and a partial index's predicate: the
+/// one the clause names, or every one of the table. A key over an expression
+/// has no column a client's row holds, and is left out.
+pub(crate) fn conflict_arbiters(
+    schema: &crate::core::row::schema::TableSchema,
+    table_name: &str,
+    arbiter: &[String],
+    constraint: Option<&str>,
+) -> Vec<(Vec<String>, Option<String>)> {
+    let keys: Vec<Vec<String>> = if !arbiter.is_empty() {
+        vec![arbiter.to_vec()]
+    } else if let Some(name) = constraint {
+        constraint_columns(schema, table_name, name).into_iter().collect()
+    } else {
+        let primary = crate::core::rql::unique_key::primary_key_of_named(schema, table_name).map(|key| key.columns);
+        let inline = schema.fields.iter().filter(|f| f.is_unique && !f.is_deleted).map(|f| vec![f.name.clone()]);
+        let declared = schema.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| k.columns.clone());
+        primary.into_iter().chain(inline).chain(declared).collect()
+    };
+    keys.into_iter()
+        .map(|columns| {
+            let predicate = arbiter_predicate(schema, &columns).map(str::to_string);
+            // A collation keeps its key in a companion of the column.
+            let own = |c: String| crate::core::rql::collation::companion_of(&c).map_or_else(|| c.clone(), |(of, _)| of.to_string());
+            (columns.into_iter().map(own).collect::<Vec<String>>(), predicate)
+        })
+        .filter(|(columns, _)| !columns.iter().any(|c| crate::core::rql::nullable::is_hidden(c)))
+        .collect()
 }
 
 /// Takes the locks a `SELECT … FOR UPDATE` asks for, and reports which rows
@@ -15995,6 +16090,11 @@ async fn insert_from_select(
                 // `value_to_literal` writes, a text column stored "1".
                 let set = column.data.into_slice().first().is_some_and(|b| *b != 0);
                 Some(if set { "'true'" } else { "'false'" }.to_string())
+            } else if column_type == crate::core::db_type::DbType::INET {
+                // With its netmask, which a text column stores and an address
+                // column reads as the same address.
+                crate::core::value_codec::format_cidr(column.data.into_slice())
+                    .map(|text| crate::core::value_codec::quote_sql(&text))
             } else {
                 crate::core::rql::subquery::value_to_literal(&column_type, column.data.into_slice())
             };
@@ -16251,9 +16351,12 @@ fn supply_generated_values(
     // row writer to evaluate them again drew two values from a `BIGSERIAL`
     // per insert, so the ids went 2, 4, 6, and an expression over `id` would
     // have been computed from an id no row has.
+    // Those of the client's text too: a function replaced since the table was
+    // declared may read an argument its body did not use then.
     let read: Vec<String> = generated
         .iter()
-        .flat_map(|g| expression_columns(&g.expression, &fields))
+        .flat_map(|g| std::iter::once(g.expression.as_str()).chain(g.written.as_deref()))
+        .flat_map(|text| expression_columns(text, &fields))
         .collect();
     let mut values: Vec<(String, String)> = assignments.clone();
     let mut supplied_defaults: Vec<(String, String)> = Vec::new();
@@ -16626,15 +16729,17 @@ fn default_update_statement(
                 // fraction rounded into an integer column, `now()` the
                 // transaction's). Spliced in as written, `INT DEFAULT 1.5`
                 // was refused as 22P02 here where the INSERT stored 2. A
-                // default drawn per row (a sequence, a random UUID, the wall
-                // clock) is left as its expression, so each row draws its own,
+                // default drawn per row (a sequence, a random number or UUID,
+                // the wall clock, a JavaScript function, which may answer
+                // anything) is left as its expression, so each row draws its own,
                 // and so is a boolean, which `evaluate` renders as the 1 or 0
                 // only an INSERT's encoder reads.
                 let per_row = |e: &str| {
                     let upper = e.to_ascii_uppercase();
-                    ["NEXTVAL(", "GEN_RANDOM_UUID(", "UUID_GENERATE_V4(", "UUIDV4(", "UUIDV7(", "CLOCK_TIMESTAMP("]
+                    ["NEXTVAL(", "RANDOM(", "GEN_RANDOM_UUID(", "UUID_GENERATE_V4(", "UUIDV4(", "UUIDV7(", "CLOCK_TIMESTAMP("]
                         .iter()
                         .any(|f| upper.contains(f))
+                        || e.contains(crate::core::js::CALL_FUNCTION)
                         || matches!(upper.as_str(), "TRUE" | "FALSE")
                 };
                 let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column));
@@ -16849,10 +16954,12 @@ fn recompute_generated_in_update(
         };
         let write_order = field.write_order as u32;
         let defaulted = plan.updates.iter().any(|u| u.write_order == write_order);
-        let read = expression_columns(&g.expression, &schema.fields);
-        let touched = inputs
-            .iter()
-            .any(|(name, _)| read.iter().any(|r| r.eq_ignore_ascii_case(name)));
+        // By the client's text too: a function replaced since may read an
+        // argument its body did not use.
+        let touched = g.either(|text| {
+            let read = expression_columns(text, &schema.fields);
+            inputs.iter().any(|(name, _)| read.iter().any(|r| r.eq_ignore_ascii_case(name)))
+        });
         if !touched && !defaulted {
             continue;
         }
@@ -21288,6 +21395,35 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                 _ => false,
             };
         }
+        // What is computed from a dropped column goes first: an index's key
+        // column always, another generated column with `CASCADE`.
+        if let lexer_alter::AlterAction::DropColumn { name, cascade, .. } = &plan.action {
+            let over = database.schema_view(&plan.table_name).map(|v| generated_over(v.schema(), name)).unwrap_or_default();
+            // Refused before anything goes: an index dropped first stayed
+            // dropped.
+            if !*cascade && let Some(user) = over.iter().find(|g| !crate::core::rql::expression_key::is_column(g)) {
+                return ddl_error(&column_is_read(&plan.table_name, name, user));
+            }
+            for g in &over {
+                // `IF EXISTS`: an index that reads one of these too went with it.
+                let drop = format!(
+                    "ALTER TABLE {} DROP COLUMN IF EXISTS {}",
+                    crate::core::rql::views::quote_ident(&plan.table_name),
+                    crate::core::rql::views::quote_ident(g)
+                );
+                let dropped = DROPPING_COMPANION.scope((), Box::pin(execute_alter_table(&drop, database, tx))).await;
+                if dropped.first() != Some(&0) {
+                    return dropped;
+                }
+                if !crate::core::rql::expression_key::is_column(g) {
+                    crate::core::notice::push(
+                        "NOTICE",
+                        "00000",
+                        format!("drop cascades to column {g} of table {}", plan.table_name),
+                    );
+                }
+            }
+        }
         let added_now = match (&plan.action, skipping) {
             (lexer_alter::AlterAction::AddColumn { name, .. }, false) => Some((plan.table_name.clone(), name.clone())),
             _ => None,
@@ -21304,7 +21440,7 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                 for (table_name, name) in added.drain(..).rev() {
                     let undo = lexer_alter::AlterTable {
                         table_name,
-                        action: lexer_alter::AlterAction::DropColumn { name, if_exists: true },
+                        action: lexer_alter::AlterAction::DropColumn { name, if_exists: true, cascade: false },
                     };
                     let undone = execute_alter_table_action(undo, database, tx).await;
                     if undone.first() == Some(&3u8) {
@@ -21321,6 +21457,33 @@ async fn execute_alter_table(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         added.extend(added_now);
     }
     result
+}
+
+/// PostgreSQL's refusal (2BP01) to drop `column` of `table`, which the
+/// generated column `user` reads.
+fn column_is_read(table: &str, column: &str, user: &str) -> String {
+    format!(
+        "cannot drop column {column} of table {table} because other objects depend on it: column {user} of table \
+         {table} depends on column {column} of table {table}"
+    )
+}
+
+/// The generated columns of `schema` computed from `column`: those a client
+/// declared, and the key columns of indexes over an expression. A collation's
+/// or a search's own companion goes with its column.
+fn generated_over(schema: &crate::core::row::schema::TableSchema, column: &str) -> Vec<String> {
+    let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
+    let reads = |text: &str| {
+        crate::core::rql::check::columns_read(text, &names).iter().any(|c| c.eq_ignore_ascii_case(column))
+    };
+    schema
+        .generated
+        .iter()
+        .filter(|g| !g.is_deleted && !g.column.eq_ignore_ascii_case(column) && names.iter().any(|n| n.eq_ignore_ascii_case(&g.column)))
+        .filter(|g| crate::core::rql::expression_key::is_column(&g.column) || !crate::core::rql::nullable::is_hidden(&g.column))
+        .filter(|g| g.either(reads))
+        .map(|g| g.column.clone())
+        .collect()
 }
 
 /// Frees a column name still held by a dropped column.
@@ -21604,7 +21767,8 @@ async fn text_type_change(
         if legacy && matches!(wanted, Some(TextTypmod::Bpchar(_))) {
             let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
             for check in schema.checks.iter().filter(|c| !c.is_deleted) {
-                let reads = crate::core::rql::check::columns_read(&check.expression, &names);
+                let judged = check.current(Some(database.id))?;
+                let reads = crate::core::rql::check::columns_read(&judged, &names);
                 if !reads.iter().any(|c| c.eq_ignore_ascii_case(&field.name)) {
                     continue;
                 }
@@ -21619,10 +21783,10 @@ async fn text_type_change(
                                 && !matches!(f.text_typmod(), Some(TextTypmod::Bpchar(_)))
                         })
                 });
-                if still_declined && compares_bpchar(&check.expression) {
+                if still_declined && compares_bpchar(&judged) {
                     continue;
                 }
-                let normalized = crate::core::rql::check::normalize_expression(&check.expression);
+                let normalized = crate::core::rql::check::normalize_expression(&judged);
                 let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1");
                 if !run_subquery(&probe, database, tx).await?.is_empty() {
                     return Err(format!(
@@ -21952,7 +22116,7 @@ async fn retype_numeric(
     let reads_column = |text: &str| {
         crate::core::rql::check::columns_read(text, &names).iter().any(|c| c.eq_ignore_ascii_case(&field.name))
     };
-    if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && reads_column(&g.expression)) {
+    if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && g.either(reads_column)) {
         return Err(format!(
             "cannot alter type of a column used by a generated column: column \"{}\" is used by generated \
              column \"{}\" (not supported)",
@@ -21968,8 +22132,8 @@ async fn retype_numeric(
     let mut check_reading: Option<String> = None;
     if let NumericForm::Scaled { precision, scale } | NumericForm::Declared { precision, scale } = to {
         let cast = format!("::numeric({precision},{scale})");
-        for check in schema.checks.iter().filter(|c| !c.is_deleted && reads_column(&c.expression)) {
-            let normalized = crate::core::rql::check::normalize_expression(&check.expression);
+        for check in schema.checks.iter().filter(|c| !c.is_deleted && c.either(reads_column)) {
+            let normalized = crate::core::rql::check::normalize_expression(&check.current(Some(database.id))?);
             let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &cast);
             let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
             match run_subquery(&probe, database, reader).await {
@@ -23506,7 +23670,7 @@ async fn execute_alter_table_action(
                 Err(failure) => reload_failed(failure, ""),
             };
         }
-        AlterAction::DropColumn { name, if_exists } => {
+        AlterAction::DropColumn { name, if_exists, .. } => {
             // The live column of the name: a dropped one holding it is not a
             // column, and re-tombstoning it left the live column standing.
             let field = match schema
@@ -23531,6 +23695,13 @@ async fn execute_alter_table_action(
                     };
                 }
             };
+
+            // A generated column that reads it holds it, as in PostgreSQL:
+            // without the column no row could be written. `CASCADE` and an
+            // index's key column have gone by now (`execute_alter_table`).
+            if let Some(user) = generated_over(&schema, &field.name).first() {
+                return ddl_error(&column_is_read(&plan.table_name, &name, user));
+            }
 
             // The partial unique indexes, the column, its companion and its
             // declarations go as the reload's work, all or nothing (B5): a
@@ -24314,7 +24485,7 @@ async fn execute_alter_table_action(
                         let zoned_check = schema
                             .checks
                             .iter()
-                            .find(|c| !c.is_deleted && mentions(&c.expression) && crate::core::sql_scan::has_zoned_timestamp_literal(&c.expression));
+                            .find(|c| !c.is_deleted && c.either(mentions) && crate::core::sql_scan::has_zoned_timestamp_literal(&c.expression));
                         if let Some(text) = zoned_default.map(str::to_string).or_else(|| zoned_check.map(|c| c.expression.clone())) {
                             return ddl_error(&format!(
                                 "ALTER COLUMN {} TYPE cannot change between timestamp and timestamptz while its \
@@ -24326,7 +24497,7 @@ async fn execute_alter_table_action(
                         // A generated column reading this one: PostgreSQL
                         // refuses to alter the type of a column a generated
                         // column uses, whatever the expression holds.
-                        if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && mentions(&g.expression)) {
+                        if let Some(g) = schema.generated.iter().find(|g| !g.is_deleted && g.either(mentions)) {
                             return ddl_error(&format!(
                                 "cannot alter type of a column used by a generated column: column \"{}\" is used \
                                  by generated column \"{}\" (not supported)",

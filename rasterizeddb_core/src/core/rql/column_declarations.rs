@@ -613,7 +613,10 @@ impl Declarations {
             }
         }
         for c in self.checks.live_all() {
-            if mentions(&c.expression, table, name) && !check_compiles(&c.expression, fields) {
+            // Named by the client's text alone: an argument the function's
+            // body did not use, which its next body may.
+            let argument = c.written.as_deref().is_some_and(|w| mentions(w, table, name) && !mentions(&c.expression, table, name));
+            if argument || (mentions(&c.expression, table, name) && !check_compiles(&c.expression, fields)) {
                 self.checks.retire(&c.name);
             }
         }

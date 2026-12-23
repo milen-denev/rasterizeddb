@@ -889,6 +889,12 @@ levels deep are refused (54001), and a child's row that a `BEFORE` trigger
 keeps fails the parent's write (23503), where PostgreSQL leaves it without a
 parent.
 
+`INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
+whether or not a row conflicts, and the row-level ones for each row it
+changes. For any write, an `AFTER … FOR EACH ROW` trigger runs right after its
+row is written; PostgreSQL runs them after the last row. An `ON CONFLICT` by a
+role whose new rows a row-level security policy checks is refused (0A000).
+
 A role that writes a row needs `EXECUTE` on the functions called by the
 `DEFAULT`s it leaves columns to, as in PostgreSQL. For the functions of a
 `CHECK`, a generated column or an expression index PostgreSQL asks the same;
