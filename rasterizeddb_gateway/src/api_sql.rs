@@ -55,11 +55,13 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use rastcp::mux::MuxClient;
 use rasterizeddb_router::rshard::{AuthKeys, Request, Response};
 use serde_json::{Value, json};
 
 use crate::api::{ApiContext, Reply};
 use crate::hooks::Pin as UserPin;
+use crate::login_keys::{self, KeysFrom};
 use crate::scram;
 use crate::state::Shared;
 
@@ -196,44 +198,47 @@ fn refuse(status: u16, sqlstate: &str, message: impl Into<String>) -> Reply {
     (status, json!({ "error": message.into(), "sqlstate": sqlstate, "ran": false }))
 }
 
-/// The role's keys: the login cache's, or its shard's.
-async fn keys_of(shared: &Shared, database: &str, role: &str, shards: &[u32]) -> Result<AuthKeys, String> {
-    if let Some(k) = shared.auth.get(database, role) {
-        return Ok(k);
-    }
+/// A connection to a shard that has said Hello.
+async fn greet(shared: &Shared, shard: u32) -> Result<MuxClient, String> {
     let map = shared.map.get();
-    let mut last: Result<AuthKeys, String> = Err("the map has no shards".to_string());
-    for id in shards {
-        let Some(addr) = map.shard(*id).map(|s| s.addr.clone()) else {
-            last = Err(format!("shard {id} is not in the map"));
-            continue;
-        };
-        last = fetch_keys(shared, *id, &addr, database, role).await;
-        if matches!(&last, Ok(k) if k.found) {
-            break;
-        }
+    let addr = map.shard(shard).map(|s| s.addr.clone()).ok_or_else(|| format!("shard {shard} is not in the map"))?;
+    let hello = Request::Hello { cluster_id: map.cluster_id(), gateway: format!("{} api", shared.cfg.gateway_name), map_epoch: map.epoch(), map_digest: map.digest() }.encode();
+    drop(map);
+    let client = crate::core::build_client(shared, &addr)?;
+    client.connect().await.map_err(|e| format!("shard {shard}: {e}"))?;
+    let b = client.send(&hello).await.map_err(|e| format!("shard {shard}: {e}"))?;
+    crate::meter::record_unmetered(hello.len(), hello.len(), b.len(), b.len());
+    match Response::decode(&b)? {
+        Response::HelloOk { .. } => Ok(client),
+        Response::Refused(r) => Err(format!("shard {shard}: {}", r.message)),
+        other => Err(format!("shard {shard} answered Hello with kind {:#04x}", other.kind())),
     }
-    let k = last?;
-    shared.auth.put(database, role, k.clone());
-    Ok(k)
 }
 
-async fn fetch_keys(shared: &Shared, shard: u32, addr: &str, database: &str, role: &str) -> Result<AuthKeys, String> {
-    let client = crate::core::build_client(shared, addr)?;
-    client.connect().await.map_err(|e| format!("shard {shard}: {e}"))?;
-    let map = shared.map.get();
-    let hello = Request::Hello { cluster_id: map.cluster_id(), gateway: format!("{} api", shared.cfg.gateway_name), map_epoch: map.epoch(), map_digest: map.digest() };
-    for (req, auth) in [(hello.encode(), false), (Request::AuthFetch { database: database.to_string(), role: role.to_string() }.encode(), true)] {
-        let b = client.send(&req).await.map_err(|e| format!("shard {shard}: {e}"))?;
-        crate::meter::record_unmetered(req.len(), req.len(), b.len(), b.len());
-        match (Response::decode(&b)?, auth) {
-            (Response::HelloOk { .. }, false) => {}
-            (Response::AuthKeys(k), true) => return Ok(k),
-            (Response::Refused(r), _) => return Err(format!("shard {shard}: {}", r.message)),
-            (other, _) => return Err(format!("shard {shard} answered with kind {:#04x}", other.kind())),
-        }
+/// What each of the shards `from` names answers. The connections go to
+/// `open`: the statement runs on its shard's.
+async fn ask(shared: &Shared, from: &KeysFrom, open: &Mutex<Vec<(u32, MuxClient)>>) -> Vec<Result<AuthKeys, String>> {
+    let mut calls = Vec::with_capacity(from.shards.len());
+    for &id in &from.shards {
+        calls.push(ask_shard(shared, id, &from.ask, open));
     }
-    Err(format!("shard {shard} gave no keys"))
+    login_keys::all(calls).await
+}
+
+async fn ask_shard(shared: &Shared, shard: u32, req: &[u8], open: &Mutex<Vec<(u32, MuxClient)>>) -> Result<AuthKeys, String> {
+    let client = greet(shared, shard).await?;
+    // Connecting takes longer than `LEAST`: the lookup has it for itself.
+    let least = tokio::time::Instant::now() + login_keys::LEAST;
+    let b = client.send(req).await.map_err(|e| format!("shard {shard}: {e}"))?;
+    crate::meter::record_unmetered(req.len(), req.len(), b.len(), b.len());
+    let keys = match Response::decode(&b)? {
+        Response::AuthKeys(k) => k,
+        Response::Refused(r) => return Err(format!("shard {shard}: {}", r.message)),
+        other => return Err(format!("shard {shard} answered with kind {:#04x}", other.kind())),
+    };
+    tokio::time::sleep_until(least).await;
+    open.lock().unwrap_or_else(|e| e.into_inner()).push((shard, client));
+    Ok(keys)
 }
 
 /// What a batch gave.
@@ -371,18 +376,15 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
     // Before the keys are read: a database dropped after this is not run in.
     let since = shared.ended.now();
 
-    // Where the role's keys are, as a PostgreSQL login looks for them.
+    // The role's keys, asked for as a PostgreSQL login asks.
     let map = shared.map.get();
     let home = shared.home(&map);
+    let from = KeysFrom::of(shared, &map, &req.database, &req.role);
+    drop(map);
     let routed = shared.cfg.user_routing != crate::config::UserRoutingMode::Off;
     let pin = if routed { shared.hooks.user_routing.pin(&req.database, &req.role) } else { UserPin::None };
-    let key_shards: Vec<u32> = match &pin {
-        UserPin::Shard(id) | UserPin::Paused(id) => vec![*id],
-        UserPin::Refuse(_) => std::iter::once(home).chain(map.shards().iter().map(|s| s.id).filter(|id| *id != home)).collect(),
-        UserPin::None => vec![home],
-    };
-    drop(map);
-    let keys = match keys_of(shared, &req.database, &req.role, &key_shards).await {
+    let open = Mutex::new(Vec::new());
+    let keys = match from.read(shared, ask(shared, &from, &open)).await {
         Ok(k) => k,
         Err(e) => return refuse(502, "08006", format!("the role's shard cannot be reached to authenticate: {e}")),
     };
@@ -417,9 +419,12 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
         }
         UserPin::None => home,
     };
-    let Some(addr) = shared.map.get().shard(shard).map(|s| s.addr.clone()) else {
+    if shared.map.get().shard(shard).is_none() {
         return refuse(502, "08006", format!("shard {shard} is not in the map"));
-    };
+    }
+    // The connection its keys came over, for the first try.
+    let open = open.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut kept: Option<MuxClient> = open.into_iter().find(|(id, _)| *id == shard).map(|(_, c)| c);
 
     // The database's share of this gateway, as a session and a statement.
     let Ok(slot) = shared.hooks.limits.of(&req.database).session() else {
@@ -442,8 +447,19 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
         if shared.ended.is_over(&req.database, since) {
             return refuse(403, "57P01", crate::state::ended_message(&req.database));
         }
-        match run(shared, shard, &addr, &req, epoch).await {
+        let reused = kept.is_some();
+        let client = match kept.take() {
+            Some(c) => Ok(c),
+            None => greet(shared, shard).await,
+        };
+        let done = match client {
+            Ok(c) => run(shared, shard, c, &req, epoch).await,
+            Err(e) => Err(e),
+        };
+        match done {
             Ok(reply) => return reply,
+            // It may have closed while the statement waited for its turn.
+            Err(_) if reused => {}
             Err(down) if std::time::Instant::now() >= deadline => return refuse(502, "08006", down),
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
         }
@@ -452,11 +468,7 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
 
 /// The statement's answer, or `Err` when the shard could not be reached or
 /// is stopping and nothing of the statement was sent.
-async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest, login_epoch: Option<u64>) -> Result<Reply, String> {
-    let client = crate::core::build_client(shared, addr)?;
-    if let Err(e) = client.connect().await {
-        return Err(format!("shard {shard}: {e}"));
-    }
+async fn run(shared: &Shared, shard: u32, client: MuxClient, req: &SqlRequest, login_epoch: Option<u64>) -> Result<Reply, String> {
     let call = |r: Vec<u8>| {
         let client = &client;
         async move {
@@ -464,15 +476,6 @@ async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest, login_ep
             crate::meter::record_unmetered(r.len(), r.len(), b.len(), b.len());
             Response::decode(&b)
         }
-    };
-    let map = shared.map.get();
-    let hello = Request::Hello { cluster_id: map.cluster_id(), gateway: format!("{} api", shared.cfg.gateway_name), map_epoch: map.epoch(), map_digest: map.digest() };
-    drop(map);
-    let epoch = match call(hello.encode()).await {
-        Ok(Response::HelloOk { map_epoch, .. }) => map_epoch,
-        Ok(Response::Refused(r)) => return Err(format!("shard {shard}: {}", r.message)),
-        Ok(other) => return Ok(refuse(502, "08006", format!("shard {shard} answered Hello with kind {:#04x}", other.kind()))),
-        Err(e) => return Err(e),
     };
     let session = u64::from_le_bytes(scram::random_bytes::<8>());
     let open = Request::OpenSession {
@@ -483,8 +486,12 @@ async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest, login_ep
         gateway: shared.cfg.gateway_name.clone(),
         pinned: false,
     };
-    let backend_key = match call(open.encode()).await {
-        Ok(Response::SessionOpened { backend_key, .. }) => backend_key,
+    // The map epoch is the shard's of now: the connection may have waited.
+    let (backend_key, epoch) = match call(open.encode()).await {
+        Ok(Response::SessionOpened { backend_key, map_epoch, .. }) => (backend_key, map_epoch),
+        // The connection was lost and opened again by this very request, so
+        // it has said no Hello: the caller takes a new one.
+        Ok(Response::Refused(r)) if r.before_effect && r.sqlstate == rasterizeddb_router::rshard::HELLO_FIRST => return Err(format!("shard {shard}: the connection was lost")),
         Ok(Response::Refused(r)) if r.before_effect && r.sqlstate == rasterizeddb_router::rshard::STOPPING => return Err(format!("shard {shard} is restarting")),
         Ok(Response::Refused(r)) => {
             // The role may have other keys than the cached ones: the next

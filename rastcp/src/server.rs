@@ -798,6 +798,12 @@ impl TcpServer {
         self.stop.is_stopping()
     }
 
+    /// The most connections it has open at once: what it was asked for,
+    /// within what the process's descriptors allow.
+    pub fn max_connections(&self) -> usize {
+        self.max_connections
+    }
+
     pub fn active_connections(&self) -> usize {
         self.current_connections
             .load(std::sync::atomic::Ordering::Relaxed)

@@ -1473,3 +1473,11 @@ async fn tenants_process_wide_commands_need_the_operator() {
     assert!(clerk.call(&["CONFIG", "SET", "timeout", "0"]).await.starts_with("-NOPERM"));
     assert!(clerk.call(&["FLUSHALL"]).await.starts_with("-NOPERM"));
 }
+
+/// INFO names the port a customer of a shared server came to, not where the
+/// server behind it listens; an unshared one names its own.
+#[test]
+fn info_names_the_port_a_customer_came_to() {
+    assert_eq!(super::server::shown_port(16_400, true), 6379);
+    assert_eq!(super::server::shown_port(16_400, false), 16_400);
+}

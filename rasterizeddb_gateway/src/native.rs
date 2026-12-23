@@ -34,6 +34,7 @@ use rasterizeddb_router::{KeyFamily, KeyValue};
 
 use crate::config::{AuthMode, UserRoutingMode};
 use crate::hooks::{Pin, RouteWatch};
+use crate::login_keys::{self, KeysFrom};
 use crate::scram;
 use crate::state::{Identity, Shared};
 
@@ -177,16 +178,6 @@ impl Links {
     }
 }
 
-/// Where a login lives: its route's shard, or the home shard.
-fn keys_shard(shared: &Shared, database: &str, role: &str) -> u32 {
-    if shared.cfg.user_routing != UserRoutingMode::Off
-        && let Pin::Shard(s) | Pin::Paused(s) = shared.hooks.user_routing.pin(database, role)
-    {
-        return s;
-    }
-    shared.home(&shared.map.local())
-}
-
 // --------------------------------------------------------------- login
 
 const C_HELLO: u8 = 0x01;
@@ -260,16 +251,22 @@ impl NativeScram {
     }
 
     async fn keys(&self, database: &str, role: &str) -> Result<AuthKeys, String> {
-        if let Some(k) = self.shared.auth.get(database, role) {
-            return Ok(k);
+        let from = KeysFrom::of(&self.shared, &self.shared.map.local(), database, role);
+        from.read(&self.shared, self.ask(&from)).await
+    }
+
+    /// What each of the shards `from` names answers.
+    async fn ask(&self, from: &KeysFrom) -> Vec<Result<AuthKeys, String>> {
+        let mut calls = Vec::with_capacity(from.shards.len());
+        for &id in &from.shards {
+            calls.push(self.ask_shard(id, &from.ask));
         }
-        let shard = keys_shard(&self.shared, database, role);
-        let req = Request::AuthFetch { database: database.to_string(), role: role.to_string() }.encode();
-        match self.links.call(&self.shared, shard, &req, None).await? {
-            Response::AuthKeys(k) => {
-                self.shared.auth.put(database, role, k.clone());
-                Ok(k)
-            }
+        login_keys::all(calls).await
+    }
+
+    async fn ask_shard(&self, shard: u32, req: &[u8]) -> Result<AuthKeys, String> {
+        match self.links.call(&self.shared, shard, req, None).await? {
+            Response::AuthKeys(k) => Ok(k),
             Response::Refused(r) => Err(format!("{}: {}", r.sqlstate_str(), r.message)),
             other => Err(format!("unexpected reply kind {:#04x} to AuthFetch", other.kind())),
         }
@@ -285,6 +282,9 @@ impl NativeScram {
             return Err(Self::refuse(channel, &user).await);
         }
         let database = named.unwrap_or_else(|| self.default_database.clone());
+        // The same for every name, so said before any is looked up: its time
+        // says nothing about them.
+        channel.send(&[S_SASL]).await?;
         // Before the keys are read: a drop of the database from here on ends
         // the connection.
         let since = self.shared.ended.now();
@@ -295,7 +295,9 @@ impl NativeScram {
         let admitted = crate::firewall::global().admit(&database, channel.peer().socket_addr().map(|a| a.ip()), "native");
         #[cfg(not(feature = "firewall"))]
         let admitted = true;
-        let keys = match self.keys(&database, &user).await {
+        let keys = self.keys(&database, &user).await;
+        let client_first = read_text(channel, C_SASL_INITIAL).await?;
+        let keys = match keys {
             Ok(k) => k,
             Err(e) => return Err(Self::say_no(channel, &format!("08006: the shard cannot be reached to authenticate: {e}")).await),
         };
@@ -304,9 +306,7 @@ impl NativeScram {
         } else {
             scram::Verifier::fake(&database, &user, &self.shared.salt_secret)
         };
-        channel.send(&[S_SASL]).await?;
         let binding: [u8; 32] = *channel.channel_binding();
-        let client_first = read_text(channel, C_SASL_INITIAL).await?;
         let (ex, server_first) = match scram::server_first_exporter(&client_first, &verifier, &scram::nonce()) {
             Ok(v) => v,
             Err(e) => return Err(Self::say_no(channel, &e).await),

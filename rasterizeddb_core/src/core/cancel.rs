@@ -387,19 +387,28 @@ impl StatementCancel {
             .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// Why it was asked to stop ([`Self::flag`]), its clock and its client
+    /// aside.
+    #[inline]
+    pub(crate) fn asked(&self) -> Option<CancelReason> {
+        match self.flagged.load(Ordering::Acquire) {
+            1 => Some(CancelReason::Timeout),
+            2 => Some(CancelReason::ClientWentAway),
+            3 => Some(CancelReason::UserRequest),
+            4 => Some(CancelReason::Deadlock),
+            5 => Some(CancelReason::OutOfMemory),
+            6 => Some(CancelReason::MemoryBudget),
+            _ => None,
+        }
+    }
+
     /// Why this statement should stop, if it should.
     ///
     /// Cheap enough for a per-batch check: an atomic load, and a clock read
     /// only when a deadline was actually set.
     pub fn tripped(&self) -> Option<CancelReason> {
-        match self.flagged.load(Ordering::Acquire) {
-            1 => return Some(CancelReason::Timeout),
-            2 => return Some(CancelReason::ClientWentAway),
-            3 => return Some(CancelReason::UserRequest),
-            4 => return Some(CancelReason::Deadlock),
-            5 => return Some(CancelReason::OutOfMemory),
-            6 => return Some(CancelReason::MemoryBudget),
-            _ => {}
+        if let Some(reason) = self.asked() {
+            return Some(reason);
         }
         if self.step_aside.load(Ordering::Relaxed) {
             self.hand_worker_over();
@@ -863,6 +872,11 @@ pub fn lock_timeout() -> crate::core::mvcc::table_locks::LockTimeout {
 pub struct SessionCancel {
     key: [u8; 4],
     current: std::sync::Mutex<Option<Arc<StatementCancel>>>,
+    /// What the session's statements are the parts of: a procedure or a batch
+    /// another protocol's front end runs here one statement at a time
+    /// (`proxied::PgBridge::begin_whole`). A cancel stops it with the
+    /// statement running, and none of them runs past its end.
+    whole: std::sync::Mutex<Option<Arc<StatementCancel>>>,
     /// What `pg_stat_activity` reports for this session.
     pub activity: std::sync::Mutex<Activity>,
     /// For a statement run under a token ([`register_token`]): the
@@ -1018,7 +1032,7 @@ pub fn overrun_lines() -> Vec<String> {
         registry().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(pid, s)| (*pid, s.clone())).collect();
     let mut out = Vec::new();
     for (pid, s) in sessions {
-        let Some(statement) = s.current.lock().unwrap_or_else(|e| e.into_inner()).clone() else { continue };
+        let Some(statement) = s.running() else { continue };
         let over = match statement.deadline {
             Some(at) => now >= at + OVERRUN_GRACE,
             None => now.saturating_duration_since(statement.started) >= UNBOUNDED_LOG_AFTER,
@@ -1039,7 +1053,7 @@ pub fn running_lines() -> Vec<String> {
         registry().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(pid, s)| (*pid, s.clone())).collect();
     let mut out = Vec::new();
     for (pid, s) in sessions {
-        if let Some(statement) = s.current.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(statement) = s.running() {
             out.push(describe(pid, &s, &statement, now));
         }
     }
@@ -1093,16 +1107,48 @@ pub enum Fold {
 }
 
 impl SessionCancel {
-    /// Stops the statement running now, if one is, for `reason`. `false`
-    /// when none is running.
+    /// Stops the statement running now, if one is, for `reason`, and what it
+    /// is a part of. `false` when none is running. A deadlock's victim is the
+    /// statement that waits and no more: a procedure's handler or a CATCH
+    /// takes that error, and tries again.
     pub fn flag_current(&self, reason: CancelReason) -> bool {
-        match self.current.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            Some(statement) => {
-                statement.flag(reason);
-                true
+        // The whole first: a part that starts meanwhile finds it asked to
+        // stop ([`Self::publish`]).
+        let mut stopped = false;
+        for slot in [&self.whole, &self.current] {
+            if reason == CancelReason::Deadlock && std::ptr::eq(slot, &self.whole) {
+                continue;
             }
-            None => false,
+            if let Some(statement) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                statement.flag(reason);
+                stopped = true;
+            }
         }
+        stopped
+    }
+
+    /// Makes the statements to come parts of `whole`, or with `None` of
+    /// nothing. One that was asked to stop passes that on to the next.
+    #[cfg_attr(not(any(feature = "mysql_wire", feature = "mssql_wire", feature = "sharding")), allow(dead_code))]
+    pub(crate) fn set_whole(&self, whole: Option<Arc<StatementCancel>>) {
+        let mut slot = self.whole.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(old), Some(new)) = (slot.as_ref(), whole.as_ref()) {
+            if let Some(reason) = old.asked() {
+                new.flag(reason);
+            }
+        }
+        *slot = whole;
+    }
+
+    /// When what the session's statements are parts of must have ended.
+    pub(crate) fn whole_ends(&self) -> Option<Instant> {
+        self.whole.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.deadline)
+    }
+
+    /// The statement running, or what it is a part of.
+    fn running(&self) -> Option<Arc<StatementCancel>> {
+        let whole = self.whole.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        whole.or_else(|| self.current.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     /// Makes `statement` the one a `CancelRequest` for this session stops,
@@ -1114,6 +1160,10 @@ impl SessionCancel {
     /// cannot clear its successor.
     pub fn publish(self: &Arc<Self>, statement: Arc<StatementCancel>) -> PublishedStatement {
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(statement.clone());
+        let stopped = self.whole.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|w| w.asked());
+        if let Some(reason) = stopped {
+            statement.flag(reason);
+        }
         PublishedStatement {
             session: self.clone(),
             statement,
@@ -1225,6 +1275,7 @@ pub fn register_session(key: [u8; 4]) -> CancelRegistration {
     let session = Arc::new(SessionCancel {
         key,
         current: std::sync::Mutex::new(None),
+        whole: std::sync::Mutex::new(None),
         activity: std::sync::Mutex::new(Activity::started()),
         within: std::sync::Weak::new(),
         #[cfg(feature = "sharding")]
@@ -1284,18 +1335,7 @@ pub fn cancel_request(pid: i32, key: i32) -> bool {
     if !keys_match(&session.key, &key.to_be_bytes()) {
         return false;
     }
-    let running = session
-        .current
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    match running {
-        Some(statement) => {
-            statement.flag(CancelReason::UserRequest);
-            true
-        }
-        None => false,
-    }
+    session.flag_current(CancelReason::UserRequest)
 }
 
 fn keys_match(a: &[u8; 4], b: &[u8; 4]) -> bool {
@@ -1374,6 +1414,7 @@ pub fn register_token(database: u64, user: &str, token: &str) -> Option<TokenReg
     let session = Arc::new(SessionCancel {
         key: [0; 4],
         current: std::sync::Mutex::new(None),
+        whole: std::sync::Mutex::new(None),
         activity: std::sync::Mutex::new(activity),
         within: outer.as_ref().map(Arc::downgrade).unwrap_or_default(),
         #[cfg(feature = "sharding")]
@@ -1400,18 +1441,7 @@ pub fn cancel_token(database: u64, user: &str, token: &str) -> bool {
     let Some(session) = session else {
         return false;
     };
-    let running = session
-        .current
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    match running {
-        Some(statement) => {
-            statement.flag(CancelReason::UserRequest);
-            true
-        }
-        None => false,
-    }
+    session.flag_current(CancelReason::UserRequest)
 }
 
 #[cfg(test)]
@@ -1524,6 +1554,38 @@ mod cancel_request_tests {
         drop(guard_a);
         assert!(cancel_request(reg.pid, reg.key), "b is still published");
         assert_eq!(b.tripped(), Some(CancelReason::UserRequest));
+    }
+
+    /// A request that comes between two statements of a procedure stops the
+    /// procedure and the next statement of it, and nothing after it.
+    #[test]
+    fn a_request_stops_what_the_statement_is_a_part_of() {
+        let reg = register_session([5; 4]);
+        let end = Instant::now() + std::time::Duration::from_secs(60);
+        let whole = Arc::new(StatementCancel::new(Some(end)));
+        reg.session.set_whole(Some(whole.clone()));
+        assert_eq!(reg.session.whole_ends(), Some(end));
+        let victim = Arc::new(StatementCancel::new(None));
+        let published = reg.session.publish(victim.clone());
+        assert!(reg.session.flag_current(CancelReason::Deadlock));
+        assert_eq!(victim.tripped(), Some(CancelReason::Deadlock));
+        assert_eq!(whole.tripped(), None, "a deadlock ends the statement that waits, not the procedure");
+        drop(published);
+        assert!(cancel_request(reg.pid, reg.key), "between two of its statements");
+        assert_eq!(whole.tripped(), Some(CancelReason::UserRequest));
+        let part = Arc::new(StatementCancel::new(None));
+        let published = reg.session.publish(part.clone());
+        assert_eq!(part.tripped(), Some(CancelReason::UserRequest));
+        drop(published);
+        let next = Arc::new(StatementCancel::new(None));
+        reg.session.set_whole(Some(next.clone()));
+        assert_eq!(next.tripped(), Some(CancelReason::UserRequest), "asked while one took the other's place");
+
+        reg.session.set_whole(None);
+        assert_eq!(reg.session.whole_ends(), None);
+        let after = Arc::new(StatementCancel::new(None));
+        let _published = reg.session.publish(after.clone());
+        assert_eq!(after.tripped(), None);
     }
 
     #[test]

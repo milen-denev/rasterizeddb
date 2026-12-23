@@ -369,6 +369,9 @@ fn limits_clause(v: &Value) -> Result<String, String> {
             return Err(format!("unknown limit {k:?} (connections, storage, statement_timeout)"));
         }
         let text = match v {
+            // As `null` reads in an answer: no such limit, which is what
+            // leaving it out of the statement sets.
+            Value::Null => continue,
             Value::Number(n) => n.to_string(),
             Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()) => s.clone(),
             _ => return Err(format!("limit {k}: a number, or text such as '20GB' or '60s'")),

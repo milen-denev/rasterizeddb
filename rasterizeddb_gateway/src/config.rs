@@ -98,7 +98,8 @@ pub struct Config {
     pub max_logins_per_address: usize,
     /// A file whose contents key the salt an unknown role is answered with.
     /// Give every gateway of a cluster the same one. Without it the salt is
-    /// keyed by the cluster's id, which they share too.
+    /// keyed by the configuration API's token, and without that by the
+    /// cluster's id, which is no secret (`scram::salt_secret`).
     pub login_salt_secret_file: Option<String>,
     /// Whether the operator's role (`api_shard_role`) may log in to a
     /// customer's database through a gateway with `user_routing = require`.

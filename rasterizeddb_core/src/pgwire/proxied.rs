@@ -20,6 +20,7 @@
 #![cfg_attr(not(any(feature = "mysql_wire", feature = "mssql_wire")), allow(dead_code))]
 
 use super::*;
+use crate::core::cancel::{CancelReason, StatementCancel};
 use crate::core::tenant_limits;
 
 /// Who a front end authenticated: the session's principal.
@@ -94,9 +95,18 @@ impl Drop for LoggingIn {
 /// open, `logging_in` of them not logged in yet. With `apart` (a tenancy
 /// policy is installed) sockets that never log in do not use up the places
 /// of customers who did, and are held to a number of their own that is not
-/// `max`, which a few addresses would fill.
+/// `max`, which a few addresses would fill. Whether one that logs in has a
+/// place is then said when it is known whose it is ([`node_is_full`],
+/// `tenant_limits::open`): the last ones are not everybody's.
 pub(crate) fn listener_is_full(active: usize, logging_in: usize, max: usize, apart: bool) -> bool {
-    if apart { active.saturating_sub(logging_in) >= max || logging_in >= max.max(crate::core::arrivals::ALL) } else { active >= max }
+    if apart { logging_in >= max.max(crate::core::arrivals::ALL) } else { active >= max }
+}
+
+/// Whether a front end's listener under a tenancy policy has no place for a
+/// connection that has logged in, one of the `active`, where nobody else
+/// says so: on a front-end node, whose sessions open behind its gateway.
+pub(crate) fn node_is_full(active: usize, logging_in: usize, max: usize) -> bool {
+    upstream().is_some() && crate::core::policy_hooks::installed() && active.saturating_sub(logging_in) > max
 }
 
 /// Cancels the statement of the session `(pid, key)` a bridge runs: here,
@@ -107,6 +117,11 @@ pub(crate) fn cancel(pid: i32, key: i32) {
             crate::core::cancel::cancel_request(pid, key);
         }
         Some(gateway) => {
+            // What the front end itself runs of it ends here.
+            let here = remotes().lock().get(&(pid, key)).copied();
+            if let Some((pid, key)) = here {
+                crate::core::cancel::cancel_request(pid, key);
+            }
             let gateway = gateway.to_string();
             tokio::spawn(async move {
                 if let Ok(mut s) = tokio::net::TcpStream::connect(&gateway).await {
@@ -118,6 +133,43 @@ pub(crate) fn cancel(pid: i32, key: i32) {
                 }
             });
         }
+    }
+}
+
+/// The sessions a front-end node holds on its gateway, `(pid, key)` there to
+/// `(pid, key)` here ([`Remote`]).
+fn remotes() -> &'static parking_lot::Mutex<HashMap<(i32, i32), (i32, i32)>> {
+    static REMOTES: std::sync::OnceLock<parking_lot::Mutex<HashMap<(i32, i32), (i32, i32)>>> = std::sync::OnceLock::new();
+    REMOTES.get_or_init(Default::default)
+}
+
+/// A front-end node's own cancel target for a session on its gateway: the
+/// procedures and batches run here, one statement at a time over there.
+struct Remote {
+    there: (i32, i32),
+    registration: crate::core::cancel::CancelRegistration,
+}
+
+impl Remote {
+    fn new(there: (i32, i32), user: &str, database: &str) -> Self {
+        let mut key = [0u8; 4];
+        crate::auth::fill_random(&mut key);
+        let registration = crate::core::cancel::register_session(key);
+        {
+            let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
+            a.user = user.to_string();
+            a.database = database.to_string();
+            a.state = "idle";
+            a.protocol = "proxied";
+        }
+        remotes().lock().insert(there, (registration.pid, registration.key));
+        Remote { there, registration }
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        remotes().lock().remove(&self.there);
     }
 }
 
@@ -271,7 +323,7 @@ where
         startup_statement_memory(&parameters),
     );
     // Before the front end hears that the session is open.
-    let _ = told.set(SessionTold { cancel: registration.session.clone(), limit_ms: startup.0 });
+    let _ = told.set(SessionTold { cancel: registration.session.clone(), limit_ms: startup.0, tenant_ms: tenant_timeout });
     send_startup_responses(&mut conn, registration.pid, registration.key).await?;
     let principal = Principal {
         name: login.user,
@@ -305,12 +357,25 @@ where
     result
 }
 
+fn ends_in(ms: u64) -> Option<std::time::Instant> {
+    (ms > 0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(ms))
+}
+
+fn sooner(a: Option<std::time::Instant>, b: Option<std::time::Instant>) -> Option<std::time::Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// What a session tells the bridge that opened it, for the statements' text
 /// the front end reads itself ([`PgBridge::reading`]).
 struct SessionTold {
     cancel: StdArc<crate::core::cancel::SessionCancel>,
     /// The `statement_timeout` it starts with.
     limit_ms: Option<u64>,
+    /// Its database's own limit, which no setting of the session's lifts.
+    tenant_ms: Option<u64>,
 }
 
 /// What a front end asked for when it opened a session.
@@ -364,6 +429,12 @@ pub(crate) struct PgNotice {
 }
 
 impl PgNotice {
+    /// An error of the engine's own, with the code its message has.
+    fn error(message: String) -> Self {
+        let code = sqlstate_for(&message).to_string();
+        PgNotice { severity: "ERROR".into(), code, message, ..Default::default() }
+    }
+
     pub(crate) fn parse(body: &[u8]) -> Self {
         let mut out = PgNotice::default();
         let mut p = 0usize;
@@ -488,7 +559,21 @@ pub(crate) struct PgBridge {
     /// The `statement_timeout` the front end set since
     /// ([`Self::limit_statements`]).
     limit_ms: Option<u64>,
+    /// What the front end runs as one ([`Self::begin_whole`]).
+    whole: Option<StdArc<StatementCancel>>,
+    /// When all of it must have ended, whatever its statements are given.
+    whole_ends: Option<std::time::Instant>,
+    /// Why it was stopped: nothing more of it runs.
+    stopped: Option<CancelReason>,
+    /// When it last asked, and gave its thread to the others.
+    looked: std::time::Instant,
+    /// On a front-end node: held for the life of the bridge.
+    _remote: Option<Remote>,
 }
+
+/// How long the front end's own steps go on before they ask again whether
+/// they may, and let the other sessions of the thread run.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(1);
 
 const BRIDGE_PIPE: usize = 256 * 1024;
 
@@ -562,6 +647,11 @@ impl PgBridge {
             watch: watched,
             told,
             limit_ms: None,
+            whole: None,
+            whole_ends: None,
+            stopped: None,
+            looked: std::time::Instant::now(),
+            _remote: None,
         };
         loop {
             let frame = bridge.next().await.map_err(OpenRefused::Io)?;
@@ -599,32 +689,146 @@ impl PgBridge {
     /// cancel and the client leaving end it (`cancel::text_read`). What ends
     /// a pass by unwinding is the statement's error; the session goes on.
     pub(crate) fn reading<T>(&self, bytes: usize, read: impl FnOnce() -> T) -> Result<T, PgNotice> {
-        use crate::core::cancel::{COUNTED_TEXT, STATEMENT_CANCEL, StatementCancel};
+        use crate::core::cancel::{COUNTED_TEXT, STATEMENT_CANCEL};
         use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
         let done = if bytes < COUNTED_TEXT {
             catch_unwind(AssertUnwindSafe(read))
         } else {
-            let told = self.told.get();
-            let deadline = self
-                .limit_ms
-                .or_else(|| told.and_then(|t| t.limit_ms))
-                .filter(|ms| *ms > 0)
-                .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
-            let signal = StatementCancel::new(deadline);
-            let signal = StdArc::new(match self.watch.clone() {
-                Some(watch) => signal.watching(Box::new(move || watch.gone())),
-                None => signal,
-            });
-            let _published = told.map(|t| t.cancel.publish(signal.clone()));
+            let whole = self.whole.as_ref().and_then(|_| self.told.get()).and_then(|t| t.cancel.whole_ends());
+            let signal = self.signal(sooner(self.own_deadline(), whole));
+            let _published = self.told.get().map(|t| t.cancel.publish(signal.clone()));
             catch_unwind(AssertUnwindSafe(|| STATEMENT_CANCEL.sync_scope(signal, read)))
         };
         done.or_else(|payload| {
             let Some(message) = crate::core::stack_limit::said(&*payload).map(str::to_string) else {
                 resume_unwind(payload)
             };
-            let code = sqlstate_for(&message).to_string();
-            Err(PgNotice { severity: "ERROR".into(), code, message, ..Default::default() })
+            Err(PgNotice::error(message))
         })
+    }
+
+    /// When a statement that starts now must have ended: the session's own
+    /// limit, never past its database's.
+    fn own_deadline(&self) -> Option<std::time::Instant> {
+        let told = self.told.get();
+        let asked = self.limit_ms.or_else(|| told.and_then(|t| t.limit_ms));
+        bounded_timeout(asked, told.and_then(|t| t.tenant_ms)).and_then(ends_in)
+    }
+
+    /// A signal that ends at `deadline`, and when the client has gone.
+    fn signal(&self, deadline: Option<std::time::Instant>) -> StdArc<StatementCancel> {
+        let signal = StatementCancel::new(deadline);
+        StdArc::new(match self.watch.clone() {
+            Some(watch) => signal.watching(Box::new(move || watch.gone())),
+            None => signal,
+        })
+    }
+
+    /// The front end begins what it runs itself as one: a stored procedure's
+    /// call, a batch. Its database's limit covers all of it, the session's
+    /// own each statement of it ([`Self::begin_statement`]); a cancel and the
+    /// client leaving end it, between two statements as in one. `false`, and
+    /// nothing begins, inside another. The front end asks as it goes
+    /// ([`Self::step`]) and says when it is over ([`Self::end_whole`]).
+    pub(crate) fn begin_whole(&mut self) -> bool {
+        if self.whole.is_some() {
+            return false;
+        }
+        self.whole_ends = self.told.get().and_then(|t| t.tenant_ms).and_then(ends_in);
+        self.stopped = None;
+        self.looked = std::time::Instant::now();
+        self.begin_statement();
+        true
+    }
+
+    /// One statement of a batch begins, a loop or a call counting as one: the
+    /// session's own limit is for each.
+    pub(crate) fn begin_statement(&mut self) {
+        if self.stopped.is_some() {
+            return;
+        }
+        let deadline = sooner(self.own_deadline(), self.whole_ends);
+        // With no limit to begin again, the signal there is goes on.
+        if deadline == self.whole_ends && self.whole.is_some() {
+            return;
+        }
+        let signal = self.signal(deadline);
+        if let Some(told) = self.told.get() {
+            told.cancel.set_whole(Some(signal.clone()));
+        }
+        self.whole = Some(signal);
+    }
+
+    /// What [`Self::begin_whole`] began is over.
+    pub(crate) fn end_whole(&mut self) {
+        if let Some(told) = self.told.get() {
+            told.cancel.set_whole(None);
+        }
+        self.whole = None;
+        self.whole_ends = None;
+        self.stopped = None;
+    }
+
+    /// Goes on with what `old`, the bridge this one replaces, was running
+    /// (`USE` in a procedure).
+    pub(crate) fn go_on_from(&mut self, old: &mut PgBridge) {
+        self.whole = old.whole.take();
+        self.whole_ends = old.whole_ends.take();
+        self.stopped = old.stopped.take();
+        self.looked = old.looked;
+        if self.stopped.is_none() && self.whole.is_some() {
+            if let Some(told) = self.told.get() {
+                told.cancel.set_whole(self.whole.clone());
+            }
+        }
+    }
+
+    /// Why what the front end runs must stop, if it must, as the error to
+    /// answer with. Once it is known nothing more of it may run, and what is
+    /// still sent (a ROLLBACK, the DROP of a temporary table) puts back what
+    /// it had begun: that is no longer a part of it.
+    pub(crate) fn over(&mut self) -> Option<PgNotice> {
+        if self.stopped.is_none() {
+            let reason = self.whole.as_ref()?.tripped()?;
+            self.stopped = Some(reason);
+            if let Some(told) = self.told.get() {
+                told.cancel.set_whole(None);
+            }
+        }
+        self.stopped.map(|reason| PgNotice::error(reason.eval_error().as_str().to_string()))
+    }
+
+    /// Whether what runs was found stopped ([`Self::over`]).
+    pub(crate) fn was_stopped(&self) -> bool {
+        self.stopped.is_some()
+    }
+
+    /// Whether it is time to ask again ([`Self::look`]): a step costs a clock
+    /// read otherwise.
+    pub(crate) fn step_due(&self) -> bool {
+        self.stopped.is_some()
+            || self.whole.as_ref().is_some_and(|w| w.asked().is_some() || self.looked.elapsed() >= LOOK_EVERY)
+    }
+
+    /// [`Self::over`] between two steps, the thread having been given back.
+    pub(crate) fn look(&mut self) -> Result<(), PgNotice> {
+        self.looked = std::time::Instant::now();
+        match self.over() {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
+    }
+
+    /// Between two steps of what the front end runs itself, every turn of a
+    /// loop included: the error when it must stop, and now and then the
+    /// thread's other tasks get their turn. A loop that sends the session
+    /// nothing waits for nothing, and kept its thread otherwise.
+    pub(crate) async fn step(&mut self) -> Result<(), PgNotice> {
+        if !self.step_due() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+        self.look()
     }
 
     fn message(&mut self, tag: u8, body: impl FnOnce(&mut Vec<u8>)) {
@@ -796,6 +1000,51 @@ impl PgBridge {
     /// Reads the next backend message, flushing what is queued first. A
     /// ReadyForQuery updates [`PgBridge::status`] as it passes.
     pub(crate) async fn next(&mut self) -> io::Result<Frame<'_>> {
+        self.fill().await?;
+        self.take()
+    }
+
+    /// The length of the whole message that has arrived, if one has.
+    fn arrived(&self) -> io::Result<Option<usize>> {
+        let avail = self.rbuf.len() - self.rpos;
+        if avail < 5 {
+            return Ok(None);
+        }
+        let len = i32::from_be_bytes(self.rbuf[self.rpos + 1..self.rpos + 5].try_into().unwrap());
+        if len < 4 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad backend frame"));
+        }
+        let total = 1 + len as usize;
+        Ok((avail >= total).then_some(total))
+    }
+
+    /// Whether [`Self::take`] has a message and nothing waits to be sent.
+    pub(crate) fn ready(&self) -> bool {
+        self.out.is_empty() && matches!(self.arrived(), Ok(Some(_)))
+    }
+
+    /// The message [`Self::fill`] waited for.
+    pub(crate) fn take(&mut self) -> io::Result<Frame<'_>> {
+        let Some(total) = self.arrived()? else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "no backend frame has arrived"));
+        };
+        let start = self.rpos;
+        self.rpos += total;
+        let tag = self.rbuf[start];
+        if tag == b'Z' && total >= 6 {
+            self.status = self.rbuf[start + 5];
+        }
+        // The statement that failed may have been stopped with all it is a
+        // part of: known before the front end sends anything to put it back.
+        if tag == b'E' {
+            let _ = self.over();
+        }
+        Ok(Frame { tag, body: &self.rbuf[start + 5..start + total] })
+    }
+
+    /// Sends what is queued and waits until a whole message has arrived. Not
+    /// to be dropped before it is done: what it was reading would be lost.
+    pub(crate) async fn fill(&mut self) -> io::Result<()> {
         self.flush().await?;
         // Drop what earlier frames used.
         if self.rpos > 0 && self.rpos == self.rbuf.len() {
@@ -809,30 +1058,13 @@ impl PgBridge {
             self.rpos = 0;
         }
         loop {
+            if self.arrived()?.is_some() {
+                return Ok(());
+            }
             let avail = self.rbuf.len() - self.rpos;
             if avail >= 5 {
-                let len =
-                    i32::from_be_bytes(self.rbuf[self.rpos + 1..self.rpos + 5].try_into().unwrap());
-                if len < 4 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "bad backend frame",
-                    ));
-                }
-                let total = 1 + len as usize;
-                if avail >= total {
-                    let start = self.rpos;
-                    self.rpos += total;
-                    let tag = self.rbuf[start];
-                    if tag == b'Z' && total >= 6 {
-                        self.status = self.rbuf[start + 5];
-                    }
-                    return Ok(Frame {
-                        tag,
-                        body: &self.rbuf[start + 5..start + total],
-                    });
-                }
-                self.rbuf.reserve_exact(total - avail);
+                let len = i32::from_be_bytes(self.rbuf[self.rpos + 1..self.rpos + 5].try_into().unwrap());
+                self.rbuf.reserve_exact(1 + len as usize - avail);
             }
             let old = self.rbuf.len();
             // What one read can bring, not the whole room: the room is
@@ -891,6 +1123,11 @@ impl PgBridge {
             watch: None,
             told: Default::default(),
             limit_ms: None,
+            whole: None,
+            whole_ends: None,
+            stopped: None,
+            looked: std::time::Instant::now(),
+            _remote: None,
         };
         // StartupMessage: protocol 3.0, user, database.
         let mut startup = 196608i32.to_be_bytes().to_vec();
@@ -954,6 +1191,13 @@ impl PgBridge {
                 _ => {}
             }
         }
+        let remote = Remote::new((bridge.pid, bridge.key), &login.user, database_name);
+        let _ = bridge.told.set(SessionTold {
+            cancel: remote.registration.session.clone(),
+            limit_ms: None,
+            tenant_ms: tenant_timeout_cap(database_name, login.superuser),
+        });
+        bridge._remote = Some(remote);
         // The session runs on the cluster, where the local bridge's
         // `IMPLICIT_ASSIGNMENT` does not reach.
         bridge.query(&format!("SET {} = on", crate::core::rql::assignment::IMPLICIT_PARAMETER));
@@ -1084,6 +1328,74 @@ mod reading_tests {
         assert_eq!(rows, 1);
         bridge.terminate().await;
     }
+
+    /// What a front end runs as one ends between two of its statements, with
+    /// its time or a cancel. What puts it back still runs, and what follows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_procedure_ends_between_its_statements() {
+        /// The error `sql` ends with, if any.
+        async fn run(bridge: &mut PgBridge, sql: &str) -> Option<String> {
+            bridge.query(sql);
+            let mut error = None;
+            loop {
+                let frame = bridge.next().await.unwrap();
+                match frame.tag {
+                    b'E' => error = Some(PgNotice::parse(frame.body).code),
+                    b'Z' => return error,
+                    _ => {}
+                }
+            }
+        }
+        async fn stops(bridge: &mut PgBridge) -> String {
+            let steps = async {
+                loop {
+                    if let Err(e) = bridge.step().await {
+                        return e.code;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(20), steps).await.expect("the steps end")
+        }
+        let catalog = DatabaseCatalog::open(None, "app").await.unwrap();
+        let login = ProxiedLogin {
+            user: "root".into(),
+            superuser: true,
+            authenticated: false,
+            database: "app".into(),
+            verifier: None,
+            bootstrap_user: None,
+            upstream_password: None,
+        };
+        let options = BridgeOptions {
+            login,
+            limits: ConnectionLimits::default(),
+            watch: None,
+            parameters: HashMap::from([("statement_timeout".to_string(), "1000".to_string())]),
+            lenient_booleans: true,
+            implicit_assignment: true,
+            room_given: false,
+            port: None,
+        };
+        let mut bridge = PgBridge::open(catalog, "app", options).await.unwrap();
+        assert!(bridge.begin_whole());
+        assert!(!bridge.begin_whole(), "one inside another is a part of it");
+        assert_eq!(run(&mut bridge, "SELECT 1").await, None);
+        assert_eq!(stops(&mut bridge).await, "57014", "its time");
+        assert!(bridge.was_stopped());
+        assert!(bridge.step().await.is_err(), "and nothing more of it runs");
+        assert_eq!(run(&mut bridge, "SELECT 1").await, None, "what puts it back does");
+        bridge.end_whole();
+        assert!(bridge.step().await.is_ok());
+
+        bridge.limit_statements(Some(0));
+        assert!(bridge.begin_whole());
+        assert!(bridge.step().await.is_ok());
+        cancel(bridge.pid, bridge.key);
+        assert_eq!(stops(&mut bridge).await, "57014", "a cancel between two statements");
+        bridge.end_whole();
+        assert_eq!(run(&mut bridge, "SELECT 1").await, None, "the next is none of it");
+        bridge.terminate().await;
+    }
 }
 
 #[cfg(test)]
@@ -1096,7 +1408,7 @@ mod tenant_limit_tests {
     #[test]
     fn sockets_that_never_log_in_do_not_fill_the_listener() {
         assert!(!listener_is_full(20, 15, 10, true), "5 logged in of 10");
-        assert!(listener_is_full(15, 5, 10, true), "10 logged in");
+        assert!(!listener_is_full(15, 5, 10, true), "10 logged in: the next may be the operator, who has a place");
         assert!(!listener_is_full(10, 10, 10, true), "10 silent sockets keep nobody out");
         let all = crate::core::arrivals::ALL;
         assert!(listener_is_full(all, all, 10, true), "all there may be logging in");

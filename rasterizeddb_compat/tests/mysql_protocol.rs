@@ -2241,3 +2241,161 @@ async fn mysql_point_reads_take_the_express_lane() {
         assert!(gone.is_none());
     }
 }
+
+/// How many sessions the server has, asked over PostgreSQL.
+async fn sessions(pg: &tokio_postgres::Client) -> i64 {
+    pg.query_one("SELECT COUNT(*) FROM pg_stat_activity", &[]).await.unwrap().get(0)
+}
+
+async fn postgres(s: &Servers) -> tokio_postgres::Client {
+    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname=postgres", s.pg_port);
+    let (pg, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    pg
+}
+
+/// The procedures of the tests below: none ends by itself, and some send the
+/// engine nothing.
+const ENDLESS: [(&str, &str); 6] = [
+    ("e_while", "WHILE TRUE DO SET @i = 1; END WHILE;"),
+    ("e_repeat", "REPEAT SET @i = 1; UNTIL FALSE END REPEAT;"),
+    ("e_loop", "l: LOOP ITERATE l; END LOOP;"),
+    ("e_handler", "DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; l: LOOP ITERATE l; END LOOP;"),
+    ("e_select", "DECLARE n INT; l: LOOP SELECT 1 INTO n; END LOOP;"),
+    (
+        "e_sleeping",
+        "DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; l: LOOP SELECT pg_sleep(60); END LOOP;",
+    ),
+];
+
+async fn endless(c: &mut sqlx::MySqlConnection) {
+    for (name, body) in ENDLESS {
+        let sql = format!("CREATE PROCEDURE {name}() BEGIN {body} END");
+        c.execute(sqlx::AssertSqlSafe(sql)).await.unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+/// A CALL is one statement: its time ends it wherever it is, no handler of
+/// its own goes on after that, and the session answers the next statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_call_ends_with_its_time() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    endless(&mut c).await;
+    c.execute("SET max_execution_time = 1000").await.unwrap();
+    for (name, _) in ENDLESS {
+        let call = sqlx::AssertSqlSafe(format!("CALL {name}()"));
+        let ended = tokio::time::timeout(wait, c.execute(call)).await.unwrap_or_else(|_| panic!("{name} did not end"));
+        let e = ended.err().unwrap_or_else(|| panic!("{name} ended without an error"));
+        assert_eq!(code(&e).0, Some(1317), "{name}: {e}");
+        let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(one, 1, "after {name}");
+    }
+}
+
+/// KILL QUERY ends a CALL between two statements of it, and a client that
+/// has gone leaves none running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_call_ends_with_a_kill_and_with_its_client() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start(MyAuth::Password);
+    let mut killer = mysql(&s).await;
+    endless(&mut killer).await;
+    let pg = postgres(&s).await;
+    let before = sessions(&pg).await;
+    for name in ["e_loop", "e_handler"] {
+        let mut c = mysql(&s).await;
+        let id: i64 = sqlx::query_scalar("SELECT CONNECTION_ID()").fetch_one(&mut c).await.unwrap();
+        let running = tokio::spawn(async move {
+            let ended = c.execute(sqlx::AssertSqlSafe(format!("CALL {name}()"))).await;
+            (ended.err(), c)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        killer.execute(sqlx::AssertSqlSafe(format!("KILL QUERY {id}"))).await.unwrap();
+        let (e, mut c) = tokio::time::timeout(wait, running).await.expect("the killed CALL ends").unwrap();
+        let e = e.expect("an error");
+        assert_eq!(code(&e).0, Some(1317), "{name}: {e}");
+        let one: i32 = sqlx::query_scalar("SELECT 1").fetch_one(&mut c).await.unwrap();
+        assert_eq!(one, 1);
+        c.close().await.unwrap();
+
+        let mut c = mysql(&s).await;
+        let call = c.execute(sqlx::AssertSqlSafe(format!("CALL {name}()")));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(500), call).await.is_err(), "it runs");
+        assert!(sessions(&pg).await > before, "its session is there");
+        drop(c);
+        let since = std::time::Instant::now();
+        while sessions(&pg).await > before {
+            assert!(since.elapsed() < wait, "{name} runs on without its client");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// More loops that wait for nothing than the server has threads: the other
+/// sessions still get their turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_loops_leave_the_threads_to_the_others() {
+    let wait = std::time::Duration::from_secs(30);
+    let s = start(MyAuth::Password);
+    let mut other = mysql(&s).await;
+    endless(&mut other).await;
+    let mut loops = Vec::new();
+    for _ in 0..8 {
+        let mut c = mysql(&s).await;
+        c.execute("SET max_execution_time = 5000").await.unwrap();
+        loops.push(tokio::spawn(async move { c.execute("CALL e_loop()").await.err().map(|e| code(&e).0) }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let began = std::time::Instant::now();
+    for _ in 0..5 {
+        let answer = sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&mut other);
+        assert_eq!(tokio::time::timeout(wait, answer).await.expect("an answer beside the loops").unwrap(), 1);
+    }
+    assert!(began.elapsed() < std::time::Duration::from_secs(4), "answered only when the loops had ended");
+    for l in loops {
+        assert_eq!(tokio::time::timeout(wait, l).await.expect("each ends").unwrap(), Some(Some(1317)));
+    }
+}
+
+/// An error in a handler's own body is not that handler's to handle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_handler_does_not_handle_itself() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute(
+        "CREATE PROCEDURE again()
+         BEGIN
+           DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'second';
+           SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'first';
+         END",
+    )
+    .await
+    .unwrap();
+    let e = c.execute("CALL again()").await.unwrap_err();
+    assert_eq!(code(&e).0, Some(1644), "{e}");
+    assert!(e.to_string().contains("second"), "{e}");
+
+    // A block further out handles it, and is the one that is left.
+    c.execute(
+        "CREATE PROCEDURE further_out()
+         BEGIN
+           SET @after = 0;
+           BEGIN
+             DECLARE EXIT HANDLER FOR SQLEXCEPTION SET @after = 1;
+             BEGIN
+               DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'second';
+               SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'first';
+               SET @after = 2;
+             END;
+             SET @after = 3;
+           END;
+         END",
+    )
+    .await
+    .unwrap();
+    c.execute("CALL further_out()").await.unwrap();
+    let after: i64 = sqlx::query_scalar("SELECT @after").fetch_one(&mut c).await.unwrap();
+    assert_eq!(after, 1);
+}

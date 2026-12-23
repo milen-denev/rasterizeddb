@@ -50,13 +50,13 @@ the file. A dash in a key means the same as an underscore.
 | `login_timeout_secs` | `30` | How long a PostgreSQL connection may take from its accept to the end of its login (`0`: no limit). A wait of the gateway's own for a shard does not count. On a gateway with `user_routing` the Redis front end has the same limit. |
 | `max_logins` | `10000` | PostgreSQL connections that have not logged in yet, in all (`0`: no limit). They are counted apart from `max_sessions`. Above it a new connection gets `53300`. |
 | `max_logins_per_address` | `1000` | The same for one client address, or one IPv6 /64 (`0`: no limit). A port forward counts the connections of its last 10 seconds instead: at most this many of one address and never more than 256, and at most 1024 on one forward. Raise it, or turn it off, where many clients reach the gateway through one proxy or NAT and connect at the same moment. |
-| `login_salt_secret_file` | — | A file of at least 16 bytes that keys the salt an unknown role is answered with (Authentication, below). Give every gateway of a cluster the same file. Without it the salt is keyed by the cluster's id, which they share too. A file that is named and cannot be read stops the start. |
+| `login_salt_secret_file` | — | A file of at least 16 bytes that keys the salt an unknown role is answered with (Authentication, below). Give every gateway of a cluster the same file (`openssl rand -hex 32`). Without it the salt is keyed by the token in `api_token_file`, when `api_listen` is set and the token has at least 32 characters; that is enough where every gateway has the same token, as the cloud kit gives them. Without either it is keyed by the cluster's id, which is no secret, and a gateway with `user_routing` warns about it at start. Changing what keys the salt changes the salts of unknown roles only, so do it rarely. A file that is named and cannot be read stops the start. |
 | `operator_logins` | `off` | `on`: the operator's role (`api_shard_role`) may log in to customers' databases through this gateway. Off, on a gateway with `user_routing = require`, it is answered as a role that does not exist, in every database but `api_shard_database`. The configuration API does not log in this way and is not affected. |
 | `shard_compression` | `off` | `zstd` or `zstd:LEVEL` (-7 to 22): after Hello each link to a shard asks it to compress (rshard `Compression`, 0x14), and from then on frames of at least `shard_compression_min_bytes` go compressed both ways, each only when that makes it smaller. A shard too old to know the request leaves that link uncompressed (logged). Worth it on links between machines: fan-out rows, partials and RETURNING rows compress well; on one host it costs CPU for nothing. `SHOW GATEWAY` reports it, with `shard_frames_compressed_in`/`_out` and `shard_compression_saved_bytes`. Built with the default `shard_compression` feature. The enterprise gateway's API sets a shard's own level over this one (`PUT /v1/shards/{id}/compression`, 1 to 19 or off): each link asks its shard again at its next call, on the live connection. |
 | `shard_compression_min_bytes` | 1024 | Frames shorter than this are sent as they are. |
 | `gather_max_bytes` | 256 MiB | A fan-out's gathered result. Past it the statement fails with `54000`; it is never truncated. |
 | `template_cache_per_core`, `template_cache_shared` | 4096, 65536 | Sizes of the route-template caches. |
-| `auth_cache_secs` | `60` | How long role keys fetched from the home shard are cached. |
+| `auth_cache_secs` | `60` | How long role keys fetched from a shard are kept. They serve only a login whose shard does not answer within a second: every other login asks the shard. |
 | `admin` | off | `host:port` for `GET /metrics` (Prometheus text) and a plain-text dump of `SHOW GATEWAY`. |
 | `native_listen`, `native_role`, `native_database` | off | The native front end (below). |
 | `drain_secs` | `30` | How long a SIGTERM drain waits for open sessions. |
@@ -338,14 +338,24 @@ What a pinned session gets:
 
 - **Method.** The gateway checks SCRAM-SHA-256 itself, against the role's
   StoredKey and ServerKey.
-- **Keys.** It fetches them from the home shard (`AuthFetch`) and caches
-  them for `auth_cache_secs`. It never holds a password.
+- **Keys.** It fetches them from the login's shard (`AuthFetch`) at every
+  login, and keeps them for `auth_cache_secs` for when that shard does not
+  answer. It never holds a password.
 - **TLS.** Over TLS it offers SCRAM-SHA-256-PLUS with
   `tls-server-end-point` channel binding.
 - **Unknown roles.** The exchange runs to the end with a made-up salt, so an
   unknown role and a wrong password look the same to the client (`28P01`).
   The salt depends on the database and the role, and is the same on every
   gateway of the cluster and after a restart (`login_salt_secret_file`).
+- **The time an answer takes.** The offer of SCRAM goes out before any name is
+  looked up. The next answer waits for a shard, and for at least a
+  millisecond, whether the names exist or not and whether or not the role
+  logged in a moment ago. With `user_routing = require` a login without a
+  route is refused like a wrong password (`28P01`), whatever its password:
+  one shard is asked, for a role of the operator's database, which costs it
+  as much as a login that has a route. Only a login refused by name (a
+  `refuse` route) is looked for on every shard, and hears so (`28000`) when
+  its password is right.
 - **A login belongs to its database.** When a tenant is dropped, or a
   database loses its last route, its open sessions end (`57P01`, on every
   front end of the gateway), its pooled shard sessions are closed, and its

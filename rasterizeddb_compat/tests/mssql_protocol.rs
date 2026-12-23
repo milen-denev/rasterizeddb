@@ -4626,3 +4626,71 @@ async fn tiberius_point_reads_take_the_express_lane() {
         assert_eq!(row.get::<i32, _>(1), Some(i));
     }
 }
+
+/// Batches that do not end by themselves.
+const ENDLESS: [&str; 6] = [
+    "DECLARE @i int = 0; WHILE 1 = 1 BEGIN SET @i = 1 END",
+    "WHILE 1 = 1 BEGIN WHILE 1 = 1 BEGIN CONTINUE END END",
+    "WHILE 1 = 1 BEGIN BEGIN TRY SELECT pg_sleep(60) END TRY BEGIN CATCH END CATCH END",
+    "EXEC sp_executesql N'WHILE 1 = 1 BEGIN CONTINUE END'",
+    "WAITFOR DELAY '00:01:00'",
+    "BEGIN TRY WAITFOR DELAY '00:01:00' END TRY BEGIN CATCH WAITFOR DELAY '00:01:00' END CATCH",
+];
+
+/// The time a statement has ends a loop, a wait and what they are in; no
+/// CATCH goes on after it, and the session answers the next batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_batches_end_with_their_time() {
+    let wait = std::time::Duration::from_secs(20);
+    let s = start();
+    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname=postgres", s.pg_port);
+    let (pg, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    pg.batch_execute("ALTER ROLE rasterized SET statement_timeout = '1s'").await.unwrap();
+    let mut c = connect(&s).await;
+    for sql in ENDLESS {
+        let ended = tokio::time::timeout(wait, batch(&mut c, sql)).await.unwrap_or_else(|_| panic!("did not end: {sql}"));
+        let e = ended.err().unwrap_or_else(|| panic!("ended without an error: {sql}"));
+        assert_eq!(number(&e), Some(3980), "{sql}: {e}");
+        let rows = batch(&mut c, "SELECT 1").await.unwrap();
+        assert_eq!(rows[0][0].get::<i32, _>(0), Some(1), "after {sql}");
+    }
+    // Each statement of a batch has that time, as each has in PostgreSQL.
+    let rows = batch(&mut c, "WAITFOR DELAY '00:00:00.6'; WAITFOR DELAY '00:00:00.6'; SELECT 2").await.unwrap();
+    assert_eq!(rows.last().unwrap()[0].get::<i32, _>(0), Some(2));
+    let e = batch(&mut c, "WAITFOR DELAY '-1'").await.unwrap_err();
+    assert_eq!(number(&e), Some(148), "{e}");
+}
+
+/// A client that has gone leaves no batch running, and more loops than the
+/// server has threads leave the other sessions their turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_batches_end_with_their_client() {
+    async fn sessions(pg: &tokio_postgres::Client) -> i64 {
+        pg.query_one("SELECT COUNT(*) FROM pg_stat_activity", &[]).await.unwrap().get(0)
+    }
+    let wait = std::time::Duration::from_secs(20);
+    let s = start();
+    let to = format!("host=127.0.0.1 port={} user=rasterized password={PASSWORD} dbname=postgres", s.pg_port);
+    let (pg, conn) = tokio_postgres::connect(&to, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let before = sessions(&pg).await;
+    let mut running = Vec::new();
+    for sql in ENDLESS {
+        let mut c = connect(&s).await;
+        running.push(tokio::spawn(async move { batch(&mut c, sql).await.is_ok() }));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let there = tokio::time::timeout(wait, sessions(&pg)).await.expect("an answer beside the loops");
+    assert!(there >= before + ENDLESS.len() as i64, "{there} sessions, {before} before");
+    // Dropped with its task: the connection closes.
+    for r in &running {
+        assert!(!r.is_finished(), "it runs");
+        r.abort();
+    }
+    let since = std::time::Instant::now();
+    while sessions(&pg).await > before {
+        assert!(since.elapsed() < wait, "a batch runs on without its client");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}

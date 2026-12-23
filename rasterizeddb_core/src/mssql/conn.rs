@@ -22,7 +22,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::core::database::Database;
 use crate::pgwire::proxied::{
-    BridgeOptions, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
+    BridgeOptions, Frame, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
     parse_row_description, tag_count,
 };
 use crate::sqlcompat::{Tok, Token, find_top, ident_sql, kw, split_commas};
@@ -365,6 +365,9 @@ struct Session {
     state_told: (bool, u8),
     state_seq: u32,
     try_depth: usize,
+    /// The statements about to run are the client's batch itself, not a
+    /// block's or a procedure's: the session's own time limit is for each.
+    outermost: bool,
     peer_watch: Option<StdArc<crate::pgwire::PeerWatch>>,
     /// @@NESTLEVEL: how deep in procedure calls.
     nest_level: u32,
@@ -451,14 +454,15 @@ pub(crate) async fn serve_connection(
         Ok(Err(e)) => return Err(e),
         Err(_) => return Ok(()),
     };
-    // Logged in: counted with the others that are, which may have filled the
-    // listener since this one was accepted. Without a policy the count at
-    // accept was of every connection, and `over_limit` was the whole answer.
+    // Logged in. Under a policy its session takes one of the port's places
+    // when it opens (`tenant_limits::open`). Without one the count at accept
+    // was of every connection, and `over_limit` was the whole answer.
     drop(logging_in);
-    if crate::core::policy_hooks::installed()
-        && shared.active.load(Ordering::Acquire).saturating_sub(shared.logging_in.load(Ordering::Acquire))
-            > shared.config.limits.max_connections
-    {
+    if crate::pgwire::proxied::node_is_full(
+        shared.active.load(Ordering::Acquire),
+        shared.logging_in.load(Ordering::Acquire),
+        shared.config.limits.max_connections,
+    ) {
         let out = wire.reply();
         tds::message(out, true, 17809, 1, 14, TOO_MANY_CONNECTIONS, SERVER_NAME, 1);
         tds::done(out, tds::TOKEN_DONE, tds::DONE_ERROR, 0, 0);
@@ -518,6 +522,7 @@ pub(crate) async fn serve_connection(
         in_rpc: false,
         last_done: None,
         try_depth: 0,
+        outermost: false,
         peer_watch: watch,
         nest_level: 0,
         return_value: None,
@@ -595,6 +600,7 @@ pub(crate) async fn serve_connection(
         }
     }
     let result = session.request_loop().await;
+    session.wire.stop_listening();
     session.drop_temps_at_close().await;
     if let Some(bridge) = session.bridge.take() {
         bridge.terminate().await;
@@ -1178,9 +1184,96 @@ fn parse_declarations(text: &str) -> Result<Vec<Decl>, TsqlError> {
     Ok(out)
 }
 
+/// The engine session's next message. The client is listened to meanwhile:
+/// its attention, or its leaving, cancels what runs. Read only when the
+/// request was over, an attention cancelled nothing.
+async fn answer<'a>(bridge: &'a mut PgBridge, wire: &mut Wire) -> io::Result<Frame<'a>> {
+    if !bridge.ready() {
+        let (pid, key) = (bridge.pid, bridge.key);
+        let filled = bridge.fill();
+        tokio::pin!(filled);
+        loop {
+            let listening = wire.listening();
+            tokio::select! {
+                biased;
+                done = &mut filled => {
+                    done?;
+                    break;
+                }
+                stop = wire.heard(), if listening => {
+                    if stop {
+                        crate::pgwire::proxied::cancel(pid, key);
+                    }
+                }
+            }
+        }
+    }
+    bridge.take()
+}
+
+/// Waits `span`, or with none only lets the thread's other tasks run.
+async fn pause(span: std::time::Duration) {
+    if span.is_zero() {
+        tokio::task::yield_now().await;
+    } else {
+        tokio::time::sleep(span).await;
+    }
+}
+
 impl Session {
     fn bridge(&mut self) -> &mut PgBridge {
         self.bridge.as_mut().expect("an open session has a bridge")
+    }
+
+    /// A batch or an RPC begins ([`PgBridge::begin_whole`]). A client that
+    /// asked to stop already is not listened to again, so it is told here.
+    fn begin_whole(&mut self) -> bool {
+        let began = self.bridge().begin_whole();
+        if began && self.wire.stop_asked() {
+            let bridge = self.bridge();
+            crate::pgwire::proxied::cancel(bridge.pid, bridge.key);
+        }
+        began
+    }
+
+    /// Before each statement of a batch, so on every turn of a loop: the
+    /// error when the batch must stop. No TRY handles it ([`Self::stopped`]).
+    async fn step(&mut self) -> Result<(), TsqlError> {
+        if self.bridge().step_due() { self.wait_a_turn(std::time::Duration::ZERO).await } else { Ok(()) }
+    }
+
+    /// Waits up to `span`, listening to the client; the error when the batch
+    /// must stop.
+    async fn wait_a_turn(&mut self, span: std::time::Duration) -> Result<(), TsqlError> {
+        let listening = self.wire.listening();
+        let stop = tokio::select! {
+            biased;
+            stop = self.wire.heard(), if listening => stop,
+            _ = pause(span) => false,
+        };
+        let bridge = self.bridge();
+        if stop {
+            crate::pgwire::proxied::cancel(bridge.pid, bridge.key);
+        }
+        bridge.look().map_err(|n| error_from_engine(&n))
+    }
+
+    /// `WAITFOR DELAY`: a wait that ends with the batch.
+    async fn wait(&mut self, span: std::time::Duration) -> Result<(), TsqlError> {
+        let end = std::time::Instant::now() + span;
+        loop {
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            self.wait_a_turn(left.min(crate::core::cancel::SLEEP_SLICE)).await?;
+        }
+    }
+
+    /// The error that stopped the batch, if one did: its limit, the client's
+    /// attention, or its leaving. Nothing more of the batch runs.
+    fn stopped(&mut self) -> Option<TsqlError> {
+        self.bridge().over().map(|n| error_from_engine(&n))
     }
 
     /// Runs `read`, a pass over about `bytes` bytes of a client's text, as
@@ -1321,11 +1414,14 @@ impl Session {
     async fn open(&mut self, database: &str) -> Result<(), TsqlError> {
         let options = self.bridge_options(database);
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
-            Ok(b) => {
+            Ok(mut b) => {
                 // What this database made of the login (its own role's
                 // attributes), for this front end's own checks.
                 self.login = b.login.clone();
                 self.wire.receiving.of(database);
+                if let Some(old) = self.bridge.as_mut() {
+                    b.go_on_from(old);
+                }
                 if let Some(old) = self.bridge.replace(b) {
                     old.terminate().await;
                 }
@@ -1473,6 +1569,13 @@ impl Session {
     }
 
     fn error_token(&mut self, e: &TsqlError) {
+        // A client that sent an attention is answered by its
+        // acknowledgement, as SQL Server answers it, not by an error.
+        if self.wire.attention_buffered() && self.bridge.as_ref().is_some_and(|b| b.was_stopped()) {
+            self.last_error = Some(e.clone());
+            self.error_number = e.number;
+            return;
+        }
         tds::message(
             self.wire.reply(),
             true,
@@ -1579,7 +1682,7 @@ impl Session {
     /// catalogue guard lets it through (`PgBridge::system_query`). Never
     /// `system` for a client's text.
     async fn silent_as(&mut self, sql: &str, system: bool) -> Result<String, PgNotice> {
-        let b = self.bridge();
+        let b = self.bridge.as_mut().expect("an open session has a bridge");
         if system {
             b.system_query(sql);
         } else {
@@ -1588,7 +1691,7 @@ impl Session {
         let mut error = None;
         let mut tag = String::new();
         loop {
-            let frame = match b.next().await {
+            let frame = match answer(b, &mut self.wire).await {
                 Ok(f) => f,
                 // The session ended after its error, which says why.
                 Err(_) if error.is_some() => break,
@@ -1649,7 +1752,7 @@ impl Session {
         params: &[(i16, Option<Vec<u8>>, u32)],
         system: bool,
     ) -> Result<(Vec<PgField>, Vec<Vec<Option<String>>>, String), PgNotice> {
-        let b = self.bridge();
+        let b = self.bridge.as_mut().expect("an open session has a bridge");
         if system {
             debug_assert!(params.is_empty(), "a catalogue statement carries its values as literals");
             b.system_query(sql);
@@ -1670,7 +1773,7 @@ impl Session {
         let mut rows = Vec::new();
         let mut tag = String::new();
         loop {
-            let frame = match b.next().await {
+            let frame = match answer(b, &mut self.wire).await {
                 Ok(f) => f,
                 // The session ended after its error, which says why.
                 Err(_) if error.is_some() => break,
@@ -1777,7 +1880,7 @@ impl Session {
         let mut ended = false;
         loop {
             let b = self.bridge.as_mut().unwrap();
-            let frame = match b.next().await {
+            let frame = match answer(b, &mut self.wire).await {
                 Err(_) if error.is_some() => {
                     ended = true;
                     break;
@@ -2340,7 +2443,12 @@ impl Session {
         let text = tds::utf16_text(&message.payload[r.pos..]);
         log::debug!("T-SQL batch: {text}");
         self.in_rpc = false;
-        self.batch(&text, None).await?;
+        let whole = self.begin_whole();
+        let ran = self.batch(&text, None).await;
+        if whole {
+            self.bridge().end_whole();
+        }
+        ran?;
         self.final_done();
         Ok(())
     }
@@ -2388,6 +2496,7 @@ impl Session {
             owns_temps: params.is_some(),
             ..Default::default()
         });
+        self.outermost = true;
         let r = self.run_list(text, &stmts, params).await;
         self.end_scope().await;
         let flow = match r {
@@ -2459,6 +2568,8 @@ impl Session {
         if !self.bridge().in_block() {
             return;
         }
+        // Kept or undone whole, also when the batch was stopped.
+        let _ = self.bridge().over();
         let undo = self.batch_compile_error;
         if undo {
             // DDL the batch ran is gone with it.
@@ -2502,13 +2613,32 @@ impl Session {
         Box<dyn std::future::Future<Output = io::Result<Result<Flow, TsqlError>>> + Send + 'a>,
     > {
         Box::pin(async move {
+            let outermost = std::mem::take(&mut self.outermost);
             for s in stmts {
+                if outermost {
+                    self.bridge().begin_statement();
+                }
                 match self.run(text, s, params).await? {
                     Ok(Flow::Next) => {}
                     Ok(flow) => return Ok(Ok(flow)),
                     Err(e) => {
                         if self.try_depth > 0 {
                             return Ok(Err(e));
+                        }
+                        // Stopped: what ran before stays, as after an
+                        // attention in SQL Server, and nothing after it runs.
+                        if let Some(stop) = self.stopped() {
+                            if e.state != 0 {
+                                self.error_token(&stop);
+                                self.statement_done(tds::DONE_ERROR, 0, 0);
+                            }
+                            let failed = self.bridge().status == b'E';
+                            if failed || (self.xact_abort && self.bridge().in_block()) {
+                                self.batch = None;
+                                let _ = self.silent("ROLLBACK").await;
+                                self.sync_transaction(false);
+                            }
+                            return Ok(Ok(Flow::Abort));
                         }
                         // State 0: written already, where it happened.
                         if e.state != 0 {
@@ -2563,6 +2693,9 @@ impl Session {
         Box<dyn std::future::Future<Output = io::Result<Result<Flow, TsqlError>>> + Send + 'a>,
     > {
         Box::pin(async move {
+            if let Err(e) = self.step().await {
+                return Ok(Err(e));
+            }
             match stmt {
                 Stmt::Simple(tokens) => self.simple(text, tokens, params).await,
                 Stmt::Block(body) => self.run_list(text, body, params).await,
@@ -2616,6 +2749,11 @@ impl Session {
                     match r {
                         Ok(flow) => Ok(Ok(flow)),
                         Err(e) => {
+                            // What stops the batch is no error a CATCH
+                            // handles.
+                            if let Some(stop) = self.stopped() {
+                                return Ok(Err(stop));
+                            }
                             self.last_error = Some(e.clone());
                             self.error_number = e.number;
                             self.run_list(text, catch, params).await
@@ -2947,9 +3085,11 @@ impl Session {
                     ("DELAY", Some(d)) => {
                         let parts: Vec<f64> = d.split(':').filter_map(|p| p.parse().ok()).collect();
                         let secs = parts.iter().fold(0.0, |acc, p| acc * 60.0 + p);
-                        tokio::time::sleep(std::time::Duration::from_secs_f64(secs.min(3600.0)))
-                            .await;
-                        Ok(Flow::Next)
+                        if secs >= 0.0 {
+                            self.wait(std::time::Duration::from_secs_f64(secs.min(3600.0))).await.map(|_| Flow::Next)
+                        } else {
+                            Err(TsqlError::new(148, format!("Incorrect time syntax in time string '{d}' used with WAITFOR.")))
+                        }
                     }
                     _ => Err(TsqlError::unsupported("WAITFOR other than DELAY")),
                 }
@@ -3643,7 +3783,21 @@ impl Session {
                         .filter(|t| *t >= 0)
                         .map(|t| std::time::Duration::from_millis(t as u64));
                     let shared = matches!(mode.as_str(), "shared" | "intentshared");
-                    super::applock::get(db, &resource, self.conn_id, owner, shared, timeout).await
+                    // In short waits, between which the batch may be stopped.
+                    let started = std::time::Instant::now();
+                    let mut waited = false;
+                    loop {
+                        let slice = crate::core::cancel::SLEEP_SLICE;
+                        let left = timeout.map(|t| t.saturating_sub(started.elapsed()));
+                        let wait = left.map_or(slice, |l| l.min(slice));
+                        let got = super::applock::get(db, &resource, self.conn_id, owner, shared, Some(wait)).await;
+                        if got == -1 && left.is_none_or(|l| l > wait) {
+                            waited = true;
+                            self.wait_a_turn(std::time::Duration::ZERO).await?;
+                            continue;
+                        }
+                        break if got == 0 && waited { 1 } else { got };
+                    }
                 };
                 if let Some(var) = status_var {
                     self.assign(&var, Value::Int(status as i64))?;
@@ -3752,7 +3906,12 @@ impl Session {
             };
             let more = r.remaining() > 0 && matches!(r.buf[r.pos], 0x80 | 0xff);
             self.rpc_outputs.clear();
-            let (status, failed) = self.call(&proc_name, params).await?;
+            let whole = self.begin_whole();
+            let called = self.call(&proc_name, params).await;
+            if whole {
+                self.bridge().end_whole();
+            }
+            let (status, failed) = called?;
             tds::return_status(self.wire.reply(), status);
             for (ordinal, name, oid, value) in std::mem::take(&mut self.rpc_outputs) {
                 let bytes = match value {
@@ -3957,6 +4116,7 @@ impl Session {
             owns_temps: true,
             ..Default::default()
         });
+        self.outermost = true;
         let r = self.run_list(sql, &stmts, Some(&ctx)).await;
         self.end_scope().await;
         match r? {
@@ -4079,12 +4239,21 @@ impl Session {
         for c in scope.local_cursors {
             self.cursors.remove(&c);
         }
+        // Dropped when the batch was stopped too: no part of it any more.
+        if !scope.drop.is_empty() {
+            let _ = self.bridge().over();
+        }
         for t in scope.drop {
             if let Err(e) = self
                 .silent_guarded(&format!("DROP TABLE IF EXISTS {}", ident_sql(&t)))
                 .await
             {
                 log::debug!("dropping {t} at the end of its scope: {}", e.message);
+                // A cancel came while it was dropped: it goes with the
+                // connection.
+                if !self.session_temps.contains(&t) {
+                    self.session_temps.push(t);
+                }
             }
         }
     }

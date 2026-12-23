@@ -625,6 +625,7 @@ pub(crate) fn repoint_copy(dir: &Path, to: &Path, from: &Path) -> io::Result<()>
 fn refuse_uncopyable(source: &Path) -> io::Result<()> {
     use crate::core::backup::cold;
     use crate::core::storage::TableBackend;
+    refuse_shared_location(source)?;
     let partitioned = cold::partitioned_on_stores(source);
     if !partitioned.is_empty() {
         let stores: std::collections::BTreeSet<&String> = partitioned.values().flatten().collect();
@@ -674,6 +675,20 @@ fn refuse_uncopyable(source: &Path) -> io::Result<()> {
 
 #[cfg(not(feature = "storage_pools"))]
 fn refuse_uncopyable(_source: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Refuses a customer's database with tables in a directory that another
+/// database uses and the operator has not confirmed: a copy takes the whole
+/// directory.
+#[cfg(feature = "storage_pools")]
+fn refuse_shared_location(source: &Path) -> io::Result<()> {
+    if crate::core::policy_hooks::installed() && crate::core::storage::shared_and_unconfirmed(source)? {
+        return Err(io::Error::other(
+            "cannot branch: a storage location this database has tables in waits for the operator of the server to \
+             confirm it",
+        ));
+    }
     Ok(())
 }
 
@@ -1377,6 +1392,11 @@ impl DatabaseCatalog {
         final_dir: &Path,
     ) -> io::Result<u64> {
         use crate::core::backup::manifest::RecoveryTarget;
+        // The backup took the same directories.
+        #[cfg(feature = "storage_pools")]
+        if let Some(served) = self.directory_of(source) {
+            refuse_shared_location(&served)?;
+        }
         let root = Path::new(self.root.as_deref().unwrap_or(""));
         let config = backup_config_for(root)?;
         let target = match point {

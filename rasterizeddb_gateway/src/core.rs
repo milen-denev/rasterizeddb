@@ -66,6 +66,26 @@ pub struct Link {
     reserves: Cell<bool>,
 }
 
+/// A call that waits for its shard, counted until it is dropped: a login
+/// that has other keys stops waiting before the shard is back.
+struct Waiting<'a> {
+    core: &'a Core,
+    since: Instant,
+}
+
+impl<'a> Waiting<'a> {
+    fn begin(core: &'a Core) -> Waiting<'a> {
+        core.counters.borrow_mut().shard_waits += 1;
+        Waiting { core, since: Instant::now() }
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.core.counters.borrow_mut().shard_waits_ended += 1;
+    }
+}
+
 impl Link {
     /// Sends `req` and decodes the reply. Hello goes first on a new
     /// connection. A reply carrying a newer map epoch is reported to the
@@ -81,15 +101,14 @@ impl Link {
         if wait.is_zero() {
             return self.call_once(core, req).await;
         }
-        let mut waiting: Option<Instant> = None;
+        let mut waiting: Option<Waiting> = None;
         loop {
             let down = match self.call_once(core, req).await {
                 Err(CallError::Down(e)) => e,
                 other => {
-                    if let Some(since) = waiting {
-                        let mut c = core.counters.borrow_mut();
-                        c.shard_waits_ended += 1;
-                        c.shard_wait_micros += since.elapsed().as_micros() as u64;
+                    if let Some(w) = &waiting {
+                        let since = w.since;
+                        core.counters.borrow_mut().shard_wait_micros += since.elapsed().as_micros() as u64;
                         if other.is_ok() {
                             log::info!("shard {} answers again: a call waited {} ms for it", self.shard, since.elapsed().as_millis());
                         }
@@ -97,13 +116,9 @@ impl Link {
                     return other;
                 }
             };
-            let since = *waiting.get_or_insert_with(|| {
-                core.counters.borrow_mut().shard_waits += 1;
-                Instant::now()
-            });
+            let since = waiting.get_or_insert_with(|| Waiting::begin(core)).since;
             // A gateway that is stopping answers now: its drain is short.
             if since.elapsed() >= wait || core.shared.draining.load(std::sync::atomic::Ordering::Acquire) {
-                core.counters.borrow_mut().shard_waits_ended += 1;
                 return Err(CallError::Down(format!("{down} (waited {} ms)", since.elapsed().as_millis())));
             }
             // The circuit's own probe time, never past the wait's end and
@@ -862,5 +877,22 @@ mod idle_tests {
         let login = core.shared.ended.now();
         assert!(core.keep_idle(key("shop", 2), 10, 1, 100, None, login));
         assert_eq!(core.take_idle(&key("shop", 2), 1).map(|s| s.id), Some(10));
+    }
+
+    #[tokio::test]
+    async fn a_call_given_up_while_it_waits_is_counted_as_ended() {
+        let mut cfg = Config::default();
+        cfg.shard_down_wait = Duration::from_secs(60);
+        let shared = Arc::new(crate::probe_shared(cfg));
+        let info = rasterizeddb_router::ShardInfo { id: 0, addr: "127.0.0.1:1".into(), standbys: vec![] };
+        shared.map.install(shared.map.get().with_shard_info(info).unwrap()).unwrap();
+        let core = Core::new(0, shared);
+        let link = core.link(0).unwrap();
+        // Down for longer than the test: nothing is dialled.
+        link.circuit.set(Circuit::Down { until: Instant::now() + Duration::from_secs(60), backoff: Duration::from_secs(5) });
+        let ask = Request::MapFetch.encode();
+        assert!(tokio::time::timeout(Duration::from_millis(5), link.call(&core, &ask)).await.is_err(), "it waits");
+        let c = core.counters.borrow();
+        assert_eq!((c.shard_waits, c.shard_waits_ended), (1, 1));
     }
 }

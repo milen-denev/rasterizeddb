@@ -15,6 +15,7 @@ use tokio::net::TcpStream;
 use crate::config::{AuthMode, UserRoutingMode};
 use crate::core::Core;
 use crate::hooks::Pin as UserPin;
+use crate::login_keys::{self, KeysFrom};
 use crate::pg::{self, MsgReader};
 use crate::scram;
 use crate::session::{Login, Session};
@@ -220,6 +221,15 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         return pg::write_all(s, &out).await;
     };
     let database = get("database").unwrap_or_else(|| role.clone());
+    if get("replication").is_some_and(|v| v != "false" && v != "0") {
+        pg::error(&mut out, "FATAL", "0A000", "replication connections are not supported through the gateway");
+        return pg::write_all(s, &out).await;
+    }
+    // The first answer is the same for every name, so it goes out before
+    // any is looked up: its time says nothing about them.
+    if shared.cfg.auth == AuthMode::Scram {
+        gate.within(offer_scram(s, cbind.is_some())).await?;
+    }
     // What the login is proven against is read after this: a drop of the
     // database from here on ends the session.
     let since = shared.ended.now();
@@ -244,28 +254,10 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         let _ = peer_addr;
         true
     };
-    if get("replication").is_some_and(|v| v != "false" && v != "0") {
-        pg::error(&mut out, "FATAL", "0A000", "replication connections are not supported through the gateway");
-        return pg::write_all(s, &out).await;
-    }
 
-    // A login pinned to its shard (G11) proves itself against that shard's
-    // roles: its database may live nowhere else. The pin is acted on (a
-    // refusal included) only after the proof.
-    let keys_from = match shared.cfg.user_routing {
-        UserRoutingMode::Off => KeysFrom::Home,
-        _ => match shared.hooks.user_routing.pin(&database, &role) {
-            UserPin::Shard(id) | UserPin::Paused(id) => KeysFrom::Shard(id),
-            // A refused role's shard is not known here: its keys are looked
-            // for on every shard, so a right password hears the refusal and
-            // not "password authentication failed".
-            UserPin::Refuse(_) => KeysFrom::AnyShard,
-            UserPin::None => KeysFrom::Home,
-        },
-    };
     let mut epoch = None;
     if shared.cfg.auth == AuthMode::Scram {
-        match authenticate(&core, s, &mut reader, &database, &role, cbind.as_ref(), keys_from, admitted, &mut gate).await? {
+        match authenticate(&core, s, &mut reader, &database, &role, cbind.as_ref(), admitted, &mut gate).await? {
             Ok(proven) => epoch = shared.checks_identity().then_some(proven),
             Err(msg) => {
                 core.counters.borrow_mut().auth_failures += 1;
@@ -396,10 +388,25 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// SCRAM-SHA-256 against the role's keys: their `role_epoch`. `Ok(Err(msg))`
-/// is a failed login, already counted by the caller; `Err` is the connection
-/// failing. One that is not `admitted` (the firewall) goes the same way with
-/// the same keys, and fails whatever it proves.
+/// AuthenticationSASL: the mechanisms, -PLUS first over TLS.
+async fn offer_scram<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, plus: bool) -> io::Result<()> {
+    let mut body = 10i32.to_be_bytes().to_vec();
+    if plus {
+        body.extend_from_slice(scram::MECHANISM_PLUS.as_bytes());
+        body.push(0);
+    }
+    body.extend_from_slice(scram::MECHANISM.as_bytes());
+    body.extend_from_slice(&[0, 0]);
+    let mut out = Vec::new();
+    pg::put(&mut out, b'R', &body);
+    pg::write_all(s, &out).await
+}
+
+/// SCRAM-SHA-256, offered already ([`offer_scram`]), against the role's
+/// keys: their `role_epoch`. `Ok(Err(msg))` is a failed login, already
+/// counted by the caller; `Err` is the connection failing. One that is not
+/// `admitted` (the firewall) goes the same way with the same keys, and fails
+/// whatever it proves.
 #[allow(clippy::too_many_arguments)]
 async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     core: &Core,
@@ -408,23 +415,21 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     database: &str,
     role: &str,
     cbind: Option<&[u8; 32]>,
-    keys_from: KeysFrom,
     admitted: bool,
     gate: &mut Gate,
 ) -> io::Result<Result<u64, String>> {
     let shared = &core.shared;
     let began = std::time::Instant::now();
-    let keys = match shared.auth.get(database, role) {
-        Some(k) => k,
-        None => match fetch_keys(core, database, role, keys_from).await {
-            Ok(k) => {
-                shared.auth.put(database, role, k.clone());
-                k
-            }
-            Err(e) => return Ok(Err(format!("08006: the home shard cannot be reached to authenticate: {e}"))),
-        },
-    };
+    let from = KeysFrom::of(shared, &core.map(), database, role);
+    let keys = from.read(shared, ask(core, &from)).await;
     gate.not_counting(began);
+    // Read before a failure is told too: closing on a message that was not
+    // read can cost the client the error.
+    let (t, m) = gate.within(reader.next(s)).await?;
+    let keys = match keys {
+        Ok(k) => k,
+        Err(e) => return Ok(Err(format!("08006: the home shard cannot be reached to authenticate: {e}"))),
+    };
     let verifier = if keys.found && keys.can_login && !shared.cfg.hides_operator(database, role) {
         scram::Verifier {
             iterations: keys.iterations,
@@ -437,19 +442,6 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
         scram::Verifier::fake(database, role, &shared.salt_secret)
     };
 
-    // AuthenticationSASL: the mechanisms, -PLUS first over TLS.
-    let mut body = 10i32.to_be_bytes().to_vec();
-    if cbind.is_some() {
-        body.extend_from_slice(scram::MECHANISM_PLUS.as_bytes());
-        body.push(0);
-    }
-    body.extend_from_slice(scram::MECHANISM.as_bytes());
-    body.extend_from_slice(&[0, 0]);
-    let mut out = Vec::new();
-    pg::put(&mut out, b'R', &body);
-    gate.within(pg::write_all(s, &out)).await?;
-
-    let (t, m) = gate.within(reader.next(s)).await?;
     if t != b'p' {
         return Ok(Err("expected a SASLInitialResponse".into()));
     }
@@ -469,7 +461,7 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let mut body = 11i32.to_be_bytes().to_vec();
     body.extend_from_slice(server_first.as_bytes());
-    out.clear();
+    let mut out = Vec::new();
     pg::put(&mut out, b'R', &body);
     gate.within(pg::write_all(s, &out)).await?;
 
@@ -497,42 +489,18 @@ async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// Where a login's keys are read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum KeysFrom {
-    /// The home shard's roles.
-    Home,
-    /// The shard the login is pinned to.
-    Shard(u32),
-    /// The first shard, home first, that has the role (a refused pin).
-    AnyShard,
-}
-
-async fn fetch_keys(core: &Core, database: &str, role: &str, from: KeysFrom) -> Result<AuthKeys, String> {
-    let map = core.map();
-    let home = core.shared.home(&map);
-    match from {
-        KeysFrom::Home => fetch_keys_on(core, database, role, home).await,
-        KeysFrom::Shard(id) => fetch_keys_on(core, database, role, id).await,
-        KeysFrom::AnyShard => {
-            let mut order: Vec<u32> = map.shards().iter().map(|s| s.id).filter(|&id| id != home).collect();
-            order.insert(0, home);
-            let mut last = None;
-            for id in order {
-                match fetch_keys_on(core, database, role, id).await {
-                    Ok(k) if k.found => return Ok(k),
-                    other => last = Some(other),
-                }
-            }
-            last.unwrap_or_else(|| Err("the map has no shards".to_string()))
-        }
+/// What each of the shards `from` names answers.
+async fn ask(core: &Core, from: &KeysFrom) -> Vec<Result<AuthKeys, String>> {
+    let mut calls = Vec::with_capacity(from.shards.len());
+    for &id in &from.shards {
+        calls.push(fetch_keys_on(core, &from.ask, id));
     }
+    login_keys::all(calls).await
 }
 
-async fn fetch_keys_on(core: &Core, database: &str, role: &str, home: u32) -> Result<AuthKeys, String> {
-    let link = core.link(home)?;
-    let req = Request::AuthFetch { database: database.to_string(), role: role.to_string() }.encode();
-    match link.call(core, &req).await {
+async fn fetch_keys_on(core: &Core, req: &[u8], shard: u32) -> Result<AuthKeys, String> {
+    let link = core.link(shard)?;
+    match link.call(core, req).await {
         Ok(Response::AuthKeys(k)) => Ok(k),
         Ok(Response::Refused(r)) => Err(format!("{} {}", r.sqlstate_str(), r.message)),
         Ok(other) => Err(format!("unexpected reply kind {:#04x} to AuthFetch", other.kind())),
@@ -738,6 +706,33 @@ mod firewall_tests {
                 salts.extend(before);
             }
             assert_ne!(salts[0], salts[1], "one role in two databases without it");
+        });
+    }
+
+    #[test]
+    fn the_first_answer_waits_for_no_shard_and_the_next_does_whatever_is_kept() {
+        let mut cfg = Config::default();
+        cfg.auth = AuthMode::Scram;
+        with_gateway_of(cfg, |addr, shared| async move {
+            // A shard that accepts and says nothing.
+            let shard = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let info = rasterizeddb_router::ShardInfo { id: 0, addr: shard.local_addr().unwrap().to_string(), standbys: vec![] };
+            shared.map.install(shared.map.get().with_shard_info(info).unwrap()).unwrap();
+            shared.auth.put("kept_db", "alice", keys("right"));
+            let first = b"n,,n=,r=abc";
+            let mut initial = b"SCRAM-SHA-256\0".to_vec();
+            initial.extend_from_slice(&(first.len() as i32).to_be_bytes());
+            initial.extend_from_slice(first);
+            let mut open = Vec::new();
+            for db in ["kept_db", "made_up"] {
+                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                c.write_all(&startup("alice", db)).await.unwrap();
+                let (t, b) = tokio::time::timeout(Duration::from_secs(5), message(&mut c)).await.expect("said before the shard is asked").unwrap();
+                assert_eq!((t, &b[..4]), (b'R', &[0, 0, 0, 10][..]), "{db}");
+                c.write_all(&put(b'p', &initial)).await.unwrap();
+                assert!(tokio::time::timeout(Duration::from_millis(200), c.read_u8()).await.is_err(), "{db}: the salt waits for the shard");
+                open.push(c);
+            }
         });
     }
 

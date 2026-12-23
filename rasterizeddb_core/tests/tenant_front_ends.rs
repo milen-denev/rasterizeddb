@@ -33,7 +33,11 @@ impl TenancyPolicy for Strict {
         if self.is_process_admin(ctx) { Ok(()) } else { Err("42501: the operator's".to_string()) }
     }
     fn limits(&self, database: &str) -> TenantLimits {
-        TenantLimits { max_connections: (database == "small").then_some(1), ..TenantLimits::default() }
+        TenantLimits {
+            max_connections: (database == "small").then_some(1),
+            statement_timeout_ms: (database == "timed").then_some(1_000),
+            ..TenantLimits::default()
+        }
     }
 }
 
@@ -141,47 +145,102 @@ impl MySql {
     }
 }
 
-/// The error a SQL Server login is refused with; `None` when it is let in.
-async fn tds_refusal(path: &Path, user: &str, password: &str, database: &str) -> Option<(i32, String)> {
-    async fn message(sock: &mut UnixStream) -> Vec<u8> {
+/// A SQL Server connection.
+struct Tds {
+    sock: UnixStream,
+}
+
+fn utf16(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+impl Tds {
+    async fn message(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
         loop {
             let mut head = [0u8; 8];
-            sock.read_exact(&mut head).await.expect("a TDS packet");
+            self.sock.read_exact(&mut head).await.expect("a TDS packet");
             let mut body = vec![0; u16::from_be_bytes([head[2], head[3]]) as usize - 8];
-            sock.read_exact(&mut body).await.unwrap();
+            self.sock.read_exact(&mut body).await.unwrap();
             out.extend(body);
             if head[1] & 1 != 0 {
                 return out;
             }
         }
     }
-    async fn send(sock: &mut UnixStream, kind: u8, body: &[u8]) {
+
+    fn packet(kind: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![kind, 1];
         out.extend_from_slice(&(body.len() as u16 + 8).to_be_bytes());
         out.extend_from_slice(&[0, 0, 1, 0]);
         out.extend_from_slice(body);
-        sock.write_all(&out).await.unwrap();
+        out
     }
-    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
-    let mut sock = UnixStream::connect(path).await.unwrap();
-    // PRELOGIN with one option, ENCRYPTION: not supported.
-    send(&mut sock, 0x12, &[1, 0, 6, 0, 1, 0xff, 2]).await;
-    message(&mut sock).await;
-    // LOGIN7: 94 bytes of fixed header, then the texts it points at.
-    let mut p = vec![0u8; 94];
-    p[4..8].copy_from_slice(&0x7400_0004u32.to_le_bytes());
-    let password: Vec<u8> = utf16(password).iter().map(|b| b.rotate_left(4) ^ 0xa5).collect();
-    for (at, text) in [(36, utf16("h")), (40, utf16(user)), (44, password), (48, utf16("t")), (52, utf16("s")), (68, utf16(database))] {
-        let offset = p.len() as u16;
-        p[at..at + 2].copy_from_slice(&offset.to_le_bytes());
-        p[at + 2..at + 4].copy_from_slice(&(text.len() as u16 / 2).to_le_bytes());
-        p.extend(text);
+
+    async fn send(&mut self, kind: u8, body: &[u8]) {
+        self.sock.write_all(&Self::packet(kind, body)).await.unwrap();
     }
-    let len = p.len() as u32;
-    p[..4].copy_from_slice(&len.to_le_bytes());
-    send(&mut sock, 0x10, &p).await;
-    let answer = message(&mut sock).await;
+
+    /// A connection, and the server's answer to its login.
+    async fn login(path: &Path, user: &str, password: &str, database: &str) -> (Tds, Vec<u8>) {
+        let mut tds = Tds { sock: UnixStream::connect(path).await.unwrap() };
+        // PRELOGIN with one option, ENCRYPTION: not supported.
+        tds.send(0x12, &[1, 0, 6, 0, 1, 0xff, 2]).await;
+        tds.message().await;
+        // LOGIN7: 94 bytes of fixed header, then the texts it points at.
+        let mut p = vec![0u8; 94];
+        p[4..8].copy_from_slice(&0x7400_0004u32.to_le_bytes());
+        let password: Vec<u8> = utf16(password).iter().map(|b| b.rotate_left(4) ^ 0xa5).collect();
+        for (at, text) in [(36, utf16("h")), (40, utf16(user)), (44, password), (48, utf16("t")), (52, utf16("s")), (68, utf16(database))] {
+            let offset = p.len() as u16;
+            p[at..at + 2].copy_from_slice(&offset.to_le_bytes());
+            p[at + 2..at + 4].copy_from_slice(&(text.len() as u16 / 2).to_le_bytes());
+            p.extend(text);
+        }
+        let len = p.len() as u32;
+        p[..4].copy_from_slice(&len.to_le_bytes());
+        tds.send(0x10, &p).await;
+        let answer = tds.message().await;
+        (tds, answer)
+    }
+
+    fn batch(sql: &str) -> Vec<u8> {
+        // ALL_HEADERS with the one a batch must have, the transaction's.
+        let mut p = 22u32.to_le_bytes().to_vec();
+        p.extend_from_slice(&18u32.to_le_bytes());
+        p.extend_from_slice(&2u16.to_le_bytes());
+        p.extend_from_slice(&[0; 8]);
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend(utf16(sql));
+        Self::packet(0x01, &p)
+    }
+
+    async fn send_batch(&mut self, sql: &str) {
+        self.sock.write_all(&Self::batch(sql)).await.unwrap();
+    }
+
+    /// Reads up to the acknowledgement of an attention: the last DONE has its
+    /// bit.
+    async fn acknowledged(&mut self, sql: &str) {
+        loop {
+            let answer = tokio::time::timeout(Duration::from_secs(20), self.message()).await.expect(sql);
+            assert!(!has_error(&answer, 3980), "{sql}: answered by the acknowledgement alone");
+            let done = answer.len().checked_sub(13).map(|at| &answer[at..]);
+            if done.is_some_and(|d| d[0] == 0xfd && d[1] & 0x20 != 0) {
+                return;
+            }
+        }
+    }
+}
+
+/// Whether a TDS answer has error `number`.
+fn has_error(answer: &[u8], number: i32) -> bool {
+    answer.windows(7).any(|w| w[0] == 0xaa && w[3..] == number.to_le_bytes())
+}
+
+/// The error a SQL Server login is refused with; `None` when it is let in.
+async fn tds_refusal(path: &Path, user: &str, password: &str, database: &str) -> Option<(i32, String)> {
+    let (_, answer) = Tds::login(path, user, password, database).await;
     // ERROR: token, length(2), number(4), state, class, characters(2), text.
     (answer[0] == 0xaa).then(|| {
         let chars = u16::from_le_bytes([answer[9], answer[10]]) as usize;
@@ -195,7 +254,7 @@ async fn scenario(dir: &Path) {
     let default = catalog.get("postgres").unwrap();
     ensure_role_catalogue(&default, "root", Some("rootpw"), AuthMethod::ScramSha256).await.unwrap();
     // `clerk` is a role of acme and of small; `open` has no password.
-    for (database, roles) in [("acme", &["clerk", "open"][..]), ("globex", &["boss"][..]), ("small", &["clerk"][..])] {
+    for (database, roles) in [("acme", &["clerk", "open"][..]), ("globex", &["boss"][..]), ("small", &["clerk"][..]), ("timed", &["clerk"][..])] {
         let database = catalog.create(database).await.unwrap();
         for name in roles {
             let role = Role {
@@ -306,6 +365,42 @@ async fn scenario(dir: &Path) {
     assert_eq!(clerk.refusal(&long).await.0, 1317);
     clerk.query("SET max_execution_time = 0").await.unwrap();
     assert_eq!(clerk.query("SELECT 1").await.unwrap(), [[Some("1".to_string())]]);
+
+    // The port it came to, not where the server behind it listens.
+    assert_eq!(clerk.query("SELECT @@port").await.unwrap(), [[Some("3306".to_string())]]);
+    assert_eq!(clerk.query("SELECT @@global.port").await.unwrap(), [[Some("3306".to_string())]]);
+    assert_eq!(clerk.query("SHOW VARIABLES LIKE 'port'").await.unwrap()[0][1].as_deref(), Some("3306"));
+    assert_eq!(root.query("SELECT @@port").await.unwrap(), [[Some("0".to_string())]], "the operator's: no TCP here");
+
+    // A customer's time for a statement covers a T-SQL batch as a whole.
+    let wait = Duration::from_secs(20);
+    let (mut timed, _) = Tds::login(&ms, "clerk", "pw", "timed").await;
+    for sql in [
+        "WHILE 1 = 1 BEGIN CONTINUE END",
+        "WAITFOR DELAY '00:00:00.7'; WAITFOR DELAY '00:00:00.7'; WAITFOR DELAY '00:00:00.7'",
+    ] {
+        timed.send_batch(sql).await;
+        let answer = tokio::time::timeout(wait, timed.message()).await.expect(sql);
+        assert!(has_error(&answer, 3980), "{sql}: {answer:?}");
+    }
+
+    // An attention ends a batch that has no other end, and is acknowledged.
+    let (mut tds, _) = Tds::login(&ms, "clerk", "pw", "acme").await;
+    for sql in ["WHILE 1 = 1 BEGIN CONTINUE END", "WAITFOR DELAY '00:10:00'", "SELECT pg_sleep(600)"] {
+        tds.send_batch(sql).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tds.send(0x06, &[]).await;
+        tds.acknowledged(sql).await;
+        tds.send_batch("DECLARE @i int = 1; SET @i = 2").await;
+        let answer = tokio::time::timeout(wait, tds.message()).await.expect("the next batch");
+        assert!(!has_error(&answer, 3980), "after {sql}: {answer:?}");
+    }
+    // One that arrives with the batch, before anything of it runs, does too.
+    let sql = "WHILE 1 = 1 BEGIN CONTINUE END";
+    let mut both = Tds::batch(sql);
+    both.extend(Tds::packet(0x06, &[]));
+    tds.sock.write_all(&both).await.unwrap();
+    tds.acknowledged(sql).await;
 
     // A customer's connection limit holds on these ports.
     let held = MySql::login(&my, "clerk", "pw", "small").await.ok().expect("the one it may have");

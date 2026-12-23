@@ -64,6 +64,7 @@ mod backend_tests;
 pub mod kv_registry;
 pub mod kv_sql;
 pub mod mirror;
+mod operator_locations;
 #[cfg(test)]
 mod placement_tests;
 pub mod relocate;
@@ -71,7 +72,7 @@ pub mod sql;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -170,6 +171,9 @@ pub struct StorageLocation {
     /// stay open and readable — and takes no new ones. It is how a disk is
     /// drained before it is removed.
     pub enabled: bool,
+    /// Whether the operator is known to have added it. Only ever false where
+    /// customers share the server ([`operator_locations`]).
+    pub confirmed: bool,
 }
 
 impl StorageLocation {
@@ -179,7 +183,13 @@ impl StorageLocation {
             role: LocationRole::Primary,
             weight: 1,
             enabled: true,
+            confirmed: true,
         }
+    }
+
+    /// Whether files may be put here that are not here yet.
+    pub fn takes_new(&self) -> bool {
+        self.enabled && self.confirmed
     }
 }
 
@@ -298,6 +308,29 @@ struct PoolState {
     /// Written only by a restore: a directory copied by hand has none, and
     /// its maps still refuse to read the original's files.
     aliases: Vec<(String, String)>,
+    /// Locations not used at all until the operator confirms them
+    /// ([`operator_locations`]).
+    held_locations: Vec<StorageLocation>,
+    /// Table name to location path, for the tables that wait for that too.
+    held_tables: HashMap<String, String>,
+    /// Tables that waited when this server opened the database and no longer
+    /// do: they open with its next start.
+    unopened: HashSet<String>,
+}
+
+impl PoolState {
+    fn new(locations: Vec<StorageLocation>) -> Self {
+        Self {
+            policy: PlacementPolicy::Primary,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            locations,
+            placements: HashMap::new(),
+            aliases: Vec::new(),
+            held_locations: Vec::new(),
+            held_tables: HashMap::new(),
+            unopened: HashSet::new(),
+        }
+    }
 }
 
 /// A database's storage pool.
@@ -326,6 +359,9 @@ pub struct StorageManager {
     /// location's files read its directory instead
     /// ([`StorageManager::partition_files_in`]).
     partitions: Mutex<HashMap<u64, HashMap<String, u64>>>,
+    /// Whether customers share this server (a tenancy policy), so that the
+    /// pool file alone vouches for no location.
+    guarded: bool,
 }
 
 impl StorageManager {
@@ -335,13 +371,8 @@ impl StorageManager {
             root: None,
             writing: Mutex::new(()),
             partitions: Mutex::new(HashMap::new()),
-            state: RwLock::new(PoolState {
-                policy: PlacementPolicy::Primary,
-                min_free_bytes: DEFAULT_MIN_FREE_BYTES,
-                locations: Vec::new(),
-                placements: HashMap::new(),
-                aliases: Vec::new(),
-            }),
+            guarded: false,
+            state: RwLock::new(PoolState::new(Vec::new())),
         }
     }
 
@@ -363,18 +394,17 @@ impl StorageManager {
     /// another location is uninstalled again on that error: nothing will use
     /// it, and a registered log makes the next open skip that recovery.
     pub fn try_open(root: &str) -> Result<Self, String> {
+        Self::try_open_as(root, crate::core::policy_hooks::installed())
+    }
+
+    fn try_open_as(root: &str, guarded: bool) -> Result<Self, String> {
         let root = normalize(root);
         let manager = Self {
             root: Some(root.clone()),
             writing: Mutex::new(()),
             partitions: Mutex::new(HashMap::new()),
-            state: RwLock::new(PoolState {
-                policy: PlacementPolicy::Primary,
-                min_free_bytes: DEFAULT_MIN_FREE_BYTES,
-                locations: vec![StorageLocation::root(root.clone())],
-                placements: HashMap::new(),
-                aliases: Vec::new(),
-            }),
+            guarded,
+            state: RwLock::new(PoolState::new(vec![StorageLocation::root(root.clone())])),
         };
 
         let path = Path::new(&root).join(POOL_FILE);
@@ -388,23 +418,19 @@ impl StorageManager {
                 };
                 warn_if_written_elsewhere(&text, &root, &path);
                 let mut state = manager.state.write();
-                let guarded = crate::core::policy_hooks::installed();
-                let left_out = parse_pool(&text, &root, &mut state, guarded).unwrap_or_else(|e| {
+                let mut left_out = parse_pool(&text, &root, &mut state, guarded).unwrap_or_else(|e| {
                     error!(
                         "{} is not a storage pool configuration ({}); \
                          treating this database as single-directory",
                         path.display(),
                         e
                     );
-                    *state = PoolState {
-                        policy: PlacementPolicy::Primary,
-                        min_free_bytes: DEFAULT_MIN_FREE_BYTES,
-                        locations: vec![StorageLocation::root(root.clone())],
-                        placements: HashMap::new(),
-                        aliases: Vec::new(),
-                    };
+                    *state = PoolState::new(vec![StorageLocation::root(root.clone())]);
                     false
                 });
+                if guarded && operator_locations::settle(&mut state, &root) {
+                    left_out = true;
+                }
                 drop(state);
                 // The backup and the branch copy read the file themselves
                 // ([`data_locations`]), so a line not followed here is taken
@@ -524,9 +550,39 @@ impl StorageManager {
             .read()
             .locations
             .iter()
-            .filter(|l| l.enabled && l.role == LocationRole::Backup)
+            .filter(|l| l.takes_new() && l.role == LocationRole::Backup)
             .map(|l| l.path.clone())
             .collect()
+    }
+
+    /// Whether `table_name` stays closed until the operator confirms the
+    /// location it is recorded in, or until the start after that.
+    pub fn is_waiting(&self, table_name: &str) -> bool {
+        let state = self.state.read();
+        state.held_tables.contains_key(table_name) || state.unopened.contains(table_name)
+    }
+
+    /// Whether a table may be put in `path`, as far as the operator's word
+    /// goes: false for a location that waits for it.
+    pub fn takes_tables(&self, path: &str) -> bool {
+        let path = normalize(path);
+        !self.unconfirmed().iter().any(|l| l.path == path)
+    }
+
+    /// The locations the operator is not known to have added, whether what
+    /// the database has there is served or not.
+    pub fn unconfirmed(&self) -> Vec<StorageLocation> {
+        let state = self.state.read();
+        state.locations.iter().filter(|l| !l.confirmed).chain(&state.held_locations).cloned().collect()
+    }
+
+    /// Why no partition file in the location `dir` may be deleted for being
+    /// unknown to this database, or `None`.
+    pub fn not_reaped(&self, dir: &str) -> Option<String> {
+        if !self.takes_tables(dir) {
+            return Some("nothing says that the operator added that storage location".to_string());
+        }
+        operator_locations::shared(self.root.as_deref()?, dir)
     }
 
     /// Where `table_name`'s files are, or `None` for the database directory.
@@ -646,7 +702,12 @@ impl StorageManager {
 
     /// Drops a table's placement, after its files are gone.
     pub fn forget(&self, table_name: &str) {
-        let removed = self.state.write().placements.remove(table_name).is_some();
+        let removed = {
+            let mut state = self.state.write();
+            state.unopened.remove(table_name);
+            let held = state.held_tables.remove(table_name).is_some();
+            state.placements.remove(table_name).is_some() || held
+        };
         if removed {
             self.persist();
         }
@@ -657,9 +718,11 @@ impl StorageManager {
     pub fn forget_where(&self, stale: impl Fn(&str) -> bool) -> usize {
         let removed = {
             let mut state = self.state.write();
-            let before = state.placements.len();
+            let before = state.placements.len() + state.held_tables.len();
             state.placements.retain(|table, _| !stale(table));
-            before - state.placements.len()
+            state.held_tables.retain(|table, _| !stale(table));
+            state.unopened.retain(|table| !stale(table));
+            before - state.placements.len() - state.held_tables.len()
         };
         if removed > 0 {
             self.persist();
@@ -726,6 +789,9 @@ impl StorageManager {
         // the data, and a `DROP` sweep of the outer one takes the inner with it.
         {
             let state = self.state.read();
+            if state.held_locations.iter().any(|l| l.path == path) {
+                return Err(format!("{path} is a storage location that waits to be confirmed"));
+            }
             if let Some(clash) = state.locations.iter().find(|l| l.path == path) {
                 return Err(format!(
                     "{} is already a storage location ({})",
@@ -745,6 +811,15 @@ impl StorageManager {
             }
         }
 
+        if self.guarded {
+            if in_another_database(root, &path, role) {
+                return Err(format!("{path} is another database's directory, or holds this one's"));
+            }
+            if let Some(why) = operator_locations::refusal(root, &path, true) {
+                return Err(why);
+            }
+        }
+
         std::fs::create_dir_all(&path)
             .map_err(|e| format!("{} cannot be used as a storage location: {}", path, e))?;
 
@@ -760,17 +835,83 @@ impl StorageManager {
         // cannot be replayed is refused here, not at the next restart.
         recover_location(&path)?;
 
+        // First, so that no restart finds it in the pool file alone.
+        if self.guarded {
+            operator_locations::record(root, &path, true)?;
+        }
         self.state.write().locations.push(StorageLocation {
             path: path.clone(),
             role,
             weight,
             enabled,
+            confirmed: true,
         });
         self.persist();
         self.prepare_locations().map_err(|e| {
             format!("{path} was added to the pool, but another location is unusable: {e}")
         })?;
         Ok(path)
+    }
+
+    /// The operator's word for a location that waits for it: from now on it
+    /// is as any other. `None` when `path` is not such a location, so there is
+    /// nothing to confirm; else what to tell the operator.
+    pub fn confirm_location(&self, path: &str) -> Result<Option<Vec<String>>, String> {
+        let root = self.root.as_deref().ok_or("this database is in memory")?;
+        let path = normalize(path);
+        let Some(location) = self.unconfirmed().into_iter().find(|l| l.path == path) else {
+            return Ok(None);
+        };
+        if in_another_database(root, &path, location.role) {
+            return Err(format!("{path} is another database's directory, or holds this one's"));
+        }
+        if let Some(why) = operator_locations::refusal(root, &path, false) {
+            return Err(why);
+        }
+        std::fs::create_dir_all(&path)
+            .map_err(|e| format!("{path} cannot be used as a storage location: {e}"))?;
+        recover_location(&path)?;
+        operator_locations::record(root, &path, true)?;
+
+        let mut opens_later: Vec<String> = Vec::new();
+        {
+            let mut guard = self.state.write();
+            let state = &mut *guard;
+            state.held_locations.retain(|l| l.path != path);
+            match state.locations.iter_mut().find(|l| l.path == path) {
+                Some(known) => known.confirmed = true,
+                None => state.locations.push(StorageLocation { confirmed: true, ..location.clone() }),
+            }
+            state.held_tables.retain(|table, at| {
+                if *at != path {
+                    return true;
+                }
+                opens_later.push(table.clone());
+                false
+            });
+            opens_later.sort_unstable();
+            for table in &opens_later {
+                state.placements.insert(table.clone(), path.clone());
+                state.unopened.insert(table.clone());
+            }
+        }
+        self.persist();
+        info!("the operator confirmed the storage location {path} of the database in {root}");
+
+        let mut lines = vec![format!(
+            "confirmed {} as a {} location, as it was recorded (weight {}, {})",
+            path,
+            location.role.as_str(),
+            location.weight,
+            if location.enabled { "enabled" } else { "disabled" }
+        )];
+        if !opens_later.is_empty() {
+            lines.push(format!("table(s) recorded there open with the next start of the server: {}", opens_later.join(", ")));
+        }
+        if let Some(why) = operator_locations::shared(root, &path) {
+            lines.push(format!("no partition file there is cleaned up: {why}"));
+        }
+        Ok(Some(lines))
     }
 
     pub fn drop_location(&self, path: &str) -> Result<String, String> {
@@ -782,6 +923,29 @@ impl StorageManager {
         }
 
         let mut state = self.state.write();
+        let waiting: Vec<String> =
+            state.held_tables.iter().filter(|(_, at)| **at == path).map(|(table, _)| table.clone()).collect();
+        // Without the line such a table is looked for in the database's own
+        // directory. Fine when it is there, or when what it names is another
+        // database's.
+        let mut only_there: Vec<&str> =
+            waiting.iter().filter(|table| !operator_locations::in_own_directory(root, table)).map(String::as_str).collect();
+        if !only_there.is_empty() && operator_locations::refusal(root, &path, false).is_none() {
+            only_there.sort_unstable();
+            return Err(format!(
+                "{path} is recorded as holding table(s) that wait for it to be confirmed: {}. Confirm it with \
+                 STORAGE ADD LOCATION '{path}', and move them after the next start",
+                only_there.join(", ")
+            ));
+        }
+        if let Some(held) = state.held_locations.iter().position(|l| l.path == path) {
+            state.held_locations.remove(held);
+            state.held_tables.retain(|_, at| *at != path);
+            state.unopened.extend(waiting);
+            drop(state);
+            self.persist();
+            return Ok(path);
+        }
         let Some(index) = state.locations.iter().position(|l| l.path == path) else {
             return Err(format!(
                 "{} is not a storage location of this database",
@@ -815,8 +979,15 @@ impl StorageManager {
         }
 
         state.locations.remove(index);
+        state.held_tables.retain(|_, at| *at != path);
+        state.unopened.extend(waiting);
         drop(state);
         self.persist();
+        if self.guarded
+            && let Err(e) = operator_locations::record(root, &path, false)
+        {
+            error!("{path} is out of the pool, but still recorded as a location the operator added: {e}");
+        }
         Ok(path)
     }
 
@@ -1181,8 +1352,29 @@ impl StorageManager {
             ));
         }
 
+        // Under a keyword of their own: nothing else that reads this file (a
+        // backup, a branch, an earlier build) follows them. Before the first
+        // table, as every line but a table's.
+        for location in &state.held_locations {
+            out.push_str(&format!(
+                "unconfirmed\tlocation\t{}\t{}\t{}\t{}\n",
+                location.role.as_str(),
+                location.weight,
+                if location.enabled { "enabled" } else { "disabled" },
+                location.path,
+            ));
+        }
+
         for (from, to) in &state.aliases {
             out.push_str(&format!("alias\t{}\t{}\n", from, to));
+        }
+
+        let mut held: Vec<(&String, &String)> = state.held_tables.iter().collect();
+        held.sort_unstable();
+        for (table, at) in held {
+            if refuse_unrecordable(table).is_ok() {
+                out.push_str(&format!("unconfirmed\ttable\t{}\t{}\n", at, table));
+            }
         }
 
         let mut placements: Vec<(&String, &String)> = state.placements.iter().collect();
@@ -1406,6 +1598,9 @@ pub fn repoint_restored_pool(
                 }
                 // Any other disk: dropped, and its tables with it below.
             }
+            // The word is asked of the operator of the source.
+            ["unconfirmed", "location", ..] => {}
+            ["unconfirmed", "table", _, table] => dropped.push((*table).to_string()),
             ["alias", from, to] => {
                 let to = map(to).unwrap_or_else(|| normalize(to));
                 alias(normalize(from), to);
@@ -1649,13 +1844,7 @@ pub fn tables_placed_outside(db_dir: &Path) -> io::Result<Vec<(String, String)>>
         Err(e) => return Err(e),
     };
     let own = first_location(&text).unwrap_or_else(|| normalize(&db_dir.to_string_lossy()));
-    let mut state = PoolState {
-        policy: PlacementPolicy::Primary,
-        min_free_bytes: DEFAULT_MIN_FREE_BYTES,
-        locations: Vec::new(),
-        placements: HashMap::new(),
-        aliases: Vec::new(),
-    };
+    let mut state = PoolState::new(Vec::new());
     parse_into(&text, &own, &mut state).map_err(|e| {
         io::Error::new(io::ErrorKind::InvalidData, format!("{} cannot be parsed ({e})", path.display()))
     })?;
@@ -1684,13 +1873,7 @@ pub fn data_locations(db_dir: &Path) -> io::Result<Vec<String>> {
         Err(e) => return Err(e),
     };
     let root = normalize(&db_dir.to_string_lossy());
-    let mut state = PoolState {
-        policy: PlacementPolicy::Primary,
-        min_free_bytes: DEFAULT_MIN_FREE_BYTES,
-        locations: Vec::new(),
-        placements: HashMap::new(),
-        aliases: Vec::new(),
-    };
+    let mut state = PoolState::new(Vec::new());
     parse_into(&text, &root, &mut state).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1717,6 +1900,14 @@ pub fn data_locations(db_dir: &Path) -> io::Result<Vec<String>> {
     out.sort();
     out.dedup();
     Ok(out)
+}
+
+/// Whether the customer's database in `db_dir` has tables in a directory that
+/// waits for the operator and that another database uses too
+/// ([`operator_locations::shared_and_unconfirmed`]): nothing copies it then.
+pub fn shared_and_unconfirmed(db_dir: &Path) -> io::Result<bool> {
+    let locations = data_locations(db_dir)?;
+    Ok(operator_locations::shared_and_unconfirmed(&normalize(&db_dir.to_string_lossy()), &locations))
 }
 
 /// The root a pool file was written for: its first `location` line.
@@ -1762,6 +1953,8 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
     let mut locations: Vec<StorageLocation> = vec![StorageLocation::root(root.to_string())];
     let mut placements: HashMap<String, String> = HashMap::new();
     let mut aliases: Vec<(String, String)> = Vec::new();
+    let mut held_locations: Vec<StorageLocation> = Vec::new();
+    let mut held_tables: HashMap<String, String> = HashMap::new();
     let mut policy = PlacementPolicy::Primary;
     let mut min_free_bytes = DEFAULT_MIN_FREE_BYTES;
     let mut version = None;
@@ -1839,8 +2032,35 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
                     role,
                     weight: weight.max(1),
                     enabled: enabled.trim() != "disabled",
+                    confirmed: true,
                 });
             }
+            "unconfirmed" => match fields.collect::<Vec<_>>().as_slice() {
+                ["location", role, weight, enabled, path] => {
+                    let role = LocationRole::parse(role).ok_or_else(|| at("unconfirmed location"))?;
+                    let path = normalize(path);
+                    if guarded && in_another_database(root, &path, role) {
+                        left_out = true;
+                        continue;
+                    }
+                    held_locations.push(StorageLocation {
+                        path,
+                        role,
+                        weight: weight.trim().parse::<u32>().map_err(|_| at("location weight"))?.max(1),
+                        enabled: enabled.trim() != "disabled",
+                        confirmed: false,
+                    });
+                }
+                ["table", place, name @ ..] if !name.is_empty() => {
+                    let place = normalize(place);
+                    if locations.iter().chain(&held_locations).any(|l| l.path == place) {
+                        held_tables.insert(name.join("\t"), place);
+                    } else {
+                        left_out = true;
+                    }
+                }
+                _ => return Err(at("unconfirmed")),
+            },
             "alias" => {
                 let from = fields.next().ok_or_else(|| at("alias"))?;
                 let to = fields.next().ok_or_else(|| at("alias"))?;
@@ -1906,6 +2126,8 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
     state.locations = locations;
     state.placements = placements;
     state.aliases = aliases;
+    state.held_locations = held_locations;
+    state.held_tables = held_tables;
     Ok(left_out)
 }
 
@@ -1951,7 +2173,7 @@ fn choose(state: &PoolState, root: &str, partitions: &HashMap<String, u64>) -> S
     let candidates: Vec<&StorageLocation> = state
         .locations
         .iter()
-        .filter(|l| l.enabled && l.role == LocationRole::Primary)
+        .filter(|l| l.takes_new() && l.role == LocationRole::Primary)
         .collect();
 
     if candidates.is_empty() {
@@ -2055,7 +2277,7 @@ fn deal(state: &PoolState, root: &str, partitions: &HashMap<String, u64>) -> Str
     let candidates: Vec<&StorageLocation> = state
         .locations
         .iter()
-        .filter(|l| l.enabled && l.role == LocationRole::Primary)
+        .filter(|l| l.takes_new() && l.role == LocationRole::Primary)
         .collect();
     if candidates.is_empty() {
         return root.to_string();

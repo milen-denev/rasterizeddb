@@ -538,7 +538,7 @@ pub async fn login(
     main: &tokio::runtime::Handle,
     login: &str,
     password: &str,
-    protocol: &str,
+    protocol: &'static str,
     explicit: Option<&str>,
 ) -> Result<LoggedIn, LoginError> {
     // A database that is not there is looked for in the default one, and
@@ -564,7 +564,8 @@ pub async fn login(
     let ctx = crate::core::policy_hooks::SessionContext { role: &role_name, database: &database.name, protocol, superuser };
     // Admitted, as one of the database's connections, as the PostgreSQL port
     // admits it. What these ports run has no statement timeout to bound.
-    let opened = crate::core::tenant_limits::open(&database, &role_name, protocol, superuser, None)
+    let port = crate::core::tenant_limits::Port { name: protocol, takes: crate::core::tenant_limits::unnumbered() };
+    let opened = crate::core::tenant_limits::open(&database, &role_name, protocol, superuser, Some(port))
         .map_err(|refused| LoginError::NotAdmitted(refused.message))?;
     logged_in();
     let process_admin = superuser

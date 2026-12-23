@@ -271,14 +271,15 @@ pub(crate) async fn serve_connection(
             return Ok(());
         }
     };
-    // Logged in: counted with the others that are, which may have filled the
-    // listener since this one was accepted. Without a policy the count at
-    // accept was of every connection, and `over_limit` was the whole answer.
+    // Logged in. Under a policy its session takes one of the port's places
+    // when it opens (`tenant_limits::open`). Without one the count at accept
+    // was of every connection, and `over_limit` was the whole answer.
     drop(logging_in);
-    if crate::core::policy_hooks::installed()
-        && shared.active.load(Ordering::Acquire).saturating_sub(shared.logging_in.load(Ordering::Acquire))
-            > shared.config.limits.max_connections
-    {
+    if crate::pgwire::proxied::node_is_full(
+        shared.active.load(Ordering::Acquire),
+        shared.logging_in.load(Ordering::Acquire),
+        shared.config.limits.max_connections,
+    ) {
         results::write_err(&mut io, &MyError::new(1040, "08004", "Too many connections"));
         return io.flush().await;
     }
@@ -858,6 +859,18 @@ impl Session {
         (threads as u64, self.questions.load(Ordering::Relaxed))
     }
 
+    /// The port `@@port` names: this listener's, or to a customer of a shared
+    /// server MySQL's own, which it came to. Where the server behind it
+    /// listens is the operator's to know.
+    fn shown_port(&self) -> u16 {
+        if crate::core::policy_hooks::installed()
+            && !crate::core::policy_hooks::tenancy().is_process_admin(&self.context())
+        {
+            return 3306;
+        }
+        self.shared.config.tcp.as_ref().map(|t| t.1).unwrap_or(0)
+    }
+
     fn deprecate_eof(&self) -> bool {
         self.caps & CLIENT_DEPRECATE_EOF != 0
     }
@@ -933,13 +946,18 @@ impl Session {
             port: Some("mysql"),
         };
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
-            Ok(bridge) => {
+            Ok(mut bridge) => {
                 // What this database made of the login (its own role's
                 // attributes), for this front end's own checks.
                 self.login = bridge.login.clone();
+                if let Some(old) = self.bridge.as_mut() {
+                    bridge.go_on_from(old);
+                }
                 if let Some(old) = self.bridge.replace(bridge) {
                     old.terminate().await;
                 }
+                let port = self.shown_port();
+                self.vars.insert("port".into(), Value::Int(port as i64));
                 let b = self.bridge.as_ref().unwrap();
                 *self.registered.cancel.lock() = Some((b.pid, b.key));
                 *self.registered.database.lock() = database.to_string();
@@ -1169,7 +1187,7 @@ impl Session {
         self.bridge().sync();
         let _ = self.drain_to_ready().await;
         let tls = self.io.stream.is_secure();
-        let port = self.shared.config.tcp.as_ref().map(|t| t.1).unwrap_or(0);
+        let port = self.shown_port();
         self.vars = admin::initial_variables(tls, port);
         self.user_vars.clear();
         self.sql_prepared.clear();
@@ -2263,7 +2281,7 @@ impl Session {
 
     async fn assign(&mut self, a: Assignment) -> Result<(), MyError> {
         let tls = self.io.stream.is_secure();
-        let port = self.shared.config.tcp.as_ref().map(|t| t.1).unwrap_or(0);
+        let port = self.shown_port();
         match a.target {
             Target::Names(cs) => {
                 check_charset(&cs)?;
@@ -4381,6 +4399,10 @@ struct ProcCtx {
     rows: Rows,
     /// The error a handler is running for (RESIGNAL).
     handling: Option<MyError>,
+    /// For each handler running, the scopes from its own to the innermost
+    /// when it began: their handlers are not for its errors, as in MySQL (one
+    /// that failed called itself for ever).
+    passed: Vec<std::ops::Range<usize>>,
 }
 
 /// How a procedure statement ended.
@@ -4874,7 +4896,23 @@ impl Session {
         }
     }
 
+    /// A CALL is one statement, all it runs included: the time a statement
+    /// has, a KILL and the client leaving end it, wherever it is.
     async fn call(&mut self, tokens: &[Token], more: bool, rows_mode: Rows) -> io::Result<bool> {
+        let whole = self.bridge().begin_whole();
+        let ran = self.call_procedure(tokens, more, rows_mode).await;
+        if whole {
+            self.bridge().end_whole();
+        }
+        ran
+    }
+
+    /// Between two steps of a procedure: the error when its CALL must stop.
+    async fn step(&mut self) -> Result<(), MyError> {
+        self.bridge().step().await.map_err(|n| results::error_from_engine(&n))
+    }
+
+    async fn call_procedure(&mut self, tokens: &[Token], more: bool, rows_mode: Rows) -> io::Result<bool> {
         use super::routine::ParamMode;
         let mut at = 1;
         if tokens.get(at + 1).is_some_and(|t| t.is_op(".")) {
@@ -4989,6 +5027,7 @@ impl Session {
             scopes: vec![scope],
             rows: rows_mode,
             handling: None,
+            passed: Vec::new(),
         };
         self.call_depth += 1;
         let r = self.run_list(&mut ctx, &body).await;
@@ -5099,7 +5138,14 @@ impl Session {
         fatal: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Ctl>> + Send + 'a>> {
         Box::pin(async move {
+            // What stops the CALL is no error a handler takes.
+            if let Some(n) = self.bridge().over() {
+                return Ok(Ctl::Fail(results::error_from_engine(&n)));
+            }
             let found = ctx.scopes.iter().enumerate().rev().find_map(|(d, s)| {
+                if ctx.passed.iter().any(|p| p.contains(&d)) {
+                    return None;
+                }
                 s.handlers
                     .iter()
                     .find(|(_, conds, _)| conds.iter().any(|c| c.matches(error.code, error.state)))
@@ -5109,16 +5155,23 @@ impl Session {
                 if fatal {
                     return Ok(Ctl::Fail(error));
                 }
-                self.warnings
-                    .push(("Warning".into(), error.code, error.message));
+                // As many as MySQL keeps (max_error_count).
+                if self.warnings.len() < 1024 {
+                    self.warnings
+                        .push(("Warning".into(), error.code, error.message));
+                }
                 return Ok(Ctl::Next);
             };
             let previous = ctx.handling.replace(error);
+            ctx.passed.push(depth..ctx.scopes.len());
             let r = self.run_s(ctx, &body).await?;
+            ctx.passed.pop();
             ctx.handling = previous;
             Ok(match r {
                 Ctl::Fail(e) => Ctl::Fail(e),
                 Ctl::Sent => Ctl::Sent,
+                // Its own error left a block further out.
+                Ctl::Exit(d) if d < depth => Ctl::Exit(d),
                 _ if exit => Ctl::Exit(depth),
                 _ => Ctl::Next,
             })
@@ -5131,6 +5184,10 @@ impl Session {
         list: &'a [super::routine::S],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Ctl>> + Send + 'a>> {
         Box::pin(async move {
+            // Every turn of a loop runs its body here, an empty one too.
+            if let Err(e) = self.step().await {
+                return Ok(Ctl::Fail(e));
+            }
             for s in list {
                 match self.run_s(ctx, s).await? {
                     Ctl::Next => {}
@@ -5166,6 +5223,9 @@ impl Session {
                         Err(e) => return self.raise(ctx, e, true).await,
                     }
                 };
+            }
+            if let Err(e) = self.step().await {
+                return Ok(Ctl::Fail(e));
             }
             match s {
                 S::Sql(tokens) => {

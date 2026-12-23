@@ -37,6 +37,7 @@ pub mod firewall;
 pub mod handover;
 pub mod hooks;
 pub mod limits;
+pub mod login_keys;
 pub mod meter;
 mod kv;
 #[cfg(feature = "native")]
@@ -204,7 +205,14 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     let tls = client_tls(&cfg)?;
     hooks.limits.set_defaults(cfg.database_limits());
     hooks.limits.set_large_share(cfg.database_large_share());
-    let salt_secret = scram::salt_secret(cfg.login_salt_secret_file.as_deref(), map.cluster_id())?;
+    let token_file = cfg.api_token_file.as_deref().filter(|_| cfg.api_listen.is_some());
+    let (salt_secret, is_secret) = scram::salt_secret(cfg.login_salt_secret_file.as_deref(), token_file, map.cluster_id())?;
+    if !is_secret && cfg.auth == config::AuthMode::Scram && cfg.user_routing != UserRoutingMode::Off {
+        log::warn!(
+            "login_salt_secret_file is not set: the salts that unknown roles are answered with follow from the cluster's id alone, \
+             so whoever knows that id can tell which roles exist. Name a file of random bytes, the same on every gateway of the cluster"
+        );
+    }
     let shared = Arc::new(Shared {
         map: MapHolder::new(map, epoch_file)?,
         templates: SharedTemplates::new(cfg.template_cache_shared),

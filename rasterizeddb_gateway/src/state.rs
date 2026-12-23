@@ -246,7 +246,14 @@ impl LinkCompression {
     }
 }
 
-/// Role keys fetched from the home shard (G9), per `(database, role)`.
+/// The most logins whose keys are kept, and the longest names of one: a
+/// client may name what it likes, and must not fill the memory with it.
+const MOST_KEYS: usize = 100_000;
+const LONGEST_NAMES: usize = 256;
+
+/// Role keys fetched from their shard (G9), per `(database, role)`, for a
+/// login the shard does not answer (`login_keys`). Names that do not exist
+/// are kept as those that do.
 pub struct AuthCache {
     inner: Mutex<HashMap<(String, String), (AuthKeys, Instant)>>,
     ttl: Duration,
@@ -268,9 +275,17 @@ impl AuthCache {
             // The latest answer stands. A role epoch is a digest of the
             // role's credentials (`rshard`'s `role_epoch`), so which of two
             // is newer cannot be read from them.
+            if database.len() + role.len() > LONGEST_NAMES {
+                return;
+            }
             let key = (database.to_string(), role.to_string());
-            if g.len() > 100_000 {
-                g.clear();
+            if g.len() >= MOST_KEYS && !g.contains_key(&key) {
+                // Made-up names go first. When that frees little, all go: a
+                // pass over the whole table is not for every login.
+                g.retain(|_, (k, at)| k.found && at.elapsed() < self.ttl);
+                if g.len() > MOST_KEYS / 2 {
+                    g.clear();
+                }
             }
             g.insert(key, (k, Instant::now()));
         }
@@ -775,6 +790,20 @@ mod ended_tests {
         c.put("shop", "ana", keys(u64::MAX));
         c.put("shop", "ana", keys(1));
         assert_eq!(c.get("shop", "ana").unwrap().role_epoch, 1);
+    }
+
+    #[test]
+    fn made_up_names_neither_fill_the_kept_keys_nor_push_out_a_roles() {
+        let c = AuthCache::new(Duration::from_secs(600));
+        c.put("shop", "ana", keys(1));
+        let none = AuthKeys { found: false, can_login: false, ..keys(0) };
+        for i in 0..MOST_KEYS + 10 {
+            c.put("made_up", &format!("r{i}"), none.clone());
+        }
+        assert!(c.inner.lock().unwrap().len() <= MOST_KEYS);
+        assert_eq!(c.get("shop", "ana").map(|k| k.role_epoch), Some(1), "a role that is there stays");
+        c.put("shop", &"r".repeat(LONGEST_NAMES), none);
+        assert!(c.get("shop", &"r".repeat(LONGEST_NAMES)).is_none(), "nor a long name");
     }
 
     #[test]

@@ -412,7 +412,12 @@ pub(crate) struct Wire {
     pub(crate) max_message: usize,
     /// The room a large message takes while it is received.
     pub(crate) receiving: crate::core::receive::Receiving,
+    /// The client sends nothing more ([`Wire::heard`]).
+    ended: bool,
 }
+
+/// The most read ahead of a request that runs ([`Wire::listening`]).
+const READ_AHEAD: usize = 4096;
 
 /// What a client may send before it has logged in (PRELOGIN, LOGIN7).
 pub(crate) const MAX_LOGIN_MESSAGE: usize = 64 * 1024;
@@ -433,6 +438,7 @@ impl Wire {
             breaks: std::collections::VecDeque::new(),
             max_message: MAX_LOGIN_MESSAGE,
             receiving: Default::default(),
+            ended: false,
         }
     }
 
@@ -493,6 +499,7 @@ impl Wire {
             match self.receiving.wait(self.stream.read(&mut self.rbuf[have..])).await {
                 Ok(0) => {
                     self.rbuf.truncate(have);
+                    self.ended = true;
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "client closed the connection",
@@ -599,6 +606,39 @@ impl Wire {
     /// Whether a complete attention packet is already buffered.
     pub(crate) fn attention_buffered(&self) -> bool {
         self.rbuf.get(self.rpos) == Some(&PT_ATTENTION)
+    }
+
+    /// Whether to listen to the client while its request runs: an attention
+    /// may still come, or the end of the connection.
+    pub(crate) fn listening(&self) -> bool {
+        !self.ended && !self.attention_buffered() && self.rbuf.len() - self.rpos < READ_AHEAD
+    }
+
+    /// Whether what runs is to stop: an attention waits to be read, or the
+    /// client has gone. Also for one that came before the request began, as
+    /// an attention sent right behind it does.
+    pub(crate) fn stop_asked(&self) -> bool {
+        self.ended || self.attention_buffered()
+    }
+
+    /// The connection is over: what still runs puts things back, and the
+    /// client's leaving does not stop that.
+    pub(crate) fn stop_listening(&mut self) {
+        self.ended = true;
+    }
+
+    /// Waits for the client to send something while its request runs, and
+    /// keeps it for [`Wire::read`]: whether the request is to stop, for an
+    /// attention or because the client has gone. May be dropped at any time.
+    pub(crate) async fn heard(&mut self) -> bool {
+        self.rbuf.reserve(READ_AHEAD);
+        match self.stream.read_buf(&mut self.rbuf).await {
+            Ok(0) | Err(_) => {
+                self.ended = true;
+                true
+            }
+            Ok(_) => self.attention_buffered(),
+        }
     }
 
     /// The reply being built.

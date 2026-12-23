@@ -1516,13 +1516,14 @@ impl Arriving {
         Arriving { arrival: parking_lot::Mutex::new(Some(arrival)), active, slot: parking_lot::Mutex::new(None) }
     }
 
-    /// It has logged in; whether the server has a slot for it.
-    fn seated(&self, max_connections: usize) -> bool {
+    /// It has logged in: one of the sessions a shutdown waits for. Whether
+    /// the port has a place for it is `core::tenant_limits`' to say, which
+    /// knows whose it is; refused here, by the number of all of them, the
+    /// operator and the customers with few connections were shut out by the
+    /// one with many.
+    fn seated(&self) {
         drop(self.arrival.lock().take());
-        let slot = ConnectionSlot::try_acquire(&self.active, max_connections);
-        let seated = slot.is_some();
-        *self.slot.lock() = slot;
-        seated
+        *self.slot.lock() = ConnectionSlot::try_acquire(&self.active, usize::MAX);
     }
 }
 
@@ -2495,12 +2496,8 @@ where
         }
         Err(e) => return refuse_login(stream, e).await,
     };
-    if let Some(arriving) = &context.arriving
-        && !arriving.seated(context.limits.max_connections)
-    {
-        log::warn!("pgwire connection limit reached ({} sessions)", context.limits.max_connections);
-        send_fatal_error_response(stream, "53300", "sorry, too many clients already").await?;
-        return Ok(());
+    if let Some(arriving) = &context.arriving {
+        arriving.seated();
     }
 
     // Its role's VALID UNTIL and CONNECTION LIMIT (R2), the slot held for
@@ -5166,6 +5163,22 @@ where
     send_message(stream, b'2', &[]).await
 }
 
+/// When a statement of this session that starts now must have ended.
+fn statement_deadline(state: &SessionState) -> Option<std::time::Instant> {
+    // Zero means no limit, as it does in PostgreSQL, so it produces no
+    // deadline rather than one that has already passed.
+    let own = state
+        .statement_limit_ms()
+        .filter(|ms| *ms > 0)
+        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    // Never past the end of the procedure or batch it is a part of.
+    let whole = SESSION_CANCEL.try_with(|s| s.whole_ends()).ok().flatten();
+    match (own, whole) {
+        (Some(own), Some(whole)) => Some(own.min(whole)),
+        (own, whole) => own.or(whole),
+    }
+}
+
 /// The signal a statement's text is read under outside the statement's run:
 /// the session's `statement_timeout` and `statement_memory`, a
 /// `CancelRequest` and the client leaving end it as they end the statement.
@@ -5175,10 +5188,7 @@ fn text_signal(state: &SessionState) -> Option<StdArc<crate::core::cancel::State
     if crate::core::cancel::STATEMENT_CANCEL.try_with(|_| ()).is_ok() {
         return None;
     }
-    let deadline = state
-        .statement_limit_ms()
-        .filter(|ms| *ms > 0)
-        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let deadline = statement_deadline(state);
     let mut signal = crate::core::cancel::StatementCancel::new(deadline);
     if let Some(bytes) = state.statement_memory {
         signal = signal.with_memory_budget(bytes);
@@ -9842,12 +9852,7 @@ where
     // Counted as running until it returns, so the idle trimmer
     // (`idle_trim`) never walks the heap under a statement.
     let _running = crate::idle_trim::statement();
-    // Zero means no limit, as it does in PostgreSQL, so it produces no
-    // deadline rather than one that has already passed.
-    let deadline = state
-        .statement_limit_ms()
-        .filter(|ms| *ms > 0)
-        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let deadline = statement_deadline(state);
     // The scan asks this per batch, in the same place it checks the deadline.
     // An autocommit statement's reply ends after its owner has released its
     // locks (see `ReplyHold`): held on the signal, drained below once the

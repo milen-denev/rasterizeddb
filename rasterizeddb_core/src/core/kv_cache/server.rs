@@ -98,6 +98,13 @@ pub(crate) fn move_key<O: Reply>(
 /// is bounded and saved by them.
 const PROCESS_PARAMETERS: [&str; 3] = ["maxmemory", "maxmemory-policy", "save"];
 
+/// The port INFO names to a session that does not administer the server:
+/// where customers share it, Redis's own, which a customer came to. Where the
+/// server behind it listens is the operator's to know.
+pub(super) fn shown_port(port: u64, shared: bool) -> u64 {
+    if shared { 6379 } else { port }
+}
+
 fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_admin: bool) {
     let inner = handle.inner();
     let wanted: Vec<String> = args[1..]
@@ -134,7 +141,7 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
              redis_mode:standalone\r\narch_bits:64\r\ntcp_port:{}\r\nuptime_in_seconds:{uptime}\r\n\
              uptime_in_days:{}\r\n\r\n",
             env!("CARGO_PKG_VERSION"),
-            inner.port.load(Ordering::Relaxed),
+            shown_port(inner.port.load(Ordering::Relaxed), crate::core::policy_hooks::installed()),
             uptime / 86_400,
         );
     } else if want("server") {
