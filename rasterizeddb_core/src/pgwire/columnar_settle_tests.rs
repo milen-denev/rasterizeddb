@@ -927,6 +927,26 @@ async fn a_continuous_view_takes_a_name_without_an_as() {
 }
 
 /// A view whose output has the table's own name, or the dropped column's,
+/// does not read the column.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alias_of_a_view_is_no_column_it_reads() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE c (k INT, z INT)",
+        "CREATE VIEW v1 AS SELECT count(*) c FROM c",
+        "CREATE VIEW v2 AS SELECT k AS c FROM c",
+        "CREATE VIEW v3 AS SELECT count(*) z FROM c",
+        "CREATE VIEW v4 AS SELECT k c FROM c ORDER BY c",
+        "ALTER TABLE c DROP COLUMN z",
+        "INSERT INTO c VALUES (1)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(column(&db, &mut s, "SELECT * FROM v3").await, ["1"]);
+    assert!(failed(&db, &mut s, "ALTER TABLE c DROP COLUMN k").await.contains("2BP01"));
+}
+
 /// A view over a column-only table keeps its columns from a drop, and goes
 /// with CASCADE; the rows in groups are read without the column.
 #[tokio::test(flavor = "multi_thread")]

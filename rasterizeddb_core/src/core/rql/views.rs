@@ -747,6 +747,7 @@ pub fn names_column(query: &str, table: &str, column: &str, has: &dyn Fn(&str, &
             _ => true,
         }
     };
+    let labels = columns::labels(query);
     for (i, t) in toks.iter().enumerate() {
         if writes[i] {
             continue;
@@ -767,12 +768,15 @@ pub fn names_column(query: &str, table: &str, column: &str, has: &dyn Fn(&str, &
                     false
                 } else if before == Some(&Tok::Punct('.')) {
                     key.eq_ignore_ascii_case(column) && qualified(i)
+                } else if labels.shown[i] {
+                    // `count(*) t`: a name given here, no column and no row.
+                    false
                 } else {
                     let as_column = key.eq_ignore_ascii_case(column)
                         && !before.is_some_and(|b| is_kw(b, "AS"))
                         && nearest(i, &|r| has(&r.name, column));
                     // `SELECT t FROM t`: the row.
-                    as_column || nearest(i, &|r| r.label.eq_ignore_ascii_case(&key) && !has(&r.name, &key))
+                    as_column || !labels.grouped[i] && nearest(i, &|r| r.label.eq_ignore_ascii_case(&key) && !has(&r.name, &key))
                 }
             }
             _ => false,
@@ -1533,6 +1537,14 @@ mod tests {
             "WITH q AS (SELECT * FROM t) SELECT id FROM q",
             "SELECT z FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a)",
             "SELECT u.z FROM u UNION ALL SELECT a FROM t",
+            // The row, or the column, beside a name of the same spelling.
+            "SELECT count(t) t FROM t",
+            "SELECT b t FROM t WHERE t IS NOT NULL",
+            "SELECT b AS a FROM t GROUP BY a",
+            "SELECT b AS a FROM t ORDER BY a + 1",
+            "SELECT a FROM t ORDER BY a",
+            "SELECT b IS NULL OR a FROM t",
+            "SELECT id FROM t ORDER BY a",
         ] {
             assert!(names(query), "{query}");
         }
@@ -1545,6 +1557,15 @@ mod tests {
             "SELECT id FROM t WHERE b IN (SELECT z FROM (SELECT * FROM u) q)",
             "SELECT a FROM u",
             "SELECT 'a', b::a FROM t",
+            // A name the select list gives, the table's own or the column's.
+            "SELECT count(*) t FROM t",
+            "SELECT count(*) AS t FROM t",
+            "SELECT count(*) a FROM t",
+            "SELECT id AS t FROM t",
+            "SELECT id t, count(*) a FROM t GROUP BY t ORDER BY t, a DESC",
+            "SELECT x.t FROM (SELECT id AS t FROM t) x",
+            "SELECT b a FROM t ORDER BY a",
+            "SELECT id AS t FROM t UNION SELECT id FROM u ORDER BY t",
         ] {
             assert!(!names(query), "{query}");
         }

@@ -628,6 +628,45 @@ fn sorts_by_an_output(text: &Text<'_>, block: &Block, i: usize, key: &str) -> bo
     i > order && shallow.contains(&i) && (text.punct(i - 1, ',') || text.kw(i - 1, "BY")) && ends(i + 1)
 }
 
+/// Whether token `i` is a whole item of `block`'s `GROUP BY` and a name its
+/// select list gives, which it stands for where no column has it.
+fn groups_by_an_output(text: &Text<'_>, block: &Block, i: usize, key: &str) -> bool {
+    if !block.outputs.iter().any(|o| o.name.as_deref().is_some_and(|n| same(n, key))) {
+        return false;
+    }
+    let shallow = text.shallow(block.tokens.clone());
+    let Some(group) = shallow.iter().copied().find(|n| text.kw(*n, "GROUP")) else { return false };
+    let ends = |n: usize| {
+        n >= block.tokens.end
+            || text.punct(n, ',')
+            || ["HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"].iter().any(|w| text.kw(n, w))
+    };
+    i > group && shallow.contains(&i) && (text.punct(i - 1, ',') || text.kw(i - 1, "BY")) && ends(i + 1)
+}
+
+/// The tokens of a query that stand for what its select lists show, and for
+/// nothing it reads.
+pub(super) struct Labels {
+    /// An alias, or a name an `ORDER BY` sorts by: whatever columns there are.
+    pub shown: Vec<bool>,
+    /// A name a `GROUP BY` groups by: where no column has it.
+    pub grouped: Vec<bool>,
+}
+
+pub(super) fn labels(query: &str) -> Labels {
+    let text = Text::read(query);
+    let mut out = Labels { shown: vec![false; text.toks.len()], grouped: vec![false; text.toks.len()] };
+    for i in 0..text.toks.len() {
+        let Some(key) = text.key(i) else { continue };
+        let Some(block) = text.block_of(i).map(|b| &text.blocks[b]) else { continue };
+        out.shown[i] = i >= block.order_of_all
+            || block.outputs.iter().any(|o| o.alias_at == Some(i) || i > 0 && i + 1 == o.end && text.kw(i - 1, "AS"))
+            || sorts_by_an_output(&text, block, i, &key);
+        out.grouped[i] = groups_by_an_output(&text, block, i, &key);
+    }
+    out
+}
+
 /// [`rename_in_query`] of `expression`, a condition over the rows of `table`
 /// read as `label`.
 pub fn rename_in_expression(expression: &str, table: &str, label: &str, rename: &Rename<'_>) -> Result<Option<String>, Untold> {
