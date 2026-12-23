@@ -758,3 +758,26 @@ async fn one_insert_may_not_write_an_equal_key_twice() {
         refused(&c, &sql, "21000").await;
     }
 }
+
+/// Different keys of one `INSERT … ON CONFLICT DO UPDATE` are different
+/// rows, and a second one finds the rows of the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_insert_writes_each_different_key() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    for (name, ty, values) in [
+        ("di", "INTERVAL", ["1 mon", "1 day", "1 year", "31 days", "1 microsecond", "0", "-1 day", "30 years"]),
+        ("dj", "JSONB", ["1", "\"1\"", "[1]", "{\"a\": 1}", "{\"a\": 2}", "null", "true", "[]"]),
+        ("dr", "NUMRANGE", ["[1,2]", "[1,2)", "(1,2]", "(1,2)", "[1,)", "(,2]", "empty", "(,)"]),
+        ("da", "INT[]", ["{1}", "{2}", "{1,2}", "{2,1}", "{}", "{NULL}", "{{1,2}}", "{256}"]),
+        ("df", "FLOAT8", ["0", "1", "-1", "1e300", "1e-300", "NaN", "Infinity", "-Infinity"]),
+    ] {
+        run(&c, &format!("CREATE TABLE {name} (k {ty} UNIQUE, n INT)")).await;
+        let rows: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("('{v}', {i})")).collect();
+        let sql = format!("INSERT INTO {name} VALUES {} ON CONFLICT (k) DO UPDATE SET n = {name}.n + 10", rows.join(", "));
+        run(&c, &sql).await;
+        assert_eq!(answer(&c, &format!("SELECT count(*), sum(n) FROM {name}")).await, "8|28", "{ty}");
+        run(&c, &sql).await;
+        assert_eq!(answer(&c, &format!("SELECT count(*), sum(n) FROM {name}")).await, "8|108", "{ty}");
+    }
+}

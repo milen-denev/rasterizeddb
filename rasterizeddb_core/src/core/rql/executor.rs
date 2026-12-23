@@ -15273,12 +15273,11 @@ fn batch_key_part(
         }
     }
     match stored_key_bytes(&literal, field) {
-        // By value: `24:00:00` is `1 day`. A number written plainly is keyed
-        // so already; one past 38 digits or from an expression is not.
-        Some(bytes) if field.db_type == crate::core::db_type::DbType::JSONB
-            || crate::core::value_codec::keeps_own_scale(field)
-            || crate::core::pg_types::has_group_key(&field.db_type) =>
-        {
+        // By value. A number written plainly is keyed so already, and so are
+        // documents, intervals, arrays and ranges (keying a key again could
+        // make two values one); a number past 38 digits or from an
+        // expression is not.
+        Some(bytes) if crate::core::value_codec::keeps_own_scale(field) => {
             let key = crate::core::value_codec::computed_equality_key(&field.db_type, &bytes);
             Some(std::iter::once(1u8).chain(key.iter().copied()).collect())
         }
