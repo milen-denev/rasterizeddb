@@ -319,7 +319,13 @@ hand_over() {
     "$installed" --help 2>/dev/null </dev/null | grep -- --update-running >/dev/null || return 1
     code=0
     "$installed" --update-running "$unit" </dev/null || code=$?
-    case $code in 0) return 0 ;; 3) return 1 ;; *) return 2 ;; esac
+    case $code in
+      0) return 0 ;;
+      3) return 1 ;;
+      # 2: it does not know the outcome. What runs decides.
+      2) cmp -s "/proc/$(prop MainPID)/exe" "$installed" && return 0; return 2 ;;
+      *) return 2 ;;
+    esac
   fi
   systemctl kill -s SIGUSR2 --kill-whom=main "$unit" || return 1
   echo "install.sh: process $pid hands over (up to 180 s)"
