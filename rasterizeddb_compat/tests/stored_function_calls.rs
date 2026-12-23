@@ -197,7 +197,10 @@ async fn a_default_that_fails_fails_the_statement() {
         let sent = copy.send("1\n2\n".as_bytes()).await.map(|_| ());
         let ended = match sent {
             Ok(()) => copy.finish().await.map(|_| ()),
-            Err(e) => Err(e),
+            Err(e) => {
+                drop(copy);
+                Err(e)
+            },
         };
         assert!(ended.is_err(), "COPY {table}");
         drop(conn);
