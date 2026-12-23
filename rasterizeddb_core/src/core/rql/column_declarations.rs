@@ -1004,7 +1004,9 @@ pub(crate) async fn rename_column(
         // The client's text follows as well: a call of a function in it is
         // resolved from there (`stored_calls`).
         let written = c.written.as_deref().map(&rewrite);
-        if expression == c.expression && written == c.written {
+        // An enum's or a domain's check names the column it types.
+        let typed = crate::core::rql::user_types::renamed_type_check(&c.name, &c.expression, from, to);
+        if expression == c.expression && written == c.written && typed.is_none() {
             continue;
         }
         if stored_calls::stored_len(&expression, written.as_deref()) > check::MAX_EXPRESSION_LEN {
@@ -1022,14 +1024,20 @@ pub(crate) async fn rename_column(
             ));
         }
         let name = c.name.clone();
-        decl.checks.replace(
-            &name,
-            check::CheckConstraint {
-                expression,
-                written,
-                ..c
-            },
-        );
+        let entry = check::CheckConstraint {
+            name: typed.unwrap_or_else(|| name.clone()),
+            expression,
+            written,
+            ..c
+        };
+        // Over the last record of the new name, if a column had it before.
+        match decl.checks.last(&entry.name) {
+            Some(at) if !named(&entry.name, &name) => {
+                decl.checks.put(at, entry);
+                decl.checks.retire(&name);
+            }
+            _ => decl.checks.replace(&name, entry),
+        }
     }
     // Generation expressions of the *other* live columns. One filed under
     // `to` or under a dead name is a leftover, never rewritten to read the

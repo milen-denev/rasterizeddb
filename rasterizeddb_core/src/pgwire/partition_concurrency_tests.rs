@@ -757,3 +757,68 @@ async fn a_refresh_in_the_block_that_wrote_leaves_the_view_right() {
 }
 
 /// An enum or domain column of a partition is of its type when the partition
+/// is read by name, and follows `ALTER TYPE`, `ALTER DOMAIN` and a rename.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partitions_enum_and_domain_columns_keep_their_types() {
+    let db = db().await;
+    let mut s = session(&db);
+    async fn list(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+        let rows = pg_rows(db, s, sql).await;
+        let rows: Vec<String> = rows.into_iter().map(|r| r.into_iter().map(|v| v.unwrap_or_default()).collect::<Vec<_>>().join("|")).collect();
+        rows.join(",")
+    }
+    for sql in ["CREATE TYPE md AS ENUM ('sad', 'ok', 'happy')", "CREATE DOMAIN posi AS INT CHECK (VALUE > 0)"] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "CREATE TABLE ep (id INT, m md, p posi) PARTITION BY RANGE (id)",
+        "CREATE TABLE ep1 PARTITION OF ep FOR VALUES FROM (0) TO (100)",
+        "CREATE TABLE ep2 (id INT, m md, p posi)",
+        "ALTER TABLE ep ATTACH PARTITION ep2 FOR VALUES FROM (100) TO (200)",
+        "INSERT INTO ep VALUES (1, 'happy', 1), (2, 'sad', 2), (3, 'ok', 3), (101, 'happy', 1), (102, 'sad', 2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, want) in [
+        ("SELECT id FROM ep1 ORDER BY m", "2,3,1"),
+        ("SELECT min(m), max(m) FROM ep1", "sad|happy"),
+        ("SELECT id FROM ep1 WHERE m > 'ok'", "1"),
+        ("SELECT m FROM ep1 WHERE m < 'ok'", "sad"),
+        ("SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ep1'::regclass AND attname IN ('m', 'p') ORDER BY attnum", "md,posi"),
+        ("SELECT count(*) FROM pg_constraint WHERE conrelid = 'ep1'::regclass", "0"),
+    ] {
+        assert_eq!(list(&db, &mut s, sql).await, want, "{sql}");
+    }
+    ok(&db, &mut s, "ALTER TYPE md ADD VALUE 'mad' BEFORE 'sad'").await;
+    ok(&db, &mut s, "INSERT INTO ep VALUES (4, 'mad', 4), (103, 'mad', 4)").await;
+    assert_eq!(list(&db, &mut s, "SELECT id FROM ep1 ORDER BY m").await, "4,2,3,1");
+    assert_eq!(list(&db, &mut s, "SELECT id FROM ep2 ORDER BY m").await, "103,102,101");
+    ok(&db, &mut s, "ALTER TYPE md RENAME VALUE 'ok' TO 'fine'").await;
+    assert_eq!(list(&db, &mut s, "SELECT m FROM ep WHERE id = 3").await, "fine");
+    ok(&db, &mut s, "ALTER TYPE md RENAME TO md2").await;
+    assert_eq!(list(&db, &mut s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ep2'::regclass AND attname IN ('m', 'p') ORDER BY attnum").await, "md2,posi");
+    ok(&db, &mut s, "ALTER DOMAIN posi ADD CONSTRAINT small CHECK (VALUE < 50)").await;
+    let e = send(&db, &mut s, "INSERT INTO ep1 VALUES (5, 'sad', 60)").await.unwrap_err();
+    assert!(e.contains("23514"), "{e}");
+    ok(&db, &mut s, "ALTER DOMAIN posi DROP CONSTRAINT small").await;
+    ok(&db, &mut s, "INSERT INTO ep1 VALUES (5, 'sad', 60)").await;
+    ok(&db, &mut s, "ALTER TABLE ep RENAME COLUMN m TO mood").await;
+    ok(&db, &mut s, "ALTER TABLE ep RENAME COLUMN p TO pos").await;
+    assert_eq!(list(&db, &mut s, "SELECT id FROM ep1 ORDER BY mood, id").await, "4,2,5,3,1");
+    assert_eq!(list(&db, &mut s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ep1'::regclass AND attname IN ('mood', 'pos') ORDER BY attnum").await, "md2,posi");
+    ok(&db, &mut s, "ALTER TYPE md2 ADD VALUE 'bad'").await;
+    ok(&db, &mut s, "CREATE TABLE ep3 PARTITION OF ep FOR VALUES FROM (200) TO (300)").await;
+    ok(&db, &mut s, "INSERT INTO ep VALUES (6, 'bad', 1), (201, 'bad', 1), (202, 'mad', 1)").await;
+    assert_eq!(list(&db, &mut s, "SELECT id FROM ep3 ORDER BY mood").await, "202,201");
+    for (row, code) in [("(7, 'none', 1)", "22P02"), ("(7, 'sad', -1)", "23514")] {
+        let e = send(&db, &mut s, &format!("INSERT INTO ep VALUES {row}")).await.unwrap_err();
+        assert!(e.contains(code), "{row}: {e}");
+    }
+    // A table of no partitions, whose renamed column was plain text since.
+    ok(&db, &mut s, "CREATE TABLE pl (id INT, m md2, p posi)").await;
+    ok(&db, &mut s, "INSERT INTO pl VALUES (1, 'happy', 1), (2, 'sad', 2), (3, 'fine', 3)").await;
+    ok(&db, &mut s, "ALTER TABLE pl RENAME COLUMN m TO mm").await;
+    ok(&db, &mut s, "ALTER TABLE pl RENAME COLUMN p TO pp").await;
+    assert_eq!(list(&db, &mut s, "SELECT id FROM pl ORDER BY mm").await, "2,3,1");
+    assert_eq!(list(&db, &mut s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'pl'::regclass AND attname IN ('mm', 'pp') ORDER BY attnum").await, "md2,posi");
+}

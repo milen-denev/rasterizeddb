@@ -1342,7 +1342,8 @@ pub fn note_row_partitions(sql: &str, method: &str) {
 /// table `to`: the name after `CREATE TABLE`, `ALTER TABLE`, an index's
 /// `ON` and a self-reference's `REFERENCES`, and an index's own name
 /// prefixed with `to` so that it is unique. Names a statement gives its
-/// constraints are prefixed likewise.
+/// constraints are prefixed likewise, but for those that stand for a
+/// column's type (`catalog_model::is_type_check`).
 pub fn retarget(statement: &str, from: &str, to: &str) -> String {
     let (toks, spans) = lock_set::tokens_spanned(statement);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
@@ -1384,6 +1385,10 @@ pub fn retarget(statement: &str, from: &str, to: &str) -> String {
             && let Some(Tok::Word { text, quoted }) = toks.get(i)
         {
             let name = if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() };
+            // The name is what tells the column's enum or domain type.
+            if constraint_name && crate::core::rql::catalog_model::is_type_check(&name) {
+                continue;
+            }
             edits.push((spans[i].clone(), crate::core::rql::views::quote_ident(&own_name(&name, from, to))));
         }
     }
@@ -2465,6 +2470,10 @@ mod tests {
         assert_eq!(
             retarget("CREATE TABLE events (id bigint, CONSTRAINT pk PRIMARY KEY (id, at))", "events", "e1"),
             "CREATE TABLE \"e1\" (id bigint, CONSTRAINT \"e1_pk\" PRIMARY KEY (id, at))"
+        );
+        assert_eq!(
+            retarget("ALTER TABLE events ADD CONSTRAINT \"__enum_mood__m\" CHECK (m IN ('a'))", "events", "e1"),
+            "ALTER TABLE \"e1\" ADD CONSTRAINT \"__enum_mood__m\" CHECK (m IN ('a'))"
         );
         assert_eq!(
             retarget("CREATE INDEX by_at ON public.events (at)", "events", "e1"),

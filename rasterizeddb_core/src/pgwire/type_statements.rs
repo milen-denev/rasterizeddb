@@ -59,6 +59,27 @@ fn live_enum_columns(database: &Arc<Database>, state: &SessionState) -> Vec<(Str
         .collect()
 }
 
+/// `columns` (table, column) without those of a partition whose parent is
+/// among them: a parent's `ALTER TABLE` is carried to its partitions.
+async fn without_partitions(
+    database: &Arc<Database>,
+    state: &SessionState,
+    columns: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    use crate::core::rql::declared_partitions as dp;
+    let mut out = Vec::with_capacity(columns.len());
+    for (table, column) in columns {
+        if !dp::is_no_partition(database, table)
+            && let Some(parent) = dp::parent_of(database, table, state.current_tx()).await?
+            && columns.iter().any(|(t, c)| t.eq_ignore_ascii_case(&parent) && c.eq_ignore_ascii_case(column))
+        {
+            continue;
+        }
+        out.push((table.clone(), column.clone()));
+    }
+    Ok(out)
+}
+
 pub(super) async fn handle_type_statement<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -249,6 +270,10 @@ async fn apply_change(
         .filter(|(_, _, t)| t == old_name)
         .map(|(table, column, _)| (table, column))
         .collect();
+    let columns = match without_partitions(database, state, &columns).await {
+        Ok(columns) => columns,
+        Err(e) => return Ok(Err(e)),
+    };
     for (table, column) in columns {
         let update = rename.as_ref().map(|(from, to)| {
             use crate::auth::quote;
@@ -418,11 +443,16 @@ async fn alter_domain(
         return Ok(Err(("42704", format!("type \"{name}\" does not exist"))));
     };
     let pending = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-    let columns: Vec<(String, String)> = domains::domain_columns(database)
+    let held: Vec<(String, String)> = domains::domain_columns(database)
         .into_iter()
         .filter(|(table, _, d)| d == name && !pending.iter().any(|p| p.eq_ignore_ascii_case(table)))
         .map(|(table, column, _)| (table, column))
         .collect();
+    // Every column's rows are tested, `held`; the tables altered are these.
+    let columns = match without_partitions(database, state, &held).await {
+        Ok(columns) => columns,
+        Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+    };
     let check_name = |column: &str, check: &str| format!("{CONSTRAINT_PREFIX}{}__{column}__{check}", domain.name);
     let marker = |column: &str| format!("{CONSTRAINT_PREFIX}{}__{column}", domain.name);
     let has_constraint = |table: &str, constraint: &str| {
@@ -450,7 +480,7 @@ async fn alter_domain(
             if let Some(refusal) = Box::pin(policy_paths::held_refusal(database, state, &[read], message)).await {
                 return Ok(Err(refusal));
             }
-            for (table, column) in &columns {
+            for (table, column) in &held {
                 let test = domains::value_as(expr, &quote_ident(column));
                 let probe = format!("SELECT 1 FROM {} WHERE NOT ({test}) LIMIT 1", quote_ident(table));
                 match view_statements::run_internal(database, state, &probe).await? {
@@ -462,6 +492,9 @@ async fn alter_domain(
                     }
                     Ok(_) => {}
                     Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+                }
+                if !columns.iter().any(|(t, c)| t == table && c == column) {
+                    continue;
                 }
                 statements.push(format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({test})",
@@ -543,7 +576,7 @@ async fn alter_domain(
             if domain.not_null {
                 return Ok(Ok(()));
             }
-            for (table, column) in &columns {
+            for (table, column) in &held {
                 let probe = format!("SELECT 1 FROM {} WHERE {} IS NULL LIMIT 1", quote_ident(table), quote_ident(column));
                 match view_statements::run_internal(database, state, &probe).await? {
                     Ok(tag) if tag != "SELECT 0" => {
@@ -551,6 +584,9 @@ async fn alter_domain(
                     }
                     Ok(_) => {}
                     Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+                }
+                if !columns.iter().any(|(t, c)| t == table && c == column) {
+                    continue;
                 }
                 // Already NOT NULL, the column's own (or its key's): marked,
                 // so the domain's DROP NOT NULL leaves it.
