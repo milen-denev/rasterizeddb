@@ -21,11 +21,17 @@ pub(crate) struct CreateTableAs {
     /// The column names the statement lists, unquoted; may be fewer than the
     /// query's columns, which keep their own names past the list's end.
     pub columns: Vec<String>,
+    /// The enum type or domain of each of the query's columns, and whether
+    /// an array of it, as `output_types` writes them behind the names.
+    pub types: Vec<Option<(String, bool)>>,
     pub query: String,
     /// Where `query` is in the statement, for a rewrite around it.
     pub query_span: std::ops::Range<usize>,
     pub with_data: bool,
 }
+
+/// Between a column's name and its type, in the list `output_types` writes.
+pub(crate) const TYPE_MARK: char = '\u{1}';
 
 fn skip_ws(s: &[u8], mut at: usize) -> usize {
     while at < s.len() && s[at].is_ascii_whitespace() {
@@ -115,13 +121,24 @@ pub(crate) fn parse(sql: &str) -> Option<CreateTableAs> {
     let name = sql[at..name_end].to_string();
     at = skip_ws(s, name_end);
     let mut columns = Vec::new();
+    let mut types = Vec::new();
     if s.get(at) == Some(&b'(') {
         at = skip_ws(s, at + 1);
         loop {
             // Only bare names: a definition (`a INT`) makes this a plain
             // CREATE TABLE, which is not this statement.
             let (end, column) = identifier(sql, at)?;
-            columns.push(column);
+            match column.split_once(TYPE_MARK) {
+                Some((name, ty)) => {
+                    // The names given are the first columns'.
+                    if !name.is_empty() {
+                        columns.push(name.to_string());
+                    }
+                    let (ty, array) = ty.strip_suffix("[]").map_or((ty, false), |element| (element, true));
+                    types.push((!ty.is_empty()).then(|| (ty.to_string(), array)));
+                }
+                None => columns.push(column),
+            }
             at = skip_ws(s, end);
             match s.get(at) {
                 Some(b',') => at = skip_ws(s, at + 1),
@@ -151,7 +168,7 @@ pub(crate) fn parse(sql: &str) -> Option<CreateTableAs> {
         return None;
     }
     let query_span = after_as..after_as + query.len();
-    Some(CreateTableAs { name, if_not_exists, columns, query: query.to_string(), query_span, with_data })
+    Some(CreateTableAs { name, if_not_exists, columns, types, query: query.to_string(), query_span, with_data })
 }
 
 /// `text` without the trailing whitespace-separated `words`, matched
@@ -254,6 +271,8 @@ mod tests {
         assert_eq!(c.query, "select x, y from s");
         assert_eq!(&"create table if not exists public.t (a, \"B\") as select x, y from s with no data;"[c.query_span.clone()], c.query);
         assert!(!c.with_data);
+        let c = p("CREATE TABLE t (\"a\u{1}\", \"\u{1}mood[]\", \"\u{1}\") AS SELECT 1, m, 2 FROM s").unwrap();
+        assert_eq!((c.columns, c.types), (vec!["a".to_string()], vec![None, Some(("mood".to_string(), true)), None]));
         let c = p("CREATE TABLE \"Odd\"\"Name\" AS WITH w AS (SELECT 1) SELECT * FROM w WITH DATA").unwrap();
         assert_eq!(c.name, "\"Odd\"\"Name\"");
         assert_eq!(c.query, "WITH w AS (SELECT 1) SELECT * FROM w");

@@ -8739,13 +8739,13 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     };
     let stmt = rewritten.as_ref();
     // Enum types in their stored form (`rql::user_types`); their own
-    // statements are the PostgreSQL protocol's.
+    // statements are a session's, which this request has none of.
     if crate::core::rql::user_types::parse_type_statement(stmt).is_some()
         || crate::core::rql::domains::parse_domain_statement(stmt).is_some()
     {
         return error_response(
-            "type statements are not supported over the native protocol yet; use the PostgreSQL protocol for this \
-             statement",
+            "a type statement needs a session: send it over a native connection of its own, or over the PostgreSQL \
+             protocol",
         );
     }
     let with_types = match crate::core::rql::user_types::rewrite(&database, stmt, None).await {

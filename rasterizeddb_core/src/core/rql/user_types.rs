@@ -362,12 +362,20 @@ pub fn display_name(name: &str) -> String {
 /// no label: 22P02, naming the type. The value is not in the engine's
 /// message, so it is not in this one ([`EnumCheck`] names it).
 pub fn violation(message: &str) -> Option<String> {
-    let at = message.find(&format!("violates check constraint \"{CONSTRAINT_PREFIX}"))?;
-    let name_at = at + "violates check constraint \"".len() + CONSTRAINT_PREFIX.len();
-    let rest = &message[name_at..];
-    let name = &rest[..rest.find('"')?];
+    let name = broken_check(message, CONSTRAINT_PREFIX)?;
     let (ty, _) = name.rsplit_once("__")?;
     Some(format!("invalid input value for enum {}", display_name(ty)))
+}
+
+/// The name, after `prefix`, of the check constraint that `message` says a
+/// row breaks: one written, or one stored that a change of the table is not
+/// made over.
+pub(crate) fn broken_check<'m>(message: &'m str, prefix: &str) -> Option<&'m str> {
+    let head = format!("check constraint \"{prefix}");
+    let at = message.find(&head)?;
+    let rest = &message[at + head.len()..];
+    let (name, after) = rest.split_at(rest.find('"')?);
+    (message[..at].ends_with("violates ") || after.contains("is violated by some row")).then_some(name)
 }
 
 /// The labels an enum constraint's expression lists, each once.
@@ -700,10 +708,17 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
     let sql = named.as_deref().unwrap_or(sql);
     let with_comments = crate::core::rql::comments::rewrite(database, sql, tx).await;
     let sql = with_comments.as_deref().unwrap_or(sql);
+    // The types a statement's text alone says of what it computes, while its
+    // casts still name them (`rql::output_types`).
+    let with_outputs = match defines_view(sql) {
+        true => None,
+        false => crate::core::rql::output_types::rewrite(database, sql, tx).await?,
+    };
+    let sql = with_outputs.as_deref().unwrap_or(sql);
     // Domains first (`domains`): a domain over an enum is then the enum.
     let with_domains = crate::core::rql::domains::rewrite(database, sql, tx).await?;
     let sql_now = with_domains.as_deref().unwrap_or(sql);
-    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains).or(with_comments).or(named))
+    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains).or(with_outputs).or(with_comments).or(named))
 }
 
 async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
@@ -742,7 +757,9 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
 /// does for the statement naming the view. The labels are read now, not when
 /// the view was made.
 pub(crate) async fn run_view(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
-    rewrite_enums(database, query, tx).await
+    let with_outputs = crate::core::rql::output_types::rewrite(database, query, tx).await?;
+    let query = with_outputs.as_deref().unwrap_or(query);
+    Ok(rewrite_enums(database, query, tx).await?.or(with_outputs))
 }
 
 /// Whether `sql` makes a view of any kind.
@@ -821,11 +838,11 @@ fn may_compare(sql: &str) -> bool {
 
 /// The tables and views a statement may name, with their columns.
 #[derive(Default)]
-struct Relations {
+pub(super) struct Relations {
     /// Each table's columns, with the enum type of those that have one and
     /// whether the column is an array of it.
-    tables: Vec<(String, Vec<(String, Option<(String, bool)>)>)>,
-    views: Vec<crate::core::rql::views::ViewDef>,
+    pub(super) tables: Vec<(String, Vec<(String, Option<(String, bool)>)>)>,
+    pub(super) views: Vec<crate::core::rql::views::ViewDef>,
 }
 
 impl Relations {
@@ -835,7 +852,7 @@ impl Relations {
 
     /// The columns by relation, each type an index into `defs`. A view's
     /// come from its query, once those of the views it reads are known.
-    fn resolved(self, defs: &[EnumType]) -> std::collections::HashMap<String, enum_order::Columns> {
+    pub(super) fn resolved(self, defs: &[EnumType]) -> std::collections::HashMap<String, enum_order::Columns> {
         let mut out: std::collections::HashMap<String, enum_order::Columns> = self
             .tables
             .into_iter()
@@ -870,7 +887,7 @@ impl Relations {
     }
 }
 
-async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
+pub(super) async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
     let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
     // The references read by clause leave out what a MERGE writes.
     if let Some(Ok(merge)) = crate::core::rql::merge::parse_merge(sql) {
@@ -1208,7 +1225,8 @@ fn cast_sites<'d>(sql: &str, defs: &'d [EnumType]) -> Vec<CastSite<'d>> {
 
 /// A column declared with an enum type in `CREATE TABLE … (…)` or `ALTER
 /// TABLE … ADD [COLUMN]`: `text` with the constraint keeping it to the
-/// labels. `ALTER COLUMN … TYPE mood` is refused (0A000).
+/// labels. `ALTER COLUMN … TYPE mood` is written before this
+/// (`type_changes`), but for a statement of no session (0A000).
 /// Where each column definition of a `CREATE TABLE` (or each `ADD [COLUMN]`
 /// of an `ALTER TABLE`) starts and ends, and each `ALTER COLUMN … TYPE`'s
 /// type; `None` for any other statement. Shared with `domains`.
@@ -1307,7 +1325,7 @@ fn column_types(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, Str
         if let Some((def, _, _)) = type_at(sql, *at, defs) {
             return Err(refusal(
                 "0A000",
-                format!("changing a column's type to the enum {} is not supported; add a new column of it instead", def.name),
+                format!("a statement of no session cannot change a column's type to the enum {}", def.name),
             ));
         }
     }
@@ -1547,6 +1565,11 @@ mod tests {
             Some("invalid input value for enum \"Status\"")
         );
         assert_eq!(violation("violates check constraint \"t_check\""), None);
+        assert_eq!(
+            violation("check constraint \"__enum_mood__m\" of relation \"t\" is violated by some row").as_deref(),
+            Some("invalid input value for enum mood")
+        );
+        assert_eq!(violation("check constraint \"__enum_mood__m\" of relation \"t\" does not exist"), None);
         let def = EnumType { name: "e".into(), labels: vec!["a".into(), "o'k".into()] };
         for array in [false, true] {
             let declared = column_constraint(&def, "m", array);

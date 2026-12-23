@@ -1448,14 +1448,16 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 checks.sort();
                 let functions = function_names(&dm.model);
                 for (name, expression) in checks {
+                    let valid = !d.not_valid.contains(name);
+                    let not_valid = if valid { "" } else { " NOT VALID" };
                     rows.push(vec![
                         ("tableoid", s(PG_CONSTRAINT)),
                         ("oid", s(catalog_model::domain_constraint_oid(&d.name, name))),
                         ("conname", s(name)),
                         // One pair of parentheses: a second would be kept
                         // as part of the check, one more at each restore.
-                        ("consrc", s(format!("CHECK ({})", qualify_routines(expression.trim(), &functions)))),
-                        ("convalidated", flag(true)),
+                        ("consrc", s(format!("CHECK ({}){not_valid}", qualify_routines(expression.trim(), &functions)))),
+                        ("convalidated", flag(valid)),
                         ("contype", s("c")),
                     ]);
                 }

@@ -122,59 +122,7 @@ where
             send_command_complete(stream, verb).await
         }
         TypeStatement::Drop { names, if_exists, cascade } => {
-            let columns = live_enum_columns(database, state);
-            let mut dropping = Vec::new();
-            for name in &names {
-                if find(name).await.is_none() {
-                    if if_exists {
-                        crate::core::notice::push("NOTICE", "00000", format!("type \"{name}\" does not exist, skipping"));
-                        continue;
-                    }
-                    return fail_statement(state, stream, "42704", &format!("type \"{name}\" does not exist")).await;
-                }
-                if let Some((table, column, _)) = columns.iter().find(|(_, _, t)| t == name) {
-                    if cascade {
-                        return fail_statement(
-                            state,
-                            stream,
-                            "0A000",
-                            &format!(
-                                "DROP TYPE … CASCADE would drop column {column} of table {table}; drop the columns of type {name} first"
-                            ),
-                        )
-                        .await;
-                    }
-                    return fail_statement(
-                        state,
-                        stream,
-                        "2BP01",
-                        &format!(
-                            "cannot drop type {name} because other objects depend on it: column {column} of table \
-                             {table} depends on type {name}"
-                        ),
-                    )
-                    .await;
-                }
-                let views = match user_types::views_using(database, name, tx).await {
-                    Ok(views) => views,
-                    Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
-                };
-                if let Some(view) = views.first() {
-                    let what = format!("{} {} depends on type {name}", view.kind.noun(), view.name);
-                    let (code, message) = match cascade {
-                        true => ("0A000", format!("DROP TYPE … CASCADE is not supported while {what}; drop the view first")),
-                        false => ("2BP01", format!("cannot drop type {name} because other objects depend on it: {what}")),
-                    };
-                    return fail_statement(state, stream, code, &message).await;
-                }
-                dropping.push(name.clone());
-            }
-            for name in dropping {
-                if let Err(e) = user_types::remove(database, &name, tx).await {
-                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-                }
-            }
-            send_command_complete(stream, verb).await
+            drop_types(database, state, stream, verb, &names, if_exists, cascade).await
         }
         TypeStatement::AddValue { name, label, if_not_exists, place } => {
             let Some(def) = find(&name).await else {
@@ -226,6 +174,235 @@ where
             send_command_complete(stream, verb).await
         }
     }
+}
+
+/// A type a statement drops, and what depends on it.
+struct Dropping {
+    /// The enum types and the domains, by name.
+    enums: Vec<String>,
+    domains: Vec<String>,
+    /// The columns of them, a parent's with its partitions'.
+    columns: Vec<(String, String)>,
+    views: Vec<String>,
+}
+
+/// `DROP TYPE` and `DROP DOMAIN` (`verb`). With `CASCADE` the columns of the
+/// types go, as do the views that read those or name a type, and the domains
+/// over an enum: all of it or none.
+async fn drop_types<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    verb: &str,
+    names: &[String],
+    if_exists: bool,
+    cascade: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let dropping = match dependents(database, state, verb, names, if_exists, cascade).await {
+        Ok(dropping) => dropping,
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    };
+    // What is said on the way is said with the statement's own completion.
+    let notices = crate::core::notice::hold();
+    let own_block = state.transaction.is_none();
+    if own_block && let Err(e) = view_statements::open_own_block(database, state).await? {
+        drop(notices);
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    let mut outcome = match Box::pin(drop_all(database, state, &dropping)).await {
+        Ok(outcome) => outcome,
+        Err(e) => Err(("XX000".to_string(), e.to_string())),
+    };
+    if own_block {
+        let ended = Box::pin(end_own_block(database, state, outcome.is_ok())).await;
+        if outcome.is_ok()
+            && let Err((code, message)) = ended
+        {
+            outcome = Err((code.to_string(), message));
+        }
+    }
+    drop(notices);
+    match outcome {
+        Ok(()) => send_command_complete(stream, verb).await,
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
+    }
+}
+
+/// What dropping `names` drops; refused when something depends on one of
+/// them and the statement does not say `CASCADE`.
+async fn dependents(
+    database: &Arc<Database>,
+    state: &SessionState,
+    verb: &str,
+    names: &[String],
+    if_exists: bool,
+    cascade: bool,
+) -> Result<Dropping, (&'static str, String)> {
+    use crate::core::rql::domains;
+    domains::ensure_loaded(database).await;
+    user_types::ensure_loaded(database).await;
+    let tx = state.current_tx();
+    let failed = |e: String| (sqlstate_for(&e), e);
+    let enums = user_types::load(database, Some(names), tx).await.map_err(failed)?;
+    let every_domain = domains::load(database, None, tx).await.map_err(failed)?;
+    // Every type named is its owner's to drop, not the first alone.
+    let rights = match state.role_rights() && !state.principal.may_administer() {
+        true => match crate::core::rql::privileges::load_shared(database, tx).await {
+            Ok(rows) => Some(rows),
+            Err(e) => return Err(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
+        },
+        false => None,
+    };
+    let foreign = |kind: &str, name: &str| {
+        rights.as_ref().is_some_and(|rows| {
+            crate::core::rql::privileges::owner_of(rows, &format!("@{kind}:{name}")).is_none_or(|owner| owner != state.principal.name)
+        })
+    };
+    let mut out = Dropping { enums: Vec::new(), domains: Vec::new(), columns: Vec::new(), views: Vec::new() };
+    for name in names {
+        let kind = if every_domain.iter().any(|d| d.name == *name) { "domain" } else { "type" };
+        if (kind == "domain" || enums.iter().any(|t| t.name == *name)) && foreign(kind, name) {
+            return Err(("42501", format!("must be owner of type {name}")));
+        }
+        if every_domain.iter().any(|d| d.name == *name) {
+            out.domains.push(name.clone());
+        } else if enums.iter().any(|t| t.name == *name) {
+            if verb == "DROP DOMAIN" {
+                return Err(("42809", format!("\"{name}\" is not a domain")));
+            }
+            out.enums.push(name.clone());
+        } else if if_exists {
+            crate::core::notice::push("NOTICE", "00000", format!("type \"{name}\" does not exist, skipping"));
+        } else {
+            return Err(("42704", format!("type \"{name}\" does not exist")));
+        }
+    }
+    let refused = |name: &str, what: String| {
+        ("2BP01", format!("cannot drop type {name} because other objects depend on it: {what} depends on type {name}"))
+    };
+    let said = |what: String| crate::core::notice::push("NOTICE", "00000", format!("drop cascades to {what}"));
+    // The domains over an enum that goes.
+    let over = |d: &domains::Domain| d.base_name().filter(|base| out.enums.contains(base));
+    let mut found: Vec<(String, String)> = Vec::new();
+    for domain in &every_domain {
+        let Some(base) = over(domain) else { continue };
+        if out.domains.contains(&domain.name) {
+            continue;
+        }
+        if !cascade {
+            return Err(refused(&base, format!("type {}", domain.name)));
+        }
+        said(format!("type {}", domain.name));
+        found.push((domain.name.clone(), base));
+    }
+    out.domains.extend(found.into_iter().map(|(domain, _)| domain));
+    let pending = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
+    let of_domains = domains::domain_columns(database)
+        .into_iter()
+        .filter(|(table, _, d)| out.domains.contains(d) && !pending.iter().any(|p| p.eq_ignore_ascii_case(table)));
+    let of_enums = live_enum_columns(database, state).into_iter().filter(|(_, _, t)| out.enums.contains(t));
+    let mut columns: Vec<(String, String)> = Vec::new();
+    for (table, column, ty) in of_enums.chain(of_domains) {
+        if !cascade {
+            return Err(refused(&ty, format!("column {column} of table {table}")));
+        }
+        if !columns.iter().any(|(t, c)| *t == table && *c == column) {
+            columns.push((table, column));
+        }
+    }
+    out.columns = columns;
+    for name in out.enums.iter().chain(&out.domains) {
+        for view in user_types::views_using(database, name, tx).await.map_err(failed)? {
+            if !cascade {
+                return Err(refused(name, format!("{} {}", view.kind.noun(), view.name)));
+            }
+            if !out.views.contains(&view.name) {
+                said(format!("{} {}", view.kind.noun(), view.name));
+                out.views.push(view.name.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Drops `dropping`, in the block open for it.
+async fn drop_all(database: &Arc<Database>, state: &mut SessionState, dropping: &Dropping) -> io::Result<Result<(), (String, String)>> {
+    use crate::core::rql::domains;
+    use crate::core::rql::views::quote_ident;
+    use view_statements::ColumnChange;
+    let tx = state.current_tx();
+    let coded = |code: &str, message: String| Ok(Err((code.to_string(), message)));
+    if !dropping.views.is_empty() {
+        let order = match view_statements::drop_order(database, &dropping.views, None, true, true, tx).await {
+            Ok(order) => order,
+            Err((code, message)) => return coded(code, message),
+        };
+        if let Err(refusal) = view_statements::before_columns_change(database, state, &ColumnChange::Dropped(order)).await? {
+            return Ok(Err(refusal));
+        }
+    }
+    let altered = match without_partitions(database, state, &dropping.columns).await {
+        Ok(altered) => altered,
+        Err(e) => return coded(sqlstate_for(&e), e),
+    };
+    for (table, column) in &altered {
+        let sql = format!("ALTER TABLE {} DROP COLUMN {} CASCADE", quote_ident(table), quote_ident(column));
+        // The views over the column, one over a partition's among them.
+        let mut tables = vec![table.as_str()];
+        tables.extend(dropping.columns.iter().filter(|c| c.1 == *column && !altered.contains(*c)).map(|(t, _)| t.as_str()));
+        let change = view_statements::column_change(database, &sql, &tables, None, tx).await;
+        if let ColumnChange::Refused(code, message) = change {
+            return coded(code, message);
+        }
+        crate::core::notice::push("NOTICE", "00000", format!("drop cascades to column {column} of table {table}"));
+        if let Err(refusal) = view_statements::before_columns_change(database, state, &change).await? {
+            return Ok(Err(refusal));
+        }
+        if let Err(e) = view_statements::run_internal_ddl(database, state, &sql).await? {
+            return coded(sqlstate_for(&e), e);
+        }
+    }
+    for name in &dropping.domains {
+        if let Err(e) = domains::remove(database, name, tx).await {
+            return coded(sqlstate_for(&e), e);
+        }
+    }
+    for name in &dropping.enums {
+        if let Err(e) = user_types::remove(database, name, tx).await {
+            return coded(sqlstate_for(&e), e);
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// Runs `text`, an `ALTER TABLE` whose changes of type are written as the
+/// actions that make them (`rql::type_changes`): all of them or none, also
+/// outside a block, as the statement was one action to its client.
+pub(super) async fn run_type_change<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    text: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if state.transaction.is_some() {
+        return Box::pin(execute_single_statement_unscoped(database, state, stream, text, result_formats, omit_description)).await;
+    }
+    // (`BEGIN` is a statement of its own, and a read-only session's block
+    // refuses the change as the session would.)
+    let resolved = std::mem::take(&mut state.names_resolved);
+    if let Err(e) = view_statements::open_own_block(database, state).await? {
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    state.names_resolved = resolved;
+    Box::pin(trigger_exec::rest_in_own_block(database, state, stream, text, result_formats, omit_description)).await
 }
 
 /// Stores `new` in place of the type `old_name` and replaces the
@@ -287,6 +464,24 @@ async fn apply_change(
             let Some(text) = user_types::follow_type(&view.definition, old_name, &new.name, rename.as_ref()) else { continue };
             view.definition = text;
             if let Err(e) = crate::core::rql::views::store(database, &view, true, tx).await {
+                return Ok(Err(e));
+            }
+        }
+    }
+    // And the domains over it.
+    if old_name != new.name {
+        use crate::core::rql::domains;
+        let every = match domains::load(database, None, tx).await {
+            Ok(every) => every,
+            Err(e) => return Ok(Err(e)),
+        };
+        for mut domain in every.into_iter().filter(|d| d.base_name().as_deref() == Some(old_name)) {
+            let array = if domain.base.trim_end().ends_with(']') { "[]" } else { "" };
+            domain.base = format!("{}{array}", crate::core::rql::views::quote_ident(&new.name));
+            if let Err(e) = domains::remove(database, &domain.name, tx).await {
+                return Ok(Err(e));
+            }
+            if let Err(e) = domains::store(database, &domain, tx).await {
                 return Ok(Err(e));
             }
         }
@@ -371,49 +566,7 @@ where
             send_command_complete(stream, verb).await
         }
         DomainStatement::Drop { names, if_exists, cascade } => {
-            let pending = state.transaction.as_ref().map(|t| database.block_drops_pending(t.id)).unwrap_or_default();
-            let columns: Vec<(String, String, String)> = domains::domain_columns(database)
-                .into_iter()
-                .filter(|(table, _, _)| !pending.iter().any(|p| p.eq_ignore_ascii_case(table)))
-                .collect();
-            let mut dropping = Vec::new();
-            for name in &names {
-                let found = domains::load(database, Some(std::slice::from_ref(name)), tx).await.is_ok_and(|v| !v.is_empty());
-                if !found {
-                    if if_exists {
-                        crate::core::notice::push("NOTICE", "00000", format!("type \"{name}\" does not exist, skipping"));
-                        continue;
-                    }
-                    return fail_statement(state, stream, "42704", &format!("type \"{name}\" does not exist")).await;
-                }
-                if let Some((table, column, _)) = columns.iter().find(|(_, _, d)| d == name) {
-                    if cascade {
-                        return fail_statement(
-                            state,
-                            stream,
-                            "0A000",
-                            &format!("DROP DOMAIN … CASCADE would drop column {column} of table {table}; drop the columns of domain {name} first"),
-                        )
-                        .await;
-                    }
-                    return fail_statement(
-                        state,
-                        stream,
-                        "2BP01",
-                        &format!(
-                            "cannot drop type {name} because other objects depend on it: column {column} of table {table} depends on type {name}"
-                        ),
-                    )
-                    .await;
-                }
-                dropping.push(name.clone());
-            }
-            for name in dropping {
-                if let Err(e) = domains::remove(database, &name, tx).await {
-                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
-                }
-            }
-            send_command_complete(stream, verb).await
+            drop_types(database, state, stream, verb, &names, if_exists, cascade).await
         }
         DomainStatement::Alter { name, action } => {
             if let DomainAlter::RenameTo(to) = &action
@@ -443,6 +596,32 @@ where
             }
         }
     }
+}
+
+/// Whether every row of `held` (table, column) holds to `expr` over `VALUE`;
+/// a NULL does.
+async fn rows_hold(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    held: &[(String, String)],
+    expr: &str,
+) -> io::Result<Result<(), (&'static str, String)>> {
+    use crate::core::rql::views::quote_ident;
+    for (table, column) in held {
+        let test = crate::core::rql::domains::value_as(expr, &quote_ident(column));
+        let probe = format!("SELECT 1 FROM {} WHERE NOT ({test}) LIMIT 1", quote_ident(table));
+        match view_statements::run_internal(database, state, &probe).await? {
+            Ok(tag) if tag != "SELECT 0" => {
+                return Ok(Err((
+                    "23514",
+                    format!("column \"{column}\" of table \"{table}\" contains values that violate the new constraint"),
+                )));
+            }
+            Ok(_) => {}
+            Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// `ALTER DOMAIN name action`, on the domain's row and on every column of
@@ -491,7 +670,7 @@ async fn alter_domain(
     let constraint_missing = |n: &str| ("42704", format!("constraint \"{n}\" of domain \"{name}\" does not exist"));
 
     match &action {
-        DomainAlter::AddCheck { name: check, expr } => {
+        DomainAlter::AddCheck { name: check, expr, not_valid } => {
             let check = check.clone().unwrap_or_else(|| domain.next_check_name());
             if has_check(&domain, &check) {
                 return Ok(Err(("42710", format!("constraint \"{check}\" for domain \"{name}\" already exists"))));
@@ -506,30 +685,23 @@ async fn alter_domain(
             if let Some(refusal) = Box::pin(policy_paths::held_refusal(database, state, &[read], message)).await {
                 return Ok(Err(refusal));
             }
-            for (table, column) in &held {
-                let test = domains::value_as(expr, &quote_ident(column));
-                let probe = format!("SELECT 1 FROM {} WHERE NOT ({test}) LIMIT 1", quote_ident(table));
-                match view_statements::run_internal(database, state, &probe).await? {
-                    Ok(tag) if tag != "SELECT 0" => {
-                        return Ok(Err((
-                            "23514",
-                            format!("column \"{column}\" of table \"{table}\" contains values that violate the new constraint"),
-                        )));
-                    }
-                    Ok(_) => {}
-                    Err(e) => return Ok(Err((sqlstate_for(&e), e))),
-                }
-                if !columns.iter().any(|(t, c)| t == table && c == column) {
-                    continue;
-                }
+            if !not_valid && let Err(refusal) = rows_hold(database, state, &held, expr).await? {
+                return Ok(Err(refusal));
+            }
+            for (table, column) in &columns {
                 statements.push(format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({test})",
+                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({}){}",
                     quote_ident(table),
-                    quote_ident(&check_name(column, &check))
+                    quote_ident(&check_name(column, &check)),
+                    domains::value_as(expr, &quote_ident(column)),
+                    if *not_valid { " NOT VALID" } else { "" }
                 ));
                 if has_constraint(table, &marker(column)) {
                     statements.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(table), quote_ident(&marker(column))));
                 }
+            }
+            if *not_valid {
+                domain.not_valid.push(check.clone());
             }
             domain.checks.push((check, expr.clone()));
         }
@@ -546,6 +718,7 @@ async fn alter_domain(
                 return Ok(Err(constraint_missing(check)));
             }
             domain.checks.retain(|(c, _)| c != check);
+            domain.not_valid.retain(|c| c != check);
             for (table, column) in &columns {
                 // The last check gone, the marker keeps the column known.
                 if domain.checks.is_empty() && !has_constraint(table, &marker(column)) {
@@ -574,10 +747,11 @@ async fn alter_domain(
             }
             for (table, column) in &columns {
                 statements.push(format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({})",
+                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({}){}",
                     quote_ident(table),
                     quote_ident(&check_name(column, to)),
-                    domains::value_as(&expr, &quote_ident(column))
+                    domains::value_as(&expr, &quote_ident(column)),
+                    if domain.not_valid.contains(from) { " NOT VALID" } else { "" }
                 ));
                 if has_constraint(table, &check_name(column, from)) {
                     statements.push(format!(
@@ -587,7 +761,7 @@ async fn alter_domain(
                     ));
                 }
             }
-            for (c, _) in domain.checks.iter_mut().filter(|(c, _)| c == from) {
+            for c in domain.checks.iter_mut().map(|(c, _)| c).chain(domain.not_valid.iter_mut()).filter(|c| *c == from) {
                 *c = to.clone();
             }
         }
@@ -596,7 +770,14 @@ async fn alter_domain(
             if !has_check(&domain, check) {
                 return Ok(Err(constraint_missing(check)));
             }
-            return Ok(Ok(()));
+            if !domain.not_valid.contains(check) {
+                return Ok(Ok(()));
+            }
+            let expr = domain.checks.iter().find(|(c, _)| c == check).map(|(_, e)| e.clone()).unwrap_or_default();
+            if let Err(refusal) = rows_hold(database, state, &held, &expr).await? {
+                return Ok(Err(refusal));
+            }
+            domain.not_valid.retain(|c| c != check);
         }
         DomainAlter::SetNotNull => {
             if domain.not_null {
@@ -695,11 +876,14 @@ async fn alter_domain(
                     .map(|c| (c.name.clone(), c.shown().into_owned()))
                     .collect();
                 for (constraint, expression) in owned {
-                    let renamed = format!("{CONSTRAINT_PREFIX}{to}__{column}{}", &constraint[prefix.len()..]);
+                    let check = &constraint[prefix.len()..];
+                    let renamed = format!("{CONSTRAINT_PREFIX}{to}__{column}{check}");
+                    let not_valid = check.strip_prefix("__").is_some_and(|c| domain.not_valid.iter().any(|n| n == c));
                     statements.push(format!(
-                        "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({expression})",
+                        "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({expression}){}",
                         quote_ident(table),
-                        quote_ident(&renamed)
+                        quote_ident(&renamed),
+                        if not_valid { " NOT VALID" } else { "" }
                     ));
                     statements.push(format!("ALTER TABLE {} DROP CONSTRAINT {}", quote_ident(table), quote_ident(&constraint)));
                 }

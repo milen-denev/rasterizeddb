@@ -13771,6 +13771,20 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
     let stmt = with_session.as_deref().unwrap_or(stmt);
+    // A column given an enum type or a domain, or another type than one, as
+    // the actions that do it (`type_changes`).
+    let temporary: Vec<(String, String)> = match !resolved && crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER") {
+        true => state.temp_tables.iter().map(|t| (t.name.clone(), t.real.clone())).collect(),
+        false => Vec::new(),
+    };
+    match crate::core::rql::type_changes::rewrite(database, stmt, state.current_tx(), &temporary).await {
+        Ok(None) => {}
+        Ok(Some(text)) => {
+            state.names_resolved = resolved;
+            return Box::pin(type_statements::run_type_change(database, state, stream, &text, result_formats, omit_description)).await;
+        }
+        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+    }
     // Enum types (`user_types`): a column, a cast and an `ORDER BY` of one
     // in their stored form, read in this statement's transaction so a type
     // the block created is seen.

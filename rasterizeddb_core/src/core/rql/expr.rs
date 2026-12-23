@@ -3016,6 +3016,12 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         Ok(Expr::Arith(Box::new(a), ArithOp::Rem, Box::new(b)))
                     }
                 }
+                // The name of an enum or a domain, which the engine's types
+                // do not say (`rql::output_types`).
+                "PG_TYPEOF" if matches!(args.as_slice(), [_, Expr::Literal { bytes, .. }] if bytes.starts_with(crate::core::rql::output_types::NAMED.as_bytes())) => {
+                    let Some(Expr::Literal { bytes, .. }) = args.last() else { return Err("pg_typeof takes one argument".to_string()) };
+                    Ok(Expr::Literal { bytes: bytes[crate::core::rql::output_types::NAMED.len()..].to_vec(), db_type: DbType::STRING })
+                }
                 // `pg_typeof(x)`: the type `x` is, as PostgreSQL names it.
                 "PG_TYPEOF" if args.len() == 1 => {
                     let name = match static_type(&args[0]) {

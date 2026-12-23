@@ -2509,3 +2509,45 @@ async fn a_default_is_no_way_to_read_a_table_over_native() {
     let taken = ask("INSERT INTO df (id) VALUES (3)").await;
     assert_ne!(taken.first(), Some(&3), "{}", text(&taken));
 }
+
+/// Statements of types and domains, and a column changed to one, run on a
+/// native connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn types_and_domains_are_made_over_a_native_connection() {
+    let (_dir, database) = database().await;
+    let context = context(&database, false);
+    let session = crate::pgwire::NativeSession::new(database.clone(), "svc", true, false, true);
+    let ask = |sql: &'static str| {
+        let context = context.clone();
+        let session = &session;
+        async move {
+            process_native_request(
+                context,
+                std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+                Some(session),
+                sql.as_bytes().to_vec(),
+            )
+            .await
+        }
+    };
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+        "ALTER TYPE mood ADD VALUE 'happy'",
+        "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+        "CREATE TABLE nt (id INT, m mood, p pos, t TEXT)",
+        "INSERT INTO nt VALUES (1, 'happy', 5, 'ok'), (2, 'ok', 6, 'sad')",
+        "ALTER TABLE nt ALTER COLUMN t TYPE mood USING t::mood",
+        "ALTER DOMAIN pos ADD CONSTRAINT big CHECK (VALUE > 5) NOT VALID",
+    ] {
+        let answer = ask(sql).await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    for sql in ["UPDATE nt SET t = 'nosuch'", "INSERT INTO nt VALUES (3, 'ok', 5, 'ok')", "DROP TYPE mood"] {
+        assert_eq!(ask(sql).await.first(), Some(&3), "{sql}");
+    }
+    let answer = ask("DROP TYPE mood CASCADE").await;
+    assert_ne!(answer.first(), Some(&3), "{}", text(&answer));
+    assert_eq!(ask("SELECT m FROM nt").await.first(), Some(&3));
+    let answer = ask("SELECT p FROM nt ORDER BY id").await;
+    assert_eq!(answer.first(), Some(&2), "{}", text(&answer));
+}

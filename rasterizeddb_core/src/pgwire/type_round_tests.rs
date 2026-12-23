@@ -308,3 +308,162 @@ async fn an_array_of_documents_goes_by_their_values() {
     ])
     .await;
 }
+
+/// Runs `setup` and then `steps` once, in order, in each of `storages`.
+async fn once_in(storages: &[&str], setup: &[&str], steps: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for using in storages {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in setup {
+            ok(&db, &mut s, &sql.replace("{u}", using)).await;
+        }
+        for (sql, expected) in steps {
+            let got = said(q(&db, &mut s, sql).await);
+            // (What depends on a type, and a hint, stand behind the message.)
+            if got != *expected && !(expected.starts_with('!') && got.starts_with(expected)) {
+                wrong.push(format!("[{using}] {sql}\n  expected {expected}\n  got      {got}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+const OWN_TYPES: &[&str] = &[
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE DOMAIN pos AS int CHECK (VALUE > 0)",
+    "CREATE DOMAIN plain AS text",
+    "CREATE TABLE tt (id int, m mood, ms mood[], p pos, f plain, t text, n int){u}",
+    "INSERT INTO tt VALUES (1, 'happy', '{sad,ok}', 5, 'x', 'ok', 3), (2, 'sad', NULL, 6, 'y', 'sad', 4)",
+    "CREATE VIEW tv AS SELECT id, m, p, t::mood AS tm FROM tt",
+];
+
+/// A table made of a query has the enum types and domains of its columns,
+/// whatever computes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_table_made_of_a_query_keeps_enum_types_and_domains() {
+    once_in(&storages(), OWN_TYPES, &[
+        ("CREATE TABLE c1 AS SELECT id, coalesce(m, 'ok') AS m, max(m) OVER () AS mx, 'ok'::mood AS k, p + 1 AS q, n::pos AS d, \
+          coalesce(p, p) AS e, coalesce(p, 1) AS g, f FROM tt", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+          WHERE attrelid = 'c1'::regclass AND attnum > 0", "integer,mood,mood,mood,integer,pos,pos,integer,plain"),
+        ("CREATE TABLE c2 (a, b) AS SELECT * FROM tv", ""),
+        ("SELECT string_agg(attname || ' ' || format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+          WHERE attrelid = 'c2'::regclass AND attnum > 0", "a integer,b mood,p pos,tm mood"),
+        ("CREATE TABLE c3 AS SELECT m FROM tt UNION SELECT 'ok'::mood", ""),
+        ("SELECT m, pg_typeof(m) FROM c3 ORDER BY m", "sad|mood / ok|mood / happy|mood"),
+        ("CREATE TABLE c4 (a) AS WITH w AS (SELECT m, ms FROM tt) SELECT m, ms FROM w ORDER BY m", ""),
+        ("SELECT a, ms, pg_typeof(a), pg_typeof(ms) FROM c4 ORDER BY a", "sad|NULL|mood|mood[] / happy|{sad,ok}|mood|mood[]"),
+        ("CREATE TABLE c5 AS SELECT s.m, CASE WHEN id = 1 THEN m ELSE 'sad' END AS c, array_agg(m) OVER () AS l FROM (SELECT * FROM tt) s", ""),
+        ("SELECT string_agg(format_type(atttypid, atttypmod), ',' ORDER BY attnum) FROM pg_attribute \
+          WHERE attrelid = 'c5'::regclass AND attnum > 0", "mood,mood,mood[]"),
+        ("CREATE TEMP TABLE c6 AS SELECT 'ok'::mood AS k, 4::pos AS p WITH NO DATA", ""),
+        ("INSERT INTO c6 VALUES ('nosuch', 1)", "!22P02 invalid input value for enum mood: \"nosuch\""),
+        ("INSERT INTO c6 VALUES ('ok', 0)", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("INSERT INTO c1 (m) VALUES ('nosuch')", "!22P02 invalid input value for enum mood: \"nosuch\""),
+        ("INSERT INTO c1 (d) VALUES (-1)", "!23514 value for domain pos violates check constraint \"pos_check\""),
+    ])
+    .await;
+}
+
+/// `pg_typeof` names an enum and a domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pg_typeof_names_an_enum_and_a_domain() {
+    answers(OWN_TYPES, &[
+        ("SELECT pg_typeof(m), pg_typeof(ms), pg_typeof(p), pg_typeof(f), pg_typeof(p + 1), pg_typeof(m::text) FROM tt WHERE id = 1",
+            "mood|mood[]|pos|plain|integer|text"),
+        ("SELECT pg_typeof(5::pos), pg_typeof(CAST('a' AS plain)), pg_typeof('ok'::mood), pg_typeof(NULL::mood)", "pos|plain|mood|mood"),
+        ("SELECT pg_typeof(max(m)), pg_typeof(max(p)), pg_typeof(array_agg(m)), pg_typeof(array_agg(p)) FROM tt", "mood|integer|mood[]|pos[]"),
+        ("SELECT pg_typeof(coalesce(p, p)), pg_typeof(coalesce(p, NULL)), pg_typeof(coalesce(p, 1)), pg_typeof(coalesce(m, 'ok')) \
+          FROM tt WHERE id = 1", "pos|integer|integer|mood"),
+        ("SELECT pg_typeof(CASE WHEN true THEN p ELSE p END), pg_typeof(CASE WHEN true THEN p END) FROM tt WHERE id = 1", "pos|integer"),
+        ("SELECT DISTINCT pg_typeof(x) FROM (SELECT p AS x FROM tt UNION SELECT 3::pos) s", "pos"),
+        ("SELECT DISTINCT pg_typeof(x) FROM (SELECT p AS x FROM tt UNION SELECT 3) s", "integer"),
+        ("SELECT pg_typeof(m) AS z, count(*) FROM tt GROUP BY 1", "mood|2"),
+        ("SELECT id FROM tt WHERE pg_typeof(m) = 'mood'::regtype ORDER BY id", "1 / 2"),
+        ("SELECT pg_typeof(tm), pg_typeof(p), pg_typeof(id) FROM tv LIMIT 1", "mood|pos|integer"),
+    ])
+    .await;
+}
+
+/// `ALTER COLUMN … TYPE` to an enum or a domain, and away from one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_column_becomes_one_of_an_enum_or_a_domain() {
+    // (A table of the columnar store alone takes no such change.)
+    once_in(kinds(), OWN_TYPES, &[
+        ("DROP VIEW tv", ""),
+        ("ALTER TABLE tt ALTER COLUMN t TYPE mood", "!42804 column \"t\" cannot be cast automatically to type mood"),
+        ("ALTER TABLE tt ALTER COLUMN t TYPE mood USING t", "!42804 result of USING clause for column \"t\" cannot be cast automatically to type mood"),
+        ("ALTER TABLE tt ALTER COLUMN f TYPE mood USING f::mood", "!22P02 invalid input value for enum mood: \"x\""),
+        ("ALTER TABLE tt ALTER COLUMN t TYPE mood USING t::mood, ALTER t SET DEFAULT 'happy'", ""),
+        ("ALTER TABLE tt ALTER n SET DATA TYPE pos", ""),
+        ("INSERT INTO tt (id) VALUES (3)", ""),
+        ("SELECT id, t, pg_typeof(t), pg_typeof(n) FROM tt ORDER BY t, id", "2|sad|mood|pos / 1|ok|mood|pos / 3|happy|mood|pos"),
+        ("UPDATE tt SET t = 'zz'", "!22P02 invalid input value for enum mood: \"zz\""),
+        ("UPDATE tt SET n = -1 WHERE id = 1", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("ALTER TABLE tt ALTER t DROP DEFAULT", ""),
+        ("ALTER TABLE tt ALTER t TYPE text, ALTER n TYPE bigint", ""),
+        ("UPDATE tt SET t = 'a  b', n = -3 WHERE id = 1", ""),
+        ("SELECT t, n, pg_typeof(t), pg_typeof(n) FROM tt WHERE id = 1", "a  b|-3|text|bigint"),
+        ("ALTER TABLE tt ALTER n TYPE pos", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("ALTER TABLE tt ALTER t TYPE text USING 'c  d'", ""),
+        ("SELECT DISTINCT t, n FROM tt ORDER BY n", "c  d|-3 / c  d|4 / c  d|NULL"),
+    ])
+    .await;
+}
+
+/// `DROP TYPE` and `DROP DOMAIN` with `CASCADE` drop the columns of it, and
+/// what reads those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_type_is_dropped_with_its_columns() {
+    once_in(&storages(), OWN_TYPES, &[
+        ("DROP TYPE mood", "!2BP01 cannot drop type mood because other objects depend on it"),
+        ("DROP DOMAIN pos", "!2BP01 cannot drop type pos because other objects depend on it"),
+        ("DROP DOMAIN mood", "!42809 \"mood\" is not a domain"),
+        ("BEGIN", ""),
+        ("DROP TYPE mood CASCADE", ""),
+        ("SELECT * FROM tt ORDER BY id", "1|5|x|ok|3 / 2|6|y|sad|4"),
+        ("ROLLBACK", ""),
+        ("SELECT m FROM tv ORDER BY m", "sad / happy"),
+        ("DROP DOMAIN pos, plain CASCADE", ""),
+        ("SELECT * FROM tt ORDER BY m", "2|sad|NULL|sad|4 / 1|happy|{sad,ok}|ok|3"),
+        ("SELECT 5::pos", "!42704 type \"pos\" does not exist"),
+        ("DROP TYPE mood CASCADE", ""),
+        ("SELECT * FROM tt ORDER BY id", "1|ok|3 / 2|sad|4"),
+        ("SELECT 1 FROM tv", "!42P01 relation \"tv\" does not exist"),
+    ])
+    .await;
+}
+
+/// A check added `NOT VALID` holds what is written, not what was stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_domains_check_may_be_validated_later() {
+    once_in(kinds(), OWN_TYPES, &[
+        ("ALTER DOMAIN pos ADD CONSTRAINT big CHECK (VALUE > 5)", "!23514 column \"p\" of table \"tt\" contains values that violate the new constraint"),
+        ("ALTER DOMAIN pos ADD CONSTRAINT big CHECK (VALUE > 5) NOT VALID", ""),
+        ("SELECT conname, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname IN ('big', 'pos_check') ORDER BY 1",
+            "big|f|CHECK ((VALUE > 5)) NOT VALID / pos_check|t|CHECK ((VALUE > 0))"),
+        ("SELECT 3::pos", "!23514 value for domain pos violates check constraint \"big\""),
+        ("INSERT INTO tt (id, p) VALUES (9, 3)", "!23514 value for domain pos violates check constraint \"big\""),
+        ("UPDATE tt SET t = 'changed' WHERE id = 1", ""),
+        ("ALTER DOMAIN pos VALIDATE CONSTRAINT big", "!23514 column \"p\" of table \"tt\" contains values that violate the new constraint"),
+        ("UPDATE tt SET p = 8 WHERE id = 1", ""),
+        ("ALTER DOMAIN pos VALIDATE CONSTRAINT big", ""),
+        ("SELECT convalidated FROM pg_constraint WHERE conname = 'big'", "t"),
+        ("SELECT id, p, t FROM tt ORDER BY id", "1|8|changed / 2|6|sad"),
+    ])
+    .await;
+}
+
+/// A value that is another each time is read once by a cast to a domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volatile_value_is_cast_to_a_domain_once() {
+    answers(OWN_TYPES, &[
+        ("SELECT (random() * 0 + 4)::pos", "4"),
+        ("SELECT (random() * 0 - 4)::pos", "!23514 value for domain pos violates check constraint \"pos_check\""),
+        ("SELECT count(*) FROM (SELECT CAST(1 + floor(random() * 3) AS pos) AS x FROM generate_series(1, 200)) s WHERE x BETWEEN 1 AND 3", "200"),
+        ("SELECT id, (random() * 0 + id)::pos FROM tt ORDER BY id", "1|1 / 2|2"),
+        ("SELECT pg_typeof((random() + 4)::pos)", "pos"),
+    ])
+    .await;
+}

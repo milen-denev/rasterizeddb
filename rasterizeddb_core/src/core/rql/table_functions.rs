@@ -400,7 +400,7 @@ fn one_kind_of_timestamp<'a>(values: impl Iterator<Item = &'a mut Value>) {
     }
 }
 
-fn literal_of(value: &Value) -> Result<String, String> {
+pub(super) fn literal_of(value: &Value) -> Result<String, String> {
     match value {
         Value::Null => Ok("NULL".to_string()),
         Value::Data { bytes, db_type: DbType::DECIMAL } => {

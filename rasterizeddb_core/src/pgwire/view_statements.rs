@@ -543,7 +543,7 @@ where
 /// The views to drop for `names`: each named one (checked to be of `kind`),
 /// and with `cascade` every view that reads one of them, transitively; the
 /// dependents first. `Err` for a refusal.
-async fn drop_order(
+pub(super) async fn drop_order(
     database: &Arc<Database>,
     names: &[String],
     kind: Option<ViewKind>,

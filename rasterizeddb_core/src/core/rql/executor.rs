@@ -24698,8 +24698,11 @@ async fn add_check_constraint(
     let judged = schema.special.is_column_only();
     #[cfg(not(feature = "columnar"))]
     let judged = false;
+    // A domain's check added `NOT VALID`: a row written from now on is held
+    // to it, those stored are not (`domains`).
+    let unvalidated = name.starts_with(crate::core::rql::domains::CONSTRAINT_PREFIX) && strip_not_valid(description).1;
     #[cfg(feature = "columnar")]
-    if judged && !unenforced {
+    if judged && !unenforced && !unvalidated {
         // What a function's body has bare is read in this session's zone.
         let said = check_in_this_zone(&expression, &field_kinds(&schema.fields));
         match Box::pin(breaks_check(database, table_name, schema, &name, &said, tx)).await {
@@ -24713,7 +24716,7 @@ async fn add_check_constraint(
             Err(e) => return ddl_error(&format!("could not check the existing rows against \"{}\": {}", name, e)),
         }
     }
-    let unenforced = unenforced || judged;
+    let unenforced = unenforced || judged || unvalidated;
 
     // A row for which it is false (NULL is not false) refuses the statement.
     // A check kept unenforced judges no row, the stored ones included.

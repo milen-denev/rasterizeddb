@@ -2143,6 +2143,7 @@ mod tests {
             not_null: false,
             default: None,
             checks,
+            not_valid: Vec::new(),
         };
         let labels = crate::core::rql::user_types::CONSTRAINT_PREFIX.to_string();
         f.types = std::sync::Arc::new(vec![

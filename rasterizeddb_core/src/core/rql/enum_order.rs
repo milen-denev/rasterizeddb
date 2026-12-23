@@ -196,6 +196,30 @@ struct Pass<'a> {
     table: &'a dyn Fn(&str) -> Option<Columns>,
     edits: Vec<Edit>,
     depth: usize,
+    /// The types are domains ([`types_in`]): a value is of one where
+    /// PostgreSQL keeps it, and nothing is compared or placed.
+    domains: bool,
+    /// Where the argument of each `pg_typeof` ends, with its type.
+    calls: Vec<(usize, usize)>,
+    /// The table that the statement makes of a query.
+    table_as: Option<TableAs>,
+}
+
+/// What a statement says of the types it computes.
+#[derive(Default)]
+pub(crate) struct Typed {
+    /// Where the argument of each `pg_typeof` of one of them ends.
+    pub(crate) calls: Vec<(usize, usize)>,
+    pub(crate) table: Option<TableAs>,
+}
+
+/// The table of a `CREATE TABLE … AS`.
+pub(crate) struct TableAs {
+    /// Its list of names, or where one goes.
+    pub(crate) list: Range<usize>,
+    pub(crate) names: Vec<String>,
+    /// The type of each column the query gives; empty when not known.
+    pub(crate) columns: Vec<Option<usize>>,
 }
 
 /// `sql` with every ordering of an enum by its labels; `None` when there is
@@ -219,6 +243,19 @@ pub(crate) fn columns_of(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> O
     let mut pass = Pass::new(sql, defs, table)?;
     let (lo, hi) = pass.body()?;
     pass.statement(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] }).ok()?.columns()
+}
+
+/// The types of what `sql` computes, for `output_types`. `domains`: `defs`
+/// are the names of domains.
+pub(crate) fn types_in(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Option<Columns>, domains: bool) -> Typed {
+    let Some(mut pass) = Pass::new(sql, defs, table) else { return Typed::default() };
+    pass.domains = domains;
+    let Some((lo, hi)) = pass.body() else { return Typed::default() };
+    let lo = if pass.is(0, "create") { 0 } else { lo };
+    match pass.statement(lo, hi, &Scope { rels: &[], outer: None, ctes: &[] }) {
+        Ok(_) => Typed { calls: pass.calls, table: pass.table_as },
+        Err(_) => Typed::default(),
+    }
 }
 
 /// `sql[range]` with `edits` made. At one place, what closes comes before
@@ -292,7 +329,7 @@ impl<'a> Pass<'a> {
                 _ => {}
             }
         }
-        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0 })
+        open.is_empty().then_some(Pass { sql, toks, spans, close, defs, table, edits: Vec::new(), depth: 0, domains: false, calls: Vec::new(), table_as: None })
     }
 
     // --- tokens ---------------------------------------------------------
@@ -426,22 +463,53 @@ impl<'a> Pass<'a> {
                 2
             }
             "create" => {
-                let mut i = 1;
-                while self.word(i).is_some_and(|w| matches!(w.as_str(), "temp" | "temporary" | "unlogged" | "global" | "local")) {
-                    i += 1;
-                }
-                if !self.is(i, "table") {
-                    return None;
-                }
-                let lo = self.find(i, hi, "as", None)? + 1;
-                if self.is(hi - 1, "data") {
-                    hi = if self.is(hi - 2, "no") { hi - 3 } else { hi - 2 };
-                }
-                lo
+                let (query, end) = self.table_query(0, hi)?;
+                hi = end;
+                query
             }
             _ => return None,
         };
         (lo < hi).then_some((lo, hi))
+    }
+
+    /// The query of the `CREATE TABLE … AS` at `lo`, without its `WITH DATA`.
+    fn table_query(&self, lo: usize, hi: usize) -> Option<(usize, usize)> {
+        let query = self.find(self.table_name(lo)?, hi, "as", None)? + 1;
+        let ends = |words: &[&str]| hi > query + words.len() && words.iter().rev().enumerate().all(|(k, word)| self.is(hi - 1 - k, word));
+        let end = match () {
+            _ if ends(&["with", "no", "data"]) => hi - 3,
+            _ if ends(&["with", "data"]) => hi - 2,
+            _ => hi,
+        };
+        (query < end).then_some((query, end))
+    }
+
+    /// The word `TABLE` of the `CREATE [TEMP] TABLE` at `lo`.
+    fn table_name(&self, lo: usize) -> Option<usize> {
+        let mut i = lo + 1;
+        while self.word(i).is_some_and(|w| matches!(w.as_str(), "temp" | "temporary" | "unlogged" | "global" | "local")) {
+            i += 1;
+        }
+        self.is(i, "table").then_some(i)
+    }
+
+    /// The list of names of the `CREATE TABLE … AS` at `lo`: where it is, or
+    /// would be, and the names.
+    fn table_list(&self, lo: usize) -> Option<(Range<usize>, Vec<String>)> {
+        let mut i = self.table_name(lo)? + 1;
+        if self.is(i, "if") && self.is(i + 1, "not") {
+            i += 3;
+        }
+        self.ident(i)?;
+        i += 1;
+        while self.punct(i, '.') {
+            i += 2;
+        }
+        let start = self.spans.get(i - 1)?.end;
+        if !self.punct(i, '(') {
+            return Some((start..start, Vec::new()));
+        }
+        Some((start..self.spans[self.close[i]].end, self.name_list(i)))
     }
 
     // --- statements -----------------------------------------------------
@@ -478,6 +546,16 @@ impl<'a> Pass<'a> {
             Some("update") => self.update(lo, hi, scope),
             Some("delete") => self.delete(lo, hi, scope),
             Some("merge") => self.merge(lo, hi, scope),
+            // Behind the `WITH` of its query, moved to the front.
+            Some("create") => {
+                let (from, to) = self.table_query(lo, hi).ok_or(Stop::Unread)?;
+                let outputs = self.statement(from, to, scope)?;
+                if let Some((list, names)) = self.table_list(lo) {
+                    let columns = outputs.columns().unwrap_or_default().into_iter().map(|(_, ty)| ty).collect();
+                    self.table_as = Some(TableAs { list, names, columns });
+                }
+                Ok(outputs)
+            }
             _ => Err(Stop::Unread),
         }
     }
@@ -526,7 +604,7 @@ impl<'a> Pass<'a> {
             ctes.push((name, rename(outputs.columns(), &renamed)));
             i = to + 1;
             // `SEARCH … SET x`, `CYCLE … USING y`.
-            while i < hi && !self.punct(i, ',') && !self.is_query(i, hi) && !self.punct(i, '(') && !self.is(i, "table") {
+            while i < hi && !self.punct(i, ',') && !self.is_query(i, hi) && !self.punct(i, '(') && !self.is(i, "table") && !self.is(i, "create") {
                 i += 1;
             }
             if self.punct(i, ',') && i < hi {
@@ -582,7 +660,7 @@ impl<'a> Pass<'a> {
                 None => outputs = Some(branch),
                 Some(first) => {
                     for (a, b) in first.list.iter_mut().zip(&branch.list) {
-                        a.ty = a.ty.or(b.ty);
+                        a.ty = if self.domains { a.ty.filter(|ty| b.ty == Some(*ty)) } else { a.ty.or(b.ty) };
                     }
                 }
             }
@@ -620,6 +698,8 @@ impl<'a> Pass<'a> {
                     if first {
                         let name = Some(format!("column{}", n + 1));
                         outputs.list.push(Output { name, ty, source: Source::Unknown, window: false, fold: false });
+                    } else if let Some(output) = outputs.list.get_mut(n) {
+                        output.ty = if self.domains { output.ty.filter(|own| ty == Some(*own)) } else { output.ty.or(ty) };
                     }
                 }
                 first = false;
@@ -1439,7 +1519,10 @@ impl<'a> Pass<'a> {
                             let items = self.items(i + 2, c, scope)?;
                             prim.elements = values_of(&items);
                             prim.elements_end = prim.span.end;
-                            prim.ty = array_type(&prim.elements);
+                            prim.ty = match self.domains {
+                                true => one_type(prim.elements.iter().map(|e| e.ty)).map(|ty| ty | ARRAY),
+                                false => array_type(&prim.elements),
+                            };
                             self.finish(items);
                         }
                         return Ok((prim, c + 1));
@@ -1508,15 +1591,26 @@ impl<'a> Pass<'a> {
                 }
             }
         }
+        // A domain is kept by one whose results are all of it, the ELSE too.
+        let mut results = vec![None];
         for (k, item) in items.iter().enumerate() {
             let result = matches!(item, Item::Word(w) if w == "then" || w == "else");
+            if matches!(item, Item::Word(w) if w == "else") {
+                results.swap_remove(0);
+            }
             let alone = matches!(items.get(k + 2), None | Some(Item::Word(_)));
             if result
                 && alone
                 && let Some(Item::Prim(p)) = items.get(k + 1)
             {
                 prim.ty = prim.ty.or(p.ty);
+                results.push(p.ty);
+            } else if result {
+                results.push(None);
             }
+        }
+        if self.domains {
+            prim.ty = one_type(results.into_iter());
         }
         self.finish(items);
         Ok((prim, end + 1))
@@ -1590,7 +1684,7 @@ impl<'a> Pass<'a> {
                 self.expressions(i + 1, c, scope)?;
                 // `a[1:2]` is an array still, `a[1]` an element.
                 let slice = (i + 1..c).any(|k| self.punct(k, ':') && !self.punct(k + 1, ':') && !self.punct(k - 1, ':'));
-                let ty = prim.ty.map(|ty| if slice { ty } else { element_of(ty) });
+                let ty = prim.ty.filter(|ty| !self.domains || is_array(*ty)).map(|ty| if slice { ty } else { element_of(ty) });
                 prim = Prim { ty, name: prim.name, window: prim.window, ..Prim::other(prim.span) };
                 i = c + 1;
             } else if self.punct(i, '.') && i + 1 < hi && self.ident(i + 1).is_some() {
@@ -1646,7 +1740,14 @@ impl<'a> Pass<'a> {
                 self.sort_items(order + 2, c, scope)?;
             }
         }
+        if name == "pg_typeof"
+            && let [argument] = arguments.as_slice()
+            && let Some(ty) = single(argument).and_then(|p| p.ty)
+        {
+            self.calls.push((self.spans[c].start, ty));
+        }
         match name.as_str() {
+            _ if self.domains => prim.ty = self.domain_of_call(&name, &arguments),
             "max" | "min" | "greatest" | "least" => {
                 let folds = ty.is_some_and(|ty| arguments.iter().all(|a| single(a).is_some_and(|p| comparable(p, ty))));
                 if let Some(ty) = ty.filter(|_| folds) {
@@ -1709,7 +1810,7 @@ impl<'a> Pass<'a> {
         while i < hi {
             if self.is(i, "within") && self.is(i + 1, "group") && self.punct(i + 2, '(') {
                 let (a, b) = (i + 3, self.close[i + 2]);
-                let picks = name == "mode" || (name == "percentile_disc" && !array_argument);
+                let picks = !self.domains && (name == "mode" || (name == "percentile_disc" && !array_argument));
                 if picks && self.is(a, "order") {
                     if let [Some(ty)] = self.sort_items(a + 2, b, scope)?.as_slice() {
                         prim.ty = Some(*ty);
@@ -1745,8 +1846,29 @@ impl<'a> Pass<'a> {
         Ok((prim, i.min(hi)))
     }
 
+    /// The domain a call of `name` answers, which PostgreSQL gives up for the
+    /// base type as soon as one value is of another type.
+    fn domain_of_call(&self, name: &str, arguments: &[Vec<Item>]) -> Option<usize> {
+        let types = |arguments: &[Vec<Item>]| one_type(arguments.iter().map(|a| single(a).and_then(|p| p.ty)));
+        match name {
+            "coalesce" | "greatest" | "least" => types(arguments),
+            "first_value" | "last_value" | "nth_value" | "any_value" => types(arguments.get(..1)?),
+            "lag" | "lead" if arguments.len() < 3 => types(arguments.get(..1)?),
+            "array_agg" => types(arguments).map(|ty| ty | ARRAY),
+            // The cast, as `domains` writes it.
+            "__rdb_domain_value" => {
+                let Kind::Literal(name) = &single(arguments.get(1)?)?.kind else { return None };
+                self.defs.iter().position(|d| display_name(&d.name) == *name)
+            }
+            _ => None,
+        }
+    }
+
     /// Writes the comparisons among `items` that order enum values.
     fn compare(&mut self, items: &mut [Item]) -> Read<()> {
+        if self.domains {
+            return Ok(());
+        }
         for k in 0..items.len() {
             self.equated(items, k)?;
             let operands: Vec<usize> = match &items[k] {
@@ -1925,7 +2047,7 @@ impl<'a> Pass<'a> {
             }
             Err(Stop::Refused(no_label(def, value)))
         };
-        if prim.foreign {
+        if prim.foreign || self.domains {
             return Ok(());
         }
         if is_array(ty) && !prim.elements.is_empty() {
@@ -2035,7 +2157,7 @@ impl<'a> Pass<'a> {
 
     /// Writes `prim` as its label's position in the type `ty`.
     fn by_position(&mut self, prim: &mut Prim, ty: usize) -> Read<()> {
-        if prim.done {
+        if prim.done || self.domains {
             return Ok(());
         }
         prim.done = true;
@@ -2111,6 +2233,12 @@ fn flat_elements(text: &str) -> Option<Vec<Option<String>>> {
 fn array_type(elements: &[Prim]) -> Option<usize> {
     let ty = elements.iter().find_map(|e| e.ty)?;
     elements.iter().all(|e| comparable(e, ty)).then_some(ty | ARRAY)
+}
+
+/// The type that `types` all are.
+fn one_type(mut types: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+    let first = types.next()??;
+    types.all(|ty| ty == Some(first)).then_some(first)
 }
 
 fn single(items: &[Item]) -> Option<&Prim> {

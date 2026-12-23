@@ -2041,6 +2041,12 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 }
                 continue;
             }
+            if matches!(&pair[0], Value::Data { bytes, .. } if bytes.starts_with(crate::core::rql::domains::ONCE.as_bytes())) {
+                if let Some(broken) = crate::core::rql::domains::broken_by(&text_of(&pair[0]), &text_of(&pair[1]), &args[0])? {
+                    return Err(format!("value for domain {domain} violates check constraint \"{broken}\""));
+                }
+                continue;
+            }
             if !pair[1].is_null() && !bool_argument(&pair[1])? {
                 return Err(format!("value for domain {domain} violates check constraint \"{}\"", text_of(&pair[0])));
             }

@@ -441,7 +441,9 @@ read as the left side's type either way); a derived table's column list,
 
 ### Enum types
 
-`CREATE TYPE name AS ENUM ('a', 'b')`, `DROP TYPE [IF EXISTS] … [RESTRICT]`,
+`CREATE TYPE name AS ENUM ('a', 'b')`, `DROP TYPE [IF EXISTS] … [CASCADE |
+RESTRICT]` (`CASCADE` drops the columns of the type and the views and domains
+that name it),
 `ALTER TYPE … ADD VALUE [IF NOT EXISTS] 'c' [BEFORE | AFTER 'b']`,
 `ALTER TYPE … RENAME VALUE 'a' TO 'z'` and `ALTER TYPE … RENAME TO`, in a
 transaction block as well (a type and a table using it in one migration).
@@ -456,7 +458,10 @@ BETWEEN` against a label, a parameter or another value of the type, `ANY` and
 `array_agg(DISTINCT m ORDER BY m)`. An array of the type (`mood[]`) orders by
 its elements in the same way. A value keeps its
 type through a derived table, a `WITH` query, a view, `coalesce`, `CASE` and
-the like. `enum_first`, `enum_last` and `enum_range` (one
+the like, `CREATE TABLE … AS` makes its columns of the type its query gives
+them, and `pg_typeof` names it. `ALTER COLUMN … TYPE mood USING c::mood`
+changes a column to the type (not one of a table that is `USING
+column_only`), and `TYPE text` changes it back. `enum_first`, `enum_last` and `enum_range` (one
 or two arguments) answer from the labels. A constant or a parameter compared
 with a value of the type that is no label is refused, as is one written to a
 column (22P02, `invalid input value for enum mood: "glad"`). A column holds the label as `text`, kept to the labels by a hidden
@@ -466,21 +471,18 @@ Where it differs from PostgreSQL:
 
 - The labels' text is compared, not their order, beside a text expression
   (`m > note`, `m > $1::text`). `SELECT unnest(labels) … ORDER BY 1, id` is
-  refused (0A000) where `id` is not in the select list. A column that `CREATE TABLE … AS` makes from an enum is `text`.
-- `DROP TYPE` of an enum that a view's query names is refused (2BP01), and
-  with `CASCADE` too (0A000): drop the view first. A view made by 1.2.9 or
-  earlier says `text` where its query named the type, until it is dropped and
-  created again.
-- A row's column is typed `text` on the wire and in `information_schema`.
-- `ALTER TABLE … ALTER COLUMN … TYPE <enum>` and `DROP TYPE … CASCADE` with
-  columns of the type are refused (0A000); type statements are refused over
-  the native protocol.
+  refused (0A000) where `id` is not in the select list.
+- A view made by 1.2.9 or earlier says `text` where its query named the type,
+  until it is dropped and created again.
+- A row's column is typed `text` on the wire.
+- The labels of a type a column has are kept in a constraint of at most 512
+  characters: a column of a type with more is refused.
 
 ### Domains
 
 `CREATE DOMAIN name [AS] base [COLLATE c] [DEFAULT expr] [NOT NULL | NULL]
 [[CONSTRAINT n] CHECK (expr over VALUE)]…` and `DROP DOMAIN [IF EXISTS] …
-[RESTRICT]`, in a transaction block as well. A column of a domain is its base
+[CASCADE | RESTRICT]` (`CASCADE` drops the columns of the domain), in a transaction block as well. A column of a domain is its base
 type with the domain's `NOT NULL`, its checks (named as PostgreSQL names them:
 `<domain>_check`, `<domain>_check1`, …, or the `CONSTRAINT` name) and its
 default where the column has none. A violated check is PostgreSQL's 23514,
@@ -488,31 +490,29 @@ default where the column has none. A violated check is PostgreSQL's 23514,
 a domain (`x::posint`, `CAST(x AS posint)`) is a cast to its base type
 checked against the domain's constraints, as PostgreSQL's: 23514 for a
 check, 23502 `domain d does not allow null values` for a NULL cast to a
-`NOT NULL` domain.
+`NOT NULL` domain. `pg_typeof` and `CREATE TABLE … AS` keep the domain of a
+value as PostgreSQL does: a cast, a column, a `coalesce` or a `CASE` of
+nothing else. `ALTER COLUMN … TYPE <domain>` tests the rows stored.
 
 `ALTER DOMAIN name` changes the domain and every column of it, in one
 statement that a failure (or a block's `ROLLBACK`) takes back whole: `ADD
-[CONSTRAINT n] CHECK (…)` and `SET NOT NULL` test every column's rows first
+[CONSTRAINT n] CHECK (…) [NOT VALID]` and `SET NOT NULL` test every column's rows first
 (23514 `column "c" of table "t" contains values that violate the new
-constraint`, 23502 `… contains null values`); `DROP CONSTRAINT [IF EXISTS]`,
-`RENAME CONSTRAINT a TO b`, `VALIDATE CONSTRAINT`, `DROP NOT NULL` (a
+constraint`, 23502 `… contains null values`; with `NOT VALID`, `VALIDATE
+CONSTRAINT` does); `DROP CONSTRAINT [IF EXISTS]`,
+`RENAME CONSTRAINT a TO b`, `DROP NOT NULL` (a
 column's own `NOT NULL`, and a primary key's, stay), `SET DEFAULT` / `DROP
 DEFAULT` (a column's own default stays), `RENAME TO`; `OWNER TO` and `SET
 SCHEMA public`, which `pg_dump` writes, change nothing.
 
 Where it differs from PostgreSQL:
 
-- A cast to a domain is typed as its base (`pg_typeof(5::posint)` is
-  `integer`), and one of an expression calling a volatile function
-  (`random()::posint`) is refused (0A000).
-- `ALTER DOMAIN … ADD CONSTRAINT … NOT VALID` and `SET SCHEMA` another
-  schema are refused (0A000); `DROP DOMAIN … CASCADE` with columns of the
-  domain is refused (0A000), as is `ALTER COLUMN … TYPE <domain>`. A column
+- An array of a domain is one of its base type in a column.
+- `ALTER DOMAIN … SET SCHEMA` another schema is refused (0A000). A column
   whose own default is written the same as the domain's follows `SET
   DEFAULT` as if it had none.
 - A domain's `NOT NULL` reports the column's 23502 message, not `domain d
   does not allow null values`.
-- Domain statements are refused over the native protocol.
 
 ### Cursors
 

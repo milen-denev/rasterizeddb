@@ -4136,7 +4136,19 @@ async fn build_table_as(
         })?;
     // A column of an enum or a domain stays one: as its base type the new
     // table took any value, and sorted an enum by its letters.
-    let own_types = named_types(query, &labels, database);
+    let own_types = match statement.types.len() == labels.len() {
+        // As the statement's own text says, its expressions' too.
+        true => statement
+            .types
+            .iter()
+            .map(|ty| {
+                let (name, array) = ty.as_ref()?;
+                let shown = crate::core::rql::user_types::display_name(name);
+                Some((if *array { format!("{shown}[]") } else { shown }, false))
+            })
+            .collect(),
+        false => named_types(query, &labels, database),
+    };
     let definitions: Vec<String> = names
         .iter()
         .zip(columns.iter())
