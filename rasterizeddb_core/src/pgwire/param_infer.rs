@@ -910,6 +910,40 @@ fn column_at(database: &Database, rel: &Relations, scratch: &Scratch, toks: &[To
     }
 }
 
+/// The type of the element `col[i]`, `col[i][j]` or `col[lo:hi]` whose last
+/// bracket is at `end`.
+fn element_before(database: &Database, rel: &Relations, scratch: &Scratch, toks: &[Tok], end: usize) -> Option<i32> {
+    let mut at = end;
+    let mut slice = false;
+    while toks.get(at) == Some(&Tok::EndBracket) {
+        let mut depth = 0usize;
+        loop {
+            match toks.get(at)? {
+                Tok::EndBracket | Tok::Close => depth += 1,
+                Tok::Bracket | Tok::Open => depth -= 1,
+                // (A `:`: no other mark is met inside a subscript.)
+                Tok::Other if depth == 1 => slice = true,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+            at = at.checked_sub(1)?;
+        }
+        at = at.checked_sub(1)?;
+    }
+    // Of a larger expression (`1 + a[1] = $1`), not this one's type.
+    if at.checked_sub(1).and_then(|k| toks.get(k)).is_some_and(|t| matches!(t, Tok::Op(_) | Tok::Cast)) {
+        return None;
+    }
+    let oid = column_at(database, rel, scratch, toks, Some(at))?;
+    match crate::pg_params::array_element_oid(oid) {
+        _ if oid == 3802 => Some(oid),
+        Some(element) => Some(if slice { oid } else { element }),
+        None => None,
+    }
+}
+
 /// One OID per parameter `$1 … $N`, `N` being the larger of the highest
 /// placeholder and the number declared. See the module documentation.
 pub(super) fn infer(database: &Database, sql: &str, declared: &[i32], scratch: &Scratch) -> Vec<i32> {
@@ -1126,6 +1160,13 @@ fn infer_tokens(database: &Database, toks: &[Tok], declared: &[i32], scratch: &S
             // text looked like, it met the text as `text = integer` (42883).
             if before(2) == Some(&Tok::Close) && text_call_before(toks, lo - 2) {
                 set(n, Some(TEXT), &mut oids);
+                continue;
+            }
+            // `js['k'] = $n`, `a[2] = $n`, assigned or compared.
+            if before(2) == Some(&Tok::EndBracket)
+                && let Some(oid) = element_before(database, &rel, scratch, toks, lo - 2)
+            {
+                set(n, Some(oid), &mut oids);
                 continue;
             }
             // `x::type <op> $n`, `coalesce(col, …) <op> $n`, `CASE … THEN 'a'

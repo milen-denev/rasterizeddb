@@ -75,6 +75,7 @@ pub(crate) mod domains;
 pub mod user_types;
 pub mod truncate;
 pub(crate) mod case_marks;
+pub(crate) mod subscript_assignments;
 pub mod literal_spellings;
 pub mod more_syntax;
 pub mod named_arguments;

@@ -1872,9 +1872,13 @@ source) all run now and are no longer gaps. What is still missing:
   (0A000) rather than sorted by the name. The same over an expression, a
   call or an earlier cast (`(a + 1)::regtype`, `f(a)::regtype`,
   `a::int::regtype`).
-- **DDL**: `UNIQUE NULLS NOT DISTINCT`, and `UPDATE … SET a[1] = …`.
+- **DDL**: `UNIQUE NULLS NOT DISTINCT`.
   `PARTITION BY RANGE`/`LIST` is built with limits (key columns only, no
   sub-partitioning): `docs/declarative-partitioning.md`.
+- **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …` is
+  supported. An array here starts at 1, so an assignment that would make one
+  start elsewhere is refused (0A000), as is a slice of a multidimensional
+  array; a subscript in an `INSERT`'s column list is not supported.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
   the date a timestamp; values of different type

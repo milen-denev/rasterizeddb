@@ -2187,6 +2187,98 @@ fn set_at(doc: &[u8], path: &[String], at: usize, value: &[u8], create: bool) ->
     }
 }
 
+/// `doc['a'][3] = value`, PostgreSQL's assignment to a subscript: as
+/// [`set_path`], except that what the path has and the document has not is
+/// made (an array for a step that is a number, its missing elements `null`),
+/// a negative index before the start is refused, and so is a step into a
+/// scalar.
+pub fn assign_path(doc: &[u8], path: &[String], value: &[u8]) -> Result<Vec<u8>, String> {
+    if path.is_empty() {
+        return Ok(value.to_vec());
+    }
+    assign_at(doc, path, 0, value)
+}
+
+/// The most elements an assignment past an array's end may add before it.
+const MOST_ADDED: usize = 1 << 22;
+
+fn nulls_added(count: usize) -> Result<usize, String> {
+    if count > MOST_ADDED {
+        return Err(format!("number of jsonb array elements exceeds the maximum allowed ({MOST_ADDED})"));
+    }
+    Ok(count)
+}
+
+fn assign_at(doc: &[u8], path: &[String], at: usize, value: &[u8]) -> Result<Vec<u8>, String> {
+    crate::core::stack_limit::check()?;
+    use std::borrow::Cow;
+    let step = &path[at];
+    let inside = |member: &[u8]| if at + 1 == path.len() { Ok(value.to_vec()) } else { assign_at(member, path, at + 1, value) };
+    match doc.first() {
+        Some(&TAG_OBJ) => {
+            let o = Composite::of(doc, OBJ_ENTRY).ok_or(UNREADABLE)?;
+            let mut entries: Vec<(&[u8], Cow<'_, [u8]>)> = Vec::with_capacity(o.count + 1);
+            let mut found = false;
+            for i in 0..o.count {
+                let (key, member) = o.entry(doc, i).ok_or(UNREADABLE)?;
+                if key == step.as_bytes() {
+                    found = true;
+                    entries.push((key, Cow::Owned(inside(member)?)));
+                } else {
+                    entries.push((key, Cow::Borrowed(member)));
+                }
+            }
+            if !found {
+                let place = entries.partition_point(|(k, _)| *k < step.as_bytes());
+                entries.insert(place, (step.as_bytes(), Cow::Owned(made(path, at + 1, value)?)));
+            }
+            Ok(build_object(&entries))
+        }
+        Some(&TAG_ARR) => {
+            let a = Composite::of(doc, ARR_ENTRY).ok_or(UNREADABLE)?;
+            let index: i32 = step
+                .trim_start()
+                .parse()
+                .map_err(|_| format!("path element at position {} is not an integer: \"{}\"", at + 1, step))?;
+            let mut items: Vec<Cow<'_, [u8]>> =
+                (0..a.count).map(|i| a.element(doc, i).map(Cow::Borrowed).ok_or(UNREADABLE)).collect::<Result<_, _>>()?;
+            let position = if index < 0 { i64::from(index) + items.len() as i64 } else { i64::from(index) };
+            if position < 0 {
+                return Err(format!("path element at position {} is out of range: {}", at + 1, index));
+            }
+            let position = position as usize;
+            if position < items.len() {
+                items[position] = Cow::Owned(inside(&items[position])?);
+            } else {
+                nulls_added(position - items.len())?;
+                let null: &[u8] = &[TAG_NULL];
+                items.resize(position, Cow::Borrowed(null));
+                items.push(Cow::Owned(made(path, at + 1, value)?));
+            }
+            Ok(build_array(&items))
+        }
+        _ => Err("cannot replace existing key".to_string()),
+    }
+}
+
+/// `value` in the objects and arrays that `path` names from `from` on.
+fn made(path: &[String], from: usize, value: &[u8]) -> Result<Vec<u8>, String> {
+    use std::borrow::Cow;
+    let mut out = value.to_vec();
+    for step in path[from..].iter().rev() {
+        out = match step.trim_start().parse::<i32>() {
+            Ok(index) => {
+                let null: &[u8] = &[TAG_NULL];
+                let mut items: Vec<Cow<'_, [u8]>> = vec![Cow::Borrowed(null); nulls_added(index.max(0) as usize)?];
+                items.push(Cow::Owned(out));
+                build_array(&items)
+            }
+            Err(_) => build_object(&[(step.as_bytes(), Cow::Owned(out))]),
+        };
+    }
+    Ok(out)
+}
+
 /// `jsonb_insert(doc, path, value, insert_after)`, PostgreSQL's: `value`
 /// added where `path` ends. In an array it goes before the element the last
 /// step names (after it when `insert_after`); an index past either end

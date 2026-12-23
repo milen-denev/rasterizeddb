@@ -175,6 +175,11 @@ pub static MORE: &[More] = &[
     f("ARRAY_SORT", (1, 3), array_, array_sort),
     f("ARRAY_TO_JSON", (1, 2), json_, |a| Ok(data(array_json(&a[0])?.into_bytes(), DbType::JSONTEXT))),
     nullable("__RDB_ARRAY_NESTED", (1, ANY), array_, array_nested),
+    // An `UPDATE`'s `a[1] = v` and `a[1:2] = v` (`rql::subscript_assignments`):
+    // the column, the value, then the subscripts, or for each bound of the
+    // slice whether it is written, and it.
+    nullable("__RDB_ARRAY_ASSIGN", (3, ANY), array_, array_assign),
+    nullable("__RDB_ARRAY_ASSIGN_SLICE", (6, 6), array_, array_assign_slice),
     // `x IN (SELECT …)` over a long list (`rql::key_set`).
     f("__RDB_IN_KEYS", (2, 2), bool_, |a| {
         let (key, id) = (int_of(&a[0], "the value")?, int_of(&a[1], "the list")?);
@@ -193,6 +198,9 @@ pub static MORE: &[More] = &[
     f("JSON_EXTRACT_PATH", (1, ANY), json_, |a| extract_path(a, false, true)),
     f("JSON_EXTRACT_PATH_TEXT", (1, ANY), text_, |a| extract_path(a, true, true)),
     nullable("JSONB_SET_LAX", (3, 5), jsonb_, jsonb_set_lax),
+    // An `UPDATE`'s `js['k'] = v` (`rql::subscript_assignments`): the
+    // column, its name, the value, the subscripts.
+    nullable("__RDB_JSONB_ASSIGN", (4, ANY), jsonb_, jsonb_assign),
     f("JSONB_PATH_EXISTS", (2, 4), bool_, |a| path_call(a, |p, d, v, silent| p.exists(d, v, silent).map(bool_or_null))),
     f("JSONB_PATH_MATCH", (2, 4), bool_, |a| path_call(a, |p, d, v, silent| p.matches(d, v, silent).map(bool_or_null))),
     f("JSONB_PATH_QUERY_ARRAY", (2, 4), jsonb_, |a| {
@@ -1412,6 +1420,113 @@ fn slices<'a>(dims: &[usize], elements: &'a [Option<&'a [u8]>]) -> Vec<&'a [Opti
     elements.chunks(each).collect()
 }
 
+/// The most elements an assignment past an array's end may add before it:
+/// one written `a[2000000000] = 1` asks for that many.
+const MOST_ADDED: i64 = 1 << 22;
+
+fn subscript(v: &Value) -> Result<i64, String> {
+    if v.is_null() {
+        return Err("array subscript in assignment must not be null".to_string());
+    }
+    crate::core::rql::expr::as_i64(v).ok_or_else(|| "array subscript must have type integer".to_string())
+}
+
+/// `at`, a subscript of an array of `count` elements, as one that may be
+/// assigned: every array here starts at 1, where PostgreSQL would make one
+/// that starts elsewhere.
+fn assignable(at: i64, count: usize) -> Result<usize, String> {
+    if at < 1 || (count == 0 && at != 1) {
+        return Err(format!("assigning element {at} of an array that does not start there is not supported: arrays start at 1"));
+    }
+    if at - 1 - count as i64 > MOST_ADDED {
+        return Err(format!("array size exceeds the maximum allowed ({MOST_ADDED})"));
+    }
+    Ok(at as usize - 1)
+}
+
+/// `array[i][j] = value`: the array with the element, longer where `i` is
+/// past the end of one with one dimension.
+fn array_assign(a: &[Value]) -> Result<Value, String> {
+    let at: Vec<i64> = a[2..].iter().map(subscript).collect::<Result<_, _>>()?;
+    if at.len() > 6 {
+        return Err(format!("number of array dimensions ({}) exceeds the maximum allowed (6)", at.len()));
+    }
+    let (oid, dims, elements) = if a[0].is_null() { (0, Vec::new(), Vec::new()) } else { array_of(&a[0])? };
+    // The value as an array of one has it: its text, and its type.
+    let one = call(PgFunc::ArrayCtor, std::slice::from_ref(&a[1]))?;
+    let Value::Data { bytes: mut one, .. } = one else { return Err("could not read the value assigned".to_string()) };
+    if let Some(kind @ (DbType::TIMESTAMP | DbType::DATETIME)) = codec::element_type_of_oid(oid)
+        && crate::core::session_zone::current().is_utc()
+    {
+        // Under UTC a value does not say which of the two it is.
+        one = codec::hold_array_elements(&one, &kind)?.unwrap_or(one);
+    }
+    let (own, _, values) = codec::decode_array_dims(&one).ok_or("could not read the value assigned")?;
+    let value = values.first().copied().flatten();
+    if elements.is_empty() {
+        for i in &at {
+            assignable(*i, 0)?;
+        }
+        return Ok(data(codec::build_array_dims(own, &vec![1usize; at.len()], std::iter::once(value)), DbType::ARRAY));
+    }
+    if at.len() != dims.len() {
+        return Err("wrong number of array subscripts".to_string());
+    }
+    let mut elements = elements;
+    let mut dims = dims;
+    if let [i] = at[..] {
+        let i = assignable(i, elements.len())?;
+        if i >= elements.len() {
+            elements.resize(i + 1, None);
+            dims[0] = i + 1;
+        }
+        elements[i] = value;
+    } else {
+        let mut flat = 0usize;
+        for (i, d) in at.iter().zip(&dims) {
+            if *i < 1 || *i as u64 > *d as u64 {
+                return Err("array subscript out of range".to_string());
+            }
+            flat = flat * d + (*i as usize - 1);
+        }
+        elements[flat] = value;
+    }
+    Ok(data(codec::build_array_dims(oid, &dims, elements.into_iter()), DbType::ARRAY))
+}
+
+/// `array[lo:hi] = value`, an array.
+fn array_assign_slice(a: &[Value]) -> Result<Value, String> {
+    let (low, high) = (bool_argument(&a[2])?, bool_argument(&a[4])?);
+    let (lo, hi) = (subscript(&a[3])?, subscript(&a[5])?);
+    // As PostgreSQL has it: no array is assigned nowhere.
+    if a[1].is_null() {
+        return Ok(a[0].clone());
+    }
+    let (oid, dims, mut elements) = if a[0].is_null() { (0, Vec::new(), Vec::new()) } else { array_of(&a[0])? };
+    let (own, _, values) = array_of(&a[1])?;
+    if dims.len() > 1 {
+        return Err("assigning to a slice of a multidimensional array is not supported".to_string());
+    }
+    if elements.is_empty() && !(low && high) {
+        return Err("array slice subscript must provide both boundaries".to_string());
+    }
+    let (lo, hi) = (if low { lo } else { 1 }, if high { hi } else { elements.len() as i64 });
+    if lo > hi {
+        return Err("upper bound cannot be less than lower bound".to_string());
+    }
+    let first = assignable(lo, elements.len())?;
+    if hi - lo >= values.len() as i64 {
+        return Err("source array too small".to_string());
+    }
+    let count = (hi - lo + 1) as usize;
+    if elements.len() < first + count {
+        elements.resize(first + count, None);
+    }
+    elements[first..first + count].copy_from_slice(&values[..count]);
+    let oid = if oid == 0 { own } else { oid };
+    Ok(data(codec::build_array_dims(oid, &[elements.len()], elements.into_iter()), DbType::ARRAY))
+}
+
 fn array_reverse(a: &[Value]) -> Result<Value, String> {
     let (oid, dims, elements) = array_of(&a[0])?;
     let turned: Vec<Option<&[u8]>> = slices(&dims, &elements).into_iter().rev().flatten().copied().collect();
@@ -1610,6 +1725,43 @@ fn jsonb_set_lax(a: &[Value]) -> Result<Value, String> {
         },
         DbType::JSONB,
     ))
+}
+
+/// `document[k1][k2] = value`.
+fn jsonb_assign(a: &[Value]) -> Result<Value, String> {
+    let value = match &a[2] {
+        // A NULL is the document `null`.
+        v if v.is_null() => jsonb::encode_text("null")?,
+        v @ Value::Data { db_type: DbType::JSONB | DbType::JSONTEXT | DbType::JSON, .. } => jsonb_of(v)?,
+        Value::Data { bytes, db_type } => {
+            let of = match db_type {
+                DbType::ARRAY => {
+                    let element = codec::array_element_type(bytes);
+                    format!("{}[]", element.as_ref().map_or("text", codec::pg_input_type_name))
+                }
+                t => codec::pg_input_type_name(t).to_string(),
+            };
+            return Err(format!(
+                "subscripted assignment to \"{}\" requires type jsonb but expression is of type {of}",
+                text_of(&a[1])
+            ));
+        }
+        Value::Null => return Ok(Value::Null),
+    };
+    let mut steps = Vec::with_capacity(a.len() - 3);
+    for step in &a[3..] {
+        match step {
+            v if v.is_null() => return Err("jsonb subscript in assignment must not be null".to_string()),
+            Value::Data { db_type: t @ (DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::BOOL), .. } => {
+                return Err(format!("subscript type {} is not supported", codec::pg_input_type_name(t)));
+            }
+            v => steps.push(text_of(v)),
+        }
+    }
+    // A missing document is an array for a number, an object for a name.
+    let number = crate::core::rql::expr::as_i64(&a[3]).is_some();
+    let doc = if a[0].is_null() { jsonb::encode_text(if number { "[]" } else { "{}" })? } else { jsonb_of(&a[0])? };
+    Ok(data(jsonb::assign_path(&doc, &steps, &value)?, DbType::JSONB))
 }
 
 fn path_of(v: &Value) -> Result<std::sync::Arc<jsonpath::JsonPath>, String> {

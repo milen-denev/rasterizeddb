@@ -7866,6 +7866,9 @@ async fn describe_query_text(
     if let Ok(Some(text)) = crate::core::sql_scan::row_assignments(&shorthands) {
         shorthands = text;
     }
+    if let Ok(Some(text)) = crate::core::rql::subscript_assignments::rewrite_in(database, &shorthands) {
+        shorthands = text;
+    }
     if let Ok(Some(text)) = crate::core::sql_scan::named_windows(&shorthands) {
         shorthands = text;
     }
@@ -12935,6 +12938,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::row_assignments(&stmt).map_err(|e| ("42601", e))? {
         stmt = Cow::Owned(text);
     }
+    // `UPDATE … SET js['k'] = …, a[2] = …` as assignments to the columns
+    // (`rql::subscript_assignments`).
+    if let Some(text) = crate::core::rql::subscript_assignments::rewrite_in(database, &stmt)? {
+        stmt = Cow::Owned(text);
+    }
     // A `WINDOW` clause's names written into each `OVER`
     // (`sql_scan::named_windows`).
     if let Some(text) = crate::core::sql_scan::named_windows(&stmt).map_err(|e| ("42704", e))? {
@@ -17191,8 +17199,31 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         || has("cannot accumulate arrays of different dimensionality")
         || has("cannot accumulate empty arrays")
         || has("cannot concatenate incompatible arrays")
+        || has("wrong number of array subscripts")
+        || has("array subscript out of range")
+        || has("source array too small")
+        || has("array slice subscript must provide both boundaries")
+        || has("upper bound cannot be less than lower bound")
     {
         return "2202E";
+    }
+    // An element of an array or a document assigned (`js['k'] = …`).
+    if has("subscript") {
+        if has("subscript in assignment must not be null") {
+            return "22004";
+        }
+        if has("subscripted assignment to") || has("does not support slices") || has("does not support subscripting") || has("subscript type ") {
+            return "42804";
+        }
+    }
+    if m.starts_with("path element at position ") {
+        return if has("is not an integer") { "22P02" } else { "22023" };
+    }
+    if m.starts_with("cannot replace existing key") {
+        return "22023";
+    }
+    if has(" exceeds the maximum allowed (") {
+        return "54000";
     }
     if has("cannot accumulate null arrays") {
         return "22004";

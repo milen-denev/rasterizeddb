@@ -311,3 +311,86 @@ async fn a_view_keeps_two_columns_whose_names_differ_only_by_case() {
     )
     .await;
 }
+
+const ASSIGNED: &[Answer] = &[
+    ("UPDATE t SET js['z'] = '5' WHERE id = 1 RETURNING js", r#"{"a": [1, 2], "k": 1, "z": 5}"#),
+    (r#"UPDATE t SET js['q']['r'] = '{"x":1}' WHERE id = 1 RETURNING js"#, r#"{"a": [1, 2], "k": 1, "q": {"r": {"x": 1}}, "z": 5}"#),
+    ("UPDATE t SET js['a'][0] = '9' WHERE id = 1 RETURNING js", r#"{"a": [9, 2], "k": 1, "q": {"r": {"x": 1}}, "z": 5}"#),
+    (r#"UPDATE t SET js['a'][5] = '"e"' WHERE id = 1 RETURNING js"#, r#"{"a": [9, 2, null, null, null, "e"], "k": 1, "q": {"r": {"x": 1}}, "z": 5}"#),
+    (r#"UPDATE t SET js['a'][-1] = '"last"' WHERE id = 1 RETURNING js"#, r#"{"a": [9, 2, null, null, null, "last"], "k": 1, "q": {"r": {"x": 1}}, "z": 5}"#),
+    ("UPDATE t SET js['n'] = '1' WHERE id = 3 RETURNING js", r#"{"n": 1}"#),
+    ("UPDATE t SET js[0]['n'] = '1' WHERE id = 4 RETURNING js", r#"[{"n": 1}]"#),
+    ("UPDATE t SET js[2] = '1' WHERE id = 4 RETURNING js", r#"[{"n": 1}, null, 1]"#),
+    ("UPDATE t SET js['k'] = NULL WHERE id = 2 RETURNING js", r#"{"k": null}"#),
+    ("UPDATE t SET js['k'] = to_jsonb(a), js['m'] = '2' WHERE id = 2 RETURNING js", r#"{"k": 20, "m": 2}"#),
+    ("UPDATE t SET js['k'] = js['m'] WHERE id = 2 RETURNING js", r#"{"k": 2, "m": 2}"#),
+    ("UPDATE t SET js[b] = to_jsonb(b), a = a + 1 WHERE id = 1 RETURNING js, a", r#"{"a": [9, 2, null, null, null, "last"], "k": 1, "q": {"r": {"x": 1}}, "x": "x", "z": 5}|11"#),
+    ("UPDATE t SET js['v'] = (SELECT to_jsonb(max(v)) FROM u) WHERE id = 2 RETURNING js", r#"{"k": 2, "m": 2, "v": 8}"#),
+    ("UPDATE t SET js['v'] = to_jsonb(u.w) FROM u WHERE u.tid = t.id AND u.id = 3 RETURNING t.js", r#"{"k": 2, "m": 2, "v": "r"}"#),
+    ("UPDATE t SET arr[2] = 9 WHERE id = 1 RETURNING arr", "{1,9,3}"),
+    ("UPDATE t SET arr[5] = 9 WHERE id = 1 RETURNING arr", "{1,9,3,NULL,9}"),
+    ("UPDATE t SET arr[1:2] = '{7,8}' WHERE id = 1 RETURNING arr", "{7,8,3,NULL,9}"),
+    ("UPDATE t SET arr[2:] = '{4,5,6,7}' WHERE id = 1 RETURNING arr", "{7,4,5,6,7}"),
+    ("UPDATE t SET arr[1] = 9 WHERE id = 3 RETURNING arr", "{9}"),
+    ("UPDATE t SET arr[1] = 2.6, arr[2] = a WHERE id = 1 RETURNING arr", "{3,11,5,6,7}"),
+    ("UPDATE t SET (js['x'], arr[1]) = ('5', 3) WHERE id = 2 RETURNING js, arr", r#"{"k": 2, "m": 2, "v": "r", "x": 5}|{3}"#),
+    ("SELECT id, js['a'][5], arr[1] FROM t ORDER BY id", r#"1|"last"|3 / 2|NULL|3 / 3|NULL|9 / 4|NULL|NULL"#),
+    ("SELECT id FROM t WHERE js['m'] = '2'", "2"),
+];
+const ASSIGNED_REFUSED: &[Refusal] = &[
+    (r#"UPDATE t SET js['a'][-9] = '"bad"' WHERE id = 1 RETURNING js"#, "22023", "path element at position 2 is out of range: -9"),
+    ("UPDATE t SET js['k']['deep'] = '1' WHERE id = 1 RETURNING js", "22023", "cannot replace existing key"),
+    ("UPDATE t SET js['a']['name'] = '1' WHERE id = 1 RETURNING js", "22P02", r#"path element at position 2 is not an integer: "name""#),
+    ("UPDATE t SET js['k'] = 'nonsense' WHERE id = 2 RETURNING js", "22P02", "invalid input syntax for type json"),
+    ("UPDATE t SET js['k'] = 5 WHERE id = 2 RETURNING js", "42804", r#"subscripted assignment to "js" requires type jsonb but expression is of type integer"#),
+    ("UPDATE t SET js['k'] = b WHERE id = 2 RETURNING js", "42804", r#"subscripted assignment to "js" requires type jsonb but expression is of type text"#),
+    ("UPDATE t SET js[1:2] = '5' WHERE id = 2 RETURNING js", "42804", "jsonb subscript does not support slices"),
+    ("UPDATE t SET js[NULL] = '1' WHERE id = 1 RETURNING js", "22004", "jsonb subscript in assignment must not be null"),
+    (r#"UPDATE t SET js = '{"k":1}', js['k'] = '1' WHERE id = 1"#, "42601", r#"multiple assignments to same column "js""#),
+    ("UPDATE t SET a['k'] = 1 WHERE id = 1", "42804", "cannot subscript type integer because it does not support subscripting"),
+    ("UPDATE t SET nope['k'] = '1' WHERE id = 1", "42703", r#"column "nope" of relation "t" does not exist"#),
+    ("UPDATE t SET js['k'] = DEFAULT WHERE id = 1", "0A000", "cannot set an array element to DEFAULT"),
+    ("UPDATE t SET arr[1] = 'q' WHERE id = 1", "22P02", r#"invalid input syntax for type integer: "q""#),
+    ("UPDATE t SET arr[1:2] = '{7}' WHERE id = 1", "2202E", "source array too small"),
+    ("UPDATE t SET arr[1][1] = 7 WHERE id = 1", "2202E", "wrong number of array subscripts"),
+    ("UPDATE t SET arr[NULL] = 7 WHERE id = 1", "22004", "array subscript in assignment must not be null"),
+    ("UPDATE t SET arr[:] = '{7}' WHERE id = 4", "2202E", "array slice subscript must provide both boundaries"),
+];
+
+/// An element of a document or an array, assigned; a column-only table takes
+/// no UPDATE.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_assigns_elements_of_documents_and_arrays() {
+    let mut kinds = vec![""];
+    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+        kinds.push(" USING columnar");
+    }
+    for kind in kinds {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        fill(&db, &mut s, kind, &[]).await;
+        answers(&db, &mut s, ASSIGNED).await;
+        refusals(&db, &mut s, ASSIGNED_REFUSED).await;
+        // A client is told the element's type for its parameter.
+        for (sql, want) in [
+            ("UPDATE t SET js['k'] = $1, arr[1] = $2 WHERE id = 1", vec![3802, 23]),
+            ("UPDATE t SET arr[1:2] = $1 WHERE js['k'] = $2", vec![1007, 3802]),
+        ] {
+            assert_eq!(described(&db, &mut s, sql).await.unwrap().0, want, "{sql}");
+        }
+        ok(&db, &mut s, "CREATE TABLE k (id int PRIMARY KEY, js jsonb)").await;
+        ok(&db, &mut s, "INSERT INTO k VALUES (1, NULL)").await;
+        ok(&db, &mut s, "INSERT INTO k VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET js['n'][1] = '7'").await;
+        answers(&db, &mut s, &[("SELECT js FROM k", r#"{"n": [null, 7]}"#)]).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "expression_shape_assigned").await);
+    let mut s = session(&db);
+    let parts = [
+        "CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (0) TO (2)",
+        "CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (2) TO (10)",
+    ];
+    fill(&db, &mut s, " PARTITION BY RANGE (id)", &parts).await;
+    answers(&db, &mut s, ASSIGNED).await;
+    refusals(&db, &mut s, ASSIGNED_REFUSED).await;
+}
