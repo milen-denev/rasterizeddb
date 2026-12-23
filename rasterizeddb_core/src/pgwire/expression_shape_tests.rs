@@ -472,3 +472,59 @@ async fn a_write_tests_a_correlated_subquery_that_groups() {
     ok(&db, &mut s, "DELETE FROM u WHERE id IN (SELECT k.id FROM u k WHERE k.tid = u.tid ORDER BY k.v DESC LIMIT 1)").await;
     answers(&db, &mut s, &[("SELECT id FROM u ORDER BY id", "1")]).await;
 }
+
+const COLLECTED: &[Answer] = &[
+    ("SELECT id, json_agg(u) OVER (PARTITION BY tid ORDER BY id) FROM u ORDER BY id", r#"1|[{"id":1,"tid":1,"v":5,"w":"p"}] / 2|[{"id":1,"tid":1,"v":5,"w":"p"}, 
+ {"id":2,"tid":1,"v":6,"w":"q"}] / 3|[{"id":3,"tid":2,"v":7,"w":"r"}] / 4|[{"id":4,"tid":9,"v":8,"w":"s"}]"#),
+    ("SELECT id, jsonb_agg(u) OVER (ORDER BY id) FROM u ORDER BY id", r#"1|[{"v": 5, "w": "p", "id": 1, "tid": 1}] / 2|[{"v": 5, "w": "p", "id": 1, "tid": 1}, {"v": 6, "w": "q", "id": 2, "tid": 1}] / 3|[{"v": 5, "w": "p", "id": 1, "tid": 1}, {"v": 6, "w": "q", "id": 2, "tid": 1}, {"v": 7, "w": "r", "id": 3, "tid": 2}] / 4|[{"v": 5, "w": "p", "id": 1, "tid": 1}, {"v": 6, "w": "q", "id": 2, "tid": 1}, {"v": 7, "w": "r", "id": 3, "tid": 2}, {"v": 8, "w": "s", "id": 4, "tid": 9}]"#),
+    ("SELECT id, array_agg(v) OVER (ORDER BY id) FROM u ORDER BY id", "1|{5} / 2|{5,6} / 3|{5,6,7} / 4|{5,6,7,8}"),
+    ("SELECT id, array_agg(w) OVER (PARTITION BY tid) FROM u ORDER BY id", "1|{p,q} / 2|{p,q} / 3|{r} / 4|{s}"),
+    ("SELECT id, array_agg(a) OVER (ORDER BY id) FROM t ORDER BY id", "1|{10} / 2|{10,20} / 3|{10,20,NULL} / 4|{10,20,NULL,10}"),
+    ("SELECT id, array_agg(n) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t ORDER BY id", "1|{1.50} / 2|{1.50,2.25} / 3|{2.25,NULL} / 4|{NULL,0.00}"),
+    ("SELECT id, array_agg(ok) OVER (ORDER BY id DESC) FROM t ORDER BY id", "1|{t,NULL,f,t} / 2|{t,NULL,f} / 3|{t,NULL} / 4|{t}"),
+    ("SELECT id, array_agg(d) OVER (ORDER BY id) FROM t ORDER BY id", "1|{2026-01-02} / 2|{2026-01-02,2026-02-03} / 3|{2026-01-02,2026-02-03,NULL} / 4|{2026-01-02,2026-02-03,NULL,2026-03-04}"),
+    ("SELECT id, json_agg(v) OVER (ORDER BY id) FROM u ORDER BY id", "1|[5] / 2|[5, 6] / 3|[5, 6, 7] / 4|[5, 6, 7, 8]"),
+    ("SELECT id, json_agg(n) OVER (ORDER BY id) FROM t ORDER BY id", "1|[1.50] / 2|[1.50, 2.25] / 3|[1.50, 2.25, null] / 4|[1.50, 2.25, null, 0.00]"),
+    ("SELECT id, jsonb_agg(w) OVER (ORDER BY id) FROM u ORDER BY id", r#"1|["p"] / 2|["p", "q"] / 3|["p", "q", "r"] / 4|["p", "q", "r", "s"]"#),
+    ("SELECT id, string_agg(w, ',') OVER (ORDER BY id) FROM u ORDER BY id", "1|p / 2|p,q / 3|p,q,r / 4|p,q,r,s"),
+    ("SELECT id, string_agg(w || '!', NULL) OVER (ORDER BY id DESC) FROM u ORDER BY id", "1|s!r!q!p! / 2|s!r!q! / 3|s!r! / 4|s!"),
+    ("SELECT id, array_agg(v + 1) OVER (PARTITION BY tid ORDER BY id DESC) FROM u ORDER BY id", "1|{7,6} / 2|{7} / 3|{8} / 4|{9}"),
+    ("SELECT id, array_agg(v) FILTER (WHERE v > 5) OVER (ORDER BY id) FROM u ORDER BY id", "1|NULL / 2|{6} / 3|{6,7} / 4|{6,7,8}"),
+    ("SELECT id, json_object_agg(w, v) OVER (ORDER BY id) FROM u ORDER BY id", r#"1|{ "p" : 5 } / 2|{ "p" : 5, "q" : 6 } / 3|{ "p" : 5, "q" : 6, "r" : 7 } / 4|{ "p" : 5, "q" : 6, "r" : 7, "s" : 8 }"#),
+    ("SELECT id, jsonb_object_agg(w, v) OVER (PARTITION BY tid) FROM u ORDER BY id", r#"1|{"p": 5, "q": 6} / 2|{"p": 5, "q": 6} / 3|{"r": 7} / 4|{"s": 8}"#),
+    ("SELECT u.id, array_agg(t.b) OVER (ORDER BY u.id) FROM u JOIN t ON t.id = u.tid ORDER BY 1", r#"1|{x} / 2|{x,x} / 3|{x,x,"y, \"q\""}"#),
+    ("SELECT u.id, json_agg(k) OVER (ORDER BY u.id) FROM u LEFT JOIN (SELECT id, a FROM t) k ON k.id = u.tid ORDER BY 1", r#"1|[{"id":1,"a":10}] / 2|[{"id":1,"a":10}, 
+ {"id":1,"a":10}] / 3|[{"id":1,"a":10}, 
+ {"id":1,"a":10}, 
+ {"id":2,"a":20}] / 4|[{"id":1,"a":10}, 
+ {"id":1,"a":10}, 
+ {"id":2,"a":20}, null]"#),
+    ("SELECT id, (array_agg(v) OVER (ORDER BY id))[1] + 1, array_length(array_agg(v) OVER (ORDER BY id), 1) FROM u ORDER BY id", "1|6|1 / 2|6|2 / 3|6|3 / 4|6|4"),
+    ("SELECT id, array_agg(v) OVER w, count(*) OVER w FROM u WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) ORDER BY id", "1|{6}|1 / 2|{5,7}|2 / 3|{6,8}|2 / 4|{7}|1"),
+    ("SELECT id, array_agg(v) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) FROM u ORDER BY id", "1|NULL / 2|{5} / 3|{5,6} / 4|{6,7}"),
+    ("SELECT id, array_agg(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM u ORDER BY id", "1|{5,6,7,8} / 2|{6,7,8} / 3|{7,8} / 4|{8}"),
+    ("SELECT tid, array_agg(sum(v)) OVER (ORDER BY tid) FROM u GROUP BY tid ORDER BY tid", "1|{11} / 2|{11,7} / 9|{11,7,8}"),
+    ("SELECT id, stddev(v) OVER (ORDER BY id), var_pop(v) OVER (ORDER BY id ROWS 1 PRECEDING) FROM u ORDER BY id", "1|NULL|0 / 2|0.70710678118654752440|0.25000000000000000000 / 3|1.00000000000000000000|0.25000000000000000000 / 4|1.2909944487358056|0.25000000000000000000"),
+    ("SELECT id, variance(v) OVER (ORDER BY id) + 1 FROM u ORDER BY id", "1|NULL / 2|1.50000000000000000000 / 3|2.00000000000000000000 / 4|2.6666666666666667"),
+    ("SELECT id, bit_or(v) OVER (ORDER BY id ROWS 1 PRECEDING), bit_and(v) OVER (), bit_xor(v) OVER (ORDER BY id) FROM u ORDER BY id", "1|5|0|5 / 2|7|0|3 / 3|7|0|4 / 4|15|0|12"),
+    ("SELECT id, any_value(w) OVER (PARTITION BY tid ORDER BY id) FROM u ORDER BY id", "1|p / 2|p / 3|r / 4|s"),
+    ("SELECT id, corr(v, id) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM u ORDER BY id", "1|NULL / 2|1 / 3|1 / 4|1"),
+    ("SELECT id, json_agg_strict(a) OVER (ORDER BY id) FROM t ORDER BY id", "1|[10] / 2|[10, 20] / 3|[10, 20] / 4|[10, 20, 10]"),
+    ("SELECT id FROM u ORDER BY array_agg(v) OVER (ORDER BY id DESC) DESC, id", "1 / 2 / 3 / 4"),
+];
+const COLLECTED_REFUSED: &[Refusal] = &[
+    ("SELECT id, array_agg(DISTINCT v) OVER () FROM u", "0A000", "DISTINCT is not implemented for window functions"),
+    ("SELECT id, array_agg(v ORDER BY v) OVER () FROM u ORDER BY 1", "0A000", "aggregate ORDER BY is not implemented for window functions"),
+    ("SELECT id, percentile_cont(0.5) WITHIN GROUP (ORDER BY v) OVER () FROM u", "0A000", "OVER is not supported for ordered-set aggregate percentile_cont"),
+    ("SELECT id, string_agg(v, ',') OVER () FROM u", "42883", "function string_agg(integer, unknown) does not exist"),
+];
+
+const WINDOW_TYPES: &[Types] = &[
+    ("SELECT array_agg(v) OVER (), json_agg(u) OVER (), jsonb_agg(v) OVER (), string_agg(w, ',') OVER () FROM u", &[1007, 114, 3802, 25]),
+    ("SELECT stddev(v) OVER (), bit_or(v) OVER (), any_value(w) OVER (), array_agg(n) OVER () FROM u, t", &[1700, 23, 25, 1231]),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_and_other_aggregates_are_made_over_a_window() {
+    everywhere("expression_shape_windowed", COLLECTED, COLLECTED_REFUSED, WINDOW_TYPES).await;
+}

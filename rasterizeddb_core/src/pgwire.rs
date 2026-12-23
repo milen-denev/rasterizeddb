@@ -17197,7 +17197,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     {
         return "42P20";
     }
-    if has("is not implemented for non-aggregate window functions") || has("distinct is not implemented for window functions") {
+    if has("is not implemented for non-aggregate window functions") || has("distinct is not implemented for window functions")
+        || has("aggregate order by is not implemented for window functions")
+        || has("over is not supported for ordered-set aggregate")
+    {
         return "0A000";
     }
     // `array_subscript_error`: inner arrays of different shapes.

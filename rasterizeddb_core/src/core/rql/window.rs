@@ -59,7 +59,14 @@ pub enum WindowFunc {
     /// `bool_and` and `every`.
     BoolAnd,
     BoolOr,
+    /// Any other aggregate over the frame, folded as over a group:
+    /// `array_agg`, `json_agg`, `string_agg`, `stddev`, `bit_or`.
+    Aggregate(AggFunc),
 }
+
+/// The second argument [`super::whole_rows`] writes in `json_agg(t) OVER`,
+/// whose rows PostgreSQL puts on lines of their own.
+pub(super) const WHOLE_ROWS: &str = "'__rdb_whole_rows'";
 
 impl WindowFunc {
     fn parse(name: &str) -> Option<Self> {
@@ -82,7 +89,7 @@ impl WindowFunc {
             "MAX" => WindowFunc::Max,
             "BOOL_AND" | "EVERY" => WindowFunc::BoolAnd,
             "BOOL_OR" => WindowFunc::BoolOr,
-            _ => return None,
+            other => WindowFunc::Aggregate(AggFunc::parse(other)?),
         })
     }
 
@@ -99,7 +106,20 @@ impl WindowFunc {
             // The third, PostgreSQL's default for a row past the partition.
             WindowFunc::Lag | WindowFunc::Lead => (1, 3),
             WindowFunc::NthValue => (2, 2),
+            WindowFunc::Aggregate(AggFunc::StringAgg) => (2, 2),
+            // The second says that the values are whole rows ([`WHOLE_ROWS`]).
+            WindowFunc::Aggregate(AggFunc::JsonAgg) => (1, 2),
             _ => (1, 1),
+        }
+    }
+
+    /// The aggregate that is folded over the frame, for those that are.
+    fn folded(&self) -> Option<AggFunc> {
+        match self {
+            WindowFunc::Sum => Some(AggFunc::Sum),
+            WindowFunc::Avg => Some(AggFunc::Avg),
+            WindowFunc::Aggregate(func) => Some(*func),
+            _ => None,
         }
     }
 
@@ -237,6 +257,10 @@ pub struct WindowSpec {
     /// `FILTER (WHERE …)` of an aggregate window call: the rows it rejects
     /// are left out of every frame, with the schema it was read against.
     pub filter: Option<(crate::core::rql::expr::Cond, Vec<SchemaField>)>,
+    /// What `string_agg` writes between its values; `None` for a NULL.
+    pub delimiter: Option<String>,
+    /// The values `json_agg` collects are whole rows ([`WHOLE_ROWS`]).
+    pub whole_rows: bool,
     pub label: String,
     /// An expression around the window call — `revenue - LAG(revenue) OVER
     /// (…)`, `ROW_NUMBER() OVER () + 100` — evaluated per row once the
@@ -394,6 +418,12 @@ impl WindowSpec {
     pub fn array_element(&self) -> Option<u8> {
         match &self.around {
             Some(around) => crate::core::rql::expr::typed_array_element(&around.expr),
+            None if self.func == WindowFunc::Aggregate(AggFunc::ArrayAgg) => {
+                match crate::core::rql::aggregate::collected_array_type(self.argument.as_ref(), None) {
+                    DbType::ARRAYOF(code) => Some(code),
+                    _ => None,
+                }
+            }
             None => match self.argument.as_ref()?.declared_type() {
                 DbType::ARRAYOF(code) if self.value_type() == DbType::ARRAY => Some(code),
                 _ => None,
@@ -422,9 +452,10 @@ impl WindowSpec {
             WindowFunc::BoolAnd | WindowFunc::BoolOr => DbType::BOOL,
             // The grouped aggregates' own rule, so `SUM(x)` and
             // `SUM(x) OVER ()` describe the same type to a client — they are
-            // folded by the same accumulator (`numeric_fold`).
+            // folded by the same accumulator (`fold`).
             WindowFunc::Sum => AggFunc::Sum.result_type(arg.as_ref()),
             WindowFunc::Avg => AggFunc::Avg.result_type(arg.as_ref()),
+            WindowFunc::Aggregate(func) => func.result_type(arg.as_ref()),
         }
     }
 
@@ -440,6 +471,7 @@ impl WindowSpec {
         let arg = self.argument.as_ref();
         match self.func {
             WindowFunc::Avg => AggFunc::Avg.decimal_output_scale(arg),
+            WindowFunc::Aggregate(func) => func.decimal_output_scale(arg),
             WindowFunc::Sum
             | WindowFunc::Min
             | WindowFunc::Max
@@ -495,6 +527,7 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
                 | WindowFunc::Max
                 | WindowFunc::BoolAnd
                 | WindowFunc::BoolOr
+                | WindowFunc::Aggregate(_)
         )
     {
         if starts_with_word(rest, "OVER") {
@@ -520,7 +553,8 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
             | WindowFunc::Min
             | WindowFunc::Max
             | WindowFunc::BoolAnd
-            | WindowFunc::BoolOr => None,
+            | WindowFunc::BoolOr
+            | WindowFunc::Aggregate(_) => None,
             _ => Some(Err(format!(
                 "{}() is a window function and needs an OVER clause",
                 name
@@ -531,6 +565,12 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
     let args_text = expr[open + 1..close].trim();
     if starts_with_word(args_text, "DISTINCT") {
         return Some(Err("DISTINCT is not implemented for window functions".to_string()));
+    }
+    if let WindowFunc::Aggregate(of @ (AggFunc::PercentileCont | AggFunc::PercentileDisc | AggFunc::Mode)) = func {
+        return Some(Err(format!("OVER is not supported for ordered-set aggregate {}", of.name())));
+    }
+    if crate::core::rql::join::find_keyword(args_text, "ORDER", 0).is_some() {
+        return Some(Err("aggregate ORDER BY is not implemented for window functions".to_string()));
     }
     let arguments: Vec<&str> = if args_text.is_empty() {
         Vec::new()
@@ -592,6 +632,7 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         WindowFunc::Max => Some(AggFunc::Max),
         // By its name: `every` is refused as `every`.
         WindowFunc::BoolAnd | WindowFunc::BoolOr => AggFunc::parse(name),
+        WindowFunc::Aggregate(of) => Some(of),
         _ => None,
     };
     if let Some(aggregate) = as_aggregate {
@@ -599,7 +640,22 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
             return Some(Err(e));
         }
     }
-    let (offset, offset_expr) = match arguments.get(1) {
+    // `string_agg`'s delimiter, a constant, or that rows are collected.
+    let mut whole_rows = false;
+    let mut delimiter = None;
+    if let WindowFunc::Aggregate(of) = func {
+        let second = arguments.get(1).copied();
+        if of == AggFunc::JsonAgg && second == Some(WHOLE_ROWS) {
+            whole_rows = true;
+        } else {
+            let mut no_key = |_: &str| Err("aggregate ORDER BY is not implemented for window functions".to_string());
+            match crate::core::rql::aggregate::build_call(of, arguments[0], second, None, false, &mut no_key) {
+                Ok(call) => delimiter = call.and_then(|c| c.delimiter),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+    }
+    let (offset, offset_expr) = match arguments.get(1).filter(|_| func.folded().is_none()) {
         // `LAG(x)` and `LEAD(x)` default to one row.
         None => (1, None),
         Some(text) => match text.trim().parse::<i64>() {
@@ -679,6 +735,8 @@ pub fn parse(item: &str, schema: &[SchemaField]) -> Option<Result<WindowSpec, St
         spec.filter = filter;
         spec.offset_expr = offset_expr;
         spec.default_expr = default_expr;
+        spec.delimiter = delimiter;
+        spec.whole_rows = whole_rows;
         spec
     }))
 }
@@ -877,6 +935,8 @@ fn build(
         frame,
         first,
         filter: None,
+        delimiter: None,
+        whole_rows: false,
         label: alias.unwrap_or_else(|| name.to_ascii_lowercase()),
         around: None,
     })
@@ -916,7 +976,9 @@ fn window_slot(spec: &WindowSpec, n: usize) -> SchemaField {
         // do (`aggregate_output`). At one fixed scale of sixteen places,
         // `avg(c) OVER ()` printed 21739149.6117391304347826 for PostgreSQL's
         // 21739149.611739130435, and 0.0050000000000000 for its twenty places.
-        if spec.func == WindowFunc::Avg && exact_avg(spec) {
+        // A `stddev` or a `variance` is such a numeric too.
+        let moments = matches!(spec.func, WindowFunc::Aggregate(of) if of.moments().is_some());
+        if moments || spec.func == WindowFunc::Avg && exact_avg(spec) {
             slot.size = crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE;
             slot.scale = None;
             return slot;
@@ -1244,6 +1306,8 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
     drop(numbered);
 
     let mut out: Vec<WindowValue> = vec![None; rows.len()];
+    let mut room = crate::core::large_memory::Growth::default();
+    let mut made = 0u64;
     // `FILTER (WHERE …)`: whether each row of the input passes it, once.
     let passes: Option<Vec<bool>> = match &spec.filter {
         None => None,
@@ -1321,11 +1385,17 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
             .then(|| Sliding::new(rows, &members, passes.as_deref(), spec));
         // Rows looked at since the statement was last asked whether to stop.
         let mut looked = 0usize;
+        // What the lists collected for the rows take: each row has its own.
+        let collects = matches!(spec.func, WindowFunc::Aggregate(of) if of.collects());
         // `NTILE`: the bucket count and the row it was read on, the first
         // that gives one. The rows before it have no bucket.
         let mut buckets: Option<(usize, usize)> = None;
         for (position, index) in members.iter().enumerate() {
             crate::core::rql::join::stop_if_cancelled(position)?;
+            if collects && position > 0 {
+                made += out[members[position - 1]].as_ref().map_or(0, |v| v.len() as u64);
+                room.reach(made)?;
+            }
             let (row_number, rank, dense) = ranks[position];
             if spec.first.is_some_and(|first| spec.func == WindowFunc::DenseRank && dense > first) {
                 break;
@@ -1618,6 +1688,8 @@ struct Sliding<'a> {
     turn: usize,
     tails: Vec<crate::core::rql::aggregate::Acc>,
     tails_from: usize,
+    /// The list collected over the last frame: many rows share one.
+    list: Option<WindowValue>,
 }
 
 impl<'a> Sliding<'a> {
@@ -1645,9 +1717,11 @@ impl<'a> Sliding<'a> {
                 values_before.push(n);
             }
         }
-        let fresh = sum_function(spec).map(|func| Acc::new(func, spec.argument.as_ref()));
+        let fresh = new_fold(spec).map(|(_, acc)| acc);
         let sum = fresh.clone().map(|acc| {
-            let exact = matches!(acc, Acc::ExactSum { .. } | Acc::IntervalSum { .. });
+            // (`any_value` is the first value: it has an order.)
+            let exact = matches!(acc, Acc::ExactSum { .. } | Acc::IntervalSum { .. } | Acc::Moments { .. })
+                || matches!(&acc, Acc::Held { joined, .. } if *joined != AggFunc::AnyValue);
             (acc, exact)
         });
         Sliding {
@@ -1663,6 +1737,7 @@ impl<'a> Sliding<'a> {
             turn: 0,
             tails: Vec::new(),
             tails_from: 0,
+            list: None,
         }
     }
 
@@ -1694,7 +1769,7 @@ impl<'a> Sliding<'a> {
                 .and_then(|n| self.cells[from..to].get(n))
                 .and_then(|cell| owned(*cell)),
             WindowFunc::Min | WindowFunc::Max | WindowFunc::BoolAnd | WindowFunc::BoolOr => self.extreme(from, to)?,
-            WindowFunc::Sum | WindowFunc::Avg => self.total(from, to)?,
+            WindowFunc::Sum | WindowFunc::Avg | WindowFunc::Aggregate(_) => self.total(from, to)?,
             _ => None,
         })
     }
@@ -1727,11 +1802,19 @@ impl<'a> Sliding<'a> {
 
     fn total(&mut self, from: usize, to: usize) -> Result<WindowValue, String> {
         let (Some(field), Some(func), Some(fresh), Some((sum, exact))) =
-            (self.spec.argument.as_ref(), sum_function(self.spec), self.fresh.as_ref(), self.sum.as_mut())
+            (self.spec.argument.as_ref(), self.spec.func.folded(), self.fresh.as_ref(), self.sum.as_mut())
         else {
             return Ok(None);
         };
         let ty = Some(&field.db_type);
+        // A list holds its NULLs.
+        let collects = func.collects();
+        if collects
+            && (from, to) == (self.from, self.to)
+            && let Some(list) = &self.list
+        {
+            return Ok(list.clone());
+        }
         if from < self.from || to < self.to || (!*exact && from != self.from) {
             *sum = fresh.clone();
             self.tails.clear();
@@ -1739,11 +1822,16 @@ impl<'a> Sliding<'a> {
         }
         for at in self.to..to {
             crate::core::rql::join::stop_if_cancelled(at)?;
-            if self.cells[at].is_some() {
+            if collects || self.cells[at].is_some() {
                 sum.accumulate(self.cells[at], ty);
             }
         }
         (self.from, self.to) = (from, to);
+        if collects {
+            let list = finish_sum(sum, func, self.spec)?;
+            self.list = Some(list.clone());
+            return Ok(list);
+        }
         if from > self.turn {
             // Past the rows the tails cover: tails of what the sum holds, and
             // a new sum. Each row is turned over once.
@@ -1770,13 +1858,22 @@ impl<'a> Sliding<'a> {
     }
 }
 
-/// The aggregate `SUM` and `AVG` fold as; `None` for any other function.
-fn sum_function(spec: &WindowSpec) -> Option<AggFunc> {
-    match spec.func {
-        WindowFunc::Sum => Some(AggFunc::Sum),
-        WindowFunc::Avg => Some(AggFunc::Avg),
-        _ => None,
+/// The aggregate `spec` folds over a frame, and its fold over no rows; `None`
+/// for a function that is no such aggregate.
+fn new_fold(spec: &WindowSpec) -> Option<(AggFunc, crate::core::rql::aggregate::Acc)> {
+    use crate::core::rql::aggregate::Acc;
+    let func = spec.func.folded()?;
+    let mut acc = Acc::new(func, spec.argument.as_ref());
+    if let Acc::Collect { delimiter, elem, .. } = &mut acc {
+        delimiter.clone_from(&spec.delimiter);
+        // By this name a list knows that its values are whole rows.
+        if spec.whole_rows
+            && let Some(elem) = elem
+        {
+            elem.name = "__rdb_row_json".to_string();
+        }
     }
+    Some((func, acc))
 }
 
 /// An `ORDER BY` key's value, for a `RANGE` offset: exact for integers and
@@ -2044,14 +2141,14 @@ fn evaluate_over(
             }
             best
         }
-        WindowFunc::Sum | WindowFunc::Avg => numeric_fold(rows, frame, spec)?,
+        WindowFunc::Sum | WindowFunc::Avg | WindowFunc::Aggregate(_) => fold(rows, frame, spec)?,
         // Handled by the caller, which addresses the partition rather than the
         // frame.
         _ => None,
     })
 }
 
-/// `SUM` and `AVG` over a frame.
+/// `SUM`, `AVG` and the aggregates folded as they are, over a frame.
 ///
 /// Folded by the grouped aggregate's own accumulator, so the two cannot
 /// disagree: exact types total in an `i128` and raise `bigint out of range` /
@@ -2061,24 +2158,24 @@ fn evaluate_over(
 ///
 /// This used to be a second implementation that answered NULL on overflow and
 /// truncated its average — two silent differences from `SUM(x)`/`AVG(x)`.
-fn numeric_fold(rows: &[Row], frame: &[usize], spec: &WindowSpec) -> Result<WindowValue, String> {
+fn fold(rows: &[Row], frame: &[usize], spec: &WindowSpec) -> Result<WindowValue, String> {
     let Some(field) = spec.argument.as_ref() else {
         return Ok(None);
     };
-    let Some(func) = sum_function(spec) else {
+    let Some((func, mut acc)) = new_fold(spec) else {
         return Ok(None);
     };
-    let mut acc = crate::core::rql::aggregate::Acc::new(func, Some(field));
     for index in frame {
-        let Some(bytes) = argument_bytes(rows, *index, spec) else {
-            continue;
-        };
-        acc.accumulate(Some(&bytes), Some(&field.db_type));
+        let cell = argument_cell(rows, *index, spec);
+        // A list holds its NULLs.
+        if cell.is_some() || func.collects() {
+            acc.accumulate(cell, Some(&field.db_type));
+        }
     }
     finish_sum(&acc, func, spec)
 }
 
-/// The value of a frame's `SUM` or `AVG`.
+/// The value of what a frame's rows were folded into.
 fn finish_sum(acc: &crate::core::rql::aggregate::Acc, func: AggFunc, spec: &WindowSpec) -> Result<WindowValue, String> {
     if func == AggFunc::Avg && exact_avg(spec) {
         if let crate::core::rql::aggregate::Acc::ExactSum { .. } = acc {

@@ -1223,6 +1223,7 @@ impl<'a> Reader<'a> {
                             // (Only `jsonb` values can be told apart.)
                             true if distinct => format!("to_jsonb({})", value_call(&row, false)),
                             true => value_call(&row, false),
+                            false if self.in_a_window(close) => format!("{}, {}", element_call(&row), super::window::WHOLE_ROWS),
                             false => element_call(&row),
                         };
                         edits.push(self.replaced(lo, hi, text));
@@ -1250,6 +1251,12 @@ impl<'a> Reader<'a> {
             }
         }
         edits
+    }
+
+    /// Whether the call that ends at `close` is over a window.
+    fn in_a_window(&self, close: usize) -> bool {
+        let filtered = self.is(close + 1, "FILTER") && self.paren(close + 2);
+        self.is(if filtered { self.t[close + 2].mate + 1 } else { close + 1 }, "OVER")
     }
 
     fn replaced(&self, lo: usize, hi: usize, text: String) -> Edit {

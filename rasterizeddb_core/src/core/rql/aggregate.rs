@@ -746,7 +746,7 @@ pub(crate) const COMPUTED_INPUT_PREFIX: &str = "__agg_";
 /// The type `array_agg` of an argument is described as: an array of the
 /// argument's type, or of its elements' when it is an array itself;
 /// [`DbType::ARRAY`] (`text[]`) where that type has no array of its own here.
-fn collected_array_type(arg: Option<&SchemaField>, arg_expr: Option<&ArgExpression>) -> DbType {
+pub(super) fn collected_array_type(arg: Option<&SchemaField>, arg_expr: Option<&ArgExpression>) -> DbType {
     use crate::core::rql::expr;
     let element = match (arg_expr, arg) {
         (Some(computed), _) => match expr::static_type(&computed.expr) {

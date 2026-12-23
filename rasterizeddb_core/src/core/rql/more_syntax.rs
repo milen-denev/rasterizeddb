@@ -1058,12 +1058,13 @@ fn aggregate(t: &Text, at: usize, close: usize, name: &str, inside: &str) -> Opt
         "median" => done(end, format!("percentile_cont({inside}, 0.5 ORDER BY {inside}){tail}")),
         "approx_count_distinct" => done(end, format!("count(DISTINCT {inside}){tail}")),
         "json_agg_strict" | "jsonb_agg_strict" => {
-            let (x, _) = ordered(inside);
+            // (Beside whole rows a second argument says that they are.)
+            let (x, _) = ordered(args.first().copied().unwrap_or(inside));
             done(end, format!("{}({inside}){}", name.trim_end_matches("_strict"), filtered(&tail, &format!("({x}) IS NOT NULL"))))
         }
         "json_arrayagg" => {
             let (body, clauses) = json_clauses(inside, false);
-            let (x, _) = ordered(&body);
+            let (x, _) = ordered(split_top_level(&body, b',').first().copied().unwrap_or(&body));
             let tail = if clauses.keeps_nulls { tail } else { filtered(&tail, &format!("({x}) IS NOT NULL")) };
             done(end, clauses.returned(format!("{}({body}){tail}", if clauses.jsonb { "jsonb_agg" } else { "json_agg" })))
         }

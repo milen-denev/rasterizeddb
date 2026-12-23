@@ -1851,7 +1851,8 @@ in-place-update path all have to agree about it:
 
 Checked against PostgreSQL 17 on 2026-11-19 with the differential harness
 (`.claude/reviews/pgdiff`). Correlated subqueries, `ON CONFLICT … DO UPDATE`,
-`DISTINCT ON`, `UPDATE … FROM`, window functions (with a `WINDOW` clause),
+`DISTINCT ON`, `UPDATE … FROM`, window functions (with a `WINDOW` clause; any
+aggregate may be one, `array_agg`, `json_agg` and `string_agg` included),
 sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
 `RIGHT`/`FULL`/`CROSS JOIN`, `JOIN … USING`, `NATURAL JOIN`,
 `ROLLUP`/`CUBE`/`GROUPING SETS`, `WITH RECURSIVE`, a column list on a table
