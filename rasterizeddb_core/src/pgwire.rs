@@ -13118,6 +13118,17 @@ where
     if let Some(parsed) = cursors::parse(stmt) {
         return Box::pin(cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
     }
+    // An index built or dropped `CONCURRENTLY`, in a client's block or after
+    // another statement of its implicit one. A body's is refused before
+    // (`trigger_exec::body_refusal`).
+    if state.transaction.as_ref().is_some_and(|t| !t.implicit || t.ran > 0)
+        && let Some(tag) = trigger_exec::refused_in_a_block(stmt)
+    {
+        return fail_statement(state, stream, "25001", &format!("{tag} cannot run inside a transaction block")).await;
+    }
+    if let Some(why) = trigger_exec::drop_concurrently_refusal(stmt) {
+        return fail_statement(state, stream, "0A000", &format!("DROP INDEX CONCURRENTLY does not support {why}")).await;
+    }
     if !state.cursors.is_empty()
         && let Some((code, message)) = cursors::current_of_refusal(state, stmt)
     {
@@ -17510,6 +17521,7 @@ where
     // Where each statement starts in the client's text, for an error's
     // position: only where the text was not rewritten before the split.
     let positioned = *normalized == *query;
+    let several = statements.len() > 1;
     let mut cursor = 0usize;
     // The characters before `counted`, a byte offset.
     let (mut counted, mut chars) = (0usize, 0usize);
@@ -17529,7 +17541,12 @@ where
             }
             None => None,
         };
-        let ran = execute_text_statement(database, state, stream, &stmt).await;
+        // One of several is in their implicit block, the first too.
+        let refused = if several { trigger_exec::refused_in_a_block(&stmt) } else { None };
+        let ran = match refused {
+            Some(tag) => fail_statement(state, stream, "25001", &format!("{tag} cannot run inside a transaction block")).await,
+            None => execute_text_statement(database, state, stream, &stmt).await,
+        };
         state.error_base = Some(0);
         ran?;
         // PostgreSQL stops a multi-statement string at the first failure.

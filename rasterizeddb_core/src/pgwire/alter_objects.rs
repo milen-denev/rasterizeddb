@@ -372,9 +372,7 @@ async fn reindex(database: &Arc<Database>, state: &SessionState, what: What, nam
     let rows = privileges::load_shared(database, tx).await.map_err(internal)?;
     let tables = match (what, name) {
         (What::All, _) => {
-            if state.transaction.is_some() {
-                return Err(("25001", "REINDEX SCHEMA and REINDEX DATABASE cannot run inside a transaction block".to_string()));
-            }
+            // (Not in a block: `trigger_exec::refused_in_a_block`.)
             // PostgreSQL's takes the owner of the schema or the database,
             // and leaves out what it does not own.
             database

@@ -1370,13 +1370,24 @@ pub fn serial_add_column(sql: &str) -> Option<(String, String)> {
 
 /// `None` when the statement is not one.
 pub fn unique_index_as_constraint(sql: &str) -> Option<String> {
-    let trimmed = sql.trim().trim_end_matches(';');
-    let upper = trimmed.to_ascii_uppercase();
-    if !upper.starts_with("CREATE UNIQUE INDEX") {
+    use crate::core::sql_scan::starts_with_keyword;
+    if !starts_with_keyword(sql.trim_start(), "CREATE") {
         return None;
     }
-
-    let after = &trimmed["CREATE UNIQUE INDEX".len()..];
+    // `CREATE /* … */ UNIQUE INDEX`: a comment is blanks.
+    let plain = match sql.contains("/*") || sql.contains("--") {
+        true => std::borrow::Cow::Owned(crate::core::rql::lexer_s1::strip_sql_comments(sql)),
+        false => std::borrow::Cow::Borrowed(sql),
+    };
+    let trimmed = plain.trim().trim_end_matches(';');
+    let mut after = trimmed;
+    for word in ["CREATE", "UNIQUE", "INDEX"] {
+        after = after.trim_start();
+        if !starts_with_keyword(after, word) {
+            return None;
+        }
+        after = &after[word.len()..];
+    }
     // `CONCURRENTLY` changes how PostgreSQL builds the index, not what it
     // enforces.
     let after = {

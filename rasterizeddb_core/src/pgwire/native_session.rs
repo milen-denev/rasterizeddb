@@ -1169,7 +1169,11 @@ impl NativeSession {
             || crate::core::rql::cte::has_with_clause(stmt)
             || (parenthesised && crate::core::rql::cte::next_derived_table(stmt).is_some())
             || (!begins_with_data_verb(stmt)
-                && (is_session_statement(stmt) || schema_object() || super::alter_objects::parse(stmt).is_some()))
+                && (is_session_statement(stmt)
+                    || schema_object()
+                    || super::alter_objects::parse(stmt).is_some()
+                    // Refused there, as over pgwire.
+                    || super::trigger_exec::drop_concurrently_refusal(stmt).is_some()))
             // `current_database()`, `current_user`, `current_setting(…)`:
             // read from the session, which the native path has none of.
             || super::session_values::names_any(stmt)
