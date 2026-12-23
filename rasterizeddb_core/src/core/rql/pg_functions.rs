@@ -1323,6 +1323,21 @@ fn structural(args: &[Value]) -> Result<Value, String> {
         let swapped = [args[1].clone(), args[0].clone(), text_value("@>".to_string())];
         return structural(&swapped);
     }
+    // An untyped text on the left is read at the right's type, as one on the
+    // right is at the left's (`'[1,6)' @> r`, `'{1,2}' && tags`).
+    if *left_type == DbType::STRING
+        && !op.takes_text_operand()
+        && (is_range(right_type) || *right_type == DbType::ARRAY)
+        && op.applies_to(right_type)
+    {
+        let text = String::from_utf8_lossy(left);
+        let Some(bytes) = crate::core::value_codec::encode_literal(right_type, &text) else {
+            let kind = if *right_type == DbType::ARRAY { "array" } else { "range" };
+            return Err(format!("malformed {kind} literal: \"{text}\""));
+        };
+        let typed = [Value::Data { bytes, db_type: right_type.clone() }, args[1].clone(), args[2].clone()];
+        return structural(&typed);
+    }
     if !op.applies_to(left_type) {
         return Err(format!("operator does not exist: {} {symbol} {}", name(left_type), name(right_type)));
     }

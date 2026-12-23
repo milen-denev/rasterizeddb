@@ -1065,14 +1065,40 @@ fn operand_after(text: &str, at: usize) -> Option<usize> {
         b'\'' => i = crate::core::sql_scan::quoted_end(bytes, i, b'\''),
         b'(' => i = crate::core::sql_scan::matching_close(text, i)? + 1,
         b if word(*b) => {
+            let start = i;
             while i < bytes.len() && word(bytes[i]) {
                 i += 1;
             }
-            if bytes.get(i) == Some(&b'(') {
+            if bytes[start..i].eq_ignore_ascii_case(b"CASE") {
+                i = start + crate::core::rql::expr::case_block_end(&text[start..])?;
+            } else if bytes.get(i) == Some(&b'(') {
                 i = crate::core::sql_scan::matching_close(text, i)? + 1;
             }
         }
         _ => return None,
+    }
+    // An array's element, `tags[1]`: the operand is the array and its
+    // subscript.
+    while bytes.get(i) == Some(&b'[') {
+        let mut depth = 0i32;
+        while i < bytes.len() {
+            if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+                i = end.max(i + 1);
+                continue;
+            }
+            match bytes[i] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
     }
     // A cast on it.
     if bytes[i..].starts_with(b"::") {

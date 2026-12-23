@@ -1592,9 +1592,9 @@ pub(crate) fn is_predicate(text: &str) -> bool {
                     continue;
                 }
                 let rest = text[i..].trim_start();
-                // A name followed by `(` or `.` is a call or a qualifier.
-                let called = rest.starts_with('(') && !word.eq_ignore_ascii_case("IN");
-                if !called && !rest.starts_with('.') {
+                // A name followed by `.` is a qualifier. One followed by `(`
+                // is no call: these words are reserved, `(a) OR (b)`.
+                if !rest.starts_with('.') {
                     if ["LIKE", "ILIKE", "SIMILAR", "BETWEEN", "IS", "AND", "OR", "NOT"].iter().any(|k| word.eq_ignore_ascii_case(k)) {
                         return true;
                     }
@@ -1731,6 +1731,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         let resolve = |literal: &mut Expr, other: &Expr| {
             let target = match static_type(other) {
                 t @ (DbType::I16 | DbType::I32 | DbType::I64 | DbType::BIT | DbType::VARBIT) => t,
+                // `'[1,2)' << r`, left of a range.
+                t if crate::core::rql::pg_functions::is_range(&t) => t,
                 _ => return,
             };
             *literal = Expr::Cast(Box::new(std::mem::replace(literal, Expr::Null)), target);
@@ -2146,7 +2148,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     if arg.is_empty() {
                         continue;
                     }
-                    let (unit, amount_text) = match arg.find("=>") {
+                    // `days := 3` is the older spelling of `days => 3`.
+                    let (unit, amount_text) = match arg.find("=>").or_else(|| arg.find(":=")) {
                         Some(at) => (arg[..at].trim().to_ascii_lowercase(), arg[at + 2..].trim()),
                         None => match PARAMETERS.get(position) {
                             Some(unit) => (unit.to_string(), arg),
@@ -3971,10 +3974,14 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
     let converted = match target {
         DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64 => {
             let digits = t.strip_prefix(['-', '+']).unwrap_or(t);
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            let v: i128 = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                t.parse().map_err(|_| refuse())?
+            } else if crate::core::statement_clock::front_end() {
                 return Err(refuse());
-            }
-            let v: i128 = t.parse().map_err(|_| refuse())?;
+            } else {
+                // `'0x10'`, `'1_000'`, as PostgreSQL's integer input.
+                pg_integer_text(t).ok_or_else(refuse)?
+            };
             let (lo, hi): (i128, i128) = match target {
                 DbType::I8 => (i8::MIN.into(), i8::MAX.into()),
                 DbType::I16 => (i16::MIN.into(), i16::MAX.into()),
@@ -8603,7 +8610,8 @@ fn untyped_operand(expr: Expr, op: ArithOp, other: &Expr) -> Result<Expr, String
         // `i + '1 day'`), else as the one type an operator takes there
         // (`ts + '1 day'`, `'2' * i`). `d + '1'` is ambiguous there too.
         DbType::DATE if matches!(op, ArithOp::Sub) => "date",
-        DbType::DATETIME if matches!(op, ArithOp::Add) => "interval",
+        DbType::DATETIME | DbType::TIME if matches!(op, ArithOp::Add) => "interval",
+        DbType::TIME if matches!(op, ArithOp::Sub) => "time",
         DbType::DATETIME if matches!(op, ArithOp::Sub) => {
             if yields_timestamp(other) {
                 "timestamp"
