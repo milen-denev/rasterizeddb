@@ -468,7 +468,24 @@ pub(super) fn catalogue_bits(slots: &dashmap::DashMap<String, Arc<Slot>, ahash::
         .fold(0, |bits, (i, _)| bits | (1u32 << i))
 }
 
+/// Whether a name in `slots` has an ASCII capital.
+pub(super) fn any_cased(slots: &dashmap::DashMap<String, Arc<Slot>, ahash::RandomState>) -> bool {
+    slots.iter().any(|slot| is_cased(slot.key()))
+}
+
+/// Whether `name` has an ASCII capital.
+fn is_cased(name: &str) -> bool {
+    name.bytes().any(|b| b.is_ascii_uppercase())
+}
+
 impl Database {
+    /// Notes `name` before it becomes a key of either map. Never taken back.
+    fn note_cased(&self, name: &str) {
+        if is_cased(name) {
+            self.cased_names.store(true, Ordering::Release);
+        }
+    }
+
     /// Brings `name`'s bit in `catalogue_present` up to date with the map,
     /// after a slot was added or removed under it.
     ///
@@ -526,6 +543,13 @@ impl Database {
         // routine, a sequence been made yet?), and the scan below walks every
         // shard of both maps: 5% of a native point query.
         if ENGINE_CATALOGUE_TABLES.contains(&name) {
+            return None;
+        }
+        // Two names that differ only by case have a capital between them. With
+        // none in `name` nor in any key ever made there is no such pair, and
+        // a statement asking for what does not exist (a name in the
+        // partitioned map, a relation of an extension) walks no map.
+        if !self.cased_names.load(Ordering::Acquire) && !is_cased(name) {
             return None;
         }
         let mut found: Option<String> = None;
@@ -794,6 +818,7 @@ impl Database {
     /// moves nothing.
     pub(crate) fn install_table(&self, name: String, table: Arc<DbTable>) {
         let name = Self::canonical_key(name);
+        self.note_cased(&name);
         let private = super::table_for::lock_exempt(&name);
         let epoch = if private { 0 } else { self.draw_shape_epoch() };
         let name_for_note = catalogue_bit(&name).map(|_| name.clone()).unwrap_or_default();
@@ -860,6 +885,7 @@ impl Database {
         shell: Option<Arc<DbTable>>,
     ) {
         let name = Self::canonical_key(name);
+        self.note_cased(&name);
         self.partitioned_tables.insert(name.clone(), table);
         if let Some(shell) = shell {
             self.install_table(name, shell);
@@ -875,6 +901,7 @@ impl Database {
     /// then broken and shell-less, as at a startup that could not read it.
     pub(crate) fn swap_partitioned(&self, name: &str, table: Arc<PartitionedTable>, shell: Option<Arc<DbTable>>) {
         let key = self.resolve_key(name).unwrap_or_else(|| Self::canonical_key(name.to_string()));
+        self.note_cased(&key);
         self.partitioned_tables.insert(key.clone(), table);
         match shell {
             Some(shell) => {

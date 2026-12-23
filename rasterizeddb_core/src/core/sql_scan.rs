@@ -2915,7 +2915,13 @@ pub fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
     // Searched for by its least common byte, not its first: a statement's
     // values are mostly text and numbers, where `i` or `p` occur every few
     // bytes and a search led by them checked a candidate at each.
-    let at = (0..needle.len()).min_by_key(|&j| commonness(needle[j])).unwrap_or(0);
+    // Read from a table: a statement asks this dozens of times.
+    let mut at = 0;
+    for j in 1..needle.len() {
+        if COMMONNESS[needle[j] as usize] < COMMONNESS[needle[at] as usize] {
+            at = j;
+        }
+    }
     let rare = needle[at];
     // A hit at `k` (counted from `at`) puts the needle at `k`: the window
     // leaves room for the bytes on either side of `rare`.
@@ -2928,10 +2934,19 @@ pub fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
     }
 }
 
+static COMMONNESS: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut b = 0;
+    while b < 256 {
+        table[b] = commonness(b as u8);
+        b += 1;
+    }
+    table
+};
+
 /// How often a byte occurs in SQL text and the values in it, roughly: the
 /// rarest byte of a needle is the one searched for.
-#[inline]
-fn commonness(b: u8) -> u8 {
+const fn commonness(b: u8) -> u8 {
     match b.to_ascii_lowercase() {
         b' ' => 255,
         b'e' => 200,
