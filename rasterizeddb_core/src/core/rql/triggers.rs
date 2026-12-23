@@ -488,6 +488,10 @@ pub(crate) async fn actions_may_fire(database: &Arc<Database>, table: &str, even
 pub(crate) struct HeldAction {
     /// The action as a statement on the child, its names quoted.
     pub statement: String,
+    /// The rows it is for: the child and the statement's `WHERE`.
+    pub rows: String,
+    /// `SET DEFAULT`, whose value may be a key that is gone too.
+    pub to_default: bool,
     pub parent: String,
     pub child: String,
     pub fk: crate::core::rql::foreign_key::ForeignKey,
@@ -499,15 +503,19 @@ pub(crate) struct HeldAction {
 tokio::task_local! {
     /// The actions the statement running has put off, under [`holding`]
     /// only: any other statement's run in the engine, as they always did.
-    static HELD: parking_lot::Mutex<Vec<HeldAction>>;
+    /// With `true` every action is, one on a table with no trigger too.
+    static HELD: (bool, parking_lot::Mutex<Vec<HeldAction>>);
 }
 
 /// Runs `write`, putting off the foreign key actions on tables with triggers
-/// for them, and gives those back with its answer.
-pub(crate) async fn holding<F: std::future::Future>(write: F) -> (F::Output, Vec<HeldAction>) {
-    HELD.scope(parking_lot::Mutex::new(Vec::new()), async move {
+/// for them, or all of them (`all`), and gives those back with its answer.
+///
+/// All of them for one row of several whose `AFTER` triggers are to come:
+/// the trigger of the first row sees the children of the second still there.
+pub(crate) async fn holding<F: std::future::Future>(all: bool, write: F) -> (F::Output, Vec<HeldAction>) {
+    HELD.scope((all, parking_lot::Mutex::new(Vec::new())), async move {
         let out = write.await;
-        let held = HELD.with(|held| std::mem::take(&mut *held.lock()));
+        let held = HELD.with(|(_, held)| std::mem::take(&mut *held.lock()));
         (out, held)
     })
     .await
@@ -521,6 +529,9 @@ pub(crate) fn is_holding() -> bool {
 /// Whether the action of `event` on `child` is to be put off: something is
 /// there to run it later, and the child has a trigger for it.
 pub(crate) async fn holds(database: &Arc<Database>, child: &str, event: Event, tx: TxId) -> Result<bool, String> {
+    if HELD.try_with(|(all, _)| *all).unwrap_or(false) {
+        return Ok(true);
+    }
     if !is_holding() || !may_have_triggers(database, child).await {
         return Ok(false);
     }
@@ -528,18 +539,18 @@ pub(crate) async fn holds(database: &Arc<Database>, child: &str, event: Event, t
 }
 
 pub(crate) fn hold(action: HeldAction) {
-    let _ = HELD.try_with(|held| held.lock().push(action));
+    let _ = HELD.try_with(|(_, held)| held.lock().push(action));
 }
 
 /// How many actions are put off so far, for [`forget_held`].
 pub(crate) fn held_mark() -> usize {
-    HELD.try_with(|held| held.lock().len()).unwrap_or(0)
+    HELD.try_with(|(_, held)| held.lock().len()).unwrap_or(0)
 }
 
 /// Drops the actions put off since `mark`: the attempt that asked for them
 /// was undone, and the next may find other rows.
 pub(crate) fn forget_held(mark: usize) {
-    let _ = HELD.try_with(|held| held.lock().truncate(mark));
+    let _ = HELD.try_with(|(_, held)| held.lock().truncate(mark));
 }
 
 /// Adds the tables with triggers `tx` sees to those writes are checked for

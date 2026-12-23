@@ -809,13 +809,22 @@ async fn a_cascade_fires_the_childs_triggers() {
     }
     assert_eq!(cells(&db, &mut s, "SELECT p.id, c.id FROM p JOIN c ON c.pid = p.id").await, ["3|300"]);
 
-    // A row a trigger keeps would reference nothing: refused.
+    // A row a trigger keeps stays, and references nothing.
     ok(&db, &mut s, "DROP TRIGGER g ON c").await;
     ok(&db, &mut s, "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$").await;
     ok(&db, &mut s, "CREATE TRIGGER k BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION keep()").await;
-    let e = send(&db, &mut s, "DELETE FROM p WHERE id = 3").await.expect_err("the child is kept");
+    ok(&db, &mut s, "UPDATE p SET id = 30 WHERE id = 3").await;
+    assert_eq!(cells(&db, &mut s, "SELECT p.id, c.pid FROM p, c WHERE c.id = 300").await, ["30|3"]);
+    ok(&db, &mut s, "INSERT INTO p VALUES (3, 'c')").await;
+    ok(&db, &mut s, "DELETE FROM p").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, pid FROM c WHERE id = 300").await, ["300|3"]);
+    // `SET DEFAULT` asks again, as its value may be the key that goes.
+    ok(&db, &mut s, "INSERT INTO p VALUES (3, 'c')").await;
+    ok(&db, &mut s, "CREATE TABLE sd (id int PRIMARY KEY, pid int DEFAULT 3 REFERENCES p (id) ON DELETE SET DEFAULT)").await;
+    ok(&db, &mut s, "INSERT INTO sd VALUES (1, 3)").await;
+    ok(&db, &mut s, "CREATE TRIGGER a AFTER UPDATE ON sd FOR EACH ROW EXECUTE FUNCTION lgf()").await;
+    let e = send(&db, &mut s, "DELETE FROM p WHERE id = 3").await.expect_err("the default is gone");
     assert!(e.contains("23503"), "{e}");
-    assert_eq!(cells(&db, &mut s, "SELECT id FROM p").await, ["3"]);
 }
 
 /// A key of several columns, and one of a table onto itself, whose rows are
@@ -1046,18 +1055,22 @@ async fn statement_triggers_fire_once_a_statement() {
     ok(&db, &mut s, "DELETE FROM p WHERE id = 999").await;
     assert_eq!(logged(&db, &mut s).await, ["BEFORE DELETE p", "AFTER DELETE p"]);
 
-    // Two levels down. PostgreSQL's `BEFORE` of `g` comes after the `AFTER`
-    // of `p`; each fires once in both.
+    // Two levels down: the `BEFORE` of `g` comes when an action reaches it.
     statement_triggers(&db, &mut s, "g", "DELETE").await;
     ok(&db, &mut s, "DELETE FROM p WHERE id IN (1, 2, 3)").await;
-    let once = ["BEFORE DELETE p", "BEFORE DELETE c", "BEFORE DELETE g", "AFTER DELETE p", "AFTER DELETE c", "AFTER DELETE g"];
-    assert_eq!(logged(&db, &mut s).await, once);
+    assert_eq!(
+        logged(&db, &mut s).await,
+        ["BEFORE DELETE p", "BEFORE DELETE c", "AFTER DELETE p", "BEFORE DELETE g", "AFTER DELETE c", "AFTER DELETE g"]
+    );
 
     // The parts of a WITH are one statement.
     let with = "WITH a AS (DELETE FROM p WHERE id = 6 RETURNING id), b AS (DELETE FROM c WHERE id = 70 RETURNING id) \
                 DELETE FROM p WHERE id = 8 RETURNING id";
     assert_eq!(cells(&db, &mut s, with).await, ["8"]);
-    assert_eq!(logged(&db, &mut s).await, once);
+    assert_eq!(
+        logged(&db, &mut s).await,
+        ["BEFORE DELETE p", "BEFORE DELETE c", "BEFORE DELETE g", "AFTER DELETE p", "AFTER DELETE c", "AFTER DELETE g"]
+    );
     let left = "SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c), (SELECT count(*) FROM g)";
     assert_eq!(cells(&db, &mut s, left).await, ["4|3|3"]);
 
@@ -1540,4 +1553,146 @@ async fn an_upsert_that_writes_the_words_do_nothing_is_done() {
         assert_eq!(cells(&db, &mut s, &format!("SELECT v, note FROM {table}")).await, ["2|do nothing"], "{table}");
     }
     assert_eq!(logged(&db, &mut s).await, ["r 1:1>1:2"]);
+}
+
+/// A trigger function that writes each firing to `lg` with its row.
+async fn logging_rows(db: &Arc<Database>, s: &mut Session) {
+    ok(db, s, "CREATE TABLE lg (n serial PRIMARY KEY, m text)").await;
+    ok(
+        db,
+        s,
+        "CREATE FUNCTION lgf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         INSERT INTO lg (m) VALUES (TG_WHEN || ' ' || TG_OP || ' ' || CASE WHEN TG_LEVEL = 'STATEMENT' THEN 'all' \
+         WHEN TG_OP = 'DELETE' THEN OLD.id::text ELSE NEW.id::text END); RETURN COALESCE(NEW, OLD); END $$",
+    )
+    .await;
+}
+
+/// `AFTER` triggers fire once the statement's rows are written, a row's
+/// foreign key actions before its own, and see what PostgreSQL's see. The
+/// answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_triggers_wait_for_the_statements_rows() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    logging_rows(&db, &mut s).await;
+    for sql in [
+        "CREATE TABLE o (id int PRIMARY KEY, up int REFERENCES o (id) ON DELETE CASCADE)",
+        "INSERT INTO o VALUES (1, NULL), (2, 1), (3, 2), (4, 1)",
+        "CREATE TRIGGER ra AFTER DELETE ON o FOR EACH ROW EXECUTE FUNCTION lgf()",
+        "CREATE TRIGGER sa AFTER DELETE ON o FOR EACH STATEMENT EXECUTE FUNCTION lgf()",
+        "CREATE TRIGGER sb BEFORE DELETE ON o FOR EACH STATEMENT EXECUTE FUNCTION lgf()",
+        "DELETE FROM o WHERE id IN (1, 2)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(
+        logged(&db, &mut s).await,
+        ["BEFORE DELETE all", "AFTER DELETE 1", "AFTER DELETE 2", "AFTER DELETE 4", "AFTER DELETE 3", "AFTER DELETE all"]
+    );
+    for sql in [
+        "CREATE TABLE q (id int PRIMARY KEY)",
+        "CREATE TABLE r (id int PRIMARY KEY, qid int REFERENCES q (id) ON DELETE CASCADE)",
+        "CREATE FUNCTION cnt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO lg (m) VALUES \
+         (OLD.id::text || ' q ' || (SELECT count(*) FROM q)::text || ' r ' || (SELECT count(*) FROM r)::text); RETURN NULL; END $$",
+        "CREATE TRIGGER t AFTER DELETE ON q FOR EACH ROW EXECUTE FUNCTION cnt()",
+        "INSERT INTO q VALUES (1), (2), (3)",
+        "INSERT INTO r VALUES (1, 1), (2, 2), (3, 3)",
+        "DELETE FROM q WHERE id < 3",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(logged(&db, &mut s).await, ["1 q 1 r 2", "2 q 1 r 1"]);
+    for sql in [
+        "CREATE TABLE u (id int PRIMARY KEY, v int)",
+        "INSERT INTO u VALUES (1, 1)",
+        "CREATE TRIGGER b BEFORE INSERT OR UPDATE ON u FOR EACH STATEMENT EXECUTE FUNCTION lgf()",
+        "CREATE TRIGGER a AFTER INSERT OR UPDATE ON u FOR EACH STATEMENT EXECUTE FUNCTION lgf()",
+        "CREATE TRIGGER ar AFTER INSERT OR UPDATE ON u FOR EACH ROW EXECUTE FUNCTION lgf()",
+        "INSERT INTO u VALUES (1, 2), (2, 2) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(
+        logged(&db, &mut s).await,
+        ["BEFORE INSERT all", "BEFORE UPDATE all", "AFTER UPDATE 1", "AFTER INSERT 2", "AFTER UPDATE all", "AFTER INSERT all"]
+    );
+}
+
+/// Foreign keys are checked once a triggered statement's rows are written: a
+/// row may reference one that comes after it. The answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_of_one_triggered_statement_reference_each_other() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    logging_rows(&db, &mut s).await;
+    #[cfg(feature = "columnar")]
+    let kinds = ["", " USING columnar"];
+    #[cfg(not(feature = "columnar"))]
+    let kinds = [""];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let t = format!("sr{i}");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id int PRIMARY KEY, up int REFERENCES {t} (id)){kind}")).await;
+        ok(&db, &mut s, &format!("CREATE TRIGGER b BEFORE INSERT OR UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION lgf()")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 2), (2, 1), (3, 3)")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET id = id + 10, up = up + 10")).await;
+        let all = format!("SELECT * FROM {t} ORDER BY id");
+        assert_eq!(cells(&db, &mut s, &all).await, ["11|12", "12|11", "13|13"], "{t}");
+        for (sql, said) in [
+            (format!("INSERT INTO {t} VALUES (5, 6), (6, 5), (7, 99)"), "is not present in table"),
+            (format!("UPDATE {t} SET id = id + 10"), "violates foreign key constraint"),
+            (format!("DELETE FROM {t} WHERE id = 11"), "violates foreign key constraint"),
+        ] {
+            let e = send(&db, &mut s, &sql).await.expect_err(&sql);
+            assert!(e.contains("23503") && e.contains(said), "{sql}: {e}");
+        }
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE id IN (11, 12)")).await;
+        assert_eq!(cells(&db, &mut s, &all).await, ["13|13"], "{t}");
+    }
+    // A key another row of the parent takes is not gone.
+    for sql in [
+        "CREATE TABLE np (id int PRIMARY KEY)",
+        "CREATE TABLE nc (id int PRIMARY KEY, pid int REFERENCES np (id))",
+        "INSERT INTO np VALUES (2), (1)",
+        "INSERT INTO nc VALUES (1, 2)",
+        "CREATE TRIGGER t AFTER UPDATE ON np FOR EACH ROW EXECUTE FUNCTION lgf()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    ok(&db, &mut s, "UPDATE np SET id = id + 1").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id FROM np ORDER BY id").await, ["2", "3"]);
+    assert_eq!(cells(&db, &mut s, "SELECT pid FROM nc").await, ["2"]);
+}
+
+/// Actions run one after another, however long the chain, and a cycle ends
+/// where its rows do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn triggered_actions_of_any_depth() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    logging_rows(&db, &mut s).await;
+    for sql in [
+        "CREATE TABLE d (id int PRIMARY KEY, up int REFERENCES d (id) ON DELETE CASCADE)",
+        "INSERT INTO d SELECT g, nullif(g - 1, 0) FROM generate_series(1, 120) g",
+        "CREATE TRIGGER t AFTER DELETE ON d FOR EACH ROW EXECUTE FUNCTION lgf()",
+        "DELETE FROM d WHERE id = 1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT count(*), (SELECT count(*) FROM d) FROM lg").await, ["120|0"]);
+    logged(&db, &mut s).await;
+    for sql in [
+        "CREATE TABLE ca (id int PRIMARY KEY, b int)",
+        "CREATE TABLE cb (id int PRIMARY KEY, a int REFERENCES ca (id) ON DELETE CASCADE)",
+        "INSERT INTO ca VALUES (1, 1)",
+        "INSERT INTO cb VALUES (1, 1)",
+        "ALTER TABLE ca ADD CONSTRAINT back FOREIGN KEY (b) REFERENCES cb (id) ON DELETE CASCADE",
+        "CREATE TRIGGER t AFTER DELETE ON ca FOR EACH ROW EXECUTE FUNCTION lgf()",
+        "CREATE TRIGGER t AFTER DELETE ON cb FOR EACH ROW EXECUTE FUNCTION lgf()",
+        "DELETE FROM ca",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(logged(&db, &mut s).await, ["AFTER DELETE 1", "AFTER DELETE 1"]);
+    assert_eq!(one(&db, &mut s, "SELECT (SELECT count(*) FROM ca) + (SELECT count(*) FROM cb)").await, "0");
 }

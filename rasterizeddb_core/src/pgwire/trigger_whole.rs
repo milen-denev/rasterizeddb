@@ -8,36 +8,60 @@ use crate::core::mvcc::Visibility;
 use crate::core::rql::cte::CteDef;
 use crate::core::rql::triggers::HeldAction;
 
-tokio::task_local! {
-    /// How many foreign key actions the statement running is inside.
-    static ACTION_DEPTH: usize;
-}
-
-/// The statement triggers one client's statement fires, on every table it
-/// writes: its own, those its foreign keys' actions reach, those written in
-/// its `WITH`. As in PostgreSQL each table's fire once for an event, however
-/// many of those parts write it: its `BEFORE` ones when the first does, its
-/// `AFTER` ones at the end, a table's before those of the tables its keys'
-/// actions reached. A statement in a trigger's body is one of its own.
+/// What one client's statement does once its rows are written, on every table
+/// it writes: its own, those its foreign keys' actions reach, those written
+/// in its `WITH`. As in PostgreSQL it is one queue, in the order the rows were
+/// written: a row's foreign keys' actions, then its `AFTER` triggers; a
+/// table's `AFTER` statement triggers behind the rows of the write that was
+/// the last to reach it. What an action writes joins at the end, so a chain
+/// of actions of any length runs one after another, and a cycle ends when
+/// its action finds no row left.
+///
+/// A table's statement triggers fire once for an event, however many parts
+/// write it: its `BEFORE` ones when the first does. A statement in a
+/// trigger's body is one of its own.
 #[derive(Clone)]
 pub(super) struct StatementTriggers {
-    fired: std::sync::Arc<parking_lot::Mutex<Vec<Fired>>>,
-    /// Made for this statement, whose end is where the `AFTER` triggers
-    /// fire; not for one run as another's action.
+    whole: std::sync::Arc<parking_lot::Mutex<Whole>>,
+    /// Made for this statement, whose end is where the queue is run; not for
+    /// one run as another's action.
     ends_here: bool,
+    /// The statement has several parts that write (`run_with_clause`).
+    several: bool,
 }
 
-/// One table and event of [`StatementTriggers`], and what is left to fire.
-struct Fired {
-    /// How many actions deep the table was first written.
-    depth: usize,
-    table: String,
-    event: Event,
-    /// The columns its last write of an `UPDATE` sets: the `AFTER` triggers'
-    /// `UPDATE OF` is judged by that one, as in PostgreSQL.
-    assigned: Vec<String>,
-    fields: Vec<crate::core::row::schema::SchemaField>,
-    after: Triggers,
+#[derive(Default)]
+struct Whole {
+    /// The tables whose `BEFORE` statement triggers have fired, by event.
+    begun: Vec<(String, Event)>,
+    later: std::collections::VecDeque<Later>,
+    /// How many of them are actions.
+    acting: usize,
+    checks: crate::core::rql::executor::ChecksLeft,
+}
+
+/// One thing of the queue.
+enum Later {
+    /// A foreign key's action on a table with triggers for it.
+    Action(HeldAction),
+    /// The `AFTER` triggers of one row whose `WHEN` holds, in name order.
+    Row {
+        triggers: Vec<std::sync::Arc<(TriggerDef, PlBlock)>>,
+        event: Event,
+        fields: std::sync::Arc<Vec<crate::core::row::schema::SchemaField>>,
+        new: Option<Values>,
+        old: Option<Values>,
+    },
+    /// A table's `AFTER` statement triggers.
+    Table {
+        table: String,
+        event: Event,
+        /// The columns its last write of an `UPDATE` sets: the triggers'
+        /// `UPDATE OF` is judged by that one, as in PostgreSQL.
+        assigned: Vec<String>,
+        fields: Vec<crate::core::row::schema::SchemaField>,
+        after: Triggers,
+    },
 }
 
 tokio::task_local! {
@@ -118,74 +142,175 @@ impl StatementTriggers {
     /// or its own.
     pub(super) fn of_statement() -> StatementTriggers {
         match RUN_FOR.try_with(Clone::clone).ok().flatten() {
-            Some(outer) => StatementTriggers { fired: outer.fired, ends_here: false },
-            None => StatementTriggers { fired: Default::default(), ends_here: true },
+            Some(outer) => StatementTriggers { ends_here: false, ..outer },
+            None => StatementTriggers { whole: Default::default(), ends_here: true, several: false },
         }
     }
 
-    /// Notes that `event` is about to be done to `table`, whose triggers are
-    /// `all`, and to the columns `assigned`. Whether this is the first time,
-    /// and its `BEFORE` statement triggers are to fire.
-    ///
-    /// `first` is the event the same statement began with: an upsert's
-    /// `INSERT`, whose `AFTER` triggers come after its `UPDATE`'s.
-    pub(super) fn begins(
-        &self,
-        table: &str,
-        event: Event,
-        first: Option<Event>,
-        fields: &[crate::core::row::schema::SchemaField],
-        all: &[(TriggerDef, PlBlock)],
-        assigned: &[String],
-    ) -> bool {
-        let mut fired = self.fired.lock();
-        if let Some(begun) = fired.iter_mut().find(|f| f.event == event && f.table == table) {
-            begun.assigned = assigned.to_vec();
+    /// Those of a statement with several parts that write.
+    fn of_several() -> StatementTriggers {
+        StatementTriggers { several: true, ..StatementTriggers::of_statement() }
+    }
+
+    /// Notes that `event` is about to be done to `table`. Whether this is the
+    /// first time, and its `BEFORE` statement triggers are to fire.
+    pub(super) fn begins(&self, table: &str, event: Event) -> bool {
+        let mut whole = self.whole.lock();
+        if whole.begun.iter().any(|(t, e)| *e == event && t == table) {
             return false;
         }
-        let after: Triggers =
-            all.iter().filter(|(t, _)| !t.row_level && t.timing == Timing::After && t.events.contains(&event)).cloned().collect();
-        let at = first.and_then(|first| fired.iter().position(|f| f.event == first && f.table == table)).unwrap_or(fired.len());
-        fired.insert(
-            at,
-            Fired {
-                depth: ACTION_DEPTH.try_with(|d| *d).unwrap_or(0),
-                table: table.to_string(),
-                event,
-                assigned: assigned.to_vec(),
-                fields: if after.is_empty() { Vec::new() } else { fields.to_vec() },
-                after,
-            },
-        );
+        whole.begun.push((table.to_string(), event));
         true
     }
 
-    /// Fires the `AFTER` statement triggers, once everything the statement
-    /// does is done; nothing for one run as another's action.
+    /// Notes that a write of `event` to `table`, whose triggers are `all`, is
+    /// done, having set the columns `assigned`. The `AFTER` statement
+    /// triggers an earlier write left are this one's now.
+    pub(super) fn done(
+        &self,
+        table: &str,
+        event: Event,
+        fields: &[crate::core::row::schema::SchemaField],
+        all: &[(TriggerDef, PlBlock)],
+        assigned: &[String],
+    ) {
+        let after: Triggers =
+            all.iter().filter(|(t, _)| !t.row_level && t.timing == Timing::After && t.events.contains(&event)).cloned().collect();
+        if after.is_empty() {
+            return;
+        }
+        let mut whole = self.whole.lock();
+        whole.later.retain(|l| !matches!(l, Later::Table { table: t, event: e, .. } if *e == event && t == table));
+        whole.later.push_back(Later::Table {
+            table: table.to_string(),
+            event,
+            assigned: assigned.to_vec(),
+            fields: fields.to_vec(),
+            after,
+        });
+    }
+
+    /// Puts off the actions a row's write held back.
+    pub(super) fn act(&self, held: Vec<HeldAction>) {
+        if !held.is_empty() {
+            let mut whole = self.whole.lock();
+            whole.acting += held.len();
+            whole.later.extend(held.into_iter().map(Later::Action));
+        }
+    }
+
+    /// Puts off the `AFTER` triggers of a row.
+    pub(super) fn row(
+        &self,
+        triggers: Vec<std::sync::Arc<(TriggerDef, PlBlock)>>,
+        event: Event,
+        fields: &std::sync::Arc<Vec<crate::core::row::schema::SchemaField>>,
+        new: Option<Values>,
+        old: Option<Values>,
+    ) {
+        if !triggers.is_empty() {
+            self.whole.lock().later.push_back(Later::Row { triggers, event, fields: fields.clone(), new, old });
+        }
+    }
+
+    /// Runs `write`, one of the statement's to `table`, leaving what its
+    /// foreign keys check to the statement's end where a write to come may
+    /// answer it.
+    pub(super) async fn writing<F: std::future::Future>(&self, table: &str, write: F) -> F::Output {
+        let mut checks = std::mem::take(&mut self.whole.lock().checks);
+        let of = (!self.several).then_some(table);
+        let out = crate::core::rql::executor::one_of_several_writes(of, &mut checks, write).await;
+        self.whole.lock().checks = checks;
+        out
+    }
+
+    /// Runs the queue, once everything the statement writes itself is
+    /// written; nothing for one run as another's action.
     pub(super) async fn end(&self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Failure>> {
         if !self.ends_here {
             return Ok(Ok(()));
         }
-        let mut fired = std::mem::take(&mut *self.fired.lock());
-        fired.sort_by_key(|f| f.depth);
         // As for the triggers `fire_in_block` fires.
         let held = Held::internal(state);
-        let ran = fire_after(database, &mut *held.state, &fired).await;
+        let ran = Box::pin(self.run_later(database, &mut *held.state)).await;
         drop(held);
         ran
     }
-}
 
-/// The `AFTER` triggers of `fired`, in its order, to the first that fails.
-async fn fire_after(database: &Arc<Database>, state: &mut SessionState, fired: &[Fired]) -> io::Result<Result<(), Failure>> {
-    for Fired { event, assigned, fields, after, .. } in fired {
-        for (trigger, block) in after {
-            if let Err(e) = Box::pin(fire_for_statement(database, state, trigger, block, *event, assigned, fields)).await? {
+    async fn run_later(&self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Failure>> {
+        if let Err(e) = Box::pin(self.check(database, state, false)).await {
+            return Ok(Err(e));
+        }
+        loop {
+            let (next, acting) = {
+                let mut whole = self.whole.lock();
+                // A key that only refuses is asked once no action is left
+                // that may still take the rows it would find.
+                let acting = whole.acting > 0;
+                let next = whole.later.pop_front();
+                if matches!(next, Some(Later::Action(_))) {
+                    whole.acting -= 1;
+                }
+                (next, acting)
+            };
+            if !acting && let Err(e) = Box::pin(self.check(database, state, true)).await {
+                return Ok(Err(e));
+            }
+            let Some(next) = next else { return Ok(Ok(())) };
+            if let Err(e) = crate::core::cancel::step().await {
+                return Ok(Err(failure(e.to_string())));
+            }
+            let ran = match next {
+                Later::Action(action) => match Box::pin(act(database, state, &action, self)).await? {
+                    Ok(()) => Box::pin(self.check(database, state, false)).await,
+                    Err(e) => Err(e),
+                },
+                Later::Row { triggers, event, fields, new, old } => {
+                    let mut ran = Ok(());
+                    for trigger in &triggers {
+                        let (trigger, block) = &**trigger;
+                        let fire = fire_one(database, state, trigger, block, event, &fields, new.clone(), old.clone());
+                        ran = fresh(Box::pin(fire)).await?.map(|_| ());
+                        if ran.is_err() {
+                            break;
+                        }
+                    }
+                    ran
+                }
+                Later::Table { event, assigned, fields, after, .. } => {
+                    let mut ran = Ok(());
+                    for (trigger, block) in &after {
+                        ran = Box::pin(fire_for_statement(database, state, trigger, block, event, &assigned, &fields)).await?;
+                        if ran.is_err() {
+                            break;
+                        }
+                    }
+                    ran
+                }
+            };
+            if let Err(e) = ran {
                 return Ok(Err(e));
             }
         }
     }
-    Ok(Ok(()))
+
+    /// Asks what the writes left to check: keys with no parent, and with
+    /// `parents` keys that are gone and still referenced.
+    async fn check(&self, database: &Arc<Database>, state: &SessionState, parents: bool) -> Result<(), Failure> {
+        let mut checks = std::mem::take(&mut self.whole.lock().checks);
+        if checks.is_empty() {
+            return Ok(());
+        }
+        let Some(tx) = state.current_tx() else {
+            return Err(("XX000".into(), "a write's foreign keys were checked outside its transaction".into()));
+        };
+        let mut ran = checks.check_children(database, tx).await;
+        if parents && ran.is_ok() {
+            ran = checks.check_parents(database, tx).await;
+        }
+        self.whole.lock().checks = checks;
+        ran.map_err(failure)
+    }
 }
 
 /// Fires the statement trigger `trigger`, when its `UPDATE OF` names one of
@@ -207,10 +332,6 @@ pub(super) async fn fire_for_statement(
     }
     Ok(fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, None, None))).await?.map(|_| ()))
 }
-
-/// The deepest actions go, as in the engine (`executor::MAX_CASCADE_DEPTH`):
-/// a cycle would go on without end.
-const MAX_ACTION_DEPTH: usize = 16;
 
 /// Runs `sql`, the engine's own text by now, whose tables go by their own
 /// names: everything it answers, or its error with the code it was raised
@@ -313,36 +434,43 @@ pub(super) fn assigned_columns(event: Event, stmt: &str) -> Vec<String> {
         .collect()
 }
 
-/// Runs the foreign key actions a write put off (`triggers::holding`), each
-/// as a statement on its child table, whose triggers it fires; its own
-/// foreign keys' actions follow from it in turn. The child's statement
-/// triggers are the client's statement's (`fired`).
-pub(super) async fn act(
+/// Runs a foreign key's action a write put off (`triggers::holding`), as a
+/// statement on its child table, whose triggers it fires; what follows from
+/// it joins the queue of the client's statement (`fired`).
+async fn act(
     database: &Arc<Database>,
     state: &mut SessionState,
-    held: Vec<HeldAction>,
+    action: &HeldAction,
     fired: &StatementTriggers,
 ) -> io::Result<Result<(), Failure>> {
-    let depth = ACTION_DEPTH.try_with(|d| *d).unwrap_or(0);
-    for action in held {
-        if depth >= MAX_ACTION_DEPTH {
-            return Ok(Err((
-                "54001".into(),
-                format!(
-                    "foreign key actions from \"{}\" nested more than {MAX_ACTION_DEPTH} levels deep, which suggests a cycle",
-                    action.parent
-                ),
-            )));
+    let outer = StatementTriggers { several: false, ..fired.clone() };
+    let run = RUN_FOR.scope(Some(outer), fresh(Box::pin(run_whole(database, state, &action.statement, &[], true))));
+    if let Err(e) = run.await? {
+        return Ok(Err(e));
+    }
+    let Some(tx) = state.current_tx() else {
+        return Ok(Err(("XX000".into(), "a foreign key's action was run outside its statement's transaction".into())));
+    };
+    if let Err(e) = Box::pin(crate::core::rql::executor::held_action_left(database, action, tx)).await {
+        return Ok(Err(failure(e)));
+    }
+    // The action read under the transaction's one snapshot: a child committed
+    // since it was taken is a row it could not see, and must not be left
+    // without its parent.
+    let transactions = &database.transactions;
+    if !action.to_default && transactions.has_pinned_snapshot(tx) {
+        let count = format!("SELECT count(*) FROM {}", action.rows);
+        let mut found = Vec::with_capacity(2);
+        for snapshot in [transactions.snapshot(tx), transactions.snapshot_now(tx)] {
+            let seen = Visibility::for_snapshot(snapshot, transactions.clone());
+            let asked = crate::core::rql::statement_snapshot::under(Some(seen), Box::pin(query_resolved(database, state, &count)));
+            match asked.await? {
+                Ok(rows) => found.push(rows.rows),
+                Err(e) => return Ok(Err(failure(e))),
+            }
         }
-        let run = RUN_FOR.scope(Some(fired.clone()), fresh(Box::pin(run_whole(database, state, &action.statement, &[], true))));
-        if let Err(e) = ACTION_DEPTH.scope(depth + 1, run).await? {
-            return Ok(Err(e));
-        }
-        let Some(tx) = state.current_tx() else {
-            return Ok(Err(("XX000".into(), "a foreign key's action was run outside its statement's transaction".into())));
-        };
-        if let Err(e) = Box::pin(crate::core::rql::executor::held_action_left(database, &action, tx)).await {
-            return Ok(Err(failure(e)));
+        if found[0] != found[1] {
+            return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
         }
     }
     Ok(Ok(()))
@@ -473,7 +601,7 @@ where
     let mut out = Vec::new();
     // Its privileges were asked as it was written (`fire_in_block`).
     let held = Held::internal(state);
-    let fired = StatementTriggers::of_statement();
+    let fired = StatementTriggers::of_several();
     let mut ran = Box::pin(with_parts(database, &mut *held.state, &mut out, defs, rest, result_formats, omit_description, &fired, source.as_ref())).await;
     if matches!(ran, Ok(Ok(_))) {
         match Box::pin(fired.end(database, &mut *held.state)).await {

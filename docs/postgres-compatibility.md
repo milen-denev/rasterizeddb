@@ -1002,17 +1002,15 @@ and writes no row twice, answers the same on both.
 A foreign key's action (`CASCADE`, `SET NULL`, `SET DEFAULT`) fires the
 triggers of the table it writes. A table's statement-level triggers fire once
 for a client's statement, whatever number of rows, keys and `WITH` parts reach
-it: `BEFORE` when the first does, `AFTER` at the end. With actions nested two
-levels deep PostgreSQL fires the innermost table's `BEFORE` after the first
-table's `AFTER`; here every `BEFORE` comes first. Actions nested more than 16
-levels deep are refused (54001), and a child's row that a `BEFORE` trigger
-keeps fails the parent's write (23503), where PostgreSQL leaves it without a
-parent.
+it: `BEFORE` when the first does, `AFTER` at the end. As in PostgreSQL a
+statement's actions and its `AFTER` triggers wait in one queue until its rows
+are written, and what an action writes joins the end of it: a chain of actions
+may be of any length, and a cycle ends where its rows do. A child's row that a
+`BEFORE` trigger keeps (`RETURN NULL`) stays as it is, without a parent.
 
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
 whether or not a row conflicts, and the row-level ones for each row it
-changes. For any write, an `AFTER … FOR EACH ROW` trigger runs right after its
-row is written; PostgreSQL runs them after the last row. An `ON CONFLICT` by a
+changes. An `ON CONFLICT` by a
 role whose new rows a row-level security policy checks is refused (0A000).
 
 A role that writes a row needs `EXECUTE` on the functions called by the

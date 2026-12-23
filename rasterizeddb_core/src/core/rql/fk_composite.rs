@@ -634,6 +634,8 @@ async fn on_delete_fut(
                     ReferentialAction::Cascade => format!("DELETE FROM {child} WHERE {predicate}"),
                     _ => format!("UPDATE {child} SET {set} WHERE {predicate}"),
                 },
+                rows: format!("{child} WHERE {predicate}"),
+                to_default: fk.on_delete == ReferentialAction::SetDefault,
                 parent: parent_table.to_string(),
                 child: child_table.to_string(),
                 fk: fk.clone(),
@@ -835,6 +837,8 @@ async fn on_update_fut(
                 let predicate = tuple_predicate(&columns, std::slice::from_ref(tuple));
                 crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
                     statement: format!("UPDATE {child} SET {set} WHERE {predicate}"),
+                    rows: format!("{child} WHERE {predicate}"),
+                    to_default: false,
                     parent: parent_table.to_string(),
                     child: child_table.to_string(),
                     fk: fk.clone(),
@@ -867,6 +871,8 @@ async fn on_update_fut(
             let set = columns.iter().enumerate().map(|(at, c)| format!("{c} = {}", value(at))).collect::<Vec<_>>().join(", ");
             crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
                 statement: format!("UPDATE {child} SET {set} WHERE {}", tuple_predicate(&columns, &tuples)),
+                rows: format!("{child} WHERE {}", tuple_predicate(&columns, &tuples)),
+                to_default: fk.on_update == ReferentialAction::SetDefault,
                 parent: parent_table.to_string(),
                 child: child_table.to_string(),
                 fk: fk.clone(),

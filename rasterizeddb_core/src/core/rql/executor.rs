@@ -4288,7 +4288,7 @@ async fn run_key_action(database: &Arc<Database>, action: KeyAction, depth: usiz
             Some(column) => Box::pin(on_update_of_one_column(database, &parent, child, fk, column, &change, depth, tx)).await,
         },
         KeyAction::Left { table, check } => {
-            Box::pin(check_self_references(database, &table, std::slice::from_ref(&check), tx)).await
+            Box::pin(check_self_references_left(database, &table, std::slice::from_ref(&check), tx)).await
         }
     }
 }
@@ -4778,6 +4778,9 @@ pub(crate) struct DeferredSelfReferences {
     /// each column of the key)`: one pair for a one-column key, the whole
     /// tuple for a composite one.
     checks: Vec<(usize, Vec<(String, String)>)>,
+    /// Keys onto other tables wait too: another part of the statement may
+    /// write the parent ([`one_of_several_writes`]).
+    of_any_table: bool,
 }
 
 impl DeferredSelfReferences {
@@ -4799,12 +4802,13 @@ fn defer_self_reference(
     let Some(schema) = schema else {
         return false;
     };
-    if !fk.parent_table.eq_ignore_ascii_case(table_name) {
-        return false;
-    }
+    let onto_itself = fk.parent_table.eq_ignore_ascii_case(table_name);
     DEFERRED_SELF_REFERENCES
         .try_with(|deferred| {
             let mut deferred = deferred.borrow_mut();
+            if !onto_itself && !deferred.of_any_table {
+                return false;
+            }
             let at = match deferred.tables.iter().position(|(name, _)| name.eq_ignore_ascii_case(table_name)) {
                 Some(at) => at,
                 None => {
@@ -4813,8 +4817,9 @@ fn defer_self_reference(
                 }
             };
             deferred.checks.push((at, values));
+            true
         })
-        .is_ok()
+        .unwrap_or(false)
 }
 
 /// How many checks the open statement scope has deferred, `None` outside
@@ -5598,14 +5603,13 @@ fn same_columns(a: &[String], b: &[String]) -> bool {
 }
 
 /// A blocking foreign key (`NO ACTION`, `RESTRICT`) from `parent_table` to
-/// itself, checked once its `DELETE` has run ([`check_self_references`]).
+/// itself, checked once its `DELETE` has run ([`check_self_references_left`]).
 ///
 /// The rows referencing a deleted key are the table's own, and the same
 /// statement may be deleting them too: `DELETE FROM tree`, or `TRUNCATE
 /// tree`, takes every node with its children. Checked before the delete,
 /// they were found and the statement refused (23503) where PostgreSQL,
 /// checking at the end of the statement, deletes them all.
-#[derive(Clone)]
 pub(crate) struct SelfReference {
     fk_name: String,
     column: String,
@@ -5615,69 +5619,150 @@ pub(crate) struct SelfReference {
 }
 
 tokio::task_local! {
-    /// The table a `DELETE` is run on a row at a time, for its triggers, and
-    /// the checks of its rows' deletes so far ([`one_of_several_deletes`]).
-    static ROW_BY_ROW: (String, parking_lot::Mutex<Vec<SelfReference>>);
+    /// The table a write is run on a row at a time, for its triggers, or
+    /// `None` for a part of a statement that writes several, and the checks
+    /// put off so far ([`one_of_several_writes`]).
+    static ROW_BY_ROW: (Option<String>, parking_lot::Mutex<Vec<KeyAction>>);
 }
 
-/// Runs `delete`, the `DELETE` of one row of `table` that is part of a
-/// client's statement: what it would check of the table's keys onto itself is
-/// put in `checks`, for [`check_self_references_left`] once the last row is
-/// gone. Checked after each, a row was refused while the row that references
-/// it was still to come.
-pub(crate) async fn one_of_several_deletes<F: std::future::Future>(
-    table: &str,
-    checks: &mut Vec<SelfReference>,
-    delete: F,
+/// What the foreign keys still have to be asked once every write a client's
+/// statement is made of is done ([`one_of_several_writes`]): PostgreSQL asks
+/// them at the statement's end, where a row may have the parent, or have lost
+/// the child, that another of the writes gave or took.
+#[derive(Default)]
+pub(crate) struct ChecksLeft {
+    /// Of the parent's side: whether a child still holds a key that is gone.
+    parents: Vec<KeyAction>,
+    /// Of the child's: keys no parent row had yet.
+    children: DeferredSelfReferences,
+}
+
+/// Runs `write`, one of the several a client's statement is made of: the
+/// write of one row of `table`, or, with `None`, of a part of a `WITH`. What
+/// it would check of the foreign keys is put in `checks` where another of the
+/// writes may still answer it: for one row the table's keys onto itself and,
+/// of a key that moved, whether a row has it again; for a part every key.
+/// Checked after each, a row was refused while the row that references it was
+/// still to come.
+pub(crate) async fn one_of_several_writes<F: std::future::Future>(
+    table: Option<&str>,
+    checks: &mut ChecksLeft,
+    write: F,
 ) -> F::Output {
-    let (out, put_off) = ROW_BY_ROW
-        .scope((table.to_string(), parking_lot::Mutex::new(Vec::new())), async move {
-            let out = delete.await;
-            let put_off = ROW_BY_ROW.with(|(_, held)| std::mem::take(&mut *held.lock()));
-            (out, put_off)
-        })
+    let mut children = std::mem::take(&mut checks.children);
+    children.of_any_table = table.is_none();
+    let (out, put_off, children) = ROW_BY_ROW
+        .scope(
+            (table.map(str::to_string), parking_lot::Mutex::new(Vec::new())),
+            DEFERRED_SELF_REFERENCES.scope(std::cell::RefCell::new(children), async move {
+                let out = write.await;
+                let put_off = ROW_BY_ROW.with(|(_, held)| std::mem::take(&mut *held.lock()));
+                let children = DEFERRED_SELF_REFERENCES.with(|deferred| std::mem::take(&mut *deferred.borrow_mut()));
+                (out, put_off, children)
+            }),
+        )
         .await;
-    for check in put_off {
-        // One read for a key's every deleted value.
-        match checks.iter_mut().find(|c| c.fk_name == check.fk_name && c.column == check.column) {
-            Some(SelfReference { composite: Some((_, tuples)), .. }) => {
-                tuples.extend(check.composite.into_iter().flat_map(|(_, more)| more));
-            }
-            Some(same) => same.literals.extend(check.literals),
-            None => checks.push(check),
-        }
+    checks.children = children;
+    for action in put_off {
+        checks.add(action);
     }
     out
 }
 
-/// After the `DELETE` from `table` ran: its checks, or left to the statement
-/// it is one row of ([`one_of_several_deletes`]).
-async fn check_self_references(
-    database: &Arc<Database>,
-    table: &str,
-    deferred: &[SelfReference],
-    tx: TxId,
-) -> Result<(), String> {
-    let put_off = !deferred.is_empty()
-        && ROW_BY_ROW
-            .try_with(|(of, held)| {
-                let mine = of.eq_ignore_ascii_case(table);
-                if mine {
-                    held.lock().extend_from_slice(deferred);
-                }
-                mine
-            })
-            .unwrap_or(false);
-    if put_off {
-        return Ok(());
+impl ChecksLeft {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parents.is_empty() && self.children.is_empty()
     }
-    check_self_references_left(database, table, deferred, tx).await
+
+    fn add(&mut self, action: KeyAction) {
+        let (table, check) = match action {
+            KeyAction::Left { table, check } => (table, check),
+            other => return self.parents.push(other),
+        };
+        // One read for a key's every deleted value.
+        let same = self.parents.iter_mut().find_map(|a| match a {
+            KeyAction::Left { table: of, check: c } if *of == table && c.fk_name == check.fk_name && c.column == check.column => Some(c),
+            _ => None,
+        });
+        match same {
+            Some(SelfReference { composite: Some((_, tuples)), .. }) => {
+                tuples.extend(check.composite.into_iter().flat_map(|(_, more)| more));
+            }
+            Some(same) => same.literals.extend(check.literals),
+            None => self.parents.push(KeyAction::Left { table, check }),
+        }
+    }
+
+    /// Asks the child's side, once every row is written: a key no parent has
+    /// is the violation.
+    pub(crate) async fn check_children(&mut self, database: &Arc<Database>, tx: TxId) -> Result<(), String> {
+        if self.children.is_empty() {
+            return Ok(());
+        }
+        let children = std::mem::take(&mut self.children);
+        check_deferred_self_references_in_txn(database, children, tx).await
+    }
+
+    /// Asks the parent's side, once the actions have run.
+    pub(crate) async fn check_parents(&mut self, database: &Arc<Database>, tx: TxId) -> Result<(), String> {
+        if self.parents.is_empty() {
+            return Ok(());
+        }
+        let parents = std::mem::take(&mut self.parents);
+        let transactions = database.transactions.clone();
+        crate::core::mvcc::owner::under(
+            &transactions,
+            tx,
+            crate::core::mvcc::owner::OwnerKind::Block,
+            run_key_actions(database, parents, 1, tx),
+        )
+        .await
+    }
+}
+
+/// How many checks are put off so far on each side, for [`forget_put_off`].
+fn put_off_mark() -> (Option<usize>, Option<usize>) {
+    (ROW_BY_ROW.try_with(|(_, held)| held.lock().len()).ok(), deferred_mark())
+}
+
+/// Drops the checks put off since `mark`, as `triggers::forget_held` does the
+/// actions.
+fn forget_put_off(mark: &(Option<usize>, Option<usize>)) {
+    if let Some(parents) = mark.0 {
+        let _ = ROW_BY_ROW.try_with(|(_, held)| held.lock().truncate(parents));
+    }
+    take_back_deferred(mark.1);
+}
+
+/// Whether the write running is a part of a statement that writes several
+/// tables, whose foreign keys are all asked at its end.
+fn every_check_waits() -> bool {
+    ROW_BY_ROW.try_with(|(of, _)| of.is_none()).unwrap_or(false)
+}
+
+/// Takes from `actions`, what a write of `parent_table` left, the checks that
+/// wait for the end of the statement it is part of ([`one_of_several_writes`]).
+fn put_off_checks(parent_table: &str, actions: &mut Vec<KeyAction>) {
+    let _ = ROW_BY_ROW.try_with(|(of, held)| {
+        let every = of.is_none();
+        if !every && !of.as_deref().is_some_and(|of| of.eq_ignore_ascii_case(parent_table)) {
+            return;
+        }
+        let waits = |action: &KeyAction| match action {
+            KeyAction::Left { .. } => true,
+            KeyAction::Update { fk, .. } => fk.on_update.blocks(),
+            KeyAction::Delete { fk, .. } => every && fk.on_delete.blocks(),
+        };
+        let (wait, now): (Vec<_>, Vec<_>) = std::mem::take(actions).into_iter().partition(waits);
+        held.lock().extend(wait);
+        *actions = now;
+    });
 }
 
 /// A deleted key a remaining row of `table` still references is the violation
 /// PostgreSQL reports at the end of the statement. Read as of now with `tx`'s
 /// own deletes applied.
-pub(crate) async fn check_self_references_left(
+async fn check_self_references_left(
     database: &Arc<Database>,
     table: &str,
     deferred: &[SelfReference],
@@ -5764,17 +5849,17 @@ fn keys_change_places(fk: &crate::core::rql::foreign_key::ForeignKey, child_tabl
     )
 }
 
-/// After a put-off action ran as a statement of its own: a child row that
-/// still holds a key that is gone fails the parent's write. One of the
-/// child's triggers kept it (`RETURN NULL`), or its default is such a key.
-/// PostgreSQL leaves a row a trigger kept as it is, referencing nothing;
-/// here the key holds.
+/// After a put-off `SET DEFAULT` ran as a statement of its own: a child row
+/// that still holds a key that is gone fails the parent's write, as its
+/// default is such a key. (A row that one of the child's `BEFORE` triggers
+/// kept from any other action stays as it is, referencing nothing, as in
+/// PostgreSQL.)
 pub(crate) async fn held_action_left(
     database: &Arc<Database>,
     action: &crate::core::rql::triggers::HeldAction,
     tx: TxId,
 ) -> Result<(), String> {
-    if action.keys.is_empty() {
+    if action.keys.is_empty() || !action.to_default {
         return Ok(());
     }
     let left = match action.fk.single() {
@@ -5903,6 +5988,7 @@ async fn apply_on_delete(
         actions.push(KeyAction::Delete { parent: parent_table.to_string(), child: child_table, fk, keys: child_keys });
     }
 
+    put_off_checks(parent_table, &mut actions);
     if queue_key_actions(&mut actions) {
         return Ok(Vec::new());
     }
@@ -5987,6 +6073,8 @@ async fn on_delete_of_one_column(
                 ReferentialAction::SetNull => format!("UPDATE {child} SET {column} = NULL WHERE {column} IN ({list})"),
                 _ => format!("UPDATE {child} SET {column} = DEFAULT WHERE {column} IN ({list})"),
             },
+            rows: format!("{child} WHERE {column} IN ({list})"),
+            to_default: fk.on_delete == ReferentialAction::SetDefault,
             parent: parent_table.to_string(),
             child: child_table.clone(),
             keys: child_literals.into_iter().map(|l| vec![l]).collect(),
@@ -6865,7 +6953,7 @@ async fn lock_keys_before_update(
         // the ones this statement repoints (`SET id = 10, p = 10` of a row
         // that is its own parent), so asked once it has written
         // (`apply_on_update`), as PostgreSQL asks at the statement's end.
-        if child_table.eq_ignore_ascii_case(parent_table) {
+        if child_table.eq_ignore_ascii_case(parent_table) || every_check_waits() {
             continue;
         }
         let Some(change) = changes.columns.iter().find(|c| c.of(&fk)) else {
@@ -6957,6 +7045,7 @@ async fn apply_on_update(
             change: change.clone(),
         });
     }
+    put_off_checks(parent_table, &mut actions);
     if actions.is_empty() || queue_key_actions(&mut actions) {
         return Ok(());
     }
@@ -7070,6 +7159,8 @@ async fn on_update_of_one_column(
                 let was = old_for_child[i].as_deref().unwrap_or("NULL");
                 crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
                     statement: format!("UPDATE {child} SET {column} = {} WHERE {column} IN ({was})", new_of(i)),
+                    rows: format!("{child} WHERE {column} IN ({was})"),
+                    to_default: false,
                     parent: parent_table.to_string(),
                     child: child_table.clone(),
                     keys: if gone[i] { vec![vec![was.to_string()]] } else { Vec::new() },
@@ -7099,6 +7190,8 @@ async fn on_update_of_one_column(
         };
         crate::core::rql::triggers::hold(crate::core::rql::triggers::HeldAction {
             statement: format!("UPDATE {child} SET {column} = {value} WHERE {column} IN ({})", vanished_literals.join(", ")),
+            rows: format!("{child} WHERE {column} IN ({})", vanished_literals.join(", ")),
+            to_default: fk.on_update == ReferentialAction::SetDefault,
             parent: parent_table.to_string(),
             child: child_table.clone(),
             // A key still held in another spelling is not gone.
@@ -30983,13 +31076,16 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         && tx != crate::core::mvcc::transaction::FROZEN_TX
         && !writes_at_most_one_row(&database, &retry_sql);
     let block = tx;
-    // The foreign key actions an undone attempt put off are not the next's.
+    // The foreign key actions an undone attempt put off are not the next's,
+    // nor are its checks.
     let held_mark = crate::core::rql::triggers::held_mark();
+    let checks_mark = put_off_mark();
     // As in `execute_autocommit_body`, with the conflict they were lost to.
     let mut lock_first: Option<Box<crate::core::rql::lock_first::Targets>> = None;
     let mut lost_to: Vec<u8> = Vec::new();
     loop {
         crate::core::rql::triggers::forget_held(held_mark);
+        forget_put_off(&checks_mark);
         let mut locked: Vec<Vec<u8>> = Vec::new();
         if let Some(targets) = lock_first.as_mut() {
             use crate::core::rql::conflict_wait::Pause;

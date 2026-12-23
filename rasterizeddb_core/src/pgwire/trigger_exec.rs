@@ -2803,21 +2803,27 @@ async fn fire_write(
         all.iter().filter(|(t, _)| t.row_level && t.timing == timing && t.events.contains(&event)).collect()
     };
     // An `ON CONFLICT … DO UPDATE` is both.
-    let mut after: Option<Event> = None;
-    for event in trigger_upsert::events_of(event, stmt) {
-        let assigned = trigger_whole::assigned_columns(event, stmt);
-        if fired.begins(table, event, after, fields, all, &assigned) {
+    let events: Vec<(Event, Vec<String>)> =
+        trigger_upsert::events_of(event, stmt).into_iter().map(|event| (event, trigger_whole::assigned_columns(event, stmt))).collect();
+    for (event, assigned) in &events {
+        if fired.begins(table, *event) {
             for (trigger, block) in
-                all.iter().filter(|(t, _)| !t.row_level && t.timing == Timing::Before && t.events.contains(&event))
+                all.iter().filter(|(t, _)| !t.row_level && t.timing == Timing::Before && t.events.contains(event))
             {
-                let ran = Box::pin(trigger_whole::fire_for_statement(database, state, trigger, block, event, &assigned, fields));
+                let ran = Box::pin(trigger_whole::fire_for_statement(database, state, trigger, block, *event, assigned, fields));
                 if let Err(e) = ran.await? {
                     return Ok(Err(e));
                 }
             }
         }
-        after = Some(event);
     }
+    // Its `AFTER` statement triggers, behind its rows'; an upsert's `UPDATE`
+    // ones before its `INSERT` ones.
+    let done = || {
+        for (event, assigned) in events.iter().rev() {
+            fired.done(table, *event, fields, all, assigned);
+        }
+    };
     let quoted = quote_ident(table);
     let stmt = stmt.trim().trim_end_matches(';').trim_end();
     let returning_list = crate::core::rql::lexer_ir::returning_split(stmt).map(|(_, tail)| tail.trim().to_string());
@@ -2859,7 +2865,7 @@ async fn fire_write(
             let text = trigger_whole::with_before(with, stmt);
             let run = Box::pin(trigger_whole::run_whole(database, state, &text, result_formats, omit_description));
             let run = crate::core::rql::statement_snapshot::with_source(read_under, run);
-            let (ran, held) = triggers::holding(run).await;
+            let (ran, held) = fired.writing(table, triggers::holding(false, run)).await;
             state.triggers_suppressed.pop();
             let tag = match ran? {
                 Ok(reply) => {
@@ -2878,9 +2884,8 @@ async fn fire_write(
                 }
                 Err(e) => return Ok(Err(e)),
             };
-            if let Err(e) = Box::pin(trigger_whole::act(database, state, held, fired)).await? {
-                return Ok(Err(e));
-            }
+            fired.act(held);
+            done();
             return Ok(Ok(tag));
         }
         Event::Insert => {
@@ -3078,13 +3083,16 @@ async fn fire_write(
         work.iter().filter_map(|w| w.old.as_ref()).map(held).collect()
     };
     let mut put_off = 0usize;
-    // The actions a key of the table onto itself asks for, run once the
-    // statement's own rows are written: before that they took rows yet to
-    // come, whose triggers then fired a second time.
-    let mut onto_itself: Vec<triggers::HeldAction> = Vec::new();
-    // What a `DELETE`'s NO ACTION and RESTRICT keys onto the table itself
-    // check, once its last row is gone.
-    let mut self_checks: Vec<crate::core::rql::executor::SelfReference> = Vec::new();
+    // The `AFTER` row triggers, which fire once the statement's rows are
+    // written, and the fields they read a row by.
+    let after_rows: Vec<std::sync::Arc<(TriggerDef, PlBlock)>> = all
+        .iter()
+        .filter(|(t, _)| t.row_level && t.timing == Timing::After)
+        .map(|trigger| std::sync::Arc::new(trigger.clone()))
+        .collect();
+    let after_fields = std::sync::Arc::new(if after_rows.is_empty() { Vec::new() } else { fields.to_vec() });
+    // The actions of one row's keys wait for its triggers' turn.
+    let hold_all = !after_rows.is_empty() && work.len() > 1;
     // The rows an upsert has written, which it may not write again.
     let mut upserted: std::collections::HashSet<String> = std::collections::HashSet::new();
     // How often the row a proposed one conflicts with was gone when looked for.
@@ -3198,12 +3206,8 @@ async fn fire_write(
             _ => continue,
         };
         state.triggers_suppressed.push(table.to_string());
-        let (written, held) = if event == Event::Delete {
-            let delete = fresh(Box::pin(query_resolved(database, state, &write)));
-            triggers::holding(crate::core::rql::executor::one_of_several_deletes(table, &mut self_checks, delete)).await
-        } else {
-            triggers::holding(fresh(Box::pin(query_resolved(database, state, &write)))).await
-        };
+        let run = fresh(Box::pin(query_resolved(database, state, &write)));
+        let (written, held) = fired.writing(table, triggers::holding(hold_all, run)).await;
         state.triggers_suppressed.pop();
         let stored = match written? {
             Ok(rows) => rows,
@@ -3255,11 +3259,7 @@ async fn fire_write(
         }
         // The foreign keys' actions on tables with triggers for them, before
         // this row's AFTER triggers, as PostgreSQL's come first by name.
-        let (mine, others): (Vec<_>, Vec<_>) = held.into_iter().partition(|a| a.child.eq_ignore_ascii_case(table));
-        onto_itself.extend(mine);
-        if !others.is_empty() && let Err(e) = Box::pin(trigger_whole::act(database, state, others, fired)).await? {
-            return Ok(Err(e));
-        }
+        fired.act(held);
         for row in stored.rows {
             count += 1;
             // A column is told to a client with the space its name has; here
@@ -3294,16 +3294,16 @@ async fn fire_write(
                 Event::Delete => (None, Some(after.clone())),
                 _ => (Some(after.clone()), old.clone()),
             };
-            for (trigger, block) in row_triggers(Timing::After, event) {
-                match Box::pin(applies(database, state, trigger, event, &assigned, fields, after_new.as_ref(), after_old.as_ref())).await? {
-                    Ok(true) => {}
-                    Ok(false) => continue,
+            let mut firing = Vec::new();
+            for trigger in after_rows.iter().filter(|t| t.0.events.contains(&event)) {
+                match Box::pin(applies(database, state, &trigger.0, event, &assigned, fields, after_new.as_ref(), after_old.as_ref())).await? {
+                    Ok(true) => firing.push(trigger.clone()),
+                    Ok(false) => {}
                     Err(e) => return Ok(Err(e)),
                 }
-                let fired = fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, after_new.clone(), after_old.clone()))).await?;
-                if let Err(e) = fired {
-                    return Ok(Err(e));
-                }
+            }
+            if !firing.is_empty() {
+                fired.row(firing, event, &after_fields, after_new.clone(), after_old.clone());
             }
             // The statement's own RETURNING, computed over the stored row.
             if let Some(list) = &returning_list {
@@ -3336,18 +3336,7 @@ async fn fire_write(
             }
         }
     }
-    if !onto_itself.is_empty() && let Err(e) = Box::pin(trigger_whole::act(database, state, onto_itself, fired)).await? {
-        return Ok(Err(e));
-    }
-    if !self_checks.is_empty() {
-        let Some(tx) = state.current_tx() else {
-            return Ok(Err(("XX000".into(), "a DELETE's foreign keys were checked outside its transaction".into())));
-        };
-        let left = crate::core::rql::executor::check_self_references_left(database, table, &self_checks, tx);
-        if let Err(e) = Box::pin(left).await {
-            return Ok(Err(failure(e)));
-        }
-    }
+    done();
     if let Some(list) = &returning_list
         && !described
     {
