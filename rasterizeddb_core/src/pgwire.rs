@@ -56,6 +56,8 @@ pub(crate) mod notify;
 pub mod broker_outbox;
 mod explain;
 mod temp_tables;
+#[cfg(feature = "sharding")]
+pub(crate) mod gateway_report;
 mod session_values;
 mod set_config;
 mod advisory;
@@ -3303,6 +3305,8 @@ where
     if !state.cursors.is_empty() {
         state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
     }
+    #[cfg(feature = "sharding")]
+    state.tell_gateway();
     let status = state.ready_status();
     send_ready_for_query(stream, status).await
 }
@@ -3335,6 +3339,10 @@ where
     // A front end's bridge reads no parameter reported after its login.
     if PROXIED_SESSION.try_with(|_| ()).is_err() {
         state.reported = Some(Reported::of(&state));
+    }
+    #[cfg(feature = "sharding")]
+    if current_session_cancel().is_some_and(|s| s.reports_asked()) {
+        state.gateway_told = Some(Box::default());
     }
     // Applied before the first statement, so a driver that set it at connection
     // time is protected by it from the very first query rather than from
@@ -4082,6 +4090,12 @@ struct SessionState {
     definer_caller: Option<(Principal, Option<Principal>)>,
     /// `PREPARE`d statements by name (`sql_prepare`).
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
+    /// Counts the changes to them.
+    prepared_changes: u64,
+    /// What the gateway of this session was told it holds, where the gateway
+    /// asked (`gateway_report`).
+    #[cfg(feature = "sharding")]
+    gateway_told: Option<Box<gateway_report::Told>>,
     /// The cursors `DECLARE` made (`cursors`).
     cursors: cursors::Cursors,
     /// What its prepared statements take, where that has a limit.
@@ -4642,6 +4656,9 @@ impl SessionState {
             settings_undo: None,
             definer_caller: None,
             sql_prepared: HashMap::new(),
+            prepared_changes: 0,
+            #[cfg(feature = "sharding")]
+            gateway_told: None,
             cursors: cursors::Cursors::default(),
             kept: Default::default(),
             dump_model: None,
@@ -4716,6 +4733,8 @@ impl SessionState {
             session.set_application_name(self.settings.get("application_name").unwrap_or(&self.login_application_name));
         }
         self.report_due = self.reported.is_some();
+        #[cfg(feature = "sharding")]
+        self.settings_to_tell();
         self.read_zone();
     }
 
@@ -19936,10 +19955,12 @@ where
                 Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
             };
             state.sql_prepared.insert(name, sql_prepare::Prepared { types, body, _kept: kept });
+            state.prepared_changes += 1;
             send_command_complete(stream, "PREPARE").await
         }
         SqlPrepare::Deallocate { name: None } => {
             state.sql_prepared.clear();
+            state.prepared_changes += 1;
             // Those of the protocol too, but for the unnamed one, as in
             // PostgreSQL: a pool ends a client's statements with this.
             state.statements.retain(|name, _| name.is_empty());
@@ -19949,6 +19970,7 @@ where
             if state.sql_prepared.remove(&name).is_none() && state.statements.remove(&name).is_none() {
                 return fail_statement(state, stream, "26000", &format!("prepared statement \"{name}\" does not exist")).await;
             }
+            state.prepared_changes += 1;
             send_command_complete(stream, "DEALLOCATE").await
         }
         SqlPrepare::Execute { name, args } => {
@@ -20423,6 +20445,7 @@ where
             state.statements.clear();
             state.portals.clear();
             state.sql_prepared.clear();
+            state.prepared_changes += 1;
             state.cursors.clear();
             "DISCARD ALL"
         }

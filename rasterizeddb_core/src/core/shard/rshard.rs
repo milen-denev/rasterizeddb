@@ -387,6 +387,8 @@ async fn pin_schema(conn: &Conn, session: u64) -> Response {
 struct NativeVSession {
     context: crate::core::database::NativeContext,
     connection: StdArc<crate::core::database::NativeConnection>,
+    /// Its gateway asked to be told what it holds (`Request::ReportNative`).
+    asked: std::sync::atomic::AtomicBool,
     /// A pinned session of a database this shard holds whole: as
     /// [`VSession::whole`], no map epoch refuses it.
     whole: bool,
@@ -640,8 +642,21 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
             {
                 return r;
             }
-            let (bytes, in_block) = crate::core::database::serve_gateway_native(n.context.clone(), n.connection.clone(), bytes).await;
-            Response::NativeReply { map_epoch: epoch(), in_block, bytes }
+            let asked = n.asked.load(Ordering::Acquire);
+            let (bytes, in_block, reports) =
+                crate::core::database::serve_gateway_native(n.context.clone(), n.connection.clone(), bytes, asked).await;
+            if reports.is_empty() {
+                return Response::NativeReply { map_epoch: epoch(), in_block, bytes };
+            }
+            let reports = reports.into_iter().map(|(name, value)| (name.to_string(), value)).collect();
+            Response::NativeReported { map_epoch: epoch(), in_block, reports, bytes }
+        }
+        Request::ReportNative { session } => {
+            let Some(n) = conn.natives.lock().unwrap().get(&session).cloned() else {
+                return refuse(SESSION_GONE, true, format!("native session {session} is gone"));
+            };
+            n.asked.store(true, Ordering::Release);
+            Response::Done
         }
         Request::Decide { gid, commit } => {
             // A consistent fan-out is starting its snapshots (B6.1): a commit
@@ -1022,7 +1037,7 @@ async fn open_native(conn: &Conn, session: u64, database: &str, role: &str, mult
     let (context, connection) =
         crate::core::database::gateway_native_connection(&conn.catalog, guard.database().clone(), &r.name, r.is_superuser, multiplexed);
     drop(guard);
-    let previous = conn.natives.lock().unwrap().insert(session, StdArc::new(NativeVSession { context, connection, whole }));
+    let previous = conn.natives.lock().unwrap().insert(session, StdArc::new(NativeVSession { context, connection, asked: Default::default(), whole }));
     if previous.is_some() {
         return refuse(PROTOCOL, false, format!("native session {session} was already open on this connection; it was replaced"));
     }
@@ -2153,6 +2168,8 @@ async fn reset_session(conn: &Conn, session: u64) -> Response {
     if shape != [b'C', b'Z', b'C', b'Z'] || i != reply.len() {
         return refuse(*b"25001", false, "the session did not reset cleanly: it is not reused");
     }
+    // What it had told of the client that left is no news to the next.
+    s.bridge.take_reports();
     // Nobody's until its next client: not one of its database's connections.
     if s.whole {
         s.place = None;
@@ -2204,6 +2221,9 @@ async fn read_chunk(session: u64, s: &mut VSession) -> Response {
         s.room = None;
     }
     let status = if s.finished && last == b'Z' { out.last().copied().unwrap_or(0) } else { 0 };
+    if status != 0 {
+        rshard::put_reports(&s.bridge.take_reports(), &mut out);
+    }
     Response::PgReply { session, map_epoch: epoch(), more: !s.finished, status, bytes: out }
 }
 
@@ -2302,6 +2322,7 @@ async fn exec_part(conn: &Conn, session: u64, merge: Merge, bytes: &[u8], owned:
         };
         return Response::PartReply(PartReply { session, map_epoch: epoch(), more: false, status, head, rows: vec![(Vec::new(), partial)], tail });
     }
+    rshard::put_reports(&s.bridge.take_reports(), &mut head);
     Response::PartReply(PartReply { session, map_epoch: epoch(), more: false, status, head, rows, tail })
 }
 

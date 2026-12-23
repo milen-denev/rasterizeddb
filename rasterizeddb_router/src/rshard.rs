@@ -51,6 +51,7 @@
 //! | 0x1A | Pg, checked | as 0x05, refused with [`SCHEMA_MOVED`] before effect when the schema is not the one the session pinned (PinSchema). Sent only on a session that has pinned one |
 //! | 0x1B | Pg, routed and checked | as 0x15 and 0x1A |
 //! | 0x1C | PinSchema | session u64 |
+//! | 0x30 | ReportNative | session u64: the native session answers with NativeReported from now on whenever what it holds has changed. Answered Done; a shard that predates it refuses it |
 //! | 0x18 | NativeOpen | session u64, database str, role str, pinned u8, multiplexed u8 |
 //!
 //! | kind | response | body |
@@ -65,6 +66,7 @@
 //! | 0x88 | PartReply | session u64, map_epoch u64, more u8, status u8, head bytes, rows list(sort_key bytes, row bytes), tail bytes |
 //! | 0x89 | Done | none |
 //! | 0x8A | NativeReply | map_epoch u64, in_block u8 (the session holds an open transaction block), bytes (the native-protocol response) |
+//! | 0xB0 | NativeReported | as NativeReply, with the session's reports ahead of the bytes: list(name str, value str) |
 //! | 0x8E | Schema | version u64 |
 //! | 0xFF | Refused | sqlstate [5], before_effect u8, map_epoch u64, message str |
 //!
@@ -149,6 +151,16 @@
 //! - **Native** runs one native-protocol request in that session and
 //!   returns the native response bytes, and whether a block is open after
 //!   it (what a gateway waits for before it lets the session go).
+//! - **What a session holds** is told to a gateway that asked for it, with
+//!   the startup parameter [`REPORT_STATE`]` = 1` of OpenSession, or
+//!   ReportNative for a native session. A shard that was asked puts a
+//!   ParameterStatus for each thing that changed at the front of the PgReply
+//!   (or of the PartReply's `head`) that carries the ReadyForQuery;
+//!   [`take_reports`] takes them out, and no client sees one. The names are
+//!   [`SESSION_STATE`], [`SESSION_SET`] and [`SESSION_PREPARED`]. A shard
+//!   that predates it takes the parameter for a setting nobody reads, and
+//!   reports nothing. The values can be a client's own (a tenant's id in a
+//!   setting): neither side logs them.
 //! - A request naming a session the shard does not have (its mux
 //!   connection was lost and the shard closed it) is refused with
 //!   [`SESSION_GONE`], before effect: the gateway opens a new one.
@@ -159,6 +171,76 @@
 //!   pause) are the routing ones.
 
 use crate::key::KeyFamily;
+
+/// The startup parameter by which a gateway asks for a session's reports.
+pub const REPORT_STATE: &str = "rdb.report_state";
+/// A report: what the session holds that no other session can be given, a
+/// letter for each: `t` a temporary table, `l` an advisory lock of the
+/// session's, `h` a cursor `WITH HOLD`, `p` a prepared statement too large
+/// to be told ([`REPORTED_TEXT`]). Empty once it holds none.
+pub const SESSION_STATE: &str = "rdb.session_state";
+/// A report: a setting of the session's as it stands after its transaction,
+/// `name=value`, or `name` alone when it went back to its default.
+pub const SESSION_SET: &str = "rdb.session_set";
+/// A report: a statement the session made with SQL `PREPARE`
+/// ([`prepared_report`]), or that it no longer has.
+pub const SESSION_PREPARED: &str = "rdb.session_prepared";
+/// The longest `PREPARE` a report carries.
+pub const REPORTED_TEXT: usize = 1 << 20;
+
+/// The value of a [`SESSION_PREPARED`] report: `text` is the whole
+/// `PREPARE`, or empty for a statement that is gone.
+pub fn prepared_report(name: &str, text: &str) -> String {
+    format!("{}:{name}{text}", name.len())
+}
+
+/// The name and the text of a [`prepared_report`].
+pub fn read_prepared_report(value: &str) -> Option<(&str, &str)> {
+    let (len, rest) = value.split_once(':')?;
+    rest.split_at_checked(len.parse().ok()?)
+}
+
+/// `reports` as ParameterStatus messages, put ahead of `bytes`.
+pub fn put_reports(reports: &[(&'static str, String)], bytes: &mut Vec<u8>) {
+    if reports.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(bytes.len() + reports.iter().map(|(n, v)| n.len() + v.len() + 7).sum::<usize>());
+    for (name, value) in reports {
+        out.push(b'S');
+        out.extend_from_slice(&((4 + name.len() + 1 + value.len() + 1) as i32).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(value.as_bytes());
+        out.push(0);
+    }
+    out.append(bytes);
+    *bytes = out;
+}
+
+/// Takes the reports at the front of `bytes` out of them, in order. Costs a
+/// look at the first byte when there are none.
+pub fn take_reports(bytes: &mut Vec<u8>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while bytes.get(at) == Some(&b'S')
+        && let Some(head) = bytes.get(at + 1..at + 5)
+    {
+        let len = i32::from_be_bytes([head[0], head[1], head[2], head[3]]).max(4) as usize;
+        let Some(body) = bytes.get(at + 5..at + 1 + len) else { break };
+        let mut parts = body.split(|b| *b == 0);
+        let (Some(name), Some(value)) = (parts.next(), parts.next()) else { break };
+        if ![SESSION_STATE, SESSION_SET, SESSION_PREPARED].iter().any(|n| n.as_bytes() == name) {
+            break;
+        }
+        out.push((String::from_utf8_lossy(name).into_owned(), String::from_utf8_lossy(value).into_owned()));
+        at += 1 + len;
+    }
+    if at > 0 {
+        bytes.drain(..at);
+    }
+    out
+}
 
 /// The protocol version this crate speaks.
 pub const VERSION: u8 = 1;
@@ -266,6 +348,9 @@ pub enum Request {
     /// Pins `session` to its database's schema as it is now, answered with
     /// its version by [`Response::Schema`].
     PinSchema { session: u64 },
+    /// `session`, a native one, tells what it holds from now on, in
+    /// [`Response::NativeReported`]. Answered `Done`.
+    ReportNative { session: u64 },
     Continue { session: u64 },
     CloseSession { session: u64 },
     /// Puts `session` back as it was when opened, so the gateway can hand
@@ -382,6 +467,9 @@ pub enum Response {
     PartReply(PartReply),
     Done,
     NativeReply { map_epoch: u64, in_block: bool, bytes: Vec<u8> },
+    /// A [`Response::NativeReply`] with what changed of what the session
+    /// holds; only to a gateway that asked ([`Request::ReportNative`]).
+    NativeReported { map_epoch: u64, in_block: bool, reports: Vec<(String, String)>, bytes: Vec<u8> },
     Refused(Refusal),
     /// Answers `Decision`: `None` when nothing is recorded (presumed abort
     /// once the transaction is old enough), else whether it commits.
@@ -688,6 +776,7 @@ impl Request {
             Request::OpenSession { .. } => 0x04,
             Request::Pg { routed, checked, .. } => pg_kind(*routed, *checked),
             Request::PinSchema { .. } => 0x1C,
+            Request::ReportNative { .. } => 0x30,
             Request::Continue { .. } => 0x06,
             Request::CloseSession { .. } => 0x07,
             Request::ResetSession { .. } => 0x17,
@@ -734,7 +823,8 @@ impl Request {
             Request::Continue { session }
             | Request::CloseSession { session }
             | Request::ResetSession { session }
-            | Request::PinSchema { session } => {
+            | Request::PinSchema { session }
+            | Request::ReportNative { session } => {
                 w.u64(*session);
             }
             Request::Classify { database, schema_epoch, source, text } => {
@@ -894,6 +984,7 @@ impl Request {
                 Request::Coordinate { session, map_epoch, partials, bytes: r.bytes()?.to_vec() }
             }
             0x14 => Request::Compression { codec: r.u8()?, level: r.u32()? as i32, min_bytes: r.u32()? },
+            0x30 => Request::ReportNative { session: r.u64()? },
             0x19 => Request::Reserve { session: r.u64()?, bytes: r.u64()? },
             k => return Err(format!("rshard request kind {k:#04x} is unknown")),
         };
@@ -968,6 +1059,7 @@ impl Response {
             Response::PartReply(_) => 0x88,
             Response::Done => 0x89,
             Response::NativeReply { .. } => 0x8A,
+            Response::NativeReported { .. } => 0xB0,
             Response::Refused(_) => 0xFF,
             Response::Decided { .. } => 0x8B,
             Response::Waits { .. } => 0x8C,
@@ -1034,6 +1126,13 @@ impl Response {
             }
             Response::NativeReply { map_epoch, in_block, bytes } => {
                 w.u64(*map_epoch).u8(*in_block as u8).bytes(bytes);
+            }
+            Response::NativeReported { map_epoch, in_block, reports, bytes } => {
+                w.u64(*map_epoch).u8(*in_block as u8).u32(reports.len() as u32);
+                for (name, value) in reports {
+                    w.str(name).str(value);
+                }
+                w.bytes(bytes);
             }
             Response::Waits { edges } => {
                 w.u32(edges.len() as u32);
@@ -1114,6 +1213,15 @@ impl Response {
             }
             0x89 => Response::Done,
             0x8A => Response::NativeReply { map_epoch: r.u64()?, in_block: r.bool()?, bytes: r.bytes()?.to_vec() },
+            0xB0 => {
+                let (map_epoch, in_block) = (r.u64()?, r.bool()?);
+                let n = r.count(8)?;
+                let mut reports = Vec::with_capacity(n);
+                for _ in 0..n {
+                    reports.push((r.str()?, r.str()?));
+                }
+                Response::NativeReported { map_epoch, in_block, reports, bytes: r.bytes()?.to_vec() }
+            }
             0x8B => Response::Decided {
                 commit: match r.u8()? {
                     0 => None,
@@ -1164,7 +1272,8 @@ impl Response {
             Response::HelloOk { map_epoch, .. }
             | Response::SessionOpened { map_epoch, .. }
             | Response::PgReply { map_epoch, .. }
-            | Response::NativeReply { map_epoch, .. } => Some(*map_epoch),
+            | Response::NativeReply { map_epoch, .. }
+            | Response::NativeReported { map_epoch, .. } => Some(*map_epoch),
             Response::PartReply(p) => Some(p.map_epoch),
             Response::Refused(r) => Some(r.map_epoch),
             _ => None,
@@ -1281,6 +1390,56 @@ mod compression_tests {
         for in_block in [false, true] {
             let r = Response::NativeReply { map_epoch: 4, in_block, bytes: vec![2, 1] };
             assert_eq!(Response::decode(&r.encode()).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn a_native_sessions_reports_round_trip() {
+        let ask = Request::ReportNative { session: 9 };
+        assert_eq!(Request::decode(&ask.encode()).unwrap(), ask);
+        let r = Response::NativeReported {
+            map_epoch: 4,
+            in_block: true,
+            reports: vec![(SESSION_STATE.into(), "tl".into()), (SESSION_SET.into(), "app.org=7".into())],
+            bytes: vec![2, 1],
+        };
+        assert_eq!(Response::decode(&r.encode()).unwrap(), r);
+        assert_eq!(r.map_epoch(), Some(4));
+        // What a gateway that did not ask gets is what 1.2.9 reads.
+        let plain = Response::NativeReply { map_epoch: 4, in_block: true, bytes: vec![2, 1] };
+        assert_eq!(plain.encode(), [&[VERSION, 0x8A][..], &4u64.to_le_bytes(), &[1], &2u32.to_le_bytes(), &[2, 1]].concat());
+    }
+
+    #[test]
+    fn reports_are_taken_out_of_a_reply_and_nothing_else_is() {
+        // TimeZone's own status, then ReadyForQuery: the client's.
+        let mut rest = b"S\0\0\0\x11TimeZone\0UTC\0Z\0\0\0\x05I".to_vec();
+        let client = rest.clone();
+        assert_eq!(take_reports(&mut rest), Vec::new());
+        assert_eq!(rest, client);
+        let told = [(SESSION_STATE, String::new()), (SESSION_SET, "app.org=it's\n7".to_string())];
+        put_reports(&told, &mut rest);
+        assert_ne!(rest, client);
+        let taken = take_reports(&mut rest);
+        assert_eq!(taken, told.map(|(n, v)| (n.to_string(), v)).to_vec());
+        assert_eq!(rest, client);
+        put_reports(&[], &mut rest);
+        assert_eq!(rest, client);
+        // Cut short, or no message at all: left as it is.
+        for odd in [&b"S"[..], b"S\0\0\0\x30rdb.session_state\0t", b""] {
+            let mut bytes = odd.to_vec();
+            assert_eq!(take_reports(&mut bytes), Vec::new());
+            assert_eq!(bytes, odd);
+        }
+    }
+
+    #[test]
+    fn a_prepared_statements_report_keeps_any_name() {
+        for (name, text) in [("q", "PREPARE \"q\" AS SELECT 1"), ("a:b\nc", ""), ("\u{e9}t\u{e9}", "PREPARE x AS SELECT ':'")] {
+            assert_eq!(read_prepared_report(&prepared_report(name, text)), Some((name, text)));
+        }
+        for odd in ["", "q", "9:q", "x:q", "1:\u{e9}"] {
+            assert_eq!(read_prepared_report(odd), None, "{odd}");
         }
     }
 

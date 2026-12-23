@@ -323,6 +323,11 @@ where
         startup_statement_memory(&parameters),
         startup_zone(&parameters).ok().flatten(),
     );
+    // A gateway that knows of them asks for the session's reports.
+    #[cfg(feature = "sharding")]
+    if port.is_none() && parameters.get(rasterizeddb_router::rshard::REPORT_STATE).is_some_and(|v| v == "1") {
+        registration.session.ask_reports();
+    }
     // Before the front end hears that the session is open.
     let _ = told.set(SessionTold { cancel: registration.session.clone(), limit_ms: startup.0 });
     send_startup_responses(&mut conn, registration.pid, registration.key).await?;
@@ -691,6 +696,13 @@ impl PgBridge {
             }
         }
         Ok(bridge)
+    }
+
+    /// What the session has to tell its gateway since the last answer
+    /// (`gateway_report`); none for one whose gateway did not ask.
+    #[cfg(feature = "sharding")]
+    pub(crate) fn take_reports(&self) -> Vec<super::gateway_report::Report> {
+        self.told.get().map(|t| t.cancel.take_reports()).unwrap_or_default()
     }
 
     /// The front end has set the session's `statement_timeout`, or (`None`)

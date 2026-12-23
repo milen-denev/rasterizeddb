@@ -932,6 +932,12 @@ impl Cursors {
         self.open.is_empty()
     }
 
+    /// Whether one is the session's own, its block having committed.
+    #[cfg(feature = "sharding")]
+    pub(super) fn outlives_its_block(&self) -> bool {
+        self.open.values().any(|c| c.block.is_none())
+    }
+
     pub(super) fn clear(&mut self) {
         self.open.clear();
     }

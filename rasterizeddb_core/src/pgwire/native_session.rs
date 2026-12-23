@@ -626,6 +626,9 @@ pub(crate) struct NativeSession {
     /// and taken back after it (`temp_tables`).
     temp_tables: std::sync::Mutex<Vec<super::temp_tables::TempTable>>,
     temp_session: u64,
+    /// What the connection's gateway was told it holds (`gateway_report`).
+    #[cfg(feature = "sharding")]
+    gateway_told: std::sync::Mutex<super::gateway_report::Told>,
     /// Learned parses of this connection's autocommit `SELECT`s, by template
     /// (`pgwire::text_template`), as a pgwire session keeps them for simple
     /// queries. A lock held only to decide and to learn, never across a
@@ -713,6 +716,8 @@ impl NativeSession {
             sequence_values: StdArc::default(),
             temp_tables: std::sync::Mutex::new(Vec::new()),
             temp_session: fastrand::u64(..),
+            #[cfg(feature = "sharding")]
+            gateway_told: Default::default(),
             text_shapes: std::sync::Mutex::new(std::collections::HashMap::new()),
             statement_timeout_ms: None,
             tenant_timeout_ms: None,
@@ -1925,6 +1930,19 @@ impl NativeSession {
             read_only: false,
             computed: Default::default(),
         }
+    }
+
+    /// What changed of what the connection holds, for a gateway that asked
+    /// (`gateway_report`). Called after each request of it.
+    #[cfg(feature = "sharding")]
+    pub(crate) fn reports(&self) -> Vec<super::gateway_report::Report> {
+        let temporary = {
+            let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
+            temps.iter().any(|t| self.database.has_table(&t.real))
+        };
+        // (Another request of a shared connection may hold it: told then.)
+        let Ok(slot) = self.state.try_lock() else { return Vec::new() };
+        self.gateway_told.lock().unwrap_or_else(|e| e.into_inner()).native(slot.as_ref(), temporary)
     }
 
     /// Takes back the temporary tables a statement's session made or dropped.
