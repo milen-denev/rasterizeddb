@@ -139,6 +139,9 @@ async fn an_untyped_parameter_is_described_by_what_it_stands_beside() {
         ("select $1::int4range", &[3904]),
         ("insert into w (id, d, j) values ($1, $2, $3)", &[23, 1082, 3802]),
         ("update w set iv = $1 where ts > $2", &[1186, 1114]),
+        ("with x as (insert into w values ($1, $2) returning id) select * from x", &[23, 20]),
+        ("with x as (insert into w (d, id) values ($1, $2) returning id) select t from w where d = $1 and big > $3", &[1082, 23, 20]),
+        ("with q as (select 1 as a) insert into w (id, iv) values ($1, $2)", &[23, 1186]),
     ] {
         let (params, _) = described(&db, &mut s, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
         assert_eq!(params, want, "{sql}");

@@ -369,3 +369,20 @@ async fn a_malformed_constant_is_refused() {
         assert!(q(&db, &mut s, sql).await.is_err(), "{sql}");
     }
 }
+
+/// `id=ANY(…)` with no space before the quantifier was a function that does
+/// not exist.
+#[tokio::test]
+async fn a_quantifier_directly_after_its_operator() {
+    let cases = [
+        ("id=any(array[1,2])", "1 2"),
+        ("id=ANY('{1,2}'::int[])", "1 2"),
+        ("t<>all(array['p','q'])", "3 5"),
+        ("2=any(ia)", "2"),
+        ("id>any(array[2]) AND id<=all(array[5,4])", "3 4"),
+        ("id=any(SELECT k FROM iv WHERE k<3)", "1 2"),
+        ("t like any(array['p%','r'])", "1 3"),
+        ("(id=any(array[1]))=true", "1"),
+    ];
+    finds("iv", IV, &cases).await;
+}

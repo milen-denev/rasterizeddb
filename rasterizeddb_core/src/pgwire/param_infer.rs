@@ -940,12 +940,33 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
     let mut oids: Vec<Option<i32>> = (0..count)
         .map(|i| declared.get(i).copied().filter(|o| *o != 0))
         .collect();
+    // An `INSERT` within the statement (`WITH x AS (INSERT …)`, `WITH … INSERT
+    // …`) by itself first: its rows are read by its own columns.
+    for at in (1..toks.len()).filter(|i| toks[*i].keyword("INSERT") && toks.get(i + 1).is_some_and(|t| t.keyword("INTO"))) {
+        let mut depth = 0usize;
+        let inside = toks[at..].iter().take_while(|t| {
+            match t {
+                Tok::Open => depth += 1,
+                Tok::Close if depth == 0 => return false,
+                Tok::Close => depth -= 1,
+                _ => {}
+            }
+            true
+        });
+        let inside: Vec<Tok> = inside.cloned().collect();
+        oids = infer_tokens(database, &inside, declared, scratch, oids);
+    }
+    infer_tokens(database, &toks, declared, scratch, oids)
+}
+
+/// [`infer_placed`] of the statement `toks`, for those of `oids` not known.
+fn infer_tokens(database: &Database, toks: &[Tok], declared: &[i32], scratch: &Scratch, mut oids: Vec<Option<i32>>) -> Vec<Option<i32>> {
     if oids.iter().all(Option::is_some) {
         return oids;
     }
 
-    let rel = relations(&toks);
-    let insert_columns = insert_columns(database, &toks);
+    let rel = relations(toks);
+    let insert_columns = insert_columns(database, toks);
 
     let set = |n: usize, oid: Option<i32>, oids: &mut Vec<Option<i32>>| {
         if n == 0 || n > oids.len() || oids[n - 1].is_some() {
@@ -1014,8 +1035,8 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         }
     }
 
-    let encl = enclosing(&toks);
-    let context = Context { database, toks: &toks, rel: &rel, scratch, declared };
+    let encl = enclosing(toks);
+    let context = Context { database, toks: toks, rel: &rel, scratch, declared };
     for (i, t) in toks.iter().enumerate() {
         let Tok::Param(n) = t else { continue };
         let n = *n;
@@ -1028,12 +1049,12 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         // `$n::type` — the cast is what the client asked for.
         if toks.get(i + 1) == Some(&Tok::Cast) {
             if matches!(toks.get(i + 2), Some(Tok::Ident(..))) {
-                set(n, type_at(&toks, i + 2), &mut oids);
+                set(n, type_at(toks, i + 2), &mut oids);
                 continue;
             }
         }
         // `CAST($n AS type)`.
-        if let Some(Some(oid)) = cast_call_type(&toks, i) {
+        if let Some(Some(oid)) = cast_call_type(toks, i) {
             set(n, Some(oid), &mut oids);
             continue;
         }
@@ -1064,7 +1085,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         // them. n8n's outbox drain binds `make_interval(secs => $1)`; told
         // `text`, a client that types its binds (tokio-postgres, JDBC,
         // Npgsql) refused to send a number.
-        if let Some(oid) = make_interval_arg(&toks, &encl, i).or_else(|| set_config_arg(&toks, &encl, i)) {
+        if let Some(oid) = make_interval_arg(toks, &encl, i).or_else(|| set_config_arg(toks, &encl, i)) {
             set(n, Some(oid), &mut oids);
             continue;
         }
@@ -1081,7 +1102,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             && prev(2).is_some_and(|p| p.keyword("ANY") || p.keyword("ALL") || p.keyword("SOME"))
             && prev(3).is_some_and(is_comparison)
         {
-            let element = column_at(database, &rel, scratch, &toks, i.checked_sub(4));
+            let element = column_at(database, &rel, scratch, toks, i.checked_sub(4));
             let array = element.and_then(compared_array_of);
             if array.is_some() {
                 set(n, array, &mut oids);
@@ -1090,12 +1111,12 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         }
         // A parameter alone in parentheses stands where they do:
         // `SET v = ($1)`, `WHERE v = (($1))` (not a call's argument, `f($1)`).
-        let (lo, hi) = around(&toks, i);
+        let (lo, hi) = around(toks, i);
         let before = |k: usize| lo.checked_sub(k).and_then(|j| toks.get(j));
         // `col <op> $n`, `col NOT LIKE $n`.
         if before(1).is_some_and(is_comparison) {
             let col = if before(2).is_some_and(|p| p.keyword("NOT")) { lo.checked_sub(3) } else { lo.checked_sub(2) };
-            if let Some(oid) = column_at(database, &rel, scratch, &toks, col) {
+            if let Some(oid) = column_at(database, &rel, scratch, toks, col) {
                 set(n, Some(oid), &mut oids);
                 continue;
             }
@@ -1103,7 +1124,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             // `lower(s) LIKE $1`): the parameter is text, as PostgreSQL
             // resolves an unknown beside text. Inlined as the number its
             // text looked like, it met the text as `text = integer` (42883).
-            if before(2) == Some(&Tok::Close) && text_call_before(&toks, lo - 2) {
+            if before(2) == Some(&Tok::Close) && text_call_before(toks, lo - 2) {
                 set(n, Some(TEXT), &mut oids);
                 continue;
             }
@@ -1112,13 +1133,13 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             // say it (`operand_type_before`). `coalesce(s, 'none') = $1` and
             // `(dt::text) = $1` bound to a value that looks like a number
             // were refused as `text = integer`.
-            match lo.checked_sub(2).and_then(|end| operand_type_before(&toks, end)) {
+            match lo.checked_sub(2).and_then(|end| operand_type_before(toks, end)) {
                 Some(Operand::Type(oid)) => {
                     set(n, Some(oid), &mut oids);
                     continue;
                 }
                 Some(Operand::ColumnAt(at)) => {
-                    if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(at)) {
+                    if let Some(oid) = column_at(database, &rel, scratch, toks, Some(at)) {
                         set(n, Some(oid), &mut oids);
                         continue;
                     }
@@ -1136,24 +1157,24 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             }
         }
         // `x IS [NOT] DISTINCT FROM $n`, as `x = $n`.
-        if let Some(end) = distinct_before(&toks, lo) {
-            let of_operand = || match operand_type_before(&toks, end) {
+        if let Some(end) = distinct_before(toks, lo) {
+            let of_operand = || match operand_type_before(toks, end) {
                 Some(Operand::Type(oid)) => Some(oid),
-                Some(Operand::ColumnAt(at)) => column_at(database, &rel, scratch, &toks, Some(at)),
+                Some(Operand::ColumnAt(at)) => column_at(database, &rel, scratch, toks, Some(at)),
                 None => None,
             };
             let text = || {
                 (matches!(toks.get(end), Some(Tok::Str | Tok::Param(_)))
-                    || (toks.get(end) == Some(&Tok::Close) && text_call_before(&toks, end)))
+                    || (toks.get(end) == Some(&Tok::Close) && text_call_before(toks, end)))
                 .then_some(TEXT)
             };
-            if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(end)).or_else(of_operand).or_else(text) {
+            if let Some(oid) = column_at(database, &rel, scratch, toks, Some(end)).or_else(of_operand).or_else(text) {
                 set(n, Some(oid), &mut oids);
                 continue;
             }
         }
         // `$n <op> x::type`: the cast's type, not the column's under it.
-        if let Some(at) = compared_after(&toks, hi)
+        if let Some(at) = compared_after(toks, hi)
             && toks.get(at + 1) == Some(&Tok::Cast)
             && let Some(Tok::Ident(None, ty)) = toks.get(at + 2)
             && !matches!(toks.get(at + 3), Some(Tok::Op(_) | Tok::Cast | Tok::Other | Tok::Bracket | Tok::Open))
@@ -1164,8 +1185,8 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         }
         // `$n IS [NOT] DISTINCT FROM col`.
         if !toks.get(hi + 1).is_some_and(is_comparison)
-            && let Some(at) = compared_after(&toks, hi)
-            && let Some(oid) = column_at(database, &rel, scratch, &toks, Some(at)).or_else(|| {
+            && let Some(at) = compared_after(toks, hi)
+            && let Some(oid) = column_at(database, &rel, scratch, toks, Some(at)).or_else(|| {
                 let unknown = matches!(toks.get(at), Some(Tok::Str | Tok::Param(_))) && toks.get(at + 1) != Some(&Tok::Cast);
                 unknown.then_some(TEXT)
             })
@@ -1183,7 +1204,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         }
         // `$n <op> col`.
         if toks.get(hi + 1).is_some_and(is_comparison) {
-            if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(hi + 2)) {
+            if let Some(oid) = column_at(database, &rel, scratch, toks, Some(hi + 2)) {
                 set(n, Some(oid), &mut oids);
                 continue;
             }
@@ -1195,7 +1216,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             && toks.get(in_at + 2).is_some_and(|t| t.keyword("SELECT"))
             && toks.get(in_at + 4).is_some_and(|t| t.keyword("FROM"))
         {
-            if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(in_at + 3)) {
+            if let Some(oid) = column_at(database, &rel, scratch, toks, Some(in_at + 3)) {
                 set(n, Some(oid), &mut oids);
                 continue;
             }
@@ -1209,7 +1230,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         } else {
             None
         };
-        if let Some(oid) = column_at(database, &rel, scratch, &toks, between_col) {
+        if let Some(oid) = column_at(database, &rel, scratch, toks, between_col) {
             set(n, Some(oid), &mut oids);
             continue;
         }
@@ -1220,7 +1241,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         }
         if k >= 2 && toks[k - 1] == Tok::Open && toks[k - 2].keyword("IN") {
             let col = if k >= 4 && toks[k - 3].keyword("NOT") { k - 4 } else { k - 3 };
-            if let Some(oid) = column_at(database, &rel, scratch, &toks, Some(col)) {
+            if let Some(oid) = column_at(database, &rel, scratch, toks, Some(col)) {
                 set(n, Some(oid), &mut oids);
             }
         }

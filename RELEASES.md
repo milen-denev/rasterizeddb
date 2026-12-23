@@ -55,6 +55,7 @@ This release keeps the databases of different customers on one server further ap
 
 ### Queries
 
+- **`id=ANY(ARRAY[1, 2])` works without a space before `ANY`, `SOME` or `ALL`.** It was refused (`0A000`, function 'ANY' is not supported yet).
 - **An `UPDATE` or `DELETE` of a partitioned table that reads the same table reads it as it was before the statement**, in every partition, as in PostgreSQL: `UPDATE p SET v = v + (SELECT sum(v) FROM p)` adds one sum to every row. In a conflict with another writer the statement is run again, up to four times, and then fails with 40001.
 - **A large result is sent while it is read.** A plain `SELECT` from one table over the PostgreSQL protocol starts sending once 4 MiB of rows are gathered, instead of after the last one: the first rows come sooner and the server does not hold the whole result. It applies to a read whose rows are each finished by themselves, computed columns included (no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window or row lock), from a table without partitions. When a client reads slowly, or a writer waits for the table, the rest is gathered in memory as before. **An error found late in the scan now comes after rows were sent**, as in PostgreSQL. `RDB_RESULT_STREAMING=0` in the server's environment turns it off.
 - **`NUMERIC` is computed as exactly in `WHERE`, `GROUP BY` and `HAVING` as in a select list.** Products, quotients and literals with more than nine decimal places were cut or refused in a `WHERE`, and a computed `GROUP BY` key merged values that differ after the ninth place. `HAVING` reads arithmetic, casts and calls over aggregates.
@@ -110,6 +111,7 @@ This release keeps the databases of different customers on one server further ap
 - `UPDATE … FROM` computes with the source's dates, times and addresses (`SET d = s.d + 1`). `numrange` containment works for numbers with more than nine decimal places.
 - **A name without `AS` is read after any expression**, also in nested queries, `INSERT … SELECT`, `WITH` and `CREATE TABLE … AS`: `SELECT 'x' || a v`. Aliases with a dot, a quote, a comma or a parenthesis work, as Hasura and PostgREST write them.
 - **More of whole rows**: `count(t)`, `t IS NULL`, `jsonb_agg(DISTINCT t)`, `json_object_agg(k, t ORDER BY …)`, the rows of `USING` and `NATURAL` joins and of functions, `RETURNING t.*, x`, and `json_to_record` and `json_to_recordset`.
+- **Untyped parameters of an `INSERT` inside a `WITH`, or after one, take the columns' types.** They were described as `text`, so drivers that send typed values refused a number.
 - **asyncpg reads arrays, enums, domains and ranges**, also through SQLAlchemy. Its lookup of a type was answered in types it does not read, so any query with such a column or parameter failed.
 - **Drivers**: a cast parameter (`$1::time`, `$1::bytea`, `$1::jsonb`) has its type and binary form everywhere, arrays of enums and `oid[]` are described as arrays, `MOVE`, `FETCH` and `CLOSE` work on a cursor opened through the protocol (asyncpg's `cursor.forward()`), binary `COPY … TO STDOUT` works with psycopg's `copy.rows()`, and `percentile_cont(0.5::float8)` is accepted.
 

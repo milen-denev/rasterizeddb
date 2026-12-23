@@ -2255,8 +2255,48 @@ fn bare_alias_cut(item: &str) -> &str {
     }
 }
 
+/// `id=ANY(ARRAY[1, 2])` with a space between the operator and the
+/// quantifier, as its readers take it: written together, `ANY` was a function
+/// that does not exist (`0A000`), or a part of a column's name.
+fn quantifiers_apart(sql: &str) -> Option<String> {
+    if !["any", "all", "some"].iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes())) {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut out: Option<String> = None;
+    let (mut i, mut copied) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let end = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
+        if i > 0
+            && b"=<>~*!@&|#".contains(&bytes[i - 1])
+            && [&b"ANY"[..], b"ALL", b"SOME"].iter().any(|w| bytes[i..end].eq_ignore_ascii_case(w))
+            && bytes[end..].trim_ascii_start().first() == Some(&b'(')
+        {
+            let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 8));
+            o.push_str(&sql[copied..i]);
+            o.push(' ');
+            copied = i;
+        }
+        i = end;
+    }
+    let mut out = out?;
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(sql);
+    if let Some(t) = quantifiers_apart(&text) {
+        text = Cow::Owned(t);
+    }
     // Before the casts go: the constant is read as the array's type.
     if let Some(t) = constant_of_an_array(&text) {
         text = Cow::Owned(t);
@@ -8545,6 +8585,7 @@ mod multibyte_text_tests {
             ("named_windows", |s| drop(named_windows(s))),
             ("derived_column_lists", |s| drop(derived_column_lists(s))),
             ("statement_shorthands", |s| drop(statement_shorthands(s))),
+            ("quantifiers_apart", |s| drop(quantifiers_apart(s))),
             ("flatten_whitespace", |s| drop(flatten_whitespace(s))),
             ("identifier_with_doubled_quote", |s| { let _ = identifier_with_doubled_quote(s); }),
             ("typed_literals_as_casts", |s| drop(typed_literals_as_casts(s))),
@@ -8811,6 +8852,18 @@ mod spaced_identifier_tests {
             quantified_array_operators("SELECT '{10.0.0.9}'::text[]::inet[]").as_deref(),
             Some("SELECT '{10.0.0.9}'::inet[]"),
         );
+    }
+
+    #[test]
+    fn a_quantifier_needs_no_space_before_it() {
+        assert_eq!(
+            quantifiers_apart("SELECT 1=any(ARRAY[1]), 'x=any(' FROM t WHERE id=ANY ('{1}') AND s<>all(b) AND many=1").as_deref(),
+            Some("SELECT 1= any(ARRAY[1]), 'x=any(' FROM t WHERE id= ANY ('{1}') AND s<> all(b) AND many=1")
+        );
+        for none in ["SELECT 1 = ANY(a)", "SELECT x=any_of(a), y=some", "SELECT '=any(' -- =any(1)", "SELECT 1 UNION ALL (SELECT 2)"] {
+            assert_eq!(quantifiers_apart(none), None, "{none}");
+        }
+        assert_eq!(statement_shorthands("SELECT id FROM t WHERE id=ANY(ARRAY[1])"), "SELECT id FROM t WHERE id= ANY(ARRAY[1])");
     }
 
     #[test]
