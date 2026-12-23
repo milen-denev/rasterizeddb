@@ -1073,6 +1073,12 @@ impl RowLocks {
         self.waits_len.store(waits.len(), Ordering::Release);
     }
 
+    /// Every wait for another transaction's row or referenced key that has
+    /// lasted [`DEADLOCK_TIMEOUT`]: who waits, and for whom. For `pg_locks`.
+    pub fn listed_waits(&self) -> Vec<(TxId, SmallVec<[TxId; 4]>)> {
+        self.waits().iter().map(|(waiter, blockers)| (*waiter, blockers.clone())).collect()
+    }
+
     /// `waiter` is no longer waiting — it got the lock, gave up, or ended.
     pub fn clear_waiting(&self, waiter: TxId) {
         self.clear_waiting_owner(self.owner_of(waiter));

@@ -700,6 +700,18 @@ impl Default for TableLockConfig {
     }
 }
 
+/// One table lock held or waited for, as `pg_locks` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ListedLock {
+    /// The table's name as it is locked: with its letters lowercased.
+    pub table: Arc<str>,
+    pub owner: LockOwner,
+    pub mode: TableMode,
+    pub granted: bool,
+    /// Taken on the weak-mode fast path.
+    pub fast: bool,
+}
+
 /// What the fast path decided.
 enum Fast {
     Granted,
@@ -1204,6 +1216,49 @@ impl TableLocks {
         let fast = self.shard(shard_of(owner)).held_on(owner, table);
         let main = self.main();
         fast.union(main.tables.get(table).map_or(ModeSet::EMPTY, |t| t.held_by(owner)))
+    }
+
+    /// Every table lock held or waited for now. Each part is read under its own
+    /// mutex, so beside running statements the whole is no single moment's.
+    pub fn listed(&self) -> Vec<ListedLock> {
+        let mut out: Vec<ListedLock> = Vec::new();
+        for index in 0..self.shards.len() {
+            for (owner, list) in &self.shard(index).held {
+                for (table, set) in list {
+                    out.extend(set.iter().map(|mode| ListedLock {
+                        table: table.clone(),
+                        owner: *owner,
+                        mode,
+                        granted: true,
+                        fast: true,
+                    }));
+                }
+            }
+        }
+        let main = self.main();
+        for (table, state) in &main.tables {
+            for (owner, set) in &state.holders {
+                out.extend(set.iter().map(|mode| ListedLock {
+                    table: table.clone(),
+                    owner: *owner,
+                    mode,
+                    granted: true,
+                    fast: false,
+                }));
+            }
+            out.extend(state.waiters.iter().map(|w| ListedLock {
+                table: table.clone(),
+                owner: w.owner,
+                mode: w.mode,
+                granted: false,
+                fast: false,
+            }));
+        }
+        drop(main);
+        // One moved from its shard to the main table in between is there twice.
+        out.sort();
+        out.dedup_by(|a, b| (&a.table, a.owner, a.mode, a.granted) == (&b.table, b.owner, b.mode, b.granted));
+        out
     }
 
     /// The tables `owner` holds ACCESS EXCLUSIVE on, in no order. A strong

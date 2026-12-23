@@ -92,6 +92,28 @@ fn every_lock_table_mode_maps_to_one_never_weaker() {
     }
 }
 
+#[test]
+fn what_is_held_and_waited_for_is_listed() {
+    let locks = TableLocks::new();
+    assert!(granted(locks.request(owner(10), "a", RXm, WaitRole::Other)));
+    assert!(granted(locks.request(owner(11), "B", ASm, WaitRole::Other)));
+    let seen = |locks: &TableLocks| -> Vec<String> {
+        let one = |l: &ListedLock| {
+            format!("{} {} {} {}{}", l.table, l.owner.id(), l.mode.short(), l.granted, if l.fast { " fast" } else { "" })
+        };
+        locks.listed().iter().map(one).collect()
+    };
+    assert_eq!(seen(&locks), ["a 10 RX true fast", "b 11 AS true fast"]);
+    let waits = queued(locks.request(owner(12), "a", Xm, WaitRole::Other));
+    assert_eq!(seen(&locks), ["a 10 RX true", "a 12 X false", "b 11 AS true fast"]);
+    locks.release_owner(owner(10));
+    assert_eq!(waits.outcome(), WaitOutcome::Granted);
+    assert_eq!(seen(&locks), ["a 12 X true", "b 11 AS true fast"]);
+    locks.release_owner(owner(12));
+    locks.release_owner(owner(11));
+    assert!(locks.listed().is_empty());
+}
+
 /// A reader passes LOCK TABLE in the modes PostgreSQL lets it pass, a writer
 /// in none of them, and a second mover waits for the first.
 #[test]
