@@ -1403,7 +1403,8 @@ pub fn json_table_columns(spec: &str) -> Option<(Vec<JsonColumn>, bool)> {
             let literal = c.text(i - 1);
             literal.strip_prefix('\'')?.strip_suffix('\'')?.replace("''", "'")
         } else {
-            format!("$.{}", serde_json::to_string(&name).ok()?)
+            // The key is the name as it was written, not as it is stored.
+            format!("$.{}", serde_json::to_string(&crate::core::sql_scan::shown_spaces(&name)).ok()?)
         };
         let (behaviour, end) = behaviour(&c, i, c.tokens.len(), if wanted == Wanted::Exists { "FALSE" } else { "NULL" })?;
         if end != c.tokens.len() {

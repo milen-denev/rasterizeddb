@@ -532,6 +532,118 @@ pub(crate) fn operand_start(tokens: &[Token], i: usize) -> Option<usize> {
     Some(j)
 }
 
+/// Where the left side of the `DIV` at `i` starts: MySQL gives `DIV` the
+/// rank of `*`, `/` and `%` and reads them from the left, so it is all of
+/// `a * b` in `a * b DIV c`. Read in the statement's own tokens.
+fn dividend_start(tokens: &[Token], i: usize) -> Option<usize> {
+    let mut end = i;
+    loop {
+        let mut start = factor_start(tokens, end)?;
+        // `a / -b DIV c`: the signs before it, when nothing they could
+        // subtract from is there.
+        while start > 0
+            && ["-", "+", "~"].iter().any(|s| tokens[start - 1].is_op(s))
+            && (start == 1 || !ends_an_operand(&tokens[start - 2]))
+        {
+            start -= 1;
+        }
+        let chained = start > 1
+            && (["*", "/", "%", "^"].iter().any(|o| tokens[start - 1].is_op(o))
+                || tokens[start - 1].is_word("DIV")
+                || tokens[start - 1].is_word("MOD"))
+            && ends_an_operand(&tokens[start - 2]);
+        if !chained {
+            return Some(start);
+        }
+        end = start - 1;
+    }
+}
+
+/// Whether `token` can be the last of an operand.
+fn ends_an_operand(token: &Token) -> bool {
+    match &token.tok {
+        Tok::Op(o) => o == ")",
+        Tok::Word(w) => {
+            !BEFORE_AN_OPERAND.iter().chain(&["DIV", "MOD", "BINARY", "REGEXP", "RLIKE", "INTERVAL"]).any(|b| w.eq_ignore_ascii_case(b))
+        }
+        _ => true,
+    }
+}
+
+/// Where the one factor that ends just before `end` starts: a value, a call,
+/// a group, a `CASE … END`, a column's JSON path.
+fn factor_start(tokens: &[Token], end: usize) -> Option<usize> {
+    let (mut end, mut last) = (end, end.checked_sub(1)?);
+    while last >= 2 && (tokens[last - 1].is_op("->") || tokens[last - 1].is_op("->>")) {
+        end = last - 1;
+        last = end - 1;
+    }
+    if tokens[last].is_word("END") {
+        let mut open = 0usize;
+        for j in (0..=last).rev() {
+            if tokens[j].is_word("END") {
+                open += 1;
+            } else if tokens[j].is_word("CASE") {
+                open -= 1;
+                if open == 0 {
+                    return Some(j);
+                }
+            }
+        }
+        return None;
+    }
+    if !ends_an_operand(&tokens[last]) {
+        return None;
+    }
+    let start = operand_start(tokens, end)?;
+    // `a MOD (b) DIV c`: an operator there, where `MOD(a, b)` is a call.
+    let operator = tokens[last].is_op(")")
+        && (tokens[start].is_word("DIV")
+            || (tokens[start].is_word("MOD") && split_commas(&tokens[start + 2..last]).len() < 2));
+    Some(if operator { start + 1 } else { start })
+}
+
+/// Where the right side of a `DIV`, starting at `i`, ends (inclusive): one
+/// factor, its signs, and what binds closer than `DIV` (`^`, a JSON path).
+fn divisor_end(tokens: &[Token], i: usize) -> Option<usize> {
+    let mut at = i;
+    loop {
+        while tokens.get(at).is_some_and(|t| t.is_op("-") || t.is_op("+") || t.is_op("~")) {
+            at += 1;
+        }
+        let mut end = if tokens.get(at)?.is_word("CASE") {
+            let mut open = 0usize;
+            (at..tokens.len()).find(|&j| {
+                open += usize::from(tokens[j].is_word("CASE"));
+                open -= usize::from(tokens[j].is_word("END"));
+                open == 0
+            })?
+        } else {
+            operand_end(tokens, at)?
+        };
+        while tokens.get(end + 1).is_some_and(|o| o.is_op("->") || o.is_op("->>")) && end + 2 < tokens.len() {
+            end += 2;
+        }
+        if !tokens.get(end + 1).is_some_and(|o| o.is_op("^")) {
+            return Some(end);
+        }
+        at = end + 2;
+    }
+}
+
+/// `operand` as DIV reads it: a string by itself is the number it starts
+/// with, 0 when it starts with none.
+fn numeric_operand(operand: Vec<Token>) -> Vec<Token> {
+    let Some(text) = str_of(&operand) else { return operand };
+    let text = text.trim_start();
+    let sign = usize::from(text.starts_with(['-', '+']));
+    let whole = sign + text[sign..].bytes().take_while(u8::is_ascii_digit).count();
+    let part = text[whole..].strip_prefix('.').map_or(0, |rest| 1 + rest.bytes().take_while(u8::is_ascii_digit).count());
+    let number = &text[..whole + part];
+    let number = if number.bytes().any(|b| b.is_ascii_digit()) { number.trim_start_matches('+') } else { "0" };
+    vec![Token::raw(format!("({number})"))]
+}
+
 /// Where the operand starting at `i` ends (inclusive).
 pub(crate) fn operand_end(tokens: &[Token], i: usize) -> Option<usize> {
     let mut j = i;
@@ -827,11 +939,17 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 4);
     let mut i = 0usize;
     let n = tokens.len();
-    // The last DIV's quotient: where it starts and ends in `out`, and how
-    // many are in it.
+    // The last DIV's quotient: the token it starts at, how many are in it,
+    // and the token after it.
     let mut quotient_at = (0usize, 0usize, 0usize);
+    // Where in `out` what each token became starts, for the tokens a value
+    // can begin at.
+    let mut placed = vec![usize::MAX; if tokens.iter().any(|t| t.is_word("DIV")) { n } else { 0 }];
     while i < n {
         let t = &tokens[i];
+        if let Some(place) = placed.get_mut(i) {
+            *place = out.len();
+        }
         // Function calls: a word directly followed by `(`.
         if let Tok::Word(word) = &t.tok {
             if tokens.get(i + 1).is_some_and(|p| p.is_op("("))
@@ -875,6 +993,10 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                     out.push(Token::raw("rdb_mysql_number("));
                 }
                 out.push(t.clone());
+                // `AND (a) DIV b`: the group is DIV's, `AND` is not.
+                if let Some(place) = placed.get_mut(i + 1) {
+                    *place = out.len();
+                }
                 let mut open = tokens[i + 1].clone();
                 open.space = false;
                 out.push(open);
@@ -958,32 +1080,31 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                         out.push(v);
                     }
                     "DIV" => {
-                        let (start, levels) = match quotient_at {
-                            // `a DIV b DIV c` is `(a DIV b) DIV c`.
-                            (start, end, levels) if levels > 0 && end == out.len() => (start, levels + 1),
-                            _ => (
-                                operand_start(&out, out.len()).ok_or_else(|| MyError::syntax("DIV needs operands"))?,
-                                1,
-                            ),
+                        // `a DIV b DIV c` is `(a DIV b) DIV c`: the last
+                        // quotient is where a walk back over it would end.
+                        let from = match quotient_at {
+                            (from, levels, at) if levels > 0 && at == i => from,
+                            _ => dividend_start(&tokens, i).ok_or_else(|| MyError::syntax("DIV needs operands"))?,
                         };
+                        let start = placed[from];
+                        if start > out.len() {
+                            return Err(MyError::syntax("DIV needs operands"));
+                        }
+                        let levels = if quotient_at.1 > 0 && placed[quotient_at.0] >= start { quotient_at.1 + 1 } else { 1 };
                         // Deeper than the engine reads.
                         if levels > DEEPEST_DIV {
                             return Err(MyError::new(1436, "HY000", crate::core::stack_limit::MESSAGE));
                         }
-                        let mut end = operand_end(&tokens, i + 1)
-                            .ok_or_else(|| MyError::syntax("DIV needs operands"))?;
-                        while tokens.get(end + 1).is_some_and(|o| o.is_op("->") || o.is_op("->>")) && end + 2 < n {
-                            end += 2;
-                        }
+                        let end = divisor_end(&tokens, i + 1).ok_or_else(|| MyError::syntax("DIV needs operands"))?;
                         // A chain moves what it has at each DIV.
                         crate::core::cancel::text_read((out.len() - start) * 8);
-                        let left: Vec<Token> = out.drain(start..).collect();
-                        let right = rewrite_expr(tokens[i + 1..=end].to_vec(), cx)?;
+                        let left: Vec<Token> = numeric_operand(out.drain(start..).collect());
+                        let right = numeric_operand(rewrite_expr(tokens[i + 1..=end].to_vec(), cx)?);
                         // MySQL's DIV is a BIGINT whatever its operands.
                         let mut quotient = call("div", vec![left, right]);
                         quotient.push(Token::raw("::bigint"));
                         out.extend(wrap(quotient));
-                        quotient_at = (start, out.len(), levels);
+                        quotient_at = (from, levels, end + 1);
                         i = end + 1;
                         continue;
                     }
@@ -2276,7 +2397,7 @@ fn engine_column(name: &str) -> String {
 }
 
 /// The engine's name for a relation as a MySQL statement writes it: lower
-/// case, a space in the form the catalogue keeps.
+/// case, a space and punctuation in the form the catalogue keeps.
 pub(crate) fn stored_name(name: &str) -> String {
     stored_key(name).into_owned()
 }
@@ -2284,10 +2405,10 @@ pub(crate) fn stored_name(name: &str) -> String {
 /// [`stored_name`] without a copy when the name is that already, as most
 /// are: read for every relation of every statement.
 pub(crate) fn stored_key(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.bytes().all(|b| b.is_ascii() && b != b' ' && !b.is_ascii_uppercase()) {
-        return std::borrow::Cow::Borrowed(name);
+    if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return crate::core::sql_scan::stored_identifier(name);
     }
-    std::borrow::Cow::Owned(name.to_lowercase().replace(' ', crate::core::sql_scan::SPACE_IN_NAME))
+    std::borrow::Cow::Owned(crate::core::sql_scan::stored_identifier(&name.to_lowercase()).into_owned())
 }
 
 /// The table name a statement names at `tokens[i]` (`db.t` keeps `t`), and
@@ -5894,6 +6015,14 @@ mod tests {
             ("a DIV b DIV c > 1", "(div((div(a,b)::bigint),c)::bigint)>1"),
             ("a DIV -2 = b / 2", "(div(a,-2)::bigint)=b*1.0/2"),
             ("a DIV (b + 1) = 1", "(div(a,(b+1))::bigint)=1"),
+            ("(a) DIV b = 1", "(div((a),b)::bigint)=1"),
+            ("NOT (a + 1) DIV (b) = 1", "NOT(div((a+1),(b))::bigint)=1"),
+            // `*`, `/`, `%` and DIV are read from the left; `+` waits.
+            ("a * b DIV 2 = 1", "(div(a*b,2)::bigint)=1"),
+            ("a + (b) DIV 2 * c = 1", "a+(div((b),2)::bigint)*c=1"),
+            ("c - a * -b DIV 2 DIV x = 1", "c-(div((div(a*-b,2)::bigint),x)::bigint)=1"),
+            ("CASE WHEN a > 0 THEN 9 ELSE 4 END DIV 2 = 1", "(div(CASEWHENa>0THEN9ELSE4END,2)::bigint)=1"),
+            ("'9x' DIV '2' = 4", "(div((9),(2))::bigint)=4"),
             ("x.a DIV y.b IN (1 DIV 1, 2 DIV 1)", "(div(x.a,y.b)::bigint)IN((div(1,1)::bigint),(div(2,1)::bigint))"),
         ] {
             assert_eq!(where_of(sql), want, "{sql}");

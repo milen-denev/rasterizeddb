@@ -427,6 +427,18 @@ fn run(
     })
 }
 
+/// The names a row of sequence `name` may stand under, as SQL literals: the
+/// one it is stored under now, and the one 1.2.9 and older gave it
+/// (`sql_scan::once_stored`).
+fn spellings(name: &str) -> String {
+    let now = crate::core::sql_scan::stored_identifier(name);
+    let once = crate::core::sql_scan::once_stored(name);
+    if now == once {
+        return crate::auth::quote(&now);
+    }
+    format!("{}, {}", crate::auth::quote(&now), crate::auth::quote(&once))
+}
+
 /// The sequences `tx` sees, by name (all of them for `None`).
 pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option<TxId>) -> Result<Vec<SequenceDef>, String> {
     if !database.has_table(SEQUENCE_TABLE) {
@@ -436,7 +448,7 @@ pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option
         Some([]) => return Ok(Vec::new()),
         Some(names) => format!(
             " WHERE name IN ({})",
-            names.iter().map(|n| crate::auth::quote(n)).collect::<Vec<_>>().join(", ")
+            names.iter().map(|n| spellings(n)).collect::<Vec<_>>().join(", ")
         ),
         None => String::new(),
     };
@@ -459,7 +471,7 @@ pub async fn load(database: &Arc<Database>, names: Option<&[String]>, tx: Option
         };
         let flag = |i: usize| bytes(i).first().copied().unwrap_or(0) != 0;
         out.push(SequenceDef {
-            name: text(0),
+            name: crate::core::sql_scan::stored_identifier(&text(0)).into_owned(),
             data_type: text(1),
             increment: int(2),
             min: int(3),
@@ -484,7 +496,7 @@ pub async fn store(database: &Arc<Database>, def: &SequenceDef, previous: Option
     let sql = match previous {
         Some(previous) => format!(
             "UPDATE {SEQUENCE_TABLE} SET name = {}, data_type = {}, increment = {}, minvalue = {}, maxvalue = {}, \
-             start_value = {}, cache_size = {}, cycle = {}, last_value = {}, is_called = {}, owned_by = {} WHERE name = {}",
+             start_value = {}, cache_size = {}, cycle = {}, last_value = {}, is_called = {}, owned_by = {} WHERE name IN ({})",
             quote(&def.name),
             quote(&def.data_type),
             def.increment,
@@ -496,7 +508,7 @@ pub async fn store(database: &Arc<Database>, def: &SequenceDef, previous: Option
             def.last_value,
             def.is_called,
             quote(&def.owned_by),
-            quote(previous)
+            spellings(previous)
         ),
         None => format!(
             "INSERT INTO {SEQUENCE_TABLE} (name, data_type, increment, minvalue, maxvalue, start_value, cache_size, \
@@ -520,7 +532,7 @@ pub async fn store(database: &Arc<Database>, def: &SequenceDef, previous: Option
 
 /// Deletes the sequence `name`'s row.
 pub async fn remove(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
-    let sql = format!("DELETE FROM {SEQUENCE_TABLE} WHERE name = {}", crate::auth::quote(name));
+    let sql = format!("DELETE FROM {SEQUENCE_TABLE} WHERE name IN ({})", spellings(name));
     run(database, &sql, tx).await.map(|_| ())
 }
 
@@ -577,8 +589,8 @@ pub async fn flush(database: &Arc<Database>) {
     }
     for (name, target) in sequence::explicit_needing_reserve(database.id) {
         let sql = format!(
-            "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name = {}",
-            crate::auth::quote(&name)
+            "UPDATE {SEQUENCE_TABLE} SET last_value = {target}, is_called = TRUE WHERE name IN ({})",
+            spellings(&name)
         );
         // Each node's own reservation under certified replication: not
         // replicated (a sequence's row would be every writer's hot spot).

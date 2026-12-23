@@ -1597,9 +1597,25 @@ pub fn has_admin_option(rows: &[AclRow], actor: &str, role: &str) -> bool {
     rows.iter().any(|r| r.privilege == "MEMBER" && r.grantable && r.relation == relation && mine.contains(&r.grantee))
 }
 
+/// The name `rows` hold `relation`'s rights under: its own or, for one made
+/// by 1.2.9 or older with its punctuation as written and asked for with
+/// stand-ins (a sequence is), that one (`sql_scan::once_stored`). Its own
+/// whenever it has an owner: two relations are never each other's.
+pub fn held_name<'n>(rows: &[AclRow], relation: &'n str) -> std::borrow::Cow<'n, str> {
+    let owned = |name: &str| rows.iter().any(|r| r.privilege == "OWNER" && r.relation == name);
+    if relation.contains("_0x") && !owned(relation) {
+        let once = crate::core::sql_scan::once_stored(relation);
+        if once != relation && owned(&once) {
+            return once;
+        }
+    }
+    std::borrow::Cow::Borrowed(relation)
+}
+
 /// `relation`'s owner, `None` for one created before owners were recorded.
 pub fn owner_of<'a>(rows: &'a [AclRow], relation: &str) -> Option<&'a str> {
-    rows.iter().find(|r| r.privilege == "OWNER" && r.relation == relation).map(|r| r.grantee.as_str())
+    let relation = held_name(rows, relation);
+    rows.iter().find(|r| r.privilege == "OWNER" && r.relation == *relation).map(|r| r.grantee.as_str())
 }
 
 /// [`owner_of`], and for the schema while no `ALTER SCHEMA … OWNER TO` gave
@@ -1633,9 +1649,11 @@ pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> b
     if acting.iter().any(|r| r == owner) {
         return true;
     }
+    // Granted under the name the owner's row has, or since under this one.
+    let held = held_name(rows, relation);
     rows.iter().any(|r| {
-        r.relation == relation
-            && r.privilege == privilege
+        r.privilege == privilege
+            && (r.relation == relation || r.relation == *held)
             && (r.grantee == "public" || acting.iter().any(|a| *a == r.grantee))
     })
 }
@@ -1807,6 +1825,19 @@ mod tests {
         assert!(allows(&rows, "bob", "u", "INSERT"));
         // Unowned: nobody's but a superuser's (fails closed).
         assert!(!allows(&rows, "bob", "legacy", "DELETE"));
+        // An older release's name is found by its stand-ins, and another
+        // relation's rights never.
+        let owner = |relation: &str, grantee: &str| AclRow {
+            relation: relation.to_string(),
+            grantee: grantee.to_string(),
+            privilege: "OWNER".to_string(),
+            grantor: "o".to_string(),
+            grantable: false,
+        };
+        let named = vec![owner("s-1", "o"), owner("t_0x31_", "bob"), owner("t1", "o")];
+        assert_eq!(owner_of(&named, "s_0x2d_1"), Some("o"));
+        assert_eq!((owner_of(&named, "t1"), owner_of(&named, "t_0x31_")), (Some("o"), Some("bob")));
+        assert!(!allows(&named, "bob", "t1", "SELECT"));
         assert!(!may_grant(&rows, "bob", "legacy", "SELECT"));
         assert!(!may_grant(&rows, "alice", "t", "SELECT"));
     }

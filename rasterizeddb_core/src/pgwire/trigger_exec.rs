@@ -1349,10 +1349,69 @@ fn own_transactions(words: &[String], text: &str) -> Option<String> {
         // One of every table, not of the one it names.
         "CLUSTER" => (words.len() == 1 || (words.len() == 2 && word(1) == "VERBOSE")).then(|| "CLUSTER".to_string()),
         "DISCARD" => (word(1) == "ALL").then(|| "DISCARD ALL".to_string()),
-        "ALTER" => (word(1) == "SYSTEM").then(|| "ALTER SYSTEM".to_string()),
-        "CREATE" | "DROP" => (word(1) == "DATABASE").then(|| format!("{} DATABASE", word(0))),
-        _ => None,
+        "ALTER" if word(1) == "SYSTEM" => Some("ALTER SYSTEM".to_string()),
+        "CREATE" | "DROP" if word(1) == "DATABASE" => Some(format!("{} DATABASE", word(0))),
+        _ => index_concurrently(text).map(str::to_string),
     }
+}
+
+/// PostgreSQL's name of `text` when it is one of the index and partition
+/// statements it runs in transactions of its own, for their `CONCURRENTLY`.
+pub(super) fn index_concurrently(text: &str) -> Option<&'static str> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"CONCURRENTLY") {
+        return None;
+    }
+    let plain = triggers::without_comments(text);
+    // A quoted name is no keyword, `"concurrently"` neither.
+    let words: Vec<&str> = plain.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).split_whitespace().collect();
+    let is = |n: usize, word: &str| words.get(n).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    if is(0, "CREATE") {
+        let at = if is(1, "UNIQUE") { 2 } else { 1 };
+        return (is(at, "INDEX") && is(at + 1, "CONCURRENTLY")).then_some("CREATE INDEX CONCURRENTLY");
+    }
+    if is(0, "DROP") {
+        return (is(1, "INDEX") && is(2, "CONCURRENTLY")).then_some("DROP INDEX CONCURRENTLY");
+    }
+    let last = words.len().checked_sub(1)?;
+    (is(0, "ALTER") && is(1, "TABLE") && is(last, "CONCURRENTLY") && (2..last).any(|n| is(n, "DETACH") && is(n + 1, "PARTITION")))
+        .then_some("ALTER TABLE ... DETACH CONCURRENTLY")
+}
+
+/// What of a `DROP INDEX CONCURRENTLY` PostgreSQL does not support: more than
+/// one index, and `CASCADE`.
+pub(super) fn drop_concurrently_refusal(stmt: &str) -> Option<&'static str> {
+    let text = crate::core::sql_scan::after_leading_comments(stmt);
+    if !crate::core::sql_scan::starts_with_keyword(text, "DROP") || index_concurrently(text).is_none() {
+        return None;
+    }
+    let plain = triggers::without_comments(text);
+    let plain = plain.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    if crate::core::sql_scan::split_top_level(plain, b',').len() > 1 {
+        return Some("dropping multiple objects");
+    }
+    // An index called so is `DROP INDEX CONCURRENTLY cascade`, a syntax
+    // error in PostgreSQL.
+    plain.split_whitespace().next_back().is_some_and(|w| w.eq_ignore_ascii_case("CASCADE")).then_some("CASCADE")
+}
+
+/// PostgreSQL's name of `stmt` when it is an index statement that no
+/// transaction block may hold: one said `CONCURRENTLY`, and a `REINDEX` of
+/// more than one table.
+///
+/// Built within the block here, and taken back by its `ROLLBACK`, they were
+/// run: a migration that PostgreSQL refuses passed its test on this engine.
+pub(super) fn refused_in_a_block(stmt: &str) -> Option<String> {
+    let text = crate::core::sql_scan::after_leading_comments(stmt);
+    if crate::core::sql_scan::starts_with_keyword(text, "REINDEX") {
+        let plain = triggers::without_comments(text);
+        return own_transactions(&first_words(&plain), &plain);
+    }
+    ["CREATE", "DROP", "ALTER"]
+        .iter()
+        .any(|w| crate::core::sql_scan::starts_with_keyword(text, w))
+        .then(|| index_concurrently(text))
+        .flatten()
+        .map(str::to_string)
 }
 
 /// Why a body may not run `text`, with PostgreSQL's code and words; `None`

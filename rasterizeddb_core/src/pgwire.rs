@@ -3325,6 +3325,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let tenant_held = !principal.superuser;
+    if database.kept_names_unread() {
+        Box::pin(Database::read_kept_names(database)).await;
+    }
     let mut state = SessionState::new(catalog, database.name.clone(), auth, principal, limits);
     state.tenant_held = tenant_held;
     state.backend_pid = backend_pid;
@@ -5277,6 +5280,9 @@ where
             Ok(std::borrow::Cow::Owned(text)) => (text, None),
             Err(e) => (query, Some(("22025", e))),
         };
+        // Quoted names as they are stored, so that every reader of the
+        // statement, the parameters' types among them, finds its columns.
+        let query = database.stored_names_in(&query).unwrap_or(query);
         let failed = failed
             .or_else(|| crate::core::stack_limit::refuse_nesting(query.as_bytes()))
             .or_else(|| crate::core::rql::privileges::hand_written_search(&query));
@@ -13202,6 +13208,15 @@ async fn execute_single_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // A client's text came with its quoted names as they are stored
+    // (`handle_parse`, `handle_simple_query`); one a routine's body or a
+    // trigger runs is as its author wrote it.
+    if database.kept_names_unread() {
+        // A session of the engine's own, before any client's.
+        Box::pin(Database::read_kept_names(database)).await;
+    }
+    let stored = database.stored_names_in(stmt);
+    let stmt = stored.as_deref().unwrap_or(stmt);
     // Whether its names are tables' own already, for this statement alone:
     // one it runs is written by someone else.
     let resolved = std::mem::take(&mut state.names_resolved);
@@ -13444,6 +13459,19 @@ where
     // the query is run as a statement of its own.
     if let Some(parsed) = cursors::parse(stmt) {
         return Box::pin(cursors::run(database, state, stream, stmt, parsed, result_formats, omit_description)).await;
+    }
+    // An index built or dropped `CONCURRENTLY`, in a client's block or after
+    // another statement of its implicit one. A body's is refused before
+    // (`trigger_exec::body_refusal`). Not the engine's own for a partition,
+    // whose parent's kept statements may say it (1.2.9 took it for one).
+    if !state.partition_internal
+        && state.transaction.as_ref().is_some_and(|t| !t.implicit || t.ran > 0)
+        && let Some(tag) = trigger_exec::refused_in_a_block(stmt)
+    {
+        return fail_statement(state, stream, "25001", &format!("{tag} cannot run inside a transaction block")).await;
+    }
+    if let Some(why) = trigger_exec::drop_concurrently_refusal(stmt) {
+        return fail_statement(state, stream, "0A000", &format!("DROP INDEX CONCURRENTLY does not support {why}")).await;
     }
     if !state.cursors.is_empty()
         && let Some((code, message)) = cursors::current_of_refusal(state, stmt)
@@ -17848,7 +17876,12 @@ where
         match refused {
             Some(refused) => Err(refused),
             None => {
-                let statements = split_statements(&text);
+                // With their quoted names as they are stored
+                // (`sql_scan::stored_identifiers`).
+                let statements = split_statements(&text)
+                    .into_iter()
+                    .map(|stmt| database.stored_names_in(&stmt).unwrap_or(stmt))
+                    .collect::<Vec<_>>();
                 Ok((text, statements))
             }
         }
@@ -17896,6 +17929,7 @@ where
     // Where each statement starts in the client's text, for an error's
     // position: only where the text was not rewritten before the split.
     let positioned = *normalized == *query;
+    let several = statements.len() > 1;
     let mut cursor = 0usize;
     // The characters before `counted`, a byte offset.
     let (mut counted, mut chars) = (0usize, 0usize);
@@ -17915,7 +17949,12 @@ where
             }
             None => None,
         };
-        let ran = execute_text_statement(database, state, stream, &stmt).await;
+        // One of several is in their implicit block, the first too.
+        let refused = if several { trigger_exec::refused_in_a_block(&stmt) } else { None };
+        let ran = match refused {
+            Some(tag) => fail_statement(state, stream, "25001", &format!("{tag} cannot run inside a transaction block")).await,
+            None => execute_text_statement(database, state, stream, &stmt).await,
+        };
         state.error_base = Some(0);
         ran?;
         // PostgreSQL stops a multi-statement string at the first failure.

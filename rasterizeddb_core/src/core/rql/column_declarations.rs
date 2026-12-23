@@ -866,7 +866,7 @@ pub(crate) async fn rename_column(
     from: &str,
     to: &str,
 ) -> Result<Vec<String>, String> {
-    let filtered: String = to.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    let filtered: String = to.chars().filter(|c| c.is_alphanumeric() || *c == '_').collect();
     if filtered != to || to.is_empty() {
         return Err(format!("column name '{}' contains characters that cannot be stored", to));
     }

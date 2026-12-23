@@ -1022,10 +1022,23 @@ pub(crate) fn ready<'a>(
     }))
 }
 
+/// The quoted names of an SQL or PL/pgSQL body as they are stored: its author
+/// wrote them as they are shown (`Database::stored_names_in_body`).
+fn with_stored_names(database: &Database, routine: &mut Routine) {
+    if matches!(routine.language.as_str(), "sql" | "plpgsql")
+        && let Some(body) = database.stored_names_in_body(&routine.body)
+    {
+        routine.body = body;
+    }
+}
+
 /// `routine` as `stored_calls` keeps it: an SQL or PL/pgSQL body that is put
 /// in where it is called, spelled as `rewrite_statement_text` leaves a
 /// statement. Any other is kept as it is.
 pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> Routine {
+    let mut spelled = routine.clone();
+    with_stored_names(database, &mut spelled);
+    let routine = &spelled;
     let body = match routine.language.as_str() {
         "sql" => Some(routine.body.clone()),
         "plpgsql" => plpgsql_return_expression(&routine.body)
@@ -1033,7 +1046,6 @@ pub(super) fn spelled_for_the_engine(database: &Database, routine: &Routine) -> 
             .map(|expression| format!("SELECT {expression}")),
         _ => None,
     };
-    let mut spelled = routine.clone();
     if let Some(body) = body
         && let Ok(text) = crate::pgwire::rewrite_statement_text(database, &body)
     {
@@ -1932,7 +1944,8 @@ async fn inline_calls_of(
                 .await
                 .map_err(|e| (crate::pgwire::sqlstate_for(&e), e))?;
             if !cache.contains_key(&call.name) {
-                let found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+                let mut found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+                found.iter_mut().for_each(|r| with_stored_names(database, r));
                 most = most.saturating_add(found.iter().map(|r| r.body.len().saturating_mul(16)).sum());
                 cache.insert(call.name.clone(), found);
             }

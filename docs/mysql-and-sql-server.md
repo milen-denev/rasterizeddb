@@ -231,6 +231,11 @@ JDBC page by); transaction-manager requests
 connections; attention: a cancel, or a client's command timeout, stops a
 running query, `WAITFOR` and a `WHILE` loop, and the connection goes on.
 
+**`WAITFOR DELAY`** and **`WAITFOR TIME`** take `'hh:mm'`, `'hh:mm:ss'` or
+`'hh:mm:ss.mmm'`, or a variable, up to 24 hours. A `statement_timeout` (the
+server's, a role's or a tenant's) ends the wait as it ends any statement. A
+time that is none is error 148.
+
 **Batches** run as SQL Server runs them: statements need no `;`, and an
 error ends as much of the batch as SQL Server 2022's does (checked error by
 error against it, autocommit and `XACT_ABORT` off):

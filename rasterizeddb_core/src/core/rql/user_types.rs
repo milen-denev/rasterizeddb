@@ -603,7 +603,8 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
         return Ok(None);
     }
     let mentioned = database.types.mentioned_in(sql);
-    let relations = if may_order(sql) { Box::pin(relations_of(database, sql, tx)).await? } else { Relations::default() };
+    let creates = crate::core::rql::ctas::with_enum_columns(sql, || Some((1, vec![(0, String::new())]))).is_some();
+    let relations = if creates || may_order(sql) { Box::pin(relations_of(database, sql, tx)).await? } else { Relations::default() };
     let mut wanted = mentioned;
     wanted.extend(relations.types());
     wanted.sort();
@@ -616,7 +617,19 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
         return Ok(None);
     }
     let found = relations.resolved(&defs);
-    rewrite_with(sql, &defs, &|name| found.get(name).cloned())
+    let table = |name: &str| found.get(name).cloned();
+    // What a `CREATE TABLE … AS` reads is typed before its casts are gone.
+    let typed = creates.then(|| crate::core::rql::ctas::with_enum_columns(sql, || enum_outputs(sql, &defs, &table))).flatten();
+    let sql = typed.as_deref().unwrap_or(sql);
+    Ok(rewrite_with(sql, &defs, &table)?.or(typed))
+}
+
+/// How many columns the query in `sql` has, and the place and the type of
+/// those that are of an enum.
+fn enum_outputs(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Option<enum_order::Columns>) -> Option<(usize, Vec<(usize, String)>)> {
+    let columns = enum_order::columns_of(sql, defs, table)?;
+    let named = columns.iter().enumerate().filter_map(|(at, (_, ty))| Some((at, defs[(*ty)?].name.clone()))).collect();
+    Some((columns.len(), named))
 }
 
 /// A view's stored query with its enum values ordered by their labels

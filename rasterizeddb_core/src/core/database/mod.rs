@@ -76,6 +76,7 @@ mod path_index_pruning_tests;
 pub mod relation;
 pub mod slots;
 pub mod table_for;
+mod kept_names;
 pub mod reload;
 pub(crate) mod rewrite;
 pub(crate) mod block_ddl;
@@ -1659,6 +1660,9 @@ pub struct Database {
     /// Names a CREATE or a partitioned DROP is working on (see
     /// [`Database::claim_name`]).
     name_claims: DashMap<String, (), ahash::RandomState>,
+    /// The names with punctuation an earlier release stored as written
+    /// (`kept_names`).
+    kept_names: tokio::sync::OnceCell<std::collections::HashSet<String>>,
     /// Serialises partitioned CREATE and DROP, so the per-database cap on
     /// declared partitions counts what is really there.
     partition_ddl: tokio::sync::Mutex<()>,
@@ -2339,6 +2343,7 @@ impl Database {
             fk_reverse: parking_lot::RwLock::new(slots::FkReverse::default()),
             fk_onto_itself: std::sync::atomic::AtomicBool::new(false),
             name_claims: DashMap::with_hasher(ahash::RandomState::new()),
+            kept_names: tokio::sync::OnceCell::new(),
             partition_ddl: tokio::sync::Mutex::new(()),
             partition_maintenance: crate::core::partition::maintenance::Scheduler::new(),
             db_io_pointers: io_pointers,
@@ -8193,6 +8198,10 @@ async fn process_native_request_plain(
         }
     };
 
+    // The names an older release stored as written (`kept_names`), read once.
+    if context.database.kept_names_unread() {
+        Box::pin(Database::read_kept_names(&context.database)).await;
+    }
     // A marked request (`pgwire::native_session::answer_marked`): the
     // simple-query form, whose text is a PostgreSQL simple query run by the
     // connection's session through pgwire's own path (its gates, statement
@@ -8209,13 +8218,26 @@ async fn process_native_request_plain(
         Ok(text) => std::borrow::Cow::Borrowed(text),
         Err(_) => String::from_utf8_lossy(&request_vec),
     };
+    // Its quoted names as they are stored, as pgwire reads a statement
+    // (`sql_scan::stored_identifiers`), and the template's with them.
+    let mut exec_template = exec_template;
+    let query = match context.database.stored_names_in(&query) {
+        Some(stored) => {
+            if let Some(template) = &mut exec_template
+                && let Some(sql) = context.database.stored_names_in(&template.sql)
+            {
+                template.sql = sql;
+            }
+            std::borrow::Cow::Owned(stored)
+        }
+        None => query,
+    };
     // An EXEC request whose template this connection runs from a learned
     // parse (`NativeSession::text_ready`, which says why): the checks below
     // that read only the statement's words were made of it when it was
     // learned and are not made again. What can change between two
     // executions is asked here, every time: an open block, a policy that
     // reads statements, and what `learned_needs_session_path` lists.
-    let mut exec_template = exec_template;
     let mut ready: Option<crate::pgwire::NativeTextStep> = None;
     if let Some(session) = session
         && exec_template.is_some()

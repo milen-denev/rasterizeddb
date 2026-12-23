@@ -1168,7 +1168,11 @@ impl NativeSession {
             || crate::core::rql::cte::has_with_clause(stmt)
             || (parenthesised && crate::core::rql::cte::next_derived_table(stmt).is_some())
             || (!begins_with_data_verb(stmt)
-                && (is_session_statement(stmt) || schema_object() || super::alter_objects::parse(stmt).is_some()))
+                && (is_session_statement(stmt)
+                    || schema_object()
+                    || super::alter_objects::parse(stmt).is_some()
+                    // Refused there, as over pgwire.
+                    || super::trigger_exec::drop_concurrently_refusal(stmt).is_some()))
             // `current_database()`, `current_user`, `current_setting(…)`:
             // read from the session, which the native path has none of.
             || super::session_values::names_any(stmt)
@@ -1489,6 +1493,12 @@ impl NativeSession {
     /// connection's block, if one is open, is left exactly as it was.
     pub(crate) async fn describe(&self, query: &str) -> Vec<u8> {
         self.resolve_admin().await;
+        // As the statement runs (`run_in`).
+        if self.database.kept_names_unread() {
+            Box::pin(Database::read_kept_names(&self.database)).await;
+        }
+        let stored = self.database.stored_names_in(query);
+        let query = stored.as_deref().unwrap_or(query);
         if self.is(ENDED) {
             return simple_error("57P01", ENDED_MESSAGE, b'I');
         }
@@ -1737,6 +1747,7 @@ impl NativeSession {
         let read = reading(long_text_signal(state, query), || {
             crate::core::sql_scan::normalize_string_literals(query)
                 .map(|text| split_statements(&text))
+                .map(|all| all.into_iter().map(|stmt| self.database.stored_names_in(&stmt).unwrap_or(stmt)).collect::<Vec<_>>())
                 .map_err(|e| ("22025", e))
         });
         let statements = match read.unwrap_or_else(|e| Err((sqlstate_for(&e), e))) {

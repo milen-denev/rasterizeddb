@@ -1194,7 +1194,7 @@ impl TableSchema {
     ) -> Result<(), String> {
         let filtered: String = to
             .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .filter(|c| c.is_alphanumeric() || *c == '_')
             .collect();
         if filtered != to {
             return Err(format!(

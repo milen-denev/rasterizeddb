@@ -4165,7 +4165,16 @@ async fn build_table_as(
         })?;
     // A column of an enum or a domain stays one: as its base type the new
     // table took any value, and sorted an enum by its letters.
-    let own_types = named_types(query, &labels, database);
+    let mut own_types = named_types(query, &labels, database);
+    // And a computed one (`max(m)`, `'ok'::mood`, a set operation's), as the
+    // statement was read before its types were in their stored form.
+    if let Some((_, of)) = statement.enum_columns.as_ref().filter(|(count, _)| *count == labels.len()) {
+        for (at, name) in of {
+            if let Some(own @ None) = own_types.get_mut(*at) {
+                *own = Some((crate::core::rql::user_types::display_name(name), true));
+            }
+        }
+    }
     let definitions: Vec<String> = names
         .iter()
         .zip(columns.iter())

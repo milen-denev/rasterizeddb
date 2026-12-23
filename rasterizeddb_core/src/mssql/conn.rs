@@ -84,6 +84,9 @@ fn batch_end(e: &TsqlError, stmt: &Stmt, created: &[String]) -> BatchEnd {
         102 | 156 | 170 | 191 | 195 | 402 | 4121 => BatchEnd::Compile,
         207 if !stmt_names_any(stmt, created) => BatchEnd::Compile,
         207 | 208 => BatchEnd::Stop,
+        // A `WAITFOR` whose time is none (class 15): a batch with one is
+        // never run as a unit, so what it did before stays.
+        148 => BatchEnd::Stop,
         // 2714: an object of that name exists (rasterizeddb-ed's b32 against
         // SQL Server 2022: a CREATE TABLE ends the batch and the client's
         // transaction as a conversion error does).
@@ -211,14 +214,11 @@ struct NameCache {
     tables: HashMap<u32, String>,
 }
 
-/// A name as the engine keeps it: a space in a quoted identifier is
-/// `SPACE_IN_NAME` there, where the recorded names hold the space itself.
+/// A name as the engine keeps it: a space and punctuation in a quoted
+/// identifier are stand-ins there (`sql_scan::stored_identifier`), where the
+/// recorded names hold the bytes themselves.
 fn engine_key(name: &str) -> std::borrow::Cow<'_, str> {
-    if name.contains(' ') {
-        name.replace(' ', crate::core::sql_scan::SPACE_IN_NAME).into()
-    } else {
-        name.into()
-    }
+    crate::core::sql_scan::stored_identifier(name)
 }
 
 /// The engine type a column of `Forward::ticks` comes in: a COUNT(DISTINCT
@@ -321,6 +321,47 @@ const NAMES_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a read of the recorded names may wait for another session's
 /// lock on their table.
 const NAMES_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The seconds since midnight `text` names, as `WAITFOR` reads a time:
+/// `hh:mm[:ss[.mmm]]`, SQL Server's `hh:mm:ss:mmm`, `AM` or `PM` after it.
+/// `dated`: a date may stand before it, and is not read.
+fn time_of_day(text: &str, dated: bool) -> Option<f64> {
+    let mut text = text.trim();
+    if dated && let Some((date, time)) = text.split_once([' ', 'T']) && date.contains('-') {
+        text = time.trim();
+    }
+    let lower = text.to_ascii_lowercase();
+    let (clock, half) = match (lower.strip_suffix("am"), lower.strip_suffix("pm")) {
+        (Some(t), _) => (t.trim_end(), Some(0)),
+        (_, Some(t)) => (t.trim_end(), Some(12)),
+        _ => (lower.as_str(), None),
+    };
+    let number = |digits: &str, most: usize| -> Option<u32> {
+        let plain = (1..=most).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+        plain.then(|| digits.parse().ok()).flatten()
+    };
+    let (clock, fraction) = match clock.split_once('.') {
+        Some((c, f)) => (c, number(f, 7)? as f64 / 10f64.powi(f.len() as i32)),
+        None => (clock, 0.0),
+    };
+    let parts: Vec<&str> = clock.split(':').collect();
+    let (hours, minutes, seconds, thousandths) = match parts[..] {
+        [h, m] if fraction == 0.0 => (h, m, "0", "0"),
+        [h, m, s] => (h, m, s, "0"),
+        [h, m, s, ms] if fraction == 0.0 => (h, m, s, ms),
+        _ => return None,
+    };
+    let mut hours = number(hours, 2)?;
+    if let Some(half) = half {
+        if !(1..=12).contains(&hours) {
+            return None;
+        }
+        hours = hours % 12 + half;
+    }
+    let (minutes, seconds, thousandths) = (number(minutes, 2)?, number(seconds, 2)?, number(thousandths, 3)?);
+    (hours < 24 && minutes < 60 && seconds < 60)
+        .then(|| (hours * 3600 + minutes * 60 + seconds) as f64 + fraction + thousandths as f64 / 1000.0)
+}
 
 /// A line of a definition as `sp_helptext` answers it: in rows of at most
 /// 255 UTF-16 units, the width of its column.
@@ -1503,7 +1544,7 @@ impl Session {
         bridge.look().map_err(|n| error_from_engine(&n))
     }
 
-    /// `WAITFOR DELAY`: a wait that ends with the batch.
+    /// `WAITFOR`: a wait that ends with the batch.
     async fn wait(&mut self, span: std::time::Duration) -> Result<(), TsqlError> {
         let end = std::time::Instant::now() + span;
         loop {
@@ -3519,24 +3560,7 @@ impl Session {
                 }
             }
             "EXEC" | "EXECUTE" => self.exec_statement(tokens, params).await,
-            "WAITFOR" => {
-                let delay = tokens.get(2).and_then(|t| match &t.tok {
-                    Tok::Str(s) => Some(String::from_utf8_lossy(s).into_owned()),
-                    _ => None,
-                });
-                match (next.as_str(), delay) {
-                    ("DELAY", Some(d)) => {
-                        let parts: Vec<f64> = d.split(':').filter_map(|p| p.parse().ok()).collect();
-                        let secs = parts.iter().fold(0.0, |acc, p| acc * 60.0 + p);
-                        if secs >= 0.0 {
-                            self.wait(std::time::Duration::from_secs_f64(secs.min(3600.0))).await.map(|_| Flow::Next)
-                        } else {
-                            Err(TsqlError::new(148, format!("Incorrect time syntax in time string '{d}' used with WAITFOR.")))
-                        }
-                    }
-                    _ => Err(TsqlError::unsupported("WAITFOR other than DELAY")),
-                }
-            }
+            "WAITFOR" => Box::pin(self.wait_for(&next, tokens, params)).await,
             "GRANT" | "DENY" | "REVOKE" | "DBCC" | "BACKUP" | "RESTORE" | "GOTO" | "KILL" => {
                 Err(TsqlError::unsupported(head))
             }
@@ -3971,6 +3995,60 @@ impl Session {
         database.has_table(name)
             || self.extras.views.iter().any(|v| v.name == name)
             || self.routine_cache.iter().flatten().any(|(n, _)| n == name)
+    }
+
+    /// `WAITFOR DELAY 'hh:mm[:ss[.mmm]]'` and `WAITFOR TIME 'hh:mm[:ss]'`, a
+    /// string or a variable. The wait is a statement of the session: its
+    /// `statement_timeout`, a tenant's limit, a cancel and the end of the
+    /// session stop it.
+    async fn wait_for(&mut self, kind: &str, tokens: &[Token], params: Option<&ParamCtx>) -> Result<Flow, TsqlError> {
+        if !matches!(kind, "DELAY" | "TIME") {
+            return Err(TsqlError::unsupported("WAITFOR other than DELAY and TIME"));
+        }
+        let mut time = tokens.get(2..).unwrap_or_default();
+        while let Some((last, before)) = time.split_last()
+            && last.is_op(";")
+        {
+            time = before;
+        }
+        let (text, dated) = match time {
+            [t] => match &t.tok {
+                Tok::Str(s) => (String::from_utf8_lossy(s).into_owned(), false),
+                Tok::UserVar(_) => match self.evaluate(time, params).await? {
+                    Value::Int(_) => {
+                        return Err(TsqlError::new(9815, "Waitfor delay and waitfor time cannot be of type int."));
+                    }
+                    // A datetime variable holds a date too.
+                    value => (value.text().unwrap_or_default(), true),
+                },
+                _ => return Err(TsqlError::syntax("Incorrect syntax near the keyword 'WAITFOR'.")),
+            },
+            _ => return Err(TsqlError::syntax("Incorrect syntax near the keyword 'WAITFOR'.")),
+        };
+        let Some(wanted) = time_of_day(&text, dated) else {
+            let mut e =
+                TsqlError::new(148, format!("Incorrect time syntax in time string '{text}' used with WAITFOR."));
+            e.class = 15;
+            return Err(e);
+        };
+        let seconds = if kind == "DELAY" {
+            wanted
+        } else {
+            // The next time the server's clock shows it, which is the clock
+            // GETDATE() reads; in a transaction that one stands still.
+            let (_, rows) = self
+                .read_guarded("SELECT clock_timestamp()::timestamp AS t", false)
+                .await
+                .map_err(|e| self.engine_error(&e))?;
+            let now = rows
+                .into_iter()
+                .next()
+                .and_then(|r| r.into_iter().next().flatten())
+                .and_then(|t| time_of_day(&t, true))
+                .ok_or_else(|| TsqlError::new(148, "The server's time could not be read."))?;
+            (wanted - now).rem_euclid(86_400.0)
+        };
+        self.wait(std::time::Duration::from_secs_f64(seconds)).await.map(|_| Flow::Next)
     }
 
     /// `sp_helptext`: an object's definition, a row a line.
@@ -7411,6 +7489,31 @@ mod tool_tests {
         assert_eq!(first("IF 1 = 1 SELECT 2 AS b ELSE SELECT 3 AS c").as_deref(), Some("SELECT 2 AS b"));
         assert_eq!(first("DECLARE @a int; SELECT @a = 1"), None);
         assert_eq!(first("DELETE FROM t WHERE a = 1"), None);
+    }
+
+    /// Mutation: a part out of its range carried into the next one.
+    #[test]
+    fn a_wait_reads_a_time_of_day() {
+        for (text, dated, want) in [
+            ("00:00:05", false, Some(5.0)),
+            ("0:1", false, Some(60.0)),
+            (" 13:30 ", false, Some(48_600.0)),
+            ("00:00:00.250", false, Some(0.25)),
+            ("00:00:01:500", false, Some(1.5)),
+            ("12:00 AM", false, Some(0.0)),
+            ("1:05pm", false, Some(47_100.0)),
+            ("1900-01-01 00:00:02.000", true, Some(2.0)),
+            ("1900-01-01 00:00:02", false, None),
+            ("24:00", false, None),
+            ("00:60", false, None),
+            ("13:00 PM", false, None),
+            ("5", false, None),
+            ("-1", false, None),
+            ("00:+1", false, None),
+            ("", true, None),
+        ] {
+            assert_eq!(time_of_day(text, dated), want, "{text}");
+        }
     }
 
     /// Mutation: counting from 0, or to the end of the text.

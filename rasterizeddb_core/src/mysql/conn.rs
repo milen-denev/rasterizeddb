@@ -3851,9 +3851,14 @@ fn described_from(
         let mut out = Vec::new();
         for r in rows {
             let get = |k: usize| r.get(k).cloned().flatten();
-            // The view shows a name's spaces as spaces; the schema keeps
-            // them in the catalogue's form.
-            let column = get(0).unwrap_or_default().replace(' ', crate::core::sql_scan::SPACE_IN_NAME);
+            // The view shows a name as it was written; the schema keeps
+            // it in the catalogue's form.
+            let column = get(0).unwrap_or_default();
+            let column = schema
+                .fields
+                .iter()
+                .find(|f| !f.is_deleted && shown_spaces(&f.name) == shown_spaces(&column))
+                .map_or(column, |f| f.name.to_string());
             let data_type = get(1).unwrap_or_default();
             let (mysql_type, text) = mysql_type_name(&data_type, get(2), get(3), get(4), get(6));
             let default_expr = schema

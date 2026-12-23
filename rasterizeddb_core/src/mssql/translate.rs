@@ -1600,9 +1600,9 @@ fn col_length(table: &str, column: &str, env: &dyn Env) -> Option<i64> {
 }
 
 /// `[dbo].[t]`, `dbo.t`, `t` written in a string (OBJECT_ID's argument),
-/// as the engine keeps it: a space in it is `SPACE_IN_NAME`.
+/// as the engine keeps it (`sql_scan::stored_identifier`).
 fn object_name_in(text: &str) -> String {
-    super::lex::last_name_part(text).to_lowercase().replace(' ', crate::core::sql_scan::SPACE_IN_NAME)
+    crate::core::sql_scan::stored_identifier(&super::lex::last_name_part(text).to_lowercase()).into_owned()
 }
 
 /// A stored name as a person reads it, where no declared spelling is known.
@@ -10282,7 +10282,7 @@ fn rewrite_create_view(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<For
     }
     let (name, mut i) = table_name_at(&tokens, at + 1).ok_or_else(|| TsqlError::syntax("a view name was expected"))?;
     let shown = tokens[i - 1].ident().unwrap_or(&name).to_string();
-    if alter && !cx.env.database().views.contains(&name_key(&name).replace(' ', crate::core::sql_scan::SPACE_IN_NAME)) {
+    if alter && !cx.env.database().views.contains(&crate::core::sql_scan::stored_identifier(&name_key(&name))) {
         return Err(TsqlError::new(208, format!("Invalid object name '{}'.", super::lex::decode_dots(&shown))));
     }
     let mut columns: Vec<String> = Vec::new();
@@ -10347,7 +10347,7 @@ fn definition_text(sql: &str, tokens: &[Token]) -> String {
 /// protocol) the recorded one is not shown.
 fn record_definition(view: &str, text: &str) -> [String; 2] {
     let rel = sql_str(&name_key(view));
-    let engine = sql_str(&name_key(view).replace(' ', crate::core::sql_scan::SPACE_IN_NAME));
+    let engine = sql_str(&crate::core::sql_scan::stored_identifier(&name_key(view)));
     [
         format!("INSERT INTO {NAMES_TABLE} (rel, col, shown) VALUES ({rel}, '{DEFINITION_MARK}', {})", sql_str(&super::lex::decode_dots(text))),
         format!(

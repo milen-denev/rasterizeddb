@@ -123,8 +123,8 @@ fn split_name(text: &str) -> Option<Vec<String>> {
             if end < i + 2 || bytes.get(end - 1) != Some(&b'"') {
                 return None;
             }
-            // A space as the name is stored (`sql_scan::SPACE_IN_NAME`).
-            parts.push(text[i + 1..end - 1].replace("\"\"", "\"").replace(' ', crate::core::sql_scan::SPACE_IN_NAME));
+            // As the name is stored (`sql_scan::stored_identifier`).
+            parts.push(crate::core::sql_scan::stored_identifier(&text[i + 1..end - 1].replace("\"\"", "\"")).into_owned());
             i = end;
         } else {
             let end = i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count();
@@ -180,7 +180,7 @@ fn function_name(text: &str) -> Option<String> {
         return None;
     }
     let name = match name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-        Some(quoted) => quoted.replace("\"\"", "\""),
+        Some(quoted) => crate::core::sql_scan::stored_identifier(&quoted.replace("\"\"", "\"")).into_owned(),
         None => name.to_ascii_lowercase(),
     };
     (!name.is_empty()).then_some(name)
@@ -1052,6 +1052,8 @@ async fn relation_oid(
     if name.is_empty() {
         return None;
     }
+    let stored = database.stored_name_of(&crate::core::sql_scan::shown_spaces(name));
+    let name = stored.as_str();
     let named = database.schema_view(name).is_some()
         || database.is_partitioned(name)
         || matches!(Box::pin(views::lookup(database, name, tx)).await, Ok(Some(_)))

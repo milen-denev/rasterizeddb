@@ -902,7 +902,16 @@ pub const MAX_NAME_BYTES: usize = 128;
 /// a long stem took the label with it.
 pub fn name_with_label(stem: &str, label: &str) -> String {
     let room = MAX_NAME_BYTES.saturating_sub(label.len());
-    format!("{}{}", stored_name_within(stem, room), stored_name_within(label, MAX_NAME_BYTES))
+    let stem = crate::core::sql_scan::joined_name(stem.to_string());
+    let mut kept = stored_name_within(&stem, room);
+    // A stand-in cut in two is none (`sql_scan::stored_identifier`).
+    if kept.len() < stem.len()
+        && let Some(at) = kept.rfind("_0x")
+        && at + 6 > kept.len()
+    {
+        kept.truncate(at);
+    }
+    format!("{kept}{}", stored_name_within(label, MAX_NAME_BYTES))
 }
 
 fn stored_name_within(name: &str, limit: usize) -> String {

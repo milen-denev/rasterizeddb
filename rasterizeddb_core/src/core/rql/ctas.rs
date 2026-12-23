@@ -25,6 +25,74 @@ pub(crate) struct CreateTableAs {
     /// Where `query` is in the statement, for a rewrite around it.
     pub query_span: std::ops::Range<usize>,
     pub with_data: bool,
+    /// How many columns the query has, and those that are of an enum with
+    /// its name ([`with_enum_columns`]).
+    pub enum_columns: Option<(usize, Vec<(usize, String)>)>,
+}
+
+/// The word before the types [`with_enum_columns`] writes into a statement.
+const ENUM_COLUMNS: &str = "rdb_enum_columns";
+
+/// `sql`, a `CREATE [TEMP] TABLE … AS` (after a `WITH` list, too), saying
+/// which of its query's columns are of an enum: `CREATE TABLE t
+/// rdb_enum_columns n3 c1_6d6f6f64 AS …`. An enum's values are text once the
+/// statement is in its stored form, and what a computed column was is not to
+/// be read from that. The names are written in hexadecimal, for no rewrite
+/// between here and [`parse`] to take one for a name of the statement's.
+/// `None` for any other statement, and for one that says it already.
+pub(crate) fn with_enum_columns(sql: &str, columns: impl FnOnce() -> Option<(usize, Vec<(usize, String)>)>) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    use crate::core::sql_scan::starts_with_keyword;
+    let start = sql.len() - sql.trim_start().len();
+    let create = if starts_with_keyword(&sql[start..], "WITH") { find_keyword(sql, "CREATE", start)? } else { start };
+    if !starts_with_keyword(&sql[create..], "CREATE") {
+        return None;
+    }
+    let as_at = find_keyword(sql, "AS", create)?;
+    // The head as `parse` reads one: without what a temporary table's
+    // handler takes out of it.
+    let mut table = sql[create + "CREATE".len()..as_at].trim_start();
+    while let Some(word) = ["GLOBAL", "LOCAL", "TEMP", "TEMPORARY", "UNLOGGED"].into_iter().find(|w| starts_with_keyword(table, w)) {
+        table = table[word.len()..].trim_start();
+    }
+    let table = match find_keyword(table, "ON", 0) {
+        Some(on) if starts_with_keyword(table[on + 2..].trim_start(), "COMMIT") => &table[..on],
+        _ => table,
+    };
+    if parse(&format!("CREATE {} AS SELECT 1", table.trim_end()))?.enum_columns.is_some() {
+        return None;
+    }
+    let (count, columns) = columns()?;
+    if columns.is_empty() {
+        return None;
+    }
+    let mut said = format!("{ENUM_COLUMNS} n{count}");
+    for (at, name) in columns {
+        said.push_str(&format!(" c{at}_"));
+        name.bytes().for_each(|b| said.push_str(&format!("{b:02x}")));
+    }
+    Some(format!("{} {said} {}", sql[..as_at].trim_end(), &sql[as_at..]))
+}
+
+/// What [`with_enum_columns`] wrote, from after its first word at `at`: the
+/// columns, and where they end.
+fn enum_columns(sql: &str, at: usize) -> Option<((usize, Vec<(usize, String)>), usize)> {
+    let s = sql.as_bytes();
+    let (mut end, count) = identifier(sql, skip_ws(s, at))?;
+    let count = count.strip_prefix('n')?.parse().ok()?;
+    let mut columns = Vec::new();
+    loop {
+        let at = skip_ws(s, end);
+        if keyword(s, at, "AS").is_some() {
+            return Some(((count, columns), at));
+        }
+        let (next, word) = identifier(sql, at)?;
+        let (index, name) = word.strip_prefix('c')?.split_once('_')?;
+        let digits: Vec<u32> = name.chars().map(|c| c.to_digit(16)).collect::<Option<_>>()?;
+        let name = digits.chunks(2).map(|pair| pair.iter().fold(0u32, |n, d| n * 16 + *d) as u8).collect();
+        columns.push((index.parse().ok()?, String::from_utf8(name).ok()?));
+        end = next;
+    }
 }
 
 fn skip_ws(s: &[u8], mut at: usize) -> usize {
@@ -133,6 +201,12 @@ pub(crate) fn parse(sql: &str) -> Option<CreateTableAs> {
             }
         }
     }
+    let mut said = None;
+    if let Some(after) = keyword(s, at, ENUM_COLUMNS) {
+        let (columns, end) = enum_columns(sql, after)?;
+        said = Some(columns);
+        at = end;
+    }
     let after_as = keyword(s, at, "AS")?;
     let after_as = after_as + (sql[after_as..].len() - sql[after_as..].trim_start().len());
     let mut query = sql[after_as..].trim();
@@ -151,7 +225,7 @@ pub(crate) fn parse(sql: &str) -> Option<CreateTableAs> {
         return None;
     }
     let query_span = after_as..after_as + query.len();
-    Some(CreateTableAs { name, if_not_exists, columns, query: query.to_string(), query_span, with_data })
+    Some(CreateTableAs { name, if_not_exists, columns, query: query.to_string(), query_span, with_data, enum_columns: said })
 }
 
 /// `text` without the trailing whitespace-separated `words`, matched
@@ -231,6 +305,29 @@ mod tests {
         assert!(p("CREATE TABLE t AS").is_none());
         assert!(p("CREATE INDEX i ON t (a)").is_none());
         assert!(p("CREATE TABLE t PARTITION BY HASH (a) AS SELECT 1").is_none());
+    }
+
+    /// Mutation: the words written after a `WITH NO DATA`, or twice.
+    #[test]
+    fn the_enum_columns_are_said_before_the_query() {
+        let said = || Some((3, vec![(1, "mood".to_string()), (2, "Ö x".to_string())]));
+        for (sql, head) in [
+            ("CREATE TABLE t AS SELECT a, b, c FROM u WITH NO DATA", "CREATE TABLE t rdb_enum_columns n3 c1_6d6f6f64 c2_c3962078 AS SELECT"),
+            ("CREATE TABLE \"as\" (x, y) AS TABLE u", "CREATE TABLE \"as\" (x, y) rdb_enum_columns n3 c1_6d6f6f64 c2_c3962078 AS TABLE"),
+            ("WITH w AS (SELECT 1) CREATE TABLE t AS SELECT 1", "WITH w AS (SELECT 1) CREATE TABLE t rdb_enum_columns n3 c1_"),
+            ("CREATE TEMP TABLE t ON COMMIT DROP AS SELECT 1", "CREATE TEMP TABLE t ON COMMIT DROP rdb_enum_columns n3 c1_"),
+        ] {
+            let got = with_enum_columns(sql, said).unwrap();
+            assert!(got.starts_with(head), "{got}");
+            assert_eq!(with_enum_columns(&got, said), None, "{got}");
+        }
+        let c = p(&with_enum_columns("CREATE TABLE t (x, y) AS SELECT a, b, c FROM u WITH NO DATA", said).unwrap()).unwrap();
+        assert_eq!((c.columns.len(), c.query.as_str(), c.with_data), (2, "SELECT a, b, c FROM u", false));
+        assert_eq!(c.enum_columns, said());
+        for sql in ["CREATE TABLE t (a INT)", "CREATE TABLE t (a INT GENERATED ALWAYS AS (1) STORED)", "SELECT 1 AS a", "CREATE VIEW v AS SELECT 1"] {
+            assert_eq!(with_enum_columns(sql, said), None, "{sql}");
+        }
+        assert!(p("CREATE TABLE t rdb_enum_columns c1 AS SELECT 1").is_none());
     }
 
     #[test]
