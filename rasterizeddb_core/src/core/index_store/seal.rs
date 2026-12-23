@@ -74,6 +74,7 @@ pub mod settings {
     static SEAL_TIMEOUT_MS: AtomicU64 = AtomicU64::new(5_000);
     static SHUTDOWN_DEADLINE_SECS: AtomicU64 = AtomicU64::new(120);
     static WRITEBACK_MB: AtomicU64 = AtomicU64::new(64);
+    static PARALLEL_SEALS: AtomicU64 = AtomicU64::new(0);
 
     /// How long a plain table or partition must go with no ticket before
     /// the idle checkpoint seals it (Q6, default 300 s). 0 turns it off.
@@ -112,6 +113,17 @@ pub mod settings {
 
     pub fn set_writeback_mb(mb: u64) {
         WRITEBACK_MB.store(mb.max(1), Ordering::Relaxed);
+    }
+
+    /// How many seals a stop and a prepare run at once: 0 is by the cores,
+    /// at most 16 ([`super::super::seal_queue::parallel`]); 1 seals one
+    /// after another.
+    pub fn parallel_seals() -> u64 {
+        PARALLEL_SEALS.load(Ordering::Relaxed)
+    }
+
+    pub fn set_parallel_seals(n: u64) {
+        PARALLEL_SEALS.store(n, Ordering::Relaxed);
     }
 }
 

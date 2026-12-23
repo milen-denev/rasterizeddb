@@ -1053,6 +1053,21 @@ v2-trigger signal (§16). Otherwise memory pressure would turn cheap reopens
 into rebuilds just as the system churns.
 
 
+**Several at once (1.2.10).** A server stops every one of its databases
+first (what a clean stop records, replication, then vacuum, backfills and
+idle watchers everywhere) and then seals all their file sets together
+(`index_checkpoint::seal_stopped`), each as a task of its own, the most
+rebuild saved per snapshot byte first. `index_store::seal_queue` admits them
+by two counts: at most `index_snapshot.parallel_seals` at once (0, the
+default, is four per core within 2 and 16; 1 is one after another), and at
+most a quarter of the memory free below the server's limit held together, by
+each table's estimate (`Table::seal_cost`); a table estimated over the whole
+budget runs alone. One that fails is logged and stops no other. At the
+deadline the seals still running are cancelled and given 2 s. The final
+checkpoint then works on up to 8 logs at once and leaves out a log that holds
+no record.
+
+
 **As built (B13).** Seal and publish write FILTER-only snapshots; nothing
 loads them yet (B14). `index_store::seal` is the sequence, over a
 `SealTarget` the row layer implements per open instance
@@ -1103,7 +1118,8 @@ instance's shared handles).
   admission, and a session whose read then fails while its server is ending
   terminates; nothing is raced on the statement path, which an earlier
   version paid ~0.7% for), then `shutdown::seal_all` runs per database
-  `Database::seal_for_shutdown`: replication off, every instance quiesced
+  `Database::seal_for_shutdown` (since 1.2.10 all databases together, see
+  "Several at once"): replication off, every instance quiesced
   (vacuum, the filter loop, the watcher and the providers' landing stopped,
   vacuum joined), then a mandatory seal of every file set, up to the core
   count at once, the most rebuild saved per snapshot byte first, under

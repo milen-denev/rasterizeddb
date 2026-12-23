@@ -170,16 +170,22 @@ where
 
 /// Shutdown's clean point (docs/persistent-indexes.md §3 Shutdown, slice
 /// B13): every database's file sets sealed, after the listener has drained
-/// and ended its sessions and before [`finalize`]. Each database stops its
-/// own background writers first. One deadline,
+/// and ended its sessions and before [`finalize`]. All databases stop their
+/// own background writers first; then their file sets are sealed together,
+/// several at once whichever database they are of
+/// (`index_checkpoint::seal_stopped`). One deadline,
 /// `index_snapshot.shutdown_deadline`, covers them all; what it leaves
 /// rebuilds after the restart.
 pub async fn seal_all(catalog: &crate::core::database::catalog::DatabaseCatalog) {
     use crate::core::index_store::seal::settings;
-    let deadline = tokio::time::Instant::now() + settings::shutdown_deadline();
-    for database in catalog.all() {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let report = database.seal_for_shutdown(left).await;
+    let until = tokio::time::Instant::now() + settings::shutdown_deadline();
+    let databases = catalog.all();
+    let mut targets = Vec::with_capacity(databases.len());
+    for database in &databases {
+        targets.push(database.stop_for_shutdown().await);
+    }
+    let reports = crate::core::database::index_checkpoint::seal_stopped(targets, until).await;
+    for (database, report) in databases.iter().zip(reports) {
         let clean = report.sealed.iter().filter(|s| s.outcome.is_clean()).count();
         info!(
             "Index snapshots of database {}: {} of {} file sets clean, {} skipped by the deadline",

@@ -9,7 +9,6 @@
 
 use std::time::Duration;
 
-use futures::StreamExt;
 use rclite::Arc;
 
 use super::Database;
@@ -18,6 +17,7 @@ use crate::core::mvcc::table_locks::TableMode;
 use crate::core::index_store::audit::{Findings, Outcome};
 use crate::core::index_store::gate_word::SealKind;
 use crate::core::index_store::seal::{self, SealOutcome};
+use crate::core::index_store::seal_queue::{Allowance, CANCEL_GRACE, SealCost};
 use crate::core::mvcc::owner::{self, OwnerKind, StatementOwner};
 use crate::core::mvcc::table_locks::LockOwner;
 use crate::core::mvcc::transaction::TxId;
@@ -309,30 +309,42 @@ impl Database {
         CheckRefusal::NotFound(format!("relation \"{name}\" does not exist"))
     }
 
-    /// Shutdown's seal (§3 Shutdown), after the sessions have ended: every
-    /// instance's background writers stop first (vacuum, the filter's
-    /// checkpoint loop, the idle watcher, the providers' landing) and
-    /// replication is turned off, since each passes the gate and a ticket
-    /// queued behind a shutdown seal would re-dirty it; then every file set,
-    /// plain tables and partitions alike, gets a mandatory seal, several at a
-    /// time, the most rebuild saved per snapshot byte first, under
-    /// `deadline`. What the deadline leaves is skipped, counted, and rebuilds
-    /// after the restart.
+    /// Shutdown's seal of this one database (§3 Shutdown), after the sessions
+    /// have ended: [`Database::stop_for_shutdown`], then [`seal_stopped`]. A
+    /// server stops all its databases first and seals them together
+    /// (`shutdown::seal_all`).
     pub async fn seal_for_shutdown(&self, deadline: Duration) -> ShutdownReport {
         let until = tokio::time::Instant::now() + deadline;
+        let targets = self.stop_for_shutdown().await;
+        seal_stopped(vec![targets], until).await.pop().unwrap_or_default()
+    }
+
+    /// The first half of a shutdown (§3 Shutdown), after the sessions have
+    /// ended: what a clean stop records is recorded, and replication is
+    /// turned off, since what it applies passes the gate and a ticket queued
+    /// behind a shutdown seal would re-dirty it. Gives the file sets
+    /// [`seal_stopped`] is to seal: plain tables and open partitions alike.
+    pub(crate) async fn stop_for_shutdown(&self) -> Vec<Target> {
         // The sessions are gone: partitioned tables' SERIAL marks exactly.
         self.record_clean_shutdown().await;
         self.replication.set_active(false);
         for peer in self.replication.peers() {
             peer.stop();
         }
-        let mut targets: Vec<(String, Arc<Table<DbStorageProvider>>)> = Vec::new();
+        self.open_targets("shutdown").await
+    }
+
+    /// Every file set of this database that is open now, by name; `who` asks,
+    /// for the log.
+    pub(crate) async fn open_targets(&self, who: &str) -> Vec<Target> {
+        let mut targets: Vec<Target> = Vec::new();
         let mut names = self.relation_names();
         names.sort();
         names.dedup();
         for name in names {
             // An owner of its own per name, given back at once: the
-            // instances are kept, and no DDL runs once the sessions are gone.
+            // instances are kept, and whoever seals one finds it retired if
+            // DDL replaced it since.
             let Some(own) = LockOwner::autocommit(self.transactions.begin_owner()) else {
                 continue;
             };
@@ -346,50 +358,99 @@ impl Database {
             match relation {
                 Ok(Some(relation)) => match seal_targets(&name, &relation, Partitions::Open).await {
                     Ok(found) => targets.extend(found),
-                    Err(e) => log::warn!("shutdown: {name} is not sealed: {e}"),
+                    Err(e) => log::warn!("{who}: {name} is not sealed: {e}"),
                 },
                 Ok(None) => {}
-                Err(e) => log::warn!("shutdown: {name} is not sealed: {e}"),
+                Err(e) => log::warn!("{who}: {name} is not sealed: {e}"),
             }
         }
-        // A filter still backfilling, or an index still building, cannot be
-        // sealed, and quiescing stops the work that finishes it: skipped,
-        // the restart rebuilds it from nothing again. So the open tables'
-        // structures get half the deadline to complete, together, first.
-        let ready_by = tokio::time::Instant::now() + deadline / 2;
-        futures::future::join_all(targets.iter().map(|(_, table)| table.await_sealable(ready_by))).await;
-        for (_, table) in &targets {
-            table.quiesce_for_shutdown().await;
-        }
-        let mut weighted = Vec::with_capacity(targets.len());
+        targets
+    }
+}
+
+/// One file set to seal, with the name a report gives it.
+pub(crate) type Target = (String, Arc<Table<DbStorageProvider>>);
+
+/// The second half of a shutdown (§3 Shutdown "Several at once"), over the
+/// databases whose [`Database::stop_for_shutdown`] gave `groups`: every
+/// instance's background writers stop (vacuum, the filter's checkpoint loop,
+/// the idle watcher, the providers' landing), in all of them before the first
+/// seal anywhere; then every file set gets a mandatory seal, the most rebuild
+/// saved per snapshot byte first, each as a task of its own, as many at once
+/// as [`Allowance`] admits, until `until`. What the deadline leaves is
+/// skipped, counted, and rebuilds after the restart. One that fails or panics
+/// is reported and stops no other. One report per group, in order.
+pub(crate) async fn seal_stopped(groups: Vec<Vec<Target>>, until: tokio::time::Instant) -> Vec<ShutdownReport> {
+    let mut reports: Vec<ShutdownReport> = groups.iter().map(|_| ShutdownReport::default()).collect();
+    let mut waiting: Vec<(SealCost, usize, String, Arc<Table<DbStorageProvider>>)> = Vec::new();
+    for (group, targets) in groups.into_iter().enumerate() {
         for (label, table) in targets {
-            let (saved, bytes) = table.rebuild_weight().await;
-            weighted.push((saved as f64 / bytes as f64, label, table));
+            waiting.push((table.seal_cost().await, group, label, table));
         }
-        weighted.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let parallel = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
-        let results: Vec<(String, Option<SealOutcome>)> = futures::stream::iter(weighted)
-            .map(|(_, label, table)| async move {
-                if tokio::time::Instant::now() >= until {
-                    return (label, None);
-                }
-                match tokio::time::timeout_at(until, table.seal_snapshot(SealKind::Mandatory)).await {
-                    Ok(outcome) => (label, Some(outcome)),
-                    Err(_) => (label, None),
-                }
-            })
-            .buffer_unordered(parallel)
-            .collect()
-            .await;
-        let mut report = ShutdownReport::default();
-        for (name, outcome) in results {
-            match outcome {
-                Some(outcome) => report.sealed.push(Sealed { name, outcome }),
-                None => report.skipped.push(name),
+    }
+    // A filter still backfilling, or an index still building, cannot be
+    // sealed, and quiescing stops the work that finishes it: skipped, the
+    // restart rebuilds it from nothing again. So the open tables' structures
+    // get half the deadline to complete, together, first.
+    let now = tokio::time::Instant::now();
+    let ready_by = now + until.saturating_duration_since(now) / 2;
+    futures::future::join_all(waiting.iter().map(|(.., table)| table.await_sealable(ready_by))).await;
+    // Every one is told at the first poll; only the wait for a sweep still
+    // running is bounded, and past `until` nothing is sealed anyway.
+    let quiet = futures::future::join_all(waiting.iter().map(|(.., table)| table.quiesce_for_shutdown()));
+    if tokio::time::timeout_at(until, quiet).await.is_err() {
+        log::warn!("shutdown: vacuum or a backfill was still running at the deadline of the index snapshots");
+    }
+    waiting.sort_by(|a, b| b.0.worth().total_cmp(&a.0.worth()));
+
+    let allowance = Allowance::now();
+    let mut outcomes: Vec<Option<SealOutcome>> = waiting.iter().map(|_| None).collect();
+    let mut running: tokio::task::JoinSet<(usize, Option<SealOutcome>)> = tokio::task::JoinSet::new();
+    for (i, (cost, _, _, table)) in waiting.iter().enumerate() {
+        let Some(place) = allowance.admit_until(cost.memory, until).await else {
+            break;
+        };
+        let table = table.clone();
+        running.spawn(async move {
+            let _place = place;
+            (i, tokio::time::timeout_at(until, table.seal_snapshot(SealKind::Mandatory)).await.ok())
+        });
+    }
+    if tokio::time::timeout_at(until, collect(&mut running, &mut outcomes)).await.is_err() {
+        // A seal busy with a file notices its deadline only at its next
+        // wait: it is told, and given a moment to stop by itself.
+        for (outcome, (.., table)) in outcomes.iter().zip(&waiting) {
+            if outcome.is_none() {
+                table.gate().word().cancel_seal();
             }
         }
-        seal::note_skipped_shutdown(report.skipped.len() as u64);
-        report
+        if tokio::time::timeout(CANCEL_GRACE, collect(&mut running, &mut outcomes)).await.is_err() {
+            // As a crash would leave it: no log proves a snapshot that is
+            // not whole.
+            running.detach_all();
+        }
+    }
+    for (outcome, (_, group, name, _)) in outcomes.into_iter().zip(waiting) {
+        match outcome {
+            Some(outcome) => reports[group].sealed.push(Sealed { name, outcome }),
+            None => reports[group].skipped.push(name),
+        }
+    }
+    seal::note_skipped_shutdown(reports.iter().map(|r| r.skipped.len() as u64).sum());
+    reports
+}
+
+/// Takes the results of `running` as they come, until none runs. Dropped
+/// midway it loses none.
+async fn collect(
+    running: &mut tokio::task::JoinSet<(usize, Option<SealOutcome>)>,
+    outcomes: &mut [Option<SealOutcome>],
+) {
+    while let Some(done) = running.join_next().await {
+        match done {
+            Ok((i, outcome)) => outcomes[i] = outcome,
+            Err(e) => log::error!("shutdown: an index snapshot's task failed: {e}"),
+        }
     }
 }
 

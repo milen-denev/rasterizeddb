@@ -27,6 +27,7 @@ use crate::core::index_store::gate_word::{GateState, SealKind, Word};
 use crate::core::index_store::identity::{Identity, VersionTuple};
 use crate::core::index_store::load;
 use crate::core::index_store::seal::{self, Capture, SealOutcome, SealTarget};
+use crate::core::index_store::seal_queue::SealCost;
 use crate::core::index_store::kv_snapshot::{self, KvIdentity};
 use crate::core::index_store::snapshot::SectionKind;
 use crate::core::mvcc::TransactionManager;
@@ -463,19 +464,36 @@ impl<S: StorageIO> Table<S> {
         let _joined = self.maintenance_tick.lock().await;
     }
 
-    /// Rows times one plus the index count: a seal's rebuild cost saved,
-    /// which shutdown divides by the snapshot's size to order its seals
-    /// (§3 Shutdown).
-    pub async fn rebuild_weight(&self) -> (u64, u64) {
+    /// What a seal of this instance saves and costs, estimated from the slot
+    /// count and the last snapshot's size, without walking an index: a stop
+    /// orders its seals by it and holds their memory under a budget (§3
+    /// "Several at once").
+    pub async fn seal_cost(&self) -> SealCost {
         let Ok(d) = self.data() else {
-            return (0, 1);
+            return SealCost::default();
         };
         let slots = d.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
-        let indexes = d.indexes.as_ref().map_or(0, |ix| ix.len() as u64);
-        let bytes = d.filters.as_ref().map_or(0, |f| f.bytes() as u64);
-        (slots.saturating_mul(1 + indexes), bytes.max(1))
+        let filter = d.filters.as_ref().map_or(0, |f| f.bytes() as u64);
+        let (mut indexes, mut in_memory) = (0u64, 0u64);
+        if let Some(ix) = &d.indexes {
+            indexes = ix.len() as u64;
+            in_memory = (ix.list.iter().filter(|i| !i.is_paged()).count() + ix.gin.len()) as u64;
+        }
+        let entries = slots.saturating_mul(in_memory).saturating_mul(INDEX_ENTRY_BYTES);
+        let snapshot = filter.saturating_add(entries).max(self.index_store_bytes().unwrap_or(0));
+        SealCost {
+            saved: slots.saturating_mul(1 + indexes),
+            snapshot,
+            // The sections, and the file's bytes made of them.
+            memory: snapshot.saturating_mul(2),
+        }
     }
 }
+
+/// What one row takes in one index's section, for [`Table::seal_cost`]: the
+/// key's own bytes past those it shares with the key before, its lengths and
+/// its slot.
+const INDEX_ENTRY_BYTES: u64 = 24;
 
 /// The idle checkpoint's decision for one file set (§3, Q6): a seal is due
 /// once the word has been `Dirty`, unsealed and with no ticket counted at

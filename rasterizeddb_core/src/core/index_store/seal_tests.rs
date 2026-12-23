@@ -539,6 +539,93 @@ async fn shutdown_seals_every_table_and_partition() {
     close(dir.path(), db);
 }
 
+/// A stop over two databases: the seals of both overlap, one whose snapshot
+/// cannot be written keeps no other from its own, and every instance's
+/// vacuum has stopped before the first seal writes.
+///
+/// Mutations: the databases sealed one after another, or the seals as one
+/// task (the most at once is 1 each time a sync is slow); quiescing table by
+/// table beside the seals (an instance is not retired at the first write).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_stop_seals_all_databases_together_and_one_failure_stops_no_other() {
+    use crate::core::database::index_checkpoint::seal_stopped;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dbs = [open(one.path(), "stop_one").await, open(two.path(), "stop_two").await];
+    let mut tables = Vec::new();
+    for db in &dbs {
+        for name in ["a", "b", "c"] {
+            tables.push(seeded(db, name, 40).await);
+        }
+    }
+    let running = StdArc::new(AtomicU64::new(0));
+    let most = StdArc::new(AtomicU64::new(0));
+    let early = StdArc::new(AtomicU64::new(0));
+    let mut guards = Vec::new();
+    for dir in [one.path(), two.path()] {
+        for nth in 1..=3 {
+            let (running, most, early) = (running.clone(), most.clone(), early.clone());
+            let gone: Vec<_> = tables.iter().cloned().collect();
+            guards.push(failpoint::arm(
+                "snapshot_before_fsync",
+                dir,
+                nth,
+                StdArc::new(move |_: &failpoint::Hit<'_>| {
+                    early.fetch_add(gone.iter().filter(|t| !t.is_retired()).count() as u64, SeqCst);
+                    most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+                    std::thread::sleep(Duration::from_millis(400));
+                    running.fetch_sub(1, SeqCst);
+                    Outcome::Continue
+                }),
+            ));
+        }
+    }
+    guards.push(failpoint::arm(
+        "snapshot_after_fsync",
+        one.path(),
+        1,
+        StdArc::new(|_: &failpoint::Hit<'_>| Outcome::Fail(std::io::Error::other("a full disk"))),
+    ));
+    let mut groups = Vec::new();
+    for db in &dbs {
+        groups.push(db.stop_for_shutdown().await);
+    }
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
+    let reports = seal_stopped(groups, until).await;
+    drop(guards);
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().all(|r| r.skipped.is_empty() && r.sealed.len() == 3), "{reports:?}");
+    let failed = |r: &crate::core::database::index_checkpoint::ShutdownReport| {
+        r.sealed.iter().filter(|s| !s.outcome.is_clean()).count()
+    };
+    assert_eq!((failed(&reports[0]), failed(&reports[1])), (1, 0), "{reports:?}");
+    assert!(most.load(SeqCst) >= 2, "the seals ran one after another");
+    assert_eq!(early.load(SeqCst), 0, "a seal began before every table's vacuum had stopped");
+    drop(tables);
+    let [a, b] = dbs;
+    close(one.path(), a);
+    close(two.path(), b);
+}
+
+/// A deadline that has passed seals nothing, reports every file set as
+/// skipped and returns at once; the data opens as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_out_of_time_skips_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "stop_late").await;
+    let t = seeded(&db, "a", 40).await;
+    let started = std::time::Instant::now();
+    let report = db.seal_for_shutdown(Duration::ZERO).await;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!((report.sealed.len(), report.skipped.as_slice()), (0, &["a".to_string()][..]), "{report:?}");
+    assert_eq!(t.gate().state(), GateState::Dirty);
+    drop(t);
+    close(dir.path(), db);
+    let db = open(dir.path(), "stop_late").await;
+    assert_eq!(count(&db, "a").await, 40);
+    close(dir.path(), db);
+}
+
 /// The idle checkpoint's clock: due only after the whole threshold with the
 /// word `Dirty`, unsealed and unticketed and the mutation counter still.
 #[test]
