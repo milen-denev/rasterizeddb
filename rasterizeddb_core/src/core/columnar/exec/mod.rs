@@ -658,6 +658,8 @@ fn fields_of(
         // blank-padded.
         let db = match (f.literal_type(), f.text_typmod()) {
             (DbType::TIMESTAMP, _) => DbType::TIMESTAMP,
+            // A `cidr` is stored as an `inet` and always shows its prefix.
+            (DbType::CIDR, _) => DbType::CIDR,
             (DbType::STRING, Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(n))) => DbType::bpchar(n),
             _ => f.db_type.clone(),
         };

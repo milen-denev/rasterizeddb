@@ -597,3 +597,79 @@ async fn tables_are_joined_without_an_equality() {
     }
     room::forced_for_tests().lock().unwrap().retain(|t| !t.starts_with("uneq_"));
 }
+
+/// What a table of columns alone has no answer for says so, with the code
+/// PostgreSQL gives to what is not supported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_only_table_locks_no_rows_and_has_no_xmin() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE gone (id INT, v TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO gone VALUES (1, 'a')").await;
+    for sql in ["SELECT * FROM gone FOR UPDATE", "SELECT * FROM gone FOR SHARE", "SELECT xmin, id FROM gone"] {
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains("0A000"), "{sql}: {e}");
+    }
+    assert_eq!(super::correlated_subquery_tests::pg_rows(&db, &mut s, "SELECT id FROM gone").await.len(), 1);
+}
+
+/// Values that `=` calls equal are one key of a UNIQUE column, of an upsert
+/// and of a set operation, whatever bytes they are stored as: 1 day is 24
+/// hours. Rows that an older build let in stay, and are read.
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_values_of_other_bytes_are_one_key() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE u1 (id INT, iv INTERVAL UNIQUE)",
+        "INSERT INTO u1 VALUES (1, '1 day')",
+        "CREATE TABLE u2 (id INT, r NUMRANGE, a NUMERIC[], UNIQUE (r, a))",
+        "INSERT INTO u2 VALUES (1, '[1.0,2)', '{1.0}'), (3, '[1,2.0)', '{2}')",
+        "CREATE TABLE u3 (id INT, iv INTERVAL)",
+        "INSERT INTO u3 VALUES (1, '1 day'), (2, '24 hours')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "INSERT INTO u1 VALUES (2, '24 hours')",
+        "INSERT INTO u1 VALUES (3, '1 mon'), (4, '30 days')",
+        "INSERT INTO u2 VALUES (2, '[1,2.0)', '{1}')",
+        "UPDATE u2 SET a = '{1.00}' WHERE id = 3",
+        "ALTER TABLE u3 ADD CONSTRAINT u3_iv UNIQUE (iv)",
+        "CREATE UNIQUE INDEX u3_i ON u3 (iv)",
+    ] {
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains("23505"), "{sql}: {e}");
+    }
+    // Two rows of one upsert that are one key: cardinality_violation.
+    let twice = "INSERT INTO u1 VALUES (7, '2 days'), (8, '48 hours') ON CONFLICT (iv) DO UPDATE SET id = EXCLUDED.id";
+    let e = send(&db, &mut s, twice).await.expect_err(twice);
+    assert!(e.contains("21000"), "{e}");
+    for (table, ty, values) in [
+        ("u4", "FLOAT8", "(1, '0'), (2, '-0')"),
+        ("u5", "REAL", "(1, 'NaN'), (2, 'nan')"),
+        ("u6", "JSONB", r#"(1, '{"a":1}'), (2, '{"a":1.0}')"#),
+        ("u7", "NUMERIC", "(1, 1.0), (2, 1.00)"),
+    ] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT, v {ty} UNIQUE)")).await;
+        let e = send(&db, &mut s, &format!("INSERT INTO {table} VALUES {values}")).await.expect_err(ty);
+        assert!(e.contains("23505"), "{ty}: {e}");
+        let upsert = format!("INSERT INTO {table} VALUES {values} ON CONFLICT (v) DO UPDATE SET id = EXCLUDED.id");
+        let e = send(&db, &mut s, &upsert).await.expect_err(ty);
+        assert!(e.contains("21000"), "{ty}: {e}");
+    }
+    assert_eq!(tag(&db, &mut s, "INSERT INTO u1 VALUES (5, '24 hours') ON CONFLICT (iv) DO NOTHING").await.unwrap(), "INSERT 0 0");
+    ok(&db, &mut s, "INSERT INTO u1 VALUES (6, '24 hours') ON CONFLICT (iv) DO UPDATE SET id = 6").await;
+    ok(&db, &mut s, "INSERT INTO u1 VALUES (9, '25 hours')").await;
+    for (sql, rows) in [
+        ("SELECT id, iv FROM u1 ORDER BY id", "6|1 day / 9|25:00:00"),
+        ("SELECT id FROM u2 ORDER BY id", "1 / 3"),
+        ("SELECT count(*) FROM u3", "2"),
+        ("SELECT count(*) FROM (SELECT iv FROM u1 WHERE id = 6 INTERSECT SELECT iv FROM u3) q", "1"),
+        ("SELECT count(*) FROM (SELECT '1 day'::interval EXCEPT SELECT '24 hours'::interval) q", "0"),
+        ("SELECT count(*) FROM (SELECT '{1.0}'::numeric[] UNION SELECT '{1}'::numeric[]) q", "1"),
+        ("SELECT count(*) FROM (SELECT '1 day'::interval UNION ALL SELECT '24 hours'::interval) q", "2"),
+    ] {
+        assert_eq!(shown(&db, &mut s, sql).await, rows, "{sql}");
+    }
+}

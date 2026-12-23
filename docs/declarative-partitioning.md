@@ -52,6 +52,8 @@ Above the engine, as views are (`rql::declared_partitions`,
     (routed as any insert, 23514 where no partition takes one) and deleted
     where they were, in the same transaction. The count and `RETURNING` are
     the update's.
+- A partition written to by its own name takes only the rows of its bound.
+  See [Writing to a partition by name](#writing-to-a-partition-by-name).
 - `ALTER TABLE`, `CREATE INDEX` and `TRUNCATE` on the parent run on every
   partition; `DROP TABLE parent` drops them all. `DROP INDEX` of an index
   made on the parent drops each partition's copy too, and a partition made
@@ -65,7 +67,20 @@ Above the engine, as views are (`rql::declared_partitions`,
 - A read takes its snapshot after those locks and then looks at the list of
   partitions again, so a row it can see is in a partition it reads. An
   `UPDATE` or `DELETE` over several partitions reads each of them as of its
-  own turn.
+  own turn, unless the statement also reads the table itself, in a subquery
+  for example. Then the whole statement reads the table as it was before it.
+- `ATTACH PARTITION` takes `ACCESS EXCLUSIVE` on the table being attached
+  while its rows are checked against the bound. Making or attaching a
+  partition beside a `DEFAULT` partition takes the same lock on the `DEFAULT`
+  partition, whose rows are checked too. Reads and writes of the locked table
+  wait until the transaction ends. A row that does not fit fails the statement
+  with `23514`.
+- An `INSERT` whose row was routed to the `DEFAULT` partition while another
+  session makes the partition for its key fails with `23514`, as in
+  PostgreSQL. Run it again.
+- On a node that replicates, a partitioned table that arrives from a peer is
+  known from the moment it is there. An `INSERT` into it on the receiving node
+  is routed at once.
 
 A `RANGE` key is one or more (up to 32) integer, `date`, `timestamp` or
 `timestamptz` columns; a `LIST` key is one column, which may also be `text`
@@ -85,11 +100,56 @@ that row. Otherwise the first key column narrows the read and the others
 do not: `WHERE y = 2026` reads every partition whose range can hold a row
 with `y` 2026; `WHERE m = 3` reads them all.
 
+A `character(n)` list key is the same value with and without blanks at its
+end, in a bound, in a row and in a condition: `FOR VALUES IN ('ab  ')` takes
+`'ab'`.
+
+## Writing to a partition by name
+
+`INSERT`, `COPY` and `INSERT … SELECT` into a partition, and an `UPDATE` of it,
+are held to the partition's bound, as in PostgreSQL:
+
+```sql
+INSERT INTO events_2026_01 VALUES (1, '2026-02-03', 'late');
+-- ERROR 23514: new row for relation "events_2026_01" violates partition constraint
+```
+
+- The `DEFAULT` partition refuses a row that another partition takes.
+- An `UPDATE` of a partition by its own name moves no row. One that gives a row
+  a key outside the bound is refused. This also holds for an `UPDATE` that a
+  trigger runs while the parent is being updated.
+- Write through the parent to have rows placed, and to move a row by an
+  `UPDATE` of its key.
+
+The bound holds in row, columnar and column-only partitions. This check is new
+in 1.2.10.
+
+## Columnar partitions (preview)
+
+`USING columnar` or `USING column_only` after `PARTITION BY RANGE (…)` or
+`PARTITION BY LIST (…)` makes the partitions created later of that kind. A table partitioned `BY HASH` has row
+partitions only:
+
+- `PARTITION BY HASH (…) USING columnar` is refused (`0A000`), and the message
+  names what to use instead.
+- With `default_table_access_method = columnar`, the table is made with row
+  partitions and a notice says so.
+
+To spread the values of a column over columnar partitions, use an analytics
+table: `CREATE ANALYTICS TABLE … WITH (partition_by = '<column>', partitions =
+<n>)`. Its partitions can be detached and attached again. See
+[columnar-tables.md](columnar-tables.md).
+
 ## Limits
 
 - Key columns only: no expressions, collations or operator classes in the
   key, no sub-partitioning, no `HASH` here (`PARTITION BY HASH` is the
   engine's own, see `docs/partitioning.md`).
+- A generated column cannot be a partition key (`42P17`), as in PostgreSQL.
+  This holds for `RANGE`, `LIST` and `CREATE ANALYTICS TABLE`. A table that an
+  earlier version made with one keeps working, but every query reads all its
+  partitions. The server log names such a table when its partitions are first
+  used.
 - A unique or primary key must include every partition key column, as in
   PostgreSQL; uniqueness is per partition.
 - A trigger on the parent is refused; create it on each partition. A

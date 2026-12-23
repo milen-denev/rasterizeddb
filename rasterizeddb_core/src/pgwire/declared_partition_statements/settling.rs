@@ -1798,6 +1798,20 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
     }
 }
 
+/// The catalogue after the view `from` was renamed: the view of both sides
+/// of a settling table is known by its new name. By the old one the next
+/// change of a column made a second view, and a dump named one that is gone.
+pub(in crate::pgwire) async fn view_renamed(database: &Arc<Database>, tx: Option<TxId>, from: &str, to: &str) -> Result<(), String> {
+    use crate::auth::quote;
+    for table in [TABLE, HELD] {
+        if database.has_table(table) {
+            let name = quote(&as_stored(database, "whole", from, tx).await);
+            dp::run(database, &format!("UPDATE {table} SET whole = {} WHERE whole = {name}", quote(to)), tx).await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

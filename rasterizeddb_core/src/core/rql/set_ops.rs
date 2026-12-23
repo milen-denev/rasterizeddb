@@ -1453,10 +1453,12 @@ fn duplicate_key(
                 out.extend_from_slice(&text);
             }
             None => {
+                // An interval, a range and an array by value: 1 day is 24 hours.
+                let data = crate::core::pg_types::group_key(ty, data);
                 out.push(6);
                 out.push(ty.to_byte());
                 out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                out.extend_from_slice(data);
+                out.extend_from_slice(&data);
             }
         }
     }

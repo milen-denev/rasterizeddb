@@ -1064,6 +1064,11 @@ fn same_unique_value(db_type: &DbType, stored: &[u8], value: &[u8]) -> bool {
         let one = |b: &[u8]| crate::core::value_codec::canonical_float_cell(db_type, b).unwrap_or_else(|| b.to_vec());
         return one(stored) == one(value);
     }
+    // An interval, a range or an array by its value: '24 hours' duplicates
+    // '1 day', '[1,2.0)' the numrange '[1.0,2)'.
+    if crate::core::pg_types::has_group_key(db_type) {
+        return stored == value || crate::core::pg_types::group_key(db_type, stored) == crate::core::pg_types::group_key(db_type, value);
+    }
     if *db_type == DbType::JSONB {
         crate::core::jsonb::values_equal(stored, value).unwrap_or_else(|| stored == value)
     } else if *db_type == DbType::DECIMAL && (crate::core::value_codec::is_numeric_cell_with_scale(stored) || crate::core::value_codec::is_numeric_cell_with_scale(value)) {
@@ -1175,7 +1180,8 @@ impl OwnKeys {
                 one.extend_from_slice(&canonical);
             } else {
                 one.clear();
-                one.extend_from_slice(value);
+                // '24 hours' duplicates '1 day'; any other type's bytes are its key.
+                one.extend_from_slice(&crate::core::pg_types::group_key(&field.db_type, value));
             }
             out.extend_from_slice(&(one.len() as u32).to_le_bytes());
             out.extend_from_slice(&one);

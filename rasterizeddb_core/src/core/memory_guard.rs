@@ -133,8 +133,10 @@ pub fn start(limit: u64) {
             let everyone = match acted {
                 None => false,
                 // Still climbing well past where a statement was ended: the
-                // ended one has not stopped, or others grow with it.
-                Some((_, false)) if rss >= acted_at_rss.saturating_add(limit / ESCALATE_GROWTH) => true,
+                // ended one has not stopped, or others grow with it. Also
+                // while the guard waits because it found nothing to end: a
+                // statement that began since is what grows.
+                Some(_) if rss >= acted_at_rss.saturating_add(limit / ESCALATE_GROWTH) => true,
                 Some((at, _)) if now.duration_since(at) < GRACE => continue,
                 Some(_) => {
                     // What the ended statements freed, handed back before

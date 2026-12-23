@@ -5,19 +5,38 @@
 ### Changed behaviour: check before you update
 
 - **An export that drains a table no longer replaces a file** (Rust, C# and JavaScript clients). A program that drains to one fixed path now gets an error when the file from the last time is still there, and no rows are deleted. That file may be the only copy of the rows drained into it. Give each file a new name, or set `replace` (`Export::replace`, `Replace`, `{ replace: true }`) to overwrite as before. An export without `drain` still replaces the file.
+- **An error message no longer begins with its SQLSTATE.** Some did: `0A000: …`. A client that looked for the code in the text must read the code field. The sharding codes `RDB02` and `RDB03` stay in the message.
+- **A row outside a partition's bound is refused with `23514`**, as in PostgreSQL, when an `INSERT`, `COPY` or `UPDATE` names the partition itself. Write through the parent to have rows placed ([docs/declarative-partitioning.md](docs/declarative-partitioning.md#writing-to-a-partition-by-name)).
+- **A generated column cannot be a partition key** (`42P17`), as in PostgreSQL. A table made with one earlier keeps working, and every query reads all its partitions.
+- **Settling tables on nodes that replicate need `SET CONFIG analytics.settle_here = on`, on one node.** Until it is set, the background job settles nothing there. With replication, a table without a key is not settled ([docs/settling-tables.md](docs/settling-tables.md)).
+- **`DROP COLUMN` of a column that a view reads is refused** (`2BP01`; with `CASCADE` the views go too), and so is `ALTER COLUMN … TYPE` (`0A000`), as in PostgreSQL.
+- **Older versions refuse to open a data directory** that has an analytics table with a `time_unit`, or a continuous materialized view with `count`, `sum` or `avg` of `DISTINCT` values. Both are new here, so this matters only once you use one and want to go back.
+- Table names made of `crdb_stage_`, an optional `p_` and 16 lower-case hexadecimal digits are reserved for the server (`42939`).
 
 ### Queries
 
-- **An `UPDATE` or `DELETE` of a partitioned table that reads the same table gave wrong results.** It runs one partition at a time, and each partition's part saw what the parts before it had written: `UPDATE p SET v = v + (SELECT sum(v) FROM p)` added a larger sum to later partitions, and `DELETE FROM p WHERE (SELECT count(*) FROM p) = 3` stopped after the first. The whole statement now reads the table as it was before it. In a conflict with another writer it is run again, up to four times, and then fails with 40001.
+- **An `UPDATE` or `DELETE` of a partitioned table that reads the same table reads it as it was before the statement**, in every partition, as in PostgreSQL: `UPDATE p SET v = v + (SELECT sum(v) FROM p)` adds one sum to every row. In a conflict with another writer the statement is run again, up to four times, and then fails with 40001.
 - **A large result is sent while it is read.** A plain `SELECT` from one table over the PostgreSQL protocol starts sending once 4 MiB of rows are gathered, instead of after the last one: the first rows come sooner and the server does not hold the whole result. It applies to a read whose rows are each finished by themselves, computed columns included (no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window or row lock), from a table without partitions. When a client reads slowly, or a writer waits for the table, the rest is gathered in memory as before. **An error found late in the scan now comes after rows were sent**, as in PostgreSQL. `RDB_RESULT_STREAMING=0` in the server's environment turns it off.
 - **`NUMERIC` is computed as exactly in `WHERE`, `GROUP BY` and `HAVING` as in a select list.** Products, quotients and literals with more than nine decimal places were cut or refused in a `WHERE`, and a computed `GROUP BY` key merged values that differ after the ninth place. `HAVING` reads arithmetic, casts and calls over aggregates.
 - `ALTER COLUMN … TYPE` whose rounding breaks a `CHECK` fails with `23514`.
+- **Equal values are one group.** `GROUP BY`, `DISTINCT` and `count(DISTINCT …)` treat equal intervals, arrays and ranges as one value (`1 day` and `24 hours`), and `count(DISTINCT …)` equal JSON documents.
+- **Equal intervals and arrays are one key.** A `UNIQUE` column or key, `ON CONFLICT`, and `UNION`, `INTERSECT` and `EXCEPT` compared their stored bytes, so a `UNIQUE` interval column took `24 hours` beside `1 day`. The second is refused now (`23505`). Rows already stored stay and can be read; to find them, `SELECT iv, count(*) FROM t GROUP BY iv HAVING count(*) > 1`.
+- `key IN (CAST('1' AS integer), …)` uses the key's index, as `'1'::integer` did.
+- **`numrange`, `tsrange` and `tstzrange` compare with the kinds of their bounds**: `[1,2)` is not `(1,2)`.
+- `INSERT … SELECT` copies ranges, bit strings, geometric shapes and vectors.
+- **`RENAME COLUMN` rewrites the views that read the column**, and each view keeps the names of its own columns. It is refused (`0A000`) when a view's text does not say which table the column is of ([docs/postgres-compatibility.md](docs/postgres-compatibility.md#ddl)).
+- In `WITH k AS (…) DELETE FROM k`, or an `UPDATE` or `INSERT` of `k`, the table written is the table `k`. A table or a `WITH` item may have the name of another table's column or alias.
+- A dump taken with `pg_dump` 16 has no `SET STATISTICS 0` for every column.
 
 ### Partitioned tables
 
 - A read takes its snapshot after it has locked the parent and listed the partitions, so a row it can see is in a partition it reads. `LOCK TABLE parent` locks the parent and all its partitions ([docs/declarative-partitioning.md](docs/declarative-partitioning.md)).
 
 - **`WITH … INSERT`, `UPDATE` and `DELETE` work on a partitioned table.** They were refused with `0A000`. Still refused: a `WITH` query that itself writes, and, for a write that reaches several partitions, one that calls `random()` or another function with a new answer at every call.
+- **What arrives from a replication peer is known at once.** A partitioned table, a view, a function or a trigger made on a peer is known to the receiving node from the moment it is there; it could take two seconds. The same holds for the members of a Raft group.
+- `ATTACH PARTITION` locks the table being attached while its rows are checked, and a partition made beside a `DEFAULT` partition locks the `DEFAULT` one.
+- A `character(n)` list key is the same value with and without blanks at its end. An `UPDATE` that a trigger runs is held to the partition's bound too (`23514`).
+- `PARTITION BY HASH … USING columnar` is refused with a message that names what to use instead: an analytics table with `partition_by`.
 
 ### Open files
 
@@ -27,7 +46,48 @@
 
 ### Columnar tables (preview)
 
-- `pg_rdb_columnar_partitions` and `SHOW PARTITIONS` say `column_only` in `storage` for a column-only table, where they said `columnar`.
+The guides are [docs/columnar-tables.md](docs/columnar-tables.md), [docs/settling-tables.md](docs/settling-tables.md) and [docs/crdb-files.md](docs/crdb-files.md).
+
+**Queries**
+
+- **More types.** `time`, `timetz`, `interval` and the geometric types can be read. Conditions on arrays, `JSONB`, ranges and intervals work in `WHERE` and in the `DELETE` of a column-only table. An enum column is compared and sorted by the order of its labels.
+- **More queries on column-only tables**: `LEFT JOIN`, `FULL JOIN`, `EXISTS` and `NOT EXISTS` without an equality (every pair of rows is compared, so this is slow for two large tables), `NATURAL JOIN` and `USING` of two tables, `(a, b) IN (SELECT …)`, `greatest` and `least` of text, bit operators, `make_date`, `trunc`, and computed values in `IN` and `LIKE`.
+- A `SERIALIZABLE` transaction can read columnar tables.
+- **A result past the range of its type is an error**, as in PostgreSQL: `sum` and `avg` of doubles that overflow (`22003`), where they gave `Infinity`, and a double divided by zero. `-0` and `0` are one value to `ORDER BY` and `rank`.
+- `IN` and `EXISTS` on a text key with few distinct values no longer compare every pair of rows. `statement_timeout` and a cancel stop a query in the middle of a join, a sort or a window.
+
+**Changing a table**
+
+- **A column-only table takes more of `ALTER TABLE`**: `DROP COLUMN`, `SET` and `DROP DEFAULT`, `SET` and `DROP NOT NULL`, `ADD CHECK`, `DROP CONSTRAINT`, identity clauses, and `ADD COLUMN` of `JSON` and `JSONB`. A column with a default or `NOT NULL`, and a new type, still need `SET ACCESS METHOD heap` first.
+- An `ALTER TABLE` that fails changes nothing, also one of several actions. A transaction that began before one that succeeds can get `40001` when it reads the table afterwards: run it again.
+- A dump of a column-only table with identity or `SERIAL` columns, and of an analytics table with `partition_by`, can be restored.
+
+**Analytics tables and continuous views**
+
+- **The time column may be a `bigint`**: `WITH (time_unit = 'seconds')`, `'milliseconds'` or `'microseconds'`.
+- **Continuous materialized views take** `count`, `sum` and `avg` of `DISTINCT` values, `SELECT DISTINCT` of columns, `any_value`, `bit_and`, `bit_or` and `bit_xor`.
+- **A view by day answers in the days of its reader's time zone.** In a session that is not in UTC such a view is read from its source table, which is slower, and is refused (`0A000`) once the retention has dropped partitions. `time_bucket` or `ts AT TIME ZONE 'UTC'` reads the same from every session.
+- After a restart a continuous view uses its stored rows again within seconds. The automatic partition interval counts the rows of column-only partitions.
+- `pg_rdb_analytics_tables` shows every setting ([docs/introspection.md](docs/introspection.md#analytics-and-settling-tables-preview)). `pg_rdb_columnar_partitions` and `SHOW PARTITIONS` say `column_only` in `storage` for a column-only table, where they said `columnar`.
+
+**Settling tables**
+
+- **`ADD COLUMN`, `RENAME COLUMN` and `DROP COLUMN` change the table, its settled side and the view of both together.** `ALTER COLUMN … TYPE` is refused.
+- **`UNSETTLE TABLE name WHERE (condition)`** takes settled rows back so that they can be changed. `SETTLE TABLE` runs in a transaction block.
+- **`pg_dump` carries the rule.** A restored table settles nothing until its owner runs `SETTLE TABLE` or `ALTER SETTLING TABLE`. PostgreSQL and older versions refuse such a dump; start the server with `RDB_DUMP_SETTLE_RULE=0` to dump without the rule.
+- A row that another table references stays until nothing references it. `JSONB` columns are accepted.
+
+**`.crdb` files and loads**
+
+- **`COPY … (FORMAT crdb)` takes a column list and the options of `EXPORT CRDB` and `IMPORT CRDB`**, and keeps no second copy of the file on the server.
+- **Loads and imports into column-only tables go straight into row groups beside a logical replication slot.** So do imports on a node that replicates by statements, when nothing has to be computed or checked for a row.
+- An import is held to the table's `CHECK` constraints, domains, triggers and partition bounds. `JSON` and `JSONB` columns are in the file as they are declared.
+- `ONCE` also knows files that were imported without it, and `pg_dump` carries the list of imported files. The message of `PUBLISH TO` commits with the import and is sent once.
+
+**Memory**
+
+- **Large answers and running windows use temporary files.** An answer over the PostgreSQL protocol, and `row_number`, `rank`, `lag` (up to 1,024 rows back) and running aggregates without `PARTITION BY`, no longer have to fit in memory. `RDB_COLUMNAR_TEMP_BYTES` limits the files of one statement (default: half of the free disk space); past it the statement fails with `53400`.
+- **A query that holds far more than its share of memory is refused with `53200`**, and the others go on. The share follows `RDB_COLUMNAR_MEMORY` or the setting `analytics.memory_mb`. `RDB_COLUMNAR_MEMORY_STOP=0` turns the refusal off.
 
 ### Message broker
 
@@ -234,7 +294,7 @@ These give a wrong result without an error. They are in 1.2.8 too, and are to be
 
 Tables that store rows a column at a time, compressed, for reports over many rows. They are new in this release and a **preview**: behaviour may change, and they should not hold the only copy of important data yet. Ordinary tables are not affected.
 
-Read [Columnar tables](docs/columnar-tables.md) before you use one. Three known faults of analytics tables are at its top: a read during a load that creates partitions can count part of the load, an upsert that spans a partition being created can hang, and `LOCK TABLE` does not stop writers. They are to be fixed in 1.2.10.
+Read [Columnar tables](docs/columnar-tables.md) before you use one. This release has three known faults of analytics tables: a read during a load that creates partitions can count part of the load, an upsert that spans a partition being created can hang, and `LOCK TABLE` does not stop writers. They are fixed in 1.2.10.
 
 - **Columnar tables**, `CREATE TABLE … USING columnar`: an ordinary table with a compressed column copy beside it. Keys, indexes, `UPDATE` and `DELETE` work as before. A lookup by key uses the rows, a report uses the columns.
 - **Column-only tables**, `USING column_only`: the columns are all there is. They take `INSERT`, `COPY`, `DELETE`, `TRUNCATE` and a new nullable column, and refuse `UPDATE`, keys, unique constraints and indexes (0A000). For rows that are written once: events, logs, measurements.

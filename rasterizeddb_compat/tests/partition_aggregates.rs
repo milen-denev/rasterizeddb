@@ -350,9 +350,9 @@ async fn an_average_prints_the_same_digits_at_every_size() {
     }
 }
 
-/// A date with no zone is that day in UTC, which every session's zone is: it
-/// reaches the partitions it names and answers as over a plain table,
-/// whatever a session was told its zone is.
+/// A date with no zone is that day in the session's zone where the column has
+/// one, and that day as written where it has none: it reaches the partitions
+/// it lies in and answers as over a plain table.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_date_without_a_zone_reaches_its_partition_alone() {
     let server = TestServer::start().await.expect("server");
@@ -395,15 +395,18 @@ async fn a_date_without_a_zone_reaches_its_partition_alone() {
                 n += 1;
                 let got = rows(&c, &format!("SELECT id AS zoneless_{n}_, ts FROM {part} WHERE {condition} ORDER BY id")).await;
                 let want = rows(&c, &format!("SELECT id, ts FROM {flat} WHERE {condition} ORDER BY id")).await;
-                assert!(!want.is_empty(), "{condition}");
+                // (In Sofia the first of January began before the first row.)
+                assert!(zone != "UTC" || !want.is_empty(), "{condition}");
                 if got != want {
                     problems.push(format!("{part} {zone} {condition}: {} rows, {} over the plain table", got.len(), want.len()));
                 }
                 let scanned =
                     rows(&c, &format!("SELECT max(rows_scanned)::bigint FROM pg_stat_statements WHERE query LIKE 'SELECT id AS zoneless_{n}_,%'")).await;
                 let scanned: i64 = scanned[0].parse().unwrap_or_else(|_| panic!("rows_scanned: {scanned:?}"));
-                // No partition holds 2,200 of the 6,000 rows.
-                if scanned > 2200 {
+                // No partition holds 2,200 of the 6,000 rows. A month of
+                // another zone lies in two of UTC's.
+                let most = if zone != "UTC" && part == "pa" { 4400 } else { 2200 };
+                if scanned > most {
                     problems.push(format!("{part} {zone} {condition}: scanned {scanned} rows"));
                 }
             }

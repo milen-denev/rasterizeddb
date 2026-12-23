@@ -24,6 +24,7 @@ use log::{debug, error, info, warn};
 use rclite::Arc;
 
 use crate::core::database::Database;
+use crate::core::rql::applied_names;
 use crate::core::rql::executor::execute_in_txn;
 use crate::core::rql::lexer_s1::recognize_query_purpose;
 
@@ -1173,6 +1174,28 @@ async fn apply_one(
 
         if let Some(id) = taken.filter(|_| failure.is_none()) {
             failure = Some(format!("the transaction ends inside its import of file {id}, which this node imported itself"));
+        }
+        // The partitioned tables, views, routines and triggers it made are
+        // known to this node's statements before its commit shows them.
+        let mut written: Vec<&'static str> = Vec::new();
+        for statement in &record.statements {
+            if let Some(table) = applied_names::written_by(crate::core::session_zone::unmarked(statement).0)
+                && !written.contains(&table)
+            {
+                written.push(table);
+            }
+        }
+        if failure.is_none() && !written.is_empty() {
+            let added = crate::core::mvcc::owner::under(
+                &database.transactions,
+                tx,
+                crate::core::mvcc::owner::OwnerKind::Replication,
+                applied_names::add(database, &written, tx),
+            );
+            if let Err(e) = added.await {
+                transient = lost_a_lock(&e);
+                failure = Some(e);
+            }
         }
         replication.leave_apply(tx);
 

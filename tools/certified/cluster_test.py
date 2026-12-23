@@ -34,6 +34,9 @@ Leader mode (a shard's Raft group, only the leader serving):
                  drain and a DELETE are refused.
   leader-failover  the leader is killed, another takes over; a full restart
                  applies nothing twice.
+  leader-names   what the leader made last (a partitioned table, a view, a
+                 trigger) is known to the member that takes over from its
+                 first write.
   witness-failover  primary + standby + witness: the preferred primary
                  leads and alone is ready (/readyz), the witness takes no
                  session; the primary dies, the standby takes over; the
@@ -686,6 +689,52 @@ def leader_failover(c):
             f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM lf;', check=False)!r}"
 
 
+def leader_names(c):
+    """A partitioned table, a view, a function and a trigger made on the
+    leader are known to the member that takes over from its first write: the
+    names were read again every two seconds, and a row it took before that
+    went into the parent itself, where no query found it."""
+    lead = c.leader()
+    others = [n for n in c.nodes if n is not lead]
+    # Every member has read its names once: there is a first of each.
+    lead.sql("CREATE TABLE n0 (ts DATE NOT NULL, n INT) PARTITION BY RANGE (ts);")
+    lead.sql("CREATE TABLE n0_1 PARTITION OF n0 FOR VALUES FROM ('2020-05-01') TO ('2020-06-01');")
+    lead.sql("CREATE TABLE g0 (n INT);")
+    lead.sql("CREATE FUNCTION seven() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := 7; RETURN NEW; END $$;")
+    lead.sql("CREATE TRIGGER t0 BEFORE INSERT ON g0 FOR EACH ROW EXECUTE FUNCTION seven();")
+    lead.sql("CREATE VIEW v0 AS SELECT n FROM g0;")
+    lead.sql("INSERT INTO n0 VALUES ('2020-05-05', 1);")
+    lead.sql("INSERT INTO g0 VALUES (1);")
+    for n in others:
+        assert wait_for(lambda: n.sql("SELECT count(*) FROM v0, n0;", check=False) == "1", 30), f"node {n.nid} has not the first tables"
+    time.sleep(2.5)
+    for sql in (
+        "CREATE TABLE n1 (ts DATE NOT NULL, n INT) PARTITION BY RANGE (ts);",
+        "CREATE TABLE n1_1 PARTITION OF n1 FOR VALUES FROM ('2020-05-01') TO ('2020-06-01');",
+        "CREATE TABLE g1 (n INT);",
+        "CREATE TRIGGER t1 BEFORE INSERT ON g1 FOR EACH ROW EXECUTE FUNCTION seven();",
+        "CREATE VIEW v1 AS SELECT n + 1 AS m FROM g1;",
+    ):
+        lead.sql(sql)
+    lead.stop(signal.SIGKILL)
+    new, deadline = None, time.time() + 60
+    while time.time() < deadline and new is None:
+        for n in others:
+            if not n.sql("INSERT INTO n1 VALUES ('2020-05-05', 2);", check=False).startswith("ERROR"):
+                new = n
+                break
+        time.sleep(0.02)
+    assert new, "no new leader took a write after the leader was killed"
+    new.sql("INSERT INTO g1 VALUES (1);")
+    assert new.sql("SELECT m FROM v1;") == "8", "the trigger did not fire on the new leader"
+    time.sleep(2.5)
+    lead.start()
+    for n in c.nodes:
+        for table in ("n1", "n1_1"):
+            assert wait_for(lambda: n.sql(f"SELECT count(*) FROM {table} WHERE n = 2;", check=False) == "1", 60), \
+                f"node {n.nid}: {table} has {n.sql(f'SELECT count(*) FROM {table};', check=False)!r}"
+
+
 def witness_failover(c):
     """Primary + standby + witness (leader mode): node 1 preferred, node 3
     a witness. The primary leads and alone reports ready; the witness takes
@@ -775,7 +824,7 @@ def snapshot_catch_up(c):
             f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM sc;', check=False)!r} vs {want!r}"
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "witness-failover", "leader-snapshot"}
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "leader-names", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
     "witness-failover": {"witnesses": (3,), "preferred": 1},
     "leader-snapshot": {"extra": ("--raft-log-keep", "50")},
@@ -786,7 +835,7 @@ SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no
              ("parent-child", parent_child), ("serial", serial), ("restart", restart),
              ("crash-under-load", crash_under_load),
              ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
-             ("leader-failover", leader_failover),
+             ("leader-failover", leader_failover), ("leader-names", leader_names),
              ("witness-failover", witness_failover),
              ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up)]
 

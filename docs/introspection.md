@@ -15,7 +15,7 @@ SHOW SCHEMA MAP              -- a row per relationship, for drawing a graph
 SHOW DATABASES               -- what the catalogue holds
 SHOW CONFIG                  -- every runtime knob, its value, and how to change it
 SHOW CONFIG KEYS             -- what SET CONFIG accepts
-SET CONFIG <key> = <value>   -- change one, where the engine can do it live
+SET CONFIG <key> = <value>   -- change one, now or from the next start
 
 SHOW QUERIES [n]             -- the last n statements, newest first
 SHOW QUERY STATS             -- a row per statement shape, with its totals
@@ -164,12 +164,12 @@ wrong in the direction that matters.
 
 ## Configuration, and what "hot reload" means
 
-`SHOW CONFIG` returns `(section, key, value, hot_reload, set_with, help)`. The
-`hot_reload` column is the whole point of the statement: some knobs a running
-server can change and some it cannot, and the difference is not cosmetic.
+`SHOW CONFIG` returns `(section, key, value, hot_reload, set_with, help, pending,
+options, source)`. The `hot_reload` column is the whole point of the statement:
+some knobs a running server can change and some it cannot, and the difference is not cosmetic.
 `batch_size` is read once into a `OnceLock` that every later reader assumes is
-stable, so there is no safe way to change it mid-flight — `SET CONFIG` refuses
-it and names the flag instead of failing obscurely.
+stable, so there is no safe way to change it mid-flight: `SET CONFIG` saves the
+new value for the next start and says so, and `pending` shows it until then.
 
 `SET CONFIG` delegates every hot key to the subsystem that already owns it:
 
@@ -179,14 +179,18 @@ it and names the flag instead of failing obscurely.
 | `replication.*` | `REPLICATION SET …` (`replication::sql`) |
 | `vacuum.enabled` | `Table::set_vacuum_enabled`, for every table in the database |
 | `auto_compact.*` | the automatic compaction's settings (`lib.rs`, read by `core::auto_compact` each pass); see docs/space-reclamation.md |
+| `analytics.*` | the background job and the memory of columnar tables (preview), and `analytics.settle_here`, which names the one node that settles rows while the database replicates; see [columnar-tables.md](columnar-tables.md) and [settling-tables.md](settling-tables.md) |
 
 That is what keeps `SET CONFIG filter.max_f = 20` and `SET FILTER max_f = 20`
 from drifting into meaning different things.
 
-A change is **not persisted**. It takes effect immediately and is gone after a
-restart unless the matching command-line flag is added too — the same rule the
-replication surface already follows, so that what a node comes up as is always
-what its command line says.
+A change of a hot key takes effect at once and is **saved** in
+`rasterizeddb.conf` in the server's `--location`, so it holds after a restart. A
+command-line flag for the same key wins over the saved value at the next start.
+`source` says where the running value came from: `default`, `command line` or
+`saved`. The keys that act on one database, `replication.*` and `vacuum.enabled`,
+are not saved: a restart returns them to their start-up values. The answer to
+`SET CONFIG` says which of these holds.
 
 ## The schema map
 
@@ -338,6 +342,42 @@ peer is, which otherwise means reading every row and taking a maximum.
 Every value that has a spelling the parser accepts is printed in that spelling —
 `auto:zstd:1`, not `Compression { mode: Auto, codec: Zstd, ... }` — so anything
 copied out of a status result can be pasted into a `REPLICATION SET`.
+
+## Analytics and settling tables (preview)
+
+These are relations, so they filter, sort and join as tables do.
+
+`pg_rdb_analytics_tables` has one row for each analytics table:
+
+| column | what it is |
+|---|---|
+| `table_name`, `time_column` | the table and the column it is partitioned by |
+| `partition_interval` | as set, or `automatic (…)` with the length in use now |
+| `retention` | as set, NULL without one |
+| `columnar_after` | as set, or `automatic (…)` with the default |
+| `partitions` | how many partitions there are now |
+| `range_from`, `range_to` | where the first partition begins and the last one ends |
+| `rows_in_columns`, `rows_outside` | rows in column groups, and places in the row files that are not in a group yet, those of deleted rows included, over all partitions |
+| `columnar_bytes`, `total_bytes` | bytes of the column files, and of the row files with their indexes. The space on disk is the sum of the two |
+| `column_only_after` | as set, NULL without one (1.2.10) |
+| `partition_by`, `buckets` | the column that splits each time partition, and into how many parts; NULL for a table partitioned by time alone (1.2.10) |
+| `row_group_size` | as set, NULL for the default (1.2.10) |
+| `store`, `store_after` | the store old partitions move to, and when (1.2.10) |
+| `time_unit` | `seconds`, `milliseconds` or `microseconds` for a `bigint` time column, NULL for a date or a timestamp (1.2.10) |
+
+`pg_rdb_settling_tables` has one row for each settling table: `table_name`,
+`rule`, `settled_table`, `whole_view`, `rows_settled`, `held`, `last_run` and
+`last_error`. `held` is true for a table restored from a dump, which settles
+nothing until its owner lets it go
+([settling-tables.md](settling-tables.md)).
+
+`pg_rdb_analytics_jobs` has the background jobs of both and of continuous
+materialized views, with `table_name`, `job`, `every_seconds`, `last_run`, `last_took_ms`, `last_partitions`, `last_error` and
+`next_run`. For a settling table (job `settle`) `last_error` also says why rows
+stay, or that another node does the settling.
+
+The storage of each partition is in `pg_rdb_columnar_partitions`, described in
+[columnar-tables.md](columnar-tables.md#seeing-what-is-stored).
 
 ## `SHOW SESSIONS` and `rdb_sessions` (1.2.7)
 

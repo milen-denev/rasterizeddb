@@ -413,7 +413,7 @@ pub(crate) fn render_text(tokens: &[Token]) -> String {
 /// starting with `__` are hidden from both catalogues) and drop them when
 /// their scope or connection ends. The boot id keeps the names of a run
 /// apart from tables a crashed run left behind.
-pub(crate) const TEMP_PREFIX: &str = "__rdb_tmp_";
+pub(crate) const TEMP_PREFIX: &str = crate::core::tenant_quota::CLIENT_TEMP_PREFIX;
 
 pub(crate) fn temp_table_prefix(protocol: &str, connection: u64) -> String {
     static BOOT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();

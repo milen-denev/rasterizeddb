@@ -15519,7 +15519,7 @@ fn batch_key_part(
 /// `CAST(<literal> AS <type>)` as `<literal>::<type>`, when that is all
 /// `text` is: one quoted string or number, and a type of one word (with an
 /// optional length or precision). `None` for anything else.
-fn cast_call_as_suffix(text: &str) -> Option<String> {
+pub(crate) fn cast_call_as_suffix(text: &str) -> Option<String> {
     let t = text.trim();
     if t.len() < 6 || !t[..5].eq_ignore_ascii_case("CAST(") || !t.ends_with(')') {
         return None;
@@ -15674,10 +15674,17 @@ fn stored_key_bytes(literal: &str, field: &crate::core::row::schema::SchemaField
         // (`type_modifier::assign_bytes`): `'y'` and `'y '` are one
         // `character(3)` key, and applied last-wins without this.
         crate::core::rql::expr::Value::Data { bytes, db_type } if db_type == field.db_type => {
-            match crate::core::rql::type_modifier::assign_bytes(field, &bytes) {
-                Ok(Some(held)) => Some(held),
-                _ => Some(bytes),
+            let held = crate::core::rql::type_modifier::assign_bytes(field, &bytes).ok().flatten().unwrap_or(bytes);
+            // One key for 0 and -0, {"a":1} and {"a":1.0}, '1 day' and '24 hours'.
+            if db_type == crate::core::db_type::DbType::JSONB {
+                let mut key = Vec::with_capacity(held.len() + 8);
+                crate::core::jsonb::push_group_key(&held, &mut key);
+                return Some(key);
             }
+            if let Some(one) = crate::core::value_codec::canonical_float_cell(&db_type, &held) {
+                return Some(one);
+            }
+            Some(crate::core::pg_types::group_key(&db_type, &held).into_owned())
         }
         _ => None,
     }
@@ -21193,8 +21200,9 @@ async fn existing_rows_break_unique(
                 encoded.extend_from_slice(&crate::core::value_codec::legacy_char_canonical(bytes));
                 continue;
             }
+            let bytes = crate::core::pg_types::group_key(&field.db_type, bytes);
             encoded.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            encoded.extend_from_slice(bytes);
+            encoded.extend_from_slice(&bytes);
         }
         if has_null {
             continue;

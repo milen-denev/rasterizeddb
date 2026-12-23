@@ -26,7 +26,7 @@
 //! checksum, and the whole by its hash, before a row of it is stored.
 
 use super::chunk::{self, Encoding, Stats};
-use super::group::ChunkMeta;
+use super::group::{ChunkMeta, GROUP_BYTES, GROUP_ROWS};
 use super::types::Class;
 
 pub const MAGIC: &[u8; 8] = b"CRDB\x01\r\n\0";
@@ -37,6 +37,10 @@ const FLAG_ZSTD: u16 = 1;
 /// claims more is refused before anything is allocated for it.
 const BODY_MOST: usize = 1 << 30;
 const HEADER_MOST: usize = 16 << 20;
+/// The most a group's constants and dictionaries may be decoded to, beside
+/// the bytes they are stored in. Few bytes can say very many: a group is cut
+/// at [`GROUP_BYTES`] of values, its last row among them.
+const REPEATED_MOST: u64 = 4 * GROUP_BYTES as u64;
 /// The most bytes of the caller's block.
 pub const META_MOST: usize = 1 << 20;
 const LEVEL: i32 = 9;
@@ -398,6 +402,11 @@ impl Reader {
                     let n = c.u16()? as usize;
                     let stored = c.u32()? as usize;
                     let len = c.u32()? as usize;
+                    // What reads a chunk makes room for its rows: more than
+                    // any server puts in a group are no group's.
+                    if group_rows as usize > GROUP_ROWS {
+                        return Err(format!("a row group of {group_rows} rows, more than the {GROUP_ROWS} one holds"));
+                    }
                     if len > BODY_MOST || stored > BODY_MOST {
                         return Err(format!("a row group of {len} bytes"));
                     }
@@ -446,6 +455,7 @@ fn group_of(header: &Header, group_rows: u32, n: usize, body: &[u8], len: usize)
     }
     let mut b = Cursor { buf: body, at: 0 };
     let mut chunks = Vec::with_capacity(n.min(header.columns.len()));
+    let mut repeated = 0u64;
     for _ in 0..n {
         let column = b.u16()?;
         let encoding = Encoding::from_u8(b.u8()?)?;
@@ -457,6 +467,12 @@ fn group_of(header: &Header, group_rows: u32, n: usize, body: &[u8], len: usize)
         let h = chunk::header(bytes)?;
         if !chunk::class_holds(of.class, h.class) || h.rows != group_rows as usize || h.encoding != encoding {
             return Err(format!("a chunk of column \"{}\" is not what the file says it is", of.name));
+        }
+        // (Fixed widths by the column, as a column of NULLs has its width.)
+        let decoded = chunk::repeated_bytes(bytes)?;
+        repeated += if h.class == Class::Var { decoded } else { 0 };
+        if decoded.max(repeated) > REPEATED_MOST + len as u64 {
+            return Err(format!("column \"{}\" holds more in a row group than one can", of.name));
         }
         if chunks.iter().any(|c: &FileChunk| c.column == column) {
             return Err(format!("column \"{}\" twice in a row group", of.name));
@@ -577,6 +593,39 @@ mod tests {
         longer.extend_from_slice(b"more");
         assert!(read(&longer).is_err());
         assert!(read(b"not a file at all, but long enough to look at").is_err());
+    }
+
+    /// A file of a few bytes that says it holds very much: refused before
+    /// room is made for it.
+    #[test]
+    fn a_small_file_that_claims_much_is_refused() {
+        let (header, _) = sample();
+        // Rows past a group's, as the chunk and the group both say.
+        let (encoding, stats, bytes) = chunk_of(Class::Int { width: 8, signed: true, big_endian: false }, &vec![Some(vec![0; 8]); 1000]);
+        assert_eq!(encoding, Encoding::Const);
+        for rows in [GROUP_ROWS as u32 + 1, 4_000_000_000] {
+            let mut bytes = bytes.clone();
+            bytes[8..12].copy_from_slice(&rows.to_le_bytes());
+            let mut crc = crc32fast::Hasher::new();
+            crc.update(&bytes[..20]);
+            crc.update(&bytes[chunk::HEADER_LEN..]);
+            bytes[20..24].copy_from_slice(&crc.finalize().to_le_bytes());
+            let group = FileGroup { rows, chunks: vec![FileChunk { column: 0, encoding, stats: stats.clone(), bytes }] };
+            let e = read(&written(&header, &[group])).unwrap_err();
+            assert!(e.contains("more than the 122880 one holds"), "{e}");
+        }
+        // Rows a group may have, of a text that is long and said once.
+        let (encoding, stats, bytes) = chunk_of(Class::Var, &vec![Some(vec![b'x'; 40_000]); 1000]);
+        let mut much = bytes.clone();
+        much[8..12].copy_from_slice(&(GROUP_ROWS as u32).to_le_bytes());
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&much[..20]);
+        crc.update(&much[chunk::HEADER_LEN..]);
+        much[20..24].copy_from_slice(&crc.finalize().to_le_bytes());
+        let of = |rows, bytes| FileGroup { rows, chunks: vec![FileChunk { column: 1, encoding, stats: stats.clone(), bytes }] };
+        assert!(read(&written(&header, &[of(1000, bytes)])).is_ok());
+        let e = read(&written(&header, &[of(GROUP_ROWS as u32, much)])).unwrap_err();
+        assert!(e.contains("holds more in a row group than one can"), "{e}");
     }
 
     #[test]

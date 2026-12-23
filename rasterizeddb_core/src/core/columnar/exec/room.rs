@@ -26,7 +26,7 @@ use crate::core::cancel::StatementCancel;
 
 /// What all columnar statements hold.
 static HELD: AtomicI64 = AtomicI64::new(0);
-/// The limit of [`HELD`] (`--columnar-memory`); 0: worked out ([`limit`]).
+/// The limit of [`HELD`] (`analytics.memory_mb`, `RDB_COLUMNAR_MEMORY`); 0: worked out ([`limit`]).
 static LIMIT: AtomicU64 = AtomicU64::new(0);
 /// Bytes written to spill files since the server started.
 pub static SPILLED: AtomicU64 = AtomicU64::new(0);
@@ -205,7 +205,7 @@ impl Room {
         if held >= most.saturating_mul(2) || own.unwrap_or(held) >= (most / 16).max(1) && process_left() == 0 {
             return Err(format!(
                 "out of memory: this statement held more than there is room for: {} MB of rows, with {} MB for \
-                 columnar queries (--columnar-memory)",
+                 columnar queries (RDB_COLUMNAR_MEMORY, analytics.memory_mb)",
                 held >> 20,
                 most >> 20
             ));

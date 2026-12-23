@@ -173,6 +173,10 @@ pub async fn ensure(database: &Arc<Database>, sql: &str) -> Result<(), String> {
             continue;
         }
         let table = view.schema().name.clone();
+        // Its rows are deleted, never updated: there is no version to keep.
+        if view.schema().special.is_column_only() {
+            return Err(format!("0A000: xmin is not supported on column-only table \"{table}\""));
+        }
         drop(view);
         let ddl = format!(
             "ALTER TABLE {} ADD COLUMN {COLUMN} bigint NOT NULL DEFAULT 0",

@@ -78,7 +78,14 @@ async fn a_move_leaves_the_rows_that_reference_its_own() {
     assert_eq!(tag(&db, &mut s, "SETTLE TABLE o").await, "SETTLE 1");
     assert_eq!(column(&db, &mut s, "SELECT id FROM o_settled").await, ["1"]);
     // The settled rows in row groups, and more of them by the job's pass.
-    move_waiting(&db, "o_settled").await.unwrap();
+    // (The server's own mover may be at them: told to try again, as it is.)
+    for attempt in 0.. {
+        match move_waiting(&db, "o_settled").await {
+            Ok(_) => break,
+            Err((code, _)) if code == "40001" && attempt < 100 => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
     ok(&db, &mut s, "DELETE FROM items WHERE o_id = 2").await;
     pass_now(&db).await;
     assert_eq!(column(&db, &mut s, "SELECT id FROM o_settled ORDER BY id").await, ["1", "2"]);
@@ -736,6 +743,28 @@ async fn a_dump_carries_the_rule_and_the_restored_table_waits() {
     assert_eq!(column(&again, &mut r, "SELECT id FROM carts").await, ["2"]);
     assert_eq!(tag(&first, &mut s, "SETTLE TABLE carts").await, "SETTLE 2");
     assert_eq!(column(&first, &mut s, "SELECT id FROM carts").await, ["2"]);
+}
+
+/// The view of both sides is known by the name it was given last: a later
+/// column goes into it, and a dump names it. Rolled back, by the old one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_of_both_sides_can_be_renamed() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    ok(&db, &mut s, "INSERT INTO carts VALUES (1, true), (2, false)").await;
+    let named = "SELECT whole_view FROM pg_rdb_settling_tables";
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER VIEW carts_all RENAME TO carts_whole").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, named).await, "carts_all");
+    ok(&db, &mut s, "ALTER VIEW carts_all RENAME TO carts_whole").await;
+    assert_eq!(one(&db, &mut s, named).await, "carts_whole");
+    ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN note TEXT DEFAULT 'none'").await;
+    assert_eq!(tag(&db, &mut s, "SETTLE TABLE carts").await, "SETTLE 1");
+    assert_eq!(column(&db, &mut s, "SELECT id FROM carts_whole WHERE note = 'none' ORDER BY id").await, ["1", "2"]);
+    failed(&db, &mut s, "SELECT * FROM carts_all").await;
+    assert!(dumped_options(&db, "carts").await.contains("whole_view=carts_whole"));
 }
 
 /// What a dump's rule says is looked at when the table's owner lets it

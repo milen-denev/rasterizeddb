@@ -135,6 +135,10 @@ pub fn refusal(database: &Database) -> String {
     )
 }
 
+/// What the names of the MySQL and SQL Server front ends' session tables
+/// begin with (`sqlcompat`, which a build may leave out).
+pub(crate) const CLIENT_TEMP_PREFIX: &str = "__rdb_tmp_";
+
 /// Whether a write to `table` goes on over the limit: the server's own
 /// tables (a role's password, a privilege) and a statement's temporary
 /// ones, in memory and gone with it. A session's `CREATE TEMP TABLE` is on
@@ -144,7 +148,7 @@ pub fn exempt_table(table: &str) -> bool {
     bare == crate::auth::ROLE_TABLE
         || bare.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
         || bare.starts_with(crate::core::rql::catalog_views::TEMP_PREFIX)
-        || (bare.starts_with("__rdb_") && !bare.starts_with(crate::sqlcompat::TEMP_PREFIX))
+        || (bare.starts_with("__rdb_") && !bare.starts_with(CLIENT_TEMP_PREFIX))
 }
 
 /// [`exempt_table`] for the table an `UPDATE` statement writes.
