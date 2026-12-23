@@ -1112,25 +1112,47 @@ impl SelectItem {
     }
 }
 
-/// Resolves an `ORDER BY` term against the labels a fold will produce.
+/// Resolves an `ORDER BY` term against the labels a fold will produce: an
+/// `order_by` key of its plan, or `None` for a term that is no item.
 ///
 /// A grouped query can only sort by something it selected — the input rows are
 /// gone once the fold has run — so the term has to name an output item. Three
 /// ways it can, in order of precision:
 ///
 /// 1. the item's label, which is how an alias is written;
-/// 2. the aggregate call itself, matched on **function and argument** —
-///    `ORDER BY SUM(a.slow_calls)` against `SUM(a.slow_calls)::bigint AS
-///    slow_calls`. The cast makes that item [`SelectItem::Computed`] rather
-///    than an `Aggregate`, so a matcher that only knew labels and bare
-///    aggregates refused a statement whose select list plainly carried the
-///    term. Computed items are searched through their `inputs`, which is
-///    where the aggregates a wrapping expression reads are kept;
-/// 3. the function alone, ignoring the argument — kept last because it is
-///    ambiguous when a statement sums two different columns, and only reached
-///    when nothing more precise matched.
-pub fn resolve_order_label(token: &str, items: &[SelectItem]) -> Option<String> {
-    let bare = crate::core::rql::lexer_query::column_name(token);
+/// 2. the aggregate call itself: its function, argument, `DISTINCT`, second
+///    argument and `ORDER BY`, of an item with no `FILTER`;
+/// 3. that call under casts alone that keep its order, `ORDER BY
+///    SUM(a.slow_calls)` against `SUM(a.slow_calls)::bigint AS slow_calls`.
+///    The cast makes that item [`SelectItem::Computed`] rather than an
+///    `Aggregate`, its call one of the `inputs`.
+///
+/// Nothing less: an item of the same function over another argument, or
+/// `coalesce(sum(x), 0)` for `sum(x)`, sorted the groups by another value and
+/// said nothing. Over pgwire such a term is computed beside the items before
+/// this is reached (`distinct_on::rewrite_grouped_order`).
+///
+/// `position_of` is where a column argument is read from, for a fold over a
+/// join: its rows hold the columns by position, and `sum(a.v)` and `sum(b.v)`
+/// both read a `v`. `None` for a fold over one table.
+pub fn resolve_order_label(token: &str, items: &[SelectItem], position_of: &dyn Fn(&str) -> Option<u64>) -> Option<String> {
+    use crate::core::rql::distinct_on::norm;
+    use crate::core::rql::lexer_query::{column_name, leading_word};
+
+    // Two items can share a label (`sum(a), sum(b)`), which finds the first.
+    let key_of = |at: usize| {
+        let label = items[at].label();
+        if items.iter().filter(|i| i.label() == label).count() > 1 { output_position_key(at) } else { label.to_string() }
+    };
+
+    let bare = column_name(token);
+    // `b.k` of a join is its own column, not an item `a.k` named `k`.
+    if bare.len() < token.trim().trim_matches('"').len()
+        && let Some(position) = position_of(token)
+        && let Some(at) = items.iter().position(|i| matches!(i, SelectItem::Column { field, .. } if field.write_order == position))
+    {
+        return Some(key_of(at));
+    }
     if let Some(item) = items.iter().find(|i| i.label().eq_ignore_ascii_case(bare)) {
         return Some(item.label().to_string());
     }
@@ -1138,43 +1160,137 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem]) -> Option<String> 
     let call = token.trim();
     let open = call.find('(')?;
     let func = AggFunc::parse(call[..open].trim())?;
-    let close = call.rfind(')')?;
-    let argument = call[open + 1..close].trim();
-    // `COUNT(*)` and `COUNT()` read no column.
-    let wanted: Option<String> = if argument.is_empty() || argument == "*" {
-        None
-    } else {
-        Some(
-            crate::core::rql::lexer_query::column_name(argument).to_ascii_lowercase(),
-        )
-    };
-
-    let same_arg = |arg: &Option<SchemaField>| match (&wanted, arg) {
-        (None, None) => true,
-        (Some(name), Some(field)) => field.name.eq_ignore_ascii_case(name),
-        _ => false,
-    };
-
-    let matched = items.iter().find(|item| match item {
-        SelectItem::Aggregate { func: f, arg, .. } => *f == func && same_arg(arg),
-        SelectItem::Computed { inputs, .. } => inputs
-            .iter()
-            .any(|input| input.func == func && same_arg(&input.arg)),
-        _ => false,
-    });
-    if let Some(item) = matched {
-        return Some(item.label().to_string());
+    // The whole term is the call: `sum(x) * -1` is another value.
+    if crate::core::rql::expr::matching_paren(call, open) != Some(call.len() - 1) {
+        return None;
     }
+    let inner = call[open + 1..call.len() - 1].trim();
+    let (distinct, inner) = match leading_word(inner, "DISTINCT") {
+        Some(rest) => (true, rest),
+        None => (false, leading_word(inner, "ALL").unwrap_or(inner)),
+    };
+    // `COUNT(*)` and `COUNT()` read no column.
+    let reads_rows = inner.is_empty() || inner == "*";
+    let (argument, second, order) = if reads_rows { (inner, None, None) } else { split_call_arguments(inner).ok()? };
+    let position = if reads_rows { None } else { position_of(argument) };
 
-    // Argument-blind fallback.
-    items
-        .iter()
-        .find(|item| match item {
-            SelectItem::Aggregate { func: f, .. } => *f == func,
-            SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| i.func == func),
-            _ => false,
-        })
-        .map(|item| item.label().to_string())
+    // A computed argument is named by its text.
+    let same_arg = |arg: &Option<SchemaField>| match arg {
+        None => reads_rows,
+        Some(_) if reads_rows => false,
+        Some(field) => match position {
+            Some(at) => field.write_order == at,
+            None => field.name.eq_ignore_ascii_case(column_name(argument)) || norm(&field.name) == norm(argument),
+        },
+    };
+    let none = AggCall::default();
+    // Each item that is the call, and whether that is certain.
+    let mut found: Vec<(usize, bool)> = Vec::new();
+    for under_casts in [false, true] {
+        for (at, item) in items.iter().enumerate() {
+            let extras = match item {
+                SelectItem::Aggregate { func: f, arg, filter: None, distinct: d, call, .. }
+                    if !under_casts && *f == func && *d == distinct && same_arg(arg) =>
+                {
+                    call
+                }
+                SelectItem::Computed { expr, inputs, .. } if under_casts => match inputs.as_slice() {
+                    [ComputedInput { func: f, arg, filter: None, distinct: d, call, .. }]
+                        if *f == func
+                            && *d == distinct
+                            && same_arg(arg)
+                            && casts_keep_order(expr, func, &func.result_type(arg.as_ref().map(|a| &a.db_type))) =>
+                    {
+                        call
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let extras = extras.as_deref().unwrap_or(&none);
+            let (a, b) = (same_second_argument(second, extras.delimiter.as_deref()), same_order(order, &extras.order));
+            if a != Some(false) && b != Some(false) {
+                found.push((at, a.is_some() && b.is_some()));
+            }
+        }
+        if !found.is_empty() {
+            break;
+        }
+    }
+    let matched = match (found.iter().find(|(_, certain)| *certain), found.as_slice()) {
+        (Some((at, _)), _) | (None, [(at, _)]) => *at,
+        _ => return None,
+    };
+    Some(key_of(matched))
+}
+
+/// Whether the second argument written in a call is the one an item has
+/// ([`AggCall::delimiter`]); `None` when it cannot be told.
+fn same_second_argument(written: Option<&str>, delimiter: Option<&str>) -> Option<bool> {
+    let (text, d) = match (written, delimiter) {
+        (None, d) => return Some(d.is_none()),
+        (Some(text), None) => return Some(text.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("NULL"))),
+        (Some(text), Some(d)) => (text, d),
+    };
+    if text.starts_with('\'') {
+        let end = crate::core::rql::expr::closing_quote(text)?;
+        return Some(crate::core::value_codec::unquote_sql(&text[..=end]) == d);
+    }
+    Some(text.parse::<f64>().ok()? == d.parse::<f64>().ok()?)
+}
+
+/// Whether the `ORDER BY` written inside a call is the one an item has;
+/// `None` when a key is an expression, which is not kept as it was written.
+fn same_order(written: Option<&str>, keys: &[AggOrderKey]) -> Option<bool> {
+    let Some(written) = written else { return Some(keys.is_empty()) };
+    let terms = crate::core::rql::lexer_ct::split_definitions(written);
+    if terms.len() != keys.len() {
+        return Some(false);
+    }
+    let mut certain = true;
+    for (term, key) in terms.iter().zip(keys) {
+        let Some((expr, modifiers)) = crate::core::rql::distinct_on::sort_term(term) else { return Some(false) };
+        let descending = modifiers.starts_with(" DESC");
+        let nulls_first = if modifiers.contains("NULLS") { modifiers.ends_with("FIRST") } else { descending };
+        if descending != key.descending || nulls_first != key.nulls_first {
+            return Some(false);
+        }
+        match &key.expr {
+            crate::core::rql::expr::Expr::Column(f) => {
+                if !f.name.eq_ignore_ascii_case(crate::core::rql::lexer_query::column_name(expr)) {
+                    return Some(false);
+                }
+            }
+            _ => certain = false,
+        }
+    }
+    certain.then_some(true)
+}
+
+/// Whether `expr` is casts around the one aggregate it reads, of a value of
+/// type `value`, that sort as the value does. A number's text does not (`10`
+/// is before `9`), and an average as an integer makes groups equal.
+fn casts_keep_order(expr: &crate::core::rql::expr::Expr, func: AggFunc, value: &DbType) -> bool {
+    use crate::core::rql::expr::Expr;
+    let number = |ty: &DbType| {
+        matches!(ty, DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::DECIMAL)
+    };
+    let exact = matches!(func, AggFunc::Sum | AggFunc::Count | AggFunc::Min | AggFunc::Max);
+    let mut at = expr;
+    loop {
+        at = match at {
+            Expr::Column(_) => return true,
+            Expr::NumericCast { value: inner, .. } if number(value) && exact => &**inner,
+            Expr::Cast(inner, ty)
+                if number(value) && (matches!(ty, DbType::DECIMAL | DbType::F64) || exact && number(ty))
+                    || *ty == *value
+                    || *ty == DbType::STRING && matches!(value, DbType::DATETIME | DbType::DATE) =>
+            {
+                &**inner
+            }
+            _ => return false,
+        };
+    }
 }
 
 /// A `HAVING` predicate: a boolean over aggregate comparisons. Parsed and

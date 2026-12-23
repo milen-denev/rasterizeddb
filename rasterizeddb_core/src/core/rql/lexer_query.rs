@@ -1604,7 +1604,7 @@ fn resolve_order_spec(
 /// the two agree on what counts as naming an output — see
 /// [`crate::core::rql::aggregate::resolve_order_label`].
 fn resolve_output_label(token: &str, items: &[SelectItem]) -> Option<String> {
-    crate::core::rql::aggregate::resolve_order_label(token, items)
+    crate::core::rql::aggregate::resolve_order_label(token, items, &|_| None)
 }
 
 /// Reads a select item that is a constant rather than a column reference.

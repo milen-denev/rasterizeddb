@@ -7834,6 +7834,10 @@ fn build_aggregate_stage(
 
     // Ordering is by output label: a group has no relation to sort within.
     let mut fold_order = Vec::with_capacity(order_by.len());
+    let position_of = |argument: &str| -> Option<u64> {
+        let (rel, field) = resolve(argument).ok()?;
+        items.iter().position(|i| i.reads_column() && i.rel == rel && i.field.write_order == field.write_order).map(|at| at as u64)
+    };
     for term in order_by {
         // `ORDER BY 1`: the first output column, as PostgreSQL reads a
         // position. It was refused over a grouped join.
@@ -7841,9 +7845,14 @@ fn build_aggregate_stage(
         let label = match position {
             Some(n) => fold_items
                 .get(n.wrapping_sub(1))
-                .map(|item| item.label().to_string())
+                // Two items can share a label (`sum(a.v), sum(b.v)`), which
+                // finds the first.
+                .map(|item| match fold_items.iter().filter(|i| i.label() == item.label()).count() {
+                    1 => item.label().to_string(),
+                    _ => crate::core::rql::aggregate::output_position_key(n - 1),
+                })
                 .ok_or_else(|| format!("ORDER BY position {} is not in the select list, which has {} item(s)", n, fold_items.len()))?,
-            None => crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items)
+            None => crate::core::rql::aggregate::resolve_order_label(&term.token, &fold_items, &position_of)
                 .ok_or_else(|| format!("ORDER BY term '{}' is not in the SELECT list", term.token))?,
         };
         fold_order.push((label, term.descending, term.nulls_first));

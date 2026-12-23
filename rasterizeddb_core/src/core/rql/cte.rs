@@ -4459,6 +4459,12 @@ async fn materialize_derived_inner(
         current = rewritten;
         found_any = true;
     }
+    // A grouped query sorted by what it does not select, as at the top level
+    // (`distinct_on::rewrite_grouped_order`).
+    if let Some(rewritten) = crate::core::rql::distinct_on::rewrite_grouped_order(&current) {
+        current = rewritten;
+        found_any = true;
+    }
 
     // A paginator's `count(*)` over a derived table that only filters and
     // orders: the count of its FROM and WHERE, with nothing materialised
