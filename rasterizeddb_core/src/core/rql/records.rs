@@ -290,6 +290,30 @@ pub(crate) fn read_held(text: &str) -> Option<Vec<u8>> {
     Some(raw)
 }
 
+/// Whether the bytes are an array whose elements are records.
+pub(crate) fn are_elements_of(array: &[u8]) -> bool {
+    // The element type's OID follows the dimensions' count and the flags.
+    array.get(8..12) == Some(&(DbType::RECORD.pg_oid() as i32).to_be_bytes()[..])
+}
+
+/// An array of records as one of their texts, for a reader that does not know
+/// how they are held; `None` for any other array.
+pub(crate) fn array_as_texts(array: &[u8]) -> Option<Vec<u8>> {
+    if !are_elements_of(array) {
+        return None;
+    }
+    let (_, dims, elements) = crate::core::value_codec::decode_array_dims(array)?;
+    let shown = elements
+        .iter()
+        .map(|e| match e {
+            None => Some(None),
+            Some(bytes) => Some(Some(text(&read_held(std::str::from_utf8(bytes).ok()?)?).ok()?)),
+        })
+        .collect::<Option<Vec<Option<String>>>>()?;
+    let of_text = DbType::STRING.pg_oid() as i32;
+    Some(crate::core::value_codec::build_array_dims(of_text, &dims, shown.iter().map(|e| e.as_deref().map(str::as_bytes))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +366,17 @@ mod tests {
         for bad in ["", "(1,2)", "record:", "record:01", "record:0100", "record:0100ff"] {
             assert_eq!(read_held(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_array_of_them_is_shown_as_their_texts() {
+        let row = held(&of(&[("a", int(1)), ("b", string("x y"))]));
+        let elements = [Some(row.as_bytes()), None];
+        let array = crate::core::value_codec::build_array_dims(2249, &[2], elements.iter().copied());
+        let shown = array_as_texts(&array).unwrap();
+        assert_eq!(crate::core::value_codec::format_array(&shown).unwrap(), r#"{"(1,\"x y\")",NULL}"#);
+        assert_eq!(crate::core::value_codec::format_array(&array), crate::core::value_codec::format_array(&shown));
+        assert_eq!(array_as_texts(&shown), None);
     }
 
     #[test]

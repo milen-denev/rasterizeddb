@@ -16162,9 +16162,9 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
     let applies = |stored: &DbType, declared: Option<&DbType>| {
         matches!(
             (stored, declared),
-            (DbType::DECIMAL, _)
+            (DbType::DECIMAL | DbType::RECORD | DbType::ARRAY, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
+                | (DbType::STRING, Some(DbType::RECORD | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -16238,9 +16238,19 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
                     cell(&mut out, c.schema_id, c.data, &DbType::BYTEA);
                     changed = true;
                 }
-                (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
-                    cell(&mut out, c.schema_id, c.data, &DbType::ARRAY);
-                    changed = true;
+                // A record is for the engine alone to read: it goes out as the
+                // text PostgreSQL shows, by itself and in an array.
+                (DbType::RECORD, _) | (DbType::STRING, Some(DbType::RECORD)) => match crate::core::rql::records::text(c.data) {
+                    Ok(t) => {
+                        cell(&mut out, c.schema_id, t.as_bytes(), &DbType::STRING);
+                        changed = true;
+                    }
+                    Err(_) => cell(&mut out, c.schema_id, c.data, &c.column_type),
+                },
+                (DbType::ARRAY, _) | (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
+                    let shown = crate::core::rql::records::array_as_texts(c.data);
+                    changed |= shown.is_some() || c.column_type == DbType::STRING;
+                    cell(&mut out, c.schema_id, shown.as_deref().unwrap_or(c.data), &DbType::ARRAY);
                 }
                 // A `vector` is stored as pgvector's binary form; it goes out
                 // as the text pgvector prints (`[1,2.5,-3]`) under the text
@@ -16285,9 +16295,9 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
     let applies = |stored: &DbType, declared: Option<&DbType>| {
         matches!(
             (stored, declared),
-            (DbType::DECIMAL, _)
+            (DbType::DECIMAL | DbType::RECORD | DbType::ARRAY, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
+                | (DbType::STRING, Some(DbType::RECORD | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -16346,9 +16356,20 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
                     cell.column_type = DbType::BYTEA;
                     changed = true;
                 }
-                (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
+                (DbType::RECORD, _) | (DbType::STRING, Some(DbType::RECORD)) => {
+                    if let Ok(t) = crate::core::rql::records::text(cell.data.into_slice()) {
+                        cell.data = block(t.as_bytes());
+                        cell.column_type = DbType::STRING;
+                        changed = true;
+                    }
+                }
+                (DbType::ARRAY, _) | (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
+                    changed |= cell.column_type == DbType::STRING;
                     cell.column_type = DbType::ARRAY;
-                    changed = true;
+                    if let Some(shown) = crate::core::rql::records::array_as_texts(cell.data.into_slice()) {
+                        cell.data = block(&shown);
+                        changed = true;
+                    }
                 }
                 (DbType::STRING, Some(DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC)) => {
                     if let Some(t) = crate::core::vector::format_stored(cell.data.into_slice()) {
@@ -16453,25 +16474,42 @@ fn answer_retag(answer: &[u8]) -> Retag {
         return Retag::No;
     }
     let mut text = false;
+    let mut array = false;
     // By type byte, off the cell headers: this runs over every row of every
     // native answer, and decoding each cell to ask its type was a tenth of a
     // thousand-row read.
     let (decimal, datetime, jsonb, string) =
         (DbType::DECIMAL.to_byte(), DbType::DATETIME.to_byte(), DbType::JSONB.to_byte(), DbType::STRING.to_byte());
+    let (record, array_of) = (DbType::RECORD.to_byte(), DbType::ARRAY.to_byte());
     let found = crate::core::row::row::any_cell_type(&answer[1..], |stored| {
-        if stored == decimal || stored == datetime || stored == jsonb {
+        if stored == decimal || stored == datetime || stored == jsonb || stored == record {
             return true;
         }
         text |= stored == string;
+        array |= stored == array_of;
         false
     });
     match found {
         // Unreadable rows are passed on as they are, as `native_retag` does.
         None => Retag::No,
         Some(true) => Retag::Yes,
+        // (An array's own bytes say whether it holds records.)
+        Some(false) if array && holds_records(&answer[1..]) => Retag::Yes,
         Some(false) if text => Retag::IfTextTyped,
         Some(false) => Retag::No,
     }
+}
+
+/// Whether any array among the cells of `rows` is one of records.
+fn holds_records(rows: &[u8]) -> bool {
+    use crate::core::row::row::{serialized_cells, serialized_rows};
+    serialized_rows(rows).map_while(Result::ok).any(|row| {
+        serialized_cells(row).is_ok_and(|cells| {
+            cells
+                .map_while(Result::ok)
+                .any(|cell| cell.column_type == DbType::ARRAY && crate::core::rql::records::are_elements_of(cell.data))
+        })
+    })
 }
 
 /// Whether `table` declares a column stored as text but typed otherwise.
@@ -16480,7 +16518,7 @@ fn declares_text_typed(database: &Database, table: &str) -> bool {
         t.schema()
             .fields
             .iter()
-            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
+            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::RECORD | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
     })
 }
 
