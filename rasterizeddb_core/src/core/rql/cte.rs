@@ -976,6 +976,9 @@ fn self_scaled_width(
         let Some((v, own)) =
             crate::core::value_codec::split_decimal_cell(cell.data.into_slice())
         else {
+            // A value past 38 digits has its own scale, and fits no declared
+            // one: alone in its column, it was refused as out of range.
+            self_scaled |= crate::core::rql::wide_numeric::is_wide_cell(cell.data.into_slice());
             continue;
         };
         self_scaled |= own.is_some();
