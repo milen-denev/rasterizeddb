@@ -8446,6 +8446,7 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
     // one would reset.
     let scoped = crate::core::rql::statement_snapshot::is_read_only(query)
         && !crate::core::rql::statement_snapshot::in_scope();
+    let shipped = crate::pgwire::ships_its_text(&database, query);
     let body = Box::pin(run_native_query_body(query, database));
     let body = async move {
         let response = if scoped { crate::core::rql::statement_snapshot::scope(body).await } else { body.await };
@@ -8454,7 +8455,8 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
     if crate::core::statement_clock::current().is_some() {
         return body.await;
     }
-    let clock = crate::core::statement_clock::StatementClock::starting(None);
+    let mut clock = crate::core::statement_clock::StatementClock::starting(None);
+    clock.shipped = shipped;
     crate::core::statement_clock::scope(clock, body).await
 }
 

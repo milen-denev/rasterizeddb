@@ -377,3 +377,30 @@ async fn a_joined_returning_is_described_as_it_is_sent() {
         assert_eq!(got, [row.to_vec()], "{sql}");
     }
 }
+
+/// A function's columns are of `RETURNING *`, which gave the target's alone;
+/// `ONLY` was read as the table's name; and an alias's column list left the
+/// source's columns unknown.
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_only_and_column_lists() {
+    check(
+        "CREATE TABLE t4 (id int PRIMARY KEY, v int); INSERT INTO t4 VALUES (1,0),(2,0),(9,9); CREATE TABLE onl (id int PRIMARY KEY, v int); INSERT INTO onl VALUES (1,0),(2,0); CREATE TABLE ss (id int PRIMARY KEY, w int); INSERT INTO ss VALUES (1,5),(2,6)",
+        &[
+            ("BEGIN; UPDATE t4 SET v = g.g FROM generate_series(1,3) g WHERE t4.id = g.g RETURNING *; SELECT * FROM t4 ORDER BY id; ROLLBACK", &["1|1|1", "2|2|2", "1|1", "2|2", "9|9"]),
+            ("BEGIN; UPDATE t4 SET v = g.g FROM generate_series(1,3) g WHERE t4.id = g.g RETURNING t4.*, g.g; SELECT * FROM t4 ORDER BY id; ROLLBACK", &["1|1|1", "2|2|2", "1|1", "2|2", "9|9"]),
+            ("BEGIN; UPDATE t4 SET v = x FROM generate_series(1,3) g(x) WHERE id = x RETURNING *; SELECT * FROM t4 ORDER BY id; ROLLBACK", &["1|1|1", "2|2|2", "1|1", "2|2", "9|9"]),
+            ("BEGIN; UPDATE t4 SET v = o FROM unnest(ARRAY['a','b']) WITH ORDINALITY u(s,o) WHERE id = o RETURNING *; SELECT * FROM t4 ORDER BY id; ROLLBACK", &["1|1|a|1", "2|2|b|2", "1|1", "2|2", "9|9"]),
+            ("BEGIN; DELETE FROM t4 USING generate_series(9,9) g WHERE t4.id = g.g RETURNING *; SELECT * FROM t4 ORDER BY id; ROLLBACK", &["9|9|9", "1|0", "2|0"]),
+            ("BEGIN; UPDATE ONLY onl SET v = 3; SELECT * FROM onl ORDER BY id; ROLLBACK", &["1|3", "2|3"]),
+            ("BEGIN; UPDATE ONLY onl SET v = ss.w FROM ss WHERE onl.id = ss.id RETURNING *; SELECT * FROM onl ORDER BY id; ROLLBACK", &["1|5|1|5", "2|6|2|6", "1|5", "2|6"]),
+            ("BEGIN; UPDATE ONLY onl AS o SET v = ss.w FROM ss WHERE o.id = ss.id RETURNING o.v; SELECT * FROM onl ORDER BY id; ROLLBACK", &["5", "6", "1|5", "2|6"]),
+            ("BEGIN; DELETE FROM ONLY onl USING ss WHERE onl.id = ss.id AND ss.w = 6 RETURNING onl.id; SELECT * FROM onl ORDER BY id; ROLLBACK", &["2", "1|0"]),
+            ("BEGIN; UPDATE onl SET v = x.b FROM ss AS x(a,b) WHERE onl.id = a RETURNING *; SELECT * FROM onl ORDER BY id; ROLLBACK", &["1|5|1|5", "2|6|2|6", "1|5", "2|6"]),
+            ("BEGIN; UPDATE onl SET v = b + 1 FROM ss x(a,b) WHERE onl.id = x.a AND b > 5 RETURNING onl.id, b, x.a AS k; SELECT * FROM onl ORDER BY id; ROLLBACK", &["2|6|2", "1|0", "2|7"]),
+            ("BEGIN; UPDATE onl SET v = x.w FROM ss x(a) WHERE onl.id = a RETURNING v; SELECT * FROM onl ORDER BY id; ROLLBACK", &["5", "6", "1|5", "2|6"]),
+            ("BEGIN; UPDATE onl SET v = x.b FROM ss x(a) WHERE onl.id = a; SELECT * FROM onl ORDER BY id; ROLLBACK", &["ERROR 42703"]),
+            ("BEGIN; DELETE FROM onl USING ss AS x(a,b) WHERE onl.id = a AND b = 6 RETURNING *, x.b; SELECT * FROM onl ORDER BY id; ROLLBACK", &["2|0|2|6|6", "1|0"]),
+        ],
+    )
+    .await;
+}

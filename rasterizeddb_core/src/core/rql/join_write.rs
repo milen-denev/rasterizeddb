@@ -27,6 +27,9 @@ pub(crate) struct SourceRelation {
     /// Its alias names its columns too (`t AS x (a, b)`): they are not known
     /// by the table's names.
     pub renamed: bool,
+    /// Those names, in the order written, and the bytes their list takes.
+    pub columns: Vec<String>,
+    pub list: std::ops::Range<usize>,
 }
 
 /// Each relation of the list `clause`, those of its `JOIN`s among them, in
@@ -87,11 +90,84 @@ pub(crate) fn source_relations(clause: &str) -> Vec<SourceRelation> {
             // An alias alone; its quotes hold a qualifier to its spelling.
             _ => vec![written.clone()],
         };
-        out.push(SourceRelation { table, label, written, qualifiers, renamed: after > alias_at + 1 });
+        // `x (a, b)`: the names in brackets after the alias.
+        let renamed = after > alias_at + 1;
+        let (columns, list) = if renamed {
+            let columns = (alias_at + 2..after)
+                .filter(|&at| matches!(toks[at - 1], Tok::Punct('(' | ',')))
+                .filter_map(|at| match &toks[at] {
+                    Tok::Word { text, quoted } => Some(column_key(text, *quoted)),
+                    _ => None,
+                })
+                .collect();
+            (columns, spans[alias_at + 1].start..spans[after - 1].end)
+        } else {
+            (Vec::new(), 0..0)
+        };
+        out.push(SourceRelation { table, label, written, qualifiers, renamed, columns, list });
         i = after.max(i + 1);
         expected = false;
     }
     out
+}
+
+/// `clause` without the column lists of its tables' aliases (`t AS x (a, b)`
+/// is `t AS x`): the join names a table's columns as the table does, and
+/// [`Names`] has written each renamed one so.
+pub(crate) fn without_column_lists(clause: &str, database: &Database) -> String {
+    let mut out = clause.to_string();
+    for relation in source_relations(clause).into_iter().rev() {
+        if relation.renamed && relation.table.is_some_and(|t| columns_of(&t, database).is_some()) {
+            out.replace_range(relation.list, "");
+        }
+    }
+    out
+}
+
+/// A computed relation of a `FROM` list, by its label: its columns, each
+/// with its SQL type.
+pub(crate) type ComputedSource = (String, Vec<(String, String)>);
+
+/// The functions and `VALUES` lists among `clause`'s relations, as they are
+/// computed (`table_functions`): what a statement's result is described from
+/// before they are run. One whose arguments are not constants ends the list.
+pub(crate) fn computed_sources(clause: &str) -> Vec<ComputedSource> {
+    let mut out = Vec::new();
+    let mut text = format!("SELECT 1 FROM {clause}");
+    for index in 0..16usize {
+        let Some(item) = crate::core::rql::table_functions::next_item(&text) else { break };
+        let Ok(computed) = crate::core::rql::table_functions::compute(&item) else { break };
+        out.push((item.alias.clone(), computed.columns.into_iter().map(|(name, _, sql_type)| (name, sql_type)).collect()));
+        text.replace_range(item.start..item.end, &format!("__computed_{index}"));
+    }
+    out
+}
+
+/// An `UPDATE ONLY t` or `DELETE FROM ONLY t` without its `ONLY`, which on a
+/// table with no partitions says nothing. The word was read as the table:
+/// "relation 'only' does not exist". Not of a statement that names a
+/// partitioned table, whose own rows (it has none) `ONLY` means.
+pub(crate) fn without_only(sql: &str, database: &Database) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"only") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let mut out = String::with_capacity(sql.len());
+    let mut from = 0usize;
+    for i in 1..toks.len() {
+        let of_a_write = is_kw(&toks[i], "ONLY")
+            && (is_kw(&toks[i - 1], "UPDATE") || (i >= 2 && is_kw(&toks[i - 1], "FROM") && is_kw(&toks[i - 2], "DELETE")));
+        // (A word next: `ONLY (t)` is left as it is.)
+        if of_a_write && matches!(toks.get(i + 1), Some(Tok::Word { .. })) && relation_span_at(&toks, i + 1).is_some() {
+            out.push_str(&sql[from..spans[i].start]);
+            from = spans[i + 1].start;
+        }
+    }
+    if from == 0 || crate::core::rql::declared_partitions::names_a_known_parent(database, sql) {
+        return None;
+    }
+    out.push_str(&sql[from..]);
+    Some(out)
 }
 
 /// The columns of `table` a statement can name, in their order.
@@ -196,6 +272,11 @@ fn is_a_column(toks: &[Tok<'_>], spans: &[std::ops::Range<usize>], i: usize) -> 
 pub(crate) struct Names {
     target: Vec<String>,
     target_qualifiers: Vec<String>,
+    /// Each renamed table (`t AS x (a, b)`) as written, with every column's
+    /// name in the statement and in the table.
+    renames: Vec<(String, Vec<(String, String)>)>,
+    /// Why such a list cannot be read, said when a name is.
+    refusal: Option<String>,
     /// Each source with its columns, `None` where they are not known here.
     sources: Vec<(SourceRelation, Option<Vec<String>>)>,
     /// The sources are joined by `USING` or `NATURAL`: a column of both is
@@ -205,10 +286,40 @@ pub(crate) struct Names {
 
 impl Names {
     pub(crate) fn of(table: &str, target_alias: &str, source_clause: &str, database: &Database) -> Self {
-        let sources: Vec<(SourceRelation, Option<Vec<String>>)> = source_relations(source_clause)
+        let relations = source_relations(source_clause);
+        let computed =
+            if relations.iter().any(|s| s.table.is_none()) { computed_sources(source_clause) } else { Vec::new() };
+        let mut renames = Vec::new();
+        let mut refusal = None;
+        let sources: Vec<(SourceRelation, Option<Vec<String>>)> = relations
             .into_iter()
             .map(|s| {
-                let columns = s.table.as_deref().filter(|_| !s.renamed).and_then(|t| columns_of(t, database));
+                let Some(table) = s.table.as_deref() else {
+                    let columns = computed
+                        .iter()
+                        .find(|(label, _)| !s.label.is_empty() && label.eq_ignore_ascii_case(&s.label))
+                        .map(|(_, columns)| columns.iter().map(|(name, _)| name.clone()).collect());
+                    return (s, columns);
+                };
+                let mut columns = columns_of(table, database);
+                if s.renamed
+                    && let Some(columns) = &mut columns
+                {
+                    if s.columns.len() > columns.len() {
+                        refusal = Some(format!(
+                            "table \"{}\" has {} columns available but {} columns specified",
+                            s.label,
+                            columns.len(),
+                            s.columns.len()
+                        ));
+                    }
+                    let mut pairs: Vec<(String, String)> = Vec::with_capacity(columns.len());
+                    for (at, column) in columns.iter_mut().enumerate() {
+                        let shown = s.columns.get(at).unwrap_or(column).clone();
+                        pairs.push((shown.clone(), std::mem::replace(column, shown)));
+                    }
+                    renames.push((s.written.clone(), pairs));
+                }
                 (s, columns)
             })
             .collect();
@@ -219,6 +330,8 @@ impl Names {
                 table,
                 (target_alias != table).then_some(target_alias),
             ),
+            renames,
+            refusal,
             sources,
             merged,
         }
@@ -235,7 +348,59 @@ impl Names {
     /// have, or two sources, is ambiguous, as in PostgreSQL (42702). What a
     /// subquery in it says is left alone, and so is all of it when some
     /// source's columns are not known.
+    ///
+    /// A renamed table's column is then written by the table's own name for
+    /// it ([`without_column_lists`]).
     pub(crate) fn qualified(&self, text: &str) -> Result<String, String> {
+        self.by_table_names(&self.with_sources(text)?)
+    }
+
+    /// `text` with each `x.a` of a renamed table `t AS x (a)` as the
+    /// column of `t` it is.
+    fn by_table_names(&self, text: &str) -> Result<String, String> {
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
+        }
+        if self.renames.is_empty() {
+            return Ok(text.to_string());
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut from = 0usize;
+        for span in crate::core::rql::executor::qualified_ref_spans(text) {
+            let named = |written: &String| written.trim_matches('"').eq_ignore_ascii_case(&span.qualifier);
+            let Some((written, pairs)) = self.renames.iter().find(|(written, _)| named(written)) else { continue };
+            // The table's own name for it is no name of the alias's.
+            let Some((_, own)) = pairs.iter().find(|(shown, _)| shown.eq_ignore_ascii_case(&span.column)) else {
+                return Err(format!("column {}.{} does not exist", span.qualifier, span.column));
+            };
+            out.push_str(&text[from..span.start]);
+            out.push_str(written);
+            out.push('.');
+            out.push_str(&ident(own));
+            from = span.end;
+        }
+        out.push_str(&text[from..]);
+        Ok(out)
+    }
+
+    /// One item of a `RETURNING` list: [`Self::qualified`], and a renamed
+    /// column alone under the name the statement knows it by.
+    fn returned(&self, item: &str) -> Result<String, String> {
+        let named = self.with_sources(item)?;
+        let own = self.by_table_names(&named)?;
+        let spans = crate::core::rql::executor::qualified_ref_spans(&named);
+        match spans.as_slice() {
+            [only] if own != named && only.start == 0 && only.end == named.len() => {
+                let shown = self.renames.iter().flat_map(|(_, pairs)| pairs).map(|(shown, _)| shown);
+                let shown = shown.into_iter().find(|s| s.eq_ignore_ascii_case(&only.column)).unwrap_or(&only.column);
+                Ok(format!("{own} AS {}", ident(shown)))
+            }
+            _ => Ok(own),
+        }
+    }
+
+    /// `text` with the bare names of the sources' columns qualified.
+    fn with_sources(&self, text: &str) -> Result<String, String> {
         if self.made_here() || self.merged || self.sources.iter().any(|(_, columns)| columns.is_none()) {
             return Ok(text.to_string());
         }
@@ -281,11 +446,18 @@ impl Names {
         if self.made_here() {
             return Ok(list.to_string());
         }
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
+        }
         let target = || self.target.iter().map(|c| ident(c)).collect::<Vec<_>>();
         let source = |(relation, columns): &(SourceRelation, Option<Vec<String>>)| -> Vec<String> {
-            match columns {
-                Some(columns) => columns.iter().map(|c| format!("{}.{}", relation.written, ident(c))).collect(),
-                None => vec![format!("{}.*", relation.written)],
+            let renamed = self.renames.iter().find(|(written, _)| *written == relation.written);
+            match (columns, renamed) {
+                (Some(_), Some((written, pairs))) => {
+                    pairs.iter().map(|(shown, own)| format!("{written}.{} AS {}", ident(own), ident(shown))).collect()
+                }
+                (Some(columns), None) => columns.iter().map(|c| format!("{}.{}", relation.written, ident(c))).collect(),
+                (None, _) => vec![format!("{}.*", relation.written)],
             }
         };
         let named = |item: &str, qualifiers: &[String]| {
@@ -308,7 +480,7 @@ impl Names {
             } else if let Some(one) = self.sources.iter().find(|(s, _)| named(item, &s.qualifiers)) {
                 items.extend(source(one));
             } else {
-                items.push(self.qualified(item)?);
+                items.push(self.returned(item)?);
             }
         }
         Ok(items.join(", "))
@@ -364,6 +536,8 @@ mod tests {
         Names {
             target: ["id", "v", "n"].map(String::from).to_vec(),
             target_qualifiers: vec!["t".to_string()],
+            renames: Vec::new(),
+            refusal: None,
             sources: vec![source("s", &["sid", "tid", "w", "day", "Big"]), source("amb z", &["k", "v"])],
             merged: false,
         }
@@ -391,6 +565,37 @@ mod tests {
         ] {
             assert_eq!(names.qualified(text).as_deref(), Ok(expected), "{text}");
         }
+    }
+
+    /// `UPDATE t SET … FROM s AS x (tid, p)` over `s (id, q, r)`.
+    #[test]
+    fn a_renamed_column_is_written_by_its_tables_name() {
+        let mut names = names();
+        let mut source = source_relations("s AS x (tid, p)").remove(0);
+        assert_eq!(source.columns, ["tid", "p"]);
+        source.qualifiers = vec!["x".to_string()];
+        names.sources = vec![(source, Some(["tid", "p", "r"].map(String::from).to_vec()))];
+        let pairs = [("tid", "id"), ("p", "q"), ("r", "r")].map(|(a, b)| (a.to_string(), b.to_string())).to_vec();
+        names.renames = vec![("x".to_string(), pairs)];
+        assert_eq!(names.qualified("t.id = tid AND x.p > 1").as_deref(), Ok("t.id = x.id AND x.q > 1"));
+        assert_eq!(names.qualified("x.q"), Err("column x.q does not exist".to_string()));
+        assert_eq!(
+            names.returning("*, p, x.tid AS k, p + r").as_deref(),
+            Ok("id, v, n, x.id AS tid, x.q AS p, x.r AS r, x.q AS p, x.id AS k, x.q + x.r")
+        );
+    }
+
+    #[test]
+    fn a_functions_columns_are_known_before_it_runs() {
+        let columns = |clause: &str| -> Vec<(String, Vec<String>)> {
+            computed_sources(clause).into_iter().map(|(l, c)| (l, c.into_iter().map(|(n, _)| n).collect())).collect()
+        };
+        assert!(columns("s, u AS x (a)").is_empty());
+        assert_eq!(columns("generate_series(1, 3) g"), [("g".to_string(), vec!["g".to_string()])]);
+        assert_eq!(
+            columns("generate_series(1, 3) AS g (n), unnest(ARRAY['a']) WITH ORDINALITY u (s, o)"),
+            [("g".to_string(), vec!["n".to_string()]), ("u".to_string(), vec!["s".to_string(), "o".to_string()])]
+        );
     }
 
     #[test]

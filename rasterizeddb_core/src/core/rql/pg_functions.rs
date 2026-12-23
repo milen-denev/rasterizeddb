@@ -939,7 +939,7 @@ fn jsonb_of(v: &Value) -> Result<Vec<u8>, String> {
 
 /// A zone `AT TIME ZONE` resolved: a fixed offset east of UTC in seconds,
 /// or a tz database zone.
-enum Zone {
+pub(crate) enum Zone {
     Fixed(i64),
     Named(jiff::tz::TimeZone),
 }
@@ -1008,7 +1008,7 @@ fn zone_of(v: &Value) -> Result<Zone, String> {
 /// repeated is read at the later instant, as PostgreSQL's
 /// `DetermineTimeZoneOffset` does: `2024-03-10 02:30` in New York is
 /// 07:30 UTC, `2024-11-03 01:30` 06:30 UTC.
-fn shift_zone(us: i64, zone: &Zone, to_local: bool) -> Result<i64, String> {
+pub(crate) fn shift_zone(us: i64, zone: &Zone, to_local: bool) -> Result<i64, String> {
     let out_of_range = || "timestamp out of range".to_string();
     match zone {
         Zone::Fixed(east) => {
@@ -3699,6 +3699,12 @@ fn date_bytes(y: i64, m: i64, d: i64) -> Result<Vec<u8>, String> {
 
 /// A timestamp or date argument as microseconds since 1970.
 fn timestamp_of(v: &Value) -> Result<i64, String> {
+    // An infinity has no fields, and no distance to another time.
+    if let Value::Data { bytes, db_type } = v
+        && crate::core::date_input::infinity_of(db_type, bytes).is_some()
+    {
+        return Err("timestamp out of range: a function of an infinite date or timestamp is not supported".to_string());
+    }
     match v {
         Value::Data { bytes, db_type: DbType::DATE } => {
             let days = i32::from_be_bytes(bytes.as_slice().try_into().map_err(|_| "a date could not be read")?);

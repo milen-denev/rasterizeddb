@@ -80,6 +80,8 @@ pub mod redact;
 pub mod row;
 pub mod rql;
 pub mod similar_to;
+/// Dates and timestamps in PostgreSQL's spellings besides ISO.
+pub mod date_input;
 /// The transaction's and the statement's start, which `now()` and
 /// `statement_timestamp()` read.
 pub mod statement_clock;

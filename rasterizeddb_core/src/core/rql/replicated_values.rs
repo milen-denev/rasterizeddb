@@ -850,6 +850,7 @@ mod tests {
         let clock = crate::core::statement_clock::StatementClock {
             transaction_us: 1_700_000_000_123_456,
             statement_us: 1_700_000_005_000_000,
+            ..Default::default()
         };
         let sql = "UPDATE t SET at = now(), d = CURRENT_DATE, s = statement_timestamp() WHERE at < CURRENT_TIMESTAMP RETURNING now()";
         let out = crate::core::statement_clock::scope(clock, async { rewritten(sql) }).await;

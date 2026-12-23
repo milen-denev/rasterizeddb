@@ -2241,3 +2241,25 @@ async fn mysql_point_reads_take_the_express_lane() {
         assert!(gone.is_none());
     }
 }
+
+/// `IFNULL(d, '')` over a date is no refusal here, though the PostgreSQL
+/// protocol refuses `coalesce(d, '')`, and `'today'` is no date: MySQL has
+/// no such word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_a_date_beside_an_empty_string() {
+    let s = start(MyAuth::Password);
+    let mut c = mysql(&s).await;
+    c.execute("CREATE TABLE ed (id INT PRIMARY KEY, d DATE, dt DATETIME)").await.unwrap();
+    c.execute("INSERT INTO ed VALUES (1, '2024-01-02', '2024-01-02 03:04:05'), (2, NULL, NULL)").await.unwrap();
+    for sql in [
+        "SELECT IFNULL(d, '') FROM ed ORDER BY id",
+        "SELECT COALESCE(dt, '') FROM ed ORDER BY id",
+        "SELECT IF(d IS NULL, '', d) FROM ed ORDER BY id",
+        "SELECT NULLIF(d, '') FROM ed ORDER BY id",
+        "SELECT CONCAT(IFNULL(d, ''), 'x') FROM ed ORDER BY id",
+    ] {
+        assert_eq!(c.fetch_all(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).len(), 2, "{sql}");
+    }
+    let row = c.fetch_one("SELECT d = '', d = 'nope', d = 'today' FROM ed WHERE id = 1").await.unwrap();
+    assert_eq!([cell(&row, 0), cell(&row, 1), cell(&row, 2)], ["0", "0", "0"]);
+}

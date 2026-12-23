@@ -55,3 +55,25 @@ async fn a_shredded_document_cast_to_text_is_its_text() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The column is stored as a `uuid`, and a document beside it is no bad one:
+/// compared where the document is at hand, and otherwise refused for what it
+/// is (0A000).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_beside_a_shredded_column_is_no_bad_uuid() {
+    let _ = rasterizeddb_core::JSON_SHADOW_TABLES.set(true);
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    pool.execute(sqlx::raw_sql(
+        r#"CREATE TABLE sk (id INT PRIMARY KEY, doc JSONB);
+           INSERT INTO sk (id, doc) VALUES (1, '{"a":1}'), (2, '{"b":"x"}'), (3, NULL);"#,
+    ))
+    .await
+    .expect("schema");
+    let rows = sqlx::query(r#"SELECT doc = '{"a":1}' FROM sk ORDER BY id"#).fetch_all(&pool).await.expect("compared");
+    let got: Vec<Option<bool>> = rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(got, [Some(true), Some(false), None]);
+    let refused = sqlx::query(r#"SELECT id FROM sk WHERE doc = '{"a":1}'"#).fetch_all(&pool).await.expect_err("not at hand");
+    let code = refused.as_database_error().and_then(|e| e.code()).map(|c| c.to_string());
+    assert_eq!(code.as_deref(), Some("0A000"), "{refused}");
+}

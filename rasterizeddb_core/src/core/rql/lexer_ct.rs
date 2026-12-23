@@ -594,6 +594,11 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                     identity,
                 });
             } else if let Some(expression) = default_expression {
+                // `DEFAULT 'today'` is the day the table is made, as in
+                // PostgreSQL.
+                let expression = crate::core::date_input::freeze_words(&expression, Some(&data_type), &|_| None)
+                    .filter(|e| e.len() <= crate::core::rql::column_default::MAX_EXPRESSION_LEN)
+                    .unwrap_or(expression);
                 if let Err(reason) =
                     crate::core::rql::column_default::validate(
                         &expression,

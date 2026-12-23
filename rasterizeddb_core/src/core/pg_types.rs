@@ -684,7 +684,7 @@ pub fn format_bit_string(bytes: &[u8]) -> Option<String> {
 /// ` BC` at the end is the era (`'0044-03-15 BC'`). It was dropped with the
 /// time of day, so 4713 BC was stored as the year 4713.
 pub fn parse_date(text: &str) -> Option<i32> {
-    parse_iso_date(text).or_else(|| parse_written_date(text))
+    parse_iso_date(text).or_else(|| parse_written_date(text)).or_else(|| crate::core::date_input::read_date(text))
 }
 
 /// A date in the other spellings PostgreSQL's `date_in` reads, under the
@@ -693,7 +693,7 @@ pub fn parse_date(text: &str) -> Option<i32> {
 /// `2024-002` (the day of the year). Years of four digits only: how a short
 /// one is filled up is not a guess to make here. A time after it is dropped,
 /// as [`parse_iso_date`] drops one.
-fn parse_written_date(text: &str) -> Option<i32> {
+pub(crate) fn parse_written_date(text: &str) -> Option<i32> {
     let text = text.trim();
     if text.len() > 64 || !text.is_ascii() {
         return None;
@@ -811,6 +811,12 @@ fn parse_iso_date(text: &str) -> Option<i32> {
 
 pub fn format_date(bytes: &[u8]) -> Option<String> {
     let days = be_i32(bytes, 0)?;
+    // PostgreSQL's infinities are the ends of the range.
+    match days {
+        i32::MAX => return Some("infinity".to_string()),
+        i32::MIN => return Some("-infinity".to_string()),
+        _ => {}
+    }
     Some(crate::core::value_codec::format_day(days as i64 + PG_EPOCH_DAYS as i64))
 }
 

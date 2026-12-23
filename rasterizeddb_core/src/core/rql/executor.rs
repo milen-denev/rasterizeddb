@@ -9730,16 +9730,16 @@ fn outer_references(sql: &str, aliases: &[String]) -> Vec<String> {
 /// One `qualifier.column` reference in SQL text: its byte span and both
 /// names with their quotes removed (`"s"."big"`, `s."big"`, `"s".big` and
 /// `s.big` all name `s` and `big`).
-struct QualifiedRef {
-    start: usize,
-    end: usize,
-    qualifier: String,
-    column: String,
+pub(crate) struct QualifiedRef {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) qualifier: String,
+    pub(crate) column: String,
 }
 
 /// Every two-part `qualifier.column` reference in `text`, outside string
 /// literals, in order. A three-part name, and one following a `.`, is none.
-fn qualified_ref_spans(text: &str) -> Vec<QualifiedRef> {
+pub(crate) fn qualified_ref_spans(text: &str) -> Vec<QualifiedRef> {
     let b = text.as_bytes();
     let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || !c.is_ascii();
     // One identifier at `i`: its end and its name, unquoted.
@@ -10102,6 +10102,9 @@ async fn delete_using_join(
     let condition = condition.as_str();
     let returning = returning.map(|r| names.returning(r.trim())).transpose()?;
     let returning = returning.as_deref();
+    // (The names above are the tables' own by now.)
+    let source_clause = crate::core::rql::join_write::without_column_lists(source_clause, database);
+    let source_clause = source_clause.as_str();
     // The target's key. Without one there is no way to name the row again.
     // Composite on every partitioned target, whose rows are written back
     // through the partitioned `DELETE`, each routed by the key to its one
@@ -10321,6 +10324,9 @@ async fn update_from_join(
     }
     let returning = returning.map(|r| names.returning(r.trim())).transpose()?;
     let returning = returning.as_deref();
+    // (Every name of a source's column is written by its table's own below.)
+    let source_clause = crate::core::rql::join_write::without_column_lists(source_clause, database);
+    let source_clause = source_clause.as_str();
 
     // A correlated subquery is pulled out of the join predicate: its value
     // depends on the candidate row, so it can only be decided once that row
@@ -10922,8 +10928,8 @@ struct JoinedReturning {
 
 impl JoinedReturning {
     /// `None` when the list reads no source column, or reads one this cannot
-    /// carry (a function's): the statement is then answered
-    /// as before.
+    /// carry (a query's in brackets): the statement is then answered as
+    /// before.
     fn of(returning: &str, source_clause: &str, database: &Database) -> Option<Self> {
         let refs = joined_returning_types(returning, source_clause, database)?;
         if refs.is_empty() {
@@ -10989,6 +10995,7 @@ pub(crate) fn returning_described_over_join(sql: &str, database: &Database) -> O
     let returning = returning.trim().trim_end_matches(';').trim();
     // One that is ambiguous is refused by the statement itself.
     let listed = crate::core::rql::join_write::Names::of(&table, &alias, sources, database).returning(returning).ok()?;
+    let sources = &crate::core::rql::join_write::without_column_lists(sources, database);
     let described = match JoinedReturning::of(&listed, sources, database) {
         Some(joined) => {
             let bindings: Vec<(String, String)> = joined
@@ -11035,11 +11042,23 @@ pub(crate) fn joined_returning_types(
     use crate::core::db_type::DbType;
     let relations = crate::core::rql::join_write::source_relations(source_clause);
     let aliases = source_aliases(source_clause);
+    let computed = if relations.iter().any(|r| r.table.is_none()) {
+        crate::core::rql::join_write::computed_sources(source_clause)
+    } else {
+        Vec::new()
+    };
     let mut typed = Vec::new();
     for reference in qualified_refs(returning, &aliases) {
         let span = qualified_ref_spans(&reference).into_iter().next()?;
         let relation = relations.iter().find(|r| r.label.eq_ignore_ascii_case(&span.qualifier))?;
-        let table = database.schema_view(relation.table.as_deref()?)?;
+        // A function's column, by the type it is computed with.
+        let Some(table) = relation.table.as_deref() else {
+            let (_, columns) = computed.iter().find(|(label, _)| label.eq_ignore_ascii_case(&relation.label))?;
+            let (_, sql_type) = columns.iter().find(|(name, _)| name.eq_ignore_ascii_case(&span.column))?;
+            typed.push((reference, sql_type.clone()));
+            continue;
+        };
+        let table = database.schema_view(table)?;
         let field = table
             .schema()
             .fields
@@ -16263,6 +16282,41 @@ fn validate_generated(
     crate::core::rql::generated::validate(&create_table.generated, &columns)
 }
 
+/// `'today'` and its like in a `CREATE TABLE`'s checks and generated columns,
+/// written as the day the table is made (`date_input::freeze_words`).
+fn freeze_declared_words(create_table: &mut crate::core::rql::lexer_ct::CreateTable) {
+    let types: Vec<(String, crate::core::db_type::DbType)> = create_table.columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
+    let column = |name: &str| types.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, t)| t.clone());
+    for check in &mut create_table.checks {
+        if let Some(frozen) = crate::core::date_input::freeze_words(&check.expression, None, &column)
+            && frozen.len() <= crate::core::rql::check::MAX_EXPRESSION_LEN
+        {
+            check.expression = frozen;
+        }
+    }
+    for generated in &mut create_table.generated {
+        let own = column(&generated.column);
+        if let Some(frozen) = crate::core::date_input::freeze_words(&generated.expression, own.as_ref(), &column)
+            && frozen.len() <= crate::core::rql::generated::MAX_EXPRESSION_LEN
+        {
+            generated.expression = frozen;
+        }
+    }
+}
+
+/// [`freeze_declared_words`] for an expression added to a table that exists.
+fn freeze_words_over(
+    expression: String,
+    whole: Option<&crate::core::db_type::DbType>,
+    fields: &[crate::core::row::schema::SchemaField],
+    longest: usize,
+) -> String {
+    let column = |name: &str| {
+        fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)).map(|f| f.literal_type())
+    };
+    crate::core::date_input::freeze_words(&expression, whole, &column).filter(|e| e.len() <= longest).unwrap_or(expression)
+}
+
 /// A `CREATE TABLE`'s `CHECK`s, each compiled against the declared columns,
 /// as `ADD CONSTRAINT` compiles one. A check that could not be compiled was
 /// stored, logged at every write and never enforced: `CHECK (COALESCE(x, 1)
@@ -19623,6 +19677,10 @@ fn compile_check_cached(
         return Ok(hit);
     }
     let compiled = std::sync::Arc::new(compile_check(expression, fields)?);
+    // `'today'` was read as this statement's day.
+    if crate::core::date_input::may_say_today(expression) {
+        return Ok(compiled);
+    }
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         // Bounded: a long-lived worker sees many tables.
@@ -22221,6 +22279,7 @@ async fn add_check_constraint(
     if schema.checks.iter().any(|c| !c.is_deleted && c.name.eq_ignore_ascii_case(&name)) {
         return ddl_error(&format!("constraint \"{}\" for relation \"{}\" already exists", name, table_name));
     }
+    let expression = freeze_words_over(expression, None, &schema.fields, crate::core::rql::check::MAX_EXPRESSION_LEN);
     // A `character(n)` column an older binary created holds its values as
     // written, so a check on it cannot compare them blank-padded: it is cast
     // `::bpchar` where the check reads it, as that binary stored such
@@ -22890,6 +22949,16 @@ async fn execute_alter_table_action(
                     }
                 }
             }
+            let default = default.map(|e| {
+                freeze_words_over(e, Some(&db_type), &[], crate::core::rql::column_default::MAX_EXPRESSION_LEN)
+            });
+            // (A companion column is found by its expression as written.)
+            let generated = generated.map(|e| {
+                if companion {
+                    return e;
+                }
+                freeze_words_over(e, Some(&db_type), &schema.fields, crate::core::rql::generated::MAX_EXPRESSION_LEN)
+            });
             // A generated column is computed from its row, as in PostgreSQL:
             // it cannot also have a DEFAULT, and its expression must compile
             // against the table it is being added to.
@@ -23744,6 +23813,12 @@ async fn execute_alter_table_action(
                             return ddl_error(&format!("column '{}' does not exist", column));
                         }
                     }
+                    // `WHERE d > 'today'` is the day the index is made: read
+                    // at each write, a row would come and go with the day.
+                    let mut key = key;
+                    key.predicate = key.predicate.take().map(|p| {
+                        freeze_words_over(p, None, &schema.fields, crate::core::rql::unique_key::MAX_PREDICATE_LEN)
+                    });
                     // A partial unique index's predicate has to be one the
                     // uniqueness check can judge. One it cannot is refused
                     // here, rather than stored as a key nobody enforces.
@@ -23767,7 +23842,6 @@ async fn execute_alter_table_action(
                     // An unnamed UNIQUE whose derived name is taken gets the
                     // next free one, as PostgreSQL's `t_a_key1`, rather than
                     // an error; a named one keeps its "already exists".
-                    let mut key = key;
                     let unnamed = matches!(crate::core::rql::unique_key::split_constraint_name(&description), Ok((None, _)));
                     if unnamed && !primary && constraint_name_taken(&schema, &plan.table_name, &key.name) {
                         let stem = crate::core::rql::unique_key::key_stem(&plan.table_name, &key.columns);
@@ -23882,6 +23956,10 @@ async fn execute_alter_table_action(
                     name, plan.table_name
                 ));
             }
+            let own = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&name)).map(|f| f.literal_type());
+            let expression = expression.map(|e| {
+                freeze_words_over(e, own.as_ref(), &[], crate::core::rql::column_default::MAX_EXPRESSION_LEN)
+            });
             let entry = crate::core::rql::column_default::ColumnDefault {
                 column: name,
                 // Dropping a default is recorded as a tombstone, so the newest
@@ -28909,6 +28987,9 @@ async fn execute_with_need_inner(
             if let Some(reason) = rejection {
                 error!("Cannot create table: {}", reason);
                 return ddl_error(&reason);
+            }
+            if let Some(ct) = parsed.as_mut() {
+                freeze_declared_words(ct);
             }
             if let Err(reason) = parsed.as_ref().map_or(Ok(()), |ct| {
                 validate_column_names(ct).and_then(|()| validate_generated(ct)).and_then(|()| validate_checks(ct))

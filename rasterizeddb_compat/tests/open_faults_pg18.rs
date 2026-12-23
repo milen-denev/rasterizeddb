@@ -397,3 +397,96 @@ async fn arrays_and_documents_stay_what_they_are_inside_json() {
     // Not PostgreSQL's: the value of the row with the most, an array too.
     assert_eq!(rows(&c, "SELECT max_by(a, id), max_by(n, id) FROM m1").await, ["{3,4}|2.00"]);
 }
+
+/// The words PostgreSQL reads as dates and timestamps, the infinities, and
+/// timestamps written with `PM` or a zone's name. As text beside a date they
+/// answered by their first bytes, or were refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn dates_are_read_in_postgresqls_spellings() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    run(&c, "CREATE TABLE dw (id INT PRIMARY KEY, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ)").await;
+    run(&c, "INSERT INTO dw VALUES (1,'2024-01-02','2024-01-02 15:04:00','2024-01-02 15:04:00+00'),(2,NULL,NULL,NULL)").await;
+    answers(
+        &c,
+        &[
+            ("SELECT d<'infinity', d>'-infinity', d<'tomorrow', d<'today', d>'yesterday', d>'epoch', d<'now' FROM dw WHERE id=1", &["t|t|t|t|f|t|t"]),
+            ("SELECT ts<'infinity', tz>'-infinity', ts<'today', tz<'now', tz>'epoch' FROM dw WHERE id=1", &["t|t|t|t|t"]),
+            ("SELECT id, coalesce(d,'infinity') FROM dw ORDER BY id", &["1|2024-01-02", "2|infinity"]),
+            ("SELECT id, coalesce(tz,'-infinity') FROM dw ORDER BY id", &["1|2024-01-02 15:04:00+00", "2|-infinity"]),
+            ("SELECT coalesce(d,'infinity')>'2024-01-01', coalesce(d,'infinity')+1 FROM dw WHERE id=2", &["t|infinity"]),
+            ("SELECT CASE WHEN id=1 THEN d ELSE 'infinity' END FROM dw ORDER BY id", &["2024-01-02", "infinity"]),
+            ("SELECT greatest(d,'infinity'), least(d,'infinity') FROM dw WHERE id=1", &["infinity|2024-01-02"]),
+            ("SELECT coalesce(d,'today')=CURRENT_DATE, coalesce(d,'tomorrow')=CURRENT_DATE+1 FROM dw WHERE id=2", &["t|t"]),
+            ("SELECT 'today'::date=CURRENT_DATE, 'yesterday'::date=CURRENT_DATE-1, 'epoch'::date, 'now'::timestamptz=now()", &["t|t|1970-01-01|t"]),
+            ("SELECT tz='Jan 2 2024 15:04', tz='2024-01-02 17:04 Europe/Athens', tz='2024-01-02 10:04 EST', ts='1/2/2024 3:04 PM', ts='1/2/2024 3:05 PM' FROM dw WHERE id=1", &["t|t|t|t|f"]),
+        ],
+    )
+    .await;
+    // (PostgreSQL's code for the unknown zone is 22023.)
+    refusals(
+        &c,
+        &[
+            ("SELECT coalesce(d,'') FROM dw", "22007"),
+            ("SELECT coalesce(ts,'') FROM dw", "22007"),
+            ("SELECT d='today tomorrow' FROM dw", "22007"),
+            ("SELECT d<'nope' FROM dw", "22007"),
+            ("SELECT tz<'2024-01-01 10:00 Nowhere/City' FROM dw", "22007"),
+            ("INSERT INTO dw VALUES (3,'today tomorrow')", "22007"),
+        ],
+    )
+    .await;
+    // Stored as the day it is.
+    run(&c, "INSERT INTO dw (id, d, tz) VALUES (3, 'today', 'now')").await;
+    answers(&c, &[("SELECT d = CURRENT_DATE, tz <= now(), tz > now() - INTERVAL '1 hour' FROM dw WHERE id = 3", &["t|t|t"])]).await;
+    // No column stores an infinity: refused, never another date.
+    for sql in [
+        "INSERT INTO dw (id, d) VALUES (4, 'infinity')",
+        "UPDATE dw SET tz = '-infinity' WHERE id = 1",
+        "UPDATE dw SET d = coalesce(NULL::date, 'infinity') WHERE id = 1",
+        "INSERT INTO dw (id, d) SELECT 5, coalesce(d, 'infinity') FROM dw WHERE id = 2",
+    ] {
+        assert!(c.simple_query(sql).await.is_err(), "{sql}");
+    }
+    answers(&c, &[("SELECT count(*), max(d) = CURRENT_DATE, max(tz) <= now() FROM dw", &["3|t|t"])]).await;
+}
+
+/// `'today'` in a DEFAULT or a CHECK is the day the table is made, as in
+/// PostgreSQL. Breaks when the word is stored: the check would be another
+/// one each day.
+#[tokio::test(flavor = "multi_thread")]
+async fn today_in_a_declaration_is_the_day_it_is_made() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    run(&c, "CREATE TABLE fz (id INT PRIMARY KEY, d DATE DEFAULT 'today', CONSTRAINT past CHECK (d < 'tomorrow'))").await;
+    run(&c, "INSERT INTO fz (id) VALUES (1)").await;
+    assert_eq!(rows(&c, "SELECT d = CURRENT_DATE FROM fz").await, ["t"]);
+    assert_eq!(code(&c, "INSERT INTO fz VALUES (2, '2099-01-01')").await, "23514");
+    let default = rows(&c, "SELECT column_default FROM information_schema.columns WHERE table_name = 'fz' AND column_name = 'd'").await;
+    let check = rows(&c, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'past'").await;
+    assert!(default[0].contains("'20") && !default[0].contains("today"), "{default:?}");
+    assert!(check[0].contains("'20") && !check[0].contains("tomorrow"), "{check:?}");
+}
+
+/// `(c) IS TRUE` and its like over a BETWEEN in brackets, in WHERE and in
+/// HAVING, which refused it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_in_brackets_has_a_truth_to_test() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    run(&c, "CREATE TABLE bb (id INT PRIMARY KEY, b INT, s TEXT); INSERT INTO bb VALUES (1,1,'x'),(2,3,'y'),(3,NULL,NULL),(4,9,'x9')").await;
+    answers(
+        &c,
+        &[
+            ("SELECT id FROM bb WHERE (b NOT BETWEEN 3 AND 4) IS TRUE ORDER BY id", &["1", "4"]),
+            ("SELECT id FROM bb WHERE (b NOT BETWEEN 3 AND 4) IS NOT TRUE ORDER BY id", &["2", "3"]),
+            ("SELECT id FROM bb WHERE (b NOT BETWEEN 3 AND 4) IS FALSE ORDER BY id", &["2"]),
+            ("SELECT id FROM bb WHERE (b NOT BETWEEN 3 AND 4) IS UNKNOWN ORDER BY id", &["3"]),
+            ("SELECT b FROM bb GROUP BY b HAVING (b NOT BETWEEN 3 AND 4) IS TRUE ORDER BY b", &["1", "9"]),
+            ("SELECT b FROM bb GROUP BY b HAVING (count(*) NOT BETWEEN 3 AND 4) IS TRUE ORDER BY b", &["1", "3", "9", "NULL"]),
+            ("SELECT b FROM bb GROUP BY b HAVING (max(b) BETWEEN 3 AND 4) IS NOT TRUE ORDER BY b", &["1", "9", "NULL"]),
+            ("SELECT b FROM bb GROUP BY b HAVING (max(b) > 3) IS UNKNOWN ORDER BY b", &["NULL"]),
+        ],
+    )
+    .await;
+}

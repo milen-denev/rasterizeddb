@@ -9659,6 +9659,8 @@ where
     let clock = crate::core::statement_clock::StatementClock {
         transaction_us: state.transaction.as_ref().map_or(state.message_us, |t| t.started_us),
         statement_us: state.message_us,
+        front_end: crate::core::statement_clock::front_end(),
+        shipped: ships_its_text(database, stmt),
     };
     let result = crate::core::statement_clock::scope(clock, crate::core::cancel::STATEMENT_CANCEL
         .scope(cancel, async {
@@ -11654,6 +11656,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::bare_select_aliases(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `UPDATE ONLY t` (`join_write::without_only`).
+    if let Some(text) = crate::core::rql::join_write::without_only(&stmt, database) {
+        stmt = Cow::Owned(text);
+    }
     // `UPDATE … FROM a JOIN b ON c` as the comma form (`sql_scan::write_from_inner_joins`).
     if let Some(text) = crate::core::sql_scan::write_from_inner_joins(&stmt) {
         stmt = Cow::Owned(text);
@@ -11984,6 +11990,12 @@ where
         }
     }
     Ok(false)
+}
+
+/// Whether other nodes run `stmt` from its text (`replicated_values`), so it
+/// may hold nothing that reads otherwise there or later.
+pub(crate) fn ships_its_text(database: &Database, stmt: &str) -> bool {
+    database.replication.is_active() && !crate::core::rql::statement_snapshot::is_read_only(stmt)
 }
 
 /// [`execute_single_statement_unscoped`], with this session's sequence values
@@ -15965,7 +15977,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // A value past a declared `character(n)` / `character varying(n)`
         // length (`type_modifier::TextTypmod::assign`).
         "22001"
-    } else if has("date/time field value out of range") || has("timestamp out of range") {
+    } else if has("date/time field value out of range") || has("timestamp out of range")
+        || has("cannot subtract infinite dates")
+        || has("interval out of range")
+    {
         // Before the generic "out of range": a date/time field is 22008,
         // and so is a timestamp past PostgreSQL's range.
         "22008"
@@ -20560,13 +20575,7 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
                 let mut arr = [0u8; 8];
                 arr.copy_from_slice(bytes);
                 let us = i64::from_le_bytes(arr);
-                // Wrapping, as release builds always did; a debug build
-                // panicked on a value within 2^63 µs of the bottom.
-                Some(
-                    us.wrapping_sub(crate::core::value_codec::PG_EPOCH_OFFSET_US)
-                        .to_be_bytes()
-                        .to_vec(),
-                )
+                Some(crate::core::value_codec::timestamp_wire_us(us).to_be_bytes().to_vec())
             } else {
                 None
             }

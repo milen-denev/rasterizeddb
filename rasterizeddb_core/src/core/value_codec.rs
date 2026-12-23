@@ -457,7 +457,9 @@ pub(crate) fn year_of_era(year: i64, bc: bool) -> Option<i64> {
 /// PostgreSQL writes it (`0044-03-15 12:00:00+00 BC`).
 #[inline]
 pub fn push_utc_offset(out: &mut Vec<u8>) {
-    if out.ends_with(b" BC") {
+    if out.ends_with(b"infinity") {
+        // An infinity is in no zone.
+    } else if out.ends_with(b" BC") {
         out.truncate(out.len() - 3);
         out.extend_from_slice(b"+00 BC");
     } else {
@@ -503,8 +505,15 @@ pub fn parse_timestamp_local_us(text: &str) -> Option<i64> {
 }
 
 /// The text as a timestamp, a trailing zone converted to UTC when
-/// `apply_zone`, read and dropped otherwise.
+/// `apply_zone`, read and dropped otherwise: ISO first, the spelling nearly
+/// every one comes in, then PostgreSQL's others (`today`, `3:04 PM`,
+/// `Europe/Athens`).
 fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
+    parse_iso_timestamp(text, apply_zone).or_else(|| crate::core::date_input::read_timestamp(text, apply_zone))
+}
+
+/// [`parse_timestamp`] for the ISO spelling and a bare epoch only.
+pub(crate) fn parse_iso_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     let s = text.trim();
     if s.is_empty() {
         return None;
@@ -643,6 +652,11 @@ pub fn format_timestamp_us(us: i64) -> String {
 
 /// [`format_timestamp_us`], appended to `out` without a `format!` per field.
 pub fn format_timestamp_us_into(us: i64, out: &mut Vec<u8>) {
+    // PostgreSQL's infinities are the ends of the range.
+    if us == i64::MAX || us == i64::MIN {
+        out.extend_from_slice(if us == i64::MAX { b"infinity".as_slice() } else { b"-infinity".as_slice() });
+        return;
+    }
     let secs = us.div_euclid(1_000_000);
     let frac = us.rem_euclid(1_000_000);
     let days = secs.div_euclid(86_400);
@@ -681,6 +695,13 @@ pub fn format_timestamp_us_into(us: i64, out: &mut Vec<u8>) {
     if bc {
         out.extend_from_slice(b" BC");
     }
+}
+
+/// A timestamp as PostgreSQL's binary form counts it, from 2000-01-01: an
+/// infinity is the end of the range there too, not an offset from it.
+/// Wrapping, as release builds always did for a value near the bottom.
+pub fn timestamp_wire_us(us: i64) -> i64 {
+    if us == i64::MAX || us == i64::MIN { us } else { us.wrapping_sub(PG_EPOCH_OFFSET_US) }
 }
 
 #[cfg(test)]
@@ -5061,7 +5082,7 @@ mod wire_fast_path_tests {
 
     #[test]
     fn timestamps_match_the_original() {
-        let mut values: Vec<i64> = vec![0, 1, -1, 999_999, -999_999, 1_000_000, -1_000_000, 10, 100_000, 120, i64::MAX, i64::MIN];
+        let mut values: Vec<i64> = vec![0, 1, -1, 999_999, -999_999, 1_000_000, -1_000_000, 10, 100_000, 120, i64::MAX - 1, i64::MIN + 1];
         // Year boundaries: 0000, 0999/1000, 9999/10000, and BC.
         for (y, m, d) in [(0, 1, 1), (1, 1, 1), (999, 12, 31), (1000, 1, 1), (1970, 1, 1), (2000, 2, 29), (9999, 12, 31), (10000, 1, 1), (-1, 12, 31), (-5, 6, 15), (-10000, 1, 1), (275_000, 1, 1)] {
             let base = days_from_civil(y, m, d) * 86_400_000_000;

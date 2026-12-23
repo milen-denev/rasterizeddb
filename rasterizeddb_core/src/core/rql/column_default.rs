@@ -405,12 +405,23 @@ fn typed_text_literal(text: &str) -> Option<&str> {
 pub fn evaluate_for_row(expression: &str, db_type: &DbType, database: u64) -> Result<Option<String>, String> {
     match evaluate(expression, db_type, database) {
         Ok(literal) => Ok(Some(literal)),
-        Err(e) if crate::core::rql::sequence::parse_nextval(expression.trim()).is_some() => Err(e),
+        Err(e) if crate::core::rql::sequence::parse_nextval(expression.trim()).is_some() || unread_day(expression, db_type).is_some() => Err(e),
         Err(_) => Ok(None),
     }
 }
 
+/// The refusal of a stored `DEFAULT 'today'`: the constant it means is the
+/// day the table was made, which a table made by an older build does not say.
+/// Read now it would be another day, stored in silence.
+fn unread_day(expression: &str, db_type: &DbType) -> Option<String> {
+    crate::core::date_input::freeze_words(expression, Some(db_type), &|_| None)?;
+    Some(crate::core::value_codec::refusal_message(db_type, strip_redundant_cast(expression.trim())))
+}
+
 pub fn evaluate(expression: &str, db_type: &DbType, database: u64) -> Result<String, String> {
+    if let Some(refusal) = unread_day(expression, db_type) {
+        return Err(refusal);
+    }
     evaluate_in(expression, db_type, Some(database))
 }
 

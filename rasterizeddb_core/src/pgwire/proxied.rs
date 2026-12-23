@@ -247,7 +247,7 @@ where
             (),
             SESSION_CANCEL.scope(
             registration.session.clone(),
-            run_message_loop(
+            crate::core::statement_clock::for_front_end(run_message_loop(
                 catalog,
                 &database,
                 AuthConfig::default(),
@@ -256,7 +256,7 @@ where
                 &mut conn,
                 startup,
                 registration.pid,
-            ),
+            )),
             ),
         ))
         .await;

@@ -20,12 +20,18 @@
 use std::future::Future;
 
 /// One statement's instants, microseconds since the Unix epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatementClock {
     /// When the transaction began: `now()`.
     pub transaction_us: i64,
     /// When the statement began: `statement_timestamp()`.
     pub statement_us: i64,
+    /// The statement came through the MySQL or SQL Server protocol, whose
+    /// dates are not read by PostgreSQL's rules everywhere ([`front_end`]).
+    pub front_end: bool,
+    /// The statement's text is run again on another node, at another time:
+    /// `'today'` in it would be another day there.
+    pub shipped: bool,
 }
 
 impl StatementClock {
@@ -36,12 +42,34 @@ impl StatementClock {
         StatementClock {
             transaction_us: transaction_us.unwrap_or(statement_us),
             statement_us,
+            front_end: front_end(),
+            shipped: false,
         }
     }
 }
 
 tokio::task_local! {
     static CLOCK: Option<StatementClock>;
+    /// Set for the whole of a MySQL or SQL Server session.
+    static FRONT_END: ();
+}
+
+/// Runs `f`, a session of the MySQL or SQL Server protocol.
+pub fn for_front_end<F: Future>(f: F) -> impl Future<Output = F::Output> {
+    FRONT_END.scope((), f)
+}
+
+/// Whether this runs for a MySQL or SQL Server client, whose statements keep
+/// what those servers answer: `IFNULL(d, '')` is no refusal there. Read from
+/// the statement's clock too, which a worker has and the session's mark it
+/// has not.
+pub fn front_end() -> bool {
+    FRONT_END.try_with(|_| ()).is_ok() || current().is_some_and(|c| c.front_end)
+}
+
+/// Whether a literal may say `now` or `today` here (`date_input`).
+pub fn reads_relative_words() -> bool {
+    !front_end() && !current().is_some_and(|c| c.shipped)
 }
 
 /// The wall clock, microseconds since the Unix epoch: `clock_timestamp()`.
@@ -96,7 +124,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_statement_reads_its_own_instants_and_a_spawned_worker_inherits_them() {
-        let clock = StatementClock { transaction_us: 1_000, statement_us: 2_000 };
+        let clock = StatementClock { transaction_us: 1_000, statement_us: 2_000, ..Default::default() };
         scope(clock, async {
             assert_eq!((transaction_us(), statement_us()), (1_000, 2_000));
             let worker = tokio::spawn(inherit(async { (transaction_us(), statement_us()) }));
