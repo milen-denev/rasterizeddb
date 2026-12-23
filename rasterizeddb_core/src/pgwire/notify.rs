@@ -438,7 +438,7 @@ mod tests {
         assert!(parse_notify_statement("SELECT pg_notify('a', 'b') || lower('C')").is_none());
         assert!(parse_notify_statement("SELECT pg_notify('a', 'b'::text)").is_none());
         assert!(parse_notify_statement("SELECT pg_notify('a', 'b' || 'c')").is_none());
-        assert_eq!(call_arguments("select PG_CATALOG.pg_notify ('a', f(1, 2)::text);"), Some(("'a'", " f(1, 2)::text")));
+        assert_eq!(call_arguments("select PG_CATALOG.pg_notify ('a', f(1, 2)::text);"), Some(("'a'", "f(1, 2)::text")));
         for other in ["SELECT pg_notify('a')", "SELECT pg_notify('a', 'b') FROM t", "SELECT pg_notify_all('a', 'b')", "SELECT 1", "se"] {
             assert_eq!(call_arguments(other), None, "{other}");
         }
