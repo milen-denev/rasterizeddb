@@ -192,8 +192,7 @@ fn tokenize(sql: &str) -> Vec<Tok> {
 /// PostgreSQL resolves as text). A parameter that is an operand of any other
 /// expression there (`$1 + 1`, `-$1`) is not: its type is the expression's
 /// to decide, so it is not typed by the column it lands in.
-pub(super) fn whole_value_params(sql: &str, count: usize) -> Vec<bool> {
-    let toks = tokenize(sql);
+fn whole_value_params(toks: &[Tok], count: usize) -> Vec<bool> {
     let mut whole = vec![true; count];
     let comparison = |t: &Tok| matches!(t, Tok::Op(op) if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "||"));
     for (i, t) in toks.iter().enumerate() {
@@ -226,9 +225,9 @@ pub(super) fn whole_value_params(sql: &str, count: usize) -> Vec<bool> {
 /// lone column or a cast, never beside an expression of one (`d - e = $1` is
 /// a number of days, not a date).
 pub(super) fn literal_types(database: &Database, sql: &str, count: usize) -> Box<[i32]> {
-    let placed = infer_where_placed(database, sql, &[]);
-    let whole = whole_value_params(sql, count);
+    let mut placed = infer_where_placed(database, sql, &[]);
     let toks = tokenize(sql);
+    let whole = whole_value_params(&toks, count);
     let encl = enclosing(&toks);
     let values_at = toks
         .first()
@@ -237,8 +236,20 @@ pub(super) fn literal_types(database: &Database, sql: &str, count: usize) -> Box
     let mut certain: Vec<Option<Certain>> = vec![None; count];
     for (i, t) in toks.iter().enumerate() {
         let Tok::Param(n) = t else { continue };
+        // `$1 IS NULL` takes any type: `r = $1 OR $1 IS NULL`.
+        if is_null_test(&toks, i) {
+            continue;
+        }
         let Some(slot) = n.checked_sub(1).and_then(|k| certain.get_mut(k)) else { continue };
-        let here = certain_type(&toks, &encl, values_at, i);
+        let here = match cast_call_type(&toks, i) {
+            Some(oid) => {
+                if let Some(place) = placed.get_mut(*n - 1).filter(|p| p.is_none()) {
+                    *place = oid;
+                }
+                Certain::Cast
+            }
+            None => certain_type(&toks, &encl, values_at, i),
+        };
         *slot = Some(slot.map_or(here, |so_far| so_far.min(here)));
     }
     (0..count)
@@ -262,6 +273,25 @@ pub(super) fn literal_types(database: &Database, sql: &str, count: usize) -> Box
             }
         })
         .collect()
+}
+
+/// Whether the parameter at token `i` is only tested for NULL there.
+fn is_null_test(toks: &[Tok], i: usize) -> bool {
+    let word = |k: usize, w: &str| toks.get(i + k).is_some_and(|t| t.keyword(w));
+    word(1, "IS") && (word(2, "NULL") || (word(2, "NOT") && word(3, "NULL")))
+}
+
+/// The type `CAST($n AS type)` names for the parameter at token `i`, as
+/// `$n::type` does; `Some(None)` for a cast to a type not known here. As a
+/// bare number, `CAST($1 AS bit(8))` bound to `101` was the bits of 101, and
+/// `CAST($1 AS text)` bound to `007` was `7`.
+fn cast_call_type(toks: &[Tok], i: usize) -> Option<Option<i32>> {
+    let cast = i >= 2 && toks[i - 1] == Tok::Open && toks[i - 2].keyword("CAST");
+    if !(cast && toks.get(i + 1).is_some_and(|t| t.keyword("AS"))) {
+        return None;
+    }
+    let Some(Tok::Ident(_, ty)) = toks.get(i + 2) else { return Some(None) };
+    Some(cast_oid(ty, toks.get(i + 3) == Some(&Tok::Other)))
 }
 
 /// How a parameter's place says its type ([`literal_types`]), the least
@@ -418,7 +448,7 @@ fn cast_oid(name: &str, array: bool) -> Option<i32> {
         "int" | "int4" | "integer" => 23,
         "int8" | "bigint" => 20,
         "int2" | "smallint" => 21,
-        "text" | "varchar" | "char" | "bpchar" | "name" => 25,
+        "text" | "varchar" | "char" | "character" | "bpchar" | "name" => 25,
         "bool" | "boolean" => 16,
         "uuid" => 2950,
         "numeric" | "decimal" => 1700,
@@ -1466,6 +1496,18 @@ mod tests {
             assert_eq!(at(sql), Certain::No, "{sql}");
         }
         assert_eq!(at("SELECT $1::interval * 2"), Certain::Cast);
+        let cast = |sql: &str| {
+            let toks = tokenize(sql);
+            let i = toks.iter().position(|t| matches!(t, Tok::Param(_))).unwrap();
+            (cast_call_type(&toks, i), is_null_test(&toks, i))
+        };
+        assert_eq!(cast("SELECT CAST($1 AS bit(8))"), (Some(Some(1560)), false));
+        assert_eq!(cast("SELECT CAST($1 AS character varying(3))"), (Some(Some(TEXT)), false));
+        assert_eq!(cast("SELECT CAST($1 AS date[])"), (Some(Some(1182)), false));
+        assert_eq!(cast("SELECT CAST($1 AS double precision)"), (Some(None), false));
+        assert_eq!(cast("SELECT f($1)"), (None, false));
+        assert_eq!(cast("SELECT 1 WHERE $1 IS NOT NULL"), (None, true));
+        assert_eq!(cast("SELECT 1 WHERE $1 IS NOT DISTINCT FROM r"), (None, false));
     }
 
     #[test]

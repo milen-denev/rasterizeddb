@@ -134,6 +134,8 @@ async fn a_parameter_takes_the_type_of_what_it_is_compared_with() {
             ("iv BETWEEN $1 AND $2", &["0", "5"], "1"),
             ("iv IS DISTINCT FROM $1", &["0"], "2,3"),
             ("$1 IS NOT DISTINCT FROM iv", &["0"], "1"),
+            ("iv = $1 OR $1 IS NULL", &["0"], "1"),
+            ("iv = CAST($1 AS interval)", &["0"], "1"),
             ("coalesce(iv, '1 day') = $1", &["0"], "1"),
             ("t = $1", &["10"], "1"),
             ("t IS NOT DISTINCT FROM $1", &["10"], "1"),
@@ -164,6 +166,9 @@ async fn a_parameter_takes_the_type_of_what_it_is_compared_with() {
         assert_eq!(ids(&db, &mut s, "SELECT count(*) FILTER (WHERE iv >= $1) FROM p", &["0"]).await, "2");
         assert_eq!(ids(&db, &mut s, "SELECT id FROM p ORDER BY id LIMIT $1 OFFSET $2", &["1", "1"]).await, "2");
         assert_eq!(ids(&db, &mut s, "SELECT $1::interval", &["0"]).await, "00:00:00");
+        assert_eq!(ids(&db, &mut s, "SELECT CAST($1 AS bit(8))", &["101"]).await, "10100000");
+        assert_eq!(ids(&db, &mut s, "SELECT $1::bit(8)", &["101"]).await, "10100000");
+        assert_eq!(ids(&db, &mut s, "SELECT CAST($1 AS text)", &["007"]).await, "007");
         // Written: by the column's type.
         ok(&db, &mut s, "DELETE FROM p WHERE id > 1").await;
         bound(&db, &mut s, "INSERT INTO p (id, r, iv, t, vb) VALUES ($1, $2, $3, $4, $5)", &["7", "41.4369", "0", "007", "011"])
