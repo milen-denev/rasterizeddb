@@ -13,6 +13,8 @@
 //!    (*new*) reads its configuration, then stops just before it touches the
 //!    data directory and says so ([`take_data`]). Until then nothing has
 //!    changed: any failure is reported and the old one serves on.
+//!    Then the old one does what it can of its stop while it still serves
+//!    (`crate::prepare`, `--handover-prepare-secs`).
 //! 2. The old one stops as it does on `SIGTERM`: it accepts nothing more,
 //!    idle sessions end, one in a transaction ends with it, and at the
 //!    deadline (`--handover-drain-secs`) the rest are closed. It seals and
@@ -275,6 +277,12 @@ mod unix {
         SERVING.store(true, Ordering::Release);
     }
 
+    /// Whether every SQL listener of this process accepts connections, or
+    /// did until it was told to stop.
+    pub fn serves() -> bool {
+        SERVING.load(Ordering::Acquire)
+    }
+
     // -----------------------------------------------------------------------
     // The old process
     // -----------------------------------------------------------------------
@@ -333,6 +341,16 @@ mod unix {
                             offer.withdraw();
                             return;
                         }
+                        // The work of the stop, as far as it can be done
+                        // while this process still serves.
+                        let prepared = crate::prepare::for_handover().await;
+                        if crate::shutdown::is_stopping() {
+                            offer.withdraw();
+                            // Now, not before: the stop waits for it.
+                            drop(prepared);
+                            return;
+                        }
+                        prepared.keep();
                         say!("process {} is ready; closing (sessions have {:?} to end)", offer.child.id(), options.drain);
                         *offered() = Some(offer);
                         rastcp::handover::keep_socket_files();
@@ -352,6 +370,11 @@ mod unix {
             say!("given up, the server was told to stop");
             offer.withdraw();
         }
+    }
+
+    /// Whether a new process waits for this one to end.
+    pub fn followed() -> bool {
+        handing_over() && offered().is_some()
     }
 
     /// Runs the binary at `program` for its answer to `--supports handover`:
@@ -622,16 +645,38 @@ mod unix {
 #[cfg(not(unix))]
 mod none {
     use super::Options;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    static WAITING_FOR: AtomicUsize = AtomicUsize::new(0);
+    static SERVING: AtomicBool = AtomicBool::new(false);
 
     pub fn begin() {}
     pub fn taking_over() -> bool {
         false
     }
     pub fn take_data() {}
-    pub fn expect_listeners(_n: usize) {}
-    pub fn listener_ready() {}
+    /// How many SQL listeners this process is about to start.
+    pub fn expect_listeners(n: usize) {
+        WAITING_FOR.store(n, Ordering::Release);
+        if n == 0 {
+            SERVING.store(true, Ordering::Release);
+        }
+    }
+    /// One of them accepts connections.
+    pub fn listener_ready() {
+        if WAITING_FOR.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) == Ok(1) {
+            SERVING.store(true, Ordering::Release);
+        }
+    }
+    /// Whether every one does.
+    pub fn serves() -> bool {
+        SERVING.load(Ordering::Acquire)
+    }
     pub fn watch_signal(_options: Options) {}
     pub fn cancel() {}
+    pub fn followed() -> bool {
+        false
+    }
     pub fn finish() {}
 }
 #[cfg(not(unix))]

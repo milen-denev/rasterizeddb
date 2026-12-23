@@ -73,7 +73,7 @@ Counters: `shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms`.
 
 ## A replicating or certified cluster
 
-Upgrade one node at a time. Before each restart, take the node out of the load balancer (or let its health check fail: `/readyz` answers not ready once the stop begins), wait for its sessions to end, stop it, start the new binary and wait until it has caught up (`SHOW REPLICATION STATUS`) before moving to the next.
+Upgrade one node at a time. Before each restart, take the node out of the load balancer (or let its health check fail: `/readyz` answers 503 `stopping: ...` once the stop begins), wait for its sessions to end, stop it, start the new binary and wait until it has caught up (`SHOW REPLICATION STATUS`) before moving to the next.
 
 - In a majority cluster, restart nodes one at a time so that a majority always stands.
 - In a certified cluster, restart the Raft leader last; the others elect a new leader when it stops.
@@ -95,10 +95,11 @@ systemctl kill -s SIGUSR2 --kill-whom=main rasterizeddb.service
 A data directory never has two engines, so unlike two gateways the two servers do not serve side by side:
 
 1. The new process starts, reads its configuration and waits. Nothing has changed yet: if the program cannot do this, or rejects its flags, the old server logs why and serves on.
-2. The old server accepts nothing more. Idle sessions end (`57P01`), a session in a transaction ends when its transaction does, and what is still open after `--handover-drain-secs` (30) is closed. It then closes its databases as on `SIGTERM`: index snapshots, a checkpoint.
-3. The new process opens the data directory and serves.
+2. The old server prepares its stop while it still serves, for `--handover-prepare-secs` (60) at most; see [Preparing a restart](#preparing-a-restart). 0 leaves this step out.
+3. The old server accepts nothing more. Idle sessions end (`57P01`), a session in a transaction ends when its transaction does, and what is still open after `--handover-drain-secs` (30) is closed. It then closes its databases as on `SIGTERM`: index snapshots, a checkpoint.
+4. The new process opens the data directory and serves.
 
-From step 2 to the end of step 3 a new connection is accepted by the system and waits in the socket's queue. It is not refused; it is answered late, by the time the old sessions took to end plus the time the directory takes to close and open. **A client's connect timeout must be longer than that.** The queue holds `net.core.somaxconn` connections (4096 on most systems) for each address.
+From step 3 to the end of step 4 a new connection is accepted by the system and waits in the socket's queue. It is not refused; it is answered late, by the time the old sessions took to end plus the time the directory takes to close and open. **A client's connect timeout must be longer than that.** The queue holds `net.core.somaxconn` connections (4096 on most systems) for each address.
 
 **When the new process fails after the old server has closed**, by ending or by not serving within `--handover-open-secs` (600), it is killed and the old server's binary, which is kept open whatever is at its path by now, starts again on the same sockets. The connections that were waiting are served by it. It says so on standard error: `handover: FAILED, the server before it is starting again`. A new version that has already changed the data directory's format may leave it unreadable to the old one, as after any upgrade; the release's upgrade notes say when that is so.
 
@@ -111,9 +112,31 @@ From step 2 to the end of step 3 a new connection is accepted by the system and 
 
 The test in the tree (`rasterizeddb_core/tests/handover.rs`) hands a server under load over to a new process and counts refused connections and lost or repeated writes.
 
+### Preparing a restart
+
+New in 1.2.10. Most of the time a stop takes goes into the index snapshots of the tables written since the last one. A preparation writes them ahead of the stop, while the server serves:
+
+- It waits for index builds under way, for half its time at most.
+- It writes the snapshot of every changed table, several at once within a quarter of the free memory. A snapshot steps aside for a writer up to three times; only for one of at most 64 MB are writers then held up, for the time it takes to write. Tables whose snapshot would not leave the disk enough room are left out.
+- From then on updates write a new row version instead of overwriting numbers in place, since one overwrite would invalidate its table's snapshot. Updates cost a little more meanwhile, and leave versions for the vacuum.
+- It checkpoints the logs and archives them.
+
+The stop that follows writes only what changed too much since: a table keeps its snapshot when at most 10,000 row versions, and at most 1% of the table, came after it (`SET CONFIG index_snapshot.delta_stop = off` turns that off). The next start indexes those.
+
+A handover does this by itself. Before any other restart, a superuser asks for it:
+
+```sql
+SELECT rdb_prepare_restart();        -- answers when done: "41 of 42 tables ready, 17 snapshots written in 3.2 s; left to the stop: ..."
+SELECT rdb_prepare_restart(false);   -- no restart after all: rows are overwritten in place again
+```
+
+It works on every database of the server, within `--handover-prepare-secs` (60 when that is 0). It stands for 15 minutes and then ends by itself; calling it again renews it. A second call while one runs is refused (`55006`), and so is a call in a transaction block (`25001`). A preparation that does not finish changes nothing but the length of the stop: what is left over is written then.
+
 ### Restarting
 
-A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, writes the index snapshots and checkpoints the log, so the new process starts without a replay or an index rebuild. To make that invisible to an application, put a gateway in front of the server (a one-shard cluster) and use `shard_down_wait_secs`, or let the application's pool reconnect and retry.
+A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, writes the index snapshots and checkpoints the log, so the new process starts without a replay or an index rebuild. `SELECT rdb_prepare_restart()` just before it makes the stop short. To make that invisible to an application, put a gateway in front of the server (a one-shard cluster) and use `shard_down_wait_secs`, or let the application's pool reconnect and retry.
+
+**One deadline for the whole stop** (1.2.10): `--stop-deadline-secs` (50) covers ending the sessions, the index snapshots, the last upload to S3 and the checkpoint, so that a service manager's stop timeout does not cut one of them. Keep it below that timeout (`TimeoutStopSec`, `docker stop -t`). What does not fit is left out and logged as a warning, and nothing is lost by it: an index without a snapshot is built again at the next start, a log not checkpointed is replayed, a log not uploaded is uploaded then. `0` leaves each part only its own limit (10 s for sessions, `index_snapshot.shutdown_deadline_secs`, 30 s for the upload). The sessions of all protocols are ended at the same time. In a handover the deadline counts from the end of `--handover-drain-secs`, and the upload is not waited for: the new process makes it.
 
 ## Limits
 

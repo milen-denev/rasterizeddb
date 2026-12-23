@@ -100,7 +100,12 @@ writes.
 | damaged rows | client `XX001`, `rdb_rows_checksum_failed_total`, `rdb_scrub_damaged_rows_total`, `rdb_scrub_unreadable_rows_total`, `rdb_scrub_last_ok` = 0 | at once: `rdb_verify_table` names the rows; with peers, `rdb_scrub_repaired_rows_total` counts those rewritten from a peer and `rdb_scrub_repair_failed_rows_total` those left to restore from a backup; check the disk |
 | storage set up unsafely | `rdb_storage_unsafe_findings` > 0, `storage check:` lines at start | fix the mount before trusting a commit to it |
 
-Liveness probe: `/livez`. Readiness for write traffic: `/readyz`.
+Liveness probe: `/livez`. Readiness for write traffic: `/readyz`. Since 1.2.10
+the port answers from before the databases open to the end of a stop:
+`/readyz` is 503 with `starting: ...` until every SQL listener accepts, and 503
+with `stopping: ...` once the server was told to stop, while `/livez` stays 200.
+Any answer other than 200 is "not ready"; do not take one for a server that is
+up.
 
 ## 4. Checking the data itself
 

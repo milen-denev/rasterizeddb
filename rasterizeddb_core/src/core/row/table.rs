@@ -2223,6 +2223,7 @@ impl<S: StorageIO> Table<S> {
             retired: AtomicBool::new(false),
             closed,
             index_sections,
+            stands_on_snapshot: AtomicBool::new(was_loaded && !on_store),
             index_origin,
             on_store,
             kv_sealed: parking_lot::Mutex::new(kv_loaded),
@@ -3732,6 +3733,12 @@ impl<S: StorageIO> Table<S> {
         txn: u64,
         written_by: TxId,
     ) -> bool {
+        // Before a restart the snapshots just written are kept: one overwrite
+        // would unlink its table's (`forfeit_snapshot` below).
+        if crate::prepare::holds_overwrites(self.gate.dir()) {
+            return false;
+        }
+
         // The long-row layout stores a checksum over the whole row, which this
         // path does not have the bytes to recompute. Rewriting the row is what
         // keeps that field honest, so leave it to the general path.

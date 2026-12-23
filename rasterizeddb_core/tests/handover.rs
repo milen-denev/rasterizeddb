@@ -460,3 +460,107 @@ fn a_stop_during_a_handover_stops_both() {
     assert_eq!(unsafe { libc::kill(-(s.first.id() as i32), 0) }, -1, "a process is left: {}", s.log());
     assert!(TcpStream::connect(("127.0.0.1", s.pg)).is_err());
 }
+
+fn fill(c: &mut Pg, table: &str, rows: u64) {
+    c.query(&format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, n BIGINT, s TEXT)")).unwrap();
+    c.query(&format!("CREATE INDEX {table}_n ON {table} (n)")).unwrap();
+    for from in (0..rows).step_by(1000) {
+        let values: Vec<String> = (from..rows.min(from + 1000)).map(|i| format!("({i}, {}, 'row {i}')", i * 2)).collect();
+        c.query(&format!("INSERT INTO {table} VALUES {}", values.join(", "))).unwrap();
+    }
+}
+
+/// `rdb_prepare_restart()` answers with what it did, may be asked again and
+/// given up, and is refused inside a block; the restart after it serves every
+/// row, those written after it too.
+#[test]
+fn a_restart_can_be_prepared_by_a_statement() {
+    let s = Server::start(&[]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    fill(&mut c, "p", 5000);
+    let said = c.query("SELECT rdb_prepare_restart()").unwrap()[0][0].clone();
+    assert!(said.contains("tables ready"), "{said}");
+    assert!(!said.starts_with("0 of"), "{said}");
+    c.query("UPDATE p SET n = 1000001 WHERE id = 7").unwrap();
+    c.query("INSERT INTO p VALUES (5000, 1000002, 'late')").unwrap();
+    c.query("BEGIN").unwrap();
+    match c.query("SELECT rdb_prepare_restart()") {
+        Err(Failed::Sql(code, _)) => assert_eq!(code, "25001"),
+        other => panic!("in a block: {}", other.is_ok()),
+    }
+    c.query("ROLLBACK").unwrap();
+    assert_eq!(c.query("SELECT rdb_prepare_restart(false)").unwrap()[0][0], "given up");
+    assert!(c.query("SELECT rdb_prepare_restart()").unwrap()[0][0].contains("tables ready"));
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the new server", |s| s.servers().len() == 2);
+    assert!(s.log().contains("handover: prepared: "), "{}", s.log());
+    let mut c = Pg::connect(s.pg).unwrap();
+    for (sql, want) in [
+        ("SELECT count(*) FROM p", "5001"),
+        ("SELECT id FROM p WHERE n = 1000001", "7"),
+        ("SELECT id FROM p WHERE n = 1000002", "5000"),
+        ("SELECT count(*) FROM p WHERE n = 14", "0"),
+        ("SELECT id FROM p WHERE n = 8000", "4000"),
+    ] {
+        assert_eq!(c.query(sql).unwrap()[0][0], want, "{sql}");
+    }
+}
+
+/// A stop asked for while a handover prepares ends both processes soon, and
+/// loses nothing.
+#[test]
+fn a_stop_during_the_prepare_stops_both() {
+    let mut s = Server::start(&["--handover-prepare-secs", "120"]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    fill(&mut c, "p", 20_000);
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the new process", |s| s.log().contains("is to take over"));
+    kill(s.first.id(), libc::SIGTERM);
+    drop(c);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while s.first.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "{}", s.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The other is a child of the first, killed and reaped by it.
+    // SAFETY: asks whether the group still has a process.
+    assert_eq!(unsafe { libc::kill(-(s.first.id() as i32), 0) }, -1, "a process is left: {}", s.log());
+}
+
+/// The status line and body of `GET path` on the ops port; `None` when
+/// nothing answers.
+fn ops(s: &Server, path: &str) -> Option<String> {
+    let port = s.ports.iter().find(|(n, _)| *n == "ops").unwrap().1;
+    let mut c = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    c.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).ok()?;
+    let mut out = String::new();
+    c.read_to_string(&mut out).ok()?;
+    (!out.is_empty()).then_some(out)
+}
+
+/// `/readyz` is 200 while the server serves and says that it stops as long as
+/// the stop lasts; a stop with a transaction left open ends within
+/// `--stop-deadline-secs`.
+#[test]
+fn a_stopping_server_says_so_and_keeps_its_deadline() {
+    let mut s = Server::start(&["--stop-deadline-secs", "6"]);
+    s.wait("ready", |s| ops(s, "/readyz").is_some_and(|a| a.starts_with("HTTP/1.1 200")));
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("CREATE TABLE t (id BIGINT)").unwrap();
+    c.query("INSERT INTO t VALUES (1)").unwrap();
+    c.query("BEGIN").unwrap();
+    c.query("INSERT INTO t VALUES (2)").unwrap();
+    let told = Instant::now();
+    kill(s.first.id(), libc::SIGTERM);
+    s.wait("the word that it stops", |s| {
+        ops(s, "/readyz").is_some_and(|a| a.starts_with("HTTP/1.1 503") && a.contains("stopping: "))
+    });
+    assert!(ops(&s, "/livez").is_some_and(|a| a.starts_with("HTTP/1.1 200")));
+    while s.first.try_wait().unwrap().is_none() {
+        // The deadline, and room for a debug build beside others.
+        assert!(told.elapsed() < Duration::from_secs(20), "{}", s.log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(c);
+}

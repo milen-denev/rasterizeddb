@@ -1690,7 +1690,7 @@ async fn apply_held_fails_then_shutdown() {
     eprintln!("apply_held: the statement answered {answered:?}");
     let shutdown = run.db().seal_for_shutdown(Duration::from_secs(20)).await;
     let ours: Vec<_> = shutdown.sealed.iter().filter(|s| s.name.contains(TABLE)).collect();
-    if ours.iter().any(|s| matches!(s.outcome, SealOutcome::Published | SealOutcome::AlreadyClean)) {
+    if ours.iter().any(|s| s.outcome.is_clean()) {
         let why = format!("a seal over a poisoned location log published: {ours:?}");
         run.problems.push(why);
     }

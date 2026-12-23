@@ -56,7 +56,9 @@ pub mod load;
 pub mod marker;
 pub mod open_proof;
 pub mod seal;
+pub mod seal_queue;
 pub mod snapshot;
+pub mod snapshot_file;
 pub mod versions;
 
 #[cfg(test)]

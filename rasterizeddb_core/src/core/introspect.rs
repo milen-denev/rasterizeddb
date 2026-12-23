@@ -4076,6 +4076,22 @@ const CONFIG_KEYS: &[ConfigKey] = &[
     },
     ConfigKey {
         section: "index_snapshot",
+        key: "parallel_seals",
+        hot: true,
+        set_with: "SET CONFIG index_snapshot.parallel_seals = 0",
+        options: "",
+        help: "how many tables a stop, or the prepare before a restart, snapshots at once, within a quarter of the free memory; 0 is by the cores, at most 16; 1 is one after another",
+    },
+    ConfigKey {
+        section: "index_snapshot",
+        key: "delta_stop",
+        hot: true,
+        set_with: "SET CONFIG index_snapshot.delta_stop = on",
+        options: "on|off",
+        help: "on: a stop keeps a table's last snapshot when at most 10000 row versions, and at most 1% of the table, came after it, and the next open indexes those; off: a stop writes every changed table's snapshot",
+    },
+    ConfigKey {
+        section: "index_snapshot",
         key: "index_storage",
         hot: true,
         set_with: "SET CONFIG index_snapshot.index_storage = snapshot",
@@ -4273,6 +4289,12 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
                 crate::core::index_store::seal::settings::shutdown_deadline().as_secs().to_string()
             }
             ("index_snapshot", "writeback_mb") => crate::core::index_store::seal::settings::writeback_mb().to_string(),
+            ("index_snapshot", "parallel_seals") => {
+                crate::core::index_store::seal::settings::parallel_seals().to_string()
+            }
+            ("index_snapshot", "delta_stop") => {
+                if crate::core::index_store::seal::settings::delta_stop() { "on" } else { "off" }.to_string()
+            }
             ("index_snapshot", "index_storage") => {
                 crate::core::index_store::load::settings::index_storage().name().to_string()
             }
@@ -5008,6 +5030,11 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 set_index_storage(s);
                 return Ok(format!("{key} is now {}", s.name()));
             }
+            if name == "delta_stop" {
+                let on = parse_bool(value.trim().trim_matches('\''))?;
+                settings::set_delta_stop(on);
+                return Ok(format!("{key} is now {}", if on { "on" } else { "off" }));
+            }
             let n: u64 = value
                 .trim()
                 .trim_matches('\'')
@@ -5018,6 +5045,7 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 "seal_timeout_ms" => settings::set_seal_timeout_ms(n),
                 "shutdown_deadline_secs" => settings::set_shutdown_deadline_secs(n),
                 "writeback_mb" => settings::set_writeback_mb(n),
+                "parallel_seals" => settings::set_parallel_seals(n),
                 "max_concurrent_loads" => crate::core::index_store::load::settings::set_max_concurrent_loads(n),
                 "load_wait_ms" => crate::core::index_store::load::settings::set_load_wait_ms(n),
                 "audit_rate" => crate::core::index_store::audit::settings::set_audit_rate(n),

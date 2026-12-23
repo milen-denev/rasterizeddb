@@ -1627,6 +1627,10 @@ fn pool_has_placement(_pool: &StoragePool, _table_name: &str) -> bool {
     false
 }
 
+/// How many databases this process has begun to open: what `/readyz` tells
+/// of a start (`ops_http`).
+pub(crate) static OPENS_BEGUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub struct Database {
     /// The names of the views this database may hold (`rql::views`).
     pub(crate) views: crate::core::rql::views::ViewRegistry,
@@ -1837,6 +1841,7 @@ impl Database {
     /// anything is opened, and a root log installed here is uninstalled again,
     /// so a refused open leaves nothing behind but the log it would not replay.
     pub async fn try_new_named(location: &str, in_memory: bool, name: &str) -> Result<Self, String> {
+        OPENS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut installed_root_log = false;
         if !in_memory {
             use crate::core::storage_providers::handles;
