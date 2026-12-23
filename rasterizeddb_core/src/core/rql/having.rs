@@ -1266,6 +1266,23 @@ impl Parser<'_, '_> {
                 return Err("a cast in HAVING must name a type".to_string());
             };
             let name = name.to_ascii_lowercase();
+            let raw = match raw {
+                // `2.2::real` is the nearest real, not 2.2.
+                Raw::Lit { text, .. } if matches!(name.as_str(), "real" | "float4") => {
+                    let read = parse_float(&text).ok_or_else(|| format!("invalid input syntax for type real: \"{text}\""))?;
+                    Raw::Lit { text: as_real(&text, read)?.to_string(), quoted: false }
+                }
+                // A cast that changes the constant is computed, not read past.
+                Raw::Lit { text, .. }
+                    if matches!(name.as_str(), "int" | "integer" | "int2" | "int4" | "int8" | "smallint" | "bigint")
+                        && parse_exact(&text).is_some_and(|(_, scale)| scale > 0)
+                        || matches!(name.as_str(), "numeric" | "decimal")
+                            && matches!(self.toks.get(self.pos + 1).map(|t| &t.tk), Some(Tk::LPar)) =>
+                {
+                    return Err(format!("the cast of {text} to {name} is not a constant HAVING can read"));
+                }
+                raw => raw,
+            };
             // In another zone than UTC the constant keeps which timestamp it is.
             let raw = match raw {
                 Raw::Lit { text, quoted: true } if !crate::core::session_zone::current().is_utc() => {
@@ -1418,6 +1435,15 @@ fn parse_float(text: &str) -> Option<f64> {
     body.parse::<f64>().ok().map(|v| sign * v)
 }
 
+/// The `real` nearest to `read`, the number `text` holds.
+fn as_real(text: &str, read: f64) -> Result<f64, String> {
+    let real = read as f32;
+    if real.is_infinite() && read.is_finite() {
+        return Err(format!("\"{}\" is out of range for type real", text.trim()));
+    }
+    Ok(f64::from(real))
+}
+
 fn parse_number(text: &str) -> Option<HValue> {
     match parse_exact(text) {
         Some((mantissa, scale)) => Some(HValue::Exact { mantissa, scale }),
@@ -1454,7 +1480,14 @@ fn coerce_constant(text: &str, quoted: bool, ty: &DbType, scale: u32) -> Result<
             Some(v) => Ok(v),
             None => Err(refused()),
         },
-        Category::Float => parse_float(text).map(HValue::Float).ok_or_else(refused),
+        Category::Float => {
+            let read = parse_float(text).ok_or_else(refused)?;
+            // A quoted constant is one of the column's type: `min(r) = '2.2'`
+            // on a real compares with the nearest real, `min(r) = 2.2` with
+            // the double.
+            let read = if quoted && *ty == DbType::F32 { as_real(text, read)? } else { read };
+            Ok(HValue::Float(read))
+        }
         Category::Other => {
             let _ = scale;
             crate::core::value_codec::coerce_literal(text.as_bytes(), &DbType::STRING, ty)
