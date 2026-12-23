@@ -2841,6 +2841,11 @@ pub fn coerce_literal(
                 .trim()
                 .parse::<i128>()
                 .ok()
+                // PostgreSQL 16's other spellings: `'0x10'`, `'1_000'`.
+                .or_else(|| {
+                    let integer = !matches!(to, DbType::F32 | DbType::F64 | DbType::DATETIME | DbType::BOOL);
+                    integer.then(|| crate::core::rql::expr::pg_integer_text(text)).flatten()
+                })
                 .and_then(|v| encode_integer(v, to))
                 .or_else(|| match to {
                     DbType::F32 => parse_float4(text).map(|v| v.to_le_bytes().to_vec()),
