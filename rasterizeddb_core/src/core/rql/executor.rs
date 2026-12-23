@@ -14781,9 +14781,19 @@ async fn execute_ledger_statement(sql: &str, database: &Arc<Database>, depth: us
             versions = table.ledger_versions(ts).await.map_err(|e| e.to_string())?;
         }
     }
+    // The database's other special tables, for the anchors they name: the
+    // schemas alone, which take no lock and need no privilege.
+    let others: Vec<_> = database
+        .relation_names()
+        .into_iter()
+        .filter(|n| !names.contains(n))
+        .filter_map(|n| database.schema_view(&n))
+        .filter(|view| view.schema().special.is_special())
+        .collect();
     let request = crate::core::ledger_hooks::LedgerRequest {
         sql,
         tables: held.iter().map(|(r, rows)| (r.schema(), rows.clone())).collect(),
+        others: others.iter().map(|view| view.schema()).collect(),
         versions,
         role: &role,
         superuser,
@@ -19159,8 +19169,8 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     // the tail too (`pgwire::privileged_statement`): it needs a superuser of
     // the default database whatever the verb.
     let named;
-    let (sql, database) = match crate::core::storage::sql::for_database(sql) {
-        None => (sql, database),
+    match crate::core::storage::sql::for_database(sql) {
+        None => {}
         Some((rest, name)) => {
             let Some(found) = crate::core::database::catalog::beside_default(database, &name) else {
                 return ddl_error(
@@ -19170,12 +19180,32 @@ async fn execute_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
             match found {
                 Some(found) => {
                     named = found;
-                    (rest, &named)
+                    // Under an owner of that database's: a lock owner is one
+                    // database's transaction. Run under this session's own,
+                    // what the statement locked there was let go by nobody
+                    // (its scope releases this database's locks), and until
+                    // then that number could be another session's there. The
+                    // scope lets go on every way out. This statement's owner
+                    // is begun first: it is the one the session is known by.
+                    let _ = crate::core::mvcc::owner::ensure();
+                    return crate::core::mvcc::owner::statement(
+                        &named.transactions,
+                        &named.row_locks,
+                        crate::core::mvcc::owner::OwnerKind::Statement,
+                        Box::pin(run_storage(rest, &named)),
+                    )
+                    .await;
                 }
                 None => return ddl_error(&format!("3D000: database \"{name}\" does not exist")),
             }
         }
     };
+    run_storage(sql, database).await
+}
+
+/// [`execute_storage`] on the database the statement acts on.
+#[cfg(feature = "storage_pools")]
+async fn run_storage(sql: &str, database: &Arc<Database>) -> Vec<u8> {
     // Said without the server's paths to a session that may not name them.
     let paths = crate::core::policy_hooks::session_may_use(
         &database.name,

@@ -87,6 +87,7 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: LedgerRequest<'_>) -> Result<L
             if reason.trim().is_empty() {
                 return Err("42601: ACKNOWLEDGE LEDGER ROLLBACK needs a reason".to_string());
             }
+            note_sinks(g, store_key, &req);
             let lines = anchor::acknowledge_rollback(store_key, &reason, req.role)?;
             Ok(LedgerReply { lines, records: Vec::new(), inserts: Vec::new() })
         }
@@ -94,8 +95,48 @@ pub fn run(g: &LedgerGuard, store_key: &str, req: LedgerRequest<'_>) -> Result<L
     }
 }
 
+/// Adds the sinks every ledger table of the database names to its store's.
+/// They reached the store's list only as rows were written, so after a
+/// restart a statement knew none of them until a new row committed, and a
+/// chain that other tables anchor read as having no anchors.
+///
+/// Returned: what of the tables the statement is not about
+/// ([`LedgerRequest::others`]) is left out, and why.
+fn note_sinks(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Vec<String> {
+    let (mut unapproved, mut unread) = (0, 0);
+    let named = req.tables.iter().map(|(table, _)| (*table, false));
+    for (table, other) in named.chain(req.others.iter().map(|table| (*table, true))) {
+        match g.policy(table) {
+            Ok(policy) => {
+                let sinks = crate::server_names::sinks(&policy);
+                anchor::add_sinks(store_key, &sinks);
+                if other {
+                    unapproved += policy.anchors.len() - sinks.len();
+                }
+            }
+            Err(e) => {
+                log::error!("ledger {store_key}: the policy of {}: {e}", table.name);
+                unread += usize::from(other);
+            }
+        }
+    }
+    let mut left = Vec::new();
+    if unapproved > 0 {
+        left.push(format!(
+            "{unapproved} anchor(s) other tables name are not written: the operator of this server has not approved them"
+        ));
+    }
+    if unread > 0 {
+        left.push(format!("the policy of {unread} other table(s) could not be read: an anchor it names is not listed"));
+    }
+    left
+}
+
 fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<LedgerReply, String> {
     let chain = store::chain(store_key)?;
+    // The anchors before the chain (`anchor::read_sinks`).
+    let left = note_sinks(g, store_key, req);
+    let sinks = anchor::read_sinks(store_key);
     let read = chain.lock().reread()?;
     let mut lines = Vec::new();
     match &read.broken {
@@ -106,16 +147,8 @@ fn verify(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<L
             read.entries.last().map_or_else(|| "(empty)".to_string(), |e| store::hex(&e.hash))
         )),
     }
-    // Every verified table's own sinks: they reached the store's list only
-    // as rows were written, so after a restart VERIFY checked none of them
-    // until a new row committed, and a chain cut back while the server was
-    // down read as "no anchors".
-    for (table, _) in &req.tables {
-        if let Ok(policy) = g.policy(table) {
-            anchor::add_sinks(store_key, &crate::server_names::sinks(&policy));
-        }
-    }
-    lines.extend(anchor::verify_lines(store_key, &read));
+    lines.extend(anchor::verify_lines(sinks, &read));
+    lines.extend(left.iter().map(|why| format!("WARNING   {why}")));
     for (table, rows) in &req.tables {
         let policy = g.policy(table)?;
         if let Some(why) = unapproved(&policy) {
@@ -262,6 +295,10 @@ fn receipt(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>, ts: i64) -
         return Err(format!("42704: no row of \"{}\" stamped {ts} is in the chain", table.name));
     };
     let entry = &read.entries[at];
+    note_sinks(g, store_key, req);
+    if let Some(last) = read.entries.last() {
+        anchor::note_held(store_key, last.seq, &last.hash);
+    }
     let anchored = anchor::anchored_seq(store_key).unwrap_or(0);
     let end = if anchored as usize > at { (anchored as usize).min(read.entries.len()) } else { read.entries.len() };
     let mut lines = vec![
@@ -400,7 +437,9 @@ fn show(g: &LedgerGuard, store_key: &str, req: &LedgerRequest<'_>) -> Result<Led
     if store::same_device(store_key) == Some(true) {
         lines.push("WARNING: the chain is on the same device as the data".to_string());
     }
-    lines.extend(anchor::show_lines(store_key));
+    let left = note_sinks(g, store_key, req);
+    lines.extend(anchor::show_lines(store_key, seq, &head));
+    lines.extend(left.iter().map(|why| format!("WARNING: {why}")));
     #[cfg(feature = "vault")]
     lines.extend(crate::columns::show_lines(store_key));
     for (table, _) in &req.tables {

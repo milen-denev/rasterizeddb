@@ -17062,6 +17062,8 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
         "42P20", "53200", "53400", "54000", "54001", "55006", "57014",
     ] {
+        // (Said first by the statement a subquery runs as.)
+        let message = message.trim_start_matches("subquery failed: ");
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
         {

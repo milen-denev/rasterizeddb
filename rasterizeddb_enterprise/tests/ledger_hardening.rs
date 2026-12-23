@@ -157,6 +157,13 @@ async fn the_reviewed_holes_stay_closed() {
     std::fs::create_dir_all(&anchors).unwrap();
     run(&admin, &format!("CREATE LEDGER TABLE at (id BIGINT NOT NULL) NO DELETE UNTIL 1 DAY AFTER INSERT ANCHOR TO 'dir:{}'", anchors.display())).await;
     run(&admin, "INSERT INTO at (id) VALUES (1)").await;
+    // Written by the worker about a second later, and never by a restart.
+    for _ in 0..100 {
+        if lines(&admin, "SHOW LEDGER at").await.iter().any(|l| l.starts_with("anchors: ") && l.ends_with("unanchored: none")) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 
     drop(session);
     drop(clerk);
@@ -166,6 +173,7 @@ async fn the_reviewed_holes_stay_closed() {
     // A new process knows only what is on disk: the hold must come back
     // from the sidecar the rewrite wrote, not this process's memory.
     rasterizeddb_enterprise::ledger::forget_process_state();
+    rasterizeddb_enterprise::ledger::anchor::forget_process_state();
 
     let db = Builder::open(&data).worker_threads(2).password("admin", "adminpw").start().await.unwrap();
     let admin = db.connect().await.unwrap();
@@ -175,6 +183,17 @@ async fn the_reviewed_holes_stay_closed() {
     // The rotated keyring unwraps under the provider it names.
     assert_eq!(col(&admin, "VAULT hv GET SECRET 's'").await, vec![Some("three".into())]);
     assert_eq!(col(&admin, "SELECT ssn FROM pt WHERE id = 1").await, vec![Some("111-11-1111".into())]);
+    // The chain's anchors are told from the first statement, by one about
+    // another table too.
+    let show = lines(&admin, "SHOW LEDGER ht").await;
+    assert!(
+        show.iter().any(|l| l.starts_with("anchors: dir:")),
+        "the chain's anchors are not told after a restart: {show:?}"
+    );
+    rasterizeddb_enterprise::ledger::anchor::forget_process_state();
+    let verify = lines(&admin, "VERIFY LEDGER ht").await;
+    assert!(verify.iter().any(|l| l.starts_with("OK        anchor dir:")), "{verify:?}");
+    assert!(!verify.iter().any(|l| l.contains("no anchors")), "{verify:?}");
     // The table's own anchor is checked, though no row came since the start.
     let verify = lines(&admin, "VERIFY LEDGER at").await;
     assert!(verify.iter().any(|l| l.contains("anchor dir:")), "the table's anchor was not checked: {verify:?}");

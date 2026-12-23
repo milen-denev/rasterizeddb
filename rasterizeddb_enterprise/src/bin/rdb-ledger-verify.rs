@@ -67,6 +67,8 @@ fn main() {
 
 /// The chain's links and the anchors: whether anything is wrong.
 fn chain_and_anchors(store_key: &str) -> bool {
+    // Before the chain: a running server may anchor an entry in between.
+    let sinks = anchor::read_sinks(store_key);
     let path = store::chain_dir(store_key).join("chain.log");
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -91,7 +93,7 @@ fn chain_and_anchors(store_key: &str) -> bool {
         ),
     }
     anchor::load_acks(store_key);
-    for line in anchor::verify_lines(store_key, &read) {
+    for line in anchor::verify_lines(sinks, &read) {
         bad |= line.starts_with("TAMPERED") || line.starts_with("UNKNOWN");
         println!("{line}");
     }
@@ -153,6 +155,7 @@ fn rows(store_key: &str, data: &str, default_db: &str) -> bool {
             let request = LedgerRequest {
                 sql: "VERIFY LEDGER",
                 tables: held.iter().map(|(t, rows)| (&t.schema, rows.clone())).collect(),
+                others: Vec::new(),
                 versions: Vec::new(),
                 role: "rdb-ledger-verify",
                 superuser: true,

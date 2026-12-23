@@ -169,6 +169,44 @@ async fn a_full_snapshot_comes_every_n_and_on_demand_and_retention_keeps_what_is
     site.end();
 }
 
+/// Snapshots taken for a change leave the scheduled ones in place, and one a
+/// restore reads stays until the restore is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_keeps_what_changes_and_restores_must_not_retire() {
+    async fn ids(site: &Site) -> Vec<String> {
+        site.service.manifest_snapshot().await.snapshots.iter().map(|s| s.id.clone()).collect()
+    }
+    let site = Site::new(|c, _| c.retain_snapshots = 2).await;
+    let first = site.service.snapshot_now().await.expect("snapshot").id;
+    site.note(2).await;
+    let second = site.service.snapshot_now().await.expect("snapshot").id;
+    let counted_at = site.service.last_counted_snapshot_at().await;
+    for id in 3..7 {
+        site.note(id).await;
+        let change = site.service.snapshot_for_change().await.expect("snapshot for a change").id;
+        let now = ids(&site).await;
+        assert!([&first, &second, &change].into_iter().all(|id| now.contains(id)), "{now:?}");
+        assert_eq!(now.len(), 3, "two, and one for a change beside them: {now:?}");
+    }
+    assert_eq!(site.service.last_counted_snapshot_at().await, counted_at, "a change put the schedule off");
+    let from_first = RecoveryTarget::Snapshot(first.clone());
+    assert_eq!(site.restored(site.service.config(), from_first.clone()).await.unwrap().0, 400);
+
+    // As a restore holds it while it downloads.
+    let pinned = super::PinnedSnapshot::new(site.service.config(), &first);
+    for _ in 0..2 {
+        site.service.snapshot_now().await.expect("snapshot");
+    }
+    let now = ids(&site).await;
+    assert!(now.contains(&first) && !now.contains(&second) && now.len() == 3, "{now:?}");
+    assert_eq!(site.restored(site.service.config(), from_first).await.unwrap().0, 400);
+    drop(pinned);
+    site.service.prune().await.expect("prune");
+    let now = ids(&site).await;
+    assert!(!now.contains(&first) && now.len() == 2, "{now:?}");
+    site.end();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_snapshot_comes_by_age() {
     let site = Site::new(|c, _| c.options.full_max_age_secs = 2).await;

@@ -220,9 +220,15 @@ async fn a_full_database_still_takes_the_operators_writes_and_the_catalogues() {
         "INSERT INTO t VALUES (2, 'b')",
         "UPDATE mine SET v = 'b'",
         "CREATE TABLE more (id INT PRIMARY KEY)",
+        // Their rows are read before the table is written.
+        "INSERT INTO mine SELECT g, repeat(md5(g::text), 40) FROM generate_series(10, 20) g",
+        "INSERT INTO mine SELECT q.a, 'b' FROM (VALUES (10), (11)) q(a)",
+        "WITH w AS (SELECT id + 10 AS id FROM mine) INSERT INTO mine SELECT id, 'b' FROM w",
+        "INSERT INTO mine SELECT d.id + 10, 'b' FROM (SELECT id FROM mine WHERE id > 0) d",
     ] {
         let (code, message) = clerk.refusal(sql).await;
         assert_eq!(code, "53100", "{sql}: {message}");
+        assert!(!message.contains("53100"), "{sql}: the code is in its own field: {message}");
     }
     for sql in ["GRANT SELECT ON mine TO other", "COMMENT ON TABLE mine IS 'a note'", "ALTER USER clerk PASSWORD 'pw2'"] {
         clerk.run(sql).await;

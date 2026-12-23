@@ -279,6 +279,10 @@ pub struct LedgerRequest<'a> {
     /// Each special table it is about, with every row visible now: its
     /// stamp and its stored cells by write order (read for `VERIFY` only).
     pub tables: Vec<(&'a TableSchema, Vec<(i64, Vec<(u32, Vec<u8>)>)>)>,
+    /// Every other special table of the database: the chain is the
+    /// database's, so the anchors they name are its anchors too, whichever
+    /// table the statement is about.
+    pub others: Vec<&'a TableSchema>,
     /// For `SHOW LEDGER HISTORY <table> <stamp>`: every version of that row
     /// still on disk, oldest first, `(xmin, xmax, stored cells)`.
     pub versions: Vec<(u64, u64, Vec<(u32, Vec<u8>)>)>,

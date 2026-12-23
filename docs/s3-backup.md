@@ -249,6 +249,7 @@ process list.
 | `--s3-wal-flush-secs` | 300 | The recovery point objective |
 | `--s3-wal-bundle-mb` | 64 | Flush early when staging reaches this |
 | `--s3-retain-snapshots` | 7 | 0 = keep everything |
+| `--s3-retain-change-snapshots` | half of the above, at least 1 | Kept beside them: snapshots taken because a change needed one. See below |
 | `--s3-rollover-hours` | 0 | Fresh snapshot, then delete every earlier generation. 0 = never |
 | `--s3-incremental-min-mb` | 0 | Files of at least this many MiB are stored by content and reused. 0 = every snapshot is one full archive. §10.15 |
 | `--s3-incremental-chunk-mb` | 32 | Size of the pieces a large file is stored in |
@@ -343,8 +344,17 @@ cluster (sharding.md §12).
   `archived`), `restorable`, `shard`, `map_epoch`, `map_digest`, `prepared`,
   `points` and `map`.
 - Retention (`BACKUP PRUNE`, `--s3-retain-snapshots`, `--s3-rollover-hours`)
-  keeps the snapshot and the bundles a mark needs. A mark is kept until it is
-  dropped, and so is its storage.
+  does not keep a snapshot because of a mark. A mark goes with the last snapshot
+  it can be restored from, and until then the bundles it needs are kept.
+- A table moved to another location, a database restored, branched or taken into
+  backups: each needs a snapshot at once, whose id ends in `-change`. They do
+  not count in `--s3-retain-snapshots`. `--s3-retain-change-snapshots` of them
+  are kept beside it, and more while fewer scheduled ones exist, so at most the
+  sum of the two is kept. Past that, the database with the most of them loses
+  its oldest first; one older than every other snapshot kept goes with them.
+  `BACKUP ROLLOVER` still leaves one snapshot.
+- A snapshot that a restore on the same server is reading is kept until a prune
+  after the restore, also past these numbers.
 - Marks are a list in the catalogue. A catalogue without marks is written as
   before. A server older than 1.2.10 reads one with marks, but drops them when
   it writes it, and its pruning does not know them: do not let an older server
@@ -596,7 +606,9 @@ ever produced a base.
 Each loop now reads what the catalogue says was last done and waits out the
 remainder:
 
-* **Snapshots** measure from the newest `SnapshotEntry.finished_at`. An empty
+* **Snapshots** measure from the newest `SnapshotEntry.finished_at` of one that
+  was scheduled or asked for; one taken for a change does not put the next one
+  off. An empty
   catalogue is due *immediately*, whatever `--s3-snapshot-interval-secs` says
   and including `0` — "manual" is a choice about the schedule, not a request to
   keep paying for log that cannot be replayed. A base snapshot that fails is
