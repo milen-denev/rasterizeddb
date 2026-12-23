@@ -1023,7 +1023,7 @@ impl Session {
     }
 
     /// Whether this session's place on `shard` is still there.
-    fn lives_on(&self, shard: u32) -> bool {
+    pub(crate) fn lives_on(&self, shard: u32) -> bool {
         self.vs.get(&shard).is_some_and(|v| self.core.connection_lives(shard, v.connection))
     }
 
@@ -4649,6 +4649,35 @@ mod tests {
         let types: Vec<u8> = pg::messages(&s.out).map(|(t, _)| t).collect();
         assert_eq!(types, [b'C', b'Z']);
         assert!(s.session_sets.is_empty() && s.vs.is_empty() && !s.state_lost());
+    }
+
+    /// A COPY split by shard is not said to be done without a shard's part.
+    #[tokio::test]
+    async fn a_split_copy_that_lost_a_shard_is_not_done() {
+        let mut s = session(Default::default());
+        on_shard(&mut s, &[]);
+        s.copy_split = Some(crate::copysplit::Split {
+            copy: crate::copysplit::parse("COPY t FROM STDIN").unwrap().unwrap(),
+            statement: "COPY t FROM STDIN".into(),
+            key: 0,
+            family: rasterizeddb_router::KeyFamily::Integer,
+            rows: crate::copysplit::Rows::new(),
+            header_line: None,
+            header_pending: false,
+            buffers: Default::default(),
+            opened: vec![0],
+            atomic: false,
+            implicit: false,
+            failure: None,
+            columns: 1,
+            broadcast: false,
+        });
+        let mut end = Vec::new();
+        pg::put(&mut end, b'c', b"");
+        s.copy_data(&mut tokio::io::sink(), b'c', &end).await.unwrap();
+        let answers: Vec<(u8, Option<&str>)> = pg::messages(&s.out).map(|(t, m)| (t, pg::error_sqlstate(m).filter(|_| t == b'E'))).collect();
+        assert_eq!(answers, [(b'E', Some("08006")), (b'Z', None)]);
+        s.vs.clear();
     }
 
     #[tokio::test]
