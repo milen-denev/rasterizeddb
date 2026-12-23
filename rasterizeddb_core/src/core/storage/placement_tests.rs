@@ -718,6 +718,43 @@ async fn a_bad_statement_says_what_is_wrong_with_it() {
     }
 }
 
+/// The directory made is the one written, or none is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_locations_path_is_read_as_it_is_written() {
+    let root = tempfile::tempdir().unwrap();
+    let disks = tempfile::tempdir().unwrap();
+    let base = disks.path().to_string_lossy().into_owned();
+    let db = open(root.path()).await;
+
+    for (written, dir) in [
+        (format!("'{base}/it''s here'"), "it's here"),
+        // As a statement's double-quoted text arrives.
+        (format!("\"{base}/sp_0x20_ace\""), "sp ace"),
+        (format!("'{base}/stars*/'"), "stars*"),
+        (format!("'{base}/in\u{a0}side'"), "in\u{a0}side"),
+        (format!("'{base}/x for database y'"), "x for database y"),
+    ] {
+        exec(&db, &format!("STORAGE ADD LOCATION {written}")).await.unwrap();
+        let path = format!("{base}/{dir}");
+        assert_eq!(db.storage.role_of(&path), Some(LocationRole::Primary), "{written}");
+        assert!(disks.path().join(dir).is_dir(), "{written}");
+        exec(&db, &format!("STORAGE DROP LOCATION {written}")).await.unwrap();
+        assert_eq!(db.storage.role_of(&path), None, "{written}");
+    }
+    let made = std::fs::read_dir(disks.path()).unwrap().count();
+    assert_eq!(made, 5);
+    for (written, why) in [
+        (format!("'{base}/end\u{a0}'"), "cannot begin or end"),
+        (format!("'{base}/end '"), "cannot begin or end"),
+        (format!("'{base}/more' AS BACKUP"), "after the path"),
+        (format!("'{base}/more' WEIGHT 3"), "after the path"),
+    ] {
+        let refused = exec(&db, &format!("STORAGE ADD LOCATION {written}")).await.unwrap_err();
+        assert!(refused.contains(why), "{written}: {refused}");
+    }
+    assert_eq!(std::fs::read_dir(disks.path()).unwrap().count(), made, "a refused one makes no directory");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn moving_a_table_through_sql_takes_its_rows_with_it() {
     let root = tempfile::tempdir().unwrap();
