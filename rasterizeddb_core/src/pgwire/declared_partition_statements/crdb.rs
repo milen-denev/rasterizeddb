@@ -1547,7 +1547,8 @@ impl Importer {
         drop(into);
         if let Some((staging, carry)) = staged {
             if let Some(bound) = bound {
-                let sql = format!("SELECT count(*) FROM {} WHERE {bound}", quote_ident(&staging));
+                // (As text: `dp::rows` gives a number's stored bytes.)
+                let sql = format!("SELECT count(*)::text FROM {} WHERE {bound}", quote_ident(&staging));
                 let within = tri!(dp::rows(database, &sql, Some(tx)).await.map_err(engine));
                 if within.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok()) != Some(rows) {
                     return Ok(Err(refuse("23514", format!("new row for relation \"{table}\" violates partition constraint"))));

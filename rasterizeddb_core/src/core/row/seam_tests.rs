@@ -57,6 +57,9 @@ const SCHEMA_ONLY: &[&str] = &[
     "dead_stamps",
     "in_place_column_updates",
     "is_shell",
+    // Read off the schema, and an atomic of the `Table` itself.
+    "is_statement_relation",
+    "last_writer",
     // The columnar result cache's mark and a load's notice of a write:
     // atomics and caches on `Table`, none on its data.
     "unchanged_mark",

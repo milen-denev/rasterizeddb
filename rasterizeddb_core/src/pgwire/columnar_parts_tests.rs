@@ -352,7 +352,7 @@ async fn a_relation_named_like_a_column_or_an_alias_is_not_taken_for_it() {
         }
     }
     // The table a statement deletes from is the table.
-    ok(&db, &mut s, "WITH k AS (SELECT 1 id) UPDATE hh SET id = k.id + 1 FROM k").await;
+    ok(&db, &mut s, "WITH k AS (SELECT 1 id) UPDATE hh SET id = k.id + 1 FROM k WHERE k.id = 1").await;
     assert_eq!(one(&db, &mut s, "SELECT id FROM hh").await, "2");
     ok(&db, &mut s, "WITH hh AS (SELECT 2 id) DELETE FROM hh WHERE id IN (SELECT id FROM hh)").await;
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM hh").await, "0");

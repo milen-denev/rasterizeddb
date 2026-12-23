@@ -78,7 +78,14 @@ async fn a_move_leaves_the_rows_that_reference_its_own() {
     assert_eq!(tag(&db, &mut s, "SETTLE TABLE o").await, "SETTLE 1");
     assert_eq!(column(&db, &mut s, "SELECT id FROM o_settled").await, ["1"]);
     // The settled rows in row groups, and more of them by the job's pass.
-    move_waiting(&db, "o_settled").await.unwrap();
+    // (The server's own mover may be at them: told to try again, as it is.)
+    for attempt in 0.. {
+        match move_waiting(&db, "o_settled").await {
+            Ok(_) => break,
+            Err((code, _)) if code == "40001" && attempt < 100 => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
     ok(&db, &mut s, "DELETE FROM items WHERE o_id = 2").await;
     pass_now(&db).await;
     assert_eq!(column(&db, &mut s, "SELECT id FROM o_settled ORDER BY id").await, ["1", "2"]);
