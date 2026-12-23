@@ -900,6 +900,42 @@ async fn settled_rows_come_back() {
     assert_eq!(tag(&db, &mut s, "UNSETTLE TABLE us WHERE (id = 2)").await, "UNSETTLE 1");
 }
 
+/// They come back through the table's INSERT triggers, of every kind.
+#[tokio::test(flavor = "multi_thread")]
+async fn settled_rows_come_back_through_the_insert_triggers() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE seen (n INT)",
+        "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen VALUES (NEW.id); RETURN NEW; END $$",
+        "CREATE FUNCTION once() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen VALUES (0); RETURN NULL; END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (at, (when, seen)) in [
+        ("AFTER INSERT ON {t} FOR EACH ROW EXECUTE FUNCTION keep()", "1"),
+        ("BEFORE INSERT ON {t} FOR EACH ROW EXECUTE FUNCTION keep()", "1"),
+        ("AFTER INSERT ON {t} FOR EACH STATEMENT EXECUTE FUNCTION once()", "0"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = format!("ut{at}");
+        for sql in [
+            "CREATE SETTLING TABLE {t} (id INT PRIMARY KEY, v INT) SETTLE WHEN (v > 5)",
+            "INSERT INTO {t} VALUES (1, 9)",
+            "SETTLE TABLE {t}",
+            &format!("CREATE TRIGGER tr {when}"),
+            "DELETE FROM seen",
+        ] {
+            ok(&db, &mut s, &sql.replace("{t}", &t)).await;
+        }
+        assert_eq!(tag(&db, &mut s, &format!("UNSETTLE TABLE {t} WHERE (id = 1)")).await, "UNSETTLE 1", "{when}");
+        assert_eq!(column(&db, &mut s, &format!("SELECT id FROM {t}")).await, ["1"], "{when}");
+        assert_eq!(column(&db, &mut s, "SELECT n FROM seen").await, [seen], "{when}");
+    }
+}
+
 /// The catalogue's row counts have the rows in row groups, which no slot of
 /// `GROUP BY` of computed keys named without an `AS`, in a continuous view.
 #[tokio::test(flavor = "multi_thread")]
