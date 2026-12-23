@@ -7274,7 +7274,8 @@ fn lift_list_item(side: &str, schema: &SmallVec<[SchemaField; 20]>) -> Result<St
 }
 
 fn lift_side(side: &str, schema: &SmallVec<[SchemaField; 20]>) -> Result<String, String> {
-    if !evaluated(side, schema) && !spaced_text_literal(side) {
+    // `i - '5'`: the quoted number takes the column's type only there.
+    if !evaluated(side, schema) && !spaced_text_literal(side) && !subtracts_quoted(side) {
         return Ok(side.to_string());
     }
     let lead = &side[..side.len() - side.trim_start().len()];
