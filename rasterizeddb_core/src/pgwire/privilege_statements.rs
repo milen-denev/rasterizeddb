@@ -1072,10 +1072,14 @@ fn referenced_tables(stmt: &str) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for (i, tok) in toks.iter().enumerate() {
         if lock_set::is_kw(tok, "REFERENCES")
-            && let Some((name, _, _)) = lock_set::relation_span_at(&toks, i + 1)
-            && !names.contains(&name)
+            && let Some((name, _, next)) = lock_set::relation_span_at(&toks, i + 1)
         {
-            names.push(name);
+            // (A body's statement comes with its names as they are written.)
+            let quoted = matches!(toks.get(next - 1), Some(lock_set::Tok::Word { quoted: true, .. }));
+            let name = if quoted { name } else { name.to_lowercase() };
+            if !names.contains(&name) {
+                names.push(name);
+            }
         }
     }
     names

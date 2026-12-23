@@ -1001,6 +1001,8 @@ async fn a_table_made_after_anothers_needs_its_rights() {
         "CREATE TABLE held (k INT REFERENCES kk (id))",
         "CREATE TABLE held (k INT, FOREIGN KEY (k) REFERENCES public.kk (id))",
         "ALTER TABLE own ADD CONSTRAINT own_k FOREIGN KEY (k) REFERENCES kk (id)",
+        "CREATE TABLE held (k INT REFERENCES KK (id))",
+        "DO $$ BEGIN CREATE TABLE held (k INT REFERENCES Public.KK (id)); END $$",
     ];
     for sql in copies.iter().chain(&holds) {
         let e = refused(&db, &mut s, sql).await;
