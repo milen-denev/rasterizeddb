@@ -80,10 +80,10 @@ fn decline<T>(sql: &str, why: &str) -> Option<T> {
 /// [`decline`], unless a column-only table is read (`only`): then the
 /// statement's refusal, since the row executor does not read one.
 fn declined<T>(only: bool, sql: &str, why: &str) -> Option<Result<T, String>> {
+    let passed_on = decline(sql, why);
     if !only {
-        return decline(sql, why);
+        return passed_on;
     }
-    DECLINED.fetch_add(1, Ordering::Relaxed);
     Some(Err(format!("0A000: this statement is not supported on a column-only table: the columnar engine does not run it ({why})")))
 }
 
