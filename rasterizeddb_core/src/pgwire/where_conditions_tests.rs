@@ -89,6 +89,7 @@ async fn a_quoted_constant_takes_the_computed_type() {
         (r#"SELECT k FROM o WHERE (k = 1) = bo ORDER BY k"#, Ok(r#"1 / 2"#)),
         (r#"SELECT k FROM o WHERE bo = (k = 1 OR (k = 2))"#, Ok(r#"1"#)),
         (r#"SELECT k FROM o WHERE ((k = 1)) = bo ORDER BY k"#, Ok(r#"1 / 2"#)),
+        (r#"SELECT k FROM o WHERE (k > 1) = 'true' ORDER BY k"#, Ok(r#"2 / 3"#)),
         (r#"SELECT k FROM o WHERE (k > 1) = true ORDER BY k"#, Ok(r#"2 / 3"#)),
         (r#"SELECT k FROM o WHERE false = (k > 1)"#, Ok(r#"1"#)),
     ])

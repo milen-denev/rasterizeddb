@@ -3988,7 +3988,7 @@ fn mentions_compared_groups(clause: &str) -> bool {
 /// = flag`, `flag = (a > 1)`). The plain reader stops at the first group
 /// ("unexpected Op(\"=\") after the end of the expression"); the evaluator
 /// compares the two booleans.
-fn compares_conditions(body: &str) -> bool {
+fn compares_conditions(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
     let Some((at, end, false)) = comparison_operator(body) else {
         return false;
     };
@@ -4006,14 +4006,21 @@ fn compares_conditions(body: &str) -> bool {
     let (left, right) = (&body[..at], &body[end..]);
     // Beside a value, only a predicate by its own words: no `CASE`, no
     // subquery. Beside `true` or `false` it is a truth test
-    // (`expand_truth_tests`), which the scan and an index read.
+    // (`expand_truth_tests`), which the scan and an index read. Beside a
+    // number it is refused: the evaluator finds the two unequal.
     let condition = |t: &str| {
         let t = t.trim();
         grouped_condition(t) && holds_condition(&t[1..t.len() - 1])
     };
     let value = |t: &str| {
         let t = t.trim();
-        !t.is_empty() && !t.eq_ignore_ascii_case("true") && !t.eq_ignore_ascii_case("false")
+        if t.is_empty() || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false") {
+            return false;
+        }
+        t.starts_with('\'')
+            || t.eq_ignore_ascii_case("null")
+            || crate::core::rql::expr::parse(t, schema)
+                .is_ok_and(|e| crate::core::rql::expr::static_type(&e) == crate::core::db_type::DbType::BOOL)
     };
     grouped_condition(left) && grouped_condition(right)
         || condition(left) && value(right)
@@ -6103,7 +6110,7 @@ fn lift_term(
         || mixed_numeric_columns(body, schema)
         || constant_mixed_comparison(body)
         || quoted_against_arithmetic(body)
-        || compares_conditions(body)
+        || compares_conditions(body, schema)
         || nonfinite_beside_expression(body, schema)
         || inexact_beside_integers(body, schema)
         || (plain && lists_arithmetic(body, schema) && reads_as_condition(body, schema))
