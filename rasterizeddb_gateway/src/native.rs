@@ -728,9 +728,22 @@ impl Inner {
         let map_epoch = self.shared.map.epoch();
         let native = Request::Native { session, map_epoch, bytes: req }.encode();
         let call = self.links.call(&self.shared, shard, &native, Some((&self.database, 1)));
-        let answered = match self.shared.cfg.shard_statement_timeout {
-            None => Some(call.await),
-            Some(limit) => tokio::time::timeout(limit, call).await.ok(),
+        let answer = async {
+            match self.shared.cfg.shard_statement_timeout {
+                None => Some(call.await),
+                Some(limit) => tokio::time::timeout(limit, call).await.ok(),
+            }
+        };
+        // Nobody reads the client's socket while its request runs: one that
+        // left stops its statement, as one past the timeout is stopped.
+        let mut left = false;
+        let answered = tokio::select! {
+            biased;
+            answered = answer => answered,
+            _ = client_left() => {
+                left = true;
+                None
+            }
         };
         let Some(answered) = answered else {
             // No answer in time (`shard_statement_timeout_secs`): the
@@ -750,7 +763,11 @@ impl Inner {
             }
             let close = Request::CloseSession { session }.encode();
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.links.call(&self.shared, shard, &close, None)).await;
-            log::warn!("database {}: shard {shard} gave no answer in {limit} s; the native session was closed", self.database);
+            if left {
+                log::debug!("database {}: a client left while shard {shard} ran its request; the native session was closed", self.database);
+            } else {
+                log::warn!("database {}: shard {shard} gave no answer in {limit} s; the native session was closed", self.database);
+            }
             self.inflight.fetch_sub(1, Ordering::AcqRel);
             self.idle.notify_waiters();
             return Ok(error(&format!("57014: canceling statement: shard {shard} gave no answer within {limit} s (shard_statement_timeout_secs)")));
@@ -781,6 +798,18 @@ impl Inner {
         self.inflight.fetch_sub(1, Ordering::AcqRel);
         self.idle.notify_waiters();
         Ok(answer)
+    }
+}
+
+/// Returns once the client of the request being handled has closed its
+/// connection; asked about once a second.
+async fn client_left() {
+    let Some(probe) = rastcp::peer::current() else { return std::future::pending().await };
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if probe.gone() {
+            return;
+        }
     }
 }
 

@@ -3046,6 +3046,8 @@ async fn materialize_query_inner(
     database: &Arc<Database>,
     tx: crate::core::mvcc::transaction::TxId,
 ) -> Result<String, String> {
+    crate::core::stack_limit::check()?;
+    crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
     // A derived table may hold derived tables of its own, to any depth. Those
     // are materialised first, so the query that runs here reads relations
     // only. Without this the inner query reached the scan with `FROM (SELECT`

@@ -649,6 +649,9 @@ impl ScanWorkers {
 
 /// What a caught panic said, as a panicked task's `JoinError` says it.
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = crate::core::stack_limit::said(payload) {
+        return message.to_string();
+    }
     let said = payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_string())

@@ -354,6 +354,7 @@ fn name_end(bytes: &[u8], mut i: usize) -> usize {
 /// group as one of its columns (added to `refs`), the windows left to run
 /// over them. `None` when a part of it cannot be told apart.
 fn over_groups(expr: &str, keys: &[String], refs: &mut Vec<String>) -> Option<String> {
+    crate::core::stack_limit::must();
     if !over_at_top(expr) {
         return Some(format!("__w{}", slot(refs, expr.trim().to_string())));
     }

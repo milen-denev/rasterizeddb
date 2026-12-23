@@ -1037,6 +1037,7 @@ fn regexp_replace_from(a: &[Value]) -> Result<Value, String> {
     };
     let found = spans("regexp_replace", &text, &pattern, start, &flags.replace('g', ""))?;
     let mut out = String::with_capacity(text.len());
+    let mut growth = crate::core::large_memory::Growth::default();
     let mut last = 0;
     for (i, groups) in found.iter().enumerate() {
         let Some((from, to)) = groups[0] else { continue };
@@ -1044,6 +1045,7 @@ fn regexp_replace_from(a: &[Value]) -> Result<Value, String> {
             continue;
         }
         out.push_str(&text[last..from]);
+        growth.reach_value(out.len() as u64)?;
         let mut chars = replacement.chars();
         while let Some(c) = chars.next() {
             if c != '\\' {
@@ -1356,6 +1358,7 @@ fn element_json(oid: i32, e: &Option<&[u8]>) -> String {
 fn array_json(v: &Value) -> Result<String, String> {
     let (oid, dims, elements) = array_of(v)?;
     fn level(dims: &[usize], items: &[String], out: &mut String) {
+        crate::core::stack_limit::must();
         out.push('[');
         match dims {
             [] | [_] => out.push_str(&items.join(",")),
@@ -1569,6 +1572,7 @@ fn is_json(a: &[Value]) -> Result<Value, String> {
 
 /// Whether an object anywhere in the document has one key twice.
 fn repeats_a_key(text: &str) -> bool {
+    crate::core::stack_limit::must();
     if let Ok(Ok(members)) = json_text::object_members(text) {
         let mut seen = std::collections::HashSet::new();
         return members.into_iter().any(|(k, span)| repeats_a_key(&text[span]) || !seen.insert(k));

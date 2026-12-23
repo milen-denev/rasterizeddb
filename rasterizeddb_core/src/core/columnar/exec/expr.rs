@@ -1555,6 +1555,7 @@ pub fn eval_col<'a>(e: &BE, b: &'a Batch) -> Result<std::borrow::Cow<'a, Col>, S
 }
 
 pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
+    crate::core::stack_limit::check()?;
     let n = b.rows;
     Ok(match &e.k {
         K::Col(i) => V::Col(b.cols[*i].clone()),

@@ -18,6 +18,37 @@ use tokio::sync::mpsc;
 /// How long a TLS client has to finish its handshake, from accept.
 pub const TLS_HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long a client has to log in on the ports that always bound it: 30 s,
+/// and less where customers share the server (`core::arrivals`).
+#[cfg(feature = "broker")]
+pub(crate) fn login_time() -> std::time::Duration {
+    crate::core::arrivals::login_time(std::time::Duration::from_secs(30))
+}
+
+tokio::task_local! {
+    /// The running connection while it has not logged in.
+    static ARRIVAL: std::cell::RefCell<Option<crate::core::arrivals::Arrival>>;
+}
+
+/// `connection` of `peer`, counted among its address's connections that have
+/// not logged in until it has ([`logged_in`]) or ends; `None` when the
+/// address has as many as it may.
+pub(crate) fn arriving<F: std::future::Future>(
+    peer: &str,
+    port: &'static str,
+    connection: F,
+) -> Option<impl std::future::Future<Output = F::Output> + use<F>> {
+    let from = crate::core::arrivals::address_of(peer);
+    let arrival = crate::core::arrivals::arrive(from, port)?;
+    let connection = ARRIVAL.scope(std::cell::RefCell::new(Some(arrival)), connection);
+    Some(crate::core::arrivals::FROM.scope(from, connection))
+}
+
+/// The running connection has logged in, or its port asks for no login.
+pub(crate) fn logged_in() {
+    let _ = ARRIVAL.try_with(|a| a.borrow_mut().take());
+}
+
 /// Where and how a protocol is served on a unix socket.
 #[derive(Clone, Debug)]
 pub struct SocketSpec {
@@ -328,7 +359,12 @@ pub async fn tls_accept(
 /// Accepts connections until a listener fails, running each on one of
 /// `threads` I/O threads named `<name>-io-<n>`. `handler` is called on the
 /// connection's own thread, inside its runtime.
-pub async fn serve_per_core<F, Fut>(listeners: Listeners, name: &str, threads: usize, handler: F) -> io::Result<()>
+pub async fn serve_per_core<F, Fut>(
+    listeners: Listeners,
+    name: &'static str,
+    threads: usize,
+    handler: F,
+) -> io::Result<()>
 where
     F: Fn(Sock, String) -> Fut + Send + Sync + Clone + 'static,
     Fut: std::future::Future<Output = ()> + 'static,
@@ -351,7 +387,9 @@ where
             local.block_on(&runtime, async move {
                 while let Some((socket, peer)) = rx.recv().await {
                     let Ok(socket) = Sock::from_std(socket) else { continue };
-                    tokio::task::spawn_local(handler(socket, peer));
+                    if let Some(connection) = arriving(&peer, name, handler(socket, peer.clone())) {
+                        tokio::task::spawn_local(connection);
+                    }
                 }
             });
         })?;
@@ -378,7 +416,8 @@ pub enum LoginError {
     /// No such role, it may not log in, or the password is wrong. One answer
     /// for all three, so a client cannot tell which.
     Denied,
-    /// The role is fine, but the tenancy policy keeps it off this protocol.
+    /// The role is fine, but the tenancy policy keeps it off this protocol,
+    /// or its database has all the connections it may.
     NotAdmitted(String),
 }
 
@@ -457,8 +496,16 @@ pub struct LoggedIn {
     /// of the operator's database). What is process-wide on these ports
     /// (the Redis port's `CONFIG SET`, …) needs this.
     pub process_admin: bool,
-    /// Keeps `database` attached while the connection lives.
-    pub session: Option<crate::core::database::catalog::SessionGuard>,
+    /// Kept while the connection lives.
+    pub session: Attached,
+}
+
+/// A connection's hold on its database: attached, so that it is not dropped
+/// under it, and one of its connections (`core::tenant_limits`).
+#[derive(Default)]
+pub struct Attached {
+    _session: Option<crate::core::database::catalog::SessionGuard>,
+    _place: crate::core::tenant_limits::Place,
 }
 
 impl std::fmt::Debug for LoggedIn {
@@ -472,19 +519,10 @@ impl std::fmt::Debug for LoggedIn {
     }
 }
 
-/// Whether `password` is the one `verifier` was made from. A role that does
-/// not exist or has no password (`None`) matches nothing and costs the same
-/// key derivation as one that has: how long a refusal takes must not say
-/// which roles and databases there are. (`pgwire::proxied` has the same for
-/// the MySQL and SQL Server ports, which are built without this module.)
-fn password_matches(verifier: Option<&crate::auth::Verifier>, user: &str, password: &str) -> bool {
-    use crate::auth::Verifier;
-    static STAND_IN: std::sync::OnceLock<Verifier> = std::sync::OnceLock::new();
-    if !matches!(verifier, Some(Verifier::Scram { .. })) {
-        let stand_in = STAND_IN.get_or_init(|| crate::auth::build_scram_verifier("stand-in"));
-        std::hint::black_box(crate::auth::verify_password(stand_in, user, password));
-    }
-    verifier.is_some_and(|v| crate::auth::verify_password(v, user, password))
+/// The database a login names, whether or not there is one: what
+/// [`Served::resolve`] looks for.
+fn named_database<'a>(login: &'a str, explicit: Option<&'a str>) -> Option<&'a str> {
+    explicit.or_else(|| login.rsplit_once('@').filter(|(role, _)| !role.is_empty()).map(|(_, name)| name))
 }
 
 /// Checks a login against the roles of the database it names (see
@@ -516,30 +554,23 @@ pub async fn login(
         .flatten()
         .filter(|_| exists);
     // Before anything is refused, so that every refusal has paid for it.
-    let proven = password_matches(role.as_ref().and_then(|r| r.verifier.as_ref()), &role_name, password);
+    let verifier = role.as_ref().and_then(|r| r.verifier.clone());
+    let named = named_database(login, explicit).unwrap_or(&served.default.name);
+    let proven = crate::auth::check_password(main, named, verifier, &role_name, password).await;
     let superuser = match role {
         Some(role) if proven && role.can_login => role.is_superuser,
         _ => return Err(LoginError::Denied),
     };
     let ctx = crate::core::policy_hooks::SessionContext { role: &role_name, database: &database.name, protocol, superuser };
-    let policy = crate::core::policy_hooks::tenancy();
-    policy.admit(&ctx).map_err(LoginError::NotAdmitted)?;
-    // The database's connection limit, counted with its SQL sessions as the
-    // PostgreSQL port does (`session` above is this connection's own).
-    if let Some(max) = policy.limits(&database.name).max_connections
-        && let Some(catalog) = served.catalog.as_ref()
-    {
-        let sessions = catalog.listing().iter().find(|e| e.name == database.name).map_or(0, |e| e.sessions);
-        if sessions > max as u64 {
-            return Err(LoginError::NotAdmitted(format!(
-                "too many connections for database \"{}\" (its limit is {max})",
-                database.name
-            )));
-        }
-    }
+    // Admitted, as one of the database's connections, as the PostgreSQL port
+    // admits it. What these ports run has no statement timeout to bound.
+    let opened = crate::core::tenant_limits::open(&database, &role_name, protocol, superuser)
+        .map_err(|refused| LoginError::NotAdmitted(refused.message))?;
+    logged_in();
     let process_admin = superuser
         && rclite::Arc::ptr_eq(&database, &served.default)
         && crate::core::policy_hooks::tenancy().is_process_admin(&ctx);
+    let session = Attached { _session: session, _place: opened.place };
     Ok(LoggedIn { database, role: role_name, superuser, process_admin, session })
 }
 
@@ -617,6 +648,7 @@ pub(crate) async fn test_served() -> Served {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::password_matches;
 
     /// The quickest of several runs: what the call costs with nothing else
     /// in its way.
@@ -639,6 +671,30 @@ mod tests {
         let (missing, wrong) = (cost(None), cost(Some(&real)));
         assert!(missing * 2 > wrong, "missing role {missing:?}, wrong password {wrong:?}");
         assert!(!password_matches(None, "u", ""), "no role has the empty password");
+    }
+
+    /// What a login clears is the running connection's, and nothing else's.
+    #[tokio::test]
+    async fn a_connection_is_an_arrival_until_it_logs_in() {
+        logged_in();
+        let waiting = || ARRIVAL.with(|a| a.borrow().is_some());
+        let connection = arriving("127.0.0.1:1", "test", async {
+            assert!(waiting());
+            logged_in();
+            assert!(!waiting());
+            7
+        });
+        assert_eq!(connection.expect("this machine may have many").await, 7);
+    }
+
+    /// The turn a login waits for is the name's it gave, found or not.
+    #[test]
+    fn a_login_names_its_database_whether_or_not_there_is_one() {
+        assert_eq!(named_database("clerk@nosuch", None), Some("nosuch"));
+        assert_eq!(named_database("a@b@acme", None), Some("acme"));
+        assert_eq!(named_database("clerk@acme", Some("shop")), Some("shop"));
+        assert_eq!(named_database("clerk", None), None);
+        assert_eq!(named_database("@acme", None), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

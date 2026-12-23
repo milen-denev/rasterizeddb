@@ -317,7 +317,7 @@ async fn run(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> R
         ));
     }
     let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    let mut out = Collect::default();
+    let mut out = if spec.is(commands::WRITE) { Collect::default() } else { Collect::bounded() };
     match spec.cmd {
         Cmd::Save => {
             let handle = handle.clone();
@@ -373,6 +373,9 @@ async fn run(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> R
                 }
             }
         }
+    }
+    if let Some(e) = out.refused() {
+        return Err(e);
     }
     rows_of(out.take(), shape, binary)
 }

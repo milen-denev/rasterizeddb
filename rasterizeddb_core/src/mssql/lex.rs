@@ -78,6 +78,28 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'@' || b == b'#' || b >= 0x80
 }
 
+/// The end of the comment, string or quoted name (`[it's]` too) that opens
+/// at `i`, as [`lex`] reads them; `None` when none does. One that is not
+/// closed ends with the text.
+pub(crate) fn skip(sql: &[u8], i: usize) -> Option<usize> {
+    let close = match sql[i] {
+        b'[' => b']',
+        quote @ (b'\'' | b'"') => quote,
+        _ => return crate::core::sql_scan::skip_comment(sql, i),
+    };
+    let mut j = i + 1;
+    while j < sql.len() {
+        if sql[j] != close {
+            j += 1;
+        } else if sql.get(j + 1) == Some(&close) {
+            j += 2;
+        } else {
+            return Some(j + 1);
+        }
+    }
+    Some(sql.len())
+}
+
 pub(crate) fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
     let b = sql.as_bytes();
     let n = b.len();
@@ -300,6 +322,17 @@ mod tests {
 
     fn toks(sql: &str) -> Vec<Tok> {
         lex(sql).unwrap().into_iter().map(|t| t.tok).collect()
+    }
+
+    #[test]
+    fn a_name_in_brackets_hides_its_quote() {
+        for whole in ["[it's]", "[a]]b]", "'it''s'", "\"a\"\"b\"", "-- it's", "/* /* ' */ */", "[open"] {
+            assert_eq!(skip(whole.as_bytes(), 0), Some(whole.len()), "{whole}");
+        }
+        assert_eq!(skip(b"a[1]", 0), None);
+        let rows = ", (1, '2026-12-23 10:11:12')".repeat(2000);
+        let text = format!("INSERT INTO [it's] VALUES (0, ''){rows}");
+        assert!(crate::core::stack_limit::refuse_nesting_by(text.as_bytes(), skip).is_none());
     }
 
     /// A byte no token starts with, then a multibyte character: the lexer

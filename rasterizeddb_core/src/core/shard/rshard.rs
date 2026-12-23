@@ -45,6 +45,7 @@ use tokio::sync::Mutex;
 use super::ownership;
 use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::large_memory::{self, Room};
+use crate::core::tenant_limits::{self, Place};
 
 /// Bytes of backend messages one reply carries before the rest waits for
 /// `Continue`.
@@ -276,6 +277,9 @@ pub struct Conn {
     catalog: Arc<DatabaseCatalog>,
     hello: std::sync::Mutex<Hello>,
     sessions: std::sync::Mutex<HashMap<u64, StdArc<Mutex<VSession>>>>,
+    /// Each one's cancel target, which the lock of a running one keeps out
+    /// of reach.
+    targets: std::sync::Mutex<HashMap<u64, i32>>,
     /// Native sessions a gateway opened for its native clients
     /// (`NativeOpen`), by the same session ids.
     natives: std::sync::Mutex<HashMap<u64, StdArc<NativeVSession>>>,
@@ -319,6 +323,10 @@ struct VSession {
     /// and fan-out coordination are not its business. A map edit, or
     /// another tenant's, never refuses its statements.
     whole: bool,
+    superuser: bool,
+    /// Its database's connection it is (`core::tenant_limits`), of one held
+    /// whole here; `None` while the gateway keeps it for its next client.
+    place: Option<Place>,
     /// What the large message being run was given
     /// (`core::large_memory`), until its reply has been read.
     room: Option<Room>,
@@ -370,14 +378,22 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
     let served = server
         .run_with_session(
             catalog,
-            |catalog: &Arc<DatabaseCatalog>, _principal, _info| Conn {
-                catalog: catalog.clone(),
-                hello: std::sync::Mutex::new(Hello::None),
-                sessions: std::sync::Mutex::new(HashMap::new()),
-                natives: std::sync::Mutex::new(HashMap::new()),
-                rooms: StdArc::default(),
-                compress: std::sync::Mutex::new(None),
-                counted: Counted::new(),
+            |catalog: &Arc<DatabaseCatalog>, _principal, info: &rastcp::server::ConnectionInfo| {
+                // It holds a gateway's certificate: the other connections
+                // from there are many clients'.
+                if let Some(peer) = info.peer.socket_addr() {
+                    crate::core::arrivals::note_proxy(peer.ip());
+                }
+                Conn {
+                    catalog: catalog.clone(),
+                    hello: std::sync::Mutex::new(Hello::None),
+                    sessions: std::sync::Mutex::new(HashMap::new()),
+                    targets: std::sync::Mutex::new(HashMap::new()),
+                    natives: std::sync::Mutex::new(HashMap::new()),
+                    rooms: StdArc::default(),
+                    compress: std::sync::Mutex::new(None),
+                    counted: Counted::new(),
+                }
             },
             |_catalog, _principal, conn: StdArc<Conn>, data: Vec<u8>| async move {
                 // Counted before the flag is read: `drain` either sees this
@@ -513,10 +529,20 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
             }
             conn.rooms.lock().unwrap().remove(&session);
             let gone = conn.sessions.lock().unwrap().remove(&session);
-            if let Some(s) = gone
-                && let Ok(s) = StdArc::try_unwrap(s)
-            {
-                s.into_inner().bridge.terminate().await;
+            let target = conn.targets.lock().unwrap().remove(&session);
+            match gone.map(StdArc::try_unwrap) {
+                Some(Ok(s)) => s.into_inner().bridge.terminate().await,
+                // A request of it still runs: the gateway gave up on it or
+                // its client left. Its statement stops, and the session ends
+                // with the request, which holds the last of it.
+                Some(Err(_)) => {
+                    if let Some(running) = target.and_then(crate::core::cancel::session_by_pid)
+                        && crate::core::cancel::stop_connection(&running, crate::core::cancel::CancelReason::ClientWentAway)
+                    {
+                        log::debug!("session {session} closed by its gateway while a statement ran: stopped");
+                    }
+                }
+                None => {}
             }
             Response::Closed { session }
         }
@@ -898,7 +924,10 @@ async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
     let Some(r) = crate::auth::lookup_role(guard.database(), role).await else {
         return not_found();
     };
-    let Some(crate::auth::Verifier::Scram { iterations, salt, stored_key, server_key }) = r.verifier.clone() else {
+    // The gateway derives with it for the logins that send the password.
+    let Some(crate::auth::Verifier::Scram { iterations, salt, stored_key, server_key }) =
+        r.verifier.clone().filter(|v| v.is_affordable())
+    else {
         return not_found();
     };
     let (Ok(stored), Ok(server)) = (<[u8; 32]>::try_from(stored_key.as_slice()), <[u8; 32]>::try_from(server_key.as_slice()))
@@ -972,9 +1001,18 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         return refuse(FENCED, true, e);
     }
     let checked = guard.database().id;
-    // The database's own limit on a statement (T7), as a direct login is held
-    // to it. How many connections it may have is the gateway's to count: one
-    // client there may hold several sessions here.
+    // One of the database's connections (T7), as a direct login takes one,
+    // where the database is held whole here: a client then has one session.
+    // Of a database on several shards it has several, and the gateway counts
+    // its clients.
+    let place = match whole {
+        true => match gateway_place(&conn.catalog, database, r.is_superuser).await {
+            Ok(place) => place,
+            Err(refused) => return refused,
+        },
+        false => Place::default(),
+    };
+    // And its limit on a statement, whoever counts.
     let cap = crate::pgwire::tenant_timeout_cap(database, r.is_superuser);
     if cap.is_some() {
         let settings = crate::auth::role_settings(guard.database(), &r.name).await;
@@ -1014,6 +1052,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         return refuse(*b"3D000", true, format!("database \"{database}\" does not exist"));
     }
     let backend_key = ((bridge.pid as u32 as u64) << 32) | bridge.key as u32 as u64;
+    conn.targets.lock().unwrap().insert(session, bridge.pid);
     let previous = conn.sessions.lock().unwrap().insert(
         session,
         StdArc::new(Mutex::new(VSession {
@@ -1025,6 +1064,8 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
             ready_left: 0,
             owned: None,
             whole,
+            superuser: r.is_superuser,
+            place: Some(place),
             room: None,
         })),
     );
@@ -1032,6 +1073,14 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         return refuse(PROTOCOL, false, format!("session {session} was already open on this connection; it was replaced"));
     }
     Response::SessionOpened { session, backend_key, map_epoch: epoch(), bytes: Vec::new() }
+}
+
+/// One of `database`'s connections for a gateway's client.
+async fn gateway_place(catalog: &Arc<DatabaseCatalog>, database: &str, superuser: bool) -> Result<Place, Response> {
+    let Some(db) = catalog.get(database) else {
+        return Err(refuse(*b"3D000", true, format!("database \"{database}\" does not exist")));
+    };
+    tenant_limits::place_soon(&db, superuser).await.map_err(|refused| refuse(*b"53300", true, refused.message))
 }
 
 fn session_of(conn: &Conn, session: u64) -> Option<StdArc<Mutex<VSession>>> {
@@ -1130,6 +1179,13 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
     let mut s = s.lock().await;
+    // The first message of the next client of a session the gateway kept.
+    if s.place.is_none() {
+        s.place = Some(match gateway_place(&conn.catalog, &s.database, s.superuser).await {
+            Ok(place) => place,
+            Err(refused) => return refused,
+        });
+    }
     // A tenant's session held whole here runs whatever map the gateway and
     // this shard are at: it is never coordinated, and owns no range.
     let routed = if s.whole {
@@ -1976,6 +2032,10 @@ async fn reset_session(conn: &Conn, session: u64) -> Response {
     }
     if shape != [b'C', b'Z', b'C', b'Z'] || i != reply.len() {
         return refuse(*b"25001", false, "the session did not reset cleanly: it is not reused");
+    }
+    // Nobody's until its next client: not one of its database's connections.
+    if s.whole {
+        s.place = None;
     }
     Response::Done
 }

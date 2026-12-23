@@ -128,6 +128,8 @@ pub(crate) struct Packets {
     /// How many times the output was sent: a [`Mark`] from before a send
     /// cannot be rewound to.
     flushes: u64,
+    /// The room a large packet takes while it is received.
+    pub(crate) receiving: crate::core::receive::Receiving,
 }
 
 /// A point in the output, to take back what was written after it.
@@ -152,6 +154,7 @@ impl Packets {
             exact: true,
             max_packet: MAX_LOGIN_PACKET,
             flushes: 0,
+            receiving: Default::default(),
         }
     }
 
@@ -196,7 +199,7 @@ impl Packets {
                 need.max(16 * 1024)
             };
             self.rbuf.resize(have + chunk, 0);
-            let n = self.stream.read(&mut self.rbuf[have..]).await;
+            let n = self.receiving.wait(self.stream.read(&mut self.rbuf[have..])).await;
             match n {
                 Ok(0) => {
                     self.rbuf.truncate(have);
@@ -215,8 +218,23 @@ impl Packets {
         Ok(())
     }
 
-    /// The next packet's payload, joined if it was split.
+    /// The next packet's payload, joined if it was split. One the server
+    /// has no room for ends the connection, with the reason.
     pub(crate) async fn read(&mut self) -> io::Result<Vec<u8>> {
+        let read = self.read_joined().await;
+        // The statement asks for its own room when it runs.
+        self.receiving.let_go();
+        if let Err(e) = &read
+            && e.kind() == io::ErrorKind::OutOfMemory
+        {
+            let error = super::translate::MyError::new(1041, "HY000", e.to_string());
+            super::results::write_err(self, &error);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.flush()).await;
+        }
+        read
+    }
+
+    async fn read_joined(&mut self) -> io::Result<Vec<u8>> {
         let mut payload = Vec::new();
         loop {
             self.fill(4).await?;
@@ -230,7 +248,12 @@ impl Packets {
                     "packet larger than max_allowed_packet",
                 ));
             }
+            // This buffer's part and the joined payload's.
+            self.receiving
+                .hold(payload.len() + 2 * len)
+                .map_err(|why| io::Error::new(io::ErrorKind::OutOfMemory, why))?;
             self.fill(len).await?;
+            payload.reserve_exact(len);
             payload.extend_from_slice(&self.rbuf[self.rpos..self.rpos + len]);
             self.rpos += len;
             if self.rpos == self.rbuf.len() {

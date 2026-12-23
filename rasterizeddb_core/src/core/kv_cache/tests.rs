@@ -498,6 +498,32 @@ fn numbered_stores_share_one_bound() {
     assert!(held(&apart) > bound * 4);
 }
 
+/// Every database's stores have a ceiling together where customers share the
+/// server: each had its own bound, and a few databases the whole memory.
+#[test]
+fn stores_of_every_database_have_a_ceiling_together() {
+    let _settings = OwnedSettings::take();
+    let before = super::store::everyone();
+    let (one, two) = (KvCacheHandle::build(None, true), KvCacheHandle::build(None, true));
+    let big = "x".repeat(20 << 20);
+    for handle in [&one, &two] {
+        assert_eq!(run(handle.db(3), &["SET", "big", &big]), ok());
+    }
+    let held = super::store::everyone() - before;
+    assert!((40 << 20..41 << 20).contains(&held), "{held}");
+    {
+        let store = two.db(0);
+        let shard = store.cell_at(0).lock.read();
+        assert!(shard.fits_everyone(1 << 20, before + (42 << 20)));
+        assert!(!shard.fits_everyone(1 << 20, before + (40 << 20)), "the two are past it together");
+        let new = KvCacheHandle::build(None, true);
+        assert!(new.db(0).cell_at(0).lock.read().fits_everyone(1 << 20, before + (40 << 20)), "one that has nothing");
+    }
+    // One that is dropped gives its part back.
+    drop((one, two));
+    assert_eq!(super::store::everyone(), before);
+}
+
 /// The store's settings (`maxmemory`, the eviction policy) are process-wide,
 /// and every test here runs a store under them. A test that changes them
 /// takes this for writing, through [`OwnedSettings`]; every other test takes

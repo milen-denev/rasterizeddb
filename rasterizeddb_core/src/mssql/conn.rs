@@ -427,7 +427,8 @@ pub(crate) async fn serve_connection(
     peer: String,
     shared: StdArc<Shared>,
     over_limit: bool,
-    logging_in: crate::pgwire::proxied::LoggingIn,
+    // Held until it has.
+    logging_in: (crate::pgwire::proxied::LoggingIn, crate::core::arrivals::Arrival),
 ) -> io::Result<()> {
     #[cfg(unix)]
     let watch = {
@@ -440,8 +441,10 @@ pub(crate) async fn serve_connection(
     #[cfg(not(unix))]
     let watch = None;
     let mut wire = Wire::new(TdsStream::Plain(tds::Shim::new(base, Vec::new())));
-    let deadline = crate::pgwire::proxied::login_time(shared.config.limits.handshake_timeout);
-    let started = tokio::time::timeout(deadline, handshake(&mut wire, &shared, over_limit)).await;
+    let deadline = crate::core::arrivals::login_time(shared.config.limits.handshake_timeout);
+    let login = crate::core::arrivals::FROM
+        .scope(crate::core::arrivals::address_of(&peer), handshake(&mut wire, &shared, over_limit));
+    let started = tokio::time::timeout(deadline, login).await;
     let (login_packet, login) = match started {
         Ok(Ok(Some(done))) => done,
         Ok(Ok(None)) => return Ok(()),
@@ -776,7 +779,10 @@ async fn handshake(
             // The password first, whatever the role is: a refusal that
             // skipped it came back sooner. A role with no password is not
             // one with an empty password: nothing logs in as it.
-            let proven = crate::pgwire::proxied::password_matches(verifier.as_ref(), &login.user, &login.password);
+            let blocking = tokio::runtime::Handle::current();
+            let proven =
+                crate::auth::check_password(&blocking, &database_name, verifier.clone(), &login.user, &login.password)
+                    .await;
             if !proven || !may {
                 refuse(
                     wire,
@@ -1002,6 +1008,7 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "40001" | "40P01" => (1205, 13),
         "55P03" => (1222, 16),
         "57014" => (3980, 16),
+        "54001" => (191, 15),
         "22001" => (2628, 16),
         "22003" => (8115, 16),
         "22012" => (8134, 16),
@@ -1284,6 +1291,7 @@ impl Session {
                 // What this database made of the login (its own role's
                 // attributes), for this front end's own checks.
                 self.login = b.login.clone();
+                self.wire.receiving.of(database);
                 if let Some(old) = self.bridge.replace(b) {
                     old.terminate().await;
                 }
@@ -2283,6 +2291,11 @@ impl Session {
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
         self.current_text.clear();
         self.current_text.push_str(text);
+        if let Some((_, message)) = crate::core::stack_limit::refuse_nesting_by(text.as_bytes(), lex::skip) {
+            self.error_token(&TsqlError::new(191, message));
+            self.statement_done(tds::DONE_ERROR, 0, 0);
+            return Ok(Flow::Abort);
+        }
         let tokens = match lex::lex(text) {
             Ok(t) => t,
             Err(e) => {
@@ -3612,6 +3625,9 @@ impl Session {
         sql: &str,
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
+        if let Some((_, message)) = crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), lex::skip) {
+            return Err(TsqlError::new(191, message));
+        }
         let tokens = lex::lex(sql).map_err(|e| TsqlError::syntax(e.0))?;
         self.refresh_routines_for(sql).await;
         if let Some(r) = self.procedure_ddl(sql, &tokens).await {
@@ -3869,6 +3885,9 @@ impl Session {
             values,
             used: parking_lot::Mutex::new(Vec::new()),
         };
+        if let Some((_, message)) = crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), lex::skip) {
+            return Ok(Err(TsqlError::new(191, message)));
+        }
         let tokens = match lex::lex(sql) {
             Ok(t) => t,
             Err(e) => return Ok(Err(TsqlError::syntax(e.0))),

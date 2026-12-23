@@ -407,6 +407,8 @@ pub(crate) struct Wire {
     breaks: std::collections::VecDeque<usize>,
     /// The largest message accepted: small until the client has logged in.
     pub(crate) max_message: usize,
+    /// The room a large message takes while it is received.
+    pub(crate) receiving: crate::core::receive::Receiving,
 }
 
 /// What a client may send before it has logged in (PRELOGIN, LOGIN7).
@@ -427,6 +429,7 @@ impl Wire {
             origin: 0,
             breaks: std::collections::VecDeque::new(),
             max_message: MAX_LOGIN_MESSAGE,
+            receiving: Default::default(),
         }
     }
 
@@ -484,7 +487,7 @@ impl Wire {
             let have = self.rbuf.len();
             let need = want - have;
             self.rbuf.resize(have + need.max(8192), 0);
-            match self.stream.read(&mut self.rbuf[have..]).await {
+            match self.receiving.wait(self.stream.read(&mut self.rbuf[have..])).await {
                 Ok(0) => {
                     self.rbuf.truncate(have);
                     return Err(io::Error::new(
@@ -516,8 +519,23 @@ impl Wire {
         Ok(self.rbuf[self.rpos])
     }
 
-    /// The next whole message.
+    /// The next whole message. One the server has no room for ends the
+    /// connection, with the reason.
     pub(crate) async fn read(&mut self) -> io::Result<Message> {
+        let read = self.read_joined().await;
+        // The statement asks for its own room when it runs.
+        self.receiving.let_go();
+        if let Err(e) = &read
+            && e.kind() == io::ErrorKind::OutOfMemory
+        {
+            message(&mut self.reply, true, 701, 1, 17, &e.to_string(), "rasterizeddb", 1);
+            done(&mut self.reply, TOKEN_DONE, DONE_ERROR, 0, 0);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.send(PT_REPLY)).await;
+        }
+        read
+    }
+
+    async fn read_joined(&mut self) -> io::Result<Message> {
         let mut payload = Vec::new();
         let mut first: Option<(u8, u8)> = None;
         loop {
@@ -540,6 +558,9 @@ impl Wire {
                     "TDS message too large",
                 ));
             }
+            self.receiving
+                .reserve(&mut payload, len - 8)
+                .map_err(|why| io::Error::new(io::ErrorKind::OutOfMemory, why))?;
             payload.extend_from_slice(&self.rbuf[self.rpos..self.rpos + len - 8]);
             self.rpos += len - 8;
             if first.is_none() {

@@ -7198,17 +7198,15 @@ pub(crate) struct NativeConnection {
     /// Its admission, decided at its first statement in its database and
     /// held for the connection's life: the role's place under its
     /// CONNECTION LIMIT and VALID UNTIL (R2), and the tenancy policy's
-    /// admit (T7), as a pgwire login is admitted. A refusal is kept and
-    /// answers every request.
-    admission: tokio::sync::OnceCell<Result<crate::auth::RoleSlot, String>>,
+    /// admit (T7) with one of the database's connections, as a pgwire login
+    /// is admitted. A refusal is kept and answers every request, except of a
+    /// full database.
+    admission: tokio::sync::OnceCell<Result<(crate::auth::RoleSlot, crate::core::tenant_limits::Place), String>>,
     /// Its row in `pg_stat_activity`, registered with its session, as a
     /// pgwire session's is; dropped (and the row gone) with the connection.
     activity: std::sync::OnceLock<crate::core::cancel::CancelRegistration>,
     /// Who is at the other end, for `client_addr`.
     peer: Option<std::net::SocketAddr>,
-    /// Opened by a gateway for one of its clients, who may hold several: the
-    /// gateway counts its clients, and the shard not these.
-    by_gateway: bool,
 }
 
 impl NativeConnection {
@@ -7388,7 +7386,7 @@ impl NativeConnection {
     pub(crate) fn stop_running(&self) -> bool {
         self.activity
             .get()
-            .is_some_and(|a| a.session.flag_current(crate::core::cancel::CancelReason::ClientWentAway))
+            .is_some_and(|a| crate::core::cancel::stop_connection(&a.session, crate::core::cancel::CancelReason::ClientWentAway))
     }
 
     /// Whether the connection's session holds an open transaction block.
@@ -7426,7 +7424,6 @@ pub(crate) fn gateway_native_connection(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: None,
-        by_gateway: true,
     });
     (context, connection)
 }
@@ -7477,7 +7474,6 @@ impl DirectEndpoint {
             admission: tokio::sync::OnceCell::new(),
             activity: std::sync::OnceLock::new(),
             peer: None,
-            by_gateway: false,
         });
         NativeDirect { context, connection }
     }
@@ -7564,7 +7560,6 @@ fn open_native_session(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: connection.peer.socket_addr(),
-        by_gateway: false,
     }
 }
 
@@ -7678,21 +7673,14 @@ async fn serve_native_request(
         .admission
         .get_or_try_init(|| async {
             let database = session.database();
-            // The database's own limit on connections (T7), as a pgwire login
-            // is held to it. Not kept as the connection's answer: drivers go
-            // on using one that answered an error, and it is let in once
-            // there is room.
-            if !connection.by_gateway
-                && let Some(catalog) = &context.catalog
-                && let Some(max) = crate::core::policy_hooks::tenancy().limits(&database.name).max_connections
-                && catalog.sessions_of(&database.name) > max as usize
-            {
-                return Err(format!(
-                    "too many connections for database \"{}\" (its limit is {max}) (SQLSTATE 53300)",
-                    database.name
-                ));
-            }
-            Ok(admit_native(&context, database, &principal).await)
+            // One of the database's connections (T7), as a pgwire login takes
+            // one. A full database is not kept as the connection's answer:
+            // drivers go on using one that answered an error, and it is let
+            // in once there is room.
+            let place = crate::core::tenant_limits::place_soon(database, principal.superuser)
+                .await
+                .map_err(|refused| format!("{} (SQLSTATE {})", refused.message, refused.code))?;
+            Ok(admit_native(&context, database, &principal).await.map(|slot| (slot, place)))
         })
         .await;
     match admitted {
@@ -7997,6 +7985,11 @@ async fn process_native_request_plain(
     }
 
     if ready.is_none() {
+    if let Some((_, message)) = crate::core::stack_limit::refuse_nesting(query.as_bytes())
+        .or_else(|| crate::core::rql::privileges::hand_written_search(&query))
+    {
+        return error_response(&message);
+    }
     // What no data statement can be (`pgwire::native_begins_with_data_verb`):
     // a role statement. Asked once, for the checks below.
     let data_verb = crate::pgwire::native_begins_with_data_verb(&query);

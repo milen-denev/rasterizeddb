@@ -302,6 +302,7 @@ pub(crate) fn matching_paren_at(bytes: &[u8], open: usize) -> Option<usize> {
 /// clause but `WHERE` (`LIMIT 0`, `HAVING` and a set operation change the
 /// count). Anything else is left as written, to be refused as before.
 pub fn from_less_exists(sql: &str) -> Option<String> {
+    crate::core::stack_limit::must();
     if !contains_ignore_ascii_case(sql, b"EXISTS") {
         return None;
     }
@@ -2555,6 +2556,7 @@ fn next_text_operator(sql: &str) -> Option<(usize, usize, String)> {
 /// derived table it means (`(a UNION b) INTERSECT c` read its group as a
 /// relation with no name).
 pub fn plain_branch_parentheses(sql: &str) -> std::borrow::Cow<'_, str> {
+    crate::core::stack_limit::must();
     use crate::core::rql::join::find_keyword;
     use std::borrow::Cow;
     const OPERATORS: [&str; 3] = ["UNION", "INTERSECT", "EXCEPT"];

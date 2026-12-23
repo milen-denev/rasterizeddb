@@ -919,6 +919,7 @@ async fn serve_pgwire(
     // `max_connections` descriptors rather than whatever the storm sends.
     let rejecting = StdArc::new(AtomicUsize::new(0));
 
+    crate::core::tenant_limits::port_takes(limits.max_connections);
     let mut backoff = ACCEPT_BACKOFF_MIN;
     let mut failed_accepts: u64 = 0;
     let mut last_capacity_warning: Option<tokio::time::Instant> = None;
@@ -998,8 +999,26 @@ async fn serve_pgwire(
         // connection ends — a clean Terminate, an error, a timeout, a panic
         // unwinding the task — gives it back; a counter decremented at the end
         // of the task leaked a slot on every panic.
-        let admission = match ConnectionSlot::try_acquire(&active, limits.max_connections) {
+        // Where customers share the listener it is only counted with its
+        // address here, and takes its slot when it has logged in
+        // (`Arriving::seated`): sockets that never do would hold
+        // every customer's places.
+        let arriving = if crate::core::policy_hooks::installed() {
+            let Some(arrival) = crate::core::arrivals::arrive(peer_addr.map(|p| p.ip()), "pgwire") else {
+                log::debug!("pgwire closing {peer} unanswered: its address has too many connections not logged in");
+                continue;
+            };
+            Some(Arriving::new(arrival, active.clone()))
+        } else {
+            None
+        };
+        let slot = match &arriving {
+            Some(_) => None,
+            None => ConnectionSlot::try_acquire(&active, limits.max_connections),
+        };
+        let admission = match slot {
             Some(slot) => Admission::Admitted(slot),
+            None if arriving.is_some() => Admission::Arriving,
             None => {
                 let warn_due =
                     last_capacity_warning.is_none_or(|at| at.elapsed() >= ACCEPT_WARN_INTERVAL);
@@ -1075,6 +1094,7 @@ async fn serve_pgwire(
         tokio::spawn(SESSION_QUIET.scope(quiet, async move {
             let context = ConnectionContext {
                 too_many: matches!(admission, Admission::TooMany(_)),
+                arriving,
                 handshake_finished: StdArc::new(AtomicBool::new(false)),
                 limits,
                 peer_uid,
@@ -1480,12 +1500,39 @@ impl Drop for ConnectionSlot {
 enum Admission {
     Admitted(#[allow(dead_code)] ConnectionSlot),
     TooMany(#[allow(dead_code)] ConnectionSlot),
+    /// Takes its slot when it has logged in ([`Arriving`]).
+    Arriving,
+}
+
+/// A connection under a tenancy policy: one of its address's that have not
+/// logged in, then one of the server's sessions.
+struct Arriving {
+    arrival: parking_lot::Mutex<Option<crate::core::arrivals::Arrival>>,
+    active: StdArc<AtomicUsize>,
+    slot: parking_lot::Mutex<Option<ConnectionSlot>>,
+}
+
+impl Arriving {
+    fn new(arrival: crate::core::arrivals::Arrival, active: StdArc<AtomicUsize>) -> Self {
+        Arriving { arrival: parking_lot::Mutex::new(Some(arrival)), active, slot: parking_lot::Mutex::new(None) }
+    }
+
+    /// It has logged in; whether the server has a slot for it.
+    fn seated(&self, max_connections: usize) -> bool {
+        drop(self.arrival.lock().take());
+        let slot = ConnectionSlot::try_acquire(&self.active, max_connections);
+        let seated = slot.is_some();
+        *self.slot.lock() = slot;
+        seated
+    }
 }
 
 /// What the accept loop decided about a connection, carried into it.
 struct ConnectionContext {
     /// Over `max_connections`: answer the startup packet with `53300`.
     too_many: bool,
+    /// Under a tenancy policy: counted among the sessions once logged in.
+    arriving: Option<Arriving>,
     /// Set once the session is established, which disarms the handshake
     /// deadline on the stream.
     handshake_finished: StdArc<AtomicBool>,
@@ -1812,6 +1859,9 @@ async fn describing<F: std::future::Future>(database: &Arc<Database>, sql: &str,
 /// this session: `None` for the engine's own sessions and a front end's
 /// announced catalogue statements, which alone may reach the catalogues.
 fn catalogue_guard(state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    if let Some(refused) = crate::core::stack_limit::refuse_nesting(stmt.as_bytes()) {
+        return Some(refused);
+    }
     if state.system_catalog || state.system_statement {
         return None;
     }
@@ -1903,9 +1953,12 @@ impl PeerWatch {
     }
 
     /// `client_has_gone`, answered as if the read buffer were still in the
-    /// kernel.
+    /// kernel. Where customers share the server, one that closed is gone
+    /// whatever it had sent: a client could otherwise send a statement and a
+    /// byte more, leave, and have it run on at the others' cost.
     fn gone(&self) -> bool {
-        !self.input_buffered.load(Ordering::Relaxed) && client_has_gone(&self.socket)
+        (!self.input_buffered.load(Ordering::Relaxed) && client_has_gone(&self.socket))
+            || (crate::core::policy_hooks::installed() && client_closed(&self.socket))
     }
 }
 
@@ -2077,13 +2130,32 @@ fn client_has_gone(socket: &WatchSocket) -> bool {
     match result {
         // Readable and empty is end-of-file: the peer has closed.
         Ok(0) => true,
-        // Bytes waiting, so the client is still there.
+        // Bytes waiting, so the client is still there, as far as this tells.
         Ok(_) => false,
         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => false,
         Err(ref e) if e.kind() == io::ErrorKind::Interrupted => false,
         // A reset — which is what an abandoned client with unread data sends —
         // or any other error: this socket will not come back.
         Err(_) => true,
+    }
+}
+
+/// Whether the client on `socket` has closed its side, whatever bytes are
+/// still unread. Only Linux says so.
+fn client_closed(socket: &WatchSocket) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut asked = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLRDHUP, revents: 0 };
+        // SAFETY: one pollfd owned here, a descriptor `socket` keeps open,
+        // and a zero timeout: the call returns at once.
+        let ready = unsafe { libc::poll(&mut asked, 1, 0) };
+        ready > 0 && asked.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = socket;
+        false
     }
 }
 
@@ -2117,7 +2189,7 @@ async fn handle_connection(
     // once the session is established (`finish_startup`).
     let tcp = HandshakeDeadline::new(
         tcp,
-        context.limits.handshake_timeout,
+        crate::core::arrivals::login_time(context.limits.handshake_timeout),
         context.handshake_finished.clone(),
     );
     PEER_WATCH
@@ -2337,7 +2409,9 @@ where
         log::info!("connection refused: no database named {:?} takes connections", requested);
         let watch = PEER_WATCH.try_with(|w| w.clone()).ok().flatten();
         let mut conn = wire_out::WireStream::new(stream, watch);
-        let login = Box::pin(authenticate(&catalog, &requested, None, &mut conn, parameters, auth, context.peer_uid, true)).await;
+        let login = authenticate(&catalog, &requested, None, &mut conn, parameters, auth, context.peer_uid, true);
+        let from = context.peer_addr.map(|p| p.ip());
+        let login = Box::pin(crate::core::arrivals::FROM.scope(from, login)).await;
         let result = match login {
             Err(e) => refuse_login(&mut conn, e).await,
             Ok(_) => Ok(()),
@@ -2405,7 +2479,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let quiet = crate::core::policy_hooks::installed();
-    let login = authenticate(&catalog, &database.name, Some(database), stream, parameters, auth, context.peer_uid, quiet).await;
+    let login = authenticate(&catalog, &database.name, Some(database), stream, parameters, auth, context.peer_uid, quiet);
+    let login = crate::core::arrivals::FROM.scope(context.peer_addr.map(|p| p.ip()), login).await;
     let principal = match login {
         Ok(principal) => {
             log::debug!(
@@ -2419,6 +2494,13 @@ where
         }
         Err(e) => return refuse_login(stream, e).await,
     };
+    if let Some(arriving) = &context.arriving
+        && !arriving.seated(context.limits.max_connections)
+    {
+        log::warn!("pgwire connection limit reached ({} sessions)", context.limits.max_connections);
+        send_fatal_error_response(stream, "53300", "sorry, too many clients already").await?;
+        return Ok(());
+    }
 
     // Its role's VALID UNTIL and CONNECTION LIMIT (R2), the slot held for
     // the session's life.
@@ -2437,42 +2519,22 @@ where
             return Ok(());
         }
     };
-    // A licensed tenancy policy admits the session and bounds its database
-    // (T7: connections counted only after authentication, a statement
-    // timeout the client cannot start above). Open by default.
-    let tenant_timeout = {
-        let ctx = crate::core::policy_hooks::SessionContext {
-            role: &principal.name,
-            database: &database.name,
-            protocol: "pgwire",
-            superuser: principal.superuser,
-        };
-        let policy = crate::core::policy_hooks::tenancy();
-        if let Err(e) = policy.admit(&ctx) {
-            send_fatal_error_response(stream, "28000", e.trim_start_matches("28000: ")).await?;
+    // A licensed tenancy policy admits the session, which takes one of its
+    // database's connections, held until it ends, and runs no statement
+    // longer than its database may (T7). Open by default.
+    let opened = match crate::core::tenant_limits::open(database, &principal.name, "pgwire", principal.superuser) {
+        Ok(opened) => opened,
+        Err(refused) => {
+            send_fatal_error_response(stream, refused.code, &refused.message).await?;
             return Ok(());
         }
-        // The leader, or a follower serving linearizable reads (B4.1).
-        #[cfg(feature = "sharding_raft")]
-        if let Err(e) = crate::core::shard::raft_apply::admits_session() {
-            send_fatal_error_response(stream, "57P03", e.trim_start_matches("57P03: ")).await?;
-            return Ok(());
-        }
-        let limits = policy.limits(&database.name);
-        if let Some(max) = limits.max_connections {
-            let sessions = catalog.listing().iter().find(|e| e.name == database.name).map_or(0, |e| e.sessions);
-            if sessions > max as u64 {
-                send_fatal_error_response(
-                    stream,
-                    "53300",
-                    &format!("too many connections for database \"{}\" (its limit is {max})", database.name),
-                )
-                .await?;
-                return Ok(());
-            }
-        }
-        limits.statement_timeout_ms
     };
+    // The leader, or a follower serving linearizable reads (B4.1).
+    #[cfg(feature = "sharding_raft")]
+    if let Err(e) = crate::core::shard::raft_apply::admits_session() {
+        send_fatal_error_response(stream, "57P03", e.trim_start_matches("57P03: ")).await?;
+        return Ok(());
+    }
 
     // The role's ALTER ROLE … SET values, under the client's own (R2).
     let parameters = with_role_settings(database, &principal.name, parameters).await;
@@ -2497,11 +2559,8 @@ where
     // session, bounded (if at all) by the idle timeouts instead.
     context.handshake_finished.store(true, Ordering::Release);
     let startup_timeout = (
-        match (startup_statement_timeout(parameters), tenant_timeout) {
-            (Some(asked), Some(cap)) if asked > 0 => Some(asked.min(cap)),
-            (_, Some(cap)) => Some(cap),
-            (asked, None) => asked.or_else(default_statement_timeout),
-        },
+        bounded_timeout(startup_statement_timeout(parameters), opened.statement_timeout_ms)
+            .or_else(default_statement_timeout),
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
@@ -2566,6 +2625,30 @@ pub(crate) fn tenant_timeout_cap(database: &str, superuser: bool) -> Option<u64>
 #[cfg(test)]
 mod peer_watch_tests {
     use super::client_has_gone;
+
+    /// One that sent more than was read before it closed is seen too, where
+    /// that is asked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_that_closed_with_bytes_unread_is_seen() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client = std::net::TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (accepted, _) = listener.accept().expect("accept");
+        let watch = std::os::fd::OwnedFd::from(accepted.try_clone().expect("dup"));
+        client.write_all(b"Q").expect("write");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!super::client_closed(&watch), "a client with a message waiting is there");
+        drop(client);
+        for _ in 0..200 {
+            if super::client_closed(&watch) {
+                assert!(!client_has_gone(&watch), "its bytes are still there to read");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("a departed client was never noticed");
+    }
 
     /// The assumption the whole disconnect check rests on: a duplicate of the
     /// accepted socket reports the peer's departure.
@@ -3060,6 +3143,13 @@ where
             .await
         {
             Ok(result) => result,
+            // A walk over the statement's text that had no way to fail
+            // (`stack_limit::must`): its error, then the connection's end,
+            // for what the walk left behind is not known.
+            Err(payload) if crate::core::stack_limit::said(&*payload).is_some() => {
+                let message = crate::core::stack_limit::said(&*payload).unwrap_or_default().to_string();
+                send_fatal_error_response(stream, sqlstate_for(&message), &message).await
+            }
             Err(payload) => {
                 // The panic's own message, so the next occurrence names its
                 // cause: a client sees only the socket closing (sqlx reports
@@ -4706,6 +4796,9 @@ where
         Ok(std::borrow::Cow::Owned(text)) => (text, None),
         Err(e) => (query, Some(("22025", e))),
     };
+    let failed = failed
+        .or_else(|| crate::core::stack_limit::refuse_nesting(query.as_bytes()))
+        .or_else(|| crate::core::rql::privileges::hand_written_search(&query));
     // An `INSERT … VALUES` whose tuples do not fit their columns is refused
     // here, at parse, as PostgreSQL refuses it (42601). Prepared, its extra
     // placeholder was inferred as `text` and the client failed binding a
@@ -8491,6 +8584,15 @@ where
     // Likewise a LIKE pattern ending in its escape (`22025`) and an ESCAPE
     // clause that is not one character (`22019`).
     let sqlstate = refine_syntax_sqlstate(sqlstate, message);
+    // Whatever read the text when the stack ran out, and what it said
+    // around it ("the subquery for 'z' failed: …"): PostgreSQL's words.
+    let (sqlstate, message) = if sqlstate != "54001" && message.contains(crate::core::stack_limit::MESSAGE)
+        && sqlstate_for(message) == crate::core::stack_limit::SQLSTATE
+    {
+        (crate::core::stack_limit::SQLSTATE, crate::core::stack_limit::MESSAGE)
+    } else {
+        (sqlstate, message)
+    };
     // An undefined column in PostgreSQL's words (`error_position::pg_wording`).
     let worded = if sqlstate == "42703" { error_position::pg_wording(&state.error_text, message) } else { None };
     let message = worded.as_deref().unwrap_or(message);
@@ -15085,7 +15187,7 @@ fn materialize_class(code: &'static str) -> &'static str {
     // correlated one runs as a derived relation), the data's, not a feature.
     // 42803: a grouped query reading an ungrouped column, in a subquery too.
     // 42804: a set operation in it over two type families.
-    if ["21", "23", "22", "40", "57", "55", "53", "58", "42P01", "42703", "42702", "42803", "42804"]
+    if ["21", "23", "22", "40", "57", "55", "53", "54", "58", "42P01", "42703", "42702", "42803", "42804"]
         .iter()
         .any(|class| code.starts_with(class))
     {
@@ -15236,13 +15338,17 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100", "3D000",
+        "53100", "3D000", "54000", "54001", "53200",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
         {
             return code;
         }
+    }
+    // Before anything the message may be wrapped in.
+    if has(crate::core::stack_limit::MESSAGE) {
+        return crate::core::stack_limit::SQLSTATE;
     }
     // A `LANGUAGE javascript` function that threw or answered what its
     // return type is not (`core::js`): external_routine_exception, whether
@@ -15338,7 +15444,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     // A statement the memory guard ended (`core::memory_guard`), or one
     // past its own `statement_memory` (`core::cancel::OVER_BUDGET`).
-    if has("out of memory: the server passed its memory limit") || has("out of memory: this statement held more than") {
+    if has("out of memory: the server passed its memory limit")
+        || has("out of memory: this statement held more than")
+        || has("out of memory: the server has no room")
+    {
         return "53200";
     }
     // A reshape the map cannot do (docs/partitioning.md §6.2, P7: two
@@ -15987,6 +16096,13 @@ where
             return send_ready_for_query(stream, status).await;
         }
     };
+    if let Some((code, message)) = crate::core::stack_limit::refuse_nesting(normalized.as_bytes())
+        .or_else(|| crate::core::rql::privileges::hand_written_search(&normalized))
+    {
+        fail_statement(state, stream, code, &message).await?;
+        let status = state.ready_status();
+        return send_ready_for_query(stream, status).await;
+    }
     let statements = split_statements(&normalized);
     // A string holding no statement, only comments or blanks, is answered
     // with EmptyQueryResponse, as PostgreSQL answers it: `pg_restore` sends a
@@ -21195,7 +21311,9 @@ where
             // AuthenticationCleartextPassword
             send_message(stream, b'R', &3i32.to_be_bytes()).await?;
             let password = read_password_message(stream).await?;
-            if !may_login || !crate::auth::verify_password(&verifier, &user, &password) {
+            let blocking = tokio::runtime::Handle::current();
+            let proven = crate::auth::check_password(&blocking, requested, Some(verifier), &user, &password).await;
+            if !may_login || !proven {
                 return Err(denied());
             }
         }
@@ -22388,6 +22506,7 @@ mod session_end_tests {
         };
         let context = ConnectionContext {
             too_many: false,
+            arriving: None,
             handshake_finished: StdArc::new(AtomicBool::new(false)),
             limits: ConnectionLimits {
                 idle_session_timeout: Duration::from_millis(100),

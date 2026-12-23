@@ -784,6 +784,7 @@ fn compared_with_number(before: &[Token], after: &[Token]) -> bool {
 
 /// Rewrites one expression-level token list.
 pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>, MyError> {
+    crate::core::stack_limit::must();
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len() + 4);
     let mut i = 0usize;
     let n = tokens.len();
@@ -1828,6 +1829,7 @@ pub(crate) fn rewrite_select(
     name_items: bool,
     calc_found_rows: &mut bool,
 ) -> Result<Vec<Token>, MyError> {
+    crate::core::stack_limit::must();
     let mut out = Vec::new();
     let mut i = 0usize;
     // Leading `(`, then SELECT.

@@ -132,6 +132,11 @@ pub struct StatementCancel {
     /// large rows (`large_memory::room_to_read`).
     large_results: AtomicU64,
     large_room: AtomicU64,
+    /// Every worker is held by a statement: this one is to hand its worker's
+    /// queue to another thread at its next look ([`ask_to_step_aside`]), and
+    /// has done so (counted in [`STEPPED_ASIDE`]).
+    step_aside: std::sync::atomic::AtomicBool,
+    stepped_aside: std::sync::atomic::AtomicBool,
 }
 
 /// What a statement over its `statement_memory` budget fails with.
@@ -196,6 +201,8 @@ impl StatementCancel {
             held: parking_lot::Mutex::new(Vec::new()),
             large_results: AtomicU64::new(0),
             large_room: AtomicU64::new(0),
+            step_aside: std::sync::atomic::AtomicBool::new(false),
+            stepped_aside: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -378,6 +385,9 @@ impl StatementCancel {
             6 => return Some(CancelReason::MemoryBudget),
             _ => {}
         }
+        if self.step_aside.load(Ordering::Relaxed) {
+            self.hand_worker_over();
+        }
         if let Some(at) = self.deadline {
             if Instant::now() >= at {
                 return Some(CancelReason::Timeout);
@@ -388,6 +398,55 @@ impl StatementCancel {
                 Some(CancelReason::ClientWentAway)
             }
             _ => None,
+        }
+    }
+}
+
+impl StatementCancel {
+    /// Gives the runtime worker this statement computes on back to the
+    /// others: its queue goes to another thread, and the statement goes on
+    /// here. The short wait lets that thread take the queue, which is handed
+    /// back to this one otherwise.
+    #[cold]
+    fn hand_worker_over(&self) {
+        // Only where it can be: elsewhere (a scan's own thread, the memory
+        // guard, a runtime of one thread) the request stays for the
+        // statement's own task to find.
+        if !matches!(tokio::runtime::Handle::try_current(), Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            || !self.step_aside.swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        if !self.stepped_aside.swap(true, Ordering::AcqRel)
+            && STEPPED_ASIDE.fetch_add(1, Ordering::AcqRel) >= MAX_STEPPED_ASIDE
+        {
+            STEPPED_ASIDE.fetch_sub(1, Ordering::AcqRel);
+            self.stepped_aside.store(false, Ordering::Release);
+            return;
+        }
+        tokio::task::block_in_place(|| std::thread::sleep(std::time::Duration::from_micros(200)));
+    }
+}
+
+impl Drop for StatementCancel {
+    fn drop(&mut self) {
+        if *self.stepped_aside.get_mut() {
+            STEPPED_ASIDE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Statements running now that gave their worker away: each keeps a thread
+/// of the blocking pool (512) as a worker, so only so many may.
+static STEPPED_ASIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_STEPPED_ASIDE: usize = 128;
+
+/// Asks every statement that has run for `age` to give its runtime worker
+/// away: all of them are held (`core::pulse`).
+pub(crate) fn ask_to_step_aside(age: std::time::Duration) {
+    for statement in running_statements() {
+        if statement.started.elapsed() >= age {
+            statement.step_aside.store(true, Ordering::Release);
         }
     }
 }
@@ -462,6 +521,54 @@ pub fn charge(bytes: u64) -> Result<(), EvalError> {
 /// Why the current statement should stop, if there is a signal and it tripped.
 pub fn tripped() -> Option<CancelReason> {
     STATEMENT_CANCEL.try_with(|c| c.tripped()).ok().flatten()
+}
+
+/// Between two parts of a statement that reads no table there (the turns of
+/// a PL/pgSQL loop, one nested query and the next): the reason's error when
+/// it was asked to stop, and now and then the other tasks of this worker
+/// get their turn. Work that never waits is never put aside otherwise, and
+/// kept its worker, the sockets it was to look after with it.
+pub async fn step() -> Result<(), EvalError> {
+    if let Some(reason) = tripped() {
+        return Err(reason.eval_error());
+    }
+    tokio::task::consume_budget().await;
+    Ok(())
+}
+
+/// The same from inside one long computation of a value (a power of a
+/// thousand digits), which cannot give way: asked every so many turns.
+pub fn go_on() -> Result<(), String> {
+    match tripped() {
+        Some(reason) => Err(reason.eval_error().as_str().to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Before one computation over `bytes` bytes that asks nothing until it ends
+/// (a search with a regular expression, a document's lexemes). Where
+/// customers share the server a statement gives its worker away for a large
+/// one rather than when it is asked: it would not hear.
+#[inline]
+pub fn long_work(bytes: usize) -> Result<(), String> {
+    if bytes < crate::core::large_memory::LARGE { Ok(()) } else { give_way_and_go_on() }
+}
+
+#[cold]
+#[inline(never)]
+fn give_way_and_go_on() -> Result<(), String> {
+    if crate::core::policy_hooks::installed() {
+        let _ = STATEMENT_CANCEL.try_with(|c| c.step_aside.store(true, Ordering::Release));
+    }
+    go_on()
+}
+
+/// [`go_on`] for a computation that has no way to fail
+/// (`stack_limit::unwind_with`).
+pub fn must_go_on() {
+    if let Err(message) = go_on() {
+        crate::core::stack_limit::unwind_with(message);
+    }
 }
 
 /// The error of a statement the memory guard ended, if this one was. Asked
@@ -541,6 +648,9 @@ pub struct SessionCancel {
     current: std::sync::Mutex<Option<Arc<StatementCancel>>>,
     /// What `pg_stat_activity` reports for this session.
     pub activity: std::sync::Mutex<Activity>,
+    /// For a statement run under a token ([`register_token`]): the
+    /// connection's own session, whose client it is.
+    within: std::sync::Weak<SessionCancel>,
     /// How this session's next aggregate fold ends, for a shard taking part
     /// in a cluster fan-out (sharding-plan.md B1c). Set by the shard's
     /// rshard endpoint between statements, read by the fold.
@@ -611,8 +721,12 @@ impl SessionCancel {
         // Its own database's encrypted columns alone decide what is cut: cut
         // by every database's, the text told one customer of another's.
         // Outside the lock, since that looks the database up.
-        let database = self.activity.lock().unwrap_or_else(|e| e.into_inner()).database.clone();
-        let query = crate::core::redact::in_database(&database, || crate::core::redact::statement(text));
+        let query = if crate::core::column_crypto::any() {
+            let database = self.activity.lock().unwrap_or_else(|e| e.into_inner()).database.clone();
+            crate::core::redact::in_database(&database, || crate::core::redact::statement(text))
+        } else {
+            crate::core::redact::statement(text)
+        };
         let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
         a.query = query;
         a.query_start = Some(now);
@@ -849,6 +963,36 @@ pub fn running_statements() -> Vec<Arc<StatementCancel>> {
     out
 }
 
+/// [`running_statements`], each with the database it runs in.
+pub(crate) fn running_by_database() -> Vec<(String, Arc<StatementCancel>)> {
+    let mut out = Vec::new();
+    let mut take = |session: &Arc<SessionCancel>| {
+        let running = session.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(statement) = running {
+            out.push((session.activity.lock().unwrap_or_else(|e| e.into_inner()).database.clone(), statement));
+        }
+    };
+    for session in registry().lock().unwrap_or_else(|e| e.into_inner()).values() {
+        take(session);
+    }
+    for session in tokens().lock().unwrap_or_else(|e| e.into_inner()).values() {
+        take(session);
+    }
+    out
+}
+
+/// Stops whatever the connection of `session` is running, under a token too
+/// ([`register_token`]). Whether anything was.
+pub(crate) fn stop_connection(session: &Arc<SessionCancel>, reason: CancelReason) -> bool {
+    let mut stopped = session.flag_current(reason);
+    for inner in tokens().lock().unwrap_or_else(|e| e.into_inner()).values() {
+        if std::ptr::eq(inner.within.as_ptr(), Arc::as_ptr(session)) {
+            stopped |= inner.flag_current(reason);
+        }
+    }
+    stopped
+}
+
 fn registry() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<SessionCancel>>> {
     static REGISTRY: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<i32, Arc<SessionCancel>>>,
@@ -865,6 +1009,7 @@ pub fn register_session(key: [u8; 4]) -> CancelRegistration {
         key,
         current: std::sync::Mutex::new(None),
         activity: std::sync::Mutex::new(Activity::started()),
+        within: std::sync::Weak::new(),
         #[cfg(feature = "sharding")]
         fold: std::sync::Mutex::new(Fold::Normal),
         #[cfg(feature = "sharding")]
@@ -1003,10 +1148,17 @@ pub fn register_token(database: u64, user: &str, token: &str) -> Option<TokenReg
     if map.contains_key(&key) {
         return None;
     }
+    // It is that connection's statement: whose database, limits and end of
+    // the connection hold for it too.
+    let outer = crate::pgwire::current_session_cancel();
+    let activity = outer
+        .as_ref()
+        .map_or_else(Activity::started, |o| o.activity.lock().unwrap_or_else(|e| e.into_inner()).clone());
     let session = Arc::new(SessionCancel {
         key: [0; 4],
         current: std::sync::Mutex::new(None),
-        activity: std::sync::Mutex::new(Activity::started()),
+        activity: std::sync::Mutex::new(activity),
+        within: outer.as_ref().map(Arc::downgrade).unwrap_or_default(),
         #[cfg(feature = "sharding")]
         fold: std::sync::Mutex::new(Fold::Normal),
         #[cfg(feature = "sharding")]
@@ -1190,6 +1342,28 @@ mod token_tests {
         drop(published);
         drop(victim);
         assert!(register_token(a, "app", "job-1").is_some(), "free again");
+    }
+
+    /// A statement under a token is its connection's: counted in the same
+    /// database, and stopped with the connection. A gateway that closed one
+    /// left the statement running.
+    #[tokio::test]
+    async fn a_statement_under_a_token_ends_with_its_connection() {
+        let connection = register_session([7; 4]);
+        connection.session.activity.lock().unwrap().database = "token_shop".to_string();
+        let other = register_session([8; 4]);
+        crate::pgwire::with_session_cancel(connection.session.clone(), async {
+            let token = register_token(0xCA9C_0003, "app", "job-2").expect("free");
+            let statement = Arc::new(StatementCancel::new(None));
+            let _published = token.session().publish(statement.clone());
+            let running = running_by_database();
+            assert!(running.iter().any(|(db, s)| db == "token_shop" && Arc::ptr_eq(s, &statement)));
+            assert!(!stop_connection(&other.session, CancelReason::ClientWentAway), "another connection's");
+            assert_eq!(statement.tripped(), None);
+            assert!(stop_connection(&connection.session, CancelReason::ClientWentAway));
+            assert_eq!(statement.tripped(), Some(CancelReason::ClientWentAway));
+        })
+        .await;
     }
 }
 

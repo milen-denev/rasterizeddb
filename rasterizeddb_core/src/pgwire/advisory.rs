@@ -864,6 +864,7 @@ impl Arithmetic<'_> {
     }
 
     fn sum(&mut self) -> Option<i64> {
+        crate::core::stack_limit::must();
         let mut value = self.product()?;
         loop {
             if self.eat(b'+') {

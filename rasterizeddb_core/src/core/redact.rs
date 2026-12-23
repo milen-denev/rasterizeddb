@@ -84,8 +84,14 @@ thread_local! {
 /// Runs `f`, which cuts or judges statement text, for a statement of the
 /// database `name`: only that database's encrypted columns decide then.
 /// Outside of it every database's do, which keeps a value out of the log but
-/// lets one database's text depend on another's tables.
+/// lets one database's text depend on another's tables. While no database
+/// has one there is nothing to decide, and the name is not kept.
+#[inline]
 pub fn in_database<R>(name: &str, f: impl FnOnce() -> R) -> R {
+    if crate::core::column_crypto::any() { keeping(name, f) } else { f() }
+}
+
+fn keeping<R>(name: &str, f: impl FnOnce() -> R) -> R {
     struct Back(Option<String>);
     impl Drop for Back {
         fn drop(&mut self) {
@@ -494,8 +500,8 @@ mod tests {
     #[test]
     fn the_database_of_a_statement_is_known_only_while_it_is_cut() {
         assert_eq!(super::current_database(), None);
-        super::in_database("a", || {
-            assert_eq!(super::in_database("b", super::current_database).as_deref(), Some("b"));
+        super::keeping("a", || {
+            assert_eq!(super::keeping("b", super::current_database).as_deref(), Some("b"));
             assert_eq!(super::current_database().as_deref(), Some("a"));
         });
         assert_eq!(super::current_database(), None);

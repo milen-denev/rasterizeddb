@@ -344,11 +344,26 @@ struct Held {
     index: usize,
 }
 
+/// What the stores of every database that shares the server hold in each
+/// stripe: each database has its own bound, and enough of them together had
+/// all the memory there is. A cache line each: neighbouring stripes are
+/// written by different customers' connections.
+static EVERYONE: [Line; SHARDS] = [const { Line(AtomicUsize::new(0)) }; SHARDS];
+
+#[repr(align(64))]
+struct Line(AtomicUsize);
+
+/// [`EVERYONE`]'s stripes together.
+pub fn everyone() -> usize {
+    EVERYONE.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
+}
+
 impl Held {
     #[inline]
     fn add(&self, bytes: usize) {
         if let Some(stripes) = &self.stripes {
             stripes[self.index].fetch_add(bytes, Ordering::Relaxed);
+            EVERYONE[self.index].0.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -356,6 +371,7 @@ impl Held {
     fn sub(&self, bytes: usize) {
         if let Some(stripes) = &self.stripes {
             stripes[self.index].fetch_sub(bytes, Ordering::Relaxed);
+            EVERYONE[self.index].0.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
 
@@ -376,6 +392,12 @@ impl Held {
                 held.saturating_add(need) <= whole
             }
         }
+    }
+}
+
+impl Drop for Shard {
+    fn drop(&mut self) {
+        self.held.sub(self.used);
     }
 }
 
@@ -647,6 +669,18 @@ impl Shard {
     #[inline]
     pub fn shares_bound(&self) -> bool {
         self.held.stripes.is_some()
+    }
+
+    /// Whether `need` more bytes here leave the stores of every database
+    /// within `ceiling` together. One load while this stripe is within its
+    /// share of it; the others are added up only then.
+    #[inline]
+    pub fn fits_everyone(&self, need: usize, ceiling: usize) -> bool {
+        EVERYONE[self.index].0.load(Ordering::Relaxed).saturating_add(need) <= ceiling / SHARDS
+            || everyone().saturating_add(need) <= ceiling
+            // A database with next to nothing still gets that much: the
+            // others filled the rest before it came.
+            || self.held.has_room(need, 16 << 20)
     }
 
     /// Removes up to `limit` expired keys from the next `buckets` buckets.

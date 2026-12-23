@@ -212,11 +212,7 @@ impl Admission {
         let Some(path) = &self.file else {
             return Err("this shard keeps no admission file: set admission_file (or tenants_file) in its enterprise configuration".to_string());
         };
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, next.to_text()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        // Opened for writing: Windows refuses to flush a read-only handle.
-        std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::replace_file(path, next.to_text().as_bytes())?;
         *self.state.write().unwrap_or_else(|e| e.into_inner()) = next;
         Ok(())
     }

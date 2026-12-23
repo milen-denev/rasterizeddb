@@ -203,6 +203,9 @@ pub struct Config {
     /// as (`SHARD MAP INSTALL`, tenants, hosting): a superuser of the
     /// shards' operator database.
     pub api_shard_role: String,
+    /// The role the enterprise gateway's `--api-shard-role` names: the
+    /// operator's as `api_shard_role` is, and hidden as it is.
+    pub also_operator_role: Option<String>,
     pub api_shard_database: String,
     /// zstd level for the links to the shards (`shard_compression = zstd` or
     /// `zstd:LEVEL`); `None`: uncompressed, the default.
@@ -292,6 +295,7 @@ impl Default for Config {
             database_in_flight_wait_ms: 30_000,
             tls_reload: Duration::from_secs(60),
             api_shard_role: "rasterized".to_string(),
+            also_operator_role: None,
             api_shard_database: "postgres".to_string(),
             shard_compression: None,
             shard_compression_min_bytes: 1024,
@@ -611,7 +615,10 @@ impl Config {
     /// Whether `role` may log in to `database` here, as far as the
     /// operator's own role goes (`operator_logins`).
     pub fn hides_operator(&self, database: &str, role: &str) -> bool {
-        self.user_routing == UserRoutingMode::Require && !self.operator_logins && role == self.api_shard_role && database != self.api_shard_database
+        self.user_routing == UserRoutingMode::Require
+            && !self.operator_logins
+            && (role == self.api_shard_role || self.also_operator_role.as_deref() == Some(role))
+            && database != self.api_shard_database
     }
 
     /// Worker threads: the configured count, or one per available core.
@@ -657,6 +664,8 @@ mod tests {
         c.user_routing = UserRoutingMode::Require;
         assert!(c.hides_operator("shop", "rasterized"));
         assert!(!c.hides_operator("postgres", "rasterized") && !c.hides_operator("shop", "ana"));
+        c.also_operator_role = Some("root".into());
+        assert!(c.hides_operator("shop", "root") && c.hides_operator("shop", "rasterized"), "however it is named");
         c.set("operator_logins", "on").unwrap();
         assert!(!c.hides_operator("shop", "rasterized"));
     }

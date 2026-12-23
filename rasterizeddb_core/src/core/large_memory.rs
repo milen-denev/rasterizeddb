@@ -112,7 +112,7 @@ pub const NO_ROOM: &str = "out of memory: the server has no room for a statement
 
 /// The most that may be given out, or `None` when nothing is counted: off, or
 /// this system does not say what the process holds.
-fn limit() -> Option<u64> {
+pub(crate) fn limit() -> Option<u64> {
     static OFF: OnceLock<bool> = OnceLock::new();
     static DEFAULT: OnceLock<Option<u64>> = OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("RDB_LARGE_MESSAGE_ROOM").is_ok_and(|v| v == "0")) {
@@ -172,6 +172,101 @@ async fn room_for(statement: &std::sync::Arc<StatementCancel>, need: u64) -> std
             statement.flag(CancelReason::OutOfMemory);
             Err(std::io::Error::other(e))
         }
+    }
+}
+
+/// Memory for `bytes` bytes as they are, if there is room now: for what a
+/// client is still sending, which waits in its socket and not here.
+pub(crate) fn take_now(bytes: u64) -> Option<Room> {
+    let Some(limit) = limit() else { return Some(Room { bytes: 0 }) };
+    if bytes > limit {
+        return None;
+    }
+    for last in [false, true] {
+        let Some(held) = crate::core::memory_guard::own_bytes() else { return Some(Room { bytes: 0 }) };
+        if ledger().take(bytes, held, limit) {
+            return Some(Room { bytes });
+        }
+        if !last {
+            // Freed memory the allocator keeps is room too.
+            crate::release_freed_memory();
+        }
+    }
+    None
+}
+
+/// The most one value a function makes may take: PostgreSQL's 1 GB, or an
+/// eighth of the server's memory where customers share it.
+pub(crate) fn most_per_value() -> u64 {
+    const MOST: u64 = (1 << 30) - 1;
+    match limit() {
+        Some(limit) if crate::core::policy_hooks::installed() => (limit / 8).clamp(16 << 20, MOST),
+        _ => MOST,
+    }
+}
+
+/// The error for a value past [`most_per_value`] (`54000`).
+pub(crate) const TOO_LONG: &str = "requested length too large";
+
+/// Asked before a function makes a value of `value` bytes with `work` bytes
+/// beside it (the pieces a text is split into): keeps the memory while the
+/// value is made. Nothing is asked for a small one. There is no waiting
+/// inside a function, so without room the statement fails with `53200`.
+#[inline]
+pub(crate) fn room_for_value(value: u64, work: u64) -> Result<Option<Room>, String> {
+    if value.saturating_add(work) < LARGE as u64 { Ok(None) } else { room_for_large_value(value, work) }
+}
+
+#[cold]
+#[inline(never)]
+fn room_for_large_value(value: u64, work: u64) -> Result<Option<Room>, String> {
+    if value > most_per_value() {
+        return Err(TOO_LONG.to_string());
+    }
+    crate::core::cancel::go_on()?;
+    // The value, and the copy its caller makes of it.
+    take_now(value.saturating_mul(2).saturating_add(work)).map(Some).ok_or_else(|| NO_ROOM.to_string())
+}
+
+/// Memory that grows while something is collected (a DISTINCT set, a list of
+/// rows), taken in steps ahead of it and given back when dropped.
+#[derive(Default, Debug)]
+pub(crate) struct Growth {
+    rooms: Vec<Room>,
+    have: u64,
+}
+
+impl Growth {
+    /// Asked with what is held now, before it grows further.
+    #[inline]
+    pub(crate) fn reach(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes < self.have || bytes < LARGE as u64 { Ok(()) } else { self.more(bytes) }
+    }
+
+    /// [`Self::reach`] for one value being made, which may not pass
+    /// [`most_per_value`].
+    #[inline]
+    pub(crate) fn reach_value(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes >= LARGE as u64 && bytes > most_per_value() {
+            return Err(TOO_LONG.to_string());
+        }
+        self.reach(bytes)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn more(&mut self, bytes: u64) -> Result<(), String> {
+        const STEP: u64 = 8 << 20;
+        crate::core::cancel::go_on()?;
+        let short = bytes - self.have;
+        // Half as much again, so a large set asks seldom; near the limit
+        // only the next step.
+        let room = take_now(short + STEP.max(bytes / 2))
+            .or_else(|| take_now(short + STEP))
+            .ok_or_else(|| NO_ROOM.to_string())?;
+        self.have += if room.bytes == 0 { short + STEP } else { room.bytes };
+        self.rooms.push(room);
+        Ok(())
     }
 }
 
@@ -277,5 +372,23 @@ mod tests {
         assert!(wait(limit().unwrap_or(u64::MAX / 2), 1 << 20, None, None).await.is_err() || limit().is_none());
         let small = room(LARGE as u64).await.expect("room for a megabyte");
         drop(small);
+        assert!(take_now(LARGE as u64).is_some());
+        assert!(take_now(u64::MAX / 2).is_none() || limit().is_none());
+    }
+
+    #[test]
+    fn a_value_is_refused_past_its_limit_and_a_growing_set_without_room() {
+        assert!(room_for_value(100, 100).expect("small").is_none());
+        assert!(room_for_value(LARGE as u64, 0).expect("room for a megabyte").is_some());
+        assert_eq!(room_for_value(1 << 30, 0).unwrap_err(), TOO_LONG);
+        let mut growth = Growth::default();
+        growth.reach(1000).expect("nothing asked");
+        assert_eq!(growth.have, 0);
+        growth.reach(LARGE as u64).expect("room for a megabyte");
+        assert!(growth.have > LARGE as u64);
+        assert!(growth.reach(growth.have - 1).is_ok());
+        if limit().is_some() {
+            assert_eq!(growth.reach(u64::MAX / 4).unwrap_err(), NO_ROOM);
+        }
     }
 }

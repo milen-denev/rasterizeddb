@@ -1361,6 +1361,7 @@ pub fn parse_json_where(tokens: &[Token]) -> Option<JsonExpr> {
             matches!(self.toks.get(self.pos), Some(Token::Next(k)) if k.eq_ignore_ascii_case(kind))
         }
         fn or(&mut self) -> JsonExpr {
+            crate::core::stack_limit::must();
             let mut branches = vec![self.and()];
             while self.next_is("or") {
                 self.pos += 1;
@@ -1394,6 +1395,7 @@ pub fn parse_json_where(tokens: &[Token]) -> Option<JsonExpr> {
             }
         }
         fn atom(&mut self) -> JsonExpr {
+            crate::core::stack_limit::must();
             if matches!(self.toks.get(self.pos), Some(Token::LPar)) {
                 let open = self.pos;
                 self.pos += 1;

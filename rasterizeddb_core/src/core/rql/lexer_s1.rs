@@ -530,6 +530,7 @@ pub fn strip_sql_comments(sql: &str) -> String {
 }
 
 pub fn recognize_query_purpose(query: &str) -> Option<QueryPurpose> {
+    crate::core::stack_limit::must();
     // Every SQL client terminates a statement with a semicolon. Stripping it
     // once here covers every statement kind, rather than each clause parser
     // having to tolerate one — the `WHERE` lexer rejected it as an unexpected

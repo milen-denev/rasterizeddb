@@ -706,6 +706,7 @@ impl DatabaseCatalog {
     }
 
     /// How many sessions are attached to the database `name`.
+    #[cfg(test)]
     pub(crate) fn sessions_of(&self, name: &str) -> usize {
         self.databases.get(name).map_or(0, |e| e.sessions.load(Ordering::Acquire))
     }

@@ -228,7 +228,8 @@ pub(crate) async fn serve_connection(
     peer_uid: Option<u32>,
     shared: StdArc<Shared>,
     over_limit: bool,
-    logging_in: crate::pgwire::proxied::LoggingIn,
+    // Held until it has.
+    logging_in: (crate::pgwire::proxied::LoggingIn, crate::core::arrivals::Arrival),
 ) -> io::Result<()> {
     let _ = peer_uid;
     #[cfg(unix)]
@@ -250,10 +251,13 @@ pub(crate) async fn serve_connection(
         n
     };
 
-    let deadline = crate::pgwire::proxied::login_time(shared.config.limits.handshake_timeout);
+    let deadline = crate::core::arrivals::login_time(shared.config.limits.handshake_timeout);
     let login = tokio::time::timeout(
         deadline,
-        handshake(&mut io, &shared, conn_id, &nonce, over_limit),
+        crate::core::arrivals::FROM.scope(
+            crate::core::arrivals::address_of(&peer),
+            handshake(&mut io, &shared, conn_id, &nonce, over_limit),
+        ),
     )
     .await;
     let (caps, user, database, login) = match login {
@@ -293,6 +297,7 @@ pub(crate) async fn serve_connection(
     // Logged in: packets up to max_allowed_packet, and read ahead.
     io.max_packet = super::packet::MAX_ALLOWED_PACKET;
     io.exact = false;
+    io.receiving.of(&database);
     let tls = io.stream.is_secure();
     let port = shared.config.tcp.as_ref().map(|t| t.1).unwrap_or(0);
     let mut session = Session {
@@ -595,7 +600,6 @@ async fn authenticate(
     plugin: &str,
     nonce: &[u8; 20],
 ) -> io::Result<Option<ProxiedLogin>> {
-    use crate::pgwire::proxied::password_matches;
     if plugin != PLUGIN {
         // AuthSwitchRequest to ours.
         let mut p = vec![0xfe];
@@ -635,6 +639,7 @@ async fn authenticate(
     let verifier = role.as_ref().and_then(|r| r.verifier.clone());
     let may_login = role.as_ref().map(|r| r.can_login).unwrap_or(false);
     let superuser = role.as_ref().map(|r| r.is_superuser).unwrap_or(false);
+    let blocking = tokio::runtime::Handle::current();
     let fingerprint = verifier.as_ref().map(|v| v.to_stored()).unwrap_or_default();
     let key = (database_name.to_string(), user.to_string());
     let login = ProxiedLogin {
@@ -666,7 +671,7 @@ async fn authenticate(
     }
     // Empty password.
     if response.is_empty() {
-        let proven = password_matches(verifier.as_ref(), user, "");
+        let proven = crate::auth::check_password(&blocking, database_name, verifier, user, "").await;
         return Ok((proven && may_login).then_some(login));
     }
     // Full authentication: the password itself, over TLS or the socket.
@@ -710,7 +715,7 @@ async fn authenticate(
     };
     // The password first, whatever the role is: a refusal that skipped it
     // came back sooner, which told a missing role from a wrong password.
-    let proven = password_matches(verifier.as_ref(), user, &password);
+    let proven = crate::auth::check_password(&blocking, database_name, verifier.clone(), user, &password).await;
     if !proven || !may_login {
         return Ok(None);
     }
@@ -911,6 +916,7 @@ impl Session {
                 let b = self.bridge.as_ref().unwrap();
                 *self.registered.cancel.lock() = Some((b.pid, b.key));
                 *self.registered.database.lock() = database.to_string();
+                self.io.receiving.of(database);
                 self.questions = self.shared.questions_of(database);
                 // Session settings carried over to the new session.
                 let mut replay = Vec::new();
@@ -1838,7 +1844,13 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn com_query(&mut self, sql: &[u8]) -> io::Result<()> {
-        let tokens = match lex::lex(sql, self.mode()) {
+        let mode = self.mode();
+        let nested = crate::core::stack_limit::refuse_nesting_by(sql, |text, i| lex::skip(text, i, mode));
+        if let Some((_, message)) = nested {
+            self.err(&MyError::new(1436, "HY000", message));
+            return Ok(());
+        }
+        let tokens = match lex::lex(sql, mode) {
             Ok(t) => t,
             Err(e) => {
                 self.err(&MyError::syntax(format!(
@@ -3575,7 +3587,13 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn com_prepare(&mut self, sql: &[u8]) -> io::Result<()> {
-        let tokens = match lex::lex(sql, self.mode()) {
+        let mode = self.mode();
+        let nested = crate::core::stack_limit::refuse_nesting_by(sql, |text, i| lex::skip(text, i, mode));
+        if let Some((_, message)) = nested {
+            self.err(&MyError::new(1436, "HY000", message));
+            return Ok(());
+        }
+        let tokens = match lex::lex(sql, mode) {
             Ok(t) => t,
             Err(e) => {
                 self.err(&MyError::syntax(format!(

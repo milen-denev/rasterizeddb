@@ -29,6 +29,7 @@ use super::sub::Subscription;
 use super::{Broker, BrokerError, BrokerHandle, DdlPolicy, ddl_policy};
 use crate::core::database::Database;
 use crate::core::listen::{self, Listeners, Sock, SocketSpec};
+use crate::core::receive::Receiving;
 
 /// How clients prove who they are.
 #[derive(Clone, Debug)]
@@ -73,11 +74,6 @@ const FLUSH_AT: usize = 1 << 20;
 const MAX_FETCH: usize = 64 << 20;
 /// The longest a fetch may wait.
 const MAX_WAIT: Duration = Duration::from_secs(60);
-
-/// How long a connection may stay logged out while a tenancy policy is
-/// installed: the port is every customer's, and a socket that never logs in
-/// belongs to none of them.
-const LOGIN_TIME: Duration = Duration::from_secs(30);
 
 /// Resolves at `by`; never when there is none.
 async fn until(by: Option<tokio::time::Instant>) {
@@ -172,6 +168,9 @@ pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, conf
                     return;
                 }
             };
+            if conn.authed {
+                listen::logged_in();
+            }
             if let Err(e) = conn.run(socket).await {
                 if !matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) {
                     log::warn!("broker: connection from {peer} ended: {e}");
@@ -198,7 +197,7 @@ pub(crate) struct Conn {
     /// names another.
     database: rclite::Arc<Database>,
     /// Keeps a database a login chose attached while the connection lives.
-    _session: Option<crate::core::database::catalog::SessionGuard>,
+    _session: listen::Attached,
     broker: Arc<Broker>,
     main: tokio::runtime::Handle,
     authed: bool,
@@ -212,6 +211,8 @@ pub(crate) struct Conn {
     push_tx: super::sub::Outbox,
     push_rx: crate::core::broker::sub::OutboxRx,
     parked: Vec<Parked>,
+    /// Room for the frame being received.
+    receiving: Receiving,
 }
 
 impl Conn {
@@ -226,7 +227,7 @@ impl Conn {
         Ok(Conn {
             database: served.default.clone(),
             served,
-            _session: None,
+            _session: listen::Attached::default(),
             broker,
             main,
             authed: trust,
@@ -237,6 +238,7 @@ impl Conn {
             push_tx,
             push_rx,
             parked: Vec::new(),
+            receiving: Receiving::default(),
         })
     }
 
@@ -245,7 +247,7 @@ impl Conn {
         let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
         // When a client that has not logged in is let go.
         let mut login_by = (!self.authed && crate::core::policy_hooks::installed())
-            .then(|| tokio::time::Instant::now() + LOGIN_TIME);
+            .then(|| tokio::time::Instant::now() + crate::core::arrivals::LOGIN_TIME);
         loop {
             // Frames already in the buffer run before reading more.
             let mut at = 0;
@@ -282,9 +284,7 @@ impl Conn {
             }
             inbuf.drain(..at);
             // One large frame does not keep its buffer for the connection's life.
-            if inbuf.is_empty() && inbuf.capacity() > 16 << 20 {
-                inbuf.shrink_to(64 * 1024);
-            }
+            self.receiving.shrink(&mut inbuf, 64 * 1024);
             self.release_parked(&mut out);
             while let Ok(f) = self.push_rx.try_recv() {
                 out.extend_from_slice(&f);
@@ -304,22 +304,25 @@ impl Conn {
             // A frame larger than the buffer's room: make room for it, in steps,
             // so a length a client claims is never allocated before its bytes
             // arrive; and none past the unauthenticated limit before AUTH.
+            let mut more = if inbuf.capacity() - inbuf.len() < 16 * 1024 { 64 * 1024 } else { 0 };
             if let Some(need) = wire::frame_need(&inbuf) {
                 let limit = if self.authed { wire::MAX_FRAME } else { UNAUTH_FRAME + wire::FRAME_HEADER };
                 if need > limit {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
                 }
                 if need > inbuf.capacity() {
-                    let step = (need - inbuf.len()).min(RESERVE_STEP);
-                    inbuf.reserve(step);
+                    more = more.max((need - inbuf.len()).min(RESERVE_STEP));
                 }
             }
-            if inbuf.capacity() - inbuf.len() < 16 * 1024 {
-                inbuf.reserve(64 * 1024);
+            if let Err(e) = self.receiving.reserve_in(&self.database.name, &mut inbuf, more) {
+                wire::error_frame(&mut out, 0, 0, Code::TooLarge, e);
+                let by = tokio::time::Instant::now() + Duration::from_secs(5);
+                write_by(&mut sock, &out, Some(by)).await?;
+                return Ok(());
             }
             let wait = self.park_wait();
             tokio::select! {
-                r = sock.read_buf(&mut inbuf) => {
+                r = self.receiving.wait(sock.read_buf(&mut inbuf)) => {
                     if r? == 0 {
                         return Ok(());
                     }
@@ -805,6 +808,7 @@ impl Conn {
         let req = Produce::decode(&mut Reader::new(&body[..Produce::LEN])).map_err(proto)?;
         let topic = self.broker.require_topic_id(req.topic)?;
         self.access.topic(&topic.name, Need::Produce)?;
+        self.broker.takes_messages()?;
         let batch = &mut body[Produce::LEN..];
         let (part, a) = self.broker.produce(&topic, req.partition, batch, true)?;
         let reply = |out: &mut Vec<u8>| {
@@ -839,6 +843,7 @@ impl Conn {
             (exchange, key, ack, mandatory, head)
         };
         self.access.publish(&exchange, &key)?;
+        self.broker.takes_messages()?;
         let batch = &mut body[head..];
         let routed = self.broker.publish(&exchange, &key, batch, true)?;
         if routed.is_empty() && mandatory {

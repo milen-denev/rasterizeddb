@@ -978,6 +978,8 @@ async fn run_subquery_scaled(
     need: SubqueryNeed,
     normalize: bool,
 ) -> Result<(Vec<crate::core::row::row::Row>, Option<Vec<u32>>), String> {
+    crate::core::stack_limit::check()?;
+    crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
     // A derived table in the subquery's own `FROM` — `(SELECT …) t`,
     // `(VALUES …) t(x)` — or a correlated scalar subquery in it, is
     // materialised here as the top level materialises
@@ -1362,6 +1364,8 @@ async fn run_subquery_serialized(
     database: &Arc<Database>,
     tx: TxId,
 ) -> Result<Vec<u8>, String> {
+    crate::core::stack_limit::check()?;
+    crate::core::cancel::step().await.map_err(|e| e.as_str().to_string())?;
     let folded = fold_where_constants_checked(sql)?;
     let sql = folded.as_str();
     // Its own subqueries resolved first, as [`run_subquery_scaled_body`]
@@ -17989,11 +17993,12 @@ fn fold_serialized(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err("a fold worker panicked".to_string())))
+                .map(|h| h.join().unwrap_or_else(|p| Err(crate::core::stack_limit::said(&*p).unwrap_or("a fold worker panicked").to_string())))
                 .collect()
         });
     for part in folded {
         folder.merge(part?);
+        folder.settle()?;
     }
     folder.finish_into(out)
 }
@@ -18098,11 +18103,12 @@ fn folded_cells<'p>(
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("a fold worker panicked".to_string())))
+            .map(|h| h.join().unwrap_or_else(|p| Err(crate::core::stack_limit::said(&*p).unwrap_or("a fold worker panicked").to_string())))
             .collect()
     });
     for part in folded {
         folder.merge(part?);
+        folder.settle()?;
     }
     Ok(Some(folder))
 }
@@ -26513,10 +26519,13 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
             };
             let response = match caught {
                 Ok(response) => response,
-                Err(_) => {
-                    error!("statement panicked; its transaction {} is aborted", tx);
-                    ddl_error("internal error: the statement panicked and was rolled back")
-                }
+                Err(payload) => match crate::core::stack_limit::said(&*payload) {
+                    Some(message) => ddl_error(message),
+                    None => {
+                        error!("statement panicked; its transaction {} is aborted", tx);
+                        ddl_error("internal error: the statement panicked and was rolled back")
+                    }
+                },
             };
             (response, blocker)
         };
@@ -28111,6 +28120,9 @@ async fn execute_with_need_inner(
     tx: TxId,
     need: SubqueryNeed,
 ) -> Vec<u8> {
+    if crate::core::stack_limit::low() {
+        return ddl_error(crate::core::stack_limit::MESSAGE);
+    }
     // A writing statement's foreign keys onto its own table are checked at
     // its end, once all its rows are in (`statement_foreign_keys`): the
     // statement runs again under that scope, which the statements it runs

@@ -93,11 +93,57 @@ fn write_usize(out: &mut Vec<u8>, n: usize) {
     write_i64(out, n as i64);
 }
 
+use crate::core::large_memory::LARGE;
+use crate::core::receive::{Receiving, SHARED_QUERY};
+
 /// RESP bytes into a buffer the connection writes out.
 pub struct Resp<'a> {
     pub out: &'a mut Vec<u8>,
     pub v3: bool,
+    /// Where the buffer's room is taken from as it grows large; `None` for a
+    /// reply that is not bounded: a write's, which is what the write took
+    /// out of the store and what its peers are told of.
+    pub(super) room: Option<&'a mut Receiving>,
+    /// A value found no room and was left out; see [`Resp::finish`].
+    full: bool,
 }
+
+impl<'a> Resp<'a> {
+    pub fn new(out: &'a mut Vec<u8>, v3: bool) -> Resp<'a> {
+        Resp { out, v3, room: None, full: false }
+    }
+
+    /// One whose large replies take room, and where customers share the
+    /// server are at most as large as a command may be.
+    pub(super) fn bounded(out: &'a mut Vec<u8>, v3: bool, room: &'a mut Receiving) -> Resp<'a> {
+        Resp { out, v3, room: Some(room), full: false }
+    }
+
+    /// Whether `more` bytes have room in a buffer that is, or becomes, large.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn fits(&mut self, more: usize) -> bool {
+        let Some(room) = &mut self.room else { return true };
+        let within = !crate::core::policy_hooks::installed() || self.out.len().saturating_add(more) <= SHARED_QUERY;
+        // With what frames the value.
+        self.full |= !within || room.reserve(self.out, more.saturating_add(32)).is_err();
+        !self.full
+    }
+
+    /// Ends the reply that began at `mark`: an error in its place when part
+    /// of it had no room.
+    #[inline]
+    pub(super) fn finish(&mut self, mark: usize) {
+        if self.full {
+            self.full = false;
+            self.out.truncate(mark);
+            self.error(TOO_LARGE);
+        }
+    }
+}
+
+/// The answer to a command whose reply had no room.
+const TOO_LARGE: &str = "OOM the reply is too large for the server to hold now; ask for less at a time";
 
 impl Reply for Resp<'_> {
     #[inline]
@@ -122,6 +168,9 @@ impl Reply for Resp<'_> {
     }
     #[inline]
     fn bulk(&mut self, b: &[u8]) {
+        if self.out.len() + b.len() >= LARGE && !self.fits(b.len()) {
+            return;
+        }
         self.out.push(b'$');
         write_usize(self.out, b.len());
         self.out.extend_from_slice(b"\r\n");
@@ -213,6 +262,9 @@ pub enum Item {
 pub struct Collect {
     pub done: Vec<Item>,
     stack: Vec<(Kind, usize, Vec<Item>)>,
+    /// What the values take, for a reply that is [bounded](Collect::bounded).
+    held: Option<(u64, crate::core::large_memory::Growth)>,
+    refused: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +274,33 @@ enum Kind {
 }
 
 impl Collect {
+    /// One whose large replies take room as they grow (a write's does not,
+    /// as [`Resp::room`] says).
+    pub fn bounded() -> Collect {
+        Collect { held: Some(Default::default()), ..Collect::default() }
+    }
+
+    /// Why the reply is not whole: some of it had no room.
+    pub fn refused(&mut self) -> Option<String> {
+        self.refused.take()
+    }
+
+    /// Whether a value of `len` bytes has room.
+    fn fits(&mut self, len: usize) -> bool {
+        let Some((bytes, room)) = &mut self.held else { return true };
+        if self.refused.is_some() {
+            return false;
+        }
+        // The value, and the row its reader makes of it.
+        *bytes += 2 * len as u64 + 64;
+        let taken = match crate::core::policy_hooks::installed() {
+            true => room.reach_value(*bytes),
+            false => room.reach(*bytes),
+        };
+        self.refused = taken.err();
+        self.refused.is_none()
+    }
+
     fn push(&mut self, item: Item) {
         let mut item = item;
         loop {
@@ -280,7 +359,8 @@ impl Reply for Collect {
         self.push(Item::Int(n));
     }
     fn bulk(&mut self, b: &[u8]) {
-        self.push(Item::Bulk(b.to_vec()));
+        let item = if self.fits(b.len()) { Item::Bulk(b.to_vec()) } else { Item::Null };
+        self.push(item);
     }
     fn null(&mut self) {
         self.push(Item::Null);
@@ -312,10 +392,46 @@ impl Reply for Collect {
 mod tests {
     use super::*;
 
+    /// A value named many times is copied as often as there is room, and the
+    /// reply is then an error; the reply before it stays.
+    #[test]
+    fn a_reply_without_room_is_an_error_and_a_small_one_asks_for_none() {
+        let mut out = Vec::new();
+        let mut room = Receiving::default();
+        room.of("reply_bounded");
+        let mut r = Resp::bounded(&mut out, false, &mut room);
+        r.ok();
+        let mark = r.out.len();
+        r.array(3);
+        r.bulk(b"small");
+        r.finish(mark);
+        assert_eq!(*r.out, b"+OK\r\n*3\r\n$5\r\nsmall\r\n");
+        r.out.truncate(mark);
+        r.array(2);
+        r.bulk(&vec![b'x'; 2 * LARGE]);
+        assert!(!r.full);
+        r.full = true;
+        r.bulk(&vec![b'x'; 2 * LARGE]);
+        r.finish(mark);
+        assert!(r.out.starts_with(b"+OK\r\n-OOM the reply is too large"), "one reply for one command");
+        assert!(!r.full, "the next command is asked anew");
+        assert!(crate::core::receive::by_database()["reply_bounded"] >= 2 * LARGE as u64);
+        drop(room);
+        assert!(!crate::core::receive::by_database().contains_key("reply_bounded"));
+
+        let mut c = Collect::bounded();
+        c.array(2);
+        c.bulk(b"one");
+        c.refused = Some("no room".into());
+        c.bulk(b"two");
+        assert_eq!(c.refused().as_deref(), Some("no room"));
+        assert_eq!(c.take(), Item::Array(vec![Item::Bulk(b"one".to_vec()), Item::Null]));
+    }
+
     #[test]
     fn resp2_and_resp3_frames() {
         let mut out = Vec::new();
-        let mut r = Resp { out: &mut out, v3: false };
+        let mut r = Resp::new(&mut out, false);
         r.array(3);
         r.int(-42);
         r.bulk(b"hi");
@@ -325,7 +441,7 @@ mod tests {
         r.double(1.5);
         assert_eq!(out, b"*3\r\n:-42\r\n$2\r\nhi\r\n$-1\r\n*2\r\n$1\r\nk\r\n$3\r\n1.5\r\n");
         let mut out = Vec::new();
-        let mut r = Resp { out: &mut out, v3: true };
+        let mut r = Resp::new(&mut out, true);
         r.map(1);
         r.bulk(b"k");
         r.double(3.0);

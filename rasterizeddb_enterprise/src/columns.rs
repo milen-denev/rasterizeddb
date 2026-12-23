@@ -1103,6 +1103,10 @@ impl ColumnCrypto for Cipher {
         named_in(store.as_deref(), sql)
     }
 
+    fn any(&self) -> bool {
+        ANY.load(Ordering::Acquire)
+    }
+
     fn rename_table(&self, store: &str, from: &str, to: &str) {
         let moved = edit_cols(store, |all| {
             let mut moved = false;

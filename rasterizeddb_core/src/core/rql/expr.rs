@@ -326,6 +326,7 @@ fn strip_trailing_spaces(expr: &mut Expr) {
 /// (`type_modifier::TextTypmod`), and a string compared with it is read the
 /// same way, as PostgreSQL's `bpchar` comparison reads both sides.
 pub fn yields_bpchar(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     use crate::core::rql::type_modifier::TextTypmod;
     match expr {
         // A legacy `CHAR` is `character(1)` too (`value_codec::legacy_char_text`).
@@ -400,6 +401,7 @@ fn blank_pad_text_branches<'a>(branches: impl Iterator<Item = &'a mut Expr>) {
 /// shown at (`DbType::BPCHAR`), when it has one: a column declared so, or a
 /// cast to the type.
 pub fn bpchar_width(expr: &Expr) -> Option<u32> {
+    crate::core::stack_limit::must();
     use crate::core::rql::type_modifier::TextTypmod;
     match expr {
         Expr::Column(f) if f.db_type == DbType::STRING => match f.text_typmod() {
@@ -1377,6 +1379,7 @@ fn subscript_element(base: &Expr) -> Option<DbType> {
 /// The element type code of an array expression that keeps one: a typed
 /// array column, or a slice of one (`a[2:3]`). `None` for any other.
 pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
+    crate::core::stack_limit::must();
     use crate::core::rql::type_modifier::TextTypmod;
     match expr {
         Expr::Column(f) if f.db_type == DbType::ARRAY => match f.text_typmod() {
@@ -1536,6 +1539,7 @@ pub(crate) fn is_predicate(text: &str) -> bool {
 }
 
 pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
+    crate::core::stack_limit::check()?;
     let text = text.trim();
     // Each step over a large text copies it again: one the memory guard
     // ended stops here. What takes this for no expression is stopped before
@@ -2855,6 +2859,7 @@ fn arm_value(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
 }
 
 fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
+    crate::core::stack_limit::check()?;
     let end = case_block_end(text).ok_or_else(|| "CASE has no END".to_string())?;
     if text[end..].trim() != "" {
         return Err("trailing text after END".to_string());
@@ -2951,6 +2956,7 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
 /// Parses a boolean condition: comparisons joined by `AND`/`OR`, with
 /// parentheses for grouping. `OR` binds loosest, so it is split first.
 pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
+    crate::core::stack_limit::check()?;
     let text = text.trim();
     // `s ~ 'x'`, `!~`, `~*`, `!~*`: the `regexp_like` calls they mean, as a
     // WHERE lowers them; the condition grammar reads no `~`.
@@ -3491,6 +3497,7 @@ fn split_on_keyword(text: &str, keyword: &str) -> Option<Vec<String>> {
 /// Two-valued, like [`eval_condition`]: a comparison with NULL is false, so
 /// `AND`/`OR` see plain booleans.
 pub fn eval_cond(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<bool, String> {
+    crate::core::stack_limit::check()?;
     Ok(match cond {
         Cond::Not(_) => eval_cond_3vl(cond, row, schema)? == Some(true),
         Cond::Cmp(c) => eval_condition(c, row, schema)?,
@@ -3521,6 +3528,7 @@ pub fn eval_cond(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<bool,
 /// it is FALSE, so `x > 0` and `x IS NULL OR x > 0` both pass a NULL `x`,
 /// where [`eval_cond`]'s two values read the first as FALSE.
 pub fn eval_cond_3vl(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<Option<bool>, String> {
+    crate::core::stack_limit::check()?;
     Ok(match cond {
         Cond::Not(inner) => eval_cond_3vl(inner, row, schema)?.map(|b| !b),
         Cond::Cmp(c) => eval_condition_3vl(c, row, schema)?,
@@ -3550,6 +3558,7 @@ pub fn eval_cond_3vl(cond: &Cond, row: &Row, schema: &[SchemaField]) -> Result<O
 }
 
 pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, String> {
+    crate::core::stack_limit::check()?;
     use crate::core::rql::join::find_keyword;
 
     let text = text.trim();
@@ -3700,7 +3709,10 @@ fn text_against_number(left: &Expr, op: &str, right: &Expr) -> Result<(), String
 /// Whether `message` is a value's input error: a constant that is not a value
 /// of the type it is read as (22P02), or one past its range (22003).
 pub(crate) fn is_input_error(message: &str) -> bool {
-    message.starts_with("invalid input syntax for type ")
+    message == crate::core::stack_limit::MESSAGE
+        || message == crate::core::large_memory::NO_ROOM
+        || message == crate::core::large_memory::TOO_LONG
+        || message.starts_with("invalid input syntax for type ")
         || (message.starts_with("value \"") && message.contains("\" is out of range for type "))
         || (message.starts_with('"') && message.contains("\" is out of range for type "))
 }
@@ -3809,6 +3821,7 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
 /// that may be a date or a time (`a + interval '1 hour'` reads as `bigint`
 /// there, and its literal is a timestamp): those keep comparing as before.
 fn certain_type(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     let number = |t: DbType| {
         matches!(
             t,
@@ -3892,6 +3905,7 @@ fn bytea_operands(lhs: &Expr, a: &Value, rhs: &Expr, b: &Value) -> Option<(Vec<u
 }
 
 pub fn yields_timestamp(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     match expr {
         Expr::Column(f) => f.literal_type() == DbType::TIMESTAMP,
         Expr::Cast(_, db_type) => *db_type == DbType::TIMESTAMP,
@@ -4059,6 +4073,7 @@ pub fn trailing_cast(text: &str) -> Option<(&str, &str)> {
 pub fn cond_columns(cond: &Cond) -> Vec<SchemaField> {
     let mut out: Vec<SchemaField> = Vec::new();
     fn walk(cond: &Cond, out: &mut Vec<SchemaField>) {
+        crate::core::stack_limit::must();
         match cond {
             Cond::Cmp(c) => {
                 for field in condition_columns(c) {
@@ -4105,6 +4120,7 @@ pub(crate) fn keys_test(expr: &Expr) -> Option<(&SchemaField, std::sync::Arc<cra
 }
 
 pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
+    crate::core::stack_limit::must();
     fn walk(expr: &Expr, out: &mut Vec<SchemaField>) {
         match expr {
             Expr::Column(field) => {
@@ -4158,6 +4174,7 @@ pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
             }
             Expr::Case { whens, otherwise } => {
                 fn walk_cond(cond: &Cond, out: &mut Vec<SchemaField>) {
+                    crate::core::stack_limit::must();
                     match cond {
                         Cond::Cmp(c) => {
                             walk(&c.left, out);
@@ -4239,6 +4256,7 @@ fn unify_literal_types(args: &mut [Expr]) {
 }
 
 pub fn static_type(expr: &Expr) -> DbType {
+    crate::core::stack_limit::must();
     match expr {
         Expr::Truth(_) => DbType::BOOL,
         Expr::Null => DbType::STRING,
@@ -4488,6 +4506,7 @@ pub fn static_type(expr: &Expr) -> DbType {
 /// A product is computed at the engine scale, so its places stop there. A
 /// constant's places are those its value needs, so `1.50` counts as `1.5`.
 pub fn display_scale(expr: &Expr) -> Option<u32> {
+    crate::core::stack_limit::must();
     use crate::core::value_codec::DECIMAL_SCALE;
     let integer = |t: &DbType| {
         matches!(
@@ -5304,6 +5323,10 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
                 None => vec![' '],
             };
             let length = length.clamp(0, i64::from(crate::core::rql::type_modifier::MAX_TEXT_LENGTH)) as usize;
+            // The text made, and the characters both are taken from.
+            let filled: usize = fill.iter().map(|c| c.len_utf8()).sum();
+            let padded = text.len() + if fill.is_empty() { 0 } else { (length / fill.len() + 1).saturating_mul(filled) };
+            let _room = crate::core::large_memory::room_for_value(padded as u64, 4 * (text.len() + fill.len()) as u64)?;
             let chars: Vec<char> = text.chars().collect();
             if chars.len() >= length || fill.is_empty() {
                 string(chars.iter().take(length).collect())
@@ -5359,7 +5382,17 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Value::Null);
             }
-            string(as_text(&args[0]).replace(&as_text(&args[1]), &as_text(&args[2])))
+            let (text, from, to) = (as_text(&args[0]), as_text(&args[1]), as_text(&args[2]));
+            // Counted only where the answer could be a large one.
+            let most = (text.len() + 1).saturating_mul(to.len().max(1));
+            let _room = if to.len() > from.len() && most >= crate::core::large_memory::LARGE {
+                crate::core::cancel::long_work(text.len())?;
+                let whole = text.len() + text.matches(from.as_str()).count().saturating_mul(to.len() - from.len());
+                crate::core::large_memory::room_for_value(whole as u64, 0)?
+            } else {
+                None
+            };
+            string(text.replace(from.as_str(), &to))
         }
         // A timestamp floored to a unit, which is what a `GROUP BY` over time
         // buckets on. Microseconds since the epoch, so truncation is integer
@@ -5417,7 +5450,7 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
             return Err(crate::core::text_search::Config::read(&as_text(&args[0])).expect_err("just looked up"));
         }
         TextFunc::ToTsVector => Value::Data {
-            bytes: crate::core::text_search::to_tsvector(&as_text(&args[0]), &as_text(&args[1])).into_bytes(),
+            bytes: crate::core::text_search::to_tsvector_asking(&as_text(&args[0]), &as_text(&args[1]))?.into_bytes(),
             db_type: DbType::TSVECTOR,
         },
         TextFunc::ToTsQuery => {
@@ -5841,6 +5874,7 @@ fn empty_query_notice(query: String) -> String {
 /// Whether an expression is a `tsquery`, which is held as its text: a call
 /// that makes one, or two joined with `||`.
 pub(crate) fn is_tsquery(e: &Expr) -> bool {
+    crate::core::stack_limit::must();
     match e {
         Expr::Call(
             TextFunc::ToTsQuery | TextFunc::PlainToTsQuery | TextFunc::PhraseToTsQuery | TextFunc::WebsearchToTsQuery,
@@ -6432,6 +6466,7 @@ fn numeric_literal_arith(lhs: &Expr, a: &Value, op: ArithOp, rhs: &Expr, b: &Val
 /// integer at run time, and a float literal against an integer is float
 /// arithmetic — converting it there would change the answer's type.
 fn always_decimal(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     match expr {
         Expr::Column(field) => field.db_type == DbType::DECIMAL,
         Expr::Literal { db_type, .. } => *db_type == DbType::DECIMAL,
@@ -6896,6 +6931,7 @@ pub(crate) const PAST_38_DIGITS: &str = "the value of a NUMERIC expression needs
 /// [`pg_numeric`] asks it of every arithmetic node on every row, and
 /// `static_type` re-derives each operand's type several times over.
 pub(crate) fn integer_typed(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     let integer = |t: &DbType| {
         matches!(
             t,
@@ -6931,6 +6967,7 @@ pub(crate) fn pg_numeric(
     row: &Row,
     schema: &[SchemaField],
 ) -> Result<Option<Option<crate::core::rql::wide_numeric::AnyNum>>, String> {
+    crate::core::stack_limit::check()?;
     use crate::core::rql::pg_numeric::{self as pgn, PgNum};
     use crate::core::rql::wide_numeric::AnyNum;
     let integer = |t: &DbType| {
@@ -7233,6 +7270,7 @@ fn numeric_product_or_quotient(expr: &Expr) -> bool {
 fn reads_wide_decimal(expr: &Expr, schema: &[SchemaField]) -> bool {
     let _ = schema;
     fn wide_cond(cond: &Cond) -> bool {
+        crate::core::stack_limit::must();
         match cond {
             Cond::Cmp(c) => wide(&c.left) || c.right.as_deref().is_some_and(wide),
             Cond::And(parts) | Cond::Or(parts) => parts.iter().any(wide_cond),
@@ -7240,6 +7278,7 @@ fn reads_wide_decimal(expr: &Expr, schema: &[SchemaField]) -> bool {
         }
     }
     fn wide(expr: &Expr) -> bool {
+        crate::core::stack_limit::must();
         match expr {
             Expr::Column(f) => {
                 f.db_type == DbType::DECIMAL && f.scale.is_some_and(|s| s > crate::core::value_codec::DECIMAL_SCALE)
@@ -7278,6 +7317,7 @@ fn exact_numeric(
     schema: &[SchemaField],
     places: u32,
 ) -> Result<Option<Option<ExactNumber>>, String> {
+    crate::core::stack_limit::check()?;
     let integer = |t: &DbType| {
         matches!(
             t,
@@ -8587,6 +8627,7 @@ fn top_level_power(text: &str) -> Option<usize> {
 /// travels as the `STRING` it is stored as; this is what says otherwise, for
 /// `pg_typeof` and a describe.
 pub(crate) fn yields_json_text(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
     match expr {
         Expr::Column(field) => field.json_text,
         Expr::JsonPath { column, as_text, .. } => column.json_text && !as_text,
@@ -9366,6 +9407,7 @@ fn distance_over<'a>(
 }
 
 pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
+    crate::core::stack_limit::check()?;
     Ok(match expr {
         Expr::Null => Value::Null,
         Expr::Literal { bytes, db_type } => Value::Data {
@@ -9437,6 +9479,9 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             };
             let a = operand(lhs)?;
             let b = operand(rhs)?;
+            // `s := s || s` doubles a value at every turn.
+            let bytes_of = |v: &Value| if let Value::Data { bytes, .. } = v { bytes.len() as u64 } else { 0 };
+            let _room = crate::core::large_memory::room_for_value(bytes_of(&a) + bytes_of(&b), 0)?;
             let array_side = |e: &Expr, v: &Value| {
                 static_type(e) == DbType::ARRAY || matches!(v, Value::Data { db_type: DbType::ARRAY, .. })
             };
@@ -9995,6 +10040,7 @@ pub fn eval_condition(
     row: &Row,
     schema: &[SchemaField],
 ) -> Result<bool, String> {
+    crate::core::stack_limit::check()?;
     // A comparison with NULL is unknown, which is not true.
     Ok(eval_condition_3vl(condition, row, schema)? == Some(true))
 }
@@ -10006,6 +10052,7 @@ pub fn eval_condition_3vl(
     row: &Row,
     schema: &[SchemaField],
 ) -> Result<Option<bool>, String> {
+    crate::core::stack_limit::check()?;
     // A NUMERIC with more places than the engine's, compared exactly: read
     // through the engine it was refused for the places past nine, so `CASE
     // WHEN a > 1` failed on a NUMERIC(20,12) value with digits there.

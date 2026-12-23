@@ -108,9 +108,8 @@ pub fn start(limit: u64) {
         return;
     }
     let _ = std::thread::Builder::new().name("rdb-memory-guard".into()).spawn(move || {
-        // When the guard last ended a statement, and whether it then ended
-        // the rest.
-        let mut acted: Option<(Instant, bool)> = None;
+        // When the guard last ended a statement, and how far it then went.
+        let mut acted: Option<(Instant, Step)> = None;
         // The resident size when the guard last ended statements.
         let mut acted_at_rss = 0u64;
         // When freed memory may next be handed back.
@@ -146,13 +145,16 @@ pub fn start(limit: u64) {
                 continue;
             }
             let now = Instant::now();
-            let everyone = match acted {
-                None => false,
+            let shared = crate::core::policy_hooks::installed();
+            let step = match acted {
+                None => Step::One,
                 // Still climbing well past where a statement was ended: the
                 // ended one has not stopped, or others grow with it.
-                Some((_, false)) if rss >= acted_at_rss.saturating_add(limit / ESCALATE_GROWTH) => true,
+                Some((_, last)) if last != Step::Everyone && rss >= acted_at_rss.saturating_add(limit / ESCALATE_GROWTH) => {
+                    last.next(shared)
+                }
                 Some((at, _)) if now.duration_since(at) < GRACE => continue,
-                Some(_) => {
+                Some((_, last)) => {
                     // What the ended statements freed, handed back before
                     // the size is judged again.
                     crate::release_freed_memory();
@@ -163,11 +165,12 @@ pub fn start(limit: u64) {
                             log::warn!("resident memory {} is under the limit {} again", human(rss), human(limit));
                             continue;
                         }
-                        _ => true,
+                        _ => last.next(shared),
                     }
                 }
             };
-            let ended = end_statements(everyone);
+            let everyone = step == Step::Everyone;
+            let ended = end_statements(step, shared);
             acted_at_rss = rss;
             if ended > 0 {
                 CANCELS.fetch_add(ended as u64, Ordering::Relaxed);
@@ -175,7 +178,11 @@ pub fn start(limit: u64) {
                     "resident memory {} is over the limit {} (--memory-limit): ended {}",
                     human(rss),
                     human(limit),
-                    if everyone { format!("all {ended} running statements") } else { "the statement holding the most memory".into() }
+                    match step {
+                        Step::Everyone => format!("all {ended} running statements"),
+                        Step::Database => format!("all {ended} running statements of the database holding the most memory"),
+                        Step::One => "the statement holding the most memory".into(),
+                    }
                 );
             }
             // Over the limit with no client statement to end (the caches, a
@@ -192,7 +199,7 @@ pub fn start(limit: u64) {
             } else {
                 now
             };
-            acted = Some((next, everyone));
+            acted = Some((next, step));
         }
     });
 }
@@ -209,13 +216,75 @@ fn shed(rss: u64, cached: u64, drop: impl FnOnce(), measure: impl FnOnce() -> Op
     Some(measure().unwrap_or(rss))
 }
 
-/// Ends the client statement holding the most memory (the oldest when none
-/// charged any), or every one; how many.
-fn end_statements(everyone: bool) -> usize {
-    end_among(crate::core::cancel::running_statements(), everyone)
+/// How far the guard goes to get under its limit. Where customers share the
+/// server, the one whose statements hold the most pays for it first, with
+/// one statement and then with all of its own; the others' are ended only
+/// when that was not enough.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    One,
+    Database,
+    Everyone,
 }
 
-fn end_among(mut running: Vec<std::sync::Arc<crate::core::cancel::StatementCancel>>, everyone: bool) -> usize {
+impl Step {
+    fn next(self, shared: bool) -> Step {
+        match self {
+            Step::One if shared => Step::Database,
+            _ => Step::Everyone,
+        }
+    }
+}
+
+type Statement = std::sync::Arc<crate::core::cancel::StatementCancel>;
+
+/// Ends the client statement holding the most memory (the oldest when none
+/// charged any), or those of `step`; how many. A connection still sending a
+/// large command (`core::receive`) counts as a statement that holds it.
+fn end_statements(step: Step, shared: bool) -> usize {
+    use crate::core::{cancel, receive};
+    if step == Step::Everyone {
+        return end_among(cancel::running_statements(), true) + receive::close(None, true);
+    }
+    if !shared {
+        let ended = end_among(cancel::running_statements(), false);
+        return if ended == 0 { receive::close(None, false) } else { ended };
+    }
+    let running = cancel::running_by_database();
+    let buffers = receive::by_database();
+    let Some(database) = largest_database(&running, &buffers) else { return 0 };
+    let mine: Vec<Statement> = running.into_iter().filter(|(d, _)| *d == database).map(|(_, s)| s).collect();
+    if step == Step::Database {
+        return end_among(mine, true) + receive::close(Some(&database), true);
+    }
+    let most = mine.iter().filter(|s| s.tripped().is_none()).map(|s| s.holding()).max();
+    if most.is_none_or(|m| receive::largest(Some(&database)) > m) {
+        let closed = receive::close(Some(&database), false);
+        if closed > 0 {
+            return closed;
+        }
+    }
+    end_among(mine, false)
+}
+
+/// The database whose statements and buffers hold the most, an ended
+/// statement that has not stopped yet included; that of the oldest statement
+/// when nothing is counted.
+fn largest_database(
+    running: &[(String, Statement)],
+    buffers: &std::collections::HashMap<String, u64>,
+) -> Option<String> {
+    let mut totals = buffers.clone();
+    for (database, statement) in running {
+        *totals.entry(database.clone()).or_insert(0) += statement.holding();
+    }
+    match totals.into_iter().max_by_key(|(_, bytes)| *bytes) {
+        Some((database, bytes)) if bytes > 0 => Some(database),
+        _ => running.iter().min_by_key(|(_, s)| s.started()).map(|(d, _)| d.clone()),
+    }
+}
+
+fn end_among(mut running: Vec<Statement>, everyone: bool) -> usize {
     use crate::core::cancel::CancelReason;
     running.retain(|s| s.tripped().is_none());
     if everyone {
@@ -430,6 +499,38 @@ mod tests {
         assert_eq!(end_among(vec![old.clone(), big.clone()], false), 1);
         assert_eq!(big.tripped(), Some(CancelReason::OutOfMemory));
         assert_eq!(old.tripped(), None);
+    }
+
+    /// The database is chosen by what all of its statements hold, so one
+    /// customer's hundred middling statements go before another's single
+    /// larger one; and everybody's only after all of that database's.
+    #[test]
+    fn the_database_holding_the_most_is_chosen_by_its_total() {
+        let many: Vec<_> = (0..4).map(|_| Arc::new(StatementCancel::new(None))).collect();
+        many.iter().for_each(|s| s.charge(10 << 20));
+        let single = Arc::new(StatementCancel::new(None));
+        single.charge(30 << 20);
+        let mut running: Vec<(String, Statement)> = many.iter().map(|s| ("many".to_string(), s.clone())).collect();
+        running.push(("single".to_string(), single.clone()));
+        let none = std::collections::HashMap::new();
+        assert_eq!(largest_database(&running, &none).as_deref(), Some("many"));
+        // One already told to stop, and still holding, keeps its database first.
+        many[0].flag(CancelReason::OutOfMemory);
+        assert_eq!(largest_database(&running, &none).as_deref(), Some("many"));
+        // What a connection is sending counts too.
+        let sending = std::collections::HashMap::from([("single".to_string(), 20 << 20)]);
+        assert_eq!(largest_database(&running, &sending).as_deref(), Some("single"));
+        // Nothing counted: the oldest statement's.
+        let old = Arc::new(StatementCancel::new(None));
+        std::thread::sleep(Duration::from_millis(5));
+        let young = Arc::new(StatementCancel::new(None));
+        let bare = vec![("young".to_string(), young), ("old".to_string(), old)];
+        assert_eq!(largest_database(&bare, &none).as_deref(), Some("old"));
+        assert_eq!(largest_database(&[], &none), None);
+
+        assert_eq!(Step::One.next(true), Step::Database);
+        assert_eq!(Step::Database.next(true), Step::Everyone);
+        assert_eq!(Step::One.next(false), Step::Everyone, "without customers, as before");
     }
 
     /// One reading a large text holds what it was given for that.

@@ -2986,6 +2986,7 @@ pub(crate) fn split_top_level_commas(text: &str) -> Vec<String> {
 /// Accepts `FROM a [AS] x JOIN b [AS] y ON x.c = y.d [JOIN …]`, with `INNER`,
 /// `LEFT [OUTER]`, `RIGHT [OUTER]`, `FULL [OUTER]` and `CROSS` joins.
 pub fn parse_from_clause(from_clause: &str) -> Result<Vec<RelationRef>, String> {
+    crate::core::stack_limit::check()?;
 
     // `FROM a, b` is a cross join written the old way. Each top-level comma
     // starts a new relation that pairs with everything before it; the parts
@@ -4445,6 +4446,7 @@ fn without_untrue_branches(conjunct: &str) -> Option<String> {
 /// `FALSE`, `NULL`, `1 = 0`, `'a' = 'b'`, `5 IS NULL`, or an `AND` with one
 /// of them.
 fn never_true(branch: &str) -> bool {
+    crate::core::stack_limit::must();
     let text = strip_enclosing_parens(branch);
     if split_top_level_or(text).len() > 1 || is_disjunction(text) {
         return false;
@@ -7744,6 +7746,7 @@ pub(crate) fn pg_column_name(text: &str) -> String {
 /// call, 1 for a fallback such as `case` or a cast's type name. A cast or a
 /// `CASE` keeps its operand's name only when that is a strong one.
 fn figure_column_name(text: &str) -> Option<(String, u8)> {
+    crate::core::stack_limit::must();
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -7835,6 +7838,7 @@ fn cast_name(operand: Option<(String, u8)>, type_name: &str) -> Option<(String, 
 /// Whether `text` is one operand — a name, a constant, a call, a
 /// parenthesised group or a cast of one — rather than operators over several.
 fn is_single_operand(text: &str) -> bool {
+    crate::core::stack_limit::must();
     let text = text.trim();
     if text.is_empty() {
         return false;

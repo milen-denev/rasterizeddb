@@ -293,8 +293,45 @@ impl Drop for Session {
     }
 }
 
+/// Whether the client is still there, asked while a shard runs its
+/// statement: nobody reads the client's socket meanwhile, so one that left
+/// was noticed when the statement ended, and its locks and its CPU stayed
+/// taken until then.
+#[derive(Default)]
+pub(crate) struct ClientWatch {
+    probe: Option<rastcp::peer::PeerProbe>,
+    /// One timer for the session, not one for each statement: a short
+    /// statement does not wait for its tick.
+    every: Option<tokio::time::Interval>,
+}
+
+impl ClientWatch {
+    pub(crate) fn new(probe: Option<rastcp::peer::PeerProbe>) -> ClientWatch {
+        ClientWatch { probe, every: None }
+    }
+
+    /// Returns once the client has closed its connection.
+    async fn left(&mut self) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+        let Some(probe) = &self.probe else { return std::future::pending().await };
+        let every = self.every.get_or_insert_with(|| {
+            let mut every = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            every
+        });
+        loop {
+            every.tick().await;
+            if probe.gone() {
+                return;
+            }
+        }
+    }
+}
+
 pub struct Session {
     pub(crate) core: Rc<Core>,
+    /// Whether the client is still there.
+    pub(crate) watch: ClientWatch,
     pub(crate) login: Login,
     pub(crate) route_key: Option<OwnedKey>,
     pub(crate) local_key: Option<OwnedKey>,
@@ -479,6 +516,7 @@ impl Session {
         let unrouted = core.shared.cfg.unrouted;
         Session {
             core,
+            watch: ClientWatch::default(),
             login,
             route_key: None,
             local_key: None,
@@ -573,6 +611,21 @@ impl Session {
     /// shard is unknown.
     async fn statement_timed_out(&mut self, link: &crate::core::Link, shard: u32, limit: std::time::Duration) -> Outcome {
         self.core.counters.borrow_mut().lost_08007 += 1;
+        self.stop_on(link, shard).await;
+        let secs = limit.as_secs();
+        log::warn!("database {}: shard {shard} gave no answer in {secs} s; the statement was cancelled there", self.login.database);
+        let message = format!("canceling statement: shard {shard} gave no answer within {secs} s (shard_statement_timeout_secs)");
+        if self.txn.status != b'I' {
+            pg::error(&mut self.out, "FATAL", "57014", &format!("{message}; the transaction's outcome is unknown"));
+            return Outcome::Close;
+        }
+        self.error_ready("57014", &message);
+        Outcome::Done { error: true }
+    }
+
+    /// Cancels what this session runs on `shard` and closes its virtual
+    /// session there.
+    async fn stop_on(&mut self, link: &crate::core::Link, shard: u32) {
         if let Some(vs) = self.vs.remove(&shard) {
             let grace = std::time::Duration::from_secs(5);
             let cancel = Request::Cancel { backend_key: vs.backend_key }.encode();
@@ -583,15 +636,6 @@ impl Session {
                 t.retain(|&(s, k)| (s, k) != (shard, vs.backend_key));
             }
         }
-        let secs = limit.as_secs();
-        log::warn!("database {}: shard {shard} gave no answer in {secs} s; the statement was cancelled there", self.login.database);
-        let message = format!("canceling statement: shard {shard} gave no answer within {secs} s (shard_statement_timeout_secs)");
-        if self.txn.status != b'I' {
-            pg::error(&mut self.out, "FATAL", "57014", &format!("{message}; the transaction's outcome is unknown"));
-            return Outcome::Close;
-        }
-        self.error_ready("57014", &message);
-        Outcome::Done { error: true }
     }
 
     pub(crate) fn error_ready(&mut self, sqlstate: &str, message: &str) {
@@ -1935,17 +1979,30 @@ impl Session {
         payload.extend_from_slice(msgs);
         Request::finish_pg(&mut payload);
         let req = payload;
-        let first = match self.core.shared.cfg.shard_statement_timeout {
-            None => link.call(&self.core, &req).await,
-            Some(limit) => match tokio::time::timeout(limit, link.call(&self.core, &req)).await {
-                Ok(r) => r,
-                Err(_) => {
-                    self.core.give_back(req);
-                    return Ok(self.statement_timed_out(&link, shard, limit).await);
-                }
-            },
+        let limit = self.core.shared.cfg.shard_statement_timeout;
+        let core = &self.core;
+        let answer = async {
+            let call = link.call(core, &req);
+            match limit {
+                None => Ok(call.await),
+                Some(limit) => tokio::time::timeout(limit, call).await.map_err(|_| limit),
+            }
+        };
+        let first = tokio::select! {
+            biased;
+            first = answer => Some(first),
+            _ = self.watch.left() => None,
         };
         self.core.give_back(req);
+        let first = match first {
+            Some(Ok(r)) => r,
+            Some(Err(limit)) => return Ok(self.statement_timed_out(&link, shard, limit).await),
+            None => {
+                log::debug!("database {}: a client left while shard {shard} ran its statement; it is stopped", self.login.database);
+                self.stop_on(&link, shard).await;
+                return Ok(Outcome::Close);
+            }
+        };
 
         let mut resp = match first {
             Ok(r) => r,
@@ -2773,6 +2830,25 @@ fn push_close(out: &mut Vec<u8>, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client that closed is noticed while its statement runs, whatever
+    /// it sent before; one that is there is waited for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_that_left_is_noticed() {
+        use std::os::fd::AsFd;
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut watch = ClientWatch::new(rastcp::peer::PeerProbe::of(server.as_fd()));
+        let soon = std::time::Duration::from_millis(1500);
+        assert!(tokio::time::timeout(soon, watch.left()).await.is_err(), "the client is there");
+        client.write_all(b"left unread").await.unwrap();
+        drop(client);
+        tokio::time::timeout(soon * 4, watch.left()).await.expect("the client left");
+        assert!(tokio::time::timeout(soon, ClientWatch::default().left()).await.is_err(), "nobody to ask after");
+    }
 
     #[test]
     fn a_batchs_latest_parse_of_a_name_is_the_one_meant() {

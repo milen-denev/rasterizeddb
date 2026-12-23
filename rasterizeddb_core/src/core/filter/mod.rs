@@ -1327,6 +1327,7 @@ impl TableFilters {
     /// Evaluate one node. `None` means "all ones" — no information — which is
     /// the identity for AND and absorbing for OR.
     fn eval(&self, e: &sarg::MaskExpr, n_slots: u64, scratch: &mut [u64]) -> Option<Vec<u64>> {
+        crate::core::stack_limit::must();
         use sarg::MaskExpr;
         match e {
             MaskExpr::All => None,

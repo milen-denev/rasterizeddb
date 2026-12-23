@@ -222,6 +222,7 @@ impl Parser<'_> {
     }
 
     fn or(&mut self) -> Result<Cond, TsqlError> {
+        crate::core::stack_limit::must();
         let mut left = self.and()?;
         while self.peek() == Some(&Lexed::Or) {
             self.at += 1;
@@ -308,6 +309,7 @@ impl Parser<'_> {
     }
 
     fn term(&mut self) -> Result<Cond, TsqlError> {
+        crate::core::stack_limit::must_spare(self.at);
         match self.peek().cloned() {
             Some(Lexed::Open) => {
                 self.at += 1;
@@ -419,6 +421,7 @@ impl Parser<'_> {
 /// Folds neighbouring parts of one kind into one query, so a condition of
 /// words alone is one `@@` the index answers in one lookup.
 fn fold(c: Cond) -> Cond {
+    crate::core::stack_limit::must();
     let join = |a: Cond, b: Cond, op: &str, make: fn(Box<Cond>, Box<Cond>) -> Cond| match (fold(a), fold(b)) {
         (Cond::Leaf { stems: s1, query: q1 }, Cond::Leaf { stems: s2, query: q2 }) if s1 == s2 => Cond::Leaf {
             stems: s1,
@@ -439,6 +442,7 @@ fn configuration(stems: bool) -> &'static str {
 }
 
 fn render(c: &Cond, document: &str) -> String {
+    crate::core::stack_limit::must();
     match c {
         Cond::Leaf { stems, query } => {
             let cfg = configuration(*stems);
@@ -452,6 +456,7 @@ fn render(c: &Cond, document: &str) -> String {
 
 /// A rank for a condition: the sum of each positive part's `ts_rank`.
 fn rank(c: &Cond, document: &str) -> String {
+    crate::core::stack_limit::must();
     match c {
         Cond::Leaf { stems, query } => {
             let cfg = configuration(*stems);

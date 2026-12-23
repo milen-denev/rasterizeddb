@@ -106,10 +106,7 @@ impl Created {
     fn save(&self) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
         let text: String = self.at.iter().map(|(n, us)| format!("{n} {us}\n")).collect();
-        let tmp = path.with_extension("created-tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+        crate::replace_file(path, text.as_bytes())
     }
 }
 
@@ -293,11 +290,7 @@ impl Directory {
             }
             text.push('\n');
         }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        // Opened for writing: Windows refuses to flush a read-only handle.
-        std::fs::OpenOptions::new().write(true).open(&tmp).and_then(|f| f.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+        crate::replace_file(path, text.as_bytes())
     }
 
     /// Whether `sql` is a tenant statement, without acting on it: the
@@ -1060,6 +1053,25 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let d = Directory::open(Some(t.path().join("tenants"))).unwrap();
         (t, d)
+    }
+
+    /// What a customer once planted beside the operator's file (a ledger's
+    /// anchor made directories) stops no change of a tenant.
+    #[test]
+    fn a_planted_temporary_name_stops_no_tenant_change() {
+        let (t, d) = dir();
+        for planted in ["tenants.tmp", "tenants.created-tmp", "tenants.approvals.tmp"] {
+            std::fs::create_dir(t.path().join(planted)).unwrap();
+        }
+        d.rewrite("CREATE TENANT acme OWNER o PASSWORD 'p' LIMITS (connections = 5)").unwrap().unwrap();
+        let again = Directory::open(Some(t.path().join("tenants"))).unwrap();
+        assert_eq!(again.limits("acme").unwrap().max_connections, Some(5));
+        // Nothing of the writing is left beside the files.
+        let left = std::fs::read_dir(t.path()).unwrap().filter(|f| {
+            let f = f.as_ref().unwrap();
+            f.file_type().unwrap().is_file() && f.file_name().to_string_lossy().ends_with(".tmp")
+        });
+        assert_eq!(left.count(), 0);
     }
 
     #[test]

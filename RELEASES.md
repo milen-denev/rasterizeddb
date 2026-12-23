@@ -10,6 +10,7 @@ This release keeps the databases of different customers on one server further ap
 
 - **Name the key providers of existing vaults.** On a server with a tenancy policy, a vault's key provider and a ledger's anchor are the operator's to name, and those from before the update need the operator's approval. Until it is given, statements on such a vault, and on columns encrypted with it, are refused (42501). To have no gap, put a line `vault_key <name> <provider URI>` into the enterprise configuration for each provider you trust, before the update: 1.2.9 reads the line and does nothing with it. Or run `VAULT v ROTATE KEY` as the operator afterwards. `SHOW LEDGER` shows the provider a vault names: read it before you approve it.
 - **Look at your connection limits.** A tenant's `connections` limit counts its MySQL, SQL Server, Redis and broker connections too, together with its PostgreSQL ones. Raise it for a tenant that is near it.
+- **Reset passwords whose stored form has more than 100,000 SCRAM iterations**, on a server with a tenancy policy. Such a role can no longer log in through a gateway or with the password sent as text, and a statement that sets one is refused (22023). RasterizedDB's own have far fewer; one brought from elsewhere (`PASSWORD 'SCRAM-SHA-256$…'`) may have more.
 - **Give a password to roles that have none.** A role without a password can no longer log in over the MySQL and SQL Server ports. This holds on every server.
 
 **The update**
@@ -18,6 +19,7 @@ This release keeps the databases of different customers on one server further ap
 
 **After the update**
 
+- **Take a snapshot of every server.** A customer's `CREATE BRANCH … AS OF` takes only backups made since the update; the operator can still use the older ones.
 - **Set new passwords for roles whose password was set over the MySQL port** (`CREATE USER`, `ALTER USER`, `SET PASSWORD`), on a server that several customers share.
 - **Approve existing ledger anchors.** Run `ALTER LEDGER TABLE t ADD ANCHOR '<sink>'` again as the operator, with the same sink. Until then the ledger goes on without that anchor, and `SHOW LEDGER` says so. Sinks named by `ledger_anchor` in the configuration are written as before.
 
@@ -27,6 +29,9 @@ This release keeps the databases of different customers on one server further ap
 - **The operator's role does not log in to customers' databases through a gateway with `user_routing = require`.** Set `operator_logins = on` where you need it. The configuration API works as before.
 - **An address that a database's firewall rule refuses is answered as a wrong password**, not with 28000 (`401` instead of `403` from `POST /v1/sql`). Monitoring that looks for 28000 has to change. `GET /v1/firewall/{database}` counts the refusals.
 - **Sessions end with their database.** When a tenant is dropped or a database loses its last route, its open sessions end with 57P01. A session whose role was given a new password goes on until it needs a new session on the shard, then ends with 57P01 and has to log in again.
+- **Port forwards bound their new connections.** Those of the last 10 seconds are at most 256 for one client address (or `max_logins_per_address`, when that is less; 0 turns both limits off) and 1024 for one forward.
+- **A statement ends when its client disconnects**, behind the gateway too.
+- **The gateway raises its limit on open files** to the hard limit at the start: a client needs two of them now.
 - **A route can be created without replacing one**: `PUT` of a route with `If-None-Match: *` answers 412 when the database has a route.
 - **A large message or a login that stops arriving ends its connection**, and one database's clients can hold only their share of `large_message_memory`.
 
@@ -35,7 +40,17 @@ This release keeps the databases of different customers on one server further ap
 - **`RESTORE TENANT` takes no point from before the tenant was made**, and no LSN for a tenant made by this release or a later one. `SHOW TENANTS` has a new column, `created_at`.
 - **A MySQL or SQL Server session cannot go from one customer's database to another's with `USE`**, also where the role and the password are the same: connect to the other database.
 - **A tenant's statement timeout is an upper limit.** No statement sets `statement_timeout` above it, 0 included, and `SHOW` prints the limit in force. A `pg_dump`, which sets it to 0, ends at the limit too: raise the limit for a tenant whose dumps take longer. The operator's sessions are not held to it.
-- **Direct connections over the native protocol count towards a tenant's `connections`** (53300 past it).
+- **A tenant's limits hold on every port.** Connections over the native protocol, MySQL, SQL Server, Redis and the broker ports count towards its `connections` (53300 past it). A tenant with no such limit may hold three quarters of what a port takes, with the clients that connect to it directly.
+- **Past its storage limit a tenant's writes are refused** with 53100, `COPY` and `IMPORT CRDB` included. Reads, `DELETE`, `DROP TABLE`, `TRUNCATE` and `VACUUM` still run. What it holds is measured every 5 to 60 seconds.
+- **One tenant's long computation no longer holds up the others.** Logins and cancel requests are answered while statements use every worker. `RDB_RUNTIME_PULSE=0` in the server's environment turns this off, on servers without a policy too.
+- **When memory runs out, the tenant that holds the most loses its statements first.**
+- **A statement may nest 1,000 levels and 100 subqueries**, and 64 function calls and trigger firings together (54001). The operators of one expression count as levels, so a generated `a || b || …` of more than 1,000 parts is refused. Lists, and conditions joined by `AND` or `OR`, are not affected.
+- **A client that leaves loses its statement**, also one that sends it and closes at once, or closes its sending side while it waits for the answer. PostgreSQL runs such a statement to its end.
+- **Connections that have not logged in are counted by address**: 32 at a time, with 10 seconds to log in. They no longer use up the server's connections.
+- **How long a login takes does not say whether a database exists.** Passwords are checked a few at a time for each database name and client address.
+- **Redis**: a value may have 64 MB, a command or a reply 128 MB. A subscriber that falls 32 MB behind is disconnected, and the stores of all tenants together have a limit.
+- **`pg_current_wal_lsn()` answers a tenant from its own database's replication slots**, `0/1` when it has none.
+- **The engine's internal search functions (`__rdb_search_…`) are refused in a tenant's SQL** (42501).
 - **A login to a database that does not exist, or is still being imported, is refused as a wrong password** (28P01).
 - **Table names with control characters are refused.**
 - **The operator's deny list and the features turned off for a database hold inside `DO` blocks and function bodies too.**
@@ -44,6 +59,11 @@ This release keeps the databases of different customers on one server further ap
 ### Every server
 
 - **A rename that cannot record where the table is stored is an error.** It was only logged.
+- **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end. Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.
+- **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. `10 ^ 100000` is answered at once.
+- **A result that is too large is an error, not the end of the server.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets and collecting aggregates (`array_agg`, `string_agg`) ask for their memory before they grow, and fail with 53200 when there is none. So do large commands while they are received, and large Redis replies.
+- **`IMPORT CRDB` refuses a row group of more than 122,880 rows**, which the format does not allow, and counts the memory it unpacks to.
+- **Password checks run off the network threads**, a few at a time.
 
 ### Going back to 1.2.9
 

@@ -201,6 +201,7 @@ impl<'a> Text<'a> {
     /// The first token of the primary (a name, a literal, a call, a group,
     /// with its casts and subscripts) whose last is `last`.
     fn primary_back(&self, last: usize) -> Option<usize> {
+        crate::core::stack_limit::must();
         let mut i = last;
         loop {
             match self.kind(i)? {
@@ -274,6 +275,7 @@ impl<'a> Text<'a> {
     }
 
     fn primary_end(&self, first: usize) -> Option<usize> {
+        crate::core::stack_limit::must();
         let mut i = first;
         match self.kind(i)? {
             Kind::Open => i = self.close(i)? + 1,

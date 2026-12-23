@@ -476,6 +476,9 @@ fn unhex(s: &str) -> Option<Hash> {
     Some(out)
 }
 
+/// What a customer is told when an anchor of the operator's cannot be read.
+const UNREAD: &str = "an anchor of this ledger could not be read, so nothing was acknowledged; the server's log says why";
+
 /// `ACKNOWLEDGE LEDGER ROLLBACK`: records, in the chain itself, that the
 /// anchors past its head are a restore's and not tampering, with who said
 /// so and why. Verification then accepts those anchors; the event stays in
@@ -485,7 +488,15 @@ pub fn acknowledge_rollback(store_key: &str, reason: &str, role: &str) -> Result
     let read = chain.lock().reread()?;
     let mut orphaned = Vec::new();
     for sink in sinks_of(store_key) {
-        for (seq, head, _) in read_sink(&sink, store_key)? {
+        // A customer is not told which path, bucket or host was asked.
+        let anchors = read_sink(&sink, store_key).map_err(|e| {
+            if !crate::server_names::held() {
+                return e;
+            }
+            log::warn!("ledger {store_key}: anchor {sink}: {e}");
+            UNREAD.to_string()
+        })?;
+        for (seq, head, _) in anchors {
             let ok = read.entries.get((seq as usize).wrapping_sub(1)).is_some_and(|e| store::hex(&e.hash) == head);
             if !ok && !orphaned.contains(&head) {
                 orphaned.push(head);
@@ -660,5 +671,16 @@ mod tests {
         let other = store::read(&[]);
         assert!(verify_lines(key, &other).iter().any(|l| l.starts_with("TAMPERED")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_customer_is_not_told_which_sink_could_not_be_read() {
+        use crate::server_names::{Asker, run_as};
+        let key = "memory:anchor-unread-test";
+        add_sinks(key, &["nowhere:/srv/private/anchors".to_string()]);
+        let told = run_as(Asker::Customer, || acknowledge_rollback(key, "restored", "shop_owner")).unwrap_err();
+        assert_eq!(told, UNREAD);
+        let told = run_as(Asker::Operator, || acknowledge_rollback(key, "restored", "root")).unwrap_err();
+        assert!(told.contains("/srv/private/anchors"), "{told}");
     }
 }

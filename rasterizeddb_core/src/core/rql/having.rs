@@ -740,6 +740,7 @@ impl Parser<'_, '_> {
     }
 
     fn or(&mut self) -> Result<HavingCond, String> {
+        crate::core::stack_limit::check()?;
         let mut left = self.and()?;
         while self.peek_word("OR") {
             self.pos += 1;
@@ -760,6 +761,7 @@ impl Parser<'_, '_> {
     }
 
     fn not(&mut self) -> Result<HavingCond, String> {
+        crate::core::stack_limit::check()?;
         if self.peek_word("NOT") {
             self.pos += 1;
             return Ok(HavingCond::Not(Box::new(self.not()?)));
@@ -795,6 +797,7 @@ impl Parser<'_, '_> {
     }
 
     fn primary(&mut self) -> Result<HavingCond, String> {
+        crate::core::stack_limit::check()?;
         if self.opens_group()? {
             self.pos += 1;
             let inner = self.or()?;
@@ -949,6 +952,7 @@ impl Parser<'_, '_> {
     }
 
     fn operand(&mut self) -> Result<Raw, String> {
+        crate::core::stack_limit::check()?;
         let Some(tok) = self.peek().cloned() else {
             return Err("HAVING is missing the value to compare against".to_string());
         };

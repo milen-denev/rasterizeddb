@@ -272,6 +272,93 @@ pub fn verify_password(verifier: &Verifier, user: &str, password: &str) -> bool 
     }
 }
 
+/// The most PBKDF2 iterations a verifier may ask for where customers share
+/// the server: the server derives with it at every login that sends the
+/// password itself, and a role's owner chooses it.
+pub const SCRAM_MAX_ITERATIONS: u32 = 100_000;
+
+impl Verifier {
+    /// Whether this server derives with it: `false` past
+    /// [`SCRAM_MAX_ITERATIONS`] under a tenancy policy.
+    pub fn is_affordable(&self) -> bool {
+        self.within(SCRAM_MAX_ITERATIONS) || !crate::core::policy_hooks::installed()
+    }
+
+    fn within(&self, most: u32) -> bool {
+        !matches!(self, Verifier::Scram { iterations, .. } if *iterations > most)
+    }
+}
+
+/// Whether `password` is the one `verifier` was made from. A role that does
+/// not exist or has no password (`None`) matches nothing, the empty password
+/// included, and costs the same key derivation as one that has: how long a
+/// refusal takes must not say which roles and databases there are. So does
+/// one whose verifier is not [affordable](Verifier::is_affordable).
+pub(crate) fn password_matches(verifier: Option<&Verifier>, user: &str, password: &str) -> bool {
+    static STAND_IN: std::sync::OnceLock<Verifier> = std::sync::OnceLock::new();
+    let verifier = verifier.filter(|v| v.is_affordable());
+    if !matches!(verifier, Some(Verifier::Scram { .. })) {
+        let stand_in = STAND_IN.get_or_init(|| build_scram_verifier("stand-in"));
+        std::hint::black_box(verify_password(stand_in, user, password));
+    }
+    verifier.is_some_and(|v| verify_password(v, user, password))
+}
+
+/// Passwords checked at a time for one database and address, and the fewest
+/// for all. The rest wait their turn, each no longer than its connection has
+/// to log in.
+const CHECKS_AT_ONCE: usize = 4;
+
+/// The turns of logins from `address` to the database called `database`, by
+/// the name they gave: one that does not exist has its own as one that does,
+/// so how long a login waits does not say which it is. By address too, so
+/// that nobody stands in line before another's logins.
+fn password_turns(database: &str, address: Option<std::net::IpAddr>) -> std::sync::Arc<tokio::sync::Semaphore> {
+    static KEYS: std::sync::LazyLock<std::hash::RandomState> = std::sync::LazyLock::new(Default::default);
+    let key = std::hash::BuildHasher::hash_one(&*KEYS, (database, address));
+    static TURNS: std::sync::Mutex<std::collections::BTreeMap<u64, std::sync::Arc<tokio::sync::Semaphore>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut all = TURNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if all.len() > 256 {
+        all.retain(|_, turns| std::sync::Arc::strong_count(turns) > 1);
+    }
+    all.entry(key).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE))).clone()
+}
+
+/// The turns of all of them together: half the processors, so that logins to
+/// many made-up names leave the rest to the statements.
+fn all_password_turns() -> std::sync::Arc<tokio::sync::Semaphore> {
+    static ALL: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
+        let half = std::thread::available_parallelism().map_or(1, |n| n.get()) / 2;
+        std::sync::Arc::new(tokio::sync::Semaphore::new(half.max(CHECKS_AT_ONCE)))
+    });
+    ALL.clone()
+}
+
+/// [`password_matches`] on `runtime`'s blocking threads, [`CHECKS_AT_ONCE`]
+/// for the `database` the client named and its address at a time: deriving a
+/// key is milliseconds of a CPU, and anyone may ask for it. A check that
+/// began ends even if its client left, and holds its turn until then.
+pub(crate) async fn check_password(
+    runtime: &tokio::runtime::Handle,
+    database: &str,
+    verifier: Option<Verifier>,
+    user: &str,
+    password: &str,
+) -> bool {
+    let turns = password_turns(database, crate::core::arrivals::from());
+    let Ok(turn) = turns.acquire_owned().await else { return false };
+    let Ok(of_all) = all_password_turns().acquire_owned().await else { return false };
+    let (user, password) = (user.to_string(), password.to_string());
+    runtime
+        .spawn_blocking(move || {
+            let _turns = (turn, of_all);
+            password_matches(verifier.as_ref(), &user, &password)
+        })
+        .await
+        .unwrap_or(false)
+}
+
 /// What an exchange is tied to, so that it cannot be relayed elsewhere.
 ///
 /// A SCRAM exchange over TLS proves the caller knows the password. On its own
@@ -1928,13 +2015,16 @@ async fn drop_role_privileges(
 }
 
 /// The SQLSTATE of a role statement's failure, read off its message:
-/// 42704 for a missing role, 2BP01 for one other objects depend on, 42710
-/// otherwise (one that exists already).
+/// 42704 for a missing role, 2BP01 for one other objects depend on, 22023
+/// for a verifier that asks for too much work, 42710 otherwise (one that
+/// exists already).
 pub fn role_statement_sqlstate(message: &str) -> &'static str {
     if message.contains("does not exist") {
         "42704"
     } else if message.contains("cannot be dropped because some objects depend on it") {
         "2BP01"
+    } else if message.starts_with("a SCRAM-SHA-256 verifier may have at most") {
+        "22023"
     } else {
         "42710"
     }
@@ -2014,6 +2104,15 @@ pub async fn execute_role_statement_in(
             _ => build_scram_verifier(password),
         },
     };
+    let verifier_for = |name: &str, password: &str| {
+        let verifier = verifier_for(name, password);
+        match verifier.is_affordable() {
+            true => Ok(verifier),
+            false => Err(format!(
+                "a SCRAM-SHA-256 verifier may have at most {SCRAM_MAX_ITERATIONS} iterations on this server"
+            )),
+        }
+    };
 
     match statement {
         RoleStatement::Create {
@@ -2027,7 +2126,7 @@ pub async fn execute_role_statement_in(
                 return Err(format!("role \"{}\" already exists", name));
             }
             let role = Role {
-                verifier: password.as_deref().map(|p| verifier_for(&name, p)),
+                verifier: password.as_deref().map(|p| verifier_for(&name, p)).transpose()?,
                 name,
                 can_login,
                 is_superuser,
@@ -2044,7 +2143,7 @@ pub async fn execute_role_statement_in(
                 sets.push(format!(
                     "password = {}",
                     match password.as_deref() {
-                        Some(p) => quote(&verifier_for(&name, p).to_stored()),
+                        Some(p) => quote(&verifier_for(&name, p)?.to_stored()),
                         None => "NULL".to_string(),
                     }
                 ));
@@ -2106,7 +2205,7 @@ pub async fn execute_role_statement_in(
                 return Err(format!("role \"{}\" does not exist", name));
             }
             let stored = match password.as_deref() {
-                Some(p) => quote(&verifier_for(&name, p).to_stored()),
+                Some(p) => quote(&verifier_for(&name, p)?.to_stored()),
                 None => "NULL".to_string(),
             };
             run(
@@ -2721,6 +2820,45 @@ mod tests {
     fn a_user_name_with_structural_characters_is_escaped() {
         let (_, client_first) = ScramClient::start("a,b=c", "pw", ChannelBinding::None);
         assert!(client_first.contains("n=a=2Cb=3Dc"), "{}", client_first);
+    }
+
+    /// A role's owner chose the work of every login that sends the password:
+    /// a verifier of two billion iterations held a worker for minutes.
+    #[test]
+    fn a_verifier_asks_for_so_much_work_and_no_more() {
+        let of = |iterations| Verifier::Scram { iterations, salt: vec![1], stored_key: vec![2], server_key: vec![3] };
+        assert!(of(SCRAM_MAX_ITERATIONS).within(SCRAM_MAX_ITERATIONS));
+        assert!(!of(SCRAM_MAX_ITERATIONS + 1).within(SCRAM_MAX_ITERATIONS));
+        assert!(build_scram_verifier("pw").is_affordable());
+        assert!(md5_verifier("u", "pw").within(0), "md5 derives nothing");
+        if !crate::core::policy_hooks::installed() {
+            assert!(of(u32::MAX).is_affordable(), "a server of one owner takes any");
+        }
+        assert_eq!(role_statement_sqlstate("a SCRAM-SHA-256 verifier may have at most 5 iterations"), "22023");
+    }
+
+    /// Checks past the turns of a database and an address wait, another
+    /// database's and another address's do not, whether or not there is such
+    /// a database, and a check gives its turn back.
+    #[tokio::test]
+    async fn passwords_are_checked_a_few_at_a_time_per_database() {
+        let runtime = tokio::runtime::Handle::current();
+        let verifier = Some(build_scram_verifier("right"));
+        let busy = "auth_turns_busy";
+        let turns = password_turns(busy, None);
+        let held = turns.clone().acquire_many_owned(CHECKS_AT_ONCE as u32).await.unwrap();
+        let soon = std::time::Duration::from_millis(100);
+        let waiting = check_password(&runtime, busy, verifier.clone(), "u", "right");
+        assert!(tokio::time::timeout(soon, waiting).await.is_err(), "no turn is free");
+        assert!(check_password(&runtime, "auth_turns_other", verifier.clone(), "u", "right").await);
+        let elsewhere = Some("203.0.113.58".parse().unwrap());
+        let check = check_password(&runtime, busy, verifier.clone(), "u", "right");
+        assert!(crate::core::arrivals::FROM.scope(elsewhere, check).await, "another address has its own turns");
+        drop(held);
+        assert!(check_password(&runtime, busy, verifier.clone(), "u", "right").await);
+        assert!(!check_password(&runtime, busy, verifier, "u", "wrong").await);
+        assert!(!check_password(&runtime, busy, None, "u", "").await);
+        assert_eq!(turns.available_permits(), CHECKS_AT_ONCE);
     }
 
     /// Reproduces what a client computes, so the exchange can be driven from

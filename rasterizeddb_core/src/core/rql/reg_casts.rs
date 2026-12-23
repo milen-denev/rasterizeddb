@@ -53,6 +53,7 @@ fn relation_name(text: &str) -> Option<String> {
 /// The text of `'a'`, `'a' || 'b'`, `('a' || 'b')::text`: string literals
 /// joined by `||` and nothing else. `None` for anything computed.
 fn joined_literals(expr: &str) -> Option<String> {
+    crate::core::stack_limit::must();
     let mut rest = expr.trim();
     for cast in ["::text", "::name", "::varchar"] {
         // Bytes, not a slice of the text: the cut may fall inside a
@@ -377,6 +378,7 @@ fn paren_pairs(sql: &str) -> std::collections::HashMap<usize, usize> {
 /// under earlier casts (`a::int`, `x::numeric(10,2)`). `None` for anything
 /// else: a literal, a number, an operator.
 fn operand_start(sql: &str, end: usize, pairs: &std::collections::HashMap<usize, usize>) -> Option<usize> {
+    crate::core::stack_limit::must();
     let bytes = sql.as_bytes();
     let before = sql[..end].trim_end();
     let name_before = |at: usize| -> Option<usize> {

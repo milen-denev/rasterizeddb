@@ -643,7 +643,19 @@ async fn run_statements(
     // What the body raises is its statement's to send, whatever it runs
     // between raising it and ending (`notice::hold`).
     let _notices = crate::core::notice::hold();
-    for stmt in stmts {
+    if crate::core::stack_limit::low() {
+        return Ok(Err((crate::core::stack_limit::SQLSTATE.into(), crate::core::stack_limit::MESSAGE.into())));
+    }
+    // Every turn of a loop runs its body here, an empty one too.
+    if let Err(e) = crate::core::cancel::step().await {
+        return Ok(Err(stopped(e)));
+    }
+    for (n, stmt) in stmts.iter().enumerate() {
+        if n > 0
+            && let Err(e) = crate::core::cancel::step().await
+        {
+            return Ok(Err(stopped(e)));
+        }
         match stmt {
             PlStmt::Null => {}
             // Run whole by `fire_one`; it is no statement of a PL/pgSQL body.
@@ -1171,12 +1183,27 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, body: &
 }
 
 tokio::task_local! {
-    /// How many PL/pgSQL function calls the statement running is inside.
-    static FUNCTION_DEPTH: u32;
+    /// How many PL/pgSQL function calls the statement running is inside,
+    /// and how many firings of a trigger.
+    static FUNCTION_DEPTH: (u32, u32);
+}
+
+/// The failure of a statement asked to stop: 57014, or what ended it.
+fn stopped(reason: crate::core::row::error::EvalError) -> Failure {
+    (super::sqlstate_for(reason.as_str()).to_string(), reason.as_str().to_string())
 }
 
 /// The deepest PL/pgSQL calls go (PostgreSQL stops at its stack depth).
 const MAX_FUNCTION_DEPTH: u32 = 64;
+
+/// Whether one more call or firing inside `depth` of them is refused. The
+/// firings are counted with the calls where customers share the server;
+/// elsewhere a chain of triggers goes as deep as the stack does, which
+/// `run_statements` asks.
+fn too_deep((calls, firings): (u32, u32)) -> bool {
+    calls >= MAX_FUNCTION_DEPTH
+        || (calls + firings >= MAX_FUNCTION_DEPTH && crate::core::policy_hooks::installed())
+}
 
 /// Runs a PL/pgSQL function called from a statement with `args`, SQL
 /// expressions of the caller's (constants: see
@@ -1187,8 +1214,8 @@ pub(super) async fn run_function(
     routine: &crate::core::rql::functions::Routine,
     args: &[String],
 ) -> io::Result<Result<Option<String>, Failure>> {
-    let depth = FUNCTION_DEPTH.try_with(|d| *d).unwrap_or(0);
-    if depth >= MAX_FUNCTION_DEPTH {
+    let depth = FUNCTION_DEPTH.try_with(|d| *d).unwrap_or((0, 0));
+    if too_deep(depth) {
         return Ok(Err(("54001".into(), "stack depth limit exceeded: PL/pgSQL functions call each other too deep".into())));
     }
     let block = match triggers::parse_plpgsql(&routine.body) {
@@ -1243,7 +1270,7 @@ async fn run_function_body(
     ctx: &Context<'_>,
     block: &PlBlock,
     mut vars: Vec<(String, String, Option<String>)>,
-    depth: u32,
+    depth: (u32, u32),
 ) -> io::Result<Result<Option<String>, Failure>> {
     for (name, ty, init) in &block.declarations {
         let value = match init {
@@ -1263,7 +1290,7 @@ async fn run_function_body(
     }
     let mut new_row = None;
     let ran = FUNCTION_DEPTH
-        .scope(depth + 1, Box::pin(run_statements(database, state, ctx, &block.body, &mut new_row, &None, &mut vars)))
+        .scope((depth.0 + 1, depth.1), Box::pin(run_statements(database, state, ctx, &block.body, &mut new_row, &None, &mut vars)))
         .await?;
     let void = routine.return_type.eq_ignore_ascii_case("void");
     match ran {
@@ -1339,6 +1366,11 @@ async fn fire_one(
     if let [PlStmt::JavaScript { function, body }] = block.body.as_slice() {
         return Ok(fire_javascript(trigger, function, body, event, fields, new, old));
     }
+    // A trigger whose body writes the table it is on fires itself.
+    let depth = FUNCTION_DEPTH.try_with(|d| *d).unwrap_or((0, 0));
+    if too_deep(depth) {
+        return Ok(Err((crate::core::stack_limit::SQLSTATE.into(), crate::core::stack_limit::MESSAGE.into())));
+    }
     // The body is a client's text, also when the write that fired it is the
     // engine's: with the rights and policies of who wrote the row, or a
     // SECURITY DEFINER function's owner's.
@@ -1347,7 +1379,9 @@ async fn fire_one(
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     let around = policy_paths::enter_body(state);
-    let ran = fire_body(database, state, trigger, block, event, fields, new, old).await;
+    let ran = FUNCTION_DEPTH
+        .scope((depth.0, depth.1 + 1), Box::pin(fire_body(database, state, trigger, block, event, fields, new, old)))
+        .await;
     policy_paths::leave_body(state, around);
     policy_paths::leave_definer(state, before);
     ran

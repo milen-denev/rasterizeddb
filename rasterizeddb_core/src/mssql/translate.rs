@@ -491,6 +491,7 @@ pub(crate) fn parse_batch(tokens: &[Token]) -> Result<Vec<Stmt>, TsqlError> {
 }
 
 fn parse_stmt(tokens: &[Token], i: usize) -> Result<(Stmt, usize), TsqlError> {
+    crate::core::stack_limit::must();
     let head = tokens[i].upper().unwrap_or_default();
     let next = tokens
         .get(i + 1)
@@ -815,6 +816,7 @@ const STRING_FUNCTIONS: &[&str] = &[
 
 /// Whether the operand in `tokens[start..=end]` is plainly a string.
 fn stringish(tokens: &[Token], start: usize, end: usize, cx: &Cx) -> bool {
+    crate::core::stack_limit::must();
     let first = &tokens[start];
     match &first.tok {
         Tok::Str(_) => return true,
@@ -1645,6 +1647,7 @@ fn bit_not_as_comparison(tokens: Vec<Token>) -> Vec<Token> {
 }
 
 pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>, TsqlError> {
+    crate::core::stack_limit::must();
     let tokens = super::openjson::pass(tokens, cx.env)?;
     let tokens = case_insensitive_comparisons(tokens, cx.env.case_insensitive());
     let tokens = nested_joins(tokens);
@@ -4386,6 +4389,7 @@ fn rewrite_select(
     cx: &mut Cx,
     name_items: bool,
 ) -> Result<Vec<Token>, TsqlError> {
+    crate::core::stack_limit::must();
     // A query has its own select list, wherever it sits.
     let outer = std::mem::replace(&mut cx.past_select_list, false);
     let r = match find_top(&tokens, 1, &["FOR"]) {
@@ -4670,6 +4674,7 @@ fn for_json(
     cx: &mut Cx,
     top_level: bool,
 ) -> Result<Vec<Token>, TsqlError> {
+    crate::core::stack_limit::must();
     let (mode, _, root, words) = for_options(&tokens[at + 2..]);
     if mode != "PATH" && mode != "AUTO" {
         return Err(TsqlError::syntax("FOR JSON needs PATH or AUTO"));
@@ -4818,6 +4823,7 @@ fn for_xml(
     cx: &mut Cx,
     top_level: bool,
 ) -> Result<Vec<Token>, TsqlError> {
+    crate::core::stack_limit::must();
     let (mode, arg, root, words) = for_options(&tokens[at + 2..]);
     if mode != "PATH" {
         return Err(TsqlError::unsupported(format!(
@@ -5777,6 +5783,7 @@ fn decimal_type(expr: &[Token], cx: &Cx) -> Option<(u32, u32)> {
 }
 
 fn decimal_type_of(expr: &[Token], cx: &Cx) -> Option<(u32, u32)> {
+    crate::core::stack_limit::must();
     use crate::core::db_type::DbType as D;
     let fit = |p: u32, s: u32| -> (u32, u32) {
         if p <= 38 {

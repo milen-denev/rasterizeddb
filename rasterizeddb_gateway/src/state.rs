@@ -411,7 +411,7 @@ impl Logins {
     }
 
     /// An address as it is counted: an IPv6 client owns a /64 of them.
-    fn counted(ip: std::net::IpAddr) -> std::net::IpAddr {
+    pub(crate) fn counted(ip: std::net::IpAddr) -> std::net::IpAddr {
         match ip {
             std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
                 Some(v4) => v4.into(),

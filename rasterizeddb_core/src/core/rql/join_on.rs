@@ -54,6 +54,7 @@ fn starts_with_word(text: &str, word: &str) -> bool {
 }
 
 fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    crate::core::stack_limit::must();
     if !starts_with_word(sql, "SELECT") {
         return None;
     }

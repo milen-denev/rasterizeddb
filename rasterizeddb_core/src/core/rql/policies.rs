@@ -1088,6 +1088,7 @@ fn rewrite_within(
     locked: &[(String, String)],
     within: &mut Vec<String>,
 ) -> Result<Applied, Refusal> {
+    crate::core::stack_limit::must();
     use crate::core::rql::lock_set::{cte_at, cte_items, find_at_depth, is_kw, label_of, locks_relation, query_around, tokens_spanned};
     use crate::core::rql::views::quote_ident;
     // What is added at the end stands before an extended statement's `;`.

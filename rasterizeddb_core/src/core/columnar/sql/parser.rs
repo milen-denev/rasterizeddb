@@ -114,6 +114,7 @@ impl Parser {
     // ------------------------------------------------------------ queries
 
     fn query(&mut self) -> Result<Query, String> {
+        crate::core::stack_limit::check()?;
         let outer = std::mem::take(&mut self.windows);
         let q = self.query_body();
         self.windows = outer;
@@ -587,6 +588,7 @@ impl Parser {
     // ------------------------------------------------------- expressions
 
     pub fn expr(&mut self) -> Result<Expr, String> {
+        crate::core::stack_limit::check()?;
         self.or()
     }
 
@@ -829,6 +831,7 @@ impl Parser {
     }
 
     fn unary(&mut self) -> Result<Expr, String> {
+        crate::core::stack_limit::check()?;
         if self.eat_sym("-") {
             let e = self.unary()?;
             return Ok(match e {

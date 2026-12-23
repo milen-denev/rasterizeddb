@@ -888,7 +888,22 @@ struct Plan {
 }
 
 fn bad_file(e: String) -> Failure {
+    // No room to unpack it, or the statement was stopped: not the file's
+    // fault.
+    if matches!(sqlstate_for(&e), "53200" | "57014") {
+        return engine(e);
+    }
     refuse("22P04", format!("not a .crdb file this server takes: {e}"))
+}
+
+/// Asked before anything is written, and before each group: a file's groups
+/// go into the store without a statement that would ask.
+fn room_to_write() -> Result<(), Failure> {
+    use crate::core::write_floor;
+    if !write_floor::is_low() {
+        return Ok(());
+    }
+    Err(refuse("53100", write_floor::refusal().trim_start_matches("53100: ").to_string()))
 }
 
 /// The rows of `sql`, each column's bytes as stored.
@@ -911,6 +926,7 @@ async fn import(
     publish: Option<&str>,
 ) -> io::Result<Result<String, Failure>> {
     let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to import in".to_string()))) };
+    tri!(room_to_write());
     if let Some(topic) = publish {
         // Asked now, of the session's user: after the commit is too late to
         // refuse.
@@ -976,6 +992,7 @@ async fn import(
                 rows += g.rows as u64;
                 encoded.push(store::Encoded::from_parts(bytes, metas, g.rows, fields));
             }
+            tri!(room_to_write());
             let added = owner::under(&database.transactions, tx, OwnerKind::Block, store::append(&plan.into, encoded, tx)).await;
             tri!(added.map_err(io_failure));
         }
@@ -1292,6 +1309,25 @@ async fn plan_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The groups go into the store without a statement that would ask.
+    #[tokio::test]
+    async fn an_import_into_a_full_database_is_refused() {
+        use crate::core::tenant_limits;
+        let name = "crdb_import_full";
+        let registration = crate::core::cancel::register_session(*b"crdb");
+        registration.session.activity.lock().unwrap().database = name.to_string();
+        let session = registration.session.clone();
+        tenant_limits::note(name, 2, Some(1));
+        crate::pgwire::with_session_cancel(session.clone(), async {
+            let (code, message) = room_to_write().unwrap_err();
+            assert_eq!(code, "53100");
+            assert!(message.starts_with("database \"crdb_import_full\" holds"), "{message}");
+        })
+        .await;
+        tenant_limits::note(name, 0, None);
+        crate::pgwire::with_session_cancel(session, async { assert!(room_to_write().is_ok()) }).await;
+    }
 
     /// The header's types go into a statement of the engine's own.
     #[test]

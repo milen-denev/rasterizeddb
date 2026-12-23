@@ -471,6 +471,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_or(&mut self) -> MaskExpr {
+        crate::core::stack_limit::must();
         let mut branches = vec![self.parse_and()];
         while self.next_is("or") {
             self.pos += 1;
@@ -694,6 +695,7 @@ pub fn constant_truth(tokens: &[Token]) -> Option<bool> {
     }
     impl C<'_> {
         fn or(&mut self) -> Option<bool> {
+            crate::core::stack_limit::must();
             let mut acc = self.and();
             while is_link(self.toks.get(self.pos), "or") {
                 self.pos += 1;
@@ -735,6 +737,7 @@ pub fn constant_truth(tokens: &[Token]) -> Option<bool> {
             }
         }
         fn atom(&mut self) -> Option<bool> {
+            crate::core::stack_limit::must();
             if matches!(self.toks.get(self.pos), Some(Token::LPar)) {
                 let open = self.pos;
                 self.pos += 1;

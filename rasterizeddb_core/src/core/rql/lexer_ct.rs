@@ -1723,6 +1723,7 @@ fn parse_type_phrase(tokens: &[&str]) -> Option<(String, usize)> {
     /// *constraint*. The column became a scalar `F64` and the create still
     /// succeeded — the array-ness was lost with nothing reported.
     fn base(token: &str) -> String {
+        crate::core::stack_limit::must();
         token
             .split(['(', '['])
             .next()
@@ -1818,6 +1819,7 @@ fn array_suffix(tokens: &[&str]) -> usize {
     // The groups at the start of `tokens`, at most `limit`: the tokens they
     // take, 0 at the first that is not one.
     fn groups(tokens: &[&str], limit: usize) -> usize {
+        crate::core::stack_limit::must();
         let text_of = |n: usize| tokens[..n].concat();
         let mut taken = 0;
         let mut found = 0;

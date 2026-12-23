@@ -953,6 +953,10 @@ where
     if !stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("INSERT")) || !bulk::enabled() {
         return Ok(None);
     }
+    // Below the write floor the statement path refuses it.
+    if crate::core::write_floor::is_low() {
+        return Ok(None);
+    }
     let (toks, spans) = lock_set::tokens_spanned(stmt);
     let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
     if !(kw(0, "INSERT") && kw(1, "INTO")) {
@@ -1211,6 +1215,12 @@ where
                 true
             }
         };
+        // Asked as the rows come, as each INSERT asks: a load may be longer
+        // than what is left of the disk, or of the database's limit.
+        if failure.is_none() && crate::core::write_floor::is_low() {
+            let refusal = crate::core::write_floor::refusal();
+            failure = Some(("53100", refusal.trim_start_matches("53100: ").to_string()));
+        }
         #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
         if let Some(lane) = &mut lane
             && failure.is_none()

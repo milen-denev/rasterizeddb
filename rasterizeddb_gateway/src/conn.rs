@@ -41,6 +41,23 @@ impl<F: Future> Future for CatchUnwind<F> {
 struct Gate {
     _place: LoggingIn,
     due: Option<tokio::time::Instant>,
+    /// Asks after the client's socket once TLS has the stream
+    /// (`session::ClientWatch`).
+    probe: Option<rastcp::peer::PeerProbe>,
+}
+
+/// A second handle on the client's socket, to ask whether it is still there.
+fn probe_of(stream: &TcpStream) -> Option<rastcp::peer::PeerProbe> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        rastcp::peer::PeerProbe::of(stream.as_fd())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+        None
+    }
 }
 
 impl Gate {
@@ -84,7 +101,8 @@ pub async fn handle(core: Rc<Core>, stream: TcpStream, shutdown: tokio::sync::wa
         return too_many(stream).await;
     }
     core.counters.borrow_mut().sessions_opened += 1;
-    if let Err(e) = startup(core.clone(), stream, shutdown, Gate { _place: place, due }).await
+    let gate = Gate { _place: place, due, probe: probe_of(&stream) };
+    if let Err(e) = startup(core.clone(), stream, shutdown, gate).await
         && e.kind() != io::ErrorKind::UnexpectedEof
     {
         log::debug!("connection ended: {e}");
@@ -257,6 +275,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
     // Logged in: a session from here on, if there is still a place for one.
+    let probe = gate.probe.take();
     drop(gate);
     if shared.sessions.load(Ordering::Acquire) > shared.cfg.max_sessions.saturating_add(shared.logins.count()) {
         pg::error(&mut out, "FATAL", "53300", "sorry, too many clients already");
@@ -361,6 +380,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
         },
     );
     session.client = client;
+    session.watch = crate::session::ClientWatch::new(probe);
     let result = CatchUnwind(Box::pin(session.serve(s, &mut reader, shutdown))).await;
     shared.cancels.remove((pid, secret));
     match result {

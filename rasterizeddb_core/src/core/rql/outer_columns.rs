@@ -222,6 +222,7 @@ impl Ctx<'_, '_> {
     /// The SELECT at `sql[start..end]` (from its `SELECT`), whose enclosing
     /// levels are `outers`, nearest last.
     fn query(&mut self, start: usize, end: usize, outers: &[&Scope]) {
+        crate::core::stack_limit::must();
         let body = &self.sql[start..end];
         if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(body, k, 0).is_some()) {
             return;
@@ -408,6 +409,7 @@ impl Ctx<'_, '_> {
     /// Walks `sql[start..end]`, a part of a query level `scope` reads, for
     /// its subqueries and, in a subquery, the outer columns it names.
     fn walk(&mut self, start: usize, end: usize, scope: &Scope, outers: &[&Scope]) {
+        crate::core::stack_limit::must();
         let sql = self.sql;
         let bytes = sql.as_bytes();
         let mut i = start;

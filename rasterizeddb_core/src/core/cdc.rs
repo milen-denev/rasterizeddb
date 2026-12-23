@@ -554,6 +554,15 @@ pub fn position() -> u64 {
     o.base + o.next
 }
 
+/// Where the stream of `database` (its name) stands: past the last commit
+/// handed to its slots; 1 where it has none. What a customer is told in
+/// place of [`position`], which moves with the commits of every database
+/// that has a slot.
+pub fn position_in(database: &str) -> u64 {
+    let slots = SLOTS.iter().filter(|s| s.database_name == database);
+    slots.map(|s| s.created_at.max(released(s.database).saturating_add(1))).max().unwrap_or(1)
+}
+
 /// Whether a slot of `database` cannot be called `name`. With `customers`
 /// (a tenancy policy is installed) only the database's own slots are asked:
 /// "already exists" would say what another customer has.
@@ -1240,6 +1249,19 @@ mod tests {
         }
         assert_eq!(lsn_text(0x1_0000_002A), "1/2A");
         assert_eq!(parse_lsn("nonsense"), None);
+    }
+
+    #[test]
+    fn a_customers_position_is_its_own_databases() {
+        assert_eq!(position_in("cdc_position_none"), 1);
+        let id = u64::MAX - 20;
+        let slot = create_slot("cdc_position", "pgoutput", id, "cdc_position_shop", None, None).unwrap();
+        assert_eq!(position_in("cdc_position_shop"), slot.created_at);
+        RELEASED.insert(id, slot.created_at + 5);
+        assert_eq!(position_in("cdc_position_shop"), slot.created_at + 6, "past the last one it was told of");
+        assert_eq!(position_in("cdc_position_none"), 1, "another's commits do not show");
+        drop_slot(id, "cdc_position").unwrap();
+        RELEASED.remove(&id);
     }
 
     #[test]

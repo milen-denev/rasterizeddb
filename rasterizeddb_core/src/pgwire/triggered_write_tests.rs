@@ -13,6 +13,58 @@ async fn one(db: &Arc<Database>, s: &mut super::owner_tests::Session, sql: &str)
     rows[0][0].clone().unwrap_or_else(|| "NULL".into())
 }
 
+/// A trigger that writes its own table fires itself without an end: the
+/// statement is refused as PostgreSQL refuses it, and the session goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_that_fires_itself_is_refused() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE again (id bigserial PRIMARY KEY, n int)").await;
+    ok(&db, &mut s, "CREATE FUNCTION again_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO again (n) VALUES (NEW.n + 1); RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER again_t AFTER INSERT ON again FOR EACH ROW EXECUTE FUNCTION again_f()").await;
+    let e = send(&db, &mut s, "INSERT INTO again (n) VALUES (1)").await.unwrap_err();
+    assert!(e.contains("54001") && e.contains("stack depth limit exceeded"), "{e}");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM again").await, "0");
+}
+
+/// A loop that never ends, and never waits, ends with its statement's time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loop_without_an_end_stops_at_the_timeout() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "SET statement_timeout = 300").await;
+    for body in ["BEGIN LOOP NULL; END LOOP; END", "BEGIN WHILE true LOOP NULL; END LOOP; END"] {
+        let began = std::time::Instant::now();
+        let e = send(&db, &mut s, &format!("DO $$ {body} $$")).await.unwrap_err();
+        assert!(e.contains("57014"), "{body}: {e}");
+        assert!(began.elapsed() < std::time::Duration::from_secs(20), "{body}");
+    }
+    assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2");
+}
+
+/// What a client nests past any written statement is one error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_nested_too_deep_is_refused() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let n = 20_000;
+    for sql in [
+        format!("SELECT {}1{}", "(".repeat(n), ")".repeat(n)),
+        format!("SELECT {}1", "- ".repeat(n)),
+        format!("SELECT {}1{}", "(SELECT ".repeat(n), ")".repeat(n)),
+        "SELECT 'a' ~ repeat('(', 100000)".to_string(),
+        "SELECT 'a' ~ (repeat('(', 100000) || 'a' || repeat(')', 100000))".to_string(),
+        "SELECT repeat('!', 100000)::tsquery".to_string(),
+        "SELECT to_tsquery('simple', repeat('(', 100000) || 'a' || repeat(')', 100000))".to_string(),
+        format!("DO $$ BEGIN {}NULL; {}END $$", "BEGIN ".repeat(n), "END; ".repeat(n)),
+        format!("DO $$ BEGIN {}NULL; {}END $$", "IF true THEN ".repeat(n), "END IF; ".repeat(n)),
+    ] {
+        let e = send(&db, &mut s, &sql).await.unwrap_err();
+        assert!(e.contains("54001") && e.contains("stack depth limit exceeded"), "{}: {e}", &sql[..60.min(sql.len())]);
+        assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2");
+    }
+}
+
 /// Sessions adding to one row each add to what the last one stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_increments_all_count() {

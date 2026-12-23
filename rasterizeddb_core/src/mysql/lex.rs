@@ -50,6 +50,41 @@ pub(crate) use crate::sqlcompat::{
     LexError, Tok, Token, matching_paren, split_commas, split_statements,
 };
 
+/// The end of the comment or the quoted run that opens at `i`, as [`lex`]
+/// reads them, without what it holds; `None` when none does. One that is not
+/// closed ends with the text.
+pub(crate) fn skip(sql: &[u8], i: usize, mode: Mode) -> Option<usize> {
+    let rest = &sql[i..];
+    let line = || Some(memchr::memchr(b'\n', rest).map_or(sql.len(), |p| i + p));
+    match rest {
+        [b'#', ..] | [b'-', b'-'] => line(),
+        [b'-', b'-', c, ..] if c.is_ascii_whitespace() || *c < 0x20 => line(),
+        [b'/', b'*', b'!', ..] => None,
+        [b'/', b'*', inside @ ..] => Some(memchr::memmem::find(inside, b"*/").map_or(sql.len(), |p| i + 2 + p + 2)),
+        [quote @ (b'\'' | b'"' | b'`'), ..] => {
+            let escapes = match quote {
+                b'`' => false,
+                b'"' => !mode.ansi_quotes && !mode.no_backslash_escapes,
+                _ => !mode.no_backslash_escapes,
+            };
+            let mut j = i + 1;
+            while j < sql.len() {
+                if escapes && sql[j] == b'\\' {
+                    j += 2;
+                } else if sql[j] != *quote {
+                    j += 1;
+                } else if sql.get(j + 1) == Some(quote) {
+                    j += 2;
+                } else {
+                    return Some(j + 1);
+                }
+            }
+            Some(sql.len())
+        }
+        _ => None,
+    }
+}
+
 /// Splits `sql` into tokens. Placeholders are numbered across the whole text.
 pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
     let mut out: Vec<Token> = Vec::new();
@@ -524,6 +559,34 @@ mod tests {
             .into_iter()
             .map(|t| t.tok)
             .collect()
+    }
+
+    #[test]
+    fn what_is_skipped_is_what_is_lexed_as_one() {
+        let end = |sql: &str, mode: Mode| skip(sql.as_bytes(), 0, mode);
+        let plain = Mode::default();
+        for whole in [r"'it\'s'", "'it''s'", r#""a\"b""#, "`a``b`", "/* ' */", "# it's", "-- it's"] {
+            assert_eq!(end(whole, plain), Some(whole.len()), "{whole}");
+        }
+        assert_eq!(end(r"'a\' + 1", Mode::from_sql_mode("NO_BACKSLASH_ESCAPES")), Some(4));
+        assert_eq!(end(r#""a\" + 1"#, Mode::from_sql_mode("ANSI_QUOTES")), Some(4));
+        for code in ["--1", "/*!40000 x */", "a'b'", "- 1"] {
+            assert_eq!(end(code, plain), None, "{code}");
+        }
+        assert_eq!(end("# a\n'", plain), Some(3));
+    }
+
+    /// A dump's INSERT with one `\'` in it, and a timestamp in every row: read
+    /// by PostgreSQL's rules, the text after that quote was code, and its
+    /// dashes and colons were a thousand operators.
+    #[test]
+    fn a_long_insert_with_an_escaped_quote_is_not_nested() {
+        let refused = |sql: &str| {
+            crate::core::stack_limit::refuse_nesting_by(sql.as_bytes(), |b, i| skip(b, i, Mode::default())).is_some()
+        };
+        let rows = ",(2,'Rock \"n\" roll','2026-12-23 10:11:12.5')".repeat(2000);
+        assert!(!refused(&format!("INSERT INTO `t` VALUES (1,'it\\'s','2026-12-23 10:11:12'){rows}; # it's")));
+        assert!(refused(&format!("select 'it\\'s', {}1{}", "(".repeat(7000), ")".repeat(7000))));
     }
 
     #[test]

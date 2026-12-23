@@ -20,6 +20,7 @@
 #![cfg_attr(not(any(feature = "mysql_wire", feature = "mssql_wire")), allow(dead_code))]
 
 use super::*;
+use crate::core::tenant_limits;
 
 /// Who a front end authenticated: the session's principal.
 #[derive(Clone, Debug)]
@@ -71,17 +72,6 @@ pub(crate) fn upstream() -> Option<&'static str> {
     UPSTREAM.get().map(String::as_str)
 }
 
-/// The longest a client has to log in to a front end while a tenancy policy
-/// is installed: the listener is every customer's, and a socket that never
-/// logs in belongs to none of them.
-const TENANT_LOGIN_TIME: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// How long a connection has to finish its handshake: what the listener is
-/// configured with, and no more than [`TENANT_LOGIN_TIME`] under a policy.
-pub(crate) fn login_time(configured: std::time::Duration) -> std::time::Duration {
-    if crate::core::policy_hooks::installed() { configured.min(TENANT_LOGIN_TIME) } else { configured }
-}
-
 /// A connection that has not logged in yet, counted apart from the ones
 /// that have. Dropped when it logs in, or when it ends without.
 pub(crate) struct LoggingIn(StdArc<std::sync::atomic::AtomicUsize>);
@@ -103,23 +93,10 @@ impl Drop for LoggingIn {
 /// Whether a front end's listener takes no more connections: `active` are
 /// open, `logging_in` of them not logged in yet. With `apart` (a tenancy
 /// policy is installed) sockets that never log in do not use up the places
-/// of customers who did: each kind has `max` of its own.
+/// of customers who did, and are held to a number of their own that is not
+/// `max`, which a few addresses would fill.
 pub(crate) fn listener_is_full(active: usize, logging_in: usize, max: usize, apart: bool) -> bool {
-    if apart { active.saturating_sub(logging_in) >= max || logging_in >= max } else { active >= max }
-}
-
-/// Whether `password` is the one `verifier` was made from. A role that does
-/// not exist or has no password (`None`) matches nothing, the empty password
-/// included, and costs the same key derivation as one that has: how long a
-/// refusal takes must not say which roles and databases there are.
-pub(crate) fn password_matches(verifier: Option<&crate::auth::Verifier>, user: &str, password: &str) -> bool {
-    use crate::auth::Verifier;
-    static STAND_IN: std::sync::OnceLock<Verifier> = std::sync::OnceLock::new();
-    if !matches!(verifier, Some(Verifier::Scram { .. })) {
-        let stand_in = STAND_IN.get_or_init(|| crate::auth::build_scram_verifier("stand-in"));
-        std::hint::black_box(crate::auth::verify_password(stand_in, user, password));
-    }
-    verifier.is_some_and(|v| crate::auth::verify_password(v, user, password))
+    if apart { active.saturating_sub(logging_in) >= max || logging_in >= max.max(crate::core::arrivals::ALL) } else { active >= max }
 }
 
 /// Cancels the statement of the session `(pid, key)` a bridge runs: here,
@@ -252,41 +229,22 @@ where
             return Ok(());
         }
     };
-    let tenant_timeout = {
-        let ctx = crate::core::policy_hooks::SessionContext {
-            role: &login.user,
-            database: &database.name,
-            protocol: "proxied",
-            superuser: login.superuser,
-        };
-        let policy = crate::core::policy_hooks::tenancy();
-        if let Err(e) = policy.admit(&ctx) {
-            send_fatal_error_response(&mut conn, "28000", e.trim_start_matches("28000: ")).await?;
+    // The database's own limits (T7). A gateway's session has its place
+    // from the shard's side of the link (`core::shard::rshard`), which keeps
+    // sessions between two clients.
+    let opened = if front_end {
+        tenant_limits::open(&database, &login.user, "proxied", login.superuser)
+    } else {
+        tenant_limits::admit(&database, &login.user, "proxied", login.superuser)
+    };
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(refused) => {
+            send_fatal_error_response(&mut conn, refused.code, &refused.message).await?;
             return Ok(());
         }
-        // The database's own limits (T7), as a pgwire login is held to them.
-        // How many sessions a gateway opens is left to the gateway: one
-        // client there may hold several. How long their statements run is
-        // held to the limit like any customer's (`tenant_timeout_cap`).
-        if front_end {
-            let tenant = policy.limits(&database.name);
-            if let Some(max) = tenant.max_connections {
-                let sessions = catalog.listing().iter().find(|e| e.name == database.name).map_or(0, |e| e.sessions);
-                if sessions > max as u64 {
-                    send_fatal_error_response(
-                        &mut conn,
-                        "53300",
-                        &format!("too many connections for database \"{}\" (its limit is {max})", database.name),
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            }
-            tenant.statement_timeout_ms
-        } else {
-            tenant_timeout_cap(&database.name, login.superuser)
-        }
     };
+    let tenant_timeout = opened.statement_timeout_ms;
     let mut key = [0u8; 4];
     crate::auth::fill_random(&mut key);
     let registration = crate::core::cancel::register_session(key);
@@ -990,6 +948,7 @@ pub(crate) fn tls_acceptor_with_alpn(
 #[cfg(test)]
 mod tenant_limit_tests {
     use super::*;
+    use crate::auth::password_matches;
 
     /// Sockets that never log in fill their own share, not the logged-in
     /// customers'; without a policy every connection counts alike.
@@ -997,7 +956,9 @@ mod tenant_limit_tests {
     fn sockets_that_never_log_in_do_not_fill_the_listener() {
         assert!(!listener_is_full(20, 15, 10, true), "5 logged in of 10");
         assert!(listener_is_full(15, 5, 10, true), "10 logged in");
-        assert!(listener_is_full(10, 10, 10, true), "10 logging in");
+        assert!(!listener_is_full(10, 10, 10, true), "10 silent sockets keep nobody out");
+        let all = crate::core::arrivals::ALL;
+        assert!(listener_is_full(all, all, 10, true), "all there may be logging in");
         assert!(!listener_is_full(9, 9, 10, false));
         assert!(listener_is_full(10, 9, 10, false));
         let count = StdArc::new(std::sync::atomic::AtomicUsize::new(0));

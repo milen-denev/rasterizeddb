@@ -45,7 +45,7 @@ impl PeerProbe {
     /// A probe of `fd`'s connection, or `None` when it cannot be duplicated
     /// (out of descriptors): the handler then runs as it did before.
     #[cfg(unix)]
-    pub(crate) fn of(fd: std::os::fd::BorrowedFd<'_>) -> Option<Self> {
+    pub fn of(fd: std::os::fd::BorrowedFd<'_>) -> Option<Self> {
         fd.try_clone_to_owned().ok().map(|fd| PeerProbe { fd })
     }
 
@@ -86,9 +86,44 @@ impl PeerProbe {
     }
 }
 
+/// Raises the soft limit on open descriptors to the hard one, for a process
+/// that holds two per client (the connection and its [`PeerProbe`]): the
+/// limit before and after, or `None` where there is none to raise.
+pub fn raise_descriptor_limit() -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: a valid out-pointer to an `rlimit`.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return None;
+        }
+        let before = limit.rlim_cur;
+        if limit.rlim_cur < limit.rlim_max {
+            limit.rlim_cur = limit.rlim_max;
+            // SAFETY: a valid pointer to an `rlimit`; a soft limit at the
+            // hard one is always permitted (where it is not, nothing changed).
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+                return Some((before as u64, before as u64));
+            }
+        }
+        Some((before as u64, limit.rlim_cur as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_descriptor_limit_is_raised_to_the_hard_one() {
+        let (before, after) = raise_descriptor_limit().unwrap();
+        assert!(after >= before);
+        assert_eq!(raise_descriptor_limit(), Some((after, after)));
+    }
     use std::io::Write;
     use std::os::fd::AsFd;
 

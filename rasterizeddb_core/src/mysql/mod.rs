@@ -354,6 +354,7 @@ async fn accept_loop(listener: MyListener, shared: StdArc<Shared>) {
         unix,
         ..
     } = listener;
+    crate::core::tenant_limits::port_takes(shared.config.limits.max_connections);
     let mut backoff = Duration::from_millis(50);
     loop {
         let accepted = tokio::select! {
@@ -389,6 +390,10 @@ async fn accept_loop(listener: MyListener, shared: StdArc<Shared>) {
         match accepted {
             Ok((stream, peer, uid)) => {
                 backoff = Duration::from_millis(50);
+                // One address has so many connections that have not logged
+                // in; the next is closed unanswered.
+                let from = crate::core::arrivals::address_of(&peer);
+                let Some(arrival) = crate::core::arrivals::arrive(from, "mysql") else { continue };
                 let shared = shared.clone();
                 let before = shared.active.fetch_add(1, Ordering::AcqRel);
                 let (logging_in, waiting) = crate::pgwire::proxied::LoggingIn::enter(&shared.logging_in);
@@ -401,7 +406,7 @@ async fn accept_loop(listener: MyListener, shared: StdArc<Shared>) {
                 tokio::spawn(async move {
                     let slot = Slot(shared.clone());
                     let result =
-                        conn::serve_connection(stream, peer.clone(), uid, shared.clone(), over, logging_in)
+                        conn::serve_connection(stream, peer.clone(), uid, shared.clone(), over, (logging_in, arrival))
                             .await;
                     drop(slot);
                     if let Err(e) = result {

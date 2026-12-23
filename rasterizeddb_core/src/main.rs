@@ -2597,6 +2597,9 @@ fn main() -> std::io::Result<()> {
         // for a few seconds (`idle_trim`); `RDB_IDLE_TRIM=0` turns it off.
         rasterizeddb_core::idle_trim::server_runtime();
         rasterizeddb_core::idle_trim::spawn();
+        // A statement that computes holds up no other connection;
+        // `RDB_RUNTIME_PULSE=0` turns it off.
+        rasterizeddb_core::core::pulse::start();
 
         {
             let cpu = rasterizeddb_core::simds::cpu::features();
@@ -3001,6 +3004,8 @@ fn main() -> std::io::Result<()> {
         // switched on or not: see `Database::open_replication_storage`. Before
         // the configuration below, which does not change what they hold.
         rasterizeddb_core::core::database::catalog::register_served(catalog.clone());
+        // Databases held to a number of bytes by a tenancy policy.
+        rasterizeddb_core::core::tenant_limits::start(catalog.clone());
         // Every database's, each in its own directory: they all replicate.
         for database in catalog.all() {
             if database.has_replication_files() {

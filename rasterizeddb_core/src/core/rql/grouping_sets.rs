@@ -77,6 +77,7 @@ fn set_items(text: &str) -> Vec<String> {
 
 /// The grouping sets one element of a `GROUP BY` list stands for.
 fn element_sets(element: &str) -> Result<Vec<Vec<String>>, Refusal> {
+    crate::core::stack_limit::must();
     let e = element.trim();
     let upper = e.to_ascii_uppercase();
     let call = |word: &str| -> Option<&str> {
@@ -318,6 +319,7 @@ fn find_window(sql: &str) -> bool {
 /// [`rewrite_query`] over each arm of a set operation, an arm that becomes
 /// several queries standing as one.
 fn rewrite_arms(sql: &str) -> Option<Result<String, Refusal>> {
+    crate::core::stack_limit::must();
     let t = sql.trim().trim_end_matches(';').trim_end();
     let next = |from: usize| {
         ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|k| find_keyword(t, k, from).map(|at| (at, k.len()))).min()
@@ -364,6 +366,7 @@ fn rewrite_arms(sql: &str) -> Option<Result<String, Refusal>> {
 /// One query as the `UNION ALL` of its grouping sets' queries; `None` when
 /// its `GROUP BY` has none of them.
 fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
+    crate::core::stack_limit::must();
     if !concerns(sql) {
         return None;
     }
