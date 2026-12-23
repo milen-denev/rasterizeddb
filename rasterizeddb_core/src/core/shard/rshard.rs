@@ -1099,7 +1099,16 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         Ok(b) => b,
         Err(OpenRefused::NoDatabase) => return refuse(*b"3D000", true, format!("database \"{database}\" does not exist")),
         Err(OpenRefused::Loading) => return refuse(*b"57P03", true, format!("database \"{database}\" is being imported")),
-        Err(OpenRefused::Io(e)) => return refuse(*b"08006", true, e.to_string()),
+        Err(OpenRefused::Io(e)) => {
+            // The role's own limits (`auth::admit_role_login`): the login's
+            // refusal, and no shard that is away.
+            let code = match e.kind() {
+                std::io::ErrorKind::ResourceBusy => *b"53300",
+                std::io::ErrorKind::PermissionDenied => *b"28000",
+                _ => *b"08006",
+            };
+            return refuse(code, true, e.to_string());
+        }
         Err(OpenRefused::Denied(e)) => return refuse(*b"28000", true, e),
     };
     // The bridge found the database by its name again, and holds it open from
@@ -1226,11 +1235,27 @@ fn database_of(session: &Mutex<VSession>) -> String {
     session.try_lock().map(|s| s.database.clone()).unwrap_or_default()
 }
 
+/// The place among its database's connections that a session the gateway kept
+/// has again when its next client is there.
+async fn placed(conn: &Conn, s: &mut VSession) -> Result<(), Response> {
+    if s.place.is_none() {
+        s.place = Some(gateway_place(&conn.catalog, &s.database, s.superuser).await?);
+    }
+    Ok(())
+}
+
 /// Memory for a message of `bytes` bytes that `session` is about to be sent.
+/// None: its next client has logged in, and is told now if there is no place
+/// for it.
 async fn reserve(conn: &Conn, session: u64, bytes: u64) -> Response {
     let Some(s) = session_of(conn, session) else {
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
+    if bytes == 0 {
+        let mut s = s.lock().await;
+        let refused = placed(conn, &mut s).await.err();
+        return refused.unwrap_or(Response::Done);
+    }
     // One the session was given and did not use would be waited for.
     conn.rooms.lock().unwrap().remove(&session);
     let room = match large_memory::room_in(&database_of(&s), bytes).await {
@@ -1270,11 +1295,8 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, checked: 
     };
     let mut s = s.lock().await;
     // The first message of the next client of a session the gateway kept.
-    if s.place.is_none() {
-        s.place = Some(match gateway_place(&conn.catalog, &s.database, s.superuser).await {
-            Ok(place) => place,
-            Err(refused) => return refused,
-        });
+    if let Err(refused) = placed(conn, &mut s).await {
+        return refused;
     }
     // A tenant's session held whole here runs whatever map the gateway and
     // this shard are at: it is never coordinated, and owns no range.

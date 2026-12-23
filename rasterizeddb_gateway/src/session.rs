@@ -532,6 +532,8 @@ pub struct Session {
     /// A shard refused the login itself: its role is gone, or has other
     /// keys than it was proven against. The session ends after the answer.
     login_over: bool,
+    /// The client waits for its login ([`Session::open_at_login`]).
+    at_login: bool,
     /// The schemas of this session's database, as the shards last told.
     pub(crate) schema: std::sync::Arc<crate::schema::DbSchema>,
     /// The templates the statement being run was routed by.
@@ -739,6 +741,7 @@ impl Session {
             pending_broadcast: None,
             stale_retried: false,
             login_over: false,
+            at_login: false,
             schema,
             decisions: Vec::new(),
             schema_moved: false,
@@ -2383,6 +2386,35 @@ impl Session {
 
     // ------------------------------------------------------------ shards
 
+    /// Opens the session of a login pinned to `shard` before the client is
+    /// told that it is logged in, so that what the shard refuses it for (its
+    /// database's or its role's number of connections) is the login's answer,
+    /// as at the shard's own port, and not that of its first statement:
+    /// SQLSTATE and message. A shard that is away, or held for its restart,
+    /// refuses nobody: the first statement opens the session then.
+    pub(crate) async fn open_at_login(&mut self, shard: u32) -> Option<(String, String)> {
+        let link = self.core.link(shard).ok().filter(|l| l.is_up())?;
+        if self.core.shared.holds.until(Some(shard)).is_some() {
+            return None;
+        }
+        self.at_login = true;
+        let opened = self.ensure_vs(shard).await;
+        self.at_login = false;
+        let refused = match opened {
+            // One the gateway kept has no place of its database's until its
+            // next client is there, which is now: a reservation of nothing.
+            Ok(session) if self.core.shared.cfg.session_pool > 0 => {
+                match link.call_now(&self.core, &Request::Reserve { session, bytes: 0 }.encode()).await {
+                    Ok(Response::Refused(r)) => Some((r.sqlstate_str().to_string(), r.message)),
+                    _ => None,
+                }
+            }
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        refused.filter(|(code, _)| matches!(code.as_str(), "53300" | "28000" | "3D000" | "22023"))
+    }
+
     /// The virtual session on `shard`, opened (and the session SETs
     /// replayed) on first use.
     pub(crate) async fn ensure_vs(&mut self, shard: u32) -> Result<u64, (String, String)> {
@@ -2427,7 +2459,11 @@ impl Session {
             pinned: self.login.pinned.is_some(),
         }
         .encode();
-        match link.call(&self.core, &req).await {
+        let opened = match self.at_login {
+            true => link.call_now(&self.core, &req).await,
+            false => link.call(&self.core, &req).await,
+        };
+        match opened {
             Ok(Response::SessionOpened { backend_key, .. }) => {
                 self.vs.insert(shard, VSession { id, connection: link.connection.get(), parsed: HashMap::new(), backend_key, pin: None });
                 if let Ok(mut t) = self.login.cancel.lock() {

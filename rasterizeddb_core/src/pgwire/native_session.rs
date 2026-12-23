@@ -1847,6 +1847,7 @@ impl NativeSession {
                 .map(std::time::Duration::from_millis),
         };
         let mut signal = crate::core::cancel::StatementCancel::new(timeout.map(|t| std::time::Instant::now() + t))
+            .held_to_limit(!self.superuser)
             .with_lock_timeout(lock_timeout.unwrap_or(0));
         // A client that has gone stops its statement, as a pgwire one does.
         if let Some(gone) = super::native_peer_watch() {

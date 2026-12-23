@@ -2651,7 +2651,7 @@ where
     // database's connections, held until it ends, and runs no statement
     // longer than its database may (T7). Open by default.
     let port = crate::core::tenant_limits::Port { name: "pgwire", takes: context.limits.max_connections };
-    let opened = match crate::core::tenant_limits::open(database, &principal.name, "pgwire", principal.superuser, Some(port)) {
+    let _opened = match crate::core::tenant_limits::open(database, &principal.name, "pgwire", principal.superuser, Some(port)) {
         Ok(opened) => opened,
         Err(refused) => {
             send_fatal_error_response(stream, refused.code, &refused.message).await?;
@@ -2702,11 +2702,14 @@ where
     // The session is established; from here a quiet client is an idle
     // session, bounded (if at all) by the idle timeouts instead.
     context.handshake_finished.store(true, Ordering::Release);
+    let shared = crate::core::policy_hooks::installed();
     let startup_timeout = (
         // The database's own limit bounds it where a statement starts
-        // (`SessionState::statement_limit_ms`), in place of the server's.
+        // (`SessionState::statement_limit_ms`), in place of the server's,
+        // which is asked for there too: a limit comes and goes while a
+        // session is open.
         startup_statement_timeout(parameters)
-            .or_else(|| if opened.statement_timeout_ms.is_some() { None } else { default_statement_timeout() }),
+            .or_else(|| if shared && !principal.superuser { None } else { default_statement_timeout() }),
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
@@ -4698,6 +4701,12 @@ impl SessionState {
             return bounded_timeout(self.statement_timeout_ms, self.tenant_timeout_ms);
         }
         let cap = self.tenant_timeout_ms.or_else(|| tenant_timeout_cap(&self.database_name, false));
+        // The server's own default, for a client of the PostgreSQL port (the
+        // one kind that is told what is `reported`): its login left it out
+        // for this.
+        if cap.is_none() && self.statement_timeout_ms.is_none() && self.reported.is_some() && crate::core::policy_hooks::installed() {
+            return default_statement_timeout();
+        }
         bounded_timeout(self.statement_timeout_ms, cap)
     }
 
@@ -5327,10 +5336,13 @@ where
         _ => (Vec::new(), PreparedSelect::Unknown, None),
     };
     let named = !stmt_name.is_empty();
+    // Shared with every other session that prepared the same text.
+    let sql = statement_intern::sql(&query);
     let kept = match named || query.len() >= COUNTED_UNNAMED {
         true => {
             let bytes = kept_bytes(query.len(), param_oids.len(), named);
-            state.kept.keep(&state.database_name, bytes, named)
+            let shared = (named && statement_intern::shares(&sql)).then_some(&sql);
+            state.kept.keep_statement(&state.database_name, bytes, named, shared)
         }
         false => Ok(None),
     };
@@ -5342,8 +5354,7 @@ where
         described: None,
         shape_refused: false,
         undescribed: false,
-        // Shared with every other session that prepared the same text.
-        sql: statement_intern::sql(&query),
+        sql,
         param_oids,
         value_free: value_free_shape(&query),
         write: learned_write::Learned::default(),
@@ -5607,6 +5618,12 @@ fn statement_deadline(state: &SessionState) -> Option<std::time::Instant> {
     }
 }
 
+/// Whether a limit its database is given while the statement runs ends it, as
+/// one that was there when it began does ([`statement_deadline`]).
+fn limit_holds(state: &SessionState) -> bool {
+    state.tenant_held && !state.transaction.as_ref().is_some_and(|t| t.failed)
+}
+
 /// The signal a statement's text is read under outside the statement's run:
 /// the session's `statement_timeout` and `statement_memory`, a
 /// `CancelRequest` and the client leaving end it as they end the statement.
@@ -5618,7 +5635,9 @@ fn text_signal(state: &SessionState, text: &str) -> Option<StdArc<crate::core::c
     }
     let deadline = statement_deadline(state);
     // Read for a write, it is read to the end as the write is run.
-    let mut signal = crate::core::cancel::StatementCancel::new(deadline).finishing(crate::core::cancel::writes(cursors::query_of(text)));
+    let mut signal = crate::core::cancel::StatementCancel::new(deadline)
+        .finishing(crate::core::cancel::writes(cursors::query_of(text)))
+        .held_to_limit(limit_holds(state));
     if let Some(bytes) = state.statement_memory {
         signal = signal.with_memory_budget(bytes);
     }
@@ -10560,6 +10579,7 @@ where
             .within(outer)
             // One run for another ends with it (`within`), not for its client.
             .finishing(writes || nested)
+            .held_to_limit(limit_holds(state))
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
             .with_owner_cell(state.advisory.begin_statement(database, state.transaction.as_ref().map(|t| t.id)))
             .with_reserved(state.text_room);
@@ -20009,7 +20029,7 @@ where
             }
             let text = body.len() + types.iter().map(String::len).sum::<usize>();
             let bytes = crate::core::kept::statement_bytes(text, types.len());
-            let kept = match state.kept.keep(&state.database_name, bytes, true) {
+            let kept = match state.kept.keep_statement(&state.database_name, bytes, true, None) {
                 Ok(kept) => kept.map(StdArc::new),
                 Err(full) => return fail_statement(state, stream, crate::core::kept::Full::SQLSTATE, full.message()).await,
             };

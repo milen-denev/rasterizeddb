@@ -5,7 +5,7 @@
 //! |---|---|---|
 //! | GET | `/v1/shards/{id}/tenants[/{name}]` | the shard's tenants (`SHOW TENANTS`): owner, limits, features in force |
 //! | POST | `/v1/shards/{id}/tenants` | `{"name", "owner", "password", "limits"?, "features"?}`: `CREATE TENANT` |
-//! | PATCH | `/v1/shards/{id}/tenants/{name}` | `{"features"?: {"kv": false, "roles": null}, "limits"?: {…}}`: `ALTER TENANT`; `null` is the shard's default, `limits` replaces them all; live at the tenant's next statement |
+//! | PATCH | `/v1/shards/{id}/tenants/{name}` | `{"features"?: {"kv": false, "roles": null}, "limits"?: {…}}`: `ALTER TENANT`; what is named changes and the rest stays. `null` is the shard's default for a feature, and no such limit for a limit (`"limits": null`: none at all); live at the tenant's next statement |
 //! | DELETE | `/v1/shards/{id}/tenants/{name}` | `DROP TENANT`: the database and its data. Its sessions here end, and its limits, statistics and cached logins here are forgotten, unless it is routed to another shard (the old copy a failover left) |
 //! | PUT, DELETE | `/v1/shards/{id}/hosted/{database}/{role}` | `SHARD HOST` / `UNHOST ROLE`: whether the shard admits that login's pinned sessions (`*`: every role of the database) |
 //! | GET | `/v1/shards/{id}/routes` | the routes to this shard: state, sessions, sessions in a transaction |
@@ -362,6 +362,21 @@ pub(crate) fn plain_name(s: &str) -> bool {
 /// `{"connections": 50, "storage": "20GB", "statement_timeout": "60s"}` as
 /// `(connections = 50, storage = '20GB', …)`.
 fn limits_clause(v: &Value) -> Result<String, String> {
+    limits_with(v, None)
+}
+
+/// [`limits_clause`] for a change of a tenant's limits: one not named stays
+/// as it is, so `null` is said (`= default`, no such limit). `null` for all of
+/// them takes each away.
+fn limits_change(v: &Value) -> Result<String, String> {
+    match v {
+        Value::Null => limits_with(&json!({ "connections": null, "storage": null, "statement_timeout": null }), Some("default")),
+        v => limits_with(v, Some("default")),
+    }
+}
+
+/// `none`: what `null` is written as; left out without.
+fn limits_with(v: &Value, none: Option<&str>) -> Result<String, String> {
     let Value::Object(m) = v else { return Err("limits is an object".to_string()) };
     let mut parts = Vec::new();
     for (k, v) in m {
@@ -369,9 +384,12 @@ fn limits_clause(v: &Value) -> Result<String, String> {
             return Err(format!("unknown limit {k:?} (connections, storage, statement_timeout)"));
         }
         let text = match v {
-            // As `null` reads in an answer: no such limit, which is what
-            // leaving it out of the statement sets.
-            Value::Null => continue,
+            // As `null` reads in an answer: no such limit. In a new tenant's
+            // that is what leaving it out sets.
+            Value::Null => {
+                parts.extend(none.map(|none| format!("{k} = {none}")));
+                continue;
+            }
             Value::Number(n) => n.to_string(),
             Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()) => s.clone(),
             _ => return Err(format!("limit {k}: a number, or text such as '20GB' or '60s'")),
@@ -1346,7 +1364,7 @@ impl ApiExtension for EnterpriseApi {
                         }
                     }
                     if let Some(l) = body.get("limits") {
-                        match limits_clause(l) {
+                        match limits_change(l) {
                             Ok(c) => statements.push(format!("ALTER TENANT {name} SET LIMITS {c}")),
                             Err(e) => return (400, json!({ "error": e })),
                         }
@@ -1587,6 +1605,18 @@ impl ApiExtension for EnterpriseApi {
 mod tests {
     use super::*;
     use rasterizeddb_gateway::state::LinkCompression;
+
+    #[test]
+    fn a_change_of_limits_says_which_go() {
+        assert_eq!(limits_change(&json!({ "connections": 9 })).unwrap(), "(connections = '9')");
+        assert_eq!(limits_change(&json!({ "storage": null })).unwrap(), "(storage = default)");
+        assert_eq!(
+            limits_change(&Value::Null).unwrap(),
+            limits_change(&json!({ "connections": null, "storage": null, "statement_timeout": null })).unwrap()
+        );
+        assert!(limits_change(&json!({ "rows": null })).is_err());
+        assert_eq!(limits_clause(&json!({ "storage": null, "connections": 5 })).unwrap(), "(connections = '5')", "a new tenant's");
+    }
 
     #[test]
     fn an_earlier_databases_statements_are_not_the_tenants() {

@@ -577,6 +577,8 @@ pub(crate) struct PgBridge {
     limit_ms: Option<u64>,
     /// What the front end runs as one ([`Self::begin_whole`]).
     whole: Option<StdArc<StatementCancel>>,
+    /// When that began.
+    whole_began: std::time::Instant,
     /// When all of it must have ended, whatever its statements are given.
     whole_ends: Option<std::time::Instant>,
     /// Why it was stopped: nothing more of it runs.
@@ -664,6 +666,7 @@ impl PgBridge {
             told,
             limit_ms: None,
             whole: None,
+            whole_began: std::time::Instant::now(),
             whole_ends: None,
             stopped: None,
             looked: std::time::Instant::now(),
@@ -682,9 +685,14 @@ impl PgBridge {
                 b'E' => {
                     let notice = PgNotice::parse(frame.body);
                     // Its own kind, so a front end can answer it with its
-                    // protocol's "too many connections".
-                    let limited = notice.code == "53300" && crate::core::policy_hooks::installed();
-                    let kind = if limited { io::ErrorKind::ResourceBusy } else { io::ErrorKind::Other };
+                    // protocol's "too many connections", and a gateway's
+                    // shard with the code the client is to have.
+                    let gateways = port.is_none();
+                    let kind = match notice.code.as_str() {
+                        "53300" if gateways || crate::core::policy_hooks::installed() => io::ErrorKind::ResourceBusy,
+                        "28000" | "28P01" if gateways => io::ErrorKind::PermissionDenied,
+                        _ => io::ErrorKind::Other,
+                    };
                     return Err(OpenRefused::Io(io::Error::new(kind, notice.message)));
                 }
                 _ => {}
@@ -738,7 +746,7 @@ impl PgBridge {
 
     /// A signal that ends at `deadline`, and when the client has gone.
     fn signal(&self, deadline: Option<std::time::Instant>) -> StdArc<StatementCancel> {
-        let signal = StatementCancel::new(deadline);
+        let signal = StatementCancel::new(deadline).held_to_limit(!self.login.superuser);
         StdArc::new(match self.watch.clone() {
             Some(watch) => signal.watching(Box::new(move || watch.gone())),
             None => signal,
@@ -755,9 +763,9 @@ impl PgBridge {
         if self.whole.is_some() {
             return false;
         }
-        self.whole_ends = self.tenant_ms().and_then(ends_in);
         self.stopped = None;
         self.looked = std::time::Instant::now();
+        self.whole_began = self.looked;
         self.begin_statement();
         true
     }
@@ -768,9 +776,13 @@ impl PgBridge {
         if self.stopped.is_some() {
             return;
         }
-        let deadline = sooner(self.own_deadline(), self.whole_ends);
+        // The database's limit as it is now, from when all of it began.
+        let ends = self.tenant_ms().filter(|ms| *ms > 0);
+        let ends = ends.and_then(|ms| self.whole_began.checked_add(std::time::Duration::from_millis(ms)));
+        let moved = std::mem::replace(&mut self.whole_ends, ends) != ends;
+        let deadline = sooner(self.own_deadline(), ends);
         // With no limit to begin again, the signal there is goes on.
-        if deadline == self.whole_ends && self.whole.is_some() {
+        if deadline == ends && !moved && self.whole.is_some() {
             return;
         }
         let signal = self.signal(deadline);
@@ -794,6 +806,7 @@ impl PgBridge {
     /// (`USE` in a procedure).
     pub(crate) fn go_on_from(&mut self, old: &mut PgBridge) {
         self.whole = old.whole.take();
+        self.whole_began = old.whole_began;
         self.whole_ends = old.whole_ends.take();
         self.stopped = old.stopped.take();
         self.looked = old.looked;
@@ -1145,6 +1158,7 @@ impl PgBridge {
             told: Default::default(),
             limit_ms: None,
             whole: None,
+            whole_began: std::time::Instant::now(),
             whole_ends: None,
             stopped: None,
             looked: std::time::Instant::now(),
@@ -1347,6 +1361,49 @@ mod reading_tests {
         }
         assert_eq!(rows, 1);
         bridge.terminate().await;
+    }
+
+    /// Catches a role's own number of connections told to a gateway as a shard
+    /// that is away: it let the login go on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_role_past_its_connections_is_refused_as_that() {
+        let catalog = DatabaseCatalog::open(None, "app").await.unwrap();
+        let options = |user: &str, superuser: bool| BridgeOptions {
+            login: ProxiedLogin {
+                user: user.into(),
+                superuser,
+                authenticated: true,
+                database: "app".into(),
+                verifier: None,
+                bootstrap_user: None,
+                upstream_password: None,
+            },
+            limits: ConnectionLimits::default(),
+            watch: None,
+            parameters: HashMap::new(),
+            lenient_booleans: false,
+            implicit_assignment: false,
+            room_given: true,
+            port: None,
+        };
+        let mut root = PgBridge::open(catalog.clone(), "app", options("root", true)).await.unwrap();
+        root.query("CREATE ROLE narrow_clerk LOGIN CONNECTION LIMIT 1");
+        loop {
+            let frame = root.next().await.unwrap();
+            match frame.tag {
+                b'E' => panic!("{}", PgNotice::parse(frame.body).message),
+                b'Z' => break,
+                _ => {}
+            }
+        }
+        let one = PgBridge::open(catalog.clone(), "app", options("narrow_clerk", false)).await.unwrap();
+        match PgBridge::open(catalog, "app", options("narrow_clerk", false)).await {
+            Err(OpenRefused::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::ResourceBusy, "{e}"),
+            Err(_) => panic!("refused for another reason"),
+            Ok(_) => panic!("it has one connection"),
+        }
+        one.terminate().await;
+        root.terminate().await;
     }
 
     /// What a front end runs as one ends between two of its statements, with

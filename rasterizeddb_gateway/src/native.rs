@@ -374,6 +374,11 @@ impl NativeScram {
             self.shared.auth.forget(&database, &user);
             return Err(Self::refuse(channel, &user).await);
         };
+        // Told now, and not to the first request. Its places are taken when
+        // rastcp opens the session, just after this.
+        if let Err(why) = places(&self.shared, &database, &user) {
+            return Err(Self::say_no(channel, &format!("53300: {why}")).await);
+        }
         // For the session, which rastcp opens with the principal alone.
         if let Some(client) = channel.peer().socket_addr() {
             self.shared.proven.keep(client, Identity { role_epoch: keys.role_epoch, since });
@@ -400,6 +405,61 @@ impl ServerAuthenticator for NativeScram {
         Box::pin(self.run(channel))
     }
 }
+
+/// A connection that has not logged in yet, among those of the PostgreSQL
+/// port (`state::Logins`): so many in all and from one address, and the
+/// oldest ends when its place is needed.
+struct Entering {
+    place: crate::state::LoggingIn,
+    shared: Arc<Shared>,
+}
+
+impl Drop for Entering {
+    fn drop(&mut self) {
+        self.shared.logins.native.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl rastcp::server::Admitted for Entering {
+    fn ended(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(self.place.ended())
+    }
+}
+
+struct Entrance(Arc<Shared>);
+
+impl rastcp::server::Admission for Entrance {
+    fn admit(&self, peer: rastcp::net::Peer) -> Option<Box<dyn rastcp::server::Admitted>> {
+        let place = crate::state::Logins::enter(&self.0, peer.socket_addr().map(|a| a.ip()))?;
+        place.set_silent(true);
+        self.0.logins.native.fetch_add(1, Ordering::AcqRel);
+        Some(Box::new(Entering { place, shared: self.0.clone() }))
+    }
+}
+
+/// How many sessions the native port takes, on all cores: `max_sessions`,
+/// and no more than half of the connections the process has files for. The
+/// others are for the PostgreSQL port and for who logs in.
+fn native_sessions(shared: &Shared) -> usize {
+    let files = rastcp::server::connections_the_files_allow();
+    // Off unix that is a number of its own, and not what a limit allows.
+    let most = if cfg!(unix) { files / 2 } else { files };
+    most.min(shared.cfg.max_sessions).max(1)
+}
+
+/// The places of a session of `role` in `database`: in the database's count
+/// (limits.rs) and at the port. A gateway without routed logins has one
+/// owner, who may have all of the port.
+fn places(shared: &Shared, database: &str, role: &str) -> Result<(crate::limits::SessionSlot, crate::limits::Seat), String> {
+    let slot = shared.hooks.limits.of(database).session().map_err(|()| crate::limits::too_many_sessions(database))?;
+    let customer = shared.cfg.user_routing != UserRoutingMode::Off && !shared.cfg.is_operator(database, role);
+    let seat = shared.native_port.seat(native_sessions(shared), customer.then_some(database))?;
+    Ok((slot, seat))
+}
+
+/// How long a connection there was no place for stays open, to be told so at
+/// its first request.
+const NO_PLACE_STAYS: Duration = Duration::from_secs(1);
 
 // ------------------------------------------------------------ sessions
 
@@ -459,6 +519,8 @@ struct Inner {
     /// The connection's place in its database's count (limits.rs); `None`
     /// when the database held its cap (the connection is closed).
     slot: Option<crate::limits::SessionSlot>,
+    /// Its place at the port.
+    _seat: Option<crate::limits::Seat>,
     /// Its answers the client has not read.
     unread: Arc<Unread>,
 }
@@ -896,6 +958,10 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
     let links = Links::default();
     let default_database = if database.is_empty() { shared.cfg.api_shard_database.clone() } else { database.clone() };
     let mut b = TcpServerBuilder::new(&addr.ip().to_string(), addr.port()).handler_timeout(None).reuse_port(cfg!(unix));
+    // Not a number for each core, which one customer's connections could
+    // fill: those not logged in have theirs, and sessions theirs.
+    let most = shared.cfg.max_sessions.saturating_add(shared.cfg.max_logins).min(rastcp::server::connections_the_files_allow());
+    b = b.admission(Arc::new(Entrance(shared.clone()))).max_connections(most);
     // The same certificate as the PostgreSQL front end, renewed with it.
     #[cfg(feature = "tls")]
     let reloading = shared.tls.as_ref().map(|t| t.cert.clone());
@@ -954,10 +1020,19 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
             let phase = if refused { Phase::Closed(format!("28000: {}", crate::firewall::refusal(&database))) } else { Phase::New };
             #[cfg(not(feature = "firewall"))]
             let phase = Phase::New;
-            // The database's fair share of this gateway (limits.rs).
-            let slot = shared.hooks.limits.of(&database).session().ok();
-            let over = slot.is_none();
-            let phase = if over { Phase::Closed(format!("53300: {}", crate::limits::too_many_sessions(&database))) } else { phase };
+            // The database's fair share of this gateway (limits.rs), and of
+            // this port. Under scram the login found them a moment ago.
+            let (slot, seat, phase) = match places(&shared, &database, &role) {
+                Ok((slot, seat)) => (Some(slot), Some(seat), phase),
+                Err(why) => {
+                    let closer = closer.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(NO_PLACE_STAYS).await;
+                        closer.close();
+                    });
+                    (None, None, Phase::Closed(format!("53300: {why}")))
+                }
+            };
             // Whose keys the login was proven against. Under trust, nobody's.
             let who = if scram { info.peer.socket_addr().and_then(|a| shared.proven.take(a)) } else { None };
             let checks = shared.checks_identity();
@@ -989,6 +1064,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
                 #[cfg(feature = "firewall")]
                 fw_stop: Arc::new(tokio::sync::Notify::new()),
                 slot,
+                _seat: seat,
                 unread: Unread::new(unread),
             });
             #[cfg(feature = "firewall")]
@@ -1077,6 +1153,78 @@ mod tests {
         v9[1] = 9;
         assert!(parse_hello(&v9).is_err());
         assert!(parse_hello(&v1[..5]).is_err(), "cut short");
+    }
+
+    /// Catches a port one customer's connections fill, and one without a
+    /// place left for the operator.
+    #[test]
+    fn a_customer_has_a_share_of_the_port() {
+        let mut cfg = crate::config::Config::default();
+        cfg.max_sessions = 20;
+        cfg.user_routing = UserRoutingMode::Require;
+        let operator = (cfg.api_shard_database.clone(), cfg.api_shard_role.clone());
+        let shared = crate::probe_shared(cfg);
+        assert_eq!(native_sessions(&shared), 20);
+        let take = |database: &str| -> Vec<_> { std::iter::from_fn(|| places(&shared, database, "clerk").ok()).take(100).collect() };
+        let acme = take("acme");
+        assert_eq!(acme.len(), 15);
+        assert!(places(&shared, "acme", "clerk").err().unwrap().contains("too many connections for database \"acme\""));
+        let globex = take("globex");
+        assert_eq!(globex.len(), 3, "all but the operator's last two");
+        assert_eq!(places(&shared, "initech", "clerk").err().unwrap(), "sorry, too many clients already");
+        let own = [places(&shared, &operator.0, &operator.1), places(&shared, &operator.0, &operator.1)];
+        assert!(own.iter().all(Result::is_ok));
+        assert!(places(&shared, &operator.0, &operator.1).is_err(), "full");
+        drop((acme, globex, own));
+        assert_eq!(take("initech").len(), 15, "given back");
+
+        // One owner: no shares.
+        let mut cfg = crate::config::Config::default();
+        cfg.max_sessions = 20;
+        let shared = crate::probe_shared(cfg);
+        let all: Vec<_> = std::iter::from_fn(|| places(&shared, "app", "clerk").ok()).take(100).collect();
+        assert_eq!(all.len(), 20);
+    }
+
+    /// Catches connections that never log in and hold the port: a third of
+    /// one address is closed at once.
+    #[test]
+    fn who_does_not_log_in_has_a_number_for_each_address() {
+        use tokio::io::AsyncReadExt;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let bounded = |test| async move { tokio::time::timeout(Duration::from_secs(30), test).await.expect("in time") };
+        tokio::task::LocalSet::new().block_on(&rt, bounded(async {
+            let mut cfg = crate::config::Config::default();
+            cfg.auth = AuthMode::Scram;
+            cfg.max_logins_per_address = 2;
+            let shared = Arc::new(crate::probe_shared(cfg));
+            let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            tokio::task::spawn_local(serve(shared.clone(), addr, String::new(), String::new()));
+            let mut open = Vec::new();
+            while open.len() < 2 {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(c) => open.push(c),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+            while shared.logins.count() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut third = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(5), third.read(&mut [0; 1])).await.expect("closed at once");
+            assert!(matches!(ended, Ok(0) | Err(_)));
+            assert_eq!(shared.logins.count(), 2);
+            assert_eq!(shared.logins.among_sessions(), 0, "max_sessions of the PostgreSQL port is not raised by them");
+            drop(open);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while shared.logins.count() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("their places are free again");
+            assert_eq!(shared.logins.native.load(Ordering::Acquire), 0);
+        }));
     }
 
     #[test]

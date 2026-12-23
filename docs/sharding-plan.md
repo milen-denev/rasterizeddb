@@ -1375,9 +1375,20 @@ or the authority from B2:
 ```sql
 CREATE TENANT acme OWNER acme_admin PASSWORD '…' [ON SHARD 3 | POLICY eu_dedicated]
        [LIMITS (connections = 50, storage = '20GB', statement_timeout = '60s')];
-ALTER TENANT acme SET LIMITS (…);   MOVE TENANT acme TO SHARD 5;   DROP TENANT acme;
+ALTER TENANT acme SET LIMITS (connections = 80, storage = default);   MOVE TENANT acme TO SHARD 5;   DROP TENANT acme;
 SHOW TENANTS;
 ```
+
+`SET LIMITS` changes the limits it names; `default` takes one away, and the
+others stay. The gateway's `PATCH /v1/shards/{id}/tenants/{name}` does the same:
+`{"limits": {"connections": 80, "storage": null}}`. `SHOW TENANTS` shows the
+limits in force, NULL where there is none.
+
+A changed limit holds at once, for sessions that are open too. A shorter
+`statement_timeout` also ends, within about a second, a statement that has run
+that long already; a longer one begins with the next statement. A smaller
+`connections` closes no session: new ones are refused until the count is under
+it.
 
 `CREATE TENANT` creates the database on the chosen shard. It seeds **only**
 `acme_admin`: a database-scoped administrator who may manage roles and

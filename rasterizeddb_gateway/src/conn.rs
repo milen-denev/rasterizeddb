@@ -106,7 +106,7 @@ pub async fn handle(core: Rc<Core>, stream: TcpStream, shutdown: tokio::sync::wa
     };
     // `max_sessions` counts who is logged in: connections that are not have
     // a limit of their own, and cannot take the customers' places.
-    if shared.sessions.fetch_add(1, Ordering::AcqRel) >= shared.cfg.max_sessions.saturating_add(shared.logins.count().saturating_sub(1)) {
+    if shared.sessions.fetch_add(1, Ordering::AcqRel) >= shared.cfg.max_sessions.saturating_add(shared.logins.among_sessions().saturating_sub(1)) {
         shared.sessions.fetch_sub(1, Ordering::AcqRel);
         return too_many(stream).await;
     }
@@ -278,7 +278,7 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     // Logged in: a session from here on, if there is still a place for one.
     let probe = gate.probe.take();
     drop(gate);
-    if shared.sessions.load(Ordering::Acquire) > shared.cfg.max_sessions.saturating_add(shared.logins.count()) {
+    if shared.sessions.load(Ordering::Acquire) > shared.cfg.max_sessions.saturating_add(shared.logins.among_sessions()) {
         pg::error(&mut out, "FATAL", "53300", "sorry, too many clients already");
         return pg::write_all(s, &out).await;
     }
@@ -357,7 +357,6 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     kd.extend_from_slice(&secret.to_be_bytes());
     pg::put(&mut out, b'K', &kd);
     pg::ready(&mut out, b'I');
-    pg::write_all(s, &out).await?;
 
     let cancel = shared.cancels.register((pid, secret));
     let params: Vec<(String, String)> =
@@ -382,6 +381,23 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     );
     session.client = client;
     session.watch = crate::session::ClientWatch::new(probe);
+    if let Some(shard) = pinned
+        && let Some((code, message)) = Box::pin(session.open_at_login(shard)).await
+    {
+        if code == "28000" {
+            shared.auth.forget(&session.login.database, &session.login.role);
+        }
+        Box::pin(session.close_all()).await;
+        shared.cancels.remove((pid, secret));
+        out.clear();
+        pg::error(&mut out, "FATAL", &code, &message);
+        return pg::write_all(s, &out).await;
+    }
+    if let Err(e) = pg::write_all(s, &out).await {
+        Box::pin(session.close_all()).await;
+        shared.cancels.remove((pid, secret));
+        return Err(e);
+    }
     let result = CatchUnwind(Box::pin(session.serve(s, &mut reader, shutdown))).await;
     shared.cancels.remove((pid, secret));
     match result {
@@ -574,10 +590,14 @@ mod firewall_tests {
     /// A gateway core on loopback (its map's one shard unreachable), the
     /// test run against its address and state.
     fn with_gateway_of<F: std::future::Future<Output = ()>>(cfg: Config, test: impl FnOnce(std::net::SocketAddr, Arc<crate::state::Shared>) -> F) {
+        with_gateway_on(crate::probe_shared(cfg), test);
+    }
+
+    fn with_gateway_on<F: std::future::Future<Output = ()>>(shared: crate::state::Shared, test: impl FnOnce(std::net::SocketAddr, Arc<crate::state::Shared>) -> F) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
-            let shared = Arc::new(crate::probe_shared(cfg));
+            let shared = Arc::new(shared);
             let core = std::rc::Rc::new(crate::core::Core::new(0, shared.clone()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -743,6 +763,94 @@ mod firewall_tests {
                 open.push(c);
             }
         });
+    }
+
+    struct PinnedToZero;
+
+    impl crate::hooks::UserRouting for PinnedToZero {
+        fn pin(&self, _database: &str, _role: &str) -> crate::hooks::Pin {
+            crate::hooks::Pin::Shard(0)
+        }
+    }
+
+    /// Catches a session's place asked for at the first statement: a client
+    /// past its database's connections was told that it is logged in.
+    #[test]
+    fn a_login_its_shard_has_no_place_for_is_refused_itself() {
+        use rasterizeddb_router::rshard::{Refusal, Request, Response};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for pooled in [false, true] {
+            let mut cfg = Config::default();
+            cfg.auth = AuthMode::Trust;
+            cfg.user_routing = crate::config::UserRoutingMode::Require;
+            cfg.session_pool = if pooled { 4 } else { 0 };
+            let mut shared = crate::probe_shared(cfg);
+            shared.hooks.user_routing = Arc::new(PinnedToZero);
+            with_gateway_on(shared, |addr, shared| async move {
+                let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let info = rasterizeddb_router::ShardInfo { id: 0, addr: socket.local_addr().unwrap().to_string(), standbys: vec![] };
+                shared.map.install(shared.map.get().with_shard_info(info).unwrap()).unwrap();
+                // (it has no place, sessions opened and not closed)
+                let state: Arc<(AtomicBool, AtomicUsize)> = Arc::default();
+                let (seen, cluster_id) = (state.clone(), shared.map.get().cluster_id());
+                let shard = rastcp::server::TcpServerBuilder::from_listener(socket).unwrap().build_sync().unwrap();
+                tokio::spawn(async move {
+                    let answer = move |req: Vec<u8>| {
+                        let full = seen.0.load(Ordering::SeqCst);
+                        let refused = || {
+                            Response::Refused(Refusal {
+                                sqlstate: *b"53300",
+                                before_effect: true,
+                                map_epoch: 0,
+                                message: "too many connections for database \"acme\"".to_string(),
+                            })
+                        };
+                        let reply = match Request::decode(&req).unwrap() {
+                            Request::Hello { map_epoch, map_digest, .. } => {
+                                Response::HelloOk { cluster_id, shard_id: 0, map_epoch, map_digest, schema_epoch: 1 }
+                            }
+                            Request::OpenSession { .. } if full => refused(),
+                            Request::OpenSession { session, .. } => {
+                                seen.1.fetch_add(1, Ordering::SeqCst);
+                                Response::SessionOpened { session, backend_key: 7, map_epoch: 0, bytes: Vec::new() }
+                            }
+                            Request::Reserve { bytes: 0, .. } if full => refused(),
+                            Request::CloseSession { session } => {
+                                seen.1.fetch_sub(1, Ordering::SeqCst);
+                                Response::Closed { session }
+                            }
+                            _ => Response::Done,
+                        };
+                        async move { reply.encode() }
+                    };
+                    let _ = shard.run(answer).await;
+                });
+
+                let login = || async move {
+                    let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    c.write_all(&startup("alice", "acme")).await.unwrap();
+                    loop {
+                        match message(&mut c).await.expect("an answer") {
+                            (b'E', b) => break Err(fields(&b)),
+                            (b'Z', _) => break Ok(c),
+                            _ => {}
+                        }
+                    }
+                };
+                let first = login().await.expect("there is a place");
+                assert_eq!(state.1.load(Ordering::SeqCst), 1, "opened with the login");
+                if pooled {
+                    // Kept for the next client, whose place is asked for.
+                    drop(first);
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                state.0.store(true, Ordering::SeqCst);
+                let (code, text) = login().await.expect_err("no place");
+                assert_eq!((code.as_str(), text.contains("too many connections")), ("53300", true), "{text}");
+                state.0.store(false, Ordering::SeqCst);
+                let _again = login().await.expect("there is a place again");
+            });
+        }
     }
 
     #[test]

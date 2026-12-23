@@ -4305,7 +4305,7 @@ impl Session {
     fn kept_statement(&mut self, text: usize, params: usize) -> Result<Option<StdArc<crate::core::kept::Kept>>, TsqlError> {
         let database = self.bridge().database_name.clone();
         let bytes = crate::core::kept::statement_bytes(text, params);
-        match self.kept.keep(&database, bytes, true) {
+        match self.kept.keep_statement(&database, bytes, true, None) {
             Ok(kept) => Ok(kept.map(StdArc::new)),
             Err(full) => Err(TsqlError::new(701, full.message())),
         }
