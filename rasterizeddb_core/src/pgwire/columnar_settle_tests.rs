@@ -360,7 +360,7 @@ async fn a_settled_rows_column_is_not_changed_under_it() {
         "ALTER TABLE carts ALTER COLUMN v TYPE BIGINT",
         "ALTER TABLE carts ADD COLUMN n INT DEFAULT 7",
         "ALTER TABLE carts ADD COLUMN n INT GENERATED ALWAYS AS (v + 1) STORED",
-        "ALTER TABLE carts ADD COLUMN doc JSONB",
+        "ALTER TABLE carts ADD COLUMN doc JSON",
     ] {
         let e = failed(&db, &mut s, sql).await;
         assert!(e.contains("0A000") && e.contains("settling table"), "{sql}: {e}");
@@ -436,6 +436,78 @@ async fn a_settling_tables_columns_are_altered_on_both_sides() {
         assert!(failed(&db, &mut s, "SELECT * FROM carts").await.contains("42501"));
         assert!(failed(&db, &mut s, "ALTER TABLE carts RENAME COLUMN w TO v").await.contains("42501"));
     }
+}
+
+/// A database on disk, opened again.
+async fn opened(dir: &std::path::Path, name: &str) -> Arc<Database> {
+    crate::replication::test_support::init_globals();
+    Arc::new(Database::new_named(&dir.to_string_lossy(), false, name).await)
+}
+
+/// Lets go of a database opened by [`opened`].
+async fn closed(s: Session, db: Arc<Database>, dir: &std::path::Path) {
+    drop(s);
+    // (A move behind a statement may still hold it.)
+    for _ in 0..100 {
+        if Arc::strong_count(&db) == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    #[cfg(feature = "broker")]
+    db.broker.shutdown();
+    drop(db);
+    crate::core::wal::remove_for(&dir.to_string_lossy());
+}
+
+/// A JSONB column settles with its row, one added later too, and is read
+/// through the view of both; as after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settling_table_takes_jsonb() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = opened(dir.path(), "settle_jsonb").await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SETTLING TABLE ev (id INT PRIMARY KEY, done BOOLEAN NOT NULL, e JSONB) SETTLE WHEN (done AND (e->>'k') <> 'stay')",
+        "INSERT INTO ev VALUES (1, true, '{\"k\": \"a\", \"n\": [1, 2]}'), (2, false, '{\"k\": \"b\"}'), (3, true, NULL), (4, true, '{\"k\": \"stay\"}')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(tag(&db, &mut s, "SETTLE TABLE ev").await, "SETTLE 1");
+    // Undone with its block.
+    for sql in ["BEGIN", "ALTER TABLE ev ADD COLUMN doc JSONB", "INSERT INTO ev VALUES (9, true, '{\"k\": \"c\"}', '{}')", "ROLLBACK"] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert!(failed(&db, &mut s, "SELECT doc FROM ev_all").await.contains("42703"));
+    for sql in [
+        "ALTER TABLE ev ADD COLUMN doc JSONB",
+        "INSERT INTO ev VALUES (5, true, '{\"k\": \"d\"}', '{\"x\": {\"y\": \"deep\"}}'), (6, false, '{\"k\": \"e\"}', '{\"x\": 1}')",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(tag(&db, &mut s, "SETTLE TABLE ev").await, "SETTLE 1");
+    async fn read(db: &Arc<Database>, s: &mut Session) {
+        assert_eq!(column(db, s, "SELECT id FROM ev_settled ORDER BY id").await, ["1", "5"]);
+        assert_eq!(column(db, s, "SELECT coalesce(e->>'k', '-') FROM ev_all ORDER BY id").await, ["a", "b", "-", "stay", "d", "e"]);
+        assert_eq!(column(db, s, "SELECT id FROM ev_all WHERE doc IS NOT NULL ORDER BY id").await, ["5", "6"]);
+        assert_eq!(one(db, s, "SELECT doc->'x'->>'y' FROM ev_all WHERE id = 5").await, "deep");
+        assert_eq!(one(db, s, "SELECT e->'n'->>1 FROM ev_all WHERE id = 1").await, "2");
+    }
+    read(&db, &mut s).await;
+    move_waiting(&db, "ev_settled").await.unwrap();
+    read(&db, &mut s).await;
+    closed(s, db, dir.path()).await;
+
+    let db = opened(dir.path(), "settle_jsonb").await;
+    let mut s = session(&db);
+    read(&db, &mut s).await;
+    ok(&db, &mut s, "ALTER TABLE ev RENAME COLUMN doc TO d").await;
+    assert_eq!(one(&db, &mut s, "SELECT d->'x'->>'y' FROM ev_all WHERE id = 5").await, "deep");
+    closed(s, db, dir.path()).await;
+    let db = opened(dir.path(), "settle_jsonb").await;
+    let mut s = session(&db);
+    assert_eq!(one(&db, &mut s, "SELECT d->'x'->>'y' FROM ev_all WHERE id = 5").await, "deep");
+    closed(s, db, dir.path()).await;
 }
 
 /// A dropped column goes from both sides and from the view of both.

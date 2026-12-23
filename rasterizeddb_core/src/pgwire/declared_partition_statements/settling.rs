@@ -28,8 +28,8 @@
 //! ([`SETTLE_HERE`]); its rows travel as any others.
 //!
 //! What is not carried to the settled side: keys (a settled row's id may be
-//! given to a new row) and JSON columns (a table with one is refused). An
-//! `ALTER TABLE` that adds, renames or drops a column is done to both tables
+//! given to a new row). A table with a `JSON` column is refused; `JSONB` is
+//! taken. An `ALTER TABLE` that adds, renames or drops a column is done to both tables
 //! and to the view of both.
 
 use super::analytics::Own;
@@ -302,11 +302,17 @@ fn columns_of(database: &Database, name: &str) -> Result<Columns, Failure> {
     let mut columns = Columns { declared: Vec::new(), names: Vec::new(), plain: Vec::new(), types: Vec::new() };
     for f in visible_fields(&schema) {
         let ty = crate::core::introspect::declared_type(&f, &schema);
-        if ty.to_ascii_uppercase().starts_with("JSON") {
-            return Err(refuse(
-                "0A000",
-                format!("column \"{}\" of \"{name}\" is {ty}: a settling table has no JSON column, for its settled rows are kept in columns", f.name),
-            ));
+        // A `json` value is text the view of both cannot look into, and one
+        // that `json_shadow_tables` took apart is rows of another table.
+        let refused = if schema.json_columns.iter().any(|c| !c.is_deleted && c.column.eq_ignore_ascii_case(&f.name)) {
+            Some("is JSON kept in a table of its own (json_shadow_tables)")
+        } else if ty.eq_ignore_ascii_case("JSON") {
+            Some("is JSON")
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            return Err(refuse("0A000", format!("column \"{}\" of \"{name}\" {refused}: a settling table takes JSONB columns, not JSON", f.name)));
         }
         columns.declared.push(format!("{} {ty}", quote_ident(&f.name)));
         columns.names.push(quote_ident(&f.name));
@@ -582,9 +588,8 @@ fn unfollowed(database: &Database, name: &str, settled: &str, action: &crate::co
         AlterAction::AddColumn { default: Some(value), .. } if !value.trim().eq_ignore_ascii_case("NULL") => Some("ADD COLUMN with a DEFAULT"),
         AlterAction::AddColumn { generated: Some(_), .. } => Some("ADD COLUMN of a generated column"),
         AlterAction::AddColumn { nullable: false, .. } => Some("ADD COLUMN of a NOT NULL column"),
-        AlterAction::AddColumn { json: true, .. } | AlterAction::AddColumn { db_type: DbType::JSONB | DbType::JSONTEXT, .. } => {
-            Some("ADD COLUMN of a JSON column")
-        }
+        // (One that `json_shadow_tables` takes apart is refused by `align`.)
+        AlterAction::AddColumn { json: false, db_type: DbType::JSONTEXT, .. } => Some("ADD COLUMN of a JSON column, but for a JSONB one,"),
         _ => None,
     }
 }
