@@ -205,6 +205,8 @@ mod set_branch_tests;
 mod shape_repair_tests;
 #[cfg(test)]
 mod condition_round_tests;
+#[cfg(test)]
+mod statement_forms_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -12802,6 +12804,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `UPDATE ONLY t` (`join_write::without_only`).
     if let Some(text) = crate::core::rql::join_write::without_only(&stmt, database) {
+        stmt = Cow::Owned(text);
+    }
+    // `DELETE FROM t USING u` with no WHERE (`rql::delete_using`).
+    if let Some(text) = crate::core::rql::delete_using::with_condition(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `UPDATE … FROM a JOIN b ON c` as the comma form (`sql_scan::write_from_inner_joins`).
