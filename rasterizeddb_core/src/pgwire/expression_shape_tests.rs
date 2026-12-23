@@ -1,6 +1,8 @@
 //! Expressions and query shapes in every place a statement takes one: over
 //! no table, over each kind of table and over a join. Every answer and every
-//! refusal here is PostgreSQL 18's.
+//! refusal here is PostgreSQL 18's, but for two descriptions in `ROW_TYPES`: a
+//! table's whole row is a `record` here, and an array of them a `record[]`,
+//! where PostgreSQL names the table's own types.
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
@@ -551,6 +553,7 @@ const COLLECTED_REFUSED: &[Refusal] = &[
 
 const WINDOW_TYPES: &[Types] = &[
     ("SELECT array_agg(v) OVER (), json_agg(u) OVER (), jsonb_agg(v) OVER (), string_agg(w, ',') OVER () FROM u", &[1007, 114, 3802, 25]),
+    ("SELECT ARRAY(SELECT id FROM u ORDER BY id), ARRAY(SELECT w FROM u), ARRAY(SELECT id FROM u WHERE id > 99)", &[1007, 1009, 1007]),
     ("SELECT stddev(v) OVER (), bit_or(v) OVER (), any_value(w) OVER (), array_agg(n) OVER () FROM u, t", &[1700, 23, 25, 1231]),
 ];
 

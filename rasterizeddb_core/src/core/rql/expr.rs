@@ -1541,7 +1541,7 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
 /// NULL taking the others' (`coalesce(a, '{}')`). `None` when they differ.
 fn shared_array_element<'a>(branches: impl Iterator<Item = &'a Expr>) -> Option<u8> {
     let mut common = None;
-    for branch in branches.filter(|b| !matches!(b, Expr::Null | Expr::Literal { .. })) {
+    for branch in branches.filter(|b| !matches!(b, Expr::Null | Expr::Literal { .. }) && !is_no_elements(b)) {
         let element = typed_array_element(branch)?;
         if common.is_some_and(|c| c != element) {
             return None;
@@ -1549,6 +1549,18 @@ fn shared_array_element<'a>(branches: impl Iterator<Item = &'a Expr>) -> Option<
         common = Some(element);
     }
     common
+}
+
+/// Whether `expr` is `'{}'::text[]`, what `ARRAY(SELECT …)` gives for no rows
+/// (`sql_scan::array_subqueries`): an array of whatever is beside it.
+fn is_no_elements(expr: &Expr) -> bool {
+    use crate::core::rql::pg_functions::PgFunc;
+    match expr {
+        Expr::Call(TextFunc::Pg(PgFunc::ArrayCast), args) => {
+            matches!(args.first(), Some(Expr::Literal { bytes, .. }) if &bytes[..] == b"{}") && typed_array_element(expr).is_none()
+        }
+        _ => false,
+    }
 }
 
 /// The element type of two arrays, or an array and an element, joined:
