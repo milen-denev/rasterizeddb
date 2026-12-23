@@ -2502,13 +2502,27 @@ fn in_list_before(sql: &str, pos: usize) -> bool {
     })
 }
 
-/// The condition written for an `EXISTS` that is compared, as one value:
-/// `1 = 1 = flag` reads as no comparison of `flag`.
-fn compared_value(predicate: &str) -> String {
-    match predicate.trim() {
-        "1 = 1" => "true".to_string(),
-        "1 = 0" => "false".to_string(),
-        other => format!("({other})"),
+/// The condition written for the `[NOT] EXISTS` at `start..end` of `sql`,
+/// which is compared, as one value: `1 = 1 = flag` reads as no comparison of
+/// `flag`.
+///
+/// A bare `NOT` is of the whole comparison (`NOT EXISTS (…) < flag`), where
+/// `predicate` has it with the `EXISTS`. For `=` and `<>` the two agree; for
+/// an order and `IS DISTINCT FROM` it is put back outside.
+fn compared_value(sql: &str, start: usize, end: usize, predicate: &str) -> String {
+    use crate::core::sql_scan::starts_with_keyword;
+    let predicate = predicate.trim();
+    let after = sql[end..].trim_start();
+    let not_outside = starts_with_keyword(&sql[start..], "NOT")
+        && (starts_with_keyword(after, "IS") || after.starts_with(['<', '>']) && !after.starts_with("<>"));
+    match (predicate, not_outside) {
+        ("1 = 1", false) => "true".to_string(),
+        ("1 = 0", false) => "false".to_string(),
+        ("1 = 1", true) => "NOT false".to_string(),
+        ("1 = 0", true) => "NOT true".to_string(),
+        (other, true) => format!("NOT CASE WHEN {other} THEN false ELSE true END"),
+        (other, false) if parenthesised(other).is_some() => other.to_string(),
+        (other, false) => format!("({other})"),
     }
 }
 
@@ -3420,7 +3434,7 @@ pub async fn substitute_in_subqueries(
             // `LIMIT 0` returns nothing, for every outer row.
             let predicate = subquery::uncorrelated_exists_predicate(clause.negated, false);
             let predicate = if exists_compared(&current, clause.start, clause.end) {
-                compared_value(predicate)
+                compared_value(&current, clause.start, clause.end, predicate)
             } else if exists_used_as_value(&current, clause.start, clause.end) {
                 format!("({predicate})")
             } else {
@@ -3459,7 +3473,7 @@ pub async fn substitute_in_subqueries(
             // `1 = 1::int + 1`, which reads as `1 = 2`, and answered false
             // where PostgreSQL answers 2.
             let predicate = if exists_compared(&current, clause.start, clause.end) {
-                compared_value(predicate)
+                compared_value(&current, clause.start, clause.end, predicate)
             } else if exists_used_as_value(&current, clause.start, clause.end) {
                 format!("({predicate})")
             } else {
@@ -3504,8 +3518,11 @@ pub async fn substitute_in_subqueries(
                 &exact,
                 !subquery::unknown_is_false(&current, clause.start, clause.end),
             )?;
-            let predicate =
-                if exists_compared(&current, clause.start, clause.end) { compared_value(&predicate) } else { predicate };
+            let predicate = if exists_compared(&current, clause.start, clause.end) {
+                compared_value(&current, clause.start, clause.end, &predicate)
+            } else {
+                predicate
+            };
             current = format!(
                 "{}{}{}",
                 &current[..clause.start],
@@ -3557,7 +3574,7 @@ pub async fn substitute_in_subqueries(
             replacement = format!("({outer_ref} IS NOT NULL AND {replacement})");
         }
         if exists_compared(&current, clause.start, clause.end) {
-            replacement = compared_value(&replacement);
+            replacement = compared_value(&current, clause.start, clause.end, &replacement);
         }
         current = format!(
             "{}{}{}",

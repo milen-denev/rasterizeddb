@@ -305,8 +305,10 @@ pub fn constant_page_counts(sql: &str) -> Result<Option<String>, String> {
     if !["limit", "offset", "fetch"].iter().any(|k| contains_ignore_ascii_case(sql, k.as_bytes())) {
         return Ok(None);
     }
-    const ENDS: [&str; 13] = [
+    const ENDS: [&str; 15] = [
         "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "ROW", "ROWS", "ORDER", "WHERE", "RETURNING", "WINDOW",
+        // `INSERT … SELECT … LIMIT 1 + 1 ON CONFLICT`, a view's `WITH CHECK OPTION`.
+        "ON", "WITH",
     ];
     let bytes = sql.as_bytes();
     let past_blanks = |at: usize| at + bytes[at..].iter().take_while(|b| b.is_ascii_whitespace()).count();
@@ -560,6 +562,7 @@ mod tests {
             ("SELECT id FROM t LIMIT '2'", "SELECT id FROM t LIMIT 2"),
             ("SELECT id FROM t LIMIT NULL OFFSET NULL", "SELECT id FROM t LIMIT ALL OFFSET 0"),
             ("SELECT id FROM t FETCH FIRST (1 + 1) ROWS ONLY", "SELECT id FROM t FETCH FIRST 2 ROWS ONLY"),
+            ("INSERT INTO t SELECT 1 LIMIT 1 + 1 ON CONFLICT DO NOTHING", "INSERT INTO t SELECT 1 LIMIT 2 ON CONFLICT DO NOTHING"),
             ("SELECT * FROM (SELECT id FROM t LIMIT 1 + 1) q", "SELECT * FROM (SELECT id FROM t LIMIT 2) q"),
         ] {
             assert_eq!(counts(sql).as_deref(), Some(want), "{sql}");

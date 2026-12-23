@@ -88,6 +88,9 @@ async fn a_quoted_constant_takes_the_computed_type() {
         (r#"SELECT k FROM o WHERE '{"a":1}' <@ j ORDER BY k"#, Ok(r#"1"#)),
         (r#"SELECT k FROM o WHERE (k = 1) = bo ORDER BY k"#, Ok(r#"1 / 2"#)),
         (r#"SELECT k FROM o WHERE bo = (k = 1 OR (k = 2))"#, Ok(r#"1"#)),
+        (r#"SELECT k FROM o WHERE ((k = 1)) = bo ORDER BY k"#, Ok(r#"1 / 2"#)),
+        (r#"SELECT k FROM o WHERE (k > 1) = true ORDER BY k"#, Ok(r#"2 / 3"#)),
+        (r#"SELECT k FROM o WHERE false = (k > 1)"#, Ok(r#"1"#)),
     ])
     .await;
 }
@@ -107,6 +110,10 @@ async fn a_constant_condition_is_read_everywhere() {
         (r#"SELECT k FROM o WHERE NOT NULL::boolean"#, Ok(r#""#)),
         (r#"SELECT k FROM o WHERE 'true' ORDER BY k"#, Ok(r#"1 / 2 / 3"#)),
         (r#"SELECT k FROM o WHERE k = 1 AND CAST(NULL AS bool)"#, Ok(r#""#)),
+        (r#"SELECT count(*) FROM o HAVING 1 = 0"#, Ok(r#""#)),
+        (r#"SELECT max(k) FROM o HAVING true"#, Ok(r#"3"#)),
+        (r#"SELECT k FROM o GROUP BY k HAVING k > 1 AND true ORDER BY k"#, Ok(r#"2 / 3"#)),
+        (r#"SELECT a.k FROM o a JOIN o b ON a.k = b.k GROUP BY a.k HAVING 1 = 1 ORDER BY 1"#, Ok(r#"1 / 2 / 3"#)),
     ])
     .await;
 }
@@ -119,6 +126,8 @@ async fn exists_is_a_value() {
         (r#"SELECT k FROM o WHERE EXISTS (SELECT 1 FROM rg) = bo"#, Ok(r#"1"#)),
         (r#"SELECT k FROM o WHERE bo = EXISTS (SELECT 1 FROM rg WHERE rg.id = o.k)"#, Ok(r#"1"#)),
         (r#"SELECT k FROM o WHERE (NOT EXISTS (SELECT 1 FROM rg WHERE rg.id = o.k)) = bo"#, Ok(r#"2"#)),
+        (r#"SELECT k FROM o WHERE NOT EXISTS (SELECT 1 FROM e0) IS DISTINCT FROM bo"#, Ok(r#"2"#)),
+        (r#"SELECT k FROM o WHERE NOT EXISTS (SELECT 1 FROM rg WHERE rg.id = o.k) < bo ORDER BY k"#, Ok(r#"1 / 2"#)),
         (r#"SELECT k FROM o WHERE (EXISTS (SELECT 1 FROM rg WHERE rg.k = o.k))::int = 1"#, Ok(r#"3"#)),
         (r#"SELECT k FROM o WHERE (NOT EXISTS (SELECT 1 FROM e0))::int + k = 2"#, Ok(r#"1"#)),
         (r#"SELECT k FROM o WHERE CAST(EXISTS (SELECT 1 FROM rg WHERE rg.id = o.k) AS int) = 1 ORDER BY k"#, Ok(r#"1 / 2 / 3"#)),

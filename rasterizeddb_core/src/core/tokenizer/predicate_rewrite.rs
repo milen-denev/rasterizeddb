@@ -3921,6 +3921,16 @@ fn computes(text: &str) -> bool {
     false
 }
 
+/// Whether `inner`, what a group holds, is a condition, under any
+/// parentheses of its own (`((a > 1))`).
+fn holds_condition(inner: &str) -> bool {
+    let mut inner = inner.trim();
+    while inner.starts_with('(') && matching_paren_at(inner, 0) == Some(inner.len() - 1) {
+        inner = inner[1..inner.len() - 1].trim();
+    }
+    crate::core::rql::expr::is_predicate(inner)
+}
+
 /// A cheap look for a comparison beside a group (`) = (`, `bo = (a > 1)`,
 /// `(a > 1) = bo`), so a clause that may compare a grouped condition reaches
 /// [`compares_conditions`], which decides. A group with one side to it is
@@ -3930,7 +3940,7 @@ fn mentions_compared_groups(clause: &str) -> bool {
     let comparison = |c: u8| matches!(c, b'=' | b'<' | b'>' | b'!');
     // Whether the group from `open` is a condition.
     let condition = |open: usize| {
-        matching_paren_at(clause, open).is_some_and(|close| crate::core::rql::expr::is_predicate(&clause[open + 1..close]))
+        matching_paren_at(clause, open).is_some_and(|close| holds_condition(&clause[open + 1..close]))
     };
     let mut opens: SmallVec<[usize; 8]> = SmallVec::new();
     let mut i = 0;
@@ -3995,14 +4005,19 @@ fn compares_conditions(body: &str) -> bool {
     };
     let (left, right) = (&body[..at], &body[end..]);
     // Beside a value, only a predicate by its own words: no `CASE`, no
-    // subquery.
+    // subquery. Beside `true` or `false` it is a truth test
+    // (`expand_truth_tests`), which the scan and an index read.
     let condition = |t: &str| {
         let t = t.trim();
-        grouped_condition(t) && crate::core::rql::expr::is_predicate(&t[1..t.len() - 1])
+        grouped_condition(t) && holds_condition(&t[1..t.len() - 1])
+    };
+    let value = |t: &str| {
+        let t = t.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("true") && !t.eq_ignore_ascii_case("false")
     };
     grouped_condition(left) && grouped_condition(right)
-        || condition(left) && !right.trim().is_empty()
-        || condition(right) && !left.trim().is_empty()
+        || condition(left) && value(right)
+        || condition(right) && value(left)
 }
 
 /// Whether `body` compares a quoted literal with arithmetic (`a + 1 > '5'`):
