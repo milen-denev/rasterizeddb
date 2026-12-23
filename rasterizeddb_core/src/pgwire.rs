@@ -108,6 +108,8 @@ mod join_subquery_tests;
 #[cfg(test)]
 mod untyped_param_tests;
 #[cfg(test)]
+mod param_type_tests;
+#[cfg(test)]
 mod value_type_tests;
 #[cfg(test)]
 mod whole_row_tests;
@@ -3873,6 +3875,9 @@ struct SessionState {
     text_shapes: HashMap<StdArc<str>, TextShape>,
     // portal name -> info
     portals: HashMap<String, PortalInfo>,
+    /// The `Execute` that follows keeps the portal's whole result unsent, for
+    /// a `MOVE` or `FETCH` of a portal that has not run (`cursors`).
+    hold_portal: bool,
     /// The memory the large message being handled was given
     /// (`core::large_memory`), and more its statement asked for.
     room: Option<StdArc<crate::core::large_memory::Room>>,
@@ -4586,6 +4591,7 @@ impl SessionState {
             statements: HashMap::new(),
             text_shapes: HashMap::new(),
             portals: HashMap::new(),
+            hold_portal: false,
             room: None,
             text_room: 0,
             transaction: None,
@@ -5042,6 +5048,9 @@ struct PortalInfo {
     /// It ran to its end and its large values were let go of: it runs once,
     /// as a portal does in PostgreSQL.
     spent: bool,
+    /// The transaction block it was bound in, where SQL's `MOVE`, `FETCH` and
+    /// `CLOSE` know it by its name (`cursors`).
+    block: Option<TxId>,
 }
 
 /// What is left of a portal's result after an `Execute` with a nonzero
@@ -5427,11 +5436,9 @@ where
             }
         };
         for (idx, p) in params.iter_mut().enumerate() {
-            if p.oid == 0
-                && p.format == 1
-                && let Some(Some(oid)) = placed.get(idx)
-            {
-                p.oid = *oid;
+            // Text where the place says nothing, as PostgreSQL has it.
+            if p.oid == 0 && p.format == 1 {
+                p.oid = placed.get(idx).copied().flatten().unwrap_or(25);
             }
         }
     }
@@ -5464,6 +5471,7 @@ where
         }
     }
 
+    let block = state.transaction.as_ref().map(|t| t.id);
     state.portals.insert(
         portal,
         PortalInfo {
@@ -5473,6 +5481,7 @@ where
             suspended: None,
             room: state.room.take(),
             spent: false,
+            block,
         },
     );
     // BindComplete
@@ -5714,6 +5723,9 @@ where
         }
     }
     // A `FETCH` is described as its cursor's query was, its fellows by nothing.
+    if let Some(fields) = cursors::portal_fetched(state, &sql) {
+        return send_row_description(stream, &fields, &result_formats).await;
+    }
     match cursors::describe(state, &sql, &result_formats) {
         None => {}
         Some(Ok(Some(description))) => return send_message(stream, b'T', &description).await,
@@ -5749,6 +5761,15 @@ where
         // Not for a front end's bridge (MySQL, TDS): it reads rows that come
         // undescribed, and answers its client with what it makes of them.
         info.undescribed = unknown && expects_rows(&sql) && PROXIED_SESSION.try_with(|_| ()).is_err();
+    }
+    // A name the statement could not be prepared with is told now, as
+    // PostgreSQL tells it, not when it runs.
+    if kind == b'S'
+        && let Some((code, message)) = Box::pin(undefined_when_prepared(database, state, &sql)).await
+    {
+        state.error_text.clear();
+        state.error_text.push_str(&sql);
+        return fail_statement(state, stream, code, &message).await;
     }
     send_message(stream, b'n', &[]).await
 }
@@ -6778,10 +6799,19 @@ where
     // Execute payload: cstring portal, i32 max_rows
     let (portal, i) = read_cstring_owned(payload, 0)?;
     let (max_rows, _) = read_i32_be_from(payload, i)?;
+    let hold = std::mem::take(&mut state.hold_portal);
 
     // A portal an earlier Execute suspended resumes where it stopped; the
     // statement is not run again. One it already ran to the end answers with
     // an empty `CommandComplete`.
+    if state.transaction.as_ref().is_some_and(|t| t.failed)
+        && state.portals.get(&portal).is_some_and(|info| info.suspended.is_some())
+    {
+        // Refused with the rest left in place: a portal whose block goes on
+        // after `ROLLBACK TO SAVEPOINT` must not run its statement again.
+        let message = "current transaction is aborted, commands ignored until end of transaction block";
+        return fail_statement(state, stream, "25P02", message).await;
+    }
     if let Some(mut pending) = state
         .portals
         .get_mut(&portal)
@@ -6945,7 +6975,7 @@ where
         let untyped = crate::pg_params::untyped_number_texts(&params);
         return crate::core::value_codec::with_untyped_params(untyped, Box::pin(run_undescribed(database, state, stream, &query))).await;
     }
-    if max_rows <= 0 || is_copy {
+    if (max_rows <= 0 && !hold) || is_copy {
         // A prepared `SELECT` may run from its cached parse, a fresh
         // description included: a client that never describes again gets one
         // on every execute, and would otherwise never run from it again.
@@ -6994,7 +7024,7 @@ where
         bytes: capture.out,
         at: 0,
     };
-    let next = if send_result_window(stream, &mut result, max_rows).await? {
+    let next = if hold || send_result_window(stream, &mut result, max_rows).await? {
         result
     } else {
         SuspendedResult::exhausted(&result.bytes)
@@ -8503,7 +8533,7 @@ async fn param_scratch_relations(
 /// Records a relation's columns under `name`, unless one is already there.
 fn add_scratch(found: &mut Vec<(String, Vec<(String, i32)>)>, name: &str, fields: &ScratchFields) {
     if !found.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
-        let columns = fields.iter().map(|f| (f.name.clone(), f.db_type.pg_oid() as i32)).collect();
+        let columns = fields.iter().map(|f| (f.name.clone(), f.declared_type().pg_oid() as i32)).collect();
         found.push((name.to_string(), columns));
     }
 }
@@ -8715,14 +8745,18 @@ fn scratch_fields(columns: &[(String, DbType)]) -> ScratchFields {
     let mut offset = 0u64;
     for (order, (name, ty)) in columns.iter().enumerate() {
         let size = ty.get_size();
-        fields.push(crate::core::row::schema::SchemaField::new(
-            name.to_string(),
-            ty.clone(),
-            size,
-            offset,
-            order as u64,
-            false,
-        ));
+        // A typed array as a table's column has it: the array, and its
+        // elements' type beside it.
+        let (stored, element) = match ty {
+            DbType::ARRAYOF(code) => (DbType::ARRAY, Some(*code)),
+            ty => (ty.clone(), None),
+        };
+        let mut field =
+            crate::core::row::schema::SchemaField::new(name.to_string(), stored, size, offset, order as u64, false);
+        if let Some(code) = element {
+            field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(code, None));
+        }
+        fields.push(field);
         offset += size as u64;
     }
     fields
@@ -8818,6 +8852,28 @@ async fn describe_resolved(
     let stmt = query.trim();
     if stmt.is_empty() {
         return Ok(None);
+    }
+
+    // A window over an expression (`OVER (ORDER BY id * 2)`) or over a join,
+    // of a view, a derived table or a CTE: over a derived table that computes
+    // it, as it runs once those are relations (`window_join`).
+    if !derived.is_empty() {
+        let columns_of = |name: &str| match derived.iter().find(|(alias, _)| name.eq_ignore_ascii_case(alias)) {
+            Some((_, fields)) => Some(
+                fields
+                    .iter()
+                    .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+                    .map(|f| f.name.clone())
+                    .collect(),
+            ),
+            None => relation_column_names(database, name),
+        };
+        let rewritten = crate::core::rql::window_join::rewrite_statement(stmt, &columns_of);
+        if let Some(text) = rewritten
+            && let Some(described) = Box::pin(describe_over_derived(database, &text, derived)).await?
+        {
+            return Ok(Some(described));
+        }
     }
 
     // Answered above the engine, so `recognize_query_purpose` never sees it and
@@ -9205,7 +9261,7 @@ async fn describe_resolved(
                 // the field's own type is what it reports.
                 match &real_table {
                     Some(t) => reported_type(field, t.schema()),
-                    None => field.literal_type(),
+                    None => field.declared_type(),
                 }
             });
             Ok(Some((fields, true)))
@@ -9318,6 +9374,74 @@ fn catalog_row(cells: &[CatalogCell]) -> Row {
     }
 }
 
+/// The columns of `table` with PostgreSQL's names for their types, as
+/// `undefined_names` reads them; `None` for what is no table.
+fn columns_by_name(database: &Database, table: &str) -> Option<Vec<(String, String)>> {
+    let view = database.schema_view(table)?;
+    let schema = view.schema();
+    Some(
+        schema
+            .fields
+            .iter()
+            .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+            .map(|f| {
+                let oid = crate::core::rql::catalog_model::column_type_oid(f, schema);
+                (f.name.clone(), crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_default())
+            })
+            .collect(),
+    )
+}
+
+/// The undefined name for which PostgreSQL refuses to prepare `sql`, a
+/// statement no columns were found for (`undefined_names::foresee`). `None`
+/// for a MySQL or SQL Server client, whose statements name things by their
+/// own rules, and for what only running it can tell.
+async fn undefined_when_prepared(
+    database: &Arc<Database>,
+    state: &SessionState,
+    sql: &str,
+) -> Option<(&'static str, String)> {
+    const READ_AT_MOST: usize = 64 * 1024;
+    let text = crate::core::sql_scan::after_leading_comments(sql.trim_start());
+    if text.len() > READ_AT_MOST
+        || !["SELECT", "INSERT", "UPDATE", "DELETE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(text, w))
+        || PROXIED_SESSION.try_with(|_| ()).is_ok()
+        || state.transaction.as_ref().is_some_and(|t| t.failed)
+        || temp_tables::rewrite(&state.temp_tables, text).is_some()
+        || crate::core::rql::views::may_name_a_view(database, text).await
+    {
+        return None;
+    }
+    // Reads the routines' names again when they are due.
+    crate::core::rql::functions::may_call_a_routine(database, text).await;
+    // In a block of its own: none of it is held over the await below.
+    let foreseen = {
+        let columns_of = |table: &str| columns_by_name(database, table);
+        let relation = |name: &str| {
+            database.schema_view(name).is_some()
+                || database.relation(name).is_some()
+                || crate::core::rql::catalog_views::columns_of(name).is_some()
+                || ["pg_", "rdb_", "sql_"].iter().any(|p| name.starts_with(p))
+                || name == "dual"
+        };
+        let function = |name: &str| {
+            crate::core::rql::expr::is_function(name) || database.functions.may_hold(name) || name.starts_with("rdb_")
+        };
+        undefined_names::foresee(
+            text,
+            &undefined_names::Known { columns_of: &columns_of, relation: &relation, function: &function },
+        )
+    };
+    let (code, message) = foreseen?;
+    if code == "42P01"
+        && let Some(name) = message.strip_prefix("relation \"").and_then(|m| m.strip_suffix("\" does not exist"))
+        && crate::core::rql::sequence_catalog::exists(database, name, state.current_tx()).await
+    {
+        return None;
+    }
+    Some((code, message))
+}
+
 /// Reports a statement failure and poisons an open transaction block.
 ///
 /// PostgreSQL refuses everything after a failure until the block is closed. The
@@ -9357,22 +9481,7 @@ where
     // their own way: PostgreSQL's 42703 or 42883 (`undefined_names`).
     let diagnosed = undefined_names::subject(message).and_then(|function| {
         let database = state.catalog.get(&state.database_name)?;
-        let columns_of = |table: &str| -> Option<Vec<(String, String)>> {
-            let view = database.schema_view(table)?;
-            let schema = view.schema();
-            Some(
-                schema
-                    .fields
-                    .iter()
-                    .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-                    .map(|f| {
-                        let oid = crate::core::rql::catalog_model::column_type_oid(f, schema);
-                        (f.name.clone(), crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_default())
-                    })
-                    .collect(),
-            )
-        };
-        undefined_names::diagnose(&state.error_text, function.as_ref(), &columns_of)
+        undefined_names::diagnose(&state.error_text, function.as_ref(), &|table| columns_by_name(&database, table))
     });
     let (sqlstate, message) = match &diagnosed {
         Some((code, worded)) => (*code, worded.as_str()),
@@ -21598,6 +21707,12 @@ fn join_output_columns(
         if fallback == DbType::STRING && item.expr.as_ref().is_some_and(crate::core::rql::expr::yields_json_text) {
             return DbType::JSONTEXT;
         }
+        // An array expression with its elements' type.
+        if fallback == DbType::ARRAY
+            && let Some(code) = item.expr.as_ref().and_then(crate::core::rql::expr::typed_array_element)
+        {
+            return DbType::ARRAYOF(code);
+        }
         if item.scalar.is_some() || item.literal.is_some() || item.expr.is_some() {
             return fallback;
         }
@@ -21611,6 +21726,7 @@ fn join_output_columns(
             // stored type (`timestamptz`) does not.
             None if fallback == DbType::DATETIME && item.field.without_time_zone => DbType::TIMESTAMP,
             None if fallback == DbType::STRING && item.field.json_text => DbType::JSONTEXT,
+            None if fallback == DbType::ARRAY => item.field.declared_type(),
             None => fallback,
         }
     };

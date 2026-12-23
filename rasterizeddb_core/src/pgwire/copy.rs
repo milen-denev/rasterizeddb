@@ -1722,9 +1722,10 @@ where
         out.extend_from_slice(BINARY_SIGNATURE);
         out.extend_from_slice(&0i32.to_be_bytes());
         out.extend_from_slice(&0i32.to_be_bytes());
-        send_message(stream, b'd', &out).await?;
+        // The header goes out with the first tuple, or with the trailer when
+        // there is none, as PostgreSQL sends it: psycopg reads a first piece
+        // that is the header alone as a file with no rows.
         for message in &rows.data {
-            out.clear();
             let fields = data_row_fields(message);
             out.extend_from_slice(&(fields.len() as i16).to_be_bytes());
             for field in fields {
@@ -1737,8 +1738,10 @@ where
                 }
             }
             send_message(stream, b'd', &out).await?;
+            out.clear();
         }
-        send_message(stream, b'd', &(-1i16).to_be_bytes()).await?;
+        out.extend_from_slice(&(-1i16).to_be_bytes());
+        send_message(stream, b'd', &out).await?;
     } else {
         let forced: Vec<bool> = rows
             .names

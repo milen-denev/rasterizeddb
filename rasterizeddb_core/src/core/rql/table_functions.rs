@@ -543,8 +543,11 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
     if !(2..=3).contains(&args.len()) {
         return Err(format!("function generate_series({} arguments) does not exist", args.len()));
     }
-    let mut values: Vec<Value> = args.iter().map(|a| constant(a, "generate_series")).collect::<Result<_, _>>()?;
-    // (Which kind the series is, its first argument's text says below.)
+    let mut values: Vec<Value> =
+        args.iter().map(|a| evaluated(a, "generate_series", true).map(|(value, _)| value)).collect::<Result<_, _>>()?;
+    // What the column is declared as: `timestamp` for one, `timestamptz` for
+    // an instant or a date, which PostgreSQL widens to one.
+    let without_zone = values[0].db_type() == Some(&DbType::TIMESTAMP);
     for value in &mut values {
         if let Value::Data { db_type, .. } = value
             && *db_type == DbType::TIMESTAMP
@@ -662,9 +665,6 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             }
         };
         let (mut v, stop) = (midnight(&values[0])?, midnight(&values[1])?);
-        // `timestamp` written as such (or a date, which PostgreSQL widens to
-        // `timestamptz`): what the column is declared as.
-        let without_zone = !args[0].to_ascii_lowercase().contains("tz") && start_t != DbType::DATE && !args[0].to_ascii_lowercase().contains("with time zone");
         let mut rows = Vec::new();
         let mut room = crate::core::large_memory::Growth::default();
         loop {
@@ -692,7 +692,6 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             };
         }
         let (t, s) = match without_zone {
-            true if zone.is_utc() => (DbType::DATETIME, "TIMESTAMP"),
             true => (DbType::TIMESTAMP, "TIMESTAMP"),
             false => (DbType::DATETIME, "TIMESTAMPTZ"),
         };
@@ -733,10 +732,10 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
                     })
                 })
                 .collect();
-            let sql = sql_type(&ty, None, crate::core::session_zone::current().is_utc());
+            let sql = values_sql_type(&ty, None);
+            let ty = if sql == "TEXT" { DbType::STRING } else { ty };
             return Ok((elements, ty, sql));
         }
-        let utc = crate::core::session_zone::current().is_utc();
         let mut elements = Vec::new();
         let mut types: Vec<DbType> = Vec::new();
         // A bare `'…'` has no type of its own: it takes the others', as in
@@ -747,7 +746,7 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
         for e in crate::core::sql_scan::split_top_level(inner, b',') {
             let e = e.trim();
             if !e.is_empty() {
-                written.push((e, constant(e, "unnest")?));
+                written.push((e, evaluated(e, "unnest", true)?.0));
             }
         }
         one_kind_of_timestamp(written.iter_mut().map(|(_, v)| v));
@@ -781,7 +780,9 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
             // the column it goes into refuses what is not.
             elements[at] = Some(crate::core::value_codec::quote_sql(&text));
         }
-        let sql = sql_type(&ty, Some(scale), utc);
+        let sql = values_sql_type(&ty, Some(scale));
+        // A type with no name there is a text column, and is told as one.
+        let ty = if sql == "TEXT" { DbType::STRING } else { ty };
         return Ok((elements, ty, sql));
     }
     // An array value: `'{1,2}'::int[]`, `CAST(… AS float8[])`, a constant
@@ -809,8 +810,8 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
     };
     // `false`: a `timestamptz` element is one (`DATETIME`); a `timestamp`
     // one is its own type.
-    let sql = sql_type(&ty, None, false);
-    // A type `sql_type` has no name for is a text column, and its elements
+    let sql = values_sql_type(&ty, None);
+    // A type `values_sql_type` has no name for is a text column, and its elements
     // text.
     let ty = if sql == "TEXT" { DbType::STRING } else { ty };
     let Some(text) = text else { return Ok((Vec::new(), ty, sql)) };
@@ -1299,8 +1300,8 @@ fn common_type(types: &[DbType]) -> Result<DbType, String> {
     })
 }
 
-/// The SQL type a `VALUES` column of `ty` is declared with: [`sql_type`]'s,
-/// and the types it leaves to text.
+/// The SQL type a `VALUES` column, or one of `unnest`, of `ty` is declared
+/// with: [`sql_type`]'s, and the types it leaves to text.
 fn values_sql_type(ty: &DbType, scale: Option<u32>) -> String {
     match ty {
         DbType::TIMETZ => "TIMETZ".into(),
@@ -1308,6 +1309,15 @@ fn values_sql_type(ty: &DbType, scale: Option<u32>) -> String {
         DbType::VARBIT => "VARBIT".into(),
         DbType::MACADDR => "MACADDR".into(),
         DbType::MACADDR8 => "MACADDR8".into(),
+        DbType::JSONTEXT => "JSON".into(),
+        DbType::TSVECTOR => "TSVECTOR".into(),
+        DbType::POINT => "POINT".into(),
+        DbType::LINE => "LINE".into(),
+        DbType::LSEG => "LSEG".into(),
+        DbType::BOX => "BOX".into(),
+        DbType::PATH => "PATH".into(),
+        DbType::POLYGON => "POLYGON".into(),
+        DbType::CIRCLE => "CIRCLE".into(),
         DbType::ARRAYOF(code) => format!("{}[]", values_sql_type(&DbType::from_byte(*code), None)),
         other => sql_type(other, scale, false),
     }

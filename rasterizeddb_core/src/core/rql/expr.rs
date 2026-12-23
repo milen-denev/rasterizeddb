@@ -1452,7 +1452,8 @@ fn subscript_element(base: &Expr) -> Option<DbType> {
 }
 
 /// The element type code of an array expression that keeps one: a typed
-/// array column, or a slice of one (`a[2:3]`). `None` for any other.
+/// array column, a slice of one (`a[2:3]`), a call or a choice over them.
+/// `None` for any other, a `text[]` among them.
 pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
     crate::core::stack_limit::must();
     use crate::core::rql::type_modifier::TextTypmod;
@@ -1461,6 +1462,9 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
             Some(TextTypmod::Element(code)) => crate::core::rql::type_modifier::described_element(code),
             _ => None,
         },
+        Expr::Column(SchemaField { db_type: DbType::ARRAYOF(code), .. }) => {
+            crate::core::rql::type_modifier::described_element(u32::from(*code))
+        }
         Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArraySlice), args) => {
             args.first().and_then(typed_array_element)
         }
@@ -1470,8 +1474,55 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
             }
             _ => None,
         },
-        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCtor), args) => constructed_element(args),
+        Expr::Call(TextFunc::Pg(func), args) => {
+            use crate::core::rql::pg_functions::PgFunc;
+            match func {
+                PgFunc::ArrayCtor => constructed_element(args.iter()),
+                PgFunc::ArrayRemove | PgFunc::ArrayReplace | PgFunc::TrimArray => args.first().and_then(typed_array_element),
+                PgFunc::ArrayAppend | PgFunc::ArrayPrepend | PgFunc::ArrayCat => joined_element(args.iter()),
+                PgFunc::ArrayFill => constructed_element(args.iter().take(1)),
+                _ => None,
+            }
+        }
+        Expr::Concat(lhs, rhs) if static_type(expr) == DbType::ARRAY => joined_element([&**lhs, &**rhs].into_iter()),
+        Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => shared_array_element(args.iter()),
+        Expr::NullIf(lhs, _) => typed_array_element(lhs),
+        Expr::Case { whens, otherwise } => {
+            shared_array_element(whens.iter().map(|(_, e)| e).chain(otherwise.iter().map(|b| b.as_ref())))
+        }
         _ => None,
+    }
+}
+
+/// The element type the arrays of `branches` have in common, a constant or a
+/// NULL taking the others' (`coalesce(a, '{}')`). `None` when they differ.
+fn shared_array_element<'a>(branches: impl Iterator<Item = &'a Expr>) -> Option<u8> {
+    let mut common = None;
+    for branch in branches.filter(|b| !matches!(b, Expr::Null | Expr::Literal { .. })) {
+        let element = typed_array_element(branch)?;
+        if common.is_some_and(|c| c != element) {
+            return None;
+        }
+        common = Some(element);
+    }
+    common
+}
+
+/// The element type of two arrays, or an array and an element, joined:
+/// `a || 5`, `array_append(a, 5)`. A constant's text takes the other's.
+fn joined_element<'a>(sides: impl Iterator<Item = &'a Expr>) -> Option<u8> {
+    let mut typed = sides.filter(|s| !matches!(s, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. }));
+    let (first, second) = (typed.next()?, typed.next());
+    let Some(second) = second else { return typed_array_element(first) };
+    // Of one type: any an array column has, not only those told below.
+    let element = |e: &Expr| match static_type(e) {
+        DbType::ARRAY | DbType::ARRAYOF(_) => typed_array_element(e),
+        DbType::DATETIME if yields_timestamp(e) => Some(DbType::TIMESTAMP.to_byte()),
+        ty => Some(ty.to_byte()),
+    };
+    match (element(first)?, element(second)?) {
+        (a, b) if a == b => Some(a),
+        _ => constructed_element([first, second].into_iter()),
     }
 }
 
@@ -1479,11 +1530,11 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
 /// widest of a mix of numbers (a float over any integer or numeric), and an
 /// inner array's own. `None` for text, which `text[]` already is, and for a mix
 /// this cannot name: described as `text[]`, as every one was.
-fn constructed_element(args: &[Expr]) -> Option<u8> {
+fn constructed_element<'a>(args: impl Iterator<Item = &'a Expr>) -> Option<u8> {
     let mut common: Option<DbType> = None;
-    for arg in args.iter().filter(|a| !matches!(a, Expr::Null)) {
+    for arg in args.filter(|a| !matches!(a, Expr::Null)) {
         let ty = match static_type(arg) {
-            DbType::ARRAY => DbType::from_byte(typed_array_element(arg)?),
+            DbType::ARRAY | DbType::ARRAYOF(_) => DbType::from_byte(typed_array_element(arg)?),
             ty @ (DbType::I16
             | DbType::I32
             | DbType::I64
@@ -1492,7 +1543,14 @@ fn constructed_element(args: &[Expr]) -> Option<u8> {
             | DbType::DECIMAL
             | DbType::BOOL
             | DbType::UUID
-            | DbType::DATE) => ty,
+            | DbType::DATE
+            | DbType::TIME
+            | DbType::TIMETZ
+            | DbType::INTERVAL
+            | DbType::INET
+            | DbType::MACADDR
+            | DbType::MACADDR8) => ty,
+            DbType::DATETIME if yields_timestamp(arg) => DbType::TIMESTAMP,
             _ => return None,
         };
         let rank = |t: &DbType| match t {

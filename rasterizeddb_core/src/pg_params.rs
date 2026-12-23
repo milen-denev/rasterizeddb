@@ -146,8 +146,8 @@ pub fn statement_select_items_text(sql: &str, oids: &[i32]) -> Option<String> {
 
 /// A value of `oid`'s type, in text format, that inlines as any value of the
 /// type does: a small number (one, so a division by it describes), a short
-/// string, a date. `None` for a type whose values inline in more than one
-/// shape (JSON, arrays, byte strings).
+/// string, a date, an empty array or document. `None` for a type not bound
+/// here.
 fn statement_stand_in(oid: i32) -> Option<&'static str> {
     Some(match oid {
         OID_INT2 | OID_INT4 | OID_INT8 | OID_OID | OID_NUMERIC | OID_FLOAT4 | OID_FLOAT8 => "1",
@@ -157,6 +157,26 @@ fn statement_stand_in(oid: i32) -> Option<&'static str> {
         OID_TIMESTAMP => "2000-01-01 00:00:00",
         OID_TIMESTAMPTZ => "2000-01-01 00:00:00+00",
         OID_UUID => "00000000-0000-0000-0000-000000000000",
+        OID_TIME => "00:00:00",
+        OID_TIMETZ => "00:00:00+00",
+        OID_INTERVAL => "00:00:00",
+        OID_JSON | OID_JSONB => "{}",
+        OID_BYTEA => "\\x00",
+        OID_INET => "10.0.0.1",
+        OID_CIDR => "10.0.0.0/8",
+        OID_MACADDR => "00:00:00:00:00:00",
+        OID_MACADDR8 => "00:00:00:00:00:00:00:00",
+        OID_VARBIT => "1",
+        OID_POINT => "(0,0)",
+        OID_LSEG => "[(0,0),(1,1)]",
+        OID_PATH => "((0,0),(1,1))",
+        OID_BOX => "(1,1),(0,0)",
+        OID_POLYGON => "((0,0),(1,1))",
+        OID_LINE => "{1,2,3}",
+        OID_CIRCLE => "<(0,0),1>",
+        OID_INT4RANGE | OID_INT8RANGE | OID_NUMRANGE | OID_TSRANGE | OID_TSTZRANGE | OID_DATERANGE => "empty",
+        OID_TSVECTOR => "a",
+        _ if array_element_oid(oid).is_some() => "{}",
         _ => return None,
     })
 }
@@ -176,6 +196,7 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
     let mut out = String::with_capacity(sql.len() + params.len() * 16);
     let mut copied = 0usize;
     let mut i = 0usize;
+    let mut places = Places::of(sql);
 
     while i < bytes.len() {
         match bytes[i..].iter().position(|&b| SQL_SPECIAL[b as usize]) {
@@ -447,7 +468,9 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 if let Some(truth) = truth
                     && boolean
                     && !sql[i..].trim_start().starts_with("::")
-                    && after_a_compared_condition(&out[..value_at])
+                    && (after_a_compared_condition(&out[..value_at])
+                        || ((consumed_cast.is_some() || params[n - 1].oid == OID_BOOL)
+                            && is_condition(&sql[..placeholder_at], &sql[i..])))
                 {
                     out.truncate(value_at);
                     out.push_str(truth);
@@ -461,8 +484,10 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 // PostgreSQL answers text. A statement `Describe` reads the
                 // same typing (`statement_describe_text`), so what the
                 // client is told is what it receives.
-                if type_select_items && !sql[i..].trim_start().starts_with("::") && select_item(&out[..value_at], &sql[i..]) {
+                let cast_follows = sql[i..].trim_start().starts_with("::");
+                if type_select_items && !cast_follows && select_item(&out[..value_at], &sql[i..]) {
                     let ty = match consumed_cast {
+                        Some(cast) if places.insert => select_item_cast(cast).filter(|t| *t != "text" && *t != "varchar"),
                         Some(cast) => select_item_cast(cast),
                         None => select_item_oid_type(params[n - 1].oid),
                     };
@@ -471,18 +496,13 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                         let word = if literal == "1" { "true" } else { "false" };
                         out.truncate(value_at);
                         out.push_str(word);
-                        if consumed_cast.is_none() && !next_is_alias(&sql[i..]) {
+                        if consumed_cast.is_some() {
+                            out.push_str("::boolean");
+                        } else if !next_is_alias(&sql[i..]) {
                             out.push_str(" AS \"?column?\"");
                         }
                     } else if let Some(ty) = ty {
-                        if !literal.contains("::") {
-                            if literal.starts_with('-') {
-                                out.insert(value_at, '(');
-                                out.push(')');
-                            }
-                            out.push_str("::");
-                            out.push_str(ty);
-                        }
+                        push_cast(&mut out, value_at, ty);
                         // Named as PostgreSQL names a bare placeholder, not
                         // after the cast (`int8`).
                         if consumed_cast.is_none() && !next_is_alias(&sql[i..]) {
@@ -500,6 +520,25 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 } else if select_items_only {
                     out.truncate(value_at);
                     out.push_str(&sql[placeholder_at..i]);
+                } else if type_select_items && !cast_follows {
+                    // An operand (a call's argument, a `CASE` branch, a value
+                    // of a `VALUES` row, a side of `+`) keeps its type too:
+                    // the expression's type, and what `+` or `->` means, is
+                    // read from it.
+                    let ty = match consumed_cast {
+                        Some(cast) => select_item_cast(cast),
+                        None => select_item_oid_type(params[n - 1].oid),
+                    };
+                    if let Some(ty) = ty.filter(|t| !matches!(*t, "text" | "varchar" | "oid"))
+                        && places.keeps_type(&sql[..placeholder_at], &sql[i..], &out[value_at..], ty)
+                    {
+                        if ty == "boolean" && matches!(&out[value_at..], "1" | "0") {
+                            let word = if &out[value_at..] == "1" { "true" } else { "false" };
+                            out.truncate(value_at);
+                            out.push_str(word);
+                        }
+                        push_cast(&mut out, value_at, ty);
+                    }
                 }
                 copied = i;
             }
@@ -539,10 +578,354 @@ fn select_item(before: &str, after: &str) -> bool {
     trimmed.last() == Some(&b',') && in_select_list(&trimmed[..trimmed.len() - 1])
 }
 
+/// Casts the literal at the end of `out`, from `value_at`, to `ty`, unless it
+/// has its type written already.
+fn push_cast(out: &mut String, value_at: usize, ty: &str) {
+    if out[value_at..].ends_with("::real") || out[value_at..].ends_with("::float8") || out[value_at..].ends_with("::numeric") {
+        return;
+    }
+    if ["'::text", "'::bytea", "'::timestamp", "'::timestamptz"].iter().any(|t| out[value_at..].ends_with(t)) {
+        return;
+    }
+    if out[value_at..].starts_with('-') {
+        out.insert(value_at, '(');
+        out.push(')');
+    }
+    out.push_str("::");
+    out.push_str(ty);
+}
+
+/// What the text before a bound value makes of it ([`Places::scan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// In a select list, a `RETURNING` or a `HAVING`.
+    Listed,
+    /// In a `GROUP BY`, `ORDER BY` or `PARTITION BY`, whose expressions are
+    /// matched with the select list's by their text.
+    Sorted,
+    /// In a row of a query's `VALUES`.
+    Row,
+    /// In a condition, an assignment, a `LIMIT`, or a row an `INSERT` writes,
+    /// which the columns written type.
+    Other,
+}
+
+/// Where the bound values of one statement stand, for
+/// [`Places::keeps_type`].
+struct Places {
+    /// The statement is an `INSERT`.
+    insert: bool,
+    /// The start of the last row read, and what it is: the rows after it in
+    /// one `VALUES` are read back to it, not to the first.
+    row: Option<(usize, Place)>,
+}
+
+impl Places {
+    fn of(sql: &str) -> Places {
+        let head = crate::core::sql_scan::after_leading_comments(sql).as_bytes();
+        Places { insert: head.len() > 6 && head[..6].eq_ignore_ascii_case(b"INSERT"), row: None }
+    }
+
+    /// Whether `literal`, a value of type `ty` standing between `before` and
+    /// `after`, is written with its type (`5::bigint`, `'…'::date`).
+    ///
+    /// Not one a comparison, an `IN` list, an assignment or an `INSERT`'s row
+    /// takes: the column there supplies the type, and the bare literal is
+    /// what a key lookup reads.
+    fn keeps_type(&mut self, before: &str, after: &str, literal: &str, ty: &str) -> bool {
+        let before = before.trim_end();
+        let after = after.trim_start();
+        let left = operator_run(before.bytes().rev());
+        let right = operator_run(after.bytes());
+        let arithmetic = left == Beside::Operator || right == Beside::Operator;
+        let number = matches!(ty, "bigint" | "int" | "smallint" | "numeric" | "boolean" | "real" | "float8");
+        if !arithmetic {
+            if left == Beside::Comparison || right == Beside::Comparison {
+                // Two constants compared are of no column's type: as text
+                // `9 days` is after `10 days`.
+                return !number
+                    && ((right == Beside::Comparison && before_a_constant(after))
+                        || (left == Beside::Comparison && after_a_parameter(before)));
+            }
+            let word_after = |w: &str| {
+                after.len() >= w.len()
+                    && after.as_bytes()[..w.len()].eq_ignore_ascii_case(w.as_bytes())
+                    && after.as_bytes().get(w.len()).is_none_or(|b| !is_identifier_byte(*b))
+            };
+            // (A window frame's bound is a constant.)
+            if ["PRECEDING", "FOLLOWING", "IS", "IN", "BETWEEN", "LIKE", "ILIKE", "NOT"].into_iter().any(word_after) {
+                return false;
+            }
+            let b = before.as_bytes();
+            if b.is_empty()
+                || ["BETWEEN", "LIKE", "ILIKE", "LIMIT", "OFFSET", "ANY", "WHERE", "WHEN", "SET", "ON"].into_iter().any(|w| ends_with_word(b, w))
+            {
+                return false;
+            }
+        }
+        // A whole number of this size is an integer as it stands.
+        if ty == "int" && literal.parse::<i32>().is_ok() {
+            return false;
+        }
+        // An element's number, which takes no cast there.
+        if number && (before.ends_with("->") || before.ends_with("->>")) {
+            return false;
+        }
+        let (place, called) = self.scan(before.as_bytes(), number);
+        match place {
+            Place::Listed => true,
+            // Alone there a number is a column's position.
+            Place::Sorted => !number || arithmetic || called,
+            Place::Row => true,
+            // A number is one with or without its type there; a boolean is
+            // written as one.
+            Place::Other => (!number && (arithmetic || called)) || (ty == "boolean" && called),
+        }
+    }
+
+    /// Reads back from the end of `before` to the word that opens the clause
+    /// the value is in, through the calls, parentheses and `CASE`s around it.
+    /// The second answer is whether one of them is a call or a `CASE` branch.
+    /// Only the last 8 kB are read.
+    fn scan(&mut self, before: &[u8], number: bool) -> (Place, bool) {
+        const WINDOW: usize = 8 * 1024;
+        let floor = before.len().saturating_sub(WINDOW);
+        let mut called = false;
+        let mut depth = 0usize;
+        // `CASE`s ended before the value, and those it is a branch of.
+        let mut cases = 0usize;
+        // A `FROM` was read: the clause's, or that of `extract(x FROM …)`.
+        let mut from = false;
+        let mut row: Option<usize> = None;
+        let mut i = before.len();
+        while i > floor {
+            i -= 1;
+            let b = before[i];
+            match b {
+                b'\'' | b'"' => {
+                    while i > floor {
+                        i -= 1;
+                        if before[i] == b {
+                            break;
+                        }
+                    }
+                }
+                b')' | b']' => depth += 1,
+                b'(' | b'[' if depth > 0 => {
+                    depth -= 1;
+                    if depth == 0
+                        && let Some((at, place)) = self.row
+                        && at == i
+                        && row.is_some()
+                    {
+                        self.row = row.map(|r| (r, place));
+                        return (place, called);
+                    }
+                }
+                b'(' | b'[' => {
+                    let end = before[..i].iter().rposition(|c| !c.is_ascii_whitespace()).map_or(0, |p| p + 1);
+                    let start = before[floor.min(end)..end].iter().rposition(|c| !is_identifier_byte(*c)).map_or(floor.min(end), |p| floor.min(end) + p + 1);
+                    let word = &before[start..end];
+                    let is = |w: &str| word.eq_ignore_ascii_case(w.as_bytes());
+                    if b == b'[' && !is("ARRAY") {
+                        return (Place::Other, called);
+                    }
+                    if from && !["EXTRACT", "SUBSTRING", "TRIM", "OVERLAY"].into_iter().any(is) {
+                        return (Place::Other, called);
+                    }
+                    from = false;
+                    cases = 0;
+                    if word.is_empty() {
+                        // A row after another one, or parentheses.
+                        if before[..end].last() == Some(&b',') && row.is_none() {
+                            if let Some((at, place)) = self.row
+                                && at == i
+                            {
+                                return (place, called);
+                            }
+                            row = Some(i);
+                        }
+                        continue;
+                    }
+                    if is("VALUES") {
+                        let place = if writes_rows(&before[..start]) { Place::Other } else { Place::Row };
+                        self.row = Some((row.unwrap_or(i), place));
+                        return (place, called);
+                    }
+                    if ["IN", "ANY", "ALL", "SOME", "CAST", "OVER", "FILTER", "FROM", "JOIN", "LATERAL", "LIMIT", "OFFSET", "WHERE", "ON"]
+                        .into_iter()
+                        .any(is)
+                    {
+                        if let Some(r) = row {
+                            self.row = Some((r, Place::Other));
+                        }
+                        // A window's `ORDER BY` is read before its `OVER (`.
+                        return (Place::Other, called);
+                    }
+                    // Read as the word it is by the next turn.
+                    if ["SELECT", "DISTINCT", "BY", "HAVING", "RETURNING", "THEN", "ELSE", "WHEN", "AND", "OR", "NOT"].into_iter().any(is) {
+                        continue;
+                    }
+                    // These take a plain constant.
+                    if number && ["LAG", "LEAD", "NTILE", "NTH_VALUE", "PERCENTILE_CONT", "PERCENTILE_DISC"].into_iter().any(is) {
+                        return (Place::Other, called);
+                    }
+                    called = true;
+                    i = start;
+                }
+                b';' if depth == 0 => return (Place::Other, called),
+                _ if depth == 0 && b.is_ascii_alphabetic() && before.get(i + 1).is_none_or(|n| !is_identifier_byte(*n)) => {
+                    let end = i + 1;
+                    while i > floor && is_identifier_byte(before[i - 1]) {
+                        i -= 1;
+                    }
+                    let word = &before[i..end];
+                    let is = |w: &str| word.eq_ignore_ascii_case(w.as_bytes());
+                    if is("END") {
+                        cases += 1;
+                    } else if is("CASE") {
+                        cases = cases.saturating_sub(1);
+                    } else if cases > 0 {
+                        continue;
+                    } else if is("SELECT") || is("RETURNING") || is("HAVING") || is("BY") {
+                        let place = if from {
+                            Place::Other
+                        } else if is("BY") {
+                            Place::Sorted
+                        } else {
+                            Place::Listed
+                        };
+                        return (place, called);
+                    } else if from {
+                        continue;
+                    } else if is("THEN") || is("ELSE") {
+                        called = true;
+                        cases = 1;
+                    } else if is("FROM") {
+                        from = true;
+                    } else if is("VALUES") {
+                        let place = if writes_rows(&before[..i]) { Place::Other } else { Place::Row };
+                        if let Some(r) = row {
+                            self.row = Some((r, place));
+                        }
+                        return (place, called);
+                    } else if ["WHEN", "WHERE", "ON", "SET", "LIMIT", "OFFSET", "INTO", "USING", "JOIN", "UPDATE", "DELETE"].into_iter().any(is) {
+                        return (Place::Other, called);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (Place::Other, called)
+    }
+}
+
+/// Whether the rows of a `VALUES` written after `before` are an `INSERT`'s
+/// (or a `MERGE`'s), and not a query.
+fn writes_rows(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    if before.ends_with(b")") {
+        // Its columns, or the end of a `WITH`.
+        return before.windows(6).any(|w| w.eq_ignore_ascii_case(b"INSERT"));
+    }
+    !(before.is_empty()
+        || before.ends_with(b"(")
+        || before.ends_with(b"*/")
+        || ["UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT", "FOR"].into_iter().any(|w| ends_with_word(before, w)))
+}
+
+/// Whether the comparison operator that begins `after` has a constant's text
+/// or a parameter on its other side.
+fn before_a_constant(after: &str) -> bool {
+    let other = after.trim_start_matches(is_operator_char).trim_start();
+    other.starts_with('\'') || other.starts_with('$')
+}
+
+/// Whether the comparison operator that ends `before` has a parameter, cast
+/// or not, as the whole of its other side.
+fn after_a_parameter(before: &str) -> bool {
+    let word = |s: &str| s.len() - s.bytes().rev().take_while(|b| is_identifier_byte(*b)).count();
+    let mut left = before.trim_end_matches(is_operator_char).trim_end();
+    let name = word(left);
+    if let Some(cast) = left[..name].strip_suffix("::") {
+        left = cast.trim_end();
+    }
+    let at = word(left);
+    let digits = &left[at..];
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && left[..at]
+            .strip_suffix('$')
+            .is_some_and(|rest| operator_run(rest.trim_end().bytes().rev()) == Beside::Nothing)
+}
+
+fn is_operator_char(c: char) -> bool {
+    matches!(c, '=' | '<' | '>' | '!' | '~' | '+' | '-' | '*' | '/' | '%' | '^' | '|' | '&' | '#' | '@' | '?')
+}
+
+/// What a value stands directly beside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    Nothing,
+    /// `=`, `<`, `>` and the like, and the operators a condition matches with
+    /// (`@>`, `&&`, `~`), which read the value as their other side's type.
+    Comparison,
+    /// Arithmetic, `||` and the JSON readers.
+    Operator,
+}
+
+/// Whether a run of operator characters opens (or, read back, closes) a
+/// comment.
+fn is_comment(run: &[u8]) -> bool {
+    run.starts_with(b"--") || run.starts_with(b"/*")
+}
+
+/// The operator the bytes begin with, read towards or away from the value.
+fn operator_run(bytes: impl Iterator<Item = u8>) -> Beside {
+    let mut run = [0u8; 4];
+    let mut n = 0usize;
+    for b in bytes {
+        if !is_operator_char(char::from(b)) {
+            break;
+        }
+        if n == run.len() {
+            return if is_comment(&run) { Beside::Nothing } else { Beside::Comparison };
+        }
+        run[n] = b;
+        n += 1;
+    }
+    match &run[..n] {
+        b"" => Beside::Nothing,
+        run if is_comment(run) => Beside::Nothing,
+        b"+" | b"-" | b"*" | b"/" | b"%" | b"^" | b"||" | b"->" | b">-" | b"->>" | b">>-" | b"#>" | b">#" | b"#>>" | b">>#" | b"#-" | b"-#" => {
+            Beside::Operator
+        }
+        // A sign after an operator: `= -$1`, `+ -$1`.
+        [b'-', ..] if n > 1 => Beside::Operator,
+        _ => Beside::Comparison,
+    }
+}
+
 /// Whether `after` (what follows a select item's value) starts with `AS`.
 fn next_is_alias(after: &str) -> bool {
     let a = after.trim_start().as_bytes();
     a.len() >= 2 && a[..2].eq_ignore_ascii_case(b"AS") && a.get(2).is_none_or(|b| !is_identifier_byte(*b))
+}
+
+/// Whether a value between `before` and `after` is a condition by itself:
+/// `CASE WHEN $1 THEN`, `WHERE $1 AND …`, `NOT $1`.
+fn is_condition(before: &str, after: &str) -> bool {
+    let b = before.trim_end().trim_end_matches('(').trim_end().as_bytes();
+    let after = after.trim_start().trim_start_matches(')').trim_start();
+    let next = |w: &str| {
+        after.len() >= w.len()
+            && after.as_bytes()[..w.len()].eq_ignore_ascii_case(w.as_bytes())
+            && after.as_bytes().get(w.len()).is_none_or(|b| !is_identifier_byte(*b))
+    };
+    ["WHEN", "WHERE", "AND", "OR", "NOT", "HAVING"].into_iter().any(|w| ends_with_word(b, w))
+        && (after.is_empty()
+            || after.starts_with(';')
+            || ["THEN", "AND", "OR", "GROUP", "ORDER", "LIMIT", "OFFSET", "RETURNING"].into_iter().any(next))
 }
 
 /// Whether `bytes` ends in the word `w`, standing alone.
@@ -619,6 +1002,33 @@ fn select_item_cast(cast: &str) -> Option<&'static str> {
         "boolean" | "bool" => "boolean",
         // `SELECT $1::interval` bound to `1 hour` sent that text, not 01:00:00.
         "interval" => "interval",
+        "text" => "text",
+        "varchar" | "character varying" => "varchar",
+        "oid" => "oid",
+        "bytea" => "bytea",
+        "time" | "time without time zone" => "time",
+        "timetz" | "time with time zone" => "timetz",
+        "json" => "json",
+        "jsonb" => "jsonb",
+        "inet" => "inet",
+        "cidr" => "cidr",
+        "macaddr" => "macaddr",
+        "macaddr8" => "macaddr8",
+        "varbit" | "bit varying" => "varbit",
+        "point" => "point",
+        "line" => "line",
+        "lseg" => "lseg",
+        "box" => "box",
+        "path" => "path",
+        "polygon" => "polygon",
+        "circle" => "circle",
+        "int4range" => "int4range",
+        "int8range" => "int8range",
+        "numrange" => "numrange",
+        "tsrange" => "tsrange",
+        "tstzrange" => "tstzrange",
+        "daterange" => "daterange",
+        "tsvector" => "tsvector",
         _ => return None,
     })
 }
@@ -637,6 +1047,31 @@ fn select_item_oid_type(oid: i32) -> Option<&'static str> {
         OID_TIMESTAMPTZ => "timestamptz",
         OID_UUID => "uuid",
         OID_BOOL => "boolean",
+        OID_INTERVAL => "interval",
+        OID_BYTEA => "bytea",
+        OID_TIME => "time",
+        OID_TIMETZ => "timetz",
+        OID_JSON => "json",
+        OID_JSONB => "jsonb",
+        OID_INET => "inet",
+        OID_CIDR => "cidr",
+        OID_MACADDR => "macaddr",
+        OID_MACADDR8 => "macaddr8",
+        OID_VARBIT => "varbit",
+        OID_POINT => "point",
+        OID_LINE => "line",
+        OID_LSEG => "lseg",
+        OID_BOX => "box",
+        OID_PATH => "path",
+        OID_POLYGON => "polygon",
+        OID_CIRCLE => "circle",
+        OID_INT4RANGE => "int4range",
+        OID_INT8RANGE => "int8range",
+        OID_NUMRANGE => "numrange",
+        OID_TSRANGE => "tsrange",
+        OID_TSTZRANGE => "tstzrange",
+        OID_DATERANGE => "daterange",
+        OID_TSVECTOR => "tsvector",
         _ => return None,
     })
 }
@@ -1788,7 +2223,7 @@ mod tests {
         assert_eq!(
             inline_params("SELECT $1::timestamptz, $2::timestamp, $3::text", &[text(0, zoned), text(0, zoned), text(0, zoned)])
                 .unwrap(),
-            "SELECT '2024-01-01 08:00:00+00'::timestamptz, '2024-01-01 10:00:00'::timestamp, '2024-01-01 10:00:00+02'"
+            "SELECT '2024-01-01 08:00:00+00'::timestamptz, '2024-01-01 10:00:00'::timestamp, '2024-01-01 10:00:00+02'::text"
         );
     }
 
@@ -1862,8 +2297,8 @@ mod tests {
             "SELECT '2024-01-01 10:00:00'::timestamp"
         );
         assert_eq!(inline_params("SELECT $1::double  precision", &[text(0, "1.5")]).unwrap(), "SELECT '1.5'::float8");
-        assert_eq!(inline_params("SELECT $1::character varying, $2", &[text(0, "a"), text(0, "b")]).unwrap(), "SELECT 'a', 'b'");
-        assert_eq!(inline_params("SELECT $1::time with time zone", &[text(0, "10:00:00+02")]).unwrap(), "SELECT '10:00:00+02'");
+        assert_eq!(inline_params("SELECT $1::character varying, $2", &[text(0, "a"), text(0, "b")]).unwrap(), "SELECT 'a'::varchar, 'b'");
+        assert_eq!(inline_params("SELECT $1::time with time zone", &[text(0, "10:00:00+02")]).unwrap(), "SELECT '10:00:00+02'::timetz");
         // A modifier after it: the cast stays, whole, as a one-word one does.
         assert_eq!(
             inline_params("SELECT $1::character varying(5)", &[text(0, "abc")]).unwrap(),
@@ -1932,8 +2367,9 @@ mod tests {
         assert_eq!(one("SELECT $1 AS c", text(OID_INT4, "7")), "SELECT 7::int AS c");
         assert_eq!(one("SELECT $1::bigint AS c", text(0, "7")), "SELECT 7::bigint AS c");
         assert_eq!(one("SELECT * FROM t WHERE id IN (SELECT $1)", text(OID_INT8, "7")), "SELECT * FROM t WHERE id IN (SELECT 7::bigint AS \"?column?\")");
-        // Not select items: the call, the row or the comparison types them.
-        assert_eq!(one("SELECT f(a, $1) FROM t", text(OID_INT8, "5")), "SELECT f(a, 5) FROM t");
+        // An operand in the list keeps its type as well.
+        assert_eq!(one("SELECT f(a, $1) FROM t", text(OID_INT8, "5")), "SELECT f(a, 5::bigint) FROM t");
+        // Not select items: the row or the comparison types them.
         assert_eq!(one("SELECT a FROM t WHERE b IN (1, $1)", text(OID_INT8, "5")), "SELECT a FROM t WHERE b IN (1, 5)");
         assert_eq!(one("INSERT INTO t VALUES (1, $1)", text(OID_INT8, "5")), "INSERT INTO t VALUES (1, 5)");
         assert_eq!(one("SELECT a FROM t ORDER BY a, $1", text(OID_INT8, "1")), "SELECT a FROM t ORDER BY a, 1");
@@ -1947,6 +2383,80 @@ mod tests {
         assert_eq!(statement_select_items_text("SELECT a FROM t WHERE c = $1", &[OID_INT8]), None);
         assert_eq!(statement_select_items_text("SELECT $1 AS a", &[0]), None);
         assert_eq!(statement_select_items_text("SELECT $1::bigint AS a", &[0]).as_deref(), Some("SELECT NULL::bigint AS a"));
+    }
+
+    #[test]
+    fn a_boolean_that_is_a_condition_is_written_as_the_keyword() {
+        let one = |sql: &str| inline_params(sql, &[text(OID_BOOL, "1")]).unwrap();
+        assert_eq!(one("SELECT CASE WHEN $1 THEN 1 END"), "SELECT CASE WHEN true THEN 1 END");
+        assert_eq!(one("SELECT id FROM t WHERE ($1) AND id = 1"), "SELECT id FROM t WHERE (true) AND id = 1");
+        assert_eq!(one("SELECT id FROM t WHERE NOT $1::bool"), "SELECT id FROM t WHERE NOT true");
+        assert_eq!(one("SELECT id FROM t WHERE b = $1"), "SELECT id FROM t WHERE b = 1");
+        assert_eq!(one("UPDATE t SET b = coalesce($1, b)"), "UPDATE t SET b = coalesce(true::boolean, b)");
+    }
+
+    /// A cast parameter that is an operand keeps its type where that decides
+    /// the answer or its type, and is a bare literal where a column does.
+    #[test]
+    fn an_operand_keeps_the_type_it_is_cast_to() {
+        let one = |sql: &str, v: &str| inline_params(sql, &[text(0, v)]).unwrap();
+        for (sql, v, expected) in [
+            ("SELECT coalesce($1::numeric, 0)", "5", "SELECT coalesce(5::numeric, 0)"),
+            ("SELECT coalesce($1::int, 0)", "5", "SELECT coalesce(5, 0)"),
+            ("SELECT $1::bigint x", "5", "SELECT 5::bigint x"),
+            ("SELECT ($1::date)", "2024-01-01", "SELECT ('2024-01-01'::date)"),
+            ("SELECT CASE WHEN a THEN $1::bytea END FROM t", "\\x00", "SELECT CASE WHEN a THEN '\\x00'::bytea END FROM t"),
+            ("SELECT CASE WHEN a = $1::bigint THEN 1 END FROM t", "5", "SELECT CASE WHEN a = 5 THEN 1 END FROM t"),
+            ("SELECT CASE a WHEN $1::bigint THEN 1 END FROM t", "5", "SELECT CASE a WHEN 5 THEN 1 END FROM t"),
+            ("VALUES ($1::time)", "01:02:03", "VALUES ('01:02:03'::time)"),
+            ("VALUES (1, 2), (3, $1::uuid)", "x", "VALUES (1, 2), (3, 'x'::uuid)"),
+            ("SELECT * FROM (VALUES (1), ($1::bigint)) v(x)", "5", "SELECT * FROM (VALUES (1), (5::bigint)) v(x)"),
+            ("INSERT INTO t VALUES (1), ($1::date)", "2024-01-01", "INSERT INTO t VALUES (1), ('2024-01-01')"),
+            ("INSERT INTO t VALUES ($1::date + 1)", "2024-01-01", "INSERT INTO t VALUES ('2024-01-01'::date + 1)"),
+            ("INSERT INTO t VALUES (lower($1::bigint))", "5", "INSERT INTO t VALUES (lower(5))"),
+            ("UPDATE t SET d = $1::date + 1", "2024-01-01", "UPDATE t SET d = '2024-01-01'::date + 1"),
+            ("UPDATE t SET d = $1::date", "2024-01-01", "UPDATE t SET d = '2024-01-01'"),
+            ("SELECT a FROM t WHERE d = $1::date", "2024-01-01", "SELECT a FROM t WHERE d = '2024-01-01'"),
+            ("SELECT a FROM t WHERE (a, d) IN ((1, $1::date))", "2024-01-01", "SELECT a FROM t WHERE (a, d) IN ((1, '2024-01-01'))"),
+            ("SELECT a FROM t WHERE j @> $1::jsonb", "{}", "SELECT a FROM t WHERE j @> '{}'"),
+            ("SELECT a FROM t WHERE ts > now() - $1::interval", "1 day", "SELECT a FROM t WHERE ts > now() - '1 day'::interval"),
+            ("SELECT a FROM t WHERE extract(year FROM $1::date) = 1", "2024-01-01", "SELECT a FROM t WHERE extract(year FROM '2024-01-01'::date) = 1"),
+            ("SELECT a FROM t WHERE a = coalesce($1::bigint, 1)", "5", "SELECT a FROM t WHERE a = coalesce(5, 1)"),
+            ("SELECT a FROM t LIMIT $1::bigint", "5", "SELECT a FROM t LIMIT 5"),
+            ("SELECT a % $1::bigint, 1 FROM t GROUP BY 1", "5", "SELECT a % 5::bigint, 1 FROM t GROUP BY 1"),
+            ("SELECT 1 FROM t GROUP BY a % $1::bigint", "5", "SELECT 1 FROM t GROUP BY a % 5::bigint"),
+            ("SELECT lag(a, $1::bigint) OVER (ORDER BY a) FROM t", "1", "SELECT lag(a, 1) OVER (ORDER BY a) FROM t"),
+            ("SELECT sum(a) OVER (ORDER BY a ROWS $1::bigint PRECEDING) FROM t", "1", "SELECT sum(a) OVER (ORDER BY a ROWS 1 PRECEDING) FROM t"),
+            ("SELECT $1::jsonb -> 'a'", "{}", "SELECT '{}'::jsonb -> 'a'"),
+            ("SELECT j -> $1::int, j -> $1::smallint FROM t", "1", "SELECT j -> 1, j -> 1 FROM t"),
+            ("SELECT (ARRAY[1, 2])[$1::bigint]", "1", "SELECT (ARRAY[1, 2])[1]"),
+            ("SELECT ARRAY[$1::bigint]", "1", "SELECT ARRAY[1::bigint]"),
+            ("SELECT $1::boolean", "t", "SELECT 't'::boolean"),
+            ("SELECT -$1::bigint", "-1", "SELECT -(-1)::bigint"),
+            ("SELECT $1::date = $1::date", "2024-1-1", "SELECT '2024-1-1'::date = '2024-1-1'::date"),
+            ("SELECT $1::interval < '10 days'", "9 days", "SELECT '9 days'::interval < '10 days'"),
+            ("SELECT $1::int4range @> $1::int4range", "[1,5)", "SELECT '[1,5)'::int4range @> '[1,5)'::int4range"),
+            ("SELECT $1::int = $1::int", "5", "SELECT 5 = 5"),
+            ("SELECT a FROM t WHERE j -> $1::text = $1::jsonb", "a", "SELECT a FROM t WHERE j -> 'a' = 'a'"),
+            ("SELECT a FROM t WHERE d = $1::date -- a day", "2024-01-01", "SELECT a FROM t WHERE d = '2024-01-01' -- a day"),
+            ("SELECT a FROM t WHERE d IN (1, $1::date -- a day\n)", "x", "SELECT a FROM t WHERE d IN (1, 'x' -- a day\n)"),
+            ("/* a */ INSERT INTO t VALUES ($1::date)", "2024-01-01", "/* a */ INSERT INTO t VALUES ('2024-01-01')"),
+            ("WITH q AS (SELECT 1) INSERT INTO t (d) VALUES ($1::date)", "x", "WITH q AS (SELECT 1) INSERT INTO t (d) VALUES ('x')"),
+            ("WITH q AS (SELECT 1) VALUES ($1::date)", "x", "WITH q AS (SELECT 1) VALUES ('x'::date)"),
+            ("INSERT INTO t SELECT * FROM (VALUES (1, $1::date), (2, $1::date)) v", "x", "INSERT INTO t SELECT * FROM (VALUES (1, 'x'::date), (2, 'x'::date)) v"),
+            ("UPDATE t SET b = coalesce($1::bool, b)", "t", "UPDATE t SET b = coalesce('t'::boolean, b)"),
+        ] {
+            assert_eq!(one(sql, v), expected, "{sql}");
+        }
+        let two = |sql: &str| inline_params(sql, &[text(0, "2024-01-01"), text(0, "2024-01-02")]).unwrap();
+        assert_eq!(
+            two("SELECT * FROM (VALUES (1, $1::date), (2, $2::date), (3, $1::date)) v(a, b)"),
+            "SELECT * FROM (VALUES (1, '2024-01-01'::date), (2, '2024-01-02'::date), (3, '2024-01-01'::date)) v(a, b)"
+        );
+        assert_eq!(
+            two("SELECT a FROM t WHERE (a, d) IN ((1, $1::date), (2, $2::date))"),
+            "SELECT a FROM t WHERE (a, d) IN ((1, '2024-01-01'), (2, '2024-01-02'))"
+        );
     }
 
     /// `$1::float8 / 1000000` divided integers, with no error (2026-12-22).
@@ -1966,7 +2476,7 @@ mod tests {
         assert_eq!(one("UPDATE t SET n = n + $1", text(OID_NUMERIC, "7")), "UPDATE t SET n = n + 7");
         assert_eq!(one("SELECT a/2 FROM t WHERE n = $1", text(OID_NUMERIC, "7")), "SELECT a/2 FROM t WHERE n = 7");
         assert_eq!(one("SELECT $1::int/2", text(0, "7")), "SELECT 7/2");
-        assert_eq!(one("SELECT $1::numeric/2", text(0, "7.5")), "SELECT 7.5/2");
+        assert_eq!(one("SELECT $1::numeric/2", text(0, "7.5")), "SELECT 7.5::numeric/2");
         assert_eq!(one("INSERT INTO t VALUES ($1::float8)", null(0)), "INSERT INTO t VALUES (NULL)");
     }
 

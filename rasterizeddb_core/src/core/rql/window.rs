@@ -390,6 +390,17 @@ impl WindowSpec {
         }
     }
 
+    /// The element type's code of the typed array the item is, if it is one.
+    pub fn array_element(&self) -> Option<u8> {
+        match &self.around {
+            Some(around) => crate::core::rql::expr::typed_array_element(&around.expr),
+            None => match self.argument.as_ref()?.declared_type() {
+                DbType::ARRAYOF(code) if self.value_type() == DbType::ARRAY => Some(code),
+                _ => None,
+            },
+        }
+    }
+
     /// The type of the window function's own value.
     pub fn value_type(&self) -> DbType {
         let arg = self.argument.as_ref().map(|f| f.db_type.clone());
@@ -891,6 +902,9 @@ fn window_slot(spec: &WindowSpec, n: usize) -> SchemaField {
     let name = if n == 0 { WINDOW_VALUE_COLUMN.to_string() } else { format!("__win_{n}") };
     let mut slot = SchemaField::new(name, ty.clone(), ty.get_size(), 0, WINDOW_VALUE_WRITE_ORDER - n as u64, false);
     slot.without_time_zone = spec.yields_timestamp();
+    if let Some(code) = spec.array_element() {
+        slot.set_text_typmod(crate::core::rql::type_modifier::element_typmod(code, None));
+    }
     if ty == DbType::DECIMAL {
         // The scale the value's bytes are at, so the expression lifts it as
         // it lifts a column. A value function over an unconstrained NUMERIC

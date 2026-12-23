@@ -48,6 +48,13 @@ pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<V
         // A CTE's columns are not known before it is materialised.
         return None;
     }
+    // Of a set operation its first branch: each later one is read as a
+    // statement of its own and is rewritten there.
+    let operator = ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|w| find_keyword(trimmed, w, 0)).min();
+    if let Some(at) = operator {
+        let branch = rewrite_select(trimmed[..at].trim_end(), columns_of)?;
+        return Some(format!("{branch} {}", &trimmed[at..]));
+    }
     rewrite_select(trimmed, columns_of)
 }
 
