@@ -1297,7 +1297,13 @@ impl ConcurrentProcessor {
             crate::batch_size().max(1)
         };
         let batches = expected.div_ceil(per_batch as u64).max(1);
-        let n_workers = threads.min(batches as usize).max(1);
+        // Rows that stand in an order are read by one worker, whose rows come
+        // in it (`cte::keeps_order`); a count has no order to keep.
+        let n_workers = if iterator.in_order() && count_only.is_none() {
+            1
+        } else {
+            threads.min(batches as usize).max(1)
+        };
 
         // Bounded MPMC channel for batch dispatch. Capacity = n_workers gives
         // natural backpressure: the iterator stops reading ahead when every

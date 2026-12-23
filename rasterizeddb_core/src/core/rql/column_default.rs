@@ -291,7 +291,8 @@ pub fn strip_redundant_cast(text: &str) -> &str {
     // And what remains must be a complete literal: a quoted string, or a bare
     // number or keyword. Anything else — a function call, a parenthesised
     // expression — is a shape this cannot vouch for.
-    let simple = (head.starts_with('\'') && head.ends_with('\'') && head.len() >= 2)
+    // (`'a'||'b'` opens and closes with a quote too, and is two of them.)
+    let simple = crate::core::rql::expr::is_one_literal(head)
         || head
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+');
@@ -307,7 +308,7 @@ pub fn strip_redundant_cast(text: &str) -> &str {
 /// PostgreSQL reads it (and as `pg_dump` and ORMs write a default). `(a) + (b)`
 /// is left alone: its first `(` closes before the end. Quotes are honoured, so
 /// a `)` inside a string literal closes nothing.
-fn peel_enclosing_parens(mut text: &str) -> &str {
+pub(crate) fn peel_enclosing_parens(mut text: &str) -> &str {
     loop {
         let t = text.trim();
         if !(t.starts_with('(') && t.ends_with(')')) {
@@ -363,8 +364,7 @@ fn strip_array_literal_cast(text: &str) -> &str {
     };
     let is_type_name = !base.is_empty()
         && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ' ');
-    let quoted = head.len() >= 2 && head.starts_with('\'') && head.ends_with('\'');
-    if is_type_name && quoted { head } else { text }
+    if is_type_name && crate::core::rql::expr::is_one_literal(head) { head } else { text }
 }
 
 /// The `real` a literal under a `real` cast spells (`'0.1'::real`,
@@ -685,8 +685,9 @@ fn evaluate_in(
     }
 
     // A quoted literal is already in the form an insert takes. A timestamp's
-    // names the same instant whoever inserts: a bare one is UTC's.
-    if text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 {
+    // names the same instant whoever inserts: a bare one is UTC's. One
+    // literal only: `'a' || 'b'` is an expression, evaluated below.
+    if crate::core::rql::expr::is_one_literal(text) {
         // `'1700000000000000'`, a count in quotes, is no timestamp and is not
         // declared. A table made when it was read as one keeps its default.
         if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP) {
@@ -1096,6 +1097,18 @@ mod tests {
         assert_eq!(evaluate("(0)", &DbType::I32, NO_DB).unwrap(), "0");
         assert_eq!(evaluate("(')(')", &DbType::STRING, NO_DB).unwrap(), "')('");
         assert_eq!(peel_enclosing_parens("(a) + (b)"), "(a) + (b)");
+    }
+
+    /// An expression that opens and closes with a quote is no literal: the
+    /// quotes at its ends were taken off, and `a'||'b` was stored.
+    #[test]
+    fn an_expression_between_two_literals_is_evaluated() {
+        for text in ["'a'||'b'", "'a' || 'b'", "('a'||'b')", "'a'::text||'b'", "'a'||'b'::text", "('a'::text || 'b'::text)"] {
+            assert_eq!(evaluate(text, &DbType::STRING, NO_DB).unwrap(), "'ab'", "{text}");
+        }
+        assert_eq!(evaluate("'it''s'::text", &DbType::STRING, NO_DB).unwrap(), "'it''s'");
+        assert_eq!(strip_redundant_cast("'a'||'b'::text"), "'a'||'b'::text");
+        assert_eq!(strip_redundant_cast("'a''b'::text"), "'a''b'");
     }
 
     /// A number defaulting a text column is text, not a number.

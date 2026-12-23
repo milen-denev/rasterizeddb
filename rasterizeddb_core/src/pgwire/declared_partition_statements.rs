@@ -1429,6 +1429,185 @@ async fn drop_parent_index_steps(
     Ok(Ok(if tag.is_empty() { "DROP INDEX".to_string() } else { tag }))
 }
 
+/// A key of a table that covers every row.
+struct TableKey {
+    name: String,
+    columns: Vec<String>,
+    primary: bool,
+}
+
+impl TableKey {
+    fn is_as(&self, primary: bool, columns: &[String]) -> bool {
+        self.primary == primary
+            && self.columns.len() == columns.len()
+            && self.columns.iter().zip(columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+}
+
+/// The primary key and the UNIQUE constraints of `table`.
+fn keys_of(database: &Database, table: &str) -> Vec<TableKey> {
+    use crate::core::rql::unique_key;
+    let Some(view) = database.schema_view(table) else { return Vec::new() };
+    let schema = view.schema();
+    let mut keys: Vec<TableKey> = Vec::new();
+    if let Some(key) = unique_key::primary_key_of(schema) {
+        keys.push(TableKey { name: key.name, columns: key.columns, primary: true });
+    }
+    let named = schema
+        .unique_keys
+        .iter()
+        .filter(|k| !k.is_deleted && !k.is_index())
+        .map(|k| (k.name.clone(), k.columns.clone()));
+    let inline = schema
+        .fields
+        .iter()
+        .filter(|f| !f.is_deleted && f.is_unique)
+        .map(|f| (unique_key::implicit_key_name(&schema.name, &f.name), vec![f.name.clone()]));
+    for (name, columns) in named.chain(inline) {
+        // (A primary key declared with its column is marked unique too.)
+        let is_primary = keys.first().is_some_and(|k| k.primary && (k.name.eq_ignore_ascii_case(&name) || k.is_as(true, &columns)));
+        if !is_primary {
+            keys.push(TableKey { name, columns, primary: false });
+        }
+    }
+    keys
+}
+
+/// The table and the key of `ALTER TABLE t ADD [CONSTRAINT k] PRIMARY KEY |
+/// UNIQUE (…)`; `None` for a statement that is not that alone.
+fn added_key(stmt: &str) -> Option<(String, crate::core::rql::unique_key::UniqueKey)> {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    if !(contains_ignore_ascii_case(stmt, b"PRIMARY KEY") || contains_ignore_ascii_case(stmt, b"UNIQUE")) {
+        return None;
+    }
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    let [one] = actions.as_slice() else { return None };
+    let AlterAction::ConstraintClause { drop: false, description } = &one.action else { return None };
+    let key = crate::core::rql::unique_key::parse_clause(description, &one.table_name).ok()??;
+    (!key.is_index()).then(|| (one.table_name.clone(), key))
+}
+
+/// `theirs`, the parent's `ALTER TABLE` `stmt` as `partition` is given it,
+/// with each constraint it drops named as the partition names it: one a
+/// dump restored or that was there before `ATTACH` has a name of its own.
+/// One the partition does not have is passed over; whether there is one of
+/// the name is the parent's to say.
+fn drops_their_own(database: &Database, stmt: &str, theirs: String, parent: &str, partition: &str) -> String {
+    let dropped = dp::dropped_constraints(stmt);
+    if dropped.is_empty() {
+        return theirs;
+    }
+    let (above, own) = (keys_of(database, parent), keys_of(database, partition));
+    // Its checks and its foreign keys.
+    let checks: Vec<String> = database.schema_view(partition).map_or_else(Vec::new, |view| {
+        let schema = view.schema();
+        let foreign = schema.foreign_keys.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone());
+        schema.checks.iter().filter(|c| !c.is_deleted).map(|c| c.name.clone()).chain(foreign).collect()
+    });
+    let mut out = theirs;
+    let written = dp::dropped_constraints(&out);
+    for ((name, _, _), (carried, span, if_exists)) in dropped.iter().zip(written).rev() {
+        let key = above.iter().find(|k| k.name.eq_ignore_ascii_case(name));
+        let has = |n: &str| own.iter().any(|k| k.name.eq_ignore_ascii_case(n)) || checks.iter().any(|c| c.eq_ignore_ascii_case(n));
+        let called = if has(&carried) {
+            carried
+        } else if let Some(k) = key.and_then(|key| own.iter().find(|k| k.is_as(key.primary, &key.columns))) {
+            k.name.clone()
+        } else if key.is_none() && checks.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+            name.clone()
+        } else {
+            carried
+        };
+        let condition = if if_exists { "" } else { "IF EXISTS " };
+        out.replace_range(span, &format!("{condition}{}", quote_ident(&called)));
+    }
+    out
+}
+
+/// `ALTER TABLE ONLY partition ADD CONSTRAINT … PRIMARY KEY | UNIQUE (…)` of
+/// a key the partition already has from its parent, as a dump writes it
+/// beside the parent's: the key takes the name. `Ok(false)` for any other
+/// statement.
+pub(super) async fn restored_partition_key<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> io::Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some((table, key)) = added_key(stmt) else {
+        return Ok(false);
+    };
+    let Ok(Some(parent)) = dp::parent_of(database, &table, state.current_tx()).await else {
+        return Ok(false);
+    };
+    let same = |k: &TableKey| k.is_as(key.primary, &key.columns);
+    let Some(held) = keys_of(database, &table).into_iter().find(|k| same(k)) else {
+        return Ok(false);
+    };
+    if !keys_of(database, &parent).iter().any(same) {
+        return Ok(false);
+    }
+    if read_only(state) {
+        fail_statement(state, stream, "25006", &read_only_message("ALTER TABLE")).await?;
+        return Ok(true);
+    }
+    if state.role_rights()
+        && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    if !held.name.eq_ignore_ascii_case(&key.name) {
+        let rename =
+            format!("ALTER TABLE {} RENAME CONSTRAINT {} TO {}", quote_ident(&table), quote_ident(&held.name), quote_ident(&key.name));
+        if let Err((code, message)) = Box::pin(run_plain(database, state, &rename, true)).await? {
+            fail_statement(state, stream, &code, &message).await?;
+            return Ok(true);
+        }
+    }
+    send_command_complete(stream, "ALTER TABLE").await?;
+    Ok(true)
+}
+
+/// `ALTER INDEX above ATTACH PARTITION own`, which a dump ends an index of
+/// a partitioned table with. A partition's indexes are its parent's here
+/// from the start, so the two are looked up and nothing is changed.
+pub(super) async fn attach_index<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    above: &str,
+    own: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let shown = crate::core::sql_scan::shown_spaces;
+    let indexes = Box::pin(crate::core::rql::catalog_model::table_index_names(database, state.current_tx())).await;
+    let table_of = |index: &str| {
+        let found = indexes.iter().find(|(_, name)| shown(name) == shown(index));
+        found.or_else(|| indexes.iter().find(|(_, name)| shown(name).eq_ignore_ascii_case(&shown(index)))).map(|(table, _)| table.clone())
+    };
+    let (Some(parent), Some(partition)) = (table_of(above), table_of(own)) else {
+        let missing = if table_of(above).is_none() { above } else { own };
+        return fail_statement(state, stream, "42P01", &format!("relation \"{}\" does not exist", shown(missing))).await;
+    };
+    let of = match dp::parent_of(database, &partition, state.current_tx()).await {
+        Ok(of) => of,
+        Err(message) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
+    };
+    if !of.is_some_and(|of| of.eq_ignore_ascii_case(&parent)) {
+        let message = format!("cannot attach index \"{}\" as a partition of index \"{}\"", shown(own), shown(above));
+        return fail_statement(state, stream, "42P17", &message).await;
+    }
+    send_command_complete(stream, "ALTER INDEX").await
+}
+
 async fn carry_ddl(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1445,11 +1624,19 @@ async fn carry_ddl(
     if alters && let Err(e) = share_counters(database, state, &parent.name, &partitions, &[]).await? {
         return Ok(Err(e));
     }
+    let key = if alters { added_key(stmt) } else { None };
     for partition in &parent.partitions {
+        // A partition that has the key keeps its own, as in PostgreSQL.
+        if let Some((_, key)) = &key
+            && keys_of(database, &partition.name).iter().any(|k| k.is_as(key.primary, &key.columns))
+        {
+            continue;
+        }
         let theirs = if truncate {
             format!("TRUNCATE TABLE {}", quote_ident(&partition.name))
         } else {
-            dp::retarget(&dp::without_identity_options(stmt), &parent.name, &partition.name)
+            let theirs = dp::retarget(&dp::without_identity_options(stmt), &parent.name, &partition.name);
+            if alters { drops_their_own(database, stmt, theirs, &parent.name, &partition.name) } else { theirs }
         };
         if let Err(e) = run_plain(database, state, &theirs, !truncate).await? {
             return Ok(Err(e));

@@ -525,6 +525,37 @@ pub(crate) struct Index {
     pub predicate: Option<String>,
 }
 
+impl Index {
+    /// `pg_index.indexprs`: the keys that are no columns, as `pg_get_expr`
+    /// prints them.
+    fn expressions(&self) -> Option<String> {
+        let texts: Vec<String> =
+            (0..self.keys.len()).filter(|at| self.keys[*at] == 0).filter_map(|at| expression_of(&self.definition, at)).collect();
+        (!texts.is_empty()).then(|| texts.join(", "))
+    }
+
+    /// `pg_index.indoption`: 1 for a key declared `DESC`, and 2 for one with
+    /// its NULLs first. An index that is built is ascending.
+    fn options(&self) -> Vec<i64> {
+        let mut options = vec![0; self.keys.len()];
+        if crate::core::sql_scan::contains_ignore_ascii_case(&self.definition, b" desc")
+            || crate::core::sql_scan::contains_ignore_ascii_case(&self.definition, b" nulls ")
+        {
+            for (at, option) in options.iter_mut().enumerate() {
+                let key = key_text(&self.definition, at).unwrap_or_default().to_ascii_lowercase();
+                let words: Vec<&str> = key.split_whitespace().rev().take(3).collect();
+                let (nulls, order) = match words.as_slice() {
+                    [end @ ("first" | "last"), "nulls", rest @ ..] => (Some(*end == "first"), rest.first().copied()),
+                    all => (None, all.first().copied()),
+                };
+                let descending = order == Some("desc");
+                *option = i64::from(descending) | if nulls.unwrap_or(descending) { 2 } else { 0 };
+            }
+        }
+        options
+    }
+}
+
 /// A constraint, as `pg_constraint` lists it.
 #[derive(Debug, Clone)]
 pub(crate) struct Constraint {
@@ -2012,8 +2043,14 @@ pub(crate) async fn build_model(
         let keys: Vec<i64> = crate::core::rql::join::split_top_level_commas(&d.items)
             .iter()
             .map(|item| {
-                let word = item.split_whitespace().next().unwrap_or("").trim_matches('"');
-                rel.columns.iter().find(|c| c.name == word || c.name.eq_ignore_ascii_case(word)).map_or(0, |c| c.attnum)
+                // (A quoted name may hold a space.)
+                let item = item.trim();
+                let word = match item.strip_prefix('"') {
+                    Some(quoted) => quoted.split('"').next().unwrap_or(""),
+                    None => item.split_whitespace().next().unwrap_or(""),
+                };
+                let is = |c: &&Column| crate::core::sql_scan::shown_spaces(&c.name).eq_ignore_ascii_case(word);
+                rel.columns.iter().find(|c| c.name == word).or_else(|| rel.columns.iter().find(is)).map_or(0, |c| c.attnum)
             })
             .collect();
         rel.indexes.push(Index {
@@ -2458,14 +2495,50 @@ pub fn user_by_id(oid: i64) -> String {
         })
 }
 
+/// `acldefault(kind, owner)`: the grants an object of `kind`, PostgreSQL's
+/// letter for it, has before any is made, as an array literal: `owner`'s
+/// own, after those of PUBLIC where there are any. `None` for another letter.
+pub fn default_grants(kind: &str, owner: &str) -> Option<String> {
+    let (public, own) = match kind {
+        "c" => return Some("{}".to_string()),
+        "r" => ("", "arwdDxtm"),
+        "s" => ("", "rwU"),
+        "d" => ("Tc", "CTc"),
+        "f" => ("X", "X"),
+        "l" | "T" => ("U", "U"),
+        "L" => ("", "rw"),
+        "n" => ("", "UC"),
+        "t" => ("", "C"),
+        "F" | "S" => ("", "U"),
+        "p" => ("", "sA"),
+        _ => return None,
+    };
+    let plain = !owner.is_empty() && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80);
+    let role = if plain { owner.to_string() } else { format!("\"{}\"", owner.replace('"', "\"\"")) };
+    let mut grants = Vec::new();
+    if !public.is_empty() {
+        grants.push(format!("={public}/{role}"));
+    }
+    grants.push(format!("{role}={own}/{role}"));
+    // As an element of an array: one with a quote in it is quoted again.
+    let elements: Vec<String> = grants
+        .into_iter()
+        .map(|g| if plain { g } else { format!("\"{}\"", g.replace('\\', "\\\\").replace('"', "\\\"")) })
+        .collect();
+    Some(format!("{{{}}}", elements.join(",")))
+}
+
 /// `pg_get_indexdef(oid[, column, pretty])`: the index's `CREATE INDEX`, or
-/// with a column number, that key column's name. `None` (NULL) for an oid
-/// that names no index.
+/// with a column number, that key column's name or expression. `None` (NULL)
+/// for an oid that names no index.
 pub fn index_definition(oid: i64, column: i64) -> Option<String> {
     let model = lookup()?;
     let (rel, index) = model.index(oid)?;
     if column > 0 {
         let attnum = *index.keys.get(column as usize - 1)?;
+        if attnum == 0 {
+            return expression_of(&index.definition, column as usize - 1);
+        }
         return rel
             .columns
             .iter()
@@ -2473,6 +2546,27 @@ pub fn index_definition(oid: i64, column: i64) -> Option<String> {
             .map(|c| quote_ident(&c.name));
     }
     Some(index.definition.clone())
+}
+
+/// The key at `at` of the list in `definition`, a `CREATE INDEX`, as written.
+fn key_text(definition: &str, at: usize) -> Option<&str> {
+    let using = definition.find(" USING ")?;
+    let open = using + definition[using..].find('(')?;
+    let close = crate::core::sql_scan::matching_close(definition, open)?;
+    crate::core::sql_scan::split_top_level(&definition[open + 1..close], b',').get(at).map(|key| key.trim())
+}
+
+/// The expression that key is, without its sort order and operator class.
+fn expression_of(definition: &str, at: usize) -> Option<String> {
+    use crate::core::sql_scan::matching_close;
+    let mut item = key_text(definition, at)?;
+    let end = matching_close(item, item.find('(')?)?;
+    item = &item[..=end];
+    // One pair of parentheses around an expression that is no call.
+    while item.starts_with("((") && matching_close(item, 1) == Some(item.len() - 2) {
+        item = &item[1..item.len() - 1];
+    }
+    Some(item.to_string())
 }
 
 /// `pg_get_constraintdef(oid)`.
@@ -2532,6 +2626,7 @@ pub fn partition_key_definition(oid: i64) -> Option<String> {
 /// plain lower-case identifier, quoted otherwise. Reserved words are not
 /// told apart; a key column named `user` prints bare.
 fn key_ident(name: &str) -> String {
+    let name = &*crate::core::sql_scan::shown_spaces(name);
     let plain = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
     if plain { name.to_string() } else { quote_ident(name) }
@@ -2540,8 +2635,13 @@ fn key_ident(name: &str) -> String {
 /// A relation's name by its oid (`oid::regclass` as text), or the number
 /// for an oid that names none, as PostgreSQL prints it.
 pub fn regclass_name(oid: i64) -> String {
+    // No relation has the oid 0, which prints as `-`.
+    if oid == 0 {
+        return "-".to_string();
+    }
     lookup()
         .and_then(|m| m.relation_name(oid))
+        .map(|name| crate::core::rql::reg_casts::regclass_text(&name))
         .unwrap_or_else(|| oid.to_string())
 }
 
@@ -3117,10 +3217,10 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("indcheckxmin", BOOL),
             ("indisreplident", BOOL),
             ("indkey", INT2_ARRAY),
-            // One operator class and one option word per key column, zero
-            // each: a key compares by the engine's own rule for its type,
-            // ascending, NULLs last. What a catalogue query needs of them is
-            // that two indexes over the same columns answer the same.
+            // One operator class per key column, zero each: a key compares
+            // by the engine's own rule for its type. What a catalogue query
+            // needs of them is that two indexes over the same columns answer
+            // the same.
             ("indclass", INT2_ARRAY),
             ("indoption", INT2_ARRAY),
             ("indcollation", INT2_ARRAY),
@@ -3904,7 +4004,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         // as PostgreSQL has it (the empty string made
                         // `indpred IS NOT NULL` true of every index).
                         i.predicate.as_ref().map_or(V::N, t),
-                        V::N,
+                        i.expressions().map_or(V::N, t),
                         V::I(i.keys.len() as i64),
                         V::B(false),
                         V::B(false),
@@ -3914,7 +4014,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::B(false),
                         V::A(i.keys.clone()),
                         V::A(vec![0; i.keys.len()]),
-                        V::A(vec![0; i.keys.len()]),
+                        V::A(i.options()),
                         V::A(vec![0; i.keys.len()]),
                     ]
                 })

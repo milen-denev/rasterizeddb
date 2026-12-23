@@ -586,6 +586,10 @@ pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> R
     // the same name; and the functions that read comments, on every path a
     // statement takes (`rql::comments`).
     crate::core::rql::comments::sweep(database, sql, tx).await;
+    // And the declared indexes of dropped tables.
+    if crate::core::rql::declared_indexes::may_sweep(database, sql, tx) {
+        crate::core::rql::declared_indexes::sweep(database, sql, tx).await;
+    }
     // The names a `regclass` cast could not place (`rql::reg_casts`).
     let named = crate::core::rql::reg_casts::resolve(database, sql, tx).await?;
     let sql = named.as_deref().unwrap_or(sql);
@@ -603,6 +607,15 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
         return Ok(None);
     }
     let mentioned = database.types.mentioned_in(sql);
+    // A view keeps its query with the types as written, which its definition
+    // shows and its columns have: they are read when it is ([`run_view`]).
+    if defines_view(sql) {
+        if !mentioned.is_empty() {
+            let defs = load(database, Some(&mentioned), tx).await.map_err(|e| refusal("XX000", e))?;
+            casts(sql, &defs, &mut Vec::new())?;
+        }
+        return Ok(None);
+    }
     let relations = if may_order(sql) { Box::pin(relations_of(database, sql, tx)).await? } else { Relations::default() };
     let mut wanted = mentioned;
     wanted.extend(relations.types());
@@ -619,23 +632,61 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
     rewrite_with(sql, &defs, &|name| found.get(name).cloned())
 }
 
-/// A view's stored query with its enum values ordered by their labels
-/// ([`enum_order`]): what [`rewrite`] does for the statement naming it. The
-/// labels are read now, not when the view was made.
-pub(crate) async fn order_view(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
-    if database.types.names.is_empty() || !may_order(query) {
-        return Ok(None);
+/// A view's stored query as the engine runs it: its enum values in their
+/// stored form and ordered by their labels ([`enum_order`]), what [`rewrite`]
+/// does for the statement naming the view. The labels are read now, not when
+/// the view was made.
+pub(crate) async fn run_view(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    rewrite_enums(database, query, tx).await
+}
+
+/// Whether `sql` makes a view of any kind.
+fn defines_view(sql: &str) -> bool {
+    let mut words = crate::core::sql_scan::after_leading_comments(sql).split_ascii_whitespace();
+    if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("CREATE")) {
+        return false;
     }
-    let relations = relations_of(database, query, tx).await?;
-    let mut wanted = relations.types();
-    wanted.sort();
-    wanted.dedup();
-    if wanted.is_empty() {
-        return Ok(None);
+    let before = ["OR", "REPLACE", "TEMP", "TEMPORARY", "MATERIALIZED", "RECURSIVE"];
+    words.find(|w| !before.iter().any(|b| w.eq_ignore_ascii_case(b))).is_some_and(|w| w.eq_ignore_ascii_case("VIEW"))
+}
+
+/// The views whose query names the enum type `name`.
+pub(crate) async fn views_using(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Vec<crate::core::rql::views::ViewDef>, String> {
+    let def = [EnumType { name: name.to_string(), labels: Vec::new() }];
+    let views = crate::core::rql::views::load(database, None, tx).await?;
+    Ok(views.into_iter().filter(|v| !cast_sites(&v.definition, &def).is_empty()).collect())
+}
+
+/// `query` after its enum type `from` became `to`, one label renamed by
+/// `label`; `None` when it does not name the type.
+pub(crate) fn follow_type(query: &str, from: &str, to: &str, label: Option<&(String, String)>) -> Option<String> {
+    let def = [EnumType { name: from.to_string(), labels: Vec::new() }];
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for site in cast_sites(query, &def) {
+        if let (Some((start, end, value)), Some((old, new))) = (&site.label, label)
+            && value == old
+        {
+            edits.push((*start, *end, crate::auth::quote(new)));
+        }
+        if from != to {
+            let array = if site.array { "[]" } else { "" };
+            edits.push((site.start, site.end, format!("{}{array}", crate::core::rql::views::quote_ident(to))));
+        }
     }
-    let defs = load(database, Some(&wanted), tx).await.map_err(|e| refusal("XX000", e))?;
-    let found = relations.resolved(&defs);
-    ordered(query, &defs, &|name| found.get(name).cloned())
+    (!edits.is_empty()).then(|| with_edits(query, edits))
+}
+
+/// `query` with each of its enum types' names under the schema they are in,
+/// as a dump writes them.
+pub(crate) fn qualify_types(query: &str, defs: &[EnumType]) -> String {
+    let edits = cast_sites(query, defs)
+        .into_iter()
+        .map(|site| {
+            let array = if site.array { "[]" } else { "" };
+            (site.start, site.end, format!("public.{}{array}", crate::core::rql::catalog_views::pg_ident(&site.def.name)))
+        })
+        .collect();
+    with_edits(query, edits)
 }
 
 /// [`enum_order::rewrite`], and a grouped query sorted by a key it does not
@@ -780,6 +831,11 @@ pub(crate) fn rewrite_with(
     if edits.is_empty() {
         return Ok(ordered);
     }
+    Ok(Some(with_edits(sql, edits)))
+}
+
+/// `sql` with each range replaced; one that starts inside another is left out.
+fn with_edits(sql: &str, mut edits: Vec<(usize, usize, String)>) -> String {
     edits.sort_by_key(|e| e.0);
     let mut out = String::with_capacity(sql.len() + 64);
     let mut copied = 0;
@@ -792,7 +848,7 @@ pub(crate) fn rewrite_with(
         copied = end;
     }
     out.push_str(&sql[copied..]);
-    Ok(Some(out))
+    out
 }
 
 /// A type name written at `sql[at..]` (`mood`, `"Mood"`, `public.mood`,
@@ -928,7 +984,32 @@ fn enum_functions(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, S
 /// `x::mood`, `CAST(x AS mood)`: the cast to `text` (`text[]` for an
 /// array). A string literal cast so must be a label (22P02).
 fn casts(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, String)>) -> Result<(), Refusal> {
+    for site in cast_sites(sql, defs) {
+        if let Some((_, _, value)) = &site.label
+            && !site.def.labels.contains(value)
+        {
+            return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&site.def.name))));
+        }
+        edits.push((site.start, site.end, if site.array { "text[]" } else { "text" }.to_string()));
+    }
+    Ok(())
+}
+
+/// A cast to an enum type.
+struct CastSite<'d> {
+    def: &'d EnumType,
+    array: bool,
+    /// Where the type's name is, with its `[]`.
+    start: usize,
+    end: usize,
+    /// The string literal it casts to one value: where it is, and its text.
+    label: Option<(usize, usize, String)>,
+}
+
+/// Every `x::mood` and `CAST(x AS mood)` of `sql`, in order.
+fn cast_sites<'d>(sql: &str, defs: &'d [EnumType]) -> Vec<CastSite<'d>> {
     let bytes = sql.as_bytes();
+    let mut out = Vec::new();
     let mut cast_parens: Vec<bool> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
@@ -955,17 +1036,15 @@ fn casts(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, String)>) 
                     at += 1;
                 }
                 if let Some((def, array, end)) = type_at(sql, at, defs) {
-                    // A literal cast: one of the labels, or 22P02.
                     let operand = sql[..i].trim_end();
+                    let mut label = None;
                     if !array && operand.ends_with('\'') {
                         let open = operand[..operand.len() - 1].rfind('\'').unwrap_or(0);
-                        if let Some(value) = literal(&operand[open..]) {
-                            if !operand[..open].ends_with('\'') && !def.labels.contains(&value) {
-                                return Err(refusal("22P02", format!("invalid input value for enum {}: \"{value}\"", display_name(&def.name))));
-                            }
-                        }
+                        label = literal(&operand[open..])
+                            .filter(|_| !operand[..open].ends_with('\''))
+                            .map(|value| (open, operand.len(), value));
                     }
-                    edits.push((at, end, if array { "text[]" } else { "text" }.to_string()));
+                    out.push(CastSite { def, array, start: at, end, label });
                     i = end;
                     continue;
                 }
@@ -981,10 +1060,19 @@ fn casts(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, String)>) 
                 while at < bytes.len() && bytes[at].is_ascii_whitespace() {
                     at += 1;
                 }
-                if let Some((_, array, end)) = type_at(sql, at, defs)
+                if let Some((def, array, end)) = type_at(sql, at, defs)
                     && sql[end..].trim_start().starts_with(')')
                 {
-                    edits.push((at, end, if array { "text[]" } else { "text" }.to_string()));
+                    // `CAST('ok' AS mood)`: the literal alone in it.
+                    let operand = sql[..i].trim_end();
+                    let mut label = None;
+                    if !array && operand.ends_with('\'') {
+                        let open = operand[..operand.len() - 1].rfind('\'').unwrap_or(0);
+                        label = literal(&operand[open..])
+                            .filter(|_| operand[..open].trim_end().ends_with('('))
+                            .map(|value| (open, operand.len(), value));
+                    }
+                    out.push(CastSite { def, array, start: at, end, label });
                     i = end;
                     continue;
                 }
@@ -994,7 +1082,7 @@ fn casts(sql: &str, defs: &[EnumType], edits: &mut Vec<(usize, usize, String)>) 
         }
         i += 1;
     }
-    Ok(())
+    out
 }
 
 /// A column declared with an enum type in `CREATE TABLE … (…)` or `ALTER
@@ -1197,6 +1285,31 @@ mod tests {
         // Not a use of the type: an alias, a column, a quoted text.
         assert_eq!(r("SELECT x AS mood, mood FROM t WHERE note = '::mood'"), None);
         assert_eq!(r("SELECT (SELECT 1 AS mood)"), None);
+    }
+
+    #[test]
+    fn a_view_keeps_its_types_and_follows_their_names() {
+        for sql in ["CREATE VIEW v AS SELECT 1", "create or replace view v as select 1", "CREATE MATERIALIZED VIEW IF NOT EXISTS v AS SELECT 1"] {
+            assert!(defines_view(sql), "{sql}");
+        }
+        for sql in ["CREATE TABLE view (id int)", "SELECT 'CREATE VIEW'", "CREATE", "DROP VIEW v", "CREATE INDEX view ON t (a)"] {
+            assert!(!defines_view(sql), "{sql}");
+        }
+        let query = "SELECT id FROM t WHERE m = 'ok'::mood OR m = ANY(ARRAY['sad']::mood[]) OR note = 'ok'::text";
+        assert_eq!(
+            qualify_types(query, &mood()),
+            "SELECT id FROM t WHERE m = 'ok'::public.mood OR m = ANY(ARRAY['sad']::public.mood[]) OR note = 'ok'::text"
+        );
+        assert_eq!(
+            follow_type(query, "mood", "state", None).as_deref(),
+            Some("SELECT id FROM t WHERE m = 'ok'::\"state\" OR m = ANY(ARRAY['sad']::\"state\"[]) OR note = 'ok'::text")
+        );
+        let label = ("ok".to_string(), "fine".to_string());
+        assert_eq!(
+            follow_type(query, "mood", "mood", Some(&label)).as_deref(),
+            Some("SELECT id FROM t WHERE m = 'fine'::mood OR m = ANY(ARRAY['sad']::mood[]) OR note = 'ok'::text")
+        );
+        assert_eq!(follow_type("SELECT 1 AS mood", "mood", "state", None), None);
     }
 
     #[test]

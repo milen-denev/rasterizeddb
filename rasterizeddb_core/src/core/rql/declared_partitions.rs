@@ -1373,8 +1373,13 @@ pub fn retarget(statement: &str, from: &str, to: &str) -> String {
             edits.push((spans[i].clone(), quoted_to.clone()));
             continue;
         }
-        // `CONSTRAINT name` and an index's name: one per table.
-        let constraint_name = i >= 1 && kw(i - 1, "CONSTRAINT") && !creates_index;
+        // `CONSTRAINT name` and an index's name: one per table. The name in
+        // `DROP CONSTRAINT IF EXISTS name` is past the two words.
+        let conditional = |at: usize| kw(at, "IF") && (kw(at + 1, "EXISTS") || kw(at + 1, "NOT"));
+        let constraint_name = !creates_index
+            && i >= 1
+            && (kw(i - 1, "CONSTRAINT") && !conditional(i)
+                || kw(i - 1, "EXISTS") && (i >= 3 && kw(i - 3, "CONSTRAINT") || i >= 4 && kw(i - 4, "CONSTRAINT") && kw(i - 2, "NOT")));
         let index_name = creates_index
             && matches!(toks.get(i), Some(Tok::Word { .. }))
             && kw(i + 1, "ON")
@@ -1398,6 +1403,49 @@ pub fn retarget(statement: &str, from: &str, to: &str) -> String {
         out.replace_range(span, &text);
     }
     out
+}
+
+/// The constraints the `ALTER TABLE` `sql` drops: each one's name, where it
+/// is written, and whether `IF EXISTS` is before it.
+pub(crate) fn dropped_constraints(sql: &str) -> Vec<(String, std::ops::Range<usize>, bool)> {
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let mut out = Vec::new();
+    if !(kw(0, "ALTER") && kw(1, "TABLE")) {
+        return out;
+    }
+    for i in 2..toks.len() {
+        if !(kw(i, "DROP") && kw(i + 1, "CONSTRAINT")) {
+            continue;
+        }
+        let if_exists = kw(i + 2, "IF") && kw(i + 3, "EXISTS");
+        let at = if if_exists { i + 4 } else { i + 2 };
+        if let Some(Tok::Word { text, quoted }) = toks.get(at) {
+            let name = if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() };
+            out.push((name, spans[at].clone(), if_exists));
+        }
+    }
+    out
+}
+
+/// `ALTER INDEX above ATTACH PARTITION own`: the two names; `None` for any
+/// other statement.
+pub(crate) fn attached_index(sql: &str) -> Option<(String, String)> {
+    let head = sql.trim_start();
+    if !crate::core::sql_scan::starts_with_keyword(head, "ALTER") || !crate::core::sql_scan::contains_ignore_ascii_case(head, b"ATTACH") {
+        return None;
+    }
+    let (toks, _) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !kw(1, "INDEX") {
+        return None;
+    }
+    let (above, next) = name_at(&toks, 2)?;
+    if !(kw(next, "ATTACH") && kw(next + 1, "PARTITION")) {
+        return None;
+    }
+    let (own, _) = name_at(&toks, next + 2)?;
+    Some((above, own))
 }
 
 /// An `ALTER TABLE … ADD GENERATED … AS IDENTITY (…)` without its options,
@@ -2471,6 +2519,22 @@ mod tests {
             retarget("CREATE TABLE events (id bigint, CONSTRAINT pk PRIMARY KEY (id, at))", "events", "e1"),
             "CREATE TABLE \"e1\" (id bigint, CONSTRAINT \"e1_pk\" PRIMARY KEY (id, at))"
         );
+        assert_eq!(
+            retarget("ALTER TABLE events DROP CONSTRAINT IF EXISTS events_pkey", "events", "e1"),
+            "ALTER TABLE \"e1\" DROP CONSTRAINT IF EXISTS \"e1_pkey\""
+        );
+        assert_eq!(
+            dropped_constraints("ALTER TABLE IF EXISTS ONLY t DROP CONSTRAINT IF EXISTS A, DROP CONSTRAINT \"B\" CASCADE")
+                .into_iter()
+                .map(|(name, _, if_exists)| (name, if_exists))
+                .collect::<Vec<_>>(),
+            [("a".to_string(), true), ("B".to_string(), false)]
+        );
+        assert_eq!(
+            attached_index("ALTER INDEX public.t_pkey ATTACH PARTITION public.\"T1_pkey\""),
+            Some(("t_pkey".to_string(), "T1_pkey".to_string()))
+        );
+        assert_eq!(attached_index("ALTER INDEX a RENAME TO attach"), None);
         assert_eq!(
             retarget("ALTER TABLE events ADD CONSTRAINT \"__enum_mood__m\" CHECK (m IN ('a'))", "events", "e1"),
             "ALTER TABLE \"e1\" ADD CONSTRAINT \"__enum_mood__m\" CHECK (m IN ('a'))"

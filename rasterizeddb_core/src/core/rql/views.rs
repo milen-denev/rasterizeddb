@@ -1376,7 +1376,7 @@ pub async fn expand(
                         None => None,
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
-                    let ordered = Box::pin(crate::core::rql::user_types::order_view(database, query, tx)).await?;
+                    let ordered = Box::pin(crate::core::rql::user_types::run_view(database, query, tx)).await?;
                     let query = ordered.as_ref().unwrap_or(query);
                     // A constant kept without an offset is one of a view a
                     // UTC session made.

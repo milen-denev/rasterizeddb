@@ -155,6 +155,18 @@ where
                     )
                     .await;
                 }
+                let views = match user_types::views_using(database, name, tx).await {
+                    Ok(views) => views,
+                    Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+                };
+                if let Some(view) = views.first() {
+                    let what = format!("{} {} depends on type {name}", view.kind.noun(), view.name);
+                    let (code, message) = match cascade {
+                        true => ("0A000", format!("DROP TYPE … CASCADE is not supported while {what}; drop the view first")),
+                        false => ("2BP01", format!("cannot drop type {name} because other objects depend on it: {what}")),
+                    };
+                    return fail_statement(state, stream, code, &message).await;
+                }
                 dropping.push(name.clone());
             }
             for name in dropping {
@@ -264,6 +276,20 @@ async fn apply_change(
     let tx = state.current_tx();
     if let Err(e) = user_types::store(database, new, Some(old_name), tx).await {
         return Ok(Err(e));
+    }
+    // The views that write the type or the label, under its new name.
+    if old_name != new.name || rename.is_some() {
+        let views = match user_types::views_using(database, old_name, tx).await {
+            Ok(views) => views,
+            Err(e) => return Ok(Err(e)),
+        };
+        for mut view in views {
+            let Some(text) = user_types::follow_type(&view.definition, old_name, &new.name, rename.as_ref()) else { continue };
+            view.definition = text;
+            if let Err(e) = crate::core::rql::views::store(database, &view, true, tx).await {
+                return Ok(Err(e));
+            }
+        }
     }
     let columns: Vec<(String, String)> = live_enum_columns(database, state)
         .into_iter()

@@ -36,8 +36,10 @@
 //!
 //! A declared parent (`PARTITION BY RANGE`, an analytics table) is dumped as
 //! PostgreSQL dumps one: its own `CREATE TABLE … PARTITION BY`, each
-//! partition a table with its rows, then `ATTACH PARTITION`. An index a
-//! partition has from its parent is left to the parent's.
+//! partition a table with its rows, then `ATTACH PARTITION`. A primary key
+//! or a UNIQUE constraint is the parent's and each partition's own, joined
+//! by `ALTER INDEX … ATTACH PARTITION`; a plain index a partition has from
+//! its parent is left to the parent's, whose `CREATE INDEX` makes both.
 //!
 //! **Functions, procedures, triggers, domains, row-level security and
 //! comments** are dumped as PostgreSQL dumps them. What is left out is said
@@ -590,6 +592,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
     }
     let names: Vec<String> = model.rels.iter().map(|r| r.name.clone()).collect();
     let functions = function_names(&model);
+    let enums = &model.types.enums;
     let mut view_map = HashMap::new();
     for def in &defs {
         let deps = def
@@ -597,7 +600,11 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             .iter()
             .filter_map(|d| model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(d)).map(|r| r.oid))
             .collect();
-        view_map.insert(catalog_model::oid_of(&def.name), (qualify_routines(&qualify_relations(&def.definition, &names), &functions), deps));
+        let typed = match enums.is_empty() {
+            true => std::borrow::Cow::Borrowed(def.definition.as_str()),
+            false => std::borrow::Cow::Owned(crate::core::rql::user_types::qualify_types(&def.definition, enums)),
+        };
+        view_map.insert(catalog_model::oid_of(&def.name), (qualify_routines(&qualify_relations(&typed, &names), &functions), deps));
     }
     let mut partitions = HashMap::new();
     for rel in model.rels.iter().filter(|r| r.kind == "p") {
@@ -775,6 +782,45 @@ pub(super) async fn imported_files(
     Ok(Some(files.into_iter().map(|row| at.iter().map(|i| row.get(*i).cloned()).collect()).collect()))
 }
 
+/// The `SELECT` of the same list, by which a dump with `--inserts` reads it
+/// (the query of its cursor), over its rows; `None` for any other statement.
+#[cfg(feature = "columnar")]
+pub(super) async fn select_imported_files(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Result<Option<String>, String> {
+    use super::declared_partition_statements::crdb;
+    let Some(columns) = listed_columns(stmt, crdb::RESTORED_TABLE) else { return Ok(None) };
+    let Some(rows) = imported_files(database, state, crdb::RESTORED_TABLE, &columns).await? else { return Ok(None) };
+    Ok(Some(rows_as_query(crdb::RESTORED_TABLE, &columns, &rows)))
+}
+
+/// `SELECT a, b FROM ONLY public.name`: its columns.
+#[cfg(feature = "columnar")]
+fn listed_columns(stmt: &str, name: &str) -> Option<Vec<String>> {
+    let list = stmt.trim_end().trim_end_matches(';').trim_end().strip_suffix(name)?.strip_suffix("FROM ONLY public.")?;
+    let list = list.trim_start().strip_prefix("SELECT ")?;
+    Some(list.split(',').map(|c| c.trim().trim_matches('"').to_string()).collect())
+}
+
+/// A query that gives `rows`, columns of the list of files, in its types.
+#[cfg(feature = "columnar")]
+fn rows_as_query(name: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> String {
+    use super::declared_partition_statements::crdb;
+    let ty = |i: usize| crdb::FILES_COLUMNS.iter().find(|(c, _)| columns.get(i).is_some_and(|n| n == c)).map_or("TEXT", |(_, ty)| *ty);
+    let cell = |i: usize, value: Option<&str>| match value {
+        Some(value) => format!("CAST({} AS {})", crate::auth::quote(value), ty(i)),
+        None => format!("CAST(NULL AS {})", ty(i)),
+    };
+    let listed = columns.join(", ");
+    if rows.is_empty() {
+        let nulls: Vec<String> = columns.iter().enumerate().map(|(i, c)| format!("{} AS {c}", cell(i, None))).collect();
+        return format!("SELECT {} WHERE FALSE", nulls.join(", "));
+    }
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|row| format!("({})", row.iter().enumerate().map(|(i, v)| cell(i, v.as_deref())).collect::<Vec<_>>().join(", ")))
+        .collect();
+    format!("SELECT {listed} FROM (VALUES {}) AS {name}({listed})", rows.join(", "))
+}
+
 /// The `LOCK TABLE` of a dump without the table [`list_imported_files`]
 /// lists, which is none to lock; empty when it names no other. `None` for
 /// any other statement.
@@ -857,6 +903,7 @@ fn ident(name: &str) -> String {
         "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "when",
         "where", "window", "with",
     ];
+    let name = &*crate::core::sql_scan::shown_spaces(name);
     let simple = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'$');
     if simple && !RESERVED.contains(&name) {
@@ -1611,13 +1658,19 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 };
                 for index in &rel.indexes {
                     let mine = named(rel, &index.keys);
-                    if above.is_some_and(|p| p.indexes.iter().any(|i| named(p, &i.keys) == mine)) {
-                        continue;
-                    }
                     let constraint = rel
                         .constraints
                         .iter()
                         .find(|c| matches!(c.contype, "p" | "u") && c.index == index.oid);
+                    // The parent's key this one is a part of: `pg_dump` adds
+                    // a constraint to the parent `ONLY`.
+                    let part_of = above.zip(constraint).and_then(|(p, own)| {
+                        let theirs = p.constraints.iter().filter(|c| c.contype == own.contype);
+                        theirs.filter_map(|c| p.indexes.iter().find(|i| i.oid == c.index)).find(|i| named(p, &i.keys) == mine)
+                    });
+                    if part_of.is_none() && above.is_some_and(|p| p.indexes.iter().any(|i| named(p, &i.keys) == mine)) {
+                        continue;
+                    }
                     let keys = index.keys.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
                     names.push(index.name.clone());
                     entries.push(index_row(
@@ -1628,12 +1681,13 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         &keys,
                         index.keys.len(),
                         constraint.map(|c| (c.contype, c.name.as_str(), c.oid, c.definition.as_str())),
+                        part_of.map_or(0, |i| i.oid),
                     ));
                 }
                 if let Some((oid, name, definition)) = partition_index(dm, rel) {
                     let keys = rel.partition_key.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
                     names.push(name.clone());
-                    entries.push(index_row(rel, oid, &name, &definition, &keys, rel.partition_key.len(), None));
+                    entries.push(index_row(rel, oid, &name, &definition, &keys, rel.partition_key.len(), None, 0));
                 }
                 let mut order: Vec<usize> = (0..entries.len()).collect();
                 order.sort_by(|a, b| names[*a].cmp(&names[*b]));
@@ -1837,6 +1891,7 @@ fn index_row(
     keys: &str,
     count: usize,
     constraint: Option<(&str, &str, i64, &str)>,
+    part_of: i64,
 ) -> Vec<(&'static str, Cell)> {
     vec![
         ("tableoid", s(PG_CLASS)),
@@ -1851,17 +1906,17 @@ fn index_row(
         ("indkey", s(keys)),
         ("indisclustered", flag(false)),
         ("contype", constraint.map(|c| c.0.to_string())),
-        ("conname", constraint.map(|c| c.1.to_string())),
+        ("conname", constraint.and_then(|c| s(c.1))),
         ("condeferrable", constraint.map(|_| "f".to_string())),
         ("condeferred", constraint.map(|_| "f".to_string())),
         ("contableoid", constraint.map(|_| PG_CONSTRAINT.to_string())),
         ("conoid", constraint.map(|c| c.2.to_string())),
-        ("condef", constraint.map(|c| c.3.to_string())),
+        ("condef", constraint.and_then(|c| s(c.3))),
         ("indattnames", None),
         ("tablespace", None),
         ("indreloptions", None),
         ("indisreplident", flag(false)),
-        ("parentidx", s(0)),
+        ("parentidx", s(part_of)),
         ("indnkeyatts", s(count)),
         ("indnatts", s(count)),
         ("indstatcols", None),
@@ -2041,6 +2096,23 @@ mod tests {
         assert_eq!(q(&format!("LOCK TABLE public.a, {name} {mode}")).unwrap(), format!("LOCK TABLE public.a {mode}"));
         assert_eq!(q(&format!("LOCK TABLE {name} {mode}")).unwrap(), "");
         assert_eq!(q(&format!("LOCK TABLE {name}_2, public.b {mode}")), None);
+    }
+
+    /// The list of imported files, as a dump with `--inserts` reads it.
+    #[cfg(feature = "columnar")]
+    #[test]
+    fn a_dumps_select_of_the_imported_files_is_their_rows() {
+        let name = "rdb_imported_files";
+        assert_eq!(listed_columns("SELECT id, row_count FROM ONLY public.rdb_imported_files", name).unwrap(), ["id", "row_count"]);
+        assert_eq!(listed_columns("SELECT id FROM ONLY public.my_rdb_imported_files", name), None);
+        assert_eq!(listed_columns("SELECT id FROM rdb_imported_files", name), None);
+        let columns = ["id".to_string(), "row_count".to_string()];
+        let rows = [vec![Some("a'b".to_string()), Some("3".to_string())], vec![Some("c".to_string()), None]];
+        assert_eq!(
+            rows_as_query(name, &columns, &rows),
+            "SELECT id, row_count FROM (VALUES (CAST('a''b' AS TEXT), CAST('3' AS BIGINT)), (CAST('c' AS TEXT), CAST(NULL AS BIGINT))) AS \
+             rdb_imported_files(id, row_count)"
+        );
     }
 
     #[test]

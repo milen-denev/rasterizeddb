@@ -1195,10 +1195,11 @@ impl NativeSession {
         let upper_head = stmt[..head_end].to_ascii_uppercase();
         // A table's row-level security policies are dropped with it and
         // follow its columns' names (`policies::rename_column`), and so do
-        // the views that read it.
+        // the views that read it and its partial and expression indexes.
         if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
             && (database.has_table(crate::core::rql::policies::POLICY_TABLE)
-                || database.has_table(crate::core::rql::views::VIEW_TABLE))
+                || database.has_table(crate::core::rql::views::VIEW_TABLE)
+                || database.has_table(crate::core::rql::declared_indexes::DECL_TABLE))
         {
             return true;
         }

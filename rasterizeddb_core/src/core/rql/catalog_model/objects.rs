@@ -317,6 +317,7 @@ fn settle_views(database: &Database, views: &[ViewDef], types: &UserTypes, done:
             let origins = origins_over(&view.definition, &|name| sources.columns(name, 0));
             let mut columns = done[i].1.clone();
             settle(&mut columns, origins.as_deref(), types, false);
+            sources.settle_enums(view, &mut columns, 0);
             let same = columns.iter().zip(&done[i].1).all(|(a, b)| (a.type_oid, a.typmod) == (b.type_oid, b.typmod));
             if !same {
                 done[i].1 = columns;
@@ -343,6 +344,7 @@ pub(super) fn settle_materialized(
     let sources = Sources { database, views, types, done };
     let origins = origins_over(&view.definition, &|name| sources.columns(name, 0));
     settle(columns, origins.as_deref(), types, true);
+    sources.settle_enums(view, columns, 0);
 }
 
 /// The columns a query's `FROM` list may show.
@@ -371,8 +373,36 @@ impl Sources<'_> {
         if depth < 8 && let Some(view) = self.views.iter().find(|v| v.kind == ViewKind::Materialized && v.name.eq_ignore_ascii_case(name)) {
             let origins = origins_over(&view.definition, &|n| self.columns(n, depth + 1));
             settle(&mut columns, origins.as_deref(), self.types, true);
+            self.settle_enums(view, &mut columns, depth);
         }
         Some((oid_of(name), cut(&columns)))
+    }
+
+    /// The enum type of each of `view`'s columns that computes a value of
+    /// one (`'ok'::mood`, a `CASE` of its labels), which the engine has as
+    /// `text`.
+    fn settle_enums(&self, view: &ViewDef, columns: &mut [Column], depth: usize) {
+        let enums = &self.types.enums;
+        if enums.is_empty() || !columns.iter().any(|c| c.type_oid == 25) {
+            return;
+        }
+        let known = |name: &str| -> Option<crate::core::rql::enum_order::Columns> {
+            let (_, columns) = self.columns(name, depth + 1)?;
+            Some(columns.into_iter().map(|c| (c.name, enums.iter().position(|e| e.oid() == c.type_oid))).collect())
+        };
+        let Some(found) = crate::core::rql::enum_order::columns_of(&view.definition, enums, &known) else { return };
+        if found.len() != columns.len() {
+            return;
+        }
+        for (column, (_, ty)) in columns.iter_mut().zip(found) {
+            if column.type_oid == 25
+                && let Some(ty) = ty
+            {
+                column.type_oid = enums[ty].oid();
+                column.typmod = -1;
+                (column.len, column.collation) = self.types.storage(column.type_oid);
+            }
+        }
     }
 }
 

@@ -8,8 +8,11 @@
 //! again on each start, or failed to find one to drop.
 //!
 //! They are rows of [`DECL_TABLE`]: listed by `pg_class`, `pg_index` and
-//! `pg_indexes`, their name taken (42P07), and dropped by `DROP INDEX`. A
-//! declaration whose table is gone is not read.
+//! `pg_indexes`, their name taken (42P07), and dropped by `DROP INDEX`. They
+//! go with their table and with a column they are over, and follow a rename
+//! of either ([`after_table_ddl`], [`rename_column`]). A declaration whose
+//! table or column is gone is not read, and is deleted before a new table
+//! can take it for its own ([`sweep`]).
 
 use rclite::Arc;
 
@@ -85,7 +88,7 @@ pub fn parse_create(sql: &str) -> Option<Declared> {
     let items = text[open + 1..close].trim().to_string();
     let rest = text[close + 1..].trim();
     let predicate = match crate::core::rql::join::find_keyword(rest, "WHERE", 0) {
-        Some(at) => Some(rest[at + 5..].trim().trim_start_matches('(').trim_end_matches(')').trim().to_string()),
+        Some(at) => Some(crate::core::rql::column_default::peel_enclosing_parens(&rest[at + 5..]).to_string()),
         None => None,
     };
     let expression = items.contains('(');
@@ -127,7 +130,319 @@ pub fn parse_drop(sql: &str) -> Option<(Vec<String>, bool)> {
     (!names.is_empty()).then_some((names, if_exists))
 }
 
-async fn run(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>, String> {
+/// `predicate` with the parentheses it lacks at its ends: `(a > 5) AND
+/// (b < 3)` and `a IN (1, 2)` were kept without their first and last ones.
+fn balanced(predicate: String) -> String {
+    use crate::core::sql_scan::{skip_comment, skip_quoted};
+    let bytes = predicate.as_bytes();
+    let (mut depth, mut lowest) = (0i32, 0i32);
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        lowest = lowest.min(depth);
+        i += 1;
+    }
+    if (depth, lowest) == (0, 0) {
+        return predicate;
+    }
+    format!("{}{predicate}{}", "(".repeat(-lowest as usize), ")".repeat((depth - lowest) as usize))
+}
+
+/// A word of an index's key list or predicate that may name a column: where
+/// it is, its name, and whether it is quoted.
+struct Word {
+    span: std::ops::Range<usize>,
+    name: String,
+    quoted: bool,
+}
+
+impl Word {
+    fn is(&self, name: &str) -> bool {
+        let name = crate::core::sql_scan::shown_spaces(name);
+        let own = crate::core::sql_scan::shown_spaces(&self.name);
+        if self.quoted { own == name } else { own.eq_ignore_ascii_case(&name) }
+    }
+}
+
+/// The names in `text`, those of functions, types and collations left out;
+/// `qualifiers` for the ones before a point instead (`t` in `t.a`).
+fn words(text: &str, qualifiers: bool) -> Vec<Word> {
+    use crate::core::sql_scan::{is_identifier_byte, skip_comment, skip_quoted};
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut before = "";
+    let mut i = 0;
+    while i < bytes.len() {
+        let end = if bytes[i] == b'"' || !is_identifier_byte(bytes[i]) {
+            match skip_comment(bytes, i).or_else(|| skip_quoted(bytes, i)) {
+                Some(end) if bytes[i] == b'"' => end,
+                Some(end) => {
+                    before = "";
+                    i = end.max(i + 1);
+                    continue;
+                }
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else {
+            i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count()
+        };
+        let word = &text[i..end];
+        let next = text[end..].trim_start();
+        let type_name = text[..i].trim_end().ends_with("::") || ["COLLATE", "AS"].iter().any(|w| before.eq_ignore_ascii_case(w));
+        let qualifier = next.starts_with('.');
+        // (`E'…'` is a string, `1e5` a number.)
+        let name = !bytes[i].is_ascii_digit() && !next.starts_with('(') && !bytes[end..].starts_with(b"'");
+        if name && !type_name && qualifier == qualifiers {
+            let quoted = bytes[i] == b'"';
+            let name = if quoted { word.trim_matches('"').replace("\"\"", "\"") } else { word.to_string() };
+            out.push(Word { span: i..end, name, quoted });
+        }
+        before = word;
+        i = end;
+    }
+    out
+}
+
+/// `text` with the column `from` called `to`; `None` when it does not name it.
+fn with_column(text: &str, from: &str, to: &str) -> Option<String> {
+    replaced(text, words(text, false), from, to)
+}
+
+fn replaced(text: &str, words: Vec<Word>, from: &str, to: &str) -> Option<String> {
+    let mut out = text.to_string();
+    let mut found = false;
+    for word in words.iter().rev().filter(|w| w.is(from)) {
+        out.replace_range(word.span.clone(), &crate::core::rql::catalog_views::pg_ident(to));
+        found = true;
+    }
+    found.then_some(out)
+}
+
+impl Declared {
+    /// The columns it is over, as far as its text says: a key that is a
+    /// column, and those an expression or the predicate reads.
+    fn columns(&self) -> Vec<String> {
+        use crate::core::rql::expr;
+        // Names an expression reads as a column that are none.
+        const NO_COLUMNS: [&str; 6] = ["ctid", "xmin", "tableoid", "localtime", "localtimestamp", "user"];
+        let mut out: Vec<String> = Vec::new();
+        // A column is a name the text writes, too: `year` of `extract(year
+        // FROM at)` and the like are left out by one reading or the other.
+        let mut read = |text: String| {
+            let written = words(&text, false);
+            let Ok(parsed) = expr::parse(&text, &[]) else { return };
+            for field in expr::columns_of(&parsed) {
+                let name = field.name.trim_matches('"');
+                if !name.is_empty()
+                    && name.bytes().all(crate::core::sql_scan::is_identifier_byte)
+                    && !name.to_ascii_lowercase().starts_with("current_")
+                    && !NO_COLUMNS.iter().any(|w| w.eq_ignore_ascii_case(name))
+                    && written.iter().any(|w| w.is(name))
+                {
+                    out.push(name.to_string());
+                }
+            }
+        };
+        let mut keys: Vec<String> = Vec::new();
+        for item in crate::core::sql_scan::split_top_level(&self.items, b',') {
+            if item.starts_with('(') {
+                if let Some(close) = crate::core::sql_scan::matching_close(item, 0) {
+                    read(item[..close + 1].to_string());
+                }
+            } else {
+                let first = words(item, false).into_iter().next().filter(|w| w.span.start == 0);
+                match first {
+                    Some(word) => keys.push(word.name),
+                    // `lower(t) text_pattern_ops`: the call.
+                    None => {
+                        if let Some(close) = item.find('(').and_then(|open| crate::core::sql_scan::matching_close(item, open)) {
+                            read(item[..close + 1].to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(predicate) = &self.predicate {
+            read(format!("({predicate})"));
+        }
+        out.extend(keys);
+        out
+    }
+
+    /// Whether its table, or a column it is over, is not there.
+    fn is_gone(&self, database: &Database) -> bool {
+        let Some(view) = database.has_table(&self.table).then(|| database.schema_view(&self.table)).flatten() else {
+            return !database.has_table(&self.table);
+        };
+        let shown = crate::core::sql_scan::shown_spaces;
+        self.columns().iter().any(|column| {
+            !view.schema().fields.iter().any(|f| !f.is_deleted && shown(&f.name).eq_ignore_ascii_case(&shown(column)))
+        })
+    }
+}
+
+/// A future of a known shape: what the DDL hooks below run goes through the
+/// statement path that calls them.
+type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Whether [`sweep`] has anything to look at for `sql`. Costs a statement
+/// that makes nothing its first byte.
+pub(crate) fn may_sweep(database: &Database, sql: &str, tx: Option<TxId>) -> bool {
+    let head = sql.trim_start();
+    matches!(head.as_bytes().first(), Some(b'c' | b'C' | b'a' | b'A'))
+        && ["CREATE", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(head, w))
+        && database.has_table(DECL_TABLE)
+        // A table another block has dropped may still come back.
+        && !database.other_block_ddl_open(tx.map(|tx| database.transactions.top_level(tx)))
+}
+
+/// Deletes the declarations whose table or column is gone, before `sql` can
+/// make a table or a column of that name (`comments::sweep`): one a database
+/// has held since a build that did not drop them, or that a path other than
+/// the wire's `DROP TABLE` left.
+pub(crate) fn sweep<'a>(database: &'a Arc<Database>, sql: &'a str, tx: Option<TxId>) -> Boxed<'a, ()> {
+    Box::pin(async move {
+        let gone: Vec<Declared> =
+            all(database, tx).await.unwrap_or_default().into_iter().filter(|d| d.is_gone(database)).collect();
+        if gone.is_empty() {
+            return;
+        }
+        // A follower of a Raft group refuses the statement, and must not
+        // write this alone (`comments::delete_gone`).
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::raft_apply::statement_barrier(sql).await.is_err() {
+            return;
+        }
+        let _ = sql;
+        for d in &gone {
+            if let Err(e) = delete(database, d, tx).await {
+                log::debug!("the record of index {} of a table that is gone was not deleted: {e}", d.name);
+            }
+        }
+    })
+}
+
+async fn delete(database: &Arc<Database>, d: &Declared, tx: Option<TxId>) -> Result<(), String> {
+    use crate::auth::quote;
+    let sql = format!("DELETE FROM {DECL_TABLE} WHERE name = {} AND tbl = {}", quote(&d.name), quote(&d.table));
+    run(database, &sql, tx).await.map(|_| ())
+}
+
+/// Writes `new` over `old`.
+async fn replace(database: &Arc<Database>, old: &Declared, new: &Declared, tx: Option<TxId>) -> Result<(), String> {
+    use crate::auth::quote;
+    let sql = format!(
+        "UPDATE {DECL_TABLE} SET name = {}, tbl = {}, items = {}, predicate = {} WHERE name = {} AND tbl = {}",
+        quote(&new.name),
+        quote(&new.table),
+        quote(&new.items),
+        new.predicate.as_deref().map_or("NULL".to_string(), quote),
+        quote(&old.name),
+        quote(&old.table),
+    );
+    run(database, &sql, tx).await.map(|_| ())
+}
+
+/// After a table DDL statement ran: the declared indexes of a dropped table
+/// and of a dropped column go, a renamed table's follow it.
+pub(crate) fn after_table_ddl<'a>(
+    database: &'a Arc<Database>,
+    tx: Option<TxId>,
+    ddl: &'a crate::core::rql::views::TableDdl,
+) -> Boxed<'a, Result<(), String>> {
+    use crate::core::rql::views::TableDdl;
+    Box::pin(async move {
+        if matches!(ddl, TableDdl::Create { .. }) || !database.has_table(DECL_TABLE) {
+            return Ok(());
+        }
+        let root = tx.map(|tx| database.transactions.top_level(tx));
+        let others = database.other_block_ddl_open(root);
+        // A block's dropped table is there until its COMMIT.
+        let pending = root.map(|root| database.block_drops_pending(root)).unwrap_or_default();
+        for d in all(database, tx).await? {
+            let is = |name: &str| d.table.eq_ignore_ascii_case(name);
+            match ddl {
+                // A dropped parent's partitions are not named by it; a table
+                // another block has dropped may still come back.
+                TableDdl::Drop { names, .. }
+                    if pending.iter().any(|t| is(t)) || (!others || names.iter().any(|n| is(n))) && !database.has_table(&d.table) =>
+                {
+                    delete(database, &d, tx).await?;
+                }
+                TableDdl::Alter { name, rename_to: Some(to) } if is(name) && !database.has_table(&d.table) => {
+                    let Some(now) = stored_table(database, to) else { continue };
+                    let old = d.table.clone();
+                    let mut moved = d.clone();
+                    // (`t.a`, a column under its table's name.)
+                    let own = |text: &str| replaced(text, words(text, true), &old, &now);
+                    if let Some(items) = own(&moved.items) {
+                        moved.items = items;
+                    }
+                    if let Some(predicate) = moved.predicate.as_deref().and_then(own) {
+                        moved.predicate = Some(predicate);
+                    }
+                    moved.table = now.clone();
+                    replace(database, &d, &moved, tx).await?;
+                }
+                TableDdl::Alter { name, rename_to: None } if is(name) && database.has_table(&d.table) && d.is_gone(database) => {
+                    delete(database, &d, tx).await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The declared indexes over column `from` of `table`, once it is called `to`.
+pub(crate) fn rename_column<'a>(
+    database: &'a Arc<Database>,
+    table: &'a str,
+    from: &'a str,
+    to: &'a str,
+    tx: Option<TxId>,
+) -> Boxed<'a, Result<(), String>> {
+    Box::pin(async move {
+        if !database.has_table(DECL_TABLE) {
+            return Ok(());
+        }
+        for d in all(database, tx).await?.into_iter().filter(|d| d.table.eq_ignore_ascii_case(table)) {
+            let items = with_column(&d.items, from, to);
+            let predicate = d.predicate.as_deref().and_then(|p| with_column(p, from, to));
+            if items.is_none() && predicate.is_none() {
+                continue;
+            }
+            let mut renamed = d.clone();
+            renamed.items = items.unwrap_or(renamed.items);
+            renamed.predicate = predicate.or(renamed.predicate);
+            replace(database, &d, &renamed, tx).await?;
+        }
+        Ok(())
+    })
+}
+
+/// `ALTER INDEX from RENAME TO to` of the declared index `d`: 42P07 for a
+/// name taken.
+pub(crate) async fn rename(database: &Arc<Database>, d: &Declared, to: &str, tx: Option<TxId>) -> Result<(), (&'static str, String)> {
+    if stored_table(database, to).is_some() || name_taken(database, to, tx).await {
+        return Err(("42P07", format!("relation \"{}\" already exists", crate::core::sql_scan::shown_spaces(to))));
+    }
+    let renamed = Declared { name: to.to_string(), ..d.clone() };
+    replace(database, d, &renamed, tx).await.map_err(|e| ("XX000", e))
+}
+
+pub(crate) async fn run(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>, String> {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("could not parse: {sql}"))?;
     let response = match tx {
@@ -147,13 +462,20 @@ fn stored_table(database: &Arc<Database>, name: &str) -> Option<String> {
     names.iter().find(|t| *t == name).or_else(|| names.iter().find(|t| t.eq_ignore_ascii_case(name))).cloned()
 }
 
-/// The declarations `tx` sees, of tables that still exist.
+/// The declarations `tx` sees, of tables and columns that still exist.
 pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Vec<Declared> {
     try_load(database, tx).await.unwrap_or_default()
 }
 
 /// [`load`], saying when they could not be read.
 pub(crate) async fn try_load(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Declared>, String> {
+    let mut found = all(database, tx).await?;
+    found.retain(|d| !d.is_gone(database));
+    Ok(found)
+}
+
+/// Every declaration `tx` sees, its table there or not.
+async fn all(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Declared>, String> {
     if !database.has_table(DECL_TABLE) {
         return Ok(Vec::new());
     }
@@ -170,14 +492,14 @@ pub(crate) async fn try_load(database: &Arc<Database>, tx: Option<TxId>) -> Resu
                     (c.column_type != crate::core::db_type::DbType::NULL).then(|| String::from_utf8_lossy(c.data.into_slice()).into_owned())
                 })
             };
-            let table = text(1)?;
-            database.has_table(&table).then(|| Declared {
+            // Kept to be shown again, so a call of a JavaScript function, and
+            // a space in a name, are shown as the client wrote them.
+            let shown = |t: String| crate::core::sql_scan::shown_spaces(&super::stored_calls::as_written(&t)).into_owned();
+            Some(Declared {
                 name: text(0).unwrap_or_default(),
-                table,
-                // Kept to be shown again, so a call of a JavaScript function
-                // is shown as the client wrote it.
-                items: text(2).map(|t| super::stored_calls::as_written(&t).into_owned()).unwrap_or_default(),
-                predicate: text(3).map(|t| super::stored_calls::as_written(&t).into_owned()),
+                table: text(1)?,
+                items: text(2).map(shown).unwrap_or_default(),
+                predicate: text(3).map(shown).map(balanced),
                 if_not_exists: false,
             })
         })
@@ -300,6 +622,51 @@ mod tests {
         assert_eq!(default_name("t", "\"Big\""), "t_Big_idx");
         assert_eq!(parse_create("CREATE INDEX ON ONLY t (a) WHERE b > 0").unwrap().table, "t");
         assert_eq!(parse_create("CREATE INDEX ON t (a, b)"), None);
+    }
+
+    /// The columns an index is over, and its text once one is renamed: a
+    /// function, a type and a string of the same letters are not the column.
+    #[test]
+    fn an_index_knows_its_columns_and_follows_a_rename() {
+        let d = |items: &str, predicate: Option<&str>| Declared {
+            name: "i".into(),
+            table: "t".into(),
+            items: items.into(),
+            predicate: predicate.map(str::to_string),
+            if_not_exists: false,
+        };
+        let columns = |items: &str, predicate: Option<&str>| {
+            let mut found = d(items, predicate).columns();
+            found.sort();
+            found.dedup();
+            found
+        };
+        assert_eq!(columns("q DESC, lower(t) text_pattern_ops", None), ["q", "t"]);
+        assert_eq!(columns("\"Big\"", Some("q > 5")), ["Big", "q"]);
+        assert_eq!(columns("(a + b)", None), ["a", "b"]);
+        assert_eq!(with_column("q DESC, lower(q), q(x), x::q, 'q'", "q", "n").unwrap(), "n DESC, lower(n), q(x), x::q, 'q'");
+        assert_eq!(with_column("t.q > 5 AND \"Q\" < 3", "q", "a b").unwrap(), "t.\"a b\" > 5 AND \"Q\" < 3");
+        assert_eq!(with_column("x > 5", "q", "n"), None);
+        assert!(!columns("a", Some("extract(year FROM made) > 2000 AND kind = 'x'")).iter().any(|c| ["year", "x", "FROM"].contains(&c.as_str())));
+        assert_eq!(replaced("t.q > 5", words("t.q > 5", true), "t", "u").unwrap(), "u.q > 5");
+    }
+
+    /// Only the parentheses around the whole predicate are left out, and one
+    /// kept without its ends is whole again.
+    #[test]
+    fn a_predicate_keeps_its_parentheses() {
+        let predicate = |sql: &str| parse_create(sql).unwrap().predicate.unwrap();
+        assert_eq!(predicate("CREATE INDEX i ON t (a) WHERE (a > 5)"), "a > 5");
+        assert_eq!(predicate("CREATE INDEX i ON t (a) WHERE (a > 5) AND (b < 3)"), "(a > 5) AND (b < 3)");
+        assert_eq!(predicate("CREATE INDEX i ON t (a) WHERE a IN (1, 2)"), "a IN (1, 2)");
+        for (kept, whole) in [
+            ("a > 5) AND (b < 3", "(a > 5) AND (b < 3)"),
+            ("a IN (1, 2", "a IN (1, 2)"),
+            ("a OR b) AND c", "(a OR b) AND c"),
+            ("a = '(' AND b", "a = '(' AND b"),
+        ] {
+            assert_eq!(balanced(kept.to_string()), whole);
+        }
     }
 
     #[test]

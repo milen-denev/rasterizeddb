@@ -4084,6 +4084,10 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
             let _ = crate::core::rql::policies::store(database, &policy, tx).await;
         }
     }
+    // Its partial and expression indexes go with it and follow it.
+    if let Err(e) = crate::core::rql::declared_indexes::after_table_ddl(database, tx, ddl).await {
+        crate::core::notice::push("WARNING", "01000", format!("the partial and expression indexes did not follow the statement: {e}"));
+    }
     if !database.has_table(triggers::TRIGGER_TABLE) {
         return;
     }
