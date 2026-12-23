@@ -557,6 +557,10 @@ pub struct Session {
     not_rebuilt: bool,
     /// The client was told that its session ends.
     ended: bool,
+    /// A two-phase commit is past its first phase: every part is told what
+    /// became of it, whatever else the session lost. Up to
+    /// [`Self::end_txn`].
+    settling: bool,
     pub(crate) statements: HashMap<String, Stmt>,
     /// What `statements` take ([`Stmt::cost`]).
     statement_bytes: usize,
@@ -805,6 +809,7 @@ impl Session {
             been_on: Vec::new(),
             not_rebuilt: false,
             ended: false,
+            settling: false,
             statements: HashMap::new(),
             statement_bytes: 0,
             kept,
@@ -1078,7 +1083,7 @@ impl Session {
         }
         let Err(e) = self.send_discarding(shard, &msgs).await else { return Ok(()) };
         log::warn!("a session's settings and prepared statements could not be replayed on shard {shard}: {e}");
-        if !again || !self.core.shared.cfg.end_lost_sessions {
+        if !again || self.settling || !self.core.shared.cfg.end_lost_sessions {
             return Ok(());
         }
         // The client goes on nowhere without what it had: under another
@@ -1259,7 +1264,9 @@ impl Session {
         // Not a failed statement: the session cannot go on ([`Self::ensure_vs`]).
         if sqlstate == "57P01" && !self.ended && self.state_lost() {
             self.core.counters.borrow_mut().state_lost += 1;
-            pg::error(&mut self.out, "FATAL", sqlstate, STATE_LOST);
+            // (It may say more: the shards a write was applied on.)
+            let message = if message.contains(STATE_LOST) { message } else { STATE_LOST };
+            pg::error(&mut self.out, "FATAL", sqlstate, message);
             self.ended = true;
             return;
         }
@@ -2337,6 +2344,7 @@ impl Session {
         self.txn.opening.clear();
         self.txn.opening_queries = 0;
         self.txn.refused = false;
+        self.settling = false;
         self.local_key = None;
         self.untag_txn();
     }
@@ -2681,8 +2689,9 @@ impl Session {
     /// replayed) on first use.
     pub(crate) async fn ensure_vs(&mut self, shard: u32) -> Result<u64, (String, String)> {
         // No statement runs, on any shard, once the client has to be told that
-        // it lost what it had.
-        if self.state_lost() {
+        // it lost what it had. (The parts of a transaction that is prepared
+        // are ended first: one left prepared keeps its locks.)
+        if !self.settling && self.state_lost() {
             return Err(("57P01".into(), STATE_LOST.into()));
         }
         let link = self.core.link(shard).map_err(|e| ("08006".to_string(), e))?;
@@ -3422,6 +3431,7 @@ impl Session {
                 }
             }
         }
+        self.settling = true;
         // Nothing was changed anywhere: every part has ended, and there is
         // nothing to decide.
         if failure.is_none() && prepared.is_empty() {
@@ -4634,6 +4644,32 @@ mod tests {
         assert!(!s2.state_lost() && s2.with_state.is_none());
         s.vs.clear();
         s2.vs.clear();
+    }
+
+    /// What a write did on other shards is said along with the loss.
+    #[test]
+    fn a_loss_does_not_hide_what_was_applied() {
+        let mut s = session(Default::default());
+        on_shard(&mut s, &[(rshard::SESSION_STATE, "t".to_string())]);
+        s.error_ready("57P01", &format!("shard 0: {STATE_LOST}; the write already applied on shards [1] and is not undone there"));
+        let (_, e) = pg::messages(&s.out).next().unwrap();
+        assert!(pg::error_message(e).is_some_and(|m| m.contains("applied on shards [1]")));
+        s.vs.clear();
+    }
+
+    /// The parts of a transaction that is prepared are told its outcome,
+    /// although the client's state on one shard is gone.
+    #[tokio::test]
+    async fn a_loss_does_not_keep_a_decided_commit_from_its_parts() {
+        let mut s = session(Default::default());
+        on_shard(&mut s, &[(rshard::SESSION_STATE, "t".to_string())]);
+        s.txn.status = b'T';
+        assert_eq!(s.ensure_vs(0).await.unwrap_err().0, "57P01");
+        s.settling = true;
+        assert!(s.ensure_vs(0).await.is_err_and(|(code, _)| code != "57P01"), "asked of the shard, which is not there");
+        s.end_txn();
+        assert_eq!(s.ensure_vs(0).await.unwrap_err().0, "57P01");
+        s.vs.clear();
     }
 
     /// Without a shard anywhere: its session is gone, and nothing is left to
