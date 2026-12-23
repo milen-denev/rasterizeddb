@@ -126,7 +126,7 @@ A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, w
 - A single server's handover is a pause for new connections, not two servers at once: it lasts as long as the old sessions take to end and the data directory to close and open.
 - A gateway's handover to or from 1.2.9 and earlier passes its SQL listeners only; its other listeners refuse connections for a moment.
 - A connection open on a forwarded port ends when its shard stops; only new connections wait.
-- Sessions open on the old gateway process still close at their next idle point, and their clients reconnect to the new one.
+- Sessions open on the old gateway process stay there for `handover_linger_secs` and then close at an idle point; with `handover_linger_secs = 0`, or with 1.2.9 or earlier on either side, they close at their next idle point. Their clients reconnect to the new one.
 - Under systemd the unit needs `NotifyAccess=main`. A host installed before 1.2.7 (a gateway) or 1.2.10 (a server) gets it when its unit file is installed again; until then its update is a restart.
 - A hold lasts 120 s at most, and is set on each gateway separately.
 - A transaction open on a shard is kept across its restart only with a hold placed before it; `shard_down_wait_secs` alone loses it.

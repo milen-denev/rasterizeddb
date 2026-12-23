@@ -238,6 +238,23 @@ impl Elsewhere {
         Some(rx)
     }
 
+    /// To end what has run on `shard` for `secs`, and the answer that says
+    /// what became of it. Both under one lock: the question that takes the
+    /// one takes the other ([`talk`]).
+    fn end(&self, shard: u32, secs: u64) -> Option<(u64, oneshot::Receiver<Arc<Value>>)> {
+        let mut g = locked(&self.inner);
+        if g.state != State::Linked {
+            return None;
+        }
+        g.next += 1;
+        let id = g.next;
+        g.ends.push((id, shard, secs));
+        let (answer, rx) = oneshot::channel();
+        g.waiting.push(Waiting { ask: Ask::default(), answer });
+        self.wake.notify_one();
+        Some((id, rx))
+    }
+
     /// Whether something was taken away here that it has not answered for.
     fn owes(&self, shared: &Shared) -> bool {
         let now = config(shared);
@@ -250,6 +267,11 @@ impl Elsewhere {
 pub async fn ask(shared: &Shared, ask: Ask, limit: Duration) -> Old {
     let Some(pid) = shared.drain.old_process() else { return Old::None };
     let Some(answer) = shared.drain.elsewhere.next_answer(ask) else { return Old::Unknown(pid) };
+    said(shared, pid, answer, limit).await
+}
+
+/// The answer `answer` waits for, of the old process `pid`.
+async fn said(shared: &Shared, pid: Option<u32>, answer: oneshot::Receiver<Arc<Value>>, limit: Duration) -> Old {
     if let Ok(Ok(said)) = tokio::time::timeout(limit, answer).await {
         return Old::Known(pid, said);
     }
@@ -306,17 +328,9 @@ async fn kill(shared: &Shared) -> bool {
 /// Ends the transactions the old process has had open on `shard` for `secs`
 /// or longer: how many, and up to ten of them as a hold's status shows them.
 pub(crate) async fn end_transactions(shared: &Shared, shard: u32, secs: u64) -> (usize, Vec<Value>) {
-    let id = {
-        let mut g = locked(&shared.drain.elsewhere.inner);
-        if g.state != State::Linked {
-            return (0, Vec::new());
-        }
-        g.next += 1;
-        let id = g.next;
-        g.ends.push((id, shard, secs));
-        id
-    };
-    match ask(shared, Ask::default(), ANSWER).await {
+    let Some(pid) = shared.drain.old_process() else { return (0, Vec::new()) };
+    let Some((id, answer)) = shared.drain.elsewhere.end(shard, secs) else { return (0, Vec::new()) };
+    match said(shared, pid, answer, ANSWER).await {
         Old::Known(_, said) => {
             let of = &said["ends"][id.to_string()];
             (number(&of["ended"]), of["sessions"].as_array().cloned().unwrap_or_default())
@@ -573,7 +587,10 @@ mod link {
             }
             // Whoever waits first, then what they did: an answer is to have
             // everything done before it was asked for.
-            let waiting = std::mem::take(&mut locked(&elsewhere.inner).waiting);
+            let (waiting, ends) = {
+                let mut g = locked(&elsewhere.inner);
+                (std::mem::take(&mut g.waiting), std::mem::take(&mut g.ends))
+            };
             let now = (turn % COMPARE == 0 || !waiting.is_empty()).then(|| config(shared));
             let held: Vec<Value> = shared.holds.left().into_iter().map(|(s, d)| json!([s, d.as_millis() as u64])).collect();
             let map = shared.map.get();
@@ -583,7 +600,7 @@ mod link {
             let (question, ended) = {
                 let mut g = locked(&elsewhere.inner);
                 let now = now.as_ref().filter(|now| turn == 0 || **now != g.has);
-                let ends: Vec<Value> = std::mem::take(&mut g.ends).into_iter().map(|(id, shard, secs)| json!([id, shard, secs])).collect();
+                let ends: Vec<Value> = ends.into_iter().map(|(id, shard, secs)| json!([id, shard, secs])).collect();
                 let question = json!({
                     "ended": g.ended,
                     "forget": std::mem::take(&mut g.forget),
@@ -912,6 +929,31 @@ mod link {
             until("its end", || new.drain.old_process().is_none()).await;
             assert!(confirm(&new, true).await);
             until("its places", || new.hooks.limits.of("store").session().is_ok()).await;
+        }
+
+        /// What the old process ended is told to whoever asked for it, also
+        /// while others ask at the same time.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn what_was_ended_there_is_said_to_who_asked() {
+            let (old, new) = (shared(), shared());
+            let (_lingering, process) = both(&old, &new);
+            until("the link", || new.drain.elsewhere.stays()).await;
+            let others = tokio::spawn({
+                let new = new.clone();
+                async move {
+                    loop {
+                        ask(&new, Ask::default(), ANSWER).await;
+                    }
+                }
+            });
+            for _ in 0..300 {
+                let work = old.holds.work("shop", "ana", Some(3), None);
+                work.start();
+                assert_eq!(end_transactions(&new, 3, 0).await.0, 1);
+                assert!(work.is_ended());
+            }
+            others.abort();
+            process.signal(rustix::process::Signal::KILL);
         }
 
         /// One that does not answer is left alone, but not for a change that
