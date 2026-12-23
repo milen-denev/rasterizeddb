@@ -8798,7 +8798,7 @@ fn plan_statement_now(
 }
 
 /// The `ON` conditions of a FROM clause, each from its `ON` to the next join.
-fn on_segments(from_text: &str) -> Vec<&str> {
+pub(crate) fn on_segments(from_text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(on) = find_keyword(from_text, "ON", at) {

@@ -34,6 +34,77 @@ const CLAUSE_ENDS: &[&str] = &[
 
 const JOIN_WORDS: &[&str] = &["LEFT", "RIGHT", "FULL", "INNER", "CROSS", "OUTER", "NATURAL"];
 
+/// The relation an `ON` condition names from another item of its comma-separated
+/// `FROM` list: `FROM a, b JOIN c ON c.x = a.y`. A comma binds more loosely
+/// than JOIN, so `a` is no relation of that join, and PostgreSQL refuses it
+/// (42P01); joined left to right it was answered. In every query of `sql`.
+pub(crate) fn names_another_item(sql: &str) -> Option<String> {
+    crate::core::stack_limit::must();
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"join") || !sql.contains(',') {
+        return None;
+    }
+    // Each query in parentheses, then those outside them.
+    let bytes = sql.as_bytes();
+    let mut outside = String::with_capacity(sql.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i).or_else(|| crate::core::sql_scan::skip_comment(bytes, i)) {
+            let end = end.max(i + 1);
+            // Neither a string (a function's body among them) nor a comment
+            // names a relation, and the scans below do not step over both.
+            if bytes[i] != b'"' {
+                outside.push_str(&sql[copied..i]);
+                outside.push_str(" '' ");
+                copied = end;
+            }
+            i = end;
+            continue;
+        }
+        let query = bytes[i] == b'('
+            && ["SELECT", "WITH"].iter().any(|k| crate::core::sql_scan::starts_with_keyword(sql[i + 1..].trim_start(), k));
+        if query && let Some(close) = crate::core::sql_scan::matching_close(sql, i) {
+            if let Some(found) = names_another_item(&sql[i + 1..close]) {
+                return Some(found);
+            }
+            // What the query holds is its own.
+            outside.push_str(&sql[copied..i]);
+            outside.push_str("(SELECT 1)");
+            copied = close + 1;
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    outside.push_str(&sql[copied..]);
+    let mut at = 0usize;
+    while let Some(from) = find_keyword(&outside, "FROM", at) {
+        let start = from + "FROM".len();
+        let end = CLAUSE_ENDS.iter().filter_map(|k| find_keyword(&outside, k, start)).min().unwrap_or(outside.len());
+        at = end;
+        let items = crate::core::sql_scan::split_top_level(&outside[start..end], b',');
+        if items.len() < 2 {
+            continue;
+        }
+        let labels: Vec<Vec<String>> = items
+            .iter()
+            .map(|item| crate::core::rql::join_write::source_relations(item).into_iter().map(|r| r.label).collect())
+            .collect();
+        let has = |labels: &[String], name: &str| labels.iter().any(|l| l.eq_ignore_ascii_case(name));
+        for (k, item) in items.iter().enumerate() {
+            for on in crate::core::rql::join::on_segments(item) {
+                for reference in crate::core::rql::executor::qualified_ref_spans(on) {
+                    let name = reference.qualifier;
+                    if !has(&labels[k], &name) && labels.iter().any(|other| has(other, &name)) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The rewritten statement, or `None` when `sql` has no join operand to
 /// compute or cannot be rewritten faithfully.
 pub(crate) fn rewrite_statement(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
@@ -387,6 +458,34 @@ fn segments(source: &str) -> Option<Vec<Segment>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Breaks when a comma's items are read as one join.
+    #[test]
+    fn an_on_condition_names_its_own_item_only() {
+        let named = |sql: &str| names_another_item(sql);
+        for sql in [
+            "SELECT * FROM a, b JOIN c ON c.x = a.y",
+            "SELECT * FROM b LEFT JOIN c ON c.x = a.y, a WHERE b.z = 1",
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM a, b JOIN c ON b.x = c.x AND a.y = 1)",
+            "SELECT 1 FROM t UNION SELECT 1 FROM a, b JOIN c ON c.x = a.y",
+        ] {
+            assert_eq!(named(sql).as_deref(), Some("a"), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM a, b JOIN c ON c.x = b.y WHERE a.y = c.y",
+            "SELECT * FROM a CROSS JOIN b JOIN c ON c.x = a.y",
+            "SELECT * FROM a, b JOIN c ON c.x = b.y AND c.s = 'a.y, x'",
+            // The outer query's, and a query's own.
+            "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b, c JOIN d ON d.x = a.y)",
+            "SELECT * FROM a, b JOIN c ON c.x IN (SELECT a.y FROM d AS a)",
+            "SELECT * FROM a, b JOIN LATERAL (SELECT a.y) l ON true",
+            // Statements in a body are not one FROM list.
+            "DO $$ BEGIN PERFORM 1 FROM b; UPDATE z SET p = 1, q = 2 FROM b JOIN c ON c.x = b.y; END $$",
+        ] {
+            assert_eq!(named(sql), None, "{sql}");
+        }
+    }
+
 
     fn columns(table: &str) -> Option<Vec<String>> {
         match table {

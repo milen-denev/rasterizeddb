@@ -25,8 +25,8 @@
 //!
 //! What is refused (0A000), rather than answered otherwise than PostgreSQL
 //! would: outer references to more than one preceding item; `RIGHT` or
-//! `FULL JOIN LATERAL` (PostgreSQL's own 42P10 for a reference); `*` over the
-//! statement, which would show the keys; more than [`MAX_TUPLES`] distinct
+//! `FULL JOIN LATERAL` (PostgreSQL's own 42P10 for a reference); `*` over a
+//! statement that also joins by a `USING` not read before; more than [`MAX_TUPLES`] distinct
 //! outer values. An outer column the item names without its qualifier is
 //! resolved inside the item, as an unqualified name is resolved first there;
 //! one the item cannot resolve is an unknown column, where PostgreSQL would
@@ -1686,7 +1686,7 @@ pub(crate) fn rewrite_for_describe(sql: &str, item: &Item, relation: &str) -> St
 
 /// The statement with each `alias.*` of its select list as the item's
 /// columns by name (`s.a, s.b`); `None` when the list has no `alias.*` (a
-/// bare `*` shows other items' columns too and is left to the refusal).
+/// bare `*` shows other items' columns too: [`star_by_relation`]).
 async fn star_as_columns(
     sql: &str,
     item: &Item,
@@ -1695,7 +1695,7 @@ async fn star_as_columns(
 ) -> Result<Option<String>, String> {
     let Some(from) = find_keyword(&sql[..item.start], "FROM", 0) else { return Ok(None) };
     let list = &sql[..from];
-    let wanted = format!("{}.*", item.alias.to_ascii_lowercase());
+    let wanted = [format!("{}.*", item.alias.to_ascii_lowercase()), format!("\"{}\".*", item.alias.to_ascii_lowercase())];
     let lowered = list.to_ascii_lowercase();
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let bytes = list.as_bytes();
@@ -1708,14 +1708,17 @@ async fn star_as_columns(
             }
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0
+            _ if depth == 0 && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'.' | b'"'))) => {
                 // By bytes: `i` may be inside a letter outside ASCII.
-                && lowered.as_bytes()[i..].starts_with(wanted.as_bytes())
-                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'.' | b'"'))) =>
-            {
-                spans.push((i, i + wanted.len()));
-                i += wanted.len();
-                continue;
+                if let Some(star) = wanted.iter().find(|w| lowered.as_bytes()[i..].starts_with(w.as_bytes())) {
+                    spans.push((i, i + star.len()));
+                    i += star.len();
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+                    continue;
+                }
             }
             _ => {}
         }
@@ -1753,6 +1756,41 @@ async fn star_as_columns(
     Ok(Some(out))
 }
 
+/// The statement with each `*` alone in its select list as one `x.*` for each
+/// relation of the `FROM` list, in the order written; `None` when it has no
+/// such `*`, or its relations are joined by `USING` or `NATURAL`, whose
+/// columns come once and first (`join_using` writes that list).
+fn star_by_relation(sql: &str) -> Option<String> {
+    let from = find_keyword(sql, "FROM", 0)?;
+    let clause = sql.get(from + "FROM".len()..clause_end_of_from(sql))?;
+    if ["USING", "NATURAL"].iter().any(|w| find_keyword(clause, w, 0).is_some()) {
+        return None;
+    }
+    let mut stars: Vec<String> = Vec::new();
+    for relation in crate::core::rql::join_write::source_relations(clause) {
+        if relation.written.is_empty() {
+            return None;
+        }
+        stars.push(format!("{}.*", relation.written));
+    }
+    if stars.is_empty() {
+        return None;
+    }
+    let head = &sql[..from];
+    let select = head.trim_start();
+    if !crate::core::sql_scan::starts_with_keyword(select, "SELECT") {
+        return None;
+    }
+    let list = crate::core::rql::cte::without_set_quantifier(&select["SELECT".len()..]);
+    let items = crate::core::sql_scan::split_top_level(list, b',');
+    if !items.iter().any(|item| *item == "*") {
+        return None;
+    }
+    let stars = stars.join(", ");
+    let shown: Vec<&str> = items.into_iter().map(|item| if item == "*" { stars.as_str() } else { item }).collect();
+    Some(format!("{} {} {}", head[..head.len() - list.len()].trim_end(), shown.join(", "), &sql[from..]))
+}
+
 /// Whether the statement's select list shows every column with `*`: over a
 /// materialised item it would show the keys too.
 fn selects_star(sql: &str, item: &Item) -> bool {
@@ -1774,7 +1812,8 @@ fn selects_star(sql: &str, item: &Item) -> bool {
                 let star = before.ends_with(',')
                     || before.to_ascii_uppercase().ends_with("SELECT")
                     || before.to_ascii_uppercase().ends_with("DISTINCT")
-                    || before.to_ascii_lowercase().ends_with(&format!("{}.", item.alias.to_ascii_lowercase()));
+                    || before.to_ascii_lowercase().ends_with(&format!("{}.", item.alias.to_ascii_lowercase()))
+                    || before.to_ascii_lowercase().ends_with(&format!("\"{}\".", item.alias.to_ascii_lowercase()));
                 if star {
                     return true;
                 }
@@ -1808,7 +1847,8 @@ pub(crate) async fn materialize(
     // lookup of one row with three subqueries asked which row three times,
     // and typed the same column three times.
     let mut probes: Probes = Probes::default();
-    for index in 0..16usize {
+    // (An item with a `*` over it takes up to three rounds.)
+    for index in 0..48usize {
         let Some(item) = next_item(&current) else { break };
         let item = qualify_outer_columns(&current, &item?, database).await?;
         let item = fold_inner_join_keys(&current, item, database);
@@ -1816,12 +1856,16 @@ pub(crate) async fn materialize(
         let mut every = every_outer_reference(&current, &item)?;
         // `SELECT s.*` over the item: its columns by name, so the keys it
         // is joined back on are not shown with them.
-        if !every.is_empty()
-            && selects_star(&current, &item)
-            && let Some(named) = star_as_columns(&current, &item, &every, database).await?
-        {
-            current = named;
-            continue;
+        if !every.is_empty() && selects_star(&current, &item) {
+            if let Some(named) = star_as_columns(&current, &item, &every, database).await? {
+                current = named;
+                continue;
+            }
+            // `SELECT *`: every relation's columns, this item's named next.
+            if let Some(spelled) = star_by_relation(&current) {
+                current = spelled;
+                continue;
+            }
         }
         if every.len() > 1 {
             if selects_star(&current, &item) {
@@ -3652,6 +3696,23 @@ async fn rename_columns(item: &Item, built: &str, database: &Arc<Database>, tx: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Breaks when a `*` is left over the materialised item, whose keys it
+    /// would show, or a relation is left out of it.
+    #[test]
+    fn a_star_is_each_relations_in_the_order_written() {
+        let spelled = |sql: &str| star_by_relation(sql);
+        assert_eq!(
+            spelled("SELECT DISTINCT *, a.v * 2 FROM a JOIN \"B\" AS b ON a.id = b.id, LATERAL (SELECT a.v FROM z) AS l (n) WHERE a.id > 1").as_deref(),
+            Some("SELECT DISTINCT a.*, b.*, l.*, a.v * 2 FROM a JOIN \"B\" AS b ON a.id = b.id, LATERAL (SELECT a.v FROM z) AS l (n) WHERE a.id > 1")
+        );
+        assert_eq!(
+            spelled("SELECT * FROM a, LATERAL generate_series(1, a.v) g").as_deref(),
+            Some("SELECT a.*, g.* FROM a, LATERAL generate_series(1, a.v) g")
+        );
+        assert_eq!(spelled("SELECT * FROM a JOIN b USING (id), LATERAL (SELECT a.v) l"), None);
+        assert_eq!(spelled("SELECT count(*), a.* FROM a, LATERAL (SELECT a.v) l"), None);
+    }
 
     #[test]
     fn a_bare_outer_column_is_qualified_where_it_stands_as_one() {
