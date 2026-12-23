@@ -452,7 +452,7 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
 
 /// The statement's answer, or `Err` when the shard could not be reached or
 /// is stopping and nothing of the statement was sent.
-async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest, epoch: Option<u64>) -> Result<Reply, String> {
+async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest, login_epoch: Option<u64>) -> Result<Reply, String> {
     let client = crate::core::build_client(shared, addr)?;
     if let Err(e) = client.connect().await {
         return Err(format!("shard {shard}: {e}"));
@@ -479,7 +479,7 @@ async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest, epoch: O
         session,
         database: req.database.clone(),
         role: req.role.clone(),
-        params: crate::session::with_epoch(&[("application_name".to_string(), "rdb-sql-api".to_string())], epoch),
+        params: crate::session::with_epoch(&[("application_name".to_string(), "rdb-sql-api".to_string())], login_epoch),
         gateway: shared.cfg.gateway_name.clone(),
         pinned: false,
     };

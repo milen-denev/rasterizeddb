@@ -96,12 +96,13 @@ impl Bounds<'_> {
         if bytes > self.total {
             return Err(invalid("a RESP value past the limit"));
         }
-        match &mut self.held {
-            Some(h) if bytes > pg::COUNTED && !h.hold(bytes.next_multiple_of(pg::COUNTED)) => {
-                Err(invalid("the gateway's memory for large messages is in use by other sessions"))
-            }
-            _ => Ok(()),
+        if bytes > pg::COUNTED
+            && let Some(h) = &mut self.held
+            && !h.hold(bytes.next_multiple_of(pg::COUNTED))
+        {
+            return Err(invalid("the gateway's memory for large messages is in use by other sessions"));
         }
+        Ok(())
     }
 
     /// Moves what has arrived to `out`, `most` bytes of it at most and none
