@@ -900,6 +900,33 @@ async fn settled_rows_come_back() {
     assert_eq!(tag(&db, &mut s, "UNSETTLE TABLE us WHERE (id = 2)").await, "UNSETTLE 1");
 }
 
+/// The catalogue's row counts have the rows in row groups, which no slot of
+/// `GROUP BY` of computed keys named without an `AS`, in a continuous view.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuous_view_takes_a_name_without_an_as() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE ba (ts TIMESTAMPTZ NOT NULL, tn BIGINT, u INT, kd TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO ba VALUES ('2025-01-01 00:00:00+00', 4, 1, 'x'), ('2025-01-02 00:00:00+00', 7, 2, 'y')").await;
+    for (at, (query, want)) in [
+        ("SELECT tn%3 t, count(*) c FROM ba GROUP BY 1", "1|2"),
+        ("SELECT tn%3 t, count(*) c FROM ba GROUP BY tn%3", "1|2"),
+        ("SELECT u/2 t, count(*) c FROM ba GROUP BY t", "0|1,1|1"),
+        ("SELECT kd||'a' t, count(*) c FROM ba GROUP BY 1", "xa|1,ya|1"),
+        ("SELECT CASE WHEN u > 1 THEN 1 ELSE 0 END t, count(*) c FROM ba GROUP BY 1", "0|1,1|1"),
+        ("SELECT tn%3 t, sum(tn)+1 c FROM ba GROUP BY 1", "1|12"),
+        ("SELECT tn%3 t, count(*)*2 c FROM ba GROUP BY 1", "1|4"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ok(&db, &mut s, &format!("CREATE MATERIALIZED VIEW ba{at} WITH (refresh = 'continuous') AS {query}")).await;
+        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW ba{at}")).await;
+        assert_eq!(column(&db, &mut s, &format!("SELECT t || '|' || c FROM ba{at} ORDER BY 1")).await.join(","), want, "{query}");
+    }
+}
+
+/// A view whose output has the table's own name, or the dropped column's,
 /// A view over a column-only table keeps its columns from a drop, and goes
 /// with CASCADE; the rows in groups are read without the column.
 #[tokio::test(flavor = "multi_thread")]

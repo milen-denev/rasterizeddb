@@ -31,7 +31,7 @@ pub struct Untold;
 
 /// Words an operand follows. After any other word a name is an alias, or
 /// part of what the word began.
-const BEFORE_AN_OPERAND: &[&str] = &[
+pub(in crate::core::rql) const BEFORE_AN_OPERAND: &[&str] = &[
     "SELECT", "DISTINCT", "ALL", "ANY", "SOME", "WHERE", "HAVING", "ON", "AND", "OR", "NOT", "CASE", "WHEN", "THEN", "ELSE", "BY", "IN",
     "LIKE", "ILIKE", "TO", "ESCAPE", "BETWEEN", "SYMMETRIC", "ASYMMETRIC", "FROM", "FOR", "LIMIT", "OFFSET", "USING", "VALUES", "PLACING",
     "ZONE", "BOTH", "LEADING", "TRAILING", "ROWS", "RANGE", "GROUPS", "FILTER",
