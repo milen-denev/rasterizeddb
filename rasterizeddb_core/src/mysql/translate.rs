@@ -1939,6 +1939,10 @@ fn spell_out_stars(items: Vec<Vec<Token>>, tokens: &[Token], from: usize, cx: &C
     if !relations.iter().any(|(_, t)| t.as_deref().is_some_and(|t| cx.env.declared_columns(t).is_some())) {
         return items;
     }
+    // `x.*, x.*` in a query in another's FROM, itself read so: twice the
+    // columns at each level.
+    let most = crate::core::stack_limit::most_text(tokens.len() * 8);
+    let mut written = 0usize;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let covered: Option<Vec<&(String, Option<String>)>> = match item.as_slice() {
@@ -1963,6 +1967,8 @@ fn spell_out_stars(items: Vec<Vec<Token>>, tokens: &[Token], from: usize, cx: &C
             let declared = cx.env.declared_columns(table);
             for f in view.schema().fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)) {
                 let shown = declared.and_then(|d| d.get(&f.name)).cloned().unwrap_or_else(|| f.name.clone());
+                written += 5 * std::mem::size_of::<Token>() + label.len() + f.name.len() + shown.len();
+                crate::core::stack_limit::must_fit_text(most, written);
                 spelled.push(vec![
                     Token::new(Tok::Quoted(label.clone())),
                     Token::op("."),
@@ -5776,6 +5782,8 @@ mod tests {
 
     struct TestEnv {
         database: Arc<Database>,
+        /// [`Env::declared_columns`], by table.
+        names: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     }
 
     impl Env for TestEnv {
@@ -5813,6 +5821,9 @@ mod tests {
         fn mode(&self) -> Mode {
             Mode::default()
         }
+        fn declared_columns(&self, table: &str) -> Option<&std::collections::HashMap<String, String>> {
+            self.names.get(table)
+        }
     }
 
     fn env() -> TestEnv {
@@ -5826,7 +5837,30 @@ mod tests {
             .unwrap();
         TestEnv {
             database: catalog.get("app").unwrap(),
+            names: Default::default(),
         }
+    }
+
+    /// `*, *, …` over a table under a long name is refused before what it
+    /// writes takes the memory, and an ordinary one is spelled out.
+    #[test]
+    fn stars_that_write_too_much_are_refused() {
+        let mut e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose("CREATE TABLE st (id INT PRIMARY KEY, a INT, b INT)").unwrap();
+        let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+        assert_ne!(reply.first(), Some(&3), "{}", String::from_utf8_lossy(&reply));
+        e.names.insert("st".into(), std::iter::once(("id".to_string(), "ID".to_string())).collect());
+        let spelled = |stars: usize| {
+            let sql = format!("SELECT {} FROM st AS `{}`", vec!["*"; stars].join(","), "x".repeat(10_000));
+            let tokens = lex(sql.as_bytes(), Mode::default()).unwrap();
+            let from = tokens.iter().position(|t| t.is_word("FROM")).unwrap();
+            let items = split_commas(&tokens[1..from]);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| spell_out_stars(items, &tokens, from, &Cx::new(&e, false)).len()))
+        };
+        assert_eq!(spelled(3).ok(), Some(9));
+        let ended = spelled(4000).unwrap_err();
+        assert!(crate::core::stack_limit::said(&*ended).is_some_and(|m| m.starts_with("54000")));
     }
 
     fn tr(env: &TestEnv, sql: &str) -> String {

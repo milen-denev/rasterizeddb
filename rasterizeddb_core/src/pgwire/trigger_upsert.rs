@@ -95,8 +95,9 @@ fn stored(f: &SchemaField, value: &Option<String>) -> String {
     numeric.map_or_else(|| literal(value, read_cast_of(f)), |n| format!("({n})"))
 }
 
-/// `text` with each `excluded.<column>` as the value `of` gives it.
-fn with_excluded(text: &str, of: &dyn Fn(&str) -> Option<String>) -> Result<String, Failure> {
+/// `text` with each `excluded.<column>` as the value `of` gives it. `written`
+/// counts the bytes of those, up to `most`: a long value may be named often.
+fn with_excluded(text: &str, of: &dyn Fn(&str) -> Option<String>, most: usize, written: &mut usize) -> Result<String, Failure> {
     // One spelling, which no statement has.
     const ROW: &str = "\u{1}excluded";
     let text = crate::core::sql_scan::respell_qualifier(text, "excluded", ROW);
@@ -117,6 +118,8 @@ fn with_excluded(text: &str, of: &dyn Fn(&str) -> Option<String>) -> Result<Stri
         let Some(value) = of(&column) else {
             return Err(("42703".into(), format!("column excluded.{column} does not exist")));
         };
+        *written = written.saturating_add(value.len());
+        crate::core::stack_limit::fits_text(most, *written).map_err(|(code, message)| (code.to_string(), message))?;
         out.push_str(&value);
         rest = &after[end..];
     }
@@ -235,12 +238,15 @@ impl DoUpdate<'_> {
                 field(fields, c).map(|f| stored(f, value))
             };
             let condition = self.condition.as_ref().map_or_else(|| "1 = 1".to_string(), |c| format!("({c})"));
-            let whole = |expr: &String| with_excluded(expr, &of).map(|text| format!("({text})"));
+            let row: usize = proposed.iter().map(|(_, v)| v.as_ref().map_or(0, String::len)).sum();
+            let most = crate::core::stack_limit::most_text(self.text.len() + row);
+            let mut written = 0usize;
+            let mut whole = |expr: &String| with_excluded(expr, &of, most, &mut written).map(|text| format!("({text})"));
             let items = match self.list.set.iter().map(|(_, expr)| whole(expr)).collect::<Result<Vec<String>, Failure>>() {
                 Ok(items) => items,
                 Err(e) => return Ok(Err(e)),
             };
-            let condition = match with_excluded(&condition, &of) {
+            let condition = match with_excluded(&condition, &of, most, &mut written) {
                 Ok(condition) => condition,
                 Err(e) => return Ok(Err(e)),
             };
@@ -290,12 +296,21 @@ mod tests {
             "My C" => Some("(-1)".to_string()),
             _ => None,
         };
-        let read = |text: &str| with_excluded(text, &of);
+        let read = |text: &str| with_excluded(text, &of, 1 << 10, &mut 0);
         assert_eq!(read("excluded.v || t.v").unwrap(), "'x' || t.v");
         assert_eq!(read("t.n - EXCLUDED.\"My C\"").unwrap(), "t.n - (-1)");
         assert_eq!(read("\"excluded\".\"v\"").unwrap(), "'x'");
         assert_eq!(read("'excluded.v' || v").unwrap(), "'excluded.v' || v");
         assert_eq!(read("excluded.nosuch").unwrap_err().0, "42703");
+    }
+
+    #[test]
+    fn a_long_value_named_often_is_refused() {
+        let of = |_: &str| Some("x".repeat(100));
+        let mut written = 0;
+        assert!(with_excluded("excluded.v || excluded.v", &of, 250, &mut written).is_ok());
+        // The next item of the list adds to the same text.
+        assert_eq!(with_excluded("excluded.v", &of, 250, &mut written).unwrap_err().0, "54000");
     }
 
     #[test]

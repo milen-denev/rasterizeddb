@@ -31368,7 +31368,8 @@ async fn execute_with_need_inner(
         && match &query {
             QueryPurpose::InsertRow(d) => !crate::core::tenant_quota::exempt_table(&d.table_name),
             QueryPurpose::UpdateRow(sql) => !crate::core::tenant_quota::exempt_update(sql),
-            QueryPurpose::CreateTable(_) | QueryPurpose::CreateIndex(_) | QueryPurpose::AddColumn(_) => true,
+            QueryPurpose::CreateTable(sql) => !crate::core::tenant_quota::exempt_create(sql),
+            QueryPurpose::CreateIndex(_) | QueryPurpose::AddColumn(_) => true,
             _ => false,
         }
         && !floor_exempt(&database, tx)
@@ -33602,6 +33603,12 @@ pub(crate) async fn execute_query_rows(
 ) -> Vec<u8> {
     if query_row.row_lock.is_none() || query_row.aggregate.is_some() {
         return execute_query_rows_once(query_row, source, database, tx, None).await;
+    }
+    if let Some(lock) = &query_row.row_lock
+        && crate::core::rql::sequence::session::is_read_only()
+        && let Some(refusal) = lock.read_only_refusal(&source.schema().name)
+    {
+        return ddl_error(&refusal);
     }
     let relation = source.rescan_relation();
     // Inside a write that reads first (`UPDATE … SET job = (SELECT … FOR

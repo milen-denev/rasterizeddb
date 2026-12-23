@@ -52,6 +52,67 @@ pub(super) fn apart<F: std::future::Future>(body: F) -> impl std::future::Future
     RUN_FOR.scope(None, body)
 }
 
+/// The session with what is set of it while a statement of the server's own
+/// runs, and put back when this is dropped: when the statement unwinds or is
+/// given up too, and the session is read again after it.
+struct Held<'a> {
+    state: &'a mut SessionState,
+    was: Was,
+}
+
+/// What [`Held`] puts back.
+enum Was {
+    PartitionInternal(bool),
+    /// How many tables' triggers were held back.
+    Suppressed(usize),
+    Whole { view_internal: bool, client_text: bool, native_capture: bool, native_result: Option<Vec<u8>> },
+}
+
+impl<'a> Held<'a> {
+    /// For what is part of a write whose privileges were asked.
+    fn internal(state: &'a mut SessionState) -> Held<'a> {
+        let was = Was::PartitionInternal(std::mem::replace(&mut state.partition_internal, true));
+        Held { state, was }
+    }
+
+    /// With the triggers of `tables` held back.
+    fn suppressing(state: &'a mut SessionState, tables: impl Iterator<Item = String>) -> Held<'a> {
+        let was = Was::Suppressed(state.triggers_suppressed.len());
+        state.triggers_suppressed.extend(tables);
+        Held { state, was }
+    }
+
+    /// For the engine's own text, whose tables go by their own names.
+    fn whole(state: &'a mut SessionState) -> Held<'a> {
+        let was = Was::Whole {
+            view_internal: std::mem::replace(&mut state.view_internal, true),
+            client_text: std::mem::replace(&mut state.client_text, false),
+            // Its rows to the buffer it is given, never a native session's
+            // answer.
+            native_capture: std::mem::replace(&mut state.native_capture, false),
+            native_result: state.native_result.take(),
+        };
+        state.names_resolved = true;
+        Held { state, was }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        match &mut self.was {
+            Was::PartitionInternal(was) => self.state.partition_internal = *was,
+            Was::Suppressed(were) => self.state.triggers_suppressed.truncate(*were),
+            Was::Whole { view_internal, client_text, native_capture, native_result } => {
+                self.state.names_resolved = false;
+                self.state.native_capture = *native_capture;
+                self.state.native_result = native_result.take();
+                self.state.view_internal = *view_internal;
+                self.state.client_text = *client_text;
+            }
+        }
+    }
+}
+
 impl StatementTriggers {
     /// Those of the statement about to run: the client's it is an action of,
     /// or its own.
@@ -108,9 +169,9 @@ impl StatementTriggers {
         let mut fired = std::mem::take(&mut *self.fired.lock());
         fired.sort_by_key(|f| f.depth);
         // As for the triggers `fire_in_block` fires.
-        let was_internal = std::mem::replace(&mut state.partition_internal, true);
-        let ran = fire_after(database, state, &fired).await;
-        state.partition_internal = was_internal;
+        let held = Held::internal(state);
+        let ran = fire_after(database, &mut *held.state, &fired).await;
+        drop(held);
         ran
     }
 }
@@ -162,19 +223,17 @@ pub(super) async fn run_whole(
     omit_description: bool,
 ) -> io::Result<Result<Vec<u8>, Failure>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
-    let was_internal = std::mem::replace(&mut state.view_internal, true);
-    let was_client = std::mem::replace(&mut state.client_text, false);
-    // Its rows to this buffer, never a native session's answer.
-    let was_capturing = std::mem::replace(&mut state.native_capture, false);
-    let kept_result = state.native_result.take();
-    state.names_resolved = true;
-    let ran =
-        internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
-    state.names_resolved = false;
-    state.native_capture = was_capturing;
-    state.native_result = kept_result;
-    state.view_internal = was_internal;
-    state.client_text = was_client;
+    let held = Held::whole(state);
+    let ran = internal_run(Box::pin(execute_inner_statement(
+        database,
+        &mut *held.state,
+        &mut sink,
+        sql,
+        result_formats,
+        omit_description,
+    )))
+    .await;
+    drop(held);
     ran?;
     let reply = sink.into_inner();
     if let Some(error) = super::view_statements::error_in(&reply) {
@@ -339,10 +398,9 @@ async fn truncate_all(
     if let Err(e) = Box::pin(fire_truncate(database, state, all, Timing::Before)).await? {
         return Ok(Err(e));
     }
-    let running = state.triggers_suppressed.len();
-    state.triggers_suppressed.extend(all.iter().map(|(table, _)| table.clone()));
-    let ran = fresh(Box::pin(run_whole(database, state, stmt, &[], true))).await;
-    state.triggers_suppressed.truncate(running);
+    let held = Held::suppressing(state, all.iter().map(|(table, _)| table.clone()));
+    let ran = fresh(Box::pin(run_whole(database, &mut *held.state, stmt, &[], true))).await;
+    drop(held);
     if let Err(e) = ran? {
         return Ok(Err(e));
     }
@@ -414,17 +472,17 @@ where
     }
     let mut out = Vec::new();
     // Its privileges were asked as it was written (`fire_in_block`).
-    let was_internal = std::mem::replace(&mut state.partition_internal, true);
+    let held = Held::internal(state);
     let fired = StatementTriggers::of_statement();
-    let mut ran = Box::pin(with_parts(database, state, &mut out, defs, rest, result_formats, omit_description, &fired, source.as_ref())).await;
+    let mut ran = Box::pin(with_parts(database, &mut *held.state, &mut out, defs, rest, result_formats, omit_description, &fired, source.as_ref())).await;
     if matches!(ran, Ok(Ok(_))) {
-        match Box::pin(fired.end(database, state)).await {
+        match Box::pin(fired.end(database, &mut *held.state)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => ran = Ok(Err(e)),
             Err(e) => ran = Err(e),
         }
     }
-    state.partition_internal = was_internal;
+    drop(held);
     answer(database, state, stream, own_block, &out, ran?).await
 }
 
@@ -716,6 +774,31 @@ mod tests {
             description: None,
             data: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_statement_that_unwinds_leaves_the_session_as_it_was() {
+        use crate::core::stack_limit::{MESSAGE, said, unwind_with};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = crate::pgwire::owner_tests::session(&db);
+        s.state.client_text = true;
+        s.state.native_capture = true;
+        s.state.native_result = Some(vec![1]);
+        let ended: std::thread::Result<()> = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let write = Held::internal(&mut s.state);
+            let truncate = Held::suppressing(&mut *write.state, std::iter::once("t".to_string()));
+            let run = Held::whole(&mut *truncate.state);
+            let state = &*run.state;
+            assert!(state.partition_internal && state.view_internal && state.names_resolved);
+            assert!(!state.client_text && !state.native_capture && state.native_result.is_none());
+            assert_eq!(state.triggers_suppressed, ["t"]);
+            unwind_with(MESSAGE.to_string())
+        }));
+        assert_eq!(said(&*ended.unwrap_err()), Some(MESSAGE));
+        let state = &s.state;
+        assert!(!state.partition_internal && !state.view_internal && !state.names_resolved);
+        assert!(state.client_text && state.native_capture && state.triggers_suppressed.is_empty());
+        assert_eq!(state.native_result, Some(vec![1]));
     }
 
     /// The rows a definition gave are written as constants of their types.

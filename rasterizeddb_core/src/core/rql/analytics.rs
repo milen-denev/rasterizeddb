@@ -380,6 +380,7 @@ pub fn pairs(group: &str) -> Result<Vec<(String, Option<String>)>, Refusal> {
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
             return Err(refusal("42601", format!("syntax error: \"{piece}\" is not a parameter")));
         }
+        crate::core::cancel::text_read(out.len() * 8);
         if out.iter().any(|(n, _)| *n == name) {
             return Err(refusal("22023", format!("parameter \"{name}\" specified more than once")));
         }

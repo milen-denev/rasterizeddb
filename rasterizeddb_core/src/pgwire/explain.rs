@@ -570,6 +570,7 @@ fn plan_tree(lines: &[String]) -> Node {
 
 /// A list PostgreSQL gives as one text, as one.
 fn settle(node: &mut Node) {
+    crate::core::stack_limit::must();
     for (name, value) in &mut node.about {
         if matches!(*name, "Sort Key" | "Group Key" | "Joins" | "Notes") {
             continue;
@@ -839,6 +840,54 @@ mod tests {
         let update = plan_tree(&plan_lines("UPDATE t SET v = 1 WHERE id = 3"));
         assert_eq!(update.about[1], ("Operation", Value::Text("Update".to_string())));
         assert_eq!(update.inputs.len(), 1);
+    }
+
+    /// A plan many steps deep is written with a mark closed for each opened;
+    /// one deeper than the stack is the statement's error.
+    #[test]
+    fn a_deep_plan_is_written_or_refused() {
+        let chain = |levels: usize| {
+            let mut node = Node::new("Scan").relation("t");
+            for _ in 0..levels {
+                let mut above = Node::new("Hash Join");
+                above.inputs.push(node);
+                node = above;
+            }
+            node
+        };
+        let lines: Vec<String> = (0..30).map(|depth| format!("{}Hash Join", "  ".repeat(depth))).collect();
+        let mut tree = plan_tree(&lines);
+        assert_eq!(plan_value(Format::Json, &tree, None).matches("\"Node Type\"").count(), 30);
+        while let Some(input) = tree.inputs.pop() {
+            assert!(tree.inputs.is_empty());
+            tree = input;
+        }
+        let tree = chain(50);
+        let mut json: serde_json::Value = serde_json::from_str(&plan_value(Format::Json, &tree, None)).unwrap();
+        let mut plan = json[0]["Plan"].take();
+        for _ in 0..50 {
+            assert_eq!(plan["Node Type"], "Hash Join");
+            plan = plan["Plans"][0].take();
+        }
+        assert_eq!(plan["Relation Name"], "t");
+        let xml = plan_value(Format::Xml, &tree, None);
+        assert_eq!((xml.matches("<Plan>").count(), xml.matches("</Plan>").count()), (51, 51));
+
+        // (Kept: letting go of it goes as deep.)
+        let deep: &'static Node = Box::leak(Box::new(chain(20_000)));
+        for json in [true, false] {
+            let written = std::thread::Builder::new()
+                .stack_size(512 << 10)
+                .spawn(move || {
+                    let format = if json { Format::Json } else { Format::Xml };
+                    std::panic::catch_unwind(|| plan_value(format, deep, None).len())
+                        .map_err(|why| crate::core::stack_limit::said(&*why).map(str::to_string))
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(written, Err(Some(crate::core::stack_limit::MESSAGE.to_string())), "json: {json}");
+        }
     }
 
     #[test]

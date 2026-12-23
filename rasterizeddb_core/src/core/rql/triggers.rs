@@ -807,7 +807,7 @@ fn exception_conditions(text: &str) -> Result<Vec<String>, Refusal> {
         let condition = if head(one) == "SQLSTATE" {
             one[8..].trim().trim_matches('\'').to_ascii_uppercase()
         } else {
-            one.to_ascii_lowercase()
+            ident(one)
         };
         if condition.is_empty() || condition.contains(char::is_whitespace) {
             return Err(("42601", format!("unrecognized exception condition \"{one}\"")));

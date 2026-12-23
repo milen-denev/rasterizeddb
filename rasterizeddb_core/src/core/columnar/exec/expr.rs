@@ -659,6 +659,7 @@ fn in_one_type(ty: Ty, items: Vec<(BE, bool)>) -> Result<(Vec<BE>, DbType), Stri
 }
 
 pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
+    crate::core::stack_limit::check()?;
     if let Some(b) = env.special(e)? {
         return Ok(b);
     }

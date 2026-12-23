@@ -1276,6 +1276,14 @@ fn one_query_body(database: &Arc<Database>, routine: &Routine) -> Option<String>
 /// comma, the clause after the list, a closing parenthesis or the end.
 pub fn bare_select_item(sql: &str, span: &std::ops::Range<usize>) -> bool {
     let bytes = sql.as_bytes();
+    // What stands beside it first: most calls of a long text are part of an
+    // expression, and what follows reads the text up to each.
+    let before = sql[..span.start].trim_end().as_bytes();
+    let ends = |word: &[u8]| before.len() >= word.len() && before[before.len() - word.len()..].eq_ignore_ascii_case(word);
+    if !(ends(b",") || ends(b"SELECT") || ends(b"DISTINCT") || ends(b" ALL")) || !ends_an_item(&sql[span.end..]) {
+        return false;
+    }
+    crate::core::cancel::text_read(span.start);
     // Where the parenthesis enclosing `span` opens (0 for the statement),
     // skipping literals and quoted names.
     let mut opens: Vec<usize> = Vec::new();
@@ -1311,13 +1319,13 @@ pub fn bare_select_item(sql: &str, span: &std::ops::Range<usize>) -> bool {
             return false;
         }
     }
-    let before = segment.trim_end();
-    let upper = before.to_ascii_uppercase();
-    let led = before.ends_with(',') || upper.ends_with("SELECT") || upper.ends_with("DISTINCT") || upper.ends_with(" ALL");
-    if !led {
-        return false;
-    }
-    let after = sql[span.end..].trim_start();
+    true
+}
+
+/// Whether `after` begins with what ends an item of a select list, or is
+/// nothing.
+fn ends_an_item(after: &str) -> bool {
+    let after = after.trim_start();
     let next = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("").to_ascii_uppercase();
     after.is_empty()
         || after.starts_with(',')
@@ -1921,11 +1929,7 @@ async fn inline_calls_of(
         if replaced.is_empty() {
             return Ok(changed.then_some(text));
         }
-        replaced.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
-        for (span, value) in replaced {
-            crate::core::cancel::text_read(text.len());
-            text.replace_range(span, &value);
-        }
+        text = crate::core::sql_scan::put_in(&text, replaced);
         changed = true;
     }
     Err(("54001", "stack depth limit exceeded: a function calls itself".to_string()))

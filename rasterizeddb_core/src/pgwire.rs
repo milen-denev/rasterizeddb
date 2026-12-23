@@ -12178,6 +12178,12 @@ where
         .await?;
         return Ok(());
     }
+    if let Some(lock) = &run.rows.query_row.row_lock
+        && state.transaction.as_ref().map_or(state.default_read_only, |t| t.read_only)
+        && let Some(refusal) = lock.read_only_refusal(&run.rows.table_name)
+    {
+        return fail_statement(state, stream, "25006", &refusal).await;
+    }
     let resp = match state.current_tx() {
         Some(tx) => {
             let purpose = QueryPurpose::PreparedRows(run.rows);
@@ -15283,7 +15289,8 @@ where
         && match &purpose {
             QueryPurpose::InsertRow(d) => !crate::core::tenant_quota::exempt_table(&d.table_name),
             QueryPurpose::UpdateRow(sql) => !crate::core::tenant_quota::exempt_update(sql),
-            QueryPurpose::AddColumn(_) | QueryPurpose::CreateTable(_) | QueryPurpose::CreateIndex(_) => true,
+            QueryPurpose::CreateTable(sql) => !crate::core::tenant_quota::exempt_create(sql),
+            QueryPurpose::AddColumn(_) | QueryPurpose::CreateIndex(_) => true,
             _ => false,
         }
     {

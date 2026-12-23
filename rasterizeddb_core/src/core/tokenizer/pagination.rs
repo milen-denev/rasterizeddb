@@ -406,6 +406,8 @@ pub fn constant_page_counts(sql: &str) -> Result<Option<String>, String> {
 fn page_count(operand: &str, clause: &str) -> Result<Option<Option<i64>>, String> {
     use crate::core::db_type::DbType;
     use crate::core::rql::expr::{eval, parse, static_type, Value};
+    // One in the brackets of another is read again for itself.
+    crate::core::cancel::text_read(operand.len() * 2);
     let Ok(expr) = parse(&format!("({operand})::bigint"), &[]) else {
         return Ok(None);
     };

@@ -785,6 +785,13 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
             match upper.as_str() {
                 "FULL" => full = true,
                 "FREEZE" | "VERBOSE" | "ANALYZE" | "ANALYSE" => {}
+                // `ONLY t`, `ONLY (t)`. With no name after it, it is one, and
+                // no VACUUM of everything.
+                "ONLY" => {
+                    let named = words.by_ref().map(|w| w.trim_matches(['(', ')', ';'])).find(|w| !w.is_empty());
+                    table_name = Some(normalize_table_name(named.unwrap_or(word)));
+                    break;
+                }
                 _ => {
                     table_name = Some(normalize_table_name(word));
                     break;

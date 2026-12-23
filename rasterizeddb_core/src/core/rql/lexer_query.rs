@@ -1125,10 +1125,21 @@ pub(crate) fn trailing_alias(rest: &str) -> Result<Option<String>, ()> {
 fn alias_after_cast(rest: &str) -> Option<(usize, String)> {
     let trimmed = rest.trim();
     let cast = trimmed.strip_prefix("::")?;
-    let at = cast.rfind(char::is_whitespace)?;
+    let at = match cast.strip_suffix('"') {
+        // `"a b"`: a name in quotes from its opening one on.
+        Some(quoted) => quoted.rfind('"')?,
+        // `int[]a`: the brackets end the type, with or without a space.
+        None => cast.rfind(|c: char| c.is_whitespace() || c == ']').map(|at| if cast[at..].starts_with(']') { at + 1 } else { at })?,
+    };
     let (ty, word) = (cast[..at].trim_end(), cast[at..].trim_start());
     let alias = trailing_alias(word).ok()??;
-    let known = |ty: &str| crate::core::rql::expr::db_type_of_cast(ty).is_some();
+    let known = |ty: &str| {
+        let element = crate::core::rql::type_modifier::array_base(ty).unwrap_or(ty);
+        // The type is read up to its `(p, s)`, which only a zone may follow.
+        let past = element.rsplit_once(')').map_or("", |(_, past)| past.trim());
+        (past.is_empty() || ["with time zone", "without time zone"].iter().any(|z| past.eq_ignore_ascii_case(z)))
+            && crate::core::rql::expr::db_type_of_cast(element).is_some()
+    };
     if known(cast) || !known(ty) {
         return None;
     }
@@ -4125,6 +4136,17 @@ mod tests {
         assert_eq!(split_alias("a.flag AS x"), ("a.flag", Some("x".to_string())));
         assert_eq!(split_alias("flag \"like\""), ("flag", Some("like".to_string())));
         assert_eq!(split_alias("'lit' x"), ("'lit'", Some("x".to_string())));
+        for (item, expr, alias) in [
+            ("'{1}'::int[] a", "'{1}'::int[]", Some("a")),
+            ("'{1}'::int[]a", "'{1}'::int[]", Some("a")),
+            ("'{1}'::numeric(5,2)[] \"a b\"", "'{1}'::numeric(5,2)[]", Some("a b")),
+            ("'1'::character varying(3) a", "'1'::character varying(3)", Some("a")),
+            ("'{1}'::int[]", "'{1}'::int[]", None),
+            ("'1'::double precision", "'1'::double precision", None),
+            ("'1'::timestamp(3) with time zone", "'1'::timestamp(3) with time zone", None),
+        ] {
+            assert_eq!(split_alias(item), (expr, alias.map(str::to_string)), "{item}");
+        }
         assert_eq!(split_alias("COUNT(x) total"), ("COUNT(x)", Some("total".to_string())));
     }
 

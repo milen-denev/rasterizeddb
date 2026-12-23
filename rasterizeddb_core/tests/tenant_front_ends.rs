@@ -260,7 +260,11 @@ async fn scenario(dir: &Path) {
     // After it: another customer's database is no database.
     let mut boss = MySql::login(&my, "boss", "pw", "globex").await.ok().expect("globex's own login");
     let mut clerk = MySql::login(&my, "clerk", "pw", "acme").await.ok().expect("acme's own login");
-    assert_eq!(clerk.query("SHOW DATABASES").await.unwrap(), [[Some("acme".to_string())]]);
+    let first = |rows: Vec<Vec<Option<String>>>| rows.into_iter().map(|r| r[0].clone().unwrap()).collect::<Vec<_>>();
+    let own = ["acme", "information_schema"];
+    assert_eq!(first(clerk.query("SHOW DATABASES").await.unwrap()), own);
+    let schemata = "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name";
+    assert_eq!(first(clerk.query(schemata).await.unwrap()), own);
     assert!(clerk.query("SHOW CREATE DATABASE acme").await.is_ok());
     assert!(clerk.query("SHOW TABLE STATUS FROM acme").await.is_ok());
     for sql in [
@@ -278,8 +282,9 @@ async fn scenario(dir: &Path) {
     }
 
     // Its connections are none of this one's business either.
-    let mine = |rows: Vec<Vec<Option<String>>>| rows.into_iter().map(|r| r[0].clone().unwrap()).collect::<Vec<_>>();
-    assert_eq!(mine(clerk.query("SHOW FULL PROCESSLIST").await.unwrap()), [clerk.id.to_string()]);
+    assert_eq!(first(clerk.query("SHOW FULL PROCESSLIST").await.unwrap()), [clerk.id.to_string()]);
+    let processes = "SELECT id FROM information_schema.processlist";
+    assert_eq!(first(clerk.query(processes).await.unwrap()), [clerk.id.to_string()]);
     let got = clerk.refusal(&format!("KILL {}", boss.id)).await;
     assert_eq!(got, (1094, format!("Unknown thread id: {}", boss.id)));
     assert_eq!(clerk.status("Threads_connected").await, 1);
@@ -291,9 +296,15 @@ async fn scenario(dir: &Path) {
 
     // The operator sees them all.
     let mut root = MySql::login(&my, "root", "rootpw", "postgres").await.ok().expect("the operator");
-    let all = mine(root.query("SHOW PROCESSLIST").await.unwrap());
-    for id in [clerk.id, boss.id, root.id] {
-        assert!(all.contains(&id.to_string()), "{id} in {all:?}");
+    for sql in ["SHOW PROCESSLIST", processes] {
+        let all = first(root.query(sql).await.unwrap());
+        for id in [clerk.id, boss.id, root.id] {
+            assert!(all.contains(&id.to_string()), "{sql}: {id} in {all:?}");
+        }
+    }
+    let all = first(root.query(schemata).await.unwrap());
+    for name in ["acme", "globex", "small", "postgres"] {
+        assert!(all.iter().any(|n| n == name), "{name} in {all:?}");
     }
     assert!(root.query("SHOW DATABASES").await.unwrap().len() >= 4);
     assert!(root.status("Threads_connected").await >= 3);

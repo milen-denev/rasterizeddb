@@ -49,6 +49,16 @@ impl RowLock {
     pub fn not_allowed_with(&self, what: &str) -> String {
         format!("{} is not allowed with {}", self.clause, what)
     }
+
+    /// PostgreSQL's refusal (25006) of this clause over `table` in a read-only
+    /// transaction. The rows of a temporary table may be locked there, and
+    /// MySQL takes its `LOCK IN SHARE MODE`.
+    pub fn read_only_refusal(&self, table: &str) -> Option<String> {
+        let temporary = [crate::core::rql::cte::TEMP_TABLE_PREFIX, crate::core::tenant_quota::CLIENT_TEMP_PREFIX];
+        let allowed = temporary.iter().any(|prefix| table.starts_with(prefix))
+            || (self.strength == LockStrength::Share && crate::core::statement_clock::front_end());
+        (!allowed).then(|| format!("cannot execute SELECT {} in a read-only transaction", self.clause))
+    }
 }
 
 /// What PostgreSQL's refusal names a set operation as.
@@ -325,7 +335,19 @@ pub struct LockTable {
     pub nowait: bool,
 }
 
-/// Parses `LOCK [TABLE] a [, b] [IN <mode> MODE] [NOWAIT]`.
+/// The relation of one item of a `LOCK TABLE` list: `ONLY a`, `ONLY (a)` and
+/// `a *` are `a`. A partitioned table is locked as one either way, which is
+/// never less than `ONLY` asks for.
+fn lock_target(item: &str) -> &str {
+    let item = item.trim();
+    if crate::core::sql_scan::starts_with_keyword(item, "ONLY") {
+        let named = item["ONLY".len()..].trim_start();
+        return named.strip_prefix('(').and_then(|n| n.strip_suffix(')')).unwrap_or(named).trim();
+    }
+    item.strip_suffix('*').unwrap_or(item).trim_end()
+}
+
+/// Parses `LOCK [TABLE] [ONLY] a [*] [, b] [IN <mode> MODE] [NOWAIT]`.
 ///
 /// Returns `None` when the statement is not a `LOCK`.
 pub fn parse_lock_table(sql: &str) -> Option<Result<LockTable, String>> {
@@ -337,7 +359,7 @@ pub fn parse_lock_table(sql: &str) -> Option<Result<LockTable, String>> {
         return None;
     }
     let mut rest = trimmed["LOCK".len()..].trim_start();
-    if rest.to_ascii_uppercase().starts_with("TABLE") {
+    if crate::core::sql_scan::starts_with_keyword(rest, "TABLE") {
         rest = rest["TABLE".len()..].trim_start();
     }
 
@@ -356,7 +378,7 @@ pub fn parse_lock_table(sql: &str) -> Option<Result<LockTable, String>> {
     let tables: Vec<String> = rest[..list_end]
         .split(',')
         .map(|name| {
-            name.trim()
+            lock_target(name)
                 .trim_matches('"')
                 .rsplit('.')
                 .next()
@@ -463,6 +485,8 @@ mod lock_table_tests {
             parsed("LOCK TABLE \"public\".\"t\"").tables,
             vec!["t".to_string()]
         );
+        assert_eq!(parsed("LOCK TABLE ONLY a, only (public.b), c *, \"only\" IN SHARE MODE").tables, vec!["a", "b", "c", "only"]);
+        assert_eq!(parsed("LOCK tables").tables, vec!["tables"]);
     }
 
     #[test]

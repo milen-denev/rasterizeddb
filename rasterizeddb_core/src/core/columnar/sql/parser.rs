@@ -35,6 +35,13 @@ fn union(a: &[usize], b: &[usize]) -> Vec<usize> {
     out
 }
 
+/// One more level of a tree a loop makes (`a OR b OR …`): an error when it
+/// would be deeper than the stack can let go of.
+fn deeper(levels: &mut usize) -> Result<(), String> {
+    *levels += 1;
+    crate::core::stack_limit::spare(*levels)
+}
+
 struct Parser {
     toks: Vec<Tok>,
     at: usize,
@@ -241,6 +248,7 @@ impl Parser {
     /// Set operations: INTERSECT binds tighter than UNION and EXCEPT.
     fn set_expr(&mut self, min: u8) -> Result<SetExpr, String> {
         let mut left = self.set_primary()?;
+        let mut levels = 0;
         loop {
             let (op, prec) = if self.is_kw("UNION") {
                 (SetOp::Union, 1)
@@ -260,6 +268,7 @@ impl Parser {
                 self.eat_kw("DISTINCT");
             }
             let right = self.set_expr(prec + 1)?;
+            deeper(&mut levels)?;
             left = SetExpr::SetOp { op, all, left: Box::new(left), right: Box::new(right) };
         }
         Ok(left)
@@ -521,7 +530,9 @@ impl Parser {
 
     fn table_ref(&mut self) -> Result<TableRef, String> {
         let mut left = self.table_primary()?;
+        let mut levels = 0;
         loop {
+            deeper(&mut levels)?;
             let natural = self.eat_kw("NATURAL");
             let kind = if self.eat_kw("CROSS") {
                 self.expect_kw("JOIN")?;
@@ -626,7 +637,9 @@ impl Parser {
 
     fn or(&mut self) -> Result<Expr, String> {
         let mut l = self.and()?;
+        let mut levels = 0;
         while self.eat_kw("OR") {
+            deeper(&mut levels)?;
             let r = self.and()?;
             l = Expr::Binary { op: BinOp::Or, left: l.boxed(), right: r.boxed() };
         }
@@ -635,7 +648,9 @@ impl Parser {
 
     fn and(&mut self) -> Result<Expr, String> {
         let mut l = self.not()?;
+        let mut levels = 0;
         while self.eat_kw("AND") {
+            deeper(&mut levels)?;
             let r = self.not()?;
             l = Expr::Binary { op: BinOp::And, left: l.boxed(), right: r.boxed() };
         }
@@ -833,7 +848,9 @@ impl Parser {
         const OTHERS: [(&str, &str); 5] =
             [("&", "__BIT_AND"), ("|", "__BIT_OR"), ("#", "__BIT_XOR"), ("<<", "__INET_WITHIN"), (">>", "__INET_CONTAINS")];
         let mut l = self.bits_operand()?;
+        let mut levels = 0;
         loop {
+            deeper(&mut levels)?;
             if self.eat_sym("||") {
                 let r = self.bits_operand()?;
                 l = Expr::Binary { op: BinOp::Concat, left: l.boxed(), right: r.boxed() };
@@ -859,7 +876,9 @@ impl Parser {
 
     fn additive(&mut self) -> Result<Expr, String> {
         let mut l = self.multiplicative()?;
+        let mut levels = 0;
         loop {
+            deeper(&mut levels)?;
             let op = if self.eat_sym("+") {
                 BinOp::Add
             } else if self.eat_sym("-") {
@@ -875,7 +894,9 @@ impl Parser {
 
     fn multiplicative(&mut self) -> Result<Expr, String> {
         let mut l = self.unary()?;
+        let mut levels = 0;
         loop {
+            deeper(&mut levels)?;
             let op = if self.eat_sym("*") {
                 BinOp::Mul
             } else if self.eat_sym("/") {
@@ -909,7 +930,9 @@ impl Parser {
 
     fn postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.primary()?;
+        let mut levels = 0;
         while self.eat_sym("::") {
+            deeper(&mut levels)?;
             let ty = self.type_name()?;
             e = cast_expr(e, ty)?;
         }
@@ -1413,6 +1436,37 @@ fn scale_unit(n: i64, unit: &str) -> Result<(i64, i64, i64), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is nested or chained past the stack is an error of the statement:
+    /// by the levels a client writes, and by those a loop makes of a chain.
+    #[test]
+    fn what_is_nested_too_deep_is_refused() {
+        // A stack of a known size, whatever the tests run on.
+        std::thread::Builder::new().stack_size(2 << 20).spawn(nested_too_deep).unwrap().join().unwrap();
+    }
+
+    fn nested_too_deep() {
+        let n = 20_000;
+        let nested = |open: &str, close: &str, n: usize| format!("select a from t where {}b = 1{}", open.repeat(n), close.repeat(n));
+        let chain = |link: &str, n: usize| format!("select a from t where b = 1{}", link.repeat(n));
+        let kinds: [(&str, &dyn Fn(usize) -> String); 8] = [
+            ("NOT", &|n| nested("not ", "", n)),
+            ("~", &|n| nested("~ ", "", n)),
+            ("-", &|n| nested("- ", "", n)),
+            ("brackets", &|n| nested("(", ")", n)),
+            ("OR", &|n| chain(" or b = 1", n)),
+            ("+", &|n| chain(" + 1", n)),
+            ("casts", &|n| chain("::int", n)),
+            ("UNION", &|n| format!("select 1{}", " union select 1".repeat(n))),
+        ];
+        for (name, text) in kinds {
+            if let Err(e) = parse_query(&text(10)) {
+                panic!("{name}: {e}");
+            }
+            let e = parse_query(&text(n)).map(|_| ()).expect_err(name);
+            assert!(e.contains(crate::core::stack_limit::MESSAGE), "{name}: {e}");
+        }
+    }
 
     #[test]
     fn parses_every_tpch_shape() {

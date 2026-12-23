@@ -3262,6 +3262,12 @@ fn fold_constant_null_tests(clause: &str) -> String {
 /// `x NOT BETWEEN 5 AND NULL` holds where `x < 5`, as in PostgreSQL. Any
 /// other BETWEEN is left to the tokenizer's own expansion.
 fn expand_null_between(clause: &str) -> String {
+    expand_between(clause, false)
+}
+
+/// [`expand_null_between`]; or, with `path_casts`, only the ranges that hold a
+/// value cast from a document ([`expand_path_casts`]).
+fn expand_between(clause: &str, path_casts: bool) -> String {
     let spans = null_spans(clause);
     let terms = NullTerms::new(clause, &spans);
     let word = |k: usize, w: &str| {
@@ -3327,13 +3333,23 @@ fn expand_null_between(clause: &str) -> String {
         // error ("at or near BETWEEN", or `NOT BETWEEN` read as a column
         // named BETWEEN). Expanded here, each half is an ordinary comparison.
         let plain_column = operand_end == k + 1 && spans[k].kind == NullSpanKind::Word;
-        if !(symmetric || null_bound(lo_at, and_at) || null_bound(and_at + 1, end) || !plain_column) {
-            k = end;
-            continue;
-        }
         let x = text(k, operand_end);
         let lo = text(lo_at, and_at);
         let hi = text(and_at + 1, end);
+        let expands = if path_casts {
+            let constants = constant_operand(clause, &spans, lo_at).is_some_and(|(to, _)| to == and_at)
+                && constant_operand(clause, &spans, and_at + 1).is_some_and(|(to, _)| to == end);
+            !constants
+                && !is_literal_item(x)
+                && !x.ends_with('\'')
+                && (is_path_cast(x) || is_path_cast(lo) || is_path_cast(hi))
+        } else {
+            symmetric || null_bound(lo_at, and_at) || null_bound(and_at + 1, end) || !plain_column
+        };
+        if !expands {
+            k = end;
+            continue;
+        }
         let range = |lo: &str, hi: &str| {
             if negated {
                 format!("({x} < {lo} OR {x} > {hi})")
@@ -9247,7 +9263,106 @@ pub fn rewrite_where(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> Resu
 /// - `x [NOT] IN (n / 10, 2)`, a list holding an expression, is the
 ///   comparisons it means ([`expand_expression_in_lists`]).
 pub(crate) fn normalize_where_shapes(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
-    expand_expression_in_lists(&unwrap_lone_names(clause), schema)
+    expand_path_casts(expand_expression_in_lists(&unwrap_lone_names(clause), schema))
+}
+
+/// Whether `item` is a value read from a document and cast, `(doc->>'k')::date`.
+fn is_path_cast(item: &str) -> bool {
+    let mut item = item.trim();
+    while item.starts_with('(') && matching_paren_at(item, 0) == Some(item.len() - 1) {
+        item = item[1..item.len() - 1].trim();
+    }
+    item.starts_with('(')
+        && matching_paren_at(item, 0).is_some_and(|close| {
+            let group = &item[..close];
+            (group.contains("->") || group.contains("#>"))
+                && !group.trim_start_matches(['(', ' ']).starts_with('\'')
+                && item[close + 1..].trim_start().starts_with("::")
+        })
+}
+
+/// `d IN ((doc->>'k')::date, '2024-01-01')` as `(d = (doc->>'k')::date OR d IN
+/// ('2024-01-01'))`, `d BETWEEN (doc->>'k')::date AND …` as its comparisons,
+/// and the same turned round (`(doc->>'k')::date IN (d)`): the list and range
+/// readers take no such value, a plain comparison does. The constants stay
+/// one list, which is typed as a whole.
+fn expand_path_casts(clause: String) -> String {
+    if !clause.contains("::") || !(clause.contains("->") || clause.contains("#>")) {
+        return clause;
+    }
+    expand_in_over_path_casts(&expand_between(&clause, true))
+}
+
+/// The lists of [`expand_path_casts`].
+fn expand_in_over_path_casts(clause: &str) -> String {
+    let spans = null_spans(clause);
+    let terms = NullTerms::new(clause, &spans);
+    let word = |k: usize, w: &str| {
+        spans.get(k).is_some_and(|s| s.kind == NullSpanKind::Word && clause[s.start..s.end].eq_ignore_ascii_case(w))
+    };
+    let mut out = String::with_capacity(clause.len() + 32);
+    let mut cursor = 0usize;
+    let mut k = 0usize;
+    while k < spans.len() {
+        if !terms.starts(k) || word(k, "not") {
+            k += 1;
+            continue;
+        }
+        // The condition from `k`, with its top-level `IN`.
+        let mut end = k;
+        let mut depth = 0usize;
+        let mut in_at: Option<usize> = None;
+        while end < spans.len() {
+            match spans[end].kind {
+                NullSpanKind::LPar => depth += 1,
+                NullSpanKind::RPar if depth == 0 => break,
+                NullSpanKind::RPar => depth -= 1,
+                _ if depth == 0 && terms.ends_before(end) => break,
+                _ if depth == 0 && in_at.is_none() && word(end, "in") => in_at = Some(end),
+                _ => {}
+            }
+            end += 1;
+        }
+        let after = if spans[k].kind == NullSpanKind::LPar && in_at.is_none() { k + 1 } else { end.max(k + 1) };
+        let Some(in_at) = in_at.filter(|&at| at > k && spans.get(at + 1).is_some_and(|s| s.kind == NullSpanKind::LPar)) else {
+            k = after;
+            continue;
+        };
+        let negated = word(in_at - 1, "not");
+        let left_end = if negated { in_at - 1 } else { in_at };
+        let (open, close) = (spans[in_at + 1].start, spans[end - 1].end - 1);
+        if left_end <= k || matching_paren_at(clause, open) != Some(close) {
+            k = after;
+            continue;
+        }
+        let left = &clause[spans[k].start..spans[left_end - 1].end];
+        let inner = &clause[open + 1..close];
+        let items = split_row_items(inner);
+        let (constants, others): (Vec<&str>, Vec<&str>) = items.iter().copied().partition(|item| is_literal_item(item));
+        if others.is_empty()
+            || items.iter().any(|item| item.trim().is_empty())
+            || ["SELECT", "VALUES", "WITH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(inner.trim(), w))
+            || is_literal_item(left)
+            || left.ends_with('\'')
+            || !(is_path_cast(left) || others.iter().any(|item| is_path_cast(item)))
+        {
+            k = after;
+            continue;
+        }
+        let mut parts: Vec<String> =
+            others.iter().map(|item| format!("{left} {} {}", if negated { "<>" } else { "=" }, item.trim())).collect();
+        if !constants.is_empty() {
+            parts.push(format!("{left} {} ({})", if negated { "NOT IN" } else { "IN" }, constants.join(", ")));
+        }
+        out.push_str(&clause[cursor..spans[k].start]);
+        out.push('(');
+        out.push_str(&parts.join(if negated { " AND " } else { " OR " }));
+        out.push(')');
+        cursor = close + 1;
+        k = after;
+    }
+    out.push_str(&clause[cursor..]);
+    out
 }
 
 /// Whether `text` is one name: `n`, `t.n`, `"N"`, `t."N"`.
@@ -12088,6 +12203,14 @@ mod where_shape_multibyte_tests {
         // The rewrites still happen next to one.
         assert_eq!(normalize_where_shapes("a = 'Δ' AND (b) > 5", &schema()).trim_end(), "a = 'Δ' AND  b  > 5");
         assert_eq!(normalize_where_shapes("a = 'Δ' AND b IN (b / 10, 2)", &schema()), "a = 'Δ' AND (b = b / 10 OR b = 2)");
+        assert_eq!(
+            normalize_where_shapes("a = 'Δ' AND NOT (b NOT IN (7, (doc->>'Δ')::int, 9) OR b IN (1, 2))", &schema()),
+            "a = 'Δ' AND NOT ((b <> (doc->>'Δ')::int AND b NOT IN (7, 9)) OR b IN (1, 2))"
+        );
+        assert_eq!(
+            normalize_where_shapes("b BETWEEN (doc->>'k')::int AND 9 AND b BETWEEN 1 AND 2", &schema()),
+            "(b >= (doc->>'k')::int AND b <= 9) AND b BETWEEN 1 AND 2"
+        );
     }
 }
 

@@ -572,6 +572,16 @@ impl State {
         self.all.retain(|s| !Arc::ptr_eq(s, &old.shared));
         Some(Found::Room(Some(old)))
     }
+
+    /// Whether one more call of `database` may wait for a worker. On a
+    /// `shared` server one database waits in half of the places at most, as
+    /// it computes in half of the workers: else its calls turned away every
+    /// other's.
+    fn may_wait(&self, database: u64, shared: bool) -> bool {
+        let own = self.waiting.get(&database).copied().unwrap_or(0);
+        let most = if shared { WAITERS / 2 } else { WAITERS };
+        own < most && self.waiting.values().sum::<usize>() < WAITERS
+    }
 }
 
 impl Pool {
@@ -592,12 +602,7 @@ impl Pool {
                 break Ok(found);
             }
             if !waited {
-                // On a shared server one database waits in half of the places
-                // at most, as it computes in half of the workers: else its
-                // calls turned away every other's.
-                let own = state.waiting.get(&database).copied().unwrap_or(0);
-                let most = if crate::core::policy_hooks::installed() { WAITERS / 2 } else { WAITERS };
-                if own >= most || state.waiting.values().sum::<usize>() >= WAITERS {
+                if !state.may_wait(database, crate::core::policy_hooks::installed()) {
                     break Err(NotLent::Whole(NONE_FREE.to_string()));
                 }
                 *state.waiting.entry(database).or_default() += 1;
@@ -1076,5 +1081,37 @@ mod tests {
         assert_eq!(crate::pgwire::sqlstate_for(&who.stopped().unwrap()), "40P01");
         let full = NotLent::Whole(NONE_FREE.to_string()).told("f");
         assert_eq!(crate::pgwire::sqlstate_for(&full), "53000");
+    }
+
+    #[test]
+    fn one_database_leaves_places_to_wait_to_the_others() {
+        let mut state = State::default();
+        assert!(state.may_wait(1, true));
+        state.waiting.insert(1, WAITERS / 2 - 1);
+        assert!(state.may_wait(1, true));
+        state.waiting.insert(1, WAITERS / 2);
+        assert!(!state.may_wait(1, true), "its half is taken");
+        assert!(state.may_wait(1, false), "a server of one's own has no halves");
+        assert!(state.may_wait(2, true), "another database has its own");
+        state.waiting.insert(2, WAITERS / 2);
+        for (database, shared) in [(1, true), (2, true), (3, true), (1, false), (3, false)] {
+            assert!(!state.may_wait(database, shared), "{database} {shared}: every place is taken");
+        }
+    }
+
+    /// Turned away at once and counted nowhere, so its places come back.
+    #[test]
+    fn a_call_with_no_place_to_wait_is_refused_at_once() {
+        let pool = Pool { state: Mutex::new(State::default()), freed: Condvar::new() };
+        {
+            let mut state = pool.state.lock();
+            state.busy.insert(1, usize::MAX);
+            state.waiting.insert(1, WAITERS);
+        }
+        let who = Who { owner: (1, 0), statement: None, signal: None };
+        let refused = pool.lease(&who, false).err();
+        assert!(matches!(refused, Some(NotLent::Whole(said)) if said == NONE_FREE));
+        let state = pool.state.lock();
+        assert_eq!((state.busy.get(&1), state.waiting.get(&1)), (Some(&usize::MAX), Some(&WAITERS)));
     }
 }

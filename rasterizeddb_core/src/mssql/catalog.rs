@@ -618,6 +618,7 @@ pub(crate) fn decimal_bytes(precision: i64) -> i64 {
 /// A procedure's name as its CREATE PROCEDURE spelled it; the stored name
 /// is folded.
 pub(crate) fn routine_shown(name: &str, definition: &str) -> String {
+    crate::core::cancel::text_read(definition.len());
     let Ok(tokens) = lex::lex(definition) else { return name.to_string() };
     if !(kw(&tokens, 0, "CREATE") && (kw(&tokens, 1, "PROC") || kw(&tokens, 1, "PROCEDURE"))) {
         return name.to_string();

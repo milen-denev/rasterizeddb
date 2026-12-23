@@ -169,6 +169,14 @@ pub fn exempt_update(sql: &str) -> bool {
     target.is_some_and(exempt_table)
 }
 
+/// Whether the `CREATE TABLE` statement `sql` makes one of the server's own
+/// tables: the first comment or function of a database makes the table that
+/// keeps it. (No client's statement may name one.)
+pub fn exempt_create(sql: &str) -> bool {
+    use crate::core::rql::views::{TableDdl, table_ddl};
+    matches!(table_ddl(sql), Some(TableDdl::Create { name, .. }) if name.starts_with("__rdb_") && !name.starts_with(CLIENT_TEMP_PREFIX))
+}
+
 /// Whether `query` writes a table that goes on over the limit
 /// ([`exempt_table`]). Asked too where the other measure of the same limit
 /// refuses (`tenant_limits`, through the write floor), but not below the
@@ -178,6 +186,7 @@ pub fn exempt_write(query: &crate::core::rql::lexer_s1::QueryPurpose) -> bool {
     match query {
         QueryPurpose::InsertRow(d) => exempt_table(&d.table_name),
         QueryPurpose::UpdateRow(sql) => exempt_update(sql),
+        QueryPurpose::CreateTable(sql) => exempt_create(sql),
         _ => false,
     }
 }
@@ -260,5 +269,9 @@ mod tests {
         assert!(!exempt_table("\"orders\""));
         assert!(exempt_update("UPDATE __rdb_privileges SET a = 1"));
         assert!(!exempt_update("UPDATE ONLY orders SET note = '__rdb_privileges'"));
+        assert!(exempt_create("CREATE TABLE IF NOT EXISTS __rdb_acl (id TEXT PRIMARY KEY)"));
+        for sql in ["CREATE TABLE orders (id INT)", "CREATE TABLE __rdb_tmp_my_1_t (id INT)", "CREATE TABLE __cte_tmp_1_t (id INT)"] {
+            assert!(!exempt_create(sql), "{sql}");
+        }
     }
 }

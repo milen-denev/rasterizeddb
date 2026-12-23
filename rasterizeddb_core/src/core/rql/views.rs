@@ -1401,11 +1401,7 @@ pub async fn expand(
         if replaced.is_empty() {
             return Ok(changed.then_some(text));
         }
-        replaced.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
-        for (span, derived) in replaced {
-            crate::core::cancel::text_read(text.len());
-            text.replace_range(span, &derived);
-        }
+        text = crate::core::sql_scan::put_in(&text, replaced);
         changed = true;
     }
     Err(refusal("42P17", "infinite recursion detected in the views this statement reads"))

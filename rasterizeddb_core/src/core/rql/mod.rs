@@ -130,6 +130,7 @@ pub mod functions;
 pub(crate) mod call_scope;
 pub(crate) mod stored_calls;
 pub(crate) mod plpgsql_inline;
+pub(crate) mod plpgsql_conditions;
 pub mod triggers;
 pub mod merge;
 pub mod policies;

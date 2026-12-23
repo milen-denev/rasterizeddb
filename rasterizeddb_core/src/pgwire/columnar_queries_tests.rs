@@ -92,6 +92,43 @@ async fn a_delete_by_a_carried_value_takes_postgresqls_rows() {
     }
 }
 
+/// Long chains of `NOT` and `~` and deep brackets over a columnar table: a
+/// moderate one is answered, and one past the stack is the statement's error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_chain_over_a_columnar_table_is_answered_or_refused() {
+    use futures::FutureExt;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (name, lie) in [("whole", Lie::Groups), ("beside", Lie::Columnar)] {
+        placed(&db, &mut s, name, "id int, n int", &rows_of(&["(1, 10)", "(2, 20)", "(3, 30)"]), lie).await;
+        let query = |cond: String| format!("SELECT id FROM {name} WHERE {cond}");
+        // Each an even number of times, or an odd one.
+        let kinds: [(&str, &dyn Fn(usize) -> String, &str); 4] = [
+            ("NOT", &|n| query(format!("{}id = 1", "NOT ".repeat(n + 1))), "2 / 3"),
+            ("~", &|n| query(format!("{}id = 1", "~ ".repeat(n))), "1"),
+            ("brackets", &|n| query(format!("{}id = 1{}", "(".repeat(n), ")".repeat(n))), "1"),
+            ("+", &|n| query(format!("id{} = 1", " + 1 - 1".repeat(n))), "1"),
+        ];
+        for (kind, text, want) in kinds {
+            assert_eq!(shown(&db, &mut s, &format!("{} ORDER BY id", text(20))).await, want, "{name}: {kind}");
+            for n in [500, 1000] {
+                // (An unwound statement ends its session.)
+                let mut own = session(&db);
+                let refused = match std::panic::AssertUnwindSafe(send(&db, &mut own, &text(n))).catch_unwind().await {
+                    Ok(Ok(rows)) => {
+                        assert_eq!(rows, want.split(" / ").count(), "{name}: {kind}, {n}");
+                        continue;
+                    }
+                    Ok(Err(e)) => e,
+                    Err(why) => crate::core::stack_limit::said(&*why).unwrap_or("a panic").to_string(),
+                };
+                assert!(refused.contains(crate::core::stack_limit::MESSAGE), "{name}: {kind}, {n}: {refused}");
+            }
+        }
+        assert_eq!(shown(&db, &mut s, &format!("SELECT count(*) FROM {name}")).await, "3");
+    }
+}
+
 /// A constant that is no value of the column's type is PostgreSQL's error,
 /// and a `DELETE` by it takes nothing.
 #[tokio::test(flavor = "multi_thread")]

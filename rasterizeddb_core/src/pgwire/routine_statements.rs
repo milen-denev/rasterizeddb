@@ -108,6 +108,15 @@ where
             {
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
+            // As PostgreSQL reads a body where it is written, unless told not
+            // to (a restore says so).
+            if routine.language == "plpgsql"
+                && state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
+                && let Ok(block) = crate::core::rql::triggers::parse_plpgsql(&routine.body)
+                && let Some((code, message)) = crate::core::rql::plpgsql_conditions::unknown_condition(&block.body)
+            {
+                return fail_statement(state, stream, code, &message).await.map(|()| None);
+            }
             // PREVIEW: a JavaScript body is compiled here, so a syntax error
             // is its creator's, and the client is told what it is using.
             if routine.language == crate::core::js::LANGUAGE {

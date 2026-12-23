@@ -97,6 +97,26 @@ async fn a_full_database_takes_no_writes_and_gives_space_back() {
     let (now, _, state, _) = quota(&c).await;
     assert!(state == "ok", "{now} of {}: {state}", used / 2);
     runs(&c, "INSERT INTO keep (id) VALUES (5)").await;
+
+    // DELETE and then VACUUM are enough: the file keeps its length, and
+    // what is free in it for new rows does not count.
+    runs(&c, "CREATE TABLE logs (id BIGINT PRIMARY KEY, v TEXT)").await;
+    let fill = "INSERT INTO logs (id, v) SELECT n, repeat('x', 1000) FROM generate_series(1, 1000) AS g(n)";
+    runs(&c, fill).await;
+    let (used, ..) = quota(&c).await;
+    assert!(used > 1_000_000, "{used}");
+    LIMIT.store(used as u64 / 2, Ordering::SeqCst);
+    assert_eq!(quota(&c).await.2, "full");
+    refused(&c, "INSERT INTO logs (id, v) VALUES (2000, 'a')").await;
+    runs(&c, "DELETE FROM logs").await;
+    runs(&c, "VACUUM logs").await;
+    let (now, _, state, _) = quota(&c).await;
+    assert_eq!(state, "ok", "{now} of {}", used / 2);
+    runs(&c, "INSERT INTO logs (id, v) VALUES (2000, 'a')").await;
+    // And the room is taken again by rows, not by the file's length.
+    runs(&c, fill).await;
+    assert_eq!(quota(&c).await.2, "full");
+    refused(&c, "INSERT INTO logs (id, v) VALUES (2001, 'a')").await;
     drop(c);
     db.shutdown().await.unwrap();
 }

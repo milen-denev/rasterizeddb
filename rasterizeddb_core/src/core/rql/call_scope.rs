@@ -1232,6 +1232,7 @@ pub(crate) fn placed(
     let reads = inside.reads_relations();
     let query = inside.stays_a_query();
     // The items before the call in its own FROM list.
+    crate::core::cancel::text_read(text.toks.len());
     let siblings: Vec<usize> = match text.items().any(|i| i.start == first) {
         true => text.scopes(first).first().map(|(_, items)| items.iter().map(|i| i.start).collect()).unwrap_or_default(),
         false => Vec::new(),

@@ -146,10 +146,7 @@ fn put_in(routines: &HashMap<String, Vec<Routine>>, text: &str) -> Result<Option
             crate::core::stack_limit::fits_text(most, written).map_err(|(_, e)| e)?;
             put.push((call.span.clone(), value));
         }
-        for (span, value) in put {
-            crate::core::cancel::text_read(text.len());
-            text.replace_range(span, &value);
-        }
+        text = crate::core::sql_scan::put_in(&text, put);
         changed = true;
     }
     Err("stack depth limit exceeded: a function calls itself".to_string())

@@ -3222,6 +3222,9 @@ fn in_or_between(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, Str
                 Some(cast) => format!("{left}::{cast}"),
                 None => left,
             };
+            if let Some(any) = in_computed_once(&left, &items, schema) {
+                return Ok(Some(wrap(any, negated)));
+            }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
                 parts.push(Cond::Cmp(parse_condition(&format!("{} = {}", left, item.trim()), schema)?));
@@ -3357,18 +3360,7 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         if static_type(&array) != DbType::ARRAY {
             return Ok(None);
         }
-        let left = parse(left, schema)?;
-        let tag = |t: &str| Expr::Literal { bytes: t.as_bytes().to_vec(), db_type: DbType::STRING };
-        let call = Expr::Call(
-            TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::QuantifiedCmp),
-            vec![left, array, tag(op), tag(if kw == "ALL" { "ALL" } else { "ANY" })],
-        );
-        return Ok(Some(Cond::Cmp(Condition {
-            left: Box::new(call),
-            cmp: Cmp::Eq,
-            right: Some(Box::new(Expr::Literal { bytes: vec![1], db_type: DbType::BOOL })),
-            wide: Default::default(),
-        })));
+        return Ok(Some(compared_with_array(parse(left, schema)?, op, array, kw == "ALL")));
     };
     let any = kw != "ALL";
     if elements.is_empty() {
@@ -3385,6 +3377,51 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
         parts.push(Cond::Cmp(parse_condition(&format!("({left}) {op} ({element})"), schema)?));
     }
     Ok(Some(if any { Cond::Or(parts) } else { Cond::And(parts) }))
+}
+
+/// `left op ANY (array)`, or `ALL`, compared element by element as each row
+/// is read, `left` computed once.
+fn compared_with_array(left: Expr, op: &str, array: Expr, all: bool) -> Cond {
+    let tag = |t: &str| Expr::Literal { bytes: t.as_bytes().to_vec(), db_type: DbType::STRING };
+    let call = Expr::Call(
+        TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::QuantifiedCmp),
+        vec![left, array, tag(op), tag(if all { "ALL" } else { "ANY" })],
+    );
+    Cond::Cmp(Condition {
+        left: Box::new(call),
+        cmp: Cmp::Eq,
+        right: Some(Box::new(Expr::Literal { bytes: vec![1], db_type: DbType::BOOL })),
+        wide: Default::default(),
+    })
+}
+
+/// `x IN (a, b, …)` over numbers as `x = ANY (ARRAY[a, b, …])`, for an `x`
+/// that is another value at each call: `nextval('s') IN (7, 8)`, `random() IN
+/// (0, 1)`. As a comparison per item it was computed for each of them. `None`
+/// for any other list.
+fn in_computed_once(left: &str, items: &[String], schema: &[SchemaField]) -> Option<Cond> {
+    let calls = |name: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(left, name);
+    if items.len() < 2 || !(calls(b"nextval") || calls(b"setval") || crate::core::rql::replicated_values::calls_volatile(left)) {
+        return None;
+    }
+    let number = |e: &Expr| {
+        matches!(e, Expr::Null)
+            || matches!(static_type(e), DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64)
+    };
+    let value = parse(left, schema).ok().filter(|e| number(e))?;
+    let items_read = items.iter().map(|item| parse(item, schema).ok().filter(|e| number(e))).collect::<Option<Vec<Expr>>>()?;
+    // One type for the array, as the list has: the widest of its items'.
+    let any = |types: &[DbType]| items_read.iter().any(|e| !matches!(e, Expr::Null) && types.contains(&static_type(e)));
+    let cast = if any(&[DbType::F32, DbType::F64]) {
+        "::float8"
+    } else if any(&[DbType::DECIMAL]) {
+        "::numeric"
+    } else {
+        ""
+    };
+    let elements: Vec<String> = items.iter().map(|item| format!("({}){cast}", item.trim())).collect();
+    let array = parse(&format!("ARRAY[{}]", elements.join(", ")), schema).ok()?;
+    Some(compared_with_array(value, "=", array, false))
 }
 
 /// `doc @> x`, `x <@ doc` and `doc ? 'k'` as conditions: the evaluator's

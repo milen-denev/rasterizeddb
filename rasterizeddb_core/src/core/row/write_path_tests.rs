@@ -2139,6 +2139,10 @@ fn vacuum_statements_parse() {
     };
 
     assert_eq!(parse("VACUUM"), Some((None, false)));
+    for sql in ["VACUUM ONLY t", "VACUUM FULL ONLY (t)", "VACUUM (FULL) ONLY ( t )"] {
+        assert_eq!(parse(sql), Some((Some("t".to_string()), sql.contains("FULL"))), "{sql}");
+    }
+    assert_eq!(parse("VACUUM ONLY"), Some((Some("ONLY".to_string()), false)));
     assert_eq!(parse("VACUUM;"), Some((None, false)));
     assert_eq!(parse("vacuum full"), Some((None, true)));
     assert_eq!(parse("VACUUM users"), Some((Some("users".into()), false)));

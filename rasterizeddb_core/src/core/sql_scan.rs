@@ -288,6 +288,27 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
     text
 }
 
+/// `text` with each of `edits`, parts of it that are apart, in any order, as
+/// the text beside it. In one pass: put in one at a time, each moves all that
+/// follows it, which a text of a hundred thousand calls takes minutes for.
+pub(crate) fn put_in(text: &str, mut edits: Vec<(std::ops::Range<usize>, String)>) -> String {
+    crate::core::cancel::text_read(text.len());
+    edits.sort_by_key(|(span, _)| span.start);
+    let written = edits.iter().map(|(_, value)| value.len()).sum::<usize>();
+    let mut out = String::with_capacity(text.len() + written);
+    let mut copied = 0usize;
+    for (span, value) in &edits {
+        if span.start < copied {
+            continue;
+        }
+        out.push_str(&text[copied..span.start]);
+        out.push_str(value);
+        copied = span.end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// `sql` with each `(start, end, text)` put in; the edits may come in any
 /// order. `None` when two of them overlap.
 fn with_edits(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<String> {
@@ -8218,6 +8239,14 @@ mod named_window_tests {
 #[cfg(test)]
 mod multibyte_text_tests {
     use super::*;
+
+    #[test]
+    fn parts_are_put_in_in_any_order() {
+        let put = |edits: Vec<(std::ops::Range<usize>, &str)>| put_in("f() é g()", edits.into_iter().map(|(at, t)| (at, t.to_string())).collect());
+        assert_eq!(put(vec![(7..10, "2"), (0..3, "one")]), "one é 2");
+        assert_eq!(put(vec![(0..3, "")]), " é g()");
+        assert_eq!(put(Vec::new()), "f() é g()");
+    }
 
     /// Statements that wake each pass: quantified array casts, row
     /// assignments, named windows, derived column lists, shorthands,

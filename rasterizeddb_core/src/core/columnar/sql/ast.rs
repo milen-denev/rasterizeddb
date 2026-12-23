@@ -217,6 +217,7 @@ impl Expr {
     /// Calls `f` on this expression and every expression under it, not
     /// descending into subqueries.
     pub fn walk(&self, f: &mut dyn FnMut(&Expr)) {
+        crate::core::stack_limit::must();
         f(self);
         match self {
             Expr::Column { .. } | Expr::Literal(_) | Expr::Exists { .. } | Expr::Subquery(_) => {}

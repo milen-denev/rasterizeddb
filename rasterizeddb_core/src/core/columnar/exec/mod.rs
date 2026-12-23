@@ -444,6 +444,9 @@ fn on_blocking_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static)
 /// text than one can hold says so.
 fn ended(e: tokio::task::JoinError) -> String {
     let e = match e.try_into_panic() {
+        Ok(why) if crate::core::stack_limit::said(&*why).is_some() => {
+            return crate::core::stack_limit::said(&*why).unwrap_or_default().to_string();
+        }
         Ok(why) => match why.downcast_ref::<&str>() {
             Some(why) if why.starts_with("53200:") => return why.to_string(),
             Some(why) => why.to_string(),
@@ -572,6 +575,10 @@ async fn answer_taken(
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };
         if let Err(e) = prepare(&mut q, &[], &planner, &ctx) {
+            // (Its walk takes more of the stack than the row executor's.)
+            if !only && e == crate::core::stack_limit::MESSAGE {
+                return declined(only, &sql_owned, &e);
+            }
             return Some(Err(e));
         }
         let mut planned = match planner.query(&q, &[]) {
@@ -893,6 +900,7 @@ fn prepare_table(t: &mut TableRef, ctes: &[Cte], planner: &Planner, ctx: &run::C
 }
 
 fn prepare_expr(e: &mut Expr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx) -> Result<(), String> {
+    crate::core::stack_limit::check()?;
     match e {
         Expr::Subquery(q) => {
             prepare(q, ctes, planner, ctx)?;

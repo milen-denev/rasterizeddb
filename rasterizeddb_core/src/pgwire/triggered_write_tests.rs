@@ -202,6 +202,58 @@ fn a_text_that_grows_too_long_is_refused() {
     assert!(rewrite(&rank(101)).is_none());
 }
 
+/// Views and functions whose bodies read the one before twice and more are
+/// written out whole. (Where that is refused: `growth_limits` of the
+/// enterprise crate, whose bound is low enough to reach quickly.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bodies_that_multiply_are_written_out() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE VIEW grows_0 AS SELECT 'x'::text AS a").await;
+    for n in 1..=2 {
+        let below = vec![format!("SELECT a FROM grows_{}", n - 1); 9].join(" UNION ALL ");
+        ok(&db, &mut s, &format!("CREATE VIEW grows_{n} AS {below}")).await;
+    }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM grows_2").await, "81");
+
+    ok(&db, &mut s, "CREATE FUNCTION doubles_0() RETURNS text LANGUAGE sql AS $$ SELECT 'x'::text $$").await;
+    for n in 1..=5 {
+        let below = format!("doubles_{0}() || doubles_{0}()", n - 1);
+        ok(&db, &mut s, &format!("CREATE FUNCTION doubles_{n}() RETURNS text LANGUAGE sql AS $$ SELECT {below} $$")).await;
+    }
+    assert_eq!(one(&db, &mut s, "SELECT length(doubles_5())").await, "32");
+}
+
+/// `x.*, x.*` in a query in another's FROM has twice the columns at each
+/// level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stars_that_double_at_each_level_are_refused() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE stars (a int PRIMARY KEY, b int)").await;
+    ok(&db, &mut s, "INSERT INTO stars VALUES (1, 2)").await;
+    assert_eq!(cells(&db, &mut s, "SELECT x.*, x.* FROM stars x").await, ["1|2|1|2"]);
+    let nested = format!("{}stars x{}", "SELECT x.*, x.* FROM (".repeat(12), ") x".repeat(12));
+    let sql = format!("SELECT count(*) FROM ({}) x", nested.replacen("(stars x)", "stars", 1));
+    assert!(send(&db, &mut s, &sql).await.is_err());
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM stars").await, "1");
+}
+
+/// Each row of a long list has a call of its own, put in for itself: that is
+/// no text that grows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_list_of_calls_is_run() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE FUNCTION twice(x int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT x * 2 $$").await;
+    ok(&db, &mut s, "CREATE TABLE twices (a int)").await;
+    let rows = (0..300).map(|n| format!("(twice({n}))")).collect::<Vec<_>>().join(", ");
+    ok(&db, &mut s, &format!("INSERT INTO twices VALUES {rows}")).await;
+    assert_eq!(cells(&db, &mut s, "SELECT count(*), sum(a) FROM twices").await, ["300|89700"]);
+    let sql = format!("SELECT count(*), sum(column1) FROM (VALUES {rows}) v");
+    assert_eq!(cells(&db, &mut s, &sql).await, ["300|89700"]);
+}
+
 /// Sessions adding to one row each add to what the last one stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_increments_all_count() {

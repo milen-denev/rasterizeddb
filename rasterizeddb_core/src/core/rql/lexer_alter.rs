@@ -1514,7 +1514,7 @@ fn matching_close(text: &str) -> Option<usize> {
     None
 }
 
-/// PostgreSQL's `ANALYZE [VERBOSE | (options)] [table [(columns)], …]`
+/// PostgreSQL's `ANALYZE [VERBOSE | (options)] [[ONLY] table [*] [(columns)], …]`
 /// (or `ANALYSE`), which the engine accepts without acting on: `None` for
 /// any other statement, `Some(Ok(tables))` for the tables it names, as
 /// written (unquoted names folded to lower case, quoted ones kept), and
@@ -1556,6 +1556,20 @@ pub fn parse_analyze(sql: &str) -> Option<Result<Vec<String>, String>> {
     ];
     let mut tables = Vec::new();
     while !rest.is_empty() {
+        // `ONLY t` and `ONLY (t)`: the partitions of `t` are left out, which
+        // asks nothing here.
+        let only = crate::core::sql_scan::starts_with_keyword(rest, "ONLY");
+        let mut bracketed = false;
+        if only {
+            rest = rest["ONLY".len()..].trim_start();
+            if let Some(inner) = rest.strip_prefix('(') {
+                bracketed = true;
+                rest = inner.trim_start();
+            }
+            if rest.is_empty() {
+                return Some(Err("syntax error at end of input".into()));
+            }
+        }
         // One name, possibly qualified, each part quoted or not.
         let mut name = String::new();
         loop {
@@ -1612,6 +1626,15 @@ pub fn parse_analyze(sql: &str) -> Option<Result<Vec<String>, String>> {
             }
         }
         rest = rest.trim_start();
+        if bracketed {
+            let Some(after) = rest.strip_prefix(')') else {
+                let near = rest.split_whitespace().next().unwrap_or("end of input");
+                return Some(Err(format!("syntax error at or near \"{near}\"")));
+            };
+            rest = after.trim_start();
+        } else if !only && let Some(after) = rest.strip_prefix('*') {
+            rest = after.trim_start();
+        }
         // A column list, which names columns of that table.
         if let Some(inner) = rest.strip_prefix('(') {
             let Some(close) = inner.find(')') else {
@@ -1824,6 +1847,13 @@ mod tests {
             assert!(message.contains("EXPLAIN ANALYZE"), "{sql:?}: {message}");
         }
         assert!(matches!(parse_analyze("ANALYZE t u"), Some(Err(_))));
+        assert_eq!(
+            parse_analyze("ANALYZE VERBOSE ONLY a (x), only (public.b), c *, \"only\""),
+            Some(Ok(["a", "b", "c", "only"].map(String::from).to_vec()))
+        );
+        for sql in ["ANALYZE ONLY", "ANALYZE ONLY (a", "ANALYZE ONLY a *"] {
+            assert!(matches!(parse_analyze(sql), Some(Err(_))), "{sql}");
+        }
         assert_eq!(parse_analyze("ANALYZED"), None);
         assert_eq!(parse_analyze("EXPLAIN ANALYZE SELECT 1"), None);
         // Still the no-op, so the PostgreSQL listener answers it, and only it.

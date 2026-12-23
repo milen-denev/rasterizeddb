@@ -65,6 +65,9 @@ This release keeps the databases of different customers on one server further ap
 
 - **An `UPDATE … FROM` or `DELETE … USING` beside a writer that never pauses gets its turn.** It could lose the same row at every attempt and end in `40001`. It now locks the rows it lost before it tries again.
 - **`'today'`, `'now'`, `'epoch'`, `AM`/`PM` and zone names are read in dates and timestamps**, as in PostgreSQL. `'infinity'` can be compared and shown; storing it is refused.
+- **`SELECT … FOR UPDATE` or `FOR SHARE` in a `READ ONLY` transaction is refused** (`25006`), as in PostgreSQL. Temporary tables may still be locked there.
+- **An unknown condition name in a PL/pgSQL `EXCEPTION` clause is refused** (`42704`) by `CREATE FUNCTION` and `DO`; it was taken and never matched. Functions already stored keep working.
+- `d IN ((doc->>'k')::date)` and `BETWEEN` with a value cast from a document, `LOCK TABLE ONLY`, `ANALYZE ONLY`, and a name without `AS` after an array in a derived table work. `nextval('s') IN (1, 2)` calls `nextval` once.
 - `UPDATE ONLY`, `DELETE FROM ONLY`, a column list after the alias of a joined write's source, and `HAVING (c) IS [NOT] TRUE`, `FALSE` or `UNKNOWN` work.
 - `coalesce(d, '')` of a date is an error (`22007`) over the PostgreSQL protocol, as there. MySQL's `IFNULL(d, '')` and SQL Server's `ISNULL(d, '')` keep working.
 - **SQL cursors work over the PostgreSQL protocol**: `DECLARE … CURSOR` (with `SCROLL`, `NO SCROLL`, `BINARY` and `WITH HOLD`), `FETCH` and `MOVE` in every direction, `CLOSE`, and the `pg_cursors` view. The query runs in full at the `DECLARE`, and its rows wait in a temporary file in the database's directory. `WHERE CURRENT OF` is not supported ([docs/postgres-compatibility.md](docs/postgres-compatibility.md)).
