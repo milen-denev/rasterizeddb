@@ -987,15 +987,24 @@ CONSTRAINT <name>`) and add it again once the data holds.
 
 ### Writes in a WITH
 
-The parts of a `WITH` that write run once each, in the order they are written,
-and a part sees the rows the parts before it wrote:
-`WITH u AS (UPDATE t SET n = 10 WHERE id = 1 RETURNING id) SELECT n FROM t
-WHERE id = 1` answers 10. PostgreSQL runs every part, and the statement after
-them, on the snapshot the statement began with: it answers the old `n`, a row
-two parts write is written by one of them only, and a row one part inserts is
-not found by the next. The rule here is the same whether or not a table has
-triggers. A statement that reads the other parts by their `RETURNING` alone,
-and writes no row twice, answers the same on both.
+Every part of a `WITH`, and the statement after it, reads what was there when
+the statement began, as in PostgreSQL: a part sees what another wrote by its
+`RETURNING` alone, and a row two parts change is changed by the first to run.
+The statement after the `WITH` runs first, a part when the first that reads it
+does, and the parts that write and are read by none at the end, the last of
+them first. Foreign keys are asked, and their actions done, after all of them.
+(Up to 1.2.9 the parts ran in the order they are written and each saw what
+those before it wrote.) What differs:
+
+- A part runs whole when it is read; PostgreSQL takes its rows as they are
+  asked for. Row triggers of two such parts fire part by part, not in turns.
+- Refused (0A000) where one part writes a table another reads or writes: `FOR
+  UPDATE` in a part that reads it, a `MERGE` on it that is not the first to
+  run, and a `RETURNING` that names a joined table's columns. A row of it that
+  another transaction changes meanwhile, where the part has a subquery or a
+  join, fails the statement with 40001.
+- Over the library's own statement interface, without a server's session, the
+  parts still run in the order they are written.
 
 ### Triggers of the tables a statement reaches
 

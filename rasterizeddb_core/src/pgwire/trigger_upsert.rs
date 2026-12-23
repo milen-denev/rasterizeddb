@@ -219,7 +219,9 @@ impl DoUpdate<'_> {
 
     /// What the `SET` list makes of the row `old`; `None` when the clause's
     /// `WHERE` is not true of it. `from` is the table as the statement knows
-    /// it, `with` the clause its queries read.
+    /// it, `with` the clause its queries read, and `began` the snapshot they
+    /// read under; `from` is then the row itself, as the table's is another
+    /// there.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn updated(
         &self,
@@ -231,6 +233,7 @@ impl DoUpdate<'_> {
         with: &str,
         proposed: &Values,
         old: &Values,
+        began: Option<crate::core::mvcc::Visibility>,
     ) -> io::Result<Result<Option<Values>, Failure>> {
         let sql = {
             let of = |column: &str| {
@@ -256,7 +259,14 @@ impl DoUpdate<'_> {
                 key_match(schema, fields, old)
             )
         };
-        let (types, row) = match read_fresh(database, state, &sql).await? {
+        let read = match began {
+            Some(began) => {
+                let read = Box::pin(query_resolved(database, state, &sql));
+                crate::core::rql::statement_snapshot::under(Some(began), read).await?
+            }
+            None => read_fresh(database, state, &sql).await?,
+        };
+        let (types, row) = match read {
             Ok(rows) => (rows.types, rows.rows.into_iter().next()),
             Err(e) => return Ok(Err(failure(e))),
         };

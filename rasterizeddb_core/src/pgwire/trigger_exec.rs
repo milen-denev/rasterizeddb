@@ -18,10 +18,8 @@
 //! Statement triggers run once for each table and event of a client's
 //! statement, however many of its parts write the table: `BEFORE` ones when
 //! the first does, `AFTER` ones at the statement's end
-//! (`trigger_whole::StatementTriggers`). An `AFTER` row trigger runs right
-//! after its row, not at the end of the statement as PostgreSQL's queue
-//! does; the order differs only for a trigger that reads the table it was
-//! fired by.
+//! (`trigger_whole::StatementTriggers`). `AFTER` row triggers wait in the same
+//! queue until the statement's rows are written.
 //!
 //! What a statement does to more tables than one (a `TRUNCATE` of several,
 //! the writes in a `WITH`, a foreign key's actions) is in `trigger_whole`,
@@ -2416,7 +2414,8 @@ pub(super) enum Firing {
     Table { event: Event, table: String, triggers: Result<Triggers, Failure> },
     /// Every table a `TRUNCATE` empties, with its `TRUNCATE` triggers.
     Truncate(Result<Vec<(String, Triggers)>, Failure>),
-    /// A `WITH` with a write that fires, in it or after it.
+    /// A `WITH` with a write that fires, in it or after it, or whose parts
+    /// meet in a table one of them writes.
     With { defs: Vec<crate::core::rql::cte::CteDef>, rest: String },
 }
 
@@ -2425,15 +2424,17 @@ pub(super) enum Firing {
 /// run again as a statement of its own, its text, which holds the role's
 /// policies by then, was held to them a second time.
 pub(super) async fn firing(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Firing> {
-    if !database.has_table(triggers::TRIGGER_TABLE) {
+    let triggered = database.has_table(triggers::TRIGGER_TABLE);
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    if !triggered && !crate::core::rql::cte::has_with_clause(stmt) || !may_write(stmt) {
         return None;
     }
-    let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
-    if !may_write(stmt) {
+    let writes_inside = crate::core::rql::cte::has_with_clause(stmt) && trigger_whole::writes_inside(stmt);
+    if !triggered && !writes_inside {
         return None;
     }
     if let Some((defs, rest)) = trigger_whole::written_with(stmt) {
-        let mut fires = false;
+        let mut fires = writes_inside && trigger_whole::parts_meet(database, &defs, &rest);
         for part in defs.iter().map(|d| d.body.as_str()).chain(std::iter::once(rest.as_str())) {
             fires = fires || Box::pin(firing_alone(database, state, part)).await.is_some();
         }
@@ -2805,17 +2806,8 @@ async fn fire_write(
     // An `ON CONFLICT … DO UPDATE` is both.
     let events: Vec<(Event, Vec<String>)> =
         trigger_upsert::events_of(event, stmt).into_iter().map(|event| (event, trigger_whole::assigned_columns(event, stmt))).collect();
-    for (event, assigned) in &events {
-        if fired.begins(table, *event) {
-            for (trigger, block) in
-                all.iter().filter(|(t, _)| !t.row_level && t.timing == Timing::Before && t.events.contains(event))
-            {
-                let ran = Box::pin(trigger_whole::fire_for_statement(database, state, trigger, block, *event, assigned, fields));
-                if let Err(e) = ran.await? {
-                    return Ok(Err(e));
-                }
-            }
-        }
+    if let Err(e) = Box::pin(fired.begin(database, state, table, &events, fields, all)).await? {
+        return Ok(Err(e));
     }
     // Its `AFTER` statement triggers, behind its rows'; an upsert's `UPDATE`
     // ones before its `INSERT` ones.
@@ -2837,7 +2829,14 @@ async fn fire_write(
     // with no trigger of its own, come here for the triggers its foreign
     // keys' actions fire: an `INSERT` for those its `ON CONFLICT … DO UPDATE`
     // sets off. An `ON CONFLICT` that no row trigger sees is the engine's.
+    //
+    // A part of a `WITH` that meets another in this table is written a row at
+    // a time, whatever its triggers: which rows the other wrote is asked of
+    // each, and what it reads is what was there when the statement began.
+    let began = fired.began();
+    let apart = began.is_some() || (events.last().is_some_and(|(e, _)| *e != Event::Insert) && fired.shares(table));
     let as_it_stands = rls_check.is_none()
+        && !apart
         && match event {
             Event::Insert => {
                 all.is_empty()
@@ -2849,6 +2848,8 @@ async fn fire_write(
             }
             Event::Truncate => false,
         };
+
+    let unnamed = !triggers::names_rows(schema) && (!apart || all.iter().any(|(t, _)| t.row_level));
 
     // What the statement does to which rows.
     let mut work: std::collections::VecDeque<RowWrite> = std::collections::VecDeque::new();
@@ -2865,7 +2866,7 @@ async fn fire_write(
             let text = trigger_whole::with_before(with, stmt);
             let run = Box::pin(trigger_whole::run_whole(database, state, &text, result_formats, omit_description));
             let run = crate::core::rql::statement_snapshot::with_source(read_under, run);
-            let (ran, held) = fired.writing(table, triggers::holding(false, run)).await;
+            let (ran, held) = fired.writing(table, triggers::holding(fired.holds(), run)).await;
             state.triggers_suppressed.pop();
             let tag = match ran? {
                 Ok(reply) => {
@@ -2900,7 +2901,7 @@ async fn fire_write(
                         )));
                     }
                     if let Some(update) = &read.update {
-                        if !triggers::names_rows(schema) {
+                        if unnamed {
                             return Ok(Err((
                                 "0A000".into(),
                                 format!("table \"{table}\" needs a primary key for its triggers to address each row an ON CONFLICT DO UPDATE writes"),
@@ -2914,7 +2915,7 @@ async fn fire_write(
                 }
                 Err(e) => return Ok(Err(e)),
             };
-            let tuples: Vec<Values> = match Box::pin(insert_rows(database, state, &source, schema, fields, with, read_under)).await? {
+            let tuples: Vec<Values> = match Box::pin(insert_rows(database, state, &source, schema, fields, with, began.clone().or(read_under))).await? {
                 Ok(tuples) => tuples,
                 Err(e) => return Ok(Err(e)),
             };
@@ -2954,7 +2955,7 @@ async fn fire_write(
                     ),
                 )));
             }
-            if !triggers::names_rows(schema) {
+            if unnamed {
                 return Ok(Err((
                     "0A000".into(),
                     format!("table \"{table}\" needs a primary key for its triggers or row-level security to address each row an UPDATE or DELETE writes"),
@@ -2997,28 +2998,46 @@ async fn fire_write(
             let mut rows: Vec<(Vec<Option<String>>, Option<usize>)> = Vec::new();
             // The types of what the SELECT gave, the SET list's after the row's.
             let types: Vec<u32>;
+            let wrote = |row: &[Option<String>]| {
+                let row: Values = fields.iter().zip(row).map(|(f, v)| (f.name.clone(), v.clone())).collect();
+                fired.wrote(table, &key_match(schema, fields, &row))
+            };
             match key {
                 Some(key) => {
                     // A locking read asks for UPDATE, which a role that may
                     // only delete has not (`locked_then_read` locks for it).
                     let may_lock = event == Event::Update || state.principal.may_administer();
-                    let gathered = if may_lock && !nested && names_one_row(where_clause.get("WHERE".len()..).unwrap_or(""), &key) {
+                    let gathered = if may_lock && began.is_none() && !nested && names_one_row(where_clause.get("WHERE".len()..).unwrap_or(""), &key) {
                         // One row by its key: read as it is locked.
                         read_fresh(database, state, &format!("{select} {where_clause} FOR UPDATE")).await?.map(|rows| (rows.types, rows.rows))
                     } else {
-                        Box::pin(locked_then_read(database, state, &quoted, fields, &key, &target.qualifier, &from, &select, &where_clause))
-                            .await?
+                        Box::pin(locked_then_read(
+                            database, state, &quoted, fields, &key, &target.qualifier, &from, &select, &where_clause, began.as_ref(), nested, &wrote,
+                        ))
+                        .await?
                     };
                     match gathered {
                         Ok((of, found)) => {
                             types = of;
                             rows.extend(found.into_iter().map(|row| (row, None)));
                         }
+                        Err(e) if e == WRITTEN_BY_A_TRIGGER => {
+                            let done = if event == Event::Delete { "deleted" } else { "updated" };
+                            return Ok(Err(("27000".into(), e.replacen("updated", done, 1))));
+                        }
                         Err(e) => return Ok(Err(failure(e))),
                     }
                 }
                 None => {
-                    let found = match read_fresh(database, state, &format!("{select} {where_clause}")).await? {
+                    let search = format!("{select} {where_clause}");
+                    let read = match &began {
+                        Some(began) => {
+                            let read = Box::pin(query_resolved(database, state, &search));
+                            crate::core::rql::statement_snapshot::under(Some(began.clone()), read).await?
+                        }
+                        None => read_fresh(database, state, &search).await?,
+                    };
+                    let found = match read {
                         Ok(found) => {
                             types = found.types;
                             found.rows
@@ -3047,6 +3066,10 @@ async fn fire_write(
             let assigned = list.columns();
             for (row, copies) in rows {
                 let old: Values = fields.iter().zip(row.iter()).map(|(f, v)| (f.name.clone(), v.clone())).collect();
+                // Another part of the `WITH` wrote it: that one's stands.
+                if apart && fired.wrote(table, &key_match(schema, fields, &old)) {
+                    continue;
+                }
                 let mut new = (event == Event::Update).then(|| old.clone());
                 if let Some(new) = &mut new {
                     for (i, (column, _)) in set.iter().enumerate() {
@@ -3092,7 +3115,7 @@ async fn fire_write(
         .collect();
     let after_fields = std::sync::Arc::new(if after_rows.is_empty() { Vec::new() } else { fields.to_vec() });
     // The actions of one row's keys wait for its triggers' turn.
-    let hold_all = !after_rows.is_empty() && work.len() > 1;
+    let hold_all = (!after_rows.is_empty() && work.len() > 1) || fired.holds();
     // The rows an upsert has written, which it may not write again.
     let mut upserted: std::collections::HashSet<String> = std::collections::HashSet::new();
     // How often the row a proposed one conflicts with was gone when looked for.
@@ -3234,11 +3257,34 @@ async fn fire_write(
                 Err(e) => return Ok(Err(e)),
             };
             missed = 0;
-            if upserted.contains(&key_match(schema, fields, &old)) {
+            let named = key_match(schema, fields, &old);
+            // One written by another part of the `WITH` too.
+            let again = upserted.contains(&named)
+                || (apart && fired.wrote(table, &named))
+                || match fired.now_without() {
+                    None => false,
+                    Some(without) => {
+                        let columns = fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
+                        let asked = format!("SELECT {columns} FROM {quoted} WHERE {named}");
+                        let asked = Box::pin(query_resolved(database, state, &asked));
+                        match crate::core::rql::statement_snapshot::under(Some(without), asked).await? {
+                            Ok(rows) => rows.rows.first() != Some(&held(&old)),
+                            Err(e) => return Ok(Err(failure(e))),
+                        }
+                    }
+                };
+            if again {
                 return Ok(Err(("21000".into(), "ON CONFLICT DO UPDATE command cannot affect row a second time".into())));
             }
-            let from = if known_as == table { quoted.clone() } else { format!("{quoted} AS {}", quote_ident(&known_as)) };
-            match Box::pin(update.updated(database, state, &from, schema, fields, with, &proposed, &old)).await? {
+            let from = if began.is_some() {
+                let one = |(c, v): &(String, Option<String>)| format!("{} AS {}", literal(v, field(fields, c).and_then(read_cast_of)), quote_ident(c));
+                format!("(SELECT {}) AS {}", old.iter().map(one).collect::<Vec<_>>().join(", "), quote_ident(&known_as))
+            } else if known_as == table {
+                quoted.clone()
+            } else {
+                format!("{quoted} AS {}", quote_ident(&known_as))
+            };
+            match Box::pin(update.updated(database, state, &from, schema, fields, with, &proposed, &old, began.clone())).await? {
                 Ok(Some(new)) => work.push_front(RowWrite {
                     event: Event::Update,
                     old: Some(old),
@@ -3260,6 +3306,9 @@ async fn fire_write(
         // The foreign keys' actions on tables with triggers for them, before
         // this row's AFTER triggers, as PostgreSQL's come first by name.
         fired.act(held);
+        if apart && !stored.rows.is_empty() && let Some(old) = &old {
+            fired.wrote_row(table, key_match(schema, fields, old));
+        }
         for row in stored.rows {
             count += 1;
             // A column is told to a client with the space its name has; here
@@ -3274,6 +3323,9 @@ async fn fire_write(
             let after: Values = stored.names.iter().map(kept).zip(row.into_iter()).collect();
             if upsert.as_ref().is_some_and(|u| u.update.is_some()) {
                 upserted.insert(key_match(schema, fields, &after));
+            }
+            if apart && event != Event::Delete && key_columns(schema).is_some() {
+                fired.wrote_row(table, key_match(schema, fields, &after));
             }
             // Row-level security: the row as stored, defaults filled.
             if let Some(check) = rls_check {
@@ -3320,7 +3372,9 @@ async fn fire_write(
                     Ok(text) => text,
                     Err(e) => return Ok(Err(e)),
                 };
-                let rows = match query_resolved_in(database, state, &format!("{with}SELECT {projected}"), result_formats).await? {
+                let text = format!("{with}SELECT {projected}");
+                let read = Box::pin(query_resolved_in(database, state, &text, result_formats));
+                let rows = match crate::core::rql::statement_snapshot::under(began.clone(), read).await? {
                     Ok(rows) => rows,
                     Err(e) => return Ok(Err(failure(e))),
                 };
@@ -3619,6 +3673,10 @@ fn returns_another_relation(list: &str, target: &str, joined: &str) -> bool {
 /// key as it locked them.
 const SEARCH_ROUNDS: usize = 8;
 
+/// What a part of a `WITH` fails with (27000) when a trigger another part
+/// fired has written its row.
+const WRITTEN_BY_A_TRIGGER: &str = "tuple to be updated was already modified by an operation triggered by the current command";
+
 /// The rows of `select` (`SELECT … FROM t`, no `WHERE` yet) under
 /// `where_clause`, locked, after the types of their columns. A subquery that
 /// names the row becomes a join (`rql::correlated`), and a join's rows are not locked; a locking read of
@@ -3629,6 +3687,12 @@ const SEARCH_ROUNDS: usize = 8;
 /// LIMIT 1`, `FOR UPDATE SKIP LOCKED`) picks another. One that changed before
 /// it was locked is read again, and left alone when it no longer meets the
 /// condition, as PostgreSQL leaves it.
+///
+/// With `began`, the snapshot a `WITH` began with, the search reads under it,
+/// and a row that a part of the statement `wrote` since is left to that part.
+/// One that another transaction changed is read again, but not where `nested`
+/// says the search reads other rows than it writes: those would be another
+/// moment's.
 #[allow(clippy::too_many_arguments)]
 async fn locked_then_read(
     database: &Arc<Database>,
@@ -3640,6 +3704,9 @@ async fn locked_then_read(
     from: &str,
     select: &str,
     where_clause: &str,
+    began: Option<&crate::core::mvcc::Visibility>,
+    nested: bool,
+    wrote: &(dyn Fn(&[Option<String>]) -> bool + Sync),
 ) -> io::Result<Result<(Vec<u32>, Vec<Vec<Option<String>>>), String>> {
     let places: Vec<usize> = key.iter().filter_map(|k| fields.iter().position(|f| f.name.eq_ignore_ascii_case(k))).collect();
     let key_of = |row: &[Option<String>]| -> Vec<Option<String>> {
@@ -3670,7 +3737,14 @@ async fn locked_then_read(
     let mut gone: Vec<Vec<Option<String>>> = Vec::new();
     let mut out = Vec::new();
     for round in 0..SEARCH_ROUNDS {
-        let (types, mut found) = match read_fresh(database, state, &search).await? {
+        let read = match began {
+            Some(began) => {
+                let read = Box::pin(query_resolved(database, state, &search));
+                crate::core::rql::statement_snapshot::under(Some(began.clone()), read).await?
+            }
+            None => read_fresh(database, state, &search).await?,
+        };
+        let (types, mut found) = match read {
             Ok(rows) => (rows.types, rows.rows),
             Err(e) => return Ok(Err(e)),
         };
@@ -3714,6 +3788,50 @@ async fn locked_then_read(
         }
         gone.clear();
         let mut changed: Vec<Vec<Option<String>>> = Vec::new();
+        if let Some(began) = began {
+            // As they are but for what this statement wrote.
+            let others = |named: &[Vec<Option<String>>]| {
+                format!("SELECT {columns} FROM {quoted} WHERE {}", keyed(fields, key, quoted, named))
+            };
+            found.retain(|row| !wrote(row));
+            let differ: Vec<Vec<Option<String>>> = found
+                .iter()
+                .filter(|row| !latest.get(&key_of(row)).is_some_and(|now| same(row, now, false)))
+                .map(|row| key_of(row))
+                .collect();
+            let mut without = std::collections::HashMap::new();
+            for some in differ.chunks(200) {
+                let read = Box::pin(query_resolved(database, state, &others(some)));
+                match crate::core::rql::statement_snapshot::under(Some(trigger_whole::now_without(began)), read).await? {
+                    Ok(rows) => without.extend(rows.rows.into_iter().map(|row| (key_of(&row), row))),
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            let mut kept = Vec::with_capacity(found.len());
+            for row in found {
+                let named = key_of(&row);
+                let now = latest.get(&named);
+                if now.is_some_and(|now| same(&row, now, false)) {
+                    kept.push(row);
+                    continue;
+                }
+                let other = without.get(&named);
+                let by_us = match (now, other) {
+                    (Some(now), Some(other)) => !same(now, other, false),
+                    (None, None) => false,
+                    _ => true,
+                };
+                if by_us {
+                    // Not a part (`wrote`), so a trigger's body.
+                    return Ok(Err(WRITTEN_BY_A_TRIGGER.to_string()));
+                } else if now.is_none() || nested {
+                    return Ok(Err("could not serialize access due to concurrent update".to_string()));
+                } else {
+                    changed.push(named);
+                }
+            }
+            found = kept;
+        }
         for row in found {
             let named = key_of(&row);
             match latest.get(&named) {
@@ -3731,7 +3849,7 @@ async fn locked_then_read(
                 Err(e) => return Ok(Err(e)),
             }
         }
-        if gone.is_empty() {
+        if gone.is_empty() || began.is_some() {
             return Ok(Ok((types, out)));
         }
     }
