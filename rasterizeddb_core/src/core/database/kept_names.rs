@@ -130,9 +130,12 @@ impl Database {
     }
 
     /// `sql` with its quoted names as they are stored
-    /// (`sql_scan::stored_identifiers`), `None` when that is what it holds.
+    /// (`sql_scan::stored_identifiers`), and a `SELECT … INTO t` as the
+    /// `CREATE TABLE t AS` it is (`sql_scan::select_into`); `None` when that
+    /// is what it holds.
     pub(crate) fn stored_names_in(&self, sql: &str) -> Option<String> {
-        crate::core::sql_scan::stored_identifiers(sql, &|name| self.keeps_name(name))
+        let stored = crate::core::sql_scan::stored_identifiers(sql, &|name| self.keeps_name(name));
+        crate::core::sql_scan::select_into(stored.as_deref().unwrap_or(sql)).or(stored)
     }
 
     /// [`Self::stored_names_in`] of a routine's body.

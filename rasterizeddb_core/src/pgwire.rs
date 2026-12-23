@@ -8039,7 +8039,7 @@ async fn describe_query_text(
     // A sequence read as a relation, as its row (`sequence_statements`).
     let sequence_rows;
     let stmt = match crate::core::rql::sequence_catalog::relations_as_rows(database, stmt) {
-        Ok(Some(text)) => {
+        Ok(Some((text, _))) => {
             sequence_rows = text;
             sequence_rows.as_str()
         }
@@ -13068,7 +13068,14 @@ where
     if database.has_table(crate::core::rql::privileges::ACL_TABLE)
         && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
     {
-        for name in names {
+        // And what was granted on its columns' sequences.
+        let loaded = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await.is_ok();
+        let sequences: Vec<String> = names
+            .iter()
+            .filter(|_| loaded)
+            .flat_map(|name| crate::core::rql::sequence_catalog::of_table(database, name))
+            .collect();
+        for name in names.iter().chain(&sequences) {
             let filter = format!("relation = {}", crate::auth::quote(name));
             if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, state.current_tx()).await {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;
@@ -13549,6 +13556,11 @@ where
         };
         let quote = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
         let rename = format!("ALTER TABLE {} RENAME INDEX {} TO {}", quote(&table), quote(&from), quote(&to));
+        // The table's owner's, as the statement it is run as is: that one is
+        // the engine's, and is asked for nothing.
+        if state.role_rights() && Box::pin(privilege_statements::check(database, state, &rename)).await.is_some() {
+            return fail_statement(state, stream, "42501", &format!("must be owner of index {from}")).await;
+        }
         return match Box::pin(view_statements::run_internal_ddl(database, state, &rename)).await? {
             Ok(_) => send_command_complete(stream, "ALTER INDEX").await,
             Err(message) => {
@@ -13630,11 +13642,21 @@ where
     // defaulting to it (`lexer_alter::serial_add_column`). Both as the
     // block's own DDL, so a ROLLBACK takes them back together.
     if let Some((sequence, alter)) = crate::core::rql::lexer_alter::serial_add_column(stmt) {
+        if let Some((code, message)) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
+        let made = Box::pin(privilege_statements::about_to_create(database, state, &sequence)).await;
         for sql in [sequence.as_str(), alter.as_str()] {
             if let Err(message) = Box::pin(view_statements::run_internal_ddl(database, state, sql)).await? {
                 let code = sqlstate_for(&message);
                 return fail_statement(state, stream, code, &message).await;
             }
+        }
+        // A sequence with no owner is nobody's to call.
+        if let Some(made) = made
+            && let Some(crate::core::rql::views::TableDdl::Alter { name, .. }) = crate::core::rql::views::table_ddl(stmt)
+        {
+            Box::pin(privilege_statements::own_with_table(database, state, &made, &name)).await;
         }
         return send_command_complete(stream, "ALTER TABLE").await;
     }
@@ -13642,6 +13664,9 @@ where
     // constraint over the unique index's columns, the index it supersedes
     // dropped first, both as the block's own DDL.
     if let Some((table, others, constraints)) = crate::core::rql::lexer_alter::using_index_constraint(stmt) {
+        if let Some((code, message)) = Box::pin(privilege_statements::rewritten_ddl_refusal(database, state, stmt)).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
         let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
         // Every index named, read before anything runs: a missing one fails
         // the statement before any of its actions is applied.
@@ -13863,6 +13888,21 @@ where
         };
         crate::core::rql::create_like::expand(database, stmt, &source)
     };
+    // It reads them: PostgreSQL asks SELECT of who copies a table's columns.
+    if like.is_some()
+        && state.role_rights()
+        && !state.principal.may_administer()
+        && !privilege_statements::makes_nothing(database, stmt)
+    {
+        for name in crate::core::rql::create_like::sources(stmt) {
+            let read = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&name));
+            let named = if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &read) };
+            let read = named.unwrap_or(read);
+            if let Some((code, message)) = Box::pin(privilege_statements::check(database, state, &read)).await {
+                return fail_statement(state, stream, code, &message).await;
+            }
+        }
+    }
     match like {
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
         Some(Ok((text, after))) => {
@@ -17641,7 +17681,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // A policy's refusals, read back from a statement run for another
         // (a routine's body, a COPY's query).
         if has("violates row-level security policy") { "42501" } else { "0A000" }
-    } else if has("must be owner of table") {
+    } else if has("must be owner of ") {
         "42501"
     } else if has("infinite recursion detected in policy") {
         "42P17"

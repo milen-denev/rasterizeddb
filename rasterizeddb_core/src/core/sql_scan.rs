@@ -1892,41 +1892,85 @@ pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
 
 /// `CREATE UNLOGGED TABLE` and `SELECT … INTO t` (see `statement_shorthands`).
 fn unlogged_and_select_into(sql: &str) -> Option<String> {
-    use crate::core::rql::join::find_keyword;
     let head = sql.trim_start();
     let words: Vec<&str> = head.splitn(4, char::is_whitespace).collect();
     if words.len() >= 3 && words[0].eq_ignore_ascii_case("CREATE") && words[1].eq_ignore_ascii_case("UNLOGGED") && words[2].eq_ignore_ascii_case("TABLE") {
         let at = head.find(words[1])?;
         return Some(format!("{}{}", &head[..at], head[at + words[1].len()..].trim_start()));
     }
-    if !(head.len() > 7 && head.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT") && head.as_bytes()[6].is_ascii_whitespace()) {
+    select_into(sql)
+}
+
+/// `[WITH …] SELECT … INTO [TEMP] [UNLOGGED] [TABLE] t …` as the statement it
+/// is, `CREATE [TEMP] TABLE t AS [WITH …] SELECT … …`; `None` for any other.
+///
+/// Read where a statement arrives (`Database::stored_names_in`), not only
+/// where it is run (`statement_shorthands`): what makes a table is asked for
+/// the right to, has its maker recorded as the owner and is undone with its
+/// block, and by its first word this one was a read. PL/pgSQL's own `INTO`,
+/// which names variables, is read before its statements come here.
+pub(crate) fn select_into(sql: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{self, Tok, is_kw};
+    let text = after_leading_comments(sql);
+    if !(starts_with_keyword(text, "SELECT") || starts_with_keyword(text, "WITH")) || !contains_ignore_ascii_case(text, b"into") {
         return None;
     }
-    let into = find_keyword(head, "INTO", 0)?;
-    let target_start = into + "INTO".len();
-    let target_end = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OFFSET", "FETCH", "FOR"]
-        .iter()
-        .filter_map(|k| find_keyword(head, k, target_start))
-        .min()
-        .unwrap_or(head.len());
-    let mut target: Vec<&str> = head[target_start..target_end].split_whitespace().collect();
+    let (toks, spans) = lock_set::tokens_spanned(text);
+    // The first INTO of the statement's own query: an INSERT's or a MERGE's
+    // stands before its SELECT, a subquery's is in parentheses.
+    let (mut depth, mut selected, mut into) = (0usize, None, None);
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Tok::Punct('(' | '[') => depth += 1,
+            Tok::Punct(')' | ']') => depth = depth.saturating_sub(1),
+            Tok::Punct(';') if depth == 0 => break,
+            t if depth == 0 && selected.is_none() => {
+                if is_kw(t, "SELECT") {
+                    selected = Some(i);
+                } else if is_kw(t, "INTO") {
+                    return None;
+                }
+            }
+            t if depth == 0 && is_kw(t, "INTO") && !is_kw(&toks[i - 1], "AS") && toks[i - 1] != Tok::Punct('.') => {
+                into = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (into, selected) = (into?, selected?);
+    if into == selected + 1 {
+        return None;
+    }
+    const ENDS: [&str; 13] =
+        ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "OFFSET", "FETCH", "FOR"];
+    let ended = |i: usize| toks.get(i).is_none_or(|t| *t == Tok::Punct(';') || ENDS.iter().any(|k| is_kw(t, k)));
+    let mut at = into + 1;
     let mut temp = false;
-    while let Some(first) = target.first() {
-        match first.to_ascii_uppercase().as_str() {
-            "TEMP" | "TEMPORARY" => temp = true,
-            "UNLOGGED" | "TABLE" => {}
+    // `INTO temp FROM t` names a table `temp`.
+    while !ended(at + 1) && toks.get(at + 1) != Some(&Tok::Punct('.')) {
+        match &toks[at] {
+            t if is_kw(t, "TEMP") || is_kw(t, "TEMPORARY") => temp = true,
+            t if ["LOCAL", "GLOBAL", "UNLOGGED", "TABLE"].iter().any(|k| is_kw(t, k)) => {}
             _ => break,
         }
-        target.remove(0);
+        at += 1;
     }
-    let [name] = target.as_slice() else { return None };
+    let (_, start, next) = lock_set::relation_span_at(&toks, at)?;
+    if start != at || !ended(next) {
+        return None;
+    }
+    // A line comment before the INTO keeps the newline that ends it.
+    let read = &text[..spans[into].start];
+    let read = if text[spans[into - 1].end..spans[into].start].contains("--") { read } else { read.trim_end() };
+    let rest = text[spans[next - 1].end..].trim();
     Some(format!(
-        "CREATE {}TABLE {} AS {} {}",
+        "{}CREATE {}TABLE {} AS {read}{}{rest}",
+        &sql[..sql.len() - text.len()],
         if temp { "TEMP " } else { "" },
-        name,
-        head[..into].trim_end(),
-        head[target_end..].trim_start()
-    ).trim_end().to_string())
+        &text[spans[start].start..spans[next - 1].end],
+        if rest.is_empty() || read.ends_with('\n') { "" } else { " " },
+    ))
 }
 
 /// `ROW(a, b)` as `(a, b)` (see `statement_shorthands`). A one-item `ROW(x)`
@@ -8776,6 +8820,28 @@ mod statement_shorthand_tests {
             "CREATE TEMP TABLE d21 AS SELECT id FROM t1 WHERE id < 3"
         );
         assert_eq!(statement_shorthands("SELECT 1 INTO x"), "CREATE TABLE x AS SELECT 1");
+        for (sql, expected) in [
+            ("select a, b into \"My T\" from t order by a;", "CREATE TABLE \"My T\" AS select a, b from t order by a;"),
+            ("/* n */ SELECT 1 INTO UNLOGGED TABLE public.x UNION SELECT 2", "/* n */ CREATE TABLE public.x AS SELECT 1 UNION SELECT 2"),
+            ("WITH c AS (SELECT 1 a) SELECT * INTO x FROM c", "CREATE TABLE x AS WITH c AS (SELECT 1 a) SELECT * FROM c"),
+            ("SELECT 1 a -- one\nINTO x FROM t", "CREATE TABLE x AS SELECT 1 a -- one\nFROM t"),
+            ("SELECT 1 INTO temp FROM t", "CREATE TABLE temp AS SELECT 1 FROM t"),
+            ("SELECT arr[1], f(x) INTO LOCAL TEMPORARY TABLE y", "CREATE TEMP TABLE y AS SELECT arr[1], f(x)"),
+        ] {
+            assert_eq!(select_into(sql).as_deref(), Some(expected), "{sql}");
+        }
+        for sql in [
+            "INSERT INTO t SELECT 1",
+            "WITH c AS (SELECT 1 a) INSERT INTO t SELECT * FROM c",
+            "WITH c AS (INSERT INTO t VALUES (1) RETURNING id) SELECT * FROM c",
+            "SELECT 'x INTO y' FROM t",
+            "SELECT 1 AS into FROM t",
+            "SELECT 1 /* INTO x */ FROM t",
+            "SELECT \"into\" FROM t",
+            "SELECT a INTO b, c FROM t",
+        ] {
+            assert_eq!(select_into(sql), None, "{sql}");
+        }
         assert_eq!(statement_shorthands("SELECT ROW(1,2) < ROW(1,3), row(4)"), "SELECT (1,2) < (1,3), row(4)");
         assert_eq!(statement_shorthands("SELECT t.row FROM t"), "SELECT t.row FROM t");
         assert_eq!(

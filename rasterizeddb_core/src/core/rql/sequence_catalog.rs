@@ -781,7 +781,7 @@ fn exact_value(row: &SequenceDef, s: &ExplicitSequence) -> Option<(i64, bool)> {
 pub fn implicit_sequences(database: &Database) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     for table in database.relation_names() {
-        if table.starts_with("__") {
+        if crate::core::rql::catalog_views::is_internal(&table) {
             continue;
         }
         let Some(view) = database.schema_view(&table) else {
@@ -807,6 +807,71 @@ pub fn owned_sequences(database: &Database) -> Vec<(String, String, String)> {
     let mut all = implicit_sequences(database);
     all.dedup_by(|next, first| next.0 == first.0);
     all
+}
+
+/// The table whose column the implicit sequence `name` of `all`
+/// ([`implicit_sequences`]) is: the one it is named by, not one that reads it
+/// too (`CREATE TABLE … (LIKE …)`), which may be another role's.
+pub fn table_of<'a>(all: &'a [(String, String, String)], name: &str) -> Option<&'a str> {
+    named_for(all, name).or_else(|| all.iter().find(|(s, _, _)| s == name).map(|(_, table, _)| table.as_str()))
+}
+
+/// The table whose column reads the sequence `name` and that it is named by
+/// (`<table>_<column>_seq`), whether it has a row of its own or not.
+pub fn named_for<'a>(all: &'a [(String, String, String)], name: &str) -> Option<&'a str> {
+    all.iter()
+        .find(|(s, table, column)| s == name && *s == sequence::sequence_name(table, column))
+        .map(|(_, table, _)| table.as_str())
+}
+
+/// The implicit sequences that are columns' of `table`: they have no rows of
+/// their own in the catalogue, and are made, renamed and dropped with it.
+pub fn of_table(database: &Database, table: &str) -> Vec<String> {
+    let all = implicit_sequences(database);
+    let mut names: Vec<String> = all
+        .iter()
+        .filter(|(s, t, _)| t == table && sequence::explicit(database.id, s).is_none() && table_of(&all, s) == Some(table))
+        .map(|(s, _, _)| s.clone())
+        .collect();
+    names.dedup();
+    names
+}
+
+/// Whether `role` may do `what` with the sequence `name`, as PostgreSQL asks
+/// it: `nextval` needs USAGE or UPDATE, `currval` USAGE or SELECT, a read of
+/// it as a relation (`select`) SELECT, and `setval` UPDATE.
+///
+/// An implicit one (of `all`, [`implicit_sequences`]) has no owner of its own
+/// here: it is its table's owner's, whoever a write to the table lets advance
+/// it and a read lets read it may do so, and so may who was granted it. One
+/// `ADD COLUMN … SERIAL` made has a row, and through 1.2.9 no owner: it is
+/// its table's too, until it is given one (`privileges::assign_owners`).
+pub fn allowed(
+    database: &Database,
+    rows: &[crate::core::rql::privileges::AclRow],
+    role: &str,
+    what: &str,
+    name: &str,
+    all: &[(String, String, String)],
+) -> bool {
+    use crate::core::rql::privileges;
+    let (needs, of_table): (&[&str], &[&str]) = match what {
+        "nextval" => (&["USAGE", "UPDATE"], &["INSERT", "UPDATE"]),
+        "currval" => (&["USAGE", "SELECT"], &["SELECT"]),
+        "select" => (&["SELECT"], &["SELECT"]),
+        _ => (&["UPDATE"], &["INSERT", "UPDATE"]),
+    };
+    let of = match sequence::explicit(database.id, name) {
+        None => table_of(all, name),
+        Some(_) if privileges::owner_of(rows, name).is_none() => named_for(all, name),
+        Some(_) => None,
+    };
+    if let Some(table) = of {
+        return of_table.iter().any(|p| privileges::allows(rows, role, table, p))
+            || needs.iter().any(|p| privileges::granted(rows, role, name, p));
+    }
+    // Neither owned nor a column's: a superuser's alone.
+    needs.iter().any(|p| privileges::allows(rows, role, name, p))
 }
 
 /// How far plain table `table` recorded its implicit sequence `name` to have
@@ -836,7 +901,10 @@ pub async fn exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> b
 /// the column's largest value or the table's record of it
 /// ([`implicit_floor`]), or the start (1) and not called for a table with
 /// neither. A write to one is PostgreSQL's 42809.
-pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<String>, Refusal> {
+///
+/// With the names of those it reads, which the text no longer has: whoever
+/// runs it asks for the role's right to ([`allowed`]).
+pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<(String, Vec<String>)>, Refusal> {
     use crate::core::sql_scan::contains_ignore_ascii_case;
     // Every statement passes here: a statement naming no sequence pays one
     // scan for `_` and one load (`explicit_mentioned_in`).
@@ -853,6 +921,7 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<String
     }
     let mut implicit_names: Option<Vec<(String, String, String)>> = None;
     let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut read: Vec<String> = Vec::new();
     for r in crate::core::rql::lock_set::relation_references(sql) {
         if database.has_table(&r.name)
             || database.views.contains(&r.name)
@@ -914,6 +983,7 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<String
             format!("({row}) AS {}", crate::core::rql::views::quote_ident(&r.name))
         };
         replaced.push((r.span, derived));
+        read.push(r.name);
     }
     if replaced.is_empty() {
         return Ok(None);
@@ -923,7 +993,7 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<String
     for (span, derived) in replaced {
         text.replace_range(span, &derived);
     }
-    Ok(Some(text))
+    Ok(Some((text, read)))
 }
 
 /// The sequences a statement's `nextval`/`currval`/`setval` calls name, read

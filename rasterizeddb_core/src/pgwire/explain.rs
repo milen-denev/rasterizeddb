@@ -137,7 +137,8 @@ pub(crate) fn parse_explain(sql: &str) -> Option<Result<Explain, (&'static str, 
     if rest.is_empty() {
         return Some(Err(("42601", "EXPLAIN needs a statement".to_string())));
     }
-    explain.statement = rest.to_string();
+    // A `SELECT … INTO t` makes a table, and is run as what does.
+    explain.statement = crate::core::sql_scan::select_into(rest).unwrap_or_else(|| rest.to_string());
     Some(Ok(explain))
 }
 
@@ -725,9 +726,7 @@ where
         let mut root = plan_tree(&lines);
         // How many rows a table has is for whoever may read it.
         if state.principal.may_administer()
-            || super::privilege_statements::check_role(database, &state.principal.name, state.current_tx(), &explain.statement)
-                .await
-                .is_none()
+            || super::privilege_statements::check(database, state, &explain.statement).await.is_none()
         {
             count_rows(database, &mut root).await;
         }

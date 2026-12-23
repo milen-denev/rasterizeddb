@@ -1135,7 +1135,8 @@ async fn run_statements(
                             if let Some(refusal) = dynamic_refusal(&sql) {
                                 return Ok(Err(refusal));
                             }
-                            text = sql;
+                            // Its `INTO` names a table, not a variable.
+                            text = crate::core::sql_scan::select_into(&sql).unwrap_or(sql);
                             dynamic = true;
                         }
                         Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
@@ -4238,6 +4239,19 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
         && !database.has_table(name)
     {
         let _ = crate::core::rql::privileges::rename(database, name, to, tx).await;
+        // What was granted on its columns' sequences too, which are renamed
+        // with it (`block_ddl`).
+        for (sequence, table, column) in crate::core::rql::sequence_catalog::implicit_sequences(database) {
+            use crate::core::rql::sequence;
+            let was = sequence::sequence_name(name, &column);
+            if table == *to
+                && sequence != was
+                && sequence == sequence::sequence_name(to, &column)
+                && sequence::explicit(database.id, &was).is_none()
+            {
+                let _ = crate::core::rql::privileges::rename(database, &was, &sequence, tx).await;
+            }
+        }
         // Its policies follow it: left behind, RLS stayed on (the marker
         // moved with the grants) with no policy, and every row was hidden.
         for mut policy in crate::core::rql::policies::load(database, Some(name), tx).await.unwrap_or_default() {

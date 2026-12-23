@@ -352,7 +352,7 @@ async fn rename_trigger(database: &Arc<Database>, state: &SessionState, name: &s
 
 /// The table `index` is on: one `CREATE INDEX` made, a unique constraint's,
 /// or a primary key's, which is listed as `<table>_pkey`.
-fn table_of_index(database: &Arc<Database>, index: &str) -> Option<String> {
+pub(super) fn table_of_index(database: &Arc<Database>, index: &str) -> Option<String> {
     database
         .index_owner(index)
         .or_else(|| {
@@ -378,7 +378,7 @@ async fn reindex(database: &Arc<Database>, state: &SessionState, what: What, nam
             database
                 .relation_names()
                 .into_iter()
-                .filter(|t| !privileges::is_protected_catalog(t) && !t.starts_with("__") && owns(state, &rows, t))
+                .filter(|t| !crate::core::rql::catalog_views::is_internal(t) && owns(state, &rows, t))
                 .collect()
         }
         (What::Table, Some(table)) => vec![table],

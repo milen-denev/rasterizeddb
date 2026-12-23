@@ -1160,8 +1160,11 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
         "INSERT" | "UPDATE" | "DELETE" | "SELECT" | "WITH" => {
             // `SELECT a, b INTO x, y FROM …`: the query without its `INTO`,
             // whose targets end at the clause that follows them.
-            if first == "SELECT"
+            // After a `WITH` too, whose `INSERT INTO` stands before any
+            // SELECT of its own.
+            if matches!(first.as_str(), "SELECT" | "WITH")
                 && let Some(into) = keyword_at(item, "INTO")
+                && (first == "SELECT" || keyword_at(item, "SELECT").is_some_and(|at| at < into))
             {
                 return into_variables(item, into);
             }
@@ -1450,6 +1453,15 @@ mod tests {
             query: "SELECT sum(v), max(g) FROM src WHERE v > 0".into(),
             strict: true,
         }]);
+        // Behind a `WITH` as well: its targets are variables, never a table.
+        let block = parse_plpgsql("BEGIN WITH x AS (SELECT id FROM src) SELECT max(id) INTO r FROM x; END").unwrap();
+        assert_eq!(block.body, vec![PlStmt::SelectInto {
+            targets: vec!["r".into()],
+            query: "WITH x AS (SELECT id FROM src) SELECT max(id) FROM x".into(),
+            strict: false,
+        }]);
+        let write = "WITH x AS (SELECT 1 AS id) INSERT INTO src SELECT id FROM x";
+        assert_eq!(parse_plpgsql(&format!("BEGIN {write}; END")).unwrap().body, vec![PlStmt::Sql(write.into())]);
 
         // A loop inside an IF inside a handler, each closed by its own END.
         let block = parse_plpgsql(

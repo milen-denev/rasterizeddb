@@ -2139,6 +2139,13 @@ async fn build(
             listed(rows)
         }
         "sequences" | "pg_sequences" => {
+            use crate::core::rql::sequence_catalog;
+            // Its value is for whoever may read it, as in PostgreSQL.
+            let reader = crate::core::cancel::viewer().filter(|v| view == "pg_sequences" && !v.superuser).map(|v| v.user);
+            let implicit = if reader.is_some() { sequence_catalog::implicit_sequences(database) } else { Vec::new() };
+            let readable = |name: &str| {
+                reader.as_deref().is_none_or(|role| sequence_catalog::allowed(database, &acl, role, "currval", name, &implicit))
+            };
             let rows = sequences
                 .iter()
                 .map(|seq| match view {
@@ -2170,8 +2177,8 @@ async fn build(
                         V::I(seq.increment),
                         V::B(seq.cycle),
                         V::I(seq.cache),
-                        seq.last.map_or(V::N, V::I),
-                        owner(&seq.name),
+                        seq.last.filter(|_| readable(&seq.name)).map_or(V::N, V::I),
+                        owner(seq.table.as_deref().unwrap_or(&seq.name)),
                     ],
                 })
                 .collect();
@@ -3002,6 +3009,8 @@ pub(crate) struct SequenceRow {
     pub(crate) cycle: bool,
     pub(crate) cache: i64,
     pub(crate) last: Option<i64>,
+    /// The table whose column it is, for an implicit one: its owner's too.
+    pub(crate) table: Option<String>,
 }
 
 /// Every sequence of `database` as `tx` sees it: each explicit one with its
@@ -3029,6 +3038,7 @@ pub(crate) async fn sequence_rows(
             cycle: def.cycle,
             cache: def.cache,
             last,
+            table: None,
         });
     }
     for (name, table, column) in sequence_catalog::implicit_sequences(database) {
@@ -3060,6 +3070,7 @@ pub(crate) async fn sequence_rows(
             cycle: false,
             cache: 1,
             last: sequence::current(database.id, &name).filter(|v| *v > 0),
+            table: Some(table),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -3068,14 +3079,31 @@ pub(crate) async fn sequence_rows(
 
 /// Tables the engine keeps for itself, which PostgreSQL's catalogue would not
 /// list as user tables.
-/// The engine's own relations, which no catalogue view lists: the `__`
-/// ones, JSON shadow tables, and the role table every database holds (a
+/// The engine's own relations, which no catalogue view lists: its
+/// catalogues, a statement's and a session's temporary tables, the MySQL and
+/// SQL Server front ends' (`__rdb_tmp_`), what a transaction or a conversion
+/// sets aside, JSON shadow tables, and the role table every database holds (a
 /// client listing a new database's tables found `rdb_roles`, a table it never
 /// made; xorm, Doctrine and Liquibase diff against that list).
+///
+/// By their own prefixes, not by `__`: a client's `__t` is a table as any
+/// other, and `pg_dump`, which reads the list, left it out of the dump.
 pub(crate) fn is_internal(name: &str) -> bool {
-    name.starts_with("__")
-        || name.starts_with(crate::core::rql::json_map::SHADOW_TABLE_PREFIX)
-        || name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)
+    use crate::core::database::{PARTITION_FILE_PREFIX, block_ddl, rewrite};
+    name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)
+        || name.starts_with("__")
+            && [
+                "__rdb_",
+                crate::core::rql::cte::TEMP_TABLE_PREFIX,
+                TEMP_PREFIX,
+                crate::core::rql::json_map::SHADOW_TABLE_PREFIX,
+                PARTITION_FILE_PREFIX,
+                rewrite::BACKUP_PREFIX,
+                block_ddl::COPY_PREFIX,
+                block_ddl::ASIDE_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 /// Microseconds as a millisecond literal a `DOUBLE PRECISION` column accepts.
@@ -3265,7 +3293,10 @@ mod tests {
     fn the_engines_own_tables_are_not_user_tables() {
         assert!(is_internal("__cte_x_0_ab"));
         assert!(is_internal("__json_users_doc_1234"));
-        assert!(!is_internal("users"));
+        for own in ["__rdb_views", "__rdb_tmp_tds_1_2_t", "__cat_tables_1f", "__txd_3_1", "rdb_roles"] {
+            assert!(is_internal(own), "{own}");
+        }
+        assert!(!is_internal("users") && !is_internal("__users"));
     }
 
     #[test]

@@ -77,8 +77,14 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
             Resolved { keys: names.into_iter().map(pair).collect(), valid: privileges::SEQUENCE_PRIVILEGES, label: "sequence" }
         }
         Target::AllSequencesInSchema => {
-            let all = crate::core::rql::sequence_catalog::load(database, None, tx).await.map_err(|e| ("XX000", e))?;
-            Resolved { keys: all.into_iter().map(|s| pair(s.name)).collect(), valid: privileges::SEQUENCE_PRIVILEGES, label: "sequence" }
+            use crate::core::rql::sequence_catalog;
+            let all = sequence_catalog::load(database, None, tx).await.map_err(|e| ("XX000", e))?;
+            // The columns' too, as in PostgreSQL.
+            let mut names: Vec<String> = all.into_iter().map(|s| s.name).collect();
+            names.extend(sequence_catalog::owned_sequences(database).into_iter().map(|(name, _, _)| name));
+            names.sort();
+            names.dedup();
+            Resolved { keys: names.into_iter().map(pair).collect(), valid: privileges::SEQUENCE_PRIVILEGES, label: "sequence" }
         }
         Target::Routines { kind, names } => {
             let mut keys = Vec::new();
@@ -264,6 +270,31 @@ async fn set_companion(
     }
 }
 
+/// [`privileges::may_grant`], and for a column's sequence, which has no owner
+/// of its own here, what its table's owner may.
+fn may_grant(database: &Arc<Database>, rows: &[AclRow], me: &str, key: &str, label: &str, privilege: &str) -> bool {
+    use crate::core::rql::{sequence, sequence_catalog};
+    privileges::may_grant(rows, me, key, privilege)
+        || label == "sequence"
+            && sequence::explicit(database.id, key).is_none()
+            && sequence_catalog::table_of(&sequence_catalog::implicit_sequences(database), key)
+                .is_some_and(|table| privileges::owns(rows, me, table))
+}
+
+/// Whether `who` may read the sequence `name`; `None` when it is none.
+async fn may_read_sequence(database: &Arc<Database>, rows: &[AclRow], who: &str, name: &str) -> Option<bool> {
+    use crate::core::rql::{sequence, sequence_catalog};
+    if database.has_table(name) || database.views.contains(name) {
+        return None;
+    }
+    if Box::pin(sequence_catalog::ensure_loaded(database)).await.is_err() {
+        return Some(false);
+    }
+    let all = sequence_catalog::implicit_sequences(database);
+    (sequence::explicit(database.id, name).is_some() || sequence_catalog::table_of(&all, name).is_some())
+        .then(|| sequence_catalog::allowed(database, rows, who, "select", name, &all))
+}
+
 /// `role` as a statement names it, `CURRENT_USER`, `CURRENT_ROLE` and
 /// `SESSION_USER` as the roles they are.
 fn named_role(state: &SessionState, role: String) -> String {
@@ -422,7 +453,7 @@ where
                 }
                 for (table, shown) in &tables {
                     for p in &privs {
-                        if !admin && !privileges::may_grant(&rows, &me, table, privileges::column_privilege(p).map_or(p.as_str(), |(base, _)| base)) {
+                        if !admin && !may_grant(database, &rows, &me, table, label, privileges::column_privilege(p).map_or(p.as_str(), |(base, _)| base)) {
                             return Err(fail("42501", format!("permission denied for {label} {shown}")));
                         }
                         if let Some((base, columns)) = privileges::column_privilege(p) {
@@ -492,7 +523,7 @@ where
                 }
                 for (table, shown) in &tables {
                     for p in &privs {
-                        if !admin && !privileges::may_grant(&rows, &me, table, privileges::column_privilege(p).map_or(p.as_str(), |(base, _)| base)) {
+                        if !admin && !may_grant(database, &rows, &me, table, label, privileges::column_privilege(p).map_or(p.as_str(), |(base, _)| base)) {
                             return Err(fail("42501", format!("permission denied for {label} {shown}")));
                         }
                         if let Some((base, columns)) = privileges::column_privilege(p) {
@@ -843,7 +874,7 @@ where
 /// Fails closed: an ACL that cannot be read refuses, and a relation with no
 /// owner is nobody's but a superuser's (`privileges::allows`). A name that is
 /// no relation (a CTE's, an alias) needs nothing, and the engine's own
-/// relations (`__…`, which only its rewrites write) are not asked about: the
+/// relations are not asked about (`privileges::engine_relation`): the
 /// catalogue guard keeps clients off its catalogues before this.
 pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
     if state.principal.may_administer() {
@@ -853,6 +884,16 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     // no owner for it.
     let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
     check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads, &own).await
+}
+
+/// [`check`] of the client's table DDL that is run as statements the engine
+/// writes for it, which are asked for nothing: before the first of them.
+pub(super) async fn rewritten_ddl_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
+    if state.principal.may_administer() || !state.role_rights() {
+        return None;
+    }
+    let renamed = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
+    check(database, state, renamed.as_deref().unwrap_or(stmt)).await
 }
 
 /// The refusal of a `LOCK TABLE` of a table the role may not lock, as
@@ -1011,6 +1052,39 @@ pub(crate) async fn check_role(
     check_reading(database, me, tx, stmt, &none, &[]).await
 }
 
+/// Whether `stmt` is a `CREATE TABLE IF NOT EXISTS` of a table that is there:
+/// it takes nothing from another's, and as in PostgreSQL is asked for nothing
+/// on it. An application that runs its schema at every start sends these.
+pub(super) fn makes_nothing(database: &Database, stmt: &str) -> bool {
+    use crate::core::rql::views::{TableDdl, table_ddl};
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    !creates_temp_object(stmt)
+        && matches!(table_ddl(stmt), Some(TableDdl::Create { name, if_not_exists: true }) if database.has_table(&name))
+}
+
+/// The tables the foreign keys of a table's DDL name.
+fn referenced_tables(stmt: &str) -> Vec<String> {
+    use crate::core::rql::lock_set;
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"references") {
+        return Vec::new();
+    }
+    let (toks, _) = lock_set::tokens_spanned(stmt);
+    let mut names: Vec<String> = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        if lock_set::is_kw(tok, "REFERENCES")
+            && let Some((name, _, next)) = lock_set::relation_span_at(&toks, i + 1)
+        {
+            // (A body's statement comes with its names as they are written.)
+            let quoted = matches!(toks.get(next - 1), Some(lock_set::Tok::Word { quoted: true, .. }));
+            let name = if quoted { name } else { name.to_lowercase() };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 /// [`check_role`], but for the reads of the relations in `asked`: those a
 /// row security policy put in the statement, asked for when it did. `me`
 /// owns the tables `own` besides those the catalogue says it does.
@@ -1077,6 +1151,10 @@ async fn check_reading(
             TableDdl::Create { .. } => Vec::new(),
         };
         let creating = names.is_empty();
+        let made = match crate::core::rql::views::table_ddl(stmt) {
+            Some(TableDdl::Create { name, .. }) => Some(name),
+            _ => None,
+        };
         for name in names {
             // One that is not there is the engine's to report (42P01, or
             // nothing for `IF EXISTS`).
@@ -1086,6 +1164,22 @@ async fn check_reading(
             if !privileges::owns(&rows, me, &name) {
                 return Some(("42501", format!("must be owner of table {name}")));
             }
+        }
+        // A foreign key tells who writes the row whether the other table has
+        // it, and holds that table's rows: REFERENCES on it is asked for.
+        for name in referenced_tables(stmt) {
+            if makes_nothing(database, stmt) {
+                break;
+            }
+            if made.as_ref() == Some(&name)
+                || privileges::engine_relation(rows, &name)
+                || !relation_exists(database, &name, tx).await
+                || privileges::allows(rows, me, &name, "REFERENCES")
+                || !privileges::granted_columns(rows, me, &name, "REFERENCES").is_empty()
+            {
+                continue;
+            }
+            return Some(("42501", format!("permission denied for table {name}")));
         }
         if !creating {
             return None;
@@ -1116,7 +1210,7 @@ async fn check_reading(
     }
     let locking = locking_read(stmt);
     for r in crate::core::rql::lock_set::relation_references(stmt) {
-        if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
+        if privileges::engine_relation(rows, &r.name) || !relation_exists(database, &r.name, tx).await {
             continue;
         }
         // What this reference does, from the keyword written before it, so
@@ -1128,6 +1222,12 @@ async fn check_reading(
             written_as(stmt, r.span.start).unwrap_or(write)
         };
         if privilege == "SELECT" && asked.contains(&r.name) {
+            continue;
+        }
+        if let Some(allowed) = may_read_sequence(database, rows, me, &r.name).await {
+            if !allowed {
+                return Some(("42501", format!("permission denied for sequence {}", r.name)));
+            }
             continue;
         }
         // A locking read needs UPDATE besides SELECT, as in PostgreSQL: on
@@ -1502,6 +1602,63 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
     refusal.or_else(|| create_refusal(database, &rows, &state.principal.name, stmt))
 }
 
+/// The table index `name` is on: a parent's for one made on it, whatever its
+/// partitions call theirs, then the table that has it, then one only declared
+/// (`declared_indexes`). `None` when there is none, the engine's to report.
+async fn table_of_index(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<String>, String> {
+    use crate::core::rql::{declared_indexes, declared_partitions as dp};
+    if database.has_table(dp::PART_TABLE) {
+        for row in dp::rows(database, &format!("SELECT name, recipe FROM {} WHERE parent = ''", dp::PART_TABLE), tx).await? {
+            let [table, recipe] = row.as_slice() else { continue };
+            let made: Vec<String> = serde_json::from_str(recipe).unwrap_or_default();
+            if made.iter().any(|step| dp::created_index(step).is_some_and(|i| i.eq_ignore_ascii_case(name))) {
+                return Ok(Some(table.clone()));
+            }
+        }
+    }
+    if let Some(table) = alter_objects::table_of_index(database, name) {
+        return Ok(Some(table));
+    }
+    let declared = declared_indexes::try_load(database, tx).await?;
+    Ok(declared_indexes::resolve(&declared, name).map(|d| d.table.clone()))
+}
+
+/// The refusal of a `DROP INDEX` or an `ALTER INDEX` of one on a table that
+/// is not `me`'s, as PostgreSQL gives it.
+async fn index_refusal(
+    database: &Arc<Database>,
+    rows: &[AclRow],
+    me: &str,
+    names: Vec<String>,
+    tx: Option<TxId>,
+) -> Option<(&'static str, String)> {
+    for name in names {
+        match table_of_index(database, &name, tx).await {
+            Ok(Some(table)) if !privileges::owns(rows, me, &table) => {
+                return Some(("42501", format!("must be owner of index {name}")));
+            }
+            Ok(_) => {}
+            Err(e) => return Some(crate::core::rql::privileges::unreadable("index", &e)),
+        }
+    }
+    None
+}
+
+/// Makes `sequence`, which the engine made for a column of `table`, that
+/// table's owner's.
+pub(super) async fn own_with_table(database: &Arc<Database>, state: &SessionState, sequence: &str, table: &str) {
+    let tx = state.current_tx();
+    let rows = privileges::load_shared(database, tx).await.unwrap_or_default();
+    let me = state.principal.name.clone();
+    // (A session's temporary table hides another's of its name.)
+    let temporary = state.temp_tables.iter().any(|t| t.name == table || t.real == table);
+    let owner = privileges::owner_of(&rows, table).filter(|_| !temporary).unwrap_or(&me).to_string();
+    let row = AclRow { relation: sequence.to_string(), grantee: owner, privilege: "OWNER".into(), grantor: me, grantable: false };
+    if let Err(e) = privileges::put(database, &row, tx).await {
+        log::warn!("the owner of \"{sequence}\" could not be recorded: {e}");
+    }
+}
+
 async fn object_ddl_refusal(
     database: &Arc<Database>,
     rows: &[privileges::AclRow],
@@ -1537,6 +1694,15 @@ async fn object_ddl_refusal(
             return Some(("42501", format!("must be owner of table {t}")));
         }
         return None;
+    }
+    if first == "DROP" && second == "INDEX" {
+        let names = crate::core::rql::declared_partitions::dropped_indexes(stmt).unwrap_or_default();
+        return Box::pin(index_refusal(database, rows, me, names, tx)).await;
+    }
+    if first == "ALTER" && second == "INDEX" {
+        let at = if third == "IF" { 4 } else { 2 };
+        let names = words.get(at).map(|w| object_name(w)).into_iter().collect();
+        return Box::pin(index_refusal(database, rows, me, names, tx)).await;
     }
     let trigger = second == "TRIGGER" || (second == "OR" && third == "REPLACE" && up.get(3).is_some_and(|w| w == "TRIGGER"));
     if first == "CREATE" && trigger {
@@ -1690,10 +1856,15 @@ fn view_owner_refusal<'a>(
             return None;
         }
         for r in crate::core::rql::lock_set::relation_references(&view.definition) {
-            if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
+            // (A view of a session's temporary table was made by who had it.)
+            if privileges::engine_relation(rows, &r.name)
+                || r.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+                || !relation_exists(database, &r.name, tx).await
+            {
                 continue;
             }
-            if !privileges::allows(rows, owner, &r.name, privilege) {
+            let sequence = may_read_sequence(database, rows, owner, &r.name).await;
+            if !sequence.unwrap_or_else(|| privileges::allows(rows, owner, &r.name, privilege)) {
                 return Some((
                     "42501",
                     format!("permission denied for table {}: the owner of view {} does not hold {privilege} on it", r.name, view.name),
@@ -1771,10 +1942,11 @@ pub(crate) async fn definer_refusal_of(
             // (`TABLE t` as the SELECT it is, or it named no relation.)
             let body = crate::core::sql_scan::statement_shorthands(&body);
             for r in crate::core::rql::lock_set::relation_references(&body) {
-                if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
+                if privileges::engine_relation(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                     continue;
                 }
-                if !privileges::allows(&rows, owner, &r.name, "SELECT") {
+                let sequence = may_read_sequence(database, &rows, owner, &r.name).await;
+                if !sequence.unwrap_or_else(|| privileges::allows(&rows, owner, &r.name, "SELECT")) {
                     return Some((
                         "42501",
                         format!("permission denied for table {}: the owner of SECURITY DEFINER function {name} does not hold SELECT on it", r.name),
