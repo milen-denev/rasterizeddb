@@ -180,11 +180,18 @@ pub mod settings {
         index_storage_for(dir)
     }
 
+    /// The cores this process may use, asked once: the answer is read from the
+    /// cgroup's files, and an open asks once per index and section.
+    pub fn cores() -> usize {
+        static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+
     /// How many loads run at once, process-wide. 0 (unset) is half the
     /// cores, at least two.
     pub fn max_concurrent_loads() -> usize {
         match MAX_CONCURRENT_LOADS.load(Ordering::Relaxed) {
-            0 => std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2)),
+            0 => (cores() / 2).max(2),
             n => n as usize,
         }
     }

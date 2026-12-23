@@ -431,6 +431,21 @@ struct Args {
     #[arg(long = "partition-max-open", value_name = "N")]
     partition_max_open: Option<usize>,
 
+    /// How many databases open at once when the server starts. 0 (the
+    /// default) decides from the cores and the memory, 8 at most; 1 opens
+    /// them one after the other, as through 1.2.9. The default database
+    /// opens first and alone, and those that share a storage location or
+    /// have key/value stores open in turn.
+    #[arg(long = "open-parallel", value_name = "N", default_value_t = 0)]
+    open_parallel: usize,
+
+    /// How long a starting server reads what each database's first statement
+    /// needs of its catalogue (types, domains, views, functions, triggers and
+    /// grants) before it serves, in milliseconds. What is not read by then is
+    /// read while it serves. 0 serves at once.
+    #[arg(long = "warm-ready-wait-ms", value_name = "MILLISECONDS", default_value_t = 1000)]
+    warm_ready_wait_ms: u64,
+
     /// Cache size in number of entries (default: 100_000)
     #[arg(long = "cache-size", alias = "cache_size", value_name = "N")]
     cache_size: Option<usize>,
@@ -2025,9 +2040,25 @@ fn main() -> std::io::Result<()> {
     // `--supports handover`: exit 0 when this build can take over from a
     // running server (`rasterizeddb_core::handover`).
     if std::env::args().nth(1).as_deref() == Some("--supports") {
+        // `--supports snapshots=<versions>`: exit 0 when it loads the index
+        // snapshots of a build of those versions, and `--supports snapshots`
+        // prints its own (`index_store::versions`).
+        use rasterizeddb_core::core::index_store::versions;
         std::process::exit(match std::env::args().nth(2).as_deref() {
             Some("handover") if cfg!(unix) => 0,
-            _ => 1,
+            Some("snapshots") => {
+                println!("{}", versions::tuple());
+                0
+            }
+            Some(what) => match what.strip_prefix("snapshots=").map(versions::loads) {
+                Some(Ok(())) => 0,
+                Some(Err(why)) => {
+                    eprintln!("the index snapshots would be rebuilt: {why}");
+                    1
+                }
+                None => 1,
+            },
+            None => 1,
         });
     }
     // Before anything else is open: the sockets of the server this one
@@ -2720,6 +2751,9 @@ fn main() -> std::io::Result<()> {
         #[cfg(debug_assertions)]
         let _ = standalone_restore;
 
+        // While nothing is waited for yet: the first login needs it.
+        rasterizeddb_core::auth::seed_random_early();
+
         // Everything above only read. A server taking over from a running
         // one waits here until that one has closed the data directory.
         rasterizeddb_core::handover::take_data();
@@ -2828,6 +2862,8 @@ fn main() -> std::io::Result<()> {
                 }
             }
         }
+
+        rasterizeddb_core::core::database::opening::set_open_parallel(args.open_parallel);
 
         // One catalogue, holding the default database and every other database
         // found under the location. The root directory *is* the default
@@ -3798,6 +3834,13 @@ fn main() -> std::io::Result<()> {
                 std::process::exit(2);
             }
         };
+
+        // What each database's first statement would read of its catalogue.
+        rasterizeddb_core::core::database::opening::read_registries(
+            &catalog,
+            std::time::Duration::from_millis(args.warm_ready_wait_ms),
+        )
+        .await;
 
         rasterizeddb_core::handover::expect_listeners(native.is_some() as usize + pgwire.is_some() as usize);
         let sealing = catalog.clone();

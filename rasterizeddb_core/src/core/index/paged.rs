@@ -331,7 +331,7 @@ pub fn cache() -> &'static BlockCache {
 // ---------------------------------------------------------------------------
 
 const RUN_MAGIC: &[u8; 8] = b"RDBIDXR1";
-const RUN_VERSION: u32 = 1;
+pub(crate) const RUN_VERSION: u32 = 1;
 const FOOTER_MAGIC: &[u8; 4] = b"RIDX";
 const HEADER_LEN: u64 = 16;
 const FOOTER_LEN: u64 = 40;

@@ -589,66 +589,179 @@ pub fn prepare_root(root: &Path) -> Result<(), String> {
         return Ok(());
     }
     switch::recover(root)?;
-    for name in recorded(root) {
-        let dir = root.join(&name);
-        let record = match Record::read(root, &name) {
-            Ok(Some(record)) => record,
-            Ok(None) => continue,
-            Err(e) => {
-                mark_locked(root, &name, e.to_string());
-                log::error!("Database \"{name}\" stays closed: {e}");
-                continue;
-            }
-        };
-        if !dir.exists() {
-            // A create that crashed between its record and its directory,
-            // or a drop between its directory and its record. Nothing was
-            // ever written under this key.
-            log::warn!("Removing the key record of \"{name}\", which has no directory");
-            let _ = remove_durably(&record_path(root, &name));
-            continue;
-        }
-        let policy = match fscrypt::policy(&dir) {
-            Ok(policy) => policy,
-            Err(e) => {
-                let why = format!("its directory's encryption cannot be read ({e})");
-                log::error!("Database \"{name}\" stays closed: {why}");
-                mark_locked(root, &name, why);
-                continue;
-            }
-        };
-        match policy {
-            Policy::V2(id) if id == record.identifier => {}
-            Policy::None if is_empty_dir(&dir) => {
-                // The create crashed between making the directory and
-                // encrypting it: nothing is in it, so it is encrypted now.
-            }
-            _ => {
-                let why = "its directory is not encrypted under the key its record names; it is left as it is"
-                    .to_string();
-                log::error!("Database \"{name}\" stays closed: {why}");
-                mark_locked(root, &name, why);
-                continue;
-            }
-        }
-        match unlock_record(root, &name, &record) {
-            Ok(unlocked) => {
-                if policy == Policy::None {
-                    fscrypt::set_policy(&dir, &unlocked.identifier)
-                        .map_err(|e| format!("could not encrypt the empty directory of \"{name}\": {e}"))?;
+    // Each key is a call to its customer's key service, so several are asked
+    // at once: one that takes its whole timeout keeps no other waiting.
+    let names = recorded(root);
+    let workers = crate::core::database::opening::keys_at_once().min(names.len());
+    if workers <= 1 {
+        return names.iter().try_for_each(|name| prepare_database(root, name));
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed: parking_lot::Mutex<Vec<(usize, String)>> = parking_lot::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some((at, name)) = {
+                    let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    names.get(at).map(|name| (at, name))
+                } {
+                    if let Err(e) = prepare_database(root, name) {
+                        failed.lock().push((at, e));
+                    }
                 }
-                log::info!("Database \"{name}\": key unwrapped by {}", redact_uri(&record.provider));
+            });
+        }
+    });
+    // The first by name, as one after the other would say it.
+    match failed.into_inner().into_iter().min() {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// [`prepare_root`] for one database with a key record. An error is one that
+/// stops the start; a key that cannot be had closes the database alone.
+fn prepare_database(root: &Path, name: &str) -> Result<(), String> {
+    let dir = root.join(name);
+    let record = match Record::read(root, name) {
+        Ok(Some(record)) => record,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            mark_locked(root, name, e.to_string());
+            log::error!("Database \"{name}\" stays closed: {e}");
+            return Ok(());
+        }
+    };
+    if !dir.exists() {
+        // A create that crashed between its record and its directory,
+        // or a drop between its directory and its record. Nothing was
+        // ever written under this key.
+        log::warn!("Removing the key record of \"{name}\", which has no directory");
+        let _ = remove_durably(&record_path(root, name));
+        return Ok(());
+    }
+    let policy = match fscrypt::policy(&dir) {
+        Ok(policy) => policy,
+        Err(e) => {
+            let why = format!("its directory's encryption cannot be read ({e})");
+            log::error!("Database \"{name}\" stays closed: {why}");
+            mark_locked(root, name, why);
+            return Ok(());
+        }
+    };
+    match policy {
+        Policy::V2(id) if id == record.identifier => {}
+        Policy::None if is_empty_dir(&dir) => {
+            // The create crashed between making the directory and
+            // encrypting it: nothing is in it, so it is encrypted now.
+        }
+        _ => {
+            let why = "its directory is not encrypted under the key its record names; it is left as it is"
+                .to_string();
+            log::error!("Database \"{name}\" stays closed: {why}");
+            mark_locked(root, name, why);
+            return Ok(());
+        }
+    }
+    match unlock_record(root, name, &record) {
+        Ok(unlocked) => {
+            if policy == Policy::None {
+                fscrypt::set_policy(&dir, &unlocked.identifier)
+                    .map_err(|e| format!("could not encrypt the empty directory of \"{name}\": {e}"))?;
             }
-            Err(why) => {
-                log::error!("Database \"{name}\" stays closed: {why}");
-                mark_locked(root, &name, why);
-                // A key an earlier open in this process gave the kernel must
-                // not keep it readable.
-                remove_kernel_key(root, &record.identifier);
-            }
+            log::info!("Database \"{name}\": key unwrapped by {}", redact_uri(&record.provider));
+        }
+        Err(why) => {
+            log::error!("Database \"{name}\" stays closed: {why}");
+            mark_locked(root, name, why);
+            // A key an earlier open in this process gave the kernel must
+            // not keep it readable.
+            remove_kernel_key(root, &record.identifier);
         }
     }
     Ok(())
+}
+
+/// Whether a database's key can be had now ([`try_keys`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyTrial {
+    pub database: String,
+    /// Why it cannot, as the open would say it.
+    pub result: Result<(), String>,
+}
+
+/// Asks for the key of every customer-controlled database under `root`,
+/// several at once, and answers within `within`, in the order of their names:
+/// a service that has not answered by then has failed.
+///
+/// For a process about to take over the directory, before it says so: it reads
+/// the key records and asks the key services, with this process's own tokens
+/// and certificates. Nothing is given to the kernel, registered or written,
+/// and each key is wiped as soon as it is known to come, so this may run while
+/// another process serves the databases. The open asks again: a key may be
+/// revoked in between.
+pub fn try_keys(root: &Path, within: std::time::Duration) -> Vec<KeyTrial> {
+    let until = std::time::Instant::now() + within;
+    // One without its directory has nothing to open (`prepare_root`).
+    let names: Vec<String> = recorded(root).into_iter().filter(|name| root.join(name).exists()).collect();
+    let workers = crate::core::database::opening::keys_at_once().min(names.len());
+    let unanswered = || Err(format!("its key service did not answer within {} ms", within.as_millis()));
+    let mut trials: Vec<KeyTrial> =
+        names.iter().map(|name| KeyTrial { database: name.clone(), result: unanswered() }).collect();
+
+    // Threads of their own rather than scoped ones: a call still waiting at
+    // the end is left to its own timeout. They begin nothing after it.
+    let (names, next) = (Arc::new(names), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let (answers, answered) = std::sync::mpsc::channel();
+    for _ in 0..workers {
+        let (root, names, next, answers) = (root.to_path_buf(), names.clone(), next.clone(), answers.clone());
+        let started = std::thread::Builder::new().name("key-trial".to_string()).spawn(move || {
+            while std::time::Instant::now() < until {
+                let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(name) = names.get(at) else { return };
+                if answers.send((at, try_key(&root, name))).is_err() {
+                    return;
+                }
+            }
+        });
+        if let Err(e) = started {
+            log::warn!("A thread to ask for customers' keys could not be started: {e}");
+        }
+    }
+    drop(answers);
+    // Ends early when every thread has: all have answered.
+    while let Ok((at, result)) = answered.recv_timeout(until.saturating_duration_since(std::time::Instant::now())) {
+        trials[at].result = result;
+    }
+    trials
+}
+
+fn try_key(root: &Path, name: &str) -> Result<(), String> {
+    let record = Record::read(root, name)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("database \"{name}\" has no key record"))?;
+    if record.database != name {
+        return Err(format!("the key record of \"{name}\" names database \"{}\"", record.database));
+    }
+    kek::provider(&record.provider)?
+        .unwrap(&record.wrapped, &context(name))
+        .map(drop)
+        .map_err(|e| kek_error(name, e))
+}
+
+/// Why a server that has the databases `open` open must not be replaced after
+/// `trials`: one of them would stay closed. `None` when all would open; one
+/// that is closed already keeps nothing from being replaced.
+pub fn replacement_refused(trials: &[KeyTrial], open: &[String]) -> Option<String> {
+    let mut lost: Vec<String> = Vec::new();
+    for name in open {
+        match trials.iter().find(|t| t.database == *name) {
+            Some(KeyTrial { result: Ok(()), .. }) => {}
+            Some(KeyTrial { result: Err(why), .. }) => lost.push(format!("\"{name}\": {why}")),
+            None => lost.push(format!("\"{name}\": its key was not tried")),
+        }
+    }
+    (!lost.is_empty()).then(|| format!("the new server could not open what is open now: {}", lost.join("; ")))
 }
 
 fn is_empty_dir(dir: &Path) -> bool {

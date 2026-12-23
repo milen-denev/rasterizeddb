@@ -133,6 +133,14 @@ impl DatabaseCatalog {
         self.root.as_deref().is_some_and(|root| tde::is_customer_controlled(Path::new(root), name))
     }
 
+    /// The customer-controlled databases that are open, by name: what a server
+    /// taking this one's place must be able to open (`tde::try_keys`,
+    /// `tde::replacement_refused`).
+    pub fn open_customer_databases(&self) -> Vec<String> {
+        let Some(root) = self.root.as_deref().map(Path::new) else { return Vec::new() };
+        self.names().into_iter().filter(|name| tde::is_customer_controlled(root, name)).collect()
+    }
+
     /// `SHOW DATABASE ENCRYPTION`.
     pub fn encryption_listing(&self) -> Vec<EncryptionListing> {
         let Some(root) = self.root.as_deref().map(Path::new) else {

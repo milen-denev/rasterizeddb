@@ -208,6 +208,16 @@ pub(crate) fn fill_random(out: &mut [u8]) {
     aws_lc_rs::rand::fill(out).expect("AWS-LC's random generator failed");
 }
 
+/// Seeds the generator behind [`fill_random`] on a thread of its own. AWS-LC
+/// gathers the seed when the first random byte is asked for, 30 to 80 ms once
+/// per process, and that was the first login's to wait for.
+pub fn seed_random_early() {
+    let started = std::thread::Builder::new().name("random-seed".to_string()).spawn(|| fill_random(&mut [0u8; 32]));
+    if let Err(e) = started {
+        log::debug!("The random generator is seeded at its first use: {e}");
+    }
+}
+
 /// A nonce built from the printable ASCII SCRAM allows, excluding `,`.
 fn make_nonce() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";

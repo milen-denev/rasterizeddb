@@ -72,7 +72,7 @@ use crate::core::index::sorted::{Sorted, SortedLoad, SortedReject};
 /// This section's layout version.
 pub const INDEX_SECTION_VER: u16 = 2;
 /// The oldest version still read.
-const OLDEST_READ: u16 = 1;
+pub(super) const OLDEST_READ: u16 = 1;
 /// Entries between two restarts.
 pub const RESTART_EVERY: u64 = 16;
 /// Entries a chunk holds at least, unless it is the last: a key whose
@@ -586,7 +586,7 @@ const DECODE_WORKERS: usize = 8;
 /// chunk's first key against the last one's), then its tail.
 pub fn decode(bytes: &[u8], n_slots: u64) -> Result<SortedLoad<KeyBuf>, SectionError> {
     let l = layout(bytes)?;
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(DECODE_WORKERS);
+    let workers = crate::core::index_store::load::settings::cores().min(DECODE_WORKERS);
     let mut load = match (l.n_keys, l.tail) {
         (Some(_), Some(_)) if l.stretches.len() > 1 && workers > 1 => {
             // Each chunk's key count, bounded as the layout bounds the

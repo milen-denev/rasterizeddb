@@ -370,16 +370,16 @@ pub fn violation(message: &str) -> Option<String> {
     Some(format!("invalid input value for enum {}", display_name(ty)))
 }
 
-/// The registry, read from the table once per process.
+/// The registry, read from the table once per process: a read that failed is
+/// made again by the next statement, which must not go on with no types.
 pub async fn ensure_loaded(database: &Arc<Database>) {
     if database.types.loaded.load(Ordering::Acquire) {
         return;
     }
     if database.has_table(TYPE_TABLE) {
-        if let Ok(all) = load(database, None, None).await {
-            for t in all {
-                database.types.note(&t.name);
-            }
+        let Ok(all) = load(database, None, None).await else { return };
+        for t in all {
+            database.types.note(&t.name);
         }
     }
     database.types.loaded.store(true, Ordering::Release);

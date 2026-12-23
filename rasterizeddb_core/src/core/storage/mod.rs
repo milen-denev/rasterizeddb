@@ -2339,7 +2339,13 @@ fn deal(state: &PoolState, root: &str, partitions: &HashMap<String, u64>) -> Str
 /// writes would land on the bytes its records describe, and the replay that
 /// runs once the cause is cleared would put the older records back over them.
 /// The caller refuses instead.
+///
+/// Asking for the log, replaying it and installing it are one step: of two
+/// databases that open at once with this location, the second uses the log the
+/// first installed.
 fn recover_location(path: &str) -> Result<(), String> {
+    let location_lock = crate::core::database::opening::location_lock(path);
+    let _alone = location_lock.lock();
     if crate::core::wal::wal_for(path).is_some() {
         return Ok(());
     }
