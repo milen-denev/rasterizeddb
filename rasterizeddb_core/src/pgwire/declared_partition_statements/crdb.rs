@@ -410,7 +410,10 @@ async fn run(database: &Arc<Database>, state: &mut SessionState, parsed: Result<
             ("IMPORT CRDB", table.clone(), Some(pieces.clone()), probes)
         }
     };
-    if read_only(state) {
+    // A file for the client changes nothing of the user's, as a `COPY … TO` of
+    // any format: a read-only transaction has it too.
+    let only_reads = matches!(&ask, Ask::CopyOut(export, _) if !export.drain);
+    if read_only(state) && !only_reads {
         return Ok((false, Err(refuse("25006", read_only_message(word)))));
     }
     if let Some(refusal) = no_right(database, state, word, &table, pieces.as_ref(), probes).await {
@@ -420,7 +423,18 @@ async fn run(database: &Arc<Database>, state: &mut SessionState, parsed: Result<
         Ok(own) => own,
         Err(failure) => return Ok((false, Err(failure))),
     };
-    let result = match ask {
+    // What the export writes on the way (a table of its own that it drops
+    // again, waiting rows into groups) is the engine's.
+    let held_to_reads = state.transaction.as_mut().is_some_and(|t| only_reads && std::mem::replace(&mut t.read_only, false));
+    let ran = perform(database, state, ask).await;
+    if held_to_reads && let Some(t) = state.transaction.as_mut() {
+        t.read_only = true;
+    }
+    Ok((own_block, ran?))
+}
+
+async fn perform(database: &Arc<Database>, state: &mut SessionState, ask: Ask) -> io::Result<Result<String, Failure>> {
+    Ok(match ask {
         Ask::Statement(Statement::Export { table, pieces, drain, meta, file_id }) => {
             let what = Export { table, columns: Vec::new(), drain, meta, file_id };
             let done = Box::pin(export(database, state, what, To::Table(pieces.clone()))).await?;
@@ -435,8 +449,7 @@ async fn run(database: &Arc<Database>, state: &mut SessionState, parsed: Result<
         Ask::Statement(Statement::Import { table, pieces, once, set, publish }) => {
             Box::pin(import(database, state, table, &pieces, once, set, publish)).await?
         }
-    };
-    Ok((own_block, result))
+    })
 }
 
 /// Why the session's role may not do what `probes` do, or what a file does

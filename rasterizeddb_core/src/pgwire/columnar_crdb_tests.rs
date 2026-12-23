@@ -688,3 +688,27 @@ async fn a_topic_the_role_may_not_write_to_is_refused_as_that() {
     ok(&db, &mut s, "GRANT PRODUCE ON TOPIC imports TO loader").await;
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM t").await, "0");
 }
+
+/// A file for the client is a read: a read-only transaction has it, and stays
+/// read-only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_transaction_copies_a_table_out() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (t, using) in [("ro_c", " USING column_only"), ("ro_r", "")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, a TEXT){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 'x'), (2, 'y')")).await;
+        ok(&db, &mut s, "BEGIN READ ONLY").await;
+        let (file, done) = copied(&db, &mut s, &format!("COPY {t} TO STDOUT (FORMAT crdb)")).await;
+        done.unwrap_or_else(|e| panic!("{t}: {e}"));
+        assert!(failed(&db, &mut s, &format!("INSERT INTO {t} VALUES (3, 'z')")).await.contains("25006"), "{t}");
+        ok(&db, &mut s, "ROLLBACK").await;
+        ok(&db, &mut s, &format!("CREATE TABLE {t}_in (id INT, a TEXT) USING column_only")).await;
+        copy_in(&db, &mut s, &format!("{t}_in"), &file).await.unwrap();
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t}_in")).await, "2");
+        ok(&db, &mut s, "BEGIN READ ONLY").await;
+        let (_, drained) = copied(&db, &mut s, &format!("COPY {t} TO STDOUT (FORMAT crdb, DRAIN)")).await;
+        assert!(drained.unwrap_err().contains("25006"), "{t}");
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+}
