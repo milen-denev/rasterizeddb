@@ -792,6 +792,20 @@ fn strip_zone(text: &str) -> (&str, Option<i32>) {
     (text, None)
 }
 
+/// The offset a time of day written without one has in the session's zone: on
+/// the date written before it, or today, as PostgreSQL reads it.
+fn session_offset_at(text: &str, micros: i64) -> Option<i32> {
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() {
+        return Some(0);
+    }
+    const DAY: i64 = 86_400_000_000;
+    let written = text.split_once(' ').and_then(|(date, _)| parse_date(date)).map(|d| i64::from(d) + i64::from(PG_EPOCH_DAYS));
+    let day = written.unwrap_or_else(|| zone.to_local(crate::core::statement_clock::transaction_us()).div_euclid(DAY));
+    let wall = day.checked_mul(DAY)?.checked_add(micros)?;
+    i32::try_from((wall - zone.to_utc(wall)) / 1_000_000).ok()
+}
+
 /// Parses a `TIMETZ` into its 12 wire bytes.
 ///
 /// The stored offset is seconds *west* of Greenwich, negated from the text
@@ -810,7 +824,10 @@ pub fn parse_timetz(text: &str) -> Option<Vec<u8>> {
     if negative || !(0..=86_400_000_000).contains(&micros) {
         return None;
     }
-    let offset_east = zone.unwrap_or(0);
+    let offset_east = match zone {
+        Some(east) => east,
+        None => session_offset_at(text, micros)?,
+    };
     let mut out = Vec::with_capacity(TIMETZ_LEN);
     out.extend_from_slice(&micros.to_be_bytes());
     out.extend_from_slice(&(-offset_east).to_be_bytes());
@@ -828,8 +845,13 @@ pub fn format_timetz(bytes: &[u8]) -> Option<String> {
     let mut out = format_time_of_day(micros);
     out.push(sign);
     out.push_str(&format!("{:02}", hours));
-    if minutes != 0 {
+    let seconds = magnitude % 60;
+    if minutes != 0 || seconds != 0 {
         out.push_str(&format!(":{:02}", minutes));
+    }
+    // An offset before standard time (`+01:33:16`).
+    if seconds != 0 {
+        out.push_str(&format!(":{:02}", seconds));
     }
     Some(out)
 }
@@ -1180,6 +1202,15 @@ pub fn range_element(db_type: &DbType) -> Option<DbType> {
     })
 }
 
+/// The element type a range's bounds are read and written as text by: a
+/// `tsrange`'s as `timestamp`, in a session whose zone is not UTC.
+pub(crate) fn range_text_element(db_type: &DbType) -> Option<DbType> {
+    if *db_type == DbType::TSRANGE && !crate::core::session_zone::current().is_utc() {
+        return Some(DbType::TIMESTAMP);
+    }
+    range_element(db_type)
+}
+
 /// Whether a range type's element has a step, so `[1,10]` and `[1,11)` are the
 /// same range and PostgreSQL stores both in the second form.
 ///
@@ -1203,10 +1234,12 @@ pub(crate) fn encode_range_element(element: &DbType, text: &str) -> Option<Vec<u
             let unscaled = crate::core::value_codec::parse_decimal(text)?;
             Some(crate::core::value_codec::encode_pg_numeric(unscaled))
         }
-        DbType::DATETIME => {
-            // (A range's element type does not say whether it has a zone: a
-            // bare text is UTC's in every session, as it is shown.)
-            let us = crate::core::session_zone::in_utc(|| crate::core::value_codec::parse_timestamp_us(text))?;
+        DbType::DATETIME | DbType::TIMESTAMP => {
+            let us = if *element == DbType::TIMESTAMP {
+                crate::core::value_codec::parse_timestamp_local_us(text)?
+            } else {
+                crate::core::value_codec::parse_timestamp_us(text)?
+            };
             Some(
                 (us - crate::core::value_codec::PG_EPOCH_OFFSET_US)
                     .to_be_bytes()
@@ -1223,7 +1256,11 @@ pub(crate) fn format_range_element(element: &DbType, bytes: &[u8]) -> Option<Str
         DbType::I32 => Some(be_i32(bytes, 0)?.to_string()),
         DbType::I64 => Some(be_i64(bytes, 0)?.to_string()),
         DbType::DECIMAL => decode_pg_numeric(bytes),
-        DbType::DATETIME => {
+        DbType::DATETIME if !crate::core::session_zone::current().is_utc() => {
+            let us = be_i64(bytes, 0)? + crate::core::value_codec::PG_EPOCH_OFFSET_US;
+            Some(format!("\"{}\"", crate::core::value_codec::show_timestamptz_us(us)))
+        }
+        DbType::DATETIME | DbType::TIMESTAMP => {
             let us = be_i64(bytes, 0)? + crate::core::value_codec::PG_EPOCH_OFFSET_US;
             Some(format!(
                 "\"{}\"",
@@ -1345,6 +1382,7 @@ pub(crate) fn split_range_body(body: &str) -> Vec<String> {
 /// them (`range_ops::literal_bounds_cross` says which).
 pub fn parse_range(db_type: &DbType, text: &str) -> Option<Vec<u8>> {
     let element = range_element(db_type)?;
+    let as_text = range_text_element(db_type)?;
     let text = text.trim();
 
     if text.eq_ignore_ascii_case("empty") {
@@ -1375,12 +1413,12 @@ pub fn parse_range(db_type: &DbType, text: &str) -> Option<Vec<u8>> {
     let mut lower = if raw_lower.is_empty() {
         None
     } else {
-        Some(encode_range_element(&element, raw_lower)?)
+        Some(encode_range_element(&as_text, raw_lower)?)
     };
     let mut upper = if raw_upper.is_empty() {
         None
     } else {
-        Some(encode_range_element(&element, raw_upper)?)
+        Some(encode_range_element(&as_text, raw_upper)?)
     };
 
     if lower.is_none() {
@@ -1513,7 +1551,7 @@ pub fn decode_range(db_type: &DbType, bytes: &[u8]) -> Option<RangeValue> {
 }
 
 pub fn format_range(db_type: &DbType, bytes: &[u8]) -> Option<String> {
-    let element = range_element(db_type)?;
+    let element = range_text_element(db_type)?;
     let range = decode_range(db_type, bytes)?;
     if range.empty {
         return Some("empty".to_string());
@@ -1523,7 +1561,8 @@ pub fn format_range(db_type: &DbType, bytes: &[u8]) -> Option<String> {
     // client read the UTC instant as its local time.
     let zoned = |text: String| -> String {
         match (db_type, text.strip_suffix('"')) {
-            (DbType::TSTZRANGE, Some(inner)) => format!("{inner}+00\""),
+            // (In another zone than UTC the bound's text has its offset.)
+            (DbType::TSTZRANGE, Some(inner)) if crate::core::session_zone::current().is_utc() => format!("{inner}+00\""),
             _ => text,
         }
     };

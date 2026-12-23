@@ -224,6 +224,27 @@ pub(crate) fn current<'a>(database: Option<u64>, expression: &'a str, written: O
     })
 }
 
+/// [`current`] for a default or a check, in the session's zone. A bare
+/// `timestamptz` constant the client wrote is UTC's (another zone's was kept
+/// with its offset); one in a function's body is the session's, as the body
+/// is read by whoever calls it. `is_instant` tells the `timestamptz` columns.
+pub(crate) fn current_here<'a>(
+    database: Option<u64>,
+    expression: &'a str,
+    written: Option<&str>,
+    is_instant: &dyn Fn(&str) -> bool,
+) -> Result<Cow<'a, str>, String> {
+    use crate::core::sql_scan::literals_as_instants;
+    let Some(client) = written.filter(|_| !crate::core::session_zone::current().is_utc()) else {
+        return current(database, expression, written);
+    };
+    let (expression, client) = crate::core::session_zone::in_utc(|| {
+        (literals_as_instants(expression, is_instant), literals_as_instants(client, is_instant))
+    });
+    let resolved = current(database, &expression, Some(&client))?;
+    Ok(Cow::Owned(literals_as_instants(&resolved, is_instant).into_owned()))
+}
+
 /// `text`, a client's expression in a declaration, with its calls put in;
 /// `None` when it calls no function of `database`. The functions are read as
 /// `tx` sees them, not taken from what is kept: a peer that runs the

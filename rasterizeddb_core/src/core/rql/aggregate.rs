@@ -1069,6 +1069,15 @@ impl SelectItem {
             {
                 DbType::TIMESTAMP
             }
+            // `lag(p) OVER (…)`, in a session whose zone is not UTC: shown as
+            // an instant there, the value itself was another.
+            SelectItem::Window { spec, .. }
+                if !crate::core::session_zone::current().is_utc()
+                    && self.result_type() == DbType::DATETIME
+                    && spec.yields_timestamp() =>
+            {
+                DbType::TIMESTAMP
+            }
             _ => self.result_type(),
         }
     }
@@ -5581,7 +5590,7 @@ fn array_element_text(text: &str) -> String {
 /// A `timestamptz` as PostgreSQL's JSON writes it: `T` between the date and
 /// the time, and the offset as `±HH:MM` (`2026-01-02T03:04:05+00:00`) where
 /// the text form has `+00`.
-fn json_timestamptz(rendered: &str) -> String {
+pub(crate) fn json_timestamptz(rendered: &str) -> String {
     let mut out = rendered.replacen(' ', "T", 1);
     let bytes = out.as_bytes();
     let n = bytes.len();

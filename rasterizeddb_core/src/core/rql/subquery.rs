@@ -1969,9 +1969,13 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         DbType::DATETIME | DbType::TIMESTAMP => {
             // Its stored microseconds, which either type reads back as they
             // are: with UTC's offset once a bare text would be read in the
-            // session's zone.
+            // session's zone. One said to be a `TIMESTAMP` is a wall clock,
+            // and bare: a `timestamptz` that reads it takes the instant it
+            // names here, as PostgreSQL's cast does. (`DATETIME` alone does
+            // not say which of the two it is; a caller that knows it is an
+            // instant writes [`zoned_timestamp_literal`].)
             let us = i64::from_le_bytes(le::<8>(bytes)?);
-            value_codec::quote_sql(&if crate::core::session_zone::current().is_utc() {
+            value_codec::quote_sql(&if *db_type == DbType::TIMESTAMP || crate::core::session_zone::current().is_utc() {
                 value_codec::format_timestamp_us(us)
             } else {
                 value_codec::format_timestamptz_us(us)
@@ -2171,6 +2175,12 @@ pub fn subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Opt
 /// …)` read it as a date and matched the whole day. A scalar subquery's value
 /// is not written so: it also stands in select lists, typed by other means.
 pub fn compared_subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Option<String> {
+    // In a zone other than UTC the type is always said for an instant: its
+    // text, read by a `timestamp` or a `date`, would be another value. (The
+    // rows come from `executor::run_subquery_for`, which tells the two apart.)
+    if *db_type == DbType::DATETIME && !crate::core::session_zone::current().is_utc() {
+        return zoned_timestamp_literal(bytes).map(|literal| format!("{literal}::timestamptz"));
+    }
     let literal = subquery_literal(db_type, bytes, exact_text)?;
     Some(
         if matches!(db_type, DbType::TIMESTAMP | DbType::DATETIME)

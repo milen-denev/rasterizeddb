@@ -813,9 +813,10 @@ pub(crate) async fn drop_column(
 
 /// `ALTER COLUMN name TYPE timestamp` or `TYPE timestamptz` on a column of
 /// the other: the field record's `without_time_zone` flag rewritten, in one
-/// log transaction. No row changes. The two are the same eight bytes, and the
-/// session time zone is UTC, so PostgreSQL's conversion between them keeps
-/// every value's microseconds as they are.
+/// log transaction. No row changes: the two are the same eight bytes, and in
+/// a session whose zone is UTC PostgreSQL's conversion between them keeps
+/// every value's microseconds as they are. Another session's rows are
+/// rewritten instead (`executor::retype_using`).
 pub(crate) async fn set_time_zone(
     table: &str,
     io_schema: &Arc<DbStorageProvider>,

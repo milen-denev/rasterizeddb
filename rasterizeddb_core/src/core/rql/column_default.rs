@@ -246,9 +246,10 @@ impl ColumnDefault {
     }
 
     /// The expression a row of `database` is given its value from now: its
-    /// functions are the ones that exist (`stored_calls::current`).
+    /// functions are the ones that exist, their bodies read in the session's
+    /// zone (`stored_calls::current_here`).
     pub(crate) fn current(&self, database: u64) -> Result<std::borrow::Cow<'_, str>, String> {
-        super::stored_calls::current(Some(database), &self.expression, self.written.as_deref())
+        super::stored_calls::current_here(Some(database), &self.expression, self.written.as_deref(), &|_| false)
     }
 }
 
@@ -543,7 +544,18 @@ fn evaluate_in(
             return Ok(crate::core::value_codec::widened_real_text(v));
         }
     }
-    let text = strip_array_literal_cast(strip_redundant_cast(peel_enclosing_parens(expression.trim())));
+    let whole = peel_enclosing_parens(expression.trim());
+    let text = strip_array_literal_cast(strip_redundant_cast(whole));
+    // The cast says whether the constant is an instant or a wall clock, which
+    // another zone than UTC tells apart.
+    if database.is_some()
+        && matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP | DbType::DATE)
+        && text.len() != whole.len()
+        && text.starts_with('\'')
+        && !crate::core::session_zone::current().is_utc()
+    {
+        return general_default(whole, db_type, database);
+    }
     let upper = text.to_ascii_uppercase();
 
     if text.is_empty() || upper == "NULL" {
@@ -730,7 +742,16 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
             text
         )
     };
-    let spelled = cstring_free(text);
+    let mut spelled = cstring_free(text);
+    let zoned = !crate::core::session_zone::current().is_utc();
+    if zoned && database.is_some() {
+        // A bare constant was declared by a UTC session; another one's keeps
+        // its offset (`executor::declared_in_this_zone`).
+        let said = crate::core::session_zone::in_utc(|| {
+            crate::core::sql_scan::literals_as_instants(&spelled, &|_| false).into_owned()
+        });
+        spelled = said;
+    }
     let expr = crate::core::rql::expr::parse(&spelled, &[]).map_err(|e| refused(&e))?;
     // Declared, not yet inserted: the expression reads, and that is all a
     // declaration asks (a constant's range is checked by `validate`'s caller
@@ -739,9 +760,18 @@ fn general_default(text: &str, db_type: &DbType, database: Option<u64>) -> Resul
         return Ok(String::new());
     }
     let value = crate::core::rql::expr::eval(&expr, &crate::core::row::row::Row::default(), &[])?;
-    let crate::core::rql::expr::Value::Data { .. } = &value else {
+    let crate::core::rql::expr::Value::Data { bytes, db_type: made } = &value else {
         return Ok("NULL".to_string());
     };
+    // A wall clock is written without an offset, so a `timestamptz` column
+    // reads it in the session's zone; an instant below keeps its own.
+    if zoned
+        && matches!(made, DbType::DATETIME | DbType::TIMESTAMP)
+        && (*made == DbType::TIMESTAMP || crate::core::rql::zoned::is_wall(&expr))
+        && let Ok(us) = <[u8; 8]>::try_from(bytes.as_slice())
+    {
+        return Ok(format!("'{}'", crate::core::value_codec::format_timestamp_us(i64::from_le_bytes(us))));
+    }
     let text = match crate::core::rql::expr::coerce_to_public(value, &DbType::STRING) {
         crate::core::rql::expr::Value::Data { bytes, .. } => String::from_utf8_lossy(&bytes).into_owned(),
         crate::core::rql::expr::Value::Null => return Ok("NULL".to_string()),

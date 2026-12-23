@@ -969,6 +969,9 @@ fn tokenize_inner<'a>(
             _ => return Err(format!("unexpected character '{}'", c as char)),
         }
     }
+    if !crate::core::session_zone::current().is_utc() {
+        timestamps_of_two_kinds(&mut out, schema)?;
+    }
     local_timestamp_literals(&mut out, schema);
 
     // `0.12345678912300000001 > a`: read before the column, so with no
@@ -1034,6 +1037,89 @@ fn canonicalize_bpchar_literals(out: &mut SmallVec<[Token; 36]>, schema: &SmallV
             }
         }
     }
+}
+
+/// In a session whose zone is not UTC: every comparison of a `timestamp` with
+/// a `timestamptz`, a column, an expression or a constant, as the comparison
+/// of two instants that PostgreSQL makes of it. The scan compares the stored
+/// numbers, so the `timestamp` side becomes its cast, which the evaluator
+/// computes; one that cannot be made is an error, never a comparison of the
+/// numbers as they are.
+fn timestamps_of_two_kinds(out: &mut SmallVec<[Token; 36]>, schema: &SmallVec<[SchemaField; 20]>) -> Result<(), String> {
+    use crate::core::value_codec::{format_timestamp_us, format_timestamptz_us, parse_timestamp_local_us, parse_timestamp_us};
+    /// `Some(true)` for a `timestamp`, `Some(false)` for a `timestamptz`.
+    fn wall(t: Option<&Token>, schema: &[SchemaField]) -> Option<bool> {
+        match t? {
+            Token::Ident((name, DbType::DATETIME, wo)) => schema
+                .iter()
+                .find(|f| f.write_order == *wo && !f.is_deleted && f.name == *name)
+                .map(|f| f.without_time_zone),
+            Token::Evaluated(operand) if matches!(operand.db_type, DbType::DATETIME | DbType::TIMESTAMP) => {
+                Some(operand.is_local_timestamp() || operand.db_type == DbType::TIMESTAMP)
+            }
+            _ => None,
+        }
+    }
+    let comparison = |t: Option<&Token>| {
+        matches!(t, Some(Token::Op(op)) if matches!(op.as_str(), "=" | "==" | "!=" | "<>" | "<" | "<=" | ">" | ">="))
+    };
+    // `timestamptz '…'`, a literal and its cast: the one literal, in the form
+    // its kind has here.
+    let mut j = 0;
+    while j + 1 < out.len() {
+        let kind = match (&out[j], &out[j + 1]) {
+            (Token::StringLit(_), Token::Cast(DbType::DATETIME)) => Some(false),
+            (Token::StringLit(_), Token::Cast(DbType::TIMESTAMP)) => Some(true),
+            _ => None,
+        };
+        let beside = (j >= 2 && comparison(out.get(j - 1)) && wall(out.get(j - 2), schema).is_some())
+            || (comparison(out.get(j + 2)) && wall(out.get(j + 3), schema).is_some());
+        if let (Some(bare), true) = (kind, beside)
+            && let Token::StringLit(text) = &mut out[j]
+        {
+            let read = if bare {
+                parse_timestamp_local_us(text).map(format_timestamp_us)
+            } else {
+                parse_timestamp_us(text).map(crate::core::rql::zoned::instant_text)
+            };
+            if let Some(read) = read {
+                *text = read;
+                out.remove(j + 1);
+            }
+        }
+        j += 1;
+    }
+    let lifted = |t: &Token| -> Result<Token, String> {
+        let text = match t {
+            Token::Ident((name, ..)) => format!("({})::timestamptz", crate::core::rql::views::quote_ident(name)),
+            Token::Evaluated(operand) => format!("({})::timestamptz", operand.text),
+            _ => return Err("a timestamp could not be read in the session's time zone".to_string()),
+        };
+        crate::core::processor::transformer::EvaluatedOperand::new(&text, schema)
+            .map(|operand| Token::Evaluated(std::sync::Arc::new(operand)))
+    };
+    for j in 1..out.len().saturating_sub(1) {
+        if !comparison(out.get(j)) {
+            continue;
+        }
+        let marked = |t: &Token| matches!(t, Token::StringLit(text) if crate::core::rql::zoned::is_marked_instant(text));
+        let (a, b) = (wall(out.get(j - 1), schema), wall(out.get(j + 1), schema));
+        for (side, constant, kind, other) in [(j - 1, j + 1, a, b), (j + 1, j - 1, b, a)] {
+            let instant = marked(&out[constant]);
+            if kind == Some(true) && (instant || other == Some(false)) {
+                out[side] = lifted(&out[side])?;
+            }
+            // Its microseconds, in the form every reader takes as they are.
+            if kind.is_some()
+                && instant
+                && let Token::StringLit(text) = &mut out[constant]
+                && let Some(us) = parse_timestamp_us(text)
+            {
+                *text = format_timestamptz_us(us);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A string compared with a `timestamp` (without time zone) column, read as

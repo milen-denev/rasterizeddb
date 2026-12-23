@@ -73,9 +73,11 @@ pub(super) fn to_arg(value: &Value, how: u8) -> Result<Arg, String> {
     Ok(match db_type {
         // A `timestamptz` and a `timestamp` are the same eight bytes: the
         // declared type says which is an instant, and an instant is shown
-        // with its offset. `new Date` read it as local time without one.
-        DbType::DATETIME | DbType::TIMESTAMP if how == b'z' && bytes.len() == 8 => {
-            Arg::Text(value_codec::format_timestamptz_us(i64::from_le_bytes(bytes.as_slice().try_into().expect("eight bytes"))))
+        // in the session's zone with its offset. `new Date` read it as local
+        // time without one. A `timestamp` has none in any zone.
+        DbType::DATETIME | DbType::TIMESTAMP if bytes.len() == 8 => {
+            let us = i64::from_le_bytes(bytes.as_slice().try_into().expect("eight bytes"));
+            Arg::Text(if how == b'z' { value_codec::show_timestamptz_us(us) } else { value_codec::format_timestamp_us(us) })
         }
         DbType::BOOL => Arg::Bool(bytes.first().is_some_and(|b| *b != 0)),
         DbType::I8 | DbType::I16 | DbType::I32 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::I64 => {
@@ -136,6 +138,16 @@ mod tests {
         let at = 1_709_202_896_000_000i64.to_le_bytes();
         assert_eq!(text(value(DbType::DATETIME, &at), b'-'), "2024-02-29 10:34:56");
         assert_eq!(text(value(DbType::DATETIME, &at), b'z'), "2024-02-29 10:34:56+00");
+        // In a session of another zone the instant is on its wall clock, and
+        // the `timestamp` as it was.
+        let clock = crate::core::statement_clock::StatementClock {
+            zone: crate::core::session_zone::SessionZone::Fixed(2 * 3600),
+            ..crate::core::statement_clock::StatementClock::starting(None)
+        };
+        crate::core::statement_clock::on_thread(Some(clock), || {
+            assert_eq!(text(value(DbType::DATETIME, &at), b'-'), "2024-02-29 10:34:56");
+            assert_eq!(text(value(DbType::DATETIME, &at), b'z'), "2024-02-29 12:34:56+02");
+        });
         // What a number does not hold is not made one.
         assert_eq!(to_arg(&value(DbType::I64, &MAX_SAFE.to_le_bytes()), b'-').unwrap(), Arg::Int(MAX_SAFE));
         assert_eq!(to_arg(&value(DbType::I64, &(MAX_SAFE + 1).to_le_bytes()), b'-').unwrap(), Arg::BigInt(MAX_SAFE + 1));

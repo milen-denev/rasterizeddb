@@ -859,15 +859,30 @@ impl<'a> Planner<'a> {
                 if ls.len() != rs.len() {
                     return Err("a set operation of different shapes".into());
                 }
-                let to = ls.iter().zip(&rs).map(|(a, b)| expr::union_type(a, b)).collect::<Result<Vec<_>, String>>()?;
+                let mut to = ls.iter().zip(&rs).map(|(a, b)| expr::union_type(a, b)).collect::<Result<Vec<_>, String>>()?;
+                // In a zone other than UTC a `timestamptz` beside a `timestamp`
+                // or a date makes the column one, and the others are moved.
+                let moved = !crate::core::session_zone::current().is_utc();
+                if moved {
+                    let instant = |t: &(Ty, DbType)| t.0 == Ty::Ts && t.1 == DbType::DATETIME;
+                    for (to, (a, b)) in to.iter_mut().zip(ls.iter().zip(&rs)) {
+                        if to.0 == Ty::Ts {
+                            to.1 = if instant(a) || instant(b) { DbType::DATETIME } else { DbType::TIMESTAMP };
+                        }
+                    }
+                }
                 let mut inputs = Vec::with_capacity(2);
                 for (plan, is) in [(l.plan, ls), (r.plan, rs)] {
-                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!matches!(a.0, Ty::Int | Ty::F64) || a.1 == b.1)) {
+                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!(matches!(a.0, Ty::Int | Ty::F64) || moved && a.0 == Ty::Ts) || a.1 == b.1)) {
                         inputs.push(plan);
                         continue;
                     }
                     let exprs = is.into_iter().zip(&to).enumerate();
-                    let exprs = exprs.map(|(i, ((ty, db), to))| expr::cast_to(BE::col(i, ty, db), to.0, to.1.clone()));
+                    let exprs = exprs.map(|(i, ((ty, db), to))| {
+                        let col = BE::col(i, ty, db);
+                        let col = if to.0 == Ty::Ts && to.1 == DbType::DATETIME { expr::to_instant(col)? } else { col };
+                        expr::cast_to(col, to.0, to.1.clone())
+                    });
                     inputs.push(Plan::Project { input: Box::new(plan), exprs: exprs.collect::<Result<_, _>>()? });
                 }
                 if *op != SetOp::Union {
@@ -2104,6 +2119,9 @@ fn join_keys(a: (BE, &Expr, &Scope), b: (BE, &Expr, &Scope)) -> Result<(BE, BE),
 }
 
 fn coerce_keys(a: BE, b: BE) -> Result<(BE, BE), String> {
+    // A `timestamp` or a date beside a `timestamptz` is the instant it names
+    // in the session's zone (nothing to do under UTC).
+    let (a, b) = expr::in_one_zone(a, b)?;
     let (a, b) = (expr::plain(a), expr::plain(b));
     if a.ty.only_shown() || b.ty.only_shown() {
         return Err("a join by values the engine only shows".into());

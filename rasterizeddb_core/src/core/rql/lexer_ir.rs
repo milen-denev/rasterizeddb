@@ -1500,7 +1500,9 @@ pub(crate) fn encode_column_value(
                 target.scale = scale;
                 crate::core::rql::expr::eval_into(&expr, &empty, &[], &target)
             }
+            // A timestamp of the other kind, as its assignment cast makes it.
             _ => crate::core::rql::expr::eval(&expr, &empty, &[])
+                .and_then(|v| crate::core::rql::zoned::assigned(v, &expr, &schema_field.literal_type()))
                 .and_then(|v| crate::core::rql::expr::to_integer_column(v, &schema_field.db_type)),
         }
         .map_err(refuse)

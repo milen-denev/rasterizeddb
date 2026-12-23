@@ -963,6 +963,239 @@ pub fn query_deps(query: &str) -> Vec<String> {
     out
 }
 
+/// A view's query with each bare constant it reads as a `timestamptz` given
+/// its offset in the current zone, as PostgreSQL reads it when the view is
+/// made: `w >= '2026-07-01'` found other rows for each reader's zone. The
+/// kinds are those of the tables it reads, through other views too; a name
+/// two of them give two kinds is left as written, as is one the query gives a
+/// value of its own ([`names_defined`]). With `utc` the constants
+/// are UTC's, those of a view a UTC session made.
+pub async fn constants_with_offsets(database: &Arc<Database>, query: &str, utc: bool, tx: Option<TxId>) -> Result<String, String> {
+    use crate::core::db_type::DbType;
+    if !query.contains('\'') {
+        return Ok(query.to_string());
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut left = query_deps(query);
+    let mut kinds: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    while let Some(name) = left.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        let columns: Option<Vec<(String, bool)>> = database.schema_view(&name).map(|table| {
+            let live = table.schema().fields.iter().filter(|f| !f.is_deleted);
+            live.map(|f| (f.name.to_ascii_lowercase(), f.literal_type() == DbType::DATETIME)).collect()
+        });
+        match columns {
+            Some(columns) => {
+                for (column, instant) in columns {
+                    kinds.entry(column).and_modify(|i| *i &= instant).or_insert(instant);
+                }
+            }
+            None => {
+                if let Some(view) = lookup(database, &name, tx).await? {
+                    // What the view itself names is not its tables' column.
+                    for (defined, _) in names_defined(&view.definition) {
+                        kinds.insert(defined, false);
+                    }
+                    left.extend(view.deps);
+                }
+            }
+        }
+        seen.push(name);
+    }
+    let defined = names_defined(query);
+    let instant = |name: &str, at: usize| {
+        let name = name.to_ascii_lowercase();
+        kinds.get(&name).copied().unwrap_or(false)
+            && !defined.iter().any(|(own, unseen)| *own == name && !unseen.contains(&at))
+    };
+    let read = || crate::core::sql_scan::literals_as_instants_at(query, &instant).into_owned();
+    Ok(if utc { crate::core::session_zone::in_utc(read) } else { read() })
+}
+
+/// The names `query` gives to values of its own, lowercased, each with the
+/// part of the text that does not see it: a select item's alias, or the name
+/// it has without one (`w::date` is `w`), which the query it is an item of
+/// reads as its tables' column still; and the columns a list or an alias
+/// names (`x(a, b)`, `unnest(…) AS a`), seen everywhere. An item that is just
+/// a column under its own name defines nothing. Where the text could be read
+/// two ways a name too many is given, never one too few.
+fn names_defined(query: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    use crate::core::rql::lock_set::{Tok, tokens_spanned, word_text};
+    /// Words that are neither an alias written without `AS` nor the end of a
+    /// value.
+    const KEYWORDS: &[&str] = &[
+        "SELECT", "DISTINCT", "ALL", "ANY", "SOME", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "BY", "LIMIT", "OFFSET",
+        "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "INTO", "WITH", "RECURSIVE", "MATERIALIZED", "VALUES",
+        "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "OUTER", "LATERAL", "ON", "USING", "ONLY", "AS",
+        "AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "SIMILAR", "ESCAPE", "BETWEEN", "SYMMETRIC", "EXISTS", "CASE",
+        "WHEN", "THEN", "ELSE", "OVER", "FILTER", "WITHIN", "COLLATE", "ARRAY", "TABLESAMPLE",
+    ];
+    const ENDS_ITEMS: &[&str] = &[
+        "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT",
+        "WINDOW", "INTO",
+    ];
+    /// What a parenthesis holds: where its select item being read began, and
+    /// which of the names found are its select list's.
+    struct Level {
+        open: usize,
+        item: Option<usize>,
+        cast: bool,
+        named: Vec<usize>,
+    }
+
+    let (toks, spans) = tokens_spanned(query);
+    let word = |k: usize| match toks.get(k) {
+        Some(Tok::Word { text, quoted }) => Some(word_text(text, *quoted).to_ascii_lowercase()),
+        _ => None,
+    };
+    let is = |k: usize, keyword: &str| {
+        matches!(toks.get(k), Some(Tok::Word { text, quoted: false }) if text.eq_ignore_ascii_case(keyword))
+    };
+    let punct = |k: usize, c: char| matches!(toks.get(k), Some(Tok::Punct(p)) if *p == c);
+    let name = |k: usize| word(k).filter(|_| !KEYWORDS.iter().any(|keyword| is(k, keyword)));
+    let ends_value = |k: usize| matches!(toks.get(k), Some(Tok::Other)) || punct(k, ')') || punct(k, ']') || name(k).is_some();
+    let close_of = |open: usize| {
+        let mut depth = 0usize;
+        for k in open..toks.len() {
+            if punct(k, '(') {
+                depth += 1;
+            } else if punct(k, ')') {
+                depth -= 1;
+                if depth == 0 {
+                    return k;
+                }
+            }
+        }
+        toks.len()
+    };
+    // The column the tokens `from..to` are, when they are no more than one.
+    let column = |mut from: usize, mut to: usize| {
+        while to > from + 2 && punct(from, '(') && punct(to - 1, ')') {
+            from += 1;
+            to -= 1;
+        }
+        let parts = to.saturating_sub(from);
+        let plain = parts % 2 == 1
+            && (0..parts).all(|at| if at % 2 == 0 { word(from + at).is_some() } else { punct(from + at, '.') });
+        if plain { word(to - 1) } else { None }
+    };
+    let item_names = |from: usize, to: usize| -> Vec<String> {
+        if to < from + 2 || column(from, to).is_some() {
+            return Vec::new();
+        }
+        if to > from + 2 && is(to - 2, "AS") {
+            return word(to - 1).filter(|alias| column(from, to - 2).as_ref() != Some(alias)).into_iter().collect();
+        }
+        let mut names = Vec::new();
+        if let Some(alias) = name(to - 1).filter(|_| ends_value(to - 2)) {
+            if column(from, to - 1).as_ref() == Some(&alias) {
+                return names;
+            }
+            names.push(alias);
+        }
+        // Without an alias: a cast is named as what it casts, a call as its
+        // function.
+        let unnamed = names.is_empty();
+        let mut depth = 0i32;
+        let cast = (from..to).find(|&k| {
+            if punct(k, '(') || punct(k, '[') {
+                depth += 1;
+            } else if punct(k, ')') || punct(k, ']') {
+                depth -= 1;
+            }
+            depth == 0 && punct(k, ':') && punct(k + 1, ':')
+        });
+        names.extend(match cast {
+            Some(at) => column(from, at),
+            None if !unnamed => None,
+            None if is(from, "CAST") => (from + 2..to).find(|&k| is(k, "AS")).and_then(|at| column(from + 2, at)),
+            None if punct(from + 1, '(') => word(from),
+            None => None,
+        });
+        names
+    };
+
+    // A recursive query reads its own names.
+    let recursive = (0..toks.len()).any(|k| is(k, "RECURSIVE"));
+    let mut out: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+    // The `)` last read, when it ends a function's call.
+    let mut call_end = None;
+    let mut levels = vec![Level { open: 0, item: None, cast: false, named: Vec::new() }];
+    for k in 0..=toks.len() {
+        let ended = k == toks.len();
+        let nested = levels.len() > 1;
+        let Some(level) = levels.last_mut() else { break };
+        let comma = punct(k, ',');
+        let clause = ENDS_ITEMS.iter().any(|keyword| is(k, keyword))
+            && !(k > 0 && (is(k - 1, "DISTINCT") || is(k - 1, "WITHIN")));
+        if ended || comma || clause || punct(k, ')') {
+            if let Some(from) = level.item.take() {
+                for own in item_names(from, k) {
+                    level.named.push(out.len());
+                    out.push((own, 0..0));
+                }
+                level.item = comma.then_some(k + 1);
+            }
+        }
+        if ended {
+            break;
+        }
+        if punct(k, ')') {
+            if !nested {
+                continue;
+            }
+            let Some(closed) = levels.pop() else { break };
+            if !recursive {
+                for at in closed.named {
+                    out[at].1 = spans[closed.open].start..spans[k].end;
+                }
+            }
+            call_end = (closed.open > 0 && name(closed.open - 1).is_some()).then_some(k);
+            // `DISTINCT ON (…)`: the first item is after it.
+            let distinct_on = closed.open > 1 && is(closed.open - 1, "ON") && is(closed.open - 2, "DISTINCT");
+            if let Some(level) = levels.last_mut().filter(|level| distinct_on && level.item.is_some()) {
+                level.item = Some(k + 1);
+            }
+            continue;
+        }
+        if is(k, "SELECT") || (level.item == Some(k) && (is(k, "DISTINCT") || is(k, "ALL"))) {
+            level.item = Some(k + 1);
+        }
+        // Outside a select list: a relation's alias and its columns.
+        if level.item.is_none() && !level.cast && k > 0 && name(k).is_some() {
+            let alias = is(k - 1, "AS") || ends_value(k - 1);
+            if punct(k + 1, '(') {
+                let close = close_of(k + 1);
+                let cte = (is(k - 1, "WITH") || is(k - 1, "RECURSIVE") || punct(k - 1, ','))
+                    && is(close + 1, "AS")
+                    && (punct(close + 2, '(') || is(close + 2, "MATERIALIZED") || is(close + 2, "NOT"));
+                if alias || cte {
+                    let firsts = (k + 2..close).filter(|&at| at == k + 2 || punct(at - 1, ','));
+                    out.extend(firsts.filter_map(|at| word(at)).map(|own| (own, 0..0)));
+                }
+            } else if call_end.is_some_and(|end| end + 1 == k || (end + 2 == k && is(k - 1, "AS"))) {
+                // A function's alias is its column's name too.
+                out.extend(word(k).map(|own| (own, 0..0)));
+            }
+        }
+        if punct(k, '(') {
+            let cast = k > 0 && (is(k - 1, "CAST") || is(k - 1, "TRY_CAST"));
+            levels.push(Level { open: k, item: None, cast, named: Vec::new() });
+        }
+    }
+    // What is still open is the statement itself.
+    if !recursive {
+        for level in levels {
+            for at in level.named {
+                out[at].1 = 0..query.len();
+            }
+        }
+    }
+    out
+}
+
 /// The names the statement's own `WITH` clauses define, lowercased (every
 /// depth, read off the text: a CTE shadows a view of the same name).
 pub(crate) fn cte_names(sql: &str) -> Vec<String> {
@@ -1136,6 +1369,15 @@ pub async fn expand(
                     let query = computed.as_ref().unwrap_or(&view.definition);
                     let ordered = Box::pin(crate::core::rql::user_types::order_view(database, query, tx)).await?;
                     let query = ordered.as_ref().unwrap_or(query);
+                    // A constant kept without an offset is one of a view a
+                    // UTC session made.
+                    let said = if crate::core::session_zone::current().is_utc() {
+                        None
+                    } else {
+                        let read = Box::pin(constants_with_offsets(database, query, true, tx)).await;
+                        Some(read.map_err(|e| refusal("XX000", e))?)
+                    };
+                    let query = said.as_ref().unwrap_or(query);
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {
@@ -1225,6 +1467,47 @@ mod tests {
 
     fn create(sql: &str) -> ViewStatement {
         parse_view_statement(sql).expect("a view statement").expect("parses")
+    }
+
+    /// Which names a query defines itself, and that the query whose select
+    /// list names one still reads its tables' column by it.
+    #[test]
+    fn a_query_defines_names_of_its_own() {
+        let seen_at_end = |query: &str| {
+            let end = query.len() - 1;
+            let mut names: Vec<String> =
+                names_defined(query).into_iter().filter(|(_, unseen)| !unseen.contains(&end)).map(|(n, _)| n).collect();
+            names.sort();
+            names.dedup();
+            names.join(" ")
+        };
+        for (query, own) in [
+            ("SELECT * FROM (SELECT to_char(w, 'YYYY') AS w, id FROM t) s WHERE w = '#'", "w"),
+            ("SELECT * FROM (SELECT to_char(w, 'YYYY') w, id FROM t) s WHERE w = '#'", "w"),
+            ("SELECT * FROM (SELECT DISTINCT p AS \"W\" FROM t) s WHERE w = '#'", "w"),
+            ("SELECT * FROM (SELECT w::date, id FROM t) s WHERE w = '#'", "w"),
+            ("SELECT * FROM (SELECT CAST(t.w AS date) FROM t) s WHERE w = '#'", "w"),
+            ("SELECT * FROM (SELECT max(id) FROM t) s WHERE w = '#'", "max"),
+            ("WITH c(w, n) AS (SELECT p, id FROM t) SELECT * FROM c WHERE w = '#'", "n w"),
+            ("WITH a AS (SELECT 1 AS n), c (w) AS MATERIALIZED (SELECT p FROM t) SELECT * FROM c WHERE w = '#'", "n w"),
+            ("SELECT * FROM (SELECT p, id FROM t) AS s(w, n) WHERE w = '#'", "n w"),
+            ("SELECT * FROM unnest(ARRAY['a']) AS w WHERE w = '#'", "w"),
+            ("WITH RECURSIVE r AS (SELECT p AS w FROM t UNION ALL SELECT w FROM r) SELECT 1 FROM r WHERE w = '#'", "w"),
+            // Just the column, by its own name.
+            ("SELECT * FROM (SELECT t.w AS w, w, t.w w, (id) FROM t) s WHERE w = '#'", ""),
+            ("SELECT * FROM (SELECT DISTINCT ON (id) w, id FROM t) s WHERE w = '#'", ""),
+            ("SELECT * FROM (SELECT DISTINCT w FROM t WHERE id IS DISTINCT FROM 1) s WHERE w = '#'", ""),
+            ("SELECT id FROM t LEFT JOIN u ON (t.id = u.id) WHERE w AT TIME ZONE 'UTC' > p AND w = '#'", ""),
+            // The query's own select list is not what its WHERE reads.
+            ("SELECT date_trunc('day', w) AS w, w::date FROM t WHERE w = '#'", ""),
+        ] {
+            assert_eq!(seen_at_end(query), own, "{query}");
+        }
+        let query = "SELECT * FROM (SELECT to_char(w, 'YYYY') AS w FROM t WHERE w > '#') s WHERE w = '2026'";
+        let (own, unseen) = names_defined(query).remove(0);
+        assert_eq!(own, "w");
+        assert!(unseen.contains(&query.find('#').expect("inside")));
+        assert!(!unseen.contains(&query.find("'2026'").expect("outside")));
     }
 
     #[test]

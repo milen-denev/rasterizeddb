@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// A zone, small enough to go with every statement's clock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SessionZone {
     #[default]
     Utc,
@@ -35,6 +35,12 @@ impl PartialEq for NamedZone {
 }
 
 impl Eq for NamedZone {}
+
+impl std::hash::Hash for NamedZone {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.0, state);
+    }
+}
 
 /// The zone and the name `SHOW TimeZone` gives it. The interned zones are as
 /// many as the tz database has names: a name it does not have adds nothing.

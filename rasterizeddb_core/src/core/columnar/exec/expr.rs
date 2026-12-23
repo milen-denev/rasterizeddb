@@ -159,7 +159,7 @@ fn to_wall(b: BE) -> BE {
 }
 
 /// A `timestamp` or a date as the instant it names in the session's zone.
-fn to_instant(b: BE) -> Result<BE, String> {
+pub fn to_instant(b: BE) -> Result<BE, String> {
     let zone = crate::core::session_zone::current();
     if zone.is_utc() || !(b.ty == Ty::Date || b.ty == Ty::Ts && b.db != DbType::DATETIME) {
         return Ok(b);
@@ -170,7 +170,7 @@ fn to_instant(b: BE) -> Result<BE, String> {
 
 /// Two dated operands in one kind: beside an instant, a `timestamp` or a date
 /// is an instant and a text is read as one.
-fn in_one_zone(l: BE, r: BE) -> Result<(BE, BE), String> {
+pub fn in_one_zone(l: BE, r: BE) -> Result<(BE, BE), String> {
     if crate::core::session_zone::current().is_utc() {
         return Ok((l, r));
     }
@@ -727,8 +727,10 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             let mut x = bind(expr, env)?;
             let items = list;
             let list = items.iter().map(|item| bind(item, env)).collect::<Result<Vec<_>, _>>()?;
-            // Each value compared as `=` compares the two.
-            if x.ty.only_shown() {
+            // Each value compared as `=` compares the two: also dates and
+            // times in a zone other than UTC, where a `timestamp` beside a
+            // `timestamptz` is another number (`in_one_zone`).
+            if x.ty.only_shown() || matches!(x.ty, Ty::Ts | Ty::Date) && !crate::core::session_zone::current().is_utc() {
                 let any = list.into_iter().map(|b| compare(Cmp::Eq, x.clone(), b)).collect::<Result<Vec<_>, _>>()?;
                 let any = BE::new(K::Or(any), Ty::Bool);
                 return Ok(if *negated { BE::new(K::Not(Box::new(any)), Ty::Bool) } else { any });
@@ -2985,14 +2987,17 @@ fn date_bin(args: &[Expr], env: &mut dyn Env) -> Result<BE, String> {
     if months != 0 || width <= 0 {
         return Err("DATE_BIN of this stride".into());
     }
-    let origin = match cast(bind(origin, env)?, Ty::Ts)? {
-        BE { k: K::Lit(Scalar::Int(o)), .. } => o,
-        _ => return Err("DATE_BIN from a computed origin".into()),
-    };
+    let origin = bind(origin, env)?;
     let x = bind(at, env)?;
     if !matches!(x.ty, Ty::Ts | Ty::Date) {
         return Err("DATE_BIN of this type".into());
     }
+    // Both of one kind: a text origin is read as what it is counted beside.
+    let (x, origin) = in_one_zone(x, origin)?;
+    let origin = match cast(origin, Ty::Ts)? {
+        BE { k: K::Lit(Scalar::Int(o)), .. } => o,
+        _ => return Err("DATE_BIN from a computed origin".into()),
+    };
     let x = cast(x, Ty::Ts)?;
     let db = x.db.clone();
     Ok(BE { k: K::Func(Func::Trunc(Unit::Bin { width, origin }), vec![x]), ty: Ty::Ts, db })

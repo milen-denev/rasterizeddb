@@ -109,12 +109,47 @@ impl CheckConstraint {
         super::stored_calls::current(database, &self.expression, self.written.as_deref())
     }
 
+    /// [`current`](Self::current) for judging rows of a table of `fields`
+    /// under the session's zone (`stored_calls::current_here`). One that
+    /// calls no function is as kept: what compiles it reads its bare
+    /// constants as UTC's.
+    pub(crate) fn current_here(
+        &self,
+        database: Option<u64>,
+        fields: &[crate::core::row::schema::SchemaField],
+    ) -> Result<std::borrow::Cow<'_, str>, String> {
+        super::stored_calls::current_here(database, &self.expression, self.written.as_deref(), &|name| is_instant(fields, name))
+    }
+
+    /// [`current_here`](Self::current_here) for a statement the session runs,
+    /// which would read a bare constant in its own zone: every one of a
+    /// `timestamptz` has its offset.
+    pub(crate) fn said_here(
+        &self,
+        database: Option<u64>,
+        fields: &[crate::core::row::schema::SchemaField],
+    ) -> Result<std::borrow::Cow<'_, str>, String> {
+        if self.written.is_some() || crate::core::session_zone::current().is_utc() {
+            return self.current_here(database, fields);
+        }
+        Ok(crate::core::session_zone::in_utc(|| {
+            crate::core::sql_scan::literals_as_instants(&self.expression, &|name| is_instant(fields, name))
+        }))
+    }
+
     /// Whether either text is one `reads` holds of. A function's argument its
     /// body does not use is in the client's text alone, and its next body may
     /// use it.
     pub(crate) fn either(&self, reads: impl Fn(&str) -> bool) -> bool {
         reads(&self.expression) || self.written.as_deref().is_some_and(&reads)
     }
+}
+
+/// Whether `name` is a live `timestamptz` column.
+fn is_instant(fields: &[crate::core::row::schema::SchemaField], name: &str) -> bool {
+    fields.iter().any(|f| {
+        !f.is_deleted && f.name.eq_ignore_ascii_case(name) && f.literal_type() == crate::core::db_type::DbType::DATETIME
+    })
 }
 
 fn sidecar_name<S: StorageIO>(schema_io: &Arc<S>) -> String {

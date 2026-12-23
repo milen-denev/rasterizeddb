@@ -19,15 +19,40 @@ use crate::core::session_zone::SessionZone;
 
 /// Whether a `DATETIME` that `expr` gave is a wall clock and not an instant:
 /// a `timestamp`, or `CURRENT_DATE`, which is evaluated as its midnight.
-fn is_wall(expr: &Expr) -> bool {
-    matches!(expr, Expr::Scalar(ScalarFunc::CurrentDate)) || yields_timestamp(expr)
+pub(crate) fn is_wall(expr: &Expr) -> bool {
+    match expr {
+        Expr::Scalar(ScalarFunc::CurrentDate) => true,
+        // An element of a `timestamp[]`, a bound of a `tsrange`.
+        Expr::Call(TextFunc::Pg(PgFunc::ArraySubscript), args) => {
+            matches!(args.get(1), Some(Expr::Literal { bytes, .. }) if bytes.len() == 1 && DbType::from_byte(bytes[0]) == DbType::TIMESTAMP)
+        }
+        Expr::Call(TextFunc::Pg(PgFunc::RangeLower | PgFunc::RangeUpper), args) => {
+            args.first().is_some_and(|range| crate::core::rql::expr::static_type(range) == DbType::TSRANGE)
+        }
+        _ => yields_timestamp(expr),
+    }
+}
+
+/// A timestamp the parser read out of a quoted literal, as the value beside
+/// it reads one: a wall clock beside a `timestamp`, an instant beside a
+/// `timestamptz`. So it is never moved.
+fn is_read_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal { db_type: DbType::DATETIME, .. })
 }
 
 fn micros(value: &Value) -> Option<i64> {
     match value {
-        Value::Data { bytes, db_type: DbType::DATETIME } => bytes.as_slice().try_into().ok().map(i64::from_le_bytes),
+        Value::Data { bytes, db_type: DbType::DATETIME | DbType::TIMESTAMP } => {
+            bytes.as_slice().try_into().ok().map(i64::from_le_bytes)
+        }
         _ => None,
     }
+}
+
+/// Whether the timestamp `value`, which `expr` gave, is a wall clock. A value
+/// tagged `TIMESTAMP` says so itself.
+fn wall_value(value: &Value, expr: &Expr) -> bool {
+    matches!(value, Value::Data { db_type: DbType::TIMESTAMP, .. }) || is_wall(expr)
 }
 
 fn stamp(us: i64) -> Value {
@@ -37,8 +62,9 @@ fn stamp(us: i64) -> Value {
 /// An instant's wall clock; any other value as it is.
 fn to_wall(value: Value, expr: &Expr, zone: SessionZone) -> Value {
     match micros(&value) {
-        Some(us) if !is_wall(expr) => stamp(zone.to_local(us)),
-        _ => value,
+        Some(us) if !wall_value(&value, expr) => stamp(zone.to_local(us)),
+        Some(us) => stamp(us),
+        None => value,
     }
 }
 
@@ -49,9 +75,88 @@ fn to_instant(value: Value, expr: &Expr, zone: SessionZone) -> Result<Value, Str
         return Ok(micros(&midnight).map_or(midnight, |us| stamp(zone.to_utc(us))));
     }
     Ok(match micros(&value) {
-        Some(us) if is_wall(expr) => stamp(zone.to_utc(us)),
-        _ => value,
+        Some(us) if wall_value(&value, expr) => stamp(zone.to_utc(us)),
+        Some(us) => stamp(us),
+        None => value,
     })
+}
+
+/// `value`, which `expr` gave, as a column of type `target` is assigned it:
+/// what its cast would make of a timestamp of the other kind. Any value a
+/// UTC session has is itself.
+pub(crate) fn assigned(value: Value, expr: &Expr, target: &DbType) -> Result<Value, String> {
+    let zone = crate::core::session_zone::current();
+    let dated = micros(&value).is_some() || matches!(value, Value::Data { db_type: DbType::DATE, .. });
+    if zone.is_utc() || !dated || is_read_literal(expr) {
+        return Ok(value);
+    }
+    if matches!(value, Value::Data { db_type: DbType::DATE, .. }) {
+        return if *target == DbType::DATETIME { to_instant(value, expr, zone) } else { Ok(value) };
+    }
+    let moved = before_cast(value, expr, target, zone)?;
+    // Into a date or a time it is that part of the wall clock.
+    if matches!(target, DbType::DATE | DbType::TIME) { cast(moved, target) } else { Ok(moved) }
+}
+
+/// One element of a `source[]` as an element of a `target[]`, the two being
+/// timestamps, dates or text.
+pub(crate) fn element_as(value: Value, source: &DbType, target: &DbType, zone: SessionZone) -> Result<Value, String> {
+    let Some(us) = micros(&value) else { return cast(value, target) };
+    let wall = *source == DbType::TIMESTAMP;
+    let tagged = |us: i64, db_type: DbType| Value::Data { bytes: us.to_le_bytes().to_vec(), db_type };
+    Ok(match target {
+        DbType::DATETIME => tagged(if wall { zone.to_utc(us) } else { us }, DbType::DATETIME),
+        DbType::TIMESTAMP => tagged(if wall { us } else { zone.to_local(us) }, DbType::TIMESTAMP),
+        DbType::STRING => written(us, wall),
+        DbType::DATE | DbType::TIME => cast(stamp(if wall { us } else { zone.to_local(us) }), target)?,
+        _ => return cast(stamp(us), target),
+    })
+}
+
+/// A timestamp's text as PostgreSQL prints its kind.
+fn written(us: i64, wall: bool) -> Value {
+    use crate::core::value_codec::{format_timestamp_us, show_timestamptz_us};
+    let text = if wall { format_timestamp_us(us) } else { show_timestamptz_us(us) };
+    Value::Data { bytes: text.into_bytes(), db_type: DbType::STRING }
+}
+
+/// An instant as text that says it is one wherever it is read: the session's
+/// wall clock, a `T`, and the offset to the second. No client writes one so,
+/// which is how [`is_marked_instant`] knows it: a `timestamp` beside a quoted
+/// literal drops an offset, but takes a `timestamptz` as the instant it is.
+pub(crate) fn instant_text(us: i64) -> String {
+    let zone = crate::core::session_zone::current();
+    let east = zone.east_at(us);
+    let shown = crate::core::value_codec::format_timestamp_us(us.saturating_add(i64::from(east) * 1_000_000));
+    let (shown, era) = match shown.strip_suffix(" BC") {
+        Some(shown) => (shown, " BC"),
+        None => (shown.as_str(), ""),
+    };
+    let abs = east.unsigned_abs();
+    format!(
+        "{}{}{:02}:{:02}:{:02}{era}",
+        shown.replacen(' ', "T", 1),
+        if east < 0 { '-' } else { '+' },
+        abs / 3600,
+        abs / 60 % 60,
+        abs % 60
+    )
+}
+
+/// Whether `text` (no quotes) is one [`instant_text`] wrote.
+pub(crate) fn is_marked_instant(text: &str) -> bool {
+    let text = text.strip_suffix(" BC").unwrap_or(text);
+    let bytes = text.as_bytes();
+    let Some(at) = bytes.len().checked_sub(9) else { return false };
+    let digits = |i: usize| bytes[at + i].is_ascii_digit() && bytes[at + i + 1].is_ascii_digit();
+    matches!(bytes[at], b'+' | b'-')
+        && digits(1)
+        && bytes[at + 3] == b':'
+        && digits(4)
+        && bytes[at + 6] == b':'
+        && digits(7)
+        && bytes[..at].contains(&b'T')
+        && bytes[..at].first().is_some_and(u8::is_ascii_digit)
 }
 
 /// `value`, which `inner` gave, ready for the cast to `target`.
@@ -61,7 +166,7 @@ pub(crate) fn before_cast(value: Value, inner: &Expr, target: &DbType, zone: Ses
         DbType::DATETIME => to_instant(value, inner, zone),
         // Its time of day here, with the offset that makes it so.
         DbType::TIMETZ => match micros(&value) {
-            Some(us) if !is_wall(inner) => {
+            Some(us) if !wall_value(&value, inner) => {
                 let shown = crate::core::value_codec::show_timestamptz_us(us);
                 let of_day = shown.split_once(' ').map_or(shown.as_str(), |(_, t)| t).trim_end_matches(" BC");
                 Ok(Value::Data { bytes: of_day.as_bytes().to_vec(), db_type: DbType::STRING })
@@ -76,7 +181,10 @@ pub(crate) fn before_cast(value: Value, inner: &Expr, target: &DbType, zone: Ses
 /// one is a `timestamptz`, a `timestamp` or a date beside it is the instant it
 /// names here. Text beside a `timestamp` is read without its zone.
 pub(crate) fn align(a: Value, a_expr: &Expr, b: Value, b_expr: &Expr, zone: SessionZone) -> Result<(Value, Value), String> {
-    let instant = |v: &Value, e: &Expr| micros(v).is_some() && !is_wall(e);
+    if is_read_literal(a_expr) || is_read_literal(b_expr) {
+        return Ok((a, b));
+    }
+    let instant = |v: &Value, e: &Expr| micros(v).is_some() && !wall_value(v, e);
     if instant(&a, a_expr) {
         return Ok((a, to_instant(b, b_expr, zone)?));
     }
@@ -84,6 +192,8 @@ pub(crate) fn align(a: Value, a_expr: &Expr, b: Value, b_expr: &Expr, zone: Sess
         return Ok((to_instant(a, a_expr, zone)?, b));
     }
     let text = |v: &Value| matches!(v, Value::Data { db_type: DbType::STRING, .. });
+    let plain = |v: Value| micros(&v).map_or(v, stamp);
+    let (a, b) = (plain(a), plain(b));
     if micros(&a).is_some() && text(&b) {
         return Ok((a, cast(b, &DbType::TIMESTAMP)?));
     }
@@ -97,7 +207,7 @@ pub(crate) fn align(a: Value, a_expr: &Expr, b: Value, b_expr: &Expr, zone: Sess
 /// when the branches' common type is `timestamptz`.
 pub(crate) fn branch(value: Value, of: &Expr, whole: &Expr, zone: SessionZone) -> Result<Value, String> {
     let dated = micros(&value).is_some() || matches!(value, Value::Data { db_type: DbType::DATE, .. });
-    if !dated || is_wall(whole) || crate::core::rql::expr::static_type(whole) != DbType::DATETIME {
+    if !dated || is_read_literal(of) || is_wall(whole) || crate::core::rql::expr::static_type(whole) != DbType::DATETIME {
         return Ok(value);
     }
     to_instant(value, of, zone)
@@ -120,9 +230,9 @@ pub(crate) fn arith(
         _ => None,
     };
     let (us, iv, sign) = match (op, micros(a), micros(b), span(a), span(b)) {
-        (ArithOp::Add, Some(us), _, _, Some(iv)) if !is_wall(a_expr) => (us, iv, 1),
-        (ArithOp::Sub, Some(us), _, _, Some(iv)) if !is_wall(a_expr) => (us, iv, -1),
-        (ArithOp::Add, _, Some(us), Some(iv), _) if !is_wall(b_expr) => (us, iv, 1),
+        (ArithOp::Add, Some(us), _, _, Some(iv)) if !wall_value(a, a_expr) => (us, iv, 1),
+        (ArithOp::Sub, Some(us), _, _, Some(iv)) if !wall_value(a, a_expr) => (us, iv, -1),
+        (ArithOp::Add, _, Some(us), Some(iv), _) if !wall_value(b, b_expr) => (us, iv, 1),
         // The difference of the two kinds: both as instants.
         (ArithOp::Sub, ..) => {
             let dated = |v: &Value| micros(v).is_some() || matches!(v, Value::Data { db_type: DbType::DATE, .. });
@@ -155,6 +265,29 @@ fn text(value: Option<&Value>) -> String {
     }
 }
 
+/// `EXTRACT(field FROM value)` exactly: `expr::date_field_value` of the wall
+/// clock here, `TIMEZONE` and its parts being this zone's.
+pub(crate) fn field(
+    field: &str,
+    value: Value,
+    of: &Expr,
+    zone: SessionZone,
+) -> Result<Option<crate::core::rql::pg_numeric::PgNum>, String> {
+    use crate::core::rql::expr::date_field_value;
+    let Some(us) = micros(&value).filter(|_| !wall_value(&value, of)) else {
+        return date_field_value(field, &micros(&value).map_or(value, stamp));
+    };
+    let east = i128::from(zone.east_at(us));
+    let of_zone = match field {
+        "EPOCH" => return date_field_value(field, &stamp(us)),
+        "TIMEZONE" => east,
+        "TIMEZONE_HOUR" => east / 3600,
+        "TIMEZONE_MINUTE" => east / 60 % 60,
+        _ => return date_field_value(field, &stamp(zone.to_local(us))),
+    };
+    Ok(Some(crate::core::rql::pg_numeric::PgNum::int(of_zone)))
+}
+
 /// A function of an instant's wall clock, or of the instant a wall clock
 /// names. `None` for a function to which the zone is nothing.
 pub(crate) fn call(
@@ -167,8 +300,88 @@ pub(crate) fn call(
     let plain = |values: &[Value]| crate::core::rql::expr::call(func, values, row);
     let walls = |values: &[Value]| -> Vec<Value> { values.iter().zip(exprs).map(|(v, e)| to_wall(v.clone(), e, zone)).collect() };
     let from_wall = |v: Value| micros(&v).map_or(v.clone(), |us| stamp(zone.to_utc(us)));
-    let instant = |i: usize| values.get(i).and_then(micros).filter(|_| !is_wall(&exprs[i]));
+    let instant = |i: usize| values.get(i).and_then(micros).filter(|_| !wall_value(&values[i], &exprs[i]));
+    // Each timestamp in a text, an array or a range as its own kind: a wall
+    // clock says it is one, so that it is written without an offset.
+    let kinds = |values: &[Value]| -> Vec<Value> {
+        values
+            .iter()
+            .zip(exprs)
+            .map(|(v, e)| match micros(v) {
+                Some(us) if wall_value(v, e) => Value::Data { bytes: us.to_le_bytes().to_vec(), db_type: DbType::TIMESTAMP },
+                _ => v.clone(),
+            })
+            .collect()
+    };
+    let shown = |i: usize| micros(&values[i]).map_or_else(|| values[i].clone(), |us| written(us, wall_value(&values[i], &exprs[i])));
+    // As a JSON document: `"2026-07-01T13:00:00+03:00"`.
+    let document = |i: usize| match micros(&values[i]) {
+        None => values[i].clone(),
+        Some(us) => {
+            let wall = wall_value(&values[i], &exprs[i]);
+            let text = if wall { crate::core::value_codec::format_timestamp_us(us) } else { crate::core::value_codec::show_timestamptz_us(us) };
+            let text = if wall { text.replacen(' ', "T", 1) } else { crate::core::rql::aggregate::json_timestamptz(&text) };
+            Value::Data { bytes: format!("\"{text}\"").into_bytes(), db_type: DbType::JSONTEXT }
+        }
+    };
+    let any_stamp = values.iter().any(|v| micros(v).is_some());
+    let any_instant = (0..values.len()).any(|i| instant(i).is_some());
     match func {
+        TextFunc::Pg(PgFunc::ToJson | PgFunc::ToJsonText | PgFunc::JsonBuildArray | PgFunc::JsonBuildArrayText) if any_stamp => {
+            plain(&(0..values.len()).map(document).collect::<Vec<_>>()).map(Some)
+        }
+        TextFunc::Pg(PgFunc::JsonBuildObject | PgFunc::JsonBuildObjectText) if any_stamp => {
+            // A key is text.
+            plain(&(0..values.len()).map(|i| if i % 2 == 0 { shown(i) } else { document(i) }).collect::<Vec<_>>()).map(Some)
+        }
+        TextFunc::Pg(PgFunc::QuoteLiteral) if any_stamp => {
+            plain(&(0..values.len()).map(shown).collect::<Vec<_>>()).map(Some)
+        }
+        TextFunc::Pg(PgFunc::ArrayCtor) if any_instant => {
+            let instants = values.iter().zip(exprs).map(|(v, e)| to_instant(v.clone(), e, zone)).collect::<Result<Vec<_>, _>>()?;
+            plain(&instants).map(Some)
+        }
+        TextFunc::Pg(
+            PgFunc::ArrayCtor
+            | PgFunc::ArrayAppend
+            | PgFunc::ArrayPrepend
+            | PgFunc::ArrayPosition
+            | PgFunc::ArrayRemove
+            | PgFunc::ArrayReplace
+            | PgFunc::ArrayFill,
+        ) if any_stamp => plain(&kinds(values)).map(Some),
+        TextFunc::Pg(PgFunc::TsRange) if any_stamp => plain(&kinds(values)).map(Some),
+        TextFunc::Pg(PgFunc::TstzRange) => {
+            let instants = values.iter().zip(exprs).map(|(v, e)| to_instant(v.clone(), e, zone)).collect::<Result<Vec<_>, _>>()?;
+            plain(&instants).map(Some)
+        }
+        // `at = ANY(array)`: the elements and the value as one kind.
+        TextFunc::Pg(PgFunc::QuantifiedCmp) => {
+            use crate::core::value_codec::{array_element_type, hold_array_elements};
+            let [left, Value::Data { bytes: array, .. }, ..] = values else { return Ok(None) };
+            let element = array_element_type(array);
+            let day = matches!(left, Value::Data { db_type: DbType::DATE, .. });
+            if micros(left).is_none() && !(day && element == Some(DbType::DATETIME)) {
+                return Ok(None);
+            }
+            let wall = day || wall_value(left, &exprs[0]);
+            let wanted = match element {
+                Some(DbType::DATETIME) => DbType::DATETIME,
+                Some(DbType::TIMESTAMP | DbType::DATE) | None if wall => DbType::TIMESTAMP,
+                Some(DbType::TIMESTAMP | DbType::DATE) | None => DbType::DATETIME,
+                Some(_) => return Ok(None),
+            };
+            let mut values = values.to_vec();
+            if let Some(held) = hold_array_elements(array, &wanted)? {
+                values[1] = Value::Data { bytes: held, db_type: DbType::ARRAY };
+            }
+            values[0] = if wanted == DbType::DATETIME {
+                to_instant(values[0].clone(), &exprs[0], zone)?
+            } else {
+                micros(&values[0]).map_or_else(|| values[0].clone(), stamp)
+            };
+            plain(&values).map(Some)
+        }
         TextFunc::DateTrunc => {
             // A date is truncated as the `timestamptz` it is cast to.
             let date = matches!(values.get(1), Some(Value::Data { db_type: DbType::DATE, .. }));
@@ -203,7 +416,17 @@ pub(crate) fn call(
         }
         // `age(at)` counts from midnight here.
         TextFunc::Pg(PgFunc::Age) => {
-            let mut walls = walls(values);
+            // Beside an instant a wall clock is first the instant it names,
+            // which moves one the clock skips.
+            let instants = if values.len() == 2 && any_instant {
+                values.iter().zip(exprs).map(|(v, e)| to_instant(v.clone(), e, zone)).collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+            let mut walls = match instants.as_slice() {
+                [] => walls(values),
+                moved => moved.iter().map(|v| micros(v).map_or_else(|| v.clone(), |us| stamp(zone.to_local(us)))).collect(),
+            };
             if walls.len() == 1 {
                 let now = zone.to_local(crate::core::statement_clock::transaction_us());
                 walls.insert(0, stamp(now - now.rem_euclid(86_400_000_000)));
@@ -214,7 +437,24 @@ pub(crate) fn call(
         TextFunc::Pg(PgFunc::ToTimestamp) if values.len() == 2 => plain(values).map(|v| Some(from_wall(v))),
         TextFunc::Pg(PgFunc::More(index)) => match crate::core::rql::pg_functions::more::name(index) {
             "MAKE_TIMESTAMPTZ" if values.len() == 6 => plain(values).map(|v| Some(from_wall(v))),
-            "DATE_DIFF" => plain(&walls(values)).map(Some),
+            "DATE_DIFF" | "__RDB_JULIAN" => plain(&walls(values)).map(Some),
+            "QUOTE_NULLABLE" if any_stamp => plain(&(0..values.len()).map(shown).collect::<Vec<_>>()).map(Some),
+            "JSON_SCALAR" | "__RDB_RECORD_JSON" if any_stamp => {
+                plain(&(0..values.len()).map(document).collect::<Vec<_>>()).map(Some)
+            }
+            // The origin is of the value's kind, and its text read as that.
+            "DATE_BIN" if values.len() == 3 && any_stamp => {
+                let mut values = values.to_vec();
+                let text = matches!(values[2], Value::Data { db_type: DbType::STRING, .. });
+                let day = matches!(values[2], Value::Data { db_type: DbType::DATE, .. });
+                if instant(1).is_some() || instant(2).is_some() {
+                    values[1] = to_instant(values[1].clone(), &exprs[1], zone)?;
+                    values[2] = if text { cast(values[2].clone(), &DbType::DATETIME)? } else { to_instant(values[2].clone(), &exprs[2], zone)? };
+                } else if text || day {
+                    values[2] = cast(values[2].clone(), &DbType::TIMESTAMP)?;
+                }
+                plain(&values).map(Some)
+            }
             "__RDB_DATE_SHIFT" if values.len() == 3 => {
                 let at = to_instant(values[1].clone(), &exprs[1], zone)?;
                 let zoned = plain(&[values[0].clone(), stamp(zone.to_local(micros(&at).unwrap_or(0))), values[2].clone()])?;
@@ -236,11 +476,12 @@ pub(crate) fn zone_patterns(template: &str, value: &Value, expr: &Expr, zone: Se
     if !["TZ", "tz", "Tz", "tZ", "OF", "of"].iter().any(|p| template.contains(p)) {
         return None;
     }
-    let at = micros(value).filter(|_| !is_wall(expr));
+    let at = micros(value).filter(|_| !wall_value(value, expr));
     let east = at.map_or(0, |us| zone.east_at(us));
     let offset = {
         let mut out = Vec::new();
-        crate::core::session_zone::push_offset(east, &mut out);
+        // To the minute, as `to_char` has it.
+        crate::core::session_zone::push_offset(east / 60 * 60, &mut out);
         String::from_utf8(out).unwrap_or_default()
     };
     let mut out = String::with_capacity(template.len() + 8);

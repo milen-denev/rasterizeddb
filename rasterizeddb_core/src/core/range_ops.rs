@@ -236,7 +236,7 @@ pub fn bound_test(func: &str, db_type: &DbType, bytes: &[u8]) -> Option<bool> {
 /// `lower(r)` / `upper(r)`: the bound's text as the element type prints
 /// it, `None` for an empty range or an infinite bound (SQL NULL).
 pub fn bound_text(db_type: &DbType, bytes: &[u8], upper: bool) -> Option<String> {
-    let element = range_element(db_type)?;
+    let element = crate::core::pg_types::range_text_element(db_type)?;
     let r = read(db_type, bytes)?;
     if r.empty {
         return None;
@@ -250,6 +250,7 @@ pub fn bound_text(db_type: &DbType, bytes: &[u8], upper: bool) -> Option<String>
 /// texts (`None` an infinite bound), `bounds` `[]`, `[)`, `(]` or `()`.
 pub fn construct(db_type: &DbType, lo: Option<&str>, hi: Option<&str>, bounds: &str) -> Result<Vec<u8>, String> {
     let element = range_element(db_type).ok_or("not a range type")?;
+    let as_text = crate::core::pg_types::range_text_element(db_type).ok_or("not a range type")?;
     let (lo_inc, hi_inc) = match bounds {
         "[]" => (true, true),
         "[)" => (true, false),
@@ -262,7 +263,7 @@ pub fn construct(db_type: &DbType, lo: Option<&str>, hi: Option<&str>, bounds: &
         let value = match text {
             None => None,
             Some(t) => {
-                let bytes = crate::core::pg_types::encode_range_element(&element, t).ok_or_else(|| {
+                let bytes = crate::core::pg_types::encode_range_element(&as_text, t).ok_or_else(|| {
                     format!("invalid input syntax for type {}: {}", name, crate::core::value_codec::double_quoted(t))
                 })?;
                 let key = range_element_key(&element, &bytes).ok_or("malformed range bound")?;
@@ -284,7 +285,9 @@ pub fn construct(db_type: &DbType, lo: Option<&str>, hi: Option<&str>, bounds: &
 /// Whether a range literal's bounds cross (`[5,1)`), which PostgreSQL
 /// refuses where the engine's reader would store an empty range.
 pub fn literal_bounds_cross(db_type: &DbType, text: &str) -> bool {
-    let Some(element) = range_element(db_type) else { return false };
+    let (Some(element), Some(as_text)) = (range_element(db_type), crate::core::pg_types::range_text_element(db_type)) else {
+        return false;
+    };
     let text = text.trim();
     if text.len() < 2 || !matches!(text.as_bytes()[0], b'[' | b'(') {
         return false;
@@ -295,7 +298,7 @@ pub fn literal_bounds_cross(db_type: &DbType, text: &str) -> bool {
     let key = |t: &str| {
         let t = t.trim();
         (!t.is_empty())
-            .then(|| crate::core::pg_types::encode_range_element(&element, t))
+            .then(|| crate::core::pg_types::encode_range_element(&as_text, t))
             .flatten()
             .and_then(|b| range_element_key(&element, &b))
     };

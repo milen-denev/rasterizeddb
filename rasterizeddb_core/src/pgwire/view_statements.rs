@@ -367,6 +367,17 @@ where
         return fail_statement(state, stream, code, &message).await;
     }
 
+    // Its bare constants are read now, in this session's zone, and not in
+    // each reader's.
+    let query = if crate::core::session_zone::current().is_utc() {
+        query
+    } else {
+        match Box::pin(views::constants_with_offsets(database, &query, false, tx)).await {
+            Ok(text) => text,
+            Err(e) => return fail_statement(state, stream, "XX000", &e).await,
+        }
+    };
+
     // The columns, as the query describes them.
     let expanded = match views::expand(database, &query, tx, Default::default()).await {
         Ok(text) => text.unwrap_or_else(|| query.clone()),

@@ -7977,6 +7977,27 @@ async fn widen_union_fields(
     let Some(branches) = crate::core::rql::join::union_branches(&text) else {
         return Ok(fields);
     };
+    let mut fields = fields;
+    // A `timestamp` or a date beside another branch's `timestamptz` is one,
+    // which only another zone than UTC tells apart (`executor::branch_columns`
+    // moves the values).
+    if !crate::core::session_zone::current().is_utc() && fields.iter().any(|(_, t)| matches!(t, DbType::TIMESTAMP | DbType::DATE)) {
+        for branch in &branches {
+            let branch = crate::core::sql_scan::without_outer_parentheses(branch);
+            let described = match Box::pin(describe_resolved(database, branch, &relations)).await? {
+                Some((columns, _)) => columns,
+                None => match Box::pin(describe_query(database, branch)).await? {
+                    Some((columns, _)) => columns,
+                    None => continue,
+                },
+            };
+            for (field, (_, other)) in fields.iter_mut().zip(described) {
+                if other == DbType::DATETIME && matches!(field.1, DbType::TIMESTAMP | DbType::DATE) {
+                    field.1 = DbType::DATETIME;
+                }
+            }
+        }
+    }
     Ok(union_bpchar_fields(
         &branches,
         database,
@@ -20501,6 +20522,9 @@ fn join_output_columns(
                     ..
                 } => match advertised_at(field.write_order as usize, ty.clone()) {
                     bpchar @ DbType::BPCHAR(_) => (name, bpchar),
+                    // A `timestamp`'s, which another zone than UTC tells
+                    // from a `timestamptz`'s.
+                    DbType::TIMESTAMP if !crate::core::session_zone::current().is_utc() => (name, DbType::TIMESTAMP),
                     _ => (name, ty),
                 },
                 _ => (name, ty),

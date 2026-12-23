@@ -324,6 +324,18 @@ impl WindowSpec {
         }
     }
 
+    /// Whether the item is a `timestamp` (without time zone): the expression
+    /// around the call, or the column a value function gives back.
+    pub fn yields_timestamp(&self) -> bool {
+        match &self.around {
+            Some(around) => crate::core::rql::expr::yields_timestamp(&around.expr),
+            None => {
+                self.value_type() == DbType::DATETIME
+                    && self.argument.as_ref().is_some_and(|f| f.literal_type() == DbType::TIMESTAMP)
+            }
+        }
+    }
+
     /// The type of the window function's own value.
     pub fn value_type(&self) -> DbType {
         let arg = self.argument.as_ref().map(|f| f.db_type.clone());
@@ -761,6 +773,8 @@ fn window_slot(spec: &WindowSpec, n: usize) -> SchemaField {
     let ty = spec.value_type();
     let name = if n == 0 { WINDOW_VALUE_COLUMN.to_string() } else { format!("__win_{n}") };
     let mut slot = SchemaField::new(name, ty.clone(), ty.get_size(), 0, WINDOW_VALUE_WRITE_ORDER - n as u64, false);
+    // (Told apart where the session's zone tells them apart.)
+    slot.without_time_zone = !crate::core::session_zone::current().is_utc() && spec.yields_timestamp();
     if ty == DbType::DECIMAL {
         // The scale the value's bytes are at, so the expression lifts it as
         // it lifts a column. A value function over an unconstrained NUMERIC

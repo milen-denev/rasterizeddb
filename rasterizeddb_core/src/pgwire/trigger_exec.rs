@@ -1786,6 +1786,18 @@ fn fire_javascript(
     Ok(Some(row))
 }
 
+/// A `WHEN` with each bare constant read as a `timestamptz` given the current
+/// zone's offset: PostgreSQL reads them at `CREATE TRIGGER`, so each is one
+/// instant whichever session writes the row.
+fn when_with_offsets(when: &str, fields: &[crate::core::row::schema::SchemaField]) -> String {
+    let instant = |name: &str| {
+        fields.iter().any(|f| {
+            !f.is_deleted && f.name.eq_ignore_ascii_case(name) && f.literal_type() == crate::core::db_type::DbType::DATETIME
+        })
+    };
+    crate::core::sql_scan::literals_as_instants(when, &instant).into_owned()
+}
+
 /// Whether `trigger` fires for this row: its `UPDATE OF` columns and its
 /// `WHEN`.
 async fn applies(
@@ -1808,7 +1820,9 @@ async fn applies(
         return Ok(Ok(true));
     }
     let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false };
-    let text = match substitute(&trigger.when, &ctx, new, old, &[]) {
+    // A constant kept without an offset was a UTC session's.
+    let when = crate::core::session_zone::in_utc(|| when_with_offsets(&trigger.when, fields));
+    let text = match substitute(&when, &ctx, new, old, &[]) {
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),
     };
@@ -3017,12 +3031,8 @@ async fn default_value(
                 // The 1 or 0 only an INSERT's encoder reads as a boolean.
                 DbType::BOOL if matches!(bare.as_str(), "1" | "t" | "true") => "TRUE".to_string(),
                 DbType::BOOL if matches!(bare.as_str(), "0" | "f" | "false") => "FALSE".to_string(),
-                // A computed time (`now()`) is written in UTC and says no
-                // zone; a cast would read it in the session's. A literal is
-                // the client's own.
-                DbType::DATETIME if !f.without_time_zone && value.ends_with('\'') && !d.expression.contains(&value) && !names_a_zone(&bare) => {
-                    format!("{}+00'", &value[..value.len() - 1])
-                }
+                // A time without an offset is the session's wall clock
+                // (`column_default::evaluate`), as the cast below reads it.
                 _ => value,
             }
         }
@@ -3731,7 +3741,7 @@ where
     let read_only = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only);
     let tx = state.current_tx();
     match statement {
-        TriggerStatement::Create { trigger, or_replace } => {
+        TriggerStatement::Create { mut trigger, or_replace } => {
             if read_only {
                 return fail_statement(state, stream, "25006", &read_only_message("CREATE TRIGGER")).await;
             }
@@ -3807,6 +3817,11 @@ where
                     )
                     .await;
                 }
+            }
+            // Under UTC it stays as written: a bare constant kept is UTC's.
+            if !trigger.when.is_empty() && !crate::core::session_zone::current().is_utc() {
+                let when = database.schema_view(&trigger.table).map(|v| when_with_offsets(&trigger.when, &v.schema().fields));
+                trigger.when = when.unwrap_or(trigger.when);
             }
             if let Err(e) = triggers::store(database, &trigger, exists, tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;

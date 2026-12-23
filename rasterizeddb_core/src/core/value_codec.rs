@@ -2041,15 +2041,22 @@ pub fn hold_array_elements_to(
     }
     let target = element.pg_oid() as i32;
     let mut held: Vec<Option<Vec<u8>>> = Vec::with_capacity(elements.len());
+    // A `timestamptz[]` held as another type: its elements on the session's
+    // clock, which that type then reads.
+    let shown = oid == 1184 && *element != DbType::DATETIME && !crate::core::session_zone::current().is_utc();
     for e in &elements {
         let Some(bytes) = e else {
             held.push(None);
             continue;
         };
         let text = std::str::from_utf8(bytes).map_err(|_| refusal_message(element, &String::from_utf8_lossy(bytes)))?;
+        let on_the_clock = shown.then(|| session_element(text));
+        let text = on_the_clock.as_deref().unwrap_or(text);
         let encoded = encode_element(element, text).ok_or_else(|| refusal_message(element, text))?;
+        // (Kept in UTC, so that one instant is one text whatever the session.)
         let mut canonical =
-            crate::pgwire::format_column_text_scaled(element.clone(), &encoded, None).unwrap_or_else(|| text.to_string());
+            crate::core::session_zone::in_utc(|| crate::pgwire::format_column_text_scaled(element.clone(), &encoded, None))
+                .unwrap_or_else(|| text.to_string());
         // A `numeric` keeps the places it was written with, as PostgreSQL's
         // does (`1.50` stays `1.50`, `01.0` is `1.0`); the formatter drops
         // trailing zeros.
@@ -2215,9 +2222,25 @@ fn element_order(typed: Option<&crate::core::db_type::DbType>, x: &[u8], y: &[u8
 /// untyped `ARRAY['1']` builds, takes the other side's type when its
 /// elements read as it.
 pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
+    use crate::core::db_type::DbType;
     let unreadable = || "could not read an array operand of ||".to_string();
     let (oid_a, dims_a, elements_a) = decode_array_dims(a).ok_or_else(unreadable)?;
     let (oid_b, dims_b, elements_b) = decode_array_dims(b).ok_or_else(unreadable)?;
+    // A text side beside dates or times is read as that type first. Its text
+    // was kept as written, and a bare timestamp was then taken for UTC in a
+    // session of another zone.
+    let read_as = |side: &[u8], side_oid: i32, oid: i32| match element_type_of_oid(oid) {
+        Some(
+            t @ (DbType::DATE | DbType::TIME | DbType::TIMETZ | DbType::TIMESTAMP | DbType::DATETIME | DbType::INTERVAL),
+        ) if side_oid == OID_TEXT => hold_array_elements(side, &t),
+        _ => Ok(None),
+    };
+    if let Some(read) = read_as(a, oid_a, oid_b)? {
+        return array_cat(&read, b);
+    }
+    if let Some(read) = read_as(b, oid_b, oid_a)? {
+        return array_cat(a, &read);
+    }
     if elements_a.is_empty() {
         return Ok(b.to_vec());
     }
@@ -2251,6 +2274,14 @@ pub fn array_cat(a: &[u8], b: &[u8]) -> Result<Vec<u8>, String> {
     parse_array_literal_as(&literal, target).ok_or_else(|| format!("malformed array literal: \"{literal}\""))
 }
 
+/// A `timestamptz[]`'s element, kept in UTC, as the session shows it.
+pub(crate) fn session_element(text: &str) -> String {
+    match crate::core::session_zone::in_utc(|| parse_timestamp_us(text)) {
+        Some(us) => show_timestamptz_us(us),
+        None => text.to_string(),
+    }
+}
+
 /// Renders the binary array representation back to `{a,b,NULL}`, nested as
 /// it has dimensions (`{{1,2},{3,4}}`).
 pub fn format_array(raw: &[u8]) -> Option<String> {
@@ -2262,12 +2293,16 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
     // inside an array; the element text kept is the spelling it came in as
     // (`array_agg(f)` printed `{true,false}`).
     let boolean = oid == 16;
+    let zoned = oid == 1184 && !crate::core::session_zone::current().is_utc();
     let rendered: Vec<String> = elements
         .iter()
         .map(|e| match e {
             None => "NULL".to_string(),
             Some(bytes) => {
                 let mut value = String::from_utf8_lossy(bytes).into_owned();
+                if zoned {
+                    value = session_element(&value);
+                }
                 if boolean {
                     match value.to_ascii_lowercase().as_str() {
                         "true" | "t" => value = "t".to_string(),
@@ -4101,6 +4136,38 @@ mod tests {
         assert_eq!(format_uuid(&raw), s);
         assert_eq!(parse_uuid(&s.replace('-', "")).unwrap(), raw);
         assert_eq!(parse_uuid(&s.to_uppercase()).unwrap(), raw);
+    }
+
+    /// A bare timestamp of a text array joined to a `timestamptz[]` is the
+    /// session's wall clock, not UTC's.
+    #[test]
+    fn a_text_array_joined_to_timestamps_is_read_as_them() {
+        use crate::core::{session_zone, statement_clock};
+        let stored = parse_array_literal_as("{\"2026-07-01 10:00:00+00\"}", 1184).unwrap();
+        let written = parse_array_literal("{2026-07-01 12:00,NULL}").unwrap();
+        let shown = |zone: &str| {
+            let zone = session_zone::parse(zone).unwrap().0;
+            let clock = statement_clock::StatementClock { zone, ..statement_clock::StatementClock::starting(None) };
+            statement_clock::on_thread(Some(clock), || {
+                let both = [array_cat(&stored, &written).unwrap(), array_cat(&written, &stored).unwrap()];
+                both.map(|joined| format_array(&joined).unwrap())
+            })
+        };
+        assert_eq!(
+            shown("UTC"),
+            [
+                "{\"2026-07-01 10:00:00+00\",\"2026-07-01 12:00:00+00\",NULL}",
+                "{\"2026-07-01 12:00:00+00\",NULL,\"2026-07-01 10:00:00+00\"}"
+            ]
+        );
+        assert_eq!(
+            shown("Europe/Sofia"),
+            [
+                "{\"2026-07-01 13:00:00+03\",\"2026-07-01 12:00:00+03\",NULL}",
+                "{\"2026-07-01 12:00:00+03\",NULL,\"2026-07-01 13:00:00+03\"}"
+            ]
+        );
+        assert!(array_cat(&stored, &parse_array_literal("{x}").unwrap()).is_err());
     }
 
     #[test]

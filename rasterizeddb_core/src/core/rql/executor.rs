@@ -755,7 +755,7 @@ pub(crate) async fn item_subqueries_as_values(
         let rows = run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?;
         let document = cte::document_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
         let exact = !cte::blank_padded_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
-        let zoned = cte::zoned_timestamp_items(&found.inner_sql, database).first().copied().flatten();
+        let zoned = zoned_scalar(&rows, cte::zoned_timestamp_items(&found.inner_sql, database).first().copied().flatten());
         let mut literal = subquery::rows_to_scalar(&rows, document, exact, zoned)?;
         let cell = rows.first().and_then(|r| r.columns.first());
         // No row, or a NULL: the type the subquery's item is declared with.
@@ -768,7 +768,7 @@ pub(crate) async fn item_subqueries_as_values(
         }
         let value = match ty {
             Some(DbType::ARRAY) => match cell.and_then(|c| crate::core::value_codec::array_element_type(c.data.into_slice())) {
-                Some(element) => format!("CAST({literal} AS {}[])", table_functions::sql_type(&element, None, true)),
+                Some(element) => format!("CAST({literal} AS {}[])", table_functions::sql_type(&element, None, crate::core::session_zone::current().is_utc())),
                 None => literal,
             },
             Some(ty) if document => format!("CAST({literal} AS {})", if ty == DbType::JSONTEXT { "JSON" } else { "JSONB" }),
@@ -927,8 +927,53 @@ async fn run_subquery_for(
     let (mut rows, _) = run_subquery_scaled(grouped.as_deref().unwrap_or(sql), database, tx, need, true).await?;
     if need != SubqueryNeed::Existence {
         cells_as_declared(&mut rows, sql, database).await;
+        cells_of_kinds(&mut rows, sql, database).await?;
     }
     Ok(rows)
+}
+
+/// For a session whose zone is not UTC: each `timestamp` cell of `rows`, what
+/// `sql` gave, marked one (`TIMESTAMP`), so a `DATETIME` cell left is an
+/// instant. A scan reports both as the one storage type they are, and the
+/// callers write a cell as a literal that is read as the other kind: the one
+/// has to be a bare wall clock, the other to carry its offset
+/// (`subquery::value_to_literal`). A column whose kind cannot be told fails
+/// the statement: either reading of it may be another value.
+async fn cells_of_kinds(rows: &mut [crate::core::row::row::Row], sql: &str, database: &Arc<Database>) -> Result<(), String> {
+    use crate::core::db_type::DbType;
+    if crate::core::session_zone::current().is_utc()
+        || !rows.iter().any(|r| r.columns.iter().any(|c| c.column_type == DbType::DATETIME))
+    {
+        return Ok(());
+    }
+    let columns = described_columns(sql, database).await;
+    if columns.is_empty() {
+        return Err("could not tell whether a value a query returned is a timestamp or a timestamptz; cast it to the one it is".to_string());
+    }
+    for row in rows {
+        for (cell, (_, described)) in row.columns.iter_mut().zip(&columns) {
+            // (`CURRENT_DATE` is computed as its midnight.)
+            if cell.column_type == DbType::DATETIME && matches!(described, DbType::TIMESTAMP | DbType::DATE) {
+                cell.column_type = DbType::TIMESTAMP;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the timestamp a scalar subquery gave is a `timestamptz`, as
+/// [`cells_of_kinds`] marked it in a zone other than UTC; `read`, what the
+/// item's text says, under UTC.
+fn zoned_scalar(rows: &[crate::core::row::row::Row], read: Option<bool>) -> Option<bool> {
+    use crate::core::db_type::DbType;
+    if crate::core::session_zone::current().is_utc() {
+        return read;
+    }
+    match rows.first().and_then(|r| r.columns.first()).map(|c| &c.column_type) {
+        Some(DbType::DATETIME) => Some(true),
+        Some(DbType::TIMESTAMP) => Some(false),
+        _ => read,
+    }
 }
 
 /// The first column's cells under the type the subquery's item has, where a
@@ -3357,10 +3402,13 @@ pub async fn substitute_in_subqueries(
             .first()
             .copied()
             .unwrap_or(false);
-        let zoned_item = crate::core::rql::cte::zoned_timestamp_items(&found.inner_sql, database)
-            .first()
-            .copied()
-            .flatten();
+        let zoned_item = zoned_scalar(
+            &rows,
+            crate::core::rql::cte::zoned_timestamp_items(&found.inner_sql, database)
+                .first()
+                .copied()
+                .flatten(),
+        );
         // A `vector` column's value (`ORDER BY v <-> (SELECT v FROM t WHERE
         // id = 5)`): a scan reports the cell as text, as it does a document,
         // and its packed bytes were refused as a constant.
@@ -3434,8 +3482,13 @@ pub async fn substitute_in_subqueries(
         } else if crate::pg_params::compared_in_a_where(&current[..found.start])
             && rows.first().and_then(|r| r.columns.first()).is_some_and(|c| {
                 matches!(c.column_type, crate::core::db_type::DbType::DATETIME | crate::core::db_type::DbType::TIMESTAMP)
-                    && <[u8; 8]>::try_from(c.data.into_slice())
-                        .is_ok_and(|b| i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0)
+                    && <[u8; 8]>::try_from(c.data.into_slice()).is_ok_and(|b| {
+                        // (An instant in a zone other than UTC is one at any
+                        // hour: `subquery::compared_subquery_literal`.)
+                        i64::from_le_bytes(b).rem_euclid(86_400_000_000) != 0
+                            || c.column_type == crate::core::db_type::DbType::DATETIME
+                                && !crate::core::session_zone::current().is_utc()
+                    })
             })
         {
             // A timestamp off midnight a WHERE compares keeps its type, as a
@@ -8323,7 +8376,7 @@ async fn retype_by_cast(
     }
     // The checks reading the column judge the rows as they will be.
     for check in schema.checks.iter().filter(|c| !c.is_deleted && c.either(reads_column)) {
-        let normalized = crate::core::rql::check::normalize_expression(&check.current(Some(database.id))?);
+        let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &format!("::{declared}"));
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
         match run_subquery(&probe, database, tx).await {
@@ -8577,7 +8630,7 @@ async fn retype_using(
     // column read as the transformed value.
     let transformed = format!("(({using})::{declared})");
     for check in schema.checks.iter().filter(|c| !c.is_deleted && c.either(reads_column)) {
-        let normalized = crate::core::rql::check::normalize_expression(&check.current(Some(database.id))?);
+        let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let judged = crate::core::rql::check::replace_column(&normalized, &field.name, &transformed);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
         match run_subquery(&probe, database, tx).await {
@@ -8780,7 +8833,7 @@ async fn retype_legacy_char(
         if !check.either(reads) {
             continue;
         }
-        let normalized = crate::core::rql::check::normalize_expression(&check.current(Some(database.id))?);
+        let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
         let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({normalized}) LIMIT 1");
         if !run_subquery(&probe, database, tx).await?.is_empty() {
             return Err(format!(
@@ -9240,7 +9293,11 @@ async fn constant_select_insert(
         // A nullary scalar function is evaluated for this one row.
         let literal = if let Some(open) = item.find('(') {
             let name = item[..open].trim();
-            match crate::core::rql::aggregate::ScalarFunc::parse(name) {
+            // (In a zone other than UTC the VALUES tuple evaluates every one,
+            // which converts the clock's instant to the column's kind.)
+            match crate::core::rql::aggregate::ScalarFunc::parse(name)
+                .filter(|_| crate::core::session_zone::current().is_utc())
+            {
                 Some((func, db_type)) => crate::core::rql::subquery::value_to_literal(&db_type, &func.evaluate())
                     .ok_or_else(|| format!("'{}' produced a value that cannot be written", item))?,
                 // Any other call (`nextval('s')`, `lower('A')`) goes into the
@@ -9485,34 +9542,83 @@ fn described_columns<'a>(
     })
 }
 
-/// For a session whose zone is not UTC: a set operation's column that is a
-/// `timestamptz` in one branch and a `timestamp` or a date in another is a
-/// `timestamptz` in all, the others cast, as PostgreSQL resolves the types.
-/// The two kinds are one storage type, so the branches' rows were combined as
-/// they were and a wall clock was shown as an instant.
-async fn branches_in_one_zone(parts: &mut crate::core::rql::join::UnionParts, database: &Arc<Database>) {
+/// What a set operation's branch does with one of its columns in a session
+/// whose zone is not UTC.
+#[derive(Clone, Copy, PartialEq)]
+enum BranchColumn {
+    AsItIs,
+    /// A `timestamp` or a date where another branch has a `timestamptz`: the
+    /// instant it names here, as PostgreSQL resolves the types.
+    ToInstant,
+    /// A timestamp of a kind nobody could say, beside one of a known kind.
+    Unknown,
+}
+
+/// [`BranchColumn`] of every column of every branch; empty when nothing has
+/// to be done, as under UTC. The two kinds of timestamp are one storage type,
+/// so the branches' rows were combined as they were and a wall clock was shown
+/// as an instant.
+async fn branch_columns(
+    parts: &crate::core::rql::join::UnionParts,
+    database: &Arc<Database>,
+) -> Vec<Vec<BranchColumn>> {
     use crate::core::db_type::DbType;
-    use crate::core::rql::views::quote_ident;
+    if crate::core::session_zone::current().is_utc() {
+        return Vec::new();
+    }
     let mut described = Vec::with_capacity(parts.branches.len());
     for branch in &parts.branches {
-        described.push(described_columns(branch, database).await);
+        let whole = crate::core::sql_scan::without_outer_parentheses(branch);
+        described.push(described_columns(whole, database).await);
     }
-    let instants: Vec<usize> = (0..described.iter().map(Vec::len).max().unwrap_or(0))
-        .filter(|at| described.iter().any(|d| d.get(*at).is_some_and(|(_, t)| *t == DbType::DATETIME)))
+    let width = described.iter().map(Vec::len).max().unwrap_or(0);
+    let any = |at: usize, wanted: &[DbType]| described.iter().any(|d| d.get(at).is_some_and(|(_, t)| wanted.contains(t)));
+    let moves: Vec<Vec<BranchColumn>> = described
+        .iter()
+        .map(|columns| {
+            (0..width)
+                .map(|at| match columns.get(at) {
+                    None if any(at, &[DbType::DATETIME, DbType::TIMESTAMP]) => BranchColumn::Unknown,
+                    Some((_, DbType::TIMESTAMP | DbType::DATE)) if any(at, &[DbType::DATETIME]) => BranchColumn::ToInstant,
+                    _ => BranchColumn::AsItIs,
+                })
+                .collect()
+        })
         .collect();
-    for (branch, columns) in parts.branches.iter_mut().zip(described) {
-        let moved = |at: usize| instants.contains(&at) && matches!(columns[at].1, DbType::TIMESTAMP | DbType::DATE);
-        if !(0..columns.len()).any(moved) {
-            continue;
+    if moves.iter().flatten().all(|m| *m == BranchColumn::AsItIs) { Vec::new() } else { moves }
+}
+
+/// A branch's serialized rows with its columns as [`branch_columns`] says.
+fn branch_rows_as(rows: Vec<u8>, columns: Option<&Vec<BranchColumn>>) -> Result<Vec<u8>, String> {
+    use crate::core::db_type::DbType;
+    let Some(columns) = columns.filter(|c| c.iter().any(|m| *m != BranchColumn::AsItIs)) else { return Ok(rows) };
+    let zone = crate::core::session_zone::current();
+    let unreadable = |e: &dyn std::fmt::Display| format!("a UNION branch's rows could not be read: {e}");
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in crate::core::row::row::vec_into_rows(&rows).map_err(|e| unreadable(&e))? {
+        for (cell, moved) in row.columns.iter_mut().zip(columns) {
+            let wall = match cell.column_type {
+                _ if *moved == BranchColumn::AsItIs => continue,
+                DbType::DATETIME | DbType::TIMESTAMP => <[u8; 8]>::try_from(cell.data.into_slice())
+                    .map(i64::from_le_bytes)
+                    .map_err(|e| unreadable(&e))?,
+                DbType::DATE => {
+                    let days = <[u8; 4]>::try_from(cell.data.into_slice()).map(i32::from_be_bytes).map_err(|e| unreadable(&e))?;
+                    (i64::from(days) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS)) * 86_400_000_000
+                }
+                _ => continue,
+            };
+            if *moved == BranchColumn::Unknown {
+                return Err("could not tell whether a UNION branch's column is a timestamp or a timestamptz; cast it to the one it is".to_string());
+            }
+            let mut block = crate::memory_pool::MEMORY_POOL.acquire(8);
+            block.into_slice_mut().copy_from_slice(&zone.to_utc(wall).to_le_bytes());
+            cell.data = block;
+            cell.column_type = DbType::DATETIME;
         }
-        let items: Vec<String> = columns
-            .iter()
-            .enumerate()
-            .map(|(at, (name, _))| format!("c{at}{} AS {}", if moved(at) { "::timestamptz" } else { "" }, quote_ident(name)))
-            .collect();
-        let names: Vec<String> = (0..columns.len()).map(|at| format!("c{at}")).collect();
-        *branch = format!("SELECT {} FROM ({branch}) AS __uz({})", items.join(", "), names.join(", "));
+        row.extend_serialized(&mut out);
     }
+    Ok(out)
 }
 
 async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
@@ -9524,10 +9630,8 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     // A string constant beside a typed column, as that type
     // (`set_ops::type_string_constants`).
     crate::core::rql::set_ops::type_string_constants(&mut parts, database);
-    if !crate::core::session_zone::current().is_utc() {
-        branches_in_one_zone(&mut parts, database).await;
-    }
     let parts = parts;
+    let kinds = branch_columns(&parts, database).await;
     // Columns of two families at one position: PostgreSQL's 42804
     // (`set_ops::refuse_mismatched_columns`).
     if let Err(e) = crate::core::rql::set_ops::refuse_mismatched_columns(&parts, database) {
@@ -9621,11 +9725,11 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     // were refused by name.
     if !parts.is_plain_union() {
         let mut leaves: Vec<Vec<u8>> = Vec::with_capacity(parts.branches.len());
-        for branch in &parts.branches {
+        for (at, branch) in parts.branches.iter().enumerate() {
             if branch.trim().is_empty() {
                 return ddl_error("a set operation's branch is empty");
             }
-            match run_subquery_serialized(branch, database, tx).await {
+            match run_subquery_serialized(branch, database, tx).await.and_then(|rows| branch_rows_as(rows, kinds.get(at))) {
                 Ok(bytes) => leaves.push(bytes),
                 Err(e) => return ddl_error(&e),
             }
@@ -9648,7 +9752,7 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
         if combined.is_full() {
             break;
         }
-        let branch_bytes = match run_subquery_serialized(branch, database, tx).await {
+        let branch_bytes = match run_subquery_serialized(branch, database, tx).await.and_then(|rows| branch_rows_as(rows, kinds.get(at))) {
             Ok(bytes) => bytes,
             Err(e) => {
                 error!("UNION branch failed: {}", e);
@@ -10660,7 +10764,10 @@ async fn delete_using_join(
     // `scales` gives. Normalising to the engine's nine places rounded a
     // `NUMERIC(20,12)` key, so two rows deduplicated into one written back
     // by a value matching neither (`DELETE 0` where 2 were due).
-    let (rows, scales) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    let (mut rows, scales) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    // Which timestamps are instants, for the literals written back.
+    cells_of_kinds(&mut rows, &select, database).await?;
+    let rows = rows;
     if rows.is_empty() {
         // With RETURNING, an empty row set: the client is owed a
         // RowDescription even when nothing matched, as dedd503 gives an
@@ -10959,7 +11066,10 @@ async fn update_from_join(
 
     // Unnormalised, as `delete_using_join` reads its join: every carried
     // value is written back at the scale it is stored at (`scales`).
-    let (rows, scales) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    let (mut rows, scales) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    // Which timestamps are instants, for the literals written back.
+    cells_of_kinds(&mut rows, &select, database).await?;
+    let rows = rows;
     if rows.is_empty() {
         // With RETURNING, an empty row set: the client is owed a
         // RowDescription even when nothing matched, as dedd503 gives an
@@ -11019,7 +11129,7 @@ async fn update_from_join(
             let mut bindings: Vec<(String, String)> = Vec::with_capacity(carried.len());
             for (offset, reference) in carried.iter().enumerate() {
                 let column = &row.columns[carried_at + offset];
-                let literal = joined_literal(column, scales.as_deref(), carried_at + offset)
+                let literal = joined_operand(column, scales.as_deref(), carried_at + offset)
                     .ok_or_else(|| "a joined value cannot be written".to_string())?;
                 bindings.push((reference.clone(), literal));
             }
@@ -11061,12 +11171,26 @@ async fn update_from_join(
                         // (`scalar_comparison_holds`), never substituted.
                         let value =
                             crate::core::rql::subquery::rows_to_scalar(&produced, document, false, None)?;
+                        // A timestamp in a zone other than UTC: as what it
+                        // is, for the evaluator to compare (below).
+                        let value = produced
+                            .first()
+                            .and_then(|r| r.columns.first())
+                            .filter(|c| timestamp_in_a_zone(c))
+                            .and_then(|c| joined_operand(c, None, 0))
+                            .unwrap_or(value);
                         answers.insert(resolved, (value.clone(), document));
                         (value, document)
                     }
                 };
                 let holds = if document {
                     document_comparison_holds(&value, &term.op, &term.literal)?
+                } else if !crate::core::session_zone::current().is_utc()
+                    && (value.ends_with("::timestamptz") || value.ends_with("::timestamp"))
+                {
+                    let condition =
+                        crate::core::rql::expr::parse_condition(&format!("{value} {} {}", term.op, term.literal), &[])?;
+                    crate::core::rql::expr::eval_condition(&condition, &crate::core::row::row::Row::default(), &[])?
                 } else {
                     scalar_comparison_holds(&value, &term.op, &term.literal)?
                 };
@@ -11697,10 +11821,31 @@ fn batch_update_sql(
         for w in chunk {
             choice.push_str(&format!(" WHEN ({}) THEN CAST(({}) AS {})", w.named, w.values.get(j)?, cast));
         }
+        choice.push_str(&unnamed_row_fault(key, &cast));
         choice.push_str(" END");
         sets.push(format!("{} = {}", column, choice));
     }
     Some(format!("UPDATE {} SET {} WHERE {}", table, sets.join(", "), batch_key_filter(key, chunk, shared)))
+}
+
+/// The `ELSE` of a batched `CASE` in a session whose zone is not UTC, when
+/// the rows are named by a timestamp: a cast that fails. The statement's
+/// `WHERE` names the same rows, so none reaches it; were a row found there
+/// and by no `WHEN`, the two reading its timestamp differently, the `CASE`
+/// would be NULL and the column would silently lose its value.
+fn unnamed_row_fault(key: &IdentifyingKey, cast: &str) -> String {
+    use crate::core::db_type::DbType;
+    if crate::core::session_zone::current().is_utc() || !key.fields.iter().any(|f| f.db_type == DbType::DATETIME) {
+        return String::new();
+    }
+    let fault = "CAST('a joined row that no key names' AS INTEGER)";
+    match cast {
+        // Types an integer has a cast to; the others refuse the text themselves.
+        "SMALLINT" | "INTEGER" | "BIGINT" | "REAL" | "DOUBLE PRECISION" | "TEXT" => format!(" ELSE CAST({fault} AS {cast})"),
+        c if c.starts_with("NUMERIC") => format!(" ELSE CAST({fault} AS {cast})"),
+        "BYTEA" => " ELSE CAST('\\xa joined row that no key names' AS BYTEA)".to_string(),
+        _ => format!(" ELSE CAST('a joined row that no key names' AS {cast})"),
+    }
 }
 
 /// The type a batched `CASE` branch is cast to for `field`, so the value the
@@ -12561,7 +12706,32 @@ fn joined_literal(cell: &crate::core::row::row::Column, scales: Option<&[u32]>, 
             return Some(crate::core::value_codec::format_decimal_scaled(v, scale));
         }
     }
+    // In a zone other than UTC the row's cells say which kind a timestamp is
+    // (`cells_of_kinds`): an instant carries its offset here, so a `timestamp`
+    // or a date it is assigned to takes its wall clock.
+    if cell.column_type == crate::core::db_type::DbType::DATETIME && !crate::core::session_zone::current().is_utc() {
+        return crate::core::rql::subquery::zoned_timestamp_literal(bytes);
+    }
     crate::core::rql::subquery::value_to_literal(&cell.column_type, bytes)
+}
+
+/// Whether `cell` is a timestamp read in a session whose zone is not UTC.
+fn timestamp_in_a_zone(cell: &crate::core::row::row::Column) -> bool {
+    use crate::core::db_type::DbType;
+    matches!(cell.column_type, DbType::DATETIME | DbType::TIMESTAMP) && !crate::core::session_zone::current().is_utc()
+}
+
+/// [`joined_literal`] for a value an expression or a comparison reads: in a
+/// zone other than UTC a timestamp says its type, since what is beside it
+/// may be of the other kind.
+fn joined_operand(cell: &crate::core::row::row::Column, scales: Option<&[u32]>, at: usize) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let literal = joined_literal(cell, scales, at)?;
+    Some(match cell.column_type {
+        DbType::DATETIME if !crate::core::session_zone::current().is_utc() => format!("{literal}::timestamptz"),
+        DbType::TIMESTAMP if !crate::core::session_zone::current().is_utc() => format!("{literal}::timestamp"),
+        _ => literal,
+    })
 }
 
 /// A float cell as a typed literal — `'1e+20'::float8`, `'0.25'::real` — so
@@ -12590,7 +12760,7 @@ fn assigned_literal(cell: &crate::core::row::row::Column, scales: Option<&[u32]>
     if let Some(typed) = typed_float_literal(cell) {
         return Some(typed);
     }
-    let literal = joined_literal(cell, scales, at)?;
+    let literal = joined_operand(cell, scales, at)?;
     let scale = scales.and_then(|s| s.get(at)).copied().unwrap_or(0);
     let typed = cell.column_type == crate::core::db_type::DbType::DECIMAL
         && (1..=crate::core::value_codec::DECIMAL_SCALE).contains(&scale)
@@ -12949,7 +13119,10 @@ async fn apply_conflict_update(
                     // the default computes (`nextval(…)`, `CURRENT_TIMESTAMP`)
                     // would be another value computed again here.
                     // (A function's, too: it may have been replaced since.)
-                    Some(d) if constant_default(d) => Some(format!("({})", d.expression.trim())),
+                    Some(d) if constant_default(d) => {
+                        let instant = field.literal_type() == crate::core::db_type::DbType::DATETIME;
+                        Some(format!("({})", default_constant_here(&d.expression, instant)))
+                    }
                     Some(_) => None,
                 }
             };
@@ -12970,7 +13143,14 @@ async fn apply_conflict_update(
             *value = match crate::core::rql::column_default::declared_for(name, &schema.defaults) {
                 _ if generated => format!("{}{}", EXCLUDED_UNAVAILABLE, name),
                 None => "NULL".to_string(),
-                Some(d) if constant_default(d) => format!("({})", d.expression.trim()),
+                Some(d) if constant_default(d) => {
+                    let instant = schema.fields.iter().any(|f| {
+                        !f.is_deleted
+                            && f.name.eq_ignore_ascii_case(name)
+                            && f.literal_type() == crate::core::db_type::DbType::DATETIME
+                    });
+                    format!("({})", default_constant_here(&d.expression, instant))
+                }
                 Some(_) => format!("{}{}", EXCLUDED_UNAVAILABLE, name),
             };
         }
@@ -12984,6 +13164,23 @@ async fn apply_conflict_update(
                 .any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name) && f.db_type == crate::core::db_type::DbType::F32);
             if real && !value.starts_with(EXCLUDED_UNAVAILABLE) && !value.trim().eq_ignore_ascii_case("NULL") {
                 *value = format!("({})::real", value.trim());
+            }
+        }
+        // `EXCLUDED.<timestamp column>` is what the column took: an offset
+        // is dropped by a `timestamp`, and a value of the other kind moved.
+        if !crate::core::session_zone::current().is_utc() {
+            for (name, value) in inserted.iter_mut() {
+                let kind = schema
+                    .fields
+                    .iter()
+                    .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name) && f.db_type == crate::core::db_type::DbType::DATETIME)
+                    .map(|f| if f.without_time_zone { "timestamp" } else { "timestamptz" });
+                if let Some(kind) = kind
+                    && !value.starts_with(EXCLUDED_UNAVAILABLE)
+                    && !value.trim().trim_matches(['(', ')']).trim().eq_ignore_ascii_case("NULL")
+                {
+                    *value = format!("({})::{kind}", value.trim());
+                }
             }
         }
     }
@@ -14676,6 +14873,24 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
         };
         match value {
             crate::core::rql::expr::Value::Null => wrap("NULL".to_string()),
+            // In another zone than UTC the constant says which of the two
+            // kinds it is: an instant always, a `timestamp` unless it is a
+            // midnight, whose bare text every type reads alike.
+            crate::core::rql::expr::Value::Data {
+                bytes,
+                db_type: db_type @ (crate::core::db_type::DbType::TIMESTAMP | crate::core::db_type::DbType::DATETIME),
+            } if bytes.len() == 8 && !crate::core::session_zone::current().is_utc() => {
+                use crate::core::value_codec::{format_timestamp_us, quote_sql, show_timestamptz_us};
+                let us = i64::from_le_bytes(bytes.as_slice().try_into().expect("eight bytes"));
+                let wall = db_type == crate::core::db_type::DbType::TIMESTAMP || crate::core::rql::zoned::is_wall(&expr);
+                wrap(if !wall {
+                    format!("{}::timestamptz", quote_sql(&show_timestamptz_us(us)))
+                } else if us.rem_euclid(86_400_000_000) == 0 {
+                    quote_sql(&format_timestamp_us(us))
+                } else {
+                    format!("{}::timestamp", quote_sql(&format_timestamp_us(us)))
+                })
+            }
             // A `real` stays a `real`: as its bare digits it was a `numeric`
             // constant, and `SET f8 = excluded.f4` stored the double nearest
             // them instead of the real widened.
@@ -14831,6 +15046,10 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
                         let left = fold_operand(&term[..at], refused, per_row);
                         let op = &term[at..at + width];
                         let right = fold_operand(&term[at + width..], refused, per_row);
+                        if let Some(answer) = compared_timestamp_constants(&left, op, &right) {
+                            out.push_str(answer);
+                            continue;
+                        }
                         // A number on the left of arithmetic over columns
                         // (`12 = v * 1`) is written the other way round: the
                         // predicate compiler reads arithmetic on the left
@@ -14923,6 +15142,35 @@ fn fold_constants_in_predicate_into(text: &str, refused: &mut Option<String>, pe
         }
     }
     out
+}
+
+/// `T op U` over two timestamp constants, answered here in a session whose
+/// zone is not UTC: their texts may name one instant on two clocks, and the
+/// tokenizer compares two literals as text. `None` for anything else.
+fn compared_timestamp_constants(left: &str, op: &str, right: &str) -> Option<&'static str> {
+    if crate::core::session_zone::current().is_utc() {
+        return None;
+    }
+    // A quoted literal, bare or under one of the casts the fold writes.
+    let constant = |text: &str| -> Option<bool> {
+        let text = text.trim().trim_end_matches(';').trim_end();
+        if !text.starts_with('\'') {
+            return None;
+        }
+        let end = crate::core::sql_scan::quoted_end(text.as_bytes(), 0, b'\'');
+        match text.get(end..)?.to_ascii_lowercase().as_str() {
+            "" => Some(false),
+            "::timestamp" | "::timestamptz" => Some(true),
+            _ => None,
+        }
+    };
+    let (typed_left, typed_right) = (constant(left)?, constant(right)?);
+    if !typed_left && !typed_right {
+        return None;
+    }
+    let condition = crate::core::rql::expr::parse_condition(&format!("{left}{op}{}", right.trim_end().trim_end_matches(';')), &[]).ok()?;
+    let answer = crate::core::rql::expr::eval_condition(&condition, &crate::core::row::row::Row::default(), &[]).ok()?;
+    Some(if answer { " (1 = 1) " } else { " (1 = 0) " })
 }
 
 /// The error PostgreSQL raises while parsing `text`, when `text` is a constant
@@ -16699,16 +16947,27 @@ fn supply_generated_values(
                 // Rendered at the *column's* type, not the arithmetic's: a sum
                 // of decimals folds to a decimal, and the column may be
                 // narrower or wider than the fold's intermediate.
-                let coerced = crate::core::rql::expr::coerce_to_public(
-                    crate::core::rql::expr::Value::Data {
-                        bytes: bytes.clone(),
-                        db_type: db_type.clone(),
-                    },
-                    &field_type,
-                );
+                // Under UTC as the fold is: a date became the session's
+                // midnight, the day before east of Greenwich.
+                let coerced = crate::core::session_zone::in_utc(|| {
+                    crate::core::rql::expr::coerce_to_public(
+                        crate::core::rql::expr::Value::Data {
+                            bytes: bytes.clone(),
+                            db_type: db_type.clone(),
+                        },
+                        &field_type,
+                    )
+                });
                 let (bytes, db_type) = match coerced {
                     crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
                     crate::core::rql::expr::Value::Null => (bytes, db_type),
+                };
+                // Written with UTC's offset, never as a bare wall clock: a
+                // `timestamptz` column reads that in the session's zone, and a
+                // `timestamp` column drops the offset.
+                let db_type = match db_type {
+                    crate::core::db_type::DbType::TIMESTAMP => crate::core::db_type::DbType::DATETIME,
+                    other => other,
                 };
                 match crate::core::rql::subquery::value_to_literal(&db_type, &bytes) {
                     Some(literal) => literal,
@@ -16866,6 +17125,72 @@ fn validate_generated(
     }
     let columns: Vec<&str> = create_table.columns.iter().map(|c| c.name.as_str()).collect();
     crate::core::rql::generated::validate(&create_table.generated, &columns)
+}
+
+/// A `CREATE TABLE`'s defaults and `CHECK`s with the constants PostgreSQL
+/// reads at the declaration, those of a `timestamptz`, given this session's
+/// offset. Under UTC they stay as written: a bare one kept is UTC's
+/// (`column_default::evaluate`, [`CompiledCheck::violated`]).
+fn declared_in_this_zone(create_table: &mut crate::core::rql::lexer_ct::CreateTable) {
+    use crate::core::db_type::DbType;
+    if crate::core::session_zone::current().is_utc() {
+        return;
+    }
+    let kinds: Vec<(String, DbType)> = create_table.columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect();
+    for default in create_table.defaults.iter_mut().filter(|d| d.identity.is_none()) {
+        let instant = kinds.iter().any(|(n, t)| n.eq_ignore_ascii_case(&default.column) && *t == DbType::DATETIME);
+        default.expression = default_in_this_zone(&default.expression, instant);
+    }
+    for check in create_table.checks.iter_mut() {
+        check.expression = check_in_this_zone(&check.expression, &kinds);
+    }
+}
+
+/// A default's expression as [`declared_in_this_zone`] keeps it.
+fn default_in_this_zone(expression: &str, instant: bool) -> String {
+    if crate::core::session_zone::current().is_utc() {
+        return expression.to_string();
+    }
+    default_with_offsets(expression, instant)
+}
+
+/// A stored default's constant as another statement may write it: one with
+/// no offset was declared by a UTC session.
+fn default_constant_here(expression: &str, instant: bool) -> String {
+    if crate::core::session_zone::current().is_utc() {
+        return expression.trim().to_string();
+    }
+    crate::core::session_zone::in_utc(|| default_with_offsets(expression.trim(), instant))
+}
+
+fn default_with_offsets(expression: &str, instant: bool) -> String {
+    let whole = expression.trim();
+    if instant
+        && whole.len() >= 2
+        && whole.starts_with('\'')
+        && crate::core::sql_scan::quoted_end(whole.as_bytes(), 0, b'\'') == whole.len()
+    {
+        if let Some(text) = crate::core::sql_scan::bare_timestamp_as_instant(&whole[1..whole.len() - 1]) {
+            return format!("'{text}'");
+        }
+    }
+    crate::core::sql_scan::literals_as_instants(expression, &|_| false).into_owned()
+}
+
+/// A check's expression as [`declared_in_this_zone`] keeps it.
+fn check_in_this_zone(expression: &str, kinds: &[(String, crate::core::db_type::DbType)]) -> String {
+    if crate::core::session_zone::current().is_utc() {
+        return expression.to_string();
+    }
+    let instant = |name: &str| {
+        kinds.iter().any(|(n, t)| n.eq_ignore_ascii_case(name) && *t == crate::core::db_type::DbType::DATETIME)
+    };
+    crate::core::sql_scan::literals_as_instants(expression, &instant).into_owned()
+}
+
+/// Each live field's name and type, a `timestamp` told from a `timestamptz`.
+fn field_kinds(fields: &[crate::core::row::schema::SchemaField]) -> Vec<(String, crate::core::db_type::DbType)> {
+    fields.iter().filter(|f| !f.is_deleted).map(|f| (f.name.clone(), f.literal_type())).collect()
 }
 
 /// A `CREATE TABLE`'s `CHECK`s, each compiled against the declared columns,
@@ -19975,7 +20300,7 @@ pub(crate) fn check_constraints_hold(
         // One whose function can no longer be called refuses the row: left
         // unjudged, it would let anything in.
         let expression =
-            constraint.current(Some(database)).map_err(|reason| check_evaluation_failed(&constraint.name, table_name, &reason))?;
+            constraint.current_here(Some(database), &schema.fields).map_err(|reason| check_evaluation_failed(&constraint.name, table_name, &reason))?;
         let compiled = match compile_check_cached(&expression, &schema.fields) {
             Ok(compiled) => compiled,
             Err(reason) if constraint.written.is_some() => {
@@ -20000,7 +20325,7 @@ pub(crate) fn check_constraints_hold(
                 let mut reported = constraint.name.as_str();
                 for later in schema.checks[at + 1..].iter().filter(|c| !c.is_deleted) {
                     if check_reported_before(&later.name, reported)
-                        && later.current(Some(database)).and_then(|e| compile_check_cached(&e, &schema.fields)).is_ok_and(|compiled| {
+                        && later.current_here(Some(database), &schema.fields).and_then(|e| compile_check_cached(&e, &schema.fields)).is_ok_and(|compiled| {
                             !matches!(compiled.as_ref(), CompiledCheck::Unenforced(_))
                                 && matches!(compiled.violated(row, &schema.fields, table_name, &later.name), Ok(true))
                         })
@@ -20101,8 +20426,10 @@ impl CompiledCheck {
         name: &str,
     ) -> Result<bool, String> {
         let _ = crate::core::rql::expr::take_check_uncertainty();
-        // Under UTC: a row one session may write, every session may.
-        let verdict = crate::core::session_zone::in_utc(|| self.violated_as_written(row, fields))?;
+        // In the session's zone, as PostgreSQL judges it: `CHECK (w = p)`
+        // compares the instants. The check's own constants were read when it
+        // was compiled, a bare one as UTC's (`compile_check_cached`).
+        let verdict = self.violated_as_written(row, fields)?;
         if let Some(why) = crate::core::rql::expr::take_check_uncertainty() {
             if verdict && matches!(self, CompiledCheck::Monotone(_)) {
                 return Ok(true);
@@ -20158,8 +20485,8 @@ impl CompiledCheck {
     }
 
     /// Whether the scan's predicate engine runs it, whose reads
-    /// [`Self::columns`] cannot list.
-    #[cfg(feature = "columnar")]
+    /// [`Self::columns`] cannot list and whose constants are fixed when it is
+    /// compiled.
     fn scans(&self) -> bool {
         match self {
             CompiledCheck::Scan { .. } => true,
@@ -20209,6 +20536,40 @@ impl CompiledCheck {
     }
 }
 
+/// [`compile_check`] of a check as it is kept: under UTC, each bare constant
+/// read as a `timestamptz` with that said, so it is one instant whichever
+/// session writes the row (`declared_in_this_zone` gave another zone's its
+/// offset). The scan's plan compares the stored numbers, so the conversion
+/// between a `timestamp` and a `timestamptz` has to be in the plan: over a
+/// timestamp or a date it is compiled for the session's zone, from the same
+/// text, and holds in that zone alone.
+fn compile_stored_check(
+    expression: &str,
+    fields: &[crate::core::row::schema::SchemaField],
+) -> Result<CompiledCheck, String> {
+    use crate::core::db_type::DbType;
+    let kinds = field_kinds(fields);
+    let instant = |name: &str| kinds.iter().any(|(n, t)| n.eq_ignore_ascii_case(name) && *t == DbType::DATETIME);
+    // The compiled check, and the text to compile again where that may be
+    // needed.
+    let (compiled, said) = crate::core::session_zone::in_utc(|| {
+        let said = crate::core::sql_scan::literals_as_instants(expression, &instant);
+        // Written another way only for another zone's sake: if that does not
+        // compile, as it stands.
+        match compile_check(&said, fields) {
+            Err(_) if said != expression => compile_check(expression, fields).map(|compiled| (compiled, None)),
+            compiled => compiled.map(|compiled| (compiled, Some(said))),
+        }
+    })?;
+    let timed = || kinds.iter().any(|(_, t)| matches!(t, DbType::DATETIME | DbType::TIMESTAMP | DbType::DATE));
+    match said {
+        Some(said) if compiled.scans() && timed() && !crate::core::session_zone::current().is_utc() => {
+            compile_check(&said, fields)
+        }
+        _ => Ok(compiled),
+    }
+}
+
 /// [`compile_check`], remembered per thread by the expression and the
 /// schema it was compiled against: an INSERT judges every row, and compiling
 /// each check again per row made a bulk load with checks some 40% slower.
@@ -20216,11 +20577,16 @@ fn compile_check_cached(
     expression: &str,
     fields: &[crate::core::row::schema::SchemaField],
 ) -> Result<std::sync::Arc<CompiledCheck>, String> {
+    use crate::core::session_zone::SessionZone;
     use std::hash::{Hash, Hasher};
+    type Kept = (String, SessionZone, std::sync::Arc<CompiledCheck>);
     thread_local! {
-        static CACHE: std::cell::RefCell<std::collections::HashMap<u64, (String, std::sync::Arc<CompiledCheck>)>> =
+        static CACHE: std::cell::RefCell<std::collections::HashMap<u64, Kept>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
     }
+    // The zone too: a plan compiled for one is wrong in another
+    // (`compile_stored_check`).
+    let zone = crate::core::session_zone::current();
     // Keyed by everything the compilation reads: the text and each field's
     // name, type, position, scale, declared text length and liveness. The
     // length decides whether a check on a `character(n)` column is enforced
@@ -20229,23 +20595,27 @@ fn compile_check_cached(
     // answered from the cache after `ALTER COLUMN … TYPE character(n)`.
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     expression.hash(&mut hasher);
+    zone.hash(&mut hasher);
     for f in fields {
-        (&f.name, f.db_type.to_string(), f.write_order, f.scale, f.text_typmod(), f.is_deleted).hash(&mut hasher);
+        (&f.name, f.db_type.to_string(), f.without_time_zone, f.write_order, f.scale, f.text_typmod(), f.is_deleted).hash(&mut hasher);
     }
     let key = hasher.finish();
     if let Some(hit) = CACHE.with(|c| {
-        c.borrow().get(&key).filter(|(text, _)| text == expression).map(|(_, compiled)| compiled.clone())
+        c.borrow()
+            .get(&key)
+            .filter(|(text, of, _)| text == expression && *of == zone)
+            .map(|(_, _, compiled)| compiled.clone())
     }) {
         return Ok(hit);
     }
-    let compiled = std::sync::Arc::new(crate::core::session_zone::in_utc(|| compile_check(expression, fields))?);
+    let compiled = std::sync::Arc::new(compile_stored_check(expression, fields)?);
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         // Bounded: a long-lived worker sees many tables.
         if cache.len() >= 512 {
             cache.clear();
         }
-        cache.insert(key, (expression.to_string(), compiled.clone()));
+        cache.insert(key, (expression.to_string(), zone, compiled.clone()));
     });
     Ok(compiled)
 }
@@ -20746,7 +21116,7 @@ impl UpdateRowChecks {
         }
 
         for constraint in schema.checks.iter().filter(|c| !c.is_deleted) {
-            let compiled = match constraint.current(None).and_then(|e| compile_check(&e, &schema.fields)) {
+            let compiled = match constraint.current_here(None, &schema.fields).and_then(|e| compile_stored_check(&e, &schema.fields)) {
                 Ok(compiled) => compiled,
                 // Its function cannot be called: every row written fails, as
                 // an INSERT's does (`check_constraints_hold`).
@@ -22108,7 +22478,7 @@ async fn text_type_change(
         if legacy && matches!(wanted, Some(TextTypmod::Bpchar(_))) {
             let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
             for check in schema.checks.iter().filter(|c| !c.is_deleted) {
-                let judged = check.current(Some(database.id))?;
+                let judged = check.said_here(Some(database.id), &schema.fields)?;
                 let reads = crate::core::rql::check::columns_read(&judged, &names);
                 if !reads.iter().any(|c| c.eq_ignore_ascii_case(&field.name)) {
                     continue;
@@ -22474,7 +22844,7 @@ async fn retype_numeric(
     if let NumericForm::Scaled { precision, scale } | NumericForm::Declared { precision, scale } = to {
         let cast = format!("::numeric({precision},{scale})");
         for check in schema.checks.iter().filter(|c| !c.is_deleted && c.either(reads_column)) {
-            let normalized = crate::core::rql::check::normalize_expression(&check.current(Some(database.id))?);
+            let normalized = crate::core::rql::check::normalize_expression(&check.said_here(Some(database.id), &schema.fields)?);
             let judged = crate::core::rql::check::suffix_columns(&normalized, std::slice::from_ref(&field.name), &cast);
             let probe = format!("SELECT 1 FROM {table_name} WHERE NOT ({judged}) LIMIT 1");
             match run_subquery(&probe, database, reader).await {
@@ -23030,11 +23400,13 @@ async fn add_check_constraint(
     // checks, and kept unenforced. A column with a recorded length
     // (`type_modifier::TextTypmod`) needs none of this.
     let bpchar = crate::core::rql::type_modifier::legacy_bpchar_columns(&schema.type_modifiers);
-    let mut expression = if bpchar.is_empty() {
+    let expression = if bpchar.is_empty() {
         expression
     } else {
         crate::core::rql::check::cast_columns_to_bpchar(&expression, &bpchar)
     };
+    // This session's offset first, so that both texts kept below have it.
+    let mut expression = check_in_this_zone(&expression, &field_kinds(&schema.fields));
     // The calls of functions put in, and the client's text beside them.
     let mut written = None;
     if let Err(e) = Box::pin(crate::core::rql::stored_calls::declare(database, &mut expression, &mut written, tx)).await {
@@ -23062,7 +23434,9 @@ async fn add_check_constraint(
     let judged = false;
     #[cfg(feature = "columnar")]
     if judged && !unenforced {
-        match Box::pin(breaks_check(database, table_name, schema, &name, &expression, tx)).await {
+        // What a function's body has bare is read in this session's zone.
+        let said = check_in_this_zone(&expression, &field_kinds(&schema.fields));
+        match Box::pin(breaks_check(database, table_name, schema, &name, &said, tx)).await {
             Ok(false) => {}
             Ok(true) => {
                 return ddl_error(&format!(
@@ -23748,7 +24122,8 @@ async fn execute_alter_table_action(
             text_typmod,
         } => {
             // The calls of functions put in, and the client's text beside
-            // them (`stored_calls`).
+            // them (`stored_calls`), a default's with this session's offset.
+            let default = default.map(|e| default_in_this_zone(&e, db_type == crate::core::db_type::DbType::DATETIME));
             let (mut default, mut default_written) = (default, None);
             if let Some(expression) = default.as_mut() {
                 if let Err(e) =
@@ -24846,8 +25221,12 @@ async fn execute_alter_table_action(
                     name, plan.table_name
                 ));
             }
+            let instant = field_kinds(&schema.fields)
+                .iter()
+                .any(|(n, t)| n.eq_ignore_ascii_case(&name) && *t == crate::core::db_type::DbType::DATETIME);
             let mut written = None;
-            let mut stored = expression.clone().unwrap_or_default();
+            // The offset first, so that both texts kept have it.
+            let mut stored = expression.as_deref().map(|e| default_in_this_zone(e, instant)).unwrap_or_default();
             if expression.is_some()
                 && let Err(e) = Box::pin(crate::core::rql::stored_calls::declare(database, &mut stored, &mut written, tx)).await
             {
@@ -25027,6 +25406,40 @@ async fn execute_alter_table_action(
                                  by generated column \"{}\" (not supported)",
                                 field.name, g.column
                             ));
+                        }
+                        // In another zone than UTC the two are not the same
+                        // bytes: every row is rewritten, `USING` the column
+                        // itself. A constant without an offset is UTC's
+                        // here (it was declared by a UTC session).
+                        if !crate::core::session_zone::current().is_utc() {
+                            let dated = |text: &str| {
+                                let bare = crate::core::session_zone::in_utc(|| {
+                                    crate::core::sql_scan::literals_as_instants(text, &|_| true).into_owned()
+                                });
+                                let whole = text.trim().trim_matches('\'');
+                                bare != text || crate::core::sql_scan::bare_timestamp_as_instant(whole).is_some()
+                            };
+                            let default = crate::core::rql::column_default::shown_for(&field.name, &schema.defaults)
+                                .filter(|e| dated(e))
+                                .map(|e| e.into_owned());
+                            let check = schema
+                                .checks
+                                .iter()
+                                .find(|c| !c.is_deleted && c.either(mentions) && dated(&c.shown()))
+                                .map(|c| c.shown().into_owned());
+                            if let Some(text) = default.or(check) {
+                                return ddl_error(&format!(
+                                    "ALTER COLUMN {} TYPE cannot change between timestamp and timestamptz in a \
+                                     session whose time zone is not UTC while its DEFAULT or a CHECK ({}) holds a \
+                                     timestamp constant; drop it first and declare it again (not supported)",
+                                    field.name, text
+                                ));
+                            }
+                            let using = crate::core::rql::ctas::quote_ident(&field.name);
+                            return match retype_using(&database, &plan.table_name, &schema, &field, &type_tokens.join(" "), db_type, &using, tx).await {
+                                Ok(()) => ddl_ok(0),
+                                Err(e) => ddl_error(&e),
+                            };
                         }
                         let without_time_zone = db_type == crate::core::db_type::DbType::TIMESTAMP;
                         let table_name = plan.table_name.clone();
@@ -27137,15 +27550,18 @@ impl IdentifyingKey {
     fn literals(&self, cells: &[&crate::core::row::row::Column]) -> Result<Vec<String>, String> {
         self.row_key(cells)?;
         let mut literals = Vec::with_capacity(self.fields.len());
-        for (cell, scale) in cells.iter().zip(&self.scales) {
+        for ((cell, scale), field) in cells.iter().zip(&self.scales).zip(&self.fields) {
             if self.whole_row && cell.column_type == crate::core::db_type::DbType::NULL {
                 literals.push("NULL".to_string());
                 continue;
             }
-            literals.push(
+            // A timestamp by the kind of its column, whatever the cell says.
+            let literal = if field.db_type == crate::core::db_type::DbType::DATETIME {
+                crate::core::rql::subquery::value_to_literal(&field.literal_type(), cell.data.into_slice())
+            } else {
                 joined_literal(cell, Some(std::slice::from_ref(scale)), 0)
-                    .ok_or_else(|| "a joined key cannot be written back".to_string())?,
-            );
+            };
+            literals.push(literal.ok_or_else(|| "a joined key cannot be written back".to_string())?);
         }
         Ok(literals)
     }
@@ -30011,6 +30427,10 @@ async fn execute_with_need_inner(
             if let Some(reason) = rejection {
                 error!("Cannot create table: {}", reason);
                 return ddl_error(&reason);
+            }
+            // Before the calls are put in: both texts kept have the offset.
+            if let Some(ct) = parsed.as_mut() {
+                declared_in_this_zone(ct);
             }
             // The calls of functions in what the table will keep are put in,
             // beside the text the client wrote (`stored_calls`).

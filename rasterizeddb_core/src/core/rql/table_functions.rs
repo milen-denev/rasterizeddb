@@ -334,9 +334,37 @@ fn constant(text: &str, what: &str) -> Result<Value, String> {
         format!("{what} over another relation's column ('{text}', a LATERAL reference) is not supported yet")
     })?;
     let value = crate::core::rql::expr::eval_aggregate_argument(&expr, &crate::core::row::row::Row::default(), &[])?;
+    // In another zone than UTC a wall clock says that it is one.
+    let value = match value {
+        Value::Data { bytes, db_type: DbType::DATETIME }
+            if !crate::core::session_zone::current().is_utc() && crate::core::rql::zoned::is_wall(&expr) =>
+        {
+            Value::Data { bytes, db_type: DbType::TIMESTAMP }
+        }
+        value => value,
+    };
     match crate::core::rql::expr::display_scale(&expr) {
         Some(scale) => Ok(crate::core::rql::pg_functions::shown_at(value, scale)),
         None => Ok(value),
+    }
+}
+
+/// Values of one column: the `timestamp`s among `timestamptz`s as the instants
+/// they name in the session's zone ([`constant`] tells the two apart there).
+fn one_kind_of_timestamp<'a>(values: impl Iterator<Item = &'a mut Value>) {
+    let values: Vec<&mut Value> = values.collect();
+    if !values.iter().any(|v| v.db_type() == Some(&DbType::TIMESTAMP)) || !values.iter().any(|v| v.db_type() == Some(&DbType::DATETIME)) {
+        return;
+    }
+    let zone = crate::core::session_zone::current();
+    for value in values {
+        if let Value::Data { bytes, db_type } = value
+            && *db_type == DbType::TIMESTAMP
+            && let Ok(wall) = <[u8; 8]>::try_from(bytes.as_slice())
+        {
+            *bytes = zone.to_utc(i64::from_le_bytes(wall)).to_le_bytes().to_vec();
+            *db_type = DbType::DATETIME;
+        }
     }
 }
 
@@ -508,7 +536,15 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
     if !(2..=3).contains(&args.len()) {
         return Err(format!("function generate_series({} arguments) does not exist", args.len()));
     }
-    let values: Vec<Value> = args.iter().map(|a| constant(a, "generate_series")).collect::<Result<_, _>>()?;
+    let mut values: Vec<Value> = args.iter().map(|a| constant(a, "generate_series")).collect::<Result<_, _>>()?;
+    // (Which kind the series is, its first argument's text says below.)
+    for value in &mut values {
+        if let Value::Data { db_type, .. } = value
+            && *db_type == DbType::TIMESTAMP
+        {
+            *db_type = DbType::DATETIME;
+        }
+    }
     if values.iter().any(Value::is_null) {
         return Ok(Computed { columns: vec![(alias.to_string(), DbType::I32, "INTEGER".into())], rows: Vec::new() });
     }
@@ -639,7 +675,11 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
                 Value::Data { bytes: us.to_le_bytes().to_vec(), db_type: DbType::DATETIME }
             };
         }
-        let (t, s) = if without_zone { (DbType::DATETIME, "TIMESTAMP") } else { (DbType::DATETIME, "TIMESTAMPTZ") };
+        let (t, s) = match without_zone {
+            true if zone.is_utc() => (DbType::DATETIME, "TIMESTAMP"),
+            true => (DbType::TIMESTAMP, "TIMESTAMP"),
+            false => (DbType::DATETIME, "TIMESTAMPTZ"),
+        };
         return Ok(Computed { columns: vec![(alias.to_string(), t, s.into())], rows });
     }
     Err(format!(
@@ -677,21 +717,25 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
                     })
                 })
                 .collect();
-            let sql = sql_type(&ty, None, true);
+            let sql = sql_type(&ty, None, crate::core::session_zone::current().is_utc());
             return Ok((elements, ty, sql));
         }
+        let utc = crate::core::session_zone::current().is_utc();
         let mut elements = Vec::new();
         let mut types: Vec<DbType> = Vec::new();
         // A bare `'…'` has no type of its own: it takes the others', as in
         // `ARRAY[id, '…']` over a uuid, which was an array of text.
         let mut untyped: Vec<(usize, String)> = Vec::new();
         let mut scale = 0u32;
+        let mut written: Vec<(&str, Value)> = Vec::new();
         for e in crate::core::sql_scan::split_top_level(inner, b',') {
             let e = e.trim();
-            if e.is_empty() {
-                continue;
+            if !e.is_empty() {
+                written.push((e, constant(e, "unnest")?));
             }
-            let v = constant(e, "unnest")?;
+        }
+        one_kind_of_timestamp(written.iter_mut().map(|(_, v)| v));
+        for (e, v) in written {
             let bare = e.starts_with('\'') && crate::core::sql_scan::string_literal_end(e.as_bytes(), 0, false) == e.len();
             if bare {
                 untyped.push((elements.len(), crate::core::rql::expr::as_text(&v)));
@@ -721,7 +765,7 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
             // the column it goes into refuses what is not.
             elements[at] = Some(crate::core::value_codec::quote_sql(&text));
         }
-        let sql = sql_type(&ty, Some(scale), true);
+        let sql = sql_type(&ty, Some(scale), utc);
         return Ok((elements, ty, sql));
     }
     // An array value: `'{1,2}'::int[]`, `CAST(… AS float8[])`, a constant
@@ -1176,6 +1220,7 @@ fn values(rows: &[Vec<String>]) -> Result<Computed, String> {
         .collect::<Result<_, _>>()?;
     let mut columns = Vec::new();
     for c in 0..width {
+        one_kind_of_timestamp(evaluated.iter_mut().map(|r| &mut r[c]));
         let types: Vec<DbType> = evaluated.iter().filter_map(|r| r[c].db_type().cloned()).collect();
         let ty = unify(&types);
         // A `real` beside a `double precision` is widened as a value: read
@@ -1191,7 +1236,9 @@ fn values(rows: &[Vec<String>]) -> Result<Computed, String> {
                 scale = scale.max(crate::core::rql::expr::decimal_value_as_pgnum(bytes)?.s);
             }
         }
-        let timestamp = true;
+        // Under UTC a timestamp of either kind is declared `timestamp`, the
+        // same number; in another zone its value says which it is.
+        let timestamp = crate::core::session_zone::current().is_utc();
         columns.push((format!("column{}", c + 1), ty.clone(), sql_type(&ty, Some(scale), timestamp)));
     }
     let rows = evaluated.iter().map(|r| r.iter().map(literal_of).collect::<Result<Vec<_>, _>>()).collect::<Result<_, _>>()?;
