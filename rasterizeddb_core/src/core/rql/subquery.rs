@@ -741,9 +741,10 @@ pub(crate) fn value_place(sql: &str, start: usize, end: usize) -> ValuePlace {
         let constant = if next.is_empty() {
             let operand = before[..before.len() - held.len()].trim_end();
             // `'…'`, or `'…'::type`, as the first of two subqueries is by now.
+            // (A boolean one is `true::boolean`.)
             operand.ends_with('\'')
                 || operand.rsplit_once("::").is_some_and(|(value, ty)| {
-                    value.ends_with('\'')
+                    (value.ends_with('\'') || ty.eq_ignore_ascii_case("boolean") && (value.ends_with("true") || value.ends_with("false")))
                         && !ty.is_empty()
                         && ty.bytes().all(|b| is_identifier_byte(b) || matches!(b, b'(' | b')' | b'[' | b']'))
                 })
@@ -1346,12 +1347,13 @@ pub(crate) fn unknown_is_false(sql: &str, start: usize, end: usize) -> bool {
         i += 1;
     }
     // What may follow a term: nothing, the end of its group, or a word that
-    // does not read it as a value (`IS`, and an operator does).
+    // does not read it as a value (`IS` and `IN` do, and an operator).
     let ends = |at: usize| {
         let after = sql[at..].trim_start();
         after.is_empty()
             || after.starts_with([')', ';'])
-            || after.starts_with(|c: char| c.is_ascii_alphabetic()) && !starts_with_keyword(after, "IS")
+            || after.starts_with(|c: char| c.is_ascii_alphabetic())
+                && !["IS", "IN", "NOT", "BETWEEN"].iter().any(|w| starts_with_keyword(after, w))
     };
     if !term || !ends(end) {
         return false;
@@ -3295,6 +3297,7 @@ mod pinned_exists_tests {
             ("SELECT * FROM t WHERE a = @::text", Cast),
             ("SELECT * FROM t WHERE @ = '1'", BesideConstant),
             ("SELECT * FROM t WHERE '1'::date = @", BesideConstant),
+            ("SELECT * FROM t WHERE true::boolean = @", BesideConstant),
             ("SELECT * FROM t WHERE a = @", Whole),
             ("SELECT * FROM t WHERE a = (@)", Whole),
             ("SELECT * FROM t WHERE 'ü' <> b AND a IN (@)", Whole),
@@ -3320,6 +3323,7 @@ mod pinned_exists_tests {
             ("SELECT * FROM t WHERE NOT (a AND @)", false),
             ("SELECT * FROM t WHERE (@) IS FALSE", false),
             ("SELECT * FROM t WHERE @ = a", false),
+            ("SELECT * FROM t WHERE @ IN (false)", false),
             ("SELECT * FROM t WHERE coalesce(@, a)", false),
             ("SELECT * FROM t WHERE CASE WHEN @ THEN a END", false),
             ("SELECT @ FROM t", false),

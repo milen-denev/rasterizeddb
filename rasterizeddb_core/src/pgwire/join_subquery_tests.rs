@@ -75,7 +75,7 @@ async fn exists_of_a_null_key_is_false() {
     assert_eq!(shown(native_rows(&db, sql).await), EXISTS_CASES[0].1, "{sql}");
 }
 
-const ORDER_CASES: [Case; 9] = [
+const ORDER_CASES: [Case; 12] = [
     ("SELECT f.k, g.k, count(*) FROM ja f CROSS JOIN ja g GROUP BY f.k, g.k ORDER BY g.k DESC, f.k LIMIT 3", "1|3|1 / 2|3|1 / 3|3|1"),
     ("SELECT f.k, g.k, count(*) FROM ja f CROSS JOIN ja g GROUP BY 1, 2 ORDER BY 2, 1 LIMIT 4", "1|1|1 / 2|1|1 / 3|1|1 / 1|2|1"),
     ("SELECT f.k, g.k AS y FROM ja f CROSS JOIN ja g GROUP BY f.k, g.k ORDER BY g.k DESC, f.k LIMIT 3", "1|3 / 2|3 / 3|3"),
@@ -85,6 +85,9 @@ const ORDER_CASES: [Case; 9] = [
     ("SELECT max(a), max(b) FROM jt GROUP BY k ORDER BY max(b)", "20|3 / 5|9"),
     ("SELECT sum(a), sum(b * 2) FROM jt GROUP BY k ORDER BY sum(b * 2)", "30|10 / 5|18"),
     ("SELECT sum(a), sum(b * 2) FROM jt GROUP BY k ORDER BY sum(a)", "5|18 / 30|10"),
+    ("SELECT max(a), max(b) FROM jt ORDER BY max(a * b)", "20|9"),
+    ("SELECT max(f.a), max(g.b) FROM jt f JOIN jt g ON f.id = g.id ORDER BY max(f.a * g.b)", "20|9"),
+    ("SELECT f.k AS a, max(f.a) AS k FROM jt f JOIN jt g ON f.id = g.id GROUP BY f.k ORDER BY f.k DESC", "2|5 / 1|20"),
 ];
 
 /// Two items with one label: the order is by the one the term names, and so
@@ -169,7 +172,7 @@ async fn an_aggregate_over_a_join_is_ordered_by_an_expression() {
     check(&db, &mut s, &AGG_ORDER_CASES).await;
 }
 
-const VALUE_CASES: [Case; 19] = [
+const VALUE_CASES: [Case; 23] = [
     ("SELECT length((SELECT b FROM sv WHERE id = 1))", "3"),
     ("SELECT octet_length((SELECT b FROM sv WHERE id = 1))", "3"),
     ("SELECT encode((SELECT b FROM sv WHERE id = 1), 'hex')", "0102ff"),
@@ -189,9 +192,13 @@ const VALUE_CASES: [Case; 19] = [
     ("SELECT CASE WHEN (SELECT bo FROM sv WHERE id = 1) THEN 1 ELSE 2 END", "1"),
     ("SELECT (SELECT n FROM sv WHERE id = 1) * 2", "3.00"),
     ("SELECT abs((SELECT n FROM sv WHERE id = 1) - 5)", "3.50"),
+    ("SELECT 5-(SELECT -k FROM ja WHERE id = 1)", "6"),
+    ("SELECT (SELECT -k FROM ja WHERE id = 1)::text", "-1"),
+    ("SELECT (SELECT max(f.ts) FROM jt f JOIN jt g ON f.id = g.id) + interval '1 day'", "2026-02-03 03:04:05"),
+    ("SELECT date_trunc('day', (SELECT f.ts FROM jt f JOIN jt g ON f.id = g.id WHERE f.id = 1))", "2026-01-02 00:00:00"),
 ];
 
-const WHERE_CASES: [Case; 20] = [
+const WHERE_CASES: [Case; 28] = [
     ("SELECT id FROM sv WHERE length((SELECT b FROM sv WHERE id = 1)) = 3", "1"),
     ("SELECT id FROM sv WHERE b = (SELECT b FROM sv WHERE id = 1)", "1"),
     ("SELECT id FROM sv WHERE ar = (SELECT ar FROM sv WHERE id = 1)", "1"),
@@ -212,6 +219,14 @@ const WHERE_CASES: [Case; 20] = [
     ("SELECT id FROM sv WHERE (SELECT ts FROM sv WHERE id = 1) > '2026-01-01'", "1"),
     ("SELECT id FROM sv WHERE array_length((SELECT ar FROM sv WHERE id = 1), 1) = 3", "1"),
     ("SELECT id FROM sv WHERE t = (SELECT t FROM sv WHERE id = 1)", "1"),
+    ("SELECT id FROM ja WHERE k = 0-(SELECT -k FROM ja WHERE id = 1) AND id < 9", "1"),
+    ("SELECT id FROM ja WHERE (0 - k)::text = (SELECT -k FROM ja WHERE id = 1)::text", "1"),
+    ("SELECT id FROM sv WHERE (SELECT bo FROM sv WHERE id = 1) = 'true'", "1"),
+    ("SELECT id FROM sv WHERE 't' = (SELECT bo FROM sv WHERE id = 1)", "1"),
+    ("SELECT id FROM sv WHERE (SELECT bo FROM sv WHERE id = 1) = (SELECT bo FROM sv WHERE id = 1)", "1"),
+    ("SELECT id FROM sv WHERE bo::text = (SELECT bo FROM sv WHERE id = 1)::text", "1"),
+    ("SELECT id FROM sv WHERE (SELECT bo FROM sv WHERE id = 1) = bo", "1"),
+    ("SELECT id FROM jt WHERE date_trunc('day', ts) = date_trunc('day', (SELECT f.ts FROM jt f JOIN jt g ON f.id = g.id WHERE f.id = 1))", "1"),
 ];
 
 /// A subquery's value is read with its type.

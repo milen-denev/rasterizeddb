@@ -667,6 +667,16 @@ fn aliased_select_item(sql: &str, start: usize, end: usize) -> bool {
     opens && after.len() > 3 && after[..2].eq_ignore_ascii_case(b"AS") && after[2].is_ascii_whitespace()
 }
 
+/// Whether the subquery at `start..end` is a condition by itself (`WHERE
+/// (SELECT flag …)`, `CASE WHEN (SELECT flag …) THEN`), compared with nothing.
+fn stands_as_condition(sql: &str, start: usize, end: usize) -> bool {
+    let before = sql[..start].trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+    let after = sql[end..].trim_start_matches(|c: char| c == ')' || c.is_whitespace());
+    let word = before.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+    ["WHERE", "AND", "OR", "NOT", "ON", "HAVING", "WHEN"].iter().any(|w| word.eq_ignore_ascii_case(w))
+        && !after.starts_with(['=', '<', '>', '!', '+', '-', '*', '/', '%', '|', '&', '^', ':'])
+}
+
 /// Whether `start` lies in the select list of the `SELECT` that `sql` is:
 /// before its top-level `FROM`, or anywhere in one that has none.
 fn in_select_list(sql: &str, start: usize) -> bool {
@@ -3465,6 +3475,25 @@ pub async fn substitute_in_subqueries(
                 .copied()
                 .flatten(),
         );
+        let listed = in_select_list(&current, found.start);
+        let place = subquery::value_place(&current, found.start, found.end);
+        // Under UTC a join's timestamp, or an expression's the reader above
+        // cannot parse, is of no known kind. Where its type is read it is
+        // asked for: `date_trunc('day', (SELECT a.ts FROM a JOIN b …))` of
+        // the bare text was NULL.
+        let zoned_item = if zoned_item.is_none()
+            && !matches!(place, subquery::ValuePlace::Whole | subquery::ValuePlace::Cast)
+            && !(listed && place == subquery::ValuePlace::Item)
+            && rows.first().and_then(|r| r.columns.first()).is_some_and(|c| c.column_type == crate::core::db_type::DbType::DATETIME)
+        {
+            match described_columns(&found.inner_sql, database).await.first().map(|(_, ty)| ty) {
+                Some(crate::core::db_type::DbType::TIMESTAMP) => Some(false),
+                Some(crate::core::db_type::DbType::DATETIME) => Some(true),
+                _ => None,
+            }
+        } else {
+            zoned_item
+        };
         // A `vector` column's value (`ORDER BY v <-> (SELECT v FROM t WHERE
         // id = 5)`): a scan reports the cell as text, as it does a document,
         // and its packed bytes were refused as a constant.
@@ -3491,8 +3520,6 @@ pub async fn substitute_in_subqueries(
         // a WHERE a typed JSONB NULL is a comparison the filter cannot make.
         // And so a column of a relation the statement makes, from a row that
         // holds a NULL as from none.
-        let listed = in_select_list(&current, found.start);
-        let place = subquery::value_place(&current, found.start, found.end);
         let made = !listed && place == subquery::ValuePlace::Item;
         let literal = if literal == "NULL" && (listed && rows.is_empty() || made) {
             crate::core::rql::cte::declared_item_types(&found.inner_sql, database)
@@ -3551,8 +3578,20 @@ pub async fn substitute_in_subqueries(
             }),
             subquery::ValuePlace::Whole => false,
         };
-        let literal = if as_text {
+        let boolean = cell.is_some_and(|c| c.column_type == crate::core::db_type::DbType::BOOL);
+        // A MySQL or SQL Server session reads a flag as a number (`(SELECT
+        // flag …) + 1`, an integer column's value), but for a condition.
+        let number = boolean
+            && !listed
+            && place != subquery::ValuePlace::Item
+            && crate::core::statement_clock::front_end()
+            && !stands_as_condition(&current, found.start, found.end);
+        let literal = if as_text || number {
             literal
+        } else if boolean && place == subquery::ValuePlace::BesideConstant {
+            // Under a cast: the filter compares a bare `true` with a string
+            // as no value (`(SELECT flag …) = 'true'` kept no row).
+            format!("{}::boolean", literal != "0")
         } else if let Some(cell) = cell.filter(|_| listed || read) {
             let own = if read {
                 let declared = if cell.column_type == crate::core::db_type::DbType::STRING
@@ -3575,8 +3614,9 @@ pub async fn substitute_in_subqueries(
                 Some(name) => format!("{literal}::{name}"),
                 None => select_list_typed_literal(literal, Some(&cell.column_type), zoned_item),
             }
-        } else if cell.is_some_and(|c| c.column_type == crate::core::db_type::DbType::BOOL)
-            && !(current[..found.start].trim_end().ends_with(['=', '<', '>'])
+        } else if boolean
+            && !(place != subquery::ValuePlace::Cast
+                && current[..found.start].trim_end().ends_with(['=', '<', '>'])
                 && crate::pg_params::compared_in_a_where(&current[..found.start]))
         {
             // The number 1 is no condition (`WHERE (SELECT true)`), and was
@@ -3601,6 +3641,15 @@ pub async fn substitute_in_subqueries(
             // and matched the whole day, where PostgreSQL compares the
             // column's midnight with it.
             format!("{literal}::{}", if zoned_item == Some(true) { "timestamptz" } else { "timestamp" })
+        } else {
+            literal
+        };
+        // `5-(SELECT -1)` was `5--1`, a comment to the end of the statement,
+        // and `(SELECT -1)::text` the negation of a text.
+        let literal = if literal.starts_with('-')
+            && (current[..found.start].ends_with('-') || current[found.end..].trim_start().starts_with("::"))
+        {
+            format!("({literal})")
         } else {
             literal
         };
