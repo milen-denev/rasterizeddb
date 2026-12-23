@@ -3043,6 +3043,17 @@ fn parse_select_query(
                 // A group can only be sorted by something the fold produced:
                 // the input rows are gone by then.
                 let mut keys = Vec::with_capacity(order_terms.len());
+                // A call or an expression is the item written as it is, when
+                // one is: `sum(a), sum(b * 2) … ORDER BY sum(b * 2)` sorted
+                // by the first sum.
+                let written: Vec<String> = if order_terms.iter().any(|t| t.token.contains('(')) {
+                    crate::core::rql::lexer_ct::split_definitions(columns_part)
+                        .iter()
+                        .map(|item| crate::core::rql::join::key_spelling(split_alias(item.trim()).0))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 // Two unaliased items share a label (`to_char(d, …)` and
                 // `to_char(ts, …)` are both "to_char"): a key naming the
                 // second by its position carries the position, which the
@@ -3055,6 +3066,18 @@ fn parse_select_query(
                         if select_items.iter().filter(|i| i.label() == label).count() > 1 {
                             keys.push((
                                 crate::core::rql::aggregate::output_position_key(position),
+                                term.descending,
+                                term.nulls_first,
+                            ));
+                            continue;
+                        }
+                    }
+                    // (A star is one entry and several items.)
+                    if written.len() == select_items.len() && term.token.contains('(') {
+                        let spelled = crate::core::rql::join::key_spelling(&term.token);
+                        if let Some(position) = written.iter().position(|w| *w == spelled) {
+                            keys.push((
+                                crate::core::rql::aggregate::output_key(position, &select_items),
                                 term.descending,
                                 term.nulls_first,
                             ));

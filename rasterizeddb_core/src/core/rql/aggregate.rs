@@ -1118,13 +1118,13 @@ impl SelectItem {
 ///    aggregates refused a statement whose select list plainly carried the
 ///    term. Computed items are searched through their `inputs`, which is
 ///    where the aggregates a wrapping expression reads are kept;
-/// 3. the function alone, ignoring the argument — kept last because it is
-///    ambiguous when a statement sums two different columns, and only reached
-///    when nothing more precise matched.
+/// 3. the function alone, ignoring the argument, when one item only calls it.
+///
+/// The answer is a key of `AggregatePlan::order_by` ([`output_key`]).
 pub fn resolve_order_label(token: &str, items: &[SelectItem]) -> Option<String> {
     let bare = crate::core::rql::lexer_query::column_name(token);
-    if let Some(item) = items.iter().find(|i| i.label().eq_ignore_ascii_case(bare)) {
-        return Some(item.label().to_string());
+    if let Some(at) = items.iter().position(|i| i.label().eq_ignore_ascii_case(bare)) {
+        return Some(output_key(at, items));
     }
 
     let call = token.trim();
@@ -1147,26 +1147,26 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem]) -> Option<String> 
         _ => false,
     };
 
-    let matched = items.iter().find(|item| match item {
+    let matched = items.iter().position(|item| match item {
         SelectItem::Aggregate { func: f, arg, .. } => *f == func && same_arg(arg),
         SelectItem::Computed { inputs, .. } => inputs
             .iter()
             .any(|input| input.func == func && same_arg(&input.arg)),
         _ => false,
     });
-    if let Some(item) = matched {
-        return Some(item.label().to_string());
+    if let Some(at) = matched {
+        return Some(output_key(at, items));
     }
 
-    // Argument-blind fallback.
-    items
-        .iter()
-        .find(|item| match item {
-            SelectItem::Aggregate { func: f, .. } => *f == func,
-            SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| i.func == func),
-            _ => false,
-        })
-        .map(|item| item.label().to_string())
+    // Argument-blind fallback, for the one item that calls the function: of
+    // two, which is meant is not known, and the first was a guess.
+    let mut calls = items.iter().enumerate().filter(|(_, item)| match item {
+        SelectItem::Aggregate { func: f, .. } => *f == func,
+        SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| i.func == func),
+        _ => false,
+    });
+    let (at, _) = calls.next()?;
+    calls.next().is_none().then(|| output_key(at, items))
 }
 
 /// A `HAVING` predicate: a boolean over aggregate comparisons. Parsed and
@@ -5866,6 +5866,17 @@ const OUTPUT_POSITION: &str = "\u{1}#";
 /// The `order_by` key for the output column at `position` (zero-based).
 pub(crate) fn output_position_key(position: usize) -> String {
     format!("{OUTPUT_POSITION}{position}")
+}
+
+/// The `order_by` key for the item at `at` of `items`: its label, or its
+/// position where another item has the same label (`max(a), max(b)`).
+pub(crate) fn output_key(at: usize, items: &[SelectItem]) -> String {
+    let label = items[at].label();
+    if items.iter().filter(|i| i.label() == label).count() > 1 {
+        output_position_key(at)
+    } else {
+        label.to_string()
+    }
 }
 
 /// A plan's `ORDER BY`, as it compares two rows of the output. (See
