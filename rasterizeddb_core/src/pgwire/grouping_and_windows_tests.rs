@@ -76,7 +76,19 @@ async fn types_of(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<u32> {
     }
 }
 
-const GROUPING: [(&str, &str); 20] = [
+const GROUPING: [(&str, &str); 23] = [
+    (
+        "SELECT k, k+1, count(*) FROM a GROUP BY CUBE (k, k + 1) ORDER BY 1, 2, 3",
+        "1|2|1 / 1|NULL|1 / 2|3|2 / 2|NULL|2 / NULL|2|1 / NULL|3|2 / NULL|NULL|1 / NULL|NULL|1 / NULL|NULL|1 / NULL|NULL|4",
+    ),
+    (
+        "SELECT k, 2 * k + 1, count(*) FROM a GROUP BY CUBE (k, k + 1) ORDER BY 1, 2, 3",
+        "1|3|1 / 1|3|1 / 2|5|2 / 2|5|2 / NULL|NULL|1 / NULL|NULL|1 / NULL|NULL|1 / NULL|NULL|1 / NULL|NULL|2 / NULL|NULL|4",
+    ),
+    (
+        "SELECT k+1, count(*) FROM a GROUP BY ROLLUP (k + 1) ORDER BY 1, 2",
+        "2|1 / 3|2 / NULL|1 / NULL|4",
+    ),
     (
         "SELECT k, k + 1, count(*) FROM a GROUP BY CUBE (k, k + 1) ORDER BY 1, 2, 3",
         "1|2|1 / 1|NULL|1 / 2|3|2 / 2|NULL|2 / NULL|2|1 / NULL|3|2 / NULL|NULL|1 / NULL|NULL|1 / NULL|NULL|1 / NULL|NULL|4",
@@ -234,7 +246,35 @@ const DISTINCT_ON: [(&str, &str); 5] = [
         "3",
     ),
 ];
-const SORTED: [(&str, &str); 14] = [
+const SORTED: [(&str, &str); 21] = [
+    (
+        "SELECT k, sum(s)/count(*) FROM a GROUP BY k ORDER BY sum(s)/count(*)",
+        "2|3 / 1|5 / NULL|7",
+    ),
+    (
+        "SELECT k, sum(s)::text FROM a GROUP BY k ORDER BY sum(s)::text DESC",
+        "NULL|7 / 2|6 / 1|5",
+    ),
+    (
+        "SELECT k, sum(s ORDER BY id) FROM a GROUP BY k ORDER BY sum(s ORDER BY id)",
+        "1|5 / 2|6 / NULL|7",
+    ),
+    (
+        "SELECT k, coalesce(sum(s), 0) + 1 FROM a GROUP BY k ORDER BY coalesce(sum(s), 0) + 1 DESC",
+        "NULL|8 / 2|7 / 1|6",
+    ),
+    (
+        "SELECT x.k AS z, sum(y.v) / 5 FROM x JOIN y ON x.k = y.k GROUP BY x.k ORDER BY x.k DESC",
+        "3|4 / 2|2 / 1|6",
+    ),
+    (
+        "SELECT x.k, sum(y.v) / 5 FROM x JOIN y ON x.k = y.k GROUP BY x.k ORDER BY sum(y.v) / 5",
+        "2|2 / 3|4 / 1|6",
+    ),
+    (
+        "SELECT k * -1 total, count(*) FROM a GROUP BY k ORDER BY total",
+        "-2|2 / -1|1 / NULL|1",
+    ),
     (
         "SELECT x.k, sum(x.v), sum(y.v) FROM x JOIN y ON x.k = y.k GROUP BY x.k ORDER BY sum(y.v)",
         "2|2|10 / 3|3|20 / 1|1|30",
