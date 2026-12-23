@@ -1229,7 +1229,7 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
     let (number, class): (i32, u8) = match n.code.as_str() {
         "23505" => (2627, 14),
         "23502" => (515, 16),
-        "23503" => (547, 16),
+        "23503" | "23001" => (547, 16),
         "23514" => (547, 16),
         "42P01" => (208, 16),
         "42703" => (207, 16),
@@ -6630,7 +6630,7 @@ impl Session {
                     column.map(|c| format!(", column '{c}'")).unwrap_or_default()
                 ))
             }
-            "23503" if n.message.starts_with("update or delete on table") && quoted.len() >= 3 => {
+            "23503" | "23001" if n.message.starts_with("update or delete on table") && quoted.len() >= 3 => {
                 let (fk, child) = (quoted[1], quoted[2]);
                 let column = foreign_key(child, fk)
                     .and_then(|f| f.columns.first().cloned())

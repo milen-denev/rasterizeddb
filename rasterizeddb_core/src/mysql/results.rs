@@ -565,6 +565,9 @@ pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
     let (code, state): (u16, &'static str) = match notice.code.as_str() {
         "23505" => (1062, "23000"),
         "23502" => (1048, "23000"),
+        // The parent's side: a DELETE or UPDATE its children refuse.
+        "23001" => (1451, "23000"),
+        "23503" if notice.message.starts_with("update or delete on table") => (1451, "23000"),
         "23503" => (1452, "23000"),
         "23514" => (3819, "HY000"),
         "42P01" => (1146, "42S02"),
