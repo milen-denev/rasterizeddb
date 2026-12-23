@@ -687,6 +687,19 @@ fn evaluate_in(
     // A quoted literal is already in the form an insert takes. A timestamp's
     // names the same instant whoever inserts: a bare one is UTC's.
     if text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 {
+        // `'1700000000000000'`, a count in quotes, is no timestamp and is not
+        // declared. A table made when it was read as one keeps its default.
+        if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP) {
+            let inner = crate::core::value_codec::unquote_sql(text);
+            if let Some(us) = crate::core::value_codec::written_epoch_us(inner.trim())
+                && crate::core::value_codec::parse_timestamp_us(&inner).is_none()
+            {
+                return match database {
+                    Some(_) => Ok(us.to_string()),
+                    None => Err(crate::core::value_codec::refusal_message(db_type, text)),
+                };
+            }
+        }
         if *db_type == DbType::DATETIME && !crate::core::session_zone::current().is_utc() {
             let inner = crate::core::value_codec::unquote_sql(text);
             let read = |text: &str| crate::core::session_zone::in_utc(|| crate::core::value_codec::parse_timestamp_us(text));

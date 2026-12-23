@@ -3735,7 +3735,7 @@ fn timestamp_of(v: &Value) -> Result<i64, String> {
             Ok(i64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| "a timestamp could not be read")?))
         }
         other => crate::core::value_codec::parse_timestamp_local_us(&text_of(other))
-            .ok_or_else(|| format!("invalid input syntax for type timestamp: \"{}\"", text_of(other))),
+            .ok_or_else(|| crate::core::value_codec::refusal_message(&DbType::TIMESTAMP, &text_of(other))),
     }
 }
 

@@ -11057,7 +11057,7 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
             let text = String::from_utf8_lossy(&bytes).to_string();
             return crate::core::value_codec::encode_literal(&DbType::TIMESTAMP, text.trim())
                 .map(|bytes| Value::Data { bytes, db_type: DbType::DATETIME })
-                .ok_or_else(|| format!("invalid input syntax for type timestamp: \"{}\"", text.trim()));
+                .ok_or_else(|| crate::core::value_codec::refusal_message(&DbType::TIMESTAMP, text.trim()));
         }
         // A date's midnight is a wall clock, whatever the session's zone.
         return crate::core::session_zone::in_utc(|| cast(Value::Data { bytes, db_type }, &DbType::DATETIME));

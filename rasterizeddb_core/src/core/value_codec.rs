@@ -532,9 +532,33 @@ pub fn show_timestamptz_us(us: i64) -> String {
 ///
 /// Accepts the shapes a Postgres client actually emits: `YYYY-MM-DD`,
 /// `YYYY-MM-DD HH:MM[:SS[.ffffff]]`, the same with `T` instead of a space, and
-/// an optional trailing `Z` or `±HH[:MM]` offset. A bare integer is taken as
-/// microseconds already, so existing callers that stored epoch values keep
-/// working.
+/// an optional trailing `Z` or `±HH[:MM]` offset, and PostgreSQL's other
+/// spellings (`date_input`). `20240101` is a day, never a count: a number
+/// written without quotes is [`written_epoch_us`]'s.
+pub fn parse_timestamp_us(text: &str) -> Option<i64> {
+    parse_timestamp(text, true)
+}
+
+/// A number written without quotes where a timestamp is stored,
+/// `VALUES (1700000000000000)`, `DEFAULT 0`, `SET ts = 5`: microseconds since
+/// the Unix epoch. In quotes the same digits are a date or nothing.
+pub(crate) fn written_epoch_us(literal: &str) -> Option<i64> {
+    let digits = literal.strip_prefix('-').unwrap_or(literal);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| literal.parse().ok()).flatten()
+}
+
+/// [`encode_literal`] of a literal as its statement writes it, quotes and
+/// all, which tell a timestamp's text from a number ([`written_epoch_us`]).
+pub(crate) fn encode_written_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> Option<Vec<u8>> {
+    use crate::core::db_type::DbType;
+    if matches!(db_type, DbType::DATETIME | DbType::TIMESTAMP)
+        && let Some(us) = written_epoch_us(literal.trim())
+    {
+        return Some(us.to_le_bytes().to_vec());
+    }
+    encode_literal(db_type, literal)
+}
+
 /// Days in `month` of the proleptic Gregorian `year`.
 pub fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
@@ -543,10 +567,6 @@ pub fn days_in_month(year: i64, month: u32) -> u32 {
         _ if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
         _ => 28,
     }
-}
-
-pub fn parse_timestamp_us(text: &str) -> Option<i64> {
-    parse_timestamp(text, true)
 }
 
 /// [`parse_timestamp_us`] for a `timestamp` (without time zone): a trailing
@@ -565,19 +585,11 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     parse_iso_timestamp(text, apply_zone).or_else(|| crate::core::date_input::read_timestamp(text, apply_zone))
 }
 
-/// [`parse_timestamp`] for the ISO spelling and a bare epoch only.
+/// [`parse_timestamp`] for the ISO spelling only.
 pub(crate) fn parse_iso_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     let s = text.trim();
     if s.is_empty() {
         return None;
-    }
-
-    // Bare integer: already an epoch value.
-    if s.chars()
-        .enumerate()
-        .all(|(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
-    {
-        return s.parse::<i64>().ok();
     }
 
     let (text, bc) = split_era(s);
@@ -4047,7 +4059,12 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
         DbType::DATETIME | DbType::TIMESTAMP | DbType::DATE | DbType::TIME | DbType::TIMETZ => {
             // Shaped like a date/time but not one (`2026-13-45`): a field is
             // out of range. Anything else is not a date/time at all.
-            let shaped = text.bytes().any(|b| b.is_ascii_digit())
+            // A number too short for a date, or with a sign, is none either.
+            let t = text.trim();
+            let number = t.strip_prefix('-').unwrap_or(t).bytes().all(|b| b.is_ascii_digit());
+            let short = number && (t.len() < 6 || t.starts_with('-'));
+            let shaped = !short
+                && text.bytes().any(|b| b.is_ascii_digit())
                 && text
                     .bytes()
                     .all(|b| b.is_ascii_digit() || b" -:./T+Z".contains(&b));
@@ -4366,6 +4383,8 @@ mod tests {
         }
         assert_eq!(parse_date("2024-366"), parse_date("2024-12-31"));
         assert_eq!(parse_date("Sept 2 2024"), parse_date("2024-09-02"));
+        assert_eq!(parse_date("240102"), second);
+        assert_eq!(parse_date("20240102 101500"), second);
         for text in [
             "13/2/2024", "Feb 30 2024", "20240230", "2024-000", "Janu 2 2024", "2024-1", "nope", "1 2 2024", "2/1/2024 25:00", "",
         ] {
@@ -4541,10 +4560,57 @@ mod tests {
         assert_eq!(format_timestamptz_us(0), "1970-01-01 00:00:00+00");
     }
 
+    /// Digits in quotes are a date, as PostgreSQL 18 reads them; a number
+    /// without quotes is a count, which the encoder of a written value alone
+    /// reads.
     #[test]
-    fn timestamp_accepts_a_bare_epoch_integer() {
-        assert_eq!(parse_timestamp_us("0").unwrap(), 0);
-        assert_eq!(parse_timestamp_us("-1000").unwrap(), -1000);
+    fn digits_are_a_date_in_quotes_and_a_count_without() {
+        use crate::core::db_type::DbType;
+        for (text, same) in [
+            ("20240101", "2024-01-01"), ("240101", "2024-01-01"), ("690101", "2069-01-01"), ("700101", "1970-01-01"),
+            ("120240101", "12024-01-01"), ("20240101 101500", "2024-01-01 10:15"), ("20240101T101500", "2024-01-01 10:15"),
+            ("20240101 1015", "2024-01-01 10:15"), ("2024-01-01 101500.25", "2024-01-01 10:15:00.25"),
+            ("2024-01-01T1015", "2024-01-01 10:15"), ("Jan 1 2024 1015", "2024-01-01 10:15"), ("20240101 101560", "2024-01-01 10:16"),
+            ("20240101 1060", "2024-01-01 11:00"), ("20240101 2400", "2024-01-02"), ("20240101 1015 PM", "2024-01-01 22:15"),
+            ("20240101T101500+02", "2024-01-01 10:15+02"), ("20240101 101500-0530", "2024-01-01 10:15-05:30"),
+            ("20240101+02", "2024-01-01+02"), ("20240101Z", "2024-01-01"),
+        ] {
+            assert!(parse_timestamp_us(same).is_some(), "{same}");
+            assert_eq!(parse_timestamp_us(text), parse_timestamp_us(same), "{text}");
+            assert_eq!(parse_timestamp_local_us(text), parse_timestamp_local_us(same), "{text}");
+        }
+        for text in [
+            "0", "1", "5", "-1000", "2024", "24001", "2024001", "20240230", "20241301", "1700000000000000", "20240101101500",
+            "202401011015", "+20240101", "20240101 10", "20240101-05", "1015 20240101", "100000 20240101", "20240101 246060",
+            "99999999999999999999",
+        ] {
+            assert_eq!(parse_timestamp_us(text), None, "{text}");
+            assert_eq!(parse_timestamp_local_us(text), None, "{text}");
+        }
+        for t in [DbType::DATETIME, DbType::TIMESTAMP] {
+            let count = |us: i64| Some(us.to_le_bytes().to_vec());
+            let day = parse_timestamp_us("2024-01-01").expect("a day");
+            assert_eq!(encode_written_literal(&t, "1700000000000000"), count(1_700_000_000_000_000));
+            assert_eq!(encode_written_literal(&t, " -5 "), count(-5));
+            assert_eq!(encode_written_literal(&t, "20240101"), count(20_240_101));
+            assert_eq!(encode_written_literal(&t, "'20240101'"), count(day));
+            assert_eq!(encode_written_literal(&t, "'1700000000000000'"), None);
+            assert_eq!(encode_literal(&t, "20240101"), count(day));
+        }
+        let clock = |text: &str| crate::core::pg_types::parse_time(text);
+        for (text, same) in [
+            ("1000", "10:00"), ("100000", "10:00"), ("101500.25", "10:15:00.25"), ("T1000", "10:00"), ("1000 PM", "22:00"),
+            ("10:00 PM", "22:00"), ("20240101 101500", "10:15"),
+        ] {
+            assert!(clock(same).is_some());
+            assert_eq!(clock(text), clock(same), "{text}");
+        }
+        for text in ["10", "T10", "246060", "100", "12345"] {
+            assert_eq!(clock(text), None, "{text}");
+        }
+        let zoned = crate::core::pg_types::parse_timetz;
+        assert_eq!(zoned("1000+02"), zoned("10:00+02"));
+        assert_eq!(zoned("100000-0530"), zoned("10:00-05:30"));
     }
 
     #[test]

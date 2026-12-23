@@ -7498,7 +7498,7 @@ mod tests {
             let written = form.replace('#', bare);
             assert_eq!(z(&written), written);
         }
-        for kept in ["w = '2026-07-01 10:00+02'", "w = '2026-07-01 10:00Z'", "w = 'now'", "w = '20260701'"] {
+        for kept in ["w = '2026-07-01 10:00+02'", "w = '2026-07-01 10:00Z'", "w = 'now'", "w = '1700000000000000'"] {
             assert_eq!(z(kept), kept);
         }
     }
@@ -7516,8 +7516,9 @@ mod tests {
             ] {
                 assert_eq!(super::bare_timestamp_as_instant(text).as_deref(), Some("2024-01-02 10:00:00+02"), "{text}");
             }
+            assert_eq!(super::bare_timestamp_as_instant("20240102").as_deref(), Some("2024-01-02 00:00:00+02"));
             for text in [
-                "Jan 2 2024 10:00 EST", "20240102 10:00+02", "2024/1/2 10:00-05", "20240102 10:00Z", "20240102", "1700000000000000",
+                "Jan 2 2024 10:00 EST", "20240102 10:00+02", "2024/1/2 10:00-05", "20240102 10:00Z", "1700000000000000",
                 "", "now", "today", "tomorrow 10:00", "10:00 today", "epoch", "infinity", "-infinity", "some text", "UTC",
             ] {
                 assert_eq!(super::bare_timestamp_as_instant(text), None, "{text}");
