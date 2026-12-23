@@ -440,15 +440,6 @@ pub async fn may_have_triggers(database: &Arc<Database>, table: &str) -> bool {
     registry.tables.contains_key(table)
 }
 
-/// Whether a write of `table` may fire a trigger: one of its own, or one of
-/// a table its `UPDATE` or `DELETE` reaches through a foreign key's action.
-/// What a front end asks before it runs a write past the path that fires.
-pub async fn write_may_fire(database: &Arc<Database>, table: &str) -> bool {
-    may_have_triggers(database, table).await
-        || actions_may_fire(database, table, Event::Delete, None).await
-        || actions_may_fire(database, table, Event::Update, None).await
-}
-
 /// Whether an `UPDATE` (of `columns`, or of any when `None`) or a `DELETE`
 /// of `table` reaches, through `CASCADE`, `SET NULL` and `SET DEFAULT`
 /// actions, a table that may have triggers.

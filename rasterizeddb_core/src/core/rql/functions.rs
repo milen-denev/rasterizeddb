@@ -702,8 +702,9 @@ async fn refresh(database: &Arc<Database>) {
 
 /// What a write waits for before it evaluates what its table stores: the
 /// functions read again when they are due, and as `tx` sees them while a
-/// transaction that wrote one is running. `None` when there is nothing to
-/// wait for, which is every database without functions.
+/// transaction that wrote one is running, once until a function is written
+/// again or they are due. `None` when there is nothing to wait for, which is
+/// every database without functions.
 pub(crate) fn ready<'a>(
     database: &'a Arc<Database>,
     tx: TxId,
@@ -712,19 +713,32 @@ pub(crate) fn ready<'a>(
         return None;
     }
     let writing = database.functions.settle(database, Some(tx).filter(|t| *t > crate::core::mvcc::transaction::FROZEN_TX));
-    if !writing && !database.functions.due() {
-        return None;
+    let root = move || {
+        crate::core::mvcc::owner::family_for(&database.transactions).unwrap_or_else(|| database.transactions.top_level(tx))
+    };
+    let registry = &database.functions;
+    if writing {
+        let generation = registry.generation.load(Ordering::Acquire);
+        if super::stored_calls::own_is_current(database.id, root(), generation, now_ms(), RELOAD_AFTER_MS) {
+            return None;
+        }
+    } else {
+        // What it wrote was taken back, `ROLLBACK TO SAVEPOINT`.
+        super::stored_calls::forget_own_of(database.id, root);
+        if !registry.due() {
+            return None;
+        }
     }
     Some(Box::pin(async move {
         refresh(database).await;
         if !writing {
             return;
         }
+        // Before they are read: a write from here on is read again.
+        let (generation, read_at) = (registry.generation.load(Ordering::Acquire), now_ms());
         let read = crate::core::rql::statement_snapshot::apart(load(database, None, Some(tx)));
         if let Ok(all) = Box::pin(read).await {
-            let root = crate::core::mvcc::owner::family_for(&database.transactions)
-                .unwrap_or_else(|| database.transactions.top_level(tx));
-            super::stored_calls::install_own(database, root, all);
+            super::stored_calls::install_own(database, root(), generation, read_at, all);
         }
     }))
 }

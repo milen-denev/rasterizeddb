@@ -1213,12 +1213,14 @@ impl NativeSession {
         {
             return true;
         }
+        // A write that fires a trigger, of its own table or of one its foreign
+        // keys' actions reach: the engine fires none.
         if database.has_table(crate::core::rql::triggers::TRIGGER_TABLE) {
             let head = upper_head.split_whitespace().next().unwrap_or("");
             if matches!(head, "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE") {
                 for r in crate::core::rql::lock_set::relation_references(stmt) {
                     if r.mode != crate::core::mvcc::table_locks::TableMode::AccessShare
-                        && crate::core::rql::triggers::may_have_triggers(database, &r.name).await
+                        && super::trigger_exec::may_fire(database, stmt, &r.name).await
                     {
                         return true;
                     }

@@ -135,6 +135,18 @@ value it had. Returning `null` skips the row; a body that returns nothing
 writes `NEW` as the body left it. An exception fails the statement. What an
 `AFTER` or statement-level trigger returns is not read.
 
+- A member left alone keeps the column's exact value, also one that JavaScript
+  reads rounded or as a string: a `numeric`, a `timestamptz`, a `jsonb`
+  document.
+- A value set into a `json` or `jsonb` column is written as that JSON. Assign
+  the object itself, `NEW.doc = { a: 1 }`: a string becomes a JSON string, so
+  `NEW.doc = JSON.stringify({ a: 1 })` stores `"{\"a\":1}"`, not an object.
+- A number for a `boolean` column is refused (42804): assign `true` or `false`.
+- A `BEFORE INSERT` trigger sees the row as it will be stored: columns the
+  `INSERT` left out hold their `DEFAULT`, `serial` and identity values.
+- What is assigned to a generated column is ignored. It is computed from the
+  row the triggers leave.
+
 In a row, integers and floats are numbers (an integer past ±2^53 and a
 numeric of more than 15 digits are strings), booleans are booleans,
 `json`/`jsonb` columns are parsed, and everything else is a string.

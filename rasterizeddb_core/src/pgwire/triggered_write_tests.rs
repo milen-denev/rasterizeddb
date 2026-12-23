@@ -767,3 +767,220 @@ async fn a_column_grant_and_execute_on_a_trigger_function() {
     act_as(&mut s, None);
     assert_eq!(cells(&db, &mut s, "SELECT n, secret FROM t").await, ["2|1"]);
 }
+
+/// Triggers on `table`, before and after `events`, once a statement.
+async fn statement_triggers(db: &Arc<Database>, s: &mut Session, table: &str, events: &str) {
+    for timing in ["BEFORE", "AFTER"] {
+        let sql = format!("CREATE TRIGGER st_{timing} {timing} {events} ON {table} FOR EACH STATEMENT EXECUTE FUNCTION lgf()");
+        ok(db, s, &sql).await;
+    }
+}
+
+/// A table's statement triggers fire once for a client's statement, however
+/// many of its rows, keys and parts reach the table. The answers are
+/// PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn statement_triggers_fire_once_a_statement() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    logging(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE TABLE p (id int PRIMARY KEY, v text)").await;
+    ok(&db, &mut s, "CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE)").await;
+    ok(&db, &mut s, "CREATE TABLE g (id int PRIMARY KEY, cid int REFERENCES c (id) ON DELETE CASCADE)").await;
+    for i in 1..=9 {
+        ok(&db, &mut s, &format!("INSERT INTO p VALUES ({i}, 'x')")).await;
+        ok(&db, &mut s, &format!("INSERT INTO c VALUES ({i}0, {i})")).await;
+        ok(&db, &mut s, &format!("INSERT INTO g VALUES ({i}00, {i}0)")).await;
+    }
+    // A row trigger of the parent: it is written row by row.
+    passing_trigger(&db, &mut s, "p").await;
+    statement_triggers(&db, &mut s, "p", "INSERT OR UPDATE OR DELETE").await;
+    statement_triggers(&db, &mut s, "c", "UPDATE OR DELETE").await;
+
+    ok(&db, &mut s, "UPDATE p SET id = id + 100 WHERE id IN (4, 5)").await;
+    assert_eq!(logged(&db, &mut s).await, ["BEFORE UPDATE p", "BEFORE UPDATE c", "AFTER UPDATE p", "AFTER UPDATE c"]);
+    ok(&db, &mut s, "UPDATE p SET v = 'y'").await;
+    assert_eq!(logged(&db, &mut s).await, ["BEFORE UPDATE p", "AFTER UPDATE p"]);
+    ok(&db, &mut s, "DELETE FROM p WHERE id = 999").await;
+    assert_eq!(logged(&db, &mut s).await, ["BEFORE DELETE p", "AFTER DELETE p"]);
+
+    // Two levels down. PostgreSQL's `BEFORE` of `g` comes after the `AFTER`
+    // of `p`; each fires once in both.
+    statement_triggers(&db, &mut s, "g", "DELETE").await;
+    ok(&db, &mut s, "DELETE FROM p WHERE id IN (1, 2, 3)").await;
+    let once = ["BEFORE DELETE p", "BEFORE DELETE c", "BEFORE DELETE g", "AFTER DELETE p", "AFTER DELETE c", "AFTER DELETE g"];
+    assert_eq!(logged(&db, &mut s).await, once);
+
+    // The parts of a WITH are one statement.
+    let with = "WITH a AS (DELETE FROM p WHERE id = 6 RETURNING id), b AS (DELETE FROM c WHERE id = 70 RETURNING id) \
+                DELETE FROM p WHERE id = 8 RETURNING id";
+    assert_eq!(cells(&db, &mut s, with).await, ["8"]);
+    assert_eq!(logged(&db, &mut s).await, once);
+    let left = "SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c), (SELECT count(*) FROM g)";
+    assert_eq!(cells(&db, &mut s, left).await, ["4|3|3"]);
+
+    // What a trigger's body runs are statements of their own.
+    ok(&db, &mut s, "CREATE TABLE q (id int)").await;
+    ok(&db, &mut s, "CREATE FUNCTION del() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM g WHERE id = NEW.id; RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER t AFTER INSERT ON q FOR EACH ROW EXECUTE FUNCTION del()").await;
+    ok(&db, &mut s, "INSERT INTO q VALUES (900), (901)").await;
+    assert_eq!(logged(&db, &mut s).await, ["BEFORE DELETE g", "AFTER DELETE g", "BEFORE DELETE g", "AFTER DELETE g"]);
+}
+
+/// An `ON CONFLICT … DO UPDATE` that moves a referenced key fires the
+/// child's triggers; one that does not, or that inserts, fires none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upsert_of_a_referenced_key_fires_the_childs_triggers() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    logging(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE TABLE p (id int PRIMARY KEY, v text)").await;
+    ok(&db, &mut s, "CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p (id) ON UPDATE CASCADE)").await;
+    ok(&db, &mut s, "INSERT INTO p VALUES (1, 'a')").await;
+    ok(&db, &mut s, "INSERT INTO c VALUES (1, 1)").await;
+    ok(&db, &mut s, "CREATE TRIGGER b BEFORE UPDATE ON c FOR EACH ROW EXECUTE FUNCTION lgf()").await;
+    ok(&db, &mut s, "CREATE TRIGGER a AFTER UPDATE ON c FOR EACH ROW EXECUTE FUNCTION lgf()").await;
+    ok(&db, &mut s, "INSERT INTO p VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET v = excluded.v").await;
+    ok(&db, &mut s, "INSERT INTO p VALUES (7, 'n') ON CONFLICT (id) DO UPDATE SET id = 60").await;
+    assert!(logged(&db, &mut s).await.is_empty());
+    assert_eq!(
+        cells(&db, &mut s, "INSERT INTO p VALUES (1, 'b') ON CONFLICT (id) DO UPDATE SET id = 50 RETURNING id, v").await,
+        ["50|b"]
+    );
+    assert_eq!(logged(&db, &mut s).await, ["BEFORE UPDATE c", "AFTER UPDATE c"]);
+    assert_eq!(cells(&db, &mut s, "SELECT id, pid FROM c").await, ["1|50"]);
+}
+
+/// A `WITH` around an `INSERT` whose source has one of its own, and writes
+/// with a note before them. The answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_in_a_with_and_a_note_before_a_write() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    logging(&db, &mut s).await;
+    ok(&db, &mut s, "CREATE TABLE w (id int PRIMARY KEY, n text)").await;
+    ok(&db, &mut s, "CREATE TRIGGER t BEFORE INSERT OR UPDATE OR DELETE ON w FOR EACH ROW EXECUTE FUNCTION lgf()").await;
+    for (sql, expected, fired) in [
+        ("WITH x AS (SELECT 1 AS a) INSERT INTO w WITH y AS (SELECT a + 1 AS b FROM x) SELECT b, 'q' FROM y RETURNING id, n", &["2|q"][..], 1),
+        // The inner name hides the outer one, which its own body still reads.
+        (
+            "WITH x AS (SELECT 1 AS a) INSERT INTO w (id, n) WITH x AS (SELECT a + 10 AS a FROM x) SELECT a, 'r' FROM x RETURNING id, n",
+            &["11|r"][..],
+            1,
+        ),
+        (
+            "WITH x AS (INSERT INTO w VALUES (100, 'k') RETURNING id) INSERT INTO w WITH RECURSIVE r (k) AS (SELECT id FROM x \
+             UNION ALL SELECT k + 1 FROM r WHERE k < 102) SELECT k, 'z' FROM r WHERE k > 100 RETURNING id",
+            &["101", "102"][..],
+            3,
+        ),
+        ("WITH d AS (/* note */ DELETE FROM w WHERE id = 2 RETURNING id) SELECT * FROM d", &["2"][..], 1),
+        (
+            "WITH d AS (-- note\n DELETE FROM w WHERE id = 11 RETURNING id) /* and */ INSERT INTO w /* from */ SELECT id + 1, 's' FROM d \
+             RETURNING id",
+            &["12"][..],
+            2,
+        ),
+    ] {
+        assert_eq!(cells(&db, &mut s, sql).await, expected, "{sql}");
+        assert_eq!(logged(&db, &mut s).await.len(), fired, "{sql}");
+    }
+}
+
+/// The parts of a `WITH` see what the parts before them wrote, by one rule:
+/// a table with a trigger answers as one without.
+///
+/// PostgreSQL gives them all the snapshot the statement began with: `1|1`,
+/// and no row for the second and the third.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_reads_what_it_wrote_with_and_without_triggers() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for table in ["bare", "fires"] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, n int)")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (1, 1), (2, 2), (3, 3)")).await;
+        if table == "fires" {
+            passing_trigger(&db, &mut s, table).await;
+        }
+        for (sql, expected) in [
+            ("WITH u AS (UPDATE t SET n = 10 WHERE id = 1 RETURNING id) SELECT u.id, t.n FROM u JOIN t ON t.id = u.id", "1|10"),
+            (
+                "WITH u AS (UPDATE t SET n = n + 1 WHERE id = 2 RETURNING id) UPDATE t SET n = t.n + 100 FROM u WHERE t.id = u.id RETURNING t.n",
+                "103",
+            ),
+            ("WITH i AS (INSERT INTO t VALUES (4, 4) RETURNING id) DELETE FROM t USING i WHERE t.id = i.id RETURNING t.id", "4"),
+        ] {
+            let sql = sql
+                .replace(" t ", &format!(" {table} "))
+                .replace(" t.", &format!(" {table}."));
+            assert_eq!(cells(&db, &mut s, &sql).await, [expected], "{sql}");
+        }
+        assert_eq!(cells(&db, &mut s, &format!("SELECT id, n FROM {table} ORDER BY id")).await, ["1|10", "2|103", "3|3"], "{table}");
+    }
+}
+
+/// A block calls the function as it wrote it, reads the functions once for
+/// many rows, and goes back with a savepoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_calls_the_function_its_own_block_made() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'").await;
+    ok(&db, &mut s, "CREATE TABLE d (id int PRIMARY KEY, v int DEFAULT f())").await;
+    ok(&db, &mut s, "INSERT INTO d (id) VALUES (1)").await;
+    let started = std::time::Instant::now();
+    ok(&db, &mut s, "INSERT INTO d (id) VALUES (100)").await;
+    let read_at = crate::core::rql::stored_calls::own_read_at(db.id);
+    assert!(read_at.is_some(), "the block has functions of its own");
+    for id in 101..130 {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        ok(&db, &mut s, &format!("INSERT INTO d (id) VALUES ({id})")).await;
+    }
+    let again = crate::core::rql::stored_calls::own_read_at(db.id);
+    // Due again after two seconds, which a busy machine may take.
+    if started.elapsed() < std::time::Duration::from_millis(1500) {
+        assert_eq!(again, read_at, "nothing was written, and the functions were read again");
+    }
+    ok(&db, &mut s, "SAVEPOINT a").await;
+    ok(&db, &mut s, "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'").await;
+    ok(&db, &mut s, "INSERT INTO d (id) VALUES (2)").await;
+    assert_eq!(one(&db, &mut s, "SELECT v FROM d WHERE id = 2").await, "2");
+    ok(&db, &mut s, "ROLLBACK TO SAVEPOINT a").await;
+    ok(&db, &mut s, "INSERT INTO d (id) VALUES (3)").await;
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, v FROM d WHERE id < 100 ORDER BY id").await, ["1|1", "3|1"]);
+}
+
+/// Who writes a row must hold EXECUTE on the function a `DEFAULT` it takes
+/// calls; who gives the column a value need not. As PostgreSQL 18 answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn execute_on_a_defaults_function_is_asked_of_the_writer() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE FUNCTION deff() RETURNS int LANGUAGE sql AS 'SELECT 7'").await;
+    ok(&db, &mut s, "CREATE TABLE d (id int PRIMARY KEY, v int DEFAULT deff())").await;
+    ok(&db, &mut s, "CREATE ROLE u LOGIN PASSWORD 'pw'").await;
+    ok(&db, &mut s, "GRANT SELECT, INSERT, UPDATE ON d TO u").await;
+    ok(&db, &mut s, "REVOKE EXECUTE ON FUNCTION deff() FROM PUBLIC").await;
+    act_as(&mut s, Some("u"));
+    ok(&db, &mut s, "INSERT INTO d VALUES (1, 2)").await;
+    ok(&db, &mut s, "UPDATE d SET v = 3 WHERE id = 1").await;
+    for sql in [
+        "INSERT INTO d (id) VALUES (2)",
+        "INSERT INTO d (id, v) VALUES (2, 2), (3, DEFAULT)",
+        "INSERT INTO d (id) SELECT 2",
+        "INSERT INTO d (id) SELECT 2 WHERE false",
+        "UPDATE d SET v = DEFAULT",
+        "MERGE INTO d USING (SELECT 2 AS k) s ON d.id = s.k WHEN NOT MATCHED THEN INSERT (id) VALUES (s.k)",
+    ] {
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains("42501") && e.contains("permission denied for function deff"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT EXECUTE ON FUNCTION deff() TO u").await;
+    act_as(&mut s, Some("u"));
+    ok(&db, &mut s, "INSERT INTO d (id) VALUES (2)").await;
+    act_as(&mut s, None);
+    assert_eq!(cells(&db, &mut s, "SELECT id, v FROM d ORDER BY id").await, ["1|3", "2|7"]);
+}

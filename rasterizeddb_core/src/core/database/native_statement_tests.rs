@@ -2308,3 +2308,46 @@ async fn the_final_semicolon_is_no_part_of_the_last_condition() {
         assert_eq!(affected(&c, &format!("UPDATE line SET price = price + 1 WHERE (quantity > 10 + 10){end}")).await, 1, "{end:?}");
     }
 }
+
+/// A write that reaches a table with triggers only through a foreign key's
+/// action fires them over native as over pgwire: the parent has no trigger
+/// of its own, and the write was run by the engine, which fires none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cascade_fires_the_childs_triggers_over_native() {
+    let (_dir, db) = database().await;
+    let c = context(&db, false);
+    let session = crate::pgwire::NativeSession::new(db.clone(), "svc", true, false, false);
+    for sql in [
+        "CREATE TABLE lg (id SERIAL PRIMARY KEY, m TEXT)",
+        "CREATE TABLE p (id INT PRIMARY KEY, v TEXT)",
+        "CREATE TABLE kid (id INT PRIMARY KEY, pid INT REFERENCES p (id) ON DELETE CASCADE ON UPDATE CASCADE)",
+        "INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')",
+        "INSERT INTO kid VALUES (10, 1), (20, 2), (30, 3), (40, 4)",
+        "CREATE FUNCTION lgf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         INSERT INTO lg (m) VALUES (TG_OP || ' ' || OLD.id::text); RETURN OLD; END $$",
+        "CREATE TRIGGER t AFTER UPDATE OR DELETE ON kid FOR EACH ROW EXECUTE FUNCTION lgf()",
+    ] {
+        let said = simple(&c, Some(&session), sql).await;
+        assert!(said.errors.is_empty(), "{sql}: {said:?}");
+    }
+    for sql in [
+        "DELETE FROM p WHERE id = 1",
+        "DELETE FROM p WHERE id = 2",
+        "UPDATE p SET v = 'z' WHERE id = 3",
+        "UPDATE p SET id = 30 WHERE id = 3",
+        "INSERT INTO p VALUES (4, 'e') ON CONFLICT (id) DO UPDATE SET id = 40",
+    ] {
+        let answer = process_native_request(
+            c.clone(),
+            std::sync::Arc::new(rastcp::session::Principal::new("svc", true)),
+            Some(&session),
+            sql.as_bytes().to_vec(),
+        )
+        .await;
+        assert_ne!(answer.first(), Some(&3), "{sql}: {}", text(&answer));
+    }
+    let said = simple(&c, Some(&session), "SELECT string_agg(m, ',' ORDER BY id) FROM lg").await;
+    assert_eq!(said.results[0].1[0][0].as_deref(), Some("DELETE 10,DELETE 20,UPDATE 30,UPDATE 40"), "{said:?}");
+    let said = simple(&c, Some(&session), "SELECT string_agg(pid::text, ',' ORDER BY id) FROM kid").await;
+    assert_eq!(said.results[0].1[0][0].as_deref(), Some("30,40"), "{said:?}");
+}

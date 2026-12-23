@@ -12,6 +12,105 @@ tokio::task_local! {
     static ACTION_DEPTH: usize;
 }
 
+/// The statement triggers one client's statement fires, on every table it
+/// writes: its own, those its foreign keys' actions reach, those written in
+/// its `WITH`. As in PostgreSQL each table's fire once for an event, however
+/// many of those parts write it: its `BEFORE` ones when the first does, its
+/// `AFTER` ones at the end, a table's before those of the tables its keys'
+/// actions reached. A statement in a trigger's body is one of its own.
+#[derive(Clone)]
+pub(super) struct StatementTriggers {
+    fired: std::sync::Arc<parking_lot::Mutex<Vec<Fired>>>,
+    /// Made for this statement, whose end is where the `AFTER` triggers
+    /// fire; not for one run as another's action.
+    ends_here: bool,
+}
+
+/// One table and event of [`StatementTriggers`], and what is left to fire.
+struct Fired {
+    /// How many actions deep the table was first written.
+    depth: usize,
+    table: String,
+    event: Event,
+    fields: Vec<crate::core::row::schema::SchemaField>,
+    after: Triggers,
+}
+
+tokio::task_local! {
+    /// The statement a foreign key's action is run for; `None` in a
+    /// trigger's body.
+    static RUN_FOR: Option<StatementTriggers>;
+}
+
+/// Runs `body`, a trigger function's: what it runs are statements of their
+/// own, whatever statement fired it.
+pub(super) fn apart<F: std::future::Future>(body: F) -> impl std::future::Future<Output = F::Output> {
+    RUN_FOR.scope(None, body)
+}
+
+impl StatementTriggers {
+    /// Those of the statement about to run: the client's it is an action of,
+    /// or its own.
+    pub(super) fn of_statement() -> StatementTriggers {
+        match RUN_FOR.try_with(Clone::clone).ok().flatten() {
+            Some(outer) => StatementTriggers { fired: outer.fired, ends_here: false },
+            None => StatementTriggers { fired: Default::default(), ends_here: true },
+        }
+    }
+
+    /// Notes that `event` is about to be done to `table`, whose triggers for
+    /// it are `all`. Whether this is the first time, and its `BEFORE`
+    /// statement triggers are to fire.
+    pub(super) fn begins(
+        &self,
+        table: &str,
+        event: Event,
+        fields: &[crate::core::row::schema::SchemaField],
+        all: &[(TriggerDef, PlBlock)],
+    ) -> bool {
+        let mut fired = self.fired.lock();
+        if fired.iter().any(|f| f.event == event && f.table == table) {
+            return false;
+        }
+        let after: Triggers = all.iter().filter(|(t, _)| !t.row_level && t.timing == Timing::After).cloned().collect();
+        fired.push(Fired {
+            depth: ACTION_DEPTH.try_with(|d| *d).unwrap_or(0),
+            table: table.to_string(),
+            event,
+            fields: if after.is_empty() { Vec::new() } else { fields.to_vec() },
+            after,
+        });
+        true
+    }
+
+    /// Fires the `AFTER` statement triggers, once everything the statement
+    /// does is done; nothing for one run as another's action.
+    pub(super) async fn end(&self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Failure>> {
+        if !self.ends_here {
+            return Ok(Ok(()));
+        }
+        let mut fired = std::mem::take(&mut *self.fired.lock());
+        fired.sort_by_key(|f| f.depth);
+        // As for the triggers `fire_in_block` fires.
+        let was_internal = std::mem::replace(&mut state.partition_internal, true);
+        let ran = fire_after(database, state, &fired).await;
+        state.partition_internal = was_internal;
+        ran
+    }
+}
+
+/// The `AFTER` triggers of `fired`, in its order, to the first that fails.
+async fn fire_after(database: &Arc<Database>, state: &mut SessionState, fired: &[Fired]) -> io::Result<Result<(), Failure>> {
+    for Fired { event, fields, after, .. } in fired {
+        for (trigger, block) in after {
+            if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, *event, fields, None, None))).await? {
+                return Ok(Err(e));
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// The deepest actions go, as in the engine (`executor::MAX_CASCADE_DEPTH`):
 /// a cycle would go on without end.
 const MAX_ACTION_DEPTH: usize = 16;
@@ -53,28 +152,60 @@ pub(super) async fn run_whole(
 
 // ------------------------------------------------------- foreign key actions
 
-/// Whether `stmt`, an `UPDATE` or `DELETE` of `table`, may fire a trigger of
-/// another table through a foreign key's action.
+/// Whether `stmt`, a write of `table`, may fire a trigger of another table
+/// through a foreign key's action: a `DELETE`, an `UPDATE`, or an `INSERT`
+/// whose `ON CONFLICT … DO UPDATE` sets a referenced column.
 pub(super) async fn acts_on_triggers(database: &Arc<Database>, table: &str, event: Event, stmt: &str) -> bool {
     match event {
         Event::Delete => triggers::actions_may_fire(database, table, event, None).await,
         Event::Update => triggers::actions_may_fire(database, table, event, set_columns(stmt).as_deref()).await,
-        Event::Insert | Event::Truncate => false,
+        // The keys first: most tables have none, and a long list of rows is
+        // not read for them.
+        Event::Insert => {
+            triggers::actions_may_fire(database, table, Event::Update, None).await
+                && match conflict_set(stmt) {
+                    Some(set) => triggers::actions_may_fire(database, table, Event::Update, assigned_in(set).as_deref()).await,
+                    None => false,
+                }
+        }
+        Event::Truncate => false,
     }
 }
 
 /// The columns an `UPDATE` sets; `None` when its list cannot be read.
 fn set_columns(stmt: &str) -> Option<Vec<String>> {
     let head = crate::core::rql::lexer_ir::returning_split(stmt).map_or(stmt, |(head, _)| head);
-    let target = crate::core::rql::policies::write_target(head)?;
-    let assignments = crate::core::rql::lexer_ur::assignments_of_update(&format!("UPDATE t SET {}", target.set))?;
-    Some(assignments.into_iter().map(|(column, _)| column).collect())
+    assigned_in(crate::core::rql::policies::write_target(head)?.set)
+}
+
+/// What follows the `SET` of an `INSERT`'s `ON CONFLICT … DO UPDATE`; `None`
+/// when it has none.
+fn conflict_set(stmt: &str) -> Option<&str> {
+    use crate::core::rql::join::find_keyword;
+    let conflict = find_keyword(stmt, "CONFLICT", 0)?;
+    let update = find_keyword(stmt, "UPDATE", conflict)?;
+    let set = find_keyword(stmt, "SET", update)?;
+    stmt.get(set + "SET".len()..)
+}
+
+/// The columns assigned in `set`, a `SET` list and what follows it; `None`
+/// when it cannot be read, or sets several from one row (`(a, b) = (…)`).
+fn assigned_in(set: &str) -> Option<Vec<String>> {
+    let assignments = crate::core::rql::lexer_ur::assignments_of_update(&format!("UPDATE t SET {set}"))?;
+    let columns: Vec<String> = assignments.into_iter().map(|(column, _)| column).collect();
+    columns.iter().all(|c| !c.starts_with('(')).then_some(columns)
 }
 
 /// Runs the foreign key actions a write put off (`triggers::holding`), each
 /// as a statement on its child table, whose triggers it fires; its own
-/// foreign keys' actions follow from it in turn.
-pub(super) async fn act(database: &Arc<Database>, state: &mut SessionState, held: Vec<HeldAction>) -> io::Result<Result<(), Failure>> {
+/// foreign keys' actions follow from it in turn. The child's statement
+/// triggers are the client's statement's (`fired`).
+pub(super) async fn act(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    held: Vec<HeldAction>,
+    fired: &StatementTriggers,
+) -> io::Result<Result<(), Failure>> {
     let depth = ACTION_DEPTH.try_with(|d| *d).unwrap_or(0);
     for action in held {
         if depth >= MAX_ACTION_DEPTH {
@@ -86,8 +217,8 @@ pub(super) async fn act(database: &Arc<Database>, state: &mut SessionState, held
                 ),
             )));
         }
-        let ran = ACTION_DEPTH.scope(depth + 1, fresh(Box::pin(run_whole(database, state, &action.statement, &[], true)))).await?;
-        if let Err(e) = ran {
+        let run = RUN_FOR.scope(Some(fired.clone()), fresh(Box::pin(run_whole(database, state, &action.statement, &[], true))));
+        if let Err(e) = ACTION_DEPTH.scope(depth + 1, run).await? {
             return Ok(Err(e));
         }
         let Some(tx) = state.current_tx() else {
@@ -197,6 +328,12 @@ pub(super) fn written_with(stmt: &str) -> Option<(Vec<CteDef>, String)> {
 /// each definition is run here, once and in order, a write that fires as any
 /// other such write; what it returns stands in its place as the constants
 /// they are for all that is run after it.
+///
+/// A part sees the rows the parts before it wrote, as it does where the
+/// engine runs the whole statement (`cte::materialize`): one rule, whether
+/// or not a trigger fires. PostgreSQL gives every part the snapshot the
+/// statement began with, so that none sees another's writes but by
+/// `RETURNING`, and a row two parts write is written by one of them only.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_with_clause<S>(
     database: &Arc<Database>,
@@ -219,13 +356,22 @@ where
     let mut out = Vec::new();
     // Its privileges were asked as it was written (`fire_in_block`).
     let was_internal = std::mem::replace(&mut state.partition_internal, true);
-    let ran = Box::pin(with_parts(database, state, &mut out, defs, rest, result_formats, omit_description)).await;
+    let fired = StatementTriggers::of_statement();
+    let mut ran = Box::pin(with_parts(database, state, &mut out, defs, rest, result_formats, omit_description, &fired)).await;
+    if matches!(ran, Ok(Ok(_))) {
+        match Box::pin(fired.end(database, state)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => ran = Ok(Err(e)),
+            Err(e) => ran = Err(e),
+        }
+    }
     state.partition_internal = was_internal;
     answer(database, state, stream, own_block, &out, ran?).await
 }
 
 /// The parts of [`run_with_clause`]: the command tag, or `None` when the
 /// statement's whole reply is in `out`.
+#[allow(clippy::too_many_arguments)]
 async fn with_parts(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -234,12 +380,14 @@ async fn with_parts(
     rest: &str,
     result_formats: &[i16],
     omit_description: bool,
+    fired: &StatementTriggers,
 ) -> io::Result<Result<Option<String>, Failure>> {
     use crate::core::rql::lexer_ir::returning_split;
     // Each definition that has run, by name, as it is written from then on.
     let mut known: Vec<(String, String)> = Vec::new();
     for def in defs {
-        let body = def.body.trim();
+        // From its first word, which says what it is.
+        let body = crate::core::sql_scan::after_leading_comments(def.body.trim());
         let writes = ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(body, w));
         let returns = returning_split(body).is_some();
         let rows = match firing_alone(database, state, body).await {
@@ -251,7 +399,7 @@ async fn with_parts(
                 let with = clause(&known, body);
                 let mut returned = Vec::new();
                 let ran = fresh(Box::pin(fire_in_block(
-                    database, state, &mut returned, body, event, &table, &all, &[], false, None, &with,
+                    database, state, &mut returned, body, event, &table, &all, &[], false, None, &with, fired,
                 )));
                 if let Err(e) = ran.await? {
                     return Ok(Err(e));
@@ -259,7 +407,7 @@ async fn with_parts(
                 returned
             }
             _ if writes && !returns => {
-                let text = format!("{}{body}", clause(&known, body));
+                let text = with_before(&clause(&known, body), body);
                 match fresh(Box::pin(run_whole(database, state, &text, &[], true))).await? {
                     Ok(reply) => reply,
                     Err(e) => return Ok(Err(e)),
@@ -279,7 +427,7 @@ async fn with_parts(
             Err(e) => return Ok(Err(e)),
         }
     }
-    let rest = rest.trim();
+    let rest = crate::core::sql_scan::after_leading_comments(rest.trim());
     let with = clause(&known, rest);
     if let Some(Firing::Table { event, table, triggers }) = firing_alone(database, state, rest).await {
         let all = match triggers {
@@ -298,10 +446,11 @@ async fn with_parts(
             omit_description,
             None,
             &with,
+            fired,
         )));
         return Ok(ran.await?.map(Some));
     }
-    let text = format!("{with}{rest}");
+    let text = with_before(&with, rest);
     Ok(fresh(Box::pin(run_whole(database, state, &text, result_formats, omit_description))).await?.map(|reply| {
         out.extend_from_slice(&reply);
         None
@@ -326,15 +475,65 @@ fn clause(known: &[(String, String)], text: &str) -> String {
     }
 }
 
-/// `def` run for its rows, by its own name, which its body may read.
-fn alone(known: &[(String, String)], def: &CteDef) -> String {
+/// `with`, a clause made by [`clause`] or "", put before `text`: a query, or
+/// an `INSERT` whose source is one. A `WITH` that query has of its own takes
+/// the definitions in, as one clause is all that may stand there.
+///
+/// A name in both is the query's own from there on. What its definitions up
+/// to that one read by it is still the outer one, which gets another name.
+pub(super) fn with_before(with: &str, text: &str) -> String {
+    use crate::core::rql::cte::{has_with_clause, replace_relation_references, split_with};
+    let plain = || format!("{with}{text}");
+    if with.is_empty() {
+        return plain();
+    }
+    let (head, source) = match crate::core::rql::lexer_ir::insert_select_source(text) {
+        Some((head, source)) => (head, crate::core::sql_scan::after_leading_comments(source)),
+        None => ("", crate::core::sql_scan::after_leading_comments(text)),
+    };
+    if !has_with_clause(source) {
+        return plain();
+    }
+    let (Ok(Some((mut outer, _))), Ok(Some((mut own, query)))) = (split_with(with), split_with(source)) else {
+        return plain();
+    };
+    let recursive = own.iter().any(|d| d.recursive);
+    outer.retain_mut(|def| {
+        let Some(at) = own.iter().position(|d| d.name.eq_ignore_ascii_case(&def.name)) else { return true };
+        // Under RECURSIVE every definition sees the clause's own names.
+        if recursive {
+            return false;
+        }
+        let renamed = format!("rdb_outer_{}", def.name);
+        let spelled = crate::core::rql::ctas::quote_ident(&renamed);
+        let mut read = false;
+        for reader in &mut own[..=at] {
+            let body = replace_relation_references(&reader.body, &def.name, &spelled);
+            read |= body != reader.body;
+            reader.body = body;
+        }
+        def.name = renamed;
+        read
+    });
+    let all: Vec<String> = outer.iter().chain(&own).map(definition).collect();
+    let before = if head.is_empty() { String::new() } else { format!("{} ", head.trim_end()) };
+    format!("{before}WITH {}{} {query}", if recursive { "RECURSIVE " } else { "" }, all.join(", "))
+}
+
+/// `def` as a `WITH` clause has it.
+fn definition(def: &CteDef) -> String {
     use crate::core::rql::ctas::quote_ident;
-    let name = quote_ident(&def.name);
     let columns = match &def.columns {
         Some(columns) => format!(" ({})", columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ")),
         None => String::new(),
     };
-    let own = format!("{name}{columns} AS ({})", def.body);
+    format!("{}{columns} AS ({})", quote_ident(&def.name), def.body)
+}
+
+/// `def` run for its rows, by its own name, which its body may read.
+fn alone(known: &[(String, String)], def: &CteDef) -> String {
+    let name = crate::core::rql::ctas::quote_ident(&def.name);
+    let own = definition(def);
     let mut all = named_in(known, &def.body);
     all.push(&own);
     format!("WITH {}{} SELECT * FROM {name}", if def.recursive { "RECURSIVE " } else { "" }, all.join(", "))
@@ -465,8 +664,40 @@ mod tests {
         assert!(written_with("WITH s AS (SELECT 1) SELECT * FROM s").is_none());
     }
 
+    /// One clause stands before a query, whichever definitions it is made of.
+    #[test]
+    fn a_query_with_a_with_of_its_own_takes_the_definitions_in() {
+        let x = "WITH x AS (SELECT 1 AS a) ";
+        assert_eq!(with_before("", "WITH y AS (SELECT 2) SELECT * FROM y"), "WITH y AS (SELECT 2) SELECT * FROM y");
+        assert_eq!(with_before(x, "SELECT a FROM x"), "WITH x AS (SELECT 1 AS a) SELECT a FROM x");
+        assert_eq!(
+            with_before(x, "/* q */ WITH y AS (SELECT a FROM x) SELECT a FROM y"),
+            "WITH x AS (SELECT 1 AS a), y AS (SELECT a FROM x) SELECT a FROM y"
+        );
+        assert_eq!(
+            with_before(x, "INSERT INTO t (a) WITH y (b) AS (SELECT a FROM x) SELECT b FROM y"),
+            "INSERT INTO t (a) WITH x AS (SELECT 1 AS a), y (b) AS (SELECT a FROM x) SELECT b FROM y"
+        );
+        // The query's own `x` hides the outer one, but not from itself.
+        assert_eq!(with_before(x, "WITH x AS (SELECT 5 AS a) SELECT a FROM x"), "WITH x AS (SELECT 5 AS a) SELECT a FROM x");
+        assert_eq!(
+            with_before(x, "WITH x AS (SELECT a + 10 AS a FROM x) SELECT a FROM x"),
+            "WITH rdb_outer_x AS (SELECT 1 AS a), x AS (SELECT a + 10 AS a FROM rdb_outer_x) SELECT a FROM x"
+        );
+        assert_eq!(
+            with_before(x, "WITH RECURSIVE r (n) AS (SELECT a FROM x UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r"),
+            "WITH RECURSIVE x AS (SELECT 1 AS a), r (n) AS (SELECT a FROM x UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r"
+        );
+    }
+
     #[test]
     fn the_columns_an_update_sets() {
-        assert_eq!(set_columns("UPDATE p SET id = id + 1, v = 'x' WHERE id = 3 RETURNING *"), Some(vec!["id".to_string(), "v".to_string()]));
+        let named = |columns: &[&str]| Some(columns.iter().map(|c| c.to_string()).collect::<Vec<_>>());
+        assert_eq!(set_columns("UPDATE p SET id = id + 1, v = 'x' WHERE id = 3 RETURNING *"), named(&["id", "v"]));
+        assert_eq!(set_columns("UPDATE p SET (id, v) = (1, 'x')"), None, "any of them, for who asks");
+        let upsert = |sql: &str| conflict_set(sql).and_then(assigned_in);
+        assert_eq!(upsert("INSERT INTO p VALUES (1, 'SET') ON CONFLICT (id) DO UPDATE SET id = 5 WHERE p.id = 1 RETURNING id"), named(&["id"]));
+        assert_eq!(upsert("INSERT INTO p VALUES (1, 'x') ON CONFLICT (id) DO NOTHING"), None);
+        assert_eq!(upsert("INSERT INTO p SELECT 1, conflict FROM q"), None);
     }
 }

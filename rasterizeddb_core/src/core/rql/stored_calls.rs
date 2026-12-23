@@ -69,7 +69,16 @@ static KNOWN: LazyLock<DashMap<u64, StdArc<Known>>> = LazyLock::new(DashMap::new
 /// What a transaction that may have written functions sees, by database and
 /// by the transaction's root: a function replaced in a block is the one its
 /// next `INSERT` calls.
-static OWN: LazyLock<DashMap<(u64, TxId), StdArc<Known>>> = LazyLock::new(DashMap::new);
+static OWN: LazyLock<DashMap<(u64, TxId), Own>> = LazyLock::new(DashMap::new);
+
+/// One transaction's entry of [`OWN`], and how long it may be used: until a
+/// function is written (`FunctionRegistry`'s count of that), or for as long
+/// as the committed ones are.
+struct Own {
+    known: StdArc<Known>,
+    generation: u64,
+    read_at: u64,
+}
 
 /// Which database a statement's transactions are of, for a write that is
 /// handed only the table.
@@ -137,10 +146,36 @@ pub(super) fn install(database: &Database, loaded: Vec<Routine>) {
     KNOWN.insert(database.id, StdArc::new(Known::of(database, loaded)));
 }
 
-/// Takes the functions as the transaction of root `root` sees them.
-pub(super) fn install_own(database: &Database, root: TxId, loaded: Vec<Routine>) {
+/// Takes the functions as the transaction of root `root` sees them, read at
+/// `read_at` when `generation` writes of them had been counted.
+pub(super) fn install_own(database: &Database, root: TxId, generation: u64, read_at: u64, loaded: Vec<Routine>) {
     TRANSACTIONS.entry(database.id).or_insert_with(|| StdArc::downgrade(&database.transactions));
-    OWN.insert((database.id, root), StdArc::new(Known::of(database, loaded)));
+    let key = (database.id, root);
+    let same = OWN.get(&key).filter(|own| own.known.loaded == loaded).map(|own| own.known.clone());
+    let known = same.unwrap_or_else(|| StdArc::new(Known::of(database, loaded)));
+    OWN.insert(key, Own { known, generation, read_at });
+}
+
+/// Whether the functions kept for the transaction of root `root` are still
+/// what it sees: none was written since they were read, less than `keep`
+/// milliseconds ago.
+pub(super) fn own_is_current(database: u64, root: TxId, generation: u64, now: u64, keep: u64) -> bool {
+    OWN.get(&(database, root)).is_some_and(|own| own.generation == generation && now.saturating_sub(own.read_at) < keep)
+}
+
+/// Forgets what the transaction of root `root` saw: it has written no
+/// function that still counts.
+pub(super) fn forget_own_of(database: u64, root: impl Fn() -> TxId) {
+    if !OWN.is_empty() {
+        OWN.remove(&(database, root()));
+    }
+}
+
+/// When the functions kept for the only transaction of `database` that has
+/// some were read.
+#[cfg(test)]
+pub(crate) fn own_read_at(database: u64) -> Option<u64> {
+    OWN.iter().find(|own| own.key().0 == database).map(|own| own.read_at)
 }
 
 /// Forgets what transactions of `database` saw, once none that wrote a
@@ -164,7 +199,7 @@ fn known(database: Option<u64>) -> Option<StdArc<Known>> {
             (id, Some(root))
         }
     };
-    if let Some(own) = root.and_then(|root| OWN.get(&(id, root)).map(|k| k.clone())) {
+    if let Some(own) = root.and_then(|root| OWN.get(&(id, root)).map(|own| own.known.clone())) {
         return Some(own);
     }
     KNOWN.get(&id).map(|k| k.clone())
@@ -504,9 +539,72 @@ pub(crate) fn is_declaration(sql: &str) -> bool {
     table.is_some_and(|w| w.as_str() == "TABLE") && crate::core::rql::ctas::parse(sql).is_none()
 }
 
+/// What in the declaration `sql` ([`is_declaration`]) calls the function
+/// `name`, for an error to say: `column "v"`, `constraint "c"`.
+pub(crate) fn place_of_call(sql: &str, name: &str) -> String {
+    use crate::core::sql_scan::{after_leading_comments, matching_close, starts_with_keyword};
+    /// Past `words`, each of which may stand there or not.
+    fn past<'a>(mut text: &'a str, words: &[&str]) -> &'a str {
+        for word in words {
+            text = crate::core::sql_scan::after_leading_comments(text);
+            if crate::core::sql_scan::starts_with_keyword(text, word) {
+                text = &text[word.len()..];
+            }
+        }
+        crate::core::sql_scan::after_leading_comments(text)
+    }
+    /// The name `text` starts with, quotes and all, and what follows it.
+    fn first_name(text: &str) -> (&str, &str) {
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'(' {
+            i = if bytes[i] == b'"' { crate::core::sql_scan::quoted_end(bytes, i, b'"') } else { i + 1 };
+        }
+        text.split_at(i.min(bytes.len()))
+    }
+    let named = |name: &str| if name.starts_with('"') { name.to_string() } else { format!("\"{}\"", name.to_ascii_lowercase()) };
+    let sql = after_leading_comments(sql);
+    let altered = starts_with_keyword(sql, "ALTER");
+    let items = if altered {
+        let (_, actions) = first_name(past(sql, &["ALTER", "TABLE", "IF", "EXISTS", "ONLY"]));
+        super::lexer_ct::split_definitions(actions)
+    } else if crate::core::rql::join::find_keyword(sql, "INDEX", 0).is_some() {
+        return "the index".to_string();
+    } else {
+        let body = sql.find('(').and_then(|open| matching_close(sql, open).map(|close| &sql[open + 1..close]));
+        super::lexer_ct::split_definitions(body.unwrap_or_default())
+    };
+    let calling = items.iter().find(|item| !functions::outermost_or_nested_calls(item, &|n: &str| n == name).is_empty());
+    let Some(item) = calling else {
+        return "a DEFAULT, a CHECK or a generated column".to_string();
+    };
+    let item = if altered { past(item, &["ADD", "ALTER", "COLUMN", "IF", "NOT", "EXISTS"]) } else { after_leading_comments(item) };
+    if starts_with_keyword(item, "CONSTRAINT") {
+        return format!("constraint {}", named(first_name(past(item, &["CONSTRAINT"])).0));
+    }
+    if starts_with_keyword(item, "CHECK") {
+        return "a CHECK".to_string();
+    }
+    format!("column {}", named(first_name(item).0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_of_a_declaration_makes_a_call() {
+        let place = |sql: &str| place_of_call(sql, "f");
+        assert_eq!(place("CREATE TABLE t (id int PRIMARY KEY, v int DEFAULT f())"), "column \"v\"");
+        assert_eq!(place("CREATE TABLE \"T\" (\"The V\" int GENERATED ALWAYS AS (g(f(1))) STORED)"), "column \"The V\"");
+        assert_eq!(place("CREATE TABLE t (v int, CONSTRAINT Odd CHECK (f(v) = 1))"), "constraint \"odd\"");
+        assert_eq!(place("CREATE TABLE t (v int, CHECK (f(v) = 1))"), "a CHECK");
+        assert_eq!(place("ALTER TABLE IF EXISTS ONLY public.t ADD COLUMN IF NOT EXISTS w int DEFAULT f()"), "column \"w\"");
+        assert_eq!(place("ALTER TABLE t ADD x int, ALTER COLUMN v SET DEFAULT f()"), "column \"v\"");
+        assert_eq!(place("CREATE UNIQUE INDEX i ON t (f(v))"), "the index");
+        // Called by a function the declaration calls.
+        assert_eq!(place("CREATE TABLE t (v int DEFAULT g())"), "a DEFAULT, a CHECK or a generated column");
+    }
 
     fn hex(source: &str) -> String {
         source.bytes().map(|b| format!("{b:02x}")).collect()

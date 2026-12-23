@@ -15,10 +15,13 @@
 //!    `RETURNING *` gives what was stored;
 //! 4. `AFTER … FOR EACH ROW` triggers run over what was stored.
 //!
-//! Statement triggers run once, before and after. An `AFTER` row trigger
-//! runs right after its row, not at the end of the statement as
-//! PostgreSQL's queue does; the order differs only for a trigger that reads
-//! the table it was fired by.
+//! Statement triggers run once for each table and event of a client's
+//! statement, however many of its parts write the table: `BEFORE` ones when
+//! the first does, `AFTER` ones at the statement's end
+//! (`trigger_whole::StatementTriggers`). An `AFTER` row trigger runs right
+//! after its row, not at the end of the statement as PostgreSQL's queue
+//! does; the order differs only for a trigger that reads the table it was
+//! fired by.
 //!
 //! What a statement does to more tables than one (a `TRUNCATE` of several,
 //! the writes in a `WITH`, a foreign key's actions) is in `trigger_whole`.
@@ -1575,7 +1578,7 @@ async fn fire_one(
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     let around = policy_paths::enter_body(state);
-    let ran = fire_body(database, state, trigger, block, event, fields, new, old).await;
+    let ran = Box::pin(trigger_whole::apart(fire_body(database, state, trigger, block, event, fields, new, old))).await;
     policy_paths::leave_body(state, around);
     policy_paths::leave_definer(state, before);
     ran
@@ -1895,16 +1898,30 @@ fn may_write(stmt: &str) -> bool {
     ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "WITH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(stmt, w))
 }
 
+/// The event of a write, by its first word.
+fn event_of(stmt: &str) -> Option<Event> {
+    [Event::Insert, Event::Update, Event::Delete, Event::Truncate]
+        .into_iter()
+        .find(|event| crate::core::sql_scan::starts_with_keyword(stmt, event.word()))
+}
+
+/// Whether the write `stmt` of `table` may fire a trigger: one of the
+/// table's own, or one of a table a foreign key's action reaches. What a
+/// front end asks before it runs a write past the path that fires.
+pub(super) async fn may_fire(database: &Arc<Database>, stmt: &str, table: &str) -> bool {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    let table = crate::core::sql_scan::last_name_segment(table).trim_matches('"');
+    triggers::may_have_triggers(database, table).await
+        || match event_of(stmt) {
+            Some(event) => trigger_whole::acts_on_triggers(database, table, event, stmt).await,
+            None => false,
+        }
+}
+
 /// [`triggered_write`] of a statement with no `WITH`.
 async fn written_table(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(Event, String)> {
-    let first = stmt.trim_start().split(|c: char| c.is_whitespace()).next()?.to_ascii_uppercase();
-    let event = match first.as_str() {
-        "INSERT" => Event::Insert,
-        "UPDATE" => Event::Update,
-        "DELETE" => Event::Delete,
-        "TRUNCATE" => Event::Truncate,
-        _ => return None,
-    };
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
+    let event = event_of(stmt)?;
     let running = |table: &str| state.triggers_suppressed.iter().any(|t| t == table);
     if event == Event::Truncate {
         // Any of the tables it empties, `CASCADE`'s with them.
@@ -1926,8 +1943,7 @@ async fn written_table(database: &Arc<Database>, state: &SessionState, stmt: &st
     if running(&table) {
         return None;
     }
-    (triggers::may_have_triggers(database, &table).await || trigger_whole::acts_on_triggers(database, &table, event, stmt).await)
-        .then_some((event, table))
+    may_fire(database, stmt, &table).await.then_some((event, table))
 }
 
 type Triggers = Vec<(TriggerDef, PlBlock)>;
@@ -2066,7 +2082,8 @@ where
         }
     }
     let mut out = Vec::<u8>::new();
-    let result = Box::pin(fire_in_block(
+    let fired = trigger_whole::StatementTriggers::of_statement();
+    let mut result = Box::pin(fire_in_block(
         database,
         state,
         &mut out,
@@ -2078,8 +2095,14 @@ where
         omit_description,
         check.as_deref(),
         "",
+        &fired,
     ))
     .await?;
+    if result.is_ok()
+        && let Err(e) = Box::pin(fired.end(database, state)).await?
+    {
+        result = Err(e);
+    }
     answer(database, state, stream, own_block, &out, result.map(Some)).await
 }
 
@@ -2127,6 +2150,8 @@ where
 /// trigger function's body is asked for its own (`policy_paths::enter_body`).
 ///
 /// `with` is the `WITH` clause the statement's own queries read, or "".
+/// `fired` keeps the statement triggers of the client's statement, whose
+/// `AFTER` ones its end fires.
 #[allow(clippy::too_many_arguments)]
 async fn fire_in_block(
     database: &Arc<Database>,
@@ -2140,6 +2165,7 @@ async fn fire_in_block(
     omit_description: bool,
     check: Option<&str>,
     with: &str,
+    fired: &trigger_whole::StatementTriggers,
 ) -> io::Result<Result<String, Failure>> {
     let Some(view) = database.schema_view(table) else {
         return Ok(Err(("42P01".into(), format!("relation \"{table}\" does not exist"))));
@@ -2162,6 +2188,7 @@ async fn fire_in_block(
         omit_description,
         check,
         with,
+        fired,
     ))
     .await;
     state.partition_internal = was_internal;
@@ -2200,16 +2227,16 @@ async fn fire_write(
     omit_description: bool,
     rls_check: Option<&str>,
     with: &str,
+    fired: &trigger_whole::StatementTriggers,
 ) -> io::Result<Result<String, Failure>> {
-    let statement_triggers = |timing: Timing| -> Vec<&(TriggerDef, PlBlock)> {
-        all.iter().filter(|(t, _)| !t.row_level && t.timing == timing).collect()
-    };
     let row_triggers = |timing: Timing| -> Vec<&(TriggerDef, PlBlock)> {
         all.iter().filter(|(t, _)| t.row_level && t.timing == timing).collect()
     };
-    for (trigger, block) in statement_triggers(Timing::Before) {
-        if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, None, None))).await? {
-            return Ok(Err(e));
+    if fired.begins(table, event, fields, all) {
+        for (trigger, block) in all.iter().filter(|(t, _)| !t.row_level && t.timing == Timing::Before) {
+            if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, None, None))).await? {
+                return Ok(Err(e));
+            }
         }
     }
     let quoted = quote_ident(table);
@@ -2219,6 +2246,21 @@ async fn fire_write(
     // The name RETURNING knows the target by.
     let known_as = known_as(head, table);
 
+    // A table with no way to name one row (a column-only one) is written by
+    // the statement as it stands when nothing asks for its rows one by one:
+    // an audit trigger FOR EACH STATEMENT refused every DELETE. So is one
+    // with no trigger of its own, come here for the triggers its foreign
+    // keys' actions fire: an `INSERT` for those its `ON CONFLICT … DO UPDATE`
+    // sets off.
+    let as_it_stands = rls_check.is_none()
+        && match event {
+            Event::Insert => all.is_empty(),
+            Event::Update | Event::Delete => {
+                all.iter().all(|(t, _)| !t.row_level) && (all.is_empty() || !triggers::names_rows(schema))
+            }
+            Event::Truncate => false,
+        };
+
     // What the statement does to which rows.
     let mut work: std::collections::VecDeque<RowWrite> = std::collections::VecDeque::new();
     let mut lockable = true;
@@ -2227,18 +2269,9 @@ async fn fire_write(
     match event {
         // `trigger_whole::run_truncate`'s: it has several tables.
         Event::Truncate => return Ok(Err(("XX000".into(), "a TRUNCATE is not written row by row".into()))),
-        // A table with no way to name one row (a column-only one) is written
-        // by the statement as it stands when nothing asks for its rows one
-        // by one: an audit trigger FOR EACH STATEMENT refused every DELETE.
-        // So is one with no trigger of its own, come here for the triggers
-        // its foreign keys' actions fire.
-        Event::Update | Event::Delete
-            if rls_check.is_none()
-                && all.iter().all(|(t, _)| !t.row_level)
-                && (all.is_empty() || !triggers::names_rows(schema)) =>
-        {
+        Event::Insert | Event::Update | Event::Delete if as_it_stands => {
             state.triggers_suppressed.push(table.to_string());
-            let text = format!("{with}{stmt}");
+            let text = trigger_whole::with_before(with, stmt);
             let (ran, held) = triggers::holding(Box::pin(trigger_whole::run_whole(
                 database,
                 state,
@@ -2265,13 +2298,8 @@ async fn fire_write(
                 }
                 Err(e) => return Ok(Err(e)),
             };
-            if let Err(e) = Box::pin(trigger_whole::act(database, state, held)).await? {
+            if let Err(e) = Box::pin(trigger_whole::act(database, state, held, fired)).await? {
                 return Ok(Err(e));
-            }
-            for (trigger, block) in statement_triggers(Timing::After) {
-                if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, None, None))).await? {
-                    return Ok(Err(e));
-                }
             }
             return Ok(Ok(tag));
         }
@@ -2599,7 +2627,7 @@ async fn fire_write(
         // this row's AFTER triggers, as PostgreSQL's come first by name.
         let (mine, others): (Vec<_>, Vec<_>) = held.into_iter().partition(|a| a.child.eq_ignore_ascii_case(table));
         onto_itself.extend(mine);
-        if !others.is_empty() && let Err(e) = Box::pin(trigger_whole::act(database, state, others)).await? {
+        if !others.is_empty() && let Err(e) = Box::pin(trigger_whole::act(database, state, others, fired)).await? {
             return Ok(Err(e));
         }
         for row in stored.rows {
@@ -2667,7 +2695,7 @@ async fn fire_write(
             }
         }
     }
-    if !onto_itself.is_empty() && let Err(e) = Box::pin(trigger_whole::act(database, state, onto_itself)).await? {
+    if !onto_itself.is_empty() && let Err(e) = Box::pin(trigger_whole::act(database, state, onto_itself, fired)).await? {
         return Ok(Err(e));
     }
     if let Some(list) = &returning_list
@@ -2685,11 +2713,6 @@ async fn fire_write(
                     out.extend_from_slice(&description);
                 }
             }
-        }
-    }
-    for (trigger, block) in statement_triggers(Timing::After) {
-        if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, None, None))).await? {
-            return Ok(Err(e));
         }
     }
     Ok(Ok(match event {
@@ -3405,6 +3428,7 @@ async fn tuples_of_insert(
     } else {
         (all_columns.clone(), rest)
     };
+    let source = crate::core::sql_scan::after_leading_comments(source);
     let upper = source.to_ascii_uppercase();
     if upper.starts_with("DEFAULT VALUES") {
         return Ok(Ok(vec![Vec::new()]));
@@ -3465,7 +3489,7 @@ async fn tuples_of_insert(
         }
         return Ok(Ok(out));
     } else {
-        format!("{with}{source}")
+        trigger_whole::with_before(with, source)
     };
     let rows = match query_resolved(database, state, &query_text).await? {
         Ok(rows) => rows,

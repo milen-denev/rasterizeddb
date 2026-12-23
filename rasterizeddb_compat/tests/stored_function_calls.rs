@@ -314,3 +314,25 @@ async fn a_function_is_there_while_it_is_replaced() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(reader.await.expect("every call found the function") > 0);
 }
+
+/// A PL/pgSQL body that cannot be evaluated for each row is refused where a
+/// table would keep its call, and the error says where and what to do.
+/// PostgreSQL takes it; 1.2.9 kept the value it had when it was declared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_no_row_can_evaluate_is_refused_by_name() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    let body = "DECLARE x int := 0; BEGIN FOR i IN 1..3 LOOP x := x + i; END LOOP; RETURN x; END";
+    run(&pool, &format!("CREATE FUNCTION many() RETURNS int LANGUAGE plpgsql AS $$ {body} $$")).await;
+    run(&pool, "CREATE TABLE here (id INT)").await;
+    for (sql, place) in [
+        ("CREATE TABLE m (id INT, \"V\" INT DEFAULT many())", "column \"V\""),
+        ("CREATE TABLE m (id INT, CONSTRAINT big CHECK (id > many()))", "constraint \"big\""),
+        ("ALTER TABLE here ADD COLUMN w INT DEFAULT many()", "column \"w\""),
+    ] {
+        let (code, message) = refused(&pool, sql).await;
+        assert_eq!(code, "0A000", "{sql}: {message}");
+        assert!(message.starts_with(&format!("{place} calls function many")), "{sql}: {message}");
+        assert!(message.contains("LANGUAGE sql") && message.contains("BEFORE INSERT trigger"), "{sql}: {message}");
+    }
+}

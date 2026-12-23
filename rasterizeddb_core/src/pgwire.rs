@@ -12820,7 +12820,12 @@ where
         Ok(None) => stmt,
         Ok(Some(_)) if declares => stmt,
         Err(("0A000", message)) if declares && message.starts_with("PL/pgSQL function ") => {
-            let message = format!("a DEFAULT, a CHECK, a generated column or an index is evaluated for each row: {message}");
+            let name = message["PL/pgSQL function ".len()..].split(": ").next().unwrap_or_default();
+            let message = format!(
+                "{} calls function {name}, whose PL/pgSQL body cannot be evaluated for each row: use a LANGUAGE sql or \
+                 LANGUAGE javascript function, or set the value in a BEFORE INSERT trigger",
+                crate::core::rql::stored_calls::place_of_call(stmt, name)
+            );
             fail_statement(state, stream, "0A000", &message).await?;
             return Ok(());
         }

@@ -1,5 +1,44 @@
 # Releases
 
+## 1.2.10 (not released yet)
+
+### Functions a table calls
+
+- **A `DEFAULT`, a `CHECK`, a generated column and an expression index call their function as it is now.** They kept the body it had when the table was declared, so `CREATE OR REPLACE FUNCTION` changed nothing for them, and a table with a replaced JavaScript function took no writes after a restart. `pg_dump` and the catalogue show the call as you wrote it.
+- **A `DEFAULT` that fails fails the `INSERT` or `COPY`.** It stored 0 or an empty text and said nothing.
+- **`DROP FUNCTION` is refused while a table calls the function** (2BP01), with `CASCADE` too, and `ALTER FUNCTION … RENAME` as well (0A000). Drop the default, constraint, column or index first.
+- **A role needs `EXECUTE` on the functions its writes and reads call** (42501), as in PostgreSQL: on those of a `DEFAULT` it leaves a column to, and on those in a view it reads. `CREATE TRIGGER` needs `EXECUTE` on the trigger's function. Every role has it unless it was revoked from `PUBLIC`.
+- **A PL/pgSQL function with loops, writes, `EXECUTE` or `RAISE EXCEPTION` is refused in a `DEFAULT`, a `CHECK`, a generated column and an index** (0A000). 1.2.9 ran it once, when the table was declared, and used that value for every row. A dump with such a table stops there: write the function in `LANGUAGE sql` or `LANGUAGE javascript`, or set the value in a `BEFORE INSERT` trigger.
+- **`__rdb_js` in a statement is refused** (42883). Call a JavaScript function by its name. In a `CREATE TABLE` of a 1.2.9 dump it is read as that call.
+
+### Triggers
+
+- **Foreign key actions fire the triggers of the table they write**: `ON DELETE` and `ON UPDATE` with `CASCADE`, `SET NULL` or `SET DEFAULT`, over the native protocol too, and after an `ON CONFLICT … DO UPDATE` that moves a referenced key. They fired none.
+- **Writes in a `WITH` fire triggers**, and so does **every table a `TRUNCATE` empties**, those that `CASCADE` reaches included.
+- **Statement-level triggers fire once for each table and event of a statement**, also when a foreign key's action reaches the table once for each parent row.
+- **A `BEFORE INSERT` trigger sees the defaults**, serial and identity values of the row. It saw NULL.
+- **`TRUNCATE` asks for its privilege on every table it empties** (42501), those that `CASCADE` reaches included.
+
+### Known faults
+
+- `INSERT … ON CONFLICT` on a table with `INSERT` triggers is still refused (0A000). On a table that has `UPDATE` triggers only, the `DO UPDATE` runs and does not fire them.
+- A child's row that a `BEFORE` trigger keeps fails the parent's `DELETE` or `UPDATE` (23503). PostgreSQL leaves it without a parent.
+- Foreign key actions nested more than 16 levels deep are refused (54001).
+- `ON UPDATE CASCADE` into a column with a case-insensitive collation is refused when the child has `UPDATE` triggers.
+- The parts of a `WITH` see what the parts before them wrote, with or without triggers. PostgreSQL gives them all one snapshot. See [Writes in a WITH](docs/postgres-compatibility.md#writes-in-a-with).
+
+### Upgrading and going back
+
+**Upgrading needs no step.** One case to look at: a declaration in 1.2.9 that calls a `LANGUAGE sql` function was stored without the function's name, so it keeps the body of that day. Declare it again to have it follow the function: `ALTER TABLE t ALTER COLUMN v SET DEFAULT f()`. Declarations that call a JavaScript function need nothing.
+
+**Going back to 1.2.9** works on the same data directory. It evaluates the function bodies as they were when the table was declared. One limit: when a declaration is so long that the call and the function's body do not fit in its record together (256 bytes for a `DEFAULT`, 512 for a `CHECK` or a generated column), only the call is stored, and 1.2.9 does not know the function there. For such a declaration, with no error at the start, 1.2.9:
+
+- stores 0 or an empty text for a `DEFAULT`,
+- does not enforce a `CHECK`,
+- refuses writes to a table with such a generated column.
+
+Before you go back, drop declarations that call a function with a long body, or make the function short.
+
 ## 1.2.9 (2026-12-22)
 
 ### Row security: read this if you use policies

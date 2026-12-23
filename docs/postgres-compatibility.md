@@ -865,6 +865,36 @@ SELECT * FROM <table> WHERE NOT (<check expression>);
 and fix or delete each row, or drop the check (`ALTER TABLE <table> DROP
 CONSTRAINT <name>`) and add it again once the data holds.
 
+### Writes in a WITH
+
+The parts of a `WITH` that write run once each, in the order they are written,
+and a part sees the rows the parts before it wrote:
+`WITH u AS (UPDATE t SET n = 10 WHERE id = 1 RETURNING id) SELECT n FROM t
+WHERE id = 1` answers 10. PostgreSQL runs every part, and the statement after
+them, on the snapshot the statement began with: it answers the old `n`, a row
+two parts write is written by one of them only, and a row one part inserts is
+not found by the next. The rule here is the same whether or not a table has
+triggers. A statement that reads the other parts by their `RETURNING` alone,
+and writes no row twice, answers the same on both.
+
+### Triggers of the tables a statement reaches
+
+A foreign key's action (`CASCADE`, `SET NULL`, `SET DEFAULT`) fires the
+triggers of the table it writes. A table's statement-level triggers fire once
+for a client's statement, whatever number of rows, keys and `WITH` parts reach
+it: `BEFORE` when the first does, `AFTER` at the end. With actions nested two
+levels deep PostgreSQL fires the innermost table's `BEFORE` after the first
+table's `AFTER`; here every `BEFORE` comes first. Actions nested more than 16
+levels deep are refused (54001), and a child's row that a `BEFORE` trigger
+keeps fails the parent's write (23503), where PostgreSQL leaves it without a
+parent.
+
+A role that writes a row needs `EXECUTE` on the functions called by the
+`DEFAULT`s it leaves columns to, as in PostgreSQL. For the functions of a
+`CHECK`, a generated column or an expression index PostgreSQL asks the same;
+here they are asked for of the role that declares them only. An
+`INSERT INTO t SELECT * …` with no column list counts as leaving every column.
+
 ### Subqueries in UPDATE and DELETE
 
 An `UPDATE` or a `DELETE` reads its subqueries (`[NOT] IN (SELECT …)`,

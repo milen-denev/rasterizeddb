@@ -18270,6 +18270,12 @@ async fn resolve_json_defaults(
         )
         .await?
         {
+            // The document's reference is the default from here on: the
+            // client's text beside it (a call of its own function) would be
+            // evaluated in its place and stored as it is.
+            if resolved != entry.expression {
+                entry.written = None;
+            }
             entry.expression = resolved;
         }
     }

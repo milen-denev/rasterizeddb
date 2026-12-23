@@ -1091,6 +1091,15 @@ async fn check_reading(
             let noun = if view.is_some() { "view" } else { "table" };
             return Some(("42501", format!("permission denied for {noun} {}", r.name)));
         }
+        // The functions its `DEFAULT`s call are called by who writes the row.
+        if matches!(privilege, "INSERT" | "UPDATE") {
+            let taken = defaults_taken(database, &r.name, privilege, stmt.get(r.span.end..).unwrap_or(""));
+            if !taken.is_empty()
+                && let Some(refusal) = Box::pin(default_refusal(database, me, tx, &taken)).await
+            {
+                return Some(refusal);
+            }
+        }
         // What a view reads is read with its owner's rights (PostgreSQL's):
         // the owner must hold them on every relation under it, so revoking
         // them from the owner closes the view too.
@@ -1101,6 +1110,176 @@ async fn check_reading(
         }
     }
     None
+}
+
+/// Whether `me` may not call a function of `taken`, the `DEFAULT`s a write
+/// leaves columns to: PostgreSQL asks EXECUTE of the role that writes, not of
+/// the one that declared the default.
+///
+/// It asks the same for the functions of a `CHECK`, a generated column and an
+/// expression index. Here those are asked for when they are declared only.
+async fn default_refusal(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    taken: &[String],
+) -> Option<(&'static str, String)> {
+    for text in taken {
+        // Any other error is the write's own to give, as it evaluates it.
+        if let Err(("42501", message)) = crate::core::rql::functions::inline_calls(database, text, tx, Some(me), true).await {
+            return Some(("42501", message));
+        }
+        if let Some(refusal) = Box::pin(definer_refusal_of(database, me, tx, text)).await {
+            return Some(refusal);
+        }
+    }
+    None
+}
+
+/// The `DEFAULT`s of `table` that call a `CREATE FUNCTION` function and that
+/// a write leaves a column to: `rest` is the statement from the table's name
+/// on, `privilege` what it does to it. Empty at once for a table with no such
+/// default, whose statement is not read. A `MERGE` is asked by the `INSERT`s
+/// and `UPDATE`s its rows are written with (`merge_exec`).
+///
+/// What cannot be counted (`INSERT INTO t SELECT * …` without a column list)
+/// leaves every column to its default: refused where PostgreSQL may allow
+/// it, never the other way.
+fn defaults_taken(database: &Arc<Database>, table: &str, privilege: &str, rest: &str) -> Vec<String> {
+    let Some(view) = database.schema_view(table) else {
+        return Vec::new();
+    };
+    let calling: Vec<(&str, &str)> = view
+        .schema()
+        .defaults
+        .iter()
+        .filter(|d| !d.is_deleted)
+        .filter_map(|d| d.written.as_deref().map(|written| (d.column.as_str(), written)))
+        .collect();
+    if calling.is_empty() {
+        return Vec::new();
+    }
+    let columns: Vec<String> = trigger_exec::visible_fields(view.schema()).into_iter().map(|f| f.name).collect();
+    let left = columns_left_to_default(privilege, rest, &columns);
+    calling.into_iter().filter(|(column, _)| left.iter().any(|l| l == column)).map(|(_, written)| written.to_string()).collect()
+}
+
+/// The columns of a table of `columns` a write leaves to their `DEFAULT`, by
+/// leaving them out or by the word ([`defaults_taken`]).
+fn columns_left_to_default(privilege: &str, rest: &str, columns: &[String]) -> Vec<String> {
+    use crate::core::rql::join::find_keyword;
+    let rest = to_its_end(rest);
+    let mut left = Vec::new();
+    if privilege == "INSERT" {
+        left_by_insert(rest, columns, &mut left);
+    }
+    // An UPDATE's, or that of an `ON CONFLICT … DO UPDATE`.
+    if let Some(at) = find_keyword(rest, "SET", 0) {
+        left_by_set(&rest[at + "SET".len()..], &mut left);
+    }
+    left
+}
+
+/// `rest` up to the parenthesis that closes the `WITH` part it is in.
+fn to_its_end(rest: &str) -> &str {
+    use crate::core::sql_scan::{skip_comment, skip_quoted};
+    let bytes = rest.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = skip_comment(bytes, i).or_else(|| skip_quoted(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return &rest[..i],
+            b')' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    rest
+}
+
+/// [`columns_left_to_default`] of `INSERT INTO t` followed by `rest`.
+fn left_by_insert(rest: &str, columns: &[String], left: &mut Vec<String>) {
+    use crate::core::sql_scan::{after_leading_comments, matching_close, split_top_level, starts_with_keyword};
+    let is_query = |text: &str| ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|k| starts_with_keyword(text, k));
+    // Past the first word of `text`.
+    let past_word = |text: &str| -> usize { text.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(text.len()) };
+    let mut rest = after_leading_comments(rest);
+    if starts_with_keyword(rest, "AS") {
+        rest = after_leading_comments(&rest["AS".len()..]);
+        rest = after_leading_comments(&rest[past_word(rest)..]);
+    }
+    // The columns it names, or all of them.
+    let mut targets = columns.to_vec();
+    let mut named = false;
+    if rest.starts_with('(')
+        && let Some(close) = matching_close(rest, 0)
+        && !is_query(after_leading_comments(&rest[1..close]))
+    {
+        targets = split_top_level(&rest[1..close], b',').into_iter().map(|c| object_name(c.trim())).collect();
+        named = true;
+        rest = after_leading_comments(&rest[close + 1..]);
+    }
+    left.extend(columns.iter().filter(|c| !targets.contains(c)).cloned());
+    if starts_with_keyword(rest, "OVERRIDING") {
+        for _ in 0..3 {
+            rest = after_leading_comments(&rest[past_word(rest)..]);
+        }
+    }
+    while rest.starts_with('(') && matching_close(rest, 0).is_some_and(|close| is_query(after_leading_comments(&rest[1..close]))) {
+        rest = after_leading_comments(&rest[1..]);
+    }
+    if starts_with_keyword(rest, "VALUES") {
+        rest = after_leading_comments(&rest["VALUES".len()..]);
+        while rest.starts_with('(')
+            && let Some(close) = matching_close(rest, 0)
+        {
+            let values = split_top_level(&rest[1..close], b',');
+            for (i, target) in targets.iter().enumerate() {
+                if values.get(i).is_none_or(|v| after_leading_comments(v).trim_end().eq_ignore_ascii_case("DEFAULT")) && !left.contains(target) {
+                    left.push(target.clone());
+                }
+            }
+            rest = after_leading_comments(&rest[close + 1..]);
+            let Some(next) = rest.strip_prefix(',') else { break };
+            rest = after_leading_comments(next);
+        }
+        return;
+    }
+    if named && !starts_with_keyword(rest, "DEFAULT") {
+        return;
+    }
+    // `DEFAULT VALUES`, or a query whose first columns are the table's.
+    let given = crate::core::rql::cte::select_list_of(rest)
+        .map(|list| split_top_level(list, b','))
+        .filter(|list| !list.iter().any(|item| item.trim_end().ends_with('*')))
+        .map_or(0, |list| list.len());
+    left.extend(targets.into_iter().skip(given));
+}
+
+/// The columns the `SET` list that `list` starts with gives `DEFAULT` by the
+/// word. What follows the list assigns nothing that way, so its end, which a
+/// `CASE WHEN` or `IS DISTINCT FROM` looks like, is not looked for.
+fn left_by_set(list: &str, left: &mut Vec<String>) {
+    use crate::core::sql_scan::{after_leading_comments, matching_close, split_top_level, starts_with_keyword};
+    let is_default = |value: &str| starts_with_keyword(after_leading_comments(value), "DEFAULT");
+    for assignment in split_top_level(list, b',') {
+        let Some((target, value)) = assignment.split_once('=') else { continue };
+        let target = after_leading_comments(target).trim_end();
+        // `(a, b) = (1, DEFAULT)`, `(a, b) = ROW(1, DEFAULT)`.
+        if let Some(targets) = target.strip_prefix('(') {
+            let Some(open) = value.find('(') else { continue };
+            let Some(close) = matching_close(value, open) else { continue };
+            let values = split_top_level(&value[open + 1..close], b',');
+            let targets = targets.trim_end_matches(')').split(',');
+            left.extend(targets.zip(values).filter(|(_, v)| is_default(*v)).map(|(t, _)| object_name(t.trim())));
+        } else if is_default(value) {
+            left.push(object_name(target));
+        }
+    }
 }
 
 /// Whether `table` has a live column `column`.
@@ -1641,5 +1820,49 @@ pub(super) async fn record_owner(database: &Arc<Database>, state: &SessionState,
     for d in defaults {
         let row = AclRow { relation: name.to_string(), grantee: d.grantee, privilege: d.privilege, grantor: me.clone(), grantable: false };
         let _ = privileges::put(database, &row, tx).await;
+    }
+}
+
+#[cfg(test)]
+mod default_tests {
+    use super::columns_left_to_default;
+
+    fn left(privilege: &str, rest: &str) -> String {
+        let columns: Vec<String> = ["id", "v", "w"].iter().map(|c| c.to_string()).collect();
+        let mut left = columns_left_to_default(privilege, rest, &columns);
+        left.sort();
+        left.dedup();
+        left.join(",")
+    }
+
+    /// The columns of `t (id, v, w)` each write takes the `DEFAULT` of.
+    #[test]
+    fn what_a_write_leaves_to_its_default() {
+        for (rest, expected) in [
+            (" (id) VALUES (1)", "v,w"),
+            (" (id, v, w) VALUES (1, 2, 3)", ""),
+            (" (id, V, w) VALUES (1, 2, 3), (2, /* its own */ default, 'DEFAULT')", "v"),
+            (" VALUES (1, 2, 3)", ""),
+            (" VALUES (1, f(2, 3))", "w"),
+            (" AS x (id, v) OVERRIDING SYSTEM VALUE VALUES (1, 2)", "w"),
+            (" DEFAULT VALUES", "id,v,w"),
+            (" (id) SELECT a, 'x' FROM s", "v,w"),
+            (" SELECT 1, 2 FROM s", "w"),
+            (" (SELECT 1, 2, 3)", ""),
+            (" SELECT * FROM s", "id,v,w"),
+            (" (id, v, w) VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET v = DEFAULT WHERE t.id = 1", "v"),
+            // In a WITH: what is written after it is another statement's.
+            (" VALUES (1, 2, 3) RETURNING id), b AS (INSERT INTO u VALUES (default)) SELECT 1", ""),
+        ] {
+            assert_eq!(left("INSERT", rest), expected, "INSERT INTO t{rest}");
+        }
+        for (rest, expected) in [
+            (" SET v = 3 WHERE id = 1", ""),
+            (" SET id = CASE WHEN w = 1 THEN 2 END, v = default WHERE id = 1", "v"),
+            (" SET (v, w) = ROW(1, DEFAULT)", "w"),
+            (" SET v = w IS DISTINCT FROM 1, w = DEFAULT FROM s WHERE t.id = s.id", "w"),
+        ] {
+            assert_eq!(left("UPDATE", rest), expected, "{rest}");
+        }
     }
 }
