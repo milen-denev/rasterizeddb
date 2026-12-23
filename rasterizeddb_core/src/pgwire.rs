@@ -909,12 +909,26 @@ pub async fn seed_catalogue_roles(
     catalog: &Arc<DatabaseCatalog>,
     auth: &AuthConfig,
 ) -> io::Result<()> {
-    for database in catalog.all() {
-        if let Err(e) = seed_roles(&database, auth).await {
-            return Err(io::Error::new(io::ErrorKind::Other, e));
-        }
-    }
-    Ok(())
+    // Each database's roles are its own, so several are read at once, as
+    // they were opened.
+    let (databases, auth) = (catalog.clone(), auth.clone());
+    crate::core::database::opening::in_groups(
+        crate::core::database::opening::apart(catalog.names()),
+        crate::core::database::opening::open_parallel(),
+        move |name| {
+            let (database, auth) = (databases.get(&name), auth.clone());
+            Box::pin(async move {
+                match database {
+                    Some(database) => seed_roles(&database, &auth).await,
+                    // Dropped, or closed by its customer, meanwhile.
+                    None => Ok(()),
+                }
+            })
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|(_, e)| io::Error::other(e))
 }
 
 /// The accept loop, shared by every way of starting the server.

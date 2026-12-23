@@ -54,7 +54,7 @@ use rclite::Arc;
 
 #[cfg(test)]
 use crate::core::database::DEFAULT_DATABASE_NAME;
-use crate::core::database::Database;
+use crate::core::database::{Database, opening};
 
 /// Database branches (`CREATE BRANCH`, `MERGE BRANCH`, …): `docs/branching.md`.
 #[cfg(feature = "db_branching")]
@@ -261,19 +261,29 @@ impl DatabaseCatalog {
         databases.insert(default_name.to_string(), Entry::new(Arc::new(default)));
 
         if let Some(root) = root {
-            for name in discover_databases(root, default_name).await {
-                // A customer-controlled database whose key is not held stays
-                // closed, even where its directory still answers (a key whose
-                // removal waits for files another catalogue of this process
-                // still holds).
-                #[cfg(feature = "tde")]
-                if crate::core::tde::is_customer_controlled(std::path::Path::new(root), &name)
-                    && crate::core::tde::unlocked(std::path::Path::new(root), &name).is_none()
-                {
-                    continue;
-                }
-                let path = std::path::Path::new(root).join(&name);
-                let database = Database::try_new_named(&path.to_string_lossy(), false, &name).await?;
+            #[cfg_attr(not(feature = "tde"), allow(unused_mut))]
+            let mut names = discover_databases(root, default_name).await;
+            // A customer-controlled database whose key is not held stays
+            // closed, even where its directory still answers (a key whose
+            // removal waits for files another catalogue of this process
+            // still holds).
+            #[cfg(feature = "tde")]
+            names.retain(|name| {
+                let root = std::path::Path::new(root);
+                !crate::core::tde::is_customer_controlled(root, name) || crate::core::tde::unlocked(root, name).is_some()
+            });
+            // Several at once (`--open-parallel`), those that share a storage
+            // location in turn. The first refused, by name, is what is said.
+            let at_once = opening::open_parallel();
+            let dir = std::path::PathBuf::from(root);
+            let opened = opening::in_groups(opening::groups(&dir, names), at_once, move |name| {
+                let path = dir.join(&name);
+                // On the heap: an open is a large future, and there are many.
+                Box::pin(async move { Database::try_new_named(&path.to_string_lossy(), false, &name).await })
+            })
+            .await
+            .map_err(|(_, e)| e)?;
+            for (name, database) in opened {
                 databases.insert(name, Entry::new(Arc::new(database)));
             }
         }

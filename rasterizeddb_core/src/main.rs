@@ -431,6 +431,14 @@ struct Args {
     #[arg(long = "partition-max-open", value_name = "N")]
     partition_max_open: Option<usize>,
 
+    /// How many databases open at once when the server starts. 0 (the
+    /// default) decides from the cores and the memory, 8 at most; 1 opens
+    /// them one after the other, as through 1.2.9. The default database
+    /// opens first and alone, and those that share a storage location or
+    /// have key/value stores open in turn.
+    #[arg(long = "open-parallel", value_name = "N", default_value_t = 0)]
+    open_parallel: usize,
+
     /// Cache size in number of entries (default: 100_000)
     #[arg(long = "cache-size", alias = "cache_size", value_name = "N")]
     cache_size: Option<usize>,
@@ -2828,6 +2836,8 @@ fn main() -> std::io::Result<()> {
                 }
             }
         }
+
+        rasterizeddb_core::core::database::opening::set_open_parallel(args.open_parallel);
 
         // One catalogue, holding the default database and every other database
         // found under the location. The root directory *is* the default
