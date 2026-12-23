@@ -338,6 +338,10 @@ no confirmation. Until then:
 - A table recorded there stays closed when its files are not there, or when
   another database records a table of the same name there and it cannot be told
   whose it is. It opens with the first start after the confirmation.
+- A location for tables that holds a database's catalogue and does not say
+  whose is not opened at all, and its tables wait. A former mirror that was
+  made a primary location (`SET ROLE = 'primary'`) is one: confirm it after the
+  upgrade if it was this database's, and its tables open with the next start.
 - A location where the database has nothing, and every backup location, is not
   used: nothing is written there, so a mirror is not kept up to date.
 
@@ -349,6 +353,16 @@ a directory that is another database's or holds its tables. Where two databases
 were given one directory, only one can be confirmed; the other goes on with the
 tables it has there until you move them (`STORAGE MOVE TABLE`).
 That other one cannot be branched meanwhile: a branch copies whole directories.
+
+Nothing recorded in the pool file is given up: what is not followed stays in it
+as `unconfirmed`. The file as it was before is kept once, as
+`db_storage.cfg.as_read`. Versions before 1.2.10 do not read `unconfirmed` lines,
+so to go back to one, stop the server and put that file back as
+`db_storage.cfg` first, with the lines of tables placed since added to it.
+
+A former mirror inside the data directory, beside the databases, counts as a
+database and cannot be confirmed. Before the upgrade, move its tables to another
+location with `STORAGE MOVE TABLE`.
 
 On every server, partition files are not cleaned up at start in a location that
 another database of the server names too.

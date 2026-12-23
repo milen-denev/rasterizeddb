@@ -172,6 +172,8 @@ const EXCLUDED: &[&str] = &[
     // The serving process's lock: this node's, not the data's, and on
     // Windows unreadable while held.
     crate::core::database::catalog::LOCK_FILE,
+    // How this directory's pool file was before an upgrade: not a copy's.
+    crate::core::storage::POOL_FILE_AS_READ,
     "temp.db",
     // Holds copies of what is being uploaded, one subdirectory per log.
     // Backing it up would nest a snapshot inside a snapshot; the walk below

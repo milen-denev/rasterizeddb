@@ -308,6 +308,9 @@ struct PoolState {
     /// Written only by a restore: a directory copied by hand has none, and
     /// its maps still refuse to read the original's files.
     aliases: Vec<(String, String)>,
+    /// Locations that are the original's of this copy, and used by another
+    /// database: a partition recorded there is where the alias says.
+    originals: HashSet<String>,
     /// Locations not used at all until the operator confirms them
     /// ([`operator_locations`]).
     held_locations: Vec<StorageLocation>,
@@ -326,6 +329,7 @@ impl PoolState {
             locations,
             placements: HashMap::new(),
             aliases: Vec::new(),
+            originals: HashSet::new(),
             held_locations: Vec::new(),
             held_tables: HashMap::new(),
             unopened: HashSet::new(),
@@ -812,23 +816,30 @@ impl StorageManager {
             }
         }
 
-        // A copy's partition maps name the original's directory, and an alias
-        // says where those files are here. With the directory itself in the
-        // pool they would be read and written in the original's.
+        // The partition maps of a copy name the original's directory, and an
+        // alias says where those files are here. With the directory itself in
+        // the pool they would be looked for in it.
         if let Some((from, to)) = self
             .state
             .read()
             .aliases
             .iter()
-            .find(|(from, _)| contains_path(from, &path) || contains_path(&path, from) || same_directory(from, &path))
+            .find(|(from, _)| same_directory(from, &path))
         {
             return Err(format!(
-                "{path} cannot be a storage location of this database: it is a copy of another database, whose files are in \
-                 {from}. Its own are in {to}"
+                "{path} cannot be a storage location of this database: its partitions were recorded in {from} before it \
+                 was restored or branched from another database, and are in {to} now. Name another directory"
             ));
         }
         if self.guarded {
-            if in_another_database(root, &path, role, true) {
+            let foreign = match whose(root, &path, role) {
+                Whose::Another => true,
+                // Named for the first time: only an empty directory, or one
+                // that a table of this database is recorded in, is its.
+                Whose::Unknown => !self.state.read().held_tables.values().any(|at| *at == path),
+                Whose::Free => false,
+            };
+            if foreign || Path::new(&path).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
                 return Err(format!("{path} is another database's directory, or holds this one's"));
             }
             if let Some(why) = operator_locations::refusal(root, &path, true) {
@@ -878,8 +889,14 @@ impl StorageManager {
         let Some(location) = self.unconfirmed().into_iter().find(|l| l.path == path) else {
             return Ok(None);
         };
-        if in_another_database(root, &path, location.role, false) {
+        if whose(root, &path, location.role) == Whose::Another {
             return Err(format!("{path} is another database's directory, or holds this one's"));
+        }
+        if self.state.read().originals.contains(&path) {
+            return Err(format!(
+                "{path} is used by another database, which this one is a copy of or was copied from. Move the tables \
+                 it has there with STORAGE MOVE TABLE"
+            ));
         }
         if let Some(why) = operator_locations::refusal(root, &path, false) {
             return Err(why);
@@ -948,7 +965,7 @@ impl StorageManager {
             waiting.iter().filter(|table| !operator_locations::in_own_directory(root, table)).map(String::as_str).collect();
         let role = state.held_locations.iter().find(|l| l.path == path).map_or(LocationRole::Primary, |l| l.role);
         if !only_there.is_empty()
-            && !in_another_database(root, &path, role, false)
+            && whose(root, &path, role) != Whose::Another
             && operator_locations::refusal(root, &path, false).is_none()
         {
             only_there.sort_unstable();
@@ -967,6 +984,14 @@ impl StorageManager {
             return Ok(path);
         }
         let Some(index) = state.locations.iter().position(|l| l.path == path) else {
+            // Tables recorded in a directory without a line of its own.
+            if !waiting.is_empty() {
+                state.held_tables.retain(|_, at| *at != path);
+                state.unopened.extend(waiting);
+                drop(state);
+                self.persist();
+                return Ok(path);
+            }
             return Err(format!(
                 "{} is not a storage location of this database",
                 path
@@ -1258,6 +1283,7 @@ impl StorageManager {
             .locations
             .iter()
             .any(|l| l.path == path && l.role == LocationRole::Primary)
+            && !self.state.read().originals.contains(&path)
     }
 
     /// Why `path` may not stop being a primary location of this pool because
@@ -1950,7 +1976,7 @@ fn first_location(text: &str) -> Option<String> {
 
 /// Where the pool file is kept as it was read, before the first rewrite that
 /// does not follow all of it: for an operator whose line was one of those.
-const POOL_FILE_AS_READ: &str = "db_storage.cfg.as_read";
+pub(crate) const POOL_FILE_AS_READ: &str = "db_storage.cfg.as_read";
 
 /// Writes `text` beside the pool file `path`, once: what a later start reads
 /// is this server's own rewriting.
@@ -1959,7 +1985,10 @@ fn keep_as_read(path: &Path, text: &str) {
     if kept.exists() {
         return;
     }
-    match std::fs::write(&kept, text) {
+    let temp = path.with_file_name(format!("{POOL_FILE}.tmp"));
+    let written = std::fs::write(&temp, text)
+        .and_then(|()| crate::core::sync_path::replace_durably("storage.pool_config", &temp, &kept));
+    match written {
         Ok(()) => warn!("{} is kept as it was in {}", path.display(), kept.display()),
         Err(e) => error!("{} could not be kept as it was in {}: {e}", path.display(), kept.display()),
     }
@@ -2071,7 +2100,7 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
                     enabled: enabled.trim() != "disabled",
                     confirmed: true,
                 };
-                if guarded && in_another_database(root, &location.path, role, false) {
+                if guarded && whose(root, &location.path, role) == Whose::Another {
                     error!(
                         "{POOL_FILE} in {root}, line {}: {:?} is another database's directory, so it is not used as \
                          a storage location of this one, and what the file places there stays closed",
@@ -2120,9 +2149,11 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
                 }
                 let backend = TableBackend::parse(at_path);
                 if guarded && backend.directory().is_some_and(|dir| !locations.iter().any(|l| l.path == dir)) {
-                    // Its files in the database's own directory are what it
-                    // has; without them it would open there as empty.
-                    let here = operator_locations::in_own_directory(root, &name);
+                    // Where the file names no such location, its files in the
+                    // database's own directory are what it has; without them
+                    // it would open there as empty.
+                    let held = backend.directory().is_some_and(|dir| held_locations.iter().any(|l| l.path == normalize(dir)));
+                    let here = !held && operator_locations::in_own_directory(root, &name);
                     error!(
                         "{POOL_FILE} in {root}, line {}: table {name:?} is placed in a directory that is not a \
                          storage location of this database, so the line is not followed and the table {}",
@@ -2183,56 +2214,69 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
 /// The file every database's directory holds (`catalog::DATABASE_MARKER_FILE`).
 const DATABASE_MARKER_FILE: &str = "db_data_schema.db";
 
-/// Whether `path`, named as a location of the database at `root`, is or lies
-/// in another database's directory, or holds this one's.
+/// Whose a directory is that a database's pool names as a location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// Nothing says that it is another database's.
+    Free,
+    /// It holds a database's catalogue and nothing says which one's, as a
+    /// mirror does; or its path cannot be followed now. The operator can tell.
+    Unknown,
+    /// It is or lies in another database's directory, or holds this one's.
+    Another,
+}
+
+/// Whose the directory `path` is, for the database at `root`.
 ///
 /// Databases are directories side by side in the default database's own
-/// (`<data>/<name>`). A mirror (`BACKUP` role) elsewhere looks like a database
-/// too, being a copy of this one, so only a location for tables is held to
-/// that there. `new`: it is named now, and anything that looks like a database
-/// is refused. One this database has already may have been its mirror, made a
-/// primary location since: that is another's only if something there says so.
-fn in_another_database(root: &str, path: &str, role: LocationRole, new: bool) -> bool {
+/// (`<data>/<name>`), and none is in another customer's. A mirror (`BACKUP`
+/// role) elsewhere looks like a database too, being a copy of one, so only a
+/// location for tables is held to that there: one that was this database's
+/// mirror and one that was another's look alike.
+fn whose(root: &str, path: &str, role: LocationRole) -> Whose {
     let is_database = |dir: &Path| dir.join(DATABASE_MARKER_FILE).exists();
     if Path::new(path).components().any(|c| matches!(c, std::path::Component::ParentDir))
-        && (new || std::fs::canonicalize(path).is_err())
+        && std::fs::canonicalize(path).is_err()
     {
-        return true;
+        return Whose::Unknown;
     }
     // As the file system has them, so a link is no way in.
     let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     let (root, path) = (real(root), real(path));
     if path == root {
-        return false;
+        return Whose::Free;
     }
     if root.starts_with(&path) {
-        return true;
+        return Whose::Another;
     }
-    let mut data = vec![root.as_path()];
-    data.extend(root.parent().filter(|p| is_database(*p)));
-    for data in data {
-        // The directory of `data` that `path` is in.
-        if let Ok(rest) = path.strip_prefix(data) {
-            let Some(first) = rest.components().next() else { return true };
-            let child = data.join(first);
-            return child != root && is_database(&child);
+    let beside = root.parent().filter(|p| is_database(p));
+    if beside.is_some() && path.starts_with(&root) {
+        return Whose::Free;
+    }
+    // Where the databases are: beside a customer's, in the default one's.
+    if let Ok(rest) = path.strip_prefix(beside.unwrap_or(&root))
+        && let Some(first) = rest.components().next()
+    {
+        // A location a restore put there is none, whatever it holds.
+        let restored = first.as_os_str().to_string_lossy().starts_with(crate::core::backup::RESTORED_LOCATION_PREFIX);
+        if !restored && is_database(&beside.unwrap_or(&root).join(first)) {
+            return Whose::Another;
         }
     }
-    role == LocationRole::Primary && is_database(&path) && (new || says_it_is_another(&root, &path))
+    if role == LocationRole::Primary && is_database(&path) { says_whose(&root, &path) } else { Whose::Free }
 }
 
-/// Whether the directory `path`, which has a catalogue, says that it is a
-/// database other than the one in `root`: by a pool file written for it, or by
-/// its identity.
-fn says_it_is_another(root: &Path, path: &Path) -> bool {
+/// Whose the directory `path`, which has a catalogue, says it is: by a pool
+/// file written for it, or by its identity.
+fn says_whose(root: &Path, path: &Path) -> Whose {
     use crate::core::database::identity;
     if pool_file_root(path).is_some_and(|at| same_directory(&at, &path.to_string_lossy())) {
-        return true;
+        return Whose::Another;
     }
     match (identity::read(path), identity::read(root)) {
-        (Ok(Some(there)), Ok(Some(own))) => there != own,
-        (Ok(None), _) => false,
-        _ => true,
+        (Ok(Some(there)), Ok(Some(own))) if there == own => Whose::Free,
+        (Ok(Some(_)), Ok(_)) => Whose::Another,
+        _ => Whose::Unknown,
     }
 }
 
