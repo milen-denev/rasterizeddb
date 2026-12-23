@@ -299,7 +299,8 @@ impl JoinPlan {
                 let ty = match &i.expr {
                     Some(expr) if crate::core::rql::expr::yields_timestamp(expr) => DbType::TIMESTAMP,
                     Some(expr) if crate::core::rql::expr::yields_json_text(expr) => DbType::JSONTEXT,
-                    _ => i.field.declared_type(),
+                    _ if i.reads_column() => i.field.declared_type(),
+                    _ => i.field.db_type.clone(),
                 };
                 (ty, i.literal.is_some())
             })
@@ -6552,11 +6553,15 @@ fn refuse_json_keys(
         None => item.reads_column() && is_json(&item.field),
     };
     if let Some(plan) = aggregate {
-        crate::core::rql::aggregate::refuse_json_equality(&plan.items, &plan.group_by, &plan.computed_keys, distinct)?;
+        // The keys hold the columns a written one determines (`GROUP BY p.id`
+        // with `p.js` selected); a written `json` column is refused where the
+        // clause is read, and a computed one below.
+        crate::core::rql::aggregate::refuse_json_equality(&plan.items, &[], &plan.computed_keys, distinct)?;
         // A computed argument or key is a projected position, its type there.
         let at_is_json = |f: &SchemaField| items.get(f.write_order as usize).is_some_and(item_is_json);
         let counted = |distinct: bool, arg: &Option<SchemaField>| distinct && arg.as_ref().is_some_and(at_is_json);
-        let compared = plan.group_by.iter().any(at_is_json)
+        let computed = |f: &SchemaField| items.get(f.write_order as usize).is_some_and(|i| !i.reads_column() && item_is_json(i));
+        let compared = plan.group_by.iter().any(computed)
             || plan.items.iter().any(|item| match item {
                 SelectItem::Aggregate { arg, distinct, .. } => counted(*distinct, arg),
                 SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| counted(i.distinct, &i.arg)),
@@ -7403,6 +7408,9 @@ fn build_aggregate_stage(
                 continue;
             }
             let (rel, field) = resolve(name)?;
+            if field.literal_type() == DbType::JSONTEXT {
+                return Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string());
+            }
             if schemas.get(rel).is_some_and(|schema| {
                 crate::core::rql::lexer_query::determines_its_relation(&field, schema)
             }) {
