@@ -253,6 +253,15 @@ impl ClientStats {
         self.history.set(history).is_ok()
     }
 
+    /// The store the history is kept in was closed and opened again: `store`
+    /// from now on. Whether a history is kept in one.
+    #[cfg(feature = "client_stats_embedded")]
+    pub fn history_store(&self, store: &std::sync::Arc<rasterizeddb_client::Client>) -> bool {
+        let Some(kept) = self.history.get().and_then(|h| h.store.as_ref()) else { return false };
+        *kept.write().unwrap_or_else(|e| e.into_inner()) = store.clone();
+        true
+    }
+
     fn shard_of(key: &Key) -> usize {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -545,7 +554,13 @@ impl Observer for ClientStats {
 #[cfg(feature = "client_stats_embedded")]
 pub struct History {
     ask: tokio::sync::mpsc::UnboundedSender<(u64, tokio::sync::oneshot::Sender<Answer>)>,
+    /// The gateway's configuration store, where it is kept there.
+    store: Option<Store>,
 }
+
+/// A store that may be closed and opened again: its connection now.
+#[cfg(feature = "client_stats_embedded")]
+type Store = std::sync::Arc<std::sync::RwLock<std::sync::Arc<rasterizeddb_client::Client>>>;
 
 #[cfg(feature = "client_stats_embedded")]
 pub const HISTORY_COLUMNS: [&str; 17] = [
@@ -623,13 +638,14 @@ impl History {
                         return;
                     }
                     let _ = ready_tx.send(Ok(()));
-                    keep_history(&client, &mut ask_rx, flush, retention, &stats).await;
+                    let client = std::sync::Arc::new(client);
+                    keep_history(|| client.clone(), &mut ask_rx, flush, retention, &stats).await;
                     let _ = db.shutdown().await;
                 });
             })
             .map_err(|e| e.to_string())?;
         ready_rx.recv().map_err(|_| "the history thread ended".to_string())??;
-        Ok(History { ask: ask_tx })
+        Ok(History { ask: ask_tx, store: None })
     }
 
     /// The history kept in a store already open (the gateway's
@@ -643,14 +659,18 @@ impl History {
         stats: std::sync::Weak<ClientStats>,
     ) -> History {
         let (ask_tx, mut ask_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, tokio::sync::oneshot::Sender<Answer>)>();
+        let kept = Store::new(std::sync::RwLock::new(store.clone()));
+        let current = kept.clone();
         rt.spawn(async move {
             if let Err(e) = store.run(HISTORY_TABLE).await {
                 log::error!("client statistics history not kept in the configuration store: {e}");
                 return;
             }
-            keep_history(&store, &mut ask_rx, flush, retention, &stats).await;
+            drop(store);
+            let client = || current.read().unwrap_or_else(|e| e.into_inner()).clone();
+            keep_history(client, &mut ask_rx, flush, retention, &stats).await;
         });
-        History { ask: ask_tx }
+        History { ask: ask_tx, store: Some(kept) }
     }
 
     async fn read(&self, minutes: u64) -> Answer {
@@ -670,7 +690,7 @@ const HISTORY_TABLE: &str = "CREATE TABLE IF NOT EXISTS client_stats (at BIGINT 
 /// aggregate or every asker is gone.
 #[cfg(feature = "client_stats_embedded")]
 async fn keep_history(
-    client: &rasterizeddb_client::Client,
+    client: impl Fn() -> std::sync::Arc<rasterizeddb_client::Client>,
     ask_rx: &mut tokio::sync::mpsc::UnboundedReceiver<(u64, tokio::sync::oneshot::Sender<Answer>)>,
     flush: std::time::Duration,
     retention: std::time::Duration,
@@ -683,13 +703,13 @@ async fn keep_history(
         tokio::select! {
             _ = tick.tick() => {
                 let Some(stats) = stats.upgrade() else { break };
-                if let Err(e) = flush_interval(client, &stats, &mut last, retention).await {
+                if let Err(e) = flush_interval(&client(), &stats, &mut last, retention).await {
                     log::warn!("client statistics history: {e}");
                 }
             }
             asked = ask_rx.recv() => {
                 let Some((minutes, reply)) = asked else { break };
-                let _ = reply.send(read_history(client, minutes).await);
+                let _ = reply.send(read_history(&client(), minutes).await);
             }
         }
     }

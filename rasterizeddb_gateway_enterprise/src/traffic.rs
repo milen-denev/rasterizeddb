@@ -38,7 +38,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use rasterizeddb_gateway::hooks::{ClientInfo, GATEWAY_TRAFFIC, Observer, StatementStats};
 use rasterizeddb_gateway::meter::Traffic;
@@ -143,7 +143,9 @@ pub struct Ledger {
     /// under `(gateway)` at each flush: off in tests, which share the
     /// process with others.
     take_unmetered: bool,
-    store: OnceLock<Arc<rasterizeddb_client::Client>>,
+    /// The store, once open: another connection when it was closed and
+    /// opened again (a handover that failed).
+    store: RwLock<Option<Arc<rasterizeddb_client::Client>>>,
     pub flush_every: std::time::Duration,
 }
 
@@ -161,7 +163,7 @@ impl Ledger {
             flushing: tokio::sync::Mutex::new(()),
             evict: tokio::sync::Notify::new(),
             take_unmetered,
-            store: OnceLock::new(),
+            store: RwLock::new(None),
             flush_every,
         }
     }
@@ -319,7 +321,8 @@ impl Ledger {
 
     /// [`Ledger::flush_with`] on the store, once it is open.
     pub async fn flush(&self) -> Result<usize, String> {
-        let Some(store) = self.store.get().cloned() else { return Ok(0) };
+        let store = self.store.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(store) = store else { return Ok(0) };
         self.flush_with(|sql| {
             let store = store.clone();
             async move { store.run(&sql).await.map(|_| ()).map_err(|e| e.to_string()) }
@@ -330,12 +333,12 @@ impl Ledger {
     /// The store is open: its table made, and the flush task started on
     /// `rt` (every `flush_every`, and at once past the bound).
     pub fn start(self: &Arc<Self>, store: Arc<rasterizeddb_client::Client>, rt: &tokio::runtime::Handle) {
-        if self.store.set(store).is_err() {
+        if self.store.write().unwrap_or_else(|e| e.into_inner()).replace(store.clone()).is_some() {
+            // The flush task runs, and writes to this one from now on.
             return;
         }
         let me = self.clone();
         rt.spawn(async move {
-            let store = me.store.get().expect("set above").clone();
             if let Err(e) = store.run(TRAFFIC_TABLE).await {
                 log::error!("the traffic ledger's table could not be made ({e}): traffic is counted in memory only until it can");
             }

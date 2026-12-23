@@ -33,6 +33,7 @@ use rasterizeddb_router::rshard::{self, AuthKeys, Request, Response};
 use rasterizeddb_router::{KeyFamily, KeyValue};
 
 use crate::config::{AuthMode, UserRoutingMode};
+use crate::drain::Stage;
 use crate::hooks::{Pin, RouteWatch};
 use crate::login_keys::{self, KeysFrom};
 use crate::pg;
@@ -133,11 +134,24 @@ fn statement_text(req: &[u8]) -> Option<&str> {
     std::str::from_utf8(text).ok()
 }
 
-/// The front end's links to the shards, one mux connection each.
+/// One link, with the address it was made for.
+struct Link {
+    addr: String,
+    client: MuxClient,
+    /// The connection now had its Hello, and the shard answered it. Until
+    /// then nothing else is sent: the shard refuses it.
+    greeted: AtomicBool,
+    /// Whoever says Hello; the others wait for the answer.
+    greeting: tokio::sync::Mutex<()>,
+    /// The Hellos nobody answered: those that waited for one do not each
+    /// try a shard that cannot be reached, one after the other.
+    failed: AtomicUsize,
+}
+
+/// The front end's links to the shards, one mux connection each. A shard the
+/// map moves (a placeholder taken over, a failover) gets a fresh link.
 #[derive(Clone, Default)]
-/// One link per shard, with the address it was made for: a shard the map
-/// moves (a placeholder taken over, a failover) gets a fresh link.
-struct Links(Arc<Mutex<HashMap<u32, (String, MuxClient)>>>, Arc<Mutex<std::collections::HashSet<u32>>>);
+struct Links(Arc<Mutex<HashMap<u32, Arc<Link>>>>, Arc<Mutex<std::collections::HashSet<u32>>>);
 
 impl Links {
     /// One request to `shard`, saying Hello first on a fresh connection.
@@ -150,8 +164,22 @@ impl Links {
     /// PostgreSQL front end (`core::Link::call`).
     async fn call(&self, shared: &Shared, shard: u32, req: &[u8], on: Option<(&str, u64)>) -> Result<Response, String> {
         let deadline = std::time::Instant::now() + shared.cfg.shard_down_wait;
+        let mut again = true;
         loop {
-            match self.call_once(shared, shard, req, on).await {
+            let answered = self.call_once(shared, shard, req, on).await;
+            // The connection was made again under this request and has had no
+            // Hello: refused before effect, so said now and sent once more.
+            if let Ok(Response::Refused(r)) = &answered
+                && r.before_effect
+                && r.sqlstate == rshard::HELLO_FIRST
+                && std::mem::take(&mut again)
+            {
+                if let Some(link) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&shard) {
+                    link.greeted.store(false, Ordering::Release);
+                }
+                continue;
+            }
+            match answered {
                 Err((true, _)) if std::time::Instant::now() < deadline && !shared.draining.load(Ordering::Acquire) => {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
@@ -164,19 +192,21 @@ impl Links {
     /// `Err((true, _))`: nothing of `req` was sent.
     async fn call_once(&self, shared: &Shared, shard: u32, req: &[u8], on: Option<(&str, u64)>) -> Result<Response, (bool, String)> {
         let map = shared.map.local();
-        let client = {
+        let link = {
             let info = map.shard(shard).ok_or_else(|| (false, format!("08006: shard {shard} is not in the map")))?;
             // One front end per core: this lock is the core's own.
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
             match g.get(&shard) {
-                Some((a, c)) if *a == info.addr => c.clone(),
+                Some(l) if l.addr == info.addr => l.clone(),
                 _ => {
-                    let c = crate::core::build_client(shared, &info.addr).map_err(|e| (false, format!("08006: {e}")))?;
-                    g.insert(shard, (info.addr.clone(), c.clone()));
-                    c
+                    let client = crate::core::build_client(shared, &info.addr).map_err(|e| (false, format!("08006: {e}")))?;
+                    let l = Arc::new(Link { addr: info.addr.clone(), client, greeted: AtomicBool::new(false), greeting: tokio::sync::Mutex::new(()), failed: AtomicUsize::new(0) });
+                    g.insert(shard, l.clone());
+                    l
                 }
             }
         };
+        let client = &link.client;
         // A shard that said it is stopping gets nothing more on that
         // connection (`core::Link::stopping`).
         {
@@ -192,21 +222,35 @@ impl Links {
             self.1.lock().unwrap_or_else(|e| e.into_inner()).insert(shard);
             e
         };
-        if !client.is_connected() {
-            let hello = Request::Hello {
-                cluster_id: map.cluster_id(),
-                gateway: shared.cfg.gateway_name.clone(),
-                map_epoch: map.epoch(),
-                map_digest: map.digest(),
+        let ready = || client.is_connected() && link.greeted.load(Ordering::Acquire);
+        if !ready() {
+            let failed = link.failed.load(Ordering::Acquire);
+            let _greeting = link.greeting.lock().await;
+            if !ready() && link.failed.load(Ordering::Acquire) != failed {
+                return Err((true, format!("08006: shard {shard} cannot be reached")));
             }
-            .encode();
-            let b = client.send(&hello).await.map_err(|e| (true, format!("08006: shard {shard}: {e}")))?;
-            crate::meter::record_unmetered(hello.len(), hello.len(), b.len(), b.len());
-            if let Ok(Response::Refused(r)) = Response::decode(&b)
-                && r.before_effect
-                && r.sqlstate == rasterizeddb_router::rshard::STOPPING
-            {
-                return Err(told((true, format!("08006: shard {shard} is restarting"))));
+            // Said by another request meanwhile.
+            if !ready() {
+                link.greeted.store(false, Ordering::Release);
+                let hello = Request::Hello {
+                    cluster_id: map.cluster_id(),
+                    gateway: shared.cfg.gateway_name.clone(),
+                    map_epoch: map.epoch(),
+                    map_digest: map.digest(),
+                }
+                .encode();
+                let b = client.send(&hello).await.map_err(|e| {
+                    link.failed.fetch_add(1, Ordering::AcqRel);
+                    (true, format!("08006: shard {shard}: {e}"))
+                })?;
+                crate::meter::record_unmetered(hello.len(), hello.len(), b.len(), b.len());
+                if let Ok(Response::Refused(r)) = Response::decode(&b)
+                    && r.before_effect
+                    && r.sqlstate == rasterizeddb_router::rshard::STOPPING
+                {
+                    return Err(told((true, format!("08006: shard {shard} is restarting"))));
+                }
+                link.greeted.store(true, Ordering::Release);
             }
         }
         let bytes = client.send(req).await.map_err(|e| (false, format!("08006: shard {shard}: {e}")))?;
@@ -451,8 +495,13 @@ struct Inner {
     /// The `role_epoch` of the keys the login was proven against, where its
     /// shard is asked for it again (`Shared::checks_identity`).
     epoch: Option<u64>,
-    /// Ends the watch for a drop of the database.
+    /// Ends the watch for a drop of the database, and for the gateway's stop.
     drop_stop: Arc<tokio::sync::Notify>,
+    /// The connection is closed at once: a running request is answered with
+    /// why, its own answer not waited for.
+    cut_off: tokio::sync::Notify,
+    /// Counted among the native sessions (`drain`).
+    _open: crate::drain::Counted,
     /// Ends the firewall's watch of this connection.
     #[cfg(feature = "firewall")]
     fw_stop: Arc<tokio::sync::Notify>,
@@ -599,14 +648,55 @@ impl Inner {
         };
         let (weak, stop, shared, database) = (Arc::downgrade(this), this.drop_stop.clone(), this.shared.clone(), this.database.clone());
         rt.spawn(async move {
-            tokio::select! {
-                _ = shared.ended.until_over(&database, since) => {}
+            let dropped = shared.ended.until_over(&database, since);
+            tokio::pin!(dropped);
+            let stopped = tokio::select! {
+                _ = &mut dropped => false,
+                _ = shared.drain.reached(Stage::Draining) => true,
                 _ = stop.notified() => return,
+            };
+            let Some(me) = weak.upgrade() else { return };
+            let gone = format!("57P01: {}", crate::state::ended_message(&database));
+            if !stopped {
+                return me.cut(gone).await;
             }
-            if let Some(me) = weak.upgrade() {
-                me.cut(format!("57P01: {}", crate::state::ended_message(&database))).await;
+            // The gateway stops: closed once nothing runs and no block is
+            // open, and at the drain's end whatever does.
+            let message = format!("57P01: {}", crate::drain::STOPPED);
+            tokio::select! {
+                _ = me.end_when_idle(&message) => {}
+                _ = &mut dropped => me.cut(gone).await,
+                _ = shared.drain.reached(Stage::Cut) => {
+                    me.cut_off.notify_waiters();
+                    // Its sessions end with the gateway's links.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), me.cut(message.clone())).await;
+                    me.closer.close();
+                }
+                _ = stop.notified() => {}
             }
         });
+    }
+
+    /// Ends the session as soon as no request is running and no block is
+    /// open, and closes the client's connection.
+    async fn end_when_idle(&self, message: &str) {
+        loop {
+            let notified = self.idle.notified();
+            {
+                let mut phase = self.phase.lock().await;
+                if self.inflight.load(Ordering::Acquire) == 0 && !self.in_block.load(Ordering::Acquire) {
+                    let sessions = match std::mem::replace(&mut *phase, Phase::Closed(message.to_string())) {
+                        Phase::Open { sessions, .. } => sessions,
+                        _ => HashMap::new(),
+                    };
+                    drop(phase);
+                    self.closer.close();
+                    self.close_sessions(sessions).await;
+                    return;
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Ends the connection now, an open block rolled back with its sessions;
@@ -664,7 +754,21 @@ impl Inner {
         }
     }
 
+    /// One request's answer, or why its connection was closed under it.
     async fn request(self: &Arc<Self>, req: Vec<u8>) -> Answer {
+        // Made before the stage is read: a cut after that wakes it.
+        let cut_off = self.cut_off.notified();
+        if !self.shared.drain.is_cut() {
+            tokio::select! {
+                biased;
+                answer = self.run(req) => return answer,
+                _ = cut_off => {}
+            }
+        }
+        Answer { bytes: error(&format!("57P01: {}", crate::drain::STOPPED)), of: None }
+    }
+
+    async fn run(self: &Arc<Self>, req: Vec<u8>) -> Answer {
         let in_block = self.in_block.load(Ordering::Acquire);
         // A shard held for its restart (`state::Holds`): work that starts
         // outside a block waits for the release, and is counted while it
@@ -892,10 +996,16 @@ async fn client_left() {
     }
 }
 
-pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String, database: String) {
+/// Serves native clients on `addr`: on `listener` where one was handed over,
+/// else on the next one the gateway before this one left for the address,
+/// else on a socket of its own.
+pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, listener: Option<std::net::TcpListener>, role: String, database: String) {
     let links = Links::default();
     let default_database = if database.is_empty() { shared.cfg.api_shard_database.clone() } else { database.clone() };
     let mut b = TcpServerBuilder::new(&addr.ip().to_string(), addr.port()).handler_timeout(None).reuse_port(cfg!(unix));
+    if let Some(l) = listener {
+        b = b.with_listener(l);
+    }
     // The same certificate as the PostgreSQL front end, renewed with it.
     #[cfg(feature = "tls")]
     let reloading = shared.tls.as_ref().map(|t| t.cert.clone());
@@ -926,6 +1036,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
             return;
         }
     };
+    shared.drain.native_server(server.shutdown_handle());
     let open = {
         let shared = shared.clone();
         let links = links.clone();
@@ -986,6 +1097,8 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
                 closer,
                 epoch: who.filter(|_| checks).map(|w| w.role_epoch),
                 drop_stop: Arc::new(tokio::sync::Notify::new()),
+                cut_off: tokio::sync::Notify::new(),
+                _open: shared.drain.native_session(),
                 #[cfg(feature = "firewall")]
                 fw_stop: Arc::new(tokio::sync::Notify::new()),
                 slot,

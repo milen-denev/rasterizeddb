@@ -379,6 +379,12 @@ fn terminator(shared: &Shared, target: &str) -> Result<Terminator, String> {
 /// not (IPV6_V6ONLY is on there), and its IPv4 clients were refused.
 fn bind_dual_stack(port: u16) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
+    // The socket the gateway before this one listened on: what is queued on
+    // it is served here.
+    #[cfg(unix)]
+    if let Some(l) = rastcp::handover::take_tcp(std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))) {
+        return Ok(l);
+    }
     let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_only_v6(false)?;
     // As tokio's own bind: a port in TIME_WAIT is taken again at once.
@@ -476,7 +482,9 @@ pub async fn start(shared: &Arc<Shared>, port: u16, target: String, label: Strin
             let t = t2.clone();
             let term = term.clone();
             let shared = shared.clone();
+            let open = shared.drain.forwarded_connection(shard_of(&shared, &t));
             tokio::spawn(async move {
+                let _open = open;
                 let relay = async {
                     match &term {
                         None => passthrough(&shared, port, from, client, &t, new).await,
@@ -581,8 +589,9 @@ pub fn stop(port: u16) -> bool {
     }
 }
 
-/// Closes every forward, at a handover: the process taking over opens
-/// them again from the store. Their open connections end, as at a restart.
+/// Closes every forward's listener, at a stop and at a handover: the process
+/// taking over opens them again from the store. Their open connections stay
+/// until this process ends.
 pub fn close_all() {
     for (_, o) in open().lock().unwrap_or_else(|e| e.into_inner()).drain() {
         o.task.abort();

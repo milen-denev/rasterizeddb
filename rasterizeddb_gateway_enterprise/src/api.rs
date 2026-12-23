@@ -758,7 +758,7 @@ impl EnterpriseApi {
         if primary_up.is_ok() {
             match self.put_route(ctx, name, "*", Pin::Paused(from)).await {
                 Ok(()) => {
-                    let state = self.route_state(name, "*", Some(std::time::Duration::from_secs(drain))).await;
+                    let state = self.route_state(ctx, name, "*", Some(std::time::Duration::from_secs(drain))).await;
                     let drained = state.get("drained").and_then(Value::as_bool).unwrap_or(false);
                     if !drained && !force {
                         // A session left open could commit after the log is
@@ -988,21 +988,32 @@ impl EnterpriseApi {
 
     /// The route's live counts, waiting up to `drain` for its sessions to
     /// end (an idle one ends at once, one in a transaction at its end).
-    async fn route_state(&self, database: &str, role: &str, drain: Option<std::time::Duration>) -> Value {
-        let Some(w) = self.routes.watch_of(database, role) else {
-            return json!({ "sessions": 0, "in_transaction": 0, "drained": true });
-        };
-        // Drained: no client session left, and no pooled shard session
-        // holding the database open (the pool's sweep closes those within
-        // a second of the edit).
-        let drained = |w: &rasterizeddb_gateway::hooks::RouteWatch| w.sessions() == 0 && w.pooled() == 0;
-        if let Some(d) = drain {
-            let until = std::time::Instant::now() + d;
-            while !drained(&w) && std::time::Instant::now() < until {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    /// A process that handed over to this one and still lives may have
+    /// sessions on the route, and cannot be asked: one more session is
+    /// counted for it, and the route is not drained until it is gone.
+    async fn route_state(&self, ctx: &ApiContext, database: &str, role: &str, drain: Option<std::time::Duration>) -> Value {
+        let watch = self.routes.watch_of(database, role);
+        let state = || {
+            let (sessions, in_transaction, pooled) = watch.as_ref().map_or((0, 0, 0), |w| (w.sessions(), w.in_transaction(), w.pooled()));
+            let old = ctx.shared.drain.old_process();
+            // Drained: no client session left, and no pooled shard session
+            // holding the database open (the pool's sweep closes those within
+            // a second of the edit).
+            let drained = sessions == 0 && pooled == 0 && old.is_none();
+            let mut state = json!({ "sessions": sessions + usize::from(old.is_some()), "in_transaction": in_transaction, "pooled": pooled, "drained": drained });
+            if let Some(pid) = old {
+                state["old_process"] = json!({ "pid": pid, "known": false });
             }
+            (drained, state)
+        };
+        let until = std::time::Instant::now() + drain.unwrap_or_default();
+        loop {
+            let (drained, state) = state();
+            if drained || std::time::Instant::now() >= until {
+                return state;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        json!({ "sessions": w.sessions(), "in_transaction": w.in_transaction(), "pooled": w.pooled(), "drained": drained(&w) })
     }
 }
 
@@ -1057,9 +1068,12 @@ impl ApiExtension for EnterpriseApi {
         }
         #[cfg(feature = "client_stats_embedded")]
         if let (Some(stats), Some((flush, retention))) = (&self.stats, self.history) {
-            let h = crate::stats::History::start_on(store.clone(), &rt, flush, retention, Arc::downgrade(stats));
-            if stats.set_history(h) {
-                log::info!("client statistics history kept in the configuration store, an interval every {} s", flush.as_secs());
+            // Opened again (a handover that failed): the history goes on.
+            if !stats.history_store(&store) {
+                let h = crate::stats::History::start_on(store.clone(), &rt, flush, retention, Arc::downgrade(stats));
+                if stats.set_history(h) {
+                    log::info!("client statistics history kept in the configuration store, an interval every {} s", flush.as_secs());
+                }
             }
         }
         let _ = (store, rt);
@@ -1426,7 +1440,7 @@ impl ApiExtension for EnterpriseApi {
                             continue;
                         }
                         let mut v = json!({ "database": db, "role": role });
-                        if let (Value::Object(m), Value::Object(p), Value::Object(n)) = (&mut v, pin_json(&pin), self.route_state(&db, &role, None).await) {
+                        if let (Value::Object(m), Value::Object(p), Value::Object(n)) = (&mut v, pin_json(&pin), self.route_state(ctx, &db, &role, None).await) {
                             m.extend(p);
                             m.extend(n);
                         }
@@ -1471,7 +1485,7 @@ impl ApiExtension for EnterpriseApi {
                         return (500, json!({ "error": e }));
                     }
                     let mut v = json!({ "database": db, "role": role });
-                    if let (Value::Object(m), Value::Object(p), Value::Object(n)) = (&mut v, pin_json(&pin), self.route_state(&db, &role, drain).await) {
+                    if let (Value::Object(m), Value::Object(p), Value::Object(n)) = (&mut v, pin_json(&pin), self.route_state(ctx, &db, &role, drain).await) {
                         m.extend(p);
                         m.extend(n);
                     }

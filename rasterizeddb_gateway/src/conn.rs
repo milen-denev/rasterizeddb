@@ -382,11 +382,22 @@ async fn login<S: AsyncRead + AsyncWrite + Unpin>(
     );
     session.client = client;
     session.watch = crate::session::ClientWatch::new(probe);
-    let result = CatchUnwind(Box::pin(session.serve(s, &mut reader, shutdown))).await;
+    let result = shared.drain.uncut(CatchUnwind(Box::pin(session.serve(s, &mut reader, shutdown)))).await;
     shared.cancels.remove((pid, secret));
     match result {
-        Ok(r) => r,
-        Err(()) => {
+        // Closed as it is, a transaction with it: the gateway ends now, and
+        // its links to the shards with it. The client is told, unless it is
+        // in the middle of an answer.
+        None => {
+            if !session.writing {
+                let mut out = Vec::new();
+                pg::error(&mut out, "FATAL", "57P01", crate::drain::STOPPED);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), pg::write_all(s, &out)).await;
+            }
+            Ok(())
+        }
+        Some(Ok(r)) => r,
+        Some(Err(())) => {
             core.counters.borrow_mut().panics += 1;
             log::error!("a session panicked; it alone was ended");
             let mut out = Vec::new();

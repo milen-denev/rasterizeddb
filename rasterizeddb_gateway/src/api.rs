@@ -177,7 +177,8 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// Serves the API until the process ends.
+/// Serves the API until its task is aborted: requests accepted by then are
+/// answered all the same.
 pub async fn serve(
     shared: Arc<Shared>,
     addr: std::net::SocketAddr,
@@ -200,10 +201,22 @@ pub async fn serve(
         let Ok((mut s, peer)) = listener.accept().await else { continue };
         let ctx = ctx.clone();
         let ext = ext.clone();
+        let open = ctx.shared.drain.api_connection();
         tokio::spawn(async move {
+            let _open = open;
             // What an answer of the SQL endpoint takes, until it is written.
             let mut held = None;
-            let reply = match read_request(&mut s).await {
+            let read = read_request(&mut s).await;
+            // `Some(None)`: read when the store was being closed for the
+            // process that takes over, which is asked the next time.
+            let on_store = match &read {
+                Ok(req) if !is_sql_path(&req.path) => Some(ctx.shared.drain.store_request()),
+                _ => None,
+            };
+            let reply = match read {
+                Ok(_) if matches!(on_store, Some(None)) => {
+                    (503, json!({ "error": "the gateway is handing over to a new process; ask again" }))
+                }
                 Ok(req) => {
                     let r = answer(&ctx, ext.as_deref(), &token_hash, &req, &mut held).await;
                     if req.method != "GET" && r.0 != 401 && !is_sql_path(&req.path) {
@@ -229,6 +242,7 @@ pub async fn serve(
                 }
                 Err((status, msg)) => (status, json!({ "error": msg })),
             };
+            drop(on_store);
             let status = reply.0;
             let body = reply.1.to_string();
             drop(reply);
@@ -342,6 +356,26 @@ async fn read_request(s: &mut tokio::net::TcpStream) -> Result<Request, (u16, St
         Ok(Request { method, path, query, token, actor, only_new, body })
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), read).await.map_err(|_| (400, "the request took too long".to_string()))?
+}
+
+/// What a hold of `shard` waits for now. A process that handed over to this
+/// one and still lives may run anything on it, and cannot be asked: it counts
+/// as one more that is busy, whatever this one's own sessions do.
+fn hold_status(shared: &Shared, shard: u32) -> Value {
+    let (left, busy, waiting) = shared.holds.status(shard);
+    let old = shared.drain.old_process();
+    let mut status = json!({
+        "shard": shard,
+        "held": left.is_some(),
+        "ms_left": left.map_or(0, |d| d.as_millis() as u64),
+        "busy": busy + usize::from(old.is_some()),
+        "waiting": waiting,
+        "counted": shared.cfg.shard_hold,
+    });
+    if let Some(pid) = old {
+        status["old_process"] = json!({ "pid": pid, "known": false });
+    }
+    status
 }
 
 /// Whether `path` is the SQL endpoint's (`/v1/sql`, a trailing slash or not).
@@ -458,8 +492,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
                     }
                     _ => {}
                 }
-                let (left, busy, waiting) = holds.status(id);
-                (200, json!({ "shard": id, "held": left.is_some(), "ms_left": left.map_or(0, |d| d.as_millis() as u64), "busy": busy, "waiting": waiting, "counted": ctx.shared.cfg.shard_hold }))
+                (200, hold_status(&ctx.shared, id))
             }
             Err(r) => r,
         },

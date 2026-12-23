@@ -70,7 +70,8 @@ the file. A dash in a key means the same as an underscore.
 | `auth_cache_secs` | `60` | How long role keys fetched from a shard are kept. They serve only a login whose shard does not answer within a second: every other login asks the shard. |
 | `admin` | off | `host:port` for `GET /metrics` (Prometheus text) and a plain-text dump of `SHOW GATEWAY`. |
 | `native_listen`, `native_role`, `native_database` | off | The native front end (below). |
-| `drain_secs` | `30` | How long a SIGTERM drain waits for open sessions. |
+| `drain_secs` | `30` | How long a drain (SIGTERM, or a handover) waits for what is still open: PostgreSQL and native sessions, Redis connections, API requests and, at a handover, forwarded connections. What is left then is closed, sessions with `57P01`. |
+| `handover_store_wait_secs` | `120` | At a handover, how long the new process waits for the running one to close the configuration store, from that one's last sign of life (every 5 s since 1.2.10). |
 | `shard_timeout_ms` | `0` (none) | A request timeout towards shards. |
 | `shard_statement_timeout_secs` | `900` | How long one statement waits for its shard's answer. Past it the gateway cancels the statement on the shard, closes that session there, frees its turn under `database_max_in_flight` and answers `57014` (inside a transaction the session ends: its outcome is unknown). A native session is closed: a query running there ends, and a write is finished within the shard's own limits (its `statement_timeout`; 60 seconds for a tenant's that has none). `0`: no limit. |
 | `server_version` | `17.0` | What clients see in `server_version`. |
@@ -92,7 +93,8 @@ A new process binds the same port next to the old one (`SO_REUSEPORT`).
 When the old process gets SIGTERM it stops accepting connections. Each
 session that is idle then closes with `57P01`, and each session inside a
 transaction closes when its transaction ends. Whatever is still open after
-`drain_secs` is closed.
+`drain_secs` is closed with `57P01`. A second SIGTERM closes everything at
+once: the process is gone within 2 seconds.
 
 #### Handing over to a new binary (`SIGUSR2`, Unix)
 
@@ -107,30 +109,49 @@ kill -USR2 <gateway pid>                                                       #
 ```
 
 The running gateway starts the program it was started as, with its own
-arguments, and passes it the listening sockets of every `listen` address. They
-are the same kernel sockets, so a connection that arrives during the
-handover waits in the queue and is accepted by the new process: none is
-refused or reset. Once the new process serves, the old one stops accepting
-and drains as it does on SIGTERM (`drain_secs`), then exits 0.
+arguments, and passes it every TCP socket it listens on: SQL, native, admin,
+API, KV and the forwarded ports. They are the same kernel sockets, so a
+connection that arrives during the handover waits in the queue and is
+accepted by the new process: none is refused or reset. Once the new process
+serves, the old one stops accepting, lets whoever it accepted finish logging
+in, and drains as it does on SIGTERM (`drain_secs`), then exits 0.
 
 - **The configuration store** is closed by the old process and opened by
-  the new one during the handover. The configuration API takes no
-  connections for that moment; SQL sessions are not affected.
+  the new one during the handover. Connections to the configuration API
+  wait for that moment (a request read just then is answered `503`); SQL
+  sessions are not affected.
+- **What the new process is configured with is read first**: the map, the
+  certificates and the token and salt files. If one does not load, the
+  running gateway has given nothing up. `rasterizeddb_gateway --check-config
+  <the same arguments>` does only that and exits 0 or 1. It does not open
+  the store, so it can run beside the gateway; settings kept in the store
+  are not checked.
 - **The traffic ledger** (enterprise) crosses with its unflushed counts.
 - **Under systemd** the old process names the new one as the unit's main
   process. The unit needs `NotifyAccess=main`; with a service manager and
   without it the handover is refused and the old process keeps serving. The
-  cloud unit (`deploy/cloud/systemd/rdb-gateway.service`) has it.
-- **If the new binary does not come up**, the old process keeps serving
-  and logs why. If it fails after the store was passed, the old process
-  drains and exits with an error, and the service manager restarts it.
-- **Not passed:** the admin, API, KV and native listeners and the
-  forwarded ports are bound again by the new process once the old one let
-  them go, so those refuse connections for a moment, and forwarded
-  connections end as at a restart. A relay gateway takes no handover.
+  cloud unit (`deploy/cloud/systemd/rdb-gateway.service`) has it. On Linux
+  the new process is systemd's own child, so systemd sees it end and starts
+  the service again (`Restart=`).
+- **If the new process fails**, at any point before it serves, it is ended,
+  the old one opens its store and its API again if it had closed them, keeps
+  serving and logs why (`handover refused, still serving`). Only if the store
+  does not open again does it drain and exit with an error, for the service
+  manager to start the service.
+- **If the new process dies while the old one still drains**, the old one
+  closes what it has left (`57P01`) and exits with an error within 2 seconds.
+- **While the old process still drains**, the new one cannot see its
+  sessions, and says so: `GET /v1/shards/{id}/hold` counts one more `busy`
+  and has `"old_process": {"pid", "known": false}`, and a route is not
+  `drained` (enterprise). Another handover waits for the old process to end.
+- **Forwarded connections** are relayed by the old process for up to
+  `drain_secs`, then end. A relay gateway takes no handover.
+- **From and to 1.2.7 to 1.2.9** the handover passes the SQL listeners only;
+  the other listeners refuse connections for a moment.
 - `rasterizeddb_gateway --supports handover` exits 0 on a build that has
-  this. Ask the *running* binary before signalling: an older one is killed
-  by SIGUSR2. The cloud update agent does, and restarts the unit otherwise.
+  this (`handover-link`: as of 1.2.10, `check-config`). Ask the *running*
+  binary before signalling: an older one is killed by SIGUSR2. The cloud
+  update agent does, and restarts the unit otherwise.
 
 #### Restarting a shard under its clients
 

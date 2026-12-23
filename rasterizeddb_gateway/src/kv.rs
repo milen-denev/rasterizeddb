@@ -246,7 +246,9 @@ pub async fn serve(shared: Arc<Shared>, addr: SocketAddr, shards: BTreeMap<u32, 
         #[cfg(not(feature = "firewall"))]
         let _ = from;
         let (shared, shards) = (shared.clone(), shards.clone());
+        let open = shared.drain.kv_connection();
         tokio::spawn(async move {
+            let _open = open;
             if let Err(e) = client(shared, shards, sock, from.ip()).await {
                 log::debug!("kv client ended: {e}");
             }
@@ -328,6 +330,8 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
     let replies_of = |database: &str| pg::Held::new(&shared.large).sharing(shared.hooks.limits.of(database).replies()).lasting();
     let mut unread = replies_of(&shared.cfg.api_shard_database);
     let stall = (!shared.cfg.message_stall.is_zero()).then_some(shared.cfg.message_stall);
+    let draining = shared.drain.reached(crate::drain::Stage::Draining);
+    tokio::pin!(draining);
     loop {
         held.hold(0);
         unread.hold(0);
@@ -367,7 +371,14 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
             let next = async {
                 // Between commands a client may be quiet for as long as it
                 // likes.
-                if rd.fill_buf().await?.is_empty() {
+                // A gateway that stops closes the connection here, between two
+                // commands, as a Redis server does.
+                let over = tokio::select! {
+                    biased;
+                    r = rd.fill_buf() => r?.is_empty(),
+                    _ = &mut draining => true,
+                };
+                if over {
                     return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
                 let total = if logged_in { MAX_COMMAND } else { pg::MAX_LOGIN_MESSAGE };

@@ -18,6 +18,9 @@
 //! - `--traffic-flush-secs N` (60): how often the traffic ledger
 //!   (`traffic_ledger`, kept in the configuration store, so only with a
 //!   `config_dir`) is written; `--traffic-ledger off` turns it off.
+//!
+//! `--check-config` reads what the configuration names and ends, as the
+//! gateway's own binary does.
 
 use std::sync::Arc;
 
@@ -107,6 +110,14 @@ fn main() {
     if let Some(r) = &routes {
         hooks.user_routing = r.clone();
         hooks.has_user_routing = true;
+    }
+    // `--check-config`: before anything below opens a store.
+    if cfg.check_only {
+        if let Err(e) = rasterizeddb_gateway::run_with(cfg, hooks) {
+            eprintln!("rasterizeddb_gateway_enterprise: {e}");
+            std::process::exit(1);
+        }
+        return;
     }
     #[cfg(feature = "client_stats")]
     let mut stats_handle = None;

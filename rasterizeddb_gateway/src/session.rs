@@ -457,6 +457,8 @@ pub struct Session {
     pub(crate) core: Rc<Core>,
     /// Whether the client is still there.
     pub(crate) watch: ClientWatch,
+    /// An answer is partly written: nothing else can be said to the client.
+    pub(crate) writing: bool,
     pub(crate) login: Login,
     pub(crate) route_key: Option<OwnedKey>,
     pub(crate) local_key: Option<OwnedKey>,
@@ -695,6 +697,7 @@ impl Session {
         Session {
             core,
             watch: ClientWatch::default(),
+            writing: false,
             login,
             route_key: None,
             local_key: None,
@@ -889,7 +892,9 @@ impl Session {
             {
                 self.stmt_error = Some(pg::error_sqlstate(m).unwrap_or("XX000").to_string());
             }
+            self.writing = true;
             pg::write_all(conn, &self.out).await?;
+            self.writing = false;
             self.out.clear();
             if self.out.capacity() > 256 << 10 {
                 self.out.shrink_to(8 << 10);

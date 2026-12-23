@@ -27,7 +27,16 @@ pub struct MapHolder {
 
 impl MapHolder {
     pub fn new(map: ShardMap, epoch_file: Option<String>) -> Result<MapHolder, String> {
-        if let Some(f) = &epoch_file
+        MapHolder::check(&map, epoch_file.as_deref())?;
+        let h = MapHolder { epoch: AtomicU64::new(map.epoch()), map: RwLock::new(Arc::new(map)), epoch_file };
+        h.persist();
+        Ok(h)
+    }
+
+    /// Whether a gateway may start with `map`: not when it routed with a
+    /// newer one before.
+    pub fn check(map: &ShardMap, epoch_file: Option<&str>) -> Result<(), String> {
+        if let Some(f) = epoch_file
             && let Ok(text) = std::fs::read_to_string(f)
             && let Ok(seen) = text.trim().parse::<u64>()
             && seen > map.epoch()
@@ -38,9 +47,7 @@ impl MapHolder {
                 map.epoch()
             ));
         }
-        let h = MapHolder { epoch: AtomicU64::new(map.epoch()), map: RwLock::new(Arc::new(map)), epoch_file };
-        h.persist();
-        Ok(h)
+        Ok(())
     }
 
     #[inline]
@@ -724,7 +731,10 @@ pub struct Shared {
     pub schema_epoch: AtomicU64,
     /// Each database's schema versions, by shard.
     pub schemas: crate::schema::Schemas,
+    /// Idle sessions close and nothing waits for a shard any more
+    /// ([`crate::drain`] has the steps before and after).
     pub draining: AtomicBool,
+    pub drain: crate::drain::Drain,
     pub sessions: AtomicUsize,
     /// Large client messages and batches in memory now (`large_message_memory`).
     pub large: Arc<crate::pg::LargeMemory>,

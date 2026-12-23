@@ -13,7 +13,7 @@ How to upgrade a deployment, change its configuration or restart part of it with
 
 ## Handing a gateway over to a new binary
 
-On Unix, a running gateway given `SIGUSR2` starts the program it was started as, with its own arguments, and passes it the listening sockets of every `listen` address. They are the same kernel sockets, so a connection that arrives during the handover waits in the queue and is accepted by the new process: none is refused or reset.
+On Unix, a running gateway given `SIGUSR2` starts the program it was started as, with its own arguments, and passes it every TCP socket it listens on (since 1.2.10; before, those of the `listen` addresses alone). They are the same kernel sockets, so a connection that arrives during the handover waits in the queue and is accepted by the new process: none is refused or reset.
 
 ```
 install -m 0755 rasterizeddb_gateway.new /usr/local/bin/rasterizeddb_gateway   # replace the file (a rename, not a write in place)
@@ -22,14 +22,15 @@ kill -USR2 <gateway pid>
 systemctl kill -s SIGUSR2 --kill-whom=main rdb-gateway.service
 ```
 
-Once the new process serves, the old one stops accepting and drains: each idle session closes with `57P01`, each session inside a transaction closes when its transaction ends, and whatever is still open after `drain_secs` is closed. Then it exits 0.
+Once the new process serves, the old one stops accepting and drains: each idle session closes with `57P01`, each session inside a transaction closes when its transaction ends, and whatever is still open after `drain_secs` is closed with `57P01`. Then it exits 0. `SIGTERM` during the drain ends it within 2 seconds.
 
 - **Ask the running binary first.** `rasterizeddb_gateway --supports handover` exits 0 on a build that has it. A gateway older than 1.2.7 is ended by `SIGUSR2`, so the first upgrade to 1.2.7 is the side-by-side one below.
 - **Under systemd** the old process names the new one as the unit's main process. The unit needs `NotifyAccess=main`; without it the handover is refused and the old process keeps serving.
-- **The configuration store** is closed by the old process and opened by the new one during the handover. The configuration API takes no connections for that moment; SQL sessions are not affected.
-- **If the new binary does not come up**, the old process keeps serving and logs why.
+- **The configuration store** is closed by the old process and opened by the new one during the handover. Connections to the configuration API wait for that moment; SQL sessions are not affected.
+- **Check the configuration first** with the new binary: `rasterizeddb_gateway --check-config <the same arguments>` reads the map, the certificates and the token and salt files and exits 0 or 1. The new process does the same before the running one gives anything up.
+- **If the new process fails**, the old one keeps serving and logs why. Since 1.2.10 that holds after the configuration store was closed for it too: the old one opens it again. If the new process dies while the old one drains, the old one closes what is left and exits with an error, for the service manager to start the service.
 - **Fixed in 1.2.8: a handover could fail by timing.** In 1.2.7 a message between the two processes could be read without its line ending, so the handover failed, the gateway exited and its service manager restarted it: connections were refused for a few seconds. The fix is on the receiving side, so the handover from a 1.2.7 gateway to 1.2.8 is safe. A handover between two 1.2.7 processes (a configuration change on 1.2.7) can still fail this way.
-- **Not passed:** the admin, API, key/value and native listeners and forwarded ports are bound again by the new process, so those refuse connections for a moment. A relay gateway takes no handover.
+- **To or from 1.2.9 and earlier** only the SQL listeners are passed: the admin, API, key/value and native listeners and forwarded ports are bound again by the new process, so those refuse connections for a moment. A relay gateway takes no handover.
 
 ### Two gateways side by side
 
@@ -119,7 +120,7 @@ A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, w
 
 - The handover is for Unix. On Windows a gateway or a server is upgraded by a restart: there is no `SIGUSR2`, and `--supports handover` exits 1.
 - A single server's handover is a pause for new connections, not two servers at once: it lasts as long as the old sessions take to end and the data directory to close and open.
-- The gateway's handover passes its SQL listeners only; its other listeners refuse connections for a moment.
+- A gateway's handover to or from 1.2.9 and earlier passes its SQL listeners only; its other listeners refuse connections for a moment.
 - A connection open on a forwarded port ends when its shard stops; only new connections wait.
 - Sessions open on the old gateway process still close at their next idle point, and their clients reconnect to the new one.
 - Under systemd the unit needs `NotifyAccess=main`. A host installed before 1.2.7 (a gateway) or 1.2.10 (a server) gets it when its unit file is installed again; until then its update is a restart.
