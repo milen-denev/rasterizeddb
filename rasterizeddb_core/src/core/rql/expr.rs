@@ -2671,8 +2671,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         args.insert(0, Expr::Cast(Box::new(literal), DbType::DECIMAL));
                     }
                     // And its places an integer, `round(n, '1')`.
-                    if let Some(places @ Expr::Literal { db_type: DbType::STRING, .. }) = args.get_mut(1) {
-                        *places = Expr::Cast(Box::new(std::mem::replace(places, Expr::Null)), DbType::I32);
+                    if matches!(args.get(1), Some(Expr::Literal { db_type: DbType::STRING, .. })) {
+                        let places = args.remove(1);
+                        args.insert(1, Expr::Cast(Box::new(places), DbType::I32));
                     }
                     let ty = static_type(&args[0]);
                     let pg_name = |t: &DbType| match t {

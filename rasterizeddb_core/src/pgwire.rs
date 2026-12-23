@@ -7287,7 +7287,9 @@ pub(crate) async fn describe_query(
         shorthands = text;
     }
     // A function's arguments given by name, in their places.
-    if let Ok(Some(text)) = crate::core::rql::functions::named_calls(database, &shorthands, None).await {
+    if shorthands.contains("=>")
+        && let Ok(Some(text)) = Box::pin(crate::core::rql::functions::named_calls(database, &shorthands, None)).await
+    {
         shorthands = text;
     }
     // A PL/pgSQL function that is run before its statement, as its type.
@@ -13129,7 +13131,12 @@ where
     }
     // A function's arguments given by name, in their places.
     let named_calls;
-    let stmt = match crate::core::rql::functions::named_calls(database, stmt, state.current_tx()).await {
+    let ordered = if stmt.contains("=>") {
+        Box::pin(crate::core::rql::functions::named_calls(database, stmt, state.current_tx())).await
+    } else {
+        Ok(None)
+    };
+    let stmt = match ordered {
         Ok(None) => stmt,
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
@@ -16065,7 +16072,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return "08007";
     }
     // `inet - inet` between the two families.
-    if m.starts_with("cannot subtract inet values") {
+    if has("cannot subtract inet values") {
         return "22023";
     }
     // `cannot_coerce`: a lock call's answer cast to a type it has no cast to

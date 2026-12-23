@@ -109,6 +109,10 @@ async fn a_number_without_quotes_stays_a_count() {
         ("INSERT INTO cn VALUES (2, 1700000001000000)", Ok("")),
         ("UPDATE cn SET ts = 0 WHERE id = 1", Ok("")),
         ("SELECT id, ts FROM cn ORDER BY id", Ok("1|1970-01-01 00:00:00+00 / 2|2023-11-14 22:13:21+00")),
+        // Read as the same time by a column computed from it.
+        ("CREATE TABLE cg (id int, ts timestamp, x timestamp GENERATED ALWAYS AS (ts + interval '1 day') STORED)", Ok("")),
+        ("INSERT INTO cg (id, ts) VALUES (1, 1700000001000000), (2, 20240101)", Ok("")),
+        ("SELECT ts, x FROM cg ORDER BY id", Ok("2023-11-14 22:13:21|2023-11-15 22:13:21 / 1970-01-01 00:00:20.240101|1970-01-02 00:00:20.240101")),
     ];
     all(&db, &mut s, "cn", &cases).await;
 }
@@ -321,6 +325,8 @@ async fn a_values_list_has_typed_columns() {
             Ok("1|2024-01-01 08:00:00+00 / 2|2024-01-02 00:00:00+00"),
         ),
         ("SELECT k FROM bt JOIN (VALUES ('2024-05-01'::timestamp), ('2024-07-01')) v(x) ON v.x = bt.ts", Ok("1")),
+        ("SELECT * FROM (VALUES ('(1,2)'::point), ('(3,4)')) v(a)", Ok("(1,2) / (3,4)")),
+        ("SELECT pg_typeof(a), a FROM (VALUES (NULL::numeric(5,2)), ('1.5')) v(a)", Ok("numeric|NULL / numeric|1.5")),
         ("VALUES (1), ('x')", Err("22P02")),
         ("VALUES ('2026-01-01'::date), ('nope')", Err("22007")),
         ("VALUES (1), (true)", Err("42804")),

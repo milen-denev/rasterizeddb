@@ -1784,7 +1784,8 @@ async fn inline_calls_of(
     }
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
     let mut cache: std::collections::HashMap<String, Vec<Routine>> = std::collections::HashMap::new();
-    let named = named_calls(database, sql, tx).await?;
+    // (Boxed: few statements have one, and all would carry its state.)
+    let named = if sql.contains("=>") { Box::pin(named_calls(database, sql, tx)).await? } else { None };
     let mut changed = named.is_some();
     let mut text = named.unwrap_or_else(|| sql.to_string());
     let mut views = ViewColumns::new();

@@ -1248,6 +1248,7 @@ fn written(text: &str) -> Result<Written, String> {
         ),
         (Value::Data { db_type, .. }, _) => Some(db_type.clone()),
         (Value::Null, crate::core::rql::expr::Expr::Cast(_, to)) if !matches!(to, DbType::STRING | DbType::ARRAY | DbType::ARRAYOF(_)) => Some(to.clone()),
+        (Value::Null, crate::core::rql::expr::Expr::NumericCast { .. }) => Some(DbType::DECIMAL),
         (Value::Null, _) => None,
     };
     Ok(Written { value, untyped, gives: gives.filter(|t| *t != DbType::NULL) })
@@ -1315,13 +1316,15 @@ fn values(rows: &[Vec<String>]) -> Result<Computed, String> {
     let mut columns = Vec::new();
     for c in 0..width {
         let types: Vec<DbType> = evaluated.iter().filter_map(|r| r[c].gives.clone()).collect();
-        let ty = common_type(&types)?;
+        // A type with no name here is a text column.
+        let ty = match common_type(&types)? {
+            ty if values_sql_type(&ty, None) == "TEXT" => DbType::STRING,
+            ty => ty,
+        };
         for r in evaluated.iter_mut() {
             fit(&mut r[c], &ty)?;
         }
         let sql = values_sql_type(&ty, one_scale(evaluated.iter().map(|r| &r[c]))?);
-        // A type with no name here is a text column.
-        let ty = if sql == "TEXT" { DbType::STRING } else { ty };
         columns.push((format!("column{}", c + 1), ty, sql));
     }
     let rows = evaluated
