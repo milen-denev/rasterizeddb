@@ -46,6 +46,33 @@ async fn a_partial_index_goes_with_its_table_and_follows_its_name() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partial_index_follows_a_renamed_column_and_a_block() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let listed = "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'ib' ORDER BY 1";
+    let create = "CREATE TABLE ib (id int, q int, \"My Col\" text)";
+    ok(&db, &mut s, create).await;
+    ok(&db, &mut s, "CREATE INDEX ib_a ON ib (q) WHERE (q > 5) AND (id < 3)").await;
+    ok(&db, &mut s, "CREATE INDEX ib_b ON ib (\"My Col\") WHERE id IN (1, 2)").await;
+    let keys = "SELECT indkey::text FROM pg_index WHERE indexrelid = 'ib_b'::regclass";
+    assert_eq!(shown(pg_rows(&db, &mut s, keys).await), ["3"]);
+    ok(&db, &mut s, "ALTER TABLE ib RENAME COLUMN q TO n").await;
+    let held = [
+        "ib_a|CREATE INDEX ib_a ON public.ib USING btree (n) WHERE ((n > 5) AND (id < 3))",
+        "ib_b|CREATE INDEX ib_b ON public.ib USING btree (\"My Col\") WHERE (id IN (1, 2))",
+    ];
+    assert_eq!(shown(pg_rows(&db, &mut s, listed).await), held);
+    // A block's DROP: taken back with it, and done with it.
+    for (end, left) in [("ROLLBACK", 2), ("COMMIT", 0)] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, "DROP TABLE ib").await;
+        ok(&db, &mut s, "CREATE TABLE ib (id int, n int, \"My Col\" text)").await;
+        ok(&db, &mut s, end).await;
+        assert_eq!(pg_rows(&db, &mut s, listed).await.len(), left, "{end}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_view_keeps_the_enum_its_query_names() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
@@ -62,6 +89,12 @@ async fn a_view_keeps_the_enum_its_query_names() {
     assert!(refused.contains("2BP01"), "{refused}");
     ok(&db, &mut s, "ALTER TYPE mood RENAME VALUE 'sad' TO 'low'").await;
     assert_eq!(shown(pg_rows(&db, &mut s, "SELECT id, x FROM ev1").await), ["1|ok"]);
+    // The other spelling of a cast.
+    ok(&db, &mut s, "CREATE VIEW ev2 AS SELECT id FROM ev WHERE m = CAST('low' AS mood)").await;
+    ok(&db, &mut s, "ALTER TYPE mood RENAME VALUE 'low' TO 'down'").await;
+    assert_eq!(shown(pg_rows(&db, &mut s, "SELECT id FROM ev2").await), ["1"]);
+    let refused = send(&db, &mut s, "SELECT CAST('bad' AS mood)").await.unwrap_err();
+    assert!(refused.contains("22P02"), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -110,6 +143,10 @@ async fn arrays_in_a_select_list_stand_side_by_side() {
     let (names, rows) = pg_named(&db, &mut s, "SELECT id, unnest(a), unnest(b) FROM rfa ORDER BY 1, 2").await;
     assert_eq!(names, ["id", "unnest", "unnest"]);
     assert_eq!(shown(rows), ["1|1|5", "1|2|-", "3|7|8", "3|-|9"]);
+    let sql = "SELECT unnest(ARRAY[1, 2]) AS x, unnest(ARRAY['a'])";
+    let (names, rows) = pg_named(&db, &mut s, sql).await;
+    assert_eq!(names, ["x", "unnest"]);
+    assert_eq!(shown(rows), ["1|a", "2|-"]);
     let sql = "SELECT id, generate_subscripts(a, 1), unnest(a) AS v FROM rfa ORDER BY 1, 2";
     let (names, rows) = pg_named(&db, &mut s, sql).await;
     assert_eq!(names, ["id", "generate_subscripts", "v"]);
