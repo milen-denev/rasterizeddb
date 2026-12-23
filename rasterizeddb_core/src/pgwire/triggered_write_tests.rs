@@ -27,6 +27,62 @@ async fn a_trigger_that_fires_itself_is_refused() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM again").await, "0");
 }
 
+/// A cascade that does end runs to its end, the rows of every level kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_cascade_runs_to_its_end() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    // A level takes several times the stack in a build without optimization.
+    let levels = if cfg!(debug_assertions) { 30 } else { 200 };
+    for (table, timing) in [("down_b", "BEFORE"), ("down_a", "AFTER")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, n int)")).await;
+        ok(&db, &mut s, &format!("CREATE FUNCTION {table}_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.n > 0 THEN INSERT INTO {table} VALUES (NEW.id + 1, NEW.n - 1); END IF; RETURN NEW; END $$")).await;
+        ok(&db, &mut s, &format!("CREATE TRIGGER {table}_t {timing} INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION {table}_f()")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES (1, {levels})")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {table}")).await, (levels + 1).to_string());
+        // One without an end is an answer, and the session goes on.
+        let e = send(&db, &mut s, &format!("INSERT INTO {table} VALUES (10000, 100000)")).await.unwrap_err();
+        assert!(e.contains("54001") && e.contains("stack depth limit exceeded"), "{table}: {e}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {table}")).await, (levels + 1).to_string());
+    }
+}
+
+/// `pg_notify` in a body takes any expression, and one NULL is empty text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_notifies_what_it_computes() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "LISTEN jobs").await;
+    ok(&db, &mut s, "CREATE TABLE told (a int, t text)").await;
+    ok(&db, &mut s, "CREATE FUNCTION told_f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_notify('jobs', NEW.a::text); PERFORM pg_notify('jobs', upper(NEW.t) || '-' || (NEW.a + 1)::text); RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER told_t AFTER INSERT ON told FOR EACH ROW EXECUTE FUNCTION told_f()").await;
+    ok(&db, &mut s, "INSERT INTO told VALUES (7, 'x')").await;
+    ok(&db, &mut s, "SELECT pg_notify('jobs', NULL::text)").await;
+    ok(&db, &mut s, "SELECT pg_notify('jobs', 'a' || 'b')").await;
+    let heard = &mut s.state.listener.as_mut().expect("it listens").rx;
+    let mut notes = Vec::new();
+    while let Ok(note) = heard.try_recv() {
+        notes.push(note.payload);
+    }
+    assert_eq!(notes, ["7", "X-8", "", "ab"]);
+    let e = send(&db, &mut s, "SELECT pg_notify('jobs', nosuch::text)").await.unwrap_err();
+    assert!(e.contains("nosuch"), "{e}");
+}
+
+/// A statement refused inside a body keeps the code it was refused with,
+/// where its words do not tell one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refusal_in_a_body_keeps_its_code() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let said = "the listen_notify feature is not enabled for this database".to_string();
+    s.state.statement_error = Some(said.clone());
+    s.state.statement_sqlstate = Some("0A000".to_string());
+    assert_eq!(super::trigger_exec::failed(&s.state, said.clone()), ("0A000".to_string(), said));
+    // Another message is not that statement's.
+    assert_eq!(super::trigger_exec::failed(&s.state, "something else".to_string()).0, "XX000");
+}
+
 /// A loop that never ends, and never waits, ends with its statement's time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_loop_without_an_end_stops_at_the_timeout() {

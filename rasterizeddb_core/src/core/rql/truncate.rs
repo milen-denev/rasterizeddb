@@ -29,6 +29,11 @@ pub struct Truncate {
 /// PostgreSQL's 42601 wording when it is one this cannot read.
 pub fn parse(sql: &str) -> Option<Result<Truncate, String>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    if !text.split_whitespace().next()?.eq_ignore_ascii_case("TRUNCATE") {
+        return None;
+    }
     let mut words = crate::core::sql_scan::split_top_level(text, b',').into_iter();
     let first = words.next()?;
     let head: Vec<&str> = first.split_whitespace().collect();

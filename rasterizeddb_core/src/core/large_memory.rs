@@ -45,6 +45,91 @@ pub const PER_STORED_BYTE: u64 = 3;
 /// compared with.
 pub const PER_TEXT_BYTE: u64 = 16;
 
+/// What a byte of a statement outside its quotes costs on top of that: its
+/// words are read into lists many times as large. Measured, with the others:
+/// 42 for the rows of an `INSERT` and for plain words.
+const PER_CODE_BYTE: u64 = 20;
+/// And each item of a list the statement is to compute (a select list, `IN
+/// (…)`): a tree and a column of its own. Measured: 500 to 1000.
+const PER_ITEM: u64 = 1000;
+/// A text from this size on is looked over for what reading it takes.
+const LOOKED_OVER: usize = 64 << 10;
+
+/// What reading `text` as a statement takes besides the message itself
+/// ([`PER_BYTE`]), or 0 when that is too little to ask for. A value in quotes
+/// costs its size a few times; a text of nothing but items hundreds of times.
+pub fn text_need(text: &[u8]) -> u64 {
+    use crate::core::sql_scan::{skip_comment, skip_quoted};
+    text_need_by(text, |text, i| skip_comment(text, i).or_else(|| skip_quoted(text, i)))
+}
+
+/// [`text_need`] for a dialect with comments and quotes of its own: `skip`
+/// is the end of the one that opens at a byte, if one does.
+pub(crate) fn text_need_by(text: &[u8], skip: impl Fn(&[u8], usize) -> Option<usize>) -> u64 {
+    if text.len() < LOOKED_OVER {
+        return 0;
+    }
+    let need = reading_cost(text, skip);
+    if need < LARGE as u64 * PER_TEXT_BYTE { 0 } else { need }
+}
+
+fn reading_cost(text: &[u8], skip: impl Fn(&[u8], usize) -> Option<usize>) -> u64 {
+    use crate::core::sql_scan::is_identifier_byte;
+    /// One of the text's statements, which run one after the other.
+    #[derive(Default)]
+    struct Statement {
+        code: u64,
+        items: u64,
+        begun: bool,
+        /// An `INSERT` of rows as written.
+        rows: bool,
+    }
+    impl Statement {
+        fn cost(&self) -> u64 {
+            self.code * PER_CODE_BYTE + if self.rows { 0 } else { self.items * PER_ITEM }
+        }
+    }
+    let mut now = Statement::default();
+    let mut most = 0u64;
+    let mut i = 0usize;
+    while i < text.len() {
+        let b = text[i];
+        if matches!(b, b'-' | b'/' | b'#' | b'\'' | b'"' | b'$' | b'`' | b'[')
+            && let Some(end) = skip(text, i)
+        {
+            let end = end.max(i + 1);
+            // A comment is code: some readers go over it as such.
+            if matches!(b, b'-' | b'/' | b'#') {
+                now.code += (end - i) as u64;
+            }
+            i = end;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        if is_identifier_byte(b) {
+            while i < text.len() && is_identifier_byte(text[i]) {
+                i += 1;
+            }
+            let word = &text[start..i];
+            if !now.begun {
+                now.begun = true;
+                now.rows = word.eq_ignore_ascii_case(b"INSERT");
+            } else if now.rows && word.eq_ignore_ascii_case(b"SELECT") {
+                now.rows = false;
+            }
+        } else if b == b',' {
+            now.items += 1;
+        } else if b == b';' {
+            most = most.max(now.cost());
+            now = Statement::default();
+            continue;
+        }
+        now.code += (i - start) as u64;
+    }
+    text.len() as u64 * PER_TEXT_BYTE + most.max(now.cost())
+}
+
 #[derive(Default)]
 struct Ledger {
     reserved: u64,
@@ -167,12 +252,14 @@ pub async fn room(bytes: u64) -> Result<Room, &'static str> {
     wait(bytes.saturating_mul(PER_BYTE), 0, Some(&QUEUE), None).await
 }
 
-/// More memory, for a statement that has `text` bytes of text to be read as
-/// text. In a queue of its own: it may be long to come, and a message that
-/// needs little passes it. The text has its [`room`] already.
-pub async fn room_for_text(text: u64) -> Result<Room, &'static str> {
+/// More memory, `need` bytes ([`text_need`]), for a statement that has
+/// `text` bytes of text to be read as text. In a queue of its own: it may be
+/// long to come, and a message that needs little passes it. The text has its
+/// [`room`] already when it is [`LARGE`].
+pub async fn room_for_text(text: u64, need: u64) -> Result<Room, &'static str> {
     static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    wait(text.saturating_mul(PER_TEXT_BYTE), text.saturating_mul(PER_BYTE), Some(&QUEUE), None).await
+    let mine = if text < LARGE as u64 { 0 } else { text.saturating_mul(PER_BYTE) };
+    wait(need, mine, Some(&QUEUE), None).await
 }
 
 /// Room for `statement` to read a row of `bytes` bytes, held until
@@ -399,6 +486,35 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    /// A long value costs its size a few times, a text of items many times:
+    /// what is asked for is what reading it takes.
+    #[test]
+    fn a_text_is_judged_by_what_is_in_it() {
+        let per_byte = |text: &str| text_need(text.as_bytes()) / text.len() as u64;
+        let value = format!("insert into t values (1, '{}')", "a, b ".repeat(400_000));
+        assert_eq!(per_byte(&value), PER_TEXT_BYTE);
+        let rows = format!("insert into t values (1,1){}", ",(1,1)".repeat(400_000));
+        assert!((30..=40).contains(&per_byte(&rows)), "{}", per_byte(&rows));
+        for items in [
+            format!("select 1{}", ",1".repeat(400_000)),
+            format!("select 1 from t where a in (1{})", ",1".repeat(400_000)),
+            format!("insert into t select 1{}", ",1".repeat(400_000)),
+        ] {
+            assert!(per_byte(&items) > 400, "{}", &items[..30]);
+        }
+        // Many statements in one text run one after the other.
+        let script = "insert into t (a, b) values (1, 2); select 1, 2; ".repeat(20_000);
+        assert!(per_byte(&script) <= PER_TEXT_BYTE + 1);
+        // A dialect's own quotes: an escaped one does not end the value.
+        let escaped = format!("update t set a = '{}'", "\\',".repeat(400_000));
+        let skip = |text: &[u8], i: usize| (text[i] == b'\'').then_some(text.len());
+        assert_eq!(text_need_by(escaped.as_bytes(), skip) / escaped.len() as u64, PER_TEXT_BYTE);
+        // Half a megabyte of items asks, an ordinary statement does not.
+        assert!(text_need(format!("select 1{}", ",1".repeat(250_000)).as_bytes()) > 200 * MB);
+        assert_eq!(text_need(b"select 1, 2, 3"), 0);
+        assert_eq!(text_need(format!("select '{}'", "x".repeat(900_000)).as_bytes()), 0);
+    }
 
     #[test]
     fn what_is_reserved_is_counted_before_and_after_it_is_taken() {

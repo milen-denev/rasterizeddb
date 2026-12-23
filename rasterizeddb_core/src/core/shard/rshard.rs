@@ -29,8 +29,12 @@
 //! to this shard as coordinator gathers every other shard's partial fold
 //! over shard-to-shard rshard, then runs here with them merged in.
 //!
-//! **Not in version 1, refused before effect:** native requests; `TopN` fan-out parts; a
-//! batch ending in Flush rather than Sync.
+//! **Batches ending in Flush.** The reply ends once every message of the
+//! batch is answered, or with its error, and carries status 0: nothing was
+//! ReadyForQuery. The session stays in that batch until a Sync ends it, and
+//! is not reset for another client before.
+//!
+//! **Not in version 1, refused before effect:** native requests; `TopN` fan-out parts.
 
 use std::collections::HashMap;
 use std::sync::Arc as StdArc;
@@ -314,6 +318,11 @@ struct VSession {
     /// Query or Sync it carried (a deferred `BEGIN` before the statement is
     /// two), so the reply is not cut at the first.
     ready_left: usize,
+    /// Of a batch that ends in Flush: the messages still to be answered.
+    /// Nothing marks the end of its reply, so its answers are counted.
+    answers_left: usize,
+    /// Statements ran, or failed, that no Sync has ended yet.
+    unsynced: bool,
     /// The ownership the request being run was accepted under
     /// ([`owned_at`]): what its fan-out parts read here, and the epoch a
     /// coordinator asks its peers at.
@@ -367,6 +376,12 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
         .client_auth(client_auth)
         .with_certificates(load_certificates(&config.cert).map_err(io)?, load_private_key(&config.key).map_err(io)?)
         .handler_timeout(None)
+        // The sessions of many clients are on each connection, and an open
+        // transaction may wait on its client longer than any idle limit.
+        // Only gateways and shards get here, by their certificates.
+        .keep_idle_connections(std::time::Duration::from_secs(15))
+        // A gateway whose worker is busy reads late: a reply waits for it.
+        .request_timeout(std::time::Duration::from_secs(120))
         .max_message_size(rshard::MAX_FIELD + 64)
         .build()
         .await
@@ -1063,6 +1078,8 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
             pending: Vec::new(),
             finished: true,
             ready_left: 0,
+            answers_left: 0,
+            unsynced: false,
             owned: None,
             whole,
             superuser: r.is_superuser,
@@ -1115,6 +1132,30 @@ fn ready_owed(bytes: &[u8]) -> usize {
         i += 1 + len;
     }
     n
+}
+
+/// How many answers a batch ending in Flush gets: one for each message
+/// before it. `None` when it holds anything a flushed batch does not.
+fn answers_owed(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut n = 0;
+    while i + 5 <= bytes.len() {
+        match bytes[i] {
+            // A COPY's end is answered as the Execute that started it.
+            b'P' | b'B' | b'D' | b'E' | b'C' | b'c' | b'f' => n += 1,
+            b'H' => {}
+            _ => return None,
+        }
+        let len = i32::from_be_bytes(bytes[i + 1..i + 5].try_into().unwrap()).max(4) as usize;
+        i += 1 + len;
+    }
+    Some(n)
+}
+
+/// Whether a backend message of type `t` is the last of the answer to one
+/// extended-protocol message.
+fn ends_an_answer(t: u8) -> bool {
+    matches!(t, b'1' | b'2' | b'3' | b'n' | b'T' | b'C' | b'I' | b's')
 }
 
 fn last_tag(bytes: &[u8]) -> Option<u8> {
@@ -1202,11 +1243,14 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
         };
         routed
     };
-    match last_tag(bytes) {
+    let flushed = match last_tag(bytes) {
         None => return refuse(PROTOCOL, true, "a Pg request must carry whole frontend messages"),
-        Some(b'H') => return refuse(*b"0A000", true, "a batch ending in Flush is not in rshard version 1; end it with Sync"),
-        Some(_) => {}
-    }
+        Some(b'H') => match answers_owed(bytes) {
+            Some(n) => Some(n),
+            None => return refuse(PROTOCOL, true, "a batch ending in Flush carries extended-protocol messages only"),
+        },
+        Some(_) => None,
+    };
     // A keyless aggregate, top-N or DISTINCT the gateway sent here to
     // coordinate (B1c): a simple Query, or one extended-protocol statement
     // (Parse, Bind, Describe, Execute, Sync), whose fold works the same.
@@ -1225,6 +1269,11 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
         let template = super::classify::classify(guard.database(), source, &sql);
         drop(guard);
         if template == (rshard::RouteTemplate::FanOut { merge: Merge::Coordinator, writes: false }) {
+            // Some of these are answered without reaching the backend, which
+            // would leave what the Sync is to end open there.
+            if s.unsynced {
+                return refuse(*b"0A000", true, "a statement over several shards runs alone in its batch; send a Sync before it");
+            }
             // A fold, a top-N or a DISTINCT: the classifier sends all three.
             if extended
                 && !may_aggregate_fold(&sql)
@@ -1275,6 +1324,13 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
     }
     s.finished = false;
     s.ready_left = ready_owed(bytes).max(1);
+    s.answers_left = 0;
+    if let Some(n) = flushed {
+        s.ready_left = 0;
+        s.answers_left = n;
+        s.finished = n == 0;
+    }
+    s.unsynced = true;
     s.pending.clear();
     s.room = room;
     if let Err(e) = s.bridge.raw_owned(message).await {
@@ -1779,6 +1835,7 @@ async fn peer_client(id: u32) -> Result<StdArc<PeerLink>, String> {
     let e = |x: rastcp::error::RastcpError| x.to_string();
     let client = rastcp::client::TcpClientBuilder::new(&info.addr)
         .no_timeout()
+        .probe_when_quiet(std::time::Duration::from_secs(15))
         .max_message_size(rshard::MAX_FIELD + 64)
         .trust(rastcp::tls::Trust::RootCa(rastcp::tls::load_certificates(ca).map_err(e)?))
         .identity(rastcp::tls::ClientIdentity::load(&peers.cert, &peers.key).map_err(e)?)
@@ -1997,7 +2054,7 @@ async fn reset_session(conn: &Conn, session: u64) -> Response {
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
     let mut s = s.lock().await;
-    if !s.finished || s.bridge.status != b'I' {
+    if !s.finished || s.unsynced || s.bridge.status != b'I' {
         return refuse(*b"25001", true, "the session is in a statement or a transaction: it is not reused");
     }
     let mut ask = query_message("RESET ROLE");
@@ -2005,6 +2062,7 @@ async fn reset_session(conn: &Conn, session: u64) -> Response {
     s.bridge.raw(&ask);
     s.finished = false;
     s.ready_left = 2;
+    s.answers_left = 0;
     s.pending.clear();
     let mut reply = Vec::new();
     loop {
@@ -2050,15 +2108,18 @@ async fn continue_reply(conn: &Conn, session: u64) -> Response {
 }
 
 /// Reads backend messages into one reply of at most [`CHUNK`] bytes (plus
-/// one message), ending at ReadyForQuery or CopyInResponse.
+/// one message), ending at ReadyForQuery or CopyInResponse, or for a batch
+/// that ended in Flush at its last answer or its error.
 async fn read_chunk(session: u64, s: &mut VSession) -> Response {
     let mut out = std::mem::take(&mut s.pending);
+    let mut last = 0;
     while !s.finished && out.len() < CHUNK {
         let frame = match s.bridge.next().await {
             Ok(f) => f,
             Err(e) => return refuse(*b"08006", false, format!("the session ended: {e}")),
         };
         let tag = frame.tag;
+        last = tag;
         out.push(tag);
         out.extend_from_slice(&((frame.body.len() + 4) as i32).to_be_bytes());
         out.extend_from_slice(frame.body);
@@ -2067,12 +2128,21 @@ async fn read_chunk(session: u64, s: &mut VSession) -> Response {
         } else if tag == b'Z' {
             s.ready_left = s.ready_left.saturating_sub(1);
             s.finished = s.ready_left == 0;
+            s.unsynced = !s.finished;
+        } else if s.answers_left > 0 {
+            // An error ends the reply: what follows it is not answered.
+            if tag == b'E' {
+                s.answers_left = 0;
+            } else if ends_an_answer(tag) {
+                s.answers_left -= 1;
+            }
+            s.finished = s.answers_left == 0;
         }
     }
     if s.finished {
         s.room = None;
     }
-    let status = if s.finished && out.len() >= 6 && out[out.len() - 6] == b'Z' { out[out.len() - 1] } else { 0 };
+    let status = if s.finished && last == b'Z' { out.last().copied().unwrap_or(0) } else { 0 };
     Response::PgReply { session, map_epoch: epoch(), more: !s.finished, status, bytes: out }
 }
 
@@ -2286,6 +2356,31 @@ mod login_epoch_tests {
         assert_eq!(bound(&[], &[("statement_timeout", "300ms")], cap), Some(300), "the role's shorter one stays");
         assert_eq!(bound(&[], &[("statement_timeout", "1h")], cap), Some(1000));
         assert_eq!(bound(&[("statement_timeout", "5s")], &[], None), Some(5000));
+    }
+}
+
+#[cfg(test)]
+mod flushed_batch_tests {
+    use super::*;
+
+    fn batch(tags: &[u8]) -> Vec<u8> {
+        // Each with a body that holds other messages' letters.
+        tags.iter().flat_map(|t| [*t, 0, 0, 0, 6, b'S', b'Z']).collect()
+    }
+
+    #[test]
+    fn a_flushed_batchs_answers_are_counted() {
+        assert_eq!(answers_owed(&batch(b"PBDEBECH")), Some(7));
+        assert_eq!(answers_owed(&batch(b"PDH")), Some(2));
+        assert_eq!(answers_owed(&batch(b"cH")), Some(1), "a COPY's end");
+        assert_eq!(answers_owed(&batch(b"H")), Some(0));
+        // Their ReadyForQuery would be counted as no answer.
+        assert_eq!(answers_owed(&batch(b"PBESPH")), None);
+        assert_eq!(answers_owed(&batch(b"QH")), None);
+        // Parse, Bind, a statement's Describe, rows, a notice, the end.
+        let reply = b"12tTDDNC";
+        assert_eq!(reply.iter().filter(|t| ends_an_answer(**t)).count(), 4);
+        assert!(ends_an_answer(b'n') && ends_an_answer(b's') && ends_an_answer(b'I') && ends_an_answer(b'3'));
     }
 }
 

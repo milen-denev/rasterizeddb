@@ -43,12 +43,17 @@ the file. A dash in a key means the same as an underscore.
 | `max_in_flight` | `4096` | Requests in flight per mux connection. |
 | `max_message_bytes` | 256 MiB | The largest client message, up to 1000 MiB. The statement of a larger one fails with `54000`; the connection lives. Before the login a message may be 64 KiB, and a larger one ends the connection. |
 | `max_batch_bytes` | 256 MiB | Pipelined extended messages without a Sync, up to 1000 MiB. A larger batch fails with `54000` and nothing of it runs; the connection lives. Only when a Flush already sent its first part to a shard is the connection closed, so that the shard rolls that part back. |
-| `large_message_memory` | 1 GiB | What the whole gateway holds of client messages and batches over 1 MiB. A message that does not fit in what is left waits for `large_message_wait_secs`, then fails with `53200`. A message is counted twice while it is read and then batched, so allow twice the largest value you expect, times the sessions that send one at once. |
+| `large_message_memory` | `0` (1 GiB, or a quarter of what the process may use when that is less) | What the whole gateway holds of client messages and batches over 1 MiB, of answers its clients have not read, and of what sessions keep. What the process may use is its cgroup's limit (`MemoryMax` of its unit), or the machine's memory. Memory for a message is taken as its bytes arrive. A message counts once, but takes up to three times its size while it is sent to its shard: allow for that when you set a value. A message that does not fit in what is left waits for `large_message_wait_secs`, then fails with `53200`. While several databases use this memory, one gets no more than it leaves free, so that there is always some for a database that holds none. |
 | `large_message_wait_secs` | 30 | How long a large message waits for `large_message_memory` before it fails. Its client is not read from meanwhile. 0 refuses at once. |
-| `database_large_message_memory` | `0` (a quarter of `large_message_memory`, or what one message of `max_message_bytes` needs when that is more) | The most that one database's clients hold of `large_message_memory` together. It is never under 16 MiB. A PostgreSQL message over it waits for `large_message_wait_secs`, then fails with `53200`; a Redis command over it ends its connection. What a connection buffers past 64 KiB counts. With the defaults the share is 512 MiB; lower `max_message_bytes` to give each database less. |
-| `message_stall_secs` | `60` | How long a message whose first byte has arrived may go without another byte before its connection is ended (`0`: for ever). A large message must also keep a pace of 32 KiB a second. Between messages a client may be quiet for as long as it likes. Holds for PostgreSQL and Redis clients. |
+| `database_large_message_memory` | `0` (half of `large_message_memory`, or what one message of `max_message_bytes` needs when that is more, but never the last eighth) | The most that one database's clients hold of `large_message_memory` together. It is never under 16 MiB. A PostgreSQL message over it waits for `large_message_wait_secs`, then fails with `53200`; a Redis command over it ends its connection. What a connection buffers past 64 KiB counts. With the defaults the share is 512 MiB; lower `max_message_bytes` to give each database less. |
+| `database_reply_memory` | `0` (as `database_large_message_memory`) | The same for the answers that one database's clients have not read yet, those of `POST /v1/sql` and of Redis clients included. A session holds one part of an answer at a time, and the next is asked for when the client has taken it; other sessions are not held up. A part is about 256 KiB, or one row when that is larger. When a part over 1 MiB finds no memory, its statement is stopped and the connection ends with `53200`. A Redis reply that finds none is an error (`-ERR`). Answers of the native protocol are not counted. |
+| `database_session_memory` | `0` (as `database_large_message_memory`) | The same for what one database's sessions keep between statements: prepared statements, settings, the channels they listen on and notifications they have not taken. What a session keeps past 64 KiB counts. Over it a statement that would keep more fails with `53200`. |
+| `session_memory` | 64 MiB | The most one session keeps of prepared statements, settings and channel names (`0`: no limit). Over it, preparing another named statement, or a `SET`, `LISTEN` or `BEGIN` that would pass it, fails with `54000`; the connection lives. See [Prepared statements](#prepared-statements). |
+| `listener_queue_memory` | 8 MiB | The most that waits of notifications for one session that takes none, because it is in a transaction or its client does not read. Past it the waiting ones are dropped and the session ends with `54000` once its transaction is over. |
+| `message_stall_secs` | `60` | How long a message whose first byte has arrived may go without another byte before its connection is ended (`0`: for ever). A large message must also keep a pace of 32 KiB a second, and each MiB of it has this time and 32 seconds. Between messages a client may be quiet for as long as it likes. Holds for PostgreSQL and Redis clients. |
 | `login_timeout_secs` | `30` | How long a PostgreSQL connection may take from its accept to the end of its login (`0`: no limit). A wait of the gateway's own for a shard does not count. On a gateway with `user_routing` the Redis front end has the same limit. |
-| `max_logins` | `10000` | PostgreSQL connections that have not logged in yet, in all (`0`: no limit). They are counted apart from `max_sessions`. Above it a new connection gets `53300`. |
+| `max_logins` | `10000` | PostgreSQL connections that have not logged in yet, in all (`0`: no limit). They are counted apart from `max_sessions`. When all are taken, the connection that has been silent and is oldest ends and makes room, for an address with fewer than 16 unfinished logins. Any other new connection gets `53300`. |
+| `max_logins_kept` | `2500` | How many of `max_logins` only addresses with fewer than 16 unfinished logins may use, at most half of them. |
 | `max_logins_per_address` | `1000` | The same for one client address, or one IPv6 /64 (`0`: no limit). A port forward counts the connections of its last 10 seconds instead: at most this many of one address and never more than 256, and at most 1024 on one forward. Raise it, or turn it off, where many clients reach the gateway through one proxy or NAT and connect at the same moment. |
 | `login_salt_secret_file` | — | A file of at least 16 bytes that keys the salt an unknown role is answered with (Authentication, below). Give every gateway of a cluster the same file (`openssl rand -hex 32`). Without it the salt is keyed by the token in `api_token_file`, when `api_listen` is set and the token has at least 32 characters; that is enough where every gateway has the same token, as the cloud kit gives them. Without either it is keyed by the cluster's id, which is no secret, and a gateway with `user_routing` warns about it at start. Changing what keys the salt changes the salts of unknown roles only, so do it rarely. A file that is named and cannot be read stops the start. |
 | `operator_logins` | `off` | `on`: the operator's role (`api_shard_role`) may log in to customers' databases through this gateway. Off, on a gateway with `user_routing = require`, it is answered as a role that does not exist, in every database but `api_shard_database`. The configuration API does not log in this way and is not affected. |
@@ -283,6 +288,12 @@ to `N` of them instead. This is for clients that connect per request.
 - All Binds in one batch must route to the same shard. A batch that
   reaches two shards is refused with `0A000`; put a Sync between them.
 - Describe goes to the shard the session last used, or to the home shard.
+- The gateway keeps the text of each statement a session has prepared, until
+  the session closes it (Close, `DEALLOCATE`, `DISCARD ALL`) or ends. One
+  that failed is not kept. A named statement that would pass
+  `session_memory` (`54000`) or `database_session_memory` (`53200`) is
+  refused before its batch runs. An unnamed one always runs; when there is
+  no room to keep it, a later Bind has to send its Parse again (`26000`).
 
 ### COPY
 
@@ -446,7 +457,7 @@ on a private address all the same.
 | `database`, `role`, `password`, `sql` | required | One statement (simple query protocol), as that role |
 | `client_ip` | the API peer | The address the firewall rule is applied to: the end client's, as the calling service saw it |
 | `max_rows` | 1000 (≤ 10000) | Rows kept; past it the statement is cancelled and `truncated` is true |
-| `max_bytes` | 1 MiB (≤ 8 MiB) | Bytes of cells kept, likewise |
+| `max_bytes` | 1 MiB (≤ 8 MiB) | Bytes of cells kept, likewise. A row that is larger is not read: the answer has the rows before it and `"truncated": true`. An answer of very many cells ends the same way at 32 MiB, or 8 times `max_bytes`, of memory |
 | `timeout_ms` | 30000 (≤ 300000) | `statement_timeout` for the statement, and the gateway's own wait |
 | `read_only` | false | Runs with `default_transaction_read_only = on` |
 
@@ -459,7 +470,7 @@ cells as text or `null`.
 | 400 | The statement failed: `{"error", "sqlstate"}`; or the request did not parse |
 | 401 | Unknown role, wrong password, or a `client_ip` the database's firewall rule refuses (`28P01`, indistinguishable) |
 | 403 | The role has no route here, or its login no longer stands: the role was changed or the database was removed |
-| 429 | The database's session or in-flight limit |
+| 429 | The database's session or in-flight limit, or its other answers fill `database_reply_memory` (`53200`) |
 | 502 | The shard link failed |
 | 503 | The gateway is draining |
 
@@ -482,8 +493,8 @@ application name `rdb-sql-api`.
 | `08006` | A shard is down, or the statement could not be classified because the home shard is down. Nothing was sent. |
 | `08007` | The connection to a shard was lost after the statement was sent, so its outcome is unknown. It is not retried. Inside a transaction the client connection is closed too. |
 | `57P03` | A range kept being refused while it moved, past `retries`. |
-| `54000` | A fan-out result passed `gather_max_bytes`, or a message or batch passed `max_message_bytes` or `max_batch_bytes`. |
-| `53200` | Other sessions' large messages filled `large_message_memory`, or the database's share of it, for `large_message_wait_secs`, or the shard had no memory for the statement. Nothing was done. Try again. |
+| `54000` | A fan-out result passed `gather_max_bytes`, a message or batch passed `max_message_bytes` or `max_batch_bytes`, or a session would keep more than `session_memory`. With `FATAL`: more notifications waited for the session than `listener_queue_memory`. |
+| `53200` | Other sessions' large messages filled `large_message_memory`, or the database's share of it, for `large_message_wait_secs`, or the shard had no memory for the statement, or the database's sessions keep all that `database_session_memory` allows. Nothing was done. Try again. With `FATAL`, the clients of the database have too many large answers unread (`database_reply_memory`): the statement was stopped, and a write in it may have taken effect. |
 | `53300` | `max_sessions`, `max_logins`, `max_logins_per_address` or the database's session limit reached. |
 | `57P01` | The gateway is shutting down, the session's database was removed, or its role was changed since the login (reconnect). |
 

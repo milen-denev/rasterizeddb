@@ -274,6 +274,63 @@ impl SessionState {
     }
 }
 
+/// The longest text of a statement that names or sets one thing. Each reader
+/// that looks whether it is its own takes some multiple of it.
+const LONGEST_COMMAND: usize = MOST_PER_SETTING + (64 << 10);
+/// Where customers share the server: the most one setting's value may take,
+/// and all of a session's together. Each savepoint keeps a copy of them.
+const MOST_PER_SETTING: usize = 1 << 20;
+const MOST_SETTINGS: usize = 4 << 20;
+const MOST_IN_SAVEPOINTS: usize = 64 << 20;
+/// What a setting takes besides its name and value.
+const SETTING_ITSELF: usize = 64;
+
+/// Why `stmt` is not looked at further: it is one of the session's commands
+/// and longer than any of them is. `shared`: customers share the server; a
+/// server of one owner takes a setting of any length.
+pub(super) fn too_long(stmt: &str, shared: bool) -> Option<(&'static str, String)> {
+    if stmt.len() <= LONGEST_COMMAND {
+        return None;
+    }
+    let (first, _) = word(crate::core::sql_scan::after_leading_comments(stmt));
+    let first = first.to_ascii_uppercase();
+    match first.as_str() {
+        "SET" if shared => Some(("54000", format!("a setting's value may take {} MB at most", MOST_PER_SETTING >> 20))),
+        "RESET" | "SHOW" | "DISCARD" | "LISTEN" | "UNLISTEN" | "NOTIFY" => Some(("54000", format!("the {first} statement is too long"))),
+        _ => None,
+    }
+}
+
+/// Whether a `SET` of `len` bytes would give the session more settings than
+/// it may hold; `key` is the one it replaces.
+fn settings_full(settings: &HashMap<String, String>, key: &str, len: usize) -> bool {
+    let held: usize = settings.iter().filter(|(k, _)| k.as_str() != key).map(|(k, v)| k.len() + v.len() + SETTING_ITSELF).sum();
+    held + len > MOST_SETTINGS
+}
+
+impl SessionState {
+    /// The refusal of a `SET` of `key` past what a session may hold.
+    pub(super) fn no_place_for_setting(&self, stmt: &str, key: &str) -> Option<(&'static str, &'static str)> {
+        if !crate::core::policy_hooks::installed() || !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "SET") {
+            return None;
+        }
+        settings_full(&self.settings, key, stmt.len())
+            .then_some(("53400", "this session's settings take all the memory they may: RESET some of them first"))
+    }
+
+    /// The refusal of another savepoint, whose copy of the settings would
+    /// take the block past what they all may.
+    pub(super) fn no_place_for_mark(&self) -> Option<(&'static str, &'static str)> {
+        if !crate::core::policy_hooks::installed() {
+            return None;
+        }
+        let marks = self.transaction.as_ref().map_or(0, |t| t.savepoints.len()) + 1;
+        let one: usize = self.settings.iter().map(|(k, v)| k.len() + v.len()).sum();
+        (one.saturating_mul(2 * marks) > MOST_IN_SAVEPOINTS)
+            .then_some(("53400", "this block's savepoints keep too many copies of the session's settings: RESET the long ones first"))
+    }
+}
+
 /// The identifier (or word) `text` starts with, and what follows it.
 fn word(text: &str) -> (&str, &str) {
     let end = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.').count();
@@ -811,6 +868,34 @@ mod tests {
         assert_eq!(of("SET LOCAL SESSION AUTHORIZATION bob"), Some((true, "session_authorization".into())));
         assert_eq!(of("SELECT 1"), None);
         assert_eq!(of("SETTLE TABLE t"), None);
+    }
+
+    #[test]
+    fn a_session_command_is_not_read_past_its_length() {
+        let long = "x ".repeat(LONGEST_COMMAND / 2 + 1);
+        let value = format!("SET app.a = '{long}'");
+        assert_eq!(too_long(&value, true).map(|(code, _)| code), Some("54000"));
+        assert_eq!(too_long(&format!("/* a */ set app.a = {long}"), true).map(|(code, _)| code), Some("54000"));
+        assert!(too_long(&value, false).is_none());
+        for command in ["SHOW", "listen", "NOTIFY", "RESET"] {
+            assert_eq!(too_long(&format!("{command} {long}"), false).map(|(code, _)| code), Some("54000"), "{command}");
+        }
+        assert!(too_long(&format!("INSERT INTO t VALUES ('{long}')"), true).is_none());
+        assert!(too_long(&format!("SELECT '{long}'"), true).is_none());
+        assert!(too_long(&format!("SET app.a = '{}'", "x".repeat(900_000)), true).is_none());
+    }
+
+    #[test]
+    fn a_sessions_settings_have_a_total() {
+        let mut settings = HashMap::new();
+        for i in 0..4 {
+            assert!(!settings_full(&settings, &format!("app.k{i}"), 1_000_000), "{i}");
+            settings.insert(format!("app.k{i}"), "x".repeat(1_000_000));
+        }
+        assert!(settings_full(&settings, "app.k4", 1_000_000));
+        // One already set may be set again.
+        assert!(!settings_full(&settings, "app.k0", 1_000_000));
+        assert!(!settings_full(&settings, "app.small", 100));
     }
 
     #[test]

@@ -26,7 +26,7 @@ This release keeps the databases of different customers on one server further ap
 
 ### Gateway
 
-- **New settings**, each with a default that needs no action: `login_timeout_secs` (30), `max_logins` (10000), `max_logins_per_address` (1000), `message_stall_secs` (60), `database_large_message_memory`, `login_salt_secret_file` and `operator_logins`. They are described in [docs/gateway.md](docs/gateway.md). Where many clients come through one proxy or NAT, look at `max_logins_per_address`.
+- **New settings**, each with a default that needs no action: `login_timeout_secs` (30), `max_logins` (10000), `max_logins_per_address` (1000), `message_stall_secs` (60), `database_large_message_memory`, `database_reply_memory`, `database_session_memory`, `session_memory` (64 MiB), `listener_queue_memory` (8 MiB), `max_logins_kept` (2500), `login_salt_secret_file` and `operator_logins`. `large_message_memory` is a quarter of what the process may use when that is under 4 GiB and it is not set. They are described in [docs/gateway.md](docs/gateway.md). Where many clients come through one proxy or NAT, look at `max_logins_per_address`.
 - **The operator's role does not log in to customers' databases through a gateway with `user_routing = require`.** Set `operator_logins = on` where you need it. The configuration API works as before.
 - **An address that a database's firewall rule refuses is answered as a wrong password**, not with 28000 (`401` instead of `403` from `POST /v1/sql`). Monitoring that looks for 28000 has to change. `GET /v1/firewall/{database}` counts the refusals.
 - **Sessions end with their database.** When a tenant is dropped or a database loses its last route, its open sessions end with 57P01. A session whose role was given a new password goes on until it needs a new session on the shard, then ends with 57P01 and has to log in again.
@@ -45,8 +45,9 @@ This release keeps the databases of different customers on one server further ap
 - **Past its storage limit a tenant's writes are refused** with 53100, `COPY` and `IMPORT CRDB` included. Reads, `DELETE`, `DROP TABLE`, `TRUNCATE` and `VACUUM` still run. What it holds is measured every 5 to 60 seconds: its files, less what a `VACUUM` freed in them for new rows. So `DELETE` and then `VACUUM` let it write again; `VACUUM FULL` makes the files smaller.
 - **One tenant's long computation no longer holds up the others.** Logins and cancel requests are answered while statements use every worker. `RDB_RUNTIME_PULSE=0` in the server's environment turns this off; `RDB_RUNTIME_PULSE=1` turns it on for a server without a policy.
 - **When memory runs out, the tenant that holds the most loses its statements first.**
-- **A statement may nest 1,000 levels and 100 subqueries**, and 64 function calls and trigger firings together (54001). The operators of one expression count as levels, so a generated `a || b || …` of more than 1,000 parts is refused. Lists, and conditions joined by `AND` or `OR`, are not affected.
-- **A client that leaves loses its statement**, also one that sends it and closes at once, or closes its sending side while it waits for the answer. PostgreSQL runs such a statement to its end.
+- **A statement may nest 1,000 levels and 100 subqueries**, and 64 function calls (54001). A chain of `+`, `-`, `*`, `/`, `%` or `||` may have some 6,000 parts. Lists, and conditions joined by `AND` or `OR`, are not affected.
+- **A query ends when its client leaves**, also one that sends it and closes at once, or closes its sending side while it waits for the answer. So do `DO`, `CALL` and functions called in a query. A statement that writes goes on to its end at the server's own port, as in PostgreSQL, within its `statement_timeout`; a tenant's that has none goes on for 60 seconds at most.
+- **A session's settings are bounded**: 1 MB for a value (54000) and 4 MB for all of them (53400). A MySQL session's `@variables` may take 16 MB together.
 - **Connections that have not logged in are counted by address**: 256 at a time, with 10 seconds to log in. They no longer use up the server's connections.
 - **How long a login takes does not say whether a database exists.** Passwords are checked a few at a time for each database name and client address.
 - **Redis**: a value may have 64 MB, a command or a reply of several values 128 MB. A subscriber that falls 32 MB behind is disconnected, and the stores of all tenants together have a limit.
@@ -60,11 +61,14 @@ This release keeps the databases of different customers on one server further ap
 ### Every server
 
 - **A rename that cannot record where the table is stored is an error.** It was only logged.
-- **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end. Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.
+- **A statement nested too deep is an error** (54001, "stack depth limit exceeded"). It ended the server. So is a regular expression, a `tsquery`, a JSON path, an array literal, a PL/pgSQL body (256 levels) and a trigger that fires itself without end (after some 350 firings, one inside the other). Without a tenancy policy a statement may nest 6,000 levels and 700 subqueries.
 - **PL/pgSQL loops, nested queries, large text searches and long `numeric` powers and logarithms stop** at `statement_timeout` and on a cancel. `10 ^ 100000` is answered at once.
 - **A result that is too large is an error, not the end of the server.** One value may have 1 GB, or with a tenancy policy an eighth of the memory limit (54000). Large values, `DISTINCT` sets and collecting aggregates (`array_agg`, `string_agg`) ask for their memory before they grow, and fail with 53200 when there is none. With a tenancy policy so do large commands while they are received (a MySQL or SQL Server statement waits up to 30 seconds first), and large Redis replies.
 - **`IMPORT CRDB` refuses a row group of more than 122,880 rows**, which the format does not allow, and counts the memory it unpacks to.
 - **Password checks run off the network threads**, a few at a time.
+- **A long statement asks for the memory that reading it takes**, by what is in it, and fails with 53200 when there is none. A long value in quotes takes a few times its size, a long list of items hundreds of times.
+- **`pg_notify` takes any expression** (`pg_notify('jobs', new.id::text)`), and a statement refused inside a trigger or function keeps its error code.
+- **Whoever creates a table owns it** when its name has a space or a column is called `temp`: such a table had no owner, and its creator was refused. For one made before, run `ALTER TABLE … OWNER TO …` as a superuser. `GRANT … ON ALL TABLES IN SCHEMA` leaves out the role table.
 
 ### Going back to 1.2.9
 

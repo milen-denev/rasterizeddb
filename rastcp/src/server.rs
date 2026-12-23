@@ -130,6 +130,8 @@ pub struct TcpServerBuilder {
     request_timeout: Duration,
     /// `None`: the request timeout. See [`TcpServerBuilder::handler_timeout`].
     handler_timeout: Option<Option<Duration>>,
+    /// See [`TcpServerBuilder::keep_idle_connections`].
+    keep_idle: Option<Duration>,
     max_message_size: usize,
     max_in_flight: usize,
     inline_handlers: bool,
@@ -174,6 +176,7 @@ pub struct TcpServer {
     /// How long a handler may run before the server stops waiting for it;
     /// `None` waits as long as it takes.
     handler_timeout: Option<Duration>,
+    keep_idle: Option<Duration>,
     max_message_size: usize,
     max_in_flight: usize,
     inline_handlers: bool,
@@ -201,6 +204,7 @@ impl TcpServerBuilder {
             handshake_timeout: Duration::from_secs(10),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             handler_timeout: None,
+            keep_idle: None,
             max_message_size: crate::common::DEFAULT_MAX_MESSAGE_SIZE,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             inline_handlers: false,
@@ -412,6 +416,20 @@ impl TcpServerBuilder {
         self
     }
 
+    /// Keeps a multiplexed (`rastcp/2`) connection open however long nothing
+    /// is asked on it, for a server whose connections hold what an idle
+    /// caller comes back to (an open transaction). A peer that is gone is
+    /// found by the kernel instead, which asks after it when the connection
+    /// has been quiet for `probe` and ends it when nothing answers.
+    ///
+    /// Only for peers known by their certificate: anyone else could hold
+    /// connections for nothing. The request timeout still bounds how long a
+    /// reply may take to be read.
+    pub fn keep_idle_connections(mut self, probe: Duration) -> Self {
+        self.keep_idle = Some(probe);
+        self
+    }
+
     /// The largest request this server reads, in bytes. A longer one ends the
     /// connection before any of it is buffered. The default is
     /// [`crate::common::DEFAULT_MAX_MESSAGE_SIZE`].
@@ -567,6 +585,7 @@ impl TcpServerBuilder {
                 handshake_timeout: self.handshake_timeout,
                 request_timeout: self.request_timeout,
                 handler_timeout: self.handler_timeout.unwrap_or(Some(self.request_timeout)),
+                keep_idle: self.keep_idle,
                 max_message_size: self.max_message_size,
                 max_in_flight: self.max_in_flight,
                 inline_handlers: self.inline_handlers,
@@ -663,6 +682,7 @@ impl TcpServerBuilder {
             handshake_timeout: self.handshake_timeout,
             request_timeout: self.request_timeout,
             handler_timeout: self.handler_timeout.unwrap_or(Some(self.request_timeout)),
+            keep_idle: self.keep_idle,
             max_message_size: self.max_message_size,
             max_in_flight: self.max_in_flight,
             inline_handlers: self.inline_handlers,
@@ -992,6 +1012,7 @@ impl TcpServer {
         let auth_timeout = self.auth_timeout;
         let request_timeout = self.request_timeout;
         let handler_timeout = self.handler_timeout;
+        let keep_idle = self.keep_idle;
         let max_message_size = self.max_message_size;
         let max_in_flight = self.max_in_flight;
         let inline_handlers = self.inline_handlers;
@@ -1012,6 +1033,7 @@ impl TcpServer {
                     auth_timeout,
                     request_timeout,
                     handler_timeout,
+                    keep_idle,
                     max_message_size,
                     max_in_flight,
                     inline_handlers,
@@ -1488,6 +1510,7 @@ impl TcpServer {
         handler: &H,
         max_message_size: usize,
         handler_timeout: Option<Duration>,
+        keep_idle: bool,
         max_in_flight: usize,
         inline_handlers: bool,
         drive_alone: bool,
@@ -1529,9 +1552,9 @@ impl TcpServer {
             });
 
             // An idle connection is closed after the timeout, as a plain one
-            // is. A connection with requests in flight is not idle however
+            // is, unless this server keeps them (`keep_idle_connections`). A connection with requests in flight is not idle however
             // long they take; each of them has the timeout to itself.
-            let mut event = if idle {
+            let mut event = if idle && !keep_idle {
                 match guard.run(wait, true).await {
                     Ok(event) => event,
                     Err(Interrupted::Stopping) => {
@@ -1822,6 +1845,7 @@ impl TcpServer {
         auth_timeout: Duration,
         request_timeout: Duration,
         handler_timeout: Option<Duration>,
+        keep_idle: Option<Duration>,
         max_message_size: usize,
         max_in_flight: usize,
         inline_handlers: bool,
@@ -1848,6 +1872,11 @@ impl TcpServer {
         };
         #[cfg(not(unix))]
         let probe: Option<Arc<crate::peer::PeerProbe>> = None;
+        if let (Some(quiet), Accepted::Tcp(s)) = (keep_idle, &stream)
+            && let Err(e) = crate::net::probe_when_quiet(s, quiet)
+        {
+            debug!("No keepalive on the connection from {}: {}", peer_addr, e);
+        }
         let Some((mut tls_stream, version)) =
             Self::open_connection(stream, peer_addr, acceptor, handshake_timeout).await
         else {
@@ -1906,6 +1935,7 @@ impl TcpServer {
                 &handler,
                 max_message_size,
                 handler_timeout,
+                keep_idle.is_some(),
                 max_in_flight,
                 inline_handlers,
                 drive_alone,

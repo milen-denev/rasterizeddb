@@ -2813,7 +2813,7 @@ pub(crate) async fn sequence_rows(
 /// ones, JSON shadow tables, and the role table every database holds (a
 /// client listing a new database's tables found `rdb_roles`, a table it never
 /// made; xorm, Doctrine and Liquibase diff against that list).
-fn is_internal(name: &str) -> bool {
+pub(crate) fn is_internal(name: &str) -> bool {
     name.starts_with("__")
         || name.starts_with(crate::core::rql::json_map::SHADOW_TABLE_PREFIX)
         || name.eq_ignore_ascii_case(crate::auth::ROLE_TABLE)

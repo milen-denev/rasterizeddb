@@ -201,9 +201,11 @@ pub async fn serve(
         let ctx = ctx.clone();
         let ext = ext.clone();
         tokio::spawn(async move {
+            // What an answer of the SQL endpoint takes, until it is written.
+            let mut held = None;
             let reply = match read_request(&mut s).await {
                 Ok(req) => {
-                    let r = answer(&ctx, ext.as_deref(), &token_hash, &req).await;
+                    let r = answer(&ctx, ext.as_deref(), &token_hash, &req, &mut held).await;
                     if req.method != "GET" && r.0 != 401 && !is_sql_path(&req.path) {
                         let detail = if r.0 < 300 { String::new() } else { r.1.to_string() };
                         // `actor @ peer: detail`, read apart again by GET /v1/audit.
@@ -227,8 +229,10 @@ pub async fn serve(
                 }
                 Err((status, msg)) => (status, json!({ "error": msg })),
             };
+            let status = reply.0;
             let body = reply.1.to_string();
-            let reason = match reply.0 {
+            drop(reply);
+            let reason = match status {
                 200 => "OK",
                 201 => "Created",
                 204 => "No Content",
@@ -247,12 +251,19 @@ pub async fn serve(
             };
             let head = format!(
                 "HTTP/1.1 {} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                reply.0,
+                status,
                 body.len()
             );
-            let _ = s.write_all(head.as_bytes()).await;
-            let _ = s.write_all(body.as_bytes()).await;
-            let _ = s.shutdown().await;
+            // A caller that does not read its answer does not keep it here.
+            let time = std::time::Duration::from_secs(30 + (body.len() / crate::pg::LEAST_RATE) as u64);
+            let write = async {
+                s.write_all(head.as_bytes()).await?;
+                s.write_all(body.as_bytes()).await?;
+                s.shutdown().await
+            };
+            let _ = tokio::time::timeout(time, write).await;
+            drop(body);
+            drop(held);
         });
     }
 }
@@ -338,7 +349,7 @@ fn is_sql_path(path: &str) -> bool {
     path.trim_end_matches('/') == "/v1/sql"
 }
 
-async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[u8; 32], req: &Request) -> Reply {
+async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[u8; 32], req: &Request, held: &mut Option<crate::pg::Held>) -> Reply {
     use subtle_eq::eq;
     // `POST /v1/sql` (api_sql.rs) is a database role's own login, checked
     // against that role's password: the operator's token is not its key.
@@ -347,7 +358,7 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             return (405, json!({ "error": "POST a JSON body here" }));
         }
         return match serde_json::from_slice::<Value>(&req.body) {
-            Ok(body) => crate::api_sql::handle(ctx, &body).await,
+            Ok(body) => crate::api_sql::handle(ctx, &body, held).await,
             Err(e) => (400, json!({ "error": format!("the body is not JSON: {e}") })),
         };
     }

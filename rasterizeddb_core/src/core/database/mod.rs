@@ -8492,13 +8492,21 @@ async fn run_native_query_in(
     statement_timeout: Option<std::time::Duration>,
     notices: bool,
 ) -> Vec<u8> {
+    // Room to read a long text, as the pgwire listener asks for it.
+    let for_text = match crate::core::large_memory::text_need(query.as_bytes()) {
+        0 => None,
+        need => match Box::pin(crate::core::large_memory::room_for_text(query.len() as u64, need)).await {
+            Ok(room) => Some(room),
+            Err(e) => return error_response(e),
+        },
+    };
     let response = match session {
         Some(session) => {
             // The signal scopes the statement's boxed future, not a copy of
             // it: moved into a scope by value, the statement's future (tens
             // of kilobytes) was copied on every request.
             let signal = {
-                let base = session.statement_cancel(statement_timeout);
+                let base = session.statement_cancel(statement_timeout).finishing(crate::core::cancel::writes(query)).with_reserved(for_text.as_ref().map_or(0, |room| room.bytes()));
                 StdArc::new(if notices { base.collecting_notices() } else { base })
             };
             // For a cancelable request: the statement a `CANCEL` carrying its

@@ -201,6 +201,12 @@ fn clauses(mut rest: &str) -> Result<Clauses, Refusal> {
 /// Parses a policy statement, or `None` for any other statement.
 pub fn parse_policy_statement(sql: &str) -> Option<Result<PolicyStatement, Refusal>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    let first = text.split_whitespace().next()?;
+    if !["CREATE", "ALTER", "DROP"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return None;
+    }
     let upper = text.to_ascii_uppercase();
     let words: Vec<&str> = upper.split_whitespace().collect();
     // ALTER TABLE t … ROW LEVEL SECURITY

@@ -76,15 +76,31 @@ pub struct Config {
     pub max_message_bytes: usize,
     pub max_batch_bytes: usize,
     /// The most the whole gateway holds of client messages and batches over
-    /// 1 MiB, between their first byte and their shard's answer.
+    /// 1 MiB, between their first byte and their shard's answer, of answers
+    /// clients have not taken, and of what sessions keep. 0, the default:
+    /// 1 GiB, or a quarter of what this process may use when that is less
+    /// ([`Config::large_memory`]).
     pub large_message_memory: usize,
     /// How long a large message waits for that memory before it is refused.
     pub large_message_wait: std::time::Duration,
     /// The most one database's clients hold of `large_message_memory`, so
     /// one customer cannot keep the others' large statements out. 0, the
-    /// default: a quarter of it, or what one message of
-    /// `max_message_bytes` needs when that is more.
+    /// default: half of it, or what one message of `max_message_bytes` needs
+    /// when that is more, and an eighth of it is always left to others.
     pub database_large_message_memory: usize,
+    /// As much for the answers one database's clients have not taken yet
+    /// (`database_reply_memory`), and for what its sessions keep between
+    /// statements (`database_session_memory`): prepared statements, settings,
+    /// names listened on, waiting notifications. 0, the default: what
+    /// `database_large_message_memory` comes to.
+    pub database_reply_memory: usize,
+    pub database_session_memory: usize,
+    /// The most one session keeps of prepared statements, settings and names
+    /// it listens on (`session_memory`).
+    pub session_memory: usize,
+    /// The most that waits of notifications for one session that takes none
+    /// (`listener_queue_memory`).
+    pub listener_queue_memory: usize,
     /// How long a message whose first byte arrived may go without another
     /// one before its connection is ended (`message_stall_secs`, 0 = never).
     /// Between messages a client may stay quiet for as long as it likes.
@@ -96,6 +112,9 @@ pub struct Config {
     pub login_timeout: Duration,
     pub max_logins: usize,
     pub max_logins_per_address: usize,
+    /// How many of `max_logins` are kept for addresses with only a few
+    /// unfinished logins (at most half of them).
+    pub max_logins_kept: usize,
     /// A file whose contents key the salt an unknown role is answered with.
     /// Give every gateway of a cluster the same one. Without it the salt is
     /// keyed by the configuration API's token, and without that by the
@@ -246,13 +265,18 @@ impl Default for Config {
             max_in_flight: 4096,
             max_message_bytes: 256 << 20,
             max_batch_bytes: 256 << 20,
-            large_message_memory: 1 << 30,
+            large_message_memory: 0,
             large_message_wait: std::time::Duration::from_secs(30),
             database_large_message_memory: 0,
+            database_reply_memory: 0,
+            database_session_memory: 0,
+            session_memory: 64 << 20,
+            listener_queue_memory: crate::notify::DEFAULT_QUEUE,
             message_stall: Duration::from_secs(60),
             login_timeout: Duration::from_secs(30),
             max_logins: 10_000,
             max_logins_per_address: 1_000,
+            max_logins_kept: 2_500,
             login_salt_secret_file: None,
             operator_logins: false,
             gather_max_bytes: 256 << 20,
@@ -443,10 +467,15 @@ impl Config {
             "large_message_memory" => self.large_message_memory = num(v)? as usize,
             "large_message_wait_secs" => self.large_message_wait = std::time::Duration::from_secs(num(v)?),
             "database_large_message_memory" => self.database_large_message_memory = num(v)? as usize,
+            "database_reply_memory" => self.database_reply_memory = num(v)? as usize,
+            "database_session_memory" => self.database_session_memory = num(v)? as usize,
+            "session_memory" => self.session_memory = num(v)? as usize,
+            "listener_queue_memory" => self.listener_queue_memory = num(v)? as usize,
             "message_stall_secs" => self.message_stall = Duration::from_secs(num(v)?),
             "login_timeout_secs" => self.login_timeout = Duration::from_secs(num(v)?),
             "max_logins" => self.max_logins = num(v)? as usize,
             "max_logins_per_address" => self.max_logins_per_address = num(v)? as usize,
+            "max_logins_kept" => self.max_logins_kept = num(v)? as usize,
             "login_salt_secret_file" => self.login_salt_secret_file = opt(v),
             "operator_logins" => {
                 self.operator_logins = match v.to_ascii_lowercase().as_str() {
@@ -597,17 +626,46 @@ impl Config {
         Ok(())
     }
 
-    /// What one database's clients may hold of the memory for large
-    /// messages. Never under what one message of the largest size needs
-    /// (twice it: the message and the batch it is copied to), or a database
-    /// alone on the gateway could not send it.
+    /// The memory for large messages, unread answers and what sessions keep.
+    pub fn large_memory(&self) -> usize {
+        match self.large_message_memory {
+            0 => automatic_memory(process_memory()),
+            n => n,
+        }
+    }
+
+    /// What one database's clients may hold of [`Self::large_memory`] with
+    /// their messages.
     pub fn database_large_share(&self) -> usize {
+        self.share_of(self.database_large_message_memory)
+    }
+
+    /// With the answers they have not taken.
+    pub fn database_reply_share(&self) -> usize {
+        match self.database_reply_memory {
+            0 => self.database_large_share(),
+            n => self.share_of(n),
+        }
+    }
+
+    /// And with what their sessions keep.
+    pub fn database_session_share(&self) -> usize {
+        match self.database_session_memory {
+            0 => self.database_large_share(),
+            n => self.share_of(n),
+        }
+    }
+
+    /// One database's share, as configured (0: automatic). By itself never
+    /// under what one message of the largest size needs, or a database alone
+    /// on the gateway could not send it, unless that left nothing to others.
+    fn share_of(&self, configured: usize) -> usize {
         // Messages under 1 MiB count in it too and are always to be had,
         // however little the gateway holds of larger ones.
         const LEAST: usize = 16 << 20;
-        let whole = self.large_message_memory;
-        match self.database_large_message_memory {
-            0 => (whole / 4).max(self.max_message_bytes.saturating_add(5).saturating_mul(2)).min(whole),
+        let whole = self.large_memory();
+        match configured {
+            0 => (whole / 2).max(self.max_message_bytes.saturating_add(5)).min(whole - whole / 8),
             n => n.min(whole),
         }
         .max(LEAST)
@@ -640,6 +698,36 @@ impl Config {
     }
 }
 
+/// The memory for large messages when none is configured. A message is counted
+/// once, and is there up to three times while it is sent to its shard (as it
+/// came, as a request, and in the link's buffer); the rest of the process needs
+/// room too, or the system ends it for everybody.
+fn automatic_memory(process: Option<u64>) -> usize {
+    const MOST: u64 = 1 << 30;
+    process.map_or(MOST, |p| (p / 4).min(MOST)) as usize
+}
+
+/// The memory this process may use: the cgroup's limit (a systemd unit's
+/// `MemoryMax`, a container's), else the machine's memory. `None` where
+/// neither is known.
+fn process_memory() -> Option<u64> {
+    static FOUND: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let total = std::fs::read_to_string("/proc/meminfo")
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .map(|kb| kb * 1024)?;
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("0::")).map(str::to_string))
+            .and_then(|path| std::fs::read_to_string(format!("/sys/fs/cgroup{}/memory.max", path.trim())).ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        Some(cgroup.map_or(total, |c| c.min(total)))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -649,13 +737,30 @@ mod tests {
     #[test]
     fn one_database_has_a_part_of_the_large_message_memory_that_fits_its_largest_message() {
         let mut c = Config::default();
-        assert_eq!(c.database_large_share(), 2 * ((256 << 20) + 5), "the largest message still fits");
-        c.set("max_message_bytes", "1048576").unwrap();
-        assert_eq!(c.database_large_share(), 256 << 20, "a quarter of 1 GiB");
+        c.set("large_message_memory", "1073741824").unwrap();
+        assert_eq!(c.database_large_share(), 512 << 20, "half of it");
+        c.set("large_message_memory", "402653184").unwrap();
+        assert_eq!(c.database_large_share(), (256 << 20) + 5, "the largest message still fits");
+        assert_eq!((c.database_reply_share(), c.database_session_share()), ((256 << 20) + 5, (256 << 20) + 5));
+        c.set("large_message_memory", "268435456").unwrap();
+        assert_eq!(c.database_large_share(), 224 << 20, "one database never has it all");
+        c.set("large_message_memory", "402653184").unwrap();
+        c.set("database_reply_memory", "50000000").unwrap();
+        c.set("database_session_memory", "60000000").unwrap();
+        assert_eq!((c.database_reply_share(), c.database_session_share()), (50_000_000, 60_000_000));
         c.set("database_large_message_memory", "90000000").unwrap();
         assert_eq!(c.database_large_share(), 90_000_000);
         c.set("large_message_memory", "1000").unwrap();
         assert_eq!(c.database_large_share(), 16 << 20, "statements of ordinary size always fit");
+    }
+
+    #[test]
+    fn the_memory_for_large_messages_leaves_the_process_room() {
+        assert_eq!(super::automatic_memory(None), 1 << 30);
+        assert_eq!(super::automatic_memory(Some(64 << 30)), 1 << 30);
+        assert_eq!(super::automatic_memory(Some(1 << 30)), 256 << 20, "a unit with MemoryMax=1G");
+        let c = Config::default();
+        assert!(c.large_memory() > 0 && c.large_memory() <= 1 << 30);
     }
 
     #[test]

@@ -52,7 +52,11 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
         Target::Exchanges(names) => broker_target(database, true, Some(names))?,
         Target::AllExchanges => broker_target(database, true, None)?,
         Target::AllTablesInSchema => {
-            let mut all: Vec<String> = database.relation_names().into_iter().filter(|n| !n.starts_with("__")).collect();
+            // Not the engine's own, which are no tables of the schema: the
+            // owner of every table was refused for one of them, and a
+            // superuser's grant gave it away.
+            let mut all: Vec<String> =
+                database.relation_names().into_iter().filter(|n| !crate::core::rql::catalog_views::is_internal(n)).collect();
             all.extend(crate::core::rql::views::load(database, None, tx).await.unwrap_or_default().into_iter().map(|v| v.name));
             Resolved { keys: all.into_iter().map(pair).collect(), valid: privileges::TABLE_PRIVILEGES, label: "table" }
         }
@@ -1248,6 +1252,11 @@ async fn object_ddl_refusal(
     stmt: &str,
     tx: Option<TxId>,
 ) -> Option<(&'static str, String)> {
+    // Asked of every statement, whose words may be millions.
+    let verb = stmt.split_whitespace().next()?;
+    if !["CREATE", "ALTER", "DROP"].iter().any(|w| verb.eq_ignore_ascii_case(w)) {
+        return None;
+    }
     let words: Vec<&str> = stmt.split_whitespace().collect();
     let up: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
     let on_table = || {
@@ -1558,11 +1567,17 @@ pub(super) async fn require_view_owner(database: &Arc<Database>, state: &Session
 pub(super) async fn about_to_create(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
     // Read past a leading note: behind one, the CREATE went unseen and its
     // creator was not recorded as the owner.
-    let stmt = crate::core::sql_scan::after_leading_comments(stmt);
-    let upper = stmt.trim_start().to_ascii_uppercase();
-    if !upper.starts_with("CREATE") || upper.contains(" TEMP ") || upper.contains(" TEMPORARY ") {
+    let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+    // By its first words: a column named `temp` made its table one without
+    // an owner, and so refused to its creator.
+    if !stmt.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("CREATE")) || creates_temp_object(stmt) {
         return None;
     }
+    // Under the name it is kept by, as every later statement is checked
+    // (`rewrite_statement_text`): `"My Table"` was looked for with its space,
+    // not found, and had no owner.
+    let spaced = crate::core::sql_scan::spaced_identifiers(stmt);
+    let stmt = spaced.as_deref().unwrap_or(stmt);
     let tx = state.current_tx();
     let name = if let Some(crate::core::rql::views::TableDdl::Create { name, .. }) = crate::core::rql::views::table_ddl(stmt) {
         name

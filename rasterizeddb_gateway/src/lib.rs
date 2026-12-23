@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+mod answers;
 #[cfg(feature = "config_api")]
 pub mod api;
 #[cfg(feature = "config_api")]
@@ -204,7 +205,11 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     #[cfg(feature = "tls")]
     let tls = client_tls(&cfg)?;
     hooks.limits.set_defaults(cfg.database_limits());
-    hooks.limits.set_large_share(cfg.database_large_share());
+    hooks.limits.set_shares(limits::Shares {
+        messages: cfg.database_large_share(),
+        replies: cfg.database_reply_share(),
+        kept: cfg.database_session_share(),
+    });
     let token_file = cfg.api_token_file.as_deref().filter(|_| cfg.api_listen.is_some());
     let (salt_secret, is_secret) = scram::salt_secret(cfg.login_salt_secret_file.as_deref(), token_file, map.cluster_id())?;
     if !is_secret && cfg.auth == config::AuthMode::Scram && cfg.user_routing != UserRoutingMode::Off {
@@ -224,7 +229,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         draining: AtomicBool::new(false),
         holds: Default::default(),
         sessions: AtomicUsize::new(0),
-        large: pg::LargeMemory::new(cfg.large_message_memory, cfg.large_message_wait),
+        large: pg::LargeMemory::new(cfg.large_memory(), cfg.large_message_wait),
         tagged_txns: AtomicUsize::new(0),
         secret: scram::random_bytes::<32>(),
         salt_secret,
@@ -611,6 +616,13 @@ fn worker(
                 loop {
                     tick.tick().await;
                     core.publish();
+                    // Links with nothing to say are kept open: a transaction
+                    // may wait on one. On tasks of their own, as a shard may
+                    // take its time.
+                    for link in core.quiet_links() {
+                        let core = core.clone();
+                        tokio::task::spawn_local(async move { link.keep_alive(&core).await });
+                    }
                     // Idle shard sessions kept too long are closed.
                     for (shard, id, route) in core.expired_idle() {
                         if let Ok(link) = core.link(shard) {
@@ -795,7 +807,7 @@ fn probe_shared(cfg: Config) -> Shared {
         draining: AtomicBool::new(false),
         holds: Default::default(),
         sessions: AtomicUsize::new(0),
-        large: pg::LargeMemory::new(cfg.large_message_memory, cfg.large_message_wait),
+        large: pg::LargeMemory::new(cfg.large_memory(), cfg.large_message_wait),
         tagged_txns: AtomicUsize::new(0),
         secret: [0; 32],
         salt_secret: [0; 32],

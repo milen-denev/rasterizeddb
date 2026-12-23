@@ -993,6 +993,20 @@ impl Env for Scope<'_> {
     }
 }
 
+/// Room to read a long batch (`large_memory::text_need`), held while it is
+/// taken apart: the engine asks for its own once the statement is sent.
+async fn room_to_read(text: &str) -> Result<Option<crate::core::large_memory::Room>, TsqlError> {
+    use crate::core::large_memory::{room_for_text, text_need_by};
+    let need = text_need_by(text.as_bytes(), lex::skip);
+    if need == 0 {
+        return Ok(None);
+    }
+    match Box::pin(room_for_text(text.len() as u64, need)).await {
+        Ok(room) => Ok(Some(room)),
+        Err(e) => Err(error_from_engine(&PgNotice { code: "53200".into(), message: e.to_string(), ..Default::default() })),
+    }
+}
+
 /// A PostgreSQL error in SQL Server's numbering; the PostgreSQL code is kept.
 fn error_from_engine(n: &PgNotice) -> TsqlError {
     let (number, class): (i32, u8) = match n.code.as_str() {
@@ -2458,6 +2472,14 @@ impl Session {
     async fn batch(&mut self, text: &str, params: Option<&ParamCtx>) -> io::Result<Flow> {
         self.current_text.clear();
         self.current_text.push_str(text);
+        let room = match room_to_read(text).await {
+            Ok(room) => room,
+            Err(e) => {
+                self.error_token(&e);
+                self.statement_done(tds::DONE_ERROR, 0, 0);
+                return Ok(Flow::Abort);
+            }
+        };
         let tokens = match self.tokens_of(text) {
             Ok(t) => t,
             Err(e) => {
@@ -2466,6 +2488,7 @@ impl Session {
                 return Ok(Flow::Abort);
             }
         };
+        drop(room);
         self.refresh_routines_for(text).await;
         if let Some(r) = self.procedure_ddl(text, &tokens).await {
             return Ok(match r {
@@ -3835,7 +3858,9 @@ impl Session {
         sql: &str,
         params: Option<&ParamCtx>,
     ) -> Result<Flow, TsqlError> {
+        let room = room_to_read(sql).await?;
         let tokens = self.tokens_of(sql)?;
+        drop(room);
         self.refresh_routines_for(sql).await;
         if let Some(r) = self.procedure_ddl(sql, &tokens).await {
             r?;
@@ -4097,10 +4122,15 @@ impl Session {
             values,
             used: parking_lot::Mutex::new(Vec::new()),
         };
+        let room = match room_to_read(sql).await {
+            Ok(room) => room,
+            Err(e) => return Ok(Err(e)),
+        };
         let tokens = match self.tokens_of(sql) {
             Ok(t) => t,
             Err(e) => return Ok(Err(e)),
         };
+        drop(room);
         self.refresh_routines_for(sql).await;
         if let Some(r) = self.procedure_ddl(sql, &tokens).await {
             if r.is_ok() {

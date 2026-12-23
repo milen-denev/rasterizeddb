@@ -40,7 +40,7 @@ impl<F: Future> Future for CatchUnwind<F> {
 /// that are not (`Logins`), and when it has to be done
 /// (`login_timeout_secs`, over everything from the accept on).
 struct Gate {
-    _place: LoggingIn,
+    place: LoggingIn,
     due: Option<tokio::time::Instant>,
     /// Asks after the client's socket once TLS has the stream
     /// (`session::ClientWatch`).
@@ -62,13 +62,22 @@ fn probe_of(stream: &TcpStream) -> Option<rastcp::peer::PeerProbe> {
 }
 
 impl Gate {
-    /// `io` with the client, while there is time for it.
+    /// `io` with the client, while there is time for it, and until its place
+    /// is needed for another (`Logins`).
     async fn within<T>(&self, io: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-        match self.due {
-            None => io.await,
-            Some(due) => tokio::time::timeout_at(due, io)
-                .await
-                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "not logged in within login_timeout_secs"))),
+        let _silent = self.place.silent();
+        let timed = async {
+            match self.due {
+                None => io.await,
+                Some(due) => tokio::time::timeout_at(due, io)
+                    .await
+                    .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "not logged in within login_timeout_secs"))),
+            }
+        };
+        tokio::select! {
+            biased;
+            r = timed => r,
+            _ = self.place.ended() => Err(io::Error::new(io::ErrorKind::TimedOut, "its place was given to another login")),
         }
     }
 
@@ -97,12 +106,12 @@ pub async fn handle(core: Rc<Core>, stream: TcpStream, shutdown: tokio::sync::wa
     };
     // `max_sessions` counts who is logged in: connections that are not have
     // a limit of their own, and cannot take the customers' places.
-    if shared.sessions.fetch_add(1, Ordering::AcqRel) >= shared.cfg.max_sessions.saturating_add(shared.logins.count() - 1) {
+    if shared.sessions.fetch_add(1, Ordering::AcqRel) >= shared.cfg.max_sessions.saturating_add(shared.logins.count().saturating_sub(1)) {
         shared.sessions.fetch_sub(1, Ordering::AcqRel);
         return too_many(stream).await;
     }
     core.counters.borrow_mut().sessions_opened += 1;
-    let gate = Gate { _place: place, due, probe: probe_of(&stream) };
+    let gate = Gate { place, due, probe: probe_of(&stream) };
     if let Err(e) = startup(core.clone(), stream, shutdown, gate).await
         && e.kind() != io::ErrorKind::UnexpectedEof
     {

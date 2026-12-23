@@ -158,6 +158,11 @@ fn words(sql: &str) -> Vec<String> {
 /// `None` for any other statement.
 pub fn parse_trigger_statement(sql: &str) -> Option<Result<TriggerStatement, Refusal>> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    if !crate::core::sql_scan::starts_with_keyword(text, "CREATE") && !crate::core::sql_scan::starts_with_keyword(text, "DROP") {
+        return None;
+    }
     let w = words(text);
     let is = |i: usize, kw: &str| w.get(i).is_some_and(|x| x.eq_ignore_ascii_case(kw));
     if is(0, "DROP") && is(1, "TRIGGER") {

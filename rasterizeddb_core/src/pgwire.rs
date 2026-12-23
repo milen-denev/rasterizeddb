@@ -3380,8 +3380,9 @@ where
                 state.error_in_batch = false;
                 state.message_us = crate::core::statement_clock::wall_us();
                 state.text_room = 0;
-                let _for_text = if payload.len() >= crate::core::large_memory::LARGE {
-                    match Box::pin(crate::core::large_memory::room_for_text(payload.len() as u64)).await {
+                let _for_text = match crate::core::large_memory::text_need(&payload) {
+                    0 => None,
+                    need => match Box::pin(crate::core::large_memory::room_for_text(payload.len() as u64, need)).await {
                         Ok(room) => {
                             state.text_room = room.bytes();
                             Some(room)
@@ -3393,9 +3394,7 @@ where
                             send_ready_for_query(stream, status).await?;
                             continue;
                         }
-                    }
-                } else {
-                    None
+                    },
                 };
                 let query = read_cstring(&payload);
                 state.system_statement = std::mem::take(&mut state.system_next);
@@ -3412,6 +3411,16 @@ where
             }
             // Extended query protocol (Parse/Bind/Describe/Execute/Sync/...)
             b'P' => {
+                let _for_text = match crate::core::large_memory::text_need(&payload) {
+                    0 => None,
+                    need => match Box::pin(crate::core::large_memory::room_for_text(payload.len() as u64, need)).await {
+                        Ok(room) => Some(room),
+                        Err(e) => {
+                            fail_statement(state, stream, "53200", e).await?;
+                            continue;
+                        }
+                    },
+                };
                 if let Err(e) = handle_parse(database, state, stream, &payload).await {
                     return Err(malformed_message(stream, "Parse", e).await);
                 }
@@ -3448,7 +3457,9 @@ where
                 // statement runs in the implicit block the session's end
                 // then rolls back. Autocommitted, it would have kept the
                 // first statement of a batch cut off after it.
-                let batch = matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E') | None);
+                // So is a `Flush`: it asks for the answer, and what ran is
+                // still undone by an error before the Sync.
+                let batch = matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E' | b'H') | None);
                 if state.transaction.is_none()
                     && !state.error_in_batch
                     && portal_sql(state, &payload).is_some_and(|sql| {
@@ -4875,7 +4886,7 @@ where
     // Stored with escape and dollar-quoted strings already rewritten as the
     // standard strings they mean, so describing, inlining and executing it all
     // read one kind of literal; see `sql_scan`.
-    let signal = long_text_signal(state, query.len());
+    let signal = long_text_signal(state, &query);
     let read = reading(signal, || {
         let (query, failed) = match crate::core::sql_scan::normalize_string_literals(&query) {
             Ok(std::borrow::Cow::Borrowed(_)) => (query, None),
@@ -5057,7 +5068,7 @@ where
         let generation = database
             .schema_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        let signal = long_text_signal(state, state.statements.get(&stmt).map_or(0, |s| s.sql.len()));
+        let signal = long_text_signal(state, state.statements.get(&stmt).map_or("", |s| &*s.sql));
         if let Some(info) = state.statements.get_mut(&stmt) {
             let known = matches!(&info.text_slots, Some((at, slots)) if *at == generation && slots.len() == params.len());
             if !known {
@@ -5103,7 +5114,7 @@ where
         let placed: Vec<Option<i32>> = match &info.inferred_oids {
             Some(oids) => oids.iter().map(|o| (*o != 0).then_some(*o)).collect(),
             None => {
-                let signal = long_text_signal(state, info.sql.len());
+                let signal = long_text_signal(state, &info.sql);
                 match reading(signal, || param_infer::infer_where_placed(database, &info.sql, &[])) {
                     Ok(placed) => placed,
                     Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
@@ -5126,7 +5137,7 @@ where
     if large_values::any(&params)
         && let Some(info) = state.statements.get(&stmt)
     {
-        let signal = long_text_signal(state, info.sql.len());
+        let signal = long_text_signal(state, &info.sql);
         if let Err(e) = reading(signal, || large_values::read_text(database, &info.sql, &mut params)) {
             return fail_statement(state, stream, sqlstate_for(&e), &e).await;
         }
@@ -5184,12 +5195,13 @@ fn statement_deadline(state: &SessionState) -> Option<std::time::Instant> {
 /// `CancelRequest` and the client leaving end it as they end the statement.
 /// `None` inside a run, whose own signal holds. It carries no `lock_timeout`:
 /// a wait that one ends does not trip the signal, so nothing would say it.
-fn text_signal(state: &SessionState) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
+fn text_signal(state: &SessionState, text: &str) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
     if crate::core::cancel::STATEMENT_CANCEL.try_with(|_| ()).is_ok() {
         return None;
     }
     let deadline = statement_deadline(state);
-    let mut signal = crate::core::cancel::StatementCancel::new(deadline);
+    // Read for a write, it is read to the end as the write is run.
+    let mut signal = crate::core::cancel::StatementCancel::new(deadline).finishing(crate::core::cancel::writes(text));
     if let Some(bytes) = state.statement_memory {
         signal = signal.with_memory_budget(bytes);
     }
@@ -5205,10 +5217,9 @@ fn text_signal(state: &SessionState) -> Option<StdArc<crate::core::cancel::State
 /// statement may read before it is asked to stop (`cancel::text_read`).
 const LONG_TEXT: usize = 16 << 10;
 
-/// [`text_signal`] for a text of `len` bytes, when it is long enough for one
-/// to be heard.
-fn long_text_signal(state: &SessionState, len: usize) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
-    if len < LONG_TEXT { None } else { text_signal(state) }
+/// [`text_signal`] for `text`, when it is long enough for one to be heard.
+fn long_text_signal(state: &SessionState, text: &str) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
+    if text.len() < LONG_TEXT { None } else { text_signal(state, text) }
 }
 
 /// Runs `read`, which goes over a statement's text and changes nothing a
@@ -5290,7 +5301,7 @@ fn describe_signal(
     let generation = database.schema_generation.load(std::sync::atomic::Ordering::Acquire);
     let remembered = info.describe_cache.iter().any(|e| e.kind == b'S' && e.generation == generation);
     let no_rows = info.value_free == Some(ValueFreeShape::NoRows) && info.sql.len() < crate::core::cancel::COUNTED_TEXT;
-    if remembered || no_rows { None } else { text_signal(state) }
+    if remembered || no_rows { None } else { text_signal(state, &info.sql) }
 }
 
 async fn handle_describe<S>(
@@ -5350,6 +5361,15 @@ where
             &format!("prepared statement \"{}\" does not exist", stmt_name),
         )
         .await;
+    };
+
+    // Describing reads the text as running it does (`large_memory`).
+    let _for_text = match crate::core::large_memory::text_need(sql.as_bytes()) {
+        0 => None,
+        need => match Box::pin(crate::core::large_memory::room_for_text(sql.len() as u64, need)).await {
+            Ok(room) => Some(room),
+            Err(e) => return fail_statement(state, stream, "53200", e).await,
+        },
     };
 
     // A portal's parameters are already bound, so the statement is described
@@ -5522,7 +5542,7 @@ async fn description_with(
         // Nothing to describe: the reply is `NoData` whatever the tables hold.
         None if value_free == Some(ValueFreeShape::NoRows) => None,
         None => {
-            let own = text_signal(state);
+            let own = text_signal(state, query);
             let session = &mut *state;
             let fresh = Box::pin(async move {
                 // The session's values as it runs them (`session_values`); one
@@ -6516,12 +6536,14 @@ where
     // One that has to be read as text costs many times its size: it waits
     // until there is room for that too.
     state.text_room = 0;
-    let _for_text = if (holds_large && large.is_none()) || query.len() >= crate::core::large_memory::LARGE {
+    let for_query = crate::core::large_memory::text_need(query.as_bytes());
+    let _for_text = if (holds_large && large.is_none()) || for_query > 0 {
         let values: u64 = match large {
             Some(_) => 0,
             None => params.iter().map(|p| p.value.as_ref().map_or(0, Vec::len) as u64 * if p.format == 1 { 2 } else { 1 }).sum(),
         };
-        match Box::pin(crate::core::large_memory::room_for_text(values + query.len() as u64)).await {
+        let need = values.saturating_mul(crate::core::large_memory::PER_TEXT_BYTE).saturating_add(for_query);
+        match Box::pin(crate::core::large_memory::room_for_text(values + query.len() as u64, need)).await {
             Ok(room) => {
                 state.text_room = room.bytes();
                 Some(room)
@@ -8011,7 +8033,7 @@ async fn param_scratch_relations(
     if with.is_none() && crate::core::rql::cte::next_derived_table(sql).is_none() {
         return Ok(Ok(found));
     }
-    let own = text_signal(state);
+    let own = text_signal(state, sql);
     let described = Box::pin(async move {
         for stand_in in ["NULL", "1", "'1'"] {
             let text = substitute_placeholders(sql, stand_in);
@@ -8386,7 +8408,7 @@ async fn describe_resolved(
         return Ok(Some((vec![("QUERY PLAN".to_string(), DbType::STRING)], true)));
     }
     if stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
-        && let Some(Ok(_)) = notify::parse_notify_statement(stmt)
+        && (notify::call_arguments(stmt).is_some() || matches!(notify::parse_notify_statement(stmt), Some(Ok(_))))
     {
         return Ok(Some((vec![("pg_notify".to_string(), DbType::STRING)], true)));
     }
@@ -9775,6 +9797,9 @@ where
     state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
+        return fail_statement(state, stream, code, &message).await;
+    }
     // `CREATE ANALYTICS TABLE` is the CREATE TABLE it stands for from here
     // on (`rql::analytics`).
     let expanded;
@@ -9824,6 +9849,10 @@ where
     let written = stmt;
     let temp_named = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
     let stmt = temp_named.as_deref().unwrap_or(stmt);
+    // A table's DDL under the name it is kept by (`stored_ddl`): the guards
+    // below, a block's deferred DROP and the owner's record look it up.
+    let stored = stored_ddl(stmt);
+    let stmt = stored.as_deref().unwrap_or(stmt);
     let widened_drop = if state.partition_internal {
         None
     } else {
@@ -9833,7 +9862,7 @@ where
         }
     };
     let stmt = widened_drop.as_deref().unwrap_or(stmt);
-    state.error_text.push_str(if temp_named.is_some() { written } else { stmt });
+    state.error_text.push_str(if temp_named.is_some() || stored.is_some() { written } else { stmt });
     // No client statement reaches the engine's catalogues, on any path a
     // statement takes from here (a block's deferred DROP included).
     if let Some((code, message)) = catalogue_guard(state, stmt) {
@@ -9859,7 +9888,10 @@ where
     // signal's scope, and with it the owner's, has ended.
     let holds_reply = state.transaction.is_none();
     let cancel = {
+        let executed = sql_prepare::executed(stmt).and_then(|name| state.sql_prepared.get(&name));
+        let writes = crate::core::cancel::writes(executed.map_or(stmt, |p| p.body.as_str()));
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
+            .finishing(writes)
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
             .with_owner_cell(state.advisory.begin_statement(database, state.transaction.as_ref().map(|t| t.id)))
             .with_reserved(state.text_room);
@@ -12301,6 +12333,9 @@ where
         && !state.statement_failed
         && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
     {
+        // (A routine's body comes here as written.)
+        let stored = stored_ddl(temp_named.as_deref().unwrap_or(stmt));
+        let ddl = stored.as_deref().and_then(crate::core::rql::views::table_ddl).unwrap_or(ddl);
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         // The policies that name a renamed column follow it. A temporary
@@ -12313,6 +12348,14 @@ where
         }
     }
     ran
+}
+
+/// A table's DDL with the spaces of its quoted names as they are kept
+/// (`sql_scan::spaced_identifiers`); `None` for any other statement, and for
+/// one with no such name.
+fn stored_ddl(stmt: &str) -> Option<String> {
+    crate::core::rql::views::table_ddl(stmt)?;
+    crate::core::sql_scan::spaced_identifiers(stmt)
 }
 
 async fn execute_single_statement_unscoped<S>(
@@ -12925,6 +12968,14 @@ where
         return match parsed {
             Ok(statement) => notify::run(database, state, stream, statement, function_form, omit_description).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
+        };
+    }
+    if notify::call_arguments(stmt).is_some()
+        && let Some(notified) = Box::pin(notify::computed(database, state, stmt)).await?
+    {
+        return match notified {
+            Ok(statement) => notify::run(database, state, stream, statement, true, omit_description).await,
+            Err((code, message)) => fail_statement(state, stream, &code, &message).await,
         };
     }
     // `COPY … FROM STDIN` / `TO STDOUT` (`copy`).
@@ -16388,7 +16439,7 @@ where
     // Escape and dollar-quoted strings become standard strings before the
     // splitter or anything after it reads the text; see `sql_scan`.
     type Split<'a> = (std::borrow::Cow<'a, str>, Vec<String>);
-    let read = reading(long_text_signal(state, query.len()), || -> Result<Split<'_>, (&'static str, String)> {
+    let read = reading(long_text_signal(state, query), || -> Result<Split<'_>, (&'static str, String)> {
         let text = crate::core::sql_scan::normalize_string_literals(query).map_err(|e| ("22025", e))?;
         let refused = crate::core::stack_limit::refuse_nesting(text.as_bytes())
             .or_else(|| crate::core::rql::privileges::hand_written_search(&text));
@@ -17204,8 +17255,9 @@ where
     S: AsyncWrite + Unpin,
 {
     let t = stmt.trim().trim_end_matches(';').trim();
-    let up = t.to_ascii_uppercase();
-    let words: Vec<&str> = up.split_whitespace().collect();
+    // The two words that tell, not all of a long text's.
+    let words: Vec<String> = t.split_whitespace().take(2).map(str::to_ascii_uppercase).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let kind = match words.as_slice() {
         ["PREPARE", "TRANSACTION", ..] => 0,
         ["COMMIT", "PREPARED", ..] => 1,
@@ -17850,6 +17902,10 @@ where
                 "current transaction is aborted, commands ignored until end of transaction block",
             )
             .await?;
+            return Ok(true);
+        }
+        if let Some((code, message)) = state.no_place_for_mark() {
+            fail_statement(state, stream, code, message).await?;
             return Ok(true);
         }
         // Read before the borrow below, which takes `state` mutably.
@@ -18649,7 +18705,7 @@ async fn reset_or_discard<S>(state: &mut SessionState, stream: &mut S, lower: &s
 where
     S: AsyncWrite + Unpin,
 {
-    let words: Vec<&str> = lower.trim().trim_end_matches(';').split_whitespace().collect();
+    let words: Vec<&str> = lower.trim().trim_end_matches(';').split_whitespace().take(3).collect();
     let tag = match words.as_slice() {
         ["reset", "all"] => {
             state.reset_all();
@@ -18854,6 +18910,15 @@ where
             send_command_complete(stream, "SET").await?;
             return Ok(true);
         }
+    }
+    // Asked again for what `set_config` sets, whose value may be computed.
+    if let Some((code, message)) = set_config::too_long(stmt, crate::core::policy_hooks::installed()) {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
+    if let Some((code, message)) = state.no_place_for_setting(stmt, key) {
+        fail_statement(state, stream, code, message).await?;
+        return Ok(true);
     }
     state.keep_settings();
     let failed = std::mem::replace(&mut state.statement_failed, false);
@@ -22343,7 +22408,7 @@ fn portal_sql(state: &SessionState, execute: &[u8]) -> Option<StdArc<str>> {
 
 /// The frames that say where an extended-query batch stands after an
 /// `Execute`: another `Execute` (the batch goes on), or `Sync`, `Flush`, a
-/// simple `Query` or `Terminate` (it does not).
+/// simple `Query` or `Terminate` (this statement is its last for now).
 fn is_batch_boundary(tag: u8) -> bool {
     matches!(tag, b'E' | b'S' | b'H' | b'Q' | b'X')
 }
@@ -24043,6 +24108,63 @@ mod index_store_wire_tests {
             "a statement whose Sync never came was committed"
         );
         drop(probe);
+        drop(db);
+        crate::core::wal::remove_for(&dir.path().to_string_lossy());
+    }
+
+    /// A statement answered at a Flush is not committed yet: an error before
+    /// the Sync undoes it, the Sync alone keeps it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flushed_statement_is_committed_at_the_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::try_new_named(&dir.path().to_string_lossy(), false, "pg_flushed").await.unwrap());
+        let catalog = DatabaseCatalog::single(db.clone());
+        let auth = AuthConfig {
+            method: crate::auth::AuthMethod::Trust,
+            ..AuthConfig::default()
+        };
+        let principal = Principal {
+            name: "rasterized".to_string(),
+            superuser: true,
+            authenticated: false,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let mut server = PgSock::Tcp(server);
+        let session_db = db.clone();
+        let session = tokio::spawn(async move {
+            let mut state = SessionState::new(catalog, session_db.name.clone(), auth, principal, ConnectionLimits::default());
+            run_message_loop_inner(&session_db, &mut state, &mut server).await
+        });
+        send_query(&mut client, "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").await;
+        let got = frames(&mut client).await;
+        assert!(!got.iter().any(|(tag, _)| *tag == b'E'), "CREATE failed: {got:?}");
+
+        let frame = |tag: u8, body: &[u8]| {
+            let mut f = vec![tag];
+            f.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+            f.extend_from_slice(body);
+            f
+        };
+        for (fails, rows) in [(true, 0), (false, 1)] {
+            let mut bytes = frame(b'P', b"\0INSERT INTO t (id, v) VALUES (1, 1)\0\0\0");
+            bytes.extend(frame(b'B', b"\0\0\0\0\0\0\0\0"));
+            bytes.extend(frame(b'E', b"\0\0\0\0\0"));
+            bytes.extend(frame(b'H', b""));
+            if fails {
+                bytes.extend(frame(b'E', b"no such portal\0\0\0\0\0"));
+            }
+            bytes.extend(frame(b'S', b""));
+            client.write_all(&bytes).await.unwrap();
+            let got = frames(&mut client).await;
+            assert!(got.iter().any(|(tag, _)| *tag == b'C'), "the INSERT was not answered: {got:?}");
+            assert_eq!(got.iter().any(|(tag, _)| *tag == b'E'), fails, "{got:?}");
+            let mut probe = super::owner_tests::session(&db);
+            assert_eq!(super::owner_tests::ok(&db, &mut probe, "SELECT id FROM t").await, rows, "fails: {fails}");
+        }
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), session).await;
         drop(db);
         crate::core::wal::remove_for(&dir.path().to_string_lossy());
     }

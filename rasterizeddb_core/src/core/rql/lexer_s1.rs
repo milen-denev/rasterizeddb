@@ -806,21 +806,25 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
         // FROM ts)` made the table name `ts)`, which then failed as "relation
         // does not exist" — naming nothing the author wrote, about a statement
         // whose real `FROM` names a table that is there.
-        let tokens: Vec<&str> = query_trimmed.split_whitespace().collect();
-        let from_index = {
+        // The word after it, `None` within when nothing follows. The words are
+        // read one by one: a list of them all took twice a long text's size.
+        let mut tokens = query_trimmed.split_whitespace();
+        let after_from: Option<Option<&str>> = {
             let mut depth = 0i32;
             let mut quote: Option<char> = None;
             let mut found = None;
-            for (at, token) in tokens.iter().enumerate() {
+            let mut previous = "";
+            while let Some(token) = tokens.next() {
                 // Not the `FROM` of `a IS [NOT] DISTINCT FROM b`.
                 if depth == 0
                     && quote.is_none()
                     && token.eq_ignore_ascii_case("FROM")
-                    && !at.checked_sub(1).is_some_and(|p| tokens[p].eq_ignore_ascii_case("DISTINCT"))
+                    && !previous.eq_ignore_ascii_case("DISTINCT")
                 {
-                    found = Some(at);
+                    found = Some(tokens.next());
                     break;
                 }
+                previous = token;
                 for c in token.chars() {
                     match quote {
                         Some(q) => {
@@ -839,8 +843,8 @@ fn recognize_core_statement(query_trimmed: &str, query_bytes: &[u8]) -> Option<Q
             }
             found
         };
-        if let Some(from_index) = from_index {
-            if let Some(table_name_extract) = tokens.get(from_index + 1) {
+        if let Some(after_from) = after_from {
+            if let Some(table_name_extract) = after_from {
                 Some(QueryRows(QueryRowsData {
                     table_name: normalize_table_name(table_name_extract),
                     query: query_trimmed.to_string(),

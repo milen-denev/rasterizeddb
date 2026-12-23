@@ -72,8 +72,23 @@ fn shard_of_key(shared: &Shared, key: &[u8]) -> Result<u32, String> {
     Ok(shared.map.local().shard_of_block(h >> 16))
 }
 
-/// What a value may take while it is read: from a client all three, from a
-/// shard none (its replies are its own).
+/// What a client's session commands may come to: they are kept for as long as
+/// it is connected, to be said to each shard it reaches.
+const MAX_REPLAY: usize = pg::MAX_LOGIN_MESSAGE;
+
+/// Whether the session command `new` takes the place of `old`, said before:
+/// the same one again, or another value of the same setting.
+fn replaces(new: &[&[u8]], old: &[u8]) -> bool {
+    let Some(old) = args_of(old) else { return false };
+    if new == old.as_slice() {
+        return true;
+    }
+    let setting = new.first().is_some_and(|n| n.eq_ignore_ascii_case(b"SELECT") || n.eq_ignore_ascii_case(b"CLIENT"));
+    setting && new.len() >= 2 && new.len() == old.len() && new.iter().zip(&old).take(new.len() - 1).all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// What a value may take while it is read: from a client all three; from a
+/// shard its memory alone.
 struct Bounds<'a> {
     total: usize,
     /// The longest wait for its next bytes.
@@ -309,9 +324,13 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
     // session's does; before it names one, that is the default database.
     let share_of = |database: &str| pg::Held::new(&shared.large).sharing(shared.hooks.limits.of(database).large());
     let mut held = share_of(&shared.cfg.api_shard_database);
+    // And the reply it has not taken, in its database's part for those.
+    let replies_of = |database: &str| pg::Held::new(&shared.large).sharing(shared.hooks.limits.of(database).replies()).lasting();
+    let mut unread = replies_of(&shared.cfg.api_shard_database);
     let stall = (!shared.cfg.message_stall.is_zero()).then_some(shared.cfg.message_stall);
     loop {
         held.hold(0);
+        unread.hold(0);
         let mut cmd = Vec::new();
         let read = {
             // What the client is told when it is over.
@@ -401,6 +420,10 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
             continue;
         }
         if session(&name) {
+            if cmd.len() > MAX_REPLAY {
+                wr.write_all(b"-ERR the command is too long\r\n").await?;
+                continue;
+            }
             // The login's database, if it names one, and before it is made.
             let login = login_user(&name, &args).map(|u| (login_database(u, &shared.cfg.api_shard_database).into_owned(), shared.ended.now()));
             #[cfg(feature = "firewall")]
@@ -419,9 +442,12 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
                     continue;
                 }
             };
-            let mut reply = match relay(&mut ups, &shards, &replay, target, sent).await {
+            let mut reply = match relay(&mut ups, &shards, &replay, target, sent, &mut Bounds::none()).await {
                 Ok(r) => r,
-                Err(e) => format!("-ERR shard {target}: {e}\r\n").into_bytes(),
+                Err(e) => {
+                    ups.remove(&target);
+                    format!("-ERR shard {target}: {e}\r\n").into_bytes()
+                }
             };
             // A server that asks for no password took this one: it is refused
             // here, and the connection that is logged in there now is not kept.
@@ -434,18 +460,25 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
                 logged_in = true;
                 // `AUTH password` names no database: it is the default one's.
                 if login.is_some() || name == "AUTH" {
-                    held = share_of(login.as_ref().map_or(shared.cfg.api_shard_database.as_str(), |(d, _)| d.as_str()));
+                    let database = login.as_ref().map_or(shared.cfg.api_shard_database.as_str(), |(d, _)| d.as_str());
+                    held = share_of(database);
+                    unread = replies_of(database);
                 }
                 if let Some(login) = login
                     && !databases.iter().any(|(d, _)| *d == login.0)
                 {
                     databases.push(login);
                 }
+                replay.retain(|old| !replaces(&args, old));
+                if replay.iter().map(Vec::len).sum::<usize>() + cmd.len() > MAX_REPLAY {
+                    wr.write_all(b"-ERR too many logins and settings on one connection\r\n").await?;
+                    return Ok(());
+                }
                 replay.push(cmd.clone());
                 // The connections already open get it too.
                 for id in ups.clone_keys() {
-                    if id != target {
-                        let _ = relay(&mut ups, &shards, &[], id, &cmd).await;
+                    if id != target && relay(&mut ups, &shards, &[], id, &cmd, &mut Bounds::none()).await.is_err() {
+                        ups.remove(&id);
                     }
                 }
             }
@@ -481,7 +514,8 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: T
             wr.write_all(b"-ERR wrong number of arguments\r\n").await?;
             continue;
         };
-        let reply = match relay(&mut ups, &shards, &replay, target, &cmd).await {
+        let mut bounds = Bounds { total: usize::MAX, stall: None, began: std::time::Instant::now(), held: Some(&mut unread) };
+        let reply = match relay(&mut ups, &shards, &replay, target, &cmd, &mut bounds).await {
             Ok(r) => r,
             Err(e) => {
                 ups.remove(&target);
@@ -512,13 +546,15 @@ fn bulk(b: &[u8]) -> Vec<u8> {
 }
 
 /// Sends `cmd` to shard `id` (connecting, and replaying `replay`, first if
-/// needed) and returns its one reply.
+/// needed) and returns its one reply, read within `bounds`. After an error the
+/// connection may stand in the middle of a reply: it is not used again.
 async fn relay(
     ups: &mut BTreeMap<u32, Upstream>,
     shards: &BTreeMap<u32, String>,
     replay: &[Vec<u8>],
     id: u32,
     cmd: &[u8],
+    bounds: &mut Bounds<'_>,
 ) -> std::io::Result<Vec<u8>> {
     if !ups.contains_key(&id) {
         let addr = shards
@@ -538,7 +574,7 @@ async fn relay(
     let up = ups.get_mut(&id).expect("inserted above");
     up.w.write_all(cmd).await?;
     let mut reply = Vec::new();
-    read_value(&mut up.r, &mut reply, &mut Bounds::none()).await?;
+    read_value(&mut up.r, &mut reply, bounds).await?;
     Ok(reply)
 }
 
@@ -638,6 +674,54 @@ mod tests {
         let e = tokio::time::timeout(stall * 100, read).await.expect("it has an end").unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
         writer.abort();
+    }
+
+    #[tokio::test]
+    async fn a_kv_reply_is_counted_until_it_is_written() {
+        let shard = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shards = BTreeMap::from([(0, shard.local_addr().unwrap().to_string())]);
+        tokio::spawn(async move {
+            // Kept open: one closed too early would lose what it sent.
+            let mut open = Vec::new();
+            while let Ok((mut sock, _)) = shard.accept().await {
+                let mut value = b"$2097152\r\n".to_vec();
+                value.resize(value.len() + (2 << 20), b'x');
+                value.extend_from_slice(b"\r\n");
+                let _ = sock.write_all(&value).await;
+                open.push(sock);
+            }
+        });
+        let memory = pg::LargeMemory::new(64 << 20, std::time::Duration::ZERO);
+        for (room, fits) in [(1usize << 20, false), (16 << 20, true)] {
+            let share = Arc::new(pg::Share::new(room));
+            let mut held = pg::Held::new(&memory).sharing(&share).lasting();
+            let mut bounds = Bounds { total: usize::MAX, stall: None, began: std::time::Instant::now(), held: Some(&mut held) };
+            let read = relay(&mut BTreeMap::new(), &shards, &[], 0, b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n", &mut bounds).await;
+            assert_eq!(read.is_ok(), fits);
+            assert_eq!(share.used() >= 2 << 20, fits, "{}", share.used());
+            drop(held);
+            assert_eq!((share.used(), memory.used()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_kv_setting_given_again_is_kept_once() {
+        let cmd = |args: &[&str]| {
+            let mut c = format!("*{}\r\n", args.len()).into_bytes();
+            for a in args {
+                c.extend_from_slice(&bulk(a.as_bytes()));
+            }
+            c
+        };
+        let replaces = |new: &[&str], old: &[&str]| {
+            let new = cmd(new);
+            replaces(&args_of(&new).unwrap(), &cmd(old))
+        };
+        assert!(replaces(&["SELECT", "1"], &["select", "0"]));
+        assert!(replaces(&["CLIENT", "SETNAME", "b"], &["CLIENT", "SETNAME", "a"]));
+        assert!(!replaces(&["CLIENT", "SETINFO", "LIB-VER", "1"], &["CLIENT", "SETINFO", "LIB-NAME", "x"]));
+        assert!(replaces(&["AUTH", "bob@acme", "pw"], &["AUTH", "bob@acme", "pw"]));
+        assert!(!replaces(&["AUTH", "bob@acme", "pw"], &["AUTH", "bob@acme", "old"]));
     }
 
     /// A Redis client of a gateway with routed logins, before a shard that

@@ -558,7 +558,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
 
 /// Whether `sql` is `SHOW SESSIONS` (any case, any spacing, a `;` after).
 fn is_show_sessions(sql: &str) -> bool {
-    let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
+    let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().take(3).collect();
     matches!(words.as_slice(), [a, b] if a.eq_ignore_ascii_case("show") && b.eq_ignore_ascii_case("sessions"))
 }
 

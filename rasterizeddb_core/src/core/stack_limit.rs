@@ -31,6 +31,8 @@ thread_local! {
     /// The address below which this thread's stack is "low"; `usize::MAX`
     /// until it is known.
     static FLOOR: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// The address below which no statement begins inside another one here.
+    static FLOOR_OF_STATEMENTS: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 #[inline(always)]
@@ -53,12 +55,25 @@ pub fn low() -> bool {
 #[cold]
 #[inline(never)]
 fn measure(at: usize) -> usize {
-    let floor = match bounds() {
-        Some((lowest, size)) if size > 0 && at > lowest && at - lowest <= size => lowest + (size / 8).min(MOST_KEPT),
-        _ => at.saturating_sub(UNKNOWN),
+    let (floor, kept) = match bounds() {
+        Some((lowest, size)) if size > 0 && at > lowest && at - lowest <= size => {
+            let kept = (size / 8).min(MOST_KEPT);
+            (lowest + kept, kept)
+        }
+        _ => (at.saturating_sub(UNKNOWN), UNKNOWN / 2),
     };
     FLOOR.with(|f| f.set(floor));
+    FLOOR_OF_STATEMENTS.with(|f| f.set(floor + kept / 2));
     floor
+}
+
+/// [`low`] for a statement about to run inside another one, as a trigger's
+/// does: it stops while there is still room for what one statement uses, so
+/// that the end is this answer and not an unwind out of the middle of it.
+/// A level of these takes some 60 to 100 KB of stack.
+#[inline]
+pub fn low_for_a_statement() -> bool {
+    low() || here() <= FLOOR_OF_STATEMENTS.with(Cell::get)
 }
 
 /// The lowest address of this thread's stack, and its size.
@@ -248,15 +263,21 @@ impl<F: std::future::Future<Output: Unwinds>> std::future::Future for Caught<F> 
 }
 
 /// How deep a statement's text may nest its expressions, and its subqueries.
-/// The larger pair is what the server got through on its 32 MB before; where
-/// customers share it the smaller one holds, for several readers take time
-/// that grows with the square of the depth.
-const DEEPEST: Depths = Depths { terms: 6000, queries: 700 };
-const DEEPEST_SHARED: Depths = Depths { terms: 1000, queries: 100 };
+/// The larger ones are what the server got through on its 32 MB before; where
+/// customers share it the smaller ones hold, for several readers take time
+/// that grows with the square of the depth. A chain (`a || b || c …`) is read
+/// in a loop, and generated statements have long ones: it counts in `terms`
+/// alone, on every server.
+const DEEPEST: Depths = Depths { terms: 6000, nested: 6000, queries: 700 };
+const DEEPEST_SHARED: Depths = Depths { terms: 6000, nested: 1000, queries: 100 };
 
 #[derive(Clone, Copy)]
 struct Depths {
+    /// The levels of the tree: what is nested, and the links of the chains
+    /// it stands in.
     terms: usize,
+    /// Those of them that are no links of a chain.
+    nested: usize,
     queries: usize,
 }
 
@@ -288,7 +309,7 @@ pub(crate) fn refuse_nesting_by(
         return None;
     }
     let deepest = if crate::core::policy_hooks::installed() { DEEPEST_SHARED } else { DEEPEST };
-    if text.len() < deepest.terms.min(deepest.queries * 8) || !nests_past(text, deepest, starts, skip) {
+    if text.len() < deepest.nested.min(deepest.queries * 8) || !nests_past(text, deepest, starts, skip) {
         return None;
     }
     Some((SQLSTATE, exceeded()))
@@ -296,20 +317,40 @@ pub(crate) fn refuse_nesting_by(
 
 /// Whether the text nests past `deepest`: brackets and `CASE` one inside the
 /// other, with the operators of the terms they stand in, each of which is a
-/// level of the tree the readers make (`a + b + c`). `AND`, `OR`, a comma
-/// and a clause's keyword start a new term: a long list of conditions or
-/// values is flat, up to [`LONGEST_CHAIN`].
+/// level of the tree the readers make (`a + b + c`). A link of a chain (`+`,
+/// `-`, `*`, `/`, `%` and `||` after a value) ends what binds tighter in the
+/// value before it, its signs and casts. `AND`, `OR`, a comma and a clause's
+/// keyword start a new term: a long list of conditions or values is flat, up
+/// to [`LONGEST_CHAIN`].
 fn nests_past(bytes: &[u8], deepest: Depths, starts: &[&str], skip: impl Fn(&[u8], usize) -> Option<usize>) -> bool {
     use crate::core::sql_scan::is_identifier_byte;
     struct Level {
+        /// Its operators, but for the next two.
         operators: usize,
+        /// The signs and casts of the value read last.
+        tight: usize,
+        /// The links of its chain.
+        links: usize,
         joined: usize,
         case: bool,
         query: bool,
     }
-    let fresh = |case| Level { operators: 0, joined: 0, case, query: false };
+    impl Level {
+        /// All its operators, for the end of a term.
+        fn take(&mut self) -> Taken {
+            let links = std::mem::take(&mut self.links);
+            Taken { all: std::mem::take(&mut self.operators) + std::mem::take(&mut self.tight) + links, links }
+        }
+    }
+    struct Taken {
+        all: usize,
+        links: usize,
+    }
+    let fresh = |case| Level { operators: 0, tight: 0, links: 0, joined: 0, case, query: false };
     let mut levels = vec![fresh(false)];
-    let (mut terms, mut queries, mut chain) = (0usize, 0usize, 0usize);
+    let (mut terms, mut links, mut queries, mut chain) = (0usize, 0usize, 0usize, 0usize);
+    // Whether a value ends here, so that an operator is one between two.
+    let mut value = false;
     // What the last code was: a semicolon, or the `END` of a statement or a
     // `CASE`. The `CASE` of a routine's `END CASE` opens nothing.
     let (mut semicolon, mut ended) = (false, false);
@@ -317,10 +358,13 @@ fn nests_past(bytes: &[u8], deepest: Depths, starts: &[&str], skip: impl Fn(&[u8
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() || b.is_ascii_digit() {
+            value |= b.is_ascii_digit();
             i += 1;
             continue;
         }
         if let Some(end) = skip(bytes, i) {
+            // A quote is a value; a comment is nothing.
+            value |= !matches!(b, b'-' | b'/' | b'#');
             i = end.max(i + 1);
             continue;
         }
@@ -332,12 +376,14 @@ fn nests_past(bytes: &[u8], deepest: Depths, starts: &[&str], skip: impl Fn(&[u8
                 i += 1;
             }
             let word = &bytes[start..i];
+            value = true;
             let longest = if starts.is_empty() { 6 } else { 10 };
             if !(2..=longest).contains(&word.len()) {
                 continue;
             }
             let is = |k: &str| word.eq_ignore_ascii_case(k.as_bytes());
             if is("case") {
+                value = false;
                 if !after_end {
                     levels.push(fresh(true));
                     terms += 1;
@@ -345,19 +391,27 @@ fn nests_past(bytes: &[u8], deepest: Depths, starts: &[&str], skip: impl Fn(&[u8
             } else if is("end") {
                 ended = after_semicolon || levels[top].case;
                 if levels[top].case {
-                    terms -= 1 + levels[top].operators;
+                    let taken = levels[top].take();
+                    terms -= 1 + taken.all;
+                    links -= taken.links;
                     chain -= levels[top].joined;
                     queries -= usize::from(levels[top].query);
                     levels.pop();
                 }
             } else if starts.iter().any(|k| is(k)) {
-                terms -= std::mem::take(&mut levels[top].operators);
+                value = false;
+                let taken = levels[top].take();
+                terms -= taken.all;
+                links -= taken.links;
                 chain -= std::mem::take(&mut levels[top].joined);
             } else if ["select", "from", "where", "and", "or", "when", "then", "else", "set", "values", "on", "union", "join", "having"]
                 .iter()
                 .any(|k| is(k))
             {
-                terms -= std::mem::take(&mut levels[top].operators);
+                value = false;
+                let taken = levels[top].take();
+                terms -= taken.all;
+                links -= taken.links;
                 if is("and") || is("or") || is("union") || is("join") {
                     levels[top].joined += 1;
                     chain += 1;
@@ -365,17 +419,23 @@ fn nests_past(bytes: &[u8], deepest: Depths, starts: &[&str], skip: impl Fn(&[u8
                     levels[top].query = true;
                     queries += 1;
                 }
+            } else if is("not") {
+                value = false;
             }
         } else {
+            let after_value = std::mem::take(&mut value);
             match b {
                 b'(' | b'[' => {
                     levels.push(fresh(false));
                     terms += 1;
                 }
                 b')' | b']' => {
+                    value = true;
                     while levels.len() > 1 {
-                        let Some(closed) = levels.pop() else { break };
-                        terms -= 1 + closed.operators;
+                        let Some(mut closed) = levels.pop() else { break };
+                        let taken = closed.take();
+                        terms -= 1 + taken.all;
+                        links -= taken.links;
                         chain -= closed.joined;
                         queries -= usize::from(closed.query);
                         if !closed.case {
@@ -385,26 +445,46 @@ fn nests_past(bytes: &[u8], deepest: Depths, starts: &[&str], skip: impl Fn(&[u8
                 }
                 b',' | b';' => {
                     semicolon = b == b';';
-                    terms -= std::mem::take(&mut levels[top].operators);
+                    let taken = levels[top].take();
+                    terms -= taken.all;
+                    links -= taken.links;
                     chain -= std::mem::take(&mut levels[top].joined);
                 }
+                // MySQL's parameter.
+                b'?' => value = true,
                 b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'|' | b'&' | b'#' | b'<' | b'>' | b'=' | b'!' | b'~' | b'@' | b':' => {
                     // `||`, `->>` and `::` are one operator; `- - 1` is two.
-                    let first = b;
+                    let (first, start) = (b, i);
                     while i + 1 < bytes.len()
                         && matches!(bytes[i + 1], b'>' | b'=' | b'|' | b'&' | b'<' | b'@' | b':' | b'~' | b'*')
                         && !(first == b'-' && bytes[i + 1] == b'-')
                     {
                         i += 1;
                     }
-                    levels[top].operators += 1;
+                    let mut op = &bytes[start..=i];
+                    // SQL Server's `1 +@a`: the name's sign.
+                    while let [rest @ .., b'@'] = op
+                        && !rest.is_empty()
+                    {
+                        op = rest;
+                    }
+                    let level = &mut levels[top];
+                    if after_value && matches!(op, b"+" | b"-" | b"*" | b"/" | b"%" | b"||") {
+                        terms -= std::mem::take(&mut level.tight);
+                        level.links += 1;
+                        links += 1;
+                    } else if !after_value || op == b"::" {
+                        level.tight += 1;
+                    } else {
+                        level.operators += 1;
+                    }
                     terms += 1;
                 }
                 _ => {}
             }
             i += 1;
         }
-        if terms > deepest.terms || queries > deepest.queries || chain > LONGEST_CHAIN {
+        if terms > deepest.terms || terms - links > deepest.nested || queries > deepest.queries || chain > LONGEST_CHAIN {
             return true;
         }
     }
@@ -438,6 +518,25 @@ mod tests {
         if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert!(large > small * 4, "{small} {large}");
         }
+    }
+
+    /// A statement inside another stops earlier than a walk of its text.
+    #[test]
+    fn a_statement_inside_another_leaves_room_for_itself() {
+        fn deep(level: usize, statement: bool) -> usize {
+            if low() || (statement && low_for_a_statement()) {
+                return level;
+            }
+            let kept = std::hint::black_box([level as u8; 512]);
+            let below = deep(level + 1, statement);
+            std::hint::black_box(&kept);
+            below
+        }
+        let on = |statement: bool| {
+            std::thread::Builder::new().stack_size(16 << 20).spawn(move || deep(0, statement)).unwrap().join().unwrap()
+        };
+        let (walk, statements) = (on(false), on(true));
+        assert!(statements > 50 && statements < walk, "{statements} {walk}");
     }
 
     #[test]
@@ -478,9 +577,13 @@ mod tests {
         for deep in [
             format!("select {}1{}", "(".repeat(n), ")".repeat(n)),
             format!("select {}1", "- ".repeat(n)),
-            format!("select 1{}", " + 1".repeat(n)),
-            format!("select 'a'{}", " || 'a'".repeat(n)),
+            format!("select {}1", "-1 - (".repeat(n)),
+            format!("select 1{}", " = 1".repeat(n)),
+            format!("select '{{}}'::jsonb{}", " -> 'a'".repeat(n)),
             format!("select 1{}", "::int".repeat(n)),
+            format!("select 1 + 1{}", "::int".repeat(n)),
+            format!("select 1{}", " + 1".repeat(6 * n)),
+            format!("select 'a'{}", " || 'a'".repeat(6 * n)),
             format!("select {}1{}", "array[".repeat(n), "]".repeat(n)),
             format!("select {}1{}", "case when true then ".repeat(n), " end".repeat(n)),
             format!("select {}1{}", "(select ".repeat(150), ")".repeat(150)),
@@ -489,6 +592,13 @@ mod tests {
             assert!(shared(&deep), "{}", &deep[..40]);
         }
         for flat in [
+            // A chain is read in a loop: nesting is not what it counts as.
+            format!("select 1{}", " + 1".repeat(4 * n)),
+            format!("select 1{}", "+1".repeat(4 * n)),
+            format!("select 'a'{}", " || 'a'".repeat(4 * n)),
+            format!("select a{}", " || b::text /* c */ || (c)::text".repeat(2 * n)),
+            format!("select a{}", " * -1 - f(b)".repeat(2 * n)),
+            format!("insert into t values (1, 'a'{}, 2)", "||chr(10)||'a'".repeat(2 * n)),
             format!("select * from t where a = 1{}", " or a = 1".repeat(20 * n)),
             format!("select * from t where a in (1{})", ", -1".repeat(20 * n)),
             format!("insert into t values (1, 'x'){}", ", (1 + 1, 'x' || 'y')".repeat(20 * n)),

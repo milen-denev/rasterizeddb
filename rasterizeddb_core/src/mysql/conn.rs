@@ -115,6 +115,36 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     h.finalize()
 }
 
+/// Room to read a long text (`large_memory::text_need`), held while it is
+/// taken apart: the engine asks for its own once the statement is sent.
+async fn room_to_read(sql: &[u8], mode: Mode) -> Result<Option<crate::core::large_memory::Room>, MyError> {
+    use crate::core::large_memory::{room_for_text, text_need_by};
+    let need = text_need_by(sql, |text, i| lex::skip(text, i, mode));
+    if need == 0 {
+        return Ok(None);
+    }
+    match Box::pin(room_for_text(sql.len() as u64, need)).await {
+        Ok(room) => Ok(Some(room)),
+        Err(e) => {
+            Err(results::error_from_engine(&PgNotice { code: "53200".into(), message: e.to_string(), ..Default::default() }))
+        }
+    }
+}
+
+/// The most a session's `@variables` may take together.
+const MOST_USER_VARS: usize = 16 << 20;
+
+/// Whether `name` set to `value` would take the variables past what they may.
+fn user_vars_full(vars: &HashMap<String, Value>, name: &str, value: &Value) -> bool {
+    let size = |name: &str, value: &Value| 64 + name.len() + if let Value::Str(s) = value { s.len() } else { 0 };
+    // One that takes nothing is always taken: it is how room is made.
+    if !matches!(value, Value::Str(_)) && vars.contains_key(name) {
+        return false;
+    }
+    let held: usize = vars.iter().filter(|(k, _)| k.as_str() != name).map(|(k, v)| size(k, v)).sum();
+    held + size(name, value) > MOST_USER_VARS
+}
+
 /// A prepared statement.
 struct Prepared {
     /// The engine's name for it, or `None` when it is run as text at each
@@ -917,6 +947,16 @@ impl Session {
     /// [`translate::translate`] under the statement's signal.
     fn translated(&self, sql: &[u8], tokens: Vec<Token>, placeholders: bool) -> Result<Forward, MyError> {
         self.reading(tokens.len() * 4, || translate::translate(sql, tokens, self, placeholders))
+    }
+
+    /// Sets a `@variable`. Where customers share the server, all of a
+    /// session's together may take [`MOST_USER_VARS`].
+    fn keep_user_var(&mut self, name: String, value: Value) -> Result<(), MyError> {
+        if crate::core::policy_hooks::installed() && user_vars_full(&self.user_vars, &name, &value) {
+            return Err(MyError::new(1038, "HY001", "this session's user variables take all the memory they may: set some of them to NULL first"));
+        }
+        self.user_vars.insert(name, value);
+        Ok(())
     }
 
     /// The tokens of a client's text, refused when it nests too deep.
@@ -1897,6 +1937,13 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn com_query(&mut self, sql: &[u8]) -> io::Result<()> {
+        let room = match room_to_read(sql, self.mode()).await {
+            Ok(room) => room,
+            Err(e) => {
+                self.err(&e);
+                return Ok(());
+            }
+        };
         let tokens = match self.tokens_of(sql) {
             Ok(t) => t,
             Err(e) => {
@@ -1904,6 +1951,7 @@ impl Session {
                 return Ok(());
             }
         };
+        drop(room);
         let statements = super::routine::split(tokens);
         if statements.is_empty() {
             // Comments alone are an empty statement, answered OK (the mysql
@@ -2296,8 +2344,7 @@ impl Session {
             }
             Target::User(name) => {
                 let value = self.evaluate(&a.value).await?.unwrap_or(Value::Null);
-                self.user_vars.insert(name, value);
-                Ok(())
+                self.keep_user_var(name, value)
             }
             Target::System(name) => {
                 let initial = admin::initial_variables(tls, port);
@@ -3636,6 +3683,13 @@ impl Session {
     // -----------------------------------------------------------------------
 
     async fn com_prepare(&mut self, sql: &[u8]) -> io::Result<()> {
+        let room = match room_to_read(sql, self.mode()).await {
+            Ok(room) => room,
+            Err(e) => {
+                self.err(&e);
+                return Ok(());
+            }
+        };
         let tokens = match self.tokens_of(sql) {
             Ok(t) => t,
             Err(e) => {
@@ -3643,6 +3697,7 @@ impl Session {
                 return Ok(());
             }
         };
+        drop(room);
         let mut statements = lex::split_statements(tokens);
         if statements.len() != 1 {
             self.err(&MyError::syntax(if statements.is_empty() {
@@ -5046,7 +5101,10 @@ impl Session {
                 .get(&param)
                 .cloned()
                 .unwrap_or(Value::Null);
-            self.user_vars.insert(var, v);
+            if let Err(e) = self.keep_user_var(var, v) {
+                self.err(&e);
+                return Ok(false);
+            }
         }
         self.ok_more(more);
         Ok(true)
@@ -5114,8 +5172,7 @@ impl Session {
         value: Value,
     ) -> Result<(), MyError> {
         if let Some(user) = name.strip_prefix('@') {
-            self.user_vars.insert(user.to_string(), value);
-            return Ok(());
+            return self.keep_user_var(user.to_string(), value);
         }
         if Self::set_var(ctx, name, value) {
             Ok(())
@@ -6066,6 +6123,24 @@ fn insert_id_of(kind: &Kind, returned: Option<u64>) -> Option<u64> {
     match kind {
         Kind::Insert { auto: Some(_), .. } => returned,
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod user_var_tests {
+    use super::*;
+
+    #[test]
+    fn a_sessions_user_variables_have_a_total() {
+        let long = || Value::Str("x".repeat(MOST_USER_VARS / 2));
+        let mut vars = HashMap::new();
+        assert!(!user_vars_full(&vars, "a", &long()));
+        vars.insert("a".to_string(), long());
+        assert!(user_vars_full(&vars, "b", &long()));
+        // One already set may be set again, and to nothing.
+        assert!(!user_vars_full(&vars, "a", &long()));
+        assert!(!user_vars_full(&vars, "a", &Value::Null));
+        assert!(!user_vars_full(&vars, "n", &Value::Int(1)));
     }
 }
 

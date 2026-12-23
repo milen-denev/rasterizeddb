@@ -93,6 +93,10 @@ pub struct StatementCancel {
     /// When `gone` is first worth asking: [`PEER_ASK_AFTER`] past the moment
     /// the statement began to be watched.
     ask_gone_from: Option<Instant>,
+    /// What its client leaving means for it, and when that was first seen
+    /// (milliseconds since it began, and one).
+    when_left: WhenLeft,
+    left_at: AtomicU64,
     /// The session's `lock_timeout` in milliseconds, for any table-lock wait
     /// the statement makes; `0`, the default, is no bound (PostgreSQL's
     /// meaning, never "fail at once").
@@ -150,6 +154,44 @@ pub struct StatementCancel {
     aside_on: std::sync::atomic::AtomicUsize,
 }
 
+/// What a statement's client leaving means for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WhenLeft {
+    Ends,
+    GoesOn,
+    GoesOnFor(std::time::Duration),
+}
+
+/// How long a write with no limit of its own goes on for a client that left,
+/// where customers share the server.
+const LEFT_WRITE_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `sql` is a statement to finish though nobody waits for its answer
+/// ([`StatementCancel::finishing`]): one that changes something. A query has
+/// nothing left to do then, and what is interpreted (`DO`, `CALL`, a function
+/// in a query) could go on for ever.
+pub fn writes(sql: &str) -> bool {
+    use crate::core::sql_scan::{after_leading_comments, contains_ignore_ascii_case, starts_with_keyword};
+    let sql = after_leading_comments(sql).trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    let is = |word: &str| starts_with_keyword(sql, word);
+    if is("INSERT") || is("UPDATE") || is("DELETE") {
+        return true;
+    }
+    if is("WITH") {
+        return !crate::core::rql::statement_snapshot::is_read_only(sql);
+    }
+    if is("SELECT") {
+        // `SELECT … INTO t`.
+        return contains_ignore_ascii_case(sql, b"INTO") && !crate::core::rql::statement_snapshot::is_read_only(sql);
+    }
+    // `COPY … TO` is read by the client that left.
+    if is("COPY") {
+        return crate::core::rql::join::find_keyword(sql, "FROM", 0).is_some();
+    }
+    const READS: [&str; 10] = ["VALUES", "TABLE", "SHOW", "EXPLAIN", "DO", "CALL", "FETCH", "DESCRIBE", "DESC", "SUMMARIZE"];
+    !sql.is_empty() && !READS.iter().any(|w| is(w))
+}
+
 /// What a statement over its `statement_memory` budget fails with.
 pub const OVER_BUDGET: &str = "out of memory: this statement held more than its statement_memory budget \
                                (SET statement_memory, --statement-memory); narrow it, or raise the budget";
@@ -200,6 +242,8 @@ impl StatementCancel {
             flagged: AtomicU8::new(0),
             gone: None,
             ask_gone_from: None,
+            when_left: WhenLeft::Ends,
+            left_at: AtomicU64::new(0),
             lock_timeout_ms: 0,
             owner_cell: None,
             held_reply: None,
@@ -365,6 +409,30 @@ impl StatementCancel {
         self
     }
 
+    /// A statement that `writes` ([`writes`]) is finished though its client
+    /// has left, as PostgreSQL finishes it: many send one and close. Its own
+    /// limit still ends it; where customers share the server and it has none,
+    /// [`LEFT_WRITE_FOR`] does.
+    pub fn finishing(mut self, writes: bool) -> Self {
+        self.when_left = match writes {
+            false => WhenLeft::Ends,
+            true if self.deadline.is_none() && crate::core::policy_hooks::installed() => WhenLeft::GoesOnFor(LEFT_WRITE_FOR),
+            true => WhenLeft::GoesOn,
+        };
+        self
+    }
+
+    /// Whether the statement, whose client has left, ends now.
+    fn ends_left(&self) -> bool {
+        let WhenLeft::GoesOnFor(span) = self.when_left else { return true };
+        let now = self.ran_ms() + 1;
+        let first = match self.left_at.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => now,
+            Err(first) => first,
+        };
+        u128::from(now.saturating_sub(first)) >= span.as_millis()
+    }
+
     /// A signal that never trips, for callers with nothing to enforce.
     pub fn disabled() -> Arc<Self> {
         Arc::new(Self::new(None))
@@ -419,7 +487,12 @@ impl StatementCancel {
             }
         }
         match &self.gone {
-            Some(check) if self.ask_gone_from.is_none_or(|from| Instant::now() >= from) && check() => {
+            Some(check)
+                if self.when_left != WhenLeft::GoesOn
+                    && self.ask_gone_from.is_none_or(|from| Instant::now() >= from)
+                    && check()
+                    && self.ends_left() =>
+            {
                 Some(CancelReason::ClientWentAway)
             }
             _ => None,
@@ -1481,6 +1554,55 @@ mod peer_ask_tests {
         assert!(matches!(cancel.tripped(), Some(CancelReason::ClientWentAway)));
         assert!(matches!(cancel.tripped(), Some(CancelReason::ClientWentAway)));
         assert_eq!(asked.load(Ordering::Relaxed), 2);
+    }
+
+    /// A write is finished for a client that left: without end on a server of
+    /// one owner, for a while where customers share it.
+    #[test]
+    fn a_write_goes_on_without_its_client() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let left = |writes: bool| StatementCancel::new(None).finishing(writes).watching_from(counting(&asked), Instant::now());
+        assert_eq!(left(true).tripped(), None);
+        assert_eq!(left(false).tripped(), Some(CancelReason::ClientWentAway));
+        let mut shared = left(true);
+        shared.when_left = WhenLeft::GoesOnFor(std::time::Duration::from_millis(30));
+        assert_eq!(shared.tripped(), None);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(shared.tripped(), Some(CancelReason::ClientWentAway));
+        // Its own limit and a cancel hold.
+        let late = StatementCancel::new(Some(Instant::now())).finishing(true).watching_from(counting(&asked), Instant::now());
+        assert_eq!(late.tripped(), Some(CancelReason::Timeout));
+        let cancelled = left(true);
+        cancelled.flag(CancelReason::UserRequest);
+        assert_eq!(cancelled.tripped(), Some(CancelReason::UserRequest));
+    }
+
+    #[test]
+    fn what_changes_something_is_told_from_what_reads() {
+        for sql in [
+            "INSERT INTO t SELECT g FROM generate_series(1, 9) g",
+            "/* a */ update t set a = 1",
+            "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+            "CREATE TABLE a AS SELECT 1",
+            "SELECT 1 INTO a",
+            "COPY t FROM STDIN",
+            "COMMIT",
+            "ALTER TABLE t ADD c int",
+        ] {
+            assert!(writes(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT 'x into y'",
+            "(SELECT 1)",
+            "with a as (select 1) select * from a",
+            "DO $$ BEGIN LOOP END LOOP; END $$",
+            "CALL p()",
+            "EXPLAIN ANALYZE SELECT 1",
+            "COPY (SELECT 1) TO STDOUT",
+            "",
+        ] {
+            assert!(!writes(sql), "{sql}");
+        }
     }
 
     /// `watching` starts the delay at the statement, not at zero or never.

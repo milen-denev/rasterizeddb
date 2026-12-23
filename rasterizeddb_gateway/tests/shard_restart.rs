@@ -270,3 +270,161 @@ async fn a_held_restart_breaks_no_transaction() {
     assert!(errors.is_empty(), "{} statements failed: {:?}", errors.len(), &errors[..errors.len().min(3)]);
     assert_eq!(count(&admin).await, done.load(Ordering::Acquire) + 2, "the writers' rows and the transaction's two");
 }
+
+/// A connection logged in, to speak the protocol on by hand: a driver logs
+/// in through a relay, which then keeps the gateway's end.
+async fn raw(c: &Cluster) -> tokio::net::TcpStream {
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = relay.local_addr().unwrap().port();
+    let gateway = c.listen;
+    let (over, mut is_over) = tokio::sync::oneshot::channel::<()>();
+    let relayed = tokio::spawn(async move {
+        let (mut client, _) = relay.accept().await.unwrap();
+        let mut server = tokio::net::TcpStream::connect(("127.0.0.1", gateway)).await.unwrap();
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut client, &mut server) => panic!("the login failed"),
+            _ = &mut is_over => {}
+        }
+        server
+    });
+    let url = format!("host=127.0.0.1 port={port} user=rasterized password=pw123456 dbname=postgres");
+    let (_client, _conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.expect("login through the relay");
+    over.send(()).unwrap();
+    relayed.await.unwrap()
+}
+
+fn msg(t: u8, body: &[u8]) -> Vec<u8> {
+    let mut m = vec![t];
+    m.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+    m.extend_from_slice(body);
+    m
+}
+
+fn simple(sql: &str) -> Vec<u8> {
+    msg(b'Q', format!("{sql}\0").as_bytes())
+}
+
+/// Parse, Bind, Describe and Execute of `sql`, unnamed.
+fn pbde(sql: &str) -> Vec<u8> {
+    [
+        msg(b'P', format!("\0{sql}\0\0\0").as_bytes()),
+        msg(b'B', &[0; 8]),
+        msg(b'D', b"P\0"),
+        msg(b'E', &[0; 5]),
+    ]
+    .concat()
+}
+
+/// Sends `bytes`, and reads as many messages as `want` has types: exactly
+/// those must come. The first column of the rows among them.
+async fn ask(s: &mut tokio::net::TcpStream, bytes: &[u8], want: &str) -> Vec<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    s.write_all(bytes).await.unwrap();
+    let (mut got, mut rows) = (String::new(), Vec::new());
+    while got.len() < want.len() {
+        let mut head = [0u8; 5];
+        let read = tokio::time::timeout(Duration::from_secs(20), s.read_exact(&mut head)).await;
+        assert!(matches!(read, Ok(Ok(_))), "wanted {want}, got {got} and then {read:?}");
+        let mut body = vec![0u8; i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize - 4];
+        s.read_exact(&mut body).await.unwrap();
+        // Notices and settings may come at any time.
+        if matches!(head[0], b'N' | b'S') {
+            continue;
+        }
+        if head[0] == b'D' {
+            let len = i32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+            rows.push(String::from_utf8(body[6..6 + len].to_vec()).unwrap());
+        }
+        got.push(head[0] as char);
+        assert!(want.starts_with(&got), "wanted {want}, got {got}: {}", String::from_utf8_lossy(&body));
+    }
+    rows
+}
+
+/// The connection is in step: a statement with an answer of its own gets
+/// that one, and the table holds `rows` rows.
+async fn sound(s: &mut tokio::net::TcpStream, own: u32, rows: &str) {
+    assert_eq!(ask(s, &simple(&format!("SELECT {own}")), "TDCZ").await, [own.to_string()]);
+    assert_eq!(ask(s, &simple("SELECT count(*) FROM flush_t"), "TDCZ").await, [rows]);
+}
+
+/// Every mix of Flush, Sync and simple queries is answered message for
+/// message: what follows is never one answer behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flushed_pipelines_are_answered_message_for_message() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let c = Cluster::start("flush", core);
+    let mut s = raw(&c).await;
+    let s = &mut s;
+    let (sync, flush) = (msg(b'S', &[]), msg(b'H', &[]));
+    ask(s, &simple("CREATE TABLE flush_t (id BIGINT PRIMARY KEY)"), "CZ").await;
+    let insert = |id: u32| pbde(&format!("INSERT INTO flush_t VALUES ({id})"));
+    // Fails at the gateway: nobody has prepared it.
+    let unknown = || msg(b'B', b"\0nobody's\0\0\0\0\0\0\0");
+    // A Flush behind the Sync, as libpq's pipelines send it.
+    ask(s, &[insert(1), sync.clone(), flush.clone()].concat(), "12nCZ").await;
+    sound(s, 101, "1").await;
+    // Each statement flushed, one Sync at the end; two Syncs at once.
+    ask(s, &[insert(2), flush.clone()].concat(), "12nC").await;
+    ask(s, &[pbde("SELECT 7"), flush.clone()].concat(), "12TDC").await;
+    ask(s, &[sync.clone(), sync.clone()].concat(), "ZZ").await;
+    sound(s, 102, "2").await;
+    // Prepared and described first, as asyncpg and the JDBC driver do.
+    let named = [msg(b'P', b"st\0SELECT 8\0\0\0"), msg(b'D', b"Sst\0"), flush.clone()].concat();
+    ask(s, &named, "1tT").await;
+    ask(s, &[msg(b'B', b"\0st\0\0\0\0\0\0\0"), msg(b'E', &[0; 5]), sync.clone()].concat(), "2DCZ").await;
+    // An error ends the answers up to the Sync, and what was flushed
+    // before it is rolled back, whether the shard or the gateway found it.
+    ask(s, &[insert(3), insert(4), flush.clone()].concat(), "12nC12nC").await;
+    ask(s, &[insert(1), flush.clone()].concat(), "12nE").await;
+    ask(s, &[insert(5), flush.clone(), simple("SELECT 1"), sync.clone()].concat(), "Z").await;
+    ask(s, &[insert(3), insert(4), flush.clone(), unknown(), flush.clone(), sync.clone()].concat(), "12nC12nCEZ").await;
+    sound(s, 103, "2").await;
+    // One statement alone too, flushed and answered before the error.
+    ask(s, &[insert(9), flush.clone()].concat(), "12nC").await;
+    ask(s, &[unknown(), flush.clone(), sync.clone()].concat(), "EZ").await;
+    sound(s, 107, "2").await;
+    // And one a simple query follows is committed with it.
+    ask(s, &simple("CREATE TABLE flush_u (id BIGINT PRIMARY KEY)"), "CZ").await;
+    ask(s, &[pbde("INSERT INTO flush_u VALUES (1)"), flush.clone()].concat(), "12nC").await;
+    assert_eq!(ask(s, &simple("SELECT count(*) FROM flush_u"), "TDCZ").await, ["1"]);
+    // The status after a failed batch is the block's a flushed BEGIN opened.
+    ask(s, &[pbde("BEGIN"), flush.clone()].concat(), "12nC").await;
+    ask(s, &[unknown(), sync.clone()].concat(), "EZ").await;
+    ask(s, &simple("ROLLBACK"), "CZ").await;
+    sound(s, 108, "2").await;
+    // A simple query behind statements nothing has flushed.
+    ask(s, &[insert(6), simple("SELECT 9")].concat(), "12nCTDCZ").await;
+    sound(s, 104, "3").await;
+    // In a block: the status byte is the block's, and an error fails it.
+    ask(s, &simple("BEGIN"), "CZ").await;
+    ask(s, &[insert(7), flush.clone()].concat(), "12nC").await;
+    ask(s, &[unknown(), flush.clone(), sync.clone()].concat(), "EZ").await;
+    ask(s, &simple("ROLLBACK"), "CZ").await;
+    sound(s, 105, "3").await;
+    // A COPY started by an Execute, its end in the batch behind it.
+    let copy = [msg(b'P', b"\0COPY flush_t FROM STDIN\0\0\0"), msg(b'B', &[0; 8]), msg(b'E', &[0; 5]), sync.clone()].concat();
+    ask(s, &copy, "12G").await;
+    ask(s, &[msg(b'd', b"8\n"), msg(b'c', &[]), sync.clone(), flush.clone()].concat(), "CZ").await;
+    sound(s, 106, "4").await;
+}
+
+/// What is sent right after LISTEN was answered is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listen_is_in_force_when_it_is_answered() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let c = Cluster::start("listen", core);
+    let b = c.client().await;
+    let mut a = raw(&c).await;
+    ask(&mut a, &simple("LISTEN jobs"), "CZ").await;
+    for i in 0..20 {
+        b.simple_query(&format!("NOTIFY jobs, 'm{i}'")).await.unwrap();
+    }
+    ask(&mut a, &[], &"A".repeat(20)).await;
+}

@@ -44,6 +44,13 @@ fn name(text: &str) -> Option<(String, &str)> {
     (len > 0).then(|| (text[..len].to_ascii_lowercase(), &text[len..]))
 }
 
+/// The name in an `EXECUTE name …`; `None` for any other statement.
+pub(crate) fn executed(stmt: &str) -> Option<String> {
+    let s = stmt.trim_start();
+    let n = word_at(s, "EXECUTE")?;
+    name(&s[n..]).map(|(name, _)| name)
+}
+
 /// The statement as one of the three, `None` for any other; a malformed one
 /// is 42601's message.
 pub(crate) fn parse(stmt: &str) -> Option<Result<SqlPrepare, String>> {

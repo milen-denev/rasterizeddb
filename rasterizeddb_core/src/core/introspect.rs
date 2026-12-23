@@ -264,6 +264,19 @@ pub fn is_introspect_statement(sql: &str) -> bool {
 /// unusable instead of a bare "unsupported query".
 pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
+    // Asked of every statement, whose words may be millions: the first one
+    // says whether it can be one of these.
+    let first = trimmed.split_whitespace().next()?;
+    if !["DESCRIBE", "DESC", "RESET", "SET", "SHARD", "SHOW"].iter().any(|w| first.eq_ignore_ascii_case(w)) {
+        return None;
+    }
+    // A setting's value may be long too.
+    if first.eq_ignore_ascii_case("RESET") || first.eq_ignore_ascii_case("SET") {
+        let second = trimmed.split_whitespace().nth(1)?;
+        if !second.eq_ignore_ascii_case("QUERY") && !second.eq_ignore_ascii_case("CONFIG") {
+            return None;
+        }
+    }
     let upper = trimmed.to_ascii_uppercase();
     let words: Vec<&str> = upper.split_whitespace().collect();
     let original: Vec<&str> = trimmed.split_whitespace().collect();

@@ -252,6 +252,9 @@ fn decode(text: &str) -> Option<(TxId, Undo)> {
 /// each name unquoted; `None` for any other statement (a column's or a
 /// constraint's rename included).
 pub(crate) fn rename_target(sql: &str) -> Option<(String, String)> {
+    if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER") {
+        return None;
+    }
     let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
     let upper = |i: usize| words.get(i).map(|w| w.to_ascii_uppercase()).unwrap_or_default();
     if upper(0) != "ALTER" || upper(1) != "TABLE" {
