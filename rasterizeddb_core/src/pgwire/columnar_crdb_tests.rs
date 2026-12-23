@@ -4,6 +4,7 @@
 //! nodes make, or drop, each by itself.
 
 use super::columnar_settle_tests::{failed, one, paused, tag, two_nodes, until};
+use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -687,4 +688,72 @@ async fn a_topic_the_role_may_not_write_to_is_refused_as_that() {
     assert!(e.contains("42704"), "{e}");
     ok(&db, &mut s, "GRANT PRODUCE ON TOPIC imports TO loader").await;
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM t").await, "0");
+}
+
+/// A document goes from a `JSONB` column into a `JSON` and a `TEXT` one as its
+/// text, whatever keeps either table's rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_goes_into_a_json_and_a_text_column() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (from, using) in [("fr", ""), ("fc", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {from} (id INT NOT NULL, d JSONB){using}")).await;
+        ok(&db, &mut s, &format!(r#"INSERT INTO {from} VALUES (1, '{{"b":[1,2.50],"a":"é"}}'), (2, NULL), (3, 'null'), (4, '"x"')"#)).await;
+        let (file, done) = copied(&db, &mut s, &format!("COPY {from} TO STDOUT (FORMAT crdb)")).await;
+        done.unwrap();
+        for ty in ["JSON", "TEXT", "JSONB"] {
+            for (kind, using) in [("r", ""), ("c", " USING column_only")] {
+                let to = format!("{from}_{}_{kind}", ty.to_ascii_lowercase());
+                ok(&db, &mut s, &format!("CREATE TABLE {to} (id INT NOT NULL, d {ty}){using}")).await;
+                assert_eq!(copy_in(&db, &mut s, &to, &file).await, Ok("COPY 4".to_string()), "{to}");
+                let rows = pg_rows(&db, &mut s, &format!("SELECT d FROM {to} ORDER BY id")).await;
+                let rows: Vec<Option<&str>> = rows.iter().map(|r| r[0].as_deref()).collect();
+                assert_eq!(rows, [Some(r#"{"a": "é", "b": [1, 2.50]}"#), None, Some("null"), Some(r#""x""#)], "{to}");
+                assert_eq!(one(&db, &mut s, &format!("SELECT d::jsonb->>'a' FROM {to} WHERE id = 1")).await, "é", "{to}");
+            }
+        }
+    }
+}
+
+/// A file whose checksums are right and whose chunk is not what it says is
+/// refused, and nothing of it stored: a column-only table took it, and no
+/// query could read it then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_with_a_forged_chunk_is_refused() {
+    use crate::core::columnar::crdb;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE src (id INT NOT NULL, v TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO src SELECT i, nullif('v' || i, 'v7') FROM generate_series(1, 50) i").await;
+    let (file, done) = copied(&db, &mut s, "COPY src TO STDOUT (FORMAT crdb)").await;
+    done.unwrap();
+    let written = |change: &dyn Fn(&mut crdb::FileGroup)| {
+        let (header, mut groups) = crdb::read(&file).unwrap();
+        change(&mut groups[0]);
+        let mut w = crdb::Writer::new(&header).unwrap();
+        groups.iter().for_each(|g| w.group(g).unwrap());
+        w.finish().unwrap()
+    };
+    let same = written(&|_| {});
+    // One NULL more than there is, under a checksum of what is written.
+    let nulls = written(&|g| {
+        let bytes = &mut g.chunks[1].bytes;
+        bytes[12] ^= 2;
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&bytes[..20]);
+        crc.update(&bytes[crate::core::columnar::chunk::HEADER_LEN..]);
+        bytes[20..24].copy_from_slice(&crc.finalize().to_le_bytes());
+    });
+    // A range its values are not in, by which queries pass over the group.
+    let range = written(&|g| g.chunks[0].stats.int_range = Some((1, 2)));
+    for (t, using) in [("r", ""), ("c", " USING columnar"), ("o", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, v TEXT){using}")).await;
+        for file in [&nulls, &range] {
+            let e = copy_in(&db, &mut s, t, file).await.expect_err(t);
+            assert!(e.contains("22P04"), "{t}: {e}");
+            assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, "0", "{t}");
+        }
+        assert_eq!(copy_in(&db, &mut s, t, &same).await, Ok("COPY 50".to_string()), "{t}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(v) FROM {t} WHERE id > 2")).await, "47", "{t}");
+    }
 }

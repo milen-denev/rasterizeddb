@@ -449,6 +449,43 @@ impl Reader {
     }
 }
 
+/// Refuses a chunk that does not read, or whose statistics are not true of
+/// its values: a checksum says that it is as it was written, not that what
+/// was written is a chunk. A column-only table takes it as it is, and its
+/// queries pass over a group by those statistics. One chunk's values are
+/// held at a time.
+fn sound(bytes: &[u8], h: &chunk::Header, stats: &Stats) -> Result<(), String> {
+    let col = chunk::decode_checked(bytes)?;
+    let nulls = col.null_count();
+    if h.nulls != nulls || stats.nulls as usize != nulls {
+        return Err("a chunk's NULLs are not as many as it says".into());
+    }
+    let mut valid = (0..col.rows).filter(|i| col.is_valid(*i));
+    let within = match (&col.data, h.class) {
+        (chunk::Data::Int(v), Class::Int { width, signed, .. }) => {
+            // (What a cell of the width holds, and what the group says.)
+            let bits = width as u32 * 8;
+            let (mut least, mut most) = match signed {
+                _ if bits >= 128 => (i128::MIN, i128::MAX),
+                true => (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1),
+                false => (0, (1i128 << bits) - 1),
+            };
+            if let Some((lo, hi)) = stats.int_range {
+                (least, most) = (least.max(lo), most.min(hi));
+            }
+            valid.all(|i| least <= v[i] && v[i] <= most)
+        }
+        _ => match &stats.byte_range {
+            Some((lo, hi)) => valid.all(|i| {
+                let cell = col.bytes(i);
+                lo.as_slice() <= cell && cell <= hi.as_slice()
+            }),
+            None => true,
+        },
+    };
+    if within { Ok(()) } else { Err("a chunk holds a value outside the range it says".into()) }
+}
+
 fn group_of(header: &Header, group_rows: u32, n: usize, body: &[u8], len: usize) -> Result<FileGroup, String> {
     if body.len() != len {
         return Err("a row group is not as long as it says".into());
@@ -474,9 +511,15 @@ fn group_of(header: &Header, group_rows: u32, n: usize, body: &[u8], len: usize)
         if decoded.max(repeated) > REPEATED_MOST + len as u64 {
             return Err(format!("column \"{}\" holds more in a row group than one can", of.name));
         }
+        // (No group's values are more: it is cut at `GROUP_BYTES`, after a
+        // row that a body held.)
+        if chunk::symbol_bytes(bytes)? > (GROUP_BYTES + BODY_MOST) as u64 {
+            return Err(format!("column \"{}\" holds more in a row group than one can", of.name));
+        }
         if chunks.iter().any(|c: &FileChunk| c.column == column) {
             return Err(format!("column \"{}\" twice in a row group", of.name));
         }
+        sound(bytes, &h, &stats).map_err(|e| format!("column \"{}\": {e}", of.name))?;
         chunks.push(FileChunk { column, encoding, stats, bytes: bytes.to_vec() });
     }
     if b.at != body.len() {
@@ -626,6 +669,74 @@ mod tests {
         assert!(read(&written(&header, &[of(1000, bytes)])).is_ok());
         let e = read(&written(&header, &[of(GROUP_ROWS as u32, much)])).unwrap_err();
         assert!(e.contains("holds more in a row group than one can"), "{e}");
+    }
+
+    /// `chunk` changed by `change`, under a checksum that is right.
+    fn forged(chunk: &[u8], change: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+        let mut bytes = chunk.to_vec();
+        change(&mut bytes);
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(&bytes[..20]);
+        crc.update(&bytes[chunk::HEADER_LEN..]);
+        bytes[20..24].copy_from_slice(&crc.finalize().to_le_bytes());
+        bytes
+    }
+
+    /// A chunk that is not what it says, under checksums that are right: a
+    /// column-only table took it, and could not be read then.
+    #[test]
+    fn a_forged_chunk_is_refused() {
+        let (header, groups) = sample();
+        let with = |change: &dyn Fn(&mut FileGroup)| {
+            let mut group = groups[0].clone();
+            change(&mut group);
+            read(&written(&header, &[group]))
+        };
+        assert!(with(&|g| g.chunks[1].bytes = forged(&g.chunks[1].bytes, |_| {})).is_ok());
+        // The NULLs counted, one row's flag, and those the file tells of.
+        let e = with(&|g| g.chunks[1].bytes = forged(&g.chunks[1].bytes, |b| b[12] ^= 1)).unwrap_err();
+        assert!(e.contains("column \"note\": column chunk null count disagrees"), "{e}");
+        let e = with(&|g| g.chunks[1].bytes = forged(&g.chunks[1].bytes, |b| b[chunk::HEADER_LEN] ^= 2)).unwrap_err();
+        assert!(e.contains("null count disagrees"), "{e}");
+        let e = with(&|g| g.chunks[1].stats.nulls = 0).unwrap_err();
+        assert!(e.contains("NULLs are not as many"), "{e}");
+        // A range that would have queries pass over the group.
+        let ranges: [fn(&mut FileGroup); 3] = [
+            |g| g.chunks[0].stats.int_range = Some((0, 998)),
+            |g| g.chunks[0].stats.int_range = Some((1, 999)),
+            |g| g.chunks[1].stats.byte_range = Some((b"a".to_vec(), b"b".to_vec())),
+        ];
+        for change in ranges {
+            let e = with(&change).unwrap_err();
+            assert!(e.contains("outside the range"), "{e}");
+        }
+        // None said is no range, and leaves nothing out.
+        assert!(with(&|g| g.chunks[0].stats.int_range = None).is_ok());
+    }
+
+    /// Whole numbers, decimals and texts of every kind are sound as they are
+    /// written, their NULLs among them.
+    #[test]
+    fn what_is_written_is_sound() {
+        let ints = |width: u8, signed: bool| (Class::Int { width, signed, big_endian: false }, width as usize);
+        for (class, w) in [ints(1, false), ints(2, true), ints(4, true), ints(8, true), ints(16, true), (Class::Fixed(8), 8), (Class::Fixed(16), 16), (Class::Var, 9)] {
+            for (every, of) in [(1, 1u64), (1, 300), (5, 40), (3, u64::MAX), (usize::MAX, 9)] {
+                let cells: Vec<Option<Vec<u8>>> = (0..2000usize)
+                    .map(|i| {
+                        let x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) % of;
+                        (every == 1 || i % every == 1).then(|| x.to_le_bytes().iter().copied().cycle().take(w).collect())
+                    })
+                    .collect();
+                let (_, stats, bytes) = chunk_of(class, &cells);
+                sound(&bytes, &chunk::header(&bytes).unwrap(), &stats).unwrap_or_else(|e| panic!("{class:?} {every} {of}: {e}"));
+            }
+        }
+        let texts: Vec<Option<Vec<u8>>> = (0..20_000).map(|i| Some(format!("https://example.com/items/{}/of/{}", i * 7919, i % 97).into_bytes())).collect();
+        let (encoding, stats, bytes) = chunk_of(Class::Var, &texts);
+        if encoding == Encoding::Symbols {
+            assert_eq!(chunk::symbol_bytes(&bytes).unwrap(), texts.iter().flatten().map(|t| t.len() as u64).sum::<u64>());
+        }
+        sound(&bytes, &chunk::header(&bytes).unwrap(), &stats).unwrap();
     }
 
     #[test]
