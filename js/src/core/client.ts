@@ -6,7 +6,7 @@
  * loop leave in one write. Transactions take a connection of their own.
  */
 import { Writer, utf8 } from './bytes.js';
-import { Connection } from './connection.js';
+import { Connection, unsentError } from './connection.js';
 import { RasterizedDbError } from './errors.js';
 import { replicaConfig, resolveConfig, type ClientConfig, type ResolvedConfig } from './config.js';
 import { quoteIdent } from './literals.js';
@@ -168,7 +168,17 @@ class Pool {
   /** Which of several hosts answered last; tried first next time. */
   private preferred = 0;
 
+  /** Opens a connection. No statement has gone anywhere when this fails, and the error says so. */
   private async open(protocol: 'rastcp/1' | 'rastcp/2'): Promise<Connection> {
+    try {
+      return await this.openAny(protocol);
+    } catch (e) {
+      if (!(e instanceof RasterizedDbError) || e.safeToRetry || (e.kind !== 'transport' && e.kind !== 'timeout')) throw e;
+      throw new RasterizedDbError(e.kind, e.message, e.sqlState, { cause: e.cause ?? e, safeToRetry: true });
+    }
+  }
+
+  private async openAny(protocol: 'rastcp/1' | 'rastcp/2'): Promise<Connection> {
     this.startTimer();
     const hosts = this.config.hosts;
     if (hosts.length <= 1) return Connection.open(this.config.connection, protocol);
@@ -247,7 +257,7 @@ class Pool {
         timer: setTimeout(() => {
           const i = this.waiters.indexOf(waiter);
           if (i >= 0) this.waiters.splice(i, 1);
-          reject(new RasterizedDbError('timeout', `no connection came free within ${maxWait} ms (pool.max is ${this.config.pool.max})`));
+          reject(new RasterizedDbError('timeout', `no connection came free within ${maxWait} ms (pool.max is ${this.config.pool.max})`, undefined, { safeToRetry: true }));
         }, maxWait),
       };
       this.waiters.push(waiter);
@@ -434,7 +444,7 @@ export class Client implements Executor {
     const signal = options?.signal;
     const timeout = options?.timeout ?? this.config.statementTimeout;
     if (!signal && !timeout) return { answer: await conn.request((w) => build(w, undefined)), stopped: undefined };
-    if (signal?.aborted) throw new RasterizedDbError('aborted', 'the statement was aborted before it was sent', undefined, { cause: signal.reason });
+    if (signal?.aborted) throw new RasterizedDbError('aborted', 'the statement was aborted before it was sent', undefined, { cause: signal.reason, safeToRetry: true });
     if (!(await this.cancelSupported())) {
       return { answer: await conn.request((w) => build(w, undefined), { signal, timeout }), stopped: undefined };
     }
@@ -509,6 +519,7 @@ export class Client implements Executor {
     const started = this.config.log ? performance.now() : 0;
     const params = statement.params ?? [];
     let describe: Promise<Description | null> | undefined;
+    let asked = false;
     if (!conn.tagged && !conn.touched) conn.touched = leavesSessionState(statement.sql, conn.inBlock);
     try {
       const exec = params.length > 0 ? await this.execSupported(conn) : false;
@@ -519,6 +530,7 @@ export class Client implements Executor {
         if (known) build = known.build;
         else if (known === undefined) describe = this.describe(conn, statement.sql); // sent beside the statement
       }
+      asked = true;
       const { answer, stopped } = await this.send(
         conn,
         (w, token) => {
@@ -566,9 +578,9 @@ export class Client implements Executor {
           result = { rows: [], affected: u64At(new DataView(answer.buffer, answer.byteOffset, answer.byteLength), at) };
           break;
         case Answer.Error:
-          throw RasterizedDbError.fromServer(new TextDecoder().decode(answer.subarray(at)));
+          throw RasterizedDbError.fromServer(new TextDecoder().decode(answer.subarray(at)), conn.refusalsExact);
         case Answer.Simple: {
-          const scan = readSimple(answer, at, options?.decode ?? this.decode, this.config.connection.onNotice, rowMode === 'object');
+          const scan = readSimple(answer, at, options?.decode ?? this.decode, this.config.connection.onNotice, rowMode === 'object', conn);
           if (scan.error) throw scan.error;
           const last = scan.results[scan.results.length - 1];
           result = { rows: (last?.rows ?? []) as R[], affected: last?.affected ?? 0, columns: last?.columns?.map((c) => c.name) };
@@ -579,7 +591,9 @@ export class Client implements Executor {
       }
       this.config.log?.({ sql: statement.sql, params, durationMs: performance.now() - started });
       return result;
-    } catch (e) {
+    } catch (thrown) {
+      // What failed before the statement's turn was a question of the client's own.
+      const e = !asked && thrown instanceof RasterizedDbError && thrown.kind === 'transport' && !thrown.safeToRetry ? unsentError(thrown) : thrown;
       // A DESCRIBE sent beside a statement that failed is still read, so its answer is not left unclaimed.
       describe?.catch(() => {});
       this.config.log?.({ sql: statement.sql, params, durationMs: performance.now() - started, error: e as Error });
@@ -634,10 +648,10 @@ export class Client implements Executor {
     );
     const at = takeNotices(answer, this.config.connection.onNotice);
     if (answer[at] !== Answer.Simple) {
-      if (answer[at] === Answer.Error) throw RasterizedDbError.fromServer(new TextDecoder().decode(answer.subarray(at + 1)));
+      if (answer[at] === Answer.Error) throw RasterizedDbError.fromServer(new TextDecoder().decode(answer.subarray(at + 1)), conn.refusalsExact);
       throw new RasterizedDbError('unsupported', 'this server does not answer the simple-query form over the native protocol');
     }
-    const scan = readSimple(answer, at + 1, this.decode, this.config.connection.onNotice, (options?.rowMode ?? 'object') === 'object');
+    const scan = readSimple(answer, at + 1, this.decode, this.config.connection.onNotice, (options?.rowMode ?? 'object') === 'object', conn);
     // Before the error is thrown: a script that failed inside its BEGIN leaves
     // an aborted block, and the pool must not hand that connection on.
     conn.inBlock = scan.status === 'T' || scan.status === 'E';
@@ -654,12 +668,39 @@ export class Client implements Executor {
   async query<R = Record<string, unknown>>(statement: Statement | Sql, options?: QueryOptions): Promise<QueryResult<R>> {
     if (options?.replica && this.replicas.length) return this.replica().query<R>(statement, { ...options, replica: false });
     const st = toStatement(statement);
-    if (this.config.pool.multiplex) return this.run<R>(await this.pool.multiplexed(), st, options);
-    const conn = await this.pool.acquire();
+    return this.whileUnsent(async (again) => {
+      if (this.config.pool.multiplex) {
+        const conn = await this.pool.multiplexed();
+        return this.run<R>(conn, st, options).catch((e) => again(conn, e));
+      }
+      const conn = await this.pool.acquire();
+      try {
+        return await this.run<R>(conn, st, options).catch((e) => again(conn, e));
+      } finally {
+        this.pool.release(conn);
+      }
+    });
+  }
+
+  /**
+   * Runs `work`, and once more when its connection was lost before the
+   * statement left this side: a server or gateway that was replaced closes its
+   * idle connections, and a statement may be about to go out on one. What was
+   * sent is never sent again.
+   */
+  private async whileUnsent<T>(work: (again: (conn: Connection, e: unknown) => never) => Promise<T>): Promise<T> {
+    let lost = false;
+    const again = (conn: Connection, e: unknown): never => {
+      lost = conn.broken !== undefined && e instanceof RasterizedDbError && e.kind === 'transport' && e.safeToRetry;
+      throw e;
+    };
     try {
-      return await this.run<R>(conn, st, options);
-    } finally {
-      this.pool.release(conn);
+      return await work(again);
+    } catch (e) {
+      if (!lost) throw e;
+      return work((_, failed) => {
+        throw failed;
+      });
     }
   }
 
@@ -711,12 +752,20 @@ export class Client implements Executor {
     if (level && !Object.values(ISOLATION).includes(level as IsolationLevel)) {
       throw new RasterizedDbError('usage', `unknown isolation level ${level}`);
     }
-    const conn = await this.pool.acquire(options?.maxWait);
-    try {
-      await this.run(conn, { sql: level ? `BEGIN ISOLATION LEVEL ${level}` : 'BEGIN' }, undefined);
-    } catch (e) {
-      this.pool.release(conn);
-      throw e;
+    let conn: Connection;
+    for (let first = true; ; first = false) {
+      conn = await this.pool.acquire(options?.maxWait);
+      try {
+        await this.run(conn, { sql: level ? `BEGIN ISOLATION LEVEL ${level}` : 'BEGIN' }, undefined);
+        break;
+      } catch (e) {
+        this.pool.release(conn);
+        if (!(e instanceof RasterizedDbError) || e.kind !== 'transport') throw e;
+        // A kept connection whose server has gone since. A BEGIN did nothing
+        // that outlives its connection, so another one is asked, sent or not.
+        if (first) continue;
+        throw new RasterizedDbError('transport', `the connection failed while a transaction was being opened, so nothing of it ran: ${e.message}`, undefined, { cause: e, safeToRetry: true });
+      }
     }
     conn.inBlock = true;
     return new Transaction(this, conn, (c) => this.pool.release(c));

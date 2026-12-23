@@ -160,7 +160,7 @@ const u = await xdb.user.findFirstOrThrow(); // u.label: string
 - **Query hooks.** They can change `args`, or answer without calling `query`.
 - **`$use((params, next) => next(params))`** adds a Prisma-style middleware to the client it is called on. Middleware runs outside every extension, and the first one added runs outermost.
 
-**Errors** use Prisma's codes: `P2002` unique violation, `P2003` foreign key, `P2011` not-null, `P2025` record not found (`NotFoundError`). Every error is a `RasterizedDbError`, with `kind`, `sqlState` and `code` fields.
+**Errors** use Prisma's codes: `P2002` unique violation, `P2003` foreign key, `P2011` not-null, `P2025` record not found (`NotFoundError`). Every error is a `RasterizedDbError`, with `kind`, `sqlState`, `code` and `safeToRetry` fields.
 
 **Column types:**
 
@@ -229,6 +229,36 @@ for await (const row of db.stream(sql`SELECT * FROM events ORDER BY id`, { pageS
 
 - `script(text)` runs statements separated by `;` as one implicit transaction.
 - `serverVersion()` returns `{ version, major, minor, patch, text }`.
+
+### When the server is updated or restarted
+
+A connection that the server closed while it was idle is replaced, and a statement that had not left the client yet goes out on the new one. A statement that was sent is never sent again by the client: when its connection is lost, it may have run.
+
+`error.safeToRetry` says whether you may run the work again without doing it twice. Outside a transaction that is the statement, inside one the whole transaction from its start.
+
+| Failure | `safeToRetry` |
+|---|---|
+| `40001` (serialization failure), `40P01` (deadlock) | true |
+| no connection could be opened, or it closed before the statement was sent | true |
+| `57P03` from a gateway that says its refusals are exact (1.2.10 and later) | true |
+| `57P03` from anything else | false |
+| `57P01`, `08006`, `08007`, a timeout, a connection lost after the statement was sent, a lost `COMMIT` | false |
+
+```ts
+async function withRetry<T>(work: () => Promise<T>, tries = 5): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await work();
+    } catch (e) {
+      if (i >= tries || !(e instanceof RasterizedDbError) || !e.safeToRetry) throw e;
+      await new Promise((r) => setTimeout(r, 100 * 2 ** i));
+    }
+  }
+}
+await withRetry(() => db.transaction(async (tx) => { /* … */ }));
+```
+
+The client learns that a gateway's refusals are exact from its first answer in the simple-query form (`script`), or when the connection opens if `onNotice` is set. Before that `57P03` counts as not safe.
 
 ### `.crdb` files (preview)
 
