@@ -1204,6 +1204,16 @@ impl Session {
         Ok(())
     }
 
+    /// The server stops: what MySQL says before it closes a connection, so a
+    /// driver reports the shutdown and not a lost connection. A packet of its
+    /// own, numbered from 0. The connection closes whether it is read or not.
+    async fn say_goodbye(&mut self) -> io::Result<()> {
+        self.io.seq = 0;
+        results::write_err(&mut self.io, &MyError::new(1053, "08S01", "Server shutdown in progress"));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), self.io.flush()).await;
+        Ok(())
+    }
+
     async fn command_loop(&mut self) -> io::Result<()> {
         let mut stopping = self.shared.stopping.subscribe();
         loop {
@@ -1218,7 +1228,7 @@ impl Session {
                     Err(e) => return Err(e),
                 },
                 _ = registered.kill.notified() => return Ok(()),
-                _ = stopping.wait_for(|s| *s >= close_at) => return Ok(()),
+                _ = stopping.wait_for(|s| *s >= close_at) => return self.say_goodbye().await,
             };
             let Some(&command) = packet.first() else {
                 continue;
