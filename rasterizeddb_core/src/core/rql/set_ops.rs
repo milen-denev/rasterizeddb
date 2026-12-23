@@ -174,6 +174,24 @@ pub fn branch_types(
             }
         }
     }
+    // A `NULL` item is a NULL over a join or a grouped query too.
+    if (types.is_empty() || types.iter().any(Option::is_none))
+        && let Some((_, list, _)) = branch_list(whole)
+    {
+        let items = crate::core::rql::lexer_ct::split_definitions(list);
+        let null = |item: &String| {
+            let value = crate::core::rql::lexer_query::split_alias(item.trim()).0;
+            crate::core::sql_scan::without_outer_parentheses(value).eq_ignore_ascii_case("NULL")
+        };
+        if items.iter().any(null) && !items.iter().any(|item| item.trim_end().ends_with('*')) {
+            types.resize(types.len().max(items.len()), None);
+            for (held, item) in types.iter_mut().zip(&items) {
+                if held.is_none() && null(item) {
+                    *held = Some(DbType::NULL);
+                }
+            }
+        }
+    }
     types
 }
 
@@ -402,6 +420,16 @@ pub fn widened_branch_integers(
     // rendered empty.
     let declared: Vec<Vec<Option<DbType>>> =
         branches.iter().map(|branch| branch_types(branch, database, relations, false)).collect();
+    widened_told_types(branches, database, declared)
+}
+
+/// [`widened_branch_integers`] of branches whose [`branch_types`] are
+/// `declared`.
+pub(crate) fn widened_told_types(
+    branches: &[String],
+    database: &Arc<Database>,
+    declared: Vec<Vec<Option<DbType>>>,
+) -> Vec<Option<DbType>> {
     let width = declared.iter().map(Vec::len).min().unwrap_or(0);
     let sides: Vec<Vec<Side>> = branches.iter().zip(&declared).map(|(b, t)| branch_sides(b, t)).collect();
     // The column's type where the first branch, which describes it, has none

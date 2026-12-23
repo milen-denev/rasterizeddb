@@ -535,7 +535,12 @@ fn rewrite_within(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
     }
     // Then the query that stands outside any: after `WITH …`, `INSERT INTO
     // …` or `CREATE TABLE … AS`, or the whole statement.
-    let start = find_keyword(&text, "SELECT", 0);
+    // With an arm in parentheses before it, from the first: this one is an
+    // arm too.
+    let start = find_keyword(&text, "SELECT", 0).map(|at| {
+        let after_an_arm = ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(&text[..at], k, 0).is_some());
+        if after_an_arm { 0 } else { at }
+    });
     match start.map(|at| (at, rewrite_arms(&text[at..], most))) {
         Some((at, Some(Ok(rewritten)))) => {
             text.truncate(at);
@@ -622,6 +627,47 @@ fn rewrite_arms(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
     changed.then_some(Ok(out))
 }
 
+/// `t` with an item that repeats another written as an expression of its
+/// own, where the grouping sets name both: `SELECT n AS a, n AS b … ROLLUP
+/// (1, 2)` has two keys, and `b` is NULL in the rows of the set `(1)`.
+fn keys_told_apart(t: &str) -> Option<String> {
+    let has = |w: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(t, w);
+    if !(has(b"rollup") || has(b"cube") || has(b"grouping")) || !crate::core::sql_scan::starts_with_keyword(t, "SELECT") {
+        return None;
+    }
+    let from = find_keyword(t, "FROM", 0)?;
+    let group = find_keyword(t, "GROUP BY", from)?;
+    let items = crate::core::sql_scan::split_top_level(&t["SELECT".len()..from], b',');
+    let read: Vec<(&str, Option<String>)> =
+        items.iter().map(|i| crate::core::rql::lexer_query::split_alias(i.trim())).collect();
+    let first: Vec<usize> =
+        (0..read.len()).map(|at| (0..at).find(|&b| same_key(read[b].0, read[at].0)).unwrap_or(at)).collect();
+    if first.iter().enumerate().all(|(at, first)| at == *first) {
+        return None;
+    }
+    // Which items the keys name by position or by name.
+    let marks: Vec<String> = (0..read.len()).map(|at| format!("(__k{at})")).collect();
+    let marked: Vec<(Option<&str>, &str)> = read.iter().zip(&marks).map(|((_, a), m)| (a.as_deref(), m.as_str())).collect();
+    let spec = super::grouped_select::resolve_keys(&t[group + "GROUP BY".len()..], &marked);
+    let named = |at: usize| spec.contains(&marks[at]);
+    let written = |at: usize| spec.split([',', '(', ')']).any(|key| same_key(key, read[at].0));
+    let mut changed = false;
+    let list: Vec<String> = (0..read.len())
+        .map(|at| {
+            let (expr, alias) = &read[at];
+            if first[at] == at || !named(at) || !(named(first[at]) || written(first[at])) {
+                return items[at].trim().to_string();
+            }
+            changed = true;
+            // One more copy than the item before it that repeats it.
+            let copies = first[..=at].iter().filter(|f| **f == first[at]).count();
+            let name = alias.clone().unwrap_or_else(|| crate::core::rql::join::pg_column_name(expr));
+            format!("coalesce({}) AS {}", vec![expr.trim(); copies].join(", "), crate::core::rql::views::quote_ident(&name))
+        })
+        .collect();
+    changed.then(|| format!("SELECT {} {}", list.join(", "), &t[from..]))
+}
+
 /// One query as the `UNION ALL` of its grouping sets' queries; `None` when
 /// its `GROUP BY` has none of them.
 fn rewrite_query(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
@@ -630,6 +676,8 @@ fn rewrite_query(sql: &str, most: usize) -> Option<Result<String, Refusal>> {
         return None;
     }
     let t = sql.trim().trim_end_matches(';').trim_end();
+    let apart = keys_told_apart(t);
+    let t = apart.as_deref().unwrap_or(t);
     if let Some(over_groups) = super::grouped_select::rewrite(t) {
         // Its grouping sets are in the derived table now.
         return Some(rewrite_within(&over_groups, most).unwrap_or(Ok(over_groups)));
@@ -868,6 +916,22 @@ mod tests {
         assert!(rewrite_within(&nested, 1 << 20).unwrap().is_ok());
         let ended = std::panic::catch_unwind(|| rewrite_within(&nested, 4_000)).unwrap_err();
         assert!(crate::core::stack_limit::said(&*ended).is_some_and(|m| m.starts_with("54000")));
+    }
+
+    #[test]
+    fn an_arm_after_one_in_parentheses_stands_as_one() {
+        assert_eq!(
+            rw("(SELECT a FROM t LIMIT 1) EXCEPT SELECT a FROM t GROUP BY ROLLUP (a)"),
+            "(SELECT a FROM t LIMIT 1) EXCEPT SELECT * FROM (SELECT a FROM t GROUP BY a UNION ALL SELECT max(CASE WHEN FALSE THEN a END) AS \"a\" FROM t) __grouping_sets "
+        );
+    }
+
+    #[test]
+    fn an_item_repeated_is_a_key_of_its_own() {
+        let two = rw("SELECT n AS a, n AS b FROM t GROUP BY ROLLUP (1, 2)");
+        assert!(two.starts_with("SELECT n AS a, coalesce(n, n) AS \"b\" FROM t GROUP BY n, coalesce(n, n) UNION ALL SELECT n AS a, max(CASE"), "{two}");
+        assert_eq!(keys_told_apart("SELECT n AS a, n AS b FROM t GROUP BY ROLLUP (1)"), None);
+        assert_eq!(keys_told_apart("SELECT n, m FROM t GROUP BY ROLLUP (1, 2)"), None);
     }
 
     #[test]

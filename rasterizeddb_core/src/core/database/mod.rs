@@ -8883,7 +8883,11 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     // (A DELETE whose USING is one runs whole in the engine.)
     let derived = crate::core::rql::cte::next_derived_table(stmt)
         .is_some_and(|(start, ..)| !crate::core::rql::cte::is_a_deletes_source(stmt, start));
-    if crate::core::rql::cte::has_with_clause(stmt) || derived {
+    // A set operation too, whose branches may each hold one or a `LATERAL`
+    // item (`rql::set_branches`).
+    let set_operation =
+        crate::core::rql::set_branches::may_be_one(stmt) && crate::core::rql::statement_snapshot::is_read_only(stmt);
+    if set_operation || crate::core::rql::cte::has_with_clause(stmt) || derived {
         if !crate::core::rql::statement_snapshot::is_read_only(stmt) {
             return error_response(
                 "a write with WITH (a CTE) or FROM (SELECT …) (a derived table) is not supported over the native \

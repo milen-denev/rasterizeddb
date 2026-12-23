@@ -2761,7 +2761,9 @@ impl<'p> Projector<'p> {
                 // Output columns are positional: a joined row has no single
                 // schema for its ids to refer to.
                 schema_id: crate::core::row::row::schema_id_of(i as u64),
-                data,
+                // Without the zeroes a stored NULL holds: to DISTINCT it is
+                // the NULL of a row that matched nothing.
+                data: if is_null { Default::default() } else { data },
                 column_type: if is_null {
                     DbType::NULL
                 } else {
@@ -6450,6 +6452,7 @@ pub fn plan(
                             if field.write_order as usize == *position {
                                 field.db_type = db_type.clone();
                                 field.size = db_type.get_size();
+                                field.without_time_zone = without_zone;
                             }
                         }
                         // A call inside an expression reads its computed
@@ -6470,6 +6473,7 @@ pub fn plan(
                     if key.write_order as usize == *position {
                         key.db_type = db_type.clone();
                         key.size = db_type.get_size();
+                        key.without_time_zone = without_zone;
                     }
                 }
             }
@@ -6627,11 +6631,13 @@ fn strip_keyword_prefix<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
 /// until then.
 /// An expression's text with the spaces outside quotes dropped and the rest
 /// lowercased outside quotes: how a select item is matched to the grouping
-/// key it repeats (`COALESCE(n.name,'?')` is `coalesce(n.name, '?')`).
+/// key it repeats (`COALESCE(n.name,'?')` is `coalesce(n.name, '?')`), and
+/// without the parentheses around it all: `(a + 1)` is `a + 1`.
 pub(crate) fn key_spelling(text: &str) -> String {
+    let text = crate::core::sql_scan::without_outer_parentheses(text);
     let mut out = String::with_capacity(text.len());
     let mut quote: Option<char> = None;
-    for c in text.trim().chars() {
+    for c in text.chars() {
         match quote {
             Some(q) => {
                 out.push(c);

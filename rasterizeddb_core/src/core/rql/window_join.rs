@@ -235,9 +235,11 @@ fn first_free(sql: &str) -> usize {
     free
 }
 
-/// The index of `reference` in `refs`, added when it is new.
+/// The index of `reference` in `refs`, added when it is new. The case of a
+/// text or a quoted name in it counts.
 pub(super) fn slot(refs: &mut Vec<String>, reference: String) -> usize {
-    refs.iter().position(|r| r.eq_ignore_ascii_case(&reference)).unwrap_or_else(|| {
+    let exact = reference.contains(['\'', '"']);
+    refs.iter().position(|r| *r == reference || !exact && r.eq_ignore_ascii_case(&reference)).unwrap_or_else(|| {
         refs.push(reference);
         refs.len() - 1
     })

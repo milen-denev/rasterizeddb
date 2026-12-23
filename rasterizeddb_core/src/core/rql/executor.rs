@@ -1153,6 +1153,7 @@ async fn run_subquery_scaled(
         || crate::core::rql::table_functions::next_item(sql).is_some()
         || crate::core::rql::lateral::next_item(sql).is_some()
         || crate::core::rql::subquery::find_correlated_scalar_subquery(sql).is_some()
+        || crate::core::rql::set_branches::may_be_one(sql)
     {
         if let Some(materialized) = Box::pin(crate::core::rql::cte::materialize_derived(sql, database, tx)).await? {
             let result =
@@ -1315,6 +1316,22 @@ pub(crate) fn of_select_list<T>(branch: &str, read: impl Fn(&QueryPurpose) -> Op
         .and_then(recognize_query_purpose)
         .and_then(|p| read(&p))
         .or_else(|| recognize_query_purpose(branch).and_then(|p| read(&p)))
+        // Nor does a `HAVING`, which may hold a subquery too.
+        .or_else(|| without_having(branch).as_deref().and_then(recognize_query_purpose).and_then(|p| read(&p)))
+}
+
+/// `sql` without its `WHERE` and its `HAVING`; `None` when it has no
+/// `HAVING`.
+fn without_having(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let at = find_keyword(sql, "HAVING", 0)?;
+    let end = ["WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+        .iter()
+        .filter_map(|k| find_keyword(sql, k, at))
+        .min()
+        .unwrap_or(sql.len());
+    let text = format!("{} {}", sql[..at].trim_end(), &sql[end..]).trim_end().to_string();
+    Some(crate::pgwire::without_where(&text).unwrap_or(text))
 }
 
 /// The scale each output column's `DECIMAL` bytes are stored at, slot for
@@ -2770,7 +2787,7 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         };
         let equal = probe(format!("({all_equal})"));
         let maybe = probe(format!("({maybe_equal})"));
-        let exists = if decides_the_where(&current, lhs_start) {
+        let exists = if decides_the_where(&current, lhs_start, sub.end) {
             // Only its truth matters: the cheaper two-valued forms. NOT IN
             // is true only when every row is definitely unequal.
             if negated { format!("NOT {maybe}") } else { equal }
@@ -2782,6 +2799,107 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         };
         current = format!("{}{}{}", &current[..lhs_start], exists, &current[sub.end..]);
         from = lhs_start + exists.len();
+        changed = true;
+    }
+    changed.then_some(current)
+}
+
+/// `sql` with each `x op ALL (SELECT v FROM … WHERE w)` and `x op ANY (…)`
+/// whose subquery reads the outer row written as what it asks of each of the
+/// subquery's rows; `None` when it has none. `= ANY` and `<> ALL` are `IN`
+/// and `NOT IN` by now (`sql_scan::quantified_subqueries`).
+///
+/// - `ANY` is `EXISTS (SELECT 1 FROM … WHERE (w) AND (x op (v)))`, and `ALL`
+///   that no row's comparison is false or unknown, where a condition alone
+///   is asked (`decides_the_where`);
+/// - anywhere else a value of three: for `ALL` false when a row's is, NULL
+///   when one is unknown, else true, and `ANY` the other way round.
+///
+/// Read as one value, the subquery failed for its second row (21000). An
+/// aggregate with no groups is one value, and compared as that. A subquery
+/// that groups, limits or combines is left as written.
+pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
+    use crate::core::rql::join::{find_keyword, find_phrase};
+    use crate::core::rql::subquery;
+    use crate::core::sql_scan::contains_ignore_ascii_case;
+    let after = sql.get(6..)?;
+    if !contains_ignore_ascii_case(after, b"select")
+        || ![&b"all"[..], b"any", b"some"].iter().any(|w| contains_ignore_ascii_case(after, w))
+    {
+        return None;
+    }
+    let mut current = sql.to_string();
+    let mut changed = false;
+    let mut from = 0usize;
+    for _ in 0..64 {
+        let Some(Ok(mut found)) = current.get(from..).and_then(crate::core::sql_scan::find_quantified_subquery) else { break };
+        found.start += from;
+        found.end += from;
+        from = found.end;
+        if inside_a_subquery(&current, found.start) {
+            continue;
+        }
+        let inner = found.inner_sql.trim();
+        let outer = outer_relation_names_at(&current, found.start);
+        let reads_outer = subquery::outer_refs(inner)
+            .iter()
+            .any(|(qualifier, _)| outer.iter().any(|o| o.eq_ignore_ascii_case(qualifier)))
+            || subquery::from_list_reads_outer(inner, &outer);
+        if !reads_outer || !crate::core::sql_scan::starts_with_keyword(inner, "SELECT") {
+            continue;
+        }
+        let Some(from_at) = find_keyword(inner, "FROM", 0) else { continue };
+        if find_phrase(inner, &["GROUP", "BY"], 0).is_some()
+            || ["HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW"]
+                .iter()
+                .any(|k| find_keyword(inner, k, 0).is_some())
+        {
+            continue;
+        }
+        let inner = &inner[..find_phrase(inner, &["ORDER", "BY"], from_at).unwrap_or(inner.len())];
+        let items = inner["SELECT".len()..from_at].trim();
+        let items = crate::core::rql::lexer_query::leading_word(items, "DISTINCT").unwrap_or(items).trim();
+        if items.is_empty()
+            || items.ends_with('*')
+            || find_keyword(items, "OVER", 0).is_some()
+            || crate::core::sql_scan::split_top_level(items, b',').len() != 1
+        {
+            continue;
+        }
+        let replacement = if !crate::core::rql::lexer_query::find_aggregate_calls(items).is_empty() {
+            format!("{} {} ({inner})", found.operand, found.op)
+        } else {
+            let (item, _) = crate::core::rql::lexer_query::split_alias(items);
+            let Some(operand) = qualify_bare_columns(&found.operand, || single_outer_alias(&current)) else { continue };
+            // Inside the subquery a relation of its own of that name would be
+            // meant.
+            let read_in = |from: &str| subquery::outer_refs(&format!("SELECT {operand} {from}"));
+            let inside = read_in(&inner[from_at..]);
+            if read_in("FROM __none").iter().any(|r| !inside.contains(r)) {
+                continue;
+            }
+            let test = format!("({operand} {} ({item}))", found.op);
+            let (rest, filter) = match find_keyword(inner, "WHERE", from_at) {
+                Some(at) => (inner[from_at..at].trim_end(), format!("({})", inner[at + "WHERE".len()..].trim())),
+                None => (inner[from_at..].trim_end(), String::new()),
+            };
+            let and = if filter.is_empty() { "" } else { " AND " };
+            match (decides_the_where(&current, found.start, found.end), found.all) {
+                (true, true) => format!("NOT EXISTS (SELECT 1 {rest} WHERE {filter}{and}({test} IS NOT TRUE))"),
+                (true, false) => format!("EXISTS (SELECT 1 {rest} WHERE {filter}{and}{test})"),
+                (false, all) => {
+                    let (decided, not, others) = if all { ("false", "NOT ", "true") } else { ("true", "", "false") };
+                    let filter = if filter.is_empty() { String::new() } else { format!(" WHERE {filter}") };
+                    format!(
+                        "(SELECT CASE WHEN count(CASE WHEN {not}{test} THEN 1 END) > 0 THEN {decided} \
+                         WHEN count(CASE WHEN {test} IS NULL THEN 1 END) > 0 THEN NULL ELSE {others} END AS \"?column?\" \
+                         {rest}{filter})"
+                    )
+                }
+            }
+        };
+        current = format!("{}{}{}", &current[..found.start], replacement, &current[found.end..]);
+        from = found.start + replacement.len();
         changed = true;
     }
     changed.then_some(current)
@@ -2912,12 +3030,13 @@ fn qualify_bare_columns(text: &str, alias: impl Fn() -> Option<String>) -> Optio
     Some(out)
 }
 
-/// Whether the condition starting at `at` decides the statement's `WHERE`
-/// on its own truth: reached from the last top-level `WHERE` before it only
-/// through `AND`, `OR` and grouping parentheses, with no `NOT`, `CASE`,
-/// comparison or call around it. There a NULL and a FALSE both leave the row
+/// Whether the condition of `sql` from `at` to `end` decides the statement's
+/// `WHERE` on its own truth: reached from the last top-level `WHERE` before
+/// it only through `AND`, `OR` and grouping parentheses, with no `NOT`,
+/// `CASE`, comparison or call around it, nor an `IS NULL` or a comparison
+/// after it. There a NULL and a FALSE both leave the row
 /// out, so a two-valued form is exact; anywhere else the value is kept.
-fn decides_the_where(sql: &str, at: usize) -> bool {
+fn decides_the_where(sql: &str, at: usize, end: usize) -> bool {
     use crate::core::rql::join::find_keyword;
     let mut where_at = None;
     let mut from = 0;
@@ -2974,7 +3093,23 @@ fn decides_the_where(sql: &str, at: usize) -> bool {
                     && head[..head.len() - k.len()].ends_with(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             })
     };
-    open.iter().all(|&pos| opens_a_group(pos)) && opens_a_group(between.len())
+    // `(x < ALL (…)) IS NULL`, `… = false`: the value itself is read.
+    let ends_a_term = |pos: usize| {
+        const NEXT: &[&str] = &[
+            "AND", "OR", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT",
+            "RETURNING", "ON",
+        ];
+        let rest = sql[pos..].trim_start();
+        rest.is_empty()
+            || rest.starts_with([')', ';'])
+            || NEXT.iter().any(|w| crate::core::sql_scan::starts_with_keyword(rest, w))
+    };
+    open.iter().all(|&pos| opens_a_group(pos))
+        && opens_a_group(between.len())
+        && ends_a_term(end)
+        && open.iter().all(|&pos| {
+            crate::core::sql_scan::matching_paren_at(sql.as_bytes(), where_at + 5 + pos).is_some_and(|close| ends_a_term(close + 1))
+        })
 }
 
 /// The one relation a statement reads, by the name its columns are
@@ -3332,6 +3467,8 @@ fn correlated_write_where(sql: &str, database: &Arc<Database>, delete: bool) -> 
     let split = exists_over_set_operation(sql);
     let sql = split.as_deref().unwrap_or(sql);
     let as_exists = correlated_in_as_exists(sql).or(split.clone());
+    let sql = as_exists.as_deref().unwrap_or(sql);
+    let as_exists = correlated_quantified(sql).or_else(|| as_exists.clone());
     let sql = as_exists.as_deref().unwrap_or(sql);
     let counted = exists_as_counts(sql);
     let counted_sql = counted.as_deref().unwrap_or(sql);
@@ -9815,7 +9952,7 @@ async fn execute_union(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8>
     // at a scale this cannot tell"). Such a branch is run into a relation
     // first, `SELECT * FROM (branch) alias` materialised, whose columns carry
     // the type and scale its rows were made at; the statement runs over it.
-    let untyped = branches_without_numeric_types(sql, database);
+    let untyped = branches_of_unknown_type(sql, database, false);
     if !untyped.is_empty() {
         let mut wrapped = sql.to_string();
         for (n, (start, end)) in untyped.into_iter().rev() {
@@ -9836,8 +9973,11 @@ async fn execute_union(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8>
 
 /// The branches of a set operation `sql`, by index with their byte range in
 /// `sql`, whose type or scale at a NUMERIC output column the branch text
-/// cannot give (`set_ops::union_decimal_scales` refuses those).
-fn branches_without_numeric_types(sql: &str, database: &Arc<Database>) -> Vec<(usize, (usize, usize))> {
+/// cannot give (`set_ops::union_decimal_scales` refuses those). With `every`
+/// also those of no known type beside an integer, a float or a timestamp of
+/// another branch, which the column's values are converted to.
+pub(crate) fn branches_of_unknown_type(sql: &str, database: &Arc<Database>, every: bool) -> Vec<(usize, (usize, usize))> {
+    use crate::core::db_type::DbType;
     let Some(Ok(parts)) = crate::core::rql::join::split_union(sql) else { return Vec::new() };
     let declared: Vec<Vec<Option<crate::core::db_type::DbType>>> = parts
         .branches
@@ -9848,7 +9988,18 @@ fn branches_without_numeric_types(sql: &str, database: &Arc<Database>) -> Vec<(u
     let decimal = |t: Option<&Option<crate::core::db_type::DbType>>| t == Some(&Some(crate::core::db_type::DbType::DECIMAL));
     let width = declared.iter().map(Vec::len).max().unwrap_or(0);
     let numeric: Vec<usize> = (0..width).filter(|&at| declared.iter().any(|d| decimal(d.get(at)))).collect();
-    if numeric.is_empty() {
+    let converted = |t: &DbType| {
+        matches!(
+            t,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::DATE | DbType::TIMESTAMP | DbType::DATETIME
+        )
+    };
+    let typed: Vec<usize> = if every {
+        (0..width).filter(|&at| declared.iter().any(|d| d.get(at).is_some_and(|t| t.as_ref().is_some_and(converted)))).collect()
+    } else {
+        Vec::new()
+    };
+    if numeric.is_empty() && typed.is_empty() {
         return Vec::new();
     }
     let spans = set_op_branch_spans(sql);
@@ -9865,7 +10016,7 @@ fn branches_without_numeric_types(sql: &str, database: &Arc<Database>) -> Vec<(u
             None | Some(None) => true,
             Some(Some(crate::core::db_type::DbType::DECIMAL)) => scales().and_then(|s| s.get(at).copied()).is_none(),
             Some(Some(_)) => false,
-        });
+        }) || typed.iter().any(|&at| matches!(declared[n].get(at), None | Some(None)));
         if unknown {
             out.push((n, spans[n]));
         }
@@ -30259,6 +30410,50 @@ pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: Tx
     .await
 }
 
+/// A statement run again with its subqueries replaced. One inside another
+/// past [`MOST_ENTERED`] deep is an error (54001): the stack they are polled
+/// on is the server's, and running out of it ends every session.
+struct EnteredAgain(std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>>);
+
+/// [`execute_in_txn`], entered from inside it. No `async fn`, so that its
+/// future is told to be `Send` outside the ones that await it.
+fn entered_again(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> EnteredAgain {
+    EnteredAgain(Box::pin(execute_in_txn(query, database, tx)))
+}
+
+/// More than a statement nests: each run has replaced the subqueries of its
+/// text, so a second one inside it is rare.
+const MOST_ENTERED: usize = 16;
+
+thread_local! {
+    /// How many [`EnteredAgain`] are being polled on this thread, one inside
+    /// the other.
+    static ENTERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl std::future::Future for EnteredAgain {
+    type Output = Vec<u8>;
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Vec<u8>> {
+        /// Counted down on an unwind too.
+        struct Leave;
+        impl Drop for Leave {
+            fn drop(&mut self) {
+                ENTERED.with(|e| e.set(e.get() - 1));
+            }
+        }
+        let inside = ENTERED.with(|e| {
+            e.set(e.get() + 1);
+            e.get()
+        });
+        let _leave = Leave;
+        if inside > MOST_ENTERED {
+            return std::task::Poll::Ready(ddl_error("stack depth limit exceeded"));
+        }
+        self.0.as_mut().poll(cx)
+    }
+}
+
 async fn execute_in_txn_inner(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Vec<u8> {
     if !defers_kv_commits(&query) {
         return execute_in_txn_boxed(query, database, tx).await;
@@ -32980,6 +33175,11 @@ async fn execute_with_need_inner(
             {
                 match substitute_in_subqueries(&query_rows.query, &database, tx).await {
                     Ok(flattened) => {
+                        // A subquery that was found and could not be replaced
+                        // would be found again, without end.
+                        if flattened == query_rows.query {
+                            return ddl_error("a subquery nested in this one is not supported here; write it as a join");
+                        }
                         let Some(purpose) = recognize_query_purpose(&flattened) else {
                             let mut result = vec![3u8];
                             result.extend_from_slice(
@@ -32987,7 +33187,7 @@ async fn execute_with_need_inner(
                             );
                             return result;
                         };
-                        return Box::pin(execute_in_txn(purpose, database.clone(), tx)).await;
+                        return entered_again(purpose, database.clone(), tx).await;
                     }
                     Err(e) => {
                         error!("Cannot run subquery: {}", e);
@@ -34706,6 +34906,11 @@ async fn execute_query_rows_body(
                                     let is_null = c.column_type
                                         == crate::core::db_type::DbType::NULL;
                                     key.push(is_null as u8);
+                                    // A stored NULL holds its column's
+                                    // zeroes, a computed one no bytes.
+                                    if is_null {
+                                        continue;
+                                    }
                                     let document = !is_null
                                         && (c.column_type
                                             == crate::core::db_type::DbType::JSONB
