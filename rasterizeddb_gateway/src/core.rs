@@ -150,6 +150,12 @@ impl Link {
         }
     }
 
+    /// [`Self::call`] without its wait for a shard that is down: a login is
+    /// answered at once.
+    pub async fn call_now(&self, core: &Core, req: &[u8]) -> Result<Response, CallError> {
+        self.call_once(core, req).await
+    }
+
     async fn call_once(&self, core: &Core, req: &[u8]) -> Result<Response, CallError> {
         match self.call_inner(core, req).await {
             // The shard is stopping and took nothing of this request: down,

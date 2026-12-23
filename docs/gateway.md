@@ -554,7 +554,7 @@ application name `rdb-sql-api`.
 | `57P03` | A range kept being refused while it moved, past `retries`. |
 | `54000` | A fan-out result passed `gather_max_bytes`, a message or batch passed `max_message_bytes` or `max_batch_bytes`, or a session would keep more than `session_memory`. With `FATAL`: more notifications waited for the session than `listener_queue_memory`. |
 | `53200` | Other sessions' large messages filled `large_message_memory`, or the database's share of it, for `large_message_wait_secs`, or the shard had no memory for the statement, or the database's sessions keep all that `database_session_memory` allows. Nothing was done. Try again. With `FATAL`, the clients of the database have too many large answers unread (`database_reply_memory`): the statement was stopped, and a write in it may have taken effect. Over the native protocol the same is an `ERROR` for a statement that has run: a write in it took effect. |
-| `53300` | `max_sessions`, `max_logins`, `max_logins_per_address` or the database's session limit reached. |
+| `53300` | `max_sessions`, `max_logins`, `max_logins_per_address` or the database's session limit reached, or the shard has no connection left for the database or the role. The login itself is refused: a login with a route opens its session on the shard before it is answered, so an idle client counts among its database's connections there, as at the shard's own port. With the shard away or held for a restart the login goes on, and the first statement opens the session. |
 | `57P01` | The gateway is shutting down, the session's database was removed, or its role was changed since the login (reconnect). |
 
 These shard refusals are retried without the client seeing them, at most

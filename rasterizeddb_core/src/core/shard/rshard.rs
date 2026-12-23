@@ -1226,11 +1226,27 @@ fn database_of(session: &Mutex<VSession>) -> String {
     session.try_lock().map(|s| s.database.clone()).unwrap_or_default()
 }
 
+/// The place among its database's connections that a session the gateway kept
+/// has again when its next client is there.
+async fn placed(conn: &Conn, s: &mut VSession) -> Result<(), Response> {
+    if s.place.is_none() {
+        s.place = Some(gateway_place(&conn.catalog, &s.database, s.superuser).await?);
+    }
+    Ok(())
+}
+
 /// Memory for a message of `bytes` bytes that `session` is about to be sent.
+/// None: its next client has logged in, and is told now if there is no place
+/// for it.
 async fn reserve(conn: &Conn, session: u64, bytes: u64) -> Response {
     let Some(s) = session_of(conn, session) else {
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
+    if bytes == 0 {
+        let mut s = s.lock().await;
+        let refused = placed(conn, &mut s).await.err();
+        return refused.unwrap_or(Response::Done);
+    }
     // One the session was given and did not use would be waited for.
     conn.rooms.lock().unwrap().remove(&session);
     let room = match large_memory::room_in(&database_of(&s), bytes).await {
@@ -1270,11 +1286,8 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, checked: 
     };
     let mut s = s.lock().await;
     // The first message of the next client of a session the gateway kept.
-    if s.place.is_none() {
-        s.place = Some(match gateway_place(&conn.catalog, &s.database, s.superuser).await {
-            Ok(place) => place,
-            Err(refused) => return refused,
-        });
+    if let Err(refused) = placed(conn, &mut s).await {
+        return refused;
     }
     // A tenant's session held whole here runs whatever map the gateway and
     // this shard are at: it is never coordinated, and owns no range.

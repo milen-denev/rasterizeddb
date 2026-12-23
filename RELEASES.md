@@ -279,6 +279,7 @@ All of these are off unless set.
 - **Answers of the native protocol count in `database_reply_memory`** until the client has read them. One that finds no memory is answered with 53200, after its statement ran.
 - **The gateway raises its limit on open files** to the hard limit at the start: a client needs two of them now.
 - **A route can be created without replacing one**: `PUT` of a route with `If-None-Match: *` answers 412 when the database has a route.
+- **A login past its database's connection limit on the shard is refused itself**, with 53300, and not at its first statement. A login with a route opens its session on the shard at once for this, so **an idle client counts among the tenant's `connections`**: look at the limit where a pool keeps many idle connections.
 - **A large message or a login that stops arriving ends its connection**, and one database's clients can hold only their share of `large_message_memory`.
 
 ### Studio

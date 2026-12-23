@@ -325,6 +325,11 @@ pub enum Request {
     /// `53200` when it has none in time. Only for a large one
     /// ([`RESERVE_FROM`]). A shard that does not know the request refuses it
     /// ([`PROTOCOL`]), and the message is sent as it always was.
+    ///
+    /// Of no bytes, for a session the gateway kept: its next client has
+    /// logged in. It takes its place among its database's connections, or is
+    /// refused `53300`, as its first message would (an older shard waits for
+    /// that).
     Reserve { session: u64, bytes: u64 },
 }
 
