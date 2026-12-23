@@ -62,7 +62,7 @@ use super::file_gate::{DirOp, FileGate, blocking, dir_op, failpoint};
 use super::gate_word::{GateState, PublishEnd, SealEnd, SealKind, SealStart};
 use super::identity::Identity;
 use super::marker::{self, Append, CleanRecord, LogState, MarkerScan};
-use super::snapshot::{self, SectionKind};
+use super::snapshot_file::{SectionSink, SnapshotFile};
 
 /// The tunables of §3 (`index_snapshot.*`), process-wide, changed by `SET
 /// CONFIG index_snapshot.<key> = …`.
@@ -212,12 +212,6 @@ impl SealOutcome {
     }
 }
 
-/// What a seal captured: the identity and the sections, in table order.
-pub struct Capture {
-    pub identity: Identity,
-    pub sections: Vec<(SectionKind, u16, Vec<u8>)>,
-}
-
 /// What a seal needs of the table whose file set it seals. Implemented by
 /// the row layer's `SealParts` (one per open instance).
 pub trait SealTarget: Send + Sync {
@@ -251,8 +245,10 @@ pub trait SealTarget: Send + Sync {
     fn barrier(&self) -> io::Result<()>;
     /// The database's root directory, where `incompat::check` reads.
     fn root_dir(&self) -> Option<PathBuf>;
-    /// §3 step 5's sample, after the landing.
-    fn capture(&self) -> impl Future<Output = io::Result<Capture>> + Send;
+    /// §3 step 5's sample, after the landing: the sections go into `sink` in
+    /// table order, their number first ([`SectionSink::expect`]), and the
+    /// identity is returned.
+    fn capture(&self, sink: &mut dyn SectionSink) -> impl Future<Output = io::Result<Identity>> + Send;
 }
 
 /// A named failpoint at `path` (`core::power_loss::failpoint`), for a
@@ -423,23 +419,24 @@ async fn sealed<T: SealTarget>(t: &T, gate: &Arc<FileGate>, kind: SealKind) -> R
     // Step 4.
     blocking(|| t.barrier())?;
     check_cancel(gate)?;
-    // Step 5. A capture that a writer cancelled midway is a skip.
-    let capture = match t.capture().await {
-        Ok(c) => c,
+    // Step 5, into `.ixs.tmp` as it is produced. A capture that a writer
+    // cancelled midway is a skip.
+    let tmp = gate.ixs_tmp_path().expect("a file set with files");
+    let ixs = gate.ixs_path().expect("a file set with files");
+    let ixm = gate.ixm_path().expect("a file set with files");
+    let mut file = SnapshotFile::new(&tmp);
+    let captured = t.capture(&mut file).await;
+    let written = captured.and_then(|identity| {
+        let written = blocking(|| file.finish(identity, &|| gate.word().load().cancelled()))?;
+        Ok((identity, written))
+    });
+    let (identity, written) = match written {
+        Ok(w) => w,
         Err(e) => {
             check_cancel(gate)?;
             return Err(e.into());
         }
     };
-    check_cancel(gate)?;
-    let sections: Vec<(SectionKind, u16, &[u8])> =
-        capture.sections.iter().map(|(k, o, b)| (*k, *o, b.as_slice())).collect();
-    let bytes = snapshot::encode(capture.identity, &sections);
-    let footer = u64::from_le_bytes(bytes[bytes.len() - snapshot::FOOTER_LEN..].try_into().expect("eight bytes"));
-    let tmp = gate.ixs_tmp_path().expect("a file set with files");
-    let ixs = gate.ixs_path().expect("a file set with files");
-    let ixm = gate.ixm_path().expect("a file set with files");
-    blocking(|| write_tmp(&tmp, &bytes))?;
     check_cancel(gate)?;
     // Step 6.
     blocking(|| publish_ixs(&tmp, &ixs))?;
@@ -451,9 +448,9 @@ async fn sealed<T: SealTarget>(t: &T, gate: &Arc<FileGate>, kind: SealKind) -> R
     }
     publishing(gate, kind).await?;
     let record = CleanRecord {
-        identity: capture.identity,
-        snapshot_len: bytes.len() as u64,
-        footer,
+        identity,
+        snapshot_len: written.len,
+        footer: written.footer,
     };
     match blocking(|| append_clean(&ixm, &scan, record)) {
         Ok(()) => {}
@@ -496,28 +493,6 @@ async fn publishing(gate: &FileGate, kind: SealKind) -> Result<(), Ended> {
             },
         }
     }
-}
-
-/// `.ixs.tmp`, written whole and fdatasynced (§3 steps 5 and 6).
-fn write_tmp(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    dir_op(DirOp::Create(tmp));
-    let mut f = std::fs::File::create(tmp)?;
-    let step = (settings::writeback_mb() as usize).saturating_mul(1 << 20).max(1 << 20);
-    let mut done = 0usize;
-    for chunk in bytes.chunks(step) {
-        f.write_all(chunk)?;
-        // Start writeback of what is written, so the fdatasync below has
-        // little left and a large snapshot never queues gigabytes ahead of
-        // a writer's commit fsync on the same device (P12).
-        crate::core::wal::start_writeback(&f, done as u64, chunk.len() as u64);
-        done += chunk.len();
-    }
-    let _ = done;
-    failpoint("snapshot_before_fsync", tmp)?;
-    let _synced = crate::core::sync_audit::note("index_store.snapshot", tmp);
-    f.sync_data()?;
-    failpoint("snapshot_after_fsync", tmp)
 }
 
 /// Renames `.ixs.tmp` over `.ixs` and fsyncs the directory.

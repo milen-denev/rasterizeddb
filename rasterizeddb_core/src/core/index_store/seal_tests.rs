@@ -17,6 +17,7 @@ use crate::core::filter::{FilterConfig, TableFilters};
 use crate::core::index_store::gate_word::{GateState, SealKind};
 use crate::core::index_store::identity::VersionTuple;
 use crate::core::index_store::marker::{LogState, MarkerRecord};
+use crate::core::index_store::snapshot::{self, SectionKind};
 use crate::core::power_loss::failpoint::{self, Outcome};
 use crate::core::power_loss::image::{CrashPoint, Recorder};
 use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
@@ -605,6 +606,83 @@ async fn a_stop_seals_all_databases_together_and_one_failure_stops_no_other() {
     let [a, b] = dbs;
     close(one.path(), a);
     close(two.path(), b);
+}
+
+/// The file a seal publishes is, byte for byte, the snapshot built whole in
+/// memory from the same table: the stream changed nothing a reader sees.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_snapshot_is_the_buffered_ones_bytes() {
+    use crate::core::index_store::snapshot_file::Kept;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "seal_stream").await;
+    let t = seeded(&db, "s", 3_000).await;
+    exec(&db, "CREATE INDEX s_v ON s (v)").await;
+    exec(&db, "CREATE INDEX s_s ON s USING hash (s)").await;
+    exec(&db, "DELETE FROM s WHERE id < 50").await;
+    let t = {
+        drop(t);
+        table(&db, "s")
+    };
+    ready(&t).await;
+    t.quiesce_for_shutdown().await;
+    let sealed = checkpoint(&db, "s").await;
+    assert!(matches!(sealed[0].outcome, SealOutcome::Published), "{:?}", sealed[0].outcome);
+    let mut kept = Kept::default();
+    let identity = t.data().unwrap().seal_parts().capture(&mut kept).await.unwrap();
+    assert!(!kept.sections.is_empty());
+    let want = snapshot::encode(identity, &kept.slices());
+    let got = std::fs::read(dir.path().join("s.ixs")).unwrap();
+    assert!(got == want, "{} bytes streamed, {} built whole", got.len(), want.len());
+    proven(dir.path(), "s");
+    drop(t);
+    close(dir.path(), db);
+}
+
+/// A disk that fills halfway through a snapshot, and a cancel halfway: the
+/// seal ends as before the stream, with nothing left of the file, and the
+/// next one publishes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_cut_halfway_leaves_nothing_and_the_next_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), "seal_halfway").await;
+    let t = seeded(&db, "h", 200).await;
+    t.quiesce_for_shutdown().await;
+    let gone = |what: &str| assert!(!dir.path().join("h.ixs.tmp").exists(), "{what}: h.ixs.tmp was left");
+    {
+        let full = failpoint::arm(
+            "test.snapshot_piece",
+            dir.path(),
+            1,
+            StdArc::new(|_: &failpoint::Hit<'_>| Outcome::Fail(std::io::Error::from(std::io::ErrorKind::StorageFull))),
+        );
+        let sealed = checkpoint(&db, "h").await;
+        assert_eq!(full.fired(), 1);
+        assert!(matches!(sealed[0].outcome, SealOutcome::Failed(_)), "{:?}", sealed[0].outcome);
+        assert_eq!(t.gate().state(), GateState::Dirty);
+        gone("a full disk");
+    }
+    {
+        let word = t.gate().word().clone();
+        let cancel = failpoint::arm(
+            "test.snapshot_piece",
+            dir.path(),
+            1,
+            StdArc::new(move |_: &failpoint::Hit<'_>| {
+                word.cancel_seal();
+                Outcome::Continue
+            }),
+        );
+        let sealed = checkpoint(&db, "h").await;
+        assert_eq!(cancel.fired(), 1);
+        assert!(matches!(sealed[0].outcome, SealOutcome::Skipped(Skip::Cancelled)), "{:?}", sealed[0].outcome);
+        assert_eq!(t.gate().state(), GateState::Dirty);
+        gone("a cancel");
+    }
+    let sealed = checkpoint(&db, "h").await;
+    assert!(matches!(sealed[0].outcome, SealOutcome::Published), "{:?}", sealed[0].outcome);
+    proven(dir.path(), "h");
+    drop(t);
+    close(dir.path(), db);
 }
 
 /// A deadline that has passed seals nothing, reports every file set as

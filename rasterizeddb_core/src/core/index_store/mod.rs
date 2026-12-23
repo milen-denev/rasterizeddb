@@ -58,6 +58,7 @@ pub mod open_proof;
 pub mod seal;
 pub mod seal_queue;
 pub mod snapshot;
+pub mod snapshot_file;
 
 #[cfg(test)]
 mod gate_source_tests;

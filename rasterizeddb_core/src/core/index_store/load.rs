@@ -97,8 +97,9 @@ use super::gate_word::GateState;
 use super::index_section;
 use super::open_proof::Proven;
 use super::snapshot::{self, SectionEntry, SectionKind};
+use super::snapshot_file::{PIECE, SectionSink};
 use crate::core::index::TableIndexes;
-use crate::core::index::sorted::Sorted;
+use crate::core::index::sorted::{Sorted, SortedReject};
 
 /// The settings of the load (`index_snapshot.*`), process-wide, changed by
 /// `SET CONFIG index_snapshot.<key> = …` and the server's flags.
@@ -1129,12 +1130,95 @@ where
     }
 }
 
-/// The INDEX sections of `indexes`, in `for_schema` order (§3 step 5): each
-/// index through C3 into [`index_section`] bytes, `CANCEL` checked every
-/// block. `Ok(None)` when the seal was cancelled meanwhile.
-pub fn capture_sections(indexes: &TableIndexes, gate: &FileGate) -> io::Result<Option<Vec<(SectionKind, u16, Vec<u8>)>>> {
+/// Why an index's stream ended before its last part.
+enum Ended {
+    Cancelled,
+    Order(SortedReject),
+    Io(io::Error),
+}
+
+/// One index's stream on its way into `sink`, a piece at a time.
+struct Streaming<'a> {
+    w: index_section::SectionWriter,
+    sink: &'a mut dyn SectionSink,
+    parts: usize,
+    /// Kept whole, for a test that rewrites the section's bytes.
+    whole: bool,
+}
+
+impl Streaming<'_> {
+    fn part(&mut self, part: Sorted<'_, &[u8]>, gate: &FileGate) -> Result<(), Ended> {
+        self.parts += 1;
+        if self.parts % crate::core::index::sorted::SORTED_BLOCK == 0 && gate.word().load().cancelled() {
+            return Err(Ended::Cancelled);
+        }
+        self.w.push(part).map_err(Ended::Order)?;
+        if self.w.held() >= PIECE && !self.whole {
+            let sink = &mut *self.sink;
+            self.w.spill(&mut |b: &[u8]| sink.piece(b)).map_err(Ended::Io)?;
+        }
+        Ok(())
+    }
+}
+
+/// One INDEX or GIN section: `stream` runs the index's C3 stream, giving
+/// every part to the closure it is handed. `Ok(false)` when cancelled.
+fn stream_section(
+    kind: SectionKind,
+    ordinal: u16,
+    gate: &FileGate,
+    sink: &mut dyn SectionSink,
+    stream: impl FnOnce(&mut Streaming<'_>) -> Result<(), Ended>,
+) -> io::Result<bool> {
+    // Of an INDEX section only: a GIN section has no older version.
+    #[cfg(test)]
+    let as_version = gate.dir().and_then(hooks::version).filter(|_| kind == SectionKind::Index);
+    #[cfg(not(test))]
+    let as_version: Option<u16> = None;
+    #[cfg(not(test))]
+    let _ = gate;
+    if as_version.is_none() {
+        sink.begin(kind, ordinal, index_section::HEAD_LEN)?;
+    }
+    let mut s = Streaming {
+        w: index_section::SectionWriter::new(),
+        sink,
+        parts: 0,
+        whole: as_version.is_some(),
+    };
+    match stream(&mut s) {
+        Ok(()) => {}
+        Err(Ended::Cancelled) => return Ok(false),
+        Err(Ended::Io(e)) => return Err(e),
+        Err(Ended::Order(r)) => {
+            return Err(io::Error::other(format!("{kind:?} section {ordinal} streamed out of order: {r:?}")));
+        }
+    }
+    let Streaming { w, sink, .. } = s;
+    #[cfg(test)]
+    if let Some(v) = as_version {
+        let bytes = w.finish().map_err(|r| io::Error::other(format!("index {ordinal}: {r:?}")))?;
+        sink.whole(kind, ordinal, &hooks::as_version(bytes, v))?;
+        return Ok(true);
+    }
+    let head = w
+        .finish_spilled(&mut |b: &[u8]| sink.piece(b))?
+        .map_err(|r| io::Error::other(format!("{kind:?} section {ordinal}: {r:?}")))?;
+    sink.end(&head)?;
+    Ok(true)
+}
+
+/// How many sections [`capture_sections`] gives for `indexes`.
+pub fn section_count(indexes: &TableIndexes) -> usize {
+    indexes.list.len() + indexes.gin.len()
+}
+
+/// The INDEX sections of `indexes` into `sink`, in `for_schema` order (§3
+/// step 5): each index through C3 into [`index_section`] bytes, a piece at a
+/// time, `CANCEL` checked every block; then the GIN sections. `Ok(false)`
+/// when the seal was cancelled meanwhile.
+pub fn capture_sections(indexes: &TableIndexes, gate: &FileGate, sink: &mut dyn SectionSink) -> io::Result<bool> {
     blocking(|| {
-        let mut out = Vec::with_capacity(indexes.list.len());
         for (i, ix) in indexes.list.iter().enumerate() {
             // A paged index's section is a reference to a sealed run, written
             // here whole and durable (phase 2), not its entries.
@@ -1151,66 +1235,43 @@ pub fn capture_sections(indexes: &TableIndexes, gate: &FileGate) -> io::Result<O
                         if let Some(v) = gate.dir().and_then(hooks::version).filter(|&v| v != 1) {
                             bytes[..2].copy_from_slice(&v.to_le_bytes());
                         }
-                        out.push((SectionKind::Index, i as u16, bytes));
+                        sink.whole(SectionKind::Index, i as u16, &bytes)?;
                         continue;
                     }
-                    None => return Ok(None),
+                    None => return Ok(false),
                 }
             }
-            let mut w = index_section::SectionWriter::new();
-            let mut parts = 0usize;
-            let streamed = ix.for_each_sorted(|part| {
-                parts += 1;
-                if parts % crate::core::index::sorted::SORTED_BLOCK == 0 && gate.word().load().cancelled() {
-                    return Err(None);
-                }
-                w.push(part).map_err(Some)
-            });
-            match streamed {
-                Ok(()) => {}
-                Err(None) => return Ok(None),
-                Err(Some(r)) => return Err(io::Error::other(format!("index {i} streamed out of order: {r:?}"))),
+            let whole = stream_section(SectionKind::Index, i as u16, gate, sink, |s| {
+                ix.for_each_sorted(|part| s.part(part, gate))
+            })?;
+            if !whole {
+                return Ok(false);
             }
-            #[allow(unused_mut)]
-            let mut bytes = w.finish().map_err(|r| io::Error::other(format!("index {i}: {r:?}")))?;
-            #[cfg(test)]
-            if let Some(v) = gate.dir().and_then(hooks::version) {
-                bytes = hooks::as_version(bytes, v);
-            }
-            out.push((SectionKind::Index, i as u16, bytes));
         }
         // Phase 3: each gin index through its C3 stream, every item as its
         // eight big-endian bytes, which order as the items do, into the
         // INDEX section layout. `captures` admits only gin indexes held in
         // memory, so each streams whole.
         for (i, g) in indexes.gin.iter().enumerate() {
-            let mut w = index_section::SectionWriter::new();
-            let mut parts = 0usize;
-            let streamed = g.for_each_sorted(|part| {
-                parts += 1;
-                if parts % crate::core::index::sorted::SORTED_BLOCK == 0 && gate.word().load().cancelled() {
-                    return Err(None);
-                }
-                let key;
-                let part = match part {
-                    Sorted::Entry(item, slots) => {
-                        key = item.to_be_bytes();
-                        Sorted::Entry(&key[..], slots)
-                    }
-                    Sorted::Unkeyed(slots) => Sorted::Unkeyed(slots),
-                    Sorted::Present(words) => Sorted::Present(words),
-                };
-                w.push(part).map_err(Some)
-            });
-            match streamed {
-                Ok(()) => {}
-                Err(None) => return Ok(None),
-                Err(Some(r)) => return Err(io::Error::other(format!("gin index {i} streamed out of order: {r:?}"))),
+            let whole = stream_section(SectionKind::Gin, i as u16, gate, sink, |s| {
+                g.for_each_sorted(|part| {
+                    let key;
+                    let part = match part {
+                        Sorted::Entry(item, slots) => {
+                            key = item.to_be_bytes();
+                            Sorted::Entry(&key[..], slots)
+                        }
+                        Sorted::Unkeyed(slots) => Sorted::Unkeyed(slots),
+                        Sorted::Present(words) => Sorted::Present(words),
+                    };
+                    s.part(part, gate)
+                })
+            })?;
+            if !whole {
+                return Ok(false);
             }
-            let bytes = w.finish().map_err(|r| io::Error::other(format!("gin index {i}: {r:?}")))?;
-            out.push((SectionKind::Gin, i as u16, bytes));
         }
-        Ok(Some(out))
+        Ok(true)
     })
 }
 

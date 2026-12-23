@@ -1068,6 +1068,17 @@ checkpoint then works on up to 8 logs at once and leaves out a log that holds
 no record.
 
 
+**Written as a stream (1.2.10).** Steps 5 and 6 above no longer build the
+snapshot in memory first: `index_store::snapshot_file` writes each section
+into `.ixs.tmp` as its index is read out, 256 KiB at a time, and fills in
+afterwards what is known only then: a section's entry count, and the header,
+whose length follows from the number of sections. The footer covers the
+header, so the file is read back once, from the page cache, before the
+fdatasync. The bytes and the format version are the same as before, so an
+older release reads the file. What a seal holds is the filter's image, a hash
+index's keys while they are sorted, and one piece. A key/value table's
+snapshot is one value in its store and is still built whole.
+
 **As built (B13).** Seal and publish write FILTER-only snapshots; nothing
 loads them yet (B14). `index_store::seal` is the sequence, over a
 `SealTarget` the row layer implements per open instance
