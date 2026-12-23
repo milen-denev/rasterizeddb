@@ -412,6 +412,17 @@ fn substitute(
             }
             let word = text[i..j].to_ascii_lowercase();
             let after_dot = i > 0 && bytes[i - 1] == b'.';
+            // `to_jsonb(NEW)`, `NEW IS DISTINCT FROM OLD`, `SELECT NEW.*`.
+            let star = text[j..].starts_with(".*");
+            if !after_dot && (star || !matches!(bytes.get(j), Some(b'.' | b'('))) {
+                let record = |word: &str| held_record(word, ctx, new, old, vars);
+                if let Some(held) = record(&word)
+                    && let Some(end) = write_record(&mut out, text, i, if star { j + 2 } else { j }, star, &held, &record)
+                {
+                    i = end;
+                    continue;
+                }
+            }
             if !after_dot && !ctx.function && (word == "new" || word == "old") && bytes.get(j) == Some(&b'.') {
                 // `NEW.col` or `NEW."Col"`.
                 let mut k = j + 1;
@@ -483,7 +494,9 @@ fn substitute(
                         };
                         let prefix = format!("{word}.");
                         let field = format!("{prefix}{column}");
-                        match vars.iter().rev().find(|(name, _, _)| *name == field) {
+                        let named = |name: &str| name.strip_prefix(prefix.as_str()).is_some_and(|n| same_column(n, &column));
+                        let found = vars.iter().rev().find(|(name, _, _)| *name == field);
+                        match found.or_else(|| vars.iter().rev().find(|(name, _, _)| named(name))) {
                             Some((_, ty, value)) => out.push_str(&variable_literal(ty, value)),
                             None if vars.iter().any(|(name, _, _)| name.starts_with(&prefix)) => {
                                 return Err(("42703".into(), format!("record \"{word}\" has no field \"{column}\"")));
@@ -504,6 +517,230 @@ fn substitute(
         i += ch.len_utf8();
     }
     Ok(out)
+}
+
+/// A column of a row a function holds.
+struct HeldColumn {
+    name: String,
+    value: Option<String>,
+    /// The value as an expression reads it, and as a document shows it.
+    read: String,
+    shown: String,
+}
+
+/// A row a function holds; `None` for a NULL one.
+type Held = Option<Vec<HeldColumn>>;
+
+/// The row `word` names in a function: `NEW` and `OLD` of a row trigger, and
+/// a `record` variable. `None` where it names none.
+fn held_record(
+    word: &str,
+    ctx: &Context<'_>,
+    new: Option<&Values>,
+    old: Option<&Values>,
+    vars: &[(String, String, Option<String>)],
+) -> Option<Held> {
+    if !ctx.function && ctx.row_level && (word == "new" || word == "old") {
+        let Some(row) = (if word == "new" { new } else { old }) else { return Some(None) };
+        let columns = row.iter().map(|(name, value)| {
+            let f = field(ctx.fields, name);
+            HeldColumn {
+                name: name.clone(),
+                value: value.clone(),
+                read: literal(value, f.and_then(read_cast_of)),
+                shown: literal(value, f.and_then(|f| shown_cast_of(f, value)).as_deref()),
+            }
+        });
+        return Some(Some(columns.collect()));
+    }
+    let (_, ty, _) = vars.iter().rev().find(|(name, _, _)| name == word)?;
+    if ty != RECORD {
+        return None;
+    }
+    let columns: Vec<HeldColumn> = vars
+        .iter()
+        .filter_map(|(name, ty, value)| {
+            let name = name.strip_prefix(word)?.strip_prefix('.')?;
+            let read = variable_literal(ty, value);
+            Some(HeldColumn { name: name.to_string(), value: value.clone(), shown: read.clone(), read })
+        })
+        .collect();
+    // One not assigned yet is NULL.
+    Some((!columns.is_empty()).then_some(columns))
+}
+
+/// The type a value of `field` is a document's member as: with its scale, its
+/// padding or its elements.
+fn shown_cast_of(field: &crate::core::row::schema::SchemaField, value: &Option<String>) -> Option<String> {
+    use crate::core::rql::type_modifier::TextTypmod;
+    match (field.text_typmod(), field.scale) {
+        (Some(t @ (TextTypmod::Element(_) | TextTypmod::Bpchar(1..))), _) => Some(t.type_name()),
+        // (A number of more digits is as its column stores it.)
+        (_, Some(scale))
+            if field.db_type == crate::core::db_type::DbType::DECIMAL
+                && scale <= 18
+                && value.as_ref().is_some_and(|v| v.len() < 20) =>
+        {
+            Some(format!("numeric(38,{scale})"))
+        }
+        _ => read_cast_of(field).map(str::to_string),
+    }
+}
+
+/// Writes the whole row `held` where `text[at..end]` names it, in the forms
+/// that read one: an argument of a JSON function, `IS [NOT] NULL`, a
+/// comparison with another row, and `NEW.*` (`star`) as a list of values.
+/// Answers where the text goes on, `None` where the row is used another way.
+fn write_record(
+    out: &mut String,
+    text: &str,
+    at: usize,
+    end: usize,
+    star: bool,
+    held: &Held,
+    record: &dyn Fn(&str) -> Option<Held>,
+) -> Option<usize> {
+    const JSON: &[&str] = &[
+        "to_json", "to_jsonb", "row_to_json", "json_build_object", "jsonb_build_object", "json_build_array", "jsonb_build_array",
+        "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg",
+    ];
+    let before = text[..at].trim_end();
+    let after = text[end..].trim_start();
+    let argument = before.ends_with(|c: char| c == '(' || c == ',') && after.starts_with(|c: char| c == ')' || c == ',');
+    if argument && JSON.iter().any(|f| f.eq_ignore_ascii_case(call_around(text, at))) {
+        match held {
+            None => {
+                // (`row_to_json` takes a row, which NULL is not here.)
+                let (open, call) = (out.trim_end().len(), "row_to_json(");
+                if let Some(start) = open.checked_sub(call.len())
+                    && out.get(start..open).is_some_and(|c| c.eq_ignore_ascii_case(call))
+                {
+                    out.truncate(start);
+                    out.push_str("to_json(");
+                }
+                out.push_str("CAST(NULL AS json)");
+            }
+            Some(columns) if columns.is_empty() => return None,
+            Some(columns) => {
+                let list: Vec<String> = columns.iter().map(|c| format!("{} AS {}", c.shown, quote_ident(&c.name))).collect();
+                out.push_str(&format!("(SELECT held_row FROM (SELECT {}) held_row)", list.join(", ")));
+            }
+        }
+        return Some(end);
+    }
+    // The words after it.
+    let word = |rest: &str| -> usize { rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count() };
+    let past = |rest: &str, wanted: &str| -> Option<usize> {
+        let n = word(rest);
+        rest[..n].eq_ignore_ascii_case(wanted).then(|| rest.len() - rest[n..].trim_start().len())
+    };
+    let truth = |b: bool| if b { "TRUE" } else { "FALSE" };
+    let from = text.len() - after.len();
+    if let Some(is) = past(after, "IS") {
+        let mut k = from + is;
+        let not = past(&text[k..], "NOT");
+        k += not.unwrap_or(0);
+        if past(&text[k..], "NULL").is_some() {
+            let told = match (held, not) {
+                (None, not) => not.is_none(),
+                (Some(columns), None) => columns.iter().all(|c| c.value.is_none()),
+                (Some(columns), Some(_)) => columns.iter().all(|c| c.value.is_some()),
+            };
+            out.push_str(truth(told));
+            return Some(k + "NULL".len());
+        }
+        k += past(&text[k..], "DISTINCT")?;
+        k += past(&text[k..], "FROM")?;
+        let (other, k) = record_at(text, k, record)?;
+        out.push_str(&rows_differ(held, &other, not.is_some()));
+        return Some(k);
+    }
+    if !star && let Some((sign, equal)) = [("<>", false), ("!=", false), ("=", true)].into_iter().find(|(sign, _)| after.starts_with(*sign)) {
+        let k = text.len() - after[sign.len()..].trim_start().len();
+        let (other, k) = record_at(text, k, record)?;
+        match held.is_none() || other.is_none() {
+            true => out.push_str("CAST(NULL AS boolean)"),
+            false => out.push_str(&rows_differ(held, &other, equal)),
+        }
+        return Some(k);
+    }
+    let listed = star
+        && (before.ends_with(|c: char| c == '(' || c == ',')
+            || (before.len() >= 6 && before.as_bytes()[before.len() - 6..].eq_ignore_ascii_case(b"SELECT")))
+        && (after.is_empty() || after.starts_with(|c: char| c == ')' || c == ',' || c == ';') || ["FROM", "WHERE", "INTO"].iter().any(|w| past(after, w).is_some()));
+    if listed && let Some(columns) = held {
+        out.push_str(&columns.iter().map(|c| c.read.as_str()).collect::<Vec<_>>().join(", "));
+        return Some(end);
+    }
+    None
+}
+
+/// The row named at `at` of `text`, as `OLD` or `OLD.*`, and where the text
+/// goes on.
+fn record_at(text: &str, at: usize, record: &dyn Fn(&str) -> Option<Held>) -> Option<(Held, usize)> {
+    let rest = &text[at..];
+    let n = rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    let held = record(&rest[..n].to_ascii_lowercase())?;
+    if rest[n..].starts_with(".*") {
+        return Some((held, at + n + 2));
+    }
+    (!rest[n..].starts_with(|c: char| c == '.' || c == '(')).then_some((held, at + n))
+}
+
+/// Whether two rows are distinct, or with `not` are not: a comparison of the
+/// columns whose text is not the same.
+fn rows_differ(a: &Held, b: &Held, not: bool) -> String {
+    let mut tests: Vec<String> = Vec::new();
+    match (a, b) {
+        (None, None) => {}
+        (Some(a), Some(b)) if a.len() == b.len() => {
+            for (x, y) in a.iter().zip(b) {
+                match (&x.value, &y.value) {
+                    (x, y) if x == y => {}
+                    (Some(_), Some(_)) => tests.push(format!("{} IS DISTINCT FROM {}", x.read, y.read)),
+                    _ => tests.push("TRUE".to_string()),
+                }
+            }
+        }
+        _ => tests.push("TRUE".to_string()),
+    }
+    let differ = match tests.iter().any(|t| t == "TRUE") {
+        true => "TRUE".to_string(),
+        false if tests.is_empty() => "FALSE".to_string(),
+        false => format!("({})", tests.join(" OR ")),
+    };
+    match (not, differ.as_str()) {
+        (false, _) => differ,
+        (true, "TRUE") => "FALSE".to_string(),
+        (true, "FALSE") => "TRUE".to_string(),
+        (true, _) => format!("(NOT {differ})"),
+    }
+}
+
+/// The name of the function whose parentheses are around `at`; empty where
+/// there is none.
+fn call_around(text: &str, at: usize) -> &str {
+    let bytes = text.as_bytes();
+    let mut open: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < at {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i).or_else(|| crate::core::sql_scan::skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => open.push(i),
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(&open) = open.last() else { return "" };
+    let name = text[..open].trim_end();
+    let n = name.bytes().rev().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    &name[name.len() - n..]
 }
 
 /// What running a trigger function ended with.
@@ -559,8 +796,9 @@ fn assign_row(
         let mut row = row.unwrap_or_else(|| vec![None; names.len()]);
         row.resize(names.len(), None);
         for ((name, oid), value) in names.iter().zip(types.iter().chain(std::iter::repeat(&0))).zip(row) {
-            let cast = cast_of_oid(*oid).unwrap_or("").to_string();
-            vars.push((format!("{prefix}{}", name.to_ascii_lowercase()), cast, value));
+            let array = || crate::core::rql::catalog_model::format_type(i64::from(*oid), None).filter(|t| t.ends_with("[]"));
+            let cast = cast_of_oid(*oid).map(str::to_string).or_else(array).unwrap_or_default();
+            vars.push((format!("{prefix}{name}"), cast, value));
         }
         return Ok(());
     }
