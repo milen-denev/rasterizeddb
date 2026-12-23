@@ -140,3 +140,55 @@ async fn an_upsert_meets_a_row_once() {
     ok(&db, &mut s, "INSERT INTO mv VALUES (1, 'a'), (1, 'b') ON CONFLICT (id) DO UPDATE SET id = 7").await;
     assert_eq!(cells(&db, &mut s, "SELECT * FROM mv ORDER BY id").await, ["1,b", "5,z", "7,x"]);
 }
+
+/// A NULL for a column of a `NOT NULL` domain is refused as the domain's, and
+/// for a column that is `NOT NULL` itself as the column's; the error's fields
+/// name what was violated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_domains_not_null_is_the_domains() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in ["CREATE DOMAIN dn AS INT NOT NULL", "CREATE DOMAIN dp AS INT CHECK (VALUE > 0)", "CREATE DOMAIN \"Big D\" AS INT NOT NULL"] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (k, kind) in KINDS {
+        let t = format!("dm_{k}");
+        make(&db, &mut s, &t, "id INT PRIMARY KEY, a dn, b INT", kind).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1, 1)")).await;
+        for sql in [
+            "INSERT INTO $t VALUES (2, NULL, 2)",
+            "INSERT INTO $t (id) VALUES (2)",
+            "INSERT INTO $t (id, a) VALUES (2, DEFAULT)",
+            "INSERT INTO $t VALUES (2, 2, 2), (3, NULL, 3)",
+            "INSERT INTO $t SELECT 5, NULLIF(b, 1), 5 FROM $t",
+            "INSERT INTO $t VALUES (1, 7, 1) ON CONFLICT (id) DO UPDATE SET a = NULL",
+            "UPDATE $t SET a = NULL",
+            "UPDATE $t SET a = NULLIF(b, 1)",
+            "UPDATE $t SET a = DEFAULT",
+        ] {
+            let sql = sql.replace("$t", &t);
+            assert_eq!(refused(&db, &mut s, &sql).await, ("23502".into(), "domain dn does not allow null values".into()), "{sql}");
+        }
+        assert_eq!(cells(&db, &mut s, &format!("SELECT * FROM {t}")).await, ["1,1,1"], "{t}");
+    }
+    for sql in [
+        "CREATE TABLE own (id INT, b dp NOT NULL, c INT NOT NULL, CONSTRAINT low CHECK (c < 100))",
+        "INSERT INTO own VALUES (1, 1, 1)",
+        "CREATE TABLE both_ (id INT, a dn NOT NULL, z \"Big D\")",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, fields) in [
+        ("INSERT INTO own VALUES (1, NULL, 1)", "C23502|Mnull value in column \"b\" of relation \"own\" violates not-null constraint|spublic|town|cb"),
+        ("UPDATE own SET c = NULL", "C23502|Mnull value in column \"c\" of relation \"own\" violates not-null constraint|spublic|town|cc"),
+        ("INSERT INTO own VALUES (1, 1, 200)", "C23514|Mnew row for relation \"own\" violates check constraint \"low\"|spublic|town|nlow"),
+        ("INSERT INTO own VALUES (1, -1, 1)", "C23514|Mvalue for domain dp violates check constraint \"dp_check\"|spublic|ddp|ndp_check"),
+        ("INSERT INTO both_ VALUES (1, NULL, 1)", "C23502|Mdomain dn does not allow null values|spublic|ddn"),
+        ("INSERT INTO both_ VALUES (1, 1, NULL)", "C23502|Mdomain \"Big D\" does not allow null values|spublic|dBig D"),
+        ("ALTER TABLE own ADD COLUMN z dn", "C23502|Mdomain dn does not allow null values|spublic|ddn"),
+    ] {
+        let e = q(&db, &mut s, sql).await.expect_err(sql);
+        let said: Vec<&str> = e.split('\0').filter(|f| f.starts_with(['C', 'M', 's', 't', 'c', 'd', 'n'])).collect();
+        assert_eq!(said.join("|"), fields, "{sql}");
+    }
+}

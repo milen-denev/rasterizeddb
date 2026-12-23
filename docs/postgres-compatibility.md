@@ -481,7 +481,7 @@ default where the column has none. A violated check is PostgreSQL's 23514,
 a domain (`x::posint`, `CAST(x AS posint)`) is a cast to its base type
 checked against the domain's constraints, as PostgreSQL's: 23514 for a
 check, 23502 `domain d does not allow null values` for a NULL cast to a
-`NOT NULL` domain.
+`NOT NULL` domain or stored in a column of one.
 
 `ALTER DOMAIN name` changes the domain and every column of it, in one
 statement that a failure (or a block's `ROLLBACK`) takes back whole: `ADD
@@ -503,8 +503,6 @@ Where it differs from PostgreSQL:
   domain is refused (0A000), as is `ALTER COLUMN … TYPE <domain>`. A column
   whose own default is written the same as the domain's follows `SET
   DEFAULT` as if it had none.
-- A domain's `NOT NULL` reports the column's 23502 message, not `domain d
-  does not allow null values`.
 - Domain statements are refused over the native protocol.
 
 ### Cursors

@@ -31538,7 +31538,14 @@ async fn insert_row_resolved(
         // A value the column cannot hold is reported as PostgreSQL
         // reports it — the reason, and through it the SQLSTATE — rather
         // than as the generic mismatch every refusal used to become.
-        if let Some(reason) = crate::core::rql::lexer_ir::take_refusal() {
+        if let Some(mut reason) = crate::core::rql::lexer_ir::take_refusal() {
+            // The row's reader knows no table: a default that gave NULL.
+            if reason.starts_with("null value in column \"")
+                && let Some(column) = reason.strip_suffix(" violates not-null constraint")
+                && !column.contains("\" of relation \"")
+            {
+                reason = format!("{column} of relation \"{table_name}\" violates not-null constraint");
+            }
             let mut result = vec![3u8];
             result.extend_from_slice(reason.as_bytes());
             return result;

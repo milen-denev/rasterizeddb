@@ -9503,6 +9503,15 @@ where
         }
         None => (sqlstate, message),
     };
+    // And its NOT NULL. (Boxed as below: only a failure pays.)
+    let null_message = match state.catalog.get(&state.database_name) {
+        Some(database) if sqlstate == "23502" => {
+            let tx = state.current_tx();
+            Box::pin(crate::core::rql::domains::null_violation(&database, message, &state.error_text, tx)).await
+        }
+        _ => None,
+    };
+    let message = null_message.as_deref().unwrap_or(message);
     // A name that is no column or function, which the engine's readers word
     // their own way: PostgreSQL's 42703 or 42883 (`undefined_names`).
     let diagnosed = undefined_names::subject(message).and_then(|function| {
@@ -23671,6 +23680,37 @@ fn quoted_constraint(message: &str) -> Option<&str> {
     Some(&message[at..at + end]).filter(|n| !n.is_empty())
 }
 
+/// The schema (`s`), table (`t`), column (`c`) and domain (`d`) that the
+/// message of a not-null or check violation names; none for any other text,
+/// such as a function's own.
+fn violated(message: &str) -> Vec<(u8, String)> {
+    let quoted = |text: &str| text.split_once('"').map(|(name, rest)| (name.to_string(), rest.to_string()));
+    let of_relation = || {
+        let text = ["null value in column \"", "column \""].iter().find_map(|lead| message.strip_prefix(lead));
+        if let Some((column, rest)) = text.and_then(|t| quoted(t)) {
+            let (table, rest) = quoted(rest.strip_prefix(" of relation \"")?)?;
+            return matches!(rest.as_str(), " violates not-null constraint" | " contains null values")
+                .then(|| vec![(b't', table), (b'c', column)]);
+        }
+        if let Some(text) = message.strip_prefix("new row for relation \"") {
+            let (table, rest) = quoted(text)?;
+            return rest.starts_with(" violates check constraint \"").then(|| vec![(b't', table)]);
+        }
+        let (_, rest) = quoted(message.strip_prefix("check constraint \"")?)?;
+        let (table, rest) = quoted(rest.strip_prefix(" of relation \"")?)?;
+        (rest == " is violated by some row").then(|| vec![(b't', table)])
+    };
+    let of_domain = || {
+        let name = message
+            .strip_prefix("domain ")
+            .and_then(|m| m.strip_suffix(" does not allow null values"))
+            .or_else(|| Some(message.strip_prefix("value for domain ")?.split_once(" violates check constraint \"")?.0))?;
+        Some(vec![(b'd', crate::core::sql_scan::bare_name(name))])
+    };
+    let Some(named) = of_relation().or_else(of_domain) else { return Vec::new() };
+    std::iter::once((b's', "public".to_string())).chain(named).collect()
+}
+
 /// A foreign key violation's message split as PostgreSQL sends it.
 struct ForeignKeyFields<'m> {
     /// The message without the key.
@@ -23789,6 +23829,15 @@ where
         payload.push(b'P');
         payload.extend_from_slice(position.to_string().as_bytes());
         payload.push(0);
+    }
+
+    // What a NOT NULL or CHECK violation names, as fields of its own.
+    if matches!(sqlstate, "23502" | "23514") {
+        for (field, name) in violated(message) {
+            payload.push(field);
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+        }
     }
 
     // The constraint an integrity error names, as its own field: what an ORM
