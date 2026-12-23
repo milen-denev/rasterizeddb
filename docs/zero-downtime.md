@@ -67,7 +67,7 @@ What is left without a hold: a gateway connection that sent nothing during the w
 
 A stopping shard waits for its gateways to learn of the stop, so its stop takes up to about 0.4 s longer than before.
 
-**Upgrade the gateways before the shards.** A 1.2.6 gateway in front of a 1.2.7 shard passes the shard's `57P01` refusal to the client as an error during a stop, where it reported a lost connection before.
+**From 1.2.6, upgrade the gateways before the shards.** From 1.2.7 on either order is safe ([which to choose](gateway.md#gateways-and-shards-of-different-versions)). A 1.2.6 gateway in front of a 1.2.7 shard passes the shard's `57P01` refusal to the client as an error during a stop, where it reported a lost connection before.
 
 Counters: `shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms`.
 
@@ -114,6 +114,57 @@ The test in the tree (`rasterizeddb_core/tests/handover.rs`) hands a server unde
 ### Restarting
 
 A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, writes the index snapshots and checkpoints the log, so the new process starts without a replay or an index rebuild. To make that invisible to an application, put a gateway in front of the server (a one-shard cluster) and use `shard_down_wait_secs`, or let the application's pool reconnect and retry.
+
+## What the applications need
+
+A session ends when the process that holds it is replaced, unless a gateway stands in front. An application notices nothing if its connection pool looks at a connection before it hands it out, and if the code repeats only what certainly did not run.
+
+RasterizedDB's own clients need no setting: the .NET driver, the JavaScript client and the Rust client replace a connection that was closed meanwhile before they send a statement (`Check Connection=false` turns it off in .NET).
+
+For other clients, these settings were tried while a gateway under load was handed over:
+
+| Client | Setting |
+|---|---|
+| SQLAlchemy | `create_engine(url, pool_pre_ping=True)` |
+| Apache Commons DBCP2 | `testOnBorrow=true` with `validationQuery=SELECT 1` |
+| node-postgres | `pool.on('error', ...)`: without a handler, an idle connection that is closed ends the Node process. The pool replaces the connection by itself; a statement sent at that very moment can still fail with `57P01`. |
+
+A connect timeout must be longer than the pause: a new connection may wait in the socket's queue, or for a held shard.
+
+Which errors allow another try is listed under [What clients must do](high-availability.md#what-clients-must-do).
+
+## A server in a container
+
+A container cannot pass its sockets to another one, so replacing it refuses connections until the new server is up. [With a gateway in front](docker.md#with-a-gateway-in-front) the same replacement is a pause.
+
+## The units
+
+The units in `deploy/cloud/systemd` and `packaging/arch` have what a handover needs. In a unit of your own:
+
+- `NotifyAccess=main`: without it the running process may not name its successor, and the handover is refused.
+- `Restart=always`, for a gateway above all. With `on-failure`, a successor from 1.2.9 or older that dies while the old process still drains is not started again, because the old process then ends without an error.
+- `TimeoutStopSec` above every deadline inside: 60 for a server with `--stop-deadline-secs 50`, 60 for a gateway with `drain_secs = 30`.
+
+`deploy/cloud/install.sh` updates a host this way by itself and falls back to a restart where a handover is not possible ([the kit's page](../deploy/cloud/README.md#upgrades)).
+
+## Going back to an older version
+
+A new version may have written something that an older one cannot read. The older program then refuses to start, and if it has already replaced the new one, nothing serves. So ask before you go back, and ask the **new** program, since the old one does not know what came after it:
+
+```
+$ rasterizeddb --data-dir-oldest /var/lib/rasterizeddb
+1.2.9
+```
+
+It prints the oldest version that can open everything in the directory, on one line, and exits 0. It reads the default database, every other database and the bases of branches, takes no lock and changes nothing, so it can be asked while the server runs.
+
+- **The version you want is that one or newer:** install it and restart. A handover to an older version works too, when that one is 1.2.10 or later.
+- **It is older:** do not go back. Keep the new version, or restore a backup made before the update into another directory ([S3 backups](s3-backup.md)).
+- **It prints nothing and exits 1:** there is no answer, and the reason is on standard error: the directory is no data directory, a database cannot be read (its customer's key is missing), or a file is damaged. Do not go back without finding out. It is no permission.
+
+What decides is what the databases use, not which version wrote last: a server of 1.2.10 whose tables use nothing new can go back to 1.2.9. Take the settings out as well that the older version does not know: a gateway of 1.2.9 does not start with a key it cannot name ([Gateways and shards of different versions](gateway.md#gateways-and-shards-of-different-versions)).
+
+`install.sh` keeps the program it replaces beside the new one as `<program>.prev`, and refuses to install a version that is older than the directory allows. `--allow-older` overrides that, when you know better.
 
 ## Limits
 
