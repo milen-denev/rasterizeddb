@@ -5,6 +5,8 @@
 //! and the *same* document comes back — including the shapes shredding could
 //! not hold, which is the whole reason the default changed.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

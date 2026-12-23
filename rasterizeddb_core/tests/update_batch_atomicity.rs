@@ -11,6 +11,8 @@
 //!
 //! Its own binary because the threshold is process-wide (set once).
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS, WAL_CHECKPOINT_BYTES,
     core::{database::Database, rql::{executor::execute, lexer_s1::recognize_query_purpose}},

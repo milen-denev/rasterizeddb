@@ -9,6 +9,8 @@
 //! reported success and the row was corrupt, which is the failure mode this
 //! file exists to keep out.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

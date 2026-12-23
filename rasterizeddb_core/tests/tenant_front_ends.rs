@@ -6,6 +6,8 @@
 //! clients are written out here: what is checked is what the server puts on
 //! the wire, code and words.
 
+#![recursion_limit = "256"]
+
 #![cfg(all(unix, feature = "mysql_wire", feature = "mssql_wire"))]
 
 use std::path::Path;

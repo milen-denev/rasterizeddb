@@ -2,6 +2,8 @@
 //! worker threads' arenas back to the kernel. A binary of its own so that no
 //! other test's allocations move the resident size between the readings.
 
+#![recursion_limit = "256"]
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn a_trim_gives_freed_arena_memory_back() {

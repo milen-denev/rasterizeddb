@@ -12,6 +12,8 @@
 //! on parallel threads, so each takes `SERIAL` for its duration — otherwise one
 //! test's `clear_cache()` lands in the middle of another's warm-up.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     cache::query_cache,

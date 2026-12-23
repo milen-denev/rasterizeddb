@@ -15,6 +15,8 @@
 //! clause whenever the second instance's generation equals a stamp the first
 //! left under it. Every probe must answer with every matching row.
 
+#![recursion_limit = "256"]
+
 use std::path::Path;
 
 use rasterizeddb_core::core::database::{Database, Relation};

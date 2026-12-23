@@ -9,6 +9,8 @@
 //! No PostgreSQL needed: the plan is built from a source schema as the
 //! catalogue reader would return it.
 
+#![recursion_limit = "256"]
+
 #![cfg(feature = "pg_import")]
 
 mod partition_wire;

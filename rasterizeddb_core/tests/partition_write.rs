@@ -8,6 +8,8 @@
 //! row and statement counts, and the concurrent test stops at a fixed count
 //! or after five seconds, whichever comes first.
 
+#![recursion_limit = "256"]
+
 mod partition_wire;
 
 use std::time::{Duration, Instant};

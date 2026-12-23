@@ -20,6 +20,8 @@
 //! crate computes is one a server actually accepts, and that the hand-rolled
 //! HTTP/1.1 framing survives real responses.
 
+#![recursion_limit = "256"]
+
 #![cfg(feature = "s3_backup")]
 
 use std::sync::Arc;

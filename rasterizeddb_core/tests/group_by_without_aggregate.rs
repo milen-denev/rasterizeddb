@@ -7,6 +7,8 @@
 //! turned the grouped path on was an aggregate call rather than the GROUP BY
 //! itself. sea-orm emits the first form for any `.distinct()` over a column.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{

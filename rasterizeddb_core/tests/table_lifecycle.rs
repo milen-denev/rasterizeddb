@@ -7,6 +7,8 @@
 //! column whose documents kept bringing new keys walked the process to the
 //! descriptor limit. The count below is the proof that it lets go.
 
+#![recursion_limit = "256"]
+
 use rasterizeddb_core::{
     BATCH_SIZE, MAX_PERMITS_THREADS,
     core::{
