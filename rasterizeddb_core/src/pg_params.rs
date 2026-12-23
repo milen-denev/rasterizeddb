@@ -605,15 +605,15 @@ enum Place {
     Sorted,
     /// In a row of a query's `VALUES`.
     Row,
-    /// In a condition, an assignment, a row an `INSERT` writes, a `LIMIT`.
+    /// In a condition, an assignment, a `LIMIT`, or a row an `INSERT` writes,
+    /// which the columns written type.
     Other,
 }
 
 /// Where the bound values of one statement stand, for
 /// [`Places::keeps_type`].
 struct Places {
-    /// The statement is an `INSERT`: the rows of its `VALUES` are typed by
-    /// the columns written.
+    /// The statement is an `INSERT`.
     insert: bool,
     /// The start of the last row read, and what it is: the rows after it in
     /// one `VALUES` are read back to it, not to the first.
@@ -622,7 +622,7 @@ struct Places {
 
 impl Places {
     fn of(sql: &str) -> Places {
-        let head = sql.trim_start().as_bytes();
+        let head = crate::core::sql_scan::after_leading_comments(sql).as_bytes();
         Places { insert: head.len() > 6 && head[..6].eq_ignore_ascii_case(b"INSERT"), row: None }
     }
 
@@ -638,9 +638,14 @@ impl Places {
         let left = operator_run(before.bytes().rev());
         let right = operator_run(after.bytes());
         let arithmetic = left == Beside::Operator || right == Beside::Operator;
+        let number = matches!(ty, "bigint" | "int" | "smallint" | "numeric" | "boolean" | "real" | "float8");
         if !arithmetic {
             if left == Beside::Comparison || right == Beside::Comparison {
-                return false;
+                // Two constants compared are of no column's type: as text
+                // `9 days` is after `10 days`.
+                return !number
+                    && ((right == Beside::Comparison && before_a_constant(after))
+                        || (left == Beside::Comparison && after_a_parameter(before)));
             }
             let word_after = |w: &str| {
                 after.len() >= w.len()
@@ -662,7 +667,6 @@ impl Places {
         if ty == "int" && literal.parse::<i32>().is_ok() {
             return false;
         }
-        let number = matches!(ty, "bigint" | "int" | "smallint" | "numeric" | "boolean" | "real" | "float8");
         // An element's number, which takes no cast there.
         if number && (before.ends_with("->") || before.ends_with("->>")) {
             return false;
@@ -672,9 +676,10 @@ impl Places {
             Place::Listed => true,
             // Alone there a number is a column's position.
             Place::Sorted => !number || arithmetic || called,
-            Place::Row if !self.insert => true,
-            // A number is one with or without its type there.
-            _ => !number && (arithmetic || called),
+            Place::Row => true,
+            // A number is one with or without its type there; a boolean is
+            // written as one.
+            Place::Other => (!number && (arithmetic || called)) || (ty == "boolean" && called),
         }
     }
 
@@ -738,16 +743,14 @@ impl Places {
                             {
                                 return (place, called);
                             }
-                            if self.insert {
-                                return (Place::Row, called);
-                            }
                             row = Some(i);
                         }
                         continue;
                     }
                     if is("VALUES") {
-                        self.row = Some((row.unwrap_or(i), Place::Row));
-                        return (Place::Row, called);
+                        let place = if writes_rows(&before[..start]) { Place::Other } else { Place::Row };
+                        self.row = Some((row.unwrap_or(i), place));
+                        return (place, called);
                     }
                     if ["IN", "ANY", "ALL", "SOME", "CAST", "OVER", "FILTER", "FROM", "JOIN", "LATERAL", "LIMIT", "OFFSET", "WHERE", "ON"]
                         .into_iter()
@@ -801,10 +804,11 @@ impl Places {
                     } else if is("FROM") {
                         from = true;
                     } else if is("VALUES") {
+                        let place = if writes_rows(&before[..i]) { Place::Other } else { Place::Row };
                         if let Some(r) = row {
-                            self.row = Some((r, Place::Row));
+                            self.row = Some((r, place));
                         }
-                        return (Place::Row, called);
+                        return (place, called);
                     } else if ["WHEN", "WHERE", "ON", "SET", "LIMIT", "OFFSET", "INTO", "USING", "JOIN", "UPDATE", "DELETE"].into_iter().any(is) {
                         return (Place::Other, called);
                     }
@@ -814,6 +818,49 @@ impl Places {
         }
         (Place::Other, called)
     }
+}
+
+/// Whether the rows of a `VALUES` written after `before` are an `INSERT`'s
+/// (or a `MERGE`'s), and not a query.
+fn writes_rows(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    if before.ends_with(b")") {
+        // Its columns, or the end of a `WITH`.
+        return before.windows(6).any(|w| w.eq_ignore_ascii_case(b"INSERT"));
+    }
+    !(before.is_empty()
+        || before.ends_with(b"(")
+        || before.ends_with(b"*/")
+        || ["UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT", "FOR"].into_iter().any(|w| ends_with_word(before, w)))
+}
+
+/// Whether the comparison operator that begins `after` has a constant's text
+/// or a parameter on its other side.
+fn before_a_constant(after: &str) -> bool {
+    let other = after.trim_start_matches(is_operator_char).trim_start();
+    other.starts_with('\'') || other.starts_with('$')
+}
+
+/// Whether the comparison operator that ends `before` has a parameter, cast
+/// or not, as the whole of its other side.
+fn after_a_parameter(before: &str) -> bool {
+    let word = |s: &str| s.len() - s.bytes().rev().take_while(|b| is_identifier_byte(*b)).count();
+    let mut left = before.trim_end_matches(is_operator_char).trim_end();
+    let name = word(left);
+    if let Some(cast) = left[..name].strip_suffix("::") {
+        left = cast.trim_end();
+    }
+    let at = word(left);
+    let digits = &left[at..];
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && left[..at]
+            .strip_suffix('$')
+            .is_some_and(|rest| operator_run(rest.trim_end().bytes().rev()) == Beside::Nothing)
+}
+
+fn is_operator_char(c: char) -> bool {
+    matches!(c, '=' | '<' | '>' | '!' | '~' | '+' | '-' | '*' | '/' | '%' | '^' | '|' | '&' | '#' | '@' | '?')
 }
 
 /// What a value stands directly beside.
@@ -827,22 +874,29 @@ enum Beside {
     Operator,
 }
 
+/// Whether a run of operator characters opens (or, read back, closes) a
+/// comment.
+fn is_comment(run: &[u8]) -> bool {
+    run.starts_with(b"--") || run.starts_with(b"/*")
+}
+
 /// The operator the bytes begin with, read towards or away from the value.
 fn operator_run(bytes: impl Iterator<Item = u8>) -> Beside {
     let mut run = [0u8; 4];
     let mut n = 0usize;
     for b in bytes {
-        if !matches!(b, b'=' | b'<' | b'>' | b'!' | b'~' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'|' | b'&' | b'#' | b'@' | b'?') {
+        if !is_operator_char(char::from(b)) {
             break;
         }
         if n == run.len() {
-            return Beside::Comparison;
+            return if is_comment(&run) { Beside::Nothing } else { Beside::Comparison };
         }
         run[n] = b;
         n += 1;
     }
     match &run[..n] {
         b"" => Beside::Nothing,
+        run if is_comment(run) => Beside::Nothing,
         b"+" | b"-" | b"*" | b"/" | b"%" | b"^" | b"||" | b"->" | b">-" | b"->>" | b">>-" | b"#>" | b">#" | b"#>>" | b">>#" | b"#-" | b"-#" => {
             Beside::Operator
         }
@@ -2331,8 +2385,6 @@ mod tests {
         assert_eq!(statement_select_items_text("SELECT $1::bigint AS a", &[0]).as_deref(), Some("SELECT NULL::bigint AS a"));
     }
 
-    /// A cast parameter that is an operand keeps its type where that decides
-    /// the answer or its type, and is a bare literal where a column does.
     #[test]
     fn a_boolean_that_is_a_condition_is_written_as_the_keyword() {
         let one = |sql: &str| inline_params(sql, &[text(OID_BOOL, "1")]).unwrap();
@@ -2340,8 +2392,11 @@ mod tests {
         assert_eq!(one("SELECT id FROM t WHERE ($1) AND id = 1"), "SELECT id FROM t WHERE (true) AND id = 1");
         assert_eq!(one("SELECT id FROM t WHERE NOT $1::bool"), "SELECT id FROM t WHERE NOT true");
         assert_eq!(one("SELECT id FROM t WHERE b = $1"), "SELECT id FROM t WHERE b = 1");
+        assert_eq!(one("UPDATE t SET b = coalesce($1, b)"), "UPDATE t SET b = coalesce(true::boolean, b)");
     }
 
+    /// A cast parameter that is an operand keeps its type where that decides
+    /// the answer or its type, and is a bare literal where a column does.
     #[test]
     fn an_operand_keeps_the_type_it_is_cast_to() {
         let one = |sql: &str, v: &str| inline_params(sql, &[text(0, v)]).unwrap();
@@ -2378,6 +2433,18 @@ mod tests {
             ("SELECT ARRAY[$1::bigint]", "1", "SELECT ARRAY[1::bigint]"),
             ("SELECT $1::boolean", "t", "SELECT 't'::boolean"),
             ("SELECT -$1::bigint", "-1", "SELECT -(-1)::bigint"),
+            ("SELECT $1::date = $1::date", "2024-1-1", "SELECT '2024-1-1'::date = '2024-1-1'::date"),
+            ("SELECT $1::interval < '10 days'", "9 days", "SELECT '9 days'::interval < '10 days'"),
+            ("SELECT $1::int4range @> $1::int4range", "[1,5)", "SELECT '[1,5)'::int4range @> '[1,5)'::int4range"),
+            ("SELECT $1::int = $1::int", "5", "SELECT 5 = 5"),
+            ("SELECT a FROM t WHERE j -> $1::text = $1::jsonb", "a", "SELECT a FROM t WHERE j -> 'a' = 'a'"),
+            ("SELECT a FROM t WHERE d = $1::date -- a day", "2024-01-01", "SELECT a FROM t WHERE d = '2024-01-01' -- a day"),
+            ("SELECT a FROM t WHERE d IN (1, $1::date -- a day\n)", "x", "SELECT a FROM t WHERE d IN (1, 'x' -- a day\n)"),
+            ("/* a */ INSERT INTO t VALUES ($1::date)", "2024-01-01", "/* a */ INSERT INTO t VALUES ('2024-01-01')"),
+            ("WITH q AS (SELECT 1) INSERT INTO t (d) VALUES ($1::date)", "x", "WITH q AS (SELECT 1) INSERT INTO t (d) VALUES ('x')"),
+            ("WITH q AS (SELECT 1) VALUES ($1::date)", "x", "WITH q AS (SELECT 1) VALUES ('x'::date)"),
+            ("INSERT INTO t SELECT * FROM (VALUES (1, $1::date), (2, $1::date)) v", "x", "INSERT INTO t SELECT * FROM (VALUES (1, 'x'::date), (2, 'x'::date)) v"),
+            ("UPDATE t SET b = coalesce($1::bool, b)", "t", "UPDATE t SET b = coalesce('t'::boolean, b)"),
         ] {
             assert_eq!(one(sql, v), expected, "{sql}");
         }
