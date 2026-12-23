@@ -17659,7 +17659,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // A policy's refusals, read back from a statement run for another
         // (a routine's body, a COPY's query).
         if has("violates row-level security policy") { "42501" } else { "0A000" }
-    } else if has("must be owner of table") {
+    } else if has("must be owner of ") {
         "42501"
     } else if has("infinite recursion detected in policy") {
         "42P17"
