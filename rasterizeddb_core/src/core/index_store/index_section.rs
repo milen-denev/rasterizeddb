@@ -586,7 +586,7 @@ const DECODE_WORKERS: usize = 8;
 /// chunk's first key against the last one's), then its tail.
 pub fn decode(bytes: &[u8], n_slots: u64) -> Result<SortedLoad<KeyBuf>, SectionError> {
     let l = layout(bytes)?;
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(DECODE_WORKERS);
+    let workers = crate::core::index_store::load::settings::cores().min(DECODE_WORKERS);
     let mut load = match (l.n_keys, l.tail) {
         (Some(_), Some(_)) if l.stretches.len() > 1 && workers > 1 => {
             // Each chunk's key count, bounded as the layout bounds the

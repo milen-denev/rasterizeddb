@@ -255,6 +255,9 @@ impl DatabaseCatalog {
             customer_keys::prepare(root).await?;
         }
 
+        // The descriptors are counted now and then meanwhile, not every second.
+        let opening_files = crate::core::partition::budget::opening();
+
         // Refusals come back as errors, so the server can say which database
         // would not open and exit, rather than unwinding out of here.
         let default = Database::try_new_named(location, in_memory, default_name).await?;
@@ -287,6 +290,8 @@ impl DatabaseCatalog {
                 databases.insert(name, Entry::new(Arc::new(database)));
             }
         }
+
+        drop(opening_files);
 
         // Databases from before identities get theirs, for the backups made
         // from here on. One that cannot be written is said and the server
