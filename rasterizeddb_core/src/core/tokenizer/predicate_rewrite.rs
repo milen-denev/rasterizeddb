@@ -4779,6 +4779,24 @@ fn typed_constant(item: &str, field: &SchemaField) -> Result<Option<String>, Str
     if cast_literal(item).is_some_and(|(_, ty)| ty == own || EvaluatedOperand::compares(&ty)) {
         return Ok(None);
     }
+    // `CAST('1' AS integer)` as `'1'::integer`, which a list reads as its
+    // value. As a call the list was worked out for every row, and a key's
+    // index was not used: 426 ms for 200 keys of 15,000 rows, and 3 ms so.
+    if called
+        && let Some(written) = crate::core::rql::executor::cast_call_as_suffix(item)
+        && let Some((value, name)) = written.rsplit_once("::")
+        && matches!(
+            crate::core::rql::expr::cast_target(name),
+            Some(DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL)
+        )
+    {
+        // `(-1)::bigint` is an expression to the list, `'-1'::bigint` is not.
+        let whole = value.strip_prefix("(-").and_then(|v| v.strip_suffix(')'));
+        return Ok(Some(match whole.filter(|v| v.bytes().all(|b| b.is_ascii_digit())) {
+            Some(digits) => format!("'-{digits}'::{name}"),
+            None => written,
+        }));
+    }
     let Ok(expr) = parse(item, &[]) else {
         return Ok(None);
     };
@@ -10911,6 +10929,9 @@ mod typed_constant_tests {
             (format!("id = ANY(ARRAY['{A}'::uuid, '{B}'])"), format!("id IN ('{A}', '{B}')")),
             (format!("id <> ALL (ARRAY[CAST('{A}' AS uuid)])"), format!("id NOT IN ('{A}')")),
             ("tm IN (CAST('10:00' AS time))".to_string(), "tm IN ('10:00:00')".to_string()),
+            ("n IN (CAST('1' AS int), 2)".to_string(), "n IN ('1'::int, 2)".to_string()),
+            ("n IN (CAST(-1 AS bigint), CAST(2 AS integer))".to_string(), "n IN ('-1'::bigint, 2::integer)".to_string()),
+            ("n IN (CAST(-1.5 AS integer))".to_string(), "n IN ((-1.5)::integer)".to_string()),
             ("n IN (2::int, NULL::int)".to_string(), "n IN (2::int, NULL)".to_string()),
             ("k IN ('a', NULL::character varying(3))".to_string(), "k IN ('a', NULL)".to_string()),
         ] {
@@ -10927,7 +10948,7 @@ mod typed_constant_tests {
         for clause in [
             format!("id IN ('{A}'::uuid, '{B}'::uuid)"),
             format!("id IN ('{A}')"),
-            "n IN (CAST('1' AS int), 2)".to_string(),
+            "n IN ('1'::int, 2)".to_string(),
             "k IN ('CAST(1 AS uuid)', 'x::uuid')".to_string(),
             format!("n + id IN (CAST('{A}' AS uuid))"),
             format!("k = 'x' || CAST('{A}' AS uuid)"),

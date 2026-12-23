@@ -15271,7 +15271,7 @@ fn batch_key_part(
 /// `CAST(<literal> AS <type>)` as `<literal>::<type>`, when that is all
 /// `text` is: one quoted string or number, and a type of one word (with an
 /// optional length or precision). `None` for anything else.
-fn cast_call_as_suffix(text: &str) -> Option<String> {
+pub(crate) fn cast_call_as_suffix(text: &str) -> Option<String> {
     let t = text.trim();
     if t.len() < 6 || !t[..5].eq_ignore_ascii_case("CAST(") || !t.ends_with(')') {
         return None;
