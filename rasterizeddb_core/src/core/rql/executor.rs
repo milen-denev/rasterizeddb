@@ -18397,6 +18397,8 @@ fn recompute_generated_in_update(
                     let typed = crate::core::rql::generated::as_stored(&value, f);
                     (name, typed)
                 }
+                // A date, a document, an address too says its type.
+                Some(f) if quoted && let Some(typed) = crate::core::rql::generated::typed_constant(value.trim(), f) => (name, typed),
                 // A number goes in as its column stores it, as PostgreSQL
                 // computes a generated column from the stored row: `SET n2 =
                 // 8.345` on a NUMERIC(5,2) is 8.35 to `n2 * 1` and to

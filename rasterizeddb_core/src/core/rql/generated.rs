@@ -256,6 +256,42 @@ fn read_in_this_zone(text: &str, field: &crate::core::row::schema::SchemaField) 
     })
 }
 
+/// `text`, one quoted constant for `field`, saying the column's type, for a
+/// column whose operators and functions are not a text's: `d + 1`, `j ->>
+/// 'k'`, `ip << '10.0.0.0/8'`, `tags[1]`, `length(bytes)`. `None` for any
+/// other column and any other text.
+pub fn typed_constant(text: &str, field: &crate::core::row::schema::SchemaField) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let ty = match field.declared_type() {
+        // A `uuid` is quoted in its one spelling.
+        DbType::UUID if crate::core::rql::expr::is_one_literal(text) => {
+            let bytes = crate::core::value_codec::encode_literal(&DbType::UUID, &crate::core::value_codec::unquote_sql(text))?;
+            return crate::core::rql::subquery::value_to_literal(&DbType::UUID, &bytes);
+        }
+        // `::bit` alone is one bit.
+        DbType::BIT => DbType::VARBIT,
+        t @ (DbType::BOOL
+        | DbType::DATE
+        | DbType::TIME
+        | DbType::TIMETZ
+        | DbType::INTERVAL
+        | DbType::INET
+        | DbType::CIDR
+        | DbType::JSONB
+        | DbType::JSON
+        | DbType::JSONTEXT
+        | DbType::BYTEA
+        | DbType::VARBIT) => t,
+        DbType::ARRAYOF(code) if DbType::from_byte(code) != DbType::BIT => DbType::ARRAYOF(code),
+        t if crate::core::rql::pg_functions::is_range(&t) => t,
+        _ => return None,
+    };
+    if !crate::core::rql::expr::is_one_literal(text) {
+        return None;
+    }
+    Some(format!("{text}::{}", crate::core::rql::lateral::cast_type_name(&ty)?))
+}
+
 /// The literal an input column will actually hold once stored, for a
 /// generation expression to read.
 ///
@@ -345,6 +381,9 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
         if let Some(v) = crate::core::value_codec::parse_float4(unquoted) {
             return format!("{}::real", crate::core::value_codec::quote_sql(&crate::core::value_codec::pg_float4_text(v)));
         }
+    }
+    if let Some(typed) = typed_constant(text, field) {
+        return typed;
     }
     if !numeric || text.eq_ignore_ascii_case("NULL") {
         return literal.to_string();

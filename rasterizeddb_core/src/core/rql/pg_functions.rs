@@ -1327,11 +1327,14 @@ fn structural(args: &[Value]) -> Result<Value, String> {
     // right is at the left's (`'[1,6)' @> r`, `'{1,2}' && tags`).
     if *left_type == DbType::STRING
         && !op.takes_text_operand()
-        && (is_range(right_type) || *right_type == DbType::ARRAY)
+        && (is_range(right_type) || matches!(right_type, DbType::ARRAY | DbType::INET | DbType::CIDR))
         && op.applies_to(right_type)
     {
         let text = String::from_utf8_lossy(left);
         let Some(bytes) = crate::core::value_codec::encode_literal(right_type, &text) else {
+            if matches!(right_type, DbType::INET | DbType::CIDR) {
+                return Err(format!("invalid input syntax for type inet: \"{text}\""));
+            }
             let kind = if *right_type == DbType::ARRAY { "array" } else { "range" };
             return Err(format!("malformed {kind} literal: \"{text}\""));
         };
