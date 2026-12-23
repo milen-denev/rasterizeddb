@@ -4742,22 +4742,7 @@ pub fn static_type(expr: &Expr) -> DbType {
         // recursively, and a chain of `||` grew as three to its length.
         Expr::Concat(lhs, rhs) => {
             let (lt, rt) = (static_type(lhs), static_type(rhs));
-            // `concat_is_jsonb` over the two types already taken.
-            let unknown = |e: &Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
-            if (lt == DbType::JSONB && (rt == DbType::JSONB || unknown(rhs))) || (rt == DbType::JSONB && unknown(lhs)) {
-                DbType::JSONB
-            } else if lt == DbType::TSVECTOR && rt == DbType::TSVECTOR {
-                DbType::TSVECTOR
-            } else if lt == DbType::ARRAY || rt == DbType::ARRAY {
-                DbType::ARRAY
-            } else if (lt == DbType::BYTEA || matches!(**lhs, Expr::Literal { db_type: DbType::STRING, .. }))
-                && (rt == DbType::BYTEA || matches!(**rhs, Expr::Literal { db_type: DbType::STRING, .. }))
-                && (lt == DbType::BYTEA || rt == DbType::BYTEA)
-            {
-                DbType::BYTEA
-            } else {
-                DbType::STRING
-            }
+            concat_type((lhs, &lt), (rhs, &rt))
         }
         Expr::Call(TextFunc::ColumnSize | TextFunc::RelationSize, _) => DbType::I64,
         Expr::Call(TextFunc::Btrim | TextFunc::Ltrim | TextFunc::Rtrim, args)
@@ -5494,7 +5479,25 @@ fn concat_arrays(lhs: (&Expr, Value, bool), rhs: (&Expr, Value, bool)) -> Result
     })
 }
 
-/// Renders a value as the text SQL would print.
+/// The type of `lhs || rhs`, given each side's own.
+fn concat_type((lhs, lt): (&Expr, &DbType), (rhs, rt): (&Expr, &DbType)) -> DbType {
+    let literal = |e: &Expr| matches!(e, Expr::Literal { db_type: DbType::STRING, .. });
+    if concat_of_documents((lhs, lt), (rhs, rt)) {
+        DbType::JSONB
+    } else if *lt == DbType::TSVECTOR && *rt == DbType::TSVECTOR {
+        DbType::TSVECTOR
+    } else if *lt == DbType::ARRAY || *rt == DbType::ARRAY {
+        DbType::ARRAY
+    } else if (*lt == DbType::BYTEA || literal(lhs))
+        && (*rt == DbType::BYTEA || literal(rhs))
+        && (*lt == DbType::BYTEA || *rt == DbType::BYTEA)
+    {
+        DbType::BYTEA
+    } else {
+        DbType::STRING
+    }
+}
+
 /// Whether `lhs || rhs` is `jsonb`'s concatenation rather than text's: both
 /// sides are documents, or one is and the other is a written string — an
 /// `unknown` literal, which PostgreSQL resolves to the other side's type.
@@ -5505,10 +5508,148 @@ fn concat_arrays(lhs: (&Expr, Value, bool), rhs: (&Expr, Value, bool)) -> Result
 /// literal: `SET doc = doc || '{"b":1}'` stored a document with text trailing
 /// it, which read back as the old document, and `SET doc = '{"a":1}' ||
 /// '{"b":1}'` stored text no document reader could open.
-pub(crate) fn concat_is_jsonb(lhs: &Expr, rhs: &Expr) -> bool {
+fn concat_of_documents((lhs, lt): (&Expr, &DbType), (rhs, rt): (&Expr, &DbType)) -> bool {
     let unknown = |e: &Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
-    let document = |e: &Expr| static_type(e) == DbType::JSONB;
-    (document(lhs) && (document(rhs) || unknown(rhs))) || (document(rhs) && unknown(lhs))
+    (*lt == DbType::JSONB && (*rt == DbType::JSONB || unknown(rhs))) || (*rt == DbType::JSONB && unknown(lhs))
+}
+
+/// A side's value as text beside text.
+fn concat_text(e: &Expr, v: &Value) -> String {
+    // A timestamp's text has the `+00` its `cast` to text has, except a
+    // `timestamp` (without time zone) one's (`yields_timestamp`).
+    // A boolean is its cast to text, 'true' or 'false', as PostgreSQL's
+    // `anynonarray || text` casts it (`concat()`, by contrast, uses the
+    // output function: 't'). Through `as_text` it was the stored byte, so
+    // `'x' || f` read back as 'x'.
+    if let Value::Data { bytes, db_type: DbType::BOOL } = v {
+        return bool_text(bytes).to_string();
+    }
+    // A `bytea` beside text is its text, `\x` and hex, as its cast to text is.
+    if let Value::Data { bytes, db_type: DbType::BYTEA } = v {
+        let mut hex = String::with_capacity(2 + bytes.len() * 2);
+        hex.push_str("\\x");
+        for b in bytes {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        return hex;
+    }
+    if let Value::Data { bytes, db_type: DbType::DATETIME } = v
+        && let Ok(raw) = <[u8; 8]>::try_from(bytes.as_slice())
+    {
+        let micros = i64::from_le_bytes(raw);
+        return if yields_timestamp(e) {
+            crate::core::value_codec::format_timestamp_us(micros)
+        } else {
+            crate::core::value_codec::show_timestamptz_us(micros)
+        };
+    }
+    let text = as_text(v);
+    // An address beside text is its cast to text, which has the netmask of a
+    // single host too.
+    if matches!(v, Value::Data { db_type: DbType::INET, .. }) && !text.contains('/') {
+        return format!("{text}/{}", if text.contains(':') { 128 } else { 32 });
+    }
+    text
+}
+
+/// `a || b || c …` for a row, from the left: the type of what is joined so
+/// far is carried on. Asked of the tree at every `||`, it was worked out
+/// again from the first operand each time, for every row.
+fn eval_concat(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, String> {
+    struct Side<'a> {
+        expr: &'a Expr,
+        value: Value,
+        ty: DbType,
+        query: bool,
+    }
+    fn side<'a>(e: &'a Expr, row: &Row, schema: &[SchemaField]) -> Result<Side<'a>, String> {
+        let ty = static_type(e);
+        // A NUMERIC operand is its text at its display scale, as `::text`
+        // gives it (`pg_numeric`): `'x' || (2.50 * 2)` is 'x5.00', and
+        // `'x' || a` over a NUMERIC(10,2) 2.50 'x2.50', where the
+        // engine-scale value's own text gave 'x5' and 'x2.5'.
+        let exact = if ty == DbType::DECIMAL { pg_numeric(e, row, schema)? } else { None };
+        let value = match exact {
+            Some(None) => Value::Null,
+            Some(Some(v)) => Value::Data { bytes: v.to_text().into_bytes(), db_type: DbType::STRING },
+            None => eval(e, row, schema)?,
+        };
+        Ok(Side { expr: e, value, ty, query: is_tsquery(e) })
+    }
+    let mut steps = Vec::new();
+    let mut first = expr;
+    while let Expr::Concat(lhs, rhs) = first {
+        steps.push((&**lhs, &**rhs));
+        first = &**lhs;
+    }
+    let mut left = side(first, row, schema)?;
+    // What the last step joined, when it is text; `left.value` is nothing
+    // then.
+    let mut joined: Option<String> = None;
+    while let Some((lhs, rhs)) = steps.pop() {
+        left.expr = lhs;
+        let right = side(rhs, row, schema)?;
+        // `s := s || s` doubles a value at every turn.
+        let bytes_of = |v: &Value| if let Value::Data { bytes, .. } = v { bytes.len() as u64 } else { 0 };
+        let so_far = joined.as_ref().map_or_else(|| bytes_of(&left.value), |t| t.len() as u64);
+        let _room = crate::core::large_memory::room_for_value(so_far + bytes_of(&right.value), 0)?;
+        let ty = concat_type((left.expr, &left.ty), (right.expr, &right.ty));
+        let query = left.query && right.query;
+        if let Some(text) = &mut joined
+            && left.ty == DbType::STRING
+            && !left.query
+            && !matches!(right.ty, DbType::ARRAY | DbType::JSONB | DbType::TSVECTOR | DbType::BYTEA)
+            && matches!(&right.value, Value::Data { db_type, .. } if !matches!(db_type, DbType::ARRAY | DbType::BYTEA))
+        {
+            // Text and what is only text beside it.
+            text.push_str(&concat_text(right.expr, &right.value));
+            continue;
+        }
+        let a = match joined.take() {
+            Some(text) => Value::Data { bytes: text.into_bytes(), db_type: DbType::STRING },
+            None => std::mem::replace(&mut left.value, Value::Null),
+        };
+        let b = right.value;
+        let array = |ty: &DbType, v: &Value| *ty == DbType::ARRAY || matches!(v, Value::Data { db_type: DbType::ARRAY, .. });
+        let (a_array, b_array) = (array(&left.ty, &a), array(&right.ty, &b));
+        // Strict in NULL, as PostgreSQL is: a NULL operand makes the whole
+        // expression NULL rather than silently vanishing from the result.
+        left.value = if a_array || b_array {
+            concat_arrays((left.expr, a, a_array), (right.expr, b, b_array))?
+        } else if a.is_null() || b.is_null() {
+            Value::Null
+        } else if left.ty == DbType::TSVECTOR && right.ty == DbType::TSVECTOR {
+            Value::Data {
+                bytes: crate::core::text_search::concat_tsvectors(&as_text(&a), &as_text(&b))?.into_bytes(),
+                db_type: DbType::TSVECTOR,
+            }
+        } else if query {
+            Value::Data {
+                bytes: crate::core::text_search::either_tsquery(&as_text(&a), &as_text(&b))?.into_bytes(),
+                db_type: DbType::STRING,
+            }
+        } else if concat_of_documents((left.expr, &left.ty), (right.expr, &right.ty)) {
+            Value::Data { bytes: crate::core::jsonb::concat(&as_jsonb(a)?, &as_jsonb(b)?)?, db_type: DbType::JSONB }
+        } else if let Some((x, y)) = bytea_operands(left.expr, &a, right.expr, &b) {
+            // `bytea || bytea` is the bytes of both, a `bytea`. It was their
+            // raw bytes as text: the client read control characters
+            // (`'\x0102'::bytea || '\x03'::bytea` showed as nothing) where
+            // PostgreSQL answers `\x010203`.
+            let mut bytes = x;
+            bytes.extend_from_slice(&y);
+            Value::Data { bytes, db_type: DbType::BYTEA }
+        } else {
+            let mut text = concat_text(left.expr, &a);
+            text.push_str(&concat_text(right.expr, &b));
+            joined = Some(text);
+            Value::Null
+        };
+        (left.ty, left.query) = (ty, query);
+    }
+    Ok(match joined {
+        Some(text) => Value::Data { bytes: text.into_bytes(), db_type: DbType::STRING },
+        None => left.value,
+    })
 }
 
 /// An operand of `jsonb ||` as an encoded document: a document as it is, a
@@ -10327,109 +10468,7 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             };
             path_value(&document, steps, *as_text, json_text)?
         }
-        Expr::Concat(lhs, rhs) => {
-            // A NUMERIC operand is its text at its display scale, as `::text`
-            // gives it (`pg_numeric`): `'x' || (2.50 * 2)` is 'x5.00', and
-            // `'x' || a` over a NUMERIC(10,2) 2.50 'x2.50', where the
-            // engine-scale value's own text gave 'x5' and 'x2.5'.
-            let operand = |e: &Expr| -> Result<Value, String> {
-                if static_type(e) == DbType::DECIMAL {
-                    if let Some(v) = pg_numeric(e, row, schema)? {
-                        return Ok(match v {
-                            None => Value::Null,
-                            Some(v) => Value::Data { bytes: v.to_text().into_bytes(), db_type: DbType::STRING },
-                        });
-                    }
-                }
-                eval(e, row, schema)
-            };
-            let a = operand(lhs)?;
-            let b = operand(rhs)?;
-            // `s := s || s` doubles a value at every turn.
-            let bytes_of = |v: &Value| if let Value::Data { bytes, .. } = v { bytes.len() as u64 } else { 0 };
-            let _room = crate::core::large_memory::room_for_value(bytes_of(&a) + bytes_of(&b), 0)?;
-            let array_side = |e: &Expr, v: &Value| {
-                static_type(e) == DbType::ARRAY || matches!(v, Value::Data { db_type: DbType::ARRAY, .. })
-            };
-            let (a_array, b_array) = (array_side(lhs, &a), array_side(rhs, &b));
-            // Strict in NULL, as PostgreSQL is: a NULL operand makes the whole
-            // expression NULL rather than silently vanishing from the result.
-            if a_array || b_array {
-                concat_arrays((lhs, a, a_array), (rhs, b, b_array))?
-            } else if a.is_null() || b.is_null() {
-                Value::Null
-            } else if static_type(lhs) == DbType::TSVECTOR && static_type(rhs) == DbType::TSVECTOR {
-                Value::Data {
-                    bytes: crate::core::text_search::concat_tsvectors(&as_text(&a), &as_text(&b))?.into_bytes(),
-                    db_type: DbType::TSVECTOR,
-                }
-            } else if is_tsquery(lhs) && is_tsquery(rhs) {
-                Value::Data {
-                    bytes: crate::core::text_search::either_tsquery(&as_text(&a), &as_text(&b))?.into_bytes(),
-                    db_type: DbType::STRING,
-                }
-            } else if concat_is_jsonb(lhs, rhs) {
-                Value::Data {
-                    bytes: crate::core::jsonb::concat(&as_jsonb(a)?, &as_jsonb(b)?)?,
-                    db_type: DbType::JSONB,
-                }
-            } else if let Some((x, y)) = bytea_operands(lhs, &a, rhs, &b) {
-                // `bytea || bytea` is the bytes of both, a `bytea`. It was
-                // their raw bytes as text: the client read control
-                // characters (`'\x0102'::bytea || '\x03'::bytea` showed as
-                // nothing) where PostgreSQL answers `\x010203`.
-                let mut bytes = x;
-                bytes.extend_from_slice(&y);
-                Value::Data { bytes, db_type: DbType::BYTEA }
-            } else {
-                // A timestamp's text has the `+00` its `cast` to text has,
-                // except a `timestamp` (without time zone) one's
-                // (`yields_timestamp`).
-                // A boolean is its cast to text, 'true' or 'false', as
-                // PostgreSQL's `anynonarray || text` casts it (`concat()`, by
-                // contrast, uses the output function: 't'). Through `as_text`
-                // it was the stored byte, so `'x' || f` read back as 'x'.
-                let text_of = |e: &Expr, v: &Value| {
-                    if let Value::Data { bytes, db_type: DbType::BOOL } = v {
-                        return bool_text(bytes).to_string();
-                    }
-                    // A `bytea` beside text is its text, `\x` and hex, as
-                    // its cast to text is.
-                    if let Value::Data { bytes, db_type: DbType::BYTEA } = v {
-                        let mut hex = String::with_capacity(2 + bytes.len() * 2);
-                        hex.push_str("\\x");
-                        for b in bytes {
-                            hex.push_str(&format!("{b:02x}"));
-                        }
-                        return hex;
-                    }
-                    if let Value::Data { bytes, db_type: DbType::DATETIME } = v
-                        && !yields_timestamp(e)
-                        && let Ok(raw) = <[u8; 8]>::try_from(bytes.as_slice())
-                    {
-                        return crate::core::value_codec::show_timestamptz_us(i64::from_le_bytes(raw));
-                    }
-                    if let Value::Data { bytes, db_type: DbType::DATETIME } = v
-                        && let Ok(raw) = <[u8; 8]>::try_from(bytes.as_slice())
-                    {
-                        return crate::core::value_codec::format_timestamp_us(i64::from_le_bytes(raw));
-                    }
-                    let text = as_text(v);
-                    // An address beside text is its cast to text, which has
-                    // the netmask of a single host too.
-                    if matches!(v, Value::Data { db_type: DbType::INET, .. }) && !text.contains('/') {
-                        return format!("{text}/{}", if text.contains(':') { 128 } else { 32 });
-                    }
-                    text
-                };
-                let mut text = text_of(lhs, &a);
-                text.push_str(&text_of(rhs, &b));
-                Value::Data {
-                    bytes: text.into_bytes(),
-                    db_type: DbType::STRING,
-                }
-            }
-        }
+        Expr::Concat(..) => eval_concat(expr, row, schema)?,
         Expr::Call(func, args) => {
             if let Some((inner, zone)) = in_its_own_zone(func, args) {
                 return crate::core::session_zone::in_zone(zone, || eval(inner, row, schema));

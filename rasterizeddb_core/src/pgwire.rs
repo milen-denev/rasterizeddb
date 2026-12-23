@@ -5985,8 +5985,9 @@ fn derived_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, S
         }
         let close = crate::core::sql_scan::matching_close(trimmed, i)?;
         let inner = trimmed[i + 1..close].trim();
-        let before = trimmed[..i].trim_end().to_ascii_uppercase();
-        let derived = before.ends_with("FROM") || before.ends_with("JOIN") || before.ends_with(',');
+        let before = trimmed[..i].trim_end().as_bytes();
+        let follows = |word: &[u8]| before.len() >= word.len() && before[before.len() - word.len()..].eq_ignore_ascii_case(word);
+        let derived = follows(b"FROM") || follows(b"JOIN") || follows(b",");
         if derived
             && inner.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
             && let Some(for_at) = find_keyword(inner, "FOR", 0)

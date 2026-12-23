@@ -91,7 +91,7 @@ This release keeps the databases of different customers on one server further ap
 - `LIMIT` and `OFFSET` take an expression or a scalar subquery. A constant may stand on the left of `<@` (`3 <@ r`). `WHERE false`, `true` and `NULL` work in a derived table and over a join, and `EXISTS (…)` can be compared with a column. `DISTINCT ON` takes an expression that is selected.
 - `lag`, `lead`, `ntile` and `nth_value` take a column or an expression as their count.
 - **`ORDER BY … LIMIT` over a join or a `UNION` keeps only the rows that can be on the page.** Every row of the result was built and held before the sort. The rows and their order, ties included, are as before. `SELECT DISTINCT` over a join, `INTERSECT` and `EXCEPT` still hold them all, and each branch of a `UNION` is still read whole before the next.
-- **A long chain of `||`, or of `+` and `-`, or of `*`, `/` and `%`, is read in one pass**: the time grew with the square of its length.
+- **Long statements are read in one pass**: a chain of `||`, of `+` and `-` or of `*`, `/` and `%`, a `CASE` with many branches under an aggregate or in an `UPDATE`, a `SELECT` with thousands of parentheses (`VALUES` lists, `OR`s of `AND`s). The time grew with the square of their length. A chain of `||` no longer does so for each row either.
 - `ARRAY[]::int[] || ARRAY[1, 2]::int[]` answered `{}`: the expression was taken for the empty array it begins with.
 
 ### Functions a table calls
