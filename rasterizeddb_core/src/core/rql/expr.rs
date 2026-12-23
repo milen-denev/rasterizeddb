@@ -4230,15 +4230,33 @@ fn zoned_timestamp_text(value: Value) -> Value {
 /// Each `timestamptz` a JSON builder is given, as the JSON it is there: with
 /// its offset (`"2026-01-02T03:04:05+00:00"`), which its value alone, stored
 /// as a `timestamp`'s is, cannot tell the function to write. Not the keys of
-/// `json_build_object`, which are text.
+/// `json_build_object`, which are text. And each `character(n)` value with
+/// its padding, which it is stored without.
 fn instants_as_json(func: crate::core::rql::pg_functions::PgFunc, args: &[Expr], values: &mut [Value]) {
     use crate::core::rql::pg_functions::PgFunc;
-    let keyed = matches!(func, PgFunc::JsonBuildObject | PgFunc::JsonBuildObjectText);
-    if !keyed && !matches!(func, PgFunc::JsonBuildArray | PgFunc::JsonBuildArrayText | PgFunc::ToJson | PgFunc::ToJsonText) {
-        return;
-    }
-    for (at, (value, arg)) in values.iter_mut().zip(args).enumerate() {
+    // How many arguments come before the first, and whether they are pairs.
+    let (skipped, keyed) = match func {
+        PgFunc::JsonBuildObject | PgFunc::JsonBuildObjectText => (0, true),
+        PgFunc::JsonBuildArray | PgFunc::JsonBuildArrayText | PgFunc::ToJson | PgFunc::ToJsonText => (0, false),
+        PgFunc::More(index) => match crate::core::rql::pg_functions::more::record_fields(index) {
+            Some(skipped) => (skipped, true),
+            None => return,
+        },
+        _ => return,
+    };
+    for (at, (value, arg)) in values.iter_mut().zip(args).skip(skipped).enumerate() {
         if keyed && at % 2 == 0 {
+            continue;
+        }
+        if let Value::Data { bytes, db_type: DbType::STRING } = &mut *value {
+            // (MySQL and SQL Server have rules of their own.)
+            if let Some(n) = bpchar_width(arg)
+                && !crate::core::statement_clock::front_end()
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                let padded = crate::core::rql::type_modifier::pad_to(text, n).into_owned();
+                *bytes = padded.into_bytes();
+            }
             continue;
         }
         let Value::Data { bytes, db_type: DbType::DATETIME } = &*value else { continue };
@@ -9114,8 +9132,25 @@ pub(crate) fn yields_json_text(expr: &Expr) -> bool {
         Expr::PathOf { base, as_text, .. } | Expr::DynamicPath { base, as_text, .. } => yields_json_text(base) && !as_text,
         Expr::Cast(_, DbType::JSONTEXT) => true,
         Expr::Call(TextFunc::Pg(func), _) => crate::core::rql::pg_functions::yields_json_text(*func),
+        // `coalesce(json_agg(x), '[]')`: `json` where a branch is, and the
+        // others are too, or an untyped string or NULL.
+        Expr::Coalesce(args) => json_text_of_all(args.iter()),
+        Expr::Case { whens, otherwise } => json_text_of_all(whens.iter().map(|(_, value)| value).chain(otherwise.as_deref())),
         _ => false,
     }
+}
+
+/// Whether the common type of `branches` is `json`.
+fn json_text_of_all<'a>(branches: impl Iterator<Item = &'a Expr>) -> bool {
+    let mut any = false;
+    for branch in branches {
+        if yields_json_text(branch) {
+            any = true;
+        } else if !matches!(branch, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. }) {
+            return false;
+        }
+    }
+    any
 }
 
 fn column_value(field: &SchemaField, row: &Row, schema: &[SchemaField]) -> Value {

@@ -2836,11 +2836,21 @@ impl Acc {
                 }
                 let ty = elem.as_ref().map(|f| f.literal_type()).unwrap_or(DbType::NULL);
                 let array = matches!(ty, DbType::ARRAY | DbType::ARRAYOF(_));
+                // A whole row (`whole_rows`): its argument says it is one.
+                let row = elem.as_ref().is_some_and(|f| {
+                    const ROW: &str = "__rdb_row_json";
+                    f.name.trim_start().get(..ROW.len()).is_some_and(|name| name.eq_ignore_ascii_case(ROW))
+                });
+                // A `character(n)` value is written with its padding.
+                let padded = elem.as_ref().and_then(|f| f.text_typmod()).and_then(|t| match t {
+                    crate::core::rql::type_modifier::TextTypmod::Bpchar(n) if !crate::core::statement_clock::front_end() => Some(n),
+                    _ => None,
+                });
                 let mut text = String::from("[");
                 for (i, (_, v)) in values.iter().enumerate() {
                     if i > 0 {
-                        // `json_agg` starts a line for each array.
-                        text.push_str(if array { ", \n " } else { ", " });
+                        // `json_agg` starts a line for each array and row.
+                        text.push_str(if array || row { ", \n " } else { ", " });
                     }
                     match v {
                         None => text.push_str("null"),
@@ -2871,7 +2881,10 @@ impl Acc {
                                 // And a `timestamptz` with its offset in full
                                 // (`+00:00`), as PostgreSQL's JSON form has it.
                                 DbType::DATETIME => text.push_str(&json_string(&json_timestamptz(&rendered))),
-                                _ => text.push_str(&json_string(&rendered)),
+                                _ => match padded {
+                                    Some(n) => text.push_str(&json_string(&crate::core::rql::type_modifier::pad_to(&rendered, n))),
+                                    None => text.push_str(&json_string(&rendered)),
+                                },
                             }
                         }
                     }

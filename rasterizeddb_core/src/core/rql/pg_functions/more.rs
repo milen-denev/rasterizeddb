@@ -310,7 +310,13 @@ pub static MORE: &[More] = &[
     volatile("PG_STAT_GET_LAST_AUTOANALYZE_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
     // What `more_syntax` writes its spellings to.
     f("__RDB_JULIAN", (1, 1), numeric_, julian),
-    nullable("__RDB_RECORD_JSON", (0, ANY), json_, record_json),
+    nullable("__RDB_RECORD_JSON", (0, ANY), json_, |a| record_json(a, ",")),
+    // A row an outer join may leave out, NULL where the first argument is 0,
+    // as `json_agg`'s element and as a value (`whole_rows`).
+    nullable("__RDB_ROW_JSON", (1, ANY), json_, |a| if is_there(&a[0]) { record_json(&a[1..], ",") } else { Ok(Value::Null) }),
+    nullable("__RDB_RECORD_JSON_OF", (2, ANY), json_, |a| {
+        if is_there(&a[1]) { record_json(&a[2..], if is_there(&a[0]) { ",\n " } else { "," }) } else { Ok(Value::Null) }
+    }),
     // The first argument, evaluated in the zone the second names
     // (`expr::in_its_own_zone`).
     nullable("__RDB_IN_ZONE", (2, 2), as_first, |a| Ok(a[0].clone())),
@@ -374,6 +380,17 @@ pub fn name(index: u16) -> &'static str {
 /// Whether a call answers a timestamp when its second argument is one.
 pub fn is_of_its_second(index: u16) -> bool {
     matches!(MORE[index as usize].name, "DATE_BIN" | "TIME_BUCKET")
+}
+
+/// Where the names and values of a row written as JSON start among the
+/// arguments; `None` for any other function.
+pub fn record_fields(index: u16) -> Option<usize> {
+    match MORE[index as usize].name {
+        "__RDB_RECORD_JSON" => Some(0),
+        "__RDB_ROW_JSON" => Some(1),
+        "__RDB_RECORD_JSON_OF" => Some(2),
+        _ => None,
+    }
 }
 
 /// Whether this is `__rdb_in_zone(x, 'zone')`.
@@ -1641,11 +1658,15 @@ fn repeats_a_key(text: &str) -> bool {
     false
 }
 
+fn is_there(count: &Value) -> bool {
+    !count.is_null() && text_of(count) != "0"
+}
+
 /// `row_to_json(row(…))`: the names and values in turn, written tight.
-fn record_json(a: &[Value]) -> Result<Value, String> {
+fn record_json(a: &[Value], between: &str) -> Result<Value, String> {
     let fields =
         a.chunks(2).map(|p| Ok(format!("{}:{}", json_string(&text_of(&p[0])), json_of(&p[1])?))).collect::<Result<Vec<_>, String>>()?;
-    Ok(data(format!("{{{}}}", fields.join(",")).into_bytes(), DbType::JSONTEXT))
+    Ok(data(format!("{{{}}}", fields.join(between)).into_bytes(), DbType::JSONTEXT))
 }
 
 /// `json_object_agg` and its like from the keys' array and the values':
