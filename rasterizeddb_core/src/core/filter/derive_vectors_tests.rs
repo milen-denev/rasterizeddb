@@ -115,6 +115,8 @@ fn class(t: &DbType) -> Class {
         | DbType::HALFVEC
         | DbType::SPARSEVEC
         | DbType::TSVECTOR
+        // In no table: a statement's own rows alone hold one.
+        | DbType::RECORD
         | DbType::UNKNOWN
         | DbType::NULL
         | DbType::START
@@ -122,8 +124,9 @@ fn class(t: &DbType) -> Class {
     }
 }
 
-const ALL: [DbType; 55] = [
+const ALL: [DbType; 56] = [
     DbType::TSVECTOR,
+    DbType::RECORD,
     DbType::I8,
     DbType::I16,
     DbType::I32,
@@ -801,7 +804,7 @@ fn every_type_is_classified_and_covered() {
     assert_eq!(
         (count(Class::Fingerprinted), count(Class::BoundsOnly), count(Class::Excluded)),
         // TSVECTOR (1.2.7) is excluded: its cells are a document's lexemes.
-        (18, 1, 36)
+        (18, 1, 37)
     );
 
     let rendered = render();
@@ -1528,6 +1531,7 @@ probe f16 gffff -> 0:0000000000000004,1:0000000000000004,2:0000000000000004,3:00
 /// change to one is a derivation change like any other.
 const GOLDEN_ADDED: &str = r#"excluded BPCHAR(0) zonemap=false
 excluded TSVECTOR zonemap=false
+excluded RECORD zonemap=false
 numeric s2 z0 [125, 5000, -1] -> ffffffffffffffffffffffffffffffff88130000000000000000000000000000
 numeric s2 `amt = 1.25` -> eq 7d000000000000000000000000000000 zone=1
 numeric default `amt = 1.25` -> eq 807c814a000000000000000000000000 zone=0

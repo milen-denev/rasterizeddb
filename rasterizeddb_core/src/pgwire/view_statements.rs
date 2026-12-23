@@ -433,7 +433,9 @@ where
         }
         Err(e) => return fail_statement(state, stream, "XX000", &e.to_string()).await,
     };
-    let inner: Vec<String> = described;
+    // (Two that differ only by case are told apart by stand-ins until here,
+    // `rql::case_marks`.)
+    let inner: Vec<String> = described.iter().map(|n| crate::core::sql_scan::shown_capitals(n).into_owned()).collect();
     let mut names = inner.clone();
     if let Some(list) = &columns {
         if list.len() > names.len() {

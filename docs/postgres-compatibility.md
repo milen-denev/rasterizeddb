@@ -453,7 +453,7 @@ from the rows it is refused (0A000).
 Rewritten to the statements they stand for before anything else reads them:
 `TABLE t`; a CTE's `AS [NOT] MATERIALIZED`; `INSERT … DEFAULT VALUES`;
 `SELECT … INTO [TEMP] t`; `CREATE UNLOGGED TABLE` (a table here is always
-logged, which an unlogged one is allowed to be); `ROW(a, b)`;
+logged, which an unlogged one is allowed to be); `ROW(a, b)` beside another row;
 `a [NOT] SIMILAR TO p`; `UPDATE … SET (a, b) = (x, y)` and `= (SELECT p, q
 …)` (one scalar subquery per column, so a volatile function in it runs once
 per column; a list mixing an aggregate with a plain value, `(SELECT
@@ -560,10 +560,13 @@ reached only by the `CASCADE` of another is not checked.
 What differs from PostgreSQL:
 
 - **The query runs whole at the `DECLARE`**, and its rows are kept. So the
-  `DECLARE` takes the time the query takes and `statement_timeout` counts it, an
-  error in a late row is the `DECLARE`'s, not a `FETCH`'s, and `FOR UPDATE`
-  locks every row at once. The first row does not come sooner than without a
-  cursor, but the client reads the result in parts.
+  `DECLARE` takes the time the query takes and `statement_timeout` counts it, and
+  `FOR UPDATE` locks every row at once. The first row does not come sooner than
+  without a cursor, but the client reads the result in parts. A select-list
+  expression that fails at a late row (a division by zero) fails the `FETCH`, or
+  the `Execute` with a row limit, that reaches that row, as in PostgreSQL. An
+  error in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window, and any error
+  of a `WITH HOLD` cursor, is the `DECLARE`'s (or the first `Execute`'s).
 - **Memory.** A cursor holds up to 1 MB of rows in memory, and the cursors of a
   session 8 MB. The rest goes to a temporary file in the database's directory
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space
@@ -607,7 +610,9 @@ that differ for certain, as in PostgreSQL. A subquery with no rows makes `IN`
 false and `NOT IN` true, whatever the row holds.
 
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
-one column too, unless it groups, limits its rows or is a set operation.
+one column too. One that groups, limits its rows or is a set operation, there
+or in `IN` and `EXISTS`, is run for each outer row; it is refused where the
+left operand is itself an aggregate or a subquery.
 
 ### `LIKE` and `ILIKE`
 
@@ -1896,7 +1901,8 @@ in-place-update path all have to agree about it:
 
 Checked against PostgreSQL 17 on 2026-11-19 with the differential harness
 (`.claude/reviews/pgdiff`). Correlated subqueries, `ON CONFLICT … DO UPDATE`,
-`DISTINCT ON`, `UPDATE … FROM`, window functions (with a `WINDOW` clause),
+`DISTINCT ON`, `UPDATE … FROM`, window functions (with a `WINDOW` clause; any
+aggregate may be one, `array_agg`, `json_agg` and `string_agg` included),
 sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
 `RIGHT`/`FULL`/`CROSS JOIN`, `JOIN … USING`, `NATURAL JOIN`,
 `ROLLUP`/`CUBE`/`GROUPING SETS`, `WITH RECURSIVE`, a column list on a table
@@ -1919,15 +1925,16 @@ source) all run now and are no longer gaps. What is still missing:
   (0A000) rather than sorted by the name. The same over an expression, a
   call or an earlier cast (`(a + 1)::regtype`, `f(a)::regtype`,
   `a::int::regtype`).
-- **DDL**: `UNIQUE NULLS NOT DISTINCT`, and `UPDATE … SET a[1] = …`.
+- **DDL**: `UNIQUE NULLS NOT DISTINCT`.
   `PARTITION BY RANGE`/`LIST` is built with limits (key columns only, no
   sub-partitioning): `docs/declarative-partitioning.md`.
+- **Subscripts**: `UPDATE … SET js['k'][0] = …, a[2] = …, a[1:2] = …` is
+  supported. An array here starts at 1, so an assignment that would make one
+  start elsewhere is refused (0A000), as is a slice of a multidimensional
+  array; a subscript in an `INSERT`'s column list is not supported.
 - **Queries**: a set operation of a `date` column and a `timestamp` column
   is refused (0A000; cast the date, `d::timestamp`), where PostgreSQL makes
-  the date a timestamp; a string constant in the *first* branch beside a
-  typed column of a later one (`SELECT '5' UNION ALL SELECT i FROM t`) is
-  refused (0A000; write `'5'::integer`), where PostgreSQL reads it as that
-  type (in a later branch it is read so here too); values of different type
+  the date a timestamp; values of different type
   families are refused as in PostgreSQL (42804), two columns before any row
   is read, a `*`'s, a join's or an expression's when the rows meet (over
   empty input such a statement answers); of two equal `NUMERIC` values
@@ -1945,20 +1952,29 @@ source) all run now and are no longer gaps. What is still missing:
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
-  column change nothing. A whole row is a value only as JSON (`row_to_json(t)`,
-  `to_jsonb(t)`, `json_agg(x)`, `json_build_object('t', t)`), counted
-  (`count(t)`) and tested (`t IS NOT NULL`): `SELECT t FROM t`, `t::text`,
-  `array_agg(t)` and `json_agg(DISTINCT t)` are not (`jsonb_agg(DISTINCT t)`
-  is). So with `NEW`, `OLD` and `record` variables in PL/pgSQL: they are read
-  as JSON, compared (`OLD.* IS DISTINCT FROM NEW.*`), tested for NULL and
-  written out (`NEW.*`), and elsewhere refused as whole values (0A000).
+  column change nothing. A row, `ROW(a, b)`, `(a, b)` or a table's whole row
+  (`SELECT t FROM t`), is a value of type `record`: shown, sent and copied as
+  PostgreSQL's, compared, sorted, grouped, and taken by `array_agg`,
+  `json_agg` and `to_json`. A table's row is described as `record` too, where
+  PostgreSQL names the table's own type, and no column may be of one
+  (`CREATE TABLE … AS SELECT t FROM t` is refused, 42P16). `NEW`, `OLD`
+  and row variables in PL/pgSQL (`record`, `t%ROWTYPE`, or a table's name as
+  the type) are values too, and are assigned a row, `NULL` or `ROW(a, b)`; a
+  subquery as a whole row (`r := (SELECT u FROM u)`) is refused, where
+  `SELECT … INTO r` gives the same. `EXECUTE` runs several statements in one
+  text, with `INTO [STRICT]` and `USING`. PL/pgSQL has `FOUND`, `GET [STACKED]
+  DIAGNOSTICS` with `ROW_COUNT`, `RETURNED_SQLSTATE` and `MESSAGE_TEXT` (no
+  other item), `RETURN NEXT` and `RETURN QUERY [EXECUTE]`. A function that
+  returns a set or a table's row is called in a `FROM` list, with constant
+  arguments; its rows are made before the statement runs and are held in
+  memory, at most 64 MB of them (4 MB where customers share the server).
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
   `ts_stat`. Not PostgreSQL's, and answered here: `median`, `max_by`,
   `min_by`, `arg_max`, `arg_min`, `time_bucket`, `date_diff`, `try_cast`,
   `approx_count_distinct` (exact), `log2` and `ends_with`.
-- **Operators**: the prefix `|/` and `@`. In a `WHERE`, a
+- **Operators**: in a `WHERE`, a
   `jsonb` operator over a function's result (`jsonb_set(doc, '{d}', '1') ? 'd'`)
   is refused (0A000); over a column, and in a select list, it works.
 - **Table functions**: a `jsonb_array_elements` item's alias names the item,

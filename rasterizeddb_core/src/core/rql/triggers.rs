@@ -572,11 +572,19 @@ pub enum PlStmt {
     If { branches: Vec<(String, Vec<PlStmt>)>, otherwise: Vec<PlStmt> },
     /// `RETURN expr`, `None` for a bare `RETURN`.
     Return(Option<String>),
+    /// `RETURN NEXT [expr]`: one more row of a function that returns a set;
+    /// without an expression, the columns of its `RETURNS TABLE`.
+    ReturnNext(Option<String>),
+    /// `RETURN QUERY query`, or with `dynamic` `RETURN QUERY EXECUTE expr`:
+    /// the rows of the query, added to the set.
+    ReturnQuery { query: String, dynamic: bool },
     Raise { level: String, format: String, args: Vec<String>, errcode: Option<String> },
     /// `PERFORM …`: a query run for its effects.
     Perform(String),
     /// An SQL statement.
     Sql(String),
+    /// A statement an `EXECUTE` computed, run as its text stands.
+    Computed(String),
     Null,
     /// A nested `BEGIN … [EXCEPTION WHEN … THEN …] END`: its statements,
     /// and each handler's conditions (lowercase: a condition name,
@@ -596,8 +604,8 @@ pub enum PlStmt {
     /// `EXIT [WHEN cond]`, and `CONTINUE [WHEN cond]` (`exit` false).
     Leave { exit: bool, when: Option<String> },
     /// `SELECT … INTO targets FROM …`: the query without its `INTO`, and
-    /// where its first row goes.
-    SelectInto { targets: Vec<String>, query: String },
+    /// where its first row goes. `strict`: there must be one, and no other.
+    SelectInto { targets: Vec<String>, query: String, strict: bool },
 }
 
 /// The statements of a block's text: split at `;` outside quotes,
@@ -619,7 +627,6 @@ fn keyword_at(text: &str, kw: &str) -> Option<usize> {
 
 /// Parses a PL/pgSQL function body.
 pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
-    let unsupported = |what: &str| ("0A000", format!("PL/pgSQL {what} is not supported yet"));
     // Comments first: one before a statement was read as part of it
     // ("syntax error in PL/pgSQL: -- …"). The statement's own were taken
     // off before it got here, but not those inside its dollar-quoted body.
@@ -646,12 +653,11 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
                 None => (rest, None),
             };
             // A `record` takes the shape of the row assigned to it
-            // (`trigger_exec`). `%TYPE` and `%ROWTYPE` need the catalogue.
-            if ty.contains('%') {
-                return Err(unsupported("%TYPE and %ROWTYPE variables"));
-            }
-            let ty = ty.trim_start_matches("CONSTANT ").trim_start_matches("constant ");
-            declarations.push((ident(name), ty.trim().to_ascii_lowercase(), init));
+            // (`trigger_exec`). `t.c%TYPE` and `t%ROWTYPE` are kept as
+            // written, and read from the catalogue when the body runs.
+            let ty = ty.trim_start_matches("CONSTANT ").trim_start_matches("constant ").trim();
+            let ty = if ty.contains('%') { copied_type(ty)? } else { ty.to_ascii_lowercase() };
+            declarations.push((ident(name), ty, init));
         }
         text = text[begin..].to_string();
     }
@@ -671,6 +677,29 @@ pub fn parse_plpgsql(body: &str) -> Result<PlBlock, Refusal> {
     // an `EXCEPTION` section is the block that owns them.
     let body = if handlers.is_empty() { body } else { vec![PlStmt::Block { body, handlers }] };
     Ok(PlBlock { declarations, body })
+}
+
+/// `t.c%TYPE` or `t%ROWTYPE`, its words in lowercase but for a quoted name.
+fn copied_type(ty: &str) -> Result<String, Refusal> {
+    let refused = || ("42601", "syntax error at or near \"%\"".to_string());
+    let (name, kind) = ty.rsplit_once('%').ok_or_else(refused)?;
+    let kind = kind.trim().to_ascii_lowercase();
+    if name.trim().is_empty() || !matches!(kind.as_str(), "type" | "rowtype" | "type[]") {
+        return Err(refused());
+    }
+    let name: Vec<String> = name
+        .trim()
+        .split('"')
+        .enumerate()
+        .map(|(n, part)| if n % 2 == 0 { part.to_ascii_lowercase() } else { part.to_string() })
+        .collect();
+    Ok(format!("{}%{kind}", name.join("\"")))
+}
+
+/// The text after an `INTO`, and whether it said `STRICT`.
+pub(crate) fn after_strict(after: &str) -> (&str, bool) {
+    let after = after.trim_start();
+    if head(after) == "STRICT" { (after[6..].trim_start(), true) } else { (after, false) }
 }
 
 /// `text` with each comment outside its strings made a space.
@@ -1052,11 +1081,7 @@ fn case_statement(first: &str, items: &[String], at: &mut usize) -> Result<PlStm
 /// `item` without its `INTO [STRICT] a, b`, which is at `into`: the targets
 /// end at the clause that follows them.
 fn into_variables(item: &str, into: usize) -> Result<PlStmt, Refusal> {
-    let after = item[into + 4..].trim_start();
-    let after = match head(after).as_str() {
-        "STRICT" => after[6..].trim_start(),
-        _ => after,
-    };
+    let (after, strict) = after_strict(&item[into + 4..]);
     let end = ["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION"]
         .iter()
         .filter_map(|k| keyword_at(after, k))
@@ -1067,7 +1092,7 @@ fn into_variables(item: &str, into: usize) -> Result<PlStmt, Refusal> {
     if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
         return Err(("42601", format!("SELECT … INTO names no variable: {item}")));
     }
-    Ok(PlStmt::SelectInto { targets, query: format!("{} {}", item[..into].trim_end(), &after[end..]) })
+    Ok(PlStmt::SelectInto { targets, query: format!("{} {}", item[..into].trim_end(), &after[end..]), strict })
 }
 
 /// Where the `INTO` of a `SHOW` or an `EXPLAIN` that names variables stands:
@@ -1110,10 +1135,20 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
     Ok(match first.as_str() {
         "RETURN" => {
             let rest = item[6..].trim();
-            if rest.to_ascii_uppercase().starts_with("NEXT") || rest.to_ascii_uppercase().starts_with("QUERY") {
-                return Err(unsupported("RETURN NEXT/QUERY"));
+            let expression = |text: &str| Some(text.trim()).filter(|t| !t.is_empty()).map(str::to_string);
+            match head(rest).as_str() {
+                "NEXT" => PlStmt::ReturnNext(expression(&rest[4..])),
+                "QUERY" => {
+                    let query = rest[5..].trim();
+                    let dynamic = head(query) == "EXECUTE";
+                    let query = if dynamic { query[7..].trim() } else { query };
+                    if query.is_empty() {
+                        return Err(("42601", "missing expression after RETURN QUERY".to_string()));
+                    }
+                    PlStmt::ReturnQuery { query: query.to_string(), dynamic }
+                }
+                _ => PlStmt::Return(expression(rest)),
             }
-            PlStmt::Return((!rest.is_empty()).then(|| rest.to_string()))
         }
         "RAISE" => raise(item)?,
         "PERFORM" => PlStmt::Perform(format!("SELECT {}", item[7..].trim())),
@@ -1132,17 +1167,13 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
                 && let Some(returning) = keyword_at(item, "RETURNING")
                 && let Some(into) = keyword_at(&item[returning..], "INTO").map(|at| at + returning)
             {
-                let after = item[into + 4..].trim_start();
-                let after = match head(after).as_str() {
-                    "STRICT" => after[6..].trim_start(),
-                    _ => after,
-                };
+                let (after, strict) = after_strict(&item[into + 4..]);
                 let targets: Vec<String> =
                     after.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
                 if targets.is_empty() || targets.iter().any(|t| t.contains(char::is_whitespace)) {
                     return Err(("42601", format!("RETURNING … INTO names no variable: {item}")));
                 }
-                return Ok(PlStmt::SelectInto { targets, query: item[..into].trim_end().to_string() });
+                return Ok(PlStmt::SelectInto { targets, query: item[..into].trim_end().to_string(), strict });
             }
             PlStmt::Sql(item.to_string())
         }
@@ -1179,11 +1210,53 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             }
             PlStmt::Sql(item.to_string())
         }
-        "GET" | "OPEN" | "FETCH" | "CLOSE" | "CALL" | "ASSERT" => {
+        "GET" => diagnostics(item)?,
+        "OPEN" | "FETCH" | "CLOSE" | "CALL" | "ASSERT" => {
             return Err(unsupported(&first));
         }
         _ => assignment(item)?,
     })
+}
+
+/// What `GET DIAGNOSTICS n = ROW_COUNT` reads: a variable every body has
+/// (`trigger_records::counters`), under a name none is given.
+pub(crate) const ROW_COUNT: &str = "__rdb_row_count";
+
+/// `GET [CURRENT | STACKED] DIAGNOSTICS target = item [, …]`, as the
+/// assignments it is: the rows of the last statement, or what a handler knows
+/// of its error.
+fn diagnostics(item: &str) -> Result<PlStmt, Refusal> {
+    let mut rest = item[3..].trim_start();
+    let kind = head(rest);
+    if kind == "CURRENT" || kind == "STACKED" {
+        rest = rest[7..].trim_start();
+    }
+    if head(rest) != "DIAGNOSTICS" {
+        return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
+    }
+    let stacked = kind == "STACKED";
+    let mut assigned = Vec::new();
+    for one in crate::core::sql_scan::split_top_level(&rest["DIAGNOSTICS".len()..], b',') {
+        let PlStmt::Assign { target, expr } = assignment(one.trim())? else { continue };
+        let read = expr.to_ascii_uppercase();
+        let expr = match (read.as_str(), stacked) {
+            ("ROW_COUNT", false) => ROW_COUNT,
+            ("RETURNED_SQLSTATE", true) => "sqlstate",
+            ("MESSAGE_TEXT", true) => "sqlerrm",
+            ("ROW_COUNT", true) | ("RETURNED_SQLSTATE" | "MESSAGE_TEXT", false) => {
+                let which = if stacked { "STACKED" } else { "CURRENT" };
+                return Err(("42601", format!("diagnostics item {read} is not allowed in GET {which} DIAGNOSTICS")));
+            }
+            (
+                "PG_CONTEXT" | "PG_ROUTINE_OID" | "PG_EXCEPTION_DETAIL" | "PG_EXCEPTION_HINT" | "PG_EXCEPTION_CONTEXT" | "COLUMN_NAME"
+                | "CONSTRAINT_NAME" | "PG_DATATYPE_NAME" | "TABLE_NAME" | "SCHEMA_NAME",
+                _,
+            ) => return Err(("0A000", format!("PL/pgSQL GET DIAGNOSTICS {read} is not supported yet"))),
+            _ => return Err(("42601", format!("unrecognized GET DIAGNOSTICS item at or near \"{expr}\""))),
+        };
+        assigned.push(PlStmt::Assign { target, expr: expr.to_string() });
+    }
+    Ok(if assigned.len() == 1 { assigned.remove(0) } else { PlStmt::Block { body: assigned, handlers: Vec::new() } })
 }
 
 /// `target := expression`, or with `=`.
@@ -1192,12 +1265,30 @@ fn assignment(item: &str) -> Result<PlStmt, Refusal> {
         Some(at) => (at, 2),
         None => (item.find('=').ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?, 1),
     };
-    let target = item[..at].trim().to_ascii_lowercase();
+    // (`js['Key'] := 1`: what a subscript holds is an expression.)
+    let written = item[..at].trim();
+    let name = subscripts_at(written).unwrap_or(written.len());
+    let subscripts = &written[name..];
+    let target = written[..name].trim_end().to_ascii_lowercase();
     // (A quoted column's name may hold a space: `NEW."a b" := 1`.)
     if target.is_empty() || target.split('"').step_by(2).any(|part| part.contains(' ')) {
         return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
     }
-    Ok(PlStmt::Assign { target, expr: item[at + len..].trim().to_string() })
+    Ok(PlStmt::Assign { target: format!("{target}{subscripts}"), expr: item[at + len..].trim().to_string() })
+}
+
+/// Where the subscripts of an assignment's target start: `[1]` in `a[1]`.
+pub(crate) fn subscripts_at(target: &str) -> Option<usize> {
+    let bytes = target.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => return Some(i),
+            b'"' => i = crate::core::sql_scan::quoted_end(bytes, i, b'"').max(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn raise(item: &str) -> Result<PlStmt, Refusal> {
@@ -1279,11 +1370,11 @@ mod tests {
         }
         assert_eq!(
             one("SHOW lock_timeout INTO v").unwrap(),
-            PlStmt::SelectInto { targets: vec!["v".into()], query: "SHOW lock_timeout ".into() }
+            PlStmt::SelectInto { targets: vec!["v".into()], query: "SHOW lock_timeout ".into(), strict: false }
         );
         assert_eq!(
             one("EXPLAIN INSERT INTO s VALUES (1) INTO v").unwrap(),
-            PlStmt::SelectInto { targets: vec!["v".into()], query: "EXPLAIN INSERT INTO s VALUES (1) ".into() }
+            PlStmt::SelectInto { targets: vec!["v".into()], query: "EXPLAIN INSERT INTO s VALUES (1) ".into(), strict: false }
         );
         for text in ["FOO BAR", "TABLE s", "ROLLBACK TO a", "COMMIT PREPARED 'x'"] {
             assert_eq!(one(text).unwrap_err().0, "42601", "{text}");
@@ -1359,13 +1450,19 @@ mod tests {
         assert_eq!(block.body[2], PlStmt::Return(Some("NEW".into())));
         // What is still refused, by name.
         for body in [
-            "DECLARE x t.c%TYPE; BEGIN NULL; END",
             "BEGIN <<outer>> LOOP EXIT outer; END LOOP; END",
             "BEGIN FOREACH x SLICE 1 IN ARRAY a LOOP NULL; END LOOP; END",
         ] {
             assert_eq!(parse_plpgsql(body).unwrap_err().0, "0A000", "{body}");
         }
         assert_eq!(parse_plpgsql("BEGIN LOOP NULL; END").unwrap_err().0, "42601");
+        // A type taken from the catalogue, kept for when the body runs.
+        let block = parse_plpgsql("DECLARE x T.\"C d\"%Type := 1; r CONSTANT T%ROWTYPE; BEGIN NULL; END").unwrap();
+        assert_eq!(block.declarations, vec![
+            ("x".into(), "t.\"C d\"%type".into(), Some("1".into())),
+            ("r".into(), "t%rowtype".into(), None),
+        ]);
+        assert_eq!(parse_plpgsql("DECLARE x t%NAME; BEGIN NULL; END").unwrap_err().0, "42601");
         // `CASE`, the statement, is the IF it reads as.
         let block = parse_plpgsql("BEGIN CASE k WHEN 'v', 'm' THEN n := 1; n := 2; WHEN 'r' THEN n := 3; ELSE n := 4; END CASE; END").unwrap();
         let PlStmt::If { branches, otherwise } = &block.body[0] else { panic!() };
@@ -1428,6 +1525,7 @@ mod tests {
         assert_eq!(block.body, vec![PlStmt::SelectInto {
             targets: vec!["total".into(), "label".into()],
             query: "SELECT sum(v), max(g) FROM src WHERE v > 0".into(),
+            strict: true,
         }]);
 
         // A loop inside an IF inside a handler, each closed by its own END.

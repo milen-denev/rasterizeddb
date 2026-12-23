@@ -746,7 +746,7 @@ pub(crate) const COMPUTED_INPUT_PREFIX: &str = "__agg_";
 /// The type `array_agg` of an argument is described as: an array of the
 /// argument's type, or of its elements' when it is an array itself;
 /// [`DbType::ARRAY`] (`text[]`) where that type has no array of its own here.
-fn collected_array_type(arg: Option<&SchemaField>, arg_expr: Option<&ArgExpression>) -> DbType {
+pub(super) fn collected_array_type(arg: Option<&SchemaField>, arg_expr: Option<&ArgExpression>) -> DbType {
     use crate::core::rql::expr;
     let element = match (arg_expr, arg) {
         (Some(computed), _) => match expr::static_type(&computed.expr) {
@@ -1164,24 +1164,26 @@ pub(crate) fn refuse_json_equality(
     computed: &[ComputedKey],
     distinct: bool,
 ) -> Result<(), String> {
-    use crate::core::rql::expr::yields_json_text;
+    use crate::core::rql::expr::lacks_equality;
     let is_json = |f: &SchemaField| f.literal_type() == DbType::JSONTEXT;
     let counted = |distinct: bool, arg: &Option<SchemaField>, expr: &Option<ArgExpression>| {
         distinct
             && match expr {
-                Some(e) => yields_json_text(&e.expr),
+                Some(e) => lacks_equality(&e.expr),
                 None => arg.as_ref().is_some_and(is_json),
             }
     };
     let refused = keys.iter().any(is_json)
-        || computed.iter().any(|k| yields_json_text(&k.expr))
+        || computed.iter().any(|k| lacks_equality(&k.expr))
         || items.iter().any(|item| {
             let called = match item {
                 SelectItem::Aggregate { arg, arg_expr, distinct, .. } => counted(*distinct, arg, arg_expr),
                 SelectItem::Computed { inputs, .. } => inputs.iter().any(|i| counted(i.distinct, &i.arg, &i.arg_expr)),
                 _ => false,
             };
-            called || distinct && item.declared_type() == DbType::JSONTEXT
+            // `ROW(js)`: a row is told apart by its values.
+            let made = matches!(item, SelectItem::RowExpr { expr, .. } | SelectItem::Computed { expr, .. } if lacks_equality(expr));
+            called || distinct && (made || item.declared_type() == DbType::JSONTEXT)
         });
     if refused { Err(crate::core::rql::set_ops::NO_JSON_EQUALITY.to_string()) } else { Ok(()) }
 }
@@ -2910,6 +2912,10 @@ impl Acc {
                     }
                     match v {
                         None => text.push_str("NULL"),
+                        // (An array holds a record with its fields' types.)
+                        Some(bytes) if matches!(elem.as_ref().map(|f| &f.db_type), Some(DbType::RECORD)) => {
+                            text.push_str(&crate::core::rql::records::held(bytes));
+                        }
                         Some(bytes) => {
                             let value = element(bytes)?;
                             let value = match value.as_str() {
@@ -2953,13 +2959,14 @@ impl Acc {
                     if i > 0 {
                         // `json_agg` starts a line for each array and row
                         // that is there.
-                        text.push_str(if v.is_some() && (array || row) { ", \n " } else { ", " });
+                        text.push_str(if v.is_some() && (array || row || ty == DbType::RECORD) { ", \n " } else { ", " });
                     }
                     match v {
                         None => text.push_str("null"),
                         Some(bytes) if array => text.push_str(&crate::core::rql::pg_functions::more::array_json(
                             &crate::core::rql::expr::Value::Data { bytes: bytes.clone(), db_type: DbType::ARRAY },
                         )?),
+                        Some(bytes) if ty == DbType::RECORD => text.push_str(&crate::core::rql::records::json(bytes)?),
                         Some(bytes) => {
                             let rendered = element(bytes)?;
                             match ty {

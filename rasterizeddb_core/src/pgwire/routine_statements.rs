@@ -117,6 +117,17 @@ where
             {
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
+            // So are the types it takes from a table or a column.
+            if routine.language == "plpgsql"
+                && routine.body.contains('%')
+                && state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
+                && let Ok(block) = crate::core::rql::triggers::parse_plpgsql(&routine.body)
+            {
+                let arguments = routine.arg_names.iter().cloned().zip(routine.arg_types.iter().cloned()).collect();
+                if let Some((code, message)) = Box::pin(trigger_exec::unknown_type(database, state, &block, arguments)).await? {
+                    return fail_statement(state, stream, &code, &message).await.map(|()| None);
+                }
+            }
             // PREVIEW: a JavaScript body is compiled here, so a syntax error
             // is its creator's, and the client is told what it is using.
             if routine.language == crate::core::js::LANGUAGE {

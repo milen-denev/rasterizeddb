@@ -424,6 +424,12 @@ fn step(way: Way, moving: bool, at: u64, n: u64, scroll: bool) -> Option<Step> {
     Some(made(to, to.max(1), at, true))
 }
 
+/// Whether a step meets the error that ends a cursor's `n` rows: it goes past
+/// the last of them, or counts from the end.
+fn meets_the_end(way: Way, step: &Step, n: u64) -> bool {
+    step.at > n || matches!(way, Way::Absolute(c) if c < 0)
+}
+
 // ---------------------------------------------------------------- the rows
 
 /// Bytes of rows that are kept, written and read together.
@@ -468,6 +474,8 @@ struct Kept {
     on_disk: Option<OnDisk>,
     /// The block of the file read last: small fetches read it many times.
     last: Option<(usize, StdArc<Vec<u8>>)>,
+    /// The error the rows end at, with its code (`row::late_error`).
+    failure: Option<Refusal>,
 }
 
 impl Kept {
@@ -908,6 +916,8 @@ struct Cursor {
     made: u64,
     at: u64,
     kept: Kept,
+    /// A `FETCH` met its error: it is not read again.
+    failed: bool,
 }
 
 /// The cursors of a session, by name.
@@ -1282,10 +1292,11 @@ where
     let with_blanks = crate::core::rql::char_blanks::of_query(database, what.query, &|name| {
         state.temp_tables.iter().find(|t| t.name == name).map(|t| t.real.clone())
     });
-    let ran = FILL
+    let query = with_blanks.as_deref().unwrap_or(what.query);
+    let (ran, late) = FILL
         .scope(
             fill.clone(),
-            internal_run(run_query(database, state, &mut sink, with_blanks.as_deref().unwrap_or(what.query))),
+            internal_run(crate::core::row::late_error::watching(run_query(database, state, &mut sink, query))),
         )
         .await;
     state.native_capture = was_capturing;
@@ -1297,6 +1308,12 @@ where
             Some((code, message)) => fail_statement(state, stream, code, &message).await,
             None => Err(e),
         };
+    }
+
+    let failure = late.map(|message| (sqlstate_in(&message, what.query), message));
+    // Its rows outlive the block, which an error at one of them must fail.
+    if let Some((code, message)) = failure.as_ref().filter(|_| what.hold) {
+        return fail_statement(state, stream, code, message).await;
     }
 
     // What the query said: its notices and its error are the client's.
@@ -1342,6 +1359,7 @@ where
         Err(message) => return fail_statement(state, stream, code_of(&message), &message).await,
     };
     kept.description = description;
+    kept.failure = failure;
     state.cursors.made += 1;
     let cursor = Cursor {
         statement: stmt.trim_end_matches(|c: char| c == ';' || c.is_whitespace()).to_string(),
@@ -1353,6 +1371,7 @@ where
         made: state.cursors.made,
         at: 0,
         kept,
+        failed: false,
     };
     state.cursors.open.insert(what.name, cursor);
     send_command_complete(stream, "DECLARE CURSOR").await
@@ -1436,7 +1455,19 @@ where
     // A `BINARY` cursor's rows are binary to a client that could not say which
     // it wants.
     let formats: &[i16] = if cursor.binary && !omit_description && !state.native_capture { &[1] } else { result_formats };
-    let ran = match step(way, moving, cursor.at, cursor.kept.count, cursor.scroll) {
+    let went = step(way, moving, cursor.at, cursor.kept.count, cursor.scroll);
+    let failure = went
+        .as_ref()
+        .filter(|step| meets_the_end(way, step, cursor.kept.count))
+        .and_then(|_| cursor.kept.failure.clone());
+    let ran = match went {
+        _ if cursor.failed => Err(Stopped::Said("55000", format!("portal \"{name}\" cannot be run"))),
+        // None of the rows on the way there, as in PostgreSQL.
+        _ if failure.is_some() => {
+            cursor.failed = true;
+            let (code, message) = failure.unwrap_or_default();
+            Err(Stopped::Said(code, message))
+        }
         None => Err(Stopped::Said("55000", "cursor can only scan forward".to_string())),
         Some(step) if moving => Ok((step.at, step.hi - step.lo)),
         Some(_) if cursor.kept.lacks(formats) => Err(Stopped::Said(
@@ -1478,6 +1509,12 @@ fn messages(bytes: &[u8]) -> impl Iterator<Item = (u8, std::ops::Range<usize>)> 
         at = (at + 1 + (u32::from_be_bytes([a, b, c, d]) as usize).max(4)).min(bytes.len());
         Some((tag, from..at))
     })
+}
+
+/// Where the last message of a statement's reply starts, when that is its
+/// `CommandComplete`.
+pub(super) fn complete_at(reply: &[u8]) -> Option<usize> {
+    messages(reply).last().filter(|(tag, _)| *tag == b'C').map(|(_, at)| at.start)
 }
 
 /// Runs the portal `payload` names, its future's type named as
@@ -1556,6 +1593,14 @@ where
         }
         return fail_statement(state, stream, "55000", "cursor can only scan forward").await;
     };
+    if meets_the_end(way, &step, count)
+        && let Some((code, message)) = left.failure.take()
+    {
+        if let Some(p) = state.portals.get_mut(&name) {
+            p.spent = true;
+        }
+        return fail_statement(state, stream, code, &message).await;
+    }
     let rows = step.hi - step.lo;
     if !moving {
         if let Some(fields) = fields.as_ref().filter(|_| !omit_description) {
@@ -1571,6 +1616,7 @@ where
         let next = messages(&left.bytes).filter(|(tag, _)| *tag == b'D').nth(step.at as usize).map(|(_, row)| row.start);
         match next {
             Some(at) => left.at = at,
+            None if left.failure.is_some() => left.at = left.bytes.len(),
             None => {
                 let ended = SuspendedResult::exhausted(&left.bytes);
                 left = Box::new(ended);

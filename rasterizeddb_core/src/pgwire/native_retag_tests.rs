@@ -205,3 +205,48 @@ fn a_vector_column_goes_out_as_its_text() {
     ]);
     assert_eq!(out, expected);
 }
+
+/// A record, alone, in an array and in a relation a statement made for
+/// itself, goes out as its text: no native client reads the engine's form.
+#[test]
+fn a_record_goes_out_as_its_text() {
+    use crate::core::rql::expr::Value;
+    let data = |bytes: Vec<u8>, db_type: DbType| Value::Data { bytes, db_type };
+    let fields = [
+        data(b"f1".to_vec(), DbType::STRING),
+        data(1i32.to_le_bytes().to_vec(), DbType::I32),
+        data(b"f2".to_vec(), DbType::STRING),
+        data(b"a b".to_vec(), DbType::STRING),
+    ];
+    let Ok(Value::Data { bytes: record, .. }) = crate::core::rql::records::make(&fields) else { panic!("no record") };
+    let held = crate::core::rql::records::held(&record);
+    let array = |oid: i32, element: &str| {
+        crate::core::value_codec::build_array_dims(oid, &[1], [Some(element.as_bytes())].into_iter())
+    };
+    let shown = "(1,\"a b\")";
+    let wanted = answer(&[vec![
+        (DbType::STRING, shown.as_bytes().to_vec()),
+        (DbType::ARRAY, array(25, shown)),
+        (DbType::ARRAY, array(23, "7")),
+    ]]);
+    let columns: Vec<(String, DbType)> =
+        [DbType::RECORD, DbType::ARRAY, DbType::ARRAY].into_iter().map(|t| ("c".to_string(), t)).collect();
+    let computed = answer(&[vec![
+        (DbType::RECORD, record.clone()),
+        (DbType::ARRAY, array(2249, &held)),
+        (DbType::ARRAY, array(23, "7")),
+    ]]);
+    let stored = answer(&[vec![
+        (DbType::STRING, record.clone()),
+        (DbType::STRING, array(2249, &held)),
+        (DbType::STRING, array(23, "7")),
+    ]]);
+    assert_eq!(native_retag(computed.clone(), None, None), wanted);
+    for given in [computed, stored] {
+        assert_eq!(native_retag(given.clone(), Some(&columns), None), wanted);
+        assert_eq!(native_retag_by_rows(given, Some(&columns), None), wanted);
+    }
+    assert!(matches!(answer_retag(&answer(&[vec![(DbType::RECORD, record)]])), Retag::Yes));
+    assert!(matches!(answer_retag(&answer(&[vec![(DbType::ARRAY, array(2249, &held))]])), Retag::Yes));
+    assert!(matches!(answer_retag(&answer(&[vec![(DbType::ARRAY, array(23, "7"))]])), Retag::No));
+}

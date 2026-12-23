@@ -1013,9 +1013,10 @@ pub(crate) fn looks_like_row_expression(text: &str) -> bool {
     // A leading minus on anything but a number is unary negation — `-n`,
     // `-(a + b)` — which no operator test below can see, since nothing
     // precedes it. It was handed to the column resolver as the name `-n`.
-    if let Some(rest) = text.trim_start().strip_prefix('-') {
-        let rest = rest.trim();
-        if !rest.is_empty() && rest.parse::<f64>().is_err() {
+    // So is a leading plus, and a sign with a blank after it (`- 5`).
+    if let Some(rest) = text.trim_start().strip_prefix(['-', '+']) {
+        let bare = rest.trim();
+        if !bare.is_empty() && (bare.parse::<f64>().is_err() || rest.starts_with(|c: char| c.is_ascii_whitespace())) {
             return true;
         }
     }
@@ -1546,7 +1547,8 @@ fn split_written_alias(item: &str) -> (&str, Option<String>) {
             // evaluate or refuse.
             let mut parts = item.split_whitespace();
             let head = parts.next().unwrap_or(item);
-            if is_operator_keyword(head) {
+            // `- a`: a sign is no column named `-` with an alias.
+            if is_operator_keyword(head) || matches!(head, "-" | "+" | "~") {
                 return (item.trim(), None);
             }
             let rest = &item[item.find(head).map(|at| at + head.len()).unwrap_or(item.len())..];
@@ -1752,6 +1754,11 @@ fn parse_constant(expr: &str) -> Option<(Vec<u8>, crate::core::db_type::DbType)>
         return None;
     }
 
+    // `integer` where it fits, as PostgreSQL's: a `bigint` made `sum(x)` over
+    // a derived table's `1 AS x` a numeric, and a typed driver refused it.
+    if let Ok(v) = text.parse::<i32>() {
+        return Some((v.to_le_bytes().to_vec(), DbType::I32));
+    }
     if let Ok(v) = text.parse::<i64>() {
         return Some((v.to_le_bytes().to_vec(), DbType::I64));
     }

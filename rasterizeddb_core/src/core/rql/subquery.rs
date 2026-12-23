@@ -2329,6 +2329,8 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         DbType::JSONTEXT => value_codec::quote_sql(std::str::from_utf8(bytes).ok()?),
         // Its canonical text, which reads back as the same vector.
         DbType::TSVECTOR => value_codec::quote_sql(std::str::from_utf8(bytes).ok()?),
+        // As `records::read_held` reads it back, fields and types.
+        DbType::RECORD => value_codec::quote_sql(&crate::core::rql::records::held(bytes)),
         DbType::UUID => value_codec::quote_sql(&value_codec::format_uuid(bytes)),
         DbType::INET => value_codec::quote_sql(&value_codec::format_inet(bytes)?),
         DbType::CIDR => format!("{}::cidr", value_codec::quote_sql(&value_codec::format_cidr(bytes)?)),
@@ -2445,7 +2447,7 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         }
         // Variable-width types whose literal is their own text syntax.
         DbType::BYTEA => value_codec::quote_sql(&value_codec::format_bytea(bytes)),
-        DbType::ARRAY => value_codec::quote_sql(&value_codec::format_array(bytes)?),
+        DbType::ARRAY => value_codec::quote_sql(&value_codec::format_array_as(bytes, false)?),
         // An empty value is how a NULL arrives for a variable-width column.
         // Anything else of an unknown type has no faithful literal, and
         // inventing one would store a value nobody wrote.

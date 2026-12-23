@@ -711,6 +711,7 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
         DbType::HALFVEC => "HALFVEC",
         DbType::SPARSEVEC => "SPARSEVEC",
         DbType::TSVECTOR => "TSVECTOR",
+        DbType::RECORD => crate::core::rql::records::TYPE_NAME,
         DbType::POLYGON => "POLYGON",
         DbType::CIRCLE => "CIRCLE",
         DbType::INT4RANGE => "INT4RANGE",
@@ -4105,11 +4106,13 @@ async fn build_table_as(
         return Err("too many column names were specified".to_string());
     }
     // The statement's list names the leading columns; the rest keep theirs.
-    let names: Vec<&str> = labels
+    // (A stand-in for a name's capitals is the query's alone, `case_marks`.)
+    let names: Vec<std::borrow::Cow<'_, str>> = labels
         .iter()
         .enumerate()
-        .map(|(index, label)| statement.columns.get(index).map_or(label.as_str(), String::as_str))
+        .map(|(index, label)| crate::core::sql_scan::shown_capitals(statement.columns.get(index).unwrap_or(label)))
         .collect();
+    let names: Vec<&str> = names.iter().map(|n| &**n).collect();
     for (index, name) in names.iter().enumerate() {
         if names[..index].contains(name) {
             return Err(format!("column \"{name}\" specified more than once"));
@@ -4134,6 +4137,12 @@ async fn build_table_as(
                 names.get(index).copied().unwrap_or("?")
             )
         })?;
+    // A record is a value and no column's type.
+    for (name, column) in names.iter().zip(&columns) {
+        if let Some(rest) = column.sql_type.strip_prefix(crate::core::rql::records::TYPE_NAME) {
+            return Err(format!("column \"{name}\" has pseudo-type record{rest}"));
+        }
+    }
     // A column of an enum or a domain stays one: as its base type the new
     // table took any value, and sorted an enum by its letters.
     let own_types = match statement.types.len() == labels.len() {

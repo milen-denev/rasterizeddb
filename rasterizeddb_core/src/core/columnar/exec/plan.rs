@@ -1955,6 +1955,14 @@ impl<'a> Planner<'a> {
         if !q.order_by.is_empty() || q.limit.is_some() || !s.group_by.is_empty() || s.having.is_some() || s.distinct || !s.plain() {
             return Err("correlated subquery with ORDER/LIMIT/GROUP/HAVING/DISTINCT".into());
         }
+        if q.offset.is_some() {
+            return Err("correlated subquery with OFFSET".into());
+        }
+        // An aggregate answers one row whatever it is over, and the keys below
+        // ask for one of its FROM.
+        if !scalar && s.items.iter().any(|i| matches!(i, SelectItem::Expr { expr, .. } if has_aggregate(expr))) {
+            return Err("EXISTS of an aggregate".into());
+        }
         // The subquery's own FROM, with the conjuncts that do not reach out.
         let mut conj = Vec::new();
         if let Some(w) = &s.selection {

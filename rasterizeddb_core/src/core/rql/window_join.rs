@@ -306,7 +306,7 @@ pub(super) fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String>
                 // is read as a number where the function is planned, as
                 // `ntile`'s count is, and the default as a constant.
                 let parts = crate::core::sql_scan::split_top_level(argument, b',');
-                let takes_more = ["lag", "lead", "nth_value"].iter().any(|f| name.eq_ignore_ascii_case(f));
+                let takes_more = ["lag", "lead", "nth_value", "string_agg", "json_agg"].iter().any(|f| name.eq_ignore_ascii_case(f));
                 let several = parts.len() > 1;
                 let argument = if several && takes_more { parts[0] } else { argument };
                 let plain = argument.is_empty()
@@ -314,6 +314,8 @@ pub(super) fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String>
                     || count
                     || is_column_reference(argument)
                     || argument.get(..9).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT "))
+                    // Refused where the function is planned.
+                    || find_keyword(text[o + 1..c].trim(), "ORDER", 0).is_some()
                     || several && !takes_more;
                 let start = text[o + 1..c].len() - text[o + 1..c].trim_start().len() + o + 1;
                 let end = if several { start + argument.len() } else { c };

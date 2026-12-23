@@ -1422,7 +1422,7 @@ fn array_aggregate(query: &str) -> Option<String> {
 
 /// Whether `item` calls an aggregate (`max(…)`, `count(*)`, …) outside
 /// quotes: the item of a select list that makes it one aggregate row.
-fn contains_aggregate_call(item: &str) -> bool {
+pub(crate) fn contains_aggregate_call(item: &str) -> bool {
     const AGGREGATES: &[&str] = &[
         "count", "sum", "avg", "min", "max", "array_agg", "string_agg", "bool_and", "bool_or", "every",
         "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "stddev", "stddev_pop", "stddev_samp",
@@ -4278,7 +4278,7 @@ fn tablesample_at(sql: &str, at: usize) -> Result<(usize, usize, String), (&'sta
 /// a parenthesised expression, a cast, and arithmetic over them, back to the
 /// keyword, comma, comparison or unmatched `(` before it. `None` when there
 /// is no operand.
-fn operand_start(sql: &str, end: usize) -> Option<usize> {
+pub(crate) fn operand_start(sql: &str, end: usize) -> Option<usize> {
     const STOP_WORDS: &[&str] = &[
         "AND", "OR", "NOT", "WHERE", "ON", "WHEN", "THEN", "ELSE", "HAVING", "SELECT", "CASE", "IS", "IN", "LIKE",
         "ILIKE", "BETWEEN", "RETURNING", "SET", "BY", "AS", "DISTINCT", "END", "ALL", "ANY", "SOME",
@@ -6355,6 +6355,21 @@ pub(crate) fn shown_spaces(text: &str) -> std::borrow::Cow<'_, str> {
             out = out.replace(&written, mark.encode_utf8(&mut [0; 4]));
         }
     }
+    std::borrow::Cow::Owned(shown_capitals(&out).into_owned())
+}
+
+/// `text` with the capitals that `rql::case_marks` wrote stand-ins for.
+pub(crate) fn shown_capitals(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("_0x4") && !text.contains("_0x5") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = text.to_string();
+    for letter in 'A'..='Z' {
+        let written = capital_stand_in(letter);
+        if out.contains(&written) {
+            out = out.replace(&written, letter.encode_utf8(&mut [0; 4]));
+        }
+    }
     std::borrow::Cow::Owned(out)
 }
 
@@ -6364,6 +6379,12 @@ pub(crate) const MARKS: [char; 6] = ['.', '\'', ',', '(', ')', ';'];
 /// What `mark` is written as in an alias.
 fn stand_in(mark: char) -> String {
     format!("_0x{:02x}_", mark as u32)
+}
+
+/// What a capital is written as in a name that another of its query differs
+/// from by case alone (`rql::case_marks`).
+pub(crate) fn capital_stand_in(letter: char) -> String {
+    stand_in(letter)
 }
 
 /// Whether a name holds one of [`MARKS`].

@@ -1137,12 +1137,103 @@ pub struct RunCall {
     pub bare: bool,
     pub routine: Routine,
     pub args: Vec<String>,
+    /// Set for a call in a `FROM` list, which stands for rows.
+    pub rows: Option<RowsOf>,
+}
+
+/// The rows a call in a `FROM` list stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowsOf {
+    pub shape: RowsShape,
+    /// The columns' names and types; of a function whose rows are single
+    /// values, the one column and the type it returns.
+    pub columns: Vec<(String, String)>,
+    /// No alias is written after the call: its rows go by the function's name.
+    unnamed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowsShape {
+    /// `RETURNS TABLE (…)`: the columns are variables of the body too.
+    Table,
+    /// `RETURNS SETOF <table>`.
+    Rows,
+    /// `RETURNS SETOF <type>`.
+    Values,
+    /// `RETURNS <table>`: one row.
+    Row,
+    /// `RETURNS <type>`: one row of one value.
+    Value,
+}
+
+/// The rows a call of `routine` stands for where `alias` follows it; `None`
+/// where its declaration does not tell their columns.
+fn rows_of(database: &Database, routine: &Routine, alias: Option<String>) -> Result<Option<RowsOf>, Refusal> {
+    let unnamed = alias.is_none();
+    if let Some(columns) = routine.table_columns()? {
+        return Ok(Some(RowsOf { shape: RowsShape::Table, columns, unnamed }));
+    }
+    // (A type's name is that type, whatever table has it too.)
+    let of_a_table = match crate::core::rql::expr::cast_target(&routine.return_type) {
+        Some(_) => None,
+        None => table_type_columns(database, &routine.return_type),
+    };
+    if let Some(columns) = of_a_table {
+        let shape = if routine.returns_set { RowsShape::Rows } else { RowsShape::Row };
+        return Ok(Some(RowsOf { shape, columns, unnamed }));
+    }
+    if matches!(routine.return_type.as_str(), "record" | "trigger" | "") || routine.returns_set && routine.return_type == "void" {
+        return Ok(None);
+    }
+    let shape = if routine.returns_set { RowsShape::Values } else { RowsShape::Value };
+    let name = alias.filter(|a| !a.is_empty()).unwrap_or_else(|| routine.name.clone());
+    Ok(Some(RowsOf { shape, columns: vec![(name, routine.return_type.clone())], unnamed }))
+}
+
+/// The visible columns of the table `name`, each with the type to cast a
+/// value of it to.
+fn table_type_columns(database: &Database, name: &str) -> Option<Vec<(String, String)>> {
+    let view = database.schema_view(name)?;
+    let mut fields: Vec<_> =
+        view.schema().fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)).collect();
+    fields.sort_by_key(|f| f.write_order);
+    Some(fields.iter().map(|f| (f.name.clone(), column_type_name(f, view.schema()))).collect())
+}
+
+impl RunCall {
+    /// What the call in a `FROM` list is written as: the rows in `json`, an
+    /// array of objects whose members `c0`, `c1`, … are the columns' values as
+    /// text; of a function that returns one value, that value. With no `json`,
+    /// a row of NULLs of the same types, for a statement described.
+    pub(crate) fn relation(&self, rows: &RowsOf, json: Option<&Option<String>>) -> Result<String, Refusal> {
+        use crate::core::rql::views::quote_ident;
+        let read = json.is_some() && rows.shape != RowsShape::Value;
+        let mut list = Vec::with_capacity(rows.columns.len());
+        for (n, (name, ty)) in rows.columns.iter().enumerate() {
+            let value = match json {
+                Some(_) if read => format!("e.value #>> '{{c{n}}}'"),
+                Some(Some(value)) => crate::auth::quote(value),
+                _ => "NULL".to_string(),
+            };
+            let value = if ty == "void" { "NULL".to_string() } else { cast_as(&self.routine, &value, ty)? };
+            list.push(format!("{value} AS {}", quote_ident(name)));
+        }
+        let from = match json {
+            Some(json) if read => {
+                let json = crate::auth::quote(json.as_deref().unwrap_or("[]"));
+                format!(" FROM jsonb_array_elements(CAST(({json}) AS jsonb)) AS e(value)")
+            }
+            _ => String::new(),
+        };
+        let relation = format!("(SELECT {}{from})", list.join(", "));
+        Ok(if rows.unnamed { format!("{relation} AS {}", quote_ident(&self.routine.name)) } else { relation })
+    }
 }
 
 /// The outermost calls in `sql` of PL/pgSQL functions to run before the
 /// statement does: a body other than `BEGIN RETURN <expression>; END`,
-/// not a trigger function, not set-returning, and every argument a
-/// constant (no column of the statement), so one run answers for every
+/// not a trigger function, not set-returning outside a `FROM` list, and
+/// every argument a constant (no column of the statement), so one run answers for every
 /// row. A call with a column argument is left to [`inline_calls`], which
 /// refuses it. `role` is asked for EXECUTE when given.
 pub async fn plpgsql_calls_to_run(
@@ -1157,6 +1248,7 @@ pub async fn plpgsql_calls_to_run(
     let known = |n: &str| database.functions.names.contains_key(n);
     let outermost = outermost_calls(sql, &known);
     let mut out = Vec::new();
+    let mut from_items: Option<Vec<crate::core::rql::lock_set::RelationRef>> = None;
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
     for call in outermost {
         let routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
@@ -1194,12 +1286,22 @@ pub async fn plpgsql_calls_to_run(
         }
         if routine.language != "plpgsql"
             || routine.return_type == "trigger"
-            || routine.returns_set
             || plpgsql_return_expression(&routine.body).is_some()
             || !call.args.iter().all(|a| is_constant(a))
         {
             continue;
         }
+        let from_items = from_items.get_or_insert_with(|| crate::core::rql::lock_set::function_references(sql));
+        let rows = match from_items.iter().find(|r| r.span.start == call.span.start) {
+            Some(item) => {
+                let Some(rows) = rows_of(database, &routine, item.aliased.then(|| alias_after(sql, call.span.end)))? else {
+                    continue;
+                };
+                Some(rows)
+            }
+            None if routine.returns_set => continue,
+            None => None,
+        };
         let key = format!("@function:{}", routine.name);
         if let Some(role) = role {
             if acl.is_none() {
@@ -1212,7 +1314,8 @@ pub async fn plpgsql_calls_to_run(
                 return Err(("42501", format!("permission denied for function {}", routine.name)));
             }
         }
-        out.push(RunCall { span: call.span.clone(), bare: bare_select_item(sql, &call.span), routine, args: call.args.clone() });
+        let bare = rows.is_none() && bare_select_item(sql, &call.span);
+        out.push(RunCall { span: call.span.clone(), bare, routine, args: call.args.clone(), rows });
     }
     Ok(out)
 }
@@ -1223,13 +1326,16 @@ pub async fn plpgsql_calls_to_run(
 /// columns, and a client that prepares its statements failed on the row.
 pub async fn described_calls(database: &Arc<Database>, sql: &str) -> Option<String> {
     let calls = plpgsql_calls_to_run(database, sql, None, None).await.ok()?;
-    // One in a FROM list stands for a row, not a value.
-    let from_items: Vec<usize> = match calls.is_empty() {
-        true => return None,
-        false => crate::core::rql::lock_set::function_references(sql).into_iter().map(|r| r.span.start).collect(),
-    };
+    if calls.is_empty() {
+        return None;
+    }
     let mut text = sql.to_string();
-    for call in calls.into_iter().rev().filter(|c| !from_items.contains(&c.span.start)) {
+    for call in calls.into_iter().rev() {
+        if let Some(rows) = &call.rows {
+            let relation = call.relation(rows, None).ok()?;
+            text.replace_range(call.span.clone(), &relation);
+            continue;
+        }
         let mut value = match call.routine.return_type.eq_ignore_ascii_case("void") {
             true => "NULL".to_string(),
             false => format!("CAST(NULL AS {})", call.routine.return_type),
@@ -1410,6 +1516,10 @@ fn plpgsql_return_expression(body: &str) -> Option<String> {
     if !inner_upper.starts_with("RETURN ") || inner.contains(';') {
         return None;
     }
+    // `RETURN NEXT …`, `RETURN QUERY …`: rows, which running it gives.
+    if ["NEXT", "QUERY"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(inner[7..].trim_start(), word)) {
+        return None;
+    }
     Some(inner[7..].trim().to_string())
 }
 
@@ -1545,6 +1655,7 @@ fn call_text_of(
     }
     let body = substitute(&body, routine, args)?;
     if in_from {
+        let body = under_declared_names(routine, body, args)?;
         // Aliased by the statement (`f(1) AS x`), or by its own name.
         return Ok(if alias.is_empty() {
             format!("({body})")
@@ -1578,6 +1689,23 @@ fn call_text_of(
         return Ok(format!("(({value}) IS NULL AND NULL)"));
     }
     cast_as(routine, &value, &routine.return_type)
+}
+
+/// `body`, the query of a call in a `FROM` list, with its columns under the
+/// names `RETURNS TABLE (…)` gives them. Not where an argument reads a row
+/// beside the call: the query then keeps its own names, one level from it.
+fn under_declared_names(routine: &Routine, body: String, args: &[String]) -> Result<String, Refusal> {
+    let Some(columns) = routine.table_columns()? else { return Ok(body) };
+    let selects = ["SELECT", "VALUES"].iter().any(|word| crate::core::sql_scan::starts_with_keyword(&body, word));
+    if !selects || !args.iter().all(|a| is_constant(a)) {
+        return Ok(body);
+    }
+    let own = call_scope::output_columns(&body, &|_: &str| None);
+    if own.is_some_and(|own| own.iter().eq(columns.iter().map(|(name, _)| name))) {
+        return Ok(body);
+    }
+    let names: Vec<String> = columns.iter().map(|(name, _)| crate::core::rql::views::quote_ident(name)).collect();
+    Ok(format!("SELECT * FROM ({body}) AS __rows({})", names.join(", ")))
 }
 
 /// What a call in a `FROM` list is written with, beyond the call: the name
@@ -1719,7 +1847,7 @@ fn js_call_text(routine: &Routine, args: &[String], in_from: bool, alias: &str, 
 }
 
 /// The name of the type of `field`, a column of `schema`, for a cast to it.
-fn column_type_name(field: &crate::core::row::schema::SchemaField, schema: &crate::core::row::schema::TableSchema) -> String {
+pub(super) fn column_type_name(field: &crate::core::row::schema::SchemaField, schema: &crate::core::row::schema::TableSchema) -> String {
     use crate::core::db_type::DbType;
     use crate::core::rql::catalog_model;
     match field.db_type {
@@ -1826,7 +1954,12 @@ async fn inline_calls_of(
         read_view_columns(database, names.relations(), tx, &mut views).await;
         for call in &calls {
             if !cache.contains_key(&call.name) {
-                let found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+                let mut found = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
+                for routine in found.iter_mut().filter(|r| r.language == "plpgsql") {
+                    if let Some(body) = super::plpgsql_types::written(database, &routine.body) {
+                        routine.body = body;
+                    }
+                }
                 most = most.saturating_add(found.iter().map(|r| r.body.len().saturating_mul(16)).sum());
                 cache.insert(call.name.clone(), found);
             }

@@ -213,6 +213,8 @@ mod condition_round_tests;
 mod type_round_tests;
 #[cfg(test)]
 mod wire_type_tests;
+#[cfg(test)]
+mod expression_shape_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -237,6 +239,8 @@ pub fn set_frontend_upstream(gateway: String) -> Result<(), String> {
 }
 mod result_stream;
 mod wire_out;
+mod point_unions;
+pub(crate) use point_unions::{Asked as PointUnion, branches as point_union_branches};
 
 pub(crate) use native_session::{NativeSession, NativeTemplate, NativeTextStep, begins_with_data_verb as native_begins_with_data_verb};
 pub(crate) use native_session::is_transaction_control as native_session_is_transaction_control;
@@ -2023,7 +2027,7 @@ async fn view_calls_refusal(
 
 /// Runs `fut`, a statement run for another, outside the reply hold.
 pub(super) async fn internal_run<F: std::future::Future>(fut: F) -> F::Output {
-    INTERNAL_RUN.scope((), fut).await
+    INTERNAL_RUN.scope((), crate::core::row::late_error::apart(fut)).await
 }
 
 /// Whether `tag` ends a statement's reply (see [`ReplyHold`]).
@@ -5200,6 +5204,9 @@ struct PortalInfo {
 struct SuspendedResult {
     bytes: Vec<u8>,
     at: usize,
+    /// The error the rows end at, with its code (`row::late_error`): it is
+    /// the reply of the `Execute` that asks past them.
+    failure: Option<(&'static str, String)>,
 }
 
 impl SuspendedResult {
@@ -5231,7 +5238,7 @@ impl SuspendedResult {
         bytes.push(0);
         // `at` is left at 0 and never advanced past this one message: every
         // later Execute replays it.
-        SuspendedResult { bytes, at: usize::MAX }
+        SuspendedResult { bytes, at: usize::MAX, failure: None }
     }
 }
 
@@ -5311,7 +5318,43 @@ where
     }
     stream.write_all(&bytes[start..]).await?;
     result.at = bytes.len();
+    // As many as were asked for: the error after them is not met yet.
+    if result.failure.is_some() && max_rows > 0 && rows == max_rows {
+        send_message(stream, b's', &[]).await?;
+        return Ok(true);
+    }
     Ok(false)
+}
+
+/// Sends the next `max_rows` rows of `portal`'s result, or none if `hold`,
+/// and keeps what is left of it with the portal. A result that ends at an
+/// error fails when its rows are sent, and the portal cannot be run again.
+async fn send_portal_page<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    portal: &str,
+    mut result: Box<SuspendedResult>,
+    max_rows: i32,
+    hold: bool,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut failure = None;
+    let next = if hold || send_result_window(stream, &mut result, max_rows).await? {
+        Some(result)
+    } else {
+        failure = result.failure.take();
+        failure.is_none().then(|| Box::new(SuspendedResult::exhausted(&result.bytes)))
+    };
+    if let Some(info) = state.portals.get_mut(portal) {
+        info.spent |= next.is_none();
+        info.suspended = next;
+    }
+    match failure {
+        Some((code, message)) => fail_statement(state, stream, code, &message).await,
+        None => Ok(()),
+    }
 }
 
 async fn handle_parse<S>(
@@ -6946,28 +6989,24 @@ where
     // statement is not run again. One it already ran to the end answers with
     // an empty `CommandComplete`.
     if state.transaction.as_ref().is_some_and(|t| t.failed)
-        && state.portals.get(&portal).is_some_and(|info| info.suspended.is_some())
+        && state.portals.get(&portal).is_some_and(|info| info.suspended.is_some() || info.spent)
     {
         // Refused with the rest left in place: a portal whose block goes on
         // after `ROLLBACK TO SAVEPOINT` must not run its statement again.
         let message = "current transaction is aborted, commands ignored until end of transaction block";
         return fail_statement(state, stream, "25P02", message).await;
     }
-    if let Some(mut pending) = state
+    if let Some(pending) = state
         .portals
         .get_mut(&portal)
         .and_then(|info| info.suspended.take())
     {
-        let next = if pending.at == usize::MAX {
-            stream.write_all(&pending.bytes).await?;
-            pending
-        } else if send_result_window(stream, &mut pending, max_rows).await? {
-            pending
-        } else {
-            Box::new(SuspendedResult::exhausted(&pending.bytes))
-        };
+        if pending.at != usize::MAX {
+            return send_portal_page(state, stream, &portal, pending, max_rows, false).await;
+        }
+        stream.write_all(&pending.bytes).await?;
         if let Some(info) = state.portals.get_mut(&portal) {
-            info.suspended = Some(next);
+            info.suspended = Some(pending);
         }
         return Ok(());
     }
@@ -7151,29 +7190,29 @@ where
         inner: &mut *stream,
         out: Vec::new(),
     };
-    let ran = with_shape_check(
+    let (ran, late) = Box::pin(crate::core::row::late_error::watching(with_shape_check(
         check.clone(),
         crate::core::value_codec::with_untyped_params(
             crate::pg_params::untyped_number_texts(&params),
             execute_recorded(database, state, &mut capture, &query, &result_formats, true, None),
         ),
-    )
+    )))
     .await;
     finish_shape_check(state, &stmt_name, check.as_deref());
     ran?;
-    let mut result = SuspendedResult {
+    let mut result = Box::new(SuspendedResult {
         bytes: capture.out,
         at: 0,
-    };
-    let next = if hold || send_result_window(stream, &mut result, max_rows).await? {
-        result
-    } else {
-        SuspendedResult::exhausted(&result.bytes)
-    };
-    if let Some(info) = state.portals.get_mut(&portal) {
-        info.suspended = Some(Box::new(next));
+        failure: None,
+    });
+    if let Some(message) = late {
+        // The error takes the place of the `CommandComplete`.
+        if let Some(end) = cursors::complete_at(&result.bytes) {
+            result.bytes.truncate(end);
+        }
+        result.failure = Some((sqlstate_in(&message, &query), message));
     }
-    Ok(())
+    send_portal_page(state, stream, &portal, result, max_rows, hold).await
 }
 
 /// PostgreSQL's message for a prepared statement whose result changed shape
@@ -7889,8 +7928,10 @@ async fn describe_query_text(
         std::borrow::Cow::Borrowed(stmt)
     };
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
+    let flat = crate::core::rql::literal_spellings::rewrite(&flat).ok().flatten().unwrap_or(flat);
     // A quoted name's spaces, as `rewrite_statement_text` stores them.
     let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
+    let flat = crate::core::rql::case_marks::rewrite_in(database, &flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::alias_marks::rewrite_in(database, &flat).unwrap_or(flat);
     let flat = crate::core::tokenizer::pagination::constant_page_counts(&flat).ok().flatten().unwrap_or(flat);
     // `search(...)`, its score, highlight and snippet, as the statement
@@ -7978,6 +8019,9 @@ async fn describe_query_text(
         shorthands = text;
     }
     if let Ok(Some(text)) = crate::core::sql_scan::row_assignments(&shorthands) {
+        shorthands = text;
+    }
+    if let Ok(Some(text)) = crate::core::rql::subscript_assignments::rewrite_in(database, &shorthands) {
         shorthands = text;
     }
     if let Ok(Some(text)) = crate::core::sql_scan::named_windows(&shorthands) {
@@ -8132,6 +8176,8 @@ async fn describe_query_text(
     let stmt = date_add.as_deref().unwrap_or(stmt);
     let quantified = crate::core::sql_scan::quantified_subqueries(stmt).ok().flatten();
     let stmt = quantified.as_deref().unwrap_or(stmt);
+    let tested = crate::core::rql::tested_subqueries::rewrite_in(database, stmt);
+    let stmt = tested.as_deref().unwrap_or(stmt);
     let unwrapped = crate::core::rql::nested_join::unwrap_leading_group(stmt);
     let stmt = unwrapped.as_deref().unwrap_or(stmt);
     let join_using = match crate::core::rql::join_using::rewrite_statement(stmt, &|name| relation_column_names(database, name)) {
@@ -11031,6 +11077,24 @@ enum Watched<'k> {
 struct TextShape {
     generations: std::sync::Weak<cacheguard::CacheGuard<std::sync::atomic::AtomicU64>>,
     prepared: PreparedSelect,
+    /// How often the statement was run to teach a `UNION ALL` it is a
+    /// branch of, at this schema generation (`point_unions`).
+    lessons: (u64, u8),
+    /// What the statement log keeps of a `UNION ALL` of this many of it.
+    #[cfg(feature = "query_stats")]
+    unions: Vec<(usize, StdArc<crate::core::query_stats::ShapeStats>)>,
+}
+
+impl TextShape {
+    fn new(database: &Database) -> Self {
+        Self {
+            generations: StdArc::downgrade(&database.schema_generation),
+            prepared: PreparedSelect::Unknown,
+            lessons: (0, 0),
+            #[cfg(feature = "query_stats")]
+            unions: Vec::new(),
+        }
+    }
 }
 
 /// Watched executions a statement gets to yield a template (`Retry`).
@@ -11057,10 +11121,7 @@ fn watched_slot<'s>(
         Watched::Text(template) => {
             let shape = state.text_shapes.get_mut(template)?;
             if !std::ptr::eq(shape.generations.as_ptr(), StdArc::as_ptr(&database.schema_generation)) {
-                *shape = TextShape {
-                    generations: StdArc::downgrade(&database.schema_generation),
-                    prepared: PreparedSelect::Unknown,
-                };
+                *shape = TextShape::new(database);
             }
             Some((&mut shape.prepared, template.clone()))
         }
@@ -11084,15 +11145,12 @@ fn text_shape_slot<'m>(
         }
         shapes.insert(
             template.into(),
-            TextShape { generations: StdArc::downgrade(&database.schema_generation), prepared: PreparedSelect::Unknown },
+            TextShape::new(database),
         );
     }
     let shape = shapes.get_mut(template).expect("the template's entry was made above");
     if !std::ptr::eq(shape.generations.as_ptr(), StdArc::as_ptr(&database.schema_generation)) {
-        *shape = TextShape {
-            generations: StdArc::downgrade(&database.schema_generation),
-            prepared: PreparedSelect::Unknown,
-        };
+        *shape = TextShape::new(database);
     }
     &mut shape.prepared
 }
@@ -11701,6 +11759,26 @@ where
     {
         fail_statement(state, stream, "57P03", e.trim_start_matches("57P03: ")).await?;
         return Ok(());
+    }
+
+    // A `UNION ALL` of point reads, each from its own learned parse.
+    if matches!(step, WatchStep::Text)
+        && !(names_a_temporary || names_a_catalogue || names_encrypted)
+        && crate::core::sql_scan::contains_ignore_ascii_case(query, b"UNION")
+        && let Some((answer, fields, scales)) = Box::pin(point_unions::answer(database, state, query)).await?
+    {
+        return send_engine_response(
+            state,
+            stream,
+            query,
+            answer,
+            PurposeKind::QueryRows,
+            fields.as_deref().map(std::borrow::Cow::Borrowed),
+            scales.as_deref(),
+            result_formats,
+            omit_description,
+        )
+        .await;
     }
 
     // A prepared keyed write (`learned_write`): the text path makes a
@@ -12841,10 +12919,20 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(flat) = crate::core::sql_scan::flatten_whitespace(&stmt) {
         stmt = Cow::Owned(flat);
     }
+    // `0x1F`, `1_000`, `U&'\0041'`, `','ORDER BY`: the spelling every reader
+    // below knows (`rql::literal_spellings`).
+    if let Some(text) = crate::core::rql::literal_spellings::rewrite(&stmt).map_err(|e| ("42601", e))? {
+        stmt = Cow::Owned(text);
+    }
     // `"Report Id"`: a quoted name's spaces as the stand-in every reader
     // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
     // was refused at CREATE TABLE, because those readers cut it at the space.
     if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `SELECT id AS "a", n AS "A"`: two names every reader below takes for
+    // one (`rql::case_marks`).
+    if let Some(text) = crate::core::rql::case_marks::rewrite_in(database, &stmt).map_err(|e| ("0A000", e))? {
         stmt = Cow::Owned(text);
     }
     // `AS "root.pg.id"`: an alias's dots and quotes, the same way
@@ -13071,6 +13159,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::row_assignments(&stmt).map_err(|e| ("42601", e))? {
         stmt = Cow::Owned(text);
     }
+    // `UPDATE … SET js['k'] = …, a[2] = …` as assignments to the columns
+    // (`rql::subscript_assignments`).
+    if let Some(text) = crate::core::rql::subscript_assignments::rewrite_in(database, &stmt)? {
+        stmt = Cow::Owned(text);
+    }
     // A `WINDOW` clause's names written into each `OVER`
     // (`sql_scan::named_windows`).
     if let Some(text) = crate::core::sql_scan::named_windows(&stmt).map_err(|e| ("42704", e))? {
@@ -13098,6 +13191,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     // (`sql_scan::quantified_subqueries`).
     let quantified = crate::core::sql_scan::quantified_subqueries(&stmt).map_err(|e| ("0A000", e))?;
     take(&mut stmt, quantified);
+    // `x IN (SELECT max(u.v) … WHERE u.k = t.k)`, `EXISTS (… HAVING …)`: a
+    // correlated test of more than a plain subquery, as a scalar one.
+    let tested = crate::core::rql::tested_subqueries::rewrite_in(database, &stmt);
+    take(&mut stmt, tested);
     // A window function over a join: the same statement over a derived
     // table of the join's columns (`core::rql::window_join`). First, so a
     // DISTINCT over it is then a single-table one for `distinct_on`.
@@ -14920,6 +15017,14 @@ where
         ))
         .await;
     }
+    // Read in parts, and failed at a row's value: the row executor gives the
+    // rows before it (`row::late_error`).
+    #[cfg(feature = "columnar")]
+    let mut at_a_row = None;
+    #[cfg(feature = "columnar")]
+    if crate::core::row::late_error::watched() && matches!(&answer, Some(Err(e)) if sqlstate_for(e).starts_with("22")) {
+        at_a_row = answer.take().and_then(Result::err);
+    }
     #[cfg(feature = "columnar")]
     let refused = match &answer {
         Some(Err(e)) if e.starts_with(crate::core::columnar::exec::fallback::REFUSAL) => Some(e.clone()),
@@ -14940,7 +15045,7 @@ where
                     copied.as_str()
                 }
                 Some(Err(too_big)) => {
-                    answer = Some(Err(too_big));
+                    answer = Some(Err(at_a_row.take().unwrap_or(too_big)));
                     stmt
                 }
                 None => stmt,
@@ -16239,9 +16344,9 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
     let applies = |stored: &DbType, declared: Option<&DbType>| {
         matches!(
             (stored, declared),
-            (DbType::DECIMAL, _)
+            (DbType::DECIMAL | DbType::RECORD | DbType::ARRAY, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
+                | (DbType::STRING, Some(DbType::RECORD | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -16315,9 +16420,19 @@ pub(crate) fn native_retag(answer: Vec<u8>, fields: Option<&[(String, DbType)]>,
                     cell(&mut out, c.schema_id, c.data, &DbType::BYTEA);
                     changed = true;
                 }
-                (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
-                    cell(&mut out, c.schema_id, c.data, &DbType::ARRAY);
-                    changed = true;
+                // A record is for the engine alone to read: it goes out as the
+                // text PostgreSQL shows, by itself and in an array.
+                (DbType::RECORD, _) | (DbType::STRING, Some(DbType::RECORD)) => match crate::core::rql::records::text(c.data) {
+                    Ok(t) => {
+                        cell(&mut out, c.schema_id, t.as_bytes(), &DbType::STRING);
+                        changed = true;
+                    }
+                    Err(_) => cell(&mut out, c.schema_id, c.data, &c.column_type),
+                },
+                (DbType::ARRAY, _) | (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
+                    let shown = crate::core::rql::records::array_as_texts(c.data);
+                    changed |= shown.is_some() || c.column_type == DbType::STRING;
+                    cell(&mut out, c.schema_id, shown.as_deref().unwrap_or(c.data), &DbType::ARRAY);
                 }
                 // A `vector` is stored as pgvector's binary form; it goes out
                 // as the text pgvector prints (`[1,2.5,-3]`) under the text
@@ -16362,9 +16477,9 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
     let applies = |stored: &DbType, declared: Option<&DbType>| {
         matches!(
             (stored, declared),
-            (DbType::DECIMAL, _)
+            (DbType::DECIMAL | DbType::RECORD | DbType::ARRAY, _)
                 | (DbType::STRING | DbType::JSONB, Some(DbType::JSONB))
-                | (DbType::STRING, Some(DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
+                | (DbType::STRING, Some(DbType::RECORD | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
                 | (DbType::DATETIME, Some(DbType::TIMESTAMP))
         )
     };
@@ -16423,9 +16538,20 @@ fn native_retag_by_rows(answer: Vec<u8>, fields: Option<&[(String, DbType)]>, sc
                     cell.column_type = DbType::BYTEA;
                     changed = true;
                 }
-                (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
+                (DbType::RECORD, _) | (DbType::STRING, Some(DbType::RECORD)) => {
+                    if let Ok(t) = crate::core::rql::records::text(cell.data.into_slice()) {
+                        cell.data = block(t.as_bytes());
+                        cell.column_type = DbType::STRING;
+                        changed = true;
+                    }
+                }
+                (DbType::ARRAY, _) | (DbType::STRING, Some(DbType::ARRAY | DbType::ARRAYOF(_))) => {
+                    changed |= cell.column_type == DbType::STRING;
                     cell.column_type = DbType::ARRAY;
-                    changed = true;
+                    if let Some(shown) = crate::core::rql::records::array_as_texts(cell.data.into_slice()) {
+                        cell.data = block(&shown);
+                        changed = true;
+                    }
                 }
                 (DbType::STRING, Some(DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC)) => {
                     if let Some(t) = crate::core::vector::format_stored(cell.data.into_slice()) {
@@ -16530,25 +16656,42 @@ fn answer_retag(answer: &[u8]) -> Retag {
         return Retag::No;
     }
     let mut text = false;
+    let mut array = false;
     // By type byte, off the cell headers: this runs over every row of every
     // native answer, and decoding each cell to ask its type was a tenth of a
     // thousand-row read.
     let (decimal, datetime, jsonb, string) =
         (DbType::DECIMAL.to_byte(), DbType::DATETIME.to_byte(), DbType::JSONB.to_byte(), DbType::STRING.to_byte());
+    let (record, array_of) = (DbType::RECORD.to_byte(), DbType::ARRAY.to_byte());
     let found = crate::core::row::row::any_cell_type(&answer[1..], |stored| {
-        if stored == decimal || stored == datetime || stored == jsonb {
+        if stored == decimal || stored == datetime || stored == jsonb || stored == record {
             return true;
         }
         text |= stored == string;
+        array |= stored == array_of;
         false
     });
     match found {
         // Unreadable rows are passed on as they are, as `native_retag` does.
         None => Retag::No,
         Some(true) => Retag::Yes,
+        // (An array's own bytes say whether it holds records.)
+        Some(false) if array && holds_records(&answer[1..]) => Retag::Yes,
         Some(false) if text => Retag::IfTextTyped,
         Some(false) => Retag::No,
     }
+}
+
+/// Whether any array among the cells of `rows` is one of records.
+fn holds_records(rows: &[u8]) -> bool {
+    use crate::core::row::row::{serialized_cells, serialized_rows};
+    serialized_rows(rows).map_while(Result::ok).any(|row| {
+        serialized_cells(row).is_ok_and(|cells| {
+            cells
+                .map_while(Result::ok)
+                .any(|cell| cell.column_type == DbType::ARRAY && crate::core::rql::records::are_elements_of(cell.data))
+        })
+    })
 }
 
 /// Whether `table` declares a column stored as text but typed otherwise.
@@ -16557,7 +16700,7 @@ fn declares_text_typed(database: &Database, table: &str) -> bool {
         t.schema()
             .fields
             .iter()
-            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
+            .any(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::RECORD | DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC))
     })
 }
 
@@ -17133,6 +17276,16 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
             return code;
         }
     }
+    // A row as a value (`rql::records`).
+    if has("has pseudo-type record") {
+        return "42P16";
+    }
+    if has("input of anonymous composite types is not implemented") {
+        return "0A000";
+    }
+    if has("row expressions can have at most") {
+        return "54011";
+    }
     // Before anything the message may be wrapped in.
     if has(crate::core::stack_limit::MESSAGE) {
         return crate::core::stack_limit::SQLSTATE;
@@ -17172,13 +17325,17 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return "08007";
     }
     // `inet - inet` between the two families.
-    if has("cannot subtract inet values") {
+    if has("cannot subtract inet values")
+        || has("cannot and inet values of different sizes")
+        || has("cannot or inet values of different sizes")
+    {
         return "22023";
     }
     // `cannot_coerce`: a lock call's answer cast to a type it has no cast to
     // (`advisory`).
     if m.starts_with("cannot cast type void to ")
         || m.starts_with("cannot cast type boolean to ")
+        || m.starts_with("cannot cast type record to ")
         || has("cannot cast type bit")
         || (m.starts_with("cannot cast type ") && m.ends_with(" to boolean"))
     {
@@ -17364,7 +17521,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     {
         return "42P20";
     }
-    if has("is not implemented for non-aggregate window functions") || has("distinct is not implemented for window functions") {
+    if has("is not implemented for non-aggregate window functions") || has("distinct is not implemented for window functions")
+        || has("aggregate order by is not implemented for window functions")
+        || has("over is not supported for ordered-set aggregate")
+    {
         return "0A000";
     }
     // `array_subscript_error`: inner arrays of different shapes.
@@ -17372,8 +17532,31 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         || has("cannot accumulate arrays of different dimensionality")
         || has("cannot accumulate empty arrays")
         || has("cannot concatenate incompatible arrays")
+        || has("wrong number of array subscripts")
+        || has("array subscript out of range")
+        || has("source array too small")
+        || has("array slice subscript must provide both boundaries")
+        || has("upper bound cannot be less than lower bound")
     {
         return "2202E";
+    }
+    // An element of an array or a document assigned (`js['k'] = …`).
+    if has("subscript") {
+        if has("subscript in assignment must not be null") {
+            return "22004";
+        }
+        if has("subscripted assignment to") || has("does not support slices") || has("does not support subscripting") || has("subscript type ") {
+            return "42804";
+        }
+    }
+    if m.starts_with("path element at position ") {
+        return if has("is not an integer") { "22P02" } else { "22023" };
+    }
+    if m.starts_with("cannot replace existing key") {
+        return "22023";
+    }
+    if has(" exceeds the maximum allowed (") {
+        return "54000";
     }
     if has("cannot accumulate null arrays") {
         return "22004";
@@ -22192,6 +22375,17 @@ fn encode_result_cell(
         col_meta.get(i).map(|(_, t)| t).unwrap_or(stored_type)
     };
 
+    // An integer that was computed in another width than the column is told
+    // to have (`1` beside a `bigint`): sent as it is, it was read as no value.
+    let fitted;
+    let data = match (db_type, stored_type) {
+        (DbType::I16 | DbType::I32 | DbType::I64, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64) if db_type != stored_type => {
+            fitted = integer_as(db_type, data);
+            fitted.as_deref().unwrap_or(data)
+        }
+        _ => data,
+    };
+
     let scale = scales.and_then(|s| s.get(i)).copied();
     let len_at = frame.len();
     frame.extend_from_slice(&[0u8; 4]);
@@ -22295,6 +22489,22 @@ fn may_have_wire_types<N>(
     origins: Option<&[Option<crate::core::rql::catalog_model::ColumnOrigin>]>,
 ) -> bool {
     crate::core::rql::wire_types::may_say_more(database, sql, fields, origins) && PROXIED_SESSION.try_with(|_| ()).is_err()
+}
+
+/// The little-endian integer `data` in the width of `db_type`; `None` when it
+/// does not fit there.
+fn integer_as(db_type: &DbType, data: &[u8]) -> Option<smallvec::SmallVec<[u8; 8]>> {
+    let value = match *data {
+        [a] => i64::from(a as i8),
+        [a, b] => i64::from(i16::from_le_bytes([a, b])),
+        [a, b, c, d] => i64::from(i32::from_le_bytes([a, b, c, d])),
+        _ => i64::from_le_bytes(data.try_into().ok()?),
+    };
+    Some(match db_type {
+        DbType::I16 => smallvec::SmallVec::from_slice(&i16::try_from(value).ok()?.to_le_bytes()),
+        DbType::I32 => smallvec::SmallVec::from_slice(&i32::try_from(value).ok()?.to_le_bytes()),
+        _ => smallvec::SmallVec::from_slice(&value.to_le_bytes()),
+    })
 }
 
 /// A stored value of a result column that could not be decoded for the wire
@@ -22546,6 +22756,23 @@ mod serialized_result_tests {
         }
     }
 
+    #[test]
+    fn an_integer_is_sent_in_the_width_its_column_is_told_to_have() {
+        let sent = |told: DbType, stored: DbType, bytes: &[u8], format: i16| {
+            let mut frame = Vec::new();
+            encode_result_cell(&mut frame, 0, &stored, bytes, &[("n".to_string(), told)], None, &[format]).unwrap();
+            frame
+        };
+        let framed = |value: &[u8]| [&(value.len() as i32).to_be_bytes()[..], value].concat();
+        let five = 5i32.to_le_bytes();
+        assert_eq!(sent(DbType::I64, DbType::I32, &five, 1), framed(&5i64.to_be_bytes()));
+        assert_eq!(sent(DbType::I64, DbType::I32, &five, 0), framed(b"5"));
+        assert_eq!(sent(DbType::I64, DbType::I32, &(-5i32).to_le_bytes(), 1), framed(&(-5i64).to_be_bytes()));
+        assert_eq!(sent(DbType::I32, DbType::I64, &7i64.to_le_bytes(), 1), framed(&7i32.to_be_bytes()));
+        assert_eq!(sent(DbType::I16, DbType::I32, &five, 1), framed(&5i16.to_be_bytes()));
+        assert_eq!(sent(DbType::I32, DbType::I32, &five, 1), framed(&5i32.to_be_bytes()));
+    }
+
     fn rows() -> Vec<Row> {
         let mut out = Vec::new();
         for i in 0..40i64 {
@@ -22705,7 +22932,7 @@ fn numeric_element_cell(text: &str, engine: Vec<u8>) -> Vec<u8> {
     }
 }
 
-fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Option<Vec<u8>> {
+pub(crate) fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Option<Vec<u8>> {
     if matches!(db_type, DbType::NULL | DbType::START | DbType::END) {
         return None;
     }
@@ -22941,6 +23168,7 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         | DbType::DATERANGE => Some(bytes.to_vec()),
         // `tsvectorsend`'s layout, from the canonical text it is stored as.
         DbType::TSVECTOR => Some(crate::core::text_search::tsvector_to_wire(std::str::from_utf8(bytes).ok()?)),
+        DbType::RECORD => crate::core::rql::records::wire(bytes),
         _ => format_column_text(db_type, bytes).map(|s| s.into_bytes()),
     }
 }
@@ -23187,6 +23415,13 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             // path and its replacement characters.
             text_from_bytes(bytes)
         }
+        DbType::RECORD => match crate::core::rql::records::text(bytes) {
+            Ok(text) => text,
+            Err(e) => {
+                log::error!("a record could not be shown: {}", e);
+                return None;
+            }
+        },
         // A `character(n)` value is stored without its trailing spaces and
         // shown blank-padded to its length, as PostgreSQL shows it.
         DbType::BPCHAR(n) => crate::core::rql::type_modifier::pad_to(&text_from_bytes(bytes), u32::from(n)).into_owned(),

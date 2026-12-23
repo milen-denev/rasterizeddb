@@ -81,6 +81,7 @@ pub fn is_var(ty: &DbType) -> bool {
             | DbType::HALFVEC
             | DbType::SPARSEVEC
             | DbType::TSVECTOR
+            | DbType::RECORD
             | DbType::POLYGON
             | DbType::INT4RANGE
             | DbType::INT8RANGE

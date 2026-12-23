@@ -5208,6 +5208,7 @@ pub fn sql_type_name(db_type: &DbType) -> &'static str {
         DbType::JSONB => "JSONB",
         DbType::JSONTEXT => "JSON",
         DbType::TSVECTOR => "TSVECTOR",
+        DbType::RECORD => "RECORD",
         DbType::I8 => "TINYINT",
         DbType::I16 => "SMALLINT",
         DbType::I32 => "INTEGER",

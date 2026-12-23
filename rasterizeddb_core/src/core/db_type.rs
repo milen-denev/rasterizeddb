@@ -179,6 +179,11 @@ pub enum DbType {
     /// prints, compares and is matched (`@@`) as PostgreSQL's. Physically a
     /// `STRING`.
     TSVECTOR,
+    /// PostgreSQL's `record`: the value of `ROW(a, b)` or of a table's whole
+    /// row, its fields with their names and types inside it
+    /// (`rql::records`). No table has a column of it: only a relation a
+    /// statement makes for itself does. Physically a `STRING`.
+    RECORD,
     /// Sentinel / UNKNOWN type. Used for forward-compat and internal meta records.
     UNKNOWN,
     NULL,
@@ -223,6 +228,7 @@ impl DbType {
             | DbType::HALFVEC
             | DbType::SPARSEVEC
             | DbType::TSVECTOR
+            | DbType::RECORD
             | DbType::POLYGON
             | DbType::INT4RANGE
             | DbType::INT8RANGE
@@ -260,6 +266,7 @@ impl DbType {
                 | DbType::HALFVEC
                 | DbType::SPARSEVEC
                 | DbType::TSVECTOR
+                | DbType::RECORD
                 | DbType::POLYGON
                 | DbType::INT4RANGE
                 | DbType::INT8RANGE
@@ -330,6 +337,7 @@ impl DbType {
             DbType::HALFVEC => 49,
             DbType::SPARSEVEC => 50,
             DbType::TSVECTOR => 51,
+            DbType::RECORD => 53,
             DbType::UNKNOWN => 252,
             // Never written to disk: it exists only so the wire layer can say
             // `jsonb`, and so a rebuilt document keeps its JSON-ness while it
@@ -407,6 +415,7 @@ impl DbType {
             49 => DbType::HALFVEC,
             50 => DbType::SPARSEVEC,
             51 => DbType::TSVECTOR,
+            53 => DbType::RECORD,
             23 => DbType::JSON,
             45 => DbType::BPCHAR(0),
             252 => DbType::UNKNOWN,
@@ -452,6 +461,7 @@ impl DbType {
             | DbType::HALFVEC
             | DbType::SPARSEVEC
             | DbType::TSVECTOR
+            | DbType::RECORD
             | DbType::POLYGON
             | DbType::INT4RANGE
             | DbType::INT8RANGE
@@ -539,6 +549,7 @@ impl DbType {
             DbType::HALFVEC => crate::core::vector::HALFVEC_OID,
             DbType::SPARSEVEC => crate::core::vector::SPARSEVEC_OID,
             DbType::TSVECTOR => 3614,
+            DbType::RECORD => 2249,
             _ => 25, // fallback TEXT
         }
     }
@@ -577,7 +588,7 @@ impl DbType {
             DbType::U64 | DbType::I128 | DbType::U128 => -1,
             DbType::F32 => 4,
             DbType::F64 => 8,
-            DbType::STRING | DbType::JSONTEXT | DbType::TSVECTOR => -1,
+            DbType::STRING | DbType::JSONTEXT | DbType::TSVECTOR | DbType::RECORD => -1,
             DbType::DATETIME | DbType::TIMESTAMP => 8,
             DbType::UUID => 16,
             // Postgres models `inet` as a varlena, so its advertised length is
@@ -627,6 +638,7 @@ pub fn array_oid_of(oid: u32) -> u32 {
         2950 => 2951,
         114 => 199,
         3802 => 3807,
+        2249 => 2287,
         _ => 1009,
     }
 }

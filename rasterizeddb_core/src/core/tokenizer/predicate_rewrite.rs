@@ -4985,6 +4985,7 @@ pub fn lift_evaluated_operands(
         && !in_after_non_column(clause)
         && !may_compare_an_array(clause, schema)
         && !mentions_containment(clause)
+        && !mentions_network_operator(clause, schema)
         && !mentions_range_column(clause, schema)
         && !subtracts_quoted(clause)
         && !mentions_list_arithmetic(clause)
@@ -6234,6 +6235,7 @@ fn lift_term(
         && !mentions_range(term)
         && !in_after_non_column(term)
         && !mentions_containment(term)
+        && !mentions_network_operator(term, schema)
         && !mentions_range_column(term, schema)
         && !subtracts_quoted(term)
         && !mentions_list_arithmetic(term)
@@ -6264,6 +6266,10 @@ fn lift_term(
     } else if contains_over_a_computed_array(body, schema) {
         // Compared with `true`, so that the condition reader takes the
         // operator for the arrays' own and not for the documents'.
+        let case = format!("CASE WHEN (({body}) = true) THEN true WHEN NOT (({body}) = true) THEN false END");
+        format!("{} = true", lift_operand(&case, schema, true)?)
+    } else if constant_beside_a_network(body, schema) {
+        // As above: the condition reader would split `<<` at its `<`.
         let case = format!("CASE WHEN (({body}) = true) THEN true WHEN NOT (({body}) = true) THEN false END");
         format!("{} = true", lift_operand(&case, schema, true)?)
     } else if quantified_over_array(body)
@@ -6524,6 +6530,36 @@ fn compares_a_computed_jsonb(body: &str, schema: &SmallVec<[SchemaField; 20]>) -
             })
     };
     computed(&body[..at]) || (!keyword && computed(&body[end..]))
+}
+
+/// Whether `text` holds an operator of networks and `schema` an address
+/// column: only the gate; [`constant_beside_a_network`] decides each term.
+fn mentions_network_operator(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    schema.iter().any(|f| !f.is_deleted && matches!(f.db_type, crate::core::db_type::DbType::INET | crate::core::db_type::DbType::CIDR))
+        && (text.contains("<<") || text.contains(">>") || text.contains("&&"))
+}
+
+/// Whether `body` is an operator of networks with a constant on its left:
+/// `'10.0.0.0/7' >> ip`. The scan reads these operators after an address
+/// only, and refused it; the evaluator reads the constant as an address.
+fn constant_beside_a_network(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::expr::{parse, static_type, Expr};
+    if !mentions_network_operator(body, schema) {
+        return false;
+    }
+    let Some((at, end, false)) = comparison_operator(body) else {
+        return false;
+    };
+    if !matches!(&body[at..end], "<<" | "<<=" | ">>" | ">>=" | "&&") {
+        return false;
+    }
+    let constant = parse(body[..at].trim(), schema).is_ok_and(|e| match e {
+        Expr::Literal { .. } => true,
+        Expr::Cast(inner, _) => matches!(*inner, Expr::Literal { .. }),
+        _ => false,
+    });
+    constant && parse(body[end..].trim(), schema).is_ok_and(|e| matches!(static_type(&e), DbType::INET | DbType::CIDR))
 }
 
 /// Whether `text` holds a containment operator: only the gate;

@@ -45,11 +45,11 @@ fn columns_of(body: &[u8]) -> Vec<(String, i32)> {
     out
 }
 
-type Described = (Vec<i32>, Option<Vec<(String, i32)>>);
+pub(super) type Described = (Vec<i32>, Option<Vec<(String, i32)>>);
 
 /// Parse of `sql` with no types declared, and Describe of the statement: its
 /// parameters' types and its columns, or the error.
-async fn described(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Described, String> {
+pub(super) async fn described(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Described, String> {
     s.state.error_in_batch = false;
     let parse = [&b"\0"[..], sql.as_bytes(), &b"\0\0\0"[..]].concat();
     Box::pin(handle_parse(db, &mut s.state, &mut s.server, &parse)).await.unwrap();

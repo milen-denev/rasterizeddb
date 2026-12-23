@@ -136,6 +136,11 @@ where
         // PostgreSQL's does.
         Some(3) => {
             let message = String::from_utf8_lossy(&answer[1..]).to_string();
+            // Taken in parts, once those rows are read (`late_error`).
+            if crate::core::row::late_error::keep(&message) {
+                send_command_complete(stream, &format!("SELECT {total}")).await?;
+                return Ok(Ended::Answered);
+            }
             fail_statement(state, stream, sqlstate_in(&message, stmt), &message).await?;
             return Ok(Ended::Answered);
         }

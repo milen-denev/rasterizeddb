@@ -1132,7 +1132,11 @@ fn integer_width(t: &DbType) -> u8 {
 fn bitwise_type(func: PgFunc, args: &[Expr]) -> DbType {
     let types: Vec<DbType> = args.iter().map(crate::core::rql::expr::static_type).collect();
     // `<<` / `>>` between networks: containment; between ranges, position.
-    if types.iter().any(|t| matches!(t, DbType::INET | DbType::CIDR) || is_range(t)) {
+    // `&`, `|` and `~` of addresses are of their bits.
+    if types.iter().any(|t| matches!(t, DbType::INET | DbType::CIDR)) {
+        return if matches!(func, PgFunc::ShiftLeft | PgFunc::ShiftRight) { DbType::BOOL } else { DbType::INET };
+    }
+    if types.iter().any(is_range) {
         return DbType::BOOL;
     }
     if types.iter().any(|t| matches!(t, DbType::BIT | DbType::VARBIT)) {
@@ -1396,6 +1400,14 @@ fn bitwise(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let (_, bits) = bits_of(bytes).ok_or("could not read a bit string")?;
             return Ok(bit_value(&bits.iter().map(|b| !b).collect::<Vec<_>>()));
         }
+        // An address with each of its bits turned; the netmask stays.
+        if let Value::Data { bytes, db_type: DbType::INET | DbType::CIDR } = &args[0] {
+            let mut net: [u8; crate::core::value_codec::INET_LEN] =
+                bytes.as_slice().try_into().map_err(|_| "could not read an address")?;
+            let last = if net[0] == 4 { 4 } else { 16 };
+            net[1..=last].iter_mut().for_each(|b| *b = !*b);
+            return Ok(data(net.to_vec(), DbType::INET));
+        }
         let (v, t) = bitwise_operand(&args[0], symbol, None)?;
         return Ok(integer_of(!v, &t));
     }
@@ -1426,6 +1438,24 @@ fn bitwise(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         return crate::core::pg_ops::evaluate(op, &DbType::INET, l, &DbType::INET, r)
             .map(|v| data(vec![u8::from(v)], DbType::BOOL))
             .ok_or_else(|| "could not compare the networks".to_string());
+    }
+    // `&` / `|` of two addresses: bit by bit, under the longer netmask.
+    if let (Value::Data { bytes: l, db_type: DbType::INET | DbType::CIDR }, Value::Data { bytes: r, db_type: DbType::INET | DbType::CIDR }) = (a, b)
+        && matches!(func, BitAnd | BitOr)
+    {
+        const LEN: usize = crate::core::value_codec::INET_LEN;
+        let (Ok(mut net), Ok(other)) = (<[u8; LEN]>::try_from(l.as_slice()), <[u8; LEN]>::try_from(r.as_slice())) else {
+            return Err("could not read an address".to_string());
+        };
+        if net[0] != other[0] {
+            let verb = if func == BitAnd { "AND" } else { "OR" };
+            return Err(format!("cannot {verb} inet values of different sizes"));
+        }
+        for i in 1..LEN - 1 {
+            net[i] = if func == BitAnd { net[i] & other[i] } else { net[i] | other[i] };
+        }
+        net[LEN - 1] = net[LEN - 1].max(other[LEN - 1]);
+        return Ok(data(net.to_vec(), DbType::INET));
     }
     let name = |v: &Value| v.db_type().map_or("unknown", crate::core::value_codec::pg_input_type_name);
     let mismatch = || Err(format!("operator does not exist: {} {symbol} {}", name(a), name(b)));
@@ -1732,6 +1762,15 @@ fn char_span(text: &str, from: usize, to: usize) -> &str {
     let rest = &text[start..];
     let end = rest.char_indices().nth(to - from).map_or(rest.len(), |(i, _)| i);
     &rest[..end]
+}
+
+/// The text a value is held as in an array of its type: a record's says its
+/// fields' types, any other's is the one it shows.
+fn element_text(v: &Value) -> String {
+    match v {
+        Value::Data { bytes, db_type: DbType::RECORD } => crate::core::rql::records::held(bytes),
+        _ => text_of(v),
+    }
 }
 
 /// A value as the text PostgreSQL prints it.
@@ -3080,7 +3119,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 if a.is_null() {
                     literal.push_str("NULL");
                 } else {
-                    literal.push_str(&array_element(&text_of(a)));
+                    literal.push_str(&array_element(&element_text(a)));
                 }
             }
             literal.push('}');
@@ -3691,7 +3730,7 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     let (oid, dims, elements) = crate::core::value_codec::decode_array_dims(raw).ok_or("could not read the array")?;
     let multi = dims.len() > 1;
     // An element argument as the array's elements are held: its text.
-    let probe = |v: &Value| -> Option<Vec<u8>> { (!v.is_null()).then(|| text_of(v).into_bytes()) };
+    let probe = |v: &Value| -> Option<Vec<u8>> { (!v.is_null()).then(|| element_text(v).into_bytes()) };
     let same = |e: Option<&[u8]>, p: &Option<Vec<u8>>| match (e, p) {
         (None, None) => true,
         (Some(e), Some(p)) => crate::core::value_codec::array_elements_equal(oid, e, p),
@@ -3771,6 +3810,7 @@ pub(crate) fn json_of(v: &Value) -> Result<String, String> {
             }
             DbType::DATETIME | DbType::TIMESTAMP => json_string(&text_of(v).replacen(' ', "T", 1)),
             DbType::ARRAY => more::array_json(v)?,
+            DbType::RECORD => crate::core::rql::records::json(bytes)?,
             _ => json_string(&text_of(v)),
         },
     })

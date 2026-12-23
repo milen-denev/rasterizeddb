@@ -1863,7 +1863,7 @@ pub fn range_sort_key(db_type: &DbType, bytes: &[u8]) -> Option<(bool, i128, boo
 /// way [`group_key`] tells: `1 day` and `24:00:00`, `{1.0}` and `{1}`,
 /// `[1.0,2)` and `[1,2)`.
 pub fn has_group_key(db_type: &DbType) -> bool {
-    matches!(db_type, DbType::INTERVAL | DbType::ARRAY | DbType::ARRAYOF(_)) || range_element(db_type).is_some()
+    matches!(db_type, DbType::INTERVAL | DbType::ARRAY | DbType::ARRAYOF(_) | DbType::RECORD) || range_element(db_type).is_some()
 }
 
 /// What a value of `db_type` is grouped and made distinct by: the same bytes
@@ -1878,6 +1878,7 @@ pub fn group_key<'a>(db_type: &DbType, bytes: &'a [u8]) -> std::borrow::Cow<'a, 
     let key = match db_type {
         DbType::INTERVAL => decode_interval(bytes).map(|iv| interval_sort_key(iv).to_be_bytes().to_vec()),
         DbType::ARRAY | DbType::ARRAYOF(_) => array_group_key(bytes),
+        DbType::RECORD => Some(crate::core::rql::records::equality_key(bytes)),
         t if range_element(t).is_some() => range_sort_key(t, bytes).map(|(some, lower, open, upper, closed)| {
             let mut out = Vec::with_capacity(35);
             out.extend_from_slice(&[u8::from(some), u8::from(open), u8::from(closed)]);
@@ -1905,6 +1906,7 @@ fn keyed_element(oid: i32) -> Option<DbType> {
         3908 => DbType::TSRANGE,
         3910 => DbType::TSTZRANGE,
         3912 => DbType::DATERANGE,
+        2249 => DbType::RECORD,
         _ => return None,
     })
 }

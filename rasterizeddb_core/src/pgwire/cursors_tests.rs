@@ -426,3 +426,96 @@ async fn a_dumps_cursor() {
     ok(&db, &mut s, "CLOSE _pg_dump_cursor").await;
     ok(&db, &mut s, "COMMIT").await;
 }
+
+/// A read that fails at its sixth row, taken in parts: the rows before it are
+/// given first, and only who asks past them meets the error. What each step
+/// answers is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_fails_at_a_late_row_gives_the_rows_before_it() {
+    const READ: &str = "SELECT id, 60 / (6 - id) AS x FROM late";
+    let mut kinds = vec!["", " PARTITION BY RANGE (id)"];
+    if cfg!(all(feature = "columnar", not(feature = "enable_long_row"))) {
+        kinds.extend([" USING columnar", " USING column_only"]);
+    }
+    for kind in kinds {
+        let db = db().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, &format!("CREATE TABLE late (id int, v int){kind}")).await;
+        if kind.contains("PARTITION") {
+            ok(&db, &mut s, "CREATE TABLE late1 PARTITION OF late FOR VALUES FROM (0) TO (100)").await;
+        }
+        ok(&db, &mut s, "INSERT INTO late SELECT g, g FROM generate_series(1, 8) g").await;
+
+        // Each: what comes before the step that fails, and that step.
+        let fails: [(&[(&str, &str)], &str); 7] = [
+            (&[("FETCH 2 c", "1,2"), ("FETCH 3 c", "3,4,5")], "FETCH 1 c"),
+            (&[("FETCH 5 c", "1,2,3,4,5"), ("FETCH 0 c", "5")], "FETCH NEXT c"),
+            (&[("FETCH ABSOLUTE 5 c", "5"), ("FETCH PRIOR c", "4")], "FETCH ABSOLUTE 6 c"),
+            (&[], "FETCH ALL c"),
+            (&[], "FETCH LAST c"),
+            (&[], "FETCH ABSOLUTE -4 c"),
+            (&[], "MOVE ALL c"),
+        ];
+        for (before, last) in fails {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("DECLARE c SCROLL CURSOR FOR {READ}")).await;
+            for (sql, want) in before {
+                assert_eq!(ids(&ok(&db, &mut s, sql).await), *want, "{kind}: {sql}");
+            }
+            refused(&db, &mut s, last, "22012").await;
+            refused(&db, &mut s, "FETCH 1 c", "25P02").await;
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE c CURSOR FOR {READ} LIMIT 7")).await;
+        ok(&db, &mut s, "SAVEPOINT s").await;
+        refused(&db, &mut s, "FETCH 9 c", "22012").await;
+        ok(&db, &mut s, "ROLLBACK TO s").await;
+        refused(&db, &mut s, "FETCH 1 c", "55000").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        // One that outlives its block is read before the block ends, a sorted
+        // one before its first row, and one asked for whole fails whole.
+        for sql in [
+            format!("BEGIN; DECLARE c CURSOR WITH HOLD FOR {READ}; COMMIT"),
+            format!("BEGIN; DECLARE c CURSOR FOR {READ} ORDER BY x; FETCH 1 c; COMMIT"),
+            READ.to_string(),
+        ] {
+            let mut last = None;
+            for one in sql.split("; ") {
+                if last.is_none() && one != "COMMIT" {
+                    last = send_frames(&db, &mut s, one).await;
+                }
+            }
+            assert_eq!(last.as_deref(), Some("22012"), "{kind}: {sql}");
+            let _ = send_frames(&db, &mut s, "ROLLBACK").await;
+        }
+
+        // `Execute` with a row limit: how many rows it gives, and how it ends.
+        let runs: [&[(i32, usize, u8)]; 4] = [
+            &[(2, 2, b's'), (2, 2, b's'), (2, 1, b'E')],
+            &[(5, 5, b's'), (1, 0, b'E')],
+            &[(3, 3, b's'), (0, 2, b'E')],
+            &[(6, 5, b'E')],
+        ];
+        for steps in runs {
+            ok(&db, &mut s, "BEGIN").await;
+            handle_parse(&db, &mut s.state, &mut s.server, &[&b"\0"[..], READ.as_bytes(), &b"\0\0\0"[..]].concat()).await.unwrap();
+            frames(&mut s, b"1").await;
+            handle_bind(&db, &mut s.state, &mut s.server, b"p\0\0\0\0\0\0\0\0".to_vec()).await.unwrap();
+            frames(&mut s, b"2").await;
+            for (limit, rows, end) in steps {
+                let execute = [&b"p\0"[..], &limit.to_be_bytes()[..]].concat();
+                Box::pin(handle_execute(&db, &mut s.state, &mut s.server, &execute)).await.unwrap();
+                let said = frames(&mut s, &[*end]).await;
+                assert_eq!(said.iter().filter(|(tag, _)| *tag == b'D').count(), *rows, "{kind}: {steps:?}");
+                assert_eq!(said.last().map(|(tag, _)| *tag), Some(*end), "{kind}: {steps:?}");
+            }
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+    }
+}
+
+/// Runs a statement, and the code of its error, if it has one.
+async fn send_frames(db: &Arc<Database>, s: &mut Session, sql: &str) -> Option<String> {
+    super::owner_tests::send(db, s, sql).await.err().map(|e| code(&e).to_string())
+}

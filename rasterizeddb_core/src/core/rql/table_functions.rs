@@ -1378,6 +1378,7 @@ pub(crate) fn values_sql_type(ty: &DbType, scale: Option<u32>) -> String {
         DbType::MACADDR8 => "MACADDR8".into(),
         DbType::JSONTEXT => "JSON".into(),
         DbType::TSVECTOR => "TSVECTOR".into(),
+        DbType::RECORD => crate::core::rql::records::TYPE_NAME.into(),
         DbType::POINT => "POINT".into(),
         DbType::LINE => "LINE".into(),
         DbType::LSEG => "LSEG".into(),

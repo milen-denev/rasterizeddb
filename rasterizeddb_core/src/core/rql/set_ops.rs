@@ -247,6 +247,56 @@ fn is_quoted_constant(value: &str) -> bool {
         && !value[1..value.len() - 1].replace("''", "").contains('\'')
 }
 
+/// `branch` with each item that is a quoted constant or a `NULL` in
+/// parentheses, `('5')`, written without them; `None` when it has none.
+/// PostgreSQL reads the two alike: the constant takes its type from the
+/// other branches. In parentheses it was text beside a number, and a
+/// `(NULL)` described the column as text over the others' integers.
+pub(crate) fn bare_constants(branch: &str) -> Option<String> {
+    let bytes = branch.as_bytes();
+    // `((NULL))` or `(('5'))`: what follows the last parenthesis.
+    let may_be = memchr::memchr_iter(b'(', bytes).any(|at| {
+        let inner = branch[at + 1..].trim_start();
+        inner.starts_with('\'') || crate::core::sql_scan::starts_with_keyword(inner, "NULL")
+    });
+    if !may_be {
+        return None;
+    }
+    let (start, list, _) = branch_list(branch)?;
+    let mut items = crate::core::rql::lexer_ct::split_definitions(list);
+    let mut changed = false;
+    for item in &mut items {
+        let text = item.trim();
+        if !text.starts_with('(') {
+            continue;
+        }
+        let Some(close) = crate::core::sql_scan::matching_close(text, 0) else { continue };
+        let value = crate::core::sql_scan::without_outer_parentheses(&text[..=close]);
+        if !is_quoted_constant(value) && !value.eq_ignore_ascii_case("NULL") {
+            continue;
+        }
+        // An alias may follow. A cast or an operator is of the constant as
+        // it stands.
+        let rest = &text[close + 1..];
+        if crate::core::rql::lexer_query::trailing_alias(rest).is_err() {
+            continue;
+        }
+        *item = format!("{value} {}", rest.trim_start()).trim_end().to_string();
+        changed = true;
+    }
+    let tail = branch[start + list.len()..].trim_start();
+    changed.then(|| format!("{} {} {tail}", branch[..start].trim_end(), items.join(", ")).trim_end().to_string())
+}
+
+/// True when an item of `branch` is a quoted constant with no cast: one
+/// under a cast has its type, and is refused as a column of it is.
+fn has_quoted_item(branch: &str) -> bool {
+    let Some((_, list, _)) = branch_list(branch) else { return true };
+    crate::core::rql::lexer_ct::split_definitions(list)
+        .iter()
+        .any(|item| is_quoted_constant(crate::core::rql::lexer_query::split_alias(item.trim()).0.trim()))
+}
+
 /// Each output column of `branch` as the set operation takes it, `types`
 /// being its [`branch_types`].
 fn branch_sides(branch: &str, types: &[Option<DbType>]) -> Vec<Side> {
@@ -1205,7 +1255,7 @@ impl Combined {
             limit: parts.limit,
             offset: parts.offset,
             ops: parts.ops.iter().map(|op| op.kind).collect(),
-            constant: parts.branches.iter().map(|b| constant_branch(b).is_some()).collect(),
+            constant: parts.branches.iter().map(|b| constant_branch(b).is_some() && has_quoted_item(b)).collect(),
             families: Vec::new(),
         })
     }
