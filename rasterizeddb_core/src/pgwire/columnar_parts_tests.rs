@@ -391,8 +391,8 @@ async fn a_dump_reads_the_default_statistics_target() {
     assert_eq!(lines(&db, &mut s, &asked).await, format!("{oid}|1|a|-1 {oid}|2|b|-1"));
 }
 
-/// `count_if` in a continuous view needs no columnar engine: the view can be
-/// made in a serializable block, whose reads are the row executor's.
+/// `count_if` in a continuous view needs no columnar engine, in a
+/// serializable block too.
 #[tokio::test(flavor = "multi_thread")]
 async fn count_if_in_a_continuous_view_is_a_filtered_count() {
     let db = crate::replication::test_support::in_memory_database().await;

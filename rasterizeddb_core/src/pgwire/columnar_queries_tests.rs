@@ -153,3 +153,75 @@ async fn a_delete_by_a_number_past_38_digits_takes_the_right_rows() {
         ok(&db, &mut s, "DROP TABLE t").await;
     }
 }
+
+/// Two serializable transactions that each read what the other writes: one
+/// of them fails, whichever executor reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serializable_refuses_write_skew_over_columnar_tables() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut a = session(&db);
+    let mut b = session(&db);
+    ok(&db, &mut a, "CREATE TABLE parts (at timestamp, n int) PARTITION BY RANGE (at)").await;
+    ok(&db, &mut a, "CREATE TABLE parts_1 PARTITION OF parts FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')").await;
+    ok(&db, &mut a, "ALTER TABLE parts_1 SET ACCESS METHOD column_only").await;
+    ok(&db, &mut a, "INSERT INTO parts VALUES ('2026-01-05', 1)").await;
+    let rows = rows_of(&["(1)", "(2)"]);
+    for (x, y) in [(Lie::Groups, Lie::Groups), (Lie::Files, Lie::Files), (Lie::Columnar, Lie::Columnar)] {
+        placed(&db, &mut a, "x", "n int", &rows, x).await;
+        placed(&db, &mut a, "y", "n int", &rows, y).await;
+        assert!(engine_takes(&db, "SELECT count(*) FROM x").await);
+        // Without a savepoint, in one, and beside a partition that the other
+        // makes and writes.
+        let cases: [([&str; 2], [&str; 3]); 3] = [
+            (["SELECT count(*) FROM x", "INSERT INTO y VALUES (3)"], ["", "SELECT count(*) FROM y", "INSERT INTO x VALUES (3)"]),
+            (["SELECT count(*) FROM x", "INSERT INTO y VALUES (4)"], ["SAVEPOINT s", "SELECT count(*) FROM y", "INSERT INTO x VALUES (4)"]),
+            (
+                ["SELECT count(*) FROM parts", "INSERT INTO y VALUES (5)"],
+                [
+                    "CREATE TABLE parts_2 PARTITION OF parts FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')",
+                    "SELECT count(*) FROM y",
+                    "INSERT INTO parts VALUES ('2026-02-05', 2)",
+                ],
+            ),
+        ];
+        for ([read_a, write_a], [first_b, read_b, write_b]) in cases {
+            ok(&db, &mut a, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+            ok(&db, &mut b, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+            let mut outcomes = vec![send(&db, &mut a, "SAVEPOINT s").await, send(&db, &mut a, read_a).await];
+            if !first_b.is_empty() {
+                outcomes.push(send(&db, &mut b, first_b).await);
+            }
+            outcomes.push(send(&db, &mut b, read_b).await);
+            outcomes.push(send(&db, &mut a, write_a).await);
+            outcomes.push(send(&db, &mut b, write_b).await);
+            // (The COMMIT of a block that failed is a rollback, told as one.)
+            for (s, name) in [(&mut a, "a"), (&mut b, "b")] {
+                let ended = send(&db, s, "COMMIT").await;
+                assert!(ended.is_ok() || ended.as_ref().is_err_and(|e| e.contains("40001")), "{name}: {ended:?}");
+                outcomes.push(ended);
+                let _ = send(&db, s, "ROLLBACK").await;
+            }
+            let failed: Vec<&String> = outcomes.iter().filter_map(|o| o.as_ref().err()).collect();
+            assert!(failed.iter().any(|e| e.contains("40001")), "{read_a}: {failed:?}");
+            let _ = send(&db, &mut a, "DROP TABLE IF EXISTS parts_2").await;
+        }
+        ok(&db, &mut a, "DROP TABLE x").await;
+        ok(&db, &mut a, "DROP TABLE y").await;
+    }
+}
+
+/// A serializable transaction alone reads what it wrote, and commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_serializable_block_reads_a_column_only_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    placed(&db, &mut s, "t", "id int, n int", &rows_of(&["(1, 10)", "(2, 20)"]), Lie::Groups).await;
+    ok(&db, &mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+    assert_eq!(shown(&db, &mut s, "SELECT count(*), sum(n) FROM t").await, "2|30");
+    ok(&db, &mut s, "INSERT INTO t VALUES (3, 30)").await;
+    assert_eq!(shown(&db, &mut s, "SELECT count(*), sum(n) FROM t").await, "3|60");
+    assert_eq!(tag(&db, &mut s, "DELETE FROM t WHERE n = 10").await, Ok("DELETE 1".into()));
+    assert_eq!(shown(&db, &mut s, "SELECT id FROM t ORDER BY id").await, "2 / 3");
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM t").await, "2");
+}

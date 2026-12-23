@@ -484,7 +484,10 @@ async fn answer_taken(
     for name in names {
         let relation = match database.relation_for(&name, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::AccessShare).await {
             Ok(Some(r)) => r,
-            _ => return declined(only, sql, "a table is not found"),
+            Ok(None) => return declined(only, sql, "a table is not found"),
+            // The lock was not given, or a serializable transaction must fail
+            // for this read (`mvcc::ssi`, which records it with the lock).
+            Err(e) => return Some(Err(e)),
         };
         let crate::core::database::Relation::Plain(table) = relation else { return declined(only, sql, "partitioned table") };
         // Rows written one statement at a time wait in a column-only
@@ -504,11 +507,6 @@ async fn answer_taken(
     // The statement's snapshot, taken with every table locked and before any
     // of them is looked into (`store::view`).
     let visibility = tables[0].1.read_visibility_for(tx);
-    if let Visibility::AsOf { manager, .. } = &visibility
-        && manager.ssi.tracks(tx)
-    {
-        return declined(only, sql, "a serializable transaction's reads are recorded by the row executor");
-    }
     let mut catalog = Catalog::new();
     for (name, table) in tables {
         match load_meta(&name, table, wanted.as_ref(), &visibility, raw).await {
