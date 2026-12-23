@@ -1592,7 +1592,7 @@ fn bracketed_named_windows(sql: &str, depth: usize, most: usize) -> Result<Optio
 fn outer_named_windows(sql: &str, most: usize) -> Result<Option<String>, String> {
     use crate::core::rql::join::find_keyword;
     // Each branch of a set operation has a clause of its own.
-    if let Some(answer) = crate::core::rql::set_branches::by_branch(sql, &outer_named_windows) {
+    if let Some(answer) = crate::core::rql::set_branches::by_branch(sql, &|branch| outer_named_windows(branch, most)) {
         return answer;
     }
     // With no clause, an `OVER name` still names a window that does not
