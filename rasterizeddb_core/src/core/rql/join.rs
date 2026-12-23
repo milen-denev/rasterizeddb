@@ -8258,7 +8258,11 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
     // A subquery has its column's name.
     if crate::core::sql_scan::starts_with_keyword(text, "SELECT") {
         let columns = crate::core::rql::join_using::derived_columns(text)?;
-        return columns.into_iter().next().filter(|name| name != "?column?").map(|name| (name, 2));
+        // A constant's column has no name, and a cast of the subquery none.
+        let constant = |name: &str| {
+            name.starts_with(|c: char| c.is_ascii_digit()) || ["null", "true", "false"].iter().any(|w| name.eq_ignore_ascii_case(w))
+        };
+        return columns.into_iter().next().map(|name| (if constant(&name) { "?column?".to_string() } else { name }, 2));
     }
     // `ARRAY[…]` is named `array`, as PostgreSQL's `FigureColname` names it.
     if crate::core::rql::expr::array_constructor_body(text).is_some() {
@@ -8269,6 +8273,10 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
         && let Some((value, zone)) = at_time_zone(text)
     {
         return (is_single_operand(value) && is_single_operand(zone)).then(|| ("timezone".to_string(), 2));
+    }
+    // The sign is over the cast: `-1::int` is `-(1::int)`.
+    if text.starts_with(['-', '+']) {
+        return None;
     }
     if let Some((operand, type_name)) = crate::core::rql::expr::trailing_cast(text) {
         // `a + b::int` casts `b` alone, so the item is the sum and unnamed.
@@ -8281,6 +8289,10 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
             return None;
         }
         return cast_name(figure_column_name(operand), type_name);
+    }
+    // `DATE '2020-01-01'` is a cast of the string.
+    if let Some(type_name) = typed_literal(text) {
+        return Some((pg_type_name(type_name), 1));
     }
     let upper = text.to_ascii_uppercase();
     if upper.starts_with("CASE")
@@ -8350,6 +8362,35 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
         }
     }
     None
+}
+
+/// The type of `DATE '…'`, `TIMESTAMP WITH TIME ZONE '…'` or `INTERVAL '1'
+/// DAY`, one date or time literal and nothing more, as written.
+fn typed_literal(text: &str) -> Option<&str> {
+    const TYPES: &[&str] = &["timestamptz", "timestamp", "timetz", "time", "date", "interval"];
+    let first = text.as_bytes().first()?;
+    if !matches!(first, b't' | b'T' | b'd' | b'D' | b'i' | b'I') || !text.contains('\'') {
+        return None;
+    }
+    let word = TYPES.iter().find(|w| crate::core::sql_scan::starts_with_keyword(text, w))?;
+    let quote = text.find('\'')?;
+    let mut between = text[word.len()..quote].trim();
+    if let Some(rest) = between.strip_prefix('(') {
+        between = rest.split_once(')')?.1.trim();
+    }
+    let zone: Vec<&str> = between.split_whitespace().collect();
+    let zoned = zone.len() == 3
+        && ["WITH", "WITHOUT"].iter().any(|w| zone[0].eq_ignore_ascii_case(w))
+        && zone[1].eq_ignore_ascii_case("TIME")
+        && zone[2].eq_ignore_ascii_case("ZONE")
+        && word.starts_with("time");
+    if !(between.is_empty() || zoned) {
+        return None;
+    }
+    let after = text[crate::core::sql_scan::quoted_end(text.as_bytes(), quote, b'\'')..].trim();
+    const UNITS: &[&str] = &["YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND", "TO"];
+    let units = *word == "interval" && after.split_whitespace().all(|w| UNITS.iter().any(|u| w.eq_ignore_ascii_case(u)));
+    (after.is_empty() || units).then(|| text[..quote].trim_end())
 }
 
 /// The two sides of the last top-level `AT TIME ZONE` of `text`.
@@ -8439,6 +8480,9 @@ fn is_single_operand(text: &str) -> bool {
     }
     if is_column_reference(text)
         || text.parse::<f64>().is_ok()
+        // A parameter, `$1`.
+        || text.strip_prefix('$').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        || typed_literal(text).is_some()
         || ["NULL", "TRUE", "FALSE"]
             .iter()
             .any(|keyword| text.eq_ignore_ascii_case(keyword))

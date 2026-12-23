@@ -55,7 +55,10 @@ pub(crate) struct Column {
 
 impl Column {
     pub(crate) fn new(name: &str, not_null: bool) -> Self {
-        Column { name: name.to_string(), key: name.to_string(), not_null, json: false }
+        // (`rql::item_names` numbers the unnamed columns of a relation.)
+        let unnamed = name.strip_prefix("?column?").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        let key = if unnamed { "?column?" } else { name };
+        Column { name: name.to_string(), key: key.to_string(), not_null, json: false }
     }
 
     /// The column of `relation`, a name as a statement writes it.
@@ -838,15 +841,20 @@ impl<'a> Reader<'a> {
     /// are named, the way a document is built without its own type.
     fn row_of_items(&self, lo: usize, hi: usize) -> Option<Row> {
         let from = self.find(lo, hi, &["FROM"])?;
+        let whole = from == lo + 2 || (from == lo + 4 && self.kind(lo + 2) == Some(Kind::Dot) && self.kind(lo + 3) == Some(Kind::Star));
+        if whole { self.row_from(&self.name(lo + 1)?, from, hi) } else { None }
+    }
+
+    /// The row `alias` of `FROM (SELECT b.id, b.label) alias`, the clause in
+    /// `from..hi`.
+    fn row_from(&self, alias: &str, from: usize, hi: usize) -> Option<Row> {
         let open = from + 1;
         if !self.paren(open) || !self.is(open + 1, "SELECT") {
             return None;
         }
         let mate = self.t[open].mate;
         let alias_at = if self.is(mate + 1, "AS") { mate + 2 } else { mate + 1 };
-        let alias = self.name(alias_at)?;
-        let whole = from == lo + 2 || (from == lo + 4 && self.kind(lo + 2) == Some(Kind::Dot) && self.kind(lo + 3) == Some(Kind::Star));
-        if alias_at + 1 != hi || !whole || self.name(lo + 1)? != alias {
+        if alias_at + 1 != hi || self.name(alias_at)? != alias {
             return None;
         }
         let first = open + 2;
@@ -870,11 +878,11 @@ impl<'a> Reader<'a> {
             }
             let item = self.span(l, h);
             let name = crate::core::rql::cte::stored_label(item).unwrap_or_else(|| "?column?".to_string());
-            fields.push(format!("{}, {}", key(&name), self.unaliased(l, h)));
+            fields.push(format!("{}, {}", key(&Column::new(&name, false).key), self.unaliased(l, h)));
             names.push(name);
         }
         // The alias is a column's of the inner query, not its row.
-        if fields.is_empty() || names.contains(&alias) {
+        if fields.is_empty() || names.iter().any(|n| n == alias) {
             return None;
         }
         Some(Row { fields: fields.join(", "), present: None })
@@ -898,16 +906,8 @@ impl<'a> Reader<'a> {
     /// Where the alias of the select item that is the call at `at`, closed at
     /// `close`, or a cast of it, goes. `None` when it is no whole item.
     fn label_place(&self, at: usize, close: usize) -> Option<usize> {
-        let (lo, hi, _) = self.levels(at)[0];
-        let mut clause = None;
-        let mut i = lo;
-        while i < at {
-            if self.is_any(i, &["SELECT", "RETURNING", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "VALUES", "SET", "LIMIT"]) {
-                clause = Some(i);
-            }
-            i = self.next(i);
-        }
-        let clause = clause.filter(|&c| self.is_any(c, &["SELECT", "RETURNING"]))?;
+        let hi = self.levels(at)[0].1;
+        let clause = self.clause_of(at).filter(|&c| self.is_any(c, &["SELECT", "RETURNING"]))?;
         if at != self.after_quantifier(clause + 1) && self.kind(at - 1) != Some(Kind::Comma) {
             return None;
         }
@@ -920,6 +920,49 @@ impl<'a> Reader<'a> {
         }
         let ends = j >= hi || self.kind(j) == Some(Kind::Comma) || self.text(j) == ";" || self.is_any(j, CLAUSES);
         ends.then(|| self.t[j - 1].end)
+    }
+
+    /// The word that opens the clause token `at` is in, at its depth.
+    fn clause_of(&self, at: usize) -> Option<usize> {
+        let mut clause = None;
+        let mut i = self.levels(at)[0].0;
+        while i < at {
+            if self.is_any(i, &["SELECT", "RETURNING", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "VALUES", "SET", "LIMIT"]) {
+                clause = Some(i);
+            }
+            i = self.next(i);
+        }
+        clause
+    }
+
+    /// `(SELECT row_to_json(e) FROM (SELECT o.id, 5 AS k) e)`, the call of
+    /// `alias` at `i`, as a value of the query around it: its one row is of
+    /// that query's columns. The subquery's parentheses, and the row.
+    fn row_of_outer_columns(&self, i: usize, alias: usize) -> Option<(usize, Row)> {
+        let up = self.t[i].up;
+        let close = self.t[i + 1].mate;
+        if up == NONE || !self.paren(up) || i != up + 2 || !self.is(up + 1, "SELECT") || !self.is(close + 1, "FROM") {
+            return None;
+        }
+        // A value, and no list of `IN` or relation.
+        let value = match self.clause_of(up) {
+            Some(c) => {
+                self.is_any(c, &["SELECT", "RETURNING", "WHERE", "HAVING"])
+                    && !self.is_any(up.checked_sub(1)?, &["IN", "EXISTS", "ANY", "ALL", "SOME", "ARRAY", "UNION", "INTERSECT", "EXCEPT"])
+            }
+            None => {
+                let around = self.t[up].up;
+                around != NONE
+                    && matches!(self.kind(up - 1), Some(Kind::Comma | Kind::Open))
+                    && around > 0
+                    && self.kind(around - 1) == Some(Kind::Word)
+                    && !self.is_any(around - 1, &["IN", "ANY", "ALL", "SOME", "EXISTS", "ARRAY", "FROM", "JOIN", "LATERAL", "USING", "AS"])
+            }
+        };
+        if !value {
+            return None;
+        }
+        Some((up, self.row_from(&self.name(alias)?, close + 1, self.t[up].mate)?))
     }
 
     fn edits(&self) -> Vec<Edit> {
@@ -975,6 +1018,18 @@ impl<'a> Reader<'a> {
             _ => return,
         };
         let (lo, hi) = args[0];
+        if hi == lo + 1
+            && let Some((up, row)) = self.row_of_outer_columns(i, lo)
+        {
+            let mate = self.t[up].mate;
+            let value = value_call(&row, lines);
+            let value = if name == "to_jsonb" { format!("to_jsonb({value})") } else { value };
+            edits.push(self.replaced(up, mate + 1, value));
+            if let Some(at) = self.label_place(up, mate) {
+                edits.push((at, at, format!(" AS {name}")));
+            }
+            return;
+        }
         if let Some(row) = self.row(lo, hi) {
             let value = value_call(&row, lines);
             if name == "to_jsonb" {

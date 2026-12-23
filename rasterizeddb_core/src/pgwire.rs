@@ -7237,10 +7237,10 @@ pub(crate) async fn describe_query(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&catalog) {
         catalog = text;
     }
-    if let Some(text) = crate::core::rql::whole_rows::rewrite_in(database, &catalog) {
+    if let Some(text) = crate::core::rql::item_names::rewrite(&catalog) {
         catalog = text;
     }
-    if let Some(text) = crate::core::rql::item_names::rewrite(&catalog) {
+    if let Some(text) = crate::core::rql::whole_rows::rewrite_in(database, &catalog) {
         catalog = text;
     }
     if let Some(text) = crate::core::rql::more_syntax::rewrite_in(database, &catalog) {
@@ -12093,14 +12093,15 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&stmt) {
         stmt = Cow::Owned(text);
     }
-    // `row_to_json(t)`, `json_agg(x)` of a whole row, as its columns by name
-    // (`rql::whole_rows`): before the passes that name a relation's rows.
-    if let Some(text) = crate::core::rql::whole_rows::rewrite_in(database, &stmt) {
-        stmt = Cow::Owned(text);
-    }
     // The names PostgreSQL gives items the passes below write another way
     // (`rql::item_names`).
     if let Some(text) = crate::core::rql::item_names::rewrite(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `row_to_json(t)`, `json_agg(x)` of a whole row, as its columns by name
+    // (`rql::whole_rows`): before the passes that name a relation's rows,
+    // and once a derived table's columns have their names.
+    if let Some(text) = crate::core::rql::whole_rows::rewrite_in(database, &stmt) {
         stmt = Cow::Owned(text);
     }
     // `x IS JSON`, `corr(y, x)`, `ARRAY[[1, 2]]` and the rest of
@@ -22841,7 +22842,10 @@ where
 
     for (i, (name, db_type)) in fields.iter().enumerate() {
         // field name, a quoted name's spaces as the client wrote them
-        payload.extend_from_slice(crate::core::sql_scan::shown_spaces(name.as_ref()).as_bytes());
+        let name: &str = name.as_ref();
+        // (A relation numbers its unnamed columns, `rql::item_names`.)
+        let unnamed = name.strip_prefix("?column?").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        payload.extend_from_slice(if unnamed { b"?column?" } else { crate::core::sql_scan::shown_spaces(name).as_bytes() });
         payload.push(0);
 
         let oid = db_type.pg_oid();
