@@ -125,6 +125,11 @@ impl DatabaseCatalog {
         remove_eventually(&dir);
         tde::forget(root, name);
         info!("Dropped closed customer-controlled database \"{}\"", name);
+        #[cfg(feature = "storage_pools")]
+        log::warn!(
+            "which files \"{name}\" had in additional storage locations cannot be read without its key: any there stay, \
+             for the operator to delete"
+        );
         Some(Ok(()))
     }
 

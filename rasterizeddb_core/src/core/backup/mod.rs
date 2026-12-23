@@ -197,6 +197,9 @@ const EXCLUDED: &[&str] = &[
     ".rdb_branch_bases",
     // A dropped database's log counters, kept for its name on this host.
     ".rdb_stream_marks",
+    // Which files of a dropped database are still to be deleted in storage
+    // locations of this host (`storage::dropped`).
+    ".rdb_dropped_files",
     // Standby copies of another server's databases: that server's backup
     // holds them, and until a promotion makes one a database here it is not
     // this one's data. Every walk that skips this list skips them.

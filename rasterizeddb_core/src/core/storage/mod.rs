@@ -64,6 +64,7 @@ mod backend_tests;
 pub mod kv_registry;
 pub mod kv_sql;
 pub mod mirror;
+pub(crate) mod dropped;
 mod operator_locations;
 #[cfg(test)]
 mod placement_tests;
@@ -881,6 +882,19 @@ impl StorageManager {
             }
             if let Some(why) = operator_locations::refusal(root, &path, true) {
                 return Err(why);
+            }
+        }
+
+        // The files a dropped database had there go first: a table created
+        // meanwhile could have the name of one. Asked only in a server that
+        // is open, which has finished with those it could at its start.
+        if crate::core::database::catalog::open_at(root).is_some() {
+            let data = operator_locations::beside(root).unwrap_or_else(|| PathBuf::from(root));
+            if let Some(name) = dropped::pending(&data, &path) {
+                return Err(format!(
+                    "{path} still has files of the dropped database {name:?}, which this server is deleting: try \
+                     again in a moment, or after its next start"
+                ));
             }
         }
 

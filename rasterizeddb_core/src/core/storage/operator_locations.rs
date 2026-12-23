@@ -72,6 +72,11 @@ pub(super) fn overlap(a: &str, b: &str) -> bool {
     a.starts_with(&b) || b.starts_with(&a)
 }
 
+/// Whether the directory `inner` is, or is in, `outer`.
+pub(super) fn within(inner: &str, outer: &str) -> bool {
+    real(Path::new(inner)).starts_with(real(Path::new(outer)))
+}
+
 /// Whether two paths are one directory: a link, a bind mount or another
 /// spelling is no other place.
 pub(super) fn same(a: &str, b: &str) -> bool {
@@ -259,14 +264,23 @@ impl Neighbour {
 fn neighbours(root: &str, register: &Register) -> Vec<Neighbour> {
     let own = real(Path::new(root));
     let data = beside(root).unwrap_or_else(|| own.clone());
-    let id = identity::read(&own).ok().flatten();
+    databases_of(&data, &own, register)
+}
+
+/// The databases in `data` and the one it is, but for the one at `own`.
+fn databases_of(data: &Path, own: &Path, register: &Register) -> Vec<Neighbour> {
+    let id = identity::read(own).ok().flatten();
     let mut out = Vec::new();
     if data != own {
-        out.push(Neighbour::read(&data, true, register, id));
+        out.push(Neighbour::read(data, true, register, id));
     }
-    let Ok(entries) = std::fs::read_dir(&data) else { return out };
+    let Ok(entries) = std::fs::read_dir(data) else { return out };
     for entry in entries.flatten() {
         let dir = entry.path();
+        // A dropped one whose directory could not be removed yet has nothing.
+        if entry.file_name().to_string_lossy().starts_with(crate::core::database::catalog::DROPPED_PREFIX) {
+            continue;
+        }
         if dir.is_dir() && is_database(&dir) && real(&dir) != own {
             out.push(Neighbour::read(&dir, false, register, id));
         }
@@ -277,7 +291,7 @@ fn neighbours(root: &str, register: &Register) -> Vec<Neighbour> {
 /// Whether the files of the table `name` are in `dir` and the directory of
 /// its database, `root`, has none: they were created or moved there. A line
 /// alone moves no file.
-fn has_table(root: &str, dir: &str, name: &str) -> bool {
+pub(super) fn has_table(root: &str, dir: &str, name: &str) -> bool {
     let there = |file: String| Path::new(dir).join(file).exists();
     (there(format!("{name}_schema.db")) || there(format!("{name}_pointers.db"))) && !in_own_directory(root, name)
 }
@@ -338,8 +352,24 @@ fn register_beside(data: &Path) -> Register {
 /// are not its to delete, or `None`. On every server: two databases given one
 /// directory deleted each other's.
 pub(super) fn shared(root: &str, dir: &str) -> Option<String> {
-    let register = register_beside(&beside(root).unwrap_or_else(|| real(Path::new(root))));
-    neighbours(root, &register)
+    shared_among(&beside(root).unwrap_or_else(|| real(Path::new(root))), Path::new(root), dir)
+}
+
+/// [`shared`], among the databases in `data`; `root` need not be there.
+pub(super) fn shared_among(data: &Path, root: &Path, dir: &str) -> Option<String> {
+    let data = real(data);
+    #[cfg(feature = "tde")]
+    for entry in std::fs::read_dir(&data).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.path().is_dir()
+            && real(&entry.path()) != real(root)
+            && crate::core::tde::is_customer_controlled(&data, &name)
+            && crate::core::tde::unlocked(&data, &name).is_none()
+        {
+            return Some(format!("which directories the database {name:?} uses cannot be read: its key is not held"));
+        }
+    }
+    databases_of(&data, &real(root), &register_beside(&data))
         .iter()
         .find(|n| {
             !n.known

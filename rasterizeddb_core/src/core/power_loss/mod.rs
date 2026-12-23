@@ -173,6 +173,7 @@ pub(crate) const SYNC_TAGS: &[(&str, bool)] = &[
     // file, the key/value store registry and its secrets, a local-directory
     // key/value store's objects, a branch's metadata, the MVCC sidecar.
     ("storage.pool_config", true),
+    ("storage.dropped_files", true),
     ("kv.registry", true),
     ("kv.local_put", true),
     ("branch.meta", true),

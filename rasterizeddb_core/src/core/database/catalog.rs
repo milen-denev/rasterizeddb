@@ -339,6 +339,11 @@ impl DatabaseCatalog {
         catalogue.watch_keys();
         #[cfg(feature = "db_branching")]
         catalogue.sweep_branch_leftovers();
+        // Last: what the databases that are there use is known.
+        #[cfg(feature = "storage_pools")]
+        if let Some(root) = root {
+            crate::core::storage::dropped::finish_all(std::path::Path::new(root));
+        }
 
         info!(
             "Database catalogue open with {}: {}",
@@ -1091,6 +1096,9 @@ impl DatabaseCatalog {
         crate::core::cdc::drop_database(database_id);
         let database = entry.database.clone();
         drop(entry);
+        // What it has on other disks, asked while its catalogue is open.
+        #[cfg(feature = "storage_pools")]
+        let leaving = crate::core::storage::dropped::Leaving::of(name, &database);
 
         // Its replication stops first: its links end, and the listener's
         // router stops serving it with the name gone from the map below.
@@ -1175,10 +1183,28 @@ impl DatabaseCatalog {
             // ntfs-3g, and the directory behind.
             #[cfg(feature = "db_branching")]
             branch::released(&path).await;
+            // Written down before the directory goes, and deleted after it:
+            // see `storage::dropped`.
+            #[cfg(feature = "storage_pools")]
+            let elsewhere = leaving.and_then(|leaving| {
+                leaving.note(std::path::Path::new(root)).unwrap_or_else(|e| {
+                    warn!("the files of dropped database \"{name}\" in its other storage locations stay there: {e}");
+                    None
+                })
+            });
             // The database is gone as far as clients are concerned, so one
             // that cannot be removed yet is a disk-space matter, not a failed
             // statement: it is set aside and removed once it can be.
             remove_eventually(&path);
+            #[cfg(feature = "storage_pools")]
+            if let Some(record) = elsewhere {
+                let data = std::path::PathBuf::from(root);
+                let finished =
+                    tokio::task::spawn_blocking(move || crate::core::storage::dropped::finish(&data, &record)).await;
+                if let Err(e) = finished {
+                    warn!("deleting the files of dropped database \"{name}\" in its other storage locations stopped: {e}");
+                }
+            }
             // Its key goes after its directory: a record without a directory
             // is swept at the next start, a directory without its record
             // could never be read or told apart.
