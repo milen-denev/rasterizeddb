@@ -2532,6 +2532,7 @@ pub fn partition_key_definition(oid: i64) -> Option<String> {
 /// plain lower-case identifier, quoted otherwise. Reserved words are not
 /// told apart; a key column named `user` prints bare.
 fn key_ident(name: &str) -> String {
+    let name = &*crate::core::sql_scan::shown_spaces(name);
     let plain = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
     if plain { name.to_string() } else { quote_ident(name) }
@@ -2540,8 +2541,13 @@ fn key_ident(name: &str) -> String {
 /// A relation's name by its oid (`oid::regclass` as text), or the number
 /// for an oid that names none, as PostgreSQL prints it.
 pub fn regclass_name(oid: i64) -> String {
+    // No relation has the oid 0, which prints as `-`.
+    if oid == 0 {
+        return "-".to_string();
+    }
     lookup()
         .and_then(|m| m.relation_name(oid))
+        .map(|name| crate::core::rql::reg_casts::regclass_text(&name))
         .unwrap_or_else(|| oid.to_string())
 }
 

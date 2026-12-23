@@ -47,9 +47,7 @@ pub(super) fn sqlx_origin_pairs(stmt: &str) -> Option<Vec<(i64, i64)>> {
 
 /// A name as `regclass` prints it: bare when it needs no quotes.
 fn regclass_text(name: &str) -> String {
-    let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if plain { name.to_string() } else { crate::core::rql::views::quote_ident(name) }
+    crate::core::rql::reg_casts::regclass_text(name)
 }
 
 /// `{"(1,id)","(2,name)"}`: an array of `(attnum, attname)` records in

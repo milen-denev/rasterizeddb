@@ -143,11 +143,8 @@ fn split_name(text: &str) -> Option<Vec<String>> {
 
 /// A name as `regclass` prints it: bare when it needs no quotes.
 pub fn regclass_text(name: &str) -> String {
-    // A stored space (`sql_scan::SPACE_IN_NAME`) prints as the space it is.
-    let name = &*crate::core::sql_scan::shown_spaces(name);
-    let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    if plain { name.to_string() } else { crate::core::rql::views::quote_ident(name) }
+    // (A reserved word is quoted, and a stored space is the space it is.)
+    crate::core::rql::catalog_views::pg_ident(name)
 }
 
 /// A function name as `to_regproc` reads its argument: `pg_catalog.now` and
