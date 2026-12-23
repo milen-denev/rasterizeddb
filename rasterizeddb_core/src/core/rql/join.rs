@@ -7916,13 +7916,7 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
         }
         // `(n)::int BETWEEN 2 AND 4` is a comparison of the cast, not a cast:
         // what follows `::` is a type name only when nothing but one could be.
-        let type_like = type_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'(' | b')' | b'[' | b']' | b',' | b'"'));
-        let operator_word = ["BETWEEN", "IN", "IS", "LIKE", "ILIKE", "SIMILAR", "AND", "OR", "NOT"]
-            .iter()
-            .any(|w| find_keyword(type_name, w, 0).is_some());
-        if !type_like || operator_word {
+        if !is_type_alone(type_name) {
             return None;
         }
         return cast_name(figure_column_name(operand), type_name);
@@ -7983,6 +7977,17 @@ fn cast_name(operand: Option<(String, u8)>, type_name: &str) -> Option<(String, 
     Some((pg_type_name(type_name), 1))
 }
 
+/// Whether what follows a `::` can be a type's name and nothing after it.
+fn is_type_alone(type_name: &str) -> bool {
+    let type_like = type_name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'(' | b')' | b'[' | b']' | b',' | b'"' | b'.'));
+    let operator_word = ["BETWEEN", "IN", "IS", "LIKE", "ILIKE", "SIMILAR", "AND", "OR", "NOT"]
+        .iter()
+        .any(|w| find_keyword(type_name, w, 0).is_some());
+    type_like && !operator_word
+}
+
 /// Whether `text` is one operand — a name, a constant, a call, a
 /// parenthesised group or a cast of one — rather than operators over several.
 fn is_single_operand(text: &str) -> bool {
@@ -7995,8 +8000,9 @@ fn is_single_operand(text: &str) -> bool {
     {
         return true;
     }
-    if let Some((operand, _)) = crate::core::rql::expr::trailing_cast(text) {
-        return is_single_operand(operand);
+    if let Some((operand, type_name)) = crate::core::rql::expr::trailing_cast(text) {
+        // (`'1'::int = '2'` is a comparison: more than a type follows its `::`.)
+        return is_type_alone(type_name) && is_single_operand(operand);
     }
     if is_column_reference(text)
         || text.parse::<f64>().is_ok()
@@ -10437,5 +10443,31 @@ mod replace_qualified_tests {
         assert_eq!(r(r#""d"."cc" + "dd"."c" + "x"."d"."c""#), r#""d"."cc" + "dd"."c" + "x"."d"."c""#);
         assert_eq!(r(r#"'"d"."c"' || d.c"#), r#"'"d"."c"' || d__c"#);
         assert_eq!(r(r#""é"."c" || "d"."c""#), r#""é"."c" || d__c"#);
+    }
+}
+
+#[cfg(test)]
+mod column_name_tests {
+    use super::pg_column_name;
+
+    /// PostgreSQL 18's names for select items without an alias.
+    #[test]
+    fn a_comparison_of_casts_is_not_named_by_the_last_type() {
+        for (item, name) in [
+            ("'1'::int = '2'::int", "?column?"),
+            ("1::int + 2::bigint", "?column?"),
+            ("a::text = b::text", "?column?"),
+            ("'a'::text || 'b'::text", "?column?"),
+            ("a::int IN (1, 2::int)", "?column?"),
+            ("'1'::int", "int4"),
+            ("'1'::text::int", "int4"),
+            ("1::pg_catalog.int4", "int4"),
+            ("('1'::int)", "int4"),
+            ("a::numeric(10,2)", "a"),
+            ("a::text::varchar(3)", "a"),
+            ("(a + 1)::int", "int4"),
+        ] {
+            assert_eq!(pg_column_name(item), name, "{item}");
+        }
     }
 }

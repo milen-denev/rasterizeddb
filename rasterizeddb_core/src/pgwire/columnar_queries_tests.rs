@@ -645,6 +645,19 @@ async fn equal_values_of_other_bytes_are_one_key() {
     let twice = "INSERT INTO u1 VALUES (7, '2 days'), (8, '48 hours') ON CONFLICT (iv) DO UPDATE SET id = EXCLUDED.id";
     let e = send(&db, &mut s, twice).await.expect_err(twice);
     assert!(e.contains("21000"), "{e}");
+    for (table, ty, values) in [
+        ("u4", "FLOAT8", "(1, '0'), (2, '-0')"),
+        ("u5", "REAL", "(1, 'NaN'), (2, 'nan')"),
+        ("u6", "JSONB", r#"(1, '{"a":1}'), (2, '{"a":1.0}')"#),
+        ("u7", "NUMERIC", "(1, 1.0), (2, 1.00)"),
+    ] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (id INT, v {ty} UNIQUE)")).await;
+        let e = send(&db, &mut s, &format!("INSERT INTO {table} VALUES {values}")).await.expect_err(ty);
+        assert!(e.contains("23505"), "{ty}: {e}");
+        let upsert = format!("INSERT INTO {table} VALUES {values} ON CONFLICT (v) DO UPDATE SET id = EXCLUDED.id");
+        let e = send(&db, &mut s, &upsert).await.expect_err(ty);
+        assert!(e.contains("21000"), "{ty}: {e}");
+    }
     assert_eq!(tag(&db, &mut s, "INSERT INTO u1 VALUES (5, '24 hours') ON CONFLICT (iv) DO NOTHING").await.unwrap(), "INSERT 0 0");
     ok(&db, &mut s, "INSERT INTO u1 VALUES (6, '24 hours') ON CONFLICT (iv) DO UPDATE SET id = 6").await;
     ok(&db, &mut s, "INSERT INTO u1 VALUES (9, '25 hours')").await;

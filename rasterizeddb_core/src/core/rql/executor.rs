@@ -15427,7 +15427,15 @@ fn stored_key_bytes(literal: &str, field: &crate::core::row::schema::SchemaField
         // `character(3)` key, and applied last-wins without this.
         crate::core::rql::expr::Value::Data { bytes, db_type } if db_type == field.db_type => {
             let held = crate::core::rql::type_modifier::assign_bytes(field, &bytes).ok().flatten().unwrap_or(bytes);
-            // One key for '1 day' and '24 hours'.
+            // One key for 0 and -0, {"a":1} and {"a":1.0}, '1 day' and '24 hours'.
+            if db_type == crate::core::db_type::DbType::JSONB {
+                let mut key = Vec::with_capacity(held.len() + 8);
+                crate::core::jsonb::push_group_key(&held, &mut key);
+                return Some(key);
+            }
+            if let Some(one) = crate::core::value_codec::canonical_float_cell(&db_type, &held) {
+                return Some(one);
+            }
             Some(crate::core::pg_types::group_key(&db_type, &held).into_owned())
         }
         _ => None,
