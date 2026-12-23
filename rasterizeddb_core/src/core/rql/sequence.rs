@@ -66,10 +66,75 @@ fn key(database: u64, name: &str) -> String {
 }
 
 /// The tables that have raised a sequence to their floor in this process,
-/// by [`floor_key`]. An entry is only meaningful while its sequence has a
-/// counter: [`forget`], [`forget_database`] and [`rename`] drop a sequence's
-/// entries with its counter, so the next reader seeds afresh.
-static FLOORED: std::sync::LazyLock<DashMap<String, ()>> = std::sync::LazyLock::new(DashMap::new);
+/// by [`floor_key`]: `true` once an insert into the table may take values
+/// ([`mark_floored`]), `false` while another table that reads the sequence
+/// is still to be read ([`mark_read`]). An entry is only meaningful while its
+/// sequence has a counter: [`forget`], [`forget_database`] and [`rename`]
+/// drop a sequence's entries with its counter, so the next reader seeds
+/// afresh.
+static FLOORED: std::sync::LazyLock<DashMap<String, bool>> = std::sync::LazyLock::new(DashMap::new);
+
+/// The turn to read a table's rows for its counters, by database and table:
+/// see [`Reading`]. Holds the tables being read now and no others.
+static READING: std::sync::LazyLock<DashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> =
+    std::sync::LazyLock::new(DashMap::new);
+
+/// How often a wait for a [`Reading`] looks whether its statement was asked
+/// to stop.
+const READING_LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The turn to read one table's rows for its counters. After a restart every
+/// session's first insert wants the same number, and each read the whole
+/// table for it, all at once; now one reads and the others, once it is done,
+/// find what it left ([`is_read`]).
+///
+/// Taken after the table's lock and never while waiting for one: a session
+/// that holds the table exclusively and inserts would otherwise wait here for
+/// a `nextval` that waits for that lock, which nothing sees as a deadlock.
+pub(crate) struct Reading {
+    key: String,
+    turn: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    held: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Reading {
+    /// Waits for the turn to read `database`'s `table`, or for the
+    /// statement to be asked to stop.
+    pub(crate) async fn of(database: u64, table: &str) -> Result<Reading, String> {
+        let key = key(database, &table.to_ascii_lowercase());
+        let turn = READING.entry(key.clone()).or_default().value().clone();
+        // Before the wait: it takes the entry out again if that is given up.
+        let mut reading = Reading { key, turn: Some(turn.clone()), held: turn.clone().try_lock_owned().ok() };
+        if reading.held.is_some() {
+            return Ok(reading);
+        }
+        let waiting = turn.lock_owned();
+        tokio::pin!(waiting);
+        loop {
+            match tokio::time::timeout(READING_LOOK, &mut waiting).await {
+                Ok(held) => {
+                    reading.held = Some(held);
+                    return Ok(reading);
+                }
+                Err(_) => {
+                    if let Some(reason) = crate::core::cancel::tripped() {
+                        return Err(reason.eval_error().to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // Both hold the lock: what is left is the map's own and any other
+        // waiter's.
+        self.held = None;
+        self.turn = None;
+        READING.remove_if(&self.key, |_, turn| std::sync::Arc::strong_count(turn) == 1);
+    }
+}
 
 /// Where `table`'s floor of `database`'s sequence `name` is recorded in
 /// [`FLOORED`]: the sequence's [`key`], a separator, the table. The separator
@@ -222,7 +287,24 @@ pub fn seed(database: u64, name: &str, last: i64) -> bool {
 /// true before it takes a value. Not whether the sequence has a counter:
 /// another table sharing it may have seeded it from lower rows.
 pub fn is_floored(database: u64, name: &str, table: &str) -> bool {
+    FLOORED.get(&floor_key(database, name, table)).is_some_and(|floored| *floored)
+}
+
+/// Whether `database`'s counter `name` is above the rows of `table`: read in
+/// this process, though its inserts may have to wait for the other tables
+/// that read the sequence ([`is_floored`]).
+pub(crate) fn is_read(database: u64, name: &str, table: &str) -> bool {
     FLOORED.contains_key(&floor_key(database, name, table))
+}
+
+/// Records that [`seed`] put `table`'s largest value in `database`'s counter
+/// `name`, so its rows need not be read for it again.
+pub(crate) fn mark_read(database: u64, name: &str, table: &str) {
+    // As in [`mark_floored`].
+    if !RESTARTED.is_empty() && RESTARTED.contains_key(&key(database, name)) {
+        return;
+    }
+    FLOORED.entry(floor_key(database, name, table)).or_insert(false);
 }
 
 /// Forgets every floor mark `table` holds in `database`, on any sequence:
@@ -243,7 +325,7 @@ pub fn mark_floored(database: u64, name: &str, table: &str) {
     if !RESTARTED.is_empty() && RESTARTED.contains_key(&key(database, name)) {
         return;
     }
-    FLOORED.insert(floor_key(database, name, table), ());
+    FLOORED.insert(floor_key(database, name, table), true);
 }
 
 /// The next value of `database`'s sequence `name`.
@@ -555,35 +637,37 @@ pub fn max_of_column(
     write_order: u64,
     db_type: &crate::core::db_type::DbType,
 ) -> Option<i64> {
-    use crate::core::db_type::DbType;
     let mut max: Option<i64> = None;
     for row in rows {
         let Some(column) = row.columns.iter().find(|c| u64::from(c.schema_id) == write_order) else {
             continue;
         };
-        let bytes = column.data.into_slice();
-        let value = match db_type {
-            DbType::I16 => bytes
-                .get(0..2)
-                .and_then(|b| b.try_into().ok())
-                .map(i16::from_le_bytes)
-                .map(i64::from),
-            DbType::I32 => bytes
-                .get(0..4)
-                .and_then(|b| b.try_into().ok())
-                .map(i32::from_le_bytes)
-                .map(i64::from),
-            DbType::I64 => bytes
-                .get(0..8)
-                .and_then(|b| b.try_into().ok())
-                .map(i64::from_le_bytes),
-            _ => None,
-        };
-        if let Some(value) = value.and_then(count_of) {
-            max = Some(max.map_or(value, |m: i64| m.max(value)));
-        }
+        max = max.max(value_in(column.data.into_slice(), db_type).and_then(count_of));
     }
     max
+}
+
+/// The whole number in a stored cell of a column of `db_type`; `None` for a
+/// type no counter fills.
+pub(crate) fn value_in(bytes: &[u8], db_type: &crate::core::db_type::DbType) -> Option<i64> {
+    use crate::core::db_type::DbType;
+    match db_type {
+        DbType::I16 => bytes
+            .get(0..2)
+            .and_then(|b| b.try_into().ok())
+            .map(i16::from_le_bytes)
+            .map(i64::from),
+        DbType::I32 => bytes
+            .get(0..4)
+            .and_then(|b| b.try_into().ok())
+            .map(i32::from_le_bytes)
+            .map(i64::from),
+        DbType::I64 => bytes
+            .get(0..8)
+            .and_then(|b| b.try_into().ok())
+            .map(i64::from_le_bytes),
+        _ => None,
+    }
 }
 
 /// The count in a stored value `v`. On a shard, this shard's values carry
@@ -1235,6 +1319,54 @@ mod tests {
         assert!(is_floored(DB, name, "Acct"));
         forget_table_floors(DB, "Acct");
         assert!(!is_floored(DB, name, "ACCT"), "a mark under another spelling outlived the table's forget");
+    }
+
+    /// A table read for a counter is not yet one whose inserts may take its
+    /// values, stays so once they may, and is forgotten with the marks.
+    ///
+    /// Mutations: `is_floored` asking for any mark (an insert takes a value
+    /// while a table that shares the counter is unread); `mark_read`
+    /// inserting over a mark (every insert reads again); `mark_read` without
+    /// its pending-restart guard.
+    #[test]
+    fn a_table_that_was_read_is_not_floored_until_all_are() {
+        let name = "read_test_seq";
+        seed(DB, name, 40);
+        mark_read(DB, name, "Rd");
+        assert!(is_read(DB, name, "rd") && !is_floored(DB, name, "rd"));
+        mark_floored(DB, name, "rd");
+        mark_read(DB, name, "rd");
+        assert!(is_read(DB, name, "rd") && is_floored(DB, name, "rd"));
+        forget_table_floors(DB, "rd");
+        assert!(!is_read(DB, name, "rd"));
+        restart(DB, name, 11);
+        mark_read(DB, name, "rd");
+        assert!(!is_read(DB, name, "rd"), "marked while the restart could still roll back");
+        forget(DB, &[name.to_string()]);
+    }
+
+    /// One reader of a table at a time, whatever the spelling; another
+    /// table's does not wait, a wait given up leaves nothing behind, and
+    /// neither does the last reader.
+    ///
+    /// Mutations: `Reading::of` keyed by the spelling; its `Drop` keeping the
+    /// entry, or taking it from under a waiter.
+    #[tokio::test]
+    async fn one_reader_of_a_table_at_a_time() {
+        let short = std::time::Duration::from_millis(120);
+        let entry = key(DB, "turns");
+        let first = Reading::of(DB, "Turns").await.unwrap();
+        let _other = Reading::of(DB, "turns_too").await.unwrap();
+        assert!(tokio::time::timeout(short, Reading::of(DB, "TURNS")).await.is_err(), "two readers of one table");
+        assert!(READING.contains_key(&entry), "the wait given up took the reader's entry");
+        let next = tokio::spawn(async { Reading::of(DB, "turns").await });
+        tokio::time::sleep(short).await;
+        assert!(!next.is_finished());
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), next).await.unwrap().unwrap().unwrap();
+        assert!(tokio::time::timeout(short, Reading::of(DB, "turns")).await.is_err(), "the entry went from under a reader");
+        drop(second);
+        assert!(!READING.contains_key(&entry), "an entry outlived its last reader");
     }
 
     /// A restart is its transaction's until an insert finds that ended: no
