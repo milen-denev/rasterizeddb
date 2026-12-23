@@ -564,8 +564,7 @@ pub fn position_in(database: &str) -> u64 {
 }
 
 /// Whether a slot of `database` cannot be called `name`. With `customers`
-/// (a tenancy policy is installed) only the database's own slots are asked:
-/// "already exists" would say what another customer has.
+/// (a tenancy policy is installed) only the database's own slots are asked.
 fn name_taken(database: u64, name: &str, customers: bool) -> bool {
     if customers {
         SLOTS.contains_key(&(database, name.to_string()))

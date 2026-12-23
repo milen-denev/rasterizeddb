@@ -1318,7 +1318,7 @@ impl Session {
         };
         if !self.same_account(&target) && !self.administers_sessions() {
             // A thread of a database this session is not told of is no
-            // thread: "not owner" said that another customer has it.
+            // thread.
             let hidden = !crate::core::policy_hooks::tenancy()
                 .may_see_database(&self.context(), target.database.lock().as_str());
             if hidden {

@@ -2,8 +2,7 @@
 //!
 //! Where customers share a server (a tenancy policy), a location is a
 //! directory of the machine and only the operator may name one. The database's
-//! own `db_storage.cfg` does not say who did: until 1.2.9 a line in it could be
-//! a customer's. So each location an operator's `STORAGE ADD LOCATION` names is
+//! own `db_storage.cfg` does not say who did. So each location an operator's `STORAGE ADD LOCATION` names is
 //! recorded in [`REGISTER_FILE`] too, in the directory all the databases are
 //! in, under the database's identity (`database::identity`, which stays its own
 //! through a rename or a new database of the name).
