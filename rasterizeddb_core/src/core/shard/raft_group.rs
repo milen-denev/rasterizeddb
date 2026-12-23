@@ -254,6 +254,9 @@ pub struct Group {
     status: Arc<std::sync::Mutex<Status>>,
     reads: Arc<ReadView>,
     witnesses: Arc<Vec<NodeId>>,
+    /// Held by a [`Group::step_down`]: the stop asks from two places, and one
+    /// transfer goes on at a time.
+    stepping_down: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// How many queued events one turn of the loop takes in before driving.
@@ -368,7 +371,7 @@ impl Group {
             leadership.preferred.map_or(String::new(), |p| format!(", preferred leader {p}"))
         );
         tokio::spawn(runner.run(rx, tx.clone()));
-        Group { events: tx, status, reads: view, witnesses: Arc::new(leadership.witnesses) }
+        Group { events: tx, status, reads: view, witnesses: Arc::new(leadership.witnesses), stepping_down: Default::default() }
     }
 
     /// A peer's message.
@@ -437,11 +440,9 @@ impl Group {
         /// Raft gives a transfer up after its shortest election timeout, ten
         /// ticks; a little more, so that the next one is taken.
         const ONE_TRY: std::time::Duration = std::time::Duration::from_millis(1_200);
-        // The stop asks from two places: one transfer at a time.
-        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
         let deadline = tokio::time::Instant::now() + limit;
-        let Ok(_one) = tokio::time::timeout_at(deadline, ONE.lock()).await else {
+        let Ok(_one) = tokio::time::timeout_at(deadline, self.stepping_down.lock()).await else {
             return self.status().role != Some(Role::Leader);
         };
         let mut asked: Vec<NodeId> = Vec::new();
@@ -494,7 +495,8 @@ struct Waiter {
     term: Term,
     /// Waits through a change of leader (`propose_any`).
     stays: bool,
-    /// The tick it is given up at; set when this node's role changed.
+    /// The tick it is given up at; set when this node's role or its term
+    /// changed.
     until: Option<u64>,
     answer: oneshot::Sender<Result<Index, GroupError>>,
 }
@@ -653,9 +655,23 @@ impl Runner {
                         let _ = w.send(Err(GroupError::Lost));
                     }
                 }
-                // One that waited for the next leader to commit its entry.
-                let ticks = self.ticks;
-                let expired: Vec<Index> = self.waiting.iter().filter(|(_, w)| w.until.is_some_and(|t| ticks > t)).map(|(i, _)| *i).collect();
+                // One that waited for the next leader to commit its entry. A
+                // later term is such a change too: a follower that hears of
+                // the next leader stays a follower, so no change of its own
+                // role tells it, and where that leader's log is shorter
+                // nothing may come to the entry's place for ever.
+                let (ticks, term) = (self.ticks, self.node.term());
+                for w in self.waiting.values_mut().filter(|w| w.term < term) {
+                    w.until.get_or_insert(ticks + FORWARD_TICKS);
+                }
+                // A committed one only waits for the apply, which answers it.
+                let committed = self.node.log().committed();
+                let expired: Vec<Index> = self
+                    .waiting
+                    .iter()
+                    .filter(|(i, w)| **i > committed && w.until.is_some_and(|t| ticks > t))
+                    .map(|(i, _)| *i)
+                    .collect();
                 for i in expired {
                     if let Some(w) = self.waiting.remove(&i) {
                         let _ = w.answer.send(Err(GroupError::Lost));
