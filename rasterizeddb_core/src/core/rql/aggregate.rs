@@ -144,6 +144,16 @@ impl AggFunc {
         )
     }
 
+    /// [`Self::check_argument`], of an argument written as `written`: the
+    /// `max` that stands for a key a grouping set leaves out reads no value,
+    /// and is a NULL of any type (`ROLLUP` over a boolean was refused).
+    pub fn check_argument_as_written(&self, arg: Option<&SchemaField>, written: &str) -> Result<(), String> {
+        if *self == AggFunc::Max && crate::core::rql::grouping_sets::absent_key(written).is_some() {
+            return Ok(());
+        }
+        self.check_argument(arg)
+    }
+
     /// Refuses an aggregate over a type PostgreSQL has no such aggregate
     /// for (42883): `sum` and `avg` over a legacy `CHAR` or text, `sum`,
     /// `avg`, `min`, `max` over a boolean or a document, and the rest below. They folded nothing (its four bytes are no number) and

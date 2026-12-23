@@ -333,6 +333,10 @@ impl Plan<'_, '_> {
                     Some(DbType::F32) => format!("({lower}({{}})::real)"),
                     Some(_) => format!("({lower}({{}}))"),
                     None if self.may_be_real(args.clone()) => return None,
+                    // The NULL that stands for a key a grouping set leaves
+                    // out: read back it is a boolean's or a document's, which
+                    // have no `max`.
+                    None if self.unordered_absent_key(args.clone()) => "(any_value({}))".to_string(),
                     None => format!("({lower}({{}}))"),
                 },
                 "bool_or" => "(bool_or({}))".to_string(),
@@ -355,6 +359,7 @@ impl Plan<'_, '_> {
             let by = match lower.as_str() {
                 "count" | "sum" => "sum",
                 "min" => "min",
+                "max" if combined.starts_with("(any_value(") => "any_value",
                 "max" => "max",
                 "bool_or" => "bool_or",
                 _ => "bool_and",
@@ -528,6 +533,24 @@ impl Plan<'_, '_> {
                     || self.column(text, quoted).is_some_and(|f| f.db_type == DbType::F32)
             })
         })
+    }
+
+    /// Whether an argument is what `grouping_sets` writes for a key that a
+    /// set does not group by, of a type that has no `max`.
+    fn unordered_absent_key(&self, args: Range<usize>) -> bool {
+        let written = normal(self.scan.text(args.clone()));
+        let Some(key) = crate::core::rql::grouping_sets::absent_key(&written) else {
+            return false;
+        };
+        // `CASE WHEN FALSE THEN` before it and `END` after.
+        let ty = match self.summed_column(args.start + 4..args.end - 1) {
+            Some(field) => field.db_type.clone(),
+            None => match crate::core::rql::expr::parse(key, self.source.fields) {
+                Ok(e) => crate::core::rql::expr::static_type(&e),
+                Err(_) => return crate::core::rql::expr::parse_cond(key, self.source.fields).is_ok(),
+            },
+        };
+        matches!(ty, DbType::BOOL | DbType::JSON | DbType::JSONB | DbType::JSONTEXT)
     }
 
     /// The column an aggregate's arguments are, when they are one column and

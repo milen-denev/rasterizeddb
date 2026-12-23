@@ -380,7 +380,7 @@ fn parse_aggregate_call(call: &str, schema: &SmallVec<[SchemaField; 20]>) -> Res
         return Ok((func, None, None, None, false));
     }
     let (field, computed) = aggregate_argument(arg_text, schema)?;
-    func.check_argument(Some(&field))?;
+    func.check_argument_as_written(Some(&field), arg_text)?;
     let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
         aggregate_order_key(key, schema)
     })?;
@@ -872,7 +872,7 @@ fn parse_select_items(
                 (Some(field), computed)
             };
 
-            func.check_argument(arg.as_ref())?;
+            func.check_argument_as_written(arg.as_ref(), arg_text)?;
             let call = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
                 aggregate_order_key(key, schema)
             })?;

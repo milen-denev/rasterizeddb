@@ -7797,7 +7797,7 @@ fn build_aggregate_stage(
                     let mut field = project_computed_argument(arg_text, items, expr_arguments);
                     field.size = ty.get_size();
                     field.db_type = ty;
-                    func.check_argument(Some(&field))?;
+                    func.check_argument_as_written(Some(&field), arg_text)?;
                     Some(field)
                 };
                 let filter = match &filter_text {
