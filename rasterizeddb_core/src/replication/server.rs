@@ -875,6 +875,13 @@ async fn apply_one(
     // policy: the store is a cache, and a command that fails here is counted
     // and skipped rather than stopping the stream.
     if record.is_kv() && !record.is_void() {
+        // Not over a cache still being loaded, and not once it is being
+        // written for the last time: the position would say it was applied.
+        #[cfg(feature = "kv_cache")]
+        let Some(_applying) = database.kv_cache.begin_apply().await else {
+            outcomes.push(refuse(&record, ApplyStatus::Failed, "this node is stopping"));
+            return;
+        };
         if group.waiting.is_empty() {
             // Nothing waiting on a sync: the position is written as for a
             // record passed over, and then the effects run. Written first, a

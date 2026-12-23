@@ -228,7 +228,14 @@ fn excluded_file(name: &str) -> bool {
         // index is built from the rows.
         || name.ends_with(crate::core::search::lexicon::RANK_SUFFIX)
         || name.ends_with(crate::core::search::lexicon::RANK_TMP_SUFFIX)
+        // What one clean stop of this server hands to its next start
+        // (`core::warm_file`): no copy is that start.
+        || WARM_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
+
+/// `core::warm_file::SUFFIXES`, in a build without that module too: another
+/// build may have left one.
+const WARM_SUFFIXES: [&str; 2] = [".warm", ".warm.tmp"];
 
 /// A directory under a paged index's `<stem>.idxr/` that a snapshot leaves
 /// out: every one but `sealed/`. Each is one process's working runs, merged
@@ -4966,6 +4973,20 @@ mod tests {
         for name in ["rdb.ixe", "t.db", "t_pointers.db", "t_schema.db", "t.db.tmp", "t_ixs.db"] {
             assert!(!excluded_file(name), "{name} would be left out");
         }
+    }
+
+    /// A backup or a branch holding one would show another start the cache.
+    #[test]
+    fn warm_files_are_left_out_of_snapshots() {
+        for name in ["kv.warm", "kv.warm.tmp", "stats.warm", "stats.warm.tmp"] {
+            assert!(excluded_file(name), "{name} would be backed up");
+        }
+        // A table called `a.warm`.
+        for name in ["a.warm.db", "a.warm_pointers.db", "db_kv_cache.snap"] {
+            assert!(!excluded_file(name), "{name} would be left out");
+        }
+        #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+        assert_eq!(WARM_SUFFIXES, crate::core::warm_file::SUFFIXES);
     }
 
     /// A new database's first scheduled snapshot runs while start-up creates

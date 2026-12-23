@@ -547,8 +547,13 @@ statement costs is an `Instant` and an `Arc`.
 
 ### What it costs, and what it keeps
 
-A ring of 256 statements and a map of at most 5,000 shapes, both in memory and
-both lost on restart. Per statement that is one mutex acquisition; per scan it is
+A ring of 256 statements and a map of at most 5,000 shapes, both in memory.
+Since 1.2.10 the shapes' totals are kept over a clean stop: each database's are
+written to `stats.warm` in its directory as the server ends, and the next start
+reads them, once. A crash loses them, and the ring always starts empty.
+`--stats-warm-restart off` starts the totals empty as well. The file holds
+the statements as shown here, with passwords removed, is in no backup, and
+has mode 0600. Per statement that is one mutex acquisition; per scan it is
 one relaxed atomic add per batch of ten thousand rows, which is why the counter
 is not per row and not per worker. `SET CONFIG query_stats.enabled = off` stops
 recording without forgetting what was recorded, and `SET CONFIG

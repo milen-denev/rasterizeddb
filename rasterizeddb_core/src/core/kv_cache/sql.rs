@@ -309,6 +309,10 @@ pub async fn execute(sql: &str, handle: &super::KvCacheHandle, process_admin: bo
     }
 }
 
+/// A statement that reached the stores as they were written for the last
+/// time: what it did may not be there after the restart.
+const STOPPING: &str = "57P01: the server is stopping, and a key/value write now may not be kept";
+
 async fn run(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> Result<Vec<Vec<Cell>>, String> {
     let (args, binary) = statement(sql)?;
     let (spec, shape) = plan(&args)?;
@@ -317,6 +321,16 @@ async fn run(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> R
             "permission denied: KV {} administers the server",
             spec.name.to_ascii_uppercase()
         ));
+    }
+    let about_keys = !matches!(
+        spec.cmd,
+        Cmd::Info | Cmd::Config | Cmd::Command | Cmd::SlowLog | Cmd::LastSave | Cmd::Publish | Cmd::PubSubCmd
+    );
+    if about_keys {
+        handle.loaded().await;
+        if handle.closing() {
+            return Err(STOPPING.into());
+        }
     }
     let refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
     let mut out = if spec.is(commands::WRITE) { Collect::default() } else { Collect::bounded() };
@@ -375,6 +389,9 @@ async fn run(sql: &str, handle: &super::KvCacheHandle, process_admin: bool) -> R
                 }
             }
         }
+    }
+    if about_keys && handle.closing() {
+        return Err(STOPPING.into());
     }
     if let Some(e) = out.refused() {
         return Err(e);

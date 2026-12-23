@@ -238,8 +238,9 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
     if want("persistence") && !process_admin {
         let _ = write!(
             text,
-            "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
+            "# Persistence\r\nloading:{}\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
              rdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\naof_enabled:0\r\n\r\n",
+            u8::from(handle.loading()),
             handle.changes_since_save(),
             u8::from(inner.saving.load(Ordering::Relaxed)),
             inner.last_save.load(Ordering::Relaxed),
@@ -248,9 +249,10 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
     } else if want("persistence") {
         let _ = write!(
             text,
-            "# Persistence\r\nloading:0\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
+            "# Persistence\r\nloading:{}\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\n\
              rdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\naof_enabled:0\r\nkv_persist:{}\r\n\
              kv_save_interval_secs:{}\r\nkv_snapshot:{}\r\n\r\n",
+            u8::from(handle.loading()),
             handle.changes_since_save(),
             u8::from(inner.saving.load(Ordering::Relaxed)),
             inner.last_save.load(Ordering::Relaxed),

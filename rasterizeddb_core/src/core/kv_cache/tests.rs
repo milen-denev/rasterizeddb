@@ -555,7 +555,164 @@ impl Drop for OwnedSettings {
     fn drop(&mut self) {
         super::set_max_memory(0);
         super::set_eviction_policy(EvictionPolicy::NoEviction);
+        super::set_warm_restart(false);
     }
+}
+
+// --- over a clean stop (`--kv-warm-restart`)
+
+const WARM_MARK: u64 = 131_074;
+
+fn warm_handle(dir: &std::path::Path, within: u64) -> KvCacheHandle {
+    let handle = KvCacheHandle::new(Some(dir.to_str().unwrap()));
+    handle.fill_from(WARM_MARK, within);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while handle.loading() {
+        assert!(std::time::Instant::now() < until, "still loading");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    handle
+}
+
+/// What a clean stop does with one database's store.
+fn warm_stop(handle: &KvCacheHandle, dir: &std::path::Path) {
+    let soon = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    assert!(handle.close(soon));
+    assert!(!handle.nothing_to_hand_over());
+    handle.write_warm(dir, WARM_MARK, soon);
+    assert!(dir.join("kv.warm").exists());
+}
+
+#[test]
+fn a_clean_stop_hands_the_store_to_one_start() {
+    let _settings = OwnedSettings::take();
+    super::set_warm_restart(true);
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Loaded within the open, and behind it.
+    for within in [u64::MAX, 0] {
+        let (first, other) = (warm_handle(a.path(), within), warm_handle(b.path(), within));
+        let s = first.db(0).clone();
+        run(&s, &["SET", "s", "v\r\n\0bin"]);
+        run(&s, &["SET", "ttl", "v", "EX", "1000"]);
+        run(&s, &["SET", "gone", "v", "PX", "30"]);
+        run(&s, &["HSET", "h", "a", "1", "b", "2"]);
+        run(&s, &["ZADD", "z", "1.5", "a", "-2", "b"]);
+        run(&s, &["SET", "deleted", "v"]);
+        run(&s, &["DEL", "deleted"]);
+        run(&first.db(3).clone(), &["SET", "in3", "x"]);
+        run(&other.db(0).clone(), &["SET", "theirs", "x"]);
+        warm_stop(&first, a.path());
+        warm_stop(&other, b.path());
+        // Its lifetime runs out while the server is down.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        let second = warm_handle(a.path(), within);
+        assert!(!a.path().join("kv.warm").exists(), "deleted before its content was used");
+        let r = second.db(0).clone();
+        assert_eq!(run(&r, &["GET", "s"]), Item::Bulk(b"v\r\n\0bin".to_vec()));
+        assert!(matches!(run(&r, &["TTL", "ttl"]), Item::Int(t) if t > 900 && t <= 1000));
+        assert_eq!(run(&r, &["ZRANGE", "z", "0", "-1"]), bulks(&["b", "a"]));
+        assert_eq!(run(&r, &["HGET", "h", "b"]), bulk("2"));
+        assert_eq!(run(&r, &["EXISTS", "gone", "deleted", "theirs"]), Item::Int(0));
+        assert_eq!(run(&second.db(3).clone(), &["GET", "in3"]), bulk("x"));
+        // A key deleted after the load stays deleted, and the store is not
+        // on disk any more: a crash here starts empty.
+        assert_eq!(run(&r, &["DEL", "s"]), Item::Int(1));
+        assert!(second.is_dirty());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(run(&r, &["GET", "s"]), Item::Null);
+        assert!(warm_handle(a.path(), within).existing(0).is_none(), "used twice");
+        let theirs = warm_handle(b.path(), within);
+        assert_eq!(run(&theirs.db(0).clone(), &["KEYS", "*"]), bulks(&["theirs"]));
+    }
+}
+
+#[test]
+fn a_file_of_another_start_or_with_the_switch_off_is_deleted() {
+    let _settings = OwnedSettings::take();
+    super::set_warm_restart(true);
+    let dir = tempfile::tempdir().unwrap();
+    let stop = || {
+        let handle = warm_handle(dir.path(), u64::MAX);
+        run(&handle.db(0).clone(), &["SET", "k", "v"]);
+        warm_stop(&handle, dir.path());
+    };
+    stop();
+    // An older version opened the database in between: its ids moved on.
+    let handle = KvCacheHandle::new(Some(dir.path().to_str().unwrap()));
+    handle.fill_from(WARM_MARK + 65_536, u64::MAX);
+    assert!(handle.existing(0).is_none());
+    assert!(!dir.path().join("kv.warm").exists());
+    stop();
+    super::set_warm_restart(false);
+    assert!(warm_handle(dir.path(), u64::MAX).existing(0).is_none());
+    assert!(!dir.path().join("kv.warm").exists());
+}
+
+/// The start may have less memory than the one before it.
+#[test]
+fn a_handed_over_store_keeps_to_the_new_bound() {
+    let _settings = OwnedSettings::take();
+    super::set_warm_restart(true);
+    let dir = tempfile::tempdir().unwrap();
+    let handle = warm_handle(dir.path(), u64::MAX);
+    let value = "v".repeat(1000);
+    for i in 0..4000 {
+        run(&handle.db(0).clone(), &["SET", &format!("k{i}"), &value]);
+    }
+    let used = handle.db(0).stats().used;
+    warm_stop(&handle, dir.path());
+    super::set_max_memory(used / 4);
+    let second = warm_handle(dir.path(), 0);
+    let kept = second.db(0).stats().used;
+    assert!(kept <= used / 4 && kept > used / 8, "{kept} of {used}");
+}
+
+/// An emptied store is handed over as empty where an old snapshot would
+/// otherwise be loaded in its place.
+#[test]
+fn an_old_snapshot_does_not_come_back_after_a_clean_stop() {
+    let _settings = OwnedSettings::take();
+    super::set_warm_restart(true);
+    let dir = tempfile::tempdir().unwrap();
+    let handle = warm_handle(dir.path(), u64::MAX);
+    run(&handle.db(0).clone(), &["SET", "k", "v"]);
+    handle.save().unwrap();
+    run(&handle.db(0).clone(), &["DEL", "k"]);
+    warm_stop(&handle, dir.path());
+    let second = warm_handle(dir.path(), u64::MAX);
+    assert_eq!(run(&second.db(0).clone(), &["GET", "k"]), Item::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_a_loading_store_refuses_and_a_closing_one_answers_nothing() {
+    use std::sync::atomic::Ordering;
+    let _settings = default_settings();
+    let (port, handle) = start_server().await;
+    let mut c = Client::connect(port).await;
+    assert_eq!(c.call(&["SET", "k", "v"]).await, "+OK");
+    handle.inner().state.store(super::LOADING, Ordering::SeqCst);
+    for command in [&["GET", "k"][..], &["SET", "k", "w"], &["PING"], &["DEL", "k"]] {
+        let answer = c.call(command).await;
+        assert!(answer.contains("LOADING"), "{command:?}: {answer}");
+    }
+    assert!(c.call(&["INFO", "persistence"]).await.contains("loading:1"));
+    assert!(handle.save().is_err(), "half a store is not saved over the file");
+    // A statement waits instead.
+    let waiting = {
+        let handle = handle.clone();
+        tokio::spawn(async move { super::sql::execute("KV DEL k", &handle, true).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!waiting.is_finished());
+    drop(super::Load(handle.clone()));
+    let ran = tokio::time::timeout(std::time::Duration::from_secs(30), waiting).await;
+    ran.expect("woken when the load ended").unwrap();
+    assert_eq!(c.call(&["EXISTS", "k"]).await, ":0");
+
+    assert!(handle.close(std::time::Instant::now() + std::time::Duration::from_secs(10)));
+    c.send(&["SET", "late", "v"]).await;
+    assert_eq!(c.read().await, "<closed>", "an answer to a write the file may not hold");
 }
 
 #[test]
@@ -662,7 +819,7 @@ fn snapshot_round_trips_every_type() {
     bytes[n / 2] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
     let torn = KvCacheHandle::new(Some(dir.path().to_str().unwrap()));
-    assert!(super::snapshot::load(&torn, &path).is_err());
+    assert!(super::snapshot::load(&torn, &path, false).is_err());
     assert!(torn.existing(0).is_none(), "nothing was loaded from a torn file");
 }
 

@@ -1781,6 +1781,11 @@ pub struct Database {
     #[cfg(feature = "kv_cache")]
     pub kv_cache: crate::core::kv_cache::KvCacheHandle,
 
+    /// This database's entry in the list a clean stop writes `.warm` files
+    /// for, which goes with it (`core::warm_file`). `None` in memory.
+    #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+    _warm: Option<StdArc<crate::core::warm_file::Opened>>,
+
     /// The message broker (`BROKER …` statements and the broker ports).
     /// Opened lazily: a database that never uses it opens nothing.
     #[cfg(feature = "broker")]
@@ -2321,6 +2326,18 @@ impl Database {
         pool_forget_statement_relations(&storage);
 
         let replication = StdArc::new(crate::replication::Replication::new());
+        #[cfg(feature = "kv_cache")]
+        let kv_cache = {
+            let handle = crate::core::kv_cache::KvCacheHandle::new((!in_memory).then_some(location));
+            handle.fill(transactions.opened_at());
+            // Its writes travel on this database's replication stream.
+            handle.attach_replication(replication.clone());
+            handle
+        };
+        #[cfg(feature = "query_stats")]
+        if !in_memory {
+            crate::core::query_stats::read_warm(std::path::Path::new(location), name, transactions.opened_at());
+        }
         let database = Database {
             #[cfg(test)]
             legacy_numeric_slot: std::sync::atomic::AtomicBool::new(false),
@@ -2365,14 +2382,17 @@ impl Database {
             block_ddl: DashMap::with_hasher(ahash::RandomState::new()),
             rename_serial: tokio::sync::Mutex::new(()),
             catalogue_services,
+            #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+            _warm: (!in_memory).then(|| {
+                crate::core::warm_file::register(
+                    location,
+                    name,
+                    #[cfg(feature = "kv_cache")]
+                    kv_cache.clone(),
+                )
+            }),
             #[cfg(feature = "kv_cache")]
-            kv_cache: {
-                let handle = crate::core::kv_cache::KvCacheHandle::new((!in_memory).then_some(location));
-                handle.load_snapshot_if_present();
-                // Its writes travel on this database's replication stream.
-                handle.attach_replication(replication.clone());
-                handle
-            },
+            kv_cache,
             #[cfg(feature = "broker")]
             broker: {
                 let handle = crate::core::broker::BrokerHandle::new((!in_memory).then_some(location), name);

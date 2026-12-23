@@ -68,6 +68,9 @@ mod kv_args;
 #[cfg(feature = "broker")]
 mod broker_args;
 mod shard_args;
+/// `--kv-warm-restart` and `--stats-warm-restart`.
+#[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+mod warm_args;
 
 #[derive(Clone, Debug, ValueEnum)]
 enum PgTlsMode {
@@ -1221,6 +1224,10 @@ struct Args {
     #[command(flatten)]
     kv: kv_args::KvArgs,
 
+    #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+    #[command(flatten)]
+    warm: warm_args::WarmArgs,
+
     #[cfg(feature = "broker")]
     #[command(flatten)]
     broker: broker_args::BrokerArgs,
@@ -2363,6 +2370,9 @@ fn main() -> std::io::Result<()> {
             Err(e) => return Err(std::io::Error::other(format!("--query-stats: {}", e))),
         }
     }
+    // Before any database opens: each reads what the last stop left it.
+    #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+    args.warm.apply().map_err(std::io::Error::other)?;
     // The same runtime state `SET CONFIG auto_compact.*` writes; before any
     // catalogue opens, so its task's first pass sees them.
     if let Some(spec) = args.log_statement_values.as_deref() {

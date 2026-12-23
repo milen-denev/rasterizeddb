@@ -16,8 +16,12 @@
 //! answers — "what has this server been doing for the last few minutes, and
 //! which statement is the slow one" — only ever wants the recent past, so the
 //! recent past is all that is kept: a fixed ring of records and a bounded map
-//! of per-shape totals, both of which are lost on restart and neither of which
-//! touches storage.
+//! of per-shape totals, neither of which touches storage while the server runs.
+//!
+//! The totals, not the ring, are kept over a clean stop
+//! (`--stats-warm-restart`, on by default): written once as the process ends,
+//! in each database's own directory, and read once as it starts
+//! ([`crate::core::warm_file`]). A crash loses them.
 //!
 //! # What `rows_scanned` counts
 //!
@@ -146,6 +150,18 @@ static RECENT_CAPACITY: AtomicUsize = AtomicUsize::new(DEFAULT_RECENT);
 /// app's install spends its time: Keycloak's Liquibase spent ~240 of ~350 s
 /// in pgjdbc's catalogue reads, which this log could not show.
 static INTROSPECTION: AtomicBool = AtomicBool::new(false);
+
+/// Whether a clean stop hands the totals to the next start.
+static WARM_RESTART: AtomicBool = AtomicBool::new(true);
+
+pub fn warm_restart() -> bool {
+    WARM_RESTART.load(Ordering::Relaxed)
+}
+
+/// Before a database is opened: its open reads it.
+pub fn set_warm_restart(on: bool) {
+    WARM_RESTART.store(on, Ordering::Relaxed);
+}
 
 pub fn introspection_recorded() -> bool {
     INTROSPECTION.load(Ordering::Relaxed)
@@ -1222,6 +1238,180 @@ pub fn forget_database(name: &str) {
     drop(shapes);
 }
 
+// ---------------------------------------------------------------------------
+// Over a clean stop
+// ---------------------------------------------------------------------------
+//
+// The payload of `stats.warm`, little-endian: version u32, count u32, then
+// per shape its text, its nine counters, the sum of squares, when it was last
+// seen, and its latest failure's SQLSTATE and message; a text is its length
+// u32 and its bytes. The texts are the ones held here, so redacted and cut
+// already. The shape's id is not in it: it is the text's hash.
+
+const WARM_VERSION: u32 = 1;
+/// The most a payload is, written or read: far more than the few megabytes
+/// a full map takes.
+const WARM_MAX: usize = 64 << 20;
+/// The longest text in one. A normalised statement is cut before its values
+/// become placeholders, which can be the longer.
+const WARM_TEXT_MAX: usize = 64 << 10;
+
+/// What a shape takes in a payload.
+fn warm_size(a: &Aggregate) -> usize {
+    3 * 4 + 11 * 8 + a.query.len() + a.last_sqlstate.len() + a.last_error.len()
+}
+
+fn encode_warm(shapes: &[&Aggregate], out: &mut dyn std::io::Write) -> std::io::Result<()> {
+    fn text(out: &mut dyn std::io::Write, t: &str) -> std::io::Result<()> {
+        out.write_all(&(t.len() as u32).to_le_bytes())?;
+        out.write_all(t.as_bytes())
+    }
+    out.write_all(&WARM_VERSION.to_le_bytes())?;
+    out.write_all(&(shapes.len() as u32).to_le_bytes())?;
+    for a in shapes {
+        text(out, &a.query)?;
+        for n in [
+            a.calls,
+            a.errors,
+            a.total_us,
+            a.min_us,
+            a.max_us,
+            a.rows,
+            a.rows_scanned,
+            a.materialised,
+            a.materialised_us,
+        ] {
+            out.write_all(&n.to_le_bytes())?;
+        }
+        out.write_all(&a.sum_sq_us.to_le_bytes())?;
+        out.write_all(&a.last_seen_unix_us.to_le_bytes())?;
+        text(out, &a.last_sqlstate)?;
+        text(out, &a.last_error)?;
+    }
+    Ok(())
+}
+
+/// The shapes of a payload, all of them `database`'s whatever it says; `None`
+/// when it does not read whole.
+fn decode_warm(mut bytes: &[u8], database: &str) -> Option<Vec<Aggregate>> {
+    fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+        let (head, rest) = bytes.split_first_chunk::<N>()?;
+        *bytes = rest;
+        Some(*head)
+    }
+    fn text(bytes: &mut &[u8]) -> Option<String> {
+        let len = u32::from_le_bytes(take(bytes)?) as usize;
+        if len > WARM_TEXT_MAX || len > bytes.len() {
+            return None;
+        }
+        let (head, rest) = bytes.split_at(len);
+        *bytes = rest;
+        String::from_utf8(head.to_vec()).ok()
+    }
+    let bytes = &mut bytes;
+    if u32::from_le_bytes(take(bytes)?) != WARM_VERSION {
+        return None;
+    }
+    let count = u32::from_le_bytes(take(bytes)?) as usize;
+    if count > MAX_DISTINCT {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let query = text(bytes)?;
+        let mut n = [0u64; 9];
+        for n in &mut n {
+            *n = u64::from_le_bytes(take(bytes)?);
+        }
+        let [calls, errors, total_us, min_us, max_us, rows, rows_scanned, materialised, materialised_us] = n;
+        let sum_sq_us = f64::from_le_bytes(take(bytes)?);
+        let last_seen_unix_us = i64::from_le_bytes(take(bytes)?);
+        let last_sqlstate = text(bytes)?;
+        let last_error = text(bytes)?;
+        out.push(Aggregate {
+            queryid: hash_query(&query),
+            database: database.to_string(),
+            query,
+            calls,
+            errors,
+            total_us,
+            min_us,
+            max_us,
+            sum_sq_us,
+            rows,
+            rows_scanned,
+            materialised,
+            materialised_us,
+            last_seen_unix_us,
+            last_sqlstate,
+            last_error,
+        });
+    }
+    bytes.is_empty().then_some(out)
+}
+
+/// Writes one database's totals for the next start: `shapes`, the costliest
+/// first, as far as they fit.
+pub(crate) fn write_warm(dir: &std::path::Path, mark: u64, until: Instant, shapes: &[Aggregate]) {
+    use crate::core::warm_file::{Kind, write};
+    let mut size = 8;
+    let fits: Vec<&Aggregate> = shapes
+        .iter()
+        .take(MAX_DISTINCT)
+        .filter(|a| [&a.query, &a.last_sqlstate, &a.last_error].iter().all(|t| t.len() <= WARM_TEXT_MAX))
+        .take_while(|a| {
+            size += warm_size(a);
+            size <= WARM_MAX
+        })
+        .collect();
+    if let Err(e) = write(dir, Kind::Statements, mark, size as u64, until, |out| encode_warm(&fits, out)) {
+        log::warn!("the statement statistics are not kept over this restart: {}: {e}", dir.display());
+    }
+}
+
+/// Takes up the totals the last clean stop left for the database `name` in
+/// `dir`, if this is the open they were for (`core::warm_file`).
+pub(crate) fn read_warm(dir: &std::path::Path, name: &str, opened_at: u64) {
+    use crate::core::warm_file::{Kind, discard, find};
+    if !warm_restart() {
+        return discard(dir, Kind::Statements);
+    }
+    let Some(found) = find(dir, Kind::Statements, opened_at) else { return };
+    if found.payload_len() > WARM_MAX as u64 {
+        return discard(dir, Kind::Statements);
+    }
+    let mut bytes = Vec::with_capacity(found.payload_len() as usize);
+    let Some(mut payload) = found.take() else { return };
+    let whole = std::io::Read::read_to_end(&mut payload, &mut bytes).is_ok();
+    match decode_warm(&bytes, name).filter(|_| whole) {
+        Some(shapes) => {
+            let shapes = take_up(name, shapes);
+            log::info!("database {name}: the statistics of {shapes} statement shapes kept over the restart");
+        }
+        None => log::info!("database {name}: the statement statistics the last stop left do not read; they start empty"),
+    }
+}
+
+/// Puts `shapes` of `database` into the log, unless it holds some of that
+/// database already: an engine stopped and started again within its process
+/// kept them, and these are the same. Returns how many it took.
+fn take_up(database: &str, shapes: Vec<Aggregate>) -> usize {
+    settle();
+    let mut evicted: Vec<Aggregate> = Vec::new();
+    let mut log = log().lock();
+    if log.aggregate.values().any(|a| a.database == database) {
+        return 0;
+    }
+    let taken = shapes.len();
+    for a in shapes {
+        let key = shape_key(a.queryid, &a.database);
+        log.make_room(key, &mut evicted);
+        log.aggregate.insert(key, a);
+    }
+    drop(log);
+    taken
+}
+
 fn now_unix_us() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2154,6 +2344,82 @@ mod tests {
         assert_eq!(kept.chars().count(), MAX_SQL_CHARS + 1);
         assert!(kept.ends_with('…') && !kept.contains("hunter2"));
         reset();
+    }
+
+    fn shape(query: &str, calls: u64) -> Aggregate {
+        Aggregate {
+            queryid: hash_query(query),
+            database: "warm_a".into(),
+            query: query.into(),
+            calls,
+            errors: 1,
+            total_us: 30,
+            min_us: 10,
+            max_us: 20,
+            sum_sq_us: 500.5,
+            rows: 4,
+            rows_scanned: 5,
+            materialised: 6,
+            materialised_us: 7,
+            last_seen_unix_us: 1_800_000_000_000_000,
+            last_sqlstate: "42P01".into(),
+            last_error: "relation \"é\" does not exist".into(),
+        }
+    }
+
+    #[test]
+    fn totals_survive_one_clean_stop() {
+        let _serial = super::exclusive();
+        reset();
+        let dir = tempfile::tempdir().unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        let mut shapes = vec![shape("SELECT a FROM t WHERE b = $1", 2), shape("SELECT 'é'", 3)];
+        // One no reader would take is left out, not the rest with it.
+        shapes.push(shape(&"$1, ".repeat(WARM_TEXT_MAX / 4 + 1), 4));
+        write_warm(dir.path(), 7, until, &shapes);
+        // Another start came in between.
+        read_warm(dir.path(), "warm_a", 8);
+        assert!(aggregated_in("warm_a").is_empty());
+        write_warm(dir.path(), 7, until, &shapes);
+        // Whatever the file says, they are the opened database's.
+        read_warm(dir.path(), "warm_b", 7);
+        assert!(aggregated_in("warm_a").is_empty());
+        let mut kept = aggregated_in("warm_b");
+        kept.sort_by_key(|a| a.calls);
+        assert_eq!(kept.len(), 2);
+        for (mut kept, was) in kept.into_iter().zip(&shapes) {
+            kept.database = was.database.clone();
+            assert_eq!(format!("{kept:?}"), format!("{was:?}"));
+        }
+        // Once; and never on top of totals this process has already.
+        reset();
+        read_warm(dir.path(), "warm_b", 7);
+        assert!(aggregated_in("warm_b").is_empty());
+        assert_eq!(take_up("warm_b", vec![Aggregate { database: "warm_b".into(), ..shape("SELECT 1", 1) }]), 1);
+        assert_eq!(take_up("warm_b", vec![Aggregate { database: "warm_b".into(), ..shape("SELECT 1", 1) }]), 0);
+        assert_eq!(aggregated_in("warm_b")[0].calls, 1);
+        reset();
+    }
+
+    #[test]
+    fn a_damaged_payload_is_refused_whole() {
+        let one = shape("SELECT 1", 1);
+        let mut bytes = Vec::new();
+        encode_warm(&[&one, &one], &mut bytes).unwrap();
+        assert_eq!(bytes.len(), 8 + 2 * warm_size(&one));
+        assert_eq!(decode_warm(&bytes, "d").unwrap().len(), 2);
+        for cut in 0..bytes.len() {
+            assert!(decode_warm(&bytes[..cut], "d").is_none(), "cut to {cut}");
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(decode_warm(&longer, "d").is_none());
+        // Counts and lengths that would have it allocate what is not there.
+        for at in [4, 8] {
+            let mut huge = bytes.clone();
+            huge[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(decode_warm(&huge, "d").is_none());
+        }
     }
 
     #[test]

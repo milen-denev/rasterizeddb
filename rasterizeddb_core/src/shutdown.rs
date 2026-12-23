@@ -204,6 +204,8 @@ pub fn finalize() {
     // not find the process already half gone.
     #[cfg(feature = "kv_cache")]
     crate::core::kv_cache::save_all_on_exit();
+    #[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+    crate::core::warm_file::write_all_at_stop();
     #[cfg(feature = "broker")]
     crate::core::broker::shutdown_all();
     // No statement needs its JavaScript any more.

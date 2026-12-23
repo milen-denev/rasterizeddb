@@ -130,6 +130,9 @@ pub mod vacuum;
 pub mod scrub;
 /// `--storage-check`: what the data directories are mounted on, at start.
 pub mod storage_check;
+/// What a clean stop hands to the next start, in a file used once.
+#[cfg(any(feature = "kv_cache", feature = "query_stats"))]
+pub mod warm_file;
 /// `--write-min-free`: refuse writes before the data disk fills.
 pub mod tenant_quota;
 pub mod temp_files;

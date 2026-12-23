@@ -56,6 +56,15 @@
 //! That is Redis's RDB without the AOF: a crash loses what changed since the
 //! last save.
 //!
+//! With `kv.warm_restart` on instead (`--kv-warm-restart`), only a clean stop
+//! writes the stores, to a file the next open uses once (`core::warm_file`):
+//! an update keeps the cache, a crash empties it.
+//!
+//! A large file loads behind the database's open. Until all of it is in, the
+//! Redis port answers `LOADING` and `KV` statements and replicated writes
+//! wait: nothing runs against half a cache, and nothing loaded is laid over
+//! a newer write.
+//!
 //! # Replication
 //!
 //! On a node that replicates, every write is shipped to the peers over the
@@ -86,6 +95,8 @@ use std::time::Duration;
 use log::{error, info, warn};
 use parking_lot::Mutex;
 
+use crate::core::warm_file;
+
 pub use store::KvCache;
 
 /// Databases a client may `SELECT`, as Redis's default `databases 16`.
@@ -107,6 +118,26 @@ static MAX_MEMORY: AtomicUsize = AtomicUsize::new(0);
 static EVICTION: AtomicU8 = AtomicU8::new(EvictionPolicy::NoEviction as u8);
 static PERSIST: AtomicBool = AtomicBool::new(false);
 static SAVE_INTERVAL_SECS: AtomicU64 = AtomicU64::new(300);
+static WARM_RESTART: AtomicBool = AtomicBool::new(false);
+
+/// What a handle's stores may be used for ([`Inner::state`]).
+const READY: u8 = 0;
+/// A file is being loaded into them.
+const LOADING: u8 = 1;
+/// The process is stopping and they are being written: nothing answered from
+/// here on would be in the file.
+const CLOSING: u8 = 2;
+
+/// Files up to this size load within the database's open, in a few
+/// milliseconds; a larger one behind it.
+const LOAD_WITHIN_OPEN: u64 = 1 << 20;
+
+/// How long a stop waits for stores still loading, all together. What has not
+/// loaded by then is not written.
+pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// What a command is refused with while the stores load, as Redis says it.
+pub const LOADING_ERROR: &str = "LOADING Redis is loading the dataset in memory";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -188,6 +219,16 @@ pub fn persist() -> bool {
 
 pub fn set_persist(on: bool) {
     PERSIST.store(on, Ordering::Relaxed);
+}
+
+/// Whether a clean stop hands the stores to the next start.
+pub fn warm_restart() -> bool {
+    WARM_RESTART.load(Ordering::Relaxed)
+}
+
+/// Before a database is opened: its open reads it.
+pub fn set_warm_restart(on: bool) {
+    WARM_RESTART.store(on, Ordering::Relaxed);
 }
 
 pub fn save_interval_secs() -> u64 {
@@ -324,6 +365,13 @@ impl ServerStats {
 
 pub struct Inner {
     dbs: [OnceLock<Arc<KvCache>>; DATABASES],
+    /// [`READY`], [`LOADING`] or [`CLOSING`].
+    state: AtomicU8,
+    /// Woken when a load ends.
+    loaded: tokio::sync::Notify,
+    /// Replicated records being applied, which [`KvCacheHandle::close`] waits
+    /// for ([`KvCacheHandle::begin_apply`]).
+    applying: AtomicUsize,
     /// What the numbered stores hold together, where they share one bound
     /// (see `store::Held`): each of the sixteen had the whole `maxmemory`,
     /// so a customer could hold sixteen times what the operator allowed.
@@ -377,6 +425,9 @@ impl KvCacheHandle {
     fn build(location: Option<&str>, shared: bool) -> Self {
         let inner = Arc::new(Inner {
             dbs: std::array::from_fn(|_| OnceLock::new()),
+            state: AtomicU8::new(READY),
+            loaded: tokio::sync::Notify::new(),
+            applying: AtomicUsize::new(0),
             held: shared.then(store::stripes),
             location: location.map(PathBuf::from),
             pubsub: pubsub::PubSub::default(),
@@ -443,6 +494,10 @@ impl KvCacheHandle {
 
     /// Writes every database to the snapshot file. Returns how many keys.
     pub fn save(&self) -> Result<usize, KvError> {
+        // Half of the file being loaded would replace all of it.
+        if self.loading() {
+            return Err(KvError::Other("the cache is still being loaded".into()));
+        }
         let _one_at_a_time = self.inner.save_lock.lock();
         let result = snapshot::save(self);
         self.inner.last_save_ok.store(result.is_ok(), Ordering::Relaxed);
@@ -479,13 +534,19 @@ impl KvCacheHandle {
     /// that fails to load is reported and left where it is; the store starts
     /// empty.
     pub fn load_snapshot_if_present(&self) {
+        self.load_snapshot(false);
+    }
+
+    /// [`Self::load_snapshot_if_present`], which with `behind` is a load
+    /// behind the open ([`snapshot::load`]).
+    fn load_snapshot(&self, behind: bool) {
         let Ok(path) = self.snapshot_path() else {
             return;
         };
         if !path.exists() {
             return;
         }
-        match snapshot::load(self, &path) {
+        match snapshot::load(self, &path, behind) {
             Ok((loaded, skipped)) => info!(
                 "kv cache: loaded {loaded} keys from {}{}",
                 path.display(),
@@ -500,6 +561,191 @@ impl KvCacheHandle {
                 path.display()
             ),
         }
+    }
+
+    /// Fills the stores at the database's open: from what the last clean stop
+    /// handed over (`--kv-warm-restart`), if this is the open it was for
+    /// (`opened_at`, see `core::warm_file`), and otherwise from the snapshot,
+    /// if there is one. A large file loads behind the open.
+    pub(crate) fn fill(&self, opened_at: u64) {
+        self.fill_from(opened_at, LOAD_WITHIN_OPEN);
+    }
+
+    /// [`Self::fill`], with the size a file loads behind the open from.
+    fn fill_from(&self, opened_at: u64, within: u64) {
+        let Some(dir) = self.inner.location.clone() else {
+            return;
+        };
+        let found = if warm_restart() {
+            warm_file::find(&dir, warm_file::Kind::KvCache, opened_at)
+        } else {
+            warm_file::discard(&dir, warm_file::Kind::KvCache);
+            None
+        };
+        let snapshot = || std::fs::metadata(dir.join(SNAPSHOT_FILE)).ok().map(|m| m.len());
+        let Some(bytes) = found.as_ref().map(|f| f.payload_len()).or_else(snapshot) else {
+            return;
+        };
+        if bytes <= within {
+            return self.load_files(found, false);
+        }
+        // On the runtime this open runs on: the thread below has none, and
+        // the first store it builds would start none for good.
+        self.start_sweeper();
+        self.inner.state.store(LOADING, Ordering::SeqCst);
+        let load = Load(self.clone());
+        // A thread of its own rather than the runtime's: a runtime waits for
+        // its blocking tasks when it ends.
+        let started = std::thread::Builder::new().name("kv-load".into()).spawn(move || {
+            // Whole, so that it is dropped when the load has ended.
+            let load = load;
+            load.0.load_files(found, true);
+        });
+        if let Err(e) = started {
+            // Its closure is gone, and with it the `Load`: ready, and empty.
+            error!("kv cache: the thread to load {} could not be started ({e}); starting empty", dir.display());
+        }
+    }
+
+    fn load_files(&self, found: Option<warm_file::Found>, behind: bool) {
+        if let Some(found) = found {
+            let (started, by) = (std::time::Instant::now(), found.written_by().to_string());
+            if let Some(payload) = found.take() {
+                match snapshot::load_handed_over(self, payload, behind) {
+                    Ok(l) => {
+                        info!(
+                            "kv cache: {} keys kept over the restart, loaded in {:?} (written by {by}; {} had expired, {} had no room)",
+                            l.restored,
+                            started.elapsed(),
+                            l.expired,
+                            l.no_room
+                        );
+                        return;
+                    }
+                    Err(e) => warn!("kv cache: what the last stop handed over could not be loaded: {e}"),
+                }
+            }
+        }
+        self.load_snapshot(behind);
+    }
+
+    /// Whether a file is still being loaded into the stores.
+    pub fn loading(&self) -> bool {
+        self.inner.state.load(Ordering::Acquire) == LOADING
+    }
+
+    /// Whether a command that reads or writes keys is refused now: the stores
+    /// are loading, or the process is stopping.
+    #[inline]
+    pub fn unready(&self) -> bool {
+        self.inner.state.load(Ordering::Acquire) != READY
+    }
+
+    /// Whether the stores are being written for the last time.
+    ///
+    /// Asked after a command has run and before its answer is sent, an answer
+    /// that is sent is of a write the file holds: had the writer read the
+    /// key's shard before the command, it had closed the stores before that,
+    /// and this says so.
+    #[inline]
+    pub fn closing(&self) -> bool {
+        self.inner.state.load(Ordering::SeqCst) == CLOSING
+    }
+
+    /// Waits until nothing is being loaded into the stores.
+    pub async fn loaded(&self) {
+        while self.loading() {
+            let woken = self.inner.loaded.notified();
+            tokio::pin!(woken);
+            // Listed before the state is asked again, so an end in between
+            // is not missed.
+            woken.as_mut().enable();
+            if !self.loading() {
+                return;
+            }
+            woken.await;
+        }
+    }
+
+    /// Lets a peer's record be applied, once the stores are loaded: `None`
+    /// when they are being written for the last time, and the record has to
+    /// come again after the restart. Held while it is applied.
+    pub async fn begin_apply(&self) -> Option<Applying> {
+        self.loaded().await;
+        // Counted before the state is asked, as `close` sets the state before
+        // it reads the count: one of the two sees the other.
+        self.inner.applying.fetch_add(1, Ordering::SeqCst);
+        let applying = Applying(self.inner.clone());
+        if self.closing() {
+            return None;
+        }
+        Some(applying)
+    }
+
+    /// Ends the stores' use, for a stop that is about to write them: from
+    /// here no command's answer is sent. `false` when they were still loading
+    /// at `by`, or a peer's record was still being applied: they must not be
+    /// written then.
+    ///
+    /// Every handle to be written is closed before the first is read: a
+    /// connection can have run commands on two databases since its last
+    /// answer, and asks only the second.
+    pub(crate) fn close(&self, by: std::time::Instant) -> bool {
+        let until = |done: &dyn Fn() -> bool| {
+            while !done() {
+                if std::time::Instant::now() >= by {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            true
+        };
+        if !until(&|| !self.loading()) {
+            warn!("kv cache: the stop did not wait for the cache to finish loading; it is not written");
+            return false;
+        }
+        self.inner.state.store(CLOSING, Ordering::SeqCst);
+        until(&|| self.inner.applying.load(Ordering::SeqCst) == 0)
+    }
+
+    /// Whether a stop has nothing to tell the next start: no store was used,
+    /// or they are empty and no snapshot is there to be loaded in their place.
+    pub(crate) fn nothing_to_hand_over(&self) -> bool {
+        let mut stores = self.inner.dbs.iter().filter_map(|d| d.get()).peekable();
+        if stores.peek().is_none() {
+            return true;
+        }
+        let snapshot = self.snapshot_path().is_ok_and(|p| p.exists());
+        !snapshot && stores.all(|s| s.is_empty())
+    }
+
+    /// Writes the closed stores for the next start (`core::warm_file`).
+    pub(crate) fn write_warm(&self, dir: &std::path::Path, mark: u64, until: std::time::Instant) {
+        let started = std::time::Instant::now();
+        let used: usize = self.inner.dbs.iter().filter_map(|d| d.get()).map(|s| s.stats().used).sum();
+        for _ in 0..3 {
+            let written = warm_file::write(dir, warm_file::Kind::KvCache, mark, used as u64, until, |out| {
+                snapshot::write_stream(self, out)
+            });
+            match written {
+                // A command or a sweep that was under way when the stores
+                // closed wrote behind the walk: once more, now that it is
+                // over. Nothing of it was answered, but half of one that
+                // writes several keys could be in the file.
+                Ok((_, versions)) if versions.iter().any(|(store, v)| store.total_version() != *v) => {
+                    warm_file::discard(dir, warm_file::Kind::KvCache);
+                }
+                Ok((keys, _)) => {
+                    info!("kv cache: {keys} keys written for the next start in {:?}", started.elapsed());
+                    return;
+                }
+                Err(e) => {
+                    warn!("kv cache: the cache is not kept over this restart: {}: {e}", dir.display());
+                    return;
+                }
+            }
+        }
+        warn!("kv cache: the cache is not kept over this restart: {} was still being written", dir.display());
     }
 
     /// The sweeper: active expiry, the LRU clock, and the periodic save. One
@@ -521,6 +767,10 @@ impl KvCacheHandle {
                         break;
                     };
                     store::tick_lru_clock();
+                    // Loading, or being written for the last time.
+                    if inner.state.load(Ordering::Acquire) != READY {
+                        continue;
+                    }
                     for store in inner.dbs.iter().filter_map(|d| d.get()) {
                         // Keep going while a pass finds a quarter of what it
                         // examines expired: a burst of keys that expire
@@ -564,6 +814,31 @@ impl KvCacheHandle {
     }
 }
 
+/// A load behind the open. The stores are ready when it goes, however the
+/// load ended.
+struct Load(KvCacheHandle);
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Never half a file.
+            snapshot::empty(&self.0);
+            error!("kv cache: loading the cache panicked; starting empty");
+        }
+        let _ = self.0.inner.state.compare_exchange(LOADING, READY, Ordering::SeqCst, Ordering::SeqCst);
+        self.0.inner.loaded.notify_waiters();
+    }
+}
+
+/// A peer's record being applied ([`KvCacheHandle::begin_apply`]).
+pub struct Applying(Arc<Inner>);
+
+impl Drop for Applying {
+    fn drop(&mut self) {
+        self.0.applying.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Saves every persisting store, for the process's clean shutdown. Only with
 /// `kv.persist` on: a store never asked to persist is a cache, and a cache
 /// that writes a file on exit is a surprise on the next start.
@@ -577,8 +852,12 @@ pub fn save_all_on_exit() {
         .filter_map(Weak::upgrade)
         .map(|inner| KvCacheHandle { inner })
         .collect();
-    for handle in handles {
-        if handle.inner.location.is_none() || !handle.is_dirty() {
+    // All of them before the first is read (`KvCacheHandle::close`).
+    let by = std::time::Instant::now() + CLOSE_WAIT;
+    let closed: Vec<bool> = handles.iter().map(|h| h.inner.location.is_some() && h.close(by)).collect();
+    for (handle, closed) in handles.iter().zip(closed) {
+        // One still loading keeps the file it was loading.
+        if handle.inner.location.is_none() || !handle.is_dirty() || !(closed || handle.closing()) {
             continue;
         }
         match handle.save() {
