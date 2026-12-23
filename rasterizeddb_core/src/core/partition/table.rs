@@ -1175,7 +1175,7 @@ impl PartitionedTable {
         header.validate().map_err(invalid)?;
 
         files::require_existing(&root, &[files::map_file(uid, 0), files::ids_file(uid)])?;
-        let log = MapLogFile::create(StdArc::new(seed.create_new(files::map_file(uid, 0)).await)).await?;
+        let log = MapLogFile::create(StdArc::new(seed.try_create_new(files::map_file(uid, 0)).await?)).await?;
         let mut records = vec![
             Record::Header(header),
             Record::Locations(vec![root_str]),
@@ -1194,7 +1194,7 @@ impl PartitionedTable {
         }
         // One transaction, one sync, for all of them.
         log.append_all_durable(&records).await?;
-        IdSource::create(Arc::new(seed.create_new(files::ids_file(uid)).await)).await?;
+        IdSource::create(Arc::new(seed.try_create_new(files::ids_file(uid)).await?)).await?;
         Ok(())
     }
 

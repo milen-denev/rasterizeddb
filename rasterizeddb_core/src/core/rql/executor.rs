@@ -18559,6 +18559,8 @@ pub(crate) fn panic_answer(payload: &(dyn std::any::Any + Send)) -> &'static str
     let text = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("");
     if text.contains("Too many open files") {
         "insufficient resources: too many open files"
+    } else if text.starts_with("could not open ") && text.contains("(os error ") {
+        "could not open a file of the database (os error; the server log says which)"
     } else {
         "internal error: the statement panicked and was rolled back"
     }
@@ -36111,7 +36113,16 @@ mod panic_answer_tests {
             assert_eq!(answer, "insufficient resources: too many open files");
             assert_eq!(crate::pgwire::sqlstate_for(answer), "53000");
         }
+        let caught = std::panic::catch_unwind(|| panic!("could not open t.db: {}", std::io::Error::from_raw_os_error(13))).unwrap_err();
+        assert_eq!(crate::pgwire::sqlstate_for(super::panic_answer(&*caught)), "58030");
         assert!(super::panic_answer(&"index out of bounds").starts_with("internal error"));
+        // And where the error was returned, whoever put words around it.
+        if cfg!(unix) {
+            for (errno, code) in [(24, "53000"), (23, "53000"), (5, "58030"), (30, "58030")] {
+                let said = format!("could not record the key: {}", std::io::Error::from_raw_os_error(errno));
+                assert_eq!(crate::pgwire::sqlstate_for(&said), code, "{said}");
+            }
+        }
     }
 }
 

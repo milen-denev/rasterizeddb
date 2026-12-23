@@ -317,7 +317,7 @@ impl SidecarWrites {
             providers.push(if *file == schema_io.get_name() {
                 schema_io.clone()
             } else {
-                schema_io.create_new(file.clone()).await
+                schema_io.try_create_new(file.clone()).await?
             });
         }
         // A `memory:` table has no log, but its definition has a copy on

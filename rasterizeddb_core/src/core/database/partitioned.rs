@@ -883,7 +883,7 @@ impl Database {
         uid: u64,
     ) -> io::Result<(Arc<DbStorageProvider>, TableSchema)> {
         files::create_parent_files(root, uid)?;
-        let io_schema = Arc::new(self.db_io_pointers.create_new(format!("{}.db", files::schema_stem(uid))).await);
+        let io_schema = Arc::new(self.db_io_pointers.try_create_new(format!("{}.db", files::schema_stem(uid))).await?);
         // `ct.columns` was taken for `columns`: asked of the columns given.
         let own_scale: Vec<String> = columns
             .iter()

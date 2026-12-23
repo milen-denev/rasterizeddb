@@ -155,7 +155,7 @@ pub fn class_for(field: &SchemaField) -> Class {
 /// Reads a table's manifest. A torn tail (a crash mid-append, never
 /// committed) is ignored; the next freeze writes past the valid records.
 pub async fn manifest<S: StorageIO>(io_schema: &Arc<S>) -> io::Result<Manifest> {
-    let io = io_schema.create_new(sidecar_name(&**io_schema, MAN_SUFFIX)).await;
+    let io = io_schema.try_create_new(sidecar_name(&**io_schema, MAN_SUFFIX)).await?;
     let len = io.get_len().await as usize;
     if len == 0 {
         return Ok(Manifest::default());
@@ -167,7 +167,7 @@ pub async fn manifest<S: StorageIO>(io_schema: &Arc<S>) -> io::Result<Manifest> 
 
 /// Reads one group's segment bytes.
 pub async fn read_group<S: StorageIO>(io_schema: &Arc<S>, g: &GroupMeta) -> io::Result<Vec<u8>> {
-    let io = io_schema.create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await;
+    let io = io_schema.try_create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await?;
     let mut bytes = vec![0u8; g.seg_len as usize];
     let mut at = g.seg_offset;
     io.read_data_into_buffer(&mut at, &mut bytes).await?;
@@ -467,7 +467,7 @@ impl State {
     /// to the segment file, as one transaction.
     async fn write<S: StorageIO>(&mut self, io_schema: &Arc<S>, records: &[u8], segment: &[u8]) -> io::Result<()> {
         let man_name = sidecar_name(&**io_schema, MAN_SUFFIX);
-        let man = io_schema.create_new(man_name.clone()).await;
+        let man = io_schema.try_create_new(man_name.clone()).await?;
         if man.get_len().await as usize != self.valid_len {
             // A torn record no commit finished: cut before anything is
             // appended after it, or the replay would refuse the intact
@@ -1192,7 +1192,7 @@ async fn tidy<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
         // The moves are on disk: their records no longer name what is cut.
         // (The kept reader goes first: it maps the file.)
         *table.columnar_seg.lock() = None;
-        io_schema.create_new(seg_name).await.truncate(end).await?;
+        io_schema.try_create_new(seg_name).await?.truncate(end).await?;
         state.segment_end = end;
         log::info!("columnar: {}'s row groups moved together, {} MB given back", table.schema.name, (before - end) >> 20);
     }
@@ -1239,7 +1239,7 @@ pub async fn forget<S: StorageIO>(io_schema: &Arc<S>) -> io::Result<()> {
 /// Empties the segment file of a table that is no longer columnar, once
 /// [`forget`]'s records are on disk.
 pub async fn give_back<S: StorageIO>(io_schema: &Arc<S>) -> io::Result<()> {
-    io_schema.create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await.truncate(0).await
+    io_schema.try_create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await?.truncate(0).await
 }
 
 // ---------------------------------------------------------- column-only
@@ -1917,7 +1917,7 @@ async fn sweep_only<S: StorageIO>(
     state.groups = Some(kept);
     if empty && alone.is_some() {
         // Nothing is left to read: the file's room goes back.
-        io_schema.create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await.truncate(0).await?;
+        io_schema.try_create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await?.truncate(0).await?;
         state.segment_end = 0;
     }
     Ok(true)

@@ -404,6 +404,33 @@ async fn a_dropped_column_does_not_come_back_with_the_next_of_its_name() {
     }
 }
 
+/// A side file that cannot be opened for want of file handles fails the
+/// statement that needed it with 53000. The session goes on, the table is as
+/// it was, and the statement works once there are handles again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_file_with_no_handle_left_fails_the_statement() {
+    use crate::core::storage_providers::file_sync::open_test_hooks;
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().to_string();
+    let db = Arc::new(Database::new_named(&root, false, "no_handle_left").await);
+    let mut s = session(&db);
+    for (t, using) in [("nh_heap", ""), ("nh_col", " USING columnar"), ("nh_only", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT, v INT){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 10), (2, 20)")).await;
+        open_test_hooks::fail_after(&root, 0);
+        let said = failed(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN w INT")).await;
+        open_test_hooks::clear(&root);
+        assert_eq!(code_and_message(&said).0, "53000", "{t}");
+        assert_eq!(read(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await, "1|10;2|20", "{t}");
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN w INT")).await;
+        assert_eq!(read(&db, &mut s, &format!("SELECT * FROM {t} ORDER BY id")).await, "1|10|;2|20|", "{t}");
+    }
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&root);
+}
+
 /// What changes a column-only table's schema alone is taken, and the rest is
 /// refused before anything is done.
 #[tokio::test(flavor = "multi_thread")]

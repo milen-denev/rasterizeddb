@@ -4616,8 +4616,8 @@ impl Database {
                 new_name,
             )
             .await
-            .create_new(format!("{}_schema.db", new_name))
-            .await,
+            .try_create_new(format!("{}_schema.db", new_name))
+            .await?,
         );
 
         let mut schema = TableSchema::load(schema_io.clone())
@@ -6408,7 +6408,7 @@ async fn copy_between(
 
     for suffix in RENAMED_SUFFIXES {
         let file = format!("{}{}", name, suffix);
-        let source = from.create_new(file.clone()).await;
+        let source = from.try_create_new(file.clone()).await?;
         let len = source.get_len().await;
         if len == 0 {
             // Sidecars are created lazily, so a table with no foreign keys has
@@ -6416,7 +6416,7 @@ async fn copy_between(
             continue;
         }
 
-        let destination = to.create_new(file.clone()).await;
+        let destination = to.try_create_new(file.clone()).await?;
         // A destination that already holds bytes is a leftover from a move that
         // did not finish. Appending to it would interleave two copies of the
         // table; emptying it first is the only safe reading.
@@ -6871,13 +6871,13 @@ async fn copy_files(
                 continue;
             }
         }
-        let source = from.create_new(format!("{}{}", old_name, suffix)).await;
+        let source = from.try_create_new(format!("{}{}", old_name, suffix)).await?;
         let len = source.get_len().await;
         if len == 0 {
             continue;
         }
 
-        let destination = to.create_new(format!("{}{}", new_name, suffix)).await;
+        let destination = to.try_create_new(format!("{}{}", new_name, suffix)).await?;
 
         // Chunked rather than one allocation: a table is not bounded by
         // memory and a rename of a large one should not be.

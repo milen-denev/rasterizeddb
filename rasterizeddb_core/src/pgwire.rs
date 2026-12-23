@@ -3385,6 +3385,13 @@ where
                 let message = crate::core::stack_limit::said(&*payload).unwrap_or_default().to_string();
                 send_fatal_error_response(stream, sqlstate_for(&message), &message).await
             }
+            // A file that could not be opened, met outside the executor: the
+            // client is told, since it may well try again.
+            Err(payload) if crate::core::rql::executor::panic_answer(&*payload).contains(" open") => {
+                let message = crate::core::rql::executor::panic_answer(&*payload);
+                log::error!("a statement could not open a file; closing the connection: {:?}", payload.downcast_ref::<String>());
+                send_fatal_error_response(stream, sqlstate_for(message), message).await
+            }
             Err(payload) => {
                 // The panic's own message, so the next occurrence names its
                 // cause: a client sees only the socket closing (sqlx reports
@@ -17060,6 +17067,22 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // PostgreSQL reports running out of them. Early, for the reason above.
     if has("insufficient resources: ") {
         return "53000";
+    }
+    // The system's own error, inside whatever the statement that met it
+    // said: no file handle left (EMFILE, ENFILE), and a disk that fails or
+    // was mounted read-only (EIO, EROFS). `executor::panic_answer` says the
+    // last for a file that could not be opened where no error could be
+    // returned.
+    if has("(os error ") {
+        if cfg!(unix) && (has("(os error 24)") || has("(os error 23)")) {
+            return "53000";
+        }
+        if cfg!(unix) && (has("(os error 5)") || has("(os error 30)")) {
+            return "58030";
+        }
+    }
+    if has("could not open a file of the database") {
+        return "58030";
     }
     // A collecting aggregate past PostgreSQL's size limit
     // (`aggregate::collect_value`), and a jsonb document past its own:
