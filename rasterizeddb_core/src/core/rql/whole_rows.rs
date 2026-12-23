@@ -1516,6 +1516,8 @@ pub(crate) fn rewrite(sql: &str, columns_of: ColumnsOf<'_>) -> Option<String> {
 }
 
 thread_local! {
+    /// Whether a row has been written as its columns ([`take_written`]).
+    static WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The names of the session's temporary tables while its statement is
     /// rewritten ([`with_temporary`]).
     static TEMPORARY: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1539,6 +1541,12 @@ pub(crate) fn with_temporary<T>(names: Vec<String>, f: impl FnOnce() -> T) -> T 
     out
 }
 
+/// Whether [`rewrite_in`] has written a row on this thread since this was
+/// last asked: its columns are those the table had then.
+pub(crate) fn take_written() -> bool {
+    WRITTEN.replace(false)
+}
+
 /// [`rewrite`] over the database's tables.
 pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
     let columns_of = |name: &str| -> Option<Vec<Column>> {
@@ -1559,6 +1567,7 @@ pub(crate) fn rewrite_in(database: &Database, sql: &str) -> Option<String> {
         )
     };
     let out = rewrite(sql, &columns_of)?;
+    WRITTEN.set(true);
     crate::core::rql::prepared::note_rewritten();
     Some(out)
 }

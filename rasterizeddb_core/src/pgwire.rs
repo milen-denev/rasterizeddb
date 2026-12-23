@@ -3632,6 +3632,22 @@ where
     .await
 }
 
+/// The columns a statement's whole rows were written as (`rql::whole_rows`)
+/// are read before the statement has its tables' locks: a column dropped in
+/// between is undefined when it runs. Such a read is run again
+/// (`run_statement_plain`).
+#[derive(Clone, Copy, PartialEq)]
+enum RowColumns {
+    /// Reported as it fails.
+    Final,
+    /// A read that may run again, before its text is rewritten.
+    Unread,
+    /// Written, under this `schema_generation`.
+    Written(u64),
+    /// The statement failed on an undefined column, not reported.
+    Stale(u64),
+}
+
 struct SessionState {
     /// Every database this process serves.
     ///
@@ -3778,6 +3794,8 @@ struct SessionState {
     /// that statement, so what it runs in turn (a trigger's body) is read as
     /// ever.
     names_resolved: bool,
+    /// Whether the statement running now wrote a whole row as its columns.
+    row_columns: RowColumns,
     /// The values of a statement's PL/pgSQL calls, run in the transaction that
     /// is open for them, and the statement's text: taken by that statement as
     /// it runs (`trigger_exec::rest_in_own_block`).
@@ -4317,6 +4335,7 @@ impl SessionState {
             client_text: false,
             partition_internal: false,
             names_resolved: false,
+            row_columns: RowColumns::Final,
             plpgsql_values: None,
             own_tables: Vec::new(),
             parent_held: false,
@@ -8826,6 +8845,13 @@ where
         Some(message) => ("34000", message.as_str()),
         None => (sqlstate, message),
     };
+    if let RowColumns::Written(read) = state.row_columns
+        && refine_syntax_sqlstate(sqlstate, message) == "42703"
+    {
+        state.row_columns = RowColumns::Stale(read);
+        state.statement_failed = true;
+        return Ok(());
+    }
     state.statement_failed = true;
     state.error_in_batch = true;
     state.statement_error = Some(message.to_string());
@@ -11564,15 +11590,29 @@ where
         // A read-only statement's subqueries, CTEs and relations are read under
         // one snapshot, as PostgreSQL reads a statement; see `statement_snapshot`.
         None if crate::core::rql::statement_snapshot::is_read_only(stmt) => {
-            crate::core::rql::statement_snapshot::scope(execute_single_statement(
-                database,
-                state,
-                stream,
-                stmt,
-                result_formats,
-                omit_description,
-            ))
-            .await
+            state.row_columns = RowColumns::Unread;
+            let mut left = COLUMN_REREADS;
+            loop {
+                let ran = crate::core::rql::statement_snapshot::scope(execute_single_statement(
+                    database,
+                    state,
+                    stream,
+                    stmt,
+                    result_formats,
+                    omit_description,
+                ))
+                .await;
+                let RowColumns::Stale(read) = std::mem::replace(&mut state.row_columns, RowColumns::Final) else { break ran };
+                ran?;
+                // Where no table has changed since, it is an error to report.
+                left -= 1;
+                if left > 0 && database.schema_generation.load(std::sync::atomic::Ordering::Acquire) != read {
+                    state.row_columns = RowColumns::Unread;
+                }
+                state.statement_failed = false;
+                state.undo_statement_settings();
+                tokio::task::yield_now().await;
+            }
         }
         // An UPDATE or DELETE fed by a CTE or a derived table, which are
         // read here before the write runs: one snapshot for the whole of it.
@@ -11649,6 +11689,10 @@ where
     }
     run.await
 }
+
+/// How many times a read whose whole rows were written under columns that
+/// have changed is run (`RowColumns`).
+const COLUMN_REREADS: usize = 20;
 
 /// How many times the wire runs a CTE- or derived-table-fed write that
 /// ends in a write conflict (`run_statement`), its reads taken afresh each
@@ -12501,6 +12545,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let resolved = std::mem::take(&mut state.names_resolved);
+    // This statement's alone: one it runs reports its own errors.
+    let row_columns = std::mem::replace(&mut state.row_columns, RowColumns::Final);
     let given = stmt;
     let snapshots_before = crate::core::rql::statement_snapshot::mark();
     // The statement's transaction, when it has one of its own (below): the
@@ -12872,6 +12918,8 @@ where
         .unwrap_or(0);
     // A temporary table's columns are read once its own name is in the text.
     let temporary: Vec<String> = if resolved { Vec::new() } else { state.temp_tables.iter().map(|t| t.name.clone()).collect() };
+    let generation = database.schema_generation.load(std::sync::atomic::Ordering::Acquire);
+    let _ = crate::core::rql::whole_rows::take_written();
     let rewritten = match crate::core::rql::whole_rows::with_temporary(temporary, || {
         crate::core::vector::with_search_width(search_width, || rewrite_statement_text(database, stmt))
     }) {
@@ -12882,6 +12930,9 @@ where
         }
     };
     let stmt = rewritten.as_ref();
+    if row_columns == RowColumns::Unread && crate::core::rql::whole_rows::take_written() {
+        state.row_columns = RowColumns::Written(generation);
+    }
     // `current_user`, `current_setting(…)` and the other values of this
     // session, as literals (`session_values`).
     // The ACL only for a statement that asks about privileges.
@@ -14124,7 +14175,8 @@ where
     // reconstruct, and without it a client-side failure gives no way to tell
     // *which* statement the engine refused. Logged once, at the boundary where
     // the outcome is known.
-    if state.statement_failed && !state.deferred_conflict {
+    let again = state.deferred_conflict || matches!(state.row_columns, RowColumns::Stale(_));
+    if state.statement_failed && !again {
         // Read rather than taken: `execute_recorded` needs the same message to
         // put in the statement log, and clears it before the next statement.
         match state.statement_error.as_deref() {
@@ -14176,7 +14228,7 @@ where
                 // outliving it first. Left dead, O's table locks were pruned
                 // under the replay, which then wrote under another session's
                 // ACCESS EXCLUSIVE, and the wait-for graph lost its node.
-                if state.deferred_conflict {
+                if again {
                     crate::core::mvcc::owner::outlive_adopted(tx);
                 }
                 database.abort_transaction(tx);
