@@ -8151,14 +8151,18 @@ fn scratch_fields(columns: &[(String, DbType)]) -> ScratchFields {
     let mut offset = 0u64;
     for (order, (name, ty)) in columns.iter().enumerate() {
         let size = ty.get_size();
-        fields.push(crate::core::row::schema::SchemaField::new(
-            name.to_string(),
-            ty.clone(),
-            size,
-            offset,
-            order as u64,
-            false,
-        ));
+        // A typed array as a table's column has it: the array, and its
+        // elements' type beside it.
+        let (stored, element) = match ty {
+            DbType::ARRAYOF(code) => (DbType::ARRAY, Some(*code)),
+            ty => (ty.clone(), None),
+        };
+        let mut field =
+            crate::core::row::schema::SchemaField::new(name.to_string(), stored, size, offset, order as u64, false);
+        if let Some(code) = element {
+            field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(code, None));
+        }
+        fields.push(field);
         offset += size as u64;
     }
     fields
@@ -8254,6 +8258,28 @@ async fn describe_resolved(
     let stmt = query.trim();
     if stmt.is_empty() {
         return Ok(None);
+    }
+
+    // A window over an expression (`OVER (ORDER BY id * 2)`) or over a join,
+    // of a view, a derived table or a CTE: over a derived table that computes
+    // it, as it runs once those are relations (`window_join`).
+    if !derived.is_empty() {
+        let columns_of = |name: &str| match derived.iter().find(|(alias, _)| name.eq_ignore_ascii_case(alias)) {
+            Some((_, fields)) => Some(
+                fields
+                    .iter()
+                    .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+                    .map(|f| f.name.clone())
+                    .collect(),
+            ),
+            None => relation_column_names(database, name),
+        };
+        let rewritten = crate::core::rql::window_join::rewrite_statement(stmt, &columns_of);
+        if let Some(text) = rewritten
+            && let Some(described) = Box::pin(describe_over_derived(database, &text, derived)).await?
+        {
+            return Ok(Some(described));
+        }
     }
 
     // Answered above the engine, so `recognize_query_purpose` never sees it and
@@ -8641,7 +8667,7 @@ async fn describe_resolved(
                 // the field's own type is what it reports.
                 match &real_table {
                     Some(t) => reported_type(field, t.schema()),
-                    None => field.literal_type(),
+                    None => field.declared_type(),
                 }
             });
             Ok(Some((fields, true)))
@@ -20800,6 +20826,12 @@ fn join_output_columns(
         if fallback == DbType::STRING && item.expr.as_ref().is_some_and(crate::core::rql::expr::yields_json_text) {
             return DbType::JSONTEXT;
         }
+        // An array expression with its elements' type.
+        if fallback == DbType::ARRAY
+            && let Some(code) = item.expr.as_ref().and_then(crate::core::rql::expr::typed_array_element)
+        {
+            return DbType::ARRAYOF(code);
+        }
         if item.scalar.is_some() || item.literal.is_some() || item.expr.is_some() {
             return fallback;
         }
@@ -20813,6 +20845,7 @@ fn join_output_columns(
             // stored type (`timestamptz`) does not.
             None if fallback == DbType::DATETIME && item.field.without_time_zone => DbType::TIMESTAMP,
             None if fallback == DbType::STRING && item.field.json_text => DbType::JSONTEXT,
+            None if fallback == DbType::ARRAY => item.field.declared_type(),
             None => fallback,
         }
     };

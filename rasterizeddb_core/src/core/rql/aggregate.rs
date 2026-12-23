@@ -732,6 +732,26 @@ pub enum SelectItem {
 /// collides with a real column: a schema cannot hold a name with this prefix.
 pub(crate) const COMPUTED_INPUT_PREFIX: &str = "__agg_";
 
+/// The type `array_agg` of an argument is described as: an array of the
+/// argument's type, or of its elements' when it is an array itself;
+/// [`DbType::ARRAY`] (`text[]`) where that type has no array of its own here.
+fn collected_array_type(arg: Option<&SchemaField>, arg_expr: Option<&ArgExpression>) -> DbType {
+    use crate::core::rql::expr;
+    let element = match (arg_expr, arg) {
+        (Some(computed), _) => match expr::static_type(&computed.expr) {
+            DbType::ARRAY => return expr::typed_array_element(&computed.expr).map_or(DbType::ARRAY, DbType::ARRAYOF),
+            DbType::DATETIME if expr::yields_timestamp(&computed.expr) => DbType::TIMESTAMP,
+            ty => ty,
+        },
+        (None, Some(field)) => field.declared_type(),
+        (None, None) => return DbType::ARRAY,
+    };
+    match element {
+        DbType::ARRAYOF(code) => DbType::ARRAYOF(code),
+        element => crate::core::value_codec::element_read_type(&element).map_or(DbType::ARRAY, |t| DbType::ARRAYOF(t.to_byte())),
+    }
+}
+
 /// The column aggregate `slot` of a computed expression is read as: its result
 /// type and scale, named `__agg_<slot>`. One place for the computed select item
 /// and the computed `HAVING` condition.
@@ -763,15 +783,10 @@ pub(crate) fn computed_input_field(
     // of it is one: `(array_agg(n ORDER BY ts DESC))[1]` over a bigint
     // was described (and sent) as text, and a driver reading an integer
     // refused the column.
-    if matches!(func, AggFunc::ArrayAgg) && arg_expr.is_none() {
-        if let Some(element) = arg.map(|f| &f.db_type) {
-            if matches!(
-                element,
-                DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::BOOL | DbType::INET | DbType::UUID
-            ) {
-                synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(element.to_byte(), None));
-            }
-        }
+    if matches!(func, AggFunc::ArrayAgg)
+        && let DbType::ARRAYOF(code) = collected_array_type(arg, arg_expr)
+    {
+        synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(code, None));
     }
     // MIN and MAX of a `timestamp` (without time zone) column are one
     // too, so `max(a)::text` has no offset (`expr::yields_timestamp`).
@@ -1070,6 +1085,13 @@ impl SelectItem {
                         .map_or(DbType::ARRAY, DbType::ARRAYOF),
                     _ => self.result_type(),
                 }
+            }
+            SelectItem::Aggregate { func: AggFunc::ArrayAgg, arg, arg_expr, .. } => {
+                collected_array_type(arg.as_ref(), arg_expr.as_ref())
+            }
+            // `first_value(a) OVER (…)` of a typed array: the array's type.
+            SelectItem::Window { spec, .. } if self.result_type() == DbType::ARRAY => {
+                spec.array_element().map_or(DbType::ARRAY, DbType::ARRAYOF)
             }
             // `MIN`/`MAX` of a `timestamp` (without time zone) column is a
             // `timestamp`, as the column is. Its result type is the column's
