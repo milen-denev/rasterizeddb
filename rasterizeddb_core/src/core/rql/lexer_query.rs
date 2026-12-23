@@ -2608,7 +2608,10 @@ fn parse_select_query(
                 Some((_, SelectItem::Column { field, .. })) => norm(&field.name),
                 Some((_, SelectItem::RowExpr { expr, .. })) => of_expr(expr),
                 Some((i, _)) => format!("#{i}"),
-                None => crate::core::rql::expr::parse(t, schema).map_or_else(|_| norm(t), |expr| of_expr(&expr)),
+                // (An ORDER BY expression arrives in parentheses, and in
+                // them a condition is read that is not read bare.)
+                None => crate::core::rql::expr::parse(crate::core::sql_scan::without_outer_parentheses(t), schema)
+                    .map_or_else(|_| norm(t), |expr| of_expr(&expr)),
             }
         };
         if !order_terms.is_empty() {
