@@ -146,6 +146,10 @@ struct Link {
     /// The Hellos nobody answered: those that waited for one do not each
     /// try a shard that cannot be reached, one after the other.
     failed: AtomicUsize,
+    /// As `core::Link`'s: the shard knows [`Request::Held`], as far as is
+    /// known, and was sent it after every other request.
+    rests: AtomicBool,
+    resting: AtomicBool,
 }
 
 /// The front end's links to the shards, one mux connection each. A shard the
@@ -200,7 +204,7 @@ impl Links {
                 Some(l) if l.addr == info.addr => l.clone(),
                 _ => {
                     let client = crate::core::build_client(shared, &info.addr).map_err(|e| (false, format!("08006: {e}")))?;
-                    let l = Arc::new(Link { addr: info.addr.clone(), client, greeted: AtomicBool::new(false), greeting: tokio::sync::Mutex::new(()), failed: AtomicUsize::new(0) });
+                    let l = Arc::new(Link { addr: info.addr.clone(), client, greeted: AtomicBool::new(false), greeting: tokio::sync::Mutex::new(()), failed: AtomicUsize::new(0), rests: AtomicBool::new(true), resting: AtomicBool::new(false) });
                     g.insert(shard, l.clone());
                     l
                 }
@@ -232,6 +236,7 @@ impl Links {
             // Said by another request meanwhile.
             if !ready() {
                 link.greeted.store(false, Ordering::Release);
+                link.resting.store(false, Ordering::Release);
                 let hello = Request::Hello {
                     cluster_id: map.cluster_id(),
                     gateway: shared.cfg.gateway_name.clone(),
@@ -250,9 +255,11 @@ impl Links {
                 {
                     return Err(told((true, format!("08006: shard {shard} is restarting"))));
                 }
+                link.rests.store(true, Ordering::Release);
                 link.greeted.store(true, Ordering::Release);
             }
         }
+        link.resting.store(false, Ordering::Release);
         let bytes = client.send(req).await.map_err(|e| (false, format!("08006: shard {shard}: {e}")))?;
         // This front end's links are not compressed: plain is wire.
         match (on, &shared.hooks.observer) {
@@ -272,6 +279,42 @@ impl Links {
         match Response::decode(&bytes).map_err(|e| (false, format!("08P01: shard {shard}: {e}")))? {
             Response::Refused(r) if r.before_effect && r.sqlstate == rasterizeddb_router::rshard::STOPPING => Err(told((true, format!("08006: shard {shard} is restarting")))),
             other => Ok(other),
+        }
+    }
+}
+
+impl Links {
+    /// As `core::Core::rest_on_holds`, for this front end's links.
+    async fn rest_on_holds(self, shared: Arc<Shared>) {
+        let mut changes = shared.holds.changes();
+        loop {
+            for shard in shared.holds.resting(&mut changes).await {
+                self.rest(shard).await;
+            }
+        }
+    }
+
+    /// As `core::Link::rest`.
+    async fn rest(&self, shard: u32) {
+        let link = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(&shard).cloned();
+        let Some(link) = link else { return };
+        let stopping = self.1.lock().unwrap_or_else(|e| e.into_inner()).contains(&shard);
+        if stopping || !link.client.is_connected() || !link.greeted.load(Ordering::Acquire) || !link.rests.load(Ordering::Acquire) || link.resting.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ask = Request::Held.encode();
+        let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(2), link.client.send(&ask)).await else {
+            link.resting.store(false, Ordering::Release);
+            return;
+        };
+        crate::meter::record_unmetered(ask.len(), ask.len(), bytes.len(), bytes.len());
+        match Response::decode(&bytes) {
+            Ok(Response::Refused(r)) if r.sqlstate == rshard::PROTOCOL => link.rests.store(false, Ordering::Release),
+            Ok(Response::Refused(r)) if r.sqlstate == rshard::STOPPING => {
+                self.1.lock().unwrap_or_else(|e| e.into_inner()).insert(shard);
+            }
+            Ok(Response::Refused(_)) => link.greeted.store(false, Ordering::Release),
+            _ => {}
         }
     }
 }
@@ -483,6 +526,8 @@ struct Inner {
     /// With `shard_hold`: an open block's place in the count of busy
     /// sessions (`state::Holds`).
     block_busy: std::sync::Mutex<Option<crate::state::Busy>>,
+    /// ...and what a hold shows of its work, and may end.
+    work: Option<crate::state::Working>,
     /// A request ended: what a route edit waits on.
     idle: tokio::sync::Notify,
     route: std::sync::OnceLock<Arc<RouteWatch>>,
@@ -650,8 +695,14 @@ impl Inner {
         rt.spawn(async move {
             let dropped = shared.ended.until_over(&database, since);
             tokio::pin!(dropped);
+            let mut ends = shared.holds.ends();
             let stopped = tokio::select! {
                 _ = &mut dropped => false,
+                _ = ended_work(&weak, &mut ends) => {
+                    let Some(me) = weak.upgrade() else { return };
+                    log::info!("database {database}: a native session's transaction is ended for a restart of its shard");
+                    return me.end_now(format!("57P01: {}", crate::state::ENDED_FOR_RESTART)).await;
+                }
                 _ = shared.drain.reached(Stage::Draining) => true,
                 _ = stop.notified() => return,
             };
@@ -697,6 +748,33 @@ impl Inner {
             }
             notified.await;
         }
+    }
+
+    /// Ends the session now: its sessions on the shards are closed first,
+    /// which stops a query and lets a write finish within its limits, so a
+    /// request that runs is answered with what became of it (for 10 s at
+    /// most); an open block rolls back.
+    async fn end_now(&self, message: String) {
+        let sessions = match std::mem::replace(&mut *self.phase.lock().await, Phase::Closed(message)) {
+            Phase::Open { sessions, .. } => sessions,
+            _ => HashMap::new(),
+        };
+        self.close_sessions(sessions).await;
+        let answered = async {
+            loop {
+                let notified = self.idle.notified();
+                if self.inflight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), answered).await;
+        self.block_busy.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(w) = &self.work {
+            w.stop();
+        }
+        self.closer.close();
     }
 
     /// Ends the connection now, an open block rolled back with its sessions;
@@ -774,6 +852,9 @@ impl Inner {
         // outside a block waits for the release, and is counted while it
         // runs. This front end's sessions are counted on every shard.
         let mut busy = if self.shared.cfg.shard_hold && !in_block { Some(self.shared.holds.enter(None).await) } else { None };
+        if let Some(w) = &self.work {
+            w.start();
+        }
         // Kept to send again when the shard dropped this session with a
         // restart: outside a block nothing was lost with it.
         let spare = (!self.shared.cfg.shard_down_wait.is_zero() && !in_block).then(|| req.clone());
@@ -795,6 +876,12 @@ impl Inner {
                 }
             } else {
                 block.take();
+                // Another request of a multiplexed connection may still run.
+                if let Some(w) = &self.work
+                    && self.inflight.load(Ordering::Acquire) == 0
+                {
+                    w.stop();
+                }
             }
         }
         self.unread.answer(answer).unwrap_or_else(|| Answer {
@@ -984,6 +1071,19 @@ impl Inner {
     }
 }
 
+/// Returns once the operator ended the work of `of` (`state::Holds::end`);
+/// never when it is gone.
+async fn ended_work(of: &std::sync::Weak<Inner>, ends: &mut tokio::sync::watch::Receiver<u64>) {
+    loop {
+        if ends.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if of.upgrade().is_some_and(|me| me.work.as_ref().is_some_and(|w| w.is_ended())) {
+            return;
+        }
+    }
+}
+
 /// Returns once the client of the request being handled has closed its
 /// connection; asked about once a second.
 async fn client_left() {
@@ -1037,6 +1137,9 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, listener: Op
         }
     };
     shared.drain.native_server(server.shutdown_handle());
+    if shared.cfg.shard_hold {
+        tokio::spawn(links.clone().rest_on_holds(shared.clone()));
+    }
     let open = {
         let shared = shared.clone();
         let links = links.clone();
@@ -1079,6 +1182,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, listener: Op
                 Some(slot) => unread.sharing(slot.limit().replies()),
                 None => unread,
             };
+            let work = shared.cfg.shard_hold.then(|| shared.holds.work(&database, &role, None, None));
             let inner = Arc::new(Inner {
                 shared: shared.clone(),
                 links: links.clone(),
@@ -1089,6 +1193,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, listener: Op
                 inflight: AtomicUsize::new(0),
                 in_block: AtomicBool::new(false),
                 block_busy: std::sync::Mutex::new(None),
+                work,
                 idle: tokio::sync::Notify::new(),
                 route: std::sync::OnceLock::new(),
                 gone: AtomicBool::new(false),

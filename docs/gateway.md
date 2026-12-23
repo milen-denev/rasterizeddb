@@ -167,7 +167,7 @@ change) from dropped statements into a pause:
 
   ```
   PUT    /v1/shards/{id}/hold   {"secs": 30}    # work that would start on the shard waits (120 s at most)
-  GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting"}
+  GET    /v1/shards/{id}/hold                   # {"held", "ms_left", "busy", "waiting", "oldest", "forwarded"}
   DELETE /v1/shards/{id}/hold                   # release
   ```
 
@@ -185,6 +185,37 @@ change) from dropped statements into a pause:
   for the shard itself. With several gateways, hold the shard on each.
   `busy` counts the sessions locked to the shard (per-user shards,
   `fixed_shard`) and every session routed by statement.
+
+  Since 1.2.10:
+
+  - `{"secs": 60, "until_restarted": true}` ends the hold by itself once
+    the shard was restarted and answers: it draws a number at each start,
+    and a gateway asks for it every 50 ms. A connection that is only lost
+    ends no hold. `until_restarted` in the status says whether it is so; a
+    shard before 1.2.10 has no such number, and the hold ends at its time or
+    when it is deleted.
+  - `{"secs": 60, "renew": true}` makes the hold in force last that long
+    from now, and answers `409` when there is none. (A plain `PUT` places a
+    new one, which would stop the clients of a shard that is back.)
+  - `oldest` lists up to ten of the transactions and statements the hold
+    waits for, `{"database", "role", "ms"}`, the oldest first; `forwarded`
+    counts the forwarded connections that the restart will end.
+  - `POST /v1/shards/{id}/end-transactions {"older_than_secs": 60}` ends the
+    sessions whose transaction, or single statement, has run that long. A
+    statement that runs is cancelled on the shard, what is open is rolled
+    back, and the client is told `57P01`; a statement that was all its
+    session ran is only cancelled (`57014`) and the session goes on. The
+    gateway never does this by itself.
+  - `POST /v1/shards/{id}/prepare-stop` runs `SELECT rdb_prepare_restart()`
+    on the shard: the slow part of its stop, done before the hold while it
+    still serves. It answers when that is done, `501` from a shard that
+    cannot.
+  - While a shard is held and nothing runs on it, the gateway tells it that
+    its connections are at rest. A stop then does not wait for them (up to
+    0.4 s before). Notifications (`LISTEN`) are not read from a held shard;
+    they are when it is back.
+  - A hold is the gateway process's own: a handover of the gateway to a new
+    process ends it.
 
 Port forwards (MySQL, SQL Server, Redis, the broker, Kafka, AMQP, MQTT:
 `/v1/forwards`) carry a client's TCP connection to the shard as it is, so

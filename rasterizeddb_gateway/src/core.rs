@@ -68,6 +68,10 @@ pub struct Link {
     /// The shard on this connection knows [`Request::PinSchema`], as far as
     /// is known.
     pub pins: Cell<bool>,
+    /// The shard on this connection knows [`Request::Held`], as far as is
+    /// known, and was sent it after every other request.
+    rests: Cell<bool>,
+    resting: Cell<bool>,
     /// When a request was last sent ([`Core::quiet_links`]).
     used: Cell<Instant>,
 }
@@ -195,6 +199,7 @@ impl Link {
         }
         let started = Instant::now();
         self.used.set(started);
+        self.resting.set(false);
         let packed = self.pack(core, req);
         let bytes = match self.client.send(packed.as_deref().unwrap_or(req)).await {
             Ok(b) => b,
@@ -359,6 +364,8 @@ impl Link {
         self.connection.set(self.connection.get() + 1);
         self.reserves.set(true);
         self.pins.set(true);
+        self.rests.set(true);
+        self.resting.set(false);
         let map = core.map();
         let req = Request::Hello {
             cluster_id: map.cluster_id(),
@@ -409,6 +416,33 @@ impl Link {
     pub async fn keep_alive(&self, core: &Core) {
         if self.client.is_connected() && self.hello.get() && !self.stopping.get() {
             let _ = self.call_inner(core, &Request::Continue { session: 0 }.encode()).await;
+        }
+    }
+
+    /// Tells the shard that nothing more is sent on this connection until it
+    /// is back ([`Request::Held`]): its stop then does not wait to tell this
+    /// one. Once after every other request; a link that is not open is left
+    /// so, and a shard that does not know the request is not asked again.
+    async fn rest(&self) {
+        if !self.rests.get() || self.resting.get() || !self.hello.get() || self.stopping.get() || !self.client.is_connected() {
+            return;
+        }
+        // First: a request sent meanwhile takes it back.
+        self.resting.set(true);
+        let ask = Request::Held.encode();
+        let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(2), self.client.send(&ask)).await else {
+            self.resting.set(false);
+            return;
+        };
+        crate::meter::record_unmetered(ask.len(), ask.len(), bytes.len(), bytes.len());
+        match unpack(&bytes).and_then(|b| Response::decode(&b)) {
+            Ok(Response::Refused(r)) if r.sqlstate == rshard::PROTOCOL => self.rests.set(false),
+            Ok(Response::Refused(r)) if r.sqlstate == rshard::STOPPING => {
+                self.stopping.set(true);
+                self.mark_down();
+            }
+            Ok(Response::Refused(_)) => self.hello.set(false),
+            _ => {}
         }
     }
 
@@ -595,6 +629,14 @@ impl Core {
                 core.wake.notify_waiters();
             }
         });
+        if self.shared.cfg.shard_hold {
+            let (core, mut ends) = (self.clone(), self.shared.holds.ends());
+            tokio::task::spawn_local(async move {
+                while ends.changed().await.is_ok() {
+                    core.wake.notify_waiters();
+                }
+            });
+        }
         #[cfg(feature = "firewall")]
         {
             let (core, mut rx) = (self.clone(), crate::firewall::global().subscribe());
@@ -708,6 +750,8 @@ impl Core {
             connection: Cell::new(0),
             reserves: Cell::new(true),
             pins: Cell::new(true),
+            rests: Cell::new(true),
+            resting: Cell::new(false),
             used: Cell::new(Instant::now()),
         });
         self.links.borrow_mut().insert(shard, link.clone());
@@ -729,6 +773,21 @@ impl Core {
             link.used.set(now);
         }
         quiet
+    }
+
+    /// While a shard is held and nothing of this gateway runs on it, tells it
+    /// so on this core's link ([`Link::rest`]). For as long as the core lives;
+    /// it sleeps while no shard is held.
+    pub async fn rest_on_holds(&self) {
+        let mut changes = self.shared.holds.changes();
+        loop {
+            for shard in self.shared.holds.resting(&mut changes).await {
+                let link = self.links.borrow().get(&shard).cloned();
+                if let Some(link) = link {
+                    link.rest().await;
+                }
+            }
+        }
     }
 
     /// A pooled buffer (G8).

@@ -612,17 +612,124 @@ pub struct ClientTls {
 pub struct Holds {
     /// Holds in force: the one load a statement pays when there are none.
     active: AtomicUsize,
-    held: Mutex<HashMap<u32, Instant>>,
+    held: Mutex<HashMap<u32, Hold>>,
+    /// Tells one hold of a shard from the next.
+    next: AtomicU64,
+    /// Raised when a hold begins or ends.
     version: tokio::sync::watch::Sender<u64>,
     /// Sessions running a statement or a transaction, by the shard they
     /// are locked to (`None`: routed by statement, so any shard).
     busy: Mutex<HashMap<Option<u32>, Arc<AtomicUsize>>>,
     waiting: AtomicUsize,
+    /// What each session runs, where holds are counted (`shard_hold`).
+    works: Arc<Mutex<HashMap<u64, Arc<Work>>>>,
+    /// Raised when the operator ends what runs on a shard ([`Holds::end`]).
+    ends: tokio::sync::watch::Sender<u64>,
 }
+
+struct Hold {
+    until: Instant,
+    id: u64,
+    /// The run of the shard it was placed on, when it ends with the next
+    /// (`until_restarted`).
+    run: Option<u64>,
+}
+
+/// What one session has running or open: whose it is, and since when. The
+/// session's own, written as it starts and ends work; read only for a hold.
+pub struct Work {
+    database: String,
+    role: String,
+    /// As in [`Holds::counter`].
+    key: Option<u32>,
+    /// When its work began, in microseconds of this process ([`now_micros`]);
+    /// 0 while it has none.
+    began: AtomicU64,
+    /// The `began` of the work the operator ended.
+    ended: AtomicU64,
+    /// Where the session runs, to stop a statement there.
+    targets: Option<CancelTargets>,
+}
+
+/// Microseconds since this process first asked, never 0.
+fn now_micros() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+impl Work {
+    pub fn start(&self) {
+        if self.began.load(Ordering::Relaxed) == 0 {
+            self.began.store(now_micros(), Ordering::Release);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.began.store(0, Ordering::Release);
+    }
+
+    /// Whether the operator ended what it is doing now; work that began
+    /// later is another's.
+    pub fn is_ended(&self) -> bool {
+        let began = self.began.load(Ordering::Acquire);
+        began != 0 && self.ended.load(Ordering::Acquire) == began
+    }
+
+    /// The shard sessions it runs on, by shard and backend key.
+    pub fn targets(&self) -> Vec<(u32, u64)> {
+        self.targets.as_ref().and_then(|t| t.lock().ok().map(|v| v.clone())).unwrap_or_default()
+    }
+
+    /// `{database, role, ms}`'s parts, `None` while it has no work.
+    fn running(&self, now: u64) -> Option<Running> {
+        let began = self.began.load(Ordering::Acquire);
+        (began != 0).then(|| Running { database: self.database.clone(), role: self.role.clone(), ms: now.saturating_sub(began) / 1000 })
+    }
+}
+
+/// A session's work a hold waits for, as its status shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Running {
+    pub database: String,
+    pub role: String,
+    pub ms: u64,
+}
+
+/// A session's [`Work`], known to [`Holds`] while this lives.
+pub struct Working {
+    work: Arc<Work>,
+    id: u64,
+    all: Arc<Mutex<HashMap<u64, Arc<Work>>>>,
+}
+
+impl std::ops::Deref for Working {
+    type Target = Work;
+    fn deref(&self) -> &Work {
+        &self.work
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        self.all.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+/// What a session says when the operator ended its work ([`Holds::end`]).
+pub const ENDED_FOR_RESTART: &str = "terminating connection: the operator is restarting this database's server and ended the transaction that was open; reconnect";
 
 impl Default for Holds {
     fn default() -> Holds {
-        Holds { active: AtomicUsize::new(0), held: Mutex::new(HashMap::new()), version: tokio::sync::watch::Sender::new(0), busy: Mutex::new(HashMap::new()), waiting: AtomicUsize::new(0) }
+        Holds {
+            active: AtomicUsize::new(0),
+            held: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+            version: tokio::sync::watch::Sender::new(0),
+            busy: Mutex::new(HashMap::new()),
+            waiting: AtomicUsize::new(0),
+            works: Default::default(),
+            ends: tokio::sync::watch::Sender::new(0),
+        }
     }
 }
 
@@ -637,16 +744,151 @@ impl Holds {
     }
 
     /// Holds `shard` for `time` from now (a second hold replaces the first).
-    pub fn hold(&self, shard: u32, time: Duration) {
+    /// Returns the hold's number, for [`Self::until_restarted`].
+    pub fn hold(&self, shard: u32, time: Duration) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut held = self.held.lock().unwrap();
-        held.insert(shard, Instant::now() + time.min(Self::MAX));
+        held.insert(shard, Hold { until: Instant::now() + time.min(Self::MAX), id, run: None });
         self.active.store(held.len(), Ordering::SeqCst);
+        drop(held);
+        self.version.send_modify(|v| *v += 1);
+        id
+    }
+
+    /// The hold of `shard` in force lasts for `time` from now at least;
+    /// `false` when there is none, and none is made: one that ended must not
+    /// stop the shard's clients again.
+    pub fn renew(&self, shard: u32, time: Duration) -> bool {
+        let now = Instant::now();
+        match self.held.lock().unwrap().get_mut(&shard) {
+            Some(h) if h.until > now => {
+                h.until = h.until.max(now + time.min(Self::MAX));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The hold `id` of `shard` ends when another run of it than `run`
+    /// answers ([`Self::restarted`]).
+    pub fn until_restarted(&self, shard: u32, id: u64, run: u64) {
+        if let Some(h) = self.held.lock().unwrap().get_mut(&shard)
+            && h.id == id
+        {
+            h.run = Some(run);
+        }
+    }
+
+    /// Whether the hold of `shard` in force ends by itself with its restart.
+    pub fn ends_with_restart(&self, shard: u32) -> bool {
+        self.until(Some(shard)).is_some() && self.held.lock().unwrap().get(&shard).is_some_and(|h| h.run.is_some())
+    }
+
+    /// Whether the hold `id` of `shard` is the one in force.
+    pub fn in_force(&self, shard: u32, id: u64) -> bool {
+        self.until(Some(shard)).is_some() && self.held.lock().unwrap().get(&shard).is_some_and(|h| h.id == id)
+    }
+
+    /// `run` of `shard` answered: ends the hold `id` when it was placed on
+    /// another run. Whether it did.
+    pub fn restarted(&self, shard: u32, id: u64, run: u64) -> bool {
+        {
+            let mut held = self.held.lock().unwrap();
+            if !held.get(&shard).is_some_and(|h| h.id == id && h.run.is_some_and(|r| r != run)) {
+                return false;
+            }
+            held.remove(&shard);
+            self.active.store(held.len(), Ordering::SeqCst);
+        }
+        self.version.send_modify(|v| *v += 1);
+        true
+    }
+
+    /// For [`Self::resting`].
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.version.subscribe()
+    }
+
+    /// Waits until a shard is held on which nothing of this gateway runs,
+    /// and names each such shard; every 20 ms while there is one. Waits
+    /// without waking while no shard is held.
+    pub async fn resting(&self, changes: &mut tokio::sync::watch::Receiver<u64>) -> Vec<u32> {
+        loop {
+            changes.borrow_and_update();
+            if self.until(None).is_none() {
+                if changes.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let held: Vec<u32> = self.held.lock().unwrap().keys().copied().collect();
+            let resting: Vec<u32> = held.into_iter().filter(|s| matches!(self.status(*s), (Some(_), 0, _))).collect();
+            if !resting.is_empty() {
+                return resting;
+            }
+        }
+    }
+
+    /// A session of `database` as `role`, locked to `key`: what it runs is
+    /// shown to a hold, and can be ended.
+    pub fn work(&self, database: &str, role: &str, key: Option<u32>, targets: Option<CancelTargets>) -> Working {
+        let work = Arc::new(Work {
+            database: database.to_string(),
+            role: role.to_string(),
+            key,
+            began: AtomicU64::new(0),
+            ended: AtomicU64::new(0),
+            targets,
+        });
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.works.lock().unwrap_or_else(|e| e.into_inner()).insert(id, work.clone());
+        Working { work, id, all: self.works.clone() }
+    }
+
+    fn works_on(&self, shard: u32) -> Vec<Arc<Work>> {
+        let works = self.works.lock().unwrap_or_else(|e| e.into_inner());
+        works.values().filter(|w| w.key.is_none_or(|k| k == shard)).cloned().collect()
+    }
+
+    /// What runs or is open on `shard`, the `most` oldest first.
+    pub fn oldest(&self, shard: u32, most: usize) -> Vec<Running> {
+        let now = now_micros();
+        let mut all: Vec<Running> = self.works_on(shard).iter().filter_map(|w| w.running(now)).collect();
+        all.sort_by(|a, b| b.ms.cmp(&a.ms));
+        all.truncate(most);
+        all
+    }
+
+    /// Ends what has run on `shard` for `older_than` or longer: its sessions
+    /// are told so and end. The caller stops their statements on the shard.
+    pub fn end(&self, shard: u32, older_than: Duration) -> Vec<(Running, Arc<Work>)> {
+        let now = now_micros();
+        let mut out = Vec::new();
+        for w in self.works_on(shard) {
+            let began = w.began.load(Ordering::Acquire);
+            if began == 0 || now.saturating_sub(began) < older_than.as_micros() as u64 {
+                continue;
+            }
+            w.ended.store(began, Ordering::Release);
+            let running = Running { database: w.database.clone(), role: w.role.clone(), ms: now.saturating_sub(began) / 1000 };
+            out.push((running, w));
+        }
+        if !out.is_empty() {
+            self.ends.send_modify(|v| *v += 1);
+        }
+        out
+    }
+
+    /// Raised at each [`Self::end`].
+    pub fn ends(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.ends.subscribe()
     }
 
     /// Ends the hold of `shard`; whether there was one.
     pub fn release(&self, shard: u32) -> bool {
         let mut held = self.held.lock().unwrap();
-        let was = held.remove(&shard).is_some_and(|until| until > Instant::now());
+        let was = held.remove(&shard).is_some_and(|h| h.until > Instant::now());
         self.active.store(held.len(), Ordering::SeqCst);
         drop(held);
         self.version.send_modify(|v| *v += 1);
@@ -661,11 +903,11 @@ impl Holds {
         }
         let mut held = self.held.lock().unwrap();
         let now = Instant::now();
-        held.retain(|_, until| *until > now);
+        held.retain(|_, h| h.until > now);
         self.active.store(held.len(), Ordering::SeqCst);
         match key {
-            Some(shard) => held.get(&shard).copied(),
-            None => held.values().max().copied(),
+            Some(shard) => held.get(&shard).map(|h| h.until),
+            None => held.values().map(|h| h.until).max(),
         }
     }
 
@@ -847,6 +1089,77 @@ mod hold_tests {
         assert!(started.elapsed() >= Duration::from_millis(35) && h.until(Some(1)).is_none());
         h.hold(1, Duration::from_secs(100_000));
         assert!(h.status(1).0.unwrap() <= Holds::MAX);
+    }
+
+    #[test]
+    fn a_renewal_extends_a_hold_and_never_places_one() {
+        let h = Holds::default();
+        assert!(!h.renew(1, Duration::from_secs(30)) && h.until(Some(1)).is_none());
+        h.hold(1, Duration::from_secs(5));
+        assert!(h.renew(1, Duration::from_secs(60)));
+        assert!(h.status(1).0.unwrap() > Duration::from_secs(50));
+        assert!(h.renew(1, Duration::from_secs(1)));
+        assert!(h.status(1).0.unwrap() > Duration::from_secs(50), "never shorter");
+        h.release(1);
+        assert!(!h.renew(1, Duration::from_secs(30)) && h.until(Some(1)).is_none());
+        h.hold(1, Duration::ZERO);
+        assert!(!h.renew(1, Duration::from_secs(30)), "one that is over is not in force");
+    }
+
+    #[test]
+    fn a_hold_ends_with_another_run_of_its_shard_and_no_other_way() {
+        let h = Holds::default();
+        let plain = h.hold(1, Duration::from_secs(30));
+        assert!(!h.restarted(1, plain, 9), "not asked for");
+        let first = h.hold(1, Duration::from_secs(30));
+        h.until_restarted(1, first, 7);
+        assert!(h.ends_with_restart(1) && h.in_force(1, first) && !h.in_force(1, plain));
+        assert!(!h.restarted(1, first, 7), "the same run: a connection lost, no restart");
+        assert!(h.until(Some(1)).is_some());
+        let second = h.hold(1, Duration::from_secs(30));
+        assert!(!h.restarted(1, first, 8), "the hold before this one");
+        h.until_restarted(1, second, 7);
+        assert!(h.restarted(1, second, 8));
+        assert!(h.until(Some(1)).is_none());
+    }
+
+    #[test]
+    fn what_runs_is_shown_oldest_first_and_only_what_was_ended_is() {
+        let h = Holds::default();
+        let (a, b, c) = (h.work("shop", "ana", Some(1), None), h.work("shop", "bo", None, None), h.work("other", "cy", Some(2), None));
+        assert!(h.oldest(1, 10).is_empty(), "nothing runs");
+        a.start();
+        std::thread::sleep(Duration::from_millis(30));
+        b.start();
+        c.start();
+        let roles = |shard| h.oldest(shard, 10).into_iter().map(|r| r.role).collect::<Vec<_>>();
+        assert_eq!(roles(1), ["ana", "bo"], "its own, and one routed by statement");
+        assert_eq!(h.oldest(1, 1).len(), 1);
+        let ended = h.end(1, Duration::from_millis(20));
+        assert_eq!(ended.len(), 1);
+        assert!(a.is_ended() && !b.is_ended() && !c.is_ended());
+        // What the session does next is not what was ended.
+        a.stop();
+        assert!(!a.is_ended());
+        std::thread::sleep(Duration::from_millis(1));
+        a.start();
+        assert!(!a.is_ended());
+        drop((a, b));
+        assert!(roles(1).is_empty(), "a session that left is forgotten");
+        assert_eq!(roles(2), ["cy"]);
+    }
+
+    #[tokio::test]
+    async fn a_held_shard_rests_once_nothing_runs_on_it() {
+        let h = Holds::default();
+        let mut changes = h.changes();
+        let soon = Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, h.resting(&mut changes)).await.is_err(), "nothing is held");
+        let busy = h.enter(Some(1)).await;
+        h.hold(1, Duration::from_secs(30));
+        assert!(tokio::time::timeout(soon, h.resting(&mut changes)).await.is_err(), "something runs");
+        drop(busy);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), h.resting(&mut changes)).await.expect("it rests"), [1]);
     }
 }
 

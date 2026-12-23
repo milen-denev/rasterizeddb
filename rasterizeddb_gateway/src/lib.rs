@@ -102,8 +102,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
 /// Reads what `cfg` names as a start does (the map, the certificates, the
 /// token and salt files), and keeps none of it: what is wrong with them is
 /// known before a running gateway gives anything up. `--check-config` does
-/// this alone. A map that the configuration store's settings may name is not
-/// missed here.
+/// this alone. No map is asked for where the configuration store's settings may
+/// name it.
 pub fn check_config(cfg: &Config) -> Result<(), String> {
     rastcp::tls::install_default_provider();
     if cfg.map_file.is_some() || cfg.map_from.is_some() || cfg.config_dir.is_none() {
@@ -959,6 +959,11 @@ fn worker(
                     notify::poll(&core, &mut cursors).await;
                 }
             });
+        }
+        // A held shard is told that this core sends it nothing more.
+        if core.shared.cfg.shard_hold {
+            let core = core.clone();
+            tokio::task::spawn_local(async move { core.rest_on_holds().await });
         }
         // One deadlock detector per gateway, on its first core (B4.2).
         if id == 0 && core.shared.cfg.two_phase && core.shared.cfg.deadlock_check_ms > 0 {

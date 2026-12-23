@@ -518,6 +518,8 @@ pub struct Session {
     /// With `shard_hold`: the count of busy sessions this one belongs to
     /// (`state::Holds`), and whether it is in it now.
     hold_busy: std::cell::RefCell<Option<crate::state::Busy>>,
+    /// ...and what a hold shows of its work, and may end.
+    work: Option<crate::state::Working>,
     /// The channels this session listens on, once it has (B4.3).
     pub(crate) listener: Option<crate::notify::Listener>,
     /// Set by `decide_extended` when the batch's statement fans out: how it
@@ -694,6 +696,10 @@ impl Session {
         let unrouted = core.shared.cfg.unrouted;
         let schema = core.shared.schemas.of(&login.database);
         let kept = pg::Held::new(&core.shared.large).sharing(login.slot.limit().kept()).lasting();
+        let cfg = &core.shared.cfg;
+        let work = cfg
+            .shard_hold
+            .then(|| core.shared.holds.work(&login.database, &login.role, login.pinned.or(cfg.fixed_shard), Some(login.cancel.clone())));
         Session {
             core,
             watch: ClientWatch::default(),
@@ -736,6 +742,7 @@ impl Session {
             unasked_parse: false,
             route_busy: false,
             hold_busy: std::cell::RefCell::new(None),
+            work,
             listener: None,
             pending_fanout: None,
             pending_gather: None,
@@ -949,6 +956,9 @@ impl Session {
         if self.core.shared.cfg.shard_hold && self.hold_busy.borrow().is_none() {
             let busy = self.core.shared.holds.enter(self.login.pinned.or(self.core.shared.cfg.fixed_shard)).await;
             *self.hold_busy.borrow_mut() = Some(busy);
+            if let Some(w) = &self.work {
+                w.start();
+            }
         }
         self.login.slot.limit().statement().await
     }
@@ -1222,6 +1232,7 @@ impl Session {
         // shards' sessions are closed and the observer is told.
         let result = self.serve_loop(conn, reader, shutdown).await;
         self.hold_busy.borrow_mut().take();
+        self.work = None;
         if let Some(w) = &watch {
             if self.route_busy {
                 w.transaction(false);
@@ -1298,7 +1309,20 @@ impl Session {
             }
             // Back to idle: no longer what a held shard waits for.
             if idle {
-                self.hold_busy.get_mut().take();
+                if self.hold_busy.get_mut().take().is_some()
+                    && let Some(w) = &self.work
+                {
+                    w.stop();
+                }
+            } else if self.work.as_ref().is_some_and(|w| w.is_ended()) {
+                // The operator ended what is open, for the shard's restart
+                // (`state::Holds::end`): it is rolled back as the session's
+                // shard sessions are closed.
+                log::info!("database {}: a transaction of role {} is ended for a restart of its shard", self.login.database, self.login.role);
+                pg::error(&mut self.out, "FATAL", "57P01", crate::state::ENDED_FOR_RESTART);
+                // It may not be reading at all.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.flush(conn)).await;
+                break Ok(());
             }
             let listening = self.listener.is_some();
             // What the session watches, checked here (each a load of a

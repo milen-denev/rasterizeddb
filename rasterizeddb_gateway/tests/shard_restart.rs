@@ -271,6 +271,59 @@ async fn a_held_restart_breaks_no_transaction() {
     assert_eq!(count(&admin).await, done.load(Ordering::Acquire) + 2, "the writers' rows and the transaction's two");
 }
 
+/// A hold that ends by itself once the shard was restarted, renewed on the
+/// way; and a transaction that would keep it waiting, ended by the operator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_ends_with_the_restart_and_an_old_transaction_can_be_ended() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut c = Cluster::start("until", core);
+    let call = |c: &Cluster, path: &str, body: &str| http(c.api, "POST", path, &c.token, body);
+    let admin = c.client().await;
+    admin.simple_query("CREATE TABLE restart_t (id BIGINT PRIMARY KEY, who INT)").await.unwrap();
+    let none = c.hold("PUT", r#"{"secs": 30, "renew": true}"#);
+    assert!(none.contains("409") && c.hold("GET", "").contains("\"held\":false"), "no hold to renew: {none}");
+    // One transaction left open, one begun just before it is ended.
+    let old = c.client().await;
+    old.simple_query("BEGIN").await.unwrap();
+    old.simple_query("INSERT INTO restart_t (id, who) VALUES (1, 1)").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let young = c.client().await;
+    young.simple_query("BEGIN").await.unwrap();
+    young.simple_query("INSERT INTO restart_t (id, who) VALUES (2, 2)").await.unwrap();
+    let held = c.hold("PUT", r#"{"secs": 60, "until_restarted": true}"#);
+    assert!(held.contains("\"until_restarted\":true") && held.contains("\"busy\":2"), "{held}");
+    assert!(held.contains("\"role\":\"rasterized\""), "whose transactions it waits for: {held}");
+    let ended = call(&c, "/v1/shards/0/end-transactions", r#"{"older_than_secs": 2}"#);
+    assert!(ended.contains("\"ended\":1"), "{ended}");
+    let gone = tokio::time::timeout(Duration::from_secs(10), async {
+        while !old.is_closed() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    gone.await.expect("the old one's session ends");
+    young.simple_query("COMMIT").await.expect("the young one is left alone");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !c.hold("GET", "").contains("\"busy\":0") {
+        assert!(Instant::now() < deadline, "busy did not reach 0: {}", c.hold("GET", ""));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(c.hold("PUT", r#"{"secs": 60, "renew": true}"#).contains("\"until_restarted\":true"));
+    let waiting = {
+        let writer = c.client().await;
+        tokio::spawn(async move { writer.simple_query("INSERT INTO restart_t (id, who) VALUES (3, 3)").await.map(|_| ()) })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished() && c.hold("GET", "").contains("\"held\":true"), "no restart yet, so the hold stands");
+    tokio::task::block_in_place(|| c.restart_shard());
+    // Nobody deletes it: it has most of its minute left.
+    tokio::time::timeout(Duration::from_secs(15), waiting).await.expect("the hold ends with the restart").unwrap().expect("what waited runs");
+    assert!(c.hold("GET", "").contains("\"held\":false"));
+    assert_eq!(count(&admin).await, 2, "the ended transaction is rolled back");
+}
+
 /// A connection logged in, to speak the protocol on by hand: a driver logs
 /// in through a relay, which then keeps the gateway's end.
 async fn raw(c: &Cluster) -> tokio::net::TcpStream {

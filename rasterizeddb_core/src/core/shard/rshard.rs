@@ -173,6 +173,23 @@ impl Counted {
             TOLD.fetch_add(1, Ordering::AcqRel);
         }
     }
+
+    /// A request came on a connection whose gateway had said it holds the
+    /// shard ([`Request::Held`]): it speaks here again. One load for any
+    /// other connection.
+    fn speaks(&self) {
+        if self.told.load(Ordering::Acquire) && self.told.swap(false, Ordering::AcqRel) {
+            TOLD.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// This run of the shard ([`Request::ShardRun`]): another number after a
+/// restart, never 0.
+fn this_run() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| std::collections::hash_map::RandomState::new().build_hasher().finish().max(1))
 }
 
 impl Drop for Counted {
@@ -516,6 +533,10 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
         (_, Hello::None) => return refuse(HELLO_FIRST, true, "Hello first"),
     }
     match request {
+        Request::Held => conn.counted.tell(),
+        _ => conn.counted.speaks(),
+    }
+    match request {
         Request::Hello { cluster_id, gateway, .. } => {
             let mine = served.map.cluster_id();
             let state = if cluster_id == 0 {
@@ -562,6 +583,9 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
             pg(conn, session, bytes, routed, checked, map_epoch, served.map.epoch()).await
         }
         Request::PinSchema { session } => pin_schema(conn, session).await,
+        Request::ShardRun => Response::Run { run: this_run() },
+        // Noted above.
+        Request::Held => Response::Done,
         Request::Reserve { session, bytes } => reserve(conn, session, bytes).await,
         Request::Coordinate { session, map_epoch, partials, bytes } => {
             if let Some(r) = epoch_refusal(map_epoch, served.map.epoch()) {
