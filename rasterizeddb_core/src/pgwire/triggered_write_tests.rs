@@ -1828,6 +1828,36 @@ async fn rows_of_one_triggered_statement_reference_each_other() {
     assert_eq!(cells(&db, &mut s, "SELECT pid FROM nc").await, ["2"]);
 }
 
+/// A child whose `BEFORE UPDATE` trigger puts back the key the parent's
+/// action took from it keeps it, and is written with it from then on. The
+/// answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trigger_puts_back_what_an_action_set() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE p (id int PRIMARY KEY)",
+        "CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p (id) ON UPDATE CASCADE ON DELETE SET NULL, v int)",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO c VALUES (1, 1, 0), (2, 2, 0)",
+        "CREATE FUNCTION back() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.pid := OLD.pid; RETURN NEW; END $$",
+        "CREATE TRIGGER b BEFORE UPDATE ON c FOR EACH ROW EXECUTE FUNCTION back()",
+        "UPDATE p SET id = 10 WHERE id = 1",
+        "DELETE FROM p WHERE id = 2",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let all = "SELECT * FROM c ORDER BY id";
+    assert_eq!(cells(&db, &mut s, all).await, ["1|1|0", "2|2|0"]);
+    ok(&db, &mut s, "UPDATE c SET pid = 5, v = 1").await;
+    assert_eq!(cells(&db, &mut s, "UPDATE c SET pid = 6 RETURNING id").await.len(), 2);
+    assert_eq!(cells(&db, &mut s, all).await, ["1|1|1", "2|2|1"]);
+    // A new value is asked for.
+    ok(&db, &mut s, "DROP TRIGGER b ON c").await;
+    let e = send(&db, &mut s, "UPDATE c SET pid = 7").await.expect_err("no such parent");
+    assert!(e.contains("23503"), "{e}");
+}
+
 /// Actions run one after another, however long the chain, and a cycle ends
 /// where its rows do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

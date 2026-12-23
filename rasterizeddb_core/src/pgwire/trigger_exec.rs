@@ -3222,7 +3222,13 @@ async fn fire_write(
                 }
             }
             (Event::Update, Some(old), Some(new)) => {
-                let changed: Vec<String> = new
+                // A foreign key is asked of a value that changes: a row that
+                // references nothing may be written with the one it has, as
+                // when a trigger puts back what the key's action set.
+                let references = |c: &String| {
+                    schema.foreign_keys.iter().any(|k| k.columns.iter().any(|of| of.eq_ignore_ascii_case(c)))
+                };
+                let mut changed: Vec<String> = new
                     .iter()
                     .zip(old.iter())
                     // A generated column is the engine's to compute: what a
@@ -3231,7 +3237,7 @@ async fn fire_write(
                         if is_generated(schema, c) {
                             by_word.iter().any(|w| w == c)
                         } else {
-                            n != o || assigned.iter().any(|a| a.eq_ignore_ascii_case(c))
+                            n != o || (assigned.iter().any(|a| a.eq_ignore_ascii_case(c)) && (!references(c) || by_word.contains(c)))
                         }
                     })
                     .map(|((c, v), (_, o))| {
@@ -3242,6 +3248,15 @@ async fn fire_write(
                         }
                     })
                     .collect();
+                if changed.is_empty() && assigned.iter().any(&references) {
+                    // Written all the same, by a column that is no key's.
+                    let key = key_columns(schema).unwrap_or_default();
+                    changed.extend(
+                        new.iter()
+                            .find(|(c, _)| !is_generated(schema, c) && !is_always_identity(schema, c) && !references(c) && !key.contains(c))
+                            .map(|(c, v)| format!("{} = {}", quote_ident(c), literal(v, field(fields, c).and_then(cast_of)))),
+                    );
+                }
                 if changed.is_empty() {
                     format!("SELECT * FROM {quoted} WHERE {}", named(old))
                 } else {

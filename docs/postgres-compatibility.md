@@ -1015,7 +1015,8 @@ it: `BEFORE` when the first does, `AFTER` at the end. As in PostgreSQL a
 statement's actions and its `AFTER` triggers wait in one queue until its rows
 are written, and what an action writes joins the end of it: a chain of actions
 may be of any length, and a cycle ends where its rows do. A child's row that a
-`BEFORE` trigger keeps (`RETURN NULL`) stays as it is, without a parent.
+`BEFORE` trigger keeps (`RETURN NULL`), or whose key it puts back, stays as it
+is, without a parent.
 
 `INSERT … ON CONFLICT … DO UPDATE` fires the statement-level `UPDATE` triggers
 whether or not a row conflicts, and the row-level ones for each row it
