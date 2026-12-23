@@ -530,10 +530,13 @@ reached only by the `CASCADE` of another is not checked.
 What differs from PostgreSQL:
 
 - **The query runs whole at the `DECLARE`**, and its rows are kept. So the
-  `DECLARE` takes the time the query takes and `statement_timeout` counts it, an
-  error in a late row is the `DECLARE`'s, not a `FETCH`'s, and `FOR UPDATE`
-  locks every row at once. The first row does not come sooner than without a
-  cursor, but the client reads the result in parts.
+  `DECLARE` takes the time the query takes and `statement_timeout` counts it, and
+  `FOR UPDATE` locks every row at once. The first row does not come sooner than
+  without a cursor, but the client reads the result in parts. A select-list
+  expression that fails at a late row (a division by zero) fails the `FETCH`, or
+  the `Execute` with a row limit, that reaches that row, as in PostgreSQL. An
+  error in a `WHERE`, a sort, `DISTINCT`, an aggregate or a window, and any error
+  of a `WITH HOLD` cursor, is the `DECLARE`'s (or the first `Execute`'s).
 - **Memory.** A cursor holds up to 1 MB of rows in memory, and the cursors of a
   session 8 MB. The rest goes to a temporary file in the database's directory
   (`RDB_SPILL_DIR` names another), which may take half of the free disk space

@@ -1999,7 +1999,7 @@ async fn view_calls_refusal(
 
 /// Runs `fut`, a statement run for another, outside the reply hold.
 pub(super) async fn internal_run<F: std::future::Future>(fut: F) -> F::Output {
-    INTERNAL_RUN.scope((), fut).await
+    INTERNAL_RUN.scope((), crate::core::row::late_error::apart(fut)).await
 }
 
 /// Whether `tag` ends a statement's reply (see [`ReplyHold`]).
@@ -5094,6 +5094,9 @@ struct PortalInfo {
 struct SuspendedResult {
     bytes: Vec<u8>,
     at: usize,
+    /// The error the rows end at, with its code (`row::late_error`): it is
+    /// the reply of the `Execute` that asks past them.
+    failure: Option<(&'static str, String)>,
 }
 
 impl SuspendedResult {
@@ -5125,7 +5128,7 @@ impl SuspendedResult {
         bytes.push(0);
         // `at` is left at 0 and never advanced past this one message: every
         // later Execute replays it.
-        SuspendedResult { bytes, at: usize::MAX }
+        SuspendedResult { bytes, at: usize::MAX, failure: None }
     }
 }
 
@@ -5205,7 +5208,43 @@ where
     }
     stream.write_all(&bytes[start..]).await?;
     result.at = bytes.len();
+    // As many as were asked for: the error after them is not met yet.
+    if result.failure.is_some() && max_rows > 0 && rows == max_rows {
+        send_message(stream, b's', &[]).await?;
+        return Ok(true);
+    }
     Ok(false)
+}
+
+/// Sends the next `max_rows` rows of `portal`'s result, or none if `hold`,
+/// and keeps what is left of it with the portal. A result that ends at an
+/// error fails when its rows are sent, and the portal cannot be run again.
+async fn send_portal_page<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    portal: &str,
+    mut result: Box<SuspendedResult>,
+    max_rows: i32,
+    hold: bool,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut failure = None;
+    let next = if hold || send_result_window(stream, &mut result, max_rows).await? {
+        Some(result)
+    } else {
+        failure = result.failure.take();
+        failure.is_none().then(|| Box::new(SuspendedResult::exhausted(&result.bytes)))
+    };
+    if let Some(info) = state.portals.get_mut(portal) {
+        info.spent |= next.is_none();
+        info.suspended = next;
+    }
+    match failure {
+        Some((code, message)) => fail_statement(state, stream, code, &message).await,
+        None => Ok(()),
+    }
 }
 
 async fn handle_parse<S>(
@@ -6832,28 +6871,24 @@ where
     // statement is not run again. One it already ran to the end answers with
     // an empty `CommandComplete`.
     if state.transaction.as_ref().is_some_and(|t| t.failed)
-        && state.portals.get(&portal).is_some_and(|info| info.suspended.is_some())
+        && state.portals.get(&portal).is_some_and(|info| info.suspended.is_some() || info.spent)
     {
         // Refused with the rest left in place: a portal whose block goes on
         // after `ROLLBACK TO SAVEPOINT` must not run its statement again.
         let message = "current transaction is aborted, commands ignored until end of transaction block";
         return fail_statement(state, stream, "25P02", message).await;
     }
-    if let Some(mut pending) = state
+    if let Some(pending) = state
         .portals
         .get_mut(&portal)
         .and_then(|info| info.suspended.take())
     {
-        let next = if pending.at == usize::MAX {
-            stream.write_all(&pending.bytes).await?;
-            pending
-        } else if send_result_window(stream, &mut pending, max_rows).await? {
-            pending
-        } else {
-            Box::new(SuspendedResult::exhausted(&pending.bytes))
-        };
+        if pending.at != usize::MAX {
+            return send_portal_page(state, stream, &portal, pending, max_rows, false).await;
+        }
+        stream.write_all(&pending.bytes).await?;
         if let Some(info) = state.portals.get_mut(&portal) {
-            info.suspended = Some(next);
+            info.suspended = Some(pending);
         }
         return Ok(());
     }
@@ -7037,29 +7072,29 @@ where
         inner: &mut *stream,
         out: Vec::new(),
     };
-    let ran = with_shape_check(
+    let (ran, late) = Box::pin(crate::core::row::late_error::watching(with_shape_check(
         check.clone(),
         crate::core::value_codec::with_untyped_params(
             crate::pg_params::untyped_number_texts(&params),
             execute_recorded(database, state, &mut capture, &query, &result_formats, true, None),
         ),
-    )
+    )))
     .await;
     finish_shape_check(state, &stmt_name, check.as_deref());
     ran?;
-    let mut result = SuspendedResult {
+    let mut result = Box::new(SuspendedResult {
         bytes: capture.out,
         at: 0,
-    };
-    let next = if hold || send_result_window(stream, &mut result, max_rows).await? {
-        result
-    } else {
-        SuspendedResult::exhausted(&result.bytes)
-    };
-    if let Some(info) = state.portals.get_mut(&portal) {
-        info.suspended = Some(Box::new(next));
+        failure: None,
+    });
+    if let Some(message) = late {
+        // The error takes the place of the `CommandComplete`.
+        if let Some(end) = cursors::complete_at(&result.bytes) {
+            result.bytes.truncate(end);
+        }
+        result.failure = Some((sqlstate_in(&message, &query), message));
     }
-    Ok(())
+    send_portal_page(state, stream, &portal, result, max_rows, hold).await
 }
 
 /// PostgreSQL's message for a prepared statement whose result changed shape
@@ -14802,6 +14837,14 @@ where
         ))
         .await;
     }
+    // Read in parts, and failed at a row's value: the row executor gives the
+    // rows before it (`row::late_error`).
+    #[cfg(feature = "columnar")]
+    let mut at_a_row = None;
+    #[cfg(feature = "columnar")]
+    if crate::core::row::late_error::watched() && matches!(&answer, Some(Err(e)) if sqlstate_for(e).starts_with("22")) {
+        at_a_row = answer.take().and_then(Result::err);
+    }
     #[cfg(feature = "columnar")]
     let refused = match &answer {
         Some(Err(e)) if e.starts_with(crate::core::columnar::exec::fallback::REFUSAL) => Some(e.clone()),
@@ -14822,7 +14865,7 @@ where
                     copied.as_str()
                 }
                 Some(Err(too_big)) => {
-                    answer = Some(Err(too_big));
+                    answer = Some(Err(at_a_row.take().unwrap_or(too_big)));
                     stmt
                 }
                 None => stmt,

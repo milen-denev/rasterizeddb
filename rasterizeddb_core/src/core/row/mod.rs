@@ -8,6 +8,7 @@ pub mod point_key;
 pub mod math;
 pub mod row;
 pub mod row_pointer;
+pub(crate) mod late_error;
 pub mod row_stream;
 pub mod schema;
 pub mod shaped;

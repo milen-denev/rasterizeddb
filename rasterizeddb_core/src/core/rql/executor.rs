@@ -33381,6 +33381,13 @@ async fn execute_partitioned_select(
     let name = pt.name().to_string();
     #[cfg(test)]
     crate::core::rql::prepared::test_counters::note_parse(&name);
+    // Several partitions' rows are not streamed: claimed to say whose read
+    // this is, for one that is taken in parts (`row::late_error`).
+    if need == SubqueryNeed::All {
+        crate::core::row::row_stream::claim(|of| {
+            matches!((of, query), (crate::core::row::row_stream::Statement::Text(text), QueryPurpose::QueryRows(q)) if *text == q.query)
+        });
+    }
     let query_row = match row_fetch_from_select_query(query, &pt.shell().schema.fields) {
         Ok(mut q) => {
             apply_subquery_need(&mut q, need);
@@ -34479,6 +34486,12 @@ async fn execute_query_rows_body(
             ))
         });
     let shaped_by_scan = scan_shape.clone();
+    // Read in parts, its rows before one that fails are given first
+    // (`row::late_error`): not where a row is only known with the others.
+    let ends_at_an_error = stream.is_some()
+        && crate::core::row::late_error::watched()
+        && query_row.order_by.is_none()
+        && !(distinct || has_distinct_on || has_windows || has_order_exprs || row_lock.is_some());
     // Nothing below is left to do to a row but what the scan was told to:
     // its rows are the client's as it makes them.
     let stream = stream.filter(|_| {
@@ -35246,6 +35259,7 @@ async fn execute_query_rows_body(
                                 if has_literals {
                                     let mut computed = match slot_values(&row, &value_slots, slot_schema) {
                                         Ok(values) => values,
+                                        Err(e) if ends_at_an_error && crate::core::row::late_error::keep(&e) => break,
                                         Err(e) => {
                                             error!("Cannot evaluate select expression: {}", e);
                                             let mut result = vec![3u8];
