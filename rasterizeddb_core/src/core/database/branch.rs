@@ -280,6 +280,7 @@ fn excluded(name: &str) -> bool {
         // A branch never shares its parent's stores: their objects are the
         // parent's, and a table the branch placed there would write among
         // them. Their tables are copied out of them ([`copy_store_tables`]).
+        || name == crate::core::storage::POOL_FILE_AS_READ
         || name == "db_kv.cfg"
         || name == "db_kv.cfg.tmp"
         || name == "db_kv_secrets.cfg"
