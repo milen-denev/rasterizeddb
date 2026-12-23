@@ -1063,7 +1063,9 @@ async fn with_parts(
             return Ok(Err(("0A000".into(), message.into())));
         }
         let fires_before = by_row.as_ref().is_some_and(|(_, _, all)| all.iter().any(|(t, _)| t.row_level && t.timing == Timing::Before));
-        let source = if meets { Some(parts.began.clone()) } else { of_transaction(state, source) };
+        // A part that only reads does it under the snapshot of the others: a
+        // commit between two of them would be seen by one alone.
+        let source = if meets || !(writes || shape.locks) { Some(parts.began.clone()) } else { of_transaction(state, source) };
         // The statement itself answers the client; a definition is read here.
         let formats = if def.is_none() { result_formats } else { &[] };
         let undescribed = def.is_none() && omit_description;
