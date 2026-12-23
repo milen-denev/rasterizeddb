@@ -34,6 +34,16 @@ This release keeps the databases of different customers on one server further ap
 
 - **`RESTORE TENANT` takes no point from before the tenant was made**, and no LSN for a tenant made by this release or a later one. `SHOW TENANTS` has a new column, `created_at`.
 - **A MySQL or SQL Server session cannot go from one customer's database to another's with `USE`**, also where the role and the password are the same: connect to the other database.
+- **A tenant's statement timeout is an upper limit.** No statement sets `statement_timeout` above it, 0 included, and `SHOW` prints the limit in force. A `pg_dump`, which sets it to 0, ends at the limit too: raise the limit for a tenant whose dumps take longer. The operator's sessions are not held to it.
+- **Direct connections over the native protocol count towards a tenant's `connections`** (53300 past it).
+- **A login to a database that does not exist, or is still being imported, is refused as a wrong password** (28P01).
+- **Table names with control characters are refused.**
+- **The operator's deny list and the features turned off for a database hold inside `DO` blocks and function bodies too.**
+- **A backup is restored only as the database it was made of.** Each database has an identity of its own from now on, so a backup of an earlier database of the same name is refused, for the operator too. A backup from before the update has none: only the operator can restore it, and must check that the point is not from before the tenant was made. See [docs/s3-backup.md](docs/s3-backup.md).
+
+### Every server
+
+- **A rename that cannot record where the table is stored is an error.** It was only logged.
 
 ### Going back to 1.2.9
 

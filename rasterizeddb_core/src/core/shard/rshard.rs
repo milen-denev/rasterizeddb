@@ -975,7 +975,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
     // The database's own limit on a statement (T7), as a direct login is held
     // to it. How many connections it may have is the gateway's to count: one
     // client there may hold several sessions here.
-    let cap = crate::core::policy_hooks::tenancy().limits(database).statement_timeout_ms;
+    let cap = crate::pgwire::tenant_timeout_cap(database, r.is_superuser);
     if cap.is_some() {
         let settings = crate::auth::role_settings(guard.database(), &r.name).await;
         bound_timeout(&mut params, &settings, cap);

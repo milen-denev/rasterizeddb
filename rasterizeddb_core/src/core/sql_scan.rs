@@ -1961,6 +1961,10 @@ pub fn count_ignore_ascii_case(text: &str, needle: &[u8]) -> usize {
 /// `sql` from its first word on: leading whitespace and `--` / `/* */`
 /// comments skipped. What a check that reads a statement's first words
 /// must look at: a script's statement often begins with a note.
+///
+/// A block comment ends at its first `*/`, as the parser and
+/// `strip_sql_comments` end it: read as nested, `/* /* */ DROP TABLE t` had
+/// no first word for a check, and was run.
 pub fn after_leading_comments(sql: &str) -> &str {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -1968,13 +1972,12 @@ pub fn after_leading_comments(sql: &str) -> &str {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
-        if i + 1 < bytes.len()
-            && let Some(end) = skip_comment(bytes, i)
-        {
-            i = end;
-            continue;
-        }
-        return &sql[i..];
+        let end = match (bytes.get(i), bytes.get(i + 1)) {
+            (Some(b'-'), Some(b'-')) => memchr::memchr(b'\n', &bytes[i..]).map(|p| i + p),
+            (Some(b'/'), Some(b'*')) => memchr::memmem::find(&bytes[i + 2..], b"*/").map(|p| i + p + 4),
+            _ => return &sql[i..],
+        };
+        i = end.unwrap_or(bytes.len());
     }
 }
 
@@ -6036,6 +6039,25 @@ fn read_hex(body: &[u8], at: usize, width: usize) -> Option<u32> {
 mod tests {
     /// Found wherever it is, whichever of its bytes leads the search, and
     /// never read past either end of the text.
+    /// A check reads the first words where the parser reads them: a comment
+    /// ends at its first `*/`, whatever opened inside it.
+    #[test]
+    fn leading_comments_end_as_the_parser_ends_them() {
+        for (sql, rest) in [
+            ("/* /* */ DROP TABLE t", "DROP TABLE t"),
+            ("-- note\n  /* a */SELECT 1", "SELECT 1"),
+            ("/**/x", "x"),
+            ("/*/ */x", "x"),
+            ("/* open", ""),
+            ("-- open", ""),
+            ("-1", "-1"),
+            ("/", "/"),
+            ("", ""),
+        ] {
+            assert_eq!(super::after_leading_comments(sql), rest, "{sql}");
+        }
+    }
+
     #[test]
     fn contains_ignore_ascii_case_finds_the_needle_anywhere() {
         for (text, needle, found) in [

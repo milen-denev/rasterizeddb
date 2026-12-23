@@ -116,6 +116,9 @@ backup configured for this catalogue's root. Costs to know:
   `SNAPSHOT` are exact;
 - tables that were on a key/value store come back as of the snapshot's copy.
 
+Under a tenancy policy the backup must be of this database, not of an earlier
+one of the same name: see [S3 backup, 10.8a](s3-backup.md).
+
 ## 5. The merge base
 
 A three-way merge needs the state at the branch point: without it, "the branch

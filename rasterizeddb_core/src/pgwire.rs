@@ -11954,8 +11954,9 @@ where
     // answers the statement (COPY, PREPARE, the privilege gate), so a
     // refused statement is refused the same way whatever would have
     // handled it. The engine's own statements (view and trigger
-    // catalogues, dumps) are not the session's, and are not held to it.
-    if !state.view_internal && !state.system_catalog && !state.system_statement {
+    // catalogues, dumps) are not the session's, and are not held to it; a
+    // statement of a DO block or a function's body is, being a client's text.
+    if state.role_rights() && !state.system_catalog && !state.system_statement {
         let ctx = crate::core::policy_hooks::SessionContext {
             role: &state.principal.name,
             database: &database.name,

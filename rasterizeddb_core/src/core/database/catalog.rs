@@ -863,11 +863,22 @@ impl DatabaseCatalog {
                     .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
                 // Which database this is, whatever its name: a backup of an
                 // earlier one of the name is told from its own by it.
-                super::identity::ensure(&path)
-                    .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
+                // One made here goes again when the create fails: left, it
+                // would make the directory look like one that holds data.
+                let kept = path.join(super::identity::IDENTITY_FILE).exists();
+                let forget = || {
+                    if !kept {
+                        let _ = std::fs::remove_file(path.join(super::identity::IDENTITY_FILE));
+                        let _ = std::fs::remove_file(path.join(format!("{}.partial", super::identity::IDENTITY_FILE)));
+                    }
+                };
+                super::identity::ensure(&path).map_err(|e| {
+                    forget();
+                    format!("could not create database \"{}\": {}", name, e)
+                })?;
                 // Refused as an error, not a panic: a panic here ends the
                 // client's session where it should answer the statement.
-                Database::try_new_named(&path.to_string_lossy(), false, name).await?
+                Database::try_new_named(&path.to_string_lossy(), false, name).await.inspect_err(|_| forget())?
             }
             None => Database::try_new_named("", true, name).await?,
         };
