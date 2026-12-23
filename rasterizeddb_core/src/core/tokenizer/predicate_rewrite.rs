@@ -4895,6 +4895,8 @@ pub fn lift_evaluated_operands(
     }
     let typed = typed_constants(clause, schema)?;
     let clause = typed.as_deref().unwrap_or(clause);
+    let ranges = range_casts_after_their_constants(clause);
+    let clause = ranges.as_deref().unwrap_or(clause);
     if !evaluated(clause, schema)
         && !char_lift_needed(clause, schema)
         && !reads_legacy_char(clause, schema)
@@ -4914,6 +4916,63 @@ pub fn lift_evaluated_operands(
         return Ok(clause.to_string());
     }
     lift_condition(clause, schema, 0)
+}
+
+/// `clause` with each `CAST('[1,5)' AS int4range)` as `'[1,5)'::int4range`,
+/// the form the scan reads beside a range column; `None` when it has none.
+fn range_casts_after_their_constants(clause: &str) -> Option<String> {
+    use crate::core::sql_scan::{contains_ignore_ascii_case, matching_close, quoted_end, skip_quoted, starts_with_keyword};
+    if !mentions_range(clause) || !contains_ignore_ascii_case(clause, b"cast") {
+        return None;
+    }
+    let bytes = clause.as_bytes();
+    let mut out = String::new();
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == LIFTED_OPEN {
+            i = bytes[i..].iter().position(|b| *b == LIFTED_CLOSE).map_or(bytes.len(), |p| i + p + 1);
+            continue;
+        }
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.') || b >= 0x80;
+        if !name(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let end = i + bytes[i..].iter().take_while(|b| name(**b)).count();
+        let open = end + bytes[end..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if clause[i..end].eq_ignore_ascii_case("CAST")
+            && bytes.get(open) == Some(&b'(')
+            && let Some(close) = matching_close(clause, open)
+        {
+            let inner = clause[open + 1..close].trim();
+            if inner.starts_with('\'') {
+                let past = quoted_end(inner.as_bytes(), 0, b'\'');
+                let rest = inner.get(past..).unwrap_or("").trim_start();
+                if starts_with_keyword(rest, "AS") {
+                    let ty = rest[2..].trim();
+                    if crate::core::rql::expr::cast_target(ty).is_some_and(|t| crate::core::rql::pg_functions::is_range(&t)) {
+                        out.push_str(&clause[copied..i]);
+                        out.push_str(&inner[..past]);
+                        out.push_str("::");
+                        out.push_str(ty);
+                        copied = close + 1;
+                        i = copied;
+                        continue;
+                    }
+                }
+            }
+        }
+        i = end;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&clause[copied..]);
+    Some(out)
 }
 
 /// Whether `ty` is an array type.
@@ -12138,6 +12197,16 @@ mod date_against_stamp_constant_tests {
             f(&format!("d BETWEEN '2024-01-01 00:00:00'::timestamp AND {t}")),
             "d BETWEEN '2024-01-01 00:00:00'::timestamp AND '2024-01-02'"
         );
+    }
+
+    #[test]
+    fn a_range_constant_under_cast_is_the_scans_own_form() {
+        let f = |c: &str| range_casts_after_their_constants(c);
+        assert_eq!(f("CAST('[1,5)' AS int4range) @> r AND id = 1").as_deref(), Some("'[1,5)'::int4range @> r AND id = 1"));
+        assert_eq!(f("r <@ cast ( '[1,5)' as INT4RANGE )").as_deref(), Some("r <@ '[1,5)'::INT4RANGE"));
+        for kept in ["CAST(lo AS int4range) @> r", "CAST('1' AS int) <@ int4range(1, 2)", "t = 'cast(''[1,2)'' as int4range)'", "id = 1"] {
+            assert_eq!(f(kept), None, "{kept}");
+        }
     }
 
     /// A date and a timestamp column under `IS [NOT] DISTINCT FROM`, or one
