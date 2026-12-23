@@ -25,7 +25,9 @@
 //! function is run by `rql::triggers`) and refused if called as a value.
 //!
 //! A procedure's body is its statements, run in order by `CALL` in the
-//! caller's transaction.
+//! caller's transaction, or in one of its own; a PL/pgSQL one's is run by
+//! `pgwire::trigger_exec`. What its `OUT` and `INOUT` parameters end with is
+//! the one row the `CALL` answers.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -80,6 +82,9 @@ pub struct Routine {
     /// Each parameter's name, "" when it has none (`$n` only).
     pub arg_names: Vec<String>,
     pub arg_types: Vec<String>,
+    /// How each parameter is passed: `i` in, `o` out, `b` both. Empty when
+    /// all are `IN`.
+    pub arg_modes: String,
     pub return_type: String,
     pub returns_set: bool,
     pub language: String,
@@ -98,7 +103,8 @@ pub struct Routine {
 impl Routine {
     /// The kind and the attributes as the `kind` column keeps them: `f` or
     /// `p`, then `s` for strict and the volatility when it is not the
-    /// default. A row written before the attributes were kept reads as a
+    /// default, then after a `#` the parameters' modes, `n` for in, when one
+    /// is not `IN`. A row written before the attributes were kept reads as a
     /// plain `f` or `p`, and a release from before them reads these as it
     /// read those: by the first letter.
     fn kind_code(&self) -> String {
@@ -111,14 +117,62 @@ impl Routine {
             's' => code.push('t'),
             _ => {}
         }
+        if !self.arg_modes.is_empty() {
+            code.push('#');
+            // (`i` is the attribute above to a release that knows no modes.)
+            code.push_str(&self.arg_modes.replace('i', "n"));
+        }
         code
+    }
+
+    /// Whether parameter `n` is `OUT` alone: a call gives it no value.
+    pub fn is_out(&self, n: usize) -> bool {
+        self.arg_modes.as_bytes().get(n) == Some(&b'o')
+    }
+
+    /// The parameters a call answers with, `OUT` and `INOUT`, by position.
+    pub fn outputs(&self) -> Vec<usize> {
+        self.arg_modes.bytes().enumerate().filter(|(_, mode)| *mode != b'i').map(|(n, _)| n).collect()
+    }
+
+    /// The row a `CALL` answers with, as the query that gives it: `value` of
+    /// the first, the second, … of [`Self::outputs`], each at its type.
+    pub fn output_row(&self, value: &dyn Fn(usize) -> String) -> Result<String, Refusal> {
+        let mut columns = Vec::new();
+        for (nth, n) in self.outputs().into_iter().enumerate() {
+            let name = match &self.arg_names[n] {
+                name if name.is_empty() => format!("column{}", nth + 1),
+                name => name.clone(),
+            };
+            let cast = cast_as(self, &value(nth), &self.arg_types[n])?;
+            columns.push(format!("{cast} AS {}", crate::core::rql::views::quote_ident(&name)));
+        }
+        Ok(format!("SELECT {}", columns.join(", ")))
     }
 
     /// The columns of `RETURNS TABLE (…)`, each with its type.
     fn table_columns(&self) -> Result<Option<Vec<(String, String)>>, Refusal> {
         let Some(list) = self.return_type.strip_prefix("table(").filter(|_| self.returns_set) else { return Ok(None) };
-        let (names, types) = parameters(list.strip_suffix(')').unwrap_or(list))?;
-        Ok(Some(names.into_iter().zip(types).collect()))
+        let (names, types, _) = parameters(list.strip_suffix(')').unwrap_or(list))?;
+        let kept = |ty: String| if self.keeps_modifiers() { ty } else { without_modifier(&ty) };
+        Ok(Some(names.into_iter().zip(types.into_iter().map(kept)).collect()))
+    }
+
+    /// Whether the lengths and precisions of its types hold: a JavaScript
+    /// function's say how its numbers are rounded.
+    fn keeps_modifiers(&self) -> bool {
+        self.language == crate::core::js::LANGUAGE
+    }
+
+    /// Its types as PostgreSQL keeps them ([`without_modifier`]); the columns
+    /// of a `RETURNS TABLE` as they are read ([`Self::table_columns`]).
+    fn of_plain_types(mut self) -> Self {
+        if !self.keeps_modifiers() {
+            for ty in self.arg_types.iter_mut().chain(std::iter::once(&mut self.return_type)) {
+                *ty = without_modifier(ty);
+            }
+        }
+        self
     }
 
     /// The key a routine is stored under: its name and argument count.
@@ -259,6 +313,25 @@ fn type_text(text: &str) -> String {
     out
 }
 
+/// `ty`, a parameter's or a result's, without its length or precision:
+/// PostgreSQL keeps none of them, and a `varchar(2)` parameter takes any text.
+/// `character` alone is one character long as a cast, so it is `bpchar` here.
+fn without_modifier(ty: &str) -> String {
+    let (base, after) = match (ty.find('('), ty.find(')')) {
+        (Some(open), Some(close)) if open < close => (ty[..open].trim_end(), &ty[close + 1..]),
+        _ => (ty, ""),
+    };
+    let whole = format!("{base}{after}");
+    let (name, dimensions) = whole.split_at(whole.find('[').unwrap_or(whole.len()));
+    match name.trim_end() {
+        "char" | "character" if dimensions.is_empty() => "bpchar".to_string(),
+        "varchar" | "character varying" | "char varying" | "bpchar" | "numeric" | "decimal" | "dec" | "interval" | "time"
+        | "time without time zone" | "time with time zone" | "timetz" | "timestamp" | "timestamp without time zone"
+        | "timestamp with time zone" | "timestamptz" => whole,
+        _ => ty.to_string(),
+    }
+}
+
 /// The words a parameter may open with that are not its name.
 const ARG_MODES: &[&str] = &["in", "out", "inout", "variadic"];
 
@@ -281,11 +354,13 @@ fn words_of(piece: &str) -> Vec<&str> {
     words
 }
 
-/// `(a int, b text DEFAULT 'x')` read as names and types. A parameter with
-/// one word is a type with no name.
-fn parameters(list: &str) -> Result<(Vec<String>, Vec<String>), Refusal> {
+/// `(a int, INOUT b text)` read as names, types and modes
+/// ([`Routine::arg_modes`]). A parameter with one word is a type with no
+/// name.
+fn parameters(list: &str) -> Result<(Vec<String>, Vec<String>, String), Refusal> {
     let mut names = Vec::new();
     let mut types = Vec::new();
+    let mut modes = String::new();
     for piece in crate::core::sql_scan::split_top_level(list, b',') {
         let piece = piece.trim();
         if piece.is_empty() {
@@ -298,9 +373,22 @@ fn parameters(list: &str) -> Result<(Vec<String>, Vec<String>), Refusal> {
         let mut words = words_of(piece);
         if words.first().is_some_and(|w| ARG_MODES.iter().any(|m| w.eq_ignore_ascii_case(m))) {
             let mode = words.remove(0).to_ascii_lowercase();
-            if mode != "in" {
-                return Err(("0A000", format!("{} parameters are not supported yet", mode.to_uppercase())));
+            // `IN OUT` is `INOUT`.
+            let both = mode == "in" && words.len() > 1 && words[0].eq_ignore_ascii_case("out");
+            if both {
+                words.remove(0);
             }
+            modes.push(match mode.as_str() {
+                "in" if !both => 'i',
+                "in" | "inout" => 'b',
+                "out" => 'o',
+                _ => return Err(("0A000", format!("{} parameters are not supported yet", mode.to_uppercase()))),
+            });
+            if words.is_empty() {
+                return Err(("42601", format!("syntax error at or near \"{piece}\"")));
+            }
+        } else {
+            modes.push('i');
         }
         // `name type …` unless the first word is itself a type (`int`, or a
         // multi-word one such as `double precision`).
@@ -314,7 +402,10 @@ fn parameters(list: &str) -> Result<(Vec<String>, Vec<String>), Refusal> {
             types.push(type_text(&words[1..].join(" ")));
         }
     }
-    Ok((names, types))
+    if modes.bytes().all(|mode| mode == b'i') {
+        modes.clear();
+    }
+    Ok((names, types, modes))
 }
 
 /// The body after `AS`: a dollar-quoted or single-quoted string's contents.
@@ -394,7 +485,10 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     let open = rest.find('(').ok_or_else(|| syntax("expected a parameter list"))?;
     let name = routine_name(&rest[..open]);
     let close = crate::core::sql_scan::matching_close(rest, open).ok_or_else(|| syntax("unbalanced parameter list"))?;
-    let (arg_names, arg_types) = parameters(&rest[open + 1..close])?;
+    let (arg_names, arg_types, arg_modes) = parameters(&rest[open + 1..close])?;
+    if kind == RoutineKind::Function && !arg_modes.is_empty() {
+        return Err(("0A000", "a function's OUT and INOUT parameters are not supported yet".to_string()));
+    }
     let mut tail = rest[close + 1..].trim();
 
     let mut return_type = String::new();
@@ -507,6 +601,9 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
     if !matches!(language.as_str(), "sql" | "plpgsql" | crate::core::js::LANGUAGE) {
         return Err(("42704", format!("language \"{language}\" does not exist")));
     }
+    if language == crate::core::js::LANGUAGE && !arg_modes.is_empty() {
+        return Err(("0A000", "a javascript procedure's OUT and INOUT parameters are not supported".to_string()));
+    }
     let body = body.ok_or_else(|| ("42P13", format!("no function body specified")))?;
     if kind == RoutineKind::Function && return_type.is_empty() {
         return Err(("42P13", "function result type must be specified".to_string()));
@@ -516,6 +613,7 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         kind,
         arg_names,
         arg_types,
+        arg_modes,
         return_type,
         returns_set,
         language,
@@ -523,7 +621,8 @@ fn parse_create(text: &str, kind: RoutineKind, or_replace: bool) -> Result<Routi
         strict,
         volatility,
         types: std::sync::Arc::default(),
-    };
+    }
+    .of_plain_types();
     Ok(RoutineStatement::Create { routine, or_replace, security_definer })
 }
 
@@ -548,7 +647,7 @@ fn parse_drop(text: &str, kind: RoutineKind) -> Result<RoutineStatement, Refusal
             Some(open) => {
                 let close = crate::core::sql_scan::matching_close(piece, open)
                     .ok_or_else(|| ("42601", "unbalanced argument list in DROP".to_string()))?;
-                let (_, types) = parameters(&piece[open + 1..close])?;
+                let (_, types, _) = parameters(&piece[open + 1..close])?;
                 targets.push((routine_name(&piece[..open]), Some(types.len())));
             }
             None => targets.push((routine_name(piece), None)),
@@ -618,7 +717,7 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
             let flag = |i: usize| row.columns.get(i).is_some_and(|c| c.data.into_slice().first().copied().unwrap_or(0) != 0);
             // `Routine::kind_code`.
             let code = text(1);
-            let attributes = code.get(1..).unwrap_or_default();
+            let (attributes, modes) = code.get(1..).unwrap_or_default().split_once('#').unwrap_or((code.get(1..).unwrap_or_default(), ""));
             Routine {
                 strict: attributes.contains('s'),
                 volatility: if attributes.contains('i') {
@@ -632,12 +731,14 @@ pub async fn load(database: &Arc<Database>, name: Option<&str>, tx: Option<TxId>
                 kind: if code.starts_with('p') { RoutineKind::Procedure } else { RoutineKind::Function },
                 arg_names: split_joined(&text(2)),
                 arg_types: split_joined(&text(3)),
+                arg_modes: modes.replace('n', "i"),
                 return_type: text(4),
                 returns_set: flag(5),
                 language: text(6),
                 body: text(7),
                 types: std::sync::Arc::default(),
             }
+            .of_plain_types()
         })
         .collect();
     read_types(database, &mut routines, tx).await?;
@@ -2085,6 +2186,21 @@ fn called(kind: RoutineKind, name: &str, found: &[Routine], args: &[String]) -> 
     Err(("42883", format!("{} {name}({}) does not exist", kind.noun(), types.join(", "))))
 }
 
+/// The query a `CALL` of a procedure with `OUT` or `INOUT` parameters is
+/// described as; `None` for any other statement.
+pub async fn described_call(database: &Arc<Database>, stmt: &str) -> Option<String> {
+    if !stmt.get(..4).is_some_and(|word| word.eq_ignore_ascii_case("CALL")) {
+        return None;
+    }
+    let Some(Ok(RoutineStatement::Call { name, args })) = parse_routine_statement(stmt) else { return None };
+    let found = load(database, Some(&name), None).await.ok()?;
+    let (routine, _) = called_procedure(&name, &found, &args).ok()?;
+    if routine.arg_modes.is_empty() {
+        return None;
+    }
+    routine.output_row(&|_| "NULL".to_string()).ok()
+}
+
 /// A procedure's statements with `args` put in for its parameters, for
 /// `CALL`. One that holds a query is computed before
 /// (`call_scope::holds_a_query`).
@@ -2112,6 +2228,38 @@ pub fn procedure_statements(routine: &Routine, args: &[String]) -> Result<Vec<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_procedures_parameters_keep_their_modes() {
+        let p = create("CREATE PROCEDURE p(a int, IN OUT b text, OUT int, INOUT c numeric) LANGUAGE sql AS 'SELECT 1, 2, 3'");
+        assert_eq!((p.arg_modes.as_str(), p.outputs()), ("ibob", vec![1, 2, 3]));
+        assert_eq!((p.arg_names[1].as_str(), p.arg_types[1].as_str()), ("b", "text"));
+        assert!(p.is_out(2) && !p.is_out(1) && !p.is_out(9));
+        assert_eq!(p.kind_code(), "p#nbob");
+        assert_eq!(
+            p.output_row(&|n| n.to_string()).unwrap(),
+            "SELECT CAST((0) AS text) AS \"b\", CAST((1) AS int) AS \"column2\", CAST((2) AS numeric) AS \"c\""
+        );
+        let plain = create("CREATE PROCEDURE p(IN a int) LANGUAGE sql AS 'SELECT 1'");
+        assert_eq!((plain.arg_modes.as_str(), plain.kind_code().as_str()), ("", "p"));
+        let refused = |sql: &str| parse_routine_statement(sql).unwrap().unwrap_err().0;
+        assert_eq!(refused("CREATE FUNCTION f(OUT a int) LANGUAGE sql AS 'SELECT 1'"), "0A000");
+        assert_eq!(refused("CREATE PROCEDURE p(VARIADIC a int[]) LANGUAGE sql AS 'SELECT 1'"), "0A000");
+    }
+
+    #[test]
+    fn a_length_or_a_precision_is_not_kept() {
+        let f = create(
+            "CREATE FUNCTION f(a varchar(2), b char, c numeric(4,1), d varchar(2)[], e bit(3), g timestamp(3) with time zone, h \"char\") \
+             RETURNS numeric(10, 2) LANGUAGE sql AS 'SELECT 1'",
+        );
+        assert_eq!(f.arg_types, ["varchar", "bpchar", "numeric", "varchar[]", "bit(3)", "timestamp with time zone", "\"char\""]);
+        assert_eq!(f.return_type, "numeric");
+        let f = create("CREATE FUNCTION f() RETURNS TABLE(a char(2), b numeric(4,1)) LANGUAGE sql AS 'SELECT 1, 2'");
+        assert_eq!(f.table_columns().unwrap().unwrap(), [("a".to_string(), "bpchar".to_string()), ("b".to_string(), "numeric".to_string())]);
+        let js = create("CREATE FUNCTION f(a int) RETURNS numeric(12,2) LANGUAGE javascript AS 'return a'");
+        assert_eq!(js.return_type, "numeric(12,2)");
+    }
 
     #[test]
     fn a_calls_named_arguments_go_to_their_parameters() {

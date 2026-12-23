@@ -15,6 +15,8 @@ pub(super) async fn handle_routine_statement<S>(
     state: &mut SessionState,
     stream: &mut S,
     parsed: Result<RoutineStatement, functions::Refusal>,
+    result_formats: &[i16],
+    omit_description: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -33,7 +35,7 @@ where
         }
         open_implicit_block(database, state);
     }
-    let ran = Box::pin(run_routine_statement(database, state, stream, statement)).await;
+    let ran = Box::pin(run_routine_statement(database, state, stream, statement, result_formats, omit_description)).await;
     if own_block {
         let done = matches!(ran, Ok(Some(_)));
         let ended = Box::pin(end_own_block(database, state, done)).await;
@@ -58,6 +60,8 @@ async fn run_routine_statement<S>(
     state: &mut SessionState,
     stream: &mut S,
     statement: RoutineStatement,
+    result_formats: &[i16],
+    omit_description: bool,
 ) -> io::Result<Option<&'static str>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -113,7 +117,7 @@ where
             if routine.language == "plpgsql"
                 && state.settings.get("check_function_bodies").and_then(|v| parse_bool_setting(v)) != Some(false)
                 && let Ok(block) = crate::core::rql::triggers::parse_plpgsql(&routine.body)
-                && let Some((code, message)) = crate::core::rql::plpgsql_conditions::unknown_condition(&block.body)
+                && let Some((code, message)) = crate::core::rql::plpgsql_conditions::refused_body(&block.body)
             {
                 return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
@@ -173,9 +177,11 @@ where
             for (name, arity) in targets {
                 let found = functions::load(database, Some(&name), tx).await.unwrap_or_default();
                 let overloads = found.len();
+                // PostgreSQL takes its types with the `OUT` ones or without.
+                let given = |r: &functions::Routine| (0..r.arg_types.len()).filter(|n| !r.is_out(*n)).count();
                 let matching: Vec<_> = found
                     .into_iter()
-                    .filter(|r| r.kind == kind && arity.is_none_or(|n| r.arg_types.len() == n))
+                    .filter(|r| r.kind == kind && arity.is_none_or(|n| r.arg_types.len() == n || given(r) == n))
                     .collect();
                 if matching.is_empty() {
                     if if_exists {
@@ -256,64 +262,151 @@ where
                 Ok(called) => called,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),
             };
-            if !state.principal.may_administer() && state.role_rights() {
-                // Unreadable, refused: no checks are skipped (R0).
-                let allowed = crate::core::rql::privileges::load_shared(database, tx).await.is_ok_and(|rows| {
-                    crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &format!("@procedure:{}", routine.name))
-                });
-                if !allowed {
-                    return fail_statement(state, stream, "42501", &format!("permission denied for procedure {}", routine.name)).await.map(|()| None);
-                }
+            if let Err((code, message)) = may_call(database, state, &routine).await {
+                return fail_statement(state, stream, code, &message).await.map(|()| None);
             }
-            // A SECURITY DEFINER procedure's body runs as its owner, but its
-            // arguments are the caller's: computed first, or a query written
-            // as one would read with the owner's rights.
-            let key = format!("@procedure:{}", routine.name);
-            let definer = match crate::core::rql::privileges::load_settled(database, tx).await {
-                Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &key),
-                Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None),
-            };
-            // So is any procedure's argument that holds a query: put in the
-            // body, it read the rows the body writes.
-            for (n, arg) in args.iter_mut().enumerate() {
-                if !definer && !crate::core::rql::call_scope::holds_a_query(arg) {
-                    continue;
-                }
-                let ty = routine.arg_types.get(n).map(String::as_str).filter(|t| !t.is_empty()).unwrap_or("text");
-                let cast = match functions::cast_as(&routine, arg, ty) {
-                    Ok(cast) => cast,
-                    Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),
-                };
-                match Box::pin(super::trigger_exec::value_of(database, state, &cast)).await? {
-                    Ok(value) => *arg = super::trigger_exec::literal(&value, None),
+            // What it answers with: one row, when it has `OUT` parameters.
+            let outputs: Vec<Option<String>> = if routine.language == "plpgsql" {
+                match super::trigger_exec::run_procedure(database, state, &routine, &args).await? {
+                    Ok(outputs) => outputs.into_iter().map(|(_, _, value)| value).collect(),
                     Err((code, message)) => return fail_statement(state, stream, &code, &message).await.map(|()| None),
                 }
-            }
-            let statements = match functions::procedure_statements(&routine, &args) {
-                Ok(statements) => statements,
-                Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),
-            };
-            let before = match policy_paths::enter_definer(database, state, &key).await {
-                Ok(before) => before,
-                Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),
-            };
-            // In the caller's transaction, one statement after another; the
-            // first failure is the CALL's. The body is a client's text.
-            let around = policy_paths::enter_body(state);
-            let mut ran = Ok(Ok(String::new()));
-            for sql in statements {
-                ran = Box::pin(policy_paths::run_client_statement(database, state, &sql)).await;
-                if !matches!(ran, Ok(Ok(_))) {
-                    break;
+            } else {
+                match run_sql_procedure(database, state, &routine, &mut args).await? {
+                    Ok(outputs) => outputs,
+                    Err((code, message)) => return fail_statement(state, stream, &code, &message).await.map(|()| None),
                 }
-            }
-            policy_paths::leave_body(state, around);
-            policy_paths::leave_definer(state, before);
-            // (A refusal made before a statement ran has failed no block yet.)
-            if let Err(e) = ran? {
-                return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
+            };
+            if !routine.arg_modes.is_empty() {
+                let value = |n: usize| super::trigger_exec::literal(outputs.get(n).unwrap_or(&None), None);
+                let row = routine.output_row(&value);
+                let row = match row {
+                    Ok(row) => row,
+                    Err((code, message)) => return fail_statement(state, stream, code, &message).await.map(|()| None),
+                };
+                if let Err(e) = super::trigger_exec::answer_row(database, state, stream, &row, result_formats, omit_description).await? {
+                    return fail_statement(state, stream, sqlstate_for(&e), &e).await.map(|()| None);
+                }
             }
             Ok(Some("CALL"))
         }
     }
+}
+
+/// Whether the session's role may call `routine`.
+pub(super) async fn may_call(
+    database: &Arc<Database>,
+    state: &SessionState,
+    routine: &functions::Routine,
+) -> Result<(), functions::Refusal> {
+    if state.principal.may_administer() || !state.role_rights() {
+        return Ok(());
+    }
+    // Unreadable, refused: no checks are skipped (R0).
+    let allowed = crate::core::rql::privileges::load_shared(database, state.current_tx()).await.is_ok_and(|rows| {
+        crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &format!("@procedure:{}", routine.name))
+    });
+    if allowed { Ok(()) } else { Err(("42501", format!("permission denied for procedure {}", routine.name))) }
+}
+
+/// Runs a procedure in SQL, or a JavaScript one, one statement after another:
+/// the first failure is the `CALL`'s. Outside a transaction its statements
+/// are one, as in PostgreSQL: one that failed takes back those before it.
+/// What its last statement answers is its `OUT` parameters' values.
+async fn run_sql_procedure(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    routine: &functions::Routine,
+    args: &mut [String],
+) -> io::Result<Result<Vec<Option<String>>, super::trigger_exec::Failure>> {
+    let owned = |(code, message): functions::Refusal| (code.to_string(), message);
+    // A SECURITY DEFINER procedure's body runs as its owner, but its
+    // arguments are the caller's: computed first, or a query written as one
+    // would read with the owner's rights.
+    let key = format!("@procedure:{}", routine.name);
+    let definer = match crate::core::rql::privileges::load_settled(database, state.current_tx()).await {
+        Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &key),
+        Err(e) => return Ok(Err((sqlstate_for(&e).to_string(), e))),
+    };
+    // So is any procedure's argument that holds a query: put in the body, it
+    // read the rows the body writes. And one that computes, for a body that
+    // may read it twice.
+    for (n, arg) in args.iter_mut().enumerate() {
+        if routine.is_out(n) {
+            *arg = "NULL".to_string();
+            continue;
+        }
+        let volatile = crate::core::rql::generated::is_volatile(arg);
+        if !definer && !volatile && !crate::core::rql::call_scope::holds_a_query(arg) {
+            continue;
+        }
+        let ty = routine.arg_types.get(n).map(String::as_str).filter(|t| !t.is_empty()).unwrap_or("text");
+        let cast = match functions::cast_as(routine, arg, ty) {
+            Ok(cast) => cast,
+            Err(e) => return Ok(Err(owned(e))),
+        };
+        match Box::pin(super::trigger_exec::value_of(database, state, &cast)).await? {
+            Ok(value) => *arg = super::trigger_exec::literal(&value, None),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    let statements = match functions::procedure_statements(routine, args) {
+        Ok(statements) => statements,
+        Err(e) => return Ok(Err(owned(e))),
+    };
+    // Its transaction is its caller's, and so is the end of it.
+    let ends = |sql: &String| {
+        let first = crate::core::sql_scan::after_leading_comments(sql).split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+        ["BEGIN", "START", "COMMIT", "ROLLBACK", "END", "ABORT", "SAVEPOINT", "RELEASE"].iter().find(|w| first.eq_ignore_ascii_case(w)).copied()
+    };
+    if let Some(word) = statements.iter().find_map(ends) {
+        return Ok(Err(("0A000".into(), format!("{word} is not allowed in an SQL function"))));
+    }
+    let own_block = state.transaction.is_none() && statements.len() > 1 && statements.iter().all(|sql| opens_an_implicit_block(sql));
+    if own_block && let Err(e) = Box::pin(view_statements::open_own_block(database, state)).await? {
+        return Ok(Err(super::trigger_exec::failure(e)));
+    }
+    let before = match policy_paths::enter_definer(database, state, &key).await {
+        Ok(before) => before,
+        Err(e) => {
+            if own_block {
+                let _ = Box::pin(end_own_block(database, state, false)).await;
+            }
+            return Ok(Err(owned(e)));
+        }
+    };
+    // The body is a client's text.
+    let around = policy_paths::enter_body(state);
+    let outputs = routine.outputs().len();
+    let last = statements.len();
+    let mut ran = Ok(Ok(Vec::new()));
+    for (n, sql) in statements.iter().enumerate() {
+        ran = if outputs > 0 && n + 1 == last {
+            Box::pin(super::trigger_exec::query_as_caller(database, state, sql, &[]))
+                .await
+                .map(|ran| ran.map(|found| found.rows.into_iter().next().unwrap_or_else(|| vec![None; outputs])))
+        } else {
+            Box::pin(policy_paths::run_client_statement(database, state, sql)).await.map(|ran| ran.map(|_| Vec::new()))
+        };
+        if !matches!(ran, Ok(Ok(_))) {
+            break;
+        }
+    }
+    policy_paths::leave_body(state, around);
+    policy_paths::leave_definer(state, before);
+    if own_block {
+        let done = matches!(ran, Ok(Ok(_)));
+        let ended = Box::pin(end_own_block(database, state, done)).await;
+        if done && let Err(e) = ended {
+            return Ok(Err(owned(e)));
+        }
+    }
+    // (A refusal made before a statement ran has failed no block yet.)
+    Ok(match ran? {
+        Ok(row) if row.len() != outputs => {
+            Err(("42P13".into(), format!("return type mismatch in function declared to return record: {} of {outputs} columns", row.len())))
+        }
+        Ok(row) => Ok(row),
+        Err(e) => Err(super::trigger_exec::failure(e)),
+    })
 }

@@ -1,7 +1,7 @@
 //! The condition names of PL/pgSQL's `EXCEPTION WHEN`: which errors one takes,
 //! and the refusal of one PostgreSQL does not know.
 
-use crate::core::rql::triggers::PlStmt;
+use crate::core::rql::triggers::{PlStmt, TURN};
 
 /// PostgreSQL 18's condition names with their SQLSTATEs (`errcodes.txt`, its
 /// errors only: a handler can name no warning). A name listed twice takes
@@ -276,7 +276,16 @@ pub(crate) fn takes(condition: &str, code: &str) -> bool {
     NAMES.iter().any(|(name, named)| *name == condition && covers(named))
 }
 
-fn is_sqlstate(condition: &str) -> bool {
+/// The SQLSTATE of the condition a `RAISE` names, by its name or as its five
+/// characters; `None` for one PostgreSQL does not know.
+pub(crate) fn code_of(condition: &str) -> Option<&str> {
+    if is_sqlstate(condition) {
+        return Some(condition);
+    }
+    NAMES.iter().find(|(name, _)| *name == condition).map(|(_, code)| *code)
+}
+
+pub(crate) fn is_sqlstate(condition: &str) -> bool {
     condition.len() == 5 && condition.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
@@ -290,12 +299,80 @@ pub(crate) fn unknown_condition(body: &[PlStmt]) -> Option<(&'static str, String
         PlStmt::Block { body, handlers } => unknown_condition(body).or_else(|| {
             handlers.iter().find_map(|(conditions, run)| conditions.iter().find_map(|c| refusal(c)).or_else(|| unknown_condition(run)))
         }),
-        PlStmt::If { branches, otherwise } => {
+        PlStmt::If { branches, otherwise } | PlStmt::Case { branches, otherwise, .. } => {
             branches.iter().find_map(|(_, run)| unknown_condition(run)).or_else(|| unknown_condition(otherwise))
         }
-        PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } => unknown_condition(body),
+        PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } | PlStmt::Named { body, .. } => {
+            unknown_condition(body)
+        }
+        PlStmt::Scoped { block, .. } => unknown_condition(std::slice::from_ref(&**block)),
+        PlStmt::Raise { condition: Some(condition), .. } if code_of(condition).is_none() => {
+            Some(("42704", format!("unrecognized exception condition \"{condition}\"")))
+        }
         _ => None,
     })
+}
+
+/// What is refused of a body where it is written: [`unknown_condition`], and
+/// an `EXIT` or a `CONTINUE` with nothing to leave.
+pub(crate) fn refused_body(body: &[PlStmt]) -> Option<(&'static str, String)> {
+    unknown_condition(body).or_else(|| unplaced_leave(body, &mut Vec::new(), false).map(|message| ("42601", message)))
+}
+
+pub(crate) fn outside_a_loop(exit: bool) -> &'static str {
+    if exit { "EXIT cannot be used outside a loop, unless it has a label" } else { "CONTINUE cannot be used outside a loop" }
+}
+
+/// `labels`: those around `body`, each with whether it is a loop's.
+fn unplaced_leave<'a>(body: &'a [PlStmt], labels: &mut Vec<(&'a str, bool)>, in_loop: bool) -> Option<String> {
+    crate::core::stack_limit::must();
+    for stmt in body {
+        let found = match stmt {
+            PlStmt::Leave { exit, label: None, .. } => (!in_loop).then(|| outside_a_loop(*exit).to_string()),
+            PlStmt::Leave { exit, label: Some(label), .. } => {
+                let label = if *exit { label.as_str() } else { label.strip_suffix(TURN).unwrap_or(label) };
+                match labels.iter().rev().find(|(name, _)| *name == label) {
+                    None => Some(format!("there is no label \"{label}\" attached to any block or loop enclosing this statement")),
+                    Some((_, false)) if !exit => Some(format!("block label \"{label}\" cannot be used in CONTINUE")),
+                    Some(_) => None,
+                }
+            }
+            // The body of a labelled loop: the label is on the loop.
+            PlStmt::Named { label, body } if label.ends_with(TURN) => unplaced_leave(body, labels, in_loop),
+            PlStmt::Named { label, body } => {
+                let turn = match body.as_slice() {
+                    [PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. }] => body.first(),
+                    _ => None,
+                };
+                let is_loop = matches!(turn, Some(PlStmt::Named { label: turn, .. }) if turn.strip_suffix(TURN) == Some(label.as_str()));
+                labels.push((label.as_str(), is_loop));
+                let found = unplaced_leave(body, labels, in_loop);
+                labels.pop();
+                found
+            }
+            PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } => unplaced_leave(body, labels, true),
+            PlStmt::Block { body, handlers } => {
+                let mut found = unplaced_leave(body, labels, in_loop);
+                for (_, run) in handlers {
+                    found = found.or_else(|| unplaced_leave(run, labels, in_loop));
+                }
+                found
+            }
+            PlStmt::If { branches, otherwise } | PlStmt::Case { branches, otherwise, .. } => {
+                let mut found = None;
+                for run in branches.iter().map(|(_, run)| run).chain(std::iter::once(otherwise)) {
+                    found = found.or_else(|| unplaced_leave(run, labels, in_loop));
+                }
+                found
+            }
+            PlStmt::Scoped { block, .. } => unplaced_leave(std::slice::from_ref(&**block), labels, in_loop),
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
 }
 
 fn refusal(condition: &str) -> Option<(&'static str, String)> {
@@ -332,6 +409,25 @@ mod tests {
     }
 
     #[test]
+    fn an_exit_has_something_to_leave() {
+        let said = |body: &str| refused_body(&parse_plpgsql(body).unwrap().body).map(|(_, message)| message).unwrap_or_default();
+        for (body, message) in [
+            ("BEGIN EXIT; END", "EXIT cannot be used outside a loop, unless it has a label"),
+            ("BEGIN IF true THEN CONTINUE; END IF; END", "CONTINUE cannot be used outside a loop"),
+            ("BEGIN <<b>> BEGIN CONTINUE b; END; END", "block label \"b\" cannot be used in CONTINUE"),
+            ("<<o>> BEGIN LOOP CONTINUE o; END LOOP; END", "block label \"o\" cannot be used in CONTINUE"),
+            ("BEGIN LOOP EXIT zz; END LOOP; END", "there is no label \"zz\" attached to any block or loop enclosing this statement"),
+            ("BEGIN <<a>> LOOP EXIT; END LOOP; EXIT a; END", "there is no label \"a\" attached to any block or loop enclosing this statement"),
+            ("<<o>> BEGIN LOOP EXIT o; END LOOP; END", ""),
+            ("<<o>> BEGIN EXIT o; END", ""),
+            ("BEGIN <<a>> LOOP LOOP CONTINUE a; EXIT a; EXIT; END LOOP; END LOOP; END", ""),
+            ("BEGIN <<b>> BEGIN NULL; EXCEPTION WHEN others THEN EXIT b; END; END", ""),
+        ] {
+            assert_eq!(said(body), message, "{body}");
+        }
+    }
+
+    #[test]
     fn an_unknown_condition_is_found_wherever_it_stands() {
         let refused = |body: &str| unknown_condition(&parse_plpgsql(body).unwrap().body).map(|(code, _)| code);
         for handler in ["others", "fdw_error OR \"division_by_zero\"", "Unique_Violation", "SQLSTATE '22012'"] {
@@ -347,5 +443,8 @@ mod tests {
             assert_eq!(refused(body), Some("42704"), "{body}");
         }
         assert_eq!(refused("BEGIN NULL; EXCEPTION WHEN SQLSTATE '22' THEN NULL; END"), Some("42601"));
+        assert_eq!(refused("BEGIN RAISE no_such_thing; END"), Some("42704"));
+        assert_eq!(refused("BEGIN DECLARE BEGIN RAISE NOTICE others USING HINT = 'h'; END; END"), Some("42704"));
+        assert_eq!(refused("BEGIN RAISE unique_violation; RAISE SQLSTATE '45000'; END"), None);
     }
 }

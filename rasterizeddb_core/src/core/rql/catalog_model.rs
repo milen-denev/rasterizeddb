@@ -30,7 +30,7 @@ use crate::core::row::schema::{SchemaField, TableSchema};
 mod objects;
 mod relations;
 
-pub(crate) use objects::{Described, ProcRow, UserTypes, trigger_definition, typed_columns, view_columns};
+pub(crate) use objects::{Described, ProcRow, UserTypes, mode_word, trigger_definition, typed_columns, view_columns};
 pub(crate) use relations::{information_schema_names, names as tool_relations};
 
 /// `pg_catalog`'s oid.
@@ -3260,13 +3260,17 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 // `t`, after the parameters.
                 let names: Vec<String> =
                     p.arg_names.iter().cloned().chain(p.table_columns.iter().map(|(name, _)| name.clone())).collect();
-                let (types, modes) = if p.table_columns.is_empty() {
+                let (types, modes) = if !p.arg_modes.is_empty() {
+                    let modes = p.arg_modes.chars().map(|mode| mode.to_string()).collect();
+                    (V::A(p.arg_oids.clone()), V::TA(modes))
+                } else if p.table_columns.is_empty() {
                     (V::N, V::N)
                 } else {
                     let types = p.arg_oids.iter().copied().chain(p.table_columns.iter().map(|(_, oid)| *oid)).collect();
                     let modes = p.arg_oids.iter().map(|_| "i").chain(p.table_columns.iter().map(|_| "t"));
                     (V::A(types), V::TA(modes.map(str::to_string).collect()))
                 };
+                let given = p.given_oids();
                 rows.push(vec![
                     V::I(p.oid),
                     t(&p.name),
@@ -3276,12 +3280,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     t(p.kind),
                     V::I(p.result_oid),
                     V::B(p.returns_set),
-                    V::I(p.arg_oids.len() as i64),
-                    t(p.arg_oids
-                        .iter()
-                        .map(i64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" ")),
+                    V::I(given.len() as i64),
+                    t(given.iter().map(i64::to_string).collect::<Vec<_>>().join(" ")),
                     t(p.volatility.to_string()),
                     t(&p.body),
                     V::B(p.definer),
@@ -4270,6 +4270,7 @@ mod tests {
                 arguments: "x numeric".to_string(),
                 arg_oids: vec![1700],
                 arg_names: vec!["x".to_string()],
+                arg_modes: String::new(),
                 table_columns: vec![("total".to_string(), 1700)],
                 returns_set: true,
                 language: "sql".to_string(),

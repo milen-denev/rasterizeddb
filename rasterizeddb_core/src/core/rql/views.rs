@@ -975,32 +975,119 @@ pub fn query_deps(query: &str) -> Vec<String> {
 /// value of its own ([`names_defined`]). With `utc` the constants
 /// are UTC's, those of a view a UTC session made.
 pub async fn constants_with_offsets(database: &Arc<Database>, query: &str, utc: bool, tx: Option<TxId>) -> Result<String, String> {
-    use crate::core::db_type::DbType;
     if !query.contains('\'') {
         return Ok(query.to_string());
     }
+    let kinds = column_kinds(database, query_deps(query), tx).await?;
+    let defined = names_defined(query);
+    let instant = |name: &str, at: usize| kind_at(&kinds, &defined, name, at) == Some(crate::core::db_type::DbType::DATETIME);
+    let read = || crate::core::sql_scan::literals_as_instants_at(query, &instant).into_owned();
+    Ok(if utc { crate::core::session_zone::in_utc(read) } else { read() })
+}
+
+/// `stmt`, a `CREATE`, an `ALTER` or a `PREPARE`, with each date or timestamp
+/// constant in it that says `now`, `today`, `tomorrow` or `yesterday` written
+/// as the value it has now, as PostgreSQL reads it when a view, a policy or
+/// a trigger's `WHEN` is made: a view of `d = 'today'` answered for another
+/// day tomorrow. A constant's type is the one it is cast to, or that of the
+/// column it is compared with. The text of a function's body is left, which
+/// is read as it runs. `None` when there is nothing to change.
+///
+/// Boxed and its type hidden: every statement's future holds it.
+pub fn words_as_constants<'a>(
+    database: &'a Arc<Database>,
+    stmt: &'a str,
+    tx: Option<TxId>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>> + Send + 'a>> {
+    Box::pin(async move {
+        use crate::core::rql::lock_set::{Tok, tokens_spanned, word_text};
+        let (names, query) = {
+            let (toks, spans) = tokens_spanned(stmt);
+            let is = |k: usize, word: &str| {
+                matches!(toks.get(k), Some(Tok::Word { text, quoted: false }) if text.eq_ignore_ascii_case(word))
+            };
+            let punct = |k: usize, c: char| matches!(toks.get(k), Some(Tok::Punct(p)) if *p == c);
+            // A policy and a trigger are made on a table, and hold a query
+            // in parentheses at most: their `FOR UPDATE` is none.
+            let on_table = (1..5).any(|k| is(k, "TRIGGER") || is(k, "POLICY"));
+            let query = (1..toks.len()).find(|&k| {
+                if on_table {
+                    return is(k, "SELECT") && punct(k - 1, '(');
+                }
+                ["SELECT", "VALUES", "INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| is(k, w)) || (is(k, "WITH") && !punct(k + 1, '('))
+            });
+            let query = query.map(|k| spans[k].start);
+            let mut names = query.map(|from| query_deps(&stmt[from..])).unwrap_or_default();
+            if let Some(on) = (1..toks.len()).find(|&k| on_table && is(k, "ON")) {
+                let mut at = on + 1;
+                while punct(at + 1, '.') {
+                    at += 2;
+                }
+                if let Some(Tok::Word { text, quoted }) = toks.get(at) {
+                    let name = word_text(text, *quoted).to_ascii_lowercase();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            (names, query)
+        };
+        let kinds = column_kinds(database, names, tx).await?;
+        let defined: Vec<_> = query.map_or_else(Vec::new, |from| {
+            names_defined(&stmt[from..]).into_iter().map(|(name, unseen)| (name, unseen.start + from..unseen.end.saturating_add(from))).collect()
+        });
+        Ok(crate::core::date_input::freeze_words_at(stmt, None, &|name, at| kind_at(&kinds, &defined, name, at)))
+    })
+}
+
+/// The type `kinds` ([`column_kinds`]) gives the column `name` that stands
+/// at `at` in a query whose own names are `defined` ([`names_defined`]).
+fn kind_at(
+    kinds: &std::collections::HashMap<String, Option<crate::core::db_type::DbType>>,
+    defined: &[(String, std::ops::Range<usize>)],
+    name: &str,
+    at: usize,
+) -> Option<crate::core::db_type::DbType> {
+    let name = name.to_ascii_lowercase();
+    if defined.iter().any(|(own, unseen)| *own == name && !unseen.contains(&at)) {
+        return None;
+    }
+    kinds.get(&name).cloned().flatten()
+}
+
+/// The type of each column, by its name in lower case, of the relations
+/// `left` names, through the views among them. `None` for a name two of them
+/// give two types, or one a view gives a value of its own.
+async fn column_kinds(
+    database: &Arc<Database>,
+    mut left: Vec<String>,
+    tx: Option<TxId>,
+) -> Result<std::collections::HashMap<String, Option<crate::core::db_type::DbType>>, String> {
+    use crate::core::db_type::DbType;
     let mut seen: Vec<String> = Vec::new();
-    let mut left = query_deps(query);
-    let mut kinds: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    let mut kinds: std::collections::HashMap<String, Option<DbType>> = std::collections::HashMap::new();
     while let Some(name) = left.pop() {
         if seen.contains(&name) {
             continue;
         }
-        let columns: Option<Vec<(String, bool)>> = database.schema_view(&name).map(|table| {
+        let columns: Option<Vec<(String, DbType)>> = database.schema_view(&name).map(|table| {
             let live = table.schema().fields.iter().filter(|f| !f.is_deleted);
-            live.map(|f| (f.name.to_ascii_lowercase(), f.literal_type() == DbType::DATETIME)).collect()
+            live.map(|f| (f.name.to_ascii_lowercase(), f.literal_type())).collect()
         });
         match columns {
             Some(columns) => {
-                for (column, instant) in columns {
-                    kinds.entry(column).and_modify(|i| *i &= instant).or_insert(instant);
+                for (column, own) in columns {
+                    let known = kinds.entry(column).or_insert_with(|| Some(own.clone()));
+                    if known.as_ref() != Some(&own) {
+                        *known = None;
+                    }
                 }
             }
             None => {
                 if let Some(view) = lookup(database, &name, tx).await? {
                     // What the view itself names is not its tables' column.
                     for (defined, _) in names_defined(&view.definition) {
-                        kinds.insert(defined, false);
+                        kinds.insert(defined, None);
                     }
                     left.extend(view.deps);
                 }
@@ -1008,14 +1095,7 @@ pub async fn constants_with_offsets(database: &Arc<Database>, query: &str, utc: 
         }
         seen.push(name);
     }
-    let defined = names_defined(query);
-    let instant = |name: &str, at: usize| {
-        let name = name.to_ascii_lowercase();
-        kinds.get(&name).copied().unwrap_or(false)
-            && !defined.iter().any(|(own, unseen)| *own == name && !unseen.contains(&at))
-    };
-    let read = || crate::core::sql_scan::literals_as_instants_at(query, &instant).into_owned();
-    Ok(if utc { crate::core::session_zone::in_utc(read) } else { read() })
+    Ok(kinds)
 }
 
 /// The names `query` gives to values of its own, lowercased, each with the

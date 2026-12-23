@@ -2535,6 +2535,9 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 "COALESCE" | "LEAST" | "GREATEST" | "NULLIF"
             ) {
                 infinite_literals(&mut args.iter_mut().collect::<Vec<_>>());
+                if upper_name != "NULLIF" {
+                    numeric_literals(&mut args.iter_mut().collect::<Vec<_>>());
+                }
                 unify_literal_types(&mut args);
             }
             return match upper_name.as_str() {
@@ -3157,7 +3160,9 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         return Err("CASE has no WHEN".to_string());
     }
     // The simple form, `CASE x WHEN v THEN …`: each arm is `x = v`, so a
-    // NULL `x` takes no arm, as in PostgreSQL. `x` is read once per arm.
+    // NULL `x` takes no arm, as in PostgreSQL. `x` is written once per arm;
+    // one that is another value at each call is computed for the first alone
+    // (`compared_once`, below).
     let subject = text[4..first_when].trim();
     let subject = (!subject.is_empty()).then_some(subject);
 
@@ -3193,8 +3198,15 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
         whens.push((condition, arm_value(&text[then_end..until(k + 1)], schema)?));
         k += 2;
     }
+    if let Some(subject) = subject.filter(|s| answers_anew(s)) {
+        let comparisons = whens.iter_mut().filter_map(|(c, _)| if let Cond::Cmp(c) = c { Some(c) } else { None }).collect();
+        compared_once(text, subject, comparisons, schema);
+    }
 
     infinite_literals(
+        &mut whens.iter_mut().map(|(_, e)| e).chain(otherwise.iter_mut().map(|b| b.as_mut())).collect::<Vec<_>>(),
+    );
+    numeric_literals(
         &mut whens.iter_mut().map(|(_, e)| e).chain(otherwise.iter_mut().map(|b| b.as_mut())).collect::<Vec<_>>(),
     );
     check_branch_types(
@@ -3392,8 +3404,10 @@ fn in_or_between(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, Str
                 Some(cast) => format!("{left}::{cast}"),
                 None => left,
             };
-            if let Some(any) = in_computed_once(&left, &items, schema) {
-                return Ok(Some(wrap(any, negated)));
+            if answers_anew(&left) || items.iter().any(|item| answers_anew(item)) {
+                if let Some(any) = in_computed_once(text, &left, &items, schema)? {
+                    return Ok(Some(wrap(any, negated)));
+                }
             }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
@@ -3565,15 +3579,75 @@ fn compared_with_array(left: Expr, op: &str, array: Expr, all: bool) -> Cond {
     })
 }
 
-/// `x IN (a, b, …)` over numbers as `x = ANY (ARRAY[a, b, …])`, for an `x`
-/// that is another value at each call: `nextval('s') IN (7, 8)`, `random() IN
-/// (0, 1)`. As a comparison per item it was computed for each of them. `None`
-/// for any other list.
-fn in_computed_once(left: &str, items: &[String], schema: &[SchemaField]) -> Option<Cond> {
-    let calls = |name: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(left, name);
-    if items.len() < 2 || !(calls(b"nextval") || calls(b"setval") || crate::core::rql::replicated_values::calls_volatile(left)) {
-        return None;
+/// Whether `text` calls a function whose every call is another value, or has
+/// an effect of its own: `nextval('s')`, `random()`.
+pub(crate) fn answers_anew(text: &str) -> bool {
+    crate::core::rql::generated::moves_a_sequence(text) || crate::core::rql::replicated_values::calls_volatile(text)
+}
+
+/// The comparisons of `subject` that `text`, a simple `CASE` or an `IN`
+/// list, is read as, made to compute `subject` for the first of them alone:
+/// `CASE nextval('s') WHEN 1 … WHEN 2 …` drew a number per arm, and took the
+/// `ELSE` for a value an arm named. They are evaluated in this order, each
+/// only after the one before it.
+fn compared_once(text: &str, subject: &str, mut comparisons: Vec<&mut Condition>, schema: &[SchemaField]) {
+    use crate::core::rql::pg_functions::PgFunc;
+    use std::hash::{Hash, Hasher};
+    let Ok(read) = parse(subject, schema) else { return };
+    // A comparison that changed its left side (a padded text) reads its own.
+    let shape = format!("{read:?}");
+    if comparisons.len() < 2 || comparisons.iter().any(|c| format!("{:?}", c.left) != shape) {
+        return;
     }
+    // By the text, so that the same text read twice is the same expression
+    // (`Expr::Truth`). No text holds itself, so no nested one shares it.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let number = Expr::Literal { bytes: (hasher.finish() as i64).to_le_bytes().to_vec(), db_type: DbType::I64 };
+    let ty = if yields_timestamp(&read) { DbType::TIMESTAMP } else { static_type(&read) };
+    let again = vec![number.clone(), Expr::Cast(Box::new(Expr::Null), ty)];
+    for (i, comparison) in comparisons.iter_mut().enumerate() {
+        *comparison.left = if i == 0 {
+            Expr::Call(TextFunc::Pg(PgFunc::Kept), vec![number.clone(), read.clone()])
+        } else {
+            Expr::Call(TextFunc::Pg(PgFunc::KeptAgain), again.clone())
+        };
+    }
+}
+
+/// `x IN (a, b, …)` where `x` or an item is another value at each call:
+/// `nextval('s') IN (7, 8)`, `random() IN (0, 1)`. As a comparison per item
+/// `x` was computed for each of them, and an item after the first match not
+/// at all. As PostgreSQL reads it: the items that name no column are one
+/// array, `x = ANY (ARRAY[a, b, …])`, when there are two or more, and every
+/// other is a comparison of its own, which computes `x` for itself. `None`
+/// when each item is such a comparison.
+fn in_computed_once(text: &str, left: &str, items: &[String], schema: &[SchemaField]) -> Result<Option<Cond>, String> {
+    let names_column = |item: &String| parse(item, schema).is_ok_and(|e| !columns_of(&e).is_empty());
+    let (own, listed): (Vec<String>, Vec<String>) = items.iter().cloned().partition(names_column);
+    if listed.len() < 2 {
+        return Ok(None);
+    }
+    let compared = |items: &[String]| -> Result<Vec<Condition>, String> {
+        items.iter().map(|item| parse_condition(&format!("{} = {}", left, item.trim()), schema)).collect()
+    };
+    let mut parts = Vec::with_capacity(own.len() + 1);
+    match in_number_array(left, &listed, schema) {
+        Some(any) => parts.push(any),
+        None => {
+            let mut comparisons = compared(&listed)?;
+            if answers_anew(left) {
+                compared_once(text, left, comparisons.iter_mut().collect(), schema);
+            }
+            parts.extend(comparisons.into_iter().map(Cond::Cmp));
+        }
+    }
+    parts.extend(compared(&own)?.into_iter().map(Cond::Cmp));
+    Ok(Some(if parts.len() == 1 { parts.pop().expect("one") } else { Cond::Or(parts) }))
+}
+
+/// `left = ANY (ARRAY[items])` over numbers. `None` for any other list.
+fn in_number_array(left: &str, items: &[String], schema: &[SchemaField]) -> Option<Cond> {
     let number = |e: &Expr| {
         matches!(e, Expr::Null)
             || matches!(static_type(e), DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64)
@@ -4189,6 +4263,34 @@ fn infinite_literals(branches: &mut [&mut Expr]) {
     }
 }
 
+/// The quoted numbers among `branches` that the others make `numeric`, as the
+/// numbers they are, with their written places: `coalesce('1.50', 1.5)` is
+/// 1.50. Left as text it was converted when the row was read, and shown with
+/// the engine's nine places.
+fn numeric_literals(branches: &mut [&mut Expr]) {
+    let untyped = |e: &Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
+    let mut decimal = false;
+    for branch in branches.iter().filter(|e| !untyped(e)) {
+        match static_type(branch) {
+            DbType::DECIMAL => decimal = true,
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64 => {}
+            _ => return,
+        }
+    }
+    if !decimal {
+        return;
+    }
+    for branch in branches.iter_mut() {
+        let Expr::Literal { bytes, db_type: DbType::STRING } = &**branch else { continue };
+        let text = String::from_utf8_lossy(bytes).trim().to_string();
+        if is_plain_number(&text)
+            && let Ok(number @ (Expr::Literal { .. } | Expr::NumericCast { .. })) = parse(&text, &[])
+        {
+            **branch = number;
+        }
+    }
+}
+
 /// The type a literal beside `expr` is read as: [`static_type`], with a
 /// `timestamp` told from a `timestamptz`.
 fn literal_target(expr: &Expr) -> DbType {
@@ -4261,6 +4363,20 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
             } else {
                 Expr::Literal { bytes: v.to_le_bytes().to_vec(), db_type: DbType::F64 }
             }
+        }
+        // `'NaN' = 1.5`: `numeric`'s special values, which this engine keeps
+        // in no number of its own, compare as a float's do.
+        DbType::DECIMAL
+            if ["nan", "infinity", "inf"].iter().any(|w| {
+                t.eq_ignore_ascii_case(w) || (*w != "nan" && t.strip_prefix(['-', '+']).is_some_and(|r| r.eq_ignore_ascii_case(w)))
+            }) =>
+        {
+            let v = match t.as_bytes()[0] {
+                b'n' | b'N' => f64::NAN,
+                b'-' => f64::NEG_INFINITY,
+                _ => f64::INFINITY,
+            };
+            Expr::Literal { bytes: v.to_le_bytes().to_vec(), db_type: DbType::F64 }
         }
         DbType::DECIMAL => {
             let body = t.strip_prefix(['-', '+']).unwrap_or(t);
@@ -4440,6 +4556,11 @@ pub fn yields_timestamp(expr: &Expr) -> bool {
             (more::is_of_its_second(*index) && args.get(1).is_some_and(yields_timestamp))
                 || (more::is_in_zone(*index) && args.first().is_some_and(yields_timestamp))
         }
+        // The kept value itself ([`compared_once`]).
+        Expr::Call(
+            TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::Kept | crate::core::rql::pg_functions::PgFunc::KeptAgain),
+            args,
+        ) => args.get(1).is_some_and(yields_timestamp),
         Expr::Call(TextFunc::Pg(func), _) => crate::core::rql::pg_functions::yields_timestamp(*func),
         Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => common_timestamp(args.iter()),
         Expr::NullIf(lhs, _) => yields_timestamp(lhs),

@@ -494,9 +494,20 @@ pub fn may_say_today(expression: &str) -> bool {
 /// `DEFAULT 'today'` stores Monday ever after.
 ///
 /// A literal is read by the type written beside it (`'today'::date`, `DATE
-/// 'today'`), by the column it is compared with (`d < 'today'`), or, alone,
-/// as `whole`. Anything else is left: `'now'::text` is no date.
+/// 'today'`), by the column it is compared with (`d < 'today'`, `d IN
+/// ('today', …)`, `d BETWEEN … AND 'today'`, `coalesce(d, 'today')`), or,
+/// alone, as `whole`. Anything else is left: `'now'::text` is no date.
 pub fn freeze_words(expression: &str, whole: Option<&DbType>, column: &dyn Fn(&str) -> Option<DbType>) -> Option<String> {
+    freeze_words_at(expression, whole, &|name, _| column(name))
+}
+
+/// [`freeze_words`], where what a column's name means depends on where in
+/// `expression` it stands.
+pub fn freeze_words_at(
+    expression: &str,
+    whole: Option<&DbType>,
+    column: &dyn Fn(&str, usize) -> Option<DbType>,
+) -> Option<String> {
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
         Word,
@@ -516,6 +527,16 @@ pub fn freeze_words(expression: &str, whole: Option<&DbType>, column: &dyn Fn(&s
             b if b.is_ascii_whitespace() => {
                 i += 1;
                 continue;
+            }
+            // A comment holds none, nor does a function's body, which is
+            // read as it runs.
+            b'-' | b'/' if crate::core::sql_scan::skip_comment(bytes, i).is_some() => {
+                i = crate::core::sql_scan::skip_comment(bytes, i).unwrap_or(i + 1).max(i + 1);
+                continue;
+            }
+            b'$' if crate::core::sql_scan::skip_quoted(bytes, i).is_some() => {
+                i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(i + 1).max(i + 1);
+                Kind::Sign
             }
             quote @ (b'\'' | b'"') => {
                 i += 1;
@@ -557,8 +578,8 @@ pub fn freeze_words(expression: &str, whole: Option<&DbType>, column: &dyn Fn(&s
     };
     let name = |at: Option<usize>| -> Option<DbType> {
         match at.and_then(|at| tokens.get(at))? {
-            (Kind::Word, a, b) => column(&expression[*a..*b].to_ascii_lowercase()),
-            (Kind::Quoted, a, b) => column(&expression.get(a + 1..b - 1)?.replace("\"\"", "\"")),
+            (Kind::Word, a, b) => column(&expression[*a..*b].to_ascii_lowercase(), *a),
+            (Kind::Quoted, a, b) => column(&expression.get(a + 1..b - 1)?.replace("\"\"", "\""), *a),
             _ => None,
         }
     };
@@ -573,6 +594,33 @@ pub fn freeze_words(expression: &str, whole: Option<&DbType>, column: &dyn Fn(&s
         _ => None,
     };
     let compares = |sign: &str| matches!(sign, "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=");
+    // The value that ends before token `at`: a cast's type, or a column's.
+    let value_before = |at: usize| -> Option<DbType> {
+        let last = at.checked_sub(1)?;
+        if word(last.checked_sub(1)) == "::" { typed(&word(Some(last)), "") } else { name(Some(last)) }
+    };
+    // The one that begins at token `at`, past its qualifiers.
+    let value_after = |mut at: usize| -> Option<DbType> {
+        while word(Some(at + 1)) == "." {
+            at += 2;
+        }
+        if word(Some(at + 1)) == "::" { typed(&word(Some(at + 2)), &word(Some(at + 3))) } else { name(Some(at)) }
+    };
+    let past_not = |at: usize| if at > 0 && word(Some(at - 1)) == "not" { at - 1 } else { at };
+    // The parenthesis or `BETWEEN` the token `at` is within, at its depth.
+    let enclosing = |at: usize, wanted: &str| -> Option<usize> {
+        let mut depth = 0usize;
+        for k in (0..at).rev() {
+            match word(Some(k)).as_str() {
+                ")" => depth += 1,
+                "(" if depth == 0 => return (wanted == "(").then_some(k),
+                "(" => depth -= 1,
+                found if depth == 0 && found == wanted => return Some(k),
+                _ => {}
+            }
+        }
+        None
+    };
     let alone = tokens.iter().filter(|(_, a, b)| !matches!(&expression[*a..*b], "(" | ")")).count() == 1;
 
     let mut out = String::new();
@@ -593,10 +641,33 @@ pub fn freeze_words(expression: &str, whole: Option<&DbType>, column: &dyn Fn(&s
             Some(written)
         } else if alone {
             whole.cloned()
+        } else if previous == "(" && next == "as" && word(before(2)) == "cast" {
+            typed(&word(Some(at + 2)), &word(Some(at + 3)))
+        } else if previous == "(" && next == ")" && word(Some(at + 2)) == "::" {
+            typed(&word(Some(at + 3)), &word(Some(at + 4)))
         } else if compares(&next) {
-            name(Some(at + 2))
-        } else if compares(&previous) || previous == "between" {
-            name(before(2))
+            value_after(at + 2)
+        } else if compares(&previous) {
+            value_before(at - 1)
+        } else if previous == "between" || (previous == "symmetric" && word(before(2)) == "between") {
+            value_before(past_not(at - if previous == "between" { 1 } else { 2 }))
+        } else if previous == "and" {
+            enclosing(at - 1, "between").and_then(|k| value_before(past_not(k)))
+        } else if previous == "from" && word(before(2)) == "distinct" {
+            Some(past_not(at - 2)).filter(|k| *k > 0 && word(Some(*k - 1)) == "is").and_then(|k| value_before(k - 1))
+        } else if (previous == "(" || previous == ",") && (next == ")" || next == ",") {
+            // An item of a list, or an argument the others give its type.
+            enclosing(at, "(").filter(|open| *open > 0).and_then(|open| match word(Some(open - 1)).as_str() {
+                "in" => value_before(past_not(open - 1)),
+                "coalesce" | "greatest" | "least" | "nullif" => tokens
+                    .iter()
+                    .enumerate()
+                    .skip(open + 1)
+                    .take_while(|(_, (_, a, b))| &expression[*a..*b] != ")")
+                    .filter(|(k, _)| matches!(word(Some(k + 1)).as_str(), "," | ")"))
+                    .find_map(|(k, _)| value_before(k + 1)),
+                _ => None,
+            })
         } else {
             None
         };
@@ -809,6 +880,16 @@ mod tests {
                 ("'today' >= d AND note <> 'today'", Some("'2023-11-14' >= d AND note <> 'today'")),
                 ("\"Made At\" > 'today 10:00'", Some("\"Made At\" > '2023-11-14 10:00:00'")),
                 ("\"Made At\" > 'today, 10:00'", Some("\"Made At\" > '2023-11-14 10:00:00'")),
+                ("d IN ('epoch', 'today')", Some("d IN ('epoch', '2023-11-14')")),
+                ("x.d NOT IN ('today')", Some("x.d NOT IN ('2023-11-14')")),
+                ("d BETWEEN 'yesterday' AND 'tomorrow' AND note = 'today'", Some("d BETWEEN '2023-11-13' AND '2023-11-15' AND note = 'today'")),
+                ("d IS NOT DISTINCT FROM 'today'", Some("d IS NOT DISTINCT FROM '2023-11-14'")),
+                ("coalesce(d, 'today') > d", Some("coalesce(d, '2023-11-14') > d")),
+                ("'today' = x.d", Some("'2023-11-14' = x.d")),
+                ("CAST('today' AS date) = ('tomorrow')::date", Some("CAST('2023-11-14' AS date) = ('2023-11-15')::date")),
+                ("$$ 'today'::date $$ /* 'today'::date */", None),
+                ("d::text = 'today'", None),
+                ("note IN ('today', 'now')", None),
                 ("'now'::text", None),
                 ("note = 'now'", None),
                 ("'2024-01-01'", None),
