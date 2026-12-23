@@ -355,6 +355,67 @@ async fn a_merge_asks_the_policies_of_each_command() {
     assert_eq!(ok(&db, &mut s, "SELECT id FROM rl WHERE id = 3").await, 0);
 }
 
+/// A `MERGE` after a `WITH`, one in it, and one of a table without a key ask
+/// the policies as a plain one does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_with_a_with_or_without_a_key_asks_the_policies() {
+    let (db, mut s) = guarded().await;
+    act_as(&mut s, None);
+    for sql in [
+        "CREATE TABLE mw (id INT PRIMARY KEY, who TEXT, n INT)",
+        "CREATE TABLE mu (id INT, who TEXT, n INT)",
+        "INSERT INTO mw VALUES (1, 'ra', 0), (2, 'shared', 0), (3, 'other', 0)",
+        "INSERT INTO mu VALUES (1, 'ra', 0), (2, 'shared', 0), (3, 'other', 0)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for t in ["mw", "mu"] {
+        for sql in [
+            format!("GRANT ALL ON {t} TO ra"),
+            format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY"),
+            format!("CREATE POLICY r ON {t} FOR SELECT USING (who IN (current_user, 'shared'))"),
+            format!("CREATE POLICY w ON {t} FOR UPDATE USING (who = current_user)"),
+            format!("CREATE POLICY d ON {t} FOR DELETE USING (who = current_user)"),
+            format!("CREATE POLICY i ON {t} FOR INSERT WITH CHECK (who = current_user)"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+    }
+    act_as(&mut s, Some("ra"));
+    let after = |id: i32, then: &str| format!("WITH s AS (SELECT {id} AS id) MERGE INTO mw USING s ON mw.id = s.id {then}");
+    let unkeyed = |id: i32, then: &str| format!("MERGE INTO mu USING (SELECT {id} AS id) s ON mu.id = s.id {then}");
+    let within = |id: i32| {
+        format!("WITH m AS (MERGE INTO mw USING (SELECT {id} AS id) s ON mw.id = s.id WHEN MATCHED THEN UPDATE SET n = 7 RETURNING mw.id) SELECT * FROM m")
+    };
+    let add = "WHEN MATCHED THEN UPDATE SET n = n + 1";
+    assert_eq!(column(&db, &mut s, &after(1, "WHEN MATCHED THEN UPDATE SET n = n + 1 RETURNING mw.n")).await, ["1"]);
+    assert_eq!(column(&db, &mut s, &unkeyed(1, "WHEN MATCHED THEN UPDATE SET n = n + 1 RETURNING mu.n")).await, ["1"]);
+    let cases = [
+        (after(2, add), TARGET),
+        (after(2, "WHEN MATCHED THEN DELETE"), TARGET),
+        (after(5, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'other', 0)"), NEW_ROW),
+        (within(2), TARGET),
+        (unkeyed(2, add), TARGET),
+        (unkeyed(2, "WHEN MATCHED THEN DELETE"), TARGET),
+        (unkeyed(5, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'other', 0)"), NEW_ROW),
+    ];
+    let cases: Vec<(&str, &str)> = cases.iter().map(|(sql, message)| (sql.as_str(), *message)).collect();
+    fails_with(&db, &mut s, &cases).await;
+    ok(&db, &mut s, &after(5, "WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'ra', 0)")).await;
+    assert_eq!(column(&db, &mut s, &within(1)).await, ["1"]);
+    // The definition gives the rows the role may see: 1, 2 and 5.
+    let read = "WITH s AS (SELECT id FROM mw) MERGE INTO mw t USING s ON t.id = s.id \
+                WHEN MATCHED AND t.id = 1 THEN UPDATE SET n = (SELECT count(*) FROM s)::int";
+    ok(&db, &mut s, read).await;
+    // A row the role does not see is not matched, and stays.
+    ok(&db, &mut s, &unkeyed(3, "WHEN MATCHED THEN DELETE")).await;
+    ok(&db, &mut s, &unkeyed(1, "WHEN MATCHED THEN DELETE")).await;
+    act_as(&mut s, None);
+    let rows = |t: &str| format!("SELECT id || ' ' || who || ' ' || n FROM {t} ORDER BY id");
+    assert_eq!(column(&db, &mut s, &rows("mw")).await, ["1 ra 3", "2 shared 0", "3 other 0", "5 ra 0"]);
+    assert_eq!(column(&db, &mut s, &rows("mu")).await, ["2 shared 0", "3 other 0"]);
+}
+
 /// A write in a `WITH`, and one after it, is held as it is by itself.
 async fn with_writes_are_held(using: &str) {
     let (db, mut s) = by_command(using).await;
