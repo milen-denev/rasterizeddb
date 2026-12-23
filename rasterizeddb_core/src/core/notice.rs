@@ -105,6 +105,25 @@ pub fn raised(message: &str) -> Option<(String, Fields)> {
         .flatten()
 }
 
+/// `error`, met while the server did `doing`, as one message: `doing: error`,
+/// or `CODE: doing: …` for an error that leads with its SQLSTATE. A message
+/// is told by the code it leads with (`pgwire::sqlstate_for`); wrapped, a
+/// full database's 53100 or a refused key's 42501 reached the client as a
+/// missing feature. A `RAISE`'s own text leads with no code of the server's.
+pub fn within(doing: &str, error: &str) -> String {
+    let bare = error.trim_start_matches("subquery failed: ");
+    let code = bare.split_once(": ").filter(|(code, rest)| {
+        code.len() == 5
+            && code.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+            && code.bytes().any(|b| b.is_ascii_digit())
+            && !rest.is_empty()
+    });
+    match code {
+        Some((code, rest)) if raised(error).is_none() => format!("{code}: {doing}: {rest}"),
+        _ => format!("{doing}: {error}"),
+    }
+}
+
 /// Whether the task running collects notices.
 pub fn collecting() -> bool {
     NOTICES.try_with(|_| ()).is_ok()
@@ -301,5 +320,27 @@ mod tests {
         .await;
         let messages: Vec<&str> = drained.iter().map(|n| n.message.as_str()).collect();
         assert_eq!(messages, ["check c was not judged (3 rows)", "check d was not judged (1 row)"]);
+    }
+
+    #[tokio::test]
+    async fn a_wrapped_error_keeps_its_code_in_front() {
+        assert_eq!(within("could not fill 'g'", "53100: it is full"), "53100: could not fill 'g': it is full");
+        assert_eq!(within("could not fill 'g'", "subquery failed: 42501: no"), "42501: could not fill 'g': no");
+        assert_eq!(within("a", &within("b", "RDB02: moved")), "RDB02: a: b: moved");
+        for plain in ["subquery failed: no such column", "TABLE: x", "00000: ", "column: 53100: x"] {
+            assert_eq!(within("a", plain), format!("a: {plain}"));
+        }
+        collect(async {
+            raise("P0001", "23505: said by a function", Fields::default());
+            assert_eq!(within("a", "23505: said by a function"), "a: 23505: said by a function");
+        })
+        .await;
+        for (error, code) in [("53100: database \"d\" is full", "53100"), ("42501: not approved", "42501")] {
+            for wrapped in [within("could not materialise 'g'", error), format!("subquery failed: {error}")] {
+                assert_eq!(crate::pgwire::sqlstate_for(&wrapped), code, "{wrapped}");
+                assert_eq!(crate::pgwire::materialize_sqlstate_in(&wrapped, "SELECT 1"), code, "{wrapped}");
+                assert_eq!(crate::pgwire::sqlstate_of_message(&wrapped), code, "{wrapped}");
+            }
+        }
     }
 }

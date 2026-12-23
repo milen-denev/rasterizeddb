@@ -1287,6 +1287,8 @@ fn error_from_engine(n: &PgNotice) -> TsqlError {
         "55P03" => (1222, 16),
         "57014" => (3980, 16),
         "54001" => (191, 15),
+        // "Could not allocate space …": the database's limit or the disk's.
+        "53100" => (1105, 17),
         "22001" => (2628, 16),
         "22003" => (8115, 16),
         "22012" => (8134, 16),

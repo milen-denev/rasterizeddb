@@ -1206,7 +1206,7 @@ async fn build_relation(
         tx,
     )
     .await
-    .map_err(|e| format!("could not materialise {}: {}", subject, e))?;
+    .map_err(|e| crate::core::notice::within(&format!("could not materialise {}", subject), &e))?;
     *created = true;
 
     if rows.is_empty() {
@@ -1230,7 +1230,7 @@ async fn build_relation(
     let fill = |text: String| async move {
         crate::core::rql::executor::run_statement(&text, database, tx)
             .await
-            .map_err(|e| format!("could not fill {}: {}", subject, e))
+            .map_err(|e| crate::core::notice::within(&format!("could not fill {}", subject), &e))
     };
     // Each row written as its own one-row INSERT would write it, without
     // the statements, when nothing needs them (`direct_fill_target`).
@@ -1274,7 +1274,7 @@ async fn build_relation(
                 tx,
             )
             .await
-            .map_err(|e| format!("could not fill {}: {}", subject, e))?;
+            .map_err(|e| crate::core::notice::within(&format!("could not fill {}", subject), &e))?;
             continue;
         }
         let parts = (0..row.columns.len().min(columns.len())).map(literal).collect::<Result<Vec<String>, String>>()?;
@@ -1822,7 +1822,7 @@ async fn fill_keyed_relation(
             .await
             .map_err(|e| match crate::core::rql::join::cancel_reason() {
                 Err(stopped) => stopped,
-                Ok(()) => format!("{subject} failed: {e}"),
+                Ok(()) => crate::core::notice::within(&format!("{subject} failed"), &e),
             })?;
         if scales.is_none() {
             scales = got_scales;
@@ -1864,7 +1864,7 @@ async fn fill_keyed_relation(
         quoted.iter().zip(columns.iter()).map(|(name, column)| format!("{} {}", name, column.sql_type)).collect();
     create_temporary(&format!("CREATE TABLE {} ({})", temp, definitions.join(", ")), database, tx)
         .await
-        .map_err(|e| format!("could not materialise {subject}: {e}"))?;
+        .map_err(|e| crate::core::notice::within(&format!("could not materialise {subject}"), &e))?;
     temps.push(temp.to_string());
     let mut stored = crate::core::large_memory::Growth::in_engine();
     stored.reach(crate::core::large_memory::stored_bytes(&rows))?;
@@ -1910,7 +1910,7 @@ async fn fill_keyed_relation(
                     tx,
                 )
                 .await
-                .map_err(|e| format!("could not fill {subject}: {e}"))?;
+                .map_err(|e| crate::core::notice::within(&format!("could not fill {subject}"), &e))?;
                 continue;
             }
             let parts = (0..row.columns.len().min(columns.len())).map(literal).collect::<Result<Vec<String>, String>>()?;
@@ -1921,7 +1921,7 @@ async fn fill_keyed_relation(
         }
         crate::core::rql::executor::run_statement(&format!("{head}{}", tuples.join(", ")), database, tx)
             .await
-            .map_err(|e| format!("could not fill {subject}: {e}"))?;
+            .map_err(|e| crate::core::notice::within(&format!("could not fill {subject}"), &e))?;
     }
     if let Some(record) = record.as_mut() {
         record.flush(database, tx, temp);
@@ -2774,7 +2774,7 @@ async fn materialize_inner(
                 let affected =
                     crate::core::rql::executor::run_statement_affected(head, database, tx)
                         .await
-                        .map_err(|e| format!("the WITH clause '{}' failed: {}", def.name, e))?;
+                        .map_err(|e| crate::core::notice::within(&format!("the WITH clause '{}' failed", def.name), &e))?;
 
                 let labels: Vec<String> = renamed((0..literals.len()).map(|i| format!("col{}", i + 1)).collect(), def)?;
                 let temp = temp_name(&def.name, sql, index);
@@ -2787,10 +2787,7 @@ async fn materialize_inner(
                 )
                 .await
                 .map_err(|e| {
-                    format!(
-                        "could not materialise the WITH clause '{}': {}",
-                        def.name, e
-                    )
+                    crate::core::notice::within(&format!("could not materialise the WITH clause '{}'", def.name), &e)
                 })?;
                 temps.push(temp.clone());
 
@@ -2808,7 +2805,7 @@ async fn materialize_inner(
                         tx,
                     )
                     .await
-                    .map_err(|e| format!("could not fill the WITH clause '{}': {}", def.name, e))?;
+                    .map_err(|e| crate::core::notice::within(&format!("could not fill the WITH clause '{}'", def.name), &e))?;
                 }
 
                 rewritten = replace_relation_references(&rewritten, &def.name, &temp);
@@ -2841,7 +2838,7 @@ async fn materialize_inner(
                 )
                 .await
                 .map_err(|e| {
-                    format!("could not materialise the WITH clause '{}': {}", def.name, e)
+                    crate::core::notice::within(&format!("could not materialise the WITH clause '{}'", def.name), &e)
                 })?;
                 temps.push(temp.clone());
                 crate::core::rql::executor::run_statement(
@@ -2855,7 +2852,7 @@ async fn materialize_inner(
                     tx,
                 )
                 .await
-                .map_err(|e| format!("could not fill the WITH clause '{}': {}", def.name, e))?;
+                .map_err(|e| crate::core::notice::within(&format!("could not fill the WITH clause '{}'", def.name), &e))?;
                 rewritten = replace_relation_references(&rewritten, &def.name, &temp);
                 published.push((def.name.clone(), temp));
                 continue;
@@ -2910,7 +2907,7 @@ async fn materialize_inner(
         if modifies && crate::core::rql::lexer_ir::returning_split(body).is_none() {
             crate::core::rql::executor::run_statement(body, database, tx)
                 .await
-                .map_err(|e| format!("the WITH clause '{}' failed: {}", def.name, e))?;
+                .map_err(|e| crate::core::notice::within(&format!("the WITH clause '{}' failed", def.name), &e))?;
             continue;
         }
         let (rows, scales) = if modifies {
@@ -2924,7 +2921,7 @@ async fn materialize_inner(
         } else {
             crate::core::rql::executor::run_query_rows_scaled(body, database, tx).await
         }
-        .map_err(|e| format!("the WITH clause '{}' failed: {}", def.name, e))?;
+        .map_err(|e| crate::core::notice::within(&format!("the WITH clause '{}' failed", def.name), &e))?;
 
         let labels: Vec<String> = if modifies {
             renamed(
@@ -3152,7 +3149,7 @@ async fn materialize_recursive(
 
     let (anchor_rows, scales) = crate::core::rql::executor::run_query_rows_scaled(anchor, database, tx)
         .await
-        .map_err(|e| format!("{subject} failed: {e}"))?;
+        .map_err(|e| crate::core::notice::within(&format!("{subject} failed"), &e))?;
     let labels = query_labels(def, anchor, database).await?;
     refuse_repeated_labels(&labels, &subject)?;
     let columns = relation_columns(anchor, &labels, &anchor_rows, scales.as_deref(), database)
@@ -3206,7 +3203,7 @@ async fn materialize_recursive(
     };
 
     let result = temp_name(&def.name, sql, index);
-    create_temporary(&create(&result), database, tx).await.map_err(|e| format!("could not materialise {subject}: {e}"))?;
+    create_temporary(&create(&result), database, tx).await.map_err(|e| crate::core::notice::within(&format!("could not materialise {subject}"), &e))?;
     temps.push(result.clone());
     let mut working = keep(anchor_rows)?;
     let mut total = working.len();
@@ -3228,7 +3225,7 @@ async fn materialize_recursive(
     if !working.is_empty() {
         crate::core::rql::executor::run_statement(&fill(&result, &working), database, tx)
             .await
-            .map_err(|e| format!("could not fill {subject}: {e}"))?;
+            .map_err(|e| crate::core::notice::within(&format!("could not fill {subject}"), &e))?;
     }
     // A fresh working table each iteration: one table emptied and refilled
     // kept every earlier iteration's rows as dead versions each scan steps
@@ -3247,7 +3244,7 @@ async fn materialize_recursive(
             ));
         }
         let work = temp_name(&format!("{}_w{}", def.name, iteration), sql, index);
-        create_temporary(&create(&work), database, tx).await.map_err(|e| format!("could not materialise {subject}: {e}"))?;
+        create_temporary(&create(&work), database, tx).await.map_err(|e| crate::core::notice::within(&format!("could not materialise {subject}"), &e))?;
         temps.push(work.clone());
         let filled = crate::core::rql::executor::run_statement(&fill(&work, &working), database, tx).await;
         let produced = match filled {
@@ -3260,7 +3257,7 @@ async fn materialize_recursive(
         // The working table is done with either way.
         drop_temps(database, std::slice::from_ref(&work), tx).await;
         temps.retain(|t| t != &work);
-        let (rows, _) = produced.map_err(|e| format!("{subject} failed: {e}"))?;
+        let (rows, _) = produced.map_err(|e| crate::core::notice::within(&format!("{subject} failed"), &e))?;
         working = keep(rows)?;
         if working.is_empty() {
             break;
@@ -3278,7 +3275,7 @@ async fn materialize_recursive(
         }
         crate::core::rql::executor::run_statement(&fill(&result, &working), database, tx)
             .await
-            .map_err(|e| format!("could not fill {subject}: {e}"))?;
+            .map_err(|e| crate::core::notice::within(&format!("could not fill {subject}"), &e))?;
     }
     crate::core::cancel::temporary_holds(&result, stored);
     Ok(result)
@@ -3944,7 +3941,7 @@ async fn count_rows_of(
         if crate::core::rql::expr::is_input_error(inner) || alias.starts_with("__") {
             inner.to_string()
         } else {
-            format!("the subquery for '{}' failed: {}", alias, e)
+            crate::core::notice::within(&format!("the subquery for '{}' failed", alias), &e)
         }
     })?;
     let temp = temp_name(alias, statement, 0);
@@ -3952,7 +3949,7 @@ async fn count_rows_of(
         .ok_or_else(|| format!("the count over '{alias}' could not be read"))?;
     create_temporary(&format!("CREATE TABLE {temp} (\"count\" BIGINT)"), database, tx)
         .await
-        .map_err(|e| format!("could not materialise '{alias}': {e}"))?;
+        .map_err(|e| crate::core::notice::within(&format!("could not materialise '{alias}'"), &e))?;
     let filled = crate::core::rql::executor::run_statement(
         &format!("INSERT INTO {temp} (\"count\") VALUES ({})", rows.len()),
         database,
@@ -3961,7 +3958,7 @@ async fn count_rows_of(
     .await;
     if let Err(e) = filled {
         drop_temps(database, std::slice::from_ref(&temp), tx).await;
-        return Err(format!("could not fill '{alias}': {e}"));
+        return Err(crate::core::notice::within(&format!("could not fill '{alias}'"), &e));
     }
     Ok((temp, rewritten))
 }
@@ -3985,7 +3982,7 @@ async fn build_derived(
             if crate::core::rql::expr::is_input_error(inner) || alias.starts_with("__") {
                 inner.to_string()
             } else {
-                format!("the subquery for '{}' failed: {}", alias, e)
+                crate::core::notice::within(&format!("the subquery for '{}' failed", alias), &e)
             }
         })?;
 
@@ -4796,7 +4793,7 @@ async fn materialize_derived_inner(
             .collect();
         create_temporary(&format!("CREATE TABLE {} ({})", temp, definitions.join(", ")), database, tx)
             .await
-            .map_err(|e| format!("could not materialise '{}': {}", item.alias, e))?;
+            .map_err(|e| crate::core::notice::within(&format!("could not materialise '{}'", item.alias), &e))?;
         temps.push(temp.clone());
         let mut stored = crate::core::large_memory::Growth::in_engine();
         stored.reach(computed.rows.iter().map(|row| 64 + row.iter().map(|v| v.len() as u64).sum::<u64>()).sum())?;
@@ -4811,7 +4808,7 @@ async fn materialize_derived_inner(
                 tx,
             )
             .await
-            .map_err(|e| format!("could not fill '{}': {}", item.alias, e))?;
+            .map_err(|e| crate::core::notice::within(&format!("could not fill '{}'", item.alias), &e))?;
         }
         current = with_relation_at(&current, item.start, item.end, &temp, &item.alias);
     }
