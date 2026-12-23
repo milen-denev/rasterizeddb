@@ -1,5 +1,6 @@
 //! SQL cursors: `DECLARE … CURSOR`, `FETCH`, `MOVE`, `CLOSE` and the
-//! `pg_cursors` view, kept per session.
+//! `pg_cursors` view, kept per session. A portal the extended protocol bound
+//! is moved, fetched from and closed by its name too ([`fetch_portal`]).
 //!
 //! The query runs whole at its `DECLARE`, as the same statement would, and its
 //! rows are kept: so the cursor sees the snapshot of the `DECLARE`, holds no
@@ -920,6 +921,37 @@ pub(super) fn describe_portal(state: &SessionState, name: &str) -> Option<Vec<u8
     Some(cursor.kept.described(formats))
 }
 
+/// Whether the extended protocol bound a portal `name` in the block open now:
+/// in PostgreSQL a cursor and a portal are one thing.
+fn names_portal(state: &SessionState, name: &str) -> bool {
+    !name.is_empty()
+        && !state.native_capture
+        && state
+            .transaction
+            .as_ref()
+            .is_some_and(|t| state.portals.get(name).is_some_and(|p| p.block == Some(t.id)))
+}
+
+/// The columns the client was told of portal `name`'s statement.
+fn portal_fields(state: &SessionState, name: &str) -> Option<statement_intern::Fields> {
+    let portal = state.portals.get(name)?;
+    let told = state.statements.get(&portal.stmt_name)?.described.as_ref()?;
+    Some(told.fields.clone())
+}
+
+/// What a `Describe` answers for a `FETCH` from a protocol portal: its
+/// columns. `None` for any other statement.
+pub(super) fn portal_fetched(state: &SessionState, sql: &str) -> Option<statement_intern::Fields> {
+    match parse(sql)? {
+        Ok(Statement::Fetch { name, moving: false, .. })
+            if !state.cursors.open.contains_key(&name) && names_portal(state, &name) =>
+        {
+            portal_fields(state, &name)
+        }
+        _ => None,
+    }
+}
+
 /// Why `stmt` is refused, if it writes `WHERE CURRENT OF` a cursor. Asked
 /// only of a session that has one.
 pub(super) fn current_of_refusal(state: &SessionState, stmt: &str) -> Option<Refusal> {
@@ -960,6 +992,11 @@ where
     state.cursors.sweep(state.transaction.as_ref().map(|t| t.id));
     match parsed {
         Statement::Declare(what) => declare(database, state, stream, stmt, what).await,
+        Statement::Fetch { name, way, moving }
+            if !state.cursors.open.contains_key(&name) && names_portal(state, &name) =>
+        {
+            fetch_portal(database, state, stream, name, way, moving, result_formats, omit_description).await
+        }
         Statement::Fetch { name, way, moving } => {
             fetch(state, stream, name, way, moving, result_formats, omit_description).await
         }
@@ -968,7 +1005,8 @@ where
             send_command_complete(stream, "CLOSE CURSOR ALL").await
         }
         Statement::Close(Some(name)) => {
-            if state.cursors.open.remove(&name).is_none() {
+            let portal = names_portal(state, &name);
+            if state.cursors.open.remove(&name).is_none() && !(portal && state.portals.remove(&name).is_some()) {
                 return fail_statement(state, stream, "34000", &format!("cursor \"{name}\" does not exist")).await;
             }
             send_command_complete(stream, "CLOSE CURSOR").await
@@ -1002,7 +1040,7 @@ where
     if block.is_none() && !what.hold {
         return fail_statement(state, stream, "25P01", "DECLARE CURSOR can only be used in transaction blocks").await;
     }
-    if state.cursors.open.contains_key(&what.name) {
+    if state.cursors.open.contains_key(&what.name) || names_portal(state, &what.name) {
         return fail_statement(state, stream, "42P03", &format!("cursor \"{}\" already exists", what.name)).await;
     }
     // The statement's text passed this as a `DECLARE`, which it does not read.
@@ -1210,6 +1248,120 @@ where
         Err(Stopped::Said(code, message)) => fail_statement(state, stream, code, &message).await,
         Err(Stopped::Io(e)) => Err(e),
     }
+}
+
+/// Each message of `bytes`: its tag, and where it starts and ends.
+fn messages(bytes: &[u8]) -> impl Iterator<Item = (u8, std::ops::Range<usize>)> + '_ {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let &[tag, a, b, c, d] = bytes.get(at..at + 5)? else { return None };
+        let from = at;
+        at = (at + 1 + (u32::from_be_bytes([a, b, c, d]) as usize).max(4)).min(bytes.len());
+        Some((tag, from..at))
+    })
+}
+
+/// Runs the portal `payload` names, its future's type named as
+/// [`run_query`]'s is.
+fn run_portal<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    sink: &'a mut std::io::Cursor<Vec<u8>>,
+    payload: &'a [u8],
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
+    Box::pin(handle_execute(database, state, sink, payload))
+}
+
+/// `FETCH` or `MOVE` of a portal the extended protocol bound (asyncpg's
+/// `cursor.forward()`): over the messages its `Execute`s have left, forward
+/// only, as PostgreSQL's go. One that has not run yet runs now.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_portal<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    name: String,
+    way: Way,
+    moving: bool,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let fields = portal_fields(state, &name);
+    if !moving {
+        let bound = state.portals.get(&name).map(|p| p.result_formats.clone()).unwrap_or_default();
+        let columns = fields.as_ref().map_or(0, |f| f.len());
+        if columns == 0 || (0..columns).any(|i| format_of(&bound, i) != format_of(result_formats, i)) {
+            let message = "FETCH cannot give this portal's rows in another format than it was bound with: read it with Execute";
+            return fail_statement(state, stream, "0A000", message).await;
+        }
+    }
+    let unread = state.portals.get(&name).is_some_and(|p| p.suspended.is_none() && !p.spent);
+    if unread {
+        let mut payload = name.clone().into_bytes();
+        payload.extend_from_slice(&[0; 5]);
+        let error_text = std::mem::take(&mut state.error_text);
+        let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+        state.hold_portal = true;
+        let ran = internal_run(run_portal(database, state, &mut sink, &payload)).await;
+        state.hold_portal = false;
+        state.error_text = error_text;
+        ran?;
+        if state.statement_failed {
+            // Its error was written for the portal's reply: it is this one's.
+            let mut said = sink.into_inner();
+            if let Some(held) = state.portals.get_mut(&name).and_then(|p| p.suspended.take()) {
+                said.extend_from_slice(&held.bytes);
+            }
+            for (_, message) in messages(&said).filter(|(tag, _)| matches!(tag, b'N' | b'E')) {
+                stream.write_all(&said[message]).await?;
+            }
+            return Ok(());
+        }
+    }
+    let Some(mut left) = state.portals.get_mut(&name).and_then(|p| p.suspended.take()) else {
+        return fail_statement(state, stream, "55000", &format!("portal \"{name}\" cannot be run")).await;
+    };
+    // Read to its end, there is one place left: past its rows.
+    let (at, count) = match left.at {
+        usize::MAX => (1, 0),
+        sent => messages(&left.bytes)
+            .filter(|(tag, _)| *tag == b'D')
+            .fold((0, 0), |(at, count), (_, row)| (at + u64::from(row.start < sent), count + 1)),
+    };
+    let Some(step) = step(way, moving, at, count, false) else {
+        if let Some(p) = state.portals.get_mut(&name) {
+            p.suspended = Some(left);
+        }
+        return fail_statement(state, stream, "55000", "cursor can only scan forward").await;
+    };
+    let rows = step.hi - step.lo;
+    if !moving {
+        if let Some(fields) = fields.as_ref().filter(|_| !omit_description) {
+            send_row_description(stream, fields, result_formats).await?;
+        }
+        let taken = messages(&left.bytes).filter(|(tag, _)| *tag == b'D').skip((step.lo - 1) as usize).take(rows as usize);
+        for (_, row) in taken {
+            stream.write_all(&left.bytes[row]).await?;
+        }
+    }
+    if left.at != usize::MAX {
+        // The first row not reached yet; none is the end.
+        let next = messages(&left.bytes).filter(|(tag, _)| *tag == b'D').nth(step.at as usize).map(|(_, row)| row.start);
+        match next {
+            Some(at) => left.at = at,
+            None => {
+                let ended = SuspendedResult::exhausted(&left.bytes);
+                left = Box::new(ended);
+            }
+        }
+    }
+    if let Some(p) = state.portals.get_mut(&name) {
+        p.suspended = Some(left);
+    }
+    send_command_complete(stream, &format!("{} {rows}", if moving { "MOVE" } else { "FETCH" })).await
 }
 
 /// Sends the rows of `step`, a block at a time.

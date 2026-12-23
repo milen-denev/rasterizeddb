@@ -507,7 +507,10 @@ Where it differs from PostgreSQL:
 [{WITH | WITHOUT} HOLD] FOR query`, `FETCH` and `MOVE` with every direction
 PostgreSQL has, `CLOSE name` and `CLOSE ALL`, over the simple and the extended
 protocol and over the native one. `pg_cursors` lists the session's cursors.
-`FETCH` can be described before it runs, and takes text or binary results.
+`FETCH` can be described before it runs, and takes text or binary results. In
+a block, a portal the extended protocol bound by a name (asyncpg's cursors) is
+moved, fetched from and closed by that name too, forward only; a `FETCH` of one
+gives its rows in the format it was bound with. `pg_cursors` does not list it.
 
 A cursor without `HOLD` needs a transaction block (`25P01`) and ends with it.
 One made `WITH HOLD` lasts until `CLOSE`, `DISCARD ALL` or the end of the
@@ -1935,6 +1938,10 @@ source) all run now and are no longer gaps. What is still missing:
   with the statement, conflict or not: a name in its `SET` or `WHERE` that
   names nothing (a column, `excluded.x`, a qualifier) is refused before any
   row is written, where the first run used to insert and succeed.
+  In the extended protocol a missing relation (42P01), column or function is
+  reported when the statement is described, before it is bound (PostgreSQL
+  reports it at Parse, in the same exchange for most drivers); what a CTE, a
+  view or a temporary table is named in, and a syntax error, when it runs.
 
 ## Statements over the native protocol
 
