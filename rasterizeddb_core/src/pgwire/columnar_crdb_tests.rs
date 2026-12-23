@@ -423,6 +423,49 @@ async fn two_nodes_make_and_drop_the_same_partition() {
     until(&second, &mut t, "SELECT count(*) FROM ev", "1").await;
 }
 
+/// The names statements are checked for were read every two seconds, also
+/// those a peer had sent: a row given to a partitioned table that had just
+/// arrived was stored in the parent itself, and no query found it once the
+/// name was known, on either node. A trigger did not fire, and a view and a
+/// function were not there.
+///
+/// Mutation: `replication::server` without its `applied_names::add`.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_peer_made_is_known_at_once() {
+    let (first, second) = two_nodes().await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    ok(&first, &mut s, "CREATE TABLE mark_one (n BIGINT)").await;
+    ok(&first, &mut s, "CREATE TABLE mark_two (n BIGINT)").await;
+    // (In the first round each catalogue is read for the first time.)
+    for round in 0..4 {
+        for sql in [
+            format!("CREATE TABLE pn{round} (ts DATE NOT NULL, n INT) PARTITION BY RANGE (ts)"),
+            format!("CREATE TABLE pn{round}_1 PARTITION OF pn{round} FOR VALUES FROM ('2020-05-01') TO ('2020-06-01')"),
+            format!("CREATE ANALYTICS TABLE an{round} (ts TIMESTAMPTZ NOT NULL, n INTEGER)"),
+            format!("CREATE TABLE tg{round} (n INT)"),
+            format!("CREATE VIEW vw{round} AS SELECT n + 1 AS m FROM tg{round}"),
+            format!("CREATE FUNCTION seven{round}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.n := 7; RETURN NEW; END $$"),
+            format!("CREATE FUNCTION twice{round}(x INT) RETURNS INT LANGUAGE sql AS $$ SELECT x * 2 $$"),
+            format!("CREATE TRIGGER on_row BEFORE INSERT ON tg{round} FOR EACH ROW EXECUTE FUNCTION seven{round}()"),
+        ] {
+            ok(&first, &mut s, &sql).await;
+        }
+        in_step(&first, &second, 2 * round).await;
+        ok(&second, &mut t, &format!("INSERT INTO pn{round} VALUES ('2020-05-05', 2)")).await;
+        ok(&second, &mut t, &format!("INSERT INTO an{round} VALUES ('2020-05-05', 2)")).await;
+        ok(&second, &mut t, &format!("INSERT INTO tg{round} VALUES (1)")).await;
+        assert_eq!(one(&second, &mut t, &format!("SELECT m FROM vw{round}")).await, "8", "the trigger and the view, round {round}");
+        assert_eq!(one(&second, &mut t, &format!("SELECT twice{round}(n) FROM tg{round}")).await, "14", "round {round}");
+        in_step(&first, &second, 2 * round + 1).await;
+        for (db, s) in [(&first, &mut s), (&second, &mut t)] {
+            for from in [format!("pn{round}"), format!("pn{round}_1"), format!("an{round}")] {
+                assert_eq!(one(db, s, &format!("SELECT count(*) FROM {from} WHERE n = 2")).await, "1", "{from}");
+            }
+        }
+    }
+}
+
 /// The same name with another bound is two partitions, and a table that is
 /// no partition and is not there is missing: the streams stop, and no row
 /// is lost.
