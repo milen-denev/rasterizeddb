@@ -963,6 +963,9 @@ impl NativeSession {
     /// temporary table of this session under a name it reads, a view or a
     /// routine it may name, and a role that is checked for privileges.
     pub(crate) async fn learned_needs_session_path(&self, query: &str) -> bool {
+        if self.login_needs_session() {
+            return true;
+        }
         let database = &self.database;
         let stmt = query.trim();
         #[cfg(feature = "columnar")]
@@ -1134,6 +1137,9 @@ impl NativeSession {
     /// table, or a correlated subquery. Such a statement runs through
     /// [`Self::run_alone`].
     pub(crate) async fn needs_session_path(&self, query: &str) -> bool {
+        if self.login_needs_session() {
+            return true;
+        }
         let database = &self.database;
         // From its first word: the checks below read the leading words, and a
         // note before a CREATE hid it (its creator was not made the owner).
@@ -1399,8 +1405,9 @@ impl NativeSession {
             || !state.cursors.is_empty()
             || state.advisory.holds_session_lock()
             || state.shape_change != shape_change.unwrap_or_default()
-            || state.idle_session_timeout != state.limits.idle_session_timeout
-            || state.idle_in_transaction_timeout != state.limits.idle_in_transaction_session_timeout;
+            || state.idle_session_timeout != login.idle_session.unwrap_or(state.limits.idle_session_timeout)
+            || state.idle_in_transaction_timeout
+                != login.idle_in_transaction.unwrap_or(state.limits.idle_in_transaction_session_timeout);
         if kept { Lasts::Kept } else { Lasts::Nothing }
     }
 
@@ -1797,6 +1804,20 @@ impl NativeSession {
                 super::role_startup_settings(&crate::auth::role_settings(&self.database, &self.user).await)
             })
             .await
+    }
+
+    /// Whether the role's or the database's settings ([`Self::role_settings`])
+    /// hold one that the native path does not read: a zone, a read-only or a
+    /// stricter transaction, a commit's durability. Every statement of such a
+    /// connection runs in a session, which starts with them. A role kept to
+    /// `default_transaction_read_only` wrote here otherwise.
+    fn login_needs_session(&self) -> bool {
+        self.role_settings.get().is_some_and(|(_, _, _, _, zone, login)| {
+            zone.is_some_and(|zone| !zone.is_utc())
+                || login.read_only == Some(true)
+                || login.synchronous_commit.is_some()
+                || login.isolation.is_some_and(|level| level != IsolationLevel::default())
+        })
     }
 
     /// Has `pg_terminate_backend` end this session. Called once, by the
