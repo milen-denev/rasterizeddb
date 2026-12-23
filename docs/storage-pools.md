@@ -346,7 +346,13 @@ no confirmation. Until then:
   used: nothing is written there, so a mirror is not kept up to date.
 
 The server's log names each such location at every start, and `SHOW STORAGE`
-marks it. `STORAGE DROP LOCATION` takes out one that is not yours.
+marks it. `STORAGE DROP LOCATION` takes out one that is not yours; with tables
+recorded there it asks for `STORAGE DROP LOCATION '<path>' FORCE`, which lets
+those tables go from this database and deletes no file. Confirming a location
+gives the database the files in it, so look whose they are first.
+
+Confirm locations before the next backup, branch or promotion: a database with
+waiting tables cannot be branched, and a backup lists them as not contained.
 
 On such a server, each location belongs to one database: `ADD LOCATION` refuses
 a directory that is another database's or holds its tables. Where two databases

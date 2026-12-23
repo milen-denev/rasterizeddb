@@ -59,7 +59,7 @@ fn is_database(dir: &Path) -> bool {
 
 /// `path` as the file system has it, so a link is no other place. For one that
 /// is not there, what is of it.
-fn real(path: &Path) -> PathBuf {
+pub(super) fn real(path: &Path) -> PathBuf {
     if let Ok(found) = std::fs::canonicalize(path) {
         return found;
     }
@@ -172,6 +172,9 @@ struct Neighbour {
     mirrors: Vec<String>,
     /// `(directory, table)`, for every table it places in one.
     tables: Vec<(String, String)>,
+    /// The directories it was copied from: its maps name them, and its files
+    /// are elsewhere.
+    copied_from: Vec<String>,
 }
 
 impl Neighbour {
@@ -182,6 +185,7 @@ impl Neighbour {
         let mut dirs = Vec::new();
         let mut mirrors = Vec::new();
         let mut tables = Vec::new();
+        let mut copied_from = Vec::new();
         let (known, text) = match std::fs::read(dir.join(POOL_FILE)) {
             Ok(bytes) => (true, String::from_utf8_lossy(&bytes).into_owned()),
             Err(e) => (e.kind() == io::ErrorKind::NotFound, String::new()),
@@ -201,6 +205,7 @@ impl Neighbour {
                         tables.push((at.to_string(), name.join("\t")));
                     }
                 }
+                ["alias", from, _] => copied_from.push(normalize(from)),
                 _ => {}
             }
         }
@@ -214,15 +219,33 @@ impl Neighbour {
             register.0.iter().filter(|(of, _)| Some(*of) == id).map(|(_, at)| at.clone()).collect()
         };
         let name = dir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        Neighbour { root, name, kin, known, vouched, dirs, mirrors, tables }
+        Neighbour { root, name, kin, known, vouched, dirs, mirrors, tables, copied_from }
     }
 
     fn was_given(&self, path: &str) -> bool {
         self.vouched.iter().any(|at| overlap(at, path))
     }
 
+    /// Whether the partitions in `path` that the maps `uids` name are its own
+    /// before they are those of a copy of it.
+    fn is_the_original_of(&self, path: &str, uids: &HashSet<u64>) -> bool {
+        !self.is_leftover()
+            && !self.copied_from.iter().any(|from| same(from, path))
+            && (self.kin && self.dirs.iter().any(|at| overlap(at, path))
+                || has_partition(path, &own_uids(&self.root).intersection(uids).copied().collect()))
+    }
+
+    /// What a branch or a drop cut short left, which is swept later in the
+    /// same start. No database has such a name.
+    fn is_leftover(&self) -> bool {
+        self.name.starts_with('.')
+    }
+
     /// Whether it keeps a table `name` in `path`, as far as can be told.
     fn keeps(&self, path: &str, name: &str) -> bool {
+        if self.is_leftover() {
+            return false;
+        }
         if !self.known {
             return true;
         }
@@ -348,9 +371,11 @@ pub(super) fn refusal(root: &str, path: &str, new: bool) -> Option<String> {
         .map(|n| format!("{path} is a storage location of another database, {:?}: each needs a directory of its own", n.name))
 }
 
-/// The state's waiting tables and unused locations, to tell a change by.
-fn waiting(state: &PoolState) -> (BTreeSet<String>, BTreeSet<String>) {
-    (state.held_tables.keys().cloned().collect(), state.held_locations.iter().map(|l| l.path.clone()).collect())
+/// The state's waiting tables and unused locations, and how many are an
+/// original's, to tell a change by.
+fn waiting(state: &PoolState) -> (BTreeSet<String>, BTreeSet<String>, usize) {
+    let locations = state.held_locations.iter().map(|l| l.path.clone()).collect();
+    (state.held_tables.keys().cloned().collect(), locations, state.originals.len())
 }
 
 /// Judges every location of the customer's database at `root` but its own
@@ -383,8 +408,9 @@ pub(super) fn settle(state: &mut PoolState, root: &str) -> bool {
         let foreign = is != Whose::Free;
         // Where this database was copied from: its partitions are in the copy,
         // under the same names as the original's.
-        let original = state.aliases.iter().any(|(from, _)| same(from, &path))
-            && others.iter().any(|n| n.dirs.iter().any(|at| overlap(at, &path)) || has_partition(&path, &own_uids(&n.root)));
+        let original = state.originals.contains(&path)
+            || state.aliases.iter().any(|(from, _)| same(from, &path))
+                && others.iter().any(|n| n.is_the_original_of(&path, &uids));
         if original {
             state.originals.insert(path.clone());
         }
@@ -683,6 +709,76 @@ mod tests {
             assert!(copy.confirm_location(&disk).unwrap_err().contains("another database"));
             close(copy);
         }
+        // It stays so when the parent is gone and its files are not.
+        std::fs::remove_dir_all(server.root("shop")).unwrap();
+        for _ in 0..2 {
+            let copy = server.open("copy");
+            assert_eq!(copy.partition_dir_now(&disk).as_deref(), Some(moved.as_str()));
+            close(copy);
+        }
+    }
+
+    /// A restored database given its old directory again has partitions of its
+    /// own there. A branch of it, whose maps name them too, is no original.
+    #[test]
+    fn a_directory_given_again_after_a_restore_is_the_databases_own() {
+        let server = Server::new(&["shop", "dev"]);
+        let disk = server.disk("d");
+        let uid = 0x55u64;
+        std::fs::write(Path::new(&disk).join(format!("{PREFIX}{uid:016x}_00000000.db")), b"rows").unwrap();
+        for name in ["shop", "dev"] {
+            let root = server.root(name);
+            std::fs::write(Path::new(&root).join(format!("{PREFIX}{uid:016x}_map_0.db")), b"map").unwrap();
+            let moved = format!("{root}/pool-location-0");
+            std::fs::create_dir_all(&moved).unwrap();
+            let own: &[&str] = if name == "shop" { &[&moved, &disk] } else { &[&moved] };
+            server.pool_file(name, own, &[]);
+            let file = Path::new(&root).join(POOL_FILE);
+            let text = std::fs::read_to_string(&file).unwrap() + &format!("alias\t{disk}\t{moved}\n");
+            std::fs::write(&file, text).unwrap();
+        }
+        let shop = server.open("shop");
+        assert_eq!(shop.partition_dir_now(&disk).as_deref(), Some(disk.as_str()));
+        assert!(shop.confirm_location(&disk).unwrap().is_some());
+        close(shop);
+        let dev = server.open("dev");
+        assert_eq!(dev.partition_dir_now(&disk), Some(format!("{}/pool-location-0", server.root("dev"))));
+        close(dev);
+    }
+
+    /// The operator's own database waits for nobody once its location is back.
+    #[test]
+    fn a_waiting_table_of_the_default_database_opens_with_its_location() {
+        let server = Server::new(&[]);
+        let (root, disk) = (server.data.path().to_string_lossy().into_owned(), server.disk("d"));
+        table_in(&disk, "orders");
+        let text = format!("version\t1\nlocation\tprimary\t1\tenabled\t{root}\ntable\t{disk}\torders\n");
+        std::fs::write(Path::new(&root).join(POOL_FILE), text).unwrap();
+        let open = || StorageManager::try_open_as(&root, true).unwrap();
+        let pool = open();
+        assert!(pool.is_waiting("orders"));
+        pool.add_location(&disk, LocationRole::Primary, 1, true).unwrap();
+        close(pool);
+        for _ in 0..2 {
+            let pool = open();
+            assert_eq!(pool.location_of("orders").as_deref(), Some(disk.as_str()));
+            assert!(!pool.is_waiting("orders"));
+            close(pool);
+        }
+    }
+
+    /// What a branch cut short left has its parent's pool file.
+    #[test]
+    fn a_leftover_of_a_branch_closes_no_table() {
+        let server = Server::new(&["shop", ".branching-copy"]);
+        let disk = server.disk("d");
+        table_in(&disk, "orders");
+        for name in ["shop", ".branching-copy"] {
+            server.pool_file(name, &[&disk], &[(&disk, "orders")]);
+        }
+        let shop = server.open("shop");
+        assert_eq!(shop.location_of("orders").as_deref(), Some(disk.as_str()));
+        close(shop);
     }
 
     #[test]
@@ -809,6 +905,18 @@ mod tests {
             assert_eq!(mallo.all_paths(), [server.root("mallo")]);
             close(mallo);
         }
+        assert_eq!(super::super::waiting_tables(Path::new(&server.root("mallo"))).unwrap(), ["secret"]);
+        // The operator can say no.
+        let mallo = server.open("mallo");
+        assert!(mallo.drop_location(&disk).unwrap_err().contains("FORCE"));
+        assert_eq!(mallo.drop_location_as(&disk, true).unwrap(), (disk.clone(), vec!["secret".to_string()]));
+        assert!(mallo.is_waiting("secret"), "its name is not given again before the next start");
+        close(mallo);
+        let mallo = server.open("mallo");
+        assert!(!mallo.is_waiting("secret"));
+        assert!(mallo.unconfirmed().is_empty());
+        close(mallo);
+        assert!(Path::new(&disk).join("secret_schema.db").exists());
     }
 
     /// Held for its location, a table is not opened from what a move left of

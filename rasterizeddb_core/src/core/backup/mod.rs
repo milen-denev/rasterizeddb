@@ -124,10 +124,7 @@ const INSTANCE_FILE: &str = "backup_instance.id";
 /// somewhere under a different name ([`RESTORED_LOCATION_PREFIX`]).
 pub const LOCATION_KEY_PREFIX: &str = "~loc-";
 
-/// What a restore into a new directory names the subdirectory a location's
-/// files are placed in. They cannot go back where they came from: that is the
-/// source's disk, still in use.
-pub const RESTORED_LOCATION_PREFIX: &str = "pool-location-";
+pub use crate::core::storage::RESTORED_LOCATION_PREFIX;
 
 /// The stream key of the storage location at `path`.
 fn location_key(path: &str) -> String {

@@ -280,7 +280,6 @@ fn excluded(name: &str) -> bool {
         // A branch never shares its parent's stores: their objects are the
         // parent's, and a table the branch placed there would write among
         // them. Their tables are copied out of them ([`copy_store_tables`]).
-        || name == crate::core::storage::POOL_FILE_AS_READ
         || name == "db_kv.cfg"
         || name == "db_kv.cfg.tmp"
         || name == "db_kv_secrets.cfg"
@@ -689,6 +688,14 @@ fn refuse_shared_location(source: &Path) -> io::Result<()> {
             "cannot branch: a storage location this database has tables in waits for the operator of the server to \
              confirm it",
         ));
+    }
+    // The copy would not have them, and nothing in it would say so.
+    let waiting = crate::core::storage::waiting_tables(source)?;
+    if !waiting.is_empty() {
+        return Err(io::Error::other(format!(
+            "cannot branch: table(s) {} wait for the operator of the server to confirm the storage location they are in",
+            waiting.join(", ")
+        )));
     }
     Ok(())
 }

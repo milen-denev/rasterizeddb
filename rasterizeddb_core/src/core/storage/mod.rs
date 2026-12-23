@@ -308,8 +308,9 @@ struct PoolState {
     /// Written only by a restore: a directory copied by hand has none, and
     /// its maps still refuse to read the original's files.
     aliases: Vec<(String, String)>,
-    /// Locations that are the original's of this copy, and used by another
-    /// database: a partition recorded there is where the alias says.
+    /// Locations of this copy that were found to be its original's: a
+    /// partition recorded there is where the alias says. Written down, so that
+    /// it stays so when the original is gone.
     originals: HashSet<String>,
     /// Locations not used at all until the operator confirms them
     /// ([`operator_locations`]).
@@ -334,6 +335,21 @@ impl PoolState {
             held_tables: HashMap::new(),
             unopened: HashSet::new(),
         }
+    }
+
+    /// Places the waiting tables whose location is one of the pool's now.
+    /// Returns whether there were any.
+    fn open_what_has_its_location(&mut self) -> bool {
+        let before = self.held_tables.len();
+        let (locations, placements) = (&self.locations, &mut self.placements);
+        self.held_tables.retain(|table, at| {
+            if !locations.iter().any(|l| l.path == *at) {
+                return true;
+            }
+            placements.insert(table.clone(), at.clone());
+            false
+        });
+        self.held_tables.len() != before
     }
 }
 
@@ -434,6 +450,10 @@ impl StorageManager {
                 });
                 if guarded && operator_locations::settle(&mut state, &root) {
                     left_out = true;
+                }
+                // The operator's own: what waited opens with its location.
+                if !guarded || operator_locations::beside(&root).is_none() {
+                    left_out |= state.open_what_has_its_location();
                 }
                 drop(state);
                 // The backup and the branch copy read the file themselves
@@ -948,6 +968,13 @@ impl StorageManager {
     }
 
     pub fn drop_location(&self, path: &str) -> Result<String, String> {
+        self.drop_location_as(path, false).map(|(path, _)| path)
+    }
+
+    /// [`StorageManager::drop_location`]; and, `force`d, of one that waits to
+    /// be confirmed although tables are recorded there, which the database
+    /// then no longer has. Returns the path and those tables.
+    pub fn drop_location_as(&self, path: &str, force: bool) -> Result<(String, Vec<String>), String> {
         let root = self.root.as_deref().ok_or("this database is in memory")?;
         let path = normalize(path);
 
@@ -964,33 +991,35 @@ impl StorageManager {
         let mut only_there: Vec<&str> =
             waiting.iter().filter(|table| !operator_locations::in_own_directory(root, table)).map(String::as_str).collect();
         let role = state.held_locations.iter().find(|l| l.path == path).map_or(LocationRole::Primary, |l| l.role);
-        if !only_there.is_empty()
+        if !force
+            && !only_there.is_empty()
             && whose(root, &path, role) != Whose::Another
             && operator_locations::refusal(root, &path, false).is_none()
         {
             only_there.sort_unstable();
             return Err(format!(
-                "{path} is recorded as holding table(s) that wait for it to be confirmed: {}. Confirm it with \
-                 STORAGE ADD LOCATION '{path}', and move them after the next start",
+                "{path} is recorded as holding table(s) that wait for it to be confirmed: {}. If the files there are \
+                 this database's, confirm it with STORAGE ADD LOCATION '{path}', and move them after the next start. \
+                 If they are another's, STORAGE DROP LOCATION '{path}' FORCE takes it out with those tables",
                 only_there.join(", ")
             ));
         }
         if let Some(held) = state.held_locations.iter().position(|l| l.path == path) {
             state.held_locations.remove(held);
             state.held_tables.retain(|_, at| *at != path);
-            state.unopened.extend(waiting);
+            state.unopened.extend(waiting.iter().cloned());
             drop(state);
             self.persist();
-            return Ok(path);
+            return Ok((path, waiting));
         }
         let Some(index) = state.locations.iter().position(|l| l.path == path) else {
             // Tables recorded in a directory without a line of its own.
             if !waiting.is_empty() {
                 state.held_tables.retain(|_, at| *at != path);
-                state.unopened.extend(waiting);
+                state.unopened.extend(waiting.iter().cloned());
                 drop(state);
                 self.persist();
-                return Ok(path);
+                return Ok((path, waiting));
             }
             return Err(format!(
                 "{} is not a storage location of this database",
@@ -1025,7 +1054,7 @@ impl StorageManager {
 
         state.locations.remove(index);
         state.held_tables.retain(|_, at| *at != path);
-        state.unopened.extend(waiting);
+        state.unopened.extend(waiting.iter().cloned());
         drop(state);
         self.persist();
         if self.guarded
@@ -1033,7 +1062,7 @@ impl StorageManager {
         {
             error!("{path} is out of the pool, but still recorded as a location the operator added: {e}");
         }
-        Ok(path)
+        Ok((path, waiting))
     }
 
     pub fn set_enabled(&self, path: &str, enabled: bool) -> Result<String, String> {
@@ -1409,6 +1438,12 @@ impl StorageManager {
                 if location.enabled { "enabled" } else { "disabled" },
                 location.path,
             ));
+        }
+
+        let mut originals: Vec<&String> = state.originals.iter().collect();
+        originals.sort_unstable();
+        for path in originals {
+            out.push_str(&format!("unconfirmed\toriginal\t{path}\n"));
         }
 
         for (from, to) in &state.aliases {
@@ -1911,6 +1946,23 @@ pub fn tables_placed_outside(db_dir: &Path) -> io::Result<Vec<(String, String)>>
     Ok(out)
 }
 
+/// The tables of the database in `db_dir` whose location waits for the
+/// operator, as its pool file has them: no copy of the database holds them.
+pub fn waiting_tables(db_dir: &Path) -> io::Result<Vec<String>> {
+    let text = match std::fs::read_to_string(db_dir.join(POOL_FILE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out: Vec<String> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("unconfirmed\ttable\t")?.split_once('\t'))
+        .map(|(_, table)| table.to_string())
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
 pub fn data_locations(db_dir: &Path) -> io::Result<Vec<String>> {
     let path = db_dir.join(POOL_FILE);
     let text = match std::fs::read_to_string(&path) {
@@ -2028,6 +2080,7 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
     let mut locations: Vec<StorageLocation> = vec![StorageLocation::root(root.to_string())];
     let mut placements: HashMap<String, String> = HashMap::new();
     let mut aliases: Vec<(String, String)> = Vec::new();
+    let mut originals: HashSet<String> = HashSet::new();
     let mut held_locations: Vec<StorageLocation> = Vec::new();
     let mut held_tables: HashMap<String, String> = HashMap::new();
     let mut policy = PlacementPolicy::Primary;
@@ -2128,6 +2181,9 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
                 ["table", place, name @ ..] if !name.is_empty() => {
                     held_tables.insert(name.join("\t"), normalize(place));
                 }
+                ["original", path] => {
+                    originals.insert(normalize(path));
+                }
                 _ => return Err(at("unconfirmed")),
             },
             "alias" => {
@@ -2206,10 +2262,16 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
     state.locations = locations;
     state.placements = placements;
     state.aliases = aliases;
+    state.originals = originals;
     state.held_locations = held_locations;
     state.held_tables = held_tables;
     Ok(left_out)
 }
+
+/// What a restore into a new directory names the subdirectory a location's
+/// files are placed in. They cannot go back where they came from: that is the
+/// source's disk, still in use.
+pub const RESTORED_LOCATION_PREFIX: &str = "pool-location-";
 
 /// The file every database's directory holds (`catalog::DATABASE_MARKER_FILE`).
 const DATABASE_MARKER_FILE: &str = "db_data_schema.db";
@@ -2241,8 +2303,7 @@ fn whose(root: &str, path: &str, role: LocationRole) -> Whose {
         return Whose::Unknown;
     }
     // As the file system has them, so a link is no way in.
-    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-    let (root, path) = (real(root), real(path));
+    let (root, path) = (operator_locations::real(Path::new(root)), operator_locations::real(Path::new(path)));
     if path == root {
         return Whose::Free;
     }
@@ -2258,7 +2319,7 @@ fn whose(root: &str, path: &str, role: LocationRole) -> Whose {
         && let Some(first) = rest.components().next()
     {
         // A location a restore put there is none, whatever it holds.
-        let restored = first.as_os_str().to_string_lossy().starts_with(crate::core::backup::RESTORED_LOCATION_PREFIX);
+        let restored = first.as_os_str().to_string_lossy().starts_with(RESTORED_LOCATION_PREFIX);
         if !restored && is_database(&beside.unwrap_or(&root).join(first)) {
             return Whose::Another;
         }
