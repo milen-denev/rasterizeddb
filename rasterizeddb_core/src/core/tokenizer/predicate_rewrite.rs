@@ -2038,6 +2038,17 @@ pub(crate) fn lex(clause: &str) -> Result<Vec<Tok>, String> {
                         *quoted = crate::core::value_codec::quote_sql(&read);
                     }
                 }
+                // Longer than a day alone: it may name a time, which the cast
+                // drops and a timestamp beside it would read.
+                if name.eq_ignore_ascii_case("date")
+                    && let Some(Tok::Str(quoted)) = out.last_mut()
+                    && quoted.len() > "'2024-01-01'".len()
+                {
+                    let text = crate::core::value_codec::unquote_sql(quoted).to_string();
+                    if let Some(day) = crate::core::pg_types::day_text(&text) {
+                        *quoted = crate::core::value_codec::quote_sql(&day);
+                    }
+                }
                 let name = if name.eq_ignore_ascii_case("double") { "float8" } else { name };
                 let single = ["float4", "real"].iter().any(|t| name.eq_ignore_ascii_case(t));
                 if single || ["float8", "double", "float"].iter().any(|t| name.eq_ignore_ascii_case(t)) {
@@ -6118,6 +6129,7 @@ fn lift_term(
     } else if quantified_over_array(body)
         || quantified_over_expression(body)
         || distinct_from_expression(body, schema)
+        || compares_a_date_with_a_stamp(body, schema)
         || compares_an_interval(body, schema)
         || compares_a_computed_time(body, schema)
         || compares_a_computed_address(body, schema)
@@ -6167,6 +6179,28 @@ fn lift_term(
         lift_comparison(body, schema, depth)?
     };
     Ok(format!("{lead}{nots}{lifted}{tail}"))
+}
+
+/// Whether `body` compares a date the row computes (`ts::date`, `d + 1`) with
+/// a timestamp constant, by an operator, in a list or as a range. The date is
+/// at its midnight there, and read as a constant of the date's own type the
+/// timestamp lost its time of day. A bare column's is
+/// [`date_columns_against_stamp_constants`]'s.
+fn compares_a_date_with_a_stamp(body: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::rql::expr::{parse, static_type, Expr};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(body, b"::timestamp") {
+        return false;
+    }
+    let Some((at, end, keyword)) = comparison_operator(body) else {
+        return false;
+    };
+    let dated = |side: &str| {
+        let side = side.trim();
+        !side.is_empty()
+            && parse(side, schema)
+                .is_ok_and(|e| !matches!(e, Expr::Column(_)) && static_type(&e) == crate::core::db_type::DbType::DATE)
+    };
+    dated(&body[..at]) || (!keyword && dated(&body[end..]))
 }
 
 /// Whether `body` is `x IS [NOT] DISTINCT FROM y` with something other than
@@ -8465,6 +8499,10 @@ fn date_columns_against_stamp_constants<'a>(
                     i = at;
                 }
                 _ => {
+                    // `'…'::date`, cast and all.
+                    let dated = clause[end..].get(..6).is_some_and(|t| t.eq_ignore_ascii_case("::date"))
+                        && !bytes.get(end + 6).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'[' | b':'));
+                    let end = if dated { end + 6 } else { end };
                     spans.push((Kind::Str, i, end));
                     i = end;
                 }
@@ -12115,6 +12153,7 @@ mod date_against_stamp_constant_tests {
         let t = "'2024-01-02 12:00:00'::timestamp";
         assert_eq!(f(&format!("d IN ('2024-01-01', {t}, {t}, NULL)")), "d IN ('2024-01-01', NULL)");
         assert_eq!(f(&format!("d NOT IN ({t}, '2024-01-05 00:00:00'::timestamp)")), "d NOT IN ('2024-01-05 00:00:00'::timestamp)");
+        assert_eq!(f(&format!("d IN ({t}, '2024-03-31'::date)")), "d IN ('2024-03-31'::date)");
         assert_eq!(f(&format!("d IN ({t}) AND id = 1")), "(d = '2024-01-02' AND d <> '2024-01-02') AND id = 1");
         assert_eq!(f(&format!("d NOT IN ({t}, {t})")), "(d <> '2024-01-02' OR d = '2024-01-02')");
         assert!(matches!(date_columns_against_stamp_constants(&format!("ts IN ({t})"), &schema()), std::borrow::Cow::Borrowed(_)));

@@ -743,6 +743,12 @@ pub fn parse_date(text: &str) -> Option<i32> {
     parse_iso_date(text).or_else(|| parse_written_date(text)).or_else(|| crate::core::date_input::read_date(text))
 }
 
+/// The day a quoted constant under `::date` is, as text: `'2024-01-02
+/// 10:15'::date` is the 2nd at midnight wherever a timestamp meets it.
+pub(crate) fn day_text(text: &str) -> Option<String> {
+    format_date(&parse_date(text)?.to_be_bytes())
+}
+
 /// A date in the other spellings PostgreSQL's `date_in` reads, under the
 /// `MDY` order every session here has: `Jan 2 2024`, `2 January 2024`,
 /// `January 2, 2024`, `2024-Jan-02`, `20240102`, `240102`, `1/2/2024`,
