@@ -198,6 +198,13 @@ async fn what_a_body_may_not_run() {
     let taken = "DO $$ BEGIN BEGIN VACUUM s; EXCEPTION WHEN active_sql_transaction THEN INSERT INTO said VALUES (SQLSTATE); END; END $$";
     assert!(ask(&client, taken).await.is_empty());
     assert_eq!(ask(&client, "SELECT what FROM said").await, ["25001"]);
+    // Other conditions by name, and a class by its own.
+    for (raised, name) in [("25006", "invalid_transaction_state"), ("54001", "statement_too_complex"), ("0A000", "feature_not_supported"), ("42702", "ambiguous_column")] {
+        let caught = format!(
+            "DO $$ BEGIN BEGIN RAISE EXCEPTION 'x' USING ERRCODE = '{raised}'; EXCEPTION WHEN {name} THEN NULL; END; END $$"
+        );
+        assert!(ask(&client, &caught).await.is_empty(), "{raised} {name}");
+    }
     // A STABLE function runs none of them.
     for (n, (statement, tag)) in
         [("SET app.org = 'x'", "SET"), ("LOCK TABLE s", "LOCK TABLE"), ("ANALYZE s", "ANALYZE"), ("LISTEN c", "LISTEN")].into_iter().enumerate()

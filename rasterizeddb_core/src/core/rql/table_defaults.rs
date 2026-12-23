@@ -451,12 +451,11 @@ pub(crate) fn for_update<'a>(
     })
 }
 
-/// The constant the rows `target` has take for an added column `field` whose
-/// `default` reads a table, as a default of that column; `None` when it
-/// reads none.
+/// The constant the rows a table has take for an added column `field` whose
+/// `default` reads a table, that one or another, as a default of that
+/// column; `None` when it reads none.
 pub(crate) fn for_existing_rows<'a>(
     database: &'a Arc<Database>,
-    target: &'a str,
     default: &'a ColumnDefault,
     field: &'a SchemaField,
     tx: TxId,
@@ -468,7 +467,9 @@ pub(crate) fn for_existing_rows<'a>(
             return Ok(None);
         }
         allowed(database, default, tx).await?;
-        let (literal, same) = compute(database, target, default, field, tx).await?;
+        // The table is no target: no row of it is written before the last has
+        // its value, so a function that reads it finds the same for each.
+        let (literal, same) = compute(database, "", default, field, tx).await?;
         if !same {
             return Err(format!(
                 "0A000: adding column \"{}\" to a table with rows is not supported: the function of its DEFAULT may give \

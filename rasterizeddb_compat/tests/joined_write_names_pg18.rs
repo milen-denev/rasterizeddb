@@ -165,6 +165,63 @@ async fn returning_reads_every_relation() {
                 "BEGIN; UPDATE t SET v = z.w FROM o AS z (k, a, j, w) WHERE t.id = z.k RETURNING t.id, z.w; ROLLBACK",
                 &["1|7", "2|8"],
             ),
+            (
+                "BEGIN; DELETE FROM t USING o WHERE t.id = o.oid2 RETURNING t.id, o.*; ROLLBACK",
+                &["1|1|{1,2}|{\"a\": 1}|7|{x}", "2|2|NULL|NULL|8|NULL"],
+            ),
+            (
+                "BEGIN; UPDATE t SET v = 0 FROM o WHERE t.id = o.oid2 RETURNING t.v > o.w; ROLLBACK",
+                &["f", "f"],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// Arrays of the source, by their elements: text and jsonb ones record none,
+/// and `DOUBLE[]` is no type a constant can be cast to.
+#[tokio::test(flavor = "multi_thread")]
+async fn returning_reads_a_sources_arrays() {
+    check(
+        "CREATE TABLE t (id int PRIMARY KEY, v int); INSERT INTO t VALUES (1,1); CREATE TABLE k (id int PRIMARY KEY, a text[], l jsonb[], m float8[], d date[]); INSERT INTO k VALUES (1, '{\"a b\",NULL,\"c,d\",\"q''s\"}', ARRAY['{\"a\":1}'::jsonb], '{1.5}', '{2026-01-01}')",
+        &[(
+            "BEGIN; UPDATE t SET v = 1 FROM k WHERE t.id = k.id RETURNING k.l, k.m, k.d, k.a; ROLLBACK",
+            &["{\"{\\\"a\\\": 1}\"}|{1.5}|{2026-01-01}|{\"a b\",NULL,\"c,d\",q's}"],
+        )],
+    )
+    .await;
+}
+
+/// A query in brackets after `USING`: its columns are of `RETURNING`, as an
+/// UPDATE's are, and one it does not have is 42703.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_returns_a_derived_sources_columns() {
+    check(
+        "CREATE TABLE onl (id int PRIMARY KEY, v int); INSERT INTO onl VALUES (1,0),(2,0); CREATE TABLE ss (id int PRIMARY KEY, w int); INSERT INTO ss VALUES (1,5),(2,6)",
+        &[
+            ("BEGIN; DELETE FROM onl USING (SELECT id a, w b FROM ss) x WHERE onl.id = x.a RETURNING *; SELECT count(*) FROM onl; ROLLBACK", &["1|0|1|5", "2|0|2|6", "0"]),
+            ("BEGIN; DELETE FROM onl USING(SELECT id a FROM ss)x WHERE onl.id = x.a AND a = 2 RETURNING x.a, onl.v; ROLLBACK", &["2|0"]),
+            ("BEGIN; DELETE FROM onl USING (SELECT id a FROM ss) x WHERE onl.id = x.nob; ROLLBACK", &["ERROR 42703"]),
+            ("BEGIN; WITH d AS (DELETE FROM onl USING ss x(a,b) WHERE onl.id = x.a RETURNING onl.id, x.b) SELECT * FROM d ORDER BY id; ROLLBACK", &["1|5", "2|6"]),
+            ("BEGIN; UPDATE onl SET v = 1 FROM ss x(a,b,c) WHERE onl.id = x.b; ROLLBACK", &["ERROR 42P10"]),
+            ("SELECT * FROM(SELECT 1 AS a)x", &["1"]),
+            ("SELECT count(*) FROM ss WHERE EXISTS ((SELECT 1 FROM onl WHERE onl.id = ss.id AND ss.w = 5))", &["1"]),
+        ],
+    )
+    .await;
+}
+
+/// Breaks when a comparison asks first whether each side is NULL: `nextval`
+/// was called twice, and the second number compared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_computes_its_operands_once() {
+    check(
+        "CREATE SEQUENCE nq; CREATE TABLE two (id int); INSERT INTO two VALUES (1),(2)",
+        &[
+            ("SELECT nextval('nq') <= 1; SELECT currval('nq')", &["t", "1"]),
+            ("SELECT NOT nextval('nq') > 2; SELECT currval('nq')", &["t", "2"]),
+            ("SELECT nextval('nq') IN (3, 9); SELECT currval('nq')", &["t", "3"]),
+            ("SELECT nextval('nq') > 0 FROM two; SELECT currval('nq')", &["t", "t", "5"]),
         ],
     )
     .await;

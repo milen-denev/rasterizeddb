@@ -117,9 +117,9 @@ const FORMER_ESCAPES: &[(&str, &str, &str)] = &[
     // out of a serializable transaction's read set.
     (EXEC, "referenced_values_now", "relation_for_check"),
     (EXEC, "refuse_write_to_locked_rows", "table_for"),
-    // B5: both rewrites go through `rewrite_rows`, which confirms the
+    // B5: both rewrites go through `rewrite_rows_filling`, which confirms the
     // statement's ACCESS EXCLUSIVE and reads inside the reload.
-    (EXEC, "rewrite_rows", "table_for"),
+    (EXEC, "rewrite_rows_filling", "table_for"),
     (EXEC, "star_output_types", "schema_view"),
     (EXEC, "update_from_join", "table_for"),
     ("core/storage/relocate.rs", "plan", "schema_view"),

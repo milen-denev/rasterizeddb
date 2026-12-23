@@ -82,6 +82,11 @@ pub(crate) fn is_wall_clock(text: &str) -> bool {
     !may_say_today(&format!("'{text}'")) && matches!(read(text), Some(Moment::Wall { zone: None, .. }))
 }
 
+/// Whether the text is the word `now` alone.
+pub(crate) fn is_now(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("now")
+}
+
 /// How many days from today a word names.
 fn day_word(word: &str) -> Option<i64> {
     match word {
@@ -272,7 +277,7 @@ impl Parts<'_> {
 }
 
 /// A time of day in the spellings `pg_types::parse_time` does not read:
-/// `1000`, `100000.5`, `T1000`, `10:00 PM`, `1000+02`. In microseconds, with
+/// `1000`, `100000.5`, `T1000`, `10:00 PM`, `1000+02`, `now`. In microseconds, with
 /// its offset east of UTC in seconds when it names one: a zone whose offset
 /// changes is refused without a day, as PostgreSQL refuses it.
 pub(crate) fn read_clock(text: &str) -> Option<(i64, Option<i64>)> {
@@ -280,6 +285,11 @@ pub(crate) fn read_clock(text: &str) -> Option<(i64, Option<i64>)> {
         return None;
     }
     let text = text.trim().to_ascii_lowercase();
+    if text == "now" {
+        let us = relative_now()?;
+        let wall = wall_of(us);
+        return Some((wall.rem_euclid(DAY_US), Some((wall - us) / 1_000_000)));
+    }
     let parts = take_apart(&text, true)?;
     parts.clock?;
     if parts.day.is_some() || !(parts.date.is_empty() || whole_date(&parts.date)) {
@@ -557,6 +567,9 @@ pub fn freeze_words(expression: &str, whole: Option<&DbType>, column: &dyn Fn(&s
         "timestamptz" => Some(DbType::DATETIME),
         "timestamp" if second == "with" => Some(DbType::DATETIME),
         "timestamp" => Some(DbType::TIMESTAMP),
+        "timetz" => Some(DbType::TIMETZ),
+        "time" if second == "with" => Some(DbType::TIMETZ),
+        "time" => Some(DbType::TIME),
         _ => None,
     };
     let compares = |sign: &str| matches!(sign, "=" | "<" | ">" | "<=" | ">=" | "<>" | "!=");
@@ -592,6 +605,10 @@ pub fn freeze_words(expression: &str, whole: Option<&DbType>, column: &dyn Fn(&s
                 .map(|days| crate::core::value_codec::format_day(i64::from(days) + i64::from(crate::core::pg_types::PG_EPOCH_DAYS))),
             Some(DbType::DATETIME) => read_timestamp(text, true).map(crate::core::value_codec::format_timestamptz_us),
             Some(DbType::TIMESTAMP) => read_timestamp(text, false).map(crate::core::value_codec::format_timestamp_us),
+            Some(DbType::TIME) => crate::core::pg_types::parse_time(text).and_then(|us| crate::core::pg_types::format_time(&us.to_be_bytes())),
+            Some(DbType::TIMETZ) => {
+                crate::core::pg_types::parse_timetz(text).and_then(|cell| crate::core::pg_types::format_timetz(&cell))
+            }
             _ => None,
         };
         let Some(constant) = constant else { continue };
@@ -599,11 +616,16 @@ pub fn freeze_words(expression: &str, whole: Option<&DbType>, column: &dyn Fn(&s
         out.push_str(&constant);
         copied = end - 1;
     }
-    if copied == 0 {
-        return None;
+    if copied > 0 {
+        out.push_str(&expression[copied..]);
     }
-    out.push_str(&expression[copied..]);
-    Some(out)
+    // `CAST('now' AS timestamptz)` and `('now')::timestamptz` too.
+    let read = if copied > 0 { out.as_str() } else { expression };
+    let cast = match crate::core::sql_scan::typed_now_as_instants(read) {
+        std::borrow::Cow::Owned(text) => Some(text),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    cast.or((copied > 0).then_some(out))
 }
 
 #[cfg(test)]
@@ -683,6 +705,11 @@ mod tests {
             }
             assert_eq!(ts("now").as_deref(), Some("2023-11-15 00:13:20.123456"));
             assert_eq!(ts("today").as_deref(), Some("2023-11-15 00:00:00"));
+            // A time of day has no other word.
+            assert_eq!(read_clock("now"), Some((800_123_456, Some(7_200))));
+            assert_eq!(read_clock("today"), None);
+            assert_eq!(freeze_words("'now'", Some(&DbType::TIME), &|_| None).as_deref(), Some("'00:13:20.123456'"));
+            assert_eq!(freeze_words("'now'::timetz", None, &|_| None).as_deref(), Some("'00:13:20.123456+02'::timetz"));
             let frozen = freeze_words("'today'", Some(&DbType::DATETIME), &|_| None);
             assert_eq!(frozen.as_deref(), Some("'2023-11-14 22:00:00+00'"));
         })
@@ -774,6 +801,8 @@ mod tests {
                 ("'today'", Some("'2023-11-14'")),
                 ("('tomorrow')", Some("('2023-11-15')")),
                 ("'now'::timestamptz", Some("'2023-11-14 22:13:20.123456+00'::timestamptz")),
+                ("CAST('now' AS timestamptz)", Some("CAST('2023-11-14 22:13:20.123456+00' AS timestamptz)")),
+                ("('now')::timestamp > now() OR d < 'today'", Some("('2023-11-14 22:13:20.123456')::timestamp > now() OR d < '2023-11-14'")),
                 ("'today'::date + 1", Some("'2023-11-14'::date + 1")),
                 ("DATE 'yesterday'", Some("DATE '2023-11-13'")),
                 ("d < 'today'", Some("d < '2023-11-14'")),

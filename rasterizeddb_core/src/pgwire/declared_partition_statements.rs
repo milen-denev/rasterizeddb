@@ -1196,7 +1196,7 @@ where
         return Ok(false);
     };
     let table = match &ddl {
-        ParentDdl::Alter { table } | ParentDdl::Rename { table, .. } | ParentDdl::CreateIndex { table } | ParentDdl::Truncate { table } => {
+        ParentDdl::Alter { table } | ParentDdl::Rename { table, .. } | ParentDdl::CreateIndex { table } | ParentDdl::Truncate { table, .. } => {
             table.clone()
         }
     };
@@ -1214,8 +1214,13 @@ where
         return Ok(false);
     }
     crate::core::rql::prepared::note_rewritten();
+    let verb = match &ddl {
+        ParentDdl::Alter { .. } | ParentDdl::Rename { .. } => "ALTER TABLE",
+        ParentDdl::CreateIndex { .. } => "CREATE INDEX",
+        ParentDdl::Truncate { .. } => "TRUNCATE TABLE",
+    };
     let refusal = match read_only(state) {
-        true => Some(refuse("25006", read_only_message("this statement"))),
+        true => Some(refuse("25006", read_only_message(verb))),
         false => key_refusal(stmt, &ddl, &loaded.parent.keys),
     };
     let refusal = match refusal {
@@ -1226,6 +1231,10 @@ where
         }
         None => None,
     };
+    // Its rows are its partitions', which `ONLY` leaves out.
+    let refusal = refusal.or_else(|| {
+        matches!(ddl, ParentDdl::Truncate { only: true, .. }).then(|| refuse("42809", "cannot truncate only a partitioned table"))
+    });
     if let Some((code, message)) = refusal {
         fail_statement(state, stream, &code, &message).await?;
         return Ok(true);

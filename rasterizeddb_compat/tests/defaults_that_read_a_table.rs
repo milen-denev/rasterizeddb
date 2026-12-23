@@ -119,6 +119,9 @@ async fn an_added_column_gives_the_rows_there_the_value() {
         // Its own table.
         ("ALTER TABLE s ADD COLUMN x int DEFAULT g_s(1)", &[]),
         ("SELECT id, x FROM s ORDER BY id", &["1|10", "2|10"]),
+        ("CREATE FUNCTION n_s() RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM s $$", &[]),
+        ("ALTER TABLE s ADD COLUMN n bigint DEFAULT n_s()", &[]),
+        ("SELECT id, n FROM s ORDER BY id", &["1|2", "2|2"]),
     ])
     .await;
 }
@@ -164,19 +167,38 @@ async fn each_type_and_what_reads_the_column() {
     .await;
 }
 
+/// A server's directory, removed when the test ends.
+struct OnDisk(std::path::PathBuf);
+
+impl Drop for OnDisk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// On disk, which `PARTITIONS 4` needs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_partitioned_and_a_triggered_table() {
-    holds(&[
+    let root = std::env::temp_dir().join(format!("defaults_that_read_a_table_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = OnDisk(root);
+    let server = TestServer::start_file_backed(&dir.0.to_string_lossy()).await.expect("server");
+    let (client, conn) = tokio_postgres::connect(&server.url(), NoTls).await.expect("connect");
+    tokio::spawn(conn);
+    client.batch_execute(SETUP).await.expect("setup");
+    hold(&client, &[
         ("CREATE TABLE pp(k int DEFAULT g_s(1), v int DEFAULT g_s(2)) PARTITION BY RANGE (k)", &[]),
         ("CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM (0) TO (15)", &[]),
         ("CREATE TABLE pp2 PARTITION OF pp FOR VALUES FROM (15) TO (1000)", &[]),
         ("INSERT INTO pp(v) VALUES (1)", &[]),
         ("UPDATE s SET v = 40 WHERE id = 1", &[]),
         ("INSERT INTO pp(k) VALUES (DEFAULT)", &[]),
-        ("SELECT tableoid::regclass, k, v FROM pp ORDER BY k", &["pp1|10|1", "pp2|40|20"]),
+        ("SELECT k, v FROM pp ORDER BY k", &["10|1", "40|20"]),
+        ("SELECT k, v FROM pp1", &["10|1"]),
+        ("SELECT k, v FROM pp2", &["40|20"]),
         ("CREATE TABLE hp(id int primary key, v int DEFAULT g_s(2)) PARTITION BY HASH (id) PARTITIONS 4", &[]),
         ("INSERT INTO hp(id) VALUES (1),(2) RETURNING v", &["20", "20"]),
-        ("CREATE TABLE tg(id int, v int DEFAULT g_s(1), t text)", &[]),
+        ("CREATE TABLE tg(id int primary key, v int DEFAULT g_s(1), t text)", &[]),
         ("CREATE FUNCTION tgf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.t := 'v=' || NEW.v; RETURN NEW; END $$", &[]),
         ("CREATE TRIGGER tgt BEFORE INSERT OR UPDATE ON tg FOR EACH ROW EXECUTE FUNCTION tgf()", &[]),
         ("INSERT INTO tg(id) VALUES (1),(2) RETURNING id, v, t", &["1|40|v=40", "2|40|v=40"]),

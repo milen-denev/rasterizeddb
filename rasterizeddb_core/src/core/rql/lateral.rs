@@ -2206,7 +2206,7 @@ pub(crate) async fn materialize(
                     };
                     let built = crate::core::rql::cte::materialize_query(&inner, &derived, &current, database, tx).await?;
                     temps.push(built.clone());
-                    current = format!("{}{} {}{}", &current[..start], built, derived, &current[end..]);
+                    current = crate::core::rql::cte::with_relation_at(&current, start, end, &built, &derived);
                 }
             }
         }
@@ -2324,7 +2324,7 @@ async fn over_several(
         };
         let built = crate::core::rql::cte::materialize_query(&inner, &derived, &current, database, tx).await?;
         temps.push(built.clone());
-        current = format!("{}{} {}{}", &current[..start], built, derived, &current[end..]);
+        current = crate::core::rql::cte::with_relation_at(&current, start, end, &built, &derived);
     }
     Ok(current)
 }

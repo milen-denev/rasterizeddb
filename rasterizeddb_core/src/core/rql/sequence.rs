@@ -941,6 +941,11 @@ pub mod session {
         SCOPE.try_with(|s| s.database).ok()
     }
 
+    /// Whether the statement runs in a read-only transaction.
+    pub fn is_read_only() -> bool {
+        SCOPE.try_with(|s| s.read_only).unwrap_or(false)
+    }
+
     /// Notes what the statement about to run may not call by a computed name
     /// ([`Computed`]); `None` when it computes none.
     pub fn note_computed(denied: Option<std::collections::HashSet<(&'static str, String)>>) {

@@ -11171,6 +11171,17 @@ async fn execute_delete_using(
     }
 }
 
+/// The error of a joined write's join, a column its source lacks in
+/// PostgreSQL's words (42703): the join is no subquery of the statement's.
+fn join_read_failed(e: String) -> String {
+    let missing = e
+        .strip_prefix("subquery failed: column '")
+        .and_then(|rest| rest.strip_suffix('\''))
+        .and_then(|rest| rest.split_once("' not found in relation '"))
+        .map(|(column, relation)| format!("column {relation}.{column} does not exist"));
+    missing.unwrap_or(e)
+}
+
 async fn delete_using_join(
     table: &str,
     target_alias: &str,
@@ -11247,7 +11258,8 @@ async fn delete_using_join(
     // `scales` gives. Normalising to the engine's nine places rounded a
     // `NUMERIC(20,12)` key, so two rows deduplicated into one written back
     // by a value matching neither (`DELETE 0` where 2 were due).
-    let (mut rows, scales) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    let (mut rows, scales) =
+        run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await.map_err(join_read_failed)?;
     // Which timestamps are instants, for the literals written back.
     cells_of_kinds(&mut rows, &select, database).await?;
     let rows = rows;
@@ -11563,7 +11575,8 @@ async fn update_from_join(
 
     // Unnormalised, as `delete_using_join` reads its join: every carried
     // value is written back at the scale it is stored at (`scales`).
-    let (mut rows, scales) = run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await?;
+    let (mut rows, scales) =
+        run_subquery_scaled(&select, database, tx, SubqueryNeed::All, false).await.map_err(join_read_failed)?;
     // Which timestamps are instants, for the literals written back.
     cells_of_kinds(&mut rows, &select, database).await?;
     let rows = rows;
@@ -12178,22 +12191,25 @@ pub(crate) fn joined_returning_types(
             .fields
             .iter()
             .find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&span.column))?;
-        let named = |ty: &DbType| crate::core::rql::cte::sql_type_name(ty).map(str::to_string);
+        let named = |ty: &DbType| match crate::core::rql::table_functions::sql_type(ty, None, field.without_time_zone) {
+            text if text == "TEXT" => crate::core::rql::cte::sql_type_name(ty).map(str::to_string),
+            known => Some(known),
+        };
         let sql_type = match field.literal_type() {
             DbType::STRING => "TEXT".to_string(),
             DbType::DECIMAL => "NUMERIC".to_string(),
             // `BIT` alone is one bit.
             DbType::BIT => "VARBIT".to_string(),
             // By its declared element, so that `RETURNING *` over a source
-            // with an array is answered.
-            DbType::ARRAY => {
-                let Some(crate::core::rql::type_modifier::TextTypmod::Element(code)) = field.text_typmod() else { return None };
-                format!("{}[]", named(&crate::core::rql::type_modifier::element_db_type(code)?)?)
-            }
-            other => match crate::core::rql::table_functions::sql_type(&other, None, field.without_time_zone) {
-                text if text == "TEXT" => named(&other)?,
-                known => known,
+            // with an array is answered. A column that records none has text
+            // elements (`text[]` itself).
+            DbType::ARRAY => match field.text_typmod() {
+                Some(crate::core::rql::type_modifier::TextTypmod::Element(code)) => {
+                    format!("{}[]", named(&crate::core::rql::type_modifier::element_db_type(code)?)?)
+                }
+                _ => "TEXT[]".to_string(),
             },
+            other => named(&other)?,
         };
         typed.push((reference, sql_type));
     }
@@ -14750,11 +14766,14 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 Ok(partitions) => partitions,
                 Err(e) => return ddl_error(&e),
             };
+            // One without a partition yet is a partitioned table too.
+            if (!partitions.is_empty() || database.declared_partitions.contains(&name))
+                && statement.only.iter().any(|only| database.resolve_key(only).as_deref() == Some(name.as_str()))
+            {
+                return ddl_error("42809: cannot truncate only a partitioned table");
+            }
             if partitions.is_empty() {
                 continue;
-            }
-            if statement.only.iter().any(|only| database.resolve_key(only).as_deref() == Some(name.as_str())) {
-                return ddl_error("42809: cannot truncate only a partitioned table");
             }
             for partition in partitions {
                 let partition = database.resolve_key(&partition).unwrap_or(partition);
@@ -25331,7 +25350,6 @@ async fn execute_alter_table_action(
                         crate::core::row::schema::SchemaField::new(name.clone(), db_type.clone(), db_type.get_size(), 0, u64::MAX, false);
                     filled = match crate::core::rql::table_defaults::for_existing_rows(
                         &database,
-                        &plan.table_name,
                         &declared,
                         &field,
                         tx,

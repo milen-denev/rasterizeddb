@@ -8160,7 +8160,7 @@ pub(crate) async fn describe_query(
             // Under a name of its own (`describe_over_derived`): as `t2 t2`
             // it was the real table `t2` where one exists.
             let scratch = format!("__described_derived_{}", relations.len());
-            rewritten = format!("{}{} {}{}", &rewritten[..start], scratch, alias, &rewritten[end..]);
+            rewritten = crate::core::rql::cte::with_relation_at(&rewritten, start, end, &scratch, &alias);
             let columns = with_collation_companions(database, &inner, columns);
             relations.push((scratch, scratch_fields(&columns)));
         }
@@ -8260,7 +8260,7 @@ async fn describe_over_derived(
         // the statement was described as returning nothing while its rows
         // came.
         let scratch = format!("__described_derived_{}", all.len());
-        rewritten = format!("{}{} {}{}", &rewritten[..start], scratch, alias, &rewritten[end..]);
+        rewritten = crate::core::rql::cte::with_relation_at(&rewritten, start, end, &scratch, &alias);
         let columns = with_collation_companions(database, &inner, columns);
         all.push((scratch, scratch_fields(&columns)));
         found = true;
@@ -8492,7 +8492,7 @@ fn derived_relations<'a>(
                 add_scratch(found, &alias, &fields);
                 relations.push((name.clone(), fields));
             }
-            rest = format!("{}{} {}{}", &rest[..start], name, alias, &rest[end..]);
+            rest = crate::core::rql::cte::with_relation_at(&rest, start, end, &name, &alias);
         }
         rest
     })
@@ -8540,7 +8540,7 @@ async fn widen_union_fields(
         };
         let columns = Box::pin(widen_union_fields(database, &inner, &relations, columns)).await?;
         let name = format!("__described_derived_{}", index);
-        text = format!("{}{} {}{}", &text[..start], name, alias, &text[end..]);
+        text = crate::core::rql::cte::with_relation_at(&text, start, end, &name, &alias);
         relations.push((name, scratch_fields(&columns)));
     }
     let Some(branches) = crate::core::rql::join::union_branches(&text) else {
@@ -13067,6 +13067,19 @@ where
         Some(rest) => rest,
         None => stmt,
     };
+    // `'now'::timestamptz` in a text that is kept (a policy, a trigger's
+    // `WHEN`, a `CHECK`, a `PREPARE`d statement) is the time it is made, not
+    // the time of each reader.
+    let made = if crate::core::date_input::may_say_today(stmt)
+        && ["CREATE", "ALTER", "PREPARE"]
+            .iter()
+            .any(|w| crate::core::sql_scan::starts_with_keyword(crate::core::sql_scan::after_leading_comments(stmt), w))
+    {
+        crate::core::sql_scan::typed_now_as_instants(stmt)
+    } else {
+        std::borrow::Cow::Borrowed(stmt)
+    };
+    let stmt: &str = &made;
     // `PREPARE`, `EXECUTE`, `DEALLOCATE` (`sql_prepare`): before any
     // rewrite, which would act on a `PREPARE`'s statement as if it ran now.
     if let Some(parsed) = sql_prepare::parse(stmt) {
@@ -16413,7 +16426,9 @@ fn materialize_class(code: &'static str) -> &'static str {
     // correlated one runs as a derived relation), the data's, not a feature.
     // 42803: a grouped query reading an ungrouped column, in a subquery too.
     // 42804: a set operation in it over two type families.
-    if ["21", "23", "22", "40", "57", "55", "53", "54", "58", "42P01", "42703", "42702", "42803", "42804"]
+    // 25006: a write or a `nextval` in it in a read-only transaction; 42501:
+    // a sequence the role may not use, its name computed there.
+    if ["21", "23", "22", "25006", "42501", "40", "57", "55", "53", "54", "58", "42P01", "42703", "42702", "42803", "42804", "42P10"]
         .iter()
         .any(|class| code.starts_with(class))
     {
@@ -16843,6 +16858,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     if m.starts_with("offset must not be negative") {
         return "2201X";
+    }
+    // `t AS x (a, b, c)` over two columns: `invalid_column_reference`.
+    if has(" columns available but ") && has(" columns specified") {
+        return "42P10";
     }
     if has("malformed array literal") || has("malformed range literal") || has("invalid input value for enum") {
         return "22P02";

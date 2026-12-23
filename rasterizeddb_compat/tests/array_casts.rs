@@ -87,6 +87,10 @@ async fn casts_to_an_array_type_read_each_element_as_that_type() {
         ("SELECT ARRAY[123]::varchar(2)[]", "{12}"),
         ("SELECT '{\"2026-01-01 10:00:00.6\"}'::timestamp(0)[]", "{\"2026-01-01 10:00:01\"}"),
         ("SELECT ('{1.5}'::numeric(5,2)[])[1]", "1.50"),
+        ("SELECT ARRAY[1.50]::varchar(9)[]", "{1.50}"),
+        ("SELECT ARRAY[2.567890123456]::int[]", "{3}"),
+        ("SELECT ARRAY[1.123456789012]::float8[]", "{1.123456789012}"),
+        ("SELECT CAST(ARRAY[2.5::float8] AS bigint[])", "{2}"),
     ];
     for (sql, want) in cases {
         assert_eq!(rows(&pool, sql).await, vec![want.to_string()], "{sql}");
@@ -104,6 +108,12 @@ async fn a_bad_array_cast_fails_as_postgresql_fails_it() {
         ("SELECT '{1,2}'::foo[]", "42704", "type \"foo[]\" does not exist"),
         ("SELECT '{1,2}'::double[]", "42704", "type \"double[]\" does not exist"),
         ("SELECT ARRAY[70000]::smallint[]", "22003", "smallint out of range"),
+        ("SELECT '{70000}'::int[]::smallint[]", "22003", "smallint out of range"),
+        ("SELECT ARRAY[3000000000.5]::int[]", "22003", "integer out of range"),
+        // A text element is read by the type's input, which has no fraction.
+        ("SELECT ARRAY['70000']::smallint[]", "22003", "value \"70000\" is out of range for type smallint"),
+        ("SELECT ARRAY['1.5']::int[]", "22P02", "invalid input syntax for type integer: \"1.5\""),
+        ("SELECT ARRAY['1.5'::text]::int[]", "22P02", "invalid input syntax for type integer: \"1.5\""),
         (
             "SELECT '{1234.5}'::numeric(5,2)[]",
             "22003",

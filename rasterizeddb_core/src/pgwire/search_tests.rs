@@ -396,7 +396,7 @@ async fn a_vector_is_stored_beside_the_text_it_was_made_from() {
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE memo (id int PRIMARY KEY, body search_text('english', semantic))").await;
     ok(&db, &mut s, "INSERT INTO memo VALUES (1, 'first text'), (2, 'second text'), (3, ''), (4, NULL)").await;
-    let pending = "SELECT id::text, body FROM memo WHERE __sv_body IS NULL AND body IS NOT NULL AND body <> '' ORDER BY id LIMIT 64";
+    let pending = "SELECT id::text, body FROM memo WHERE __sv_body IS NULL AND body IS NOT NULL AND body <> '' ORDER BY memo.id LIMIT 64";
     assert_eq!(ids(&db, &mut s, pending).await, ["1", "2"]);
     let vector = format!("[{}]", vec!["0.05"; 384].join(","));
     let store = |id: u32, text: &str| format!("UPDATE memo SET __sv_body = __rdb_search_store('{vector}') WHERE id = '{id}' AND __sv_body IS NULL AND body = '{text}'");

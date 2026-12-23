@@ -97,6 +97,21 @@ pub async fn fold_write(sql: &str, database: &crate::core::database::Database) -
 
 /// See the module documentation. `sql` is one statement.
 pub fn fold(sql: &str) -> Fold {
+    // `'now'::timestamptz` is the clock's too.
+    if crate::core::date_input::may_say_today(sql)
+        && (write_kind(sql).is_some() || first_word(sql).is_some_and(|w| w.eq_ignore_ascii_case("CREATE") || w.eq_ignore_ascii_case("ALTER")))
+        && let std::borrow::Cow::Owned(text) = crate::core::sql_scan::typed_now_as_instants(sql)
+    {
+        return match fold_calls(&text) {
+            Fold::Unchanged => Fold::Rewritten(text),
+            other => other,
+        };
+    }
+    fold_calls(sql)
+}
+
+/// [`fold`] for the calls alone.
+fn fold_calls(sql: &str) -> Fold {
     // Almost every statement mentions none of them: one cheap pass decides.
     let lower = sql.to_ascii_lowercase();
     if !FUNCTIONS.iter().any(|(name, ..)| lower.contains(name)) {
@@ -914,6 +929,24 @@ mod tests {
             "UPDATE t SET at = '2023-11-14 22:13:20.123456+00'::timestamptz, d = '2023-11-14'::date, \
              s = '2023-11-14 22:13:25+00'::timestamptz WHERE at < '2023-11-14 22:13:20.123456+00'::timestamptz RETURNING now()"
         );
+    }
+
+    #[tokio::test]
+    async fn a_typed_now_is_sent_as_the_instant_it_is() {
+        let clock = crate::core::statement_clock::StatementClock { transaction_us: 1_700_000_000_123_456, shipped: true, ..Default::default() };
+        crate::core::statement_clock::scope(clock, async {
+            assert_eq!(
+                rewritten("INSERT INTO t VALUES ('now'::timestamptz, timestamp 'now', now(), 'now')"),
+                "INSERT INTO t VALUES ('2023-11-14 22:13:20.123456+00'::timestamptz, timestamp '2023-11-14 22:13:20.123456', \
+                 '2023-11-14 22:13:20.123456+00'::timestamptz, 'now')"
+            );
+            assert_eq!(
+                rewritten("ALTER TABLE t ADD COLUMN at timestamptz DEFAULT 'now'::timestamptz"),
+                "ALTER TABLE t ADD COLUMN at timestamptz DEFAULT '2023-11-14 22:13:20.123456+00'::timestamptz"
+            );
+            assert_eq!(fold("SELECT 'now'::timestamptz"), Fold::Unchanged);
+        })
+        .await;
     }
 
     #[test]

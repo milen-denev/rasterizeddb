@@ -112,7 +112,13 @@ async fn truncate_of_a_list_empties_its_partitioned_tables() {
     assert_eq!(rows(&c, "INSERT INTO tm2 (k) VALUES (1) RETURNING id").await, ["1"]);
     run(&c, "TRUNCATE TABLE tm3, tm1 RESTART IDENTITY").await;
     assert_eq!(rows(&c, "SELECT (SELECT count(*) FROM tm1), (SELECT count(*) FROM tm3)").await, ["0|0"]);
-    assert_eq!(code(&c, "TRUNCATE ONLY tm1").await, "42809");
+    run(&c, "CREATE TABLE tm4 (k INT) PARTITION BY RANGE (k); INSERT INTO tm1 (k) VALUES (1)").await;
+    for sql in ["TRUNCATE ONLY tm1", "TRUNCATE TABLE ONLY tm1 RESTART IDENTITY", "TRUNCATE tm3, ONLY tm1", "TRUNCATE ONLY tm4", "TRUNCATE ONLY tm4, tm3"] {
+        assert_eq!(code(&c, sql).await, "42809", "{sql}");
+    }
+    assert_eq!(rows(&c, "SELECT count(*) FROM tm1").await, ["1"]);
+    run(&c, "TRUNCATE ONLY tm1_a").await;
+    assert_eq!(rows(&c, "SELECT count(*) FROM tm1").await, ["0"]);
     run(&c, "CREATE TABLE pmp (id INT PRIMARY KEY)").await;
     run(&c, "CREATE TABLE pmc (id INT REFERENCES pmp ON DELETE CASCADE, k INT) PARTITION BY RANGE (k)").await;
     run(&c, "CREATE TABLE pmc_a PARTITION OF pmc FOR VALUES FROM (0) TO (10)").await;
@@ -164,6 +170,11 @@ async fn no_sequence_moves_in_a_read_only_transaction() {
         "SELECT setval(n, 5) FROM rot",
         "SELECT setval('ro'||'s', 5, false)",
         "WITH x AS (SELECT nextval(n) v FROM rot) SELECT * FROM x",
+        "SELECT v FROM (SELECT nextval(n) v FROM rot) x",
+        // Nor does a WITH write.
+        "WITH x AS (INSERT INTO rot VALUES ('q') RETURNING n) SELECT * FROM x",
+        "WITH x AS (DELETE FROM rot RETURNING n) SELECT 1",
+        "WITH x AS (UPDATE rot SET n = 'q' RETURNING n), y AS (SELECT n FROM x) SELECT * FROM y",
     ] {
         run(&c, "BEGIN READ ONLY").await;
         assert_eq!(code(&c, sql).await, "25006", "{sql}");
@@ -174,6 +185,11 @@ async fn no_sequence_moves_in_a_read_only_transaction() {
     run(&c, "ROLLBACK; SET default_transaction_read_only = on").await;
     assert_eq!(code(&c, "SELECT nextval(n) FROM rot").await, "25006");
     run(&c, "SET default_transaction_read_only = off").await;
+    // A temporary table may be written.
+    run(&c, "CREATE TEMP TABLE rott (n TEXT)").await;
+    run(&c, "BEGIN READ ONLY").await;
+    assert_eq!(rows(&c, "WITH x AS (INSERT INTO rott VALUES ('q') RETURNING n) SELECT * FROM x").await, ["q"]);
+    run(&c, "ROLLBACK").await;
     // Nothing above moved it, and the same names work outside.
     assert_eq!(rows(&c, "SELECT nextval('ros')").await, ["1"]);
     assert_eq!(rows(&c, "SELECT nextval('ro'||'s')").await, ["2"]);
@@ -194,6 +210,7 @@ async fn a_computed_sequence_name_needs_the_same_right() {
     for sql in ["SELECT nextval('hid')", "SELECT nextval('hi'||'d')", "SELECT nextval(n) FROM names", "SELECT setval(n, 9) FROM names"] {
         assert_eq!(code(&c, sql).await, "42501", "{sql}");
     }
+    assert_eq!(code(&c, "WITH x AS (SELECT nextval(n) v FROM names) SELECT * FROM x").await, "42501");
     run(&c, "RESET ROLE").await;
     assert_eq!(rows(&c, "SELECT nextval('hid')").await, ["1"]);
 }
@@ -419,6 +436,8 @@ async fn dates_are_read_in_postgresqls_spellings() {
             ("SELECT greatest(d,'infinity'), least(d,'infinity') FROM dw WHERE id=1", &["infinity|2024-01-02"]),
             ("SELECT coalesce(d,'today')=CURRENT_DATE, coalesce(d,'tomorrow')=CURRENT_DATE+1 FROM dw WHERE id=2", &["t|t"]),
             ("SELECT 'today'::date=CURRENT_DATE, 'yesterday'::date=CURRENT_DATE-1, 'epoch'::date, 'now'::timestamptz=now()", &["t|t|1970-01-01|t"]),
+            ("SELECT 'now'::timestamp=localtimestamp, timestamptz 'now'=now(), CAST('now' AS timestamptz)=now(), 'now'::text::timestamptz=now()", &["t|t|t|t"]),
+            ("SELECT 'now'::time=localtime, 'now'::timetz=current_time, time 'NOW'=localtime", &["t|t|t"]),
             ("SELECT tz='Jan 2 2024 15:04', tz='2024-01-02 17:04 Europe/Athens', tz='2024-01-02 10:04 EST', ts='1/2/2024 3:04 PM', ts='1/2/2024 3:05 PM' FROM dw WHERE id=1", &["t|t|t|t|f"]),
         ],
     )
@@ -439,6 +458,56 @@ async fn dates_are_read_in_postgresqls_spellings() {
     // Stored as the day it is.
     run(&c, "INSERT INTO dw (id, d, tz) VALUES (3, 'today', 'now')").await;
     answers(&c, &[("SELECT d = CURRENT_DATE, tz <= now(), tz > now() - INTERVAL '1 hour' FROM dw WHERE id = 3", &["t|t|t"])]).await;
+    // In a block `now` is the block's start, in another time zone too.
+    run(&c, "SET TIME ZONE 'America/New_York'").await;
+    run(&c, "BEGIN").await;
+    run(&c, "SELECT pg_sleep(0.01)").await;
+    answers(
+        &c,
+        &[(
+            "SELECT 'now'::timestamptz=now(), 'now'::timestamptz<statement_timestamp(), 'now'::timestamp=localtimestamp, 'now'::timetz=current_time",
+            &["t|t|t|t"],
+        )],
+    )
+    .await;
+    run(&c, "COMMIT").await;
+    run(&c, "SET TIME ZONE 'UTC'").await;
+    // Kept by a view or a default, it is the time that was made.
+    run(&c, "CREATE VIEW nv AS SELECT 'now'::timestamptz AS made").await;
+    run(&c, "CREATE TABLE nd (id INT PRIMARY KEY, t TIME DEFAULT 'now', tz TIMESTAMPTZ DEFAULT 'now'::timestamptz)").await;
+    run(&c, "SELECT pg_sleep(0.01)").await;
+    run(&c, "INSERT INTO nd (id) VALUES (1)").await;
+    run(&c, "SELECT pg_sleep(0.01)").await;
+    run(&c, "INSERT INTO nd (id) VALUES (2)").await;
+    answers(
+        &c,
+        &[
+            ("SELECT made < now() FROM nv", &["t"]),
+            ("SELECT count(DISTINCT t), count(DISTINCT tz), max(tz) < now() - INTERVAL '10 ms' FROM nd", &["1|1|t"]),
+        ],
+    )
+    .await;
+    refusals(&c, &[("SELECT 'today'::time", "22007")]).await;
+    // So does a trigger's WHEN, a policy, a CAST and a PREPAREd statement:
+    // the rows below are made after it, and the trigger takes none.
+    run(&c, "CREATE TABLE nk (id INT PRIMARY KEY, tz TIMESTAMPTZ DEFAULT CAST('now' AS timestamptz), made TIMESTAMPTZ DEFAULT now(), v INT)").await;
+    run(&c, "CREATE FUNCTION nkf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := -1; RETURN NEW; END $$").await;
+    run(&c, "CREATE TRIGGER nkt BEFORE UPDATE ON nk FOR EACH ROW WHEN (OLD.made < 'now'::timestamptz) EXECUTE FUNCTION nkf()").await;
+    run(&c, "CREATE POLICY nkp ON nk USING (made < 'now'::timestamptz)").await;
+    run(&c, "PREPARE np AS SELECT 'now'::timestamptz < now()").await;
+    for insert in ["INSERT INTO nk (id) VALUES (1)", "INSERT INTO nk (id) VALUES (2)", "UPDATE nk SET v = 1"] {
+        run(&c, "SELECT pg_sleep(0.01)").await;
+        run(&c, insert).await;
+    }
+    answers(
+        &c,
+        &[
+            ("SELECT count(DISTINCT tz), min(v), max(v) FROM nk", &["1|1|1"]),
+            ("SELECT pg_get_expr(polqual, polrelid) LIKE '%now%' FROM pg_policy WHERE polname = 'nkp'", &["f"]),
+            ("EXECUTE np", &["t"]),
+        ],
+    )
+    .await;
     // No column stores an infinity: refused, never another date.
     for sql in [
         "INSERT INTO dw (id, d) VALUES (4, 'infinity')",

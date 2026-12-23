@@ -966,7 +966,8 @@ pub fn find_exists(sql: &str) -> Option<ExistsClause> {
             return Some(ExistsClause {
                 start,
                 end: m,
-                inner_sql: hoist_outer_on_terms(sql[j + 1..m - 1].trim()),
+                // (`EXISTS ((SELECT …))`: brackets in brackets group nothing.)
+                inner_sql: hoist_outer_on_terms(crate::core::sql_scan::without_outer_parentheses(&sql[j + 1..m - 1])),
                 negated,
             });
         }

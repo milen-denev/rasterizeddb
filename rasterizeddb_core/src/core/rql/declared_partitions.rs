@@ -1438,8 +1438,8 @@ pub enum ParentDdl {
     Rename { table: String, to: String },
     /// `CREATE [UNIQUE] INDEX … ON parent …`.
     CreateIndex { table: String },
-    /// `TRUNCATE [TABLE] parent`.
-    Truncate { table: String },
+    /// `TRUNCATE [TABLE] [ONLY] parent`; with `ONLY` it is refused.
+    Truncate { table: String, only: bool },
 }
 
 /// [`ParentDdl`] of `sql`, whatever table it names; `None` for any other
@@ -1471,7 +1471,7 @@ pub fn parent_ddl(sql: &str) -> Option<ParentDdl> {
         if toks.get(next) == Some(&Tok::Punct(',')) {
             return None;
         }
-        return Some(ParentDdl::Truncate { table });
+        return Some(ParentDdl::Truncate { table, only: kw(at, "ONLY") });
     }
     None
 }
@@ -2485,7 +2485,8 @@ mod tests {
         );
         assert_eq!(parent_ddl("CREATE UNIQUE INDEX i ON t (a)"), Some(ParentDdl::CreateIndex { table: "t".into() }));
         assert_eq!(parent_ddl("ALTER TABLE t RENAME TO u"), Some(ParentDdl::Rename { table: "t".into(), to: "u".into() }));
-        assert_eq!(parent_ddl("truncate t"), Some(ParentDdl::Truncate { table: "t".into() }));
+        assert_eq!(parent_ddl("truncate t"), Some(ParentDdl::Truncate { table: "t".into(), only: false }));
+        assert_eq!(parent_ddl("TRUNCATE TABLE ONLY public.t"), Some(ParentDdl::Truncate { table: "t".into(), only: true }));
         assert_eq!(parent_ddl("SELECT 1"), None);
     }
 

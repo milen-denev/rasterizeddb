@@ -2861,10 +2861,14 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             if let Value::Data { bytes, db_type: DbType::ARRAY } = &args[0]
                 && let Some(source) = crate::core::value_codec::array_element_type(bytes)
                 && let zone = crate::core::session_zone::current()
-                && let stamped = !zone.is_utc() && matches!(source, DbType::DATETIME | DbType::TIMESTAMP)
+                // In parentheses: without them the `matches!` is a condition of
+                // the whole `if`, and only timestamps would be cast.
+                && let stamped = (!zone.is_utc() && matches!(source, DbType::DATETIME | DbType::TIMESTAMP))
                 && let Some(target) =
                     tag.clone().or_else(|| (source == DbType::BOOL || (stamped && source == DbType::DATETIME)).then_some(DbType::STRING))
                 && source != target
+                // (A numeric's text is what is kept, `1.50`.)
+                && !(source == DbType::DECIMAL && target == DbType::STRING)
                 && let Some((_, dims, elements)) = crate::core::value_codec::decode_array_dims(bytes)
             {
                 let mut cast: Vec<Option<Vec<u8>>> = Vec::with_capacity(elements.len());
@@ -2874,7 +2878,14 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                         continue;
                     };
                     let text = String::from_utf8_lossy(e);
-                    let value = match crate::core::value_codec::encode_element(&source, &text) {
+                    // A numeric at the places it holds: read into the
+                    // engine's nine, one with more is not a number.
+                    let read = if source == DbType::DECIMAL {
+                        crate::core::value_codec::own_scale_cell_any(&text)
+                    } else {
+                        crate::core::value_codec::encode_element(&source, &text)
+                    };
+                    let value = match read {
                         Some(b) => Value::Data { bytes: b, db_type: source.clone() },
                         None => text_value(text.into_owned()),
                     };

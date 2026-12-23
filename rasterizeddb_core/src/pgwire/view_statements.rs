@@ -368,7 +368,7 @@ where
     }
 
     // Its bare constants are read now, in this session's zone, and not in
-    // each reader's.
+    // each reader's. (A `'now'::timestamptz` is a constant already.)
     let query = if crate::core::session_zone::current().is_utc() {
         query
     } else {

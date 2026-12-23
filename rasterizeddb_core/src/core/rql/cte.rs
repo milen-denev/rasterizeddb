@@ -2667,6 +2667,29 @@ fn using_over_built(text: &str, database: &Arc<Database>) -> Result<Option<Strin
         .map_err(|(_, message)| message)
 }
 
+/// The refusal (25006) of a statement with a definition, `body`, that writes
+/// a table in a read-only transaction, worded for the statement `outer` the
+/// definitions stand before, as PostgreSQL's is. A temporary table may be
+/// written there.
+fn read_only_refusal(body: &str, outer: &str) -> Option<String> {
+    use crate::core::sql_scan::{after_leading_comments, starts_with_keyword};
+    const WRITES: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "MERGE"];
+    let body = after_leading_comments(body.trim());
+    if !WRITES.iter().any(|w| starts_with_keyword(body, w)) || !super::sequence::session::is_read_only() {
+        return None;
+    }
+    let target = body
+        .split_whitespace()
+        .skip(1)
+        .find(|word| !["INTO", "FROM", "ONLY"].iter().any(|k| word.eq_ignore_ascii_case(k)));
+    if target.is_some_and(|name| name.trim_start_matches('"').starts_with(TEMP_TABLE_PREFIX)) {
+        return None;
+    }
+    let outer = after_leading_comments(outer.trim());
+    let verb = WRITES.iter().find(|w| starts_with_keyword(outer, w)).copied().unwrap_or("SELECT");
+    Some(format!("cannot execute {verb} in a read-only transaction"))
+}
+
 async fn materialize_inner(
     sql: &str,
     database: &Arc<Database>,
@@ -2678,6 +2701,10 @@ async fn materialize_inner(
     };
     if rest.trim().is_empty() {
         return Err("a WITH clause with no statement after it".to_string());
+    }
+    // Before any of them runs.
+    if let Some(refusal) = defs.iter().find_map(|def| read_only_refusal(&def.body, &rest)) {
+        return Err(refusal);
     }
     crate::owner_probe!(crate::core::mvcc::owner::probe::Site::Cte, tx, database);
 
@@ -4703,7 +4730,7 @@ async fn materialize_derived_inner(
             .await
             .map_err(|e| format!("could not fill '{}': {}", item.alias, e))?;
         }
-        current = format!("{}{} {}{}", &current[..item.start], temp, item.alias, &current[item.end..]);
+        current = with_relation_at(&current, item.start, item.end, &temp, &item.alias);
     }
 
     // Bounded: each pass replaces one derived table with a name, so the count
@@ -4736,7 +4763,7 @@ async fn materialize_derived_inner(
         }
         let temp = materialize_query(&inner, &alias, &current, database, tx).await?;
         temps.push(temp.clone());
-        current = format!("{}{} {}{}", &current[..start], temp, alias, &current[end..]);
+        current = with_relation_at(&current, start, end, &temp, &alias);
         let _ = index;
     }
 
@@ -4774,6 +4801,23 @@ async fn materialize_derived_inner(
     }))
 }
 
+/// `sql` with what stands at `start..end` as `name alias`: a space before it,
+/// where `FROM(SELECT …) x` has none.
+pub(crate) fn with_relation_at(sql: &str, start: usize, end: usize, name: &str, alias: &str) -> String {
+    let head = &sql[..start];
+    let space = if head.ends_with(|c: char| c.is_alphanumeric() || c == '_') { " " } else { "" };
+    format!("{head}{space}{name} {alias}{}", &sql[end..])
+}
+
+/// Whether the derived table at `start` ([`next_derived_table`]) is a
+/// DELETE's `USING (SELECT …) x`, which the engine's own DELETE also reads
+/// (`executor::execute_delete_using`).
+pub(crate) fn is_a_deletes_source(sql: &str, start: usize) -> bool {
+    let head = sql[..start].trim_end();
+    crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "DELETE")
+        && head.len().checked_sub(5).and_then(|at| head.get(at..)).is_some_and(|w| w.eq_ignore_ascii_case("USING"))
+}
+
 /// Finds the first `FROM (SELECT …) alias` or `JOIN (SELECT …) alias`.
 ///
 /// Returns the byte range covering `(…) alias`, the subquery text, and the
@@ -4785,7 +4829,14 @@ async fn materialize_derived_inner(
 /// materialising it — describe must have no side effects, and the alias's
 /// schema is decided by the inner query's select list alone.
 pub fn next_derived_table(sql: &str) -> Option<(usize, usize, String, String)> {
-    for keyword in ["FROM", "JOIN"] {
+    // `USING (SELECT …) x` is one in a DELETE alone: elsewhere the word opens
+    // a policy's condition or a type change's expression.
+    let keywords: &[&str] = if crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "DELETE") {
+        &["FROM", "JOIN", "USING"]
+    } else {
+        &["FROM", "JOIN"]
+    };
+    for &keyword in keywords {
         let mut from = 0usize;
         while let Some(at) = crate::core::rql::join::find_keyword(sql, keyword, from) {
             let after_keyword = at + keyword.len();
@@ -4940,6 +4991,14 @@ mod derived_tests {
         // PostgreSQL requires one. Inventing a name would point the rewritten
         // statement at something nobody wrote.
         assert!(next_derived_table("SELECT * FROM (SELECT 1)").is_none());
+        // After USING in a DELETE alone.
+        let sql = "DELETE FROM t USING(SELECT id FROM u) x WHERE t.id = x.id";
+        let (start, end, inner, alias) = next_derived_table(sql).expect("found");
+        assert_eq!((inner.as_str(), alias.as_str()), ("SELECT id FROM u", "x"));
+        assert!(is_a_deletes_source(sql, start));
+        assert_eq!(with_relation_at(sql, start, end, "d", &alias), "DELETE FROM t USING d x WHERE t.id = x.id");
+        assert!(next_derived_table("CREATE POLICY p ON t USING ((SELECT f()) = id) WITH CHECK (true)").is_none());
+        assert!(next_derived_table("ALTER TABLE t ALTER c TYPE int USING (SELECT 1) x").is_none());
     }
     #[test]
     fn a_parts_own_with_moves_to_the_statements() {

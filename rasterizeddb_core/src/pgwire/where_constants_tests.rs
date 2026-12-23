@@ -147,6 +147,66 @@ async fn a_document_s_part_is_tested_for_null() {
     finds("a", A, &cases).await;
 }
 
+/// A key named as a `date` or `numeric` column of the table is no column: the
+/// path was lifted out of the scan and refused for its type. `#>>` beside
+/// such a column is read as `->>` is: `d < (doc #>> '{d}')::date` found the
+/// wrong row.
+#[tokio::test]
+async fn a_document_s_key_may_have_a_column_s_name() {
+    let setup = [
+        "CREATE TABLE k(id int PRIMARY KEY, doc jsonb, price numeric, d date)",
+        "INSERT INTO k VALUES (1,'{\"price\":5,\"d\":\"2024-01-01\"}',5,'2024-01-01'),(2,'{\"price\":6.125,\"d\":\"2024-02-01\"}',6,'2024-01-01'),(3,NULL,NULL,NULL),(4,'{\"price\":null}',1,'2024-01-01')",
+    ];
+    let cases = [
+        ("doc->'price' = '5'", "1"),
+        ("doc->'price' <> '5'", "2 4"),
+        ("(doc->'price') = '5'", "1"),
+        ("'5' = doc->'price'", "1"),
+        ("doc #> '{price}' = '5'", "1"),
+        ("doc->'price' IS NULL", "3"),
+        ("doc->'price' IS NOT NULL", "1 2 4"),
+        ("doc #> '{price}' IS NULL", "3"),
+        ("doc->'d' = '\"2024-01-01\"'", "1"),
+        ("doc->'d' IN ('\"2024-01-01\"', '1')", "1"),
+        ("doc->'d' NOT IN ('1')", "1 2"),
+        ("doc->'price' @> '5'", "1"),
+        ("NOT (doc->'price' = '5' AND price = 5)", "2 4"),
+        ("(doc->'price' = '5') IS NOT TRUE", "2 3 4"),
+        ("doc->>'price' = '5'", "1"),
+        ("(doc->>'d')::date = d", "1"),
+        ("d < (doc->>'d')::date", "2"),
+        ("(doc #>> '{d}')::date = d", "1"),
+        ("d < (doc #>> '{d}')::date", "2"),
+        ("(doc #>> '{d}')::date > d", "2"),
+        ("d - 1 < (doc #>> '{d}')::date", "1 2"),
+        ("(doc #>> '{price}')::numeric > price", "2"),
+        ("(doc->>'d')::date - 1 < date '2024-01-31'", "1"),
+    ];
+    finds("k", &setup, &cases).await;
+}
+
+/// A date read from a document was compared with a `date` column in another
+/// form: `d < (doc->>'k')::date` found row 1, and `=` was refused.
+#[tokio::test]
+async fn a_document_s_date_meets_a_date_column() {
+    let setup = [
+        "CREATE TABLE z(id int PRIMARY KEY, doc jsonb, d date, ts timestamp)",
+        "INSERT INTO z VALUES (1,'{\"k\":\"2024-01-01\"}','2024-01-01','2024-01-01'),(2,'{\"k\":\"2024-02-01\"}','2024-01-01','2024-01-01'),(3,NULL,NULL,NULL)",
+    ];
+    let cases = [
+        ("(doc->>'k')::date = d", "1"),
+        ("d < (doc->>'k')::date", "2"),
+        ("(doc->>'k')::date > d", "2"),
+        ("(doc #>> '{k}')::date = d", "1"),
+        ("d < (doc #>> '{k}')::date", "2"),
+        ("d - 1 < (doc->>'k')::date", "1 2"),
+        ("(doc->>'k')::date - 1 < d", "1"),
+        ("(doc->>'k')::date = ts", "1"),
+        ("(doc->>'k')::date = '2024-01-01'", "1"),
+    ];
+    finds("z", &setup, &cases).await;
+}
+
 /// `f * 2 = 'Infinity'::float8` found nothing.
 #[tokio::test]
 async fn infinity_beside_a_computed_number() {

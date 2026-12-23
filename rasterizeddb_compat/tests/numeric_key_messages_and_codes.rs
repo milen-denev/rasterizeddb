@@ -54,7 +54,7 @@ async fn a_duplicate_key_is_named_at_its_declared_scale() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn returning_over_the_from_list_is_unsupported_not_undefined() {
+async fn returning_over_the_from_list_reads_it_and_an_unknown_name_is_undefined() {
     let server = TestServer::start().await.expect("server");
     let c = client(&server).await;
     run(&c, "CREATE TABLE u1 (id INT PRIMARY KEY, v INT)").await;
@@ -79,8 +79,11 @@ async fn returning_over_the_from_list_is_unsupported_not_undefined() {
     let mut returned = rows(returned);
     returned.sort();
     assert_eq!(returned, ["0", "1"]);
-    // Unqualified, a joined relation's column is still refused.
-    assert_eq!(refusal(&c, "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING v / z").await.0, "0A000");
+    // Unqualified, a joined relation's column is the same (PostgreSQL's
+    // answers: 22012 over both rows, 5 and 1 over the second).
+    assert_eq!(refusal(&c, "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING v / z").await.0, "22012");
+    let one = c.simple_query("UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id AND z = 1 RETURNING v / z").await.unwrap();
+    assert_eq!(rows(one), ["5"]);
     // A name no relation has is still an undefined column, qualified or not.
     for sql in [
         "UPDATE u1 SET v = 5 FROM u2 WHERE u1.id = u2.id RETURNING nosuch",

@@ -6695,6 +6695,32 @@ fn escapes_resolved(sql: &str) -> Result<String, String> {
 /// Borrowed when the statement has no such literal: the cheap test is that
 /// it never mentions `timestamp`.
 pub fn zone_free_timestamp_literals(sql: &str) -> Cow<'_, str> {
+    typed_timestamp_literals(sql, &zone_free)
+}
+
+/// `sql` with each `'now'` it types as a `timestamp` or `timestamptz` written
+/// as the running statement's time, for a text that is kept or run again
+/// elsewhere: a view's query, a write sent to another node.
+pub(crate) fn typed_now_as_instants(sql: &str) -> Cow<'_, str> {
+    if crate::core::statement_clock::front_end() {
+        return Cow::Borrowed(sql);
+    }
+    typed_timestamp_literals(sql, &|body, with_zone| {
+        crate::core::date_input::is_now(body).then(|| {
+            let us = crate::core::statement_clock::transaction_us();
+            if with_zone {
+                crate::core::value_codec::show_timestamptz_us(us)
+            } else {
+                crate::core::value_codec::format_timestamp_us(crate::core::session_zone::current().to_local(us))
+            }
+        })
+    })
+}
+
+/// `sql` with the text of each literal typed `timestamp` or `timestamptz`
+/// replaced by what `read` makes of it, told whether the type has a zone;
+/// `None` leaves the literal as written.
+fn typed_timestamp_literals<'a>(sql: &'a str, read: &dyn Fn(&str, bool) -> Option<String>) -> Cow<'a, str> {
     let bytes = sql.as_bytes();
     if !contains_ignore_ascii_case(sql, b"timestamp") {
         return Cow::Borrowed(sql);
@@ -6723,7 +6749,7 @@ pub fn zone_free_timestamp_literals(sql: &str) -> Cow<'_, str> {
         let zoned = (!body.contains('\''))
             .then(|| timestamp_type_of_literal(sql, i, end))
             .flatten()
-            .and_then(|with_zone| zone_free(body, with_zone));
+            .and_then(|with_zone| read(body, with_zone));
         if let Some(text) = zoned {
             let o = out.get_or_insert_with(|| String::with_capacity(sql.len()));
             o.push_str(&sql[copied..i + 1]);
@@ -6961,6 +6987,11 @@ fn column_compared(sql: &str, start: usize, end: usize) -> Option<&str> {
 /// (or is not a timestamp, or would not read back as the same instant).
 fn zone_free(body: &str, with_zone: bool) -> Option<String> {
     use crate::core::value_codec::{format_timestamp_us, parse_timestamp_local_us, parse_timestamp_us, show_timestamptz_us};
+    // Read when the statement runs, as `now()` is: here, before the
+    // statement has its clock, it would be another time.
+    if crate::core::date_input::is_now(body) {
+        return None;
+    }
     let (utc, wall) = (parse_timestamp_us(body)?, parse_timestamp_local_us(body)?);
     if utc == wall {
         return None;
@@ -7729,6 +7760,17 @@ mod tests {
         ] {
             assert_eq!(z(&sql), sql.as_str(), "{sql}");
         }
+        // `now` is the statement's to read, in every zone.
+        let zone = crate::core::session_zone::parse("Europe/Sofia").unwrap().0;
+        let clock = crate::core::statement_clock::StatementClock { transaction_us: 1_700_000_000_123_456, zone, ..Default::default() };
+        crate::core::statement_clock::on_thread(Some(clock), || {
+            let sql = "SELECT ' NOW '::timestamptz, timestamp 'now', 'now'::text, 'now()'::timestamp";
+            assert_eq!(z(sql), sql);
+            assert_eq!(
+                super::typed_now_as_instants(sql),
+                "SELECT '2023-11-15 00:13:20.123456+02'::timestamptz, timestamp '2023-11-15 00:13:20.123456', 'now'::text, 'now()'::timestamp"
+            );
+        });
         // Through the entry point every statement takes.
         assert_eq!(
             super::normalize_string_literals(&format!("SELECT E'a', {t}::timestamptz")).unwrap(),

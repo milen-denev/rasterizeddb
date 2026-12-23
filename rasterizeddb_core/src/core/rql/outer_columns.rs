@@ -133,6 +133,10 @@ fn without_only(sql: &str, has_children: &dyn Fn(&str) -> bool) -> Option<String
         return None;
     }
     let (toks, spans) = tokens_spanned(sql);
+    // `TRUNCATE a, ONLY b` reads its own (`rql::truncate`).
+    if toks.first().is_some_and(|t| is_kw(t, "TRUNCATE")) {
+        return None;
+    }
     let mut cuts: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for i in 1..toks.len() {
         let after = is_kw(&toks[i - 1], "JOIN")
@@ -658,6 +662,7 @@ mod tests {
         );
         for kept in [
             "DELETE FROM ONLY t",
+            "TRUNCATE t, ONLY parent",
             "UPDATE ONLY t SET a = 1",
             "SELECT 1 FROM t FETCH FIRST 5 ROWS ONLY",
             "SELECT 'FROM ONLY t', \"only\" FROM t",

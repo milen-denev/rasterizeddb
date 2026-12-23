@@ -3654,7 +3654,9 @@ fn date_arithmetic(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
 }
 
 /// Whether `text` holds arithmetic and names a column `wanted` holds for.
-/// Quoted text is skipped; a leading sign is not arithmetic.
+/// Quoted text holds no operator; a leading sign is not arithmetic. A path
+/// operator counts as arithmetic: beside such a column, `(doc->>'k')::date =
+/// d` and `(doc #>> '{k}')::date = d` are the evaluator's too.
 fn arithmetic_over(text: &str, schema: &SmallVec<[SchemaField; 20]>, wanted: impl Fn(&SchemaField) -> bool) -> bool {
     if !schema.iter().any(|f| !f.is_deleted && wanted(f)) {
         return false;
@@ -3663,7 +3665,7 @@ fn arithmetic_over(text: &str, schema: &SmallVec<[SchemaField; 20]>, wanted: imp
     let mut quote = false;
     let mut arithmetic = false;
     let mut seen_operand = false;
-    for &c in bytes {
+    for (i, &c) in bytes.iter().enumerate() {
         if c == b'\'' {
             quote = !quote;
             seen_operand = true;
@@ -3674,6 +3676,7 @@ fn arithmetic_over(text: &str, schema: &SmallVec<[SchemaField; 20]>, wanted: imp
         }
         match c {
             b'+' | b'*' | b'/' | b'-' if seen_operand => arithmetic = true,
+            b'#' if seen_operand && bytes.get(i + 1) == Some(&b'>') => arithmetic = true,
             b'=' | b'<' | b'>' | b'!' | b'(' | b',' => seen_operand = false,
             c if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b')' => seen_operand = true,
             _ => {}
@@ -3747,15 +3750,33 @@ fn tests_arithmetic_for_null(body: &str) -> bool {
 fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
     needs_evaluator(text)
         || quantified_over_expression_anywhere(text)
-        || own_scale_arithmetic(text, schema)
-        || date_arithmetic(text, schema)
-        || timestamp_columns_arithmetic(text, schema)
+        || ((own_scale_arithmetic(text, schema) || date_arithmetic(text, schema) || timestamp_columns_arithmetic(text, schema))
+            && !is_document_path(text, schema))
         || clock_beside_interval(text)
         || mixed_numeric_columns(text, schema)
         || constant_mixed_comparison(text)
         || quoted_beside_number(text)
         || quoted_and_arithmetic(text)
         || past_engine_scale_literal(text)
+}
+
+/// Whether `text` is a path to a document and nothing more (`doc->'d'`, `doc
+/// #> '{d}'`): the scan compares one itself, and a lifted one is refused for
+/// its type, though a `date` or `numeric` column has its key's name.
+fn is_document_path(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    use crate::core::rql::expr::{parse, static_type, Expr};
+    (text.contains("->") || text.contains("#>"))
+        && parse(text.trim(), schema)
+            .is_ok_and(|e| matches!(e, Expr::JsonPath { .. }) && static_type(&e) == crate::core::db_type::DbType::JSONB)
+}
+
+/// Whether `text` is a date read from a document (`(doc->>'k')::date`): the
+/// scan has it in another form than a `date` column's cells, and compared the
+/// two as they were.
+fn is_date_of_a_path(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
+    (text.contains("->") || text.contains("#>"))
+        && crate::core::rql::expr::parse(text.trim(), schema)
+            .is_ok_and(|e| crate::core::rql::expr::static_type(&e) == crate::core::db_type::DbType::DATE)
 }
 
 /// Whether `text` writes a number the scan's nine-place arithmetic cannot
@@ -6844,12 +6865,16 @@ fn lift_comparison(
                     (None, None) => (left.into(), right.into()),
                 },
             };
-        return Ok(format!(
-            "{}{}{}",
-            lift_side(&left, schema)?,
-            &body[at..op_end],
-            lift_side(&right, schema)?
-        ));
+        // `d < (doc->>'k')::date`: the side that names no `date` column is
+        // lifted for the one that does.
+        let dated = date_arithmetic(body, schema);
+        let lift = |side: &str| -> Result<String, String> {
+            if dated && is_date_of_a_path(side, schema) {
+                return Ok(format!(" {} ", lift_operand(side, schema, false)?));
+            }
+            lift_side(side, schema)
+        };
+        return Ok(format!("{}{}{}", lift(&left)?, &body[at..op_end], lift(&right)?));
     }
 
     let rest = &body[at..];

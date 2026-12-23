@@ -8173,9 +8173,7 @@ fn is_column_reference(text: &str) -> bool {
 /// boolean expression it stands for, or `None` when `text` is not one.
 ///
 /// SQL's comparison is three-valued: a NULL on either side makes it NULL, not
-/// false. A condition here evaluates to a plain `bool`, so for a comparison
-/// between two values the NULL cases are stated as arms ahead of it. A null
-/// test is never NULL and needs none.
+/// false (`Expr::Truth`). A null test is never NULL.
 ///
 /// `Err` only for a constant that is not a value of the type it meets
 /// (`n = 'q'`: 22P02), which is the answer rather than a reason to try the
@@ -8184,11 +8182,7 @@ pub(crate) fn comparison_value(
     text: &str,
     schema: &[SchemaField],
 ) -> Result<Option<crate::core::rql::expr::Expr>, String> {
-    use crate::core::rql::expr::{Cmp, Cond, Condition, Expr};
-    let boolean = |value: bool| Expr::Literal {
-        bytes: vec![value as u8],
-        db_type: DbType::BOOL,
-    };
+    use crate::core::rql::expr::{Cond, Expr};
     let condition = match crate::core::rql::expr::parse_condition(text, schema) {
         Ok(condition) => condition,
         // `x [NOT] IN (…)` or `x [NOT] BETWEEN a AND b` as a value: TRUE,
@@ -8210,34 +8204,14 @@ pub(crate) fn comparison_value(
                 Err(e) if crate::core::rql::expr::is_input_error(&e) => return Err(e),
                 Err(_) => return Ok(None),
             };
-            return Ok(Some(Expr::Case {
-                whens: vec![
-                    (cond.clone(), boolean(true)),
-                    (Cond::Not(Box::new(cond)), boolean(false)),
-                ],
-                otherwise: Some(Box::new(Expr::Null)),
-            }));
+            return Ok(Some(Expr::Truth(Box::new(cond))));
         }
         Err(_) => return Ok(None),
     };
-    let is_null = |operand: &Expr| {
-        Cond::Cmp(Condition {
-            left: Box::new(operand.clone()),
-            cmp: Cmp::IsNull,
-            right: None,
-            wide: Default::default(),
-        })
-    };
-    let mut whens = Vec::new();
-    if let Some(right) = condition.right.as_deref() {
-        whens.push((is_null(&condition.left), Expr::Null));
-        whens.push((is_null(right), Expr::Null));
-    }
-    whens.push((Cond::Cmp(condition), boolean(true)));
-    Ok(Some(Expr::Case {
-        whens,
-        otherwise: Some(Box::new(boolean(false))),
-    }))
+    // Its operands are computed once: as a `CASE` that asked first whether
+    // each is NULL, `nextval('s') <= 9` took two numbers and compared the
+    // second.
+    Ok(Some(Expr::Truth(Box::new(Cond::Cmp(condition)))))
 }
 
 /// Whether `text` is one parenthesised whole, `( … )`.
