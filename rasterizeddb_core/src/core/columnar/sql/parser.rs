@@ -26,10 +26,10 @@ fn union(a: &[usize], b: &[usize]) -> Vec<usize> {
 }
 
 /// One more level of a tree a loop makes (`a OR b OR …`): an error when it
-/// would be deeper than the stack can let go of.
+/// would be deeper than the stack can let go of, or the planner walk.
 fn deeper(levels: &mut usize) -> Result<(), String> {
     *levels += 1;
-    crate::core::stack_limit::spare(*levels)
+    crate::core::stack_limit::spare(*levels * 4)
 }
 
 struct Parser {
@@ -235,6 +235,7 @@ impl Parser {
 
     /// Set operations: INTERSECT binds tighter than UNION and EXCEPT.
     fn set_expr(&mut self, min: u8) -> Result<SetExpr, String> {
+        crate::core::stack_limit::check()?;
         let mut left = self.set_primary()?;
         let mut levels = 0;
         loop {
@@ -434,6 +435,7 @@ impl Parser {
     /// One GROUP BY item as the sets it stands for, its expressions added to
     /// `keys` where they are not there yet.
     fn grouping(&mut self, keys: &mut Vec<Expr>) -> Result<Vec<Vec<usize>>, String> {
+        crate::core::stack_limit::check()?;
         let next_opens = self.peek_at(1).is_some_and(|t| t.is_sym("("));
         if (self.is_kw("ROLLUP") || self.is_kw("CUBE")) && next_opens {
             let cube = self.next()?.is_kw("CUBE");
@@ -517,6 +519,7 @@ impl Parser {
     }
 
     fn table_ref(&mut self) -> Result<TableRef, String> {
+        crate::core::stack_limit::check()?;
         let mut left = self.table_primary()?;
         let mut levels = 0;
         loop {
@@ -626,6 +629,7 @@ impl Parser {
     }
 
     fn not(&mut self) -> Result<Expr, String> {
+        crate::core::stack_limit::check()?;
         if self.is_kw("NOT") && !self.peek_at(1).is_some_and(|t| t.is_kw("EXISTS")) {
             self.at += 1;
             let e = self.not()?;
@@ -1324,7 +1328,7 @@ mod tests {
         let n = 20_000;
         let nested = |open: &str, close: &str, n: usize| format!("select a from t where {}b = 1{}", open.repeat(n), close.repeat(n));
         let chain = |link: &str, n: usize| format!("select a from t where b = 1{}", link.repeat(n));
-        let kinds: [(&str, &dyn Fn(usize) -> String); 7] = [
+        let kinds: [(&str, &dyn Fn(usize) -> String); 9] = [
             ("NOT", &|n| nested("not ", "", n)),
             ("-", &|n| nested("- ", "", n)),
             ("brackets", &|n| nested("(", ")", n)),
@@ -1332,6 +1336,8 @@ mod tests {
             ("+", &|n| chain(" + 1", n)),
             ("casts", &|n| chain("::int", n)),
             ("UNION", &|n| format!("select 1{}", " union select 1".repeat(n))),
+            ("bracketed selects", &|n| format!("{}select 1{}", "(".repeat(n), ")".repeat(n))),
+            ("bracketed tables", &|n| format!("select a from {}t join u on b = c{}", "(".repeat(n), ")".repeat(n))),
         ];
         for (name, text) in kinds {
             if let Err(e) = parse_query(&text(10)) {
