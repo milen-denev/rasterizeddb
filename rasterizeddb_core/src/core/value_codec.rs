@@ -2195,6 +2195,12 @@ pub fn encode_element(element: &crate::core::db_type::DbType, text: &str) -> Opt
 /// Arrays were ordered by their stored bytes, which put the element count
 /// first: `'{z}'` sorted before `'{a,b}'`, and `{10}` after `{9}` as text.
 pub fn array_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    array_order_as(a, b, None)
+}
+
+/// [`array_order`], both arrays' elements read as `element` when one is
+/// given: arrays of several element types have one order only by one type.
+pub fn array_order_as(a: &[u8], b: &[u8], element: Option<&crate::core::db_type::DbType>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (Some((oid_a, ea)), Some((oid_b, eb))) = (decode_array(a), decode_array(b)) else {
         return match (decode_array(a).is_some(), decode_array(b).is_some()) {
@@ -2203,7 +2209,7 @@ pub fn array_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
             _ => a.cmp(b),
         };
     };
-    let typed = element_type_of_oid(oid_a).or_else(|| element_type_of_oid(oid_b));
+    let typed = element.cloned().or_else(|| element_type_of_oid(oid_a)).or_else(|| element_type_of_oid(oid_b));
     for (x, y) in ea.iter().zip(eb.iter()) {
         let order = match (x, y) {
             (None, None) => Ordering::Equal,

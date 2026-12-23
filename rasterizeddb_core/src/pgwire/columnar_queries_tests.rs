@@ -778,6 +778,16 @@ async fn a_set_operations_stored_and_computed_values_meet() {
             ("SELECT vb FROM so WHERE id < 3 UNION ALL SELECT '01'::varbit ORDER BY 1", "0001 / 01 / 1"),
             ("SELECT ts FROM so UNION SELECT '2026-01-01 12:00'::timestamp ORDER BY 1 DESC", " / 2026-01-02 10:00:00 / 2026-01-01 12:00:00 / 2026-01-01 10:00:00"),
             ("SELECT ir FROM so UNION SELECT '(,2)'::int4range ORDER BY 1", "(,2) / [1,5) / [2,3)"),
+            // A constant is read as the column's type, and arrays of two
+            // element types are one column.
+            ("SELECT ir FROM so WHERE id < 3 UNION SELECT '[1,5)' ORDER BY 1", "[1,5) / [2,3)"),
+            ("SELECT bt FROM so WHERE id < 3 UNION SELECT '101' ORDER BY 1", "101 / 111"),
+            ("SELECT ia FROM so WHERE id < 3 UNION SELECT '{10}' ORDER BY 1", "{1,2} / {10}"),
+            ("SELECT ia FROM so WHERE id < 3 UNION SELECT ARRAY[9]::bigint[] ORDER BY 1", "{1,2} / {9} / {10}"),
+            // Describing a branch does not run its condition's subqueries.
+            ("CREATE SEQUENCE sq", ""),
+            ("SELECT count(*) FROM (SELECT so.ia FROM so JOIN sp ON sp.id = so.id WHERE so.id >= (SELECT nextval('sq')) UNION SELECT ia FROM so) q", "3"),
+            ("SELECT nextval('sq')", "2"),
         ],
     )
     .await;

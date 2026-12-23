@@ -655,6 +655,14 @@ fn constant_cast(t: &DbType) -> Option<String> {
             DbType::JSON | DbType::JSONB => "jsonb",
             DbType::JSONTEXT => "json",
             DbType::TSVECTOR => "tsvector",
+            // (Of any length: `bit` alone is one of 1.)
+            DbType::BIT | DbType::VARBIT => "bit varying",
+            DbType::INT4RANGE => "int4range",
+            DbType::INT8RANGE => "int8range",
+            DbType::NUMRANGE => "numrange",
+            DbType::TSRANGE => "tsrange",
+            DbType::TSTZRANGE => "tstzrange",
+            DbType::DATERANGE => "daterange",
             DbType::ARRAY => "text[]",
             // An array of a declared element type, when the element has a
             // name here.
@@ -786,7 +794,9 @@ impl Combined {
         for (document, t) in self.documents.iter_mut().zip(types) {
             *document |= *t == Some(DbType::JSONB);
         }
-        self.kinds = types.iter().map(|t| t.clone().filter(stored_as_text)).collect();
+        // (An array's cells say their elements' type themselves.)
+        let kind = |t: &DbType| if matches!(t, DbType::ARRAYOF(_)) { DbType::ARRAY } else { t.clone() };
+        self.kinds = types.iter().map(|t| t.as_ref().filter(|t| stored_as_text(t)).map(kind)).collect();
     }
 
     pub fn new(
@@ -1050,17 +1060,21 @@ impl Combined {
             }
             let documents = &self.documents;
             let collations = &self.collations;
-            let kinds = &self.kinds;
+            let kinds: Vec<Option<DbType>> = self
+                .sort
+                .iter()
+                .map(|key| sorted_as(self.kinds.get(key.position).cloned().flatten(), cells.iter().map(|row| row[key.position].as_ref())))
+                .collect();
             // A stable sort, so rows the keys call equal keep the order the
             // branches produced them in.
             order.sort_by(|&a, &b| {
-                for key in &self.sort {
+                for (key, kind) in self.sort.iter().zip(&kinds) {
                     let document = documents.get(key.position).copied().unwrap_or(false);
                     let ord = compare_cells(
                         cells[a][key.position].as_ref(),
                         cells[b][key.position].as_ref(),
                         document,
-                        kinds.get(key.position).and_then(Option::as_ref),
+                        kind.as_ref(),
                         collations.get(key.position).copied().flatten(),
                         key,
                     );
@@ -1305,6 +1319,9 @@ fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool, kind
             None if *ta == DbType::STRING => tb,
             None => ta,
         };
+        if let DbType::ARRAYOF(element) = ty {
+            return crate::core::value_codec::array_order_as(va, vb, Some(&DbType::from_byte(*element)));
+        }
         if va.is_empty() || vb.is_empty() {
             // Only text has an empty value, and it sorts first, as its bytes do.
             return va.len().cmp(&vb.len());
@@ -1338,6 +1355,54 @@ fn stored_as_text(ty: &DbType) -> bool {
     !matches!(ty, DbType::STRING | DbType::BPCHAR(_) | DbType::JSONB | DbType::JSONTEXT) && ty.physical() == DbType::STRING
 }
 
+/// The one type a sorted column's text-tagged cells are compared by: `kind`,
+/// else a computed cell's own, and for arrays of several element types
+/// (`int[]` beside a constant's `text[]`) the element type they share. By
+/// each pair's own types they had no one order, which a sort may panic on.
+fn sorted_as<'a, 'b: 'a>(kind: Option<DbType>, cells: impl Iterator<Item = Option<&'a (DbType, &'b [u8])>> + Clone) -> Option<DbType> {
+    let kind = kind.or_else(|| {
+        let own = |t: &DbType| *t == DbType::JSONB || stored_as_text(t);
+        cells.clone().flatten().map(|(t, _)| t).find(|t| own(t)).cloned()
+    })?;
+    if !matches!(kind, DbType::ARRAY | DbType::ARRAYOF(_)) {
+        return Some(kind);
+    }
+    let rank = |t: &DbType| [DbType::I16, DbType::I32, DbType::I64, DbType::DECIMAL, DbType::F32, DbType::F64].iter().position(|n| n == t);
+    let (mut last, mut mixed, mut element) = (None, false, None::<DbType>);
+    for (_, data) in cells.flatten() {
+        // (An empty array may be of no type.)
+        let Some(oid) = data.get(8..12).filter(|_| data[..4] != [0; 4]) else { continue };
+        if last == Some(oid) {
+            continue;
+        }
+        mixed |= last.is_some();
+        last = Some(oid);
+        let Some(t) = <[u8; 4]>::try_from(oid).ok().map(i32::from_be_bytes).and_then(crate::core::value_codec::element_type_of_oid) else {
+            continue;
+        };
+        if element.as_ref().is_none_or(|held| rank(held).zip(rank(&t)).is_some_and(|(held, t)| held < t)) {
+            element = Some(t);
+        }
+    }
+    Some(element.filter(|_| mixed).map_or(DbType::ARRAY, |t| DbType::ARRAYOF(t.to_byte())))
+}
+
+/// What a text-tagged cell of type `ty` is told apart by: its value
+/// (`pg_types::group_key`), and of an array not the element type it is
+/// written under, which a constant's or an `int8[]` beside an `int4[]` is not.
+fn value_key<'a>(ty: &DbType, data: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    let mut key = crate::core::pg_types::group_key(ty, data);
+    if matches!(ty, DbType::ARRAY | DbType::ARRAYOF(_))
+        // (An array's own bytes, which begin with its dimensions.)
+        && matches!(data, [0, 0, 0, 1..=6, ..])
+        && matches!(key, std::borrow::Cow::Borrowed(_))
+        && let Some(oid) = key.to_mut().get_mut(8..12)
+    {
+        oid.fill(0);
+    }
+    key
+}
+
 /// Each output column's type from its branches' (`types`): one stored as
 /// text wins over a constant's `text`, which is read as it. The flag is
 /// whether every column of the result has one.
@@ -1362,7 +1427,7 @@ pub fn column_types(branches: &[String], types: &[Vec<Option<DbType>>]) -> (Vec<
 }
 
 /// Whether a `*` or `q.*` is among a branch's select items.
-fn has_star(branch: &str) -> bool {
+pub fn has_star(branch: &str) -> bool {
     crate::core::rql::cte::select_list_of(crate::core::sql_scan::without_outer_parentheses(branch)).is_none_or(|list| {
         list.contains('*')
             && crate::core::rql::lexer_ct::split_definitions(crate::core::rql::cte::without_set_quantifier(list))
@@ -1516,14 +1581,14 @@ fn duplicate_key(
                 Some(std::borrow::Cow::Borrowed(&data[..end]))
             }
             DbType::STRING => Some(match kinds.get(position).and_then(Option::as_ref) {
-                Some(kind) => crate::core::pg_types::group_key(kind, data),
+                Some(kind) => value_key(kind, data),
                 None => std::borrow::Cow::Borrowed(data),
             }),
             DbType::CHAR => Some(std::borrow::Cow::Borrowed(
                 crate::core::value_codec::legacy_char_text(data).as_bytes(),
             )),
             // By value: `{1.0}` is `{1}`.
-            t if t.physical() == DbType::STRING => Some(crate::core::pg_types::group_key(t, data)),
+            t if t.physical() == DbType::STRING => Some(value_key(t, data)),
             _ => None,
         };
         match text {
@@ -1634,6 +1699,40 @@ mod tests {
         let (short, long) = ((DbType::STRING, &short[..]), (DbType::STRING, &long[..]));
         assert_eq!(compare_values(&short, &long, false, Some(&DbType::VARBIT)), Ordering::Greater);
         assert_eq!(compare_values(&short, &long, false, None), Ordering::Less);
+    }
+
+    /// Arrays of several element types: equal ones are one row, and they have
+    /// one order.
+    #[test]
+    fn arrays_of_two_element_types_are_compared_by_one() {
+        let array = |oid: i32, element: &str| {
+            let mut out = Vec::new();
+            for n in [1, 0, oid, 1, 1, element.len() as i32] {
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+            out.extend_from_slice(element.as_bytes());
+            out
+        };
+        let (int, long, text) = (array(23, "10"), array(20, "10"), array(25, "10"));
+        let keyed = |ty: DbType, data: &[u8]| {
+            let mut out = Vec::new();
+            duplicate_key(&serialized(vec![cell(1, ty, data)]), &[], &[Some(DbType::ARRAY)], None, &[], &[], &mut out).unwrap();
+            out
+        };
+        assert_eq!(keyed(DbType::STRING, &int), keyed(DbType::ARRAY, &long));
+        assert_eq!(keyed(DbType::STRING, &int), keyed(DbType::ARRAY, &text));
+        assert_ne!(keyed(DbType::STRING, &int), keyed(DbType::STRING, &array(23, "9")));
+
+        let nine = array(25, "9");
+        let cells = [(DbType::STRING, &int[..]), (DbType::ARRAY, &nine[..]), (DbType::ARRAY, &text[..])];
+        let kind = sorted_as(None, cells.iter().map(Some));
+        assert_eq!(kind, Some(DbType::ARRAYOF(DbType::I32.to_byte())));
+        assert_eq!(compare_values(&cells[1], &cells[2], false, kind.as_ref()), Ordering::Less);
+        assert_eq!(compare_values(&cells[1], &cells[0], false, kind.as_ref()), Ordering::Less);
+        assert_eq!(compare_values(&cells[0], &cells[2], false, kind.as_ref()), Ordering::Equal);
+        // Of one type they are read as they say, and text has no kind.
+        assert_eq!(sorted_as(Some(DbType::ARRAY), cells[1..].iter().map(Some)), Some(DbType::ARRAY));
+        assert_eq!(sorted_as(None, [(DbType::STRING, &b"a"[..])].iter().map(Some)), None);
     }
 
     #[test]

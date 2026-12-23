@@ -9743,11 +9743,30 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     // texts leave open (a `*`, a join) a branch's description tells.
     if compares || parts.order_by.is_some() {
         let (mut types, mut whole) = crate::core::rql::set_ops::column_types(&parts.branches, &declared);
-        for branch in &parts.branches {
+        for (branch, own) in parts.branches.iter().zip(&declared) {
             if whole {
                 break;
             }
-            let columns = described_columns(crate::core::sql_scan::without_outer_parentheses(branch), database).await;
+            // One with no FROM makes its cells, which say their types; one
+            // whose every item is typed has said what it can.
+            let branch = crate::core::sql_scan::without_outer_parentheses(branch);
+            if crate::core::rql::join::find_keyword(branch, "FROM", 0).is_none()
+                || (!own.is_empty() && own.iter().all(Option::is_some) && !crate::core::rql::set_ops::has_star(branch))
+            {
+                continue;
+            }
+            // Without its row filter, which types nothing: describing answers
+            // the subqueries in the text, and a `nextval` in one was drawn
+            // twice. With one left, the column stays of no known type.
+            let unfiltered = if crate::core::rql::join::split_union(branch).is_some() { None } else { crate::pgwire::without_where(branch) };
+            let text = unfiltered.as_deref().unwrap_or(branch);
+            if crate::core::rql::subquery::find_scalar_subquery(text).is_some()
+                || crate::core::rql::subquery::find_in_subquery(text).is_some()
+                || crate::core::rql::subquery::find_exists(text).is_some()
+            {
+                continue;
+            }
+            let columns = described_columns(text, database).await;
             if types.len() < columns.len() {
                 types.resize(columns.len(), None);
             }
