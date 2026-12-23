@@ -468,7 +468,9 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 if let Some(truth) = truth
                     && boolean
                     && !sql[i..].trim_start().starts_with("::")
-                    && after_a_compared_condition(&out[..value_at])
+                    && (after_a_compared_condition(&out[..value_at])
+                        || ((consumed_cast.is_some() || params[n - 1].oid == OID_BOOL)
+                            && is_condition(&sql[..placeholder_at], &sql[i..])))
                 {
                     out.truncate(value_at);
                     out.push_str(truth);
@@ -854,6 +856,22 @@ fn operator_run(bytes: impl Iterator<Item = u8>) -> Beside {
 fn next_is_alias(after: &str) -> bool {
     let a = after.trim_start().as_bytes();
     a.len() >= 2 && a[..2].eq_ignore_ascii_case(b"AS") && a.get(2).is_none_or(|b| !is_identifier_byte(*b))
+}
+
+/// Whether a value between `before` and `after` is a condition by itself:
+/// `CASE WHEN $1 THEN`, `WHERE $1 AND …`, `NOT $1`.
+fn is_condition(before: &str, after: &str) -> bool {
+    let b = before.trim_end().trim_end_matches('(').trim_end().as_bytes();
+    let after = after.trim_start().trim_start_matches(')').trim_start();
+    let next = |w: &str| {
+        after.len() >= w.len()
+            && after.as_bytes()[..w.len()].eq_ignore_ascii_case(w.as_bytes())
+            && after.as_bytes().get(w.len()).is_none_or(|b| !is_identifier_byte(*b))
+    };
+    ["WHEN", "WHERE", "AND", "OR", "NOT", "HAVING"].into_iter().any(|w| ends_with_word(b, w))
+        && (after.is_empty()
+            || after.starts_with(';')
+            || ["THEN", "AND", "OR", "GROUP", "ORDER", "LIMIT", "OFFSET", "RETURNING"].into_iter().any(next))
 }
 
 /// Whether `bytes` ends in the word `w`, standing alone.
@@ -2315,6 +2333,15 @@ mod tests {
 
     /// A cast parameter that is an operand keeps its type where that decides
     /// the answer or its type, and is a bare literal where a column does.
+    #[test]
+    fn a_boolean_that_is_a_condition_is_written_as_the_keyword() {
+        let one = |sql: &str| inline_params(sql, &[text(OID_BOOL, "1")]).unwrap();
+        assert_eq!(one("SELECT CASE WHEN $1 THEN 1 END"), "SELECT CASE WHEN true THEN 1 END");
+        assert_eq!(one("SELECT id FROM t WHERE ($1) AND id = 1"), "SELECT id FROM t WHERE (true) AND id = 1");
+        assert_eq!(one("SELECT id FROM t WHERE NOT $1::bool"), "SELECT id FROM t WHERE NOT true");
+        assert_eq!(one("SELECT id FROM t WHERE b = $1"), "SELECT id FROM t WHERE b = 1");
+    }
+
     #[test]
     fn an_operand_keeps_the_type_it_is_cast_to() {
         let one = |sql: &str, v: &str| inline_params(sql, &[text(0, v)]).unwrap();

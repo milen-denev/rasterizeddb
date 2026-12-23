@@ -1661,9 +1661,7 @@ struct ColumnInfo {
 /// those columns as text.
 ///
 /// What the engine does not record is `NULL`, never a guess: a bit string's
-/// length, and an array's element type (`_text`, as the wire's `text[]`; the
-/// declared element is not kept). A `json` column reads `jsonb`, as the
-/// engine stores and advertises both alike.
+/// length.
 /// A name as PostgreSQL's `quote_ident` writes it in `pg_indexes.indexdef`
 /// and the other definitions: bare when it is lower-case letters, digits
 /// and `_` (not first a digit) and no reserved word, quoted otherwise. Left
@@ -1766,7 +1764,7 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::JSON | DbType::JSONB => info("jsonb", "jsonb"),
         // `json`: stored as the text it was written as (`literal_type`).
         DbType::JSONTEXT => info("json", "json"),
-        DbType::ARRAY => info("ARRAY", "_text"),
+        DbType::ARRAY => info("ARRAY", array_type_name(typmod)),
         DbType::MACADDR => info("macaddr", "macaddr"),
         DbType::MACADDR8 => info("macaddr8", "macaddr8"),
         DbType::BIT => ColumnInfo { character_maximum_length: bits, ..info("bit", "bit") },
@@ -1789,6 +1787,41 @@ fn column_info(field: &crate::core::row::schema::SchemaField, schema: &crate::co
         DbType::TSTZRANGE => info("tstzrange", "tstzrange"),
         DbType::DATERANGE => info("daterange", "daterange"),
         _ => info("text", "text"),
+    }
+}
+
+/// The name of a typed array column's type (`_int4`); `_text` for one whose
+/// element type is not kept, which the wire calls `text[]`.
+fn array_type_name(typmod: Option<crate::core::rql::type_modifier::TextTypmod>) -> &'static str {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::type_modifier::{element_db_type, element_modifier, ElementModifier, TextTypmod};
+    let Some(TextTypmod::Element(raw)) = typmod else { return "_text" };
+    match element_modifier(raw) {
+        Some(ElementModifier::Varchar(_)) => return "_varchar",
+        Some(ElementModifier::Bpchar(_)) => return "_bpchar",
+        _ => {}
+    }
+    match element_db_type(raw) {
+        Some(DbType::BOOL) => "_bool",
+        Some(DbType::I8 | DbType::I16) => "_int2",
+        Some(DbType::I32) => "_int4",
+        Some(DbType::I64) => "_int8",
+        Some(DbType::F32) => "_float4",
+        Some(DbType::F64) => "_float8",
+        Some(DbType::DECIMAL) => "_numeric",
+        Some(DbType::UUID) => "_uuid",
+        Some(DbType::DATE) => "_date",
+        Some(DbType::TIME) => "_time",
+        Some(DbType::TIMETZ) => "_timetz",
+        Some(DbType::TIMESTAMP) => "_timestamp",
+        Some(DbType::DATETIME) => "_timestamptz",
+        Some(DbType::INTERVAL) => "_interval",
+        Some(DbType::INET) => "_inet",
+        Some(DbType::MACADDR) => "_macaddr",
+        Some(DbType::MACADDR8) => "_macaddr8",
+        Some(DbType::BIT) => "_bit",
+        Some(DbType::VARBIT) => "_varbit",
+        _ => "_text",
     }
 }
 

@@ -5103,11 +5103,9 @@ where
             None => param_infer::infer_where_placed(database, cursors::query_of(&info.sql), &[]),
         };
         for (idx, p) in params.iter_mut().enumerate() {
-            if p.oid == 0
-                && p.format == 1
-                && let Some(Some(oid)) = placed.get(idx)
-            {
-                p.oid = *oid;
+            // Text where the place says nothing, as PostgreSQL has it.
+            if p.oid == 0 && p.format == 1 {
+                p.oid = placed.get(idx).copied().flatten().unwrap_or(25);
             }
         }
     }
@@ -7978,7 +7976,7 @@ async fn param_scratch_relations(database: &Arc<Database>, sql: &str) -> Vec<(St
 /// Records a relation's columns under `name`, unless one is already there.
 fn add_scratch(found: &mut Vec<(String, Vec<(String, i32)>)>, name: &str, fields: &ScratchFields) {
     if !found.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
-        let columns = fields.iter().map(|f| (f.name.clone(), f.db_type.pg_oid() as i32)).collect();
+        let columns = fields.iter().map(|f| (f.name.clone(), f.declared_type().pg_oid() as i32)).collect();
         found.push((name.to_string(), columns));
     }
 }
