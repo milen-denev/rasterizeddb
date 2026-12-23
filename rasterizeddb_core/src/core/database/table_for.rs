@@ -474,10 +474,20 @@ impl Database {
             }
         }
         wanted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        self.parents_first(&mut wanted);
         for (name, mode) in wanted {
             self.lock_table(name, owner, mode).await?;
         }
         Ok(())
+    }
+
+    /// Puts the parents of partitions made by `PARTITION BY RANGE` or `LIST`
+    /// before the rest: every statement on one locks it before it knows its
+    /// partitions, so a `DROP TABLE` that names both does too.
+    fn parents_first(&self, wanted: &mut [(&str, TableMode)]) {
+        if wanted.len() > 1 && !self.declared_partitions.is_empty() {
+            wanted.sort_by_cached_key(|(name, _)| !self.declared_partitions.contains(name));
+        }
     }
 
     /// Whether the running statement may change `name` as a DDL does: its
@@ -558,6 +568,7 @@ impl Database {
             }
         }
         wanted.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        self.parents_first(&mut wanted);
         for (name, mode) in wanted {
             if !self.has_table(name) && !self.is_partitioned(name) {
                 continue;

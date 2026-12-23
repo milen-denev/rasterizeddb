@@ -812,6 +812,22 @@ pub fn calls_no_routine(database: &Database, sql: &str) -> bool {
         && !registry.names.iter().any(|e| crate::core::sql_scan::contains_ignore_ascii_case(sql, e.key().as_bytes()))
 }
 
+/// Adds the routines `tx` sees to the names statements are checked for
+/// (`rql::applied_names`).
+pub(crate) async fn add_names(database: &Arc<Database>, tx: Option<TxId>) -> Result<(), String> {
+    // The calls stored in tables are resolved again once `tx` has ended.
+    database.functions.wrote(tx);
+    for routine in load(database, None, tx).await? {
+        // A call stored as it was rewritten (a view's text) runs
+        // after a restart while its function is still this one.
+        if routine.language == crate::core::js::LANGUAGE {
+            crate::core::js::register_routine(&routine.name, &routine.arg_names, &routine.body);
+        }
+        database.functions.names.insert(routine.name, ());
+    }
+    Ok(())
+}
+
 /// Whether `sql` may call a routine of `database`, by name: the check that
 /// keeps [`inline_calls`] off every statement that calls none.
 pub async fn may_call_a_routine(database: &Arc<Database>, sql: &str) -> bool {

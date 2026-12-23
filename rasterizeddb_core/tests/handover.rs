@@ -1,0 +1,462 @@
+//! A server replaced while it serves (`rasterizeddb_core::handover`,
+//! SIGUSR2): no connection refused on any of its ports, no committed write
+//! lost or run twice, and every way the new process can fail leaves one
+//! server running, on one data directory.
+//!
+//! Real processes. `RDB_HANDOVER_SECS` runs the load longer,
+//! `RDB_HANDOVER_TIMES` hands over more often.
+
+#![cfg(unix)]
+
+use std::collections::HashSet;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn kill(pid: u32, signal: i32) {
+    // SAFETY: a signal to a process this test started.
+    unsafe { libc::kill(pid as i32, signal) };
+}
+
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+}
+
+/// A client of the simple query protocol, on a server that trusts it.
+struct Pg(TcpStream);
+
+#[derive(Debug)]
+enum Failed {
+    /// The connection went away, or never was.
+    Io(std::io::Error),
+    /// SQLSTATE and message.
+    Sql(String, String),
+}
+
+impl Pg {
+    fn connect(port: u16) -> Result<Pg, Failed> {
+        let s = TcpStream::connect(("127.0.0.1", port)).map_err(Failed::Io)?;
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+        let mut c = Pg(s);
+        let mut m = 196608i32.to_be_bytes().to_vec();
+        m.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
+        let mut out = (m.len() as i32 + 4).to_be_bytes().to_vec();
+        out.extend(m);
+        c.0.write_all(&out).map_err(Failed::Io)?;
+        c.until_ready()?;
+        Ok(c)
+    }
+
+    fn until_ready(&mut self) -> Result<Vec<Vec<String>>, Failed> {
+        let mut rows = Vec::new();
+        let mut error = None;
+        loop {
+            let mut head = [0u8; 5];
+            if let Err(e) = self.0.read_exact(&mut head) {
+                return Err(error.unwrap_or(Failed::Io(e)));
+            }
+            let mut body = vec![0u8; i32::from_be_bytes(head[1..].try_into().unwrap()) as usize - 4];
+            self.0.read_exact(&mut body).map_err(Failed::Io)?;
+            match head[0] {
+                b'Z' => return error.map_or(Ok(rows), Err),
+                b'E' => {
+                    let field = |k: u8| {
+                        body.split(|b| *b == 0).find(|f| f.first() == Some(&k)).map(|f| String::from_utf8_lossy(&f[1..]).into_owned()).unwrap_or_default()
+                    };
+                    error = Some(Failed::Sql(field(b'C'), field(b'M')));
+                }
+                b'D' => {
+                    let mut at = 2;
+                    let mut row = Vec::new();
+                    for _ in 0..i16::from_be_bytes(body[..2].try_into().unwrap()) {
+                        let n = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                        at += 4;
+                        let n = n.max(0) as usize;
+                        row.push(String::from_utf8_lossy(&body[at..at + n]).into_owned());
+                        at += n;
+                    }
+                    rows.push(row);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn query(&mut self, sql: &str) -> Result<Vec<Vec<String>>, Failed> {
+        let mut m = vec![b'Q'];
+        m.extend_from_slice(&(sql.len() as i32 + 5).to_be_bytes());
+        m.extend_from_slice(sql.as_bytes());
+        m.push(0);
+        self.0.write_all(&m).map_err(Failed::Io)?;
+        self.until_ready()
+    }
+}
+
+struct Server {
+    dir: tempfile::TempDir,
+    /// The process started here; the server is another after a handover.
+    first: Child,
+    pg: u16,
+    ports: Vec<(&'static str, u16)>,
+}
+
+impl Server {
+    fn start(extra: &[&str]) -> Server {
+        let dir = tempfile::Builder::new().prefix("rdb-handover-").tempdir().unwrap();
+        let program = dir.path().join("server");
+        // A copy at a path of its own, for a test to replace. A link where
+        // the directory allows one: the binary is large.
+        let built = Path::new(env!("CARGO_BIN_EXE_rasterizeddb_core"));
+        if std::fs::hard_link(built, &program).is_err() {
+            std::fs::copy(built, &program).unwrap();
+        }
+        let names = ["pgwire", "native", "mysql", "tds", "redis", "broker", "kafka", "amqp", "mqtt", "ops"];
+        let ports: Vec<(&'static str, u16)> = names.iter().map(|n| (*n, free_port())).collect();
+        let p = |n: &str| ports.iter().find(|(x, _)| *x == n).unwrap().1.to_string();
+        let mut c = Command::new(&program);
+        c.args(["--location", dir.path().join("data").to_str().unwrap(), "--protocol", "both"])
+            .args(["--pg-addr", "127.0.0.1", "--pg-port", &p("pgwire"), "--pg-auth", "trust", "--pg-user", "postgres", "--pg-tls", "disable"])
+            .args(["--pg-socket-dir", dir.path().to_str().unwrap(), "--pg-socket-auth", "trust"])
+            .args(["--rdb-addr", "127.0.0.1", "--rdb-port", &p("native"), "--rdb-auth", "trust"])
+            .args(["--mysql-port", &p("mysql"), "--mysql-addr", "127.0.0.1", "--mssql-port", &p("tds"), "--mssql-addr", "127.0.0.1"])
+            .args(["--kv-port", &p("redis"), "--kv-addr", "127.0.0.1", "--kv-auth", "trust"])
+            .args(["--broker-port", &p("broker"), "--broker-addr", "127.0.0.1", "--broker-auth", "trust"])
+            .args(["--kafka-port", &p("kafka"), "--kafka-addr", "127.0.0.1", "--kafka-auth", "trust"])
+            .args(["--amqp-port", &p("amqp"), "--amqp-addr", "127.0.0.1", "--amqp-auth", "trust"])
+            .args(["--mqtt-port", &p("mqtt"), "--mqtt-addr", "127.0.0.1", "--mqtt-auth", "trust"])
+            .args(["--ops-listen", &format!("127.0.0.1:{}", p("ops"))])
+            .args(extra)
+            .env_remove("NOTIFY_SOCKET")
+            .env_remove("INVOCATION_ID")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(dir.path().join("log")).unwrap())
+            // Its own group, so nothing of it outlives the test.
+            .process_group(0);
+        let first = c.spawn().unwrap();
+        let s = Server { dir, first, pg: p("pgwire").parse().unwrap(), ports };
+        s.wait("the server", |s| Pg::connect(s.pg).is_ok());
+        s
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+    }
+
+    fn wait(&self, what: &str, mut done: impl FnMut(&Server) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !done(self) {
+            assert!(Instant::now() < deadline, "{what}: not in time\n{}", self.log());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The processes that said they serve, in order, the first included.
+    fn servers(&self) -> Vec<u32> {
+        let mut all = vec![self.first.id()];
+        all.extend(self.log().lines().filter_map(|l| l.strip_prefix("handover: process ")?.strip_suffix(" serves")?.parse::<u32>().ok()));
+        all
+    }
+
+    fn replace_program(&self, script: &str) {
+        let new = self.dir.path().join("new");
+        std::fs::write(&new, script).unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&new, self.dir.path().join("server")).unwrap();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // SAFETY: the process group this test made.
+        unsafe { libc::kill(-(self.first.id() as i32), libc::SIGKILL) };
+        let _ = self.first.wait();
+    }
+}
+
+fn knob(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// Writers, new connections on every port and a transaction left open, over
+/// one handover or several.
+#[test]
+fn a_replaced_server_refuses_nobody_and_loses_nothing() {
+    let mut s = Server::start(&["--handover-drain-secs", "10"]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("CREATE TABLE w (id BIGINT, who BIGINT)").unwrap();
+    c.query("CREATE TABLE held (id BIGINT)").unwrap();
+    drop(c);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let next = Arc::new(AtomicU64::new(1));
+    let port = s.pg;
+    let mut writers = Vec::new();
+    for who in 0..8u64 {
+        let (stop, next) = (stop.clone(), next.clone());
+        writers.push(std::thread::spawn(move || {
+            // Acknowledged, unknown (cut while it ran), refused, ended idle,
+            // longest wait.
+            let (mut acked, mut unknown, mut refused, mut ended) = (Vec::new(), Vec::new(), 0u64, 0u64);
+            let mut worst = Duration::ZERO;
+            let mut session: Option<Pg> = None;
+            let mut n = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let began = Instant::now();
+                // Half connect for every statement, half now and then.
+                n += 1;
+                if who % 2 == 0 || n % 50 == 0 {
+                    session = None;
+                }
+                let id = next.fetch_add(1, Ordering::Relaxed);
+                loop {
+                    let c = match &mut session {
+                        Some(c) => c,
+                        None => match Pg::connect(port) {
+                            Ok(c) => session.insert(c),
+                            Err(Failed::Io(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+                                refused += 1;
+                                std::thread::sleep(Duration::from_millis(5));
+                                continue;
+                            }
+                            // Ended between its login and its first statement.
+                            Err(e) => {
+                                assert!(!matches!(&e, Failed::Sql(c, _) if c != "57P01"), "login: {e:?}");
+                                ended += 1;
+                                continue;
+                            }
+                        },
+                    };
+                    match c.query(&format!("INSERT INTO w VALUES ({id}, {who})")) {
+                        Ok(_) => {
+                            acked.push(id);
+                            break;
+                        }
+                        Err(Failed::Sql(code, m)) => {
+                            // Said before it read the statement.
+                            assert_eq!(code, "57P01", "{m}");
+                            ended += 1;
+                            session = None;
+                        }
+                        Err(Failed::Io(_)) => {
+                            unknown.push(id);
+                            session = None;
+                            break;
+                        }
+                    }
+                }
+                worst = worst.max(began.elapsed());
+            }
+            (acked, unknown, refused, ended, worst)
+        }));
+    }
+    let mut probes = Vec::new();
+    for &(name, port) in &s.ports {
+        let stop = stop.clone();
+        probes.push(std::thread::spawn(move || {
+            let (mut made, mut refused) = (0u64, 0u64);
+            while !stop.load(Ordering::Relaxed) {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(_) => made += 1,
+                    Err(e) => {
+                        eprintln!("{name}: {e}");
+                        refused += 1;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            (name, made, refused)
+        }));
+    }
+    // The Redis protocol's writes: each counted once it was answered.
+    let redis = s.ports.iter().find(|(n, _)| *n == "redis").unwrap().1;
+    let kv_stop = stop.clone();
+    let kv = std::thread::spawn(move || {
+        let (mut acked, mut cut) = (0u64, 0u64);
+        while !kv_stop.load(Ordering::Relaxed) {
+            let Ok(mut c) = TcpStream::connect(("127.0.0.1", redis)) else { continue };
+            c.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+            for _ in 0..200 {
+                let mut answer = [0u8; 64];
+                match c.write_all(b"*2\r\n$4\r\nPING\r\n$2\r\nhi\r\n").and_then(|()| c.read(&mut answer)) {
+                    Ok(n) if n > 0 => {
+                        assert_eq!(&answer[..n], b"$2\r\nhi\r\n");
+                        acked += 1;
+                    }
+                    _ => {
+                        cut += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        (acked, cut)
+    });
+
+    let secs = Duration::from_secs(knob("RDB_HANDOVER_SECS", 2));
+    let times = knob("RDB_HANDOVER_TIMES", 2);
+    for round in 0..times {
+        std::thread::sleep(secs);
+        let old = *s.servers().last().unwrap();
+        let mut held = Pg::connect(s.pg).unwrap();
+        held.query("BEGIN").unwrap();
+        held.query(&format!("INSERT INTO held VALUES ({round})")).unwrap();
+        let began = Instant::now();
+        kill(old, libc::SIGUSR2);
+        // The transaction goes on while the server closes, and commits.
+        s.wait("the handover", |s| s.log().matches("closing (sessions have").count() as u64 == round + 1);
+        std::thread::sleep(Duration::from_millis(300));
+        held.query(&format!("INSERT INTO held VALUES ({round} + 1000)")).unwrap();
+        held.query("COMMIT").unwrap();
+        s.wait("the new server", |s| s.servers().len() as u64 == round + 2);
+        eprintln!("round {round}: the new process served {:?} after the signal", began.elapsed());
+        if round == 0 {
+            assert!(s.first.wait().unwrap().success(), "the old process ends well");
+        } else {
+            s.wait("the old process's end", |_| !alive(old));
+        }
+    }
+    std::thread::sleep(secs);
+    stop.store(true, Ordering::Relaxed);
+
+    let (mut acked, mut unknown) = (HashSet::new(), HashSet::new());
+    let mut total = (0u64, 0u64, Duration::ZERO);
+    for w in writers {
+        let (a, u, refused, ended, worst) = w.join().unwrap();
+        acked.extend(a);
+        unknown.extend(u);
+        total = (total.0 + refused, total.1 + ended, total.2.max(worst));
+    }
+    let probes: Vec<_> = probes.into_iter().map(|p| p.join().unwrap()).collect();
+    let (kv_acked, kv_cut) = kv.join().unwrap();
+    let mut c = Pg::connect(s.pg).unwrap();
+    let rows: Vec<u64> = c.query("SELECT id FROM w").unwrap().iter().map(|r| r[0].parse().unwrap()).collect();
+    let there: HashSet<u64> = rows.iter().copied().collect();
+    let lost = acked.difference(&there).count();
+    let twice = rows.len() - there.len();
+    eprintln!(
+        "{times} handovers: {} acknowledged writes, {lost} lost, {twice} twice, {} sent on a session being closed; {} connections refused; \
+         {} sessions ended with 57P01 and connected again; longest statement {:?}; redis {kv_acked} answered, {kv_cut} connections ended; probes {probes:?}",
+        acked.len(),
+        unknown.len(),
+        total.0,
+        total.1,
+        total.2
+    );
+    assert_eq!((lost, twice, total.0), (0, 0, 0));
+    // A statement that crosses the close of its idle session finds the
+    // connection reset: it never ran.
+    let ran = there.iter().filter(|id| !acked.contains(id)).count();
+    assert_eq!(ran, 0, "statements that ran and were not answered, of {} cut", unknown.len());
+    for (name, made, refused) in probes {
+        assert!(made > 0 && refused == 0, "{name}: {made} made, {refused} refused");
+    }
+    let held = c.query("SELECT count(*) FROM held").unwrap();
+    assert_eq!(held[0][0], (2 * times).to_string(), "transactions open across a handover commit");
+    // The unix socket went with it.
+    std::os::unix::net::UnixStream::connect(s.dir.path().join(format!(".s.PGSQL.{}", s.pg))).expect("the unix socket");
+}
+
+/// A program that cannot take over changes nothing.
+#[test]
+fn a_program_that_cannot_take_over_leaves_the_server_serving() {
+    let s = Server::start(&[]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("CREATE TABLE t (id BIGINT)").unwrap();
+    for (n, (script, why)) in [
+        ("#!/bin/sh\nexit 1\n", "cannot take over from a running server"),
+        ("#!/bin/sh\n[ \"$1\" = --supports ] && exit 0\necho 'a bad flag' >&2\nexit 2\n", "ended while it started"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.replace_program(script);
+        kill(s.first.id(), libc::SIGUSR2);
+        s.wait("the refusal", |s| s.log().matches("refused, still serving").count() == n + 1);
+        assert!(s.log().contains(why), "{}", s.log());
+        // The same session goes on: nothing was closed.
+        c.query(&format!("INSERT INTO t VALUES ({n})")).unwrap();
+    }
+    assert_eq!(c.query("SELECT count(*) FROM t").unwrap()[0][0], "2");
+}
+
+/// A new process that fails once the old one has closed: the old binary
+/// serves again, on the same sockets, and says so.
+#[test]
+fn a_new_process_that_fails_late_brings_the_old_server_back() {
+    let s = Server::start(&["--handover-open-secs", "3"]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("CREATE TABLE t (id BIGINT)").unwrap();
+    // Says it is ready, is given the directory, and ends, or hangs.
+    let take = "#!/bin/bash\n[ \"$1\" = --supports ] && exit 0\nl=${RDB_SERVER_HANDOVER%%;*}\necho S >&$l\nread k <&$l\n";
+    for (n, (last, why)) in [("exit 3\n", "ended while it opened"), ("exec sleep 600\n", "was not serving within")].into_iter().enumerate() {
+        c.query(&format!("INSERT INTO t VALUES ({n})")).unwrap();
+        s.replace_program(&format!("{take}{last}"));
+        kill(s.first.id(), libc::SIGUSR2);
+        s.wait("the old server's return", |s| s.log().matches("FAILED, the server before it is starting again").count() == n + 1);
+        assert!(s.log().contains(why), "{}", s.log());
+        // Its process is the same one; a connection made at any time waits.
+        c = Pg::connect(s.pg).unwrap();
+        assert_eq!(c.query("SELECT count(*) FROM t").unwrap()[0][0], (n + 1).to_string());
+        assert!(alive(s.first.id()));
+    }
+    // And it can still be replaced, by a program that works.
+    let good = PathBuf::from(env!("CARGO_BIN_EXE_rasterizeddb_core"));
+    std::fs::copy(good, s.dir.path().join("new")).unwrap();
+    std::fs::rename(s.dir.path().join("new"), s.dir.path().join("server")).unwrap();
+    s.wait("serving", |s| Pg::connect(s.pg).is_ok());
+    std::thread::sleep(Duration::from_millis(500));
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the new server", |s| s.servers().len() == 2);
+    assert_eq!(Pg::connect(s.pg).unwrap().query("SELECT count(*) FROM t").unwrap()[0][0], "2");
+}
+
+/// A transaction nobody ends is closed at the deadline, not waited for.
+#[test]
+fn the_deadline_ends_an_open_transaction() {
+    let s = Server::start(&["--handover-drain-secs", "1"]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("CREATE TABLE t (id BIGINT)").unwrap();
+    c.query("BEGIN").unwrap();
+    c.query("INSERT INTO t VALUES (1)").unwrap();
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the new server", |s| s.servers().len() == 2);
+    match c.query("COMMIT") {
+        Err(Failed::Sql(code, _)) => assert_eq!(code, "57P01"),
+        Err(Failed::Io(_)) => {}
+        Ok(_) => panic!("a transaction of the old server committed"),
+    }
+    assert_eq!(Pg::connect(s.pg).unwrap().query("SELECT count(*) FROM t").unwrap()[0][0], "0");
+}
+
+/// Told to stop while it hands over, everything stops.
+#[test]
+fn a_stop_during_a_handover_stops_both() {
+    let mut s = Server::start(&["--handover-drain-secs", "60"]);
+    let mut c = Pg::connect(s.pg).unwrap();
+    c.query("BEGIN").unwrap();
+    kill(s.first.id(), libc::SIGUSR2);
+    s.wait("the handover", |s| s.log().contains("closing (sessions have"));
+    kill(s.first.id(), libc::SIGTERM);
+    s.wait("the new process given up", |s| s.log().contains("given up"));
+    drop(c);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while s.first.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "{}", s.log());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: asks whether the group still has a process.
+    assert_eq!(unsafe { libc::kill(-(s.first.id() as i32), 0) }, -1, "a process is left: {}", s.log());
+    assert!(TcpStream::connect(("127.0.0.1", s.pg)).is_err());
+}

@@ -1,0 +1,228 @@
+//! Sends a plain read's rows as its scan makes them
+//! (`core::row::row_stream`): the description and the `DataRow`s from the
+//! chunks the scan hands over, then what is left in the executor's answer.
+
+use super::*;
+use crate::core::row::row_stream::{self, RowStream, Statement};
+
+/// What the rows go out under, known before the read runs.
+pub(super) struct Description<'a> {
+    pub fields: Option<std::borrow::Cow<'a, [(String, DbType)]>>,
+    pub scales: Option<std::borrow::Cow<'a, [u32]>>,
+    /// The statement and the shape epoch it was described at: described
+    /// again if a table changed while the statement waited for its lock.
+    /// `None` where the read itself refuses to run then (a learned parse).
+    pub of: Option<(&'a QueryPurpose, u64)>,
+}
+
+/// The stream for `purpose`, when its rows may go out as they are scanned.
+pub(super) fn stream_for(state: &SessionState, purpose: &QueryPurpose) -> Option<(StdArc<RowStream>, tokio::sync::mpsc::Receiver<Vec<u8>>)> {
+    // A native session takes the answer whole; a statement that may be run
+    // again must not have sent anything.
+    if !row_stream::enabled() || state.native_capture || state.defer_conflict {
+        return None;
+    }
+    let statement = match purpose {
+        QueryPurpose::QueryRows(q) if !q.table_name.is_empty() => Statement::Text(q.query.clone()),
+        QueryPurpose::PreparedRows(p)
+            if p.point.is_none()
+                && p.query_row.limit.is_none()
+                && p.query_row.written_limit.is_none()
+                && p.query_row.order_by.is_none()
+                && p.query_row.aggregate.is_none() =>
+        {
+            Statement::Learned
+        }
+        _ => return None,
+    };
+    Some(RowStream::new(statement))
+}
+
+/// How a read that may stream ended.
+pub(super) enum Ended {
+    /// Nothing was sent: its answer is sent as any other.
+    Unsent(Vec<u8>),
+    /// The client was answered: with the rows, or with an error after some.
+    Answered,
+}
+
+/// Why the rows stopped going out before the read ended.
+enum Stopped {
+    /// The client was told other columns than these.
+    Shape,
+    /// The statement's description could not be made again.
+    Undescribed(&'static str, String),
+    /// The scan's rows, or a value in one, are damaged.
+    Damaged(&'static str, String),
+    /// The connection failed.
+    Io(io::Error),
+}
+
+/// Runs `read` with `rows` in scope and sends the chunks that arrive.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run<S, F>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    (rows, mut chunks): (StdArc<RowStream>, tokio::sync::mpsc::Receiver<Vec<u8>>),
+    read: F,
+    mut under: Description<'_>,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<Ended>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: std::future::Future<Output = Vec<u8>>,
+{
+    let mut sent: Option<usize> = None;
+    // Polled together with the read, never in turn: a client slow to take a
+    // chunk must not keep the read from ending, nor its scan from noticing.
+    let send = async {
+        while let Some(chunk) = chunks.recv().await {
+            let step: Result<usize, Stopped> = async {
+                if sent.is_none() {
+                    if let Some((purpose, epoch)) = under.of
+                        && database.shape_epoch() != epoch
+                    {
+                        let (fields, scales) = result_description(database, purpose).map_err(|(code, e)| Stopped::Undescribed(code, e))?;
+                        under.fields = fields.map(std::borrow::Cow::Owned);
+                        under.scales = scales.map(std::borrow::Cow::Owned);
+                    }
+                    let columns = result_columns(under.fields.take(), &chunk).map_err(damaged)?;
+                    let described = reconcile_shape(state, omit_description, &columns, PurposeKind::QueryRows).await.map_err(Stopped::Io)?;
+                    match described {
+                        ShapeReply::Omit => {}
+                        ShapeReply::Describe => send_row_description(stream, &columns, result_formats).await.map_err(Stopped::Io)?,
+                        ShapeReply::Refuse => return Err(Stopped::Shape),
+                    }
+                    under.fields = Some(columns);
+                    sent = Some(0);
+                }
+                send_rows(stream, &under, &chunk, result_formats).await
+            }
+            .await;
+            match step {
+                Ok(n) => sent = Some(sent.unwrap_or(0) + n),
+                // The scan is told by its next chunk being refused, and ends.
+                Err(why) => {
+                    chunks.close();
+                    while chunks.recv().await.is_some() {}
+                    return Some(why);
+                }
+            }
+        }
+        None
+    };
+    let (answer, stopped) = tokio::join!(rows.over(read), send);
+    let failure = match stopped {
+        Some(Stopped::Io(e)) => return Err(e),
+        Some(Stopped::Shape) => Some(("0A000", CACHED_PLAN_CHANGED.to_string())),
+        Some(Stopped::Undescribed(code, e)) => Some((code, e)),
+        Some(Stopped::Damaged(code, e)) => Some((code, e)),
+        None => None,
+    };
+    if let Some((code, message)) = failure {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(Ended::Answered);
+    }
+    let Some(mut total) = sent else {
+        return Ok(Ended::Unsent(answer));
+    };
+    RESULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match answer.first() {
+        Some(2) => {}
+        // The read failed with rows sent: the error follows them, as
+        // PostgreSQL's does.
+        Some(3) => {
+            let message = String::from_utf8_lossy(&answer[1..]).to_string();
+            fail_statement(state, stream, sqlstate_in(&message, stmt), &message).await?;
+            return Ok(Ended::Answered);
+        }
+        _ => {
+            fail_statement(state, stream, "XX000", "internal error: a read ended without its rows").await?;
+            return Ok(Ended::Answered);
+        }
+    }
+    match send_rows(stream, &under, &answer[1..], result_formats).await {
+        Ok(n) => total += n,
+        Err(Stopped::Io(e)) => return Err(e),
+        Err(Stopped::Damaged(code, message) | Stopped::Undescribed(code, message)) => {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(Ended::Answered);
+        }
+        Err(Stopped::Shape) => unreachable!("only the first chunk is described"),
+    }
+    send_command_complete(stream, &format!("SELECT {total}")).await?;
+    Ok(Ended::Answered)
+}
+
+/// Sends an answer of the columnar engine that lies in a file, a chunk at a
+/// time. The statement has ended: it holds nothing but the answer.
+#[cfg(feature = "columnar")]
+pub(super) async fn send_answer<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    mut answer: crate::core::columnar::exec::answer::Answer,
+    mut under: Description<'_>,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let columns = under.fields.take().unwrap_or_default();
+    match reconcile_shape(state, omit_description, &columns, PurposeKind::QueryRows).await? {
+        ShapeReply::Omit => {}
+        ShapeReply::Describe => send_row_description(stream, &columns, result_formats).await?,
+        ShapeReply::Refuse => return fail_statement(state, stream, "0A000", CACHED_PLAN_CHANGED).await,
+    }
+    under.fields = Some(columns);
+    let mut total = 0;
+    while let Some(chunk) = answer.next().await {
+        // A client that no longer wants the rest gets no more of it.
+        let chunk = match crate::core::cancel::tripped() {
+            Some(why) => Err(why.eval_error().to_string()),
+            None => chunk,
+        };
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(message) => return fail_statement(state, stream, sqlstate_in(&message, stmt), &message).await,
+        };
+        match send_rows(stream, &under, &chunk, result_formats).await {
+            Ok(n) => total += n,
+            Err(Stopped::Io(e)) => return Err(e),
+            Err(Stopped::Damaged(code, message) | Stopped::Undescribed(code, message)) => {
+                return fail_statement(state, stream, code, &message).await;
+            }
+            Err(Stopped::Shape) => unreachable!("only the description is compared"),
+        }
+    }
+    RESULTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    send_command_complete(stream, &format!("SELECT {total}")).await
+}
+
+fn damaged(e: io::Error) -> Stopped {
+    log::error!("the engine returned a damaged result: {}", e);
+    Stopped::Damaged("XX000", format!("internal error: damaged result ({e})"))
+}
+
+/// Sends the serialized `rows`; how many they are.
+async fn send_rows<S>(stream: &mut S, under: &Description<'_>, rows: &[u8], result_formats: &[i16]) -> Result<usize, Stopped>
+where
+    S: AsyncWrite + Unpin,
+{
+    let count = validate_serialized_rows(rows).map_err(damaged)?;
+    let columns = under.fields.as_deref().unwrap_or(&[]);
+    match send_serialized_rows(stream, columns, under.scales.as_deref(), rows, result_formats).await {
+        Ok(()) => Ok(count),
+        Err(e) => Err(match CellDecodeError::of(&e) {
+            Some(bad) => Stopped::Damaged("XX001", bad.to_string()),
+            None => Stopped::Io(e),
+        }),
+    }
+}
+
+/// Results that went out while they were scanned. For tests.
+pub static RESULTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

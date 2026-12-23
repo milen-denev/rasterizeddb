@@ -49,6 +49,8 @@ use crate::core::row::table::Table;
 use crate::core::storage_providers::traits::StorageIO;
 use crate::core::torn_tail::{sidecar_name, SidecarWrites};
 
+pub mod stored;
+
 /// Suffix of the segment sidecar after the schema file's stem.
 pub const SEG_SUFFIX: &str = "COLSEG.db";
 /// Suffix of the manifest sidecar after the schema file's stem.
@@ -64,11 +66,11 @@ fn freeze_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 }
 
 /// The columns a row group holds: every live schema field, in write order,
-/// with the class each is stored as. Not the engine's own companions: a NULL
-/// flag is its column's validity in a group ([`Cells`]), and nothing asks a
-/// group for the others.
+/// with the class each is stored as. Not the engine's own companions
+/// ([`engine_made`]): a NULL flag is its column's validity in a group
+/// ([`Cells`]), and nothing asks a group for the others.
 pub fn group_fields(fields: &[SchemaField]) -> Vec<(SchemaField, Class)> {
-    let mut live: Vec<SchemaField> = fields.iter().filter(|f| !f.is_deleted && !f.name.starts_with("__")).cloned().collect();
+    let mut live: Vec<SchemaField> = fields.iter().filter(|f| !f.is_deleted && !engine_made(f, fields)).cloned().collect();
     live.sort_by_key(|f| f.write_order);
     live.into_iter()
         .map(|f| {
@@ -76,6 +78,66 @@ pub fn group_fields(fields: &[SchemaField]) -> Vec<(SchemaField, Class)> {
             (f, class)
         })
         .collect()
+}
+
+/// Whether the engine made `field` for itself, beside a column of `fields`
+/// or in every row. A name like one of its own is not enough: `__x` is a
+/// column a user may declare, and so is `__null_x` where there is no `x`.
+fn engine_made(field: &SchemaField, fields: &[SchemaField]) -> bool {
+    use crate::core::rql::{collation, expression_key, nullable, row_version};
+    let name = field.name.as_str();
+    if !name.starts_with("__") {
+        return false;
+    }
+    // (Of a dropped column too: its companion is no column of the user's.)
+    let beside = |base: &str| fields.iter().any(|f| f.name.eq_ignore_ascii_case(base));
+    if nullable::is_flag(name) {
+        return beside(&name[nullable::NULL_FLAG_PREFIX.len()..]);
+    }
+    if nullable::is_tick_digit(name) {
+        return beside(&name[nullable::TICK_DIGIT_PREFIX.len()..]);
+    }
+    if let Some((base, _)) = collation::companion_of(name) {
+        return beside(base);
+    }
+    if let Some((base, _)) = crate::core::search::companion_of(name) {
+        return beside(base);
+    }
+    if expression_key::is_column(name) {
+        // The hash of the expression, as `expression_key` names it.
+        let hash = &name[expression_key::PREFIX.len()..];
+        return hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    name == row_version::COLUMN || (name == crate::core::ledger_hooks::LEDGER_TS && field.db_type == DbType::I64)
+}
+
+/// The first of `fields` whose values are not in one of `groups`, though
+/// rows were written with them: before 1.2.10 a row group left out every
+/// column whose name begins with `__`, a user's too. A column added after
+/// the group was written is not in it either, and reads NULL there; the two
+/// cannot be told apart, so a column with such a name is never read as NULL.
+fn left_out<'a, 'g>(
+    fields: impl IntoIterator<Item = &'a SchemaField>,
+    groups: impl IntoIterator<Item = &'g std::sync::Arc<GroupMeta>>,
+) -> Option<&'a SchemaField> {
+    let named: Vec<&SchemaField> = fields.into_iter().filter(|f| f.name.starts_with("__")).collect();
+    if named.is_empty() {
+        return None;
+    }
+    let mut groups = groups.into_iter();
+    groups.find_map(|g| named.iter().copied().find(|f| !g.fields.contains(&f.write_order)))
+}
+
+/// What a statement is told that needs `field`, which [`left_out`] found.
+fn refuse_left_out(table: &str, field: &SchemaField) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "column \"{0}\" cannot be read: row groups of \"{table}\" were written without it (before 1.2.10 columns whose names begin with \
+             \"__\" were left out), and reading it as NULL is not supported; the other columns can be read, and DROP COLUMN \"{0}\" keeps them",
+            field.name
+        ),
+    )
 }
 
 /// The class a field is stored as. A number whose slot is not the type's
@@ -203,6 +265,123 @@ fn rows_most_of<S: StorageIO>(table: &Table<S>) -> usize {
     match n {
         0 => group::rows_most(),
         n => (n as usize).clamp(group::GROUP_ROWS_LEAST, group::GROUP_ROWS),
+    }
+}
+
+/// The transactions that changed how a table's row files are laid out, or
+/// moved the rows that waited there out of the way first, oldest first, by
+/// [`relaid_key`]. A snapshot that does not see the last of them would read
+/// the rows of before by the layout of after.
+static RELAID: LazyLock<parking_lot::Mutex<HashMap<String, Vec<u64>>>> = LazyLock::new(Default::default);
+
+/// What [`note_relaid`] and its like know `table` by: its database and its
+/// schema file. A file's name alone is not enough, two databases may have a
+/// table of the same name, and their transactions are counted apart.
+pub fn relaid_key<S: StorageIO>(table: &Table<S>) -> String {
+    format!("{}\0{}", crate::core::row::table::database_of(table), table.io_schema.get_name())
+}
+
+fn check_relaid_key(key: &str) {
+    if !key.contains('\0') {
+        debug_assert!(false, "{key:?} is not a relaid_key");
+        log::error!("columnar: {key:?} names no database, so no reader finds that its table was changed");
+    }
+}
+
+/// Notes that `tx` lays the row files of a column-only table out anew: a
+/// snapshot that does not see `tx` is refused from now on ([`view`],
+/// [`seen`]), until every snapshot does. Called under the table's exclusive
+/// lock. The mark before, for [`restore_relaid`] when the change is undone:
+/// `tx` itself when it had changed the table already.
+pub fn note_relaid(key: &str, tx: u64) -> Option<u64> {
+    check_relaid_key(key);
+    let mut all = RELAID.lock();
+    let marks = all.entry(key.to_string()).or_default();
+    if marks.last() == Some(&tx) {
+        // Noted already, by an earlier ALTER of the same transaction. That
+        // one may stand while this one is undone, to a savepoint between
+        // them: the mark stays then, and goes with the first.
+        return Some(tx);
+    }
+    let previous = marks.last().copied();
+    marks.push(tx);
+    previous
+}
+
+/// Puts back the mark [`note_relaid`] gave: `None` when there was none, or
+/// when the table is dropped.
+pub fn restore_relaid(key: &str, previous: Option<u64>) {
+    check_relaid_key(key);
+    let mut all = RELAID.lock();
+    let Some(previous) = previous else {
+        all.remove(key);
+        return;
+    };
+    let marks = all.entry(key.to_string()).or_default();
+    match marks.iter().position(|tx| *tx == previous) {
+        Some(at) => marks.truncate(at + 1),
+        None => *marks = vec![previous],
+    }
+}
+
+/// The table known by `from` is known by `to` now: it was renamed.
+pub fn move_relaid(from: &str, to: &str) {
+    check_relaid_key(from);
+    check_relaid_key(to);
+    if from == to {
+        return;
+    }
+    let mut all = RELAID.lock();
+    // (What `to` has is of a table that was called so before.)
+    match all.remove(from) {
+        Some(marks) => _ = all.insert(to.to_string(), marks),
+        None => _ = all.remove(to),
+    }
+}
+
+/// The transaction that laid `table`'s row files out anew and that
+/// `visibility` does not see, if there is one.
+fn relaid_unseen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> Option<u64> {
+    let key = {
+        let all = RELAID.lock();
+        if all.is_empty() {
+            return None;
+        }
+        drop(all);
+        relaid_key(table)
+    };
+    let marks = RELAID.lock().get(&key).cloned()?;
+    let horizon = table.version_horizon();
+    let unseen = marks.iter().rev().copied().find(|tx| !horizon.aborted(*tx) && !visibility.visible(false, *tx, NO_TX));
+    if unseen.is_none() && marks.iter().all(|tx| horizon.aborted(*tx) || (horizon.committed(*tx) && *tx < horizon.oldest_active())) {
+        // Every snapshot there is sees them, and every one to come.
+        let mut all = RELAID.lock();
+        if all.get(&key) == Some(&marks) {
+            all.remove(&key);
+        }
+    }
+    unseen
+}
+
+/// What a snapshot older than a change of the table's layout is told.
+fn relaid_message(table: &str) -> String {
+    format!("could not serialize access: \"{table}\" was changed by ALTER TABLE after this transaction's snapshot; run it again")
+}
+
+/// Fails for a snapshot older than a change of `table`'s layout.
+fn refuse_relaid<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<()> {
+    match relaid_unseen(table, visibility) {
+        Some(_) => Err(io::Error::other(relaid_message(&table.schema.name))),
+        None => Ok(()),
+    }
+}
+
+/// [`refuse_relaid`] for a `DELETE`, which is run again under a new snapshot
+/// where that can help.
+fn refuse_relaid_delete<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<()> {
+    match relaid_unseen(table, visibility) {
+        Some(by) => Err(conflict::<S>(format!("40001: {}", relaid_message(&table.schema.name)), by)),
+        None => Ok(()),
     }
 }
 
@@ -410,11 +589,15 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
     let (groups, ask, frozen, freeze) = if !columnar {
         (Vec::new(), Vec::new(), 0, false)
     } else if table.schema.special.is_column_only() {
+        refuse_relaid(table, visibility)?;
         // The groups this snapshot sees added and not dropped; every row of
         // the row files is outside them.
         let mut state = table.columnar_changes.state.lock().await;
         state.load(table).await?;
         let seen = |g: &&std::sync::Arc<GroupMeta>| visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX));
+        if let Some(field) = left_out(fields, state.live().iter().filter(seen)) {
+            return Err(refuse_left_out(&table.schema.name, field));
+        }
         let groups: Vec<_> = state.live().iter().filter(seen).map(|g| (g.clone(), None)).collect();
         (groups, Vec::new(), 0, slots >= MOVE_AT)
     } else {
@@ -422,6 +605,11 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
         state.load(table).await?;
         if state.live().iter().any(|g| g.rows as u64 != g.slots) {
             // Written before a group had a row for every slot.
+            return Ok(None);
+        }
+        if left_out(fields, state.live()).is_some() {
+            // The row files have its values: the row executor's, until the
+            // table is frozen again ([`freeze`]).
             return Ok(None);
         }
         let groups: Vec<_> = state.live().iter().map(|g| (g.clone(), state.changed.get(&g.id).map(|c| c.gone.clone()))).collect();
@@ -618,6 +806,16 @@ pub async fn freeze<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<Fro
     let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
     let mut out = Frozen::default();
+    let without = {
+        let live = group_fields(&table.schema.fields);
+        let mut state = table.columnar_changes.state.lock().await;
+        state.load(table).await?;
+        left_out(live.iter().map(|(f, _)| f), state.live()).is_some()
+    };
+    if without {
+        // The groups are copies: made again from the row files, with it.
+        unfreeze(table).await?;
+    }
     drop_dead(table).await?;
     loop {
         let (rows, more) = freeze_one(table, all).await?;
@@ -647,8 +845,13 @@ pub struct Figures {
     pub groups: u64,
     /// The rows the groups give: those changed since are not among them.
     pub rows: u64,
-    /// The slot the unfrozen tail starts at.
+    /// The slot the unfrozen tail starts at: 0 for a column-only table,
+    /// whose groups cover no slots.
     pub frozen_slots: u64,
+    /// The rows no group gives. For a column-only table those the snapshot
+    /// sees, by [`figures_seen`]; the slots past the groups otherwise, with
+    /// dead rows among them.
+    pub outside: u64,
     pub bytes: u64,
     /// By the schema field's write order.
     pub columns: std::collections::BTreeMap<u64, ColumnFigures>,
@@ -662,11 +865,51 @@ pub struct ColumnFigures {
     pub encodings: std::collections::BTreeMap<&'static str, u64>,
 }
 
+/// [`Figures`] of what is committed now. The rows outside are not counted
+/// one by one ([`Figures::outside`]).
 pub async fn figures<S: StorageIO>(table: &Table<S>) -> io::Result<Figures> {
+    let now = table.visibility_for(FROZEN_TX);
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    figures_of(table, &now, slots).await
+}
+
+/// [`Figures`] as `visibility` sees them, a statement's snapshot: a column-only
+/// table's groups are those a query under it reads, and the rows that wait
+/// outside them are counted, unless there are more slots than a query reads
+/// ([`LOOSE_MOST`]): then the slots are.
+pub async fn figures_seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Figures> {
+    // As [`view`]: no row moves to another slot while they are counted.
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let mut out = figures_of(table, visibility, slots).await?;
+    if table.schema.special.is_column_only() && slots <= LOOSE_MOST {
+        out.outside = 0;
+        let mut at = 0;
+        while at < slots {
+            let n = (slots - at).min(16 << 10);
+            let some = pointers(table, at, n as usize).await?;
+            out.outside += some.iter().filter(|p| visibility.visible(p.deleted, p.xmin, p.xmax)).count() as u64;
+            at += n;
+        }
+    }
+    Ok(out)
+}
+
+/// The figures of the groups `visibility` sees, of a table of `slots` slots.
+async fn figures_of<S: StorageIO>(table: &Table<S>, visibility: &Visibility, slots: u64) -> io::Result<Figures> {
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
-    let mut out = Figures { frozen_slots: state.frozen_slots(), ..Figures::default() };
-    for g in state.live().iter().filter(|g| g.dropped_tx.is_none()) {
+    // A column-only table's groups are there and gone as their transactions
+    // came out: one of a load still running, or rolled back, is not counted,
+    // and one whose drop was rolled back is.
+    let only = state.only;
+    let frozen_slots = if only { 0 } else { state.frozen_slots() };
+    let mut out = Figures { frozen_slots, outside: slots.saturating_sub(frozen_slots), ..Figures::default() };
+    let counted = |g: &&std::sync::Arc<GroupMeta>| {
+        if only { visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX)) } else { g.dropped_tx.is_none() }
+    };
+    for g in state.live().iter().filter(counted) {
         let gone = state.changed.get(&g.id).map_or(0, |c| c.gone.iter().map(|w| w.count_ones() as u64).sum());
         out.groups += 1;
         out.rows += (g.rows as u64).saturating_sub(gone);
@@ -1008,8 +1251,21 @@ impl Encoded {
 }
 
 /// The row groups of column-only `table` that `visibility` sees, to be read
-/// one by one ([`read_group`]) while [`held`] is held.
+/// one by one ([`read_group`]) while [`held`] is held: refused when one of
+/// them lacks the values of a column, which would be read as NULL.
 pub async fn seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<std::sync::Arc<GroupMeta>>> {
+    refuse_relaid(table, visibility)?;
+    let groups = groups_seen(table, visibility).await?;
+    let live = group_fields(&table.schema.fields);
+    match left_out(live.iter().map(|(f, _)| f), &groups) {
+        Some(field) => Err(refuse_left_out(&table.schema.name, field)),
+        None => Ok(groups),
+    }
+}
+
+/// [`seen`], whatever columns they have and whatever became of the table: for
+/// who asks which groups there are, and not for their values.
+pub(crate) async fn groups_seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<std::sync::Arc<GroupMeta>>> {
     if !table.schema.special.is_column_only() {
         return Err(io::Error::other(format!("{} is not a column-only table", table.schema.name)));
     }
@@ -1039,7 +1295,7 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
     let mut most: Option<i64> = None;
     let snapshots = [table.visibility_for(FROZEN_TX), table.visibility_for(tx)];
     for visibility in &snapshots {
-        for g in seen(table, visibility).await? {
+        for g in groups_seen(table, visibility).await? {
             // (A column the group was written without reads NULL.)
             let Some(chunk) = g.fields.iter().position(|f| *f == field.write_order).and_then(|at| g.columns.get(at)) else {
                 continue;
@@ -1057,6 +1313,9 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
             }
         }
     }
+    // The rows that waited before the layout changed cannot be read by it.
+    // They were moved into the groups looked at above.
+    let readable: Vec<&Visibility> = snapshots.iter().filter(|v| relaid_unseen(table, v).is_none()).collect();
     let fetch = crate::core::rql::join::fetch_for(std::slice::from_ref(field), &table.schema.fields);
     let io_rows = table.io_rows()?.clone();
     let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
@@ -1064,7 +1323,7 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
     while at < slots {
         let n = (slots - at).min(16 << 10);
         for p in pointers(table, at, n as usize).await? {
-            if snapshots.iter().any(|v| v.visible(p.deleted, p.xmin, p.xmax)) {
+            if readable.iter().any(|v| v.visible(p.deleted, p.xmin, p.xmax)) {
                 let row = p.fetch_row(io_rows.clone(), &fetch).await.map_err(io::Error::from)?;
                 most = most.max(sequence::max_of_column(std::slice::from_ref(&row), field.write_order, &field.db_type));
             }
@@ -1088,6 +1347,9 @@ pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u6
     }
     let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
+    // The groups keep their ids and their place from here until they are
+    // dropped, as in [`delete_where`].
+    let _segment = held(table).await;
     let visibility = table.visibility_for(tx);
     let groups = seen(table, &visibility).await?;
     if groups.is_empty() {
@@ -1108,11 +1370,14 @@ pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u6
         .map(|f| {
             if f.is_deleted {
                 From::Nothing
+            } else if let Some(at) = live.iter().position(|(l, _)| l.write_order == f.write_order) {
+                // (First: a user's column may be named like a flag.)
+                From::Column(at)
             } else if nullable::is_flag(&f.name) {
                 let of = &f.name[nullable::NULL_FLAG_PREFIX.len()..];
                 live.iter().position(|(l, _)| l.name.eq_ignore_ascii_case(of)).map_or(From::Nothing, From::IsNull)
             } else {
-                live.iter().position(|(l, _)| l.write_order == f.write_order).map_or(From::Nothing, From::Column)
+                From::Nothing
             }
         })
         .collect();
@@ -1193,6 +1458,18 @@ pub async fn delete_where(
     // No freeze adds groups between the reading and the writing.
     let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
+    // Nor does anything move a group, which gives it another id, between the
+    // look at it and its drop: a group found and then moved was reported as
+    // dropped by someone else (40001), in a session alone with its table.
+    let _segment = held(&**table).await;
+    refuse_relaid_delete(&**table, visibility)?;
+    {
+        // Before anything is answered, with no row found too: the rows may
+        // be in a group this snapshot does not see.
+        let mut state = table.columnar_changes.state.lock().await;
+        state.load(&**table).await?;
+        refuse_moved(&**table, &state, visibility)?;
+    }
     let hits = super::exec::matching_rows(table.clone(), where_sql, alias, visibility).await.map_err(|e| {
         if e.starts_with("0A000") {
             io::Error::new(io::ErrorKind::Unsupported, e)
@@ -1225,7 +1502,12 @@ pub async fn delete_where(
                 None => None,
             });
         }
-        let mut loading = Loading::new(&**table);
+        // A column [`left_out`] of the group is left out of the new one: its
+        // values are not known, and NULLs would say they were.
+        let kept: Vec<SchemaField> =
+            live.iter().map(|(f, _)| f).filter(|f| !f.name.starts_with("__") || g.fields.contains(&f.write_order)).cloned().collect();
+        let fresh = || Loading { cells: Cells::new(&**table, &kept), most: rows_most_of(&**table) };
+        let mut loading = fresh();
         for (i, hit) in hit.iter().enumerate().take(g.rows as usize) {
             if *hit {
                 gone += 1;
@@ -1257,7 +1539,7 @@ pub async fn delete_where(
             }
             loading.push(&row)?;
             if loading.full() {
-                made.extend(std::mem::replace(&mut loading, Loading::new(&**table)).encode()?);
+                made.extend(std::mem::replace(&mut loading, fresh()).encode()?);
             }
         }
         made.extend(loading.encode()?);
@@ -1329,6 +1611,20 @@ pub async fn append<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u6
     // These rows pass no write path of the row files, where a `SERIAL` value
     // is covered on disk before the row that took it.
     table.cover_serials().await?;
+    // A change stream is told of each row: the groups are in no log a slot
+    // reads. Here and not in `add`, whose other callers write rows again that
+    // only changed their place.
+    #[cfg(feature = "logical_replication")]
+    if let Some(db) = table.stream_database()
+        && crate::core::cdc::streams(db, &table.schema.name)
+    {
+        let fields = group_fields(&table.schema.fields);
+        for g in &groups {
+            images(&g.bytes, &g.fields, &g.columns, g.rows, &fields, |new| {
+                crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Insert { table: table.schema.name.clone(), new });
+            })?;
+        }
+    }
     add(table, groups, tx, false).await
 }
 
@@ -1404,6 +1700,73 @@ pub async fn drop_these<S: StorageIO>(table: &Table<S>, visibility: &Visibility,
     drop_groups(table, visibility, tx, Some(only)).await
 }
 
+/// A conflict a `DELETE` met before it wrote anything: `message`, marked so
+/// that the statement is run again once transaction `by` has ended, under a
+/// snapshot that sees it. What cannot be run again (a `REPEATABLE READ`
+/// block keeps its snapshot) is told the message without the mark.
+fn conflict<S: StorageIO>(message: String, by: u64) -> io::Error {
+    crate::core::rql::conflict_wait::note_blocker(by);
+    io::Error::new(io::ErrorKind::WouldBlock, format!("{message}{}", Table::<S>::CONFLICT_RETRYABLE))
+}
+
+/// Fails when rows were moved into a group of column-only `table` that
+/// `visibility` does not see: it sees them in the row files, where they are
+/// deleted already, so a `DELETE` under it would take them from neither.
+fn refuse_moved<S: StorageIO>(table: &Table<S>, state: &State, visibility: &Visibility) -> io::Result<()> {
+    if state.moved.is_empty() {
+        return Ok(());
+    }
+    let horizon = table.version_horizon();
+    let unseen = state
+        .live()
+        .iter()
+        .find(|g| state.moved.contains(&g.id) && !visibility.visible(false, g.created_tx, NO_TX) && !horizon.aborted(g.created_tx));
+    match unseen {
+        Some(g) => Err(conflict::<S>(
+            format!(
+                "40001: could not serialize access: rows of \"{}\" were moved into its row groups while this statement ran; retry",
+                table.schema.name
+            ),
+            g.created_tx,
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Gives `each` every row of the group in `bytes`, as a change stream is told
+/// of a row: `orders` and `metas` are the group's columns, `fields` those the
+/// table has now.
+#[cfg(feature = "logical_replication")]
+fn images(
+    bytes: &[u8],
+    orders: &[u64],
+    metas: &[group::ChunkMeta],
+    rows: u32,
+    fields: &[(SchemaField, Class)],
+    mut each: impl FnMut(crate::core::cdc::Image),
+) -> io::Result<()> {
+    let mut columns = Vec::with_capacity(metas.len());
+    for (order, meta) in orders.iter().zip(metas) {
+        // A column dropped since the group was written is no part of the row
+        // any more.
+        let Some((field, class)) = fields.iter().find(|(f, _)| f.write_order == *order) else { continue };
+        let column = group::decode_column(bytes, meta).map_err(io::Error::other)?;
+        columns.push((field.write_order as u32, field.db_type.to_byte(), *class, column));
+    }
+    for i in 0..rows as usize {
+        let mut image = Vec::with_capacity(columns.len());
+        for (order, ty, class, column) in &columns {
+            let mut cell = Vec::new();
+            // A NULL is a column the image does not have.
+            if chunk_cell(*class, column, i, &mut cell) {
+                image.push((*order, *ty, cell));
+            }
+        }
+        each(image);
+    }
+    Ok(())
+}
+
 async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx: u64, only: Option<&[u64]>) -> io::Result<u64> {
     if !table.schema.special.is_column_only() {
         return Ok(0);
@@ -1412,6 +1775,10 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
     let horizon = table.version_horizon();
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
+    if only.is_none() {
+        refuse_relaid_delete(table, visibility)?;
+        refuse_moved(table, &state, visibility)?;
+    }
     let mut ids = Vec::new();
     let mut rows = 0u64;
     for g in state.live() {
@@ -1419,14 +1786,6 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
             continue;
         }
         if !visibility.visible(false, g.created_tx, NO_TX) {
-            // Rows this snapshot sees in the row files, on their way into a
-            // group it does not see: deleted there, they would stay here.
-            if state.moved.contains(&g.id) && !horizon.aborted(g.created_tx) {
-                return Err(io::Error::other(format!(
-                    "40001: could not serialize access: rows of \"{}\" were moved into its row groups while this statement ran; retry",
-                    table.schema.name
-                )));
-            }
             continue;
         }
         if let Some(by) = g.dropped_tx {
@@ -1465,25 +1824,9 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
         let fields = group_fields(&table.schema.fields);
         for g in state.live().iter().filter(|g| ids.contains(&g.id)) {
             let bytes = read_group(&table.io_schema, g).await?;
-            let mut columns = Vec::with_capacity(g.columns.len());
-            for (order, meta) in g.fields.iter().zip(&g.columns) {
-                // A column dropped since the group was written is no part
-                // of the row any more.
-                let Some((field, class)) = fields.iter().find(|(f, _)| f.write_order == *order) else { continue };
-                let column = group::decode_column(&bytes, meta).map_err(io::Error::other)?;
-                columns.push((field.write_order as u32, field.db_type.to_byte(), *class, column));
-            }
-            for i in 0..g.rows as usize {
-                let mut old = Vec::with_capacity(columns.len());
-                for (order, ty, class, column) in &columns {
-                    let mut cell = Vec::new();
-                    // A NULL is a column the image does not have.
-                    if super::chunk::cell_bytes(*class, column, i, &mut cell) {
-                        old.push((*order, *ty, cell));
-                    }
-                }
+            images(&bytes, &g.fields, &g.columns, g.rows, &fields, |old| {
                 crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Delete { table: table.schema.name.clone(), old });
-            }
+            })?;
         }
     }
     table.note_columnar_write(tx);
@@ -1502,20 +1845,27 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
 /// those were ([`crate::core::vacuum::neutralize_aborted`]): a group added by
 /// one is dropped for good, and one dropped by one is added again under a new
 /// id. Groups whose drop committed below `bound` are dropped for good too.
+///
+/// `false` when a group had to be given another id and someone reads the
+/// groups ([`held`]) who may name it by the one it has: nothing is done, and
+/// the status log must not forget. A drop that came to nothing would read as
+/// one that committed, and the group's rows would be gone.
 async fn sweep_only<S: StorageIO>(
     changes: &Changes,
     io_schema: &Arc<S>,
     bound: u64,
     manager: &crate::core::mvcc::TransactionManager,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     use crate::core::mvcc::TxOutcome;
     let mut state = changes.state.lock().await;
+    let alone = changes.segment.clone().try_write_owned().ok();
     state.load_only(io_schema).await?;
     let below = |tx: u64| tx != NO_TX && tx != FROZEN_TX && tx < bound;
     let committed = |tx: u64| manager.outcome(tx) == TxOutcome::Committed;
     let mut records = Vec::new();
     let mut next = state.next_id;
     let mut kept: Vec<std::sync::Arc<GroupMeta>> = Vec::with_capacity(state.live().len());
+    let mut moved = Vec::new();
     for g in state.live() {
         if below(g.created_tx) && !committed(g.created_tx) {
             records.extend(group::drop_record(g.id, NO_TX));
@@ -1526,68 +1876,85 @@ async fn sweep_only<S: StorageIO>(
                 records.extend(group::drop_record(g.id, NO_TX));
             }
             Some(by) if below(by) => {
+                if alone.is_none() {
+                    return Ok(false);
+                }
                 let again = GroupMeta { id: next, dropped_tx: None, first_slot: next, ..(**g).clone() };
                 next += 1;
                 records.extend(group::drop_record(g.id, NO_TX));
                 records.extend(group::add_record(&again).map_err(io::Error::other)?);
+                if state.moved.contains(&g.id) {
+                    moved.push(again.id);
+                }
                 kept.push(std::sync::Arc::new(again));
             }
             _ => kept.push(g.clone()),
         }
     }
     if records.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     state.write(io_schema, &records, &[]).await?;
     state.next_id = next;
     kept.sort_by_key(|g| g.id);
+    state.moved.extend(moved);
     state.moved.retain(|id| kept.iter().any(|g| g.id == *id));
     let empty = kept.is_empty();
     state.groups = Some(kept);
-    if empty && let Ok(_alone) = changes.segment.clone().try_write_owned() {
+    if empty && alone.is_some() {
         // Nothing is left to read: the file's room goes back.
         io_schema.create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await.truncate(0).await?;
         state.segment_end = 0;
     }
-    Ok(())
+    Ok(true)
 }
 
 type Sweep = std::sync::Arc<
-    dyn Fn(u64, std::sync::Arc<crate::core::mvcc::TransactionManager>) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>
+    dyn Fn(u64, std::sync::Arc<crate::core::mvcc::TransactionManager>) -> std::pin::Pin<Box<dyn Future<Output = io::Result<bool>> + Send>>
         + Send
         + Sync,
 >;
 
-/// The column-only tables open in this process, by their pointer file.
-static SWEEPS: LazyLock<parking_lot::Mutex<HashMap<String, Sweep>>> = LazyLock::new(Default::default);
+/// The column-only tables open in this process, by the handle of their
+/// pointer file ([`handle_of`]): two databases have files of the same name,
+/// and a table made again is open beside the one it follows for a while.
+static SWEEPS: LazyLock<parking_lot::Mutex<HashMap<usize, Sweep>>> = LazyLock::new(Default::default);
+
+/// What tells one open pointer file from every other: where its provider
+/// is, which its table and the tasks beside it share, for as long as the
+/// table is there ([`unregister_only`]).
+fn handle_of<S>(pointers: &S) -> usize {
+    std::ptr::from_ref(pointers) as usize
+}
 
 /// Makes column-only `table` known to the forget sweep of its row files:
 /// called when it is opened, before any sweep of it can run.
-pub fn register_only<S: StorageIO + 'static>(pointers: &str, changes: std::sync::Arc<Changes>, io_schema: Arc<S>) {
+pub fn register_only<S: StorageIO + 'static>(pointers: &S, changes: std::sync::Arc<Changes>, io_schema: Arc<S>) {
     let sweep: Sweep = std::sync::Arc::new(move |bound, manager| {
         let (changes, io_schema) = (changes.clone(), io_schema.clone());
         Box::pin(async move { sweep_only(&changes, &io_schema, bound, &manager).await })
     });
-    SWEEPS.lock().insert(pointers.to_string(), sweep);
+    SWEEPS.lock().insert(handle_of(pointers), sweep);
 }
 
-/// Forgets what [`register_only`] made known, when the table's instance goes.
-pub fn unregister_only(pointers: &str) {
-    SWEEPS.lock().remove(pointers);
+/// Forgets what [`register_only`] made known, when the table's instance is
+/// retired or dropped: before another's pointer file can be where its was.
+pub fn unregister_only<S: StorageIO>(pointers: &S) {
+    SWEEPS.lock().remove(&handle_of(pointers));
 }
 
 /// [`sweep_only`] for the table whose pointer file is `pointers`, when it is
 /// a column-only one: before the forget horizon of those files moves to
-/// `bound`.
-pub async fn sweep_before_forget(
-    pointers: &str,
+/// `bound`. `false`: it must stay where it is, for now.
+pub async fn sweep_before_forget<S: StorageIO>(
+    pointers: &S,
     bound: u64,
     manager: &std::sync::Arc<crate::core::mvcc::TransactionManager>,
-) -> io::Result<()> {
-    let sweep = SWEEPS.lock().get(pointers).cloned();
+) -> io::Result<bool> {
+    let sweep = SWEEPS.lock().get(&handle_of(pointers)).cloned();
     match sweep {
         Some(sweep) => sweep(bound, manager.clone()).await,
-        None => Ok(()),
+        None => Ok(true),
     }
 }
 
@@ -1613,6 +1980,13 @@ pub async fn waiting<S: StorageIO>(table: &Table<S>) -> Option<u64> {
 /// itself starts with.
 pub const STAGE_PREFIX: &str = "crdb_stage_";
 
+/// Whether `name` is the name of such a table: the prefix, `p_` for one of a
+/// `COPY`, and sixteen lower-case hexadecimal digits. The prefix alone is
+/// not enough: a user's `crdb_stage_orders` was in no change stream and in
+/// no log of a Raft group.
+pub fn is_stage(name: &str) -> bool {
+    crate::core::rql::cte::is_file_stage(name)
+}
 
 /// Moves the rows that wait in column-only `table`'s row files into row
 /// groups, as transaction `tx`: the rows `tx` sees are written as groups
@@ -1629,12 +2003,13 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
     // rows stay where every replica has them. (The table an export or an
     // import makes for itself is this node's from start to end.)
     #[cfg(feature = "sharding_raft")]
-    if crate::core::shard::capture::active() && !table.schema.name.starts_with(STAGE_PREFIX) {
+    if crate::core::shard::capture::active() && !is_stage(&table.schema.name) {
         return Ok(0);
     }
     let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
     let visibility = table.visibility_for(tx);
+    refuse_relaid(table, &visibility)?;
     let fields: Vec<SchemaField> = group_fields(&table.schema.fields).into_iter().map(|(f, _)| f).collect();
     if fields.is_empty() {
         return Ok(0);

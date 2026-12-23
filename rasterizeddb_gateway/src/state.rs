@@ -152,6 +152,11 @@ pub fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 pub struct TemplateEntry {
     pub template: RouteTemplate,
     pub schema_epoch: u64,
+    /// The database's schema generation it was looked up in
+    /// ([`crate::schema`]): it is good in no other.
+    pub generation: u64,
+    /// The shards that read the statement the same way.
+    pub seen: Arc<Mutex<Vec<u32>>>,
 }
 
 /// The template cache's shared second level: filled on a per-core miss,
@@ -168,11 +173,11 @@ impl SharedTemplates {
         SharedTemplates { inner: Mutex::new(HashMap::new()), count: AtomicUsize::new(0), cap }
     }
 
-    pub fn get(&self, database: &str, parse: bool, text: &str, min_epoch: u64) -> Option<TemplateEntry> {
+    pub fn get(&self, database: &str, parse: bool, text: &str, min_epoch: u64, generation: u64) -> Option<TemplateEntry> {
         let g = self.inner.lock().ok()?;
         let (shapes, parses) = g.get(database)?;
         let e = if parse { parses.get(text) } else { shapes.get(text) }?;
-        (e.schema_epoch >= min_epoch).then(|| e.clone())
+        (e.schema_epoch >= min_epoch && e.generation == generation).then(|| e.clone())
     }
 
     pub fn put(&self, database: &str, parse: bool, text: &str, e: TemplateEntry) {
@@ -463,6 +468,8 @@ pub struct Shared {
     /// The highest cluster schema epoch any shard reported: templates of an
     /// older one are dropped on lookup.
     pub schema_epoch: AtomicU64,
+    /// Each database's schema versions, by shard.
+    pub schemas: crate::schema::Schemas,
     pub draining: AtomicBool,
     pub sessions: AtomicUsize,
     /// Large client messages and batches in memory now (`large_message_memory`).

@@ -230,6 +230,45 @@ impl AlterAction {
             AlterAction::NoOp { .. } => "NO-OP",
         }
     }
+
+    /// The clause as a column-only table is asked about it
+    /// (`columnar::admit`). Not [`Self::ledger_label`]: such a table takes
+    /// what changes its schema alone, and a ledger table does not. `fields`
+    /// are the table's.
+    pub fn column_only_label(&self, fields: &[crate::core::row::schema::SchemaField]) -> &'static str {
+        match self {
+            // Nothing is done for a column that is there, whatever it is
+            // written with.
+            AlterAction::AddColumn { name, if_not_exists: true, .. }
+                if fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)) =>
+            {
+                "NO-OP"
+            }
+            AlterAction::AlterColumn { detail, .. } => {
+                let upper = detail.to_ascii_uppercase();
+                let words: Vec<&str> = upper.split_whitespace().collect();
+                match words.as_slice() {
+                    // Which sequence numbers it, and nothing in a row.
+                    ["SET" | "ADD", "GENERATED", ..] | ["DROP", "IDENTITY", ..] => "ALTER COLUMN IDENTITY",
+                    // How it is planned for and stored, which is not asked
+                    // about here.
+                    ["SET", "STATISTICS" | "STORAGE" | "COMPRESSION", ..] => "ALTER COLUMN SETTING",
+                    ["SET" | "RESET", options, ..] if options.starts_with('(') => "ALTER COLUMN SETTING",
+                    ["SET", "NOT", "NULL"] => "SET NOT NULL",
+                    ["DROP", "NOT", "NULL"] => "DROP NOT NULL",
+                    _ => "ALTER COLUMN",
+                }
+            }
+            AlterAction::ConstraintClause { drop: true, .. } => "DROP CONSTRAINT",
+            AlterAction::ConstraintClause { drop: false, description }
+                if crate::core::rql::unique_key::split_constraint_name(description)
+                    .is_ok_and(|(_, rest)| crate::core::sql_scan::starts_with_keyword(rest.trim_start(), "CHECK")) =>
+            {
+                "ADD CHECK"
+            }
+            _ => self.ledger_label(),
+        }
+    }
 }
 
 pub fn parse_alter_table_actions(sql: &str) -> Result<Vec<AlterTable>, String> {
@@ -562,7 +601,9 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             // per document key. A column's kind is read from its schema (a
             // `json_columns` entry or not), so columns added the old way keep
             // reading as they were.
-            let json = crate::json_shadow_tables()
+            // (Nor in a table whose rows go into row groups:
+            // `json_map::shreds_new_columns`.)
+            let json = crate::core::rql::json_map::shreds_new_columns()
                 && type_tokens
                     .first()
                     .map(|t| {
@@ -589,7 +630,11 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
             } else {
                 parse_column_type(&phrase.split_whitespace().collect::<Vec<_>>())?.0
             };
-            let constraints = rest_upper[i + used..].join(" ");
+            // Without its CHECKs: `CHECK (c IS NOT NULL OR …)` made it NOT NULL.
+            let mut constraints = rest_upper[i + used..].join(" ");
+            while let (left, Some(_)) = crate::core::rql::check::split_clause(&constraints) {
+                constraints = left;
+            }
             let nullable =
                 !(constraints.contains("NOT NULL") || constraints.contains("PRIMARY KEY"));
             let compression = match crate::core::compression::clause_in(&rest[i + used..]) {
@@ -604,6 +649,9 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
                 ));
             }
             let declared = written;
+            if let Some(reason) = crate::core::rql::type_modifier::array_element_refusal(&declared) {
+                return Err(reason);
+            }
             let text_typmod = match crate::core::rql::type_modifier::parse_text_typmod(&declared)
                 .or_else(|| crate::core::rql::type_modifier::parse_time_precision(&declared))
                 .or_else(|| crate::core::rql::type_modifier::parse_array_element(&declared).map(Ok))
@@ -1657,6 +1705,41 @@ pub fn no_op_reason(sql: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    /// The words of a `CHECK` say nothing about the column itself.
+    #[test]
+    fn a_check_does_not_make_an_added_column_not_null() {
+        for (sql, want) in [
+            ("ALTER TABLE t ADD COLUMN u INT CHECK (u IS NOT NULL OR id = 1)", true),
+            ("ALTER TABLE t ADD COLUMN u INT CONSTRAINT c CHECK (u IS NOT NULL) CHECK (u > 0)", true),
+            ("ALTER TABLE t ADD COLUMN u INT CHECK (u > 0) NOT NULL", false),
+        ] {
+            let a = parse_alter_table(sql).unwrap();
+            assert!(matches!(a.action, AlterAction::AddColumn { nullable, .. } if nullable == want), "{sql}");
+        }
+    }
+
+    /// What a column-only table is asked under.
+    #[test]
+    fn a_column_only_table_is_asked_clause_by_clause() {
+        let label = |sql: &str| parse_alter_table(sql).unwrap().action.column_only_label(&[]);
+        for (clause, want) in [
+            ("ALTER COLUMN v SET NOT NULL", "SET NOT NULL"),
+            ("ALTER v DROP NOT NULL", "DROP NOT NULL"),
+            ("ALTER COLUMN v SET STATISTICS 100", "ALTER COLUMN SETTING"),
+            ("ALTER COLUMN v SET (n_distinct = 5)", "ALTER COLUMN SETTING"),
+            ("ALTER COLUMN v ADD GENERATED ALWAYS AS IDENTITY", "ALTER COLUMN IDENTITY"),
+            ("ALTER COLUMN v TYPE BIGINT", "ALTER COLUMN"),
+            ("ALTER COLUMN v DROP EXPRESSION", "ALTER COLUMN"),
+            ("ADD CHECK (v > 0)", "ADD CHECK"),
+            ("ADD CONSTRAINT \"my check\" CHECK (v > 0)", "ADD CHECK"),
+            ("ADD CONSTRAINT \"check\" UNIQUE (v)", "CONSTRAINT"),
+            ("DROP CONSTRAINT c", "DROP CONSTRAINT"),
+            ("DROP COLUMN v", "DROP COLUMN"),
+        ] {
+            assert_eq!(label(&format!("ALTER TABLE t {clause}")), want, "{clause}");
+        }
+    }
+
     /// `SET NOT NULL` is the nullability arm, never `SET DEFAULT`: matched as
     /// the bare `SET` that `SET DEFAULT` leaves, it dropped the column's
     /// default and enforced nothing.

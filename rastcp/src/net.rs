@@ -316,7 +316,15 @@ impl SocketFile {
             RastcpError::SocketBindingError(format!("{} {}: {}", what, path.display(), e))
         };
 
+        // The socket the process before this one left for it, if its file is
+        // still there: not one to be refused as another server's.
+        let adopted = std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_socket())
+            .then(|| crate::handover::take_unix(path))
+            .flatten();
+
         match std::fs::symlink_metadata(path) {
+            Ok(_) if adopted.is_some() => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(failed("could not look at", e)),
             Ok(existing) if !existing.file_type().is_socket() => {
@@ -341,8 +349,10 @@ impl SocketFile {
             },
         }
 
-        let listener = std::os::unix::net::UnixListener::bind(path)
-            .map_err(|e| failed("could not bind", e))?;
+        let listener = match adopted {
+            Some(listener) => listener,
+            None => std::os::unix::net::UnixListener::bind(path).map_err(|e| failed("could not bind", e))?,
+        };
         listener
             .set_nonblocking(true)
             .map_err(|e| failed("could not make non-blocking the listener on", e))?;
@@ -418,6 +428,9 @@ impl Drop for SocketFile {
     fn drop(&mut self) {
         use std::os::unix::fs::MetadataExt;
 
+        if crate::handover::keeps_socket_files() {
+            return;
+        }
         if let Ok(now) = std::fs::symlink_metadata(&self.path) {
             if now.dev() == self.device && now.ino() == self.inode {
                 let _ = std::fs::remove_file(&self.path);

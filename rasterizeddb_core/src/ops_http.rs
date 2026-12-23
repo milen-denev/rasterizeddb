@@ -32,11 +32,16 @@ use crate::core::database::catalog::DatabaseCatalog;
 /// the caller reports at start-up rather than running without the probes it
 /// was asked for.
 pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = rastcp::bind::tcp(&addr.to_string()).await?;
     let started = Instant::now();
     tokio::spawn(async move {
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
+            let accepted = tokio::select! {
+                biased;
+                _ = crate::shutdown::stopping() => return,
+                a = listener.accept() => a,
+            };
+            let Ok((mut socket, _)) = accepted else {
                 continue;
             };
             let catalog = catalog.clone();
@@ -315,6 +320,13 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         let _ = writeln!(out, "rdb_raft_snapshot_index {}", st.snapshot_index);
         family(&mut out, "rdb_raft_halted", "gauge", "1 when this node's replica halted");
         let _ = writeln!(out, "rdb_raft_halted {}", st.halted.is_some() as u8);
+        family(&mut out, "rdb_raft_lease_ms", "gauge", "what is left of this leader's read lease (0: none, reads ask a quorum)");
+        let _ = writeln!(out, "rdb_raft_lease_ms {}", st.lease_ms.unwrap_or(0));
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        family(&mut out, "rdb_raft_lease_reads_total", "counter", "reads served under the lease, asking nobody");
+        let _ = writeln!(out, "rdb_raft_lease_reads_total {}", crate::core::shard::raft_apply::LEASE_READS.load(relaxed));
+        family(&mut out, "rdb_raft_quorum_reads_total", "counter", "reads that asked the group for a read point (ReadIndex)");
+        let _ = writeln!(out, "rdb_raft_quorum_reads_total {}", crate::core::shard::raft_apply::QUORUM_READS.load(relaxed));
     }
     if !crate::profiles::active().is_empty() {
         advisory_samples(&mut out, crate::profiles::advisories());
@@ -341,6 +353,21 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
             ("crash", js.ended_crash),
         ] {
             let _ = writeln!(out, "rdb_js_workers_ended_total{{why=\"{why}\"}} {ended}");
+        }
+    }
+    let quotas = crate::core::tenant_quota::usage();
+    if !quotas.is_empty() {
+        family(&mut out, "rdb_database_quota_bytes", "gauge", "the database's storage limit");
+        for q in &quotas {
+            let _ = writeln!(out, "rdb_database_quota_bytes{{database=\"{}\"}} {}", label(&q.database), q.limit);
+        }
+        family(&mut out, "rdb_database_quota_used_bytes", "gauge", "what the limited database holds, as pg_database_size");
+        for q in &quotas {
+            let _ = writeln!(out, "rdb_database_quota_used_bytes{{database=\"{}\"}} {}", label(&q.database), q.used);
+        }
+        family(&mut out, "rdb_database_quota_refusals_total", "counter", "writes refused because the database is over its limit");
+        for q in &quotas {
+            let _ = writeln!(out, "rdb_database_quota_refusals_total{{database=\"{}\"}} {}", label(&q.database), q.refusals);
         }
     }
     if let Some((floor, free, refused)) = crate::core::write_floor::stats() {

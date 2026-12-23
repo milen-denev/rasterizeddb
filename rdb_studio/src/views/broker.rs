@@ -5,6 +5,14 @@
 //! the `BROKER …` statement it sends, the drops go through the confirmation
 //! dialog, and the message panel shows what `READ` (which takes nothing),
 //! `POP` (which takes and acknowledges) and `SHOW PARTITIONS` answered.
+//!
+//! # Transactions and `SELECT` (1.2.10)
+//!
+//! Both go through the editor, whose session keeps a block open and whose grid
+//! filters and exports: SELECT puts a `broker_read` of the topic in a tab, and
+//! IN A TRANSACTION the publish form's statement between `BEGIN` and `COMMIT`.
+//! Neither is run from here. They are offered when the server answers a
+//! `broker_read` ([`BrokerSnapshot::selects`]).
 
 use iced::widget::{Space, button, column, container, row, scrollable, text};
 use iced::{Element, Fill, Length};
@@ -51,7 +59,7 @@ pub enum BrokerField {
 }
 
 pub fn view(studio: &Studio) -> Element<'_, Message> {
-    let reload = Some(small_button("RELOAD", Some(Message::ReloadBroker)));
+    let reload = Some(small_button("REFRESH   F5", Some(Message::ReloadBroker)));
     let Some(snapshot) = &studio.broker else {
         return framed(
             "BROKER",
@@ -64,7 +72,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     }
     let body = column![
         create_form(studio),
-        publish_form(studio),
+        publish_form(studio, snapshot.selects == Some(true)),
         browse_panel(studio),
         topics(studio, snapshot),
         queues(studio, snapshot),
@@ -73,7 +81,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         permissions(studio, snapshot),
     ]
     .spacing(10);
-    framed("BROKER", reload, scrollable(body).height(Fill).style(theme::scroller).into())
+    framed("BROKER", reload, scrollable(body).spacing(8).height(Fill).style(theme::scroller).into())
 }
 
 fn unsupported(refusal: &str) -> Element<'_, Message> {
@@ -99,13 +107,26 @@ fn unsupported(refusal: &str) -> Element<'_, Message> {
 fn choice<'a>(label: &'static str, selected: bool, message: Message) -> Element<'a, Message> {
     button(text(label).size(11).font(theme::MONO))
         .padding([5, 10])
-        .style(if selected { theme::primary } else { theme::secondary })
+        .style(theme::choice(selected))
         .on_press(message)
         .into()
 }
 
 fn field<'a>(label: &'static str, value: &str, which: BrokerField) -> Element<'a, Message> {
-    container(super::field(label, value, move |v| Message::BrokerField(which, v))).width(Length::Fixed(150.0)).into()
+    // What a value looks like stands in the box, not beside the name.
+    let (label, example) = label.split_once(" (").map_or((label, ""), |(l, e)| (l, e.trim_end_matches(')')));
+    column![
+        text(label).size(11).font(theme::MONO).color(theme::TEXT_DIM),
+        iced::widget::text_input(example, value)
+            .on_input(move |v| Message::BrokerField(which, v))
+            .padding([7, 8])
+            .size(12)
+            .font(theme::MONO)
+            .style(theme::input),
+    ]
+    .spacing(4)
+    .width(Length::Fixed(150.0))
+    .into()
 }
 
 fn preview(statement: &Result<String, String>) -> Element<'static, Message> {
@@ -113,6 +134,25 @@ fn preview(statement: &Result<String, String>) -> Element<'static, Message> {
         Ok(sql) => text(sql.clone()).size(11).font(theme::MONO).color(theme::TEXT_DIM).into(),
         Err(why) => text(why.clone()).size(11).color(theme::TEXT_FAINT).into(),
     }
+}
+
+/// How a message is kept, of the three the server takes.
+fn durability(value: &str) -> Element<'static, Message> {
+    const DEFAULT: &str = "server default";
+    const ALL: [&str; 4] = [DEFAULT, "sync", "async", "memory"];
+    let chosen = ALL.into_iter().find(|v| *v == value).unwrap_or(DEFAULT);
+    column![
+        text("Durability").size(11).font(theme::MONO).color(theme::TEXT_DIM),
+        iced::widget::pick_list(ALL, Some(chosen), |v| {
+            Message::BrokerField(BrokerField::Durability, if v == DEFAULT { String::new() } else { v.to_string() })
+        })
+        .text_size(12)
+        .padding([7, 8])
+        .width(Fill),
+    ]
+    .spacing(4)
+    .width(Length::Fixed(150.0))
+    .into()
 }
 
 fn create_form(studio: &Studio) -> Element<'_, Message> {
@@ -126,7 +166,7 @@ fn create_form(studio: &Studio) -> Element<'_, Message> {
         BrokerCreateKind::Topic => row![
             field("Name", &form.name, BrokerField::Name),
             field("Partitions", &form.partitions, BrokerField::Partitions),
-            field("Durability (sync/async/memory)", &form.durability, BrokerField::Durability),
+            durability(&form.durability),
             field("Retention (7d)", &form.retention, BrokerField::Retention),
             field("Retention bytes (10GB)", &form.retention_bytes, BrokerField::RetentionBytes),
         ]
@@ -134,7 +174,7 @@ fn create_form(studio: &Studio) -> Element<'_, Message> {
         .into(),
         BrokerCreateKind::Queue => row![
             field("Name", &form.name, BrokerField::Name),
-            field("Durability", &form.durability, BrokerField::Durability),
+            durability(&form.durability),
             field("Ack timeout (30s)", &form.ack_timeout, BrokerField::AckTimeout),
             field("Max deliveries", &form.max_deliveries, BrokerField::MaxDeliveries),
             field("Dead letter", &form.dead_letter, BrokerField::DeadLetter),
@@ -200,7 +240,7 @@ fn create_form(studio: &Studio) -> Element<'_, Message> {
     .into()
 }
 
-fn publish_form(studio: &Studio) -> Element<'_, Message> {
+fn publish_form(studio: &Studio, in_blocks: bool) -> Element<'_, Message> {
     let form = &studio.broker_publish;
     let statement = dialect::broker_publish_sql(form);
     let route: Element<'_, Message> = if form.via_exchange {
@@ -235,10 +275,20 @@ fn publish_form(studio: &Studio) -> Element<'_, Message> {
                         statement.is_ok().then_some(Message::BrokerPublish)
                     ),
                 ],
+                in_blocks.then(|| column![
+                    Space::new().height(15),
+                    small_button("IN A TRANSACTION", statement.is_ok().then_some(Message::BrokerInTransaction)),
+                ]),
             ]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Bottom),
             preview(&statement),
+            in_blocks.then(|| text(
+                "Sent at once from here. IN A TRANSACTION puts it in the editor between BEGIN and COMMIT: the message \
+                 is then sent when the block commits, and not at all if it is rolled back."
+            )
+            .size(10)
+            .color(theme::TEXT_FAINT)),
         ]
         .spacing(6),
     )
@@ -255,7 +305,11 @@ fn browse_panel(studio: &Studio) -> Element<'_, Message> {
         field("From", &read.from, BrokerField::ReadFrom),
         field("Limit", &read.limit, BrokerField::ReadLimit),
         container(
-            text("READ uses partition, from and limit; POP uses limit, and takes the messages it shows.")
+            text(if studio.broker.as_ref().is_some_and(|b| b.selects == Some(true)) {
+                "READ and SELECT use partition, from and limit, and take nothing; POP uses limit, and takes the messages it shows."
+            } else {
+                "READ uses partition, from and limit; POP uses limit, and takes the messages it shows."
+            })
                 .size(10)
                 .color(theme::TEXT_FAINT)
         )
@@ -353,7 +407,7 @@ fn panel<'a>(title: &'static str, empty: &'static str, rows: Vec<Element<'a, Mes
 }
 
 fn cells<'a>(values: Vec<(String, f32, bool)>, actions: Element<'a, Message>) -> Element<'a, Message> {
-    let mut line = row![].spacing(4).align_y(iced::alignment::Vertical::Center);
+    let mut line = row![].spacing(12).align_y(iced::alignment::Vertical::Center);
     for (v, w, right) in values {
         line = line.push(
             text(v)
@@ -369,7 +423,7 @@ fn cells<'a>(values: Vec<(String, f32, bool)>, actions: Element<'a, Message>) ->
 }
 
 fn heads<'a>(names: &[(&'static str, f32, bool)]) -> Element<'a, Message> {
-    let mut line = row![].spacing(4);
+    let mut line = row![].spacing(12);
     for (n, w, right) in names {
         line = line.push(
             text(*n)
@@ -385,6 +439,11 @@ fn heads<'a>(names: &[(&'static str, f32, bool)]) -> Element<'a, Message> {
 
 fn drop_button<'a>(message: Message) -> Element<'a, Message> {
     button(text("DROP").size(11).font(theme::MONO)).padding([5, 10]).style(theme::destructive).on_press(message).into()
+}
+
+/// Opens the editor on a `SELECT` of the messages, where the server has it.
+fn select_button<'a>(s: &BrokerSnapshot, topic: &str) -> Option<Element<'a, Message>> {
+    (s.selects == Some(true)).then(|| small_button("SELECT", Some(Message::BrokerSelect(topic.to_string()))))
 }
 
 fn topics<'a>(_studio: &'a Studio, s: &'a BrokerSnapshot) -> Element<'a, Message> {
@@ -413,6 +472,7 @@ fn topics<'a>(_studio: &'a Studio, s: &'a BrokerSnapshot) -> Element<'a, Message
                 ],
                 row![
                     small_button("READ", Some(Message::BrokerRead(t.name.clone()))),
+                    select_button(s, &t.name),
                     small_button("PARTITIONS", Some(Message::BrokerPartitions(t.name.clone()))),
                     drop_button(Message::BrokerDrop("TOPIC", t.name.clone())),
                 ]
@@ -446,6 +506,7 @@ fn queues<'a>(_studio: &'a Studio, s: &'a BrokerSnapshot) -> Element<'a, Message
                 ],
                 row![
                     small_button("READ", Some(Message::BrokerRead(q.name.clone()))),
+                    select_button(s, &q.name),
                     small_button("POP", Some(Message::BrokerPop(q.name.clone()))),
                     drop_button(Message::BrokerDrop("QUEUE", q.name.clone())),
                 ]

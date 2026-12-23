@@ -482,7 +482,9 @@ pub fn push_utc_offset(out: &mut Vec<u8>) {
     }
 }
 
-/// [`format_timestamp_us`] of a `timestamptz`, with its offset.
+/// [`format_timestamp_us`] of a `timestamptz`, with UTC's offset whatever the
+/// session's zone: for text the engine keeps, sends to a peer or reads back.
+/// What a client is shown is [`show_timestamptz_us`].
 pub fn format_timestamptz_us(us: i64) -> String {
     let mut out = Vec::with_capacity(29);
     format_timestamp_us_into(us, &mut out);
@@ -490,7 +492,41 @@ pub fn format_timestamptz_us(us: i64) -> String {
     String::from_utf8(out).expect("a timestamp renders as ASCII")
 }
 
+/// A `timestamptz` as the session sees it: its wall clock in the session's
+/// `TimeZone`, with the offset in force then (`session_zone`). The text names
+/// the instant wherever it is read back.
+#[inline]
+pub fn show_timestamptz_into(us: i64, out: &mut Vec<u8>) {
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() {
+        format_timestamp_us_into(us, out);
+        push_utc_offset(out);
+        return;
+    }
+    let east = zone.east_at(us);
+    format_timestamp_us_into(us.saturating_add(i64::from(east) * 1_000_000), out);
+    let bc = out.ends_with(b" BC");
+    if bc {
+        out.truncate(out.len() - 3);
+    }
+    crate::core::session_zone::push_offset(east, out);
+    if bc {
+        out.extend_from_slice(b" BC");
+    }
+}
+
+/// [`show_timestamptz_into`] as a string.
+pub fn show_timestamptz_us(us: i64) -> String {
+    let mut out = Vec::with_capacity(32);
+    show_timestamptz_into(us, &mut out);
+    String::from_utf8(out).expect("a timestamp renders as ASCII")
+}
+
 /// Parses a timestamp into microseconds since the Unix epoch.
+///
+/// A text with no offset is a wall clock of the session's `TimeZone`
+/// (`session_zone`; UTC outside a session). So text the engine writes to read
+/// back itself carries one ([`format_timestamptz_us`]).
 ///
 /// Accepts the shapes a Postgres client actually emits: `YYYY-MM-DD`,
 /// `YYYY-MM-DD HH:MM[:SS[.ffffff]]`, the same with `T` instead of a space, and
@@ -541,7 +577,8 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
 
     // Trailing zone designator. Scanning from the right stops the `-` of a
     // negative offset from being confused with a date separator.
-    let mut offset_minutes = 0i64;
+    let mut offset_secs = 0i64;
+    let mut zoned = true;
     let mut body = s;
     if bytes.last() == Some(&b'Z') || bytes.last() == Some(&b'z') {
         body = &s[..s.len() - 1];
@@ -553,8 +590,14 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
             let (head, tail) = s.split_at(pos);
             let sign = if tail.starts_with('-') { -1 } else { 1 };
             let digits = &tail[1..];
+            let mut ss = 0i64;
             let (hh, mm) = match digits.split_once(':') {
-                Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+                Some((h, m)) => {
+                    // A historical offset has seconds: `-00:44:30`.
+                    let (m, s) = m.split_once(':').unwrap_or((m, "0"));
+                    ss = s.parse::<i64>().ok().filter(|s| (0..=59).contains(s))?;
+                    (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+                }
                 None => match digits.len() {
                     // `+02`
                     1 | 2 => (digits.parse::<i64>().ok()?, 0),
@@ -571,9 +614,13 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
             if !(0..=15).contains(&hh) || !(0..=59).contains(&mm) {
                 return None;
             }
-            offset_minutes = sign * (hh * 60 + mm);
+            offset_secs = sign * (hh * 3_600 + mm * 60 + ss);
             body = head;
+        } else {
+            zoned = false;
         }
+    } else {
+        zoned = false;
     }
 
     let body = body.trim();
@@ -640,11 +687,12 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     }
 
     if !apply_zone {
-        offset_minutes = 0;
+        offset_secs = 0;
     }
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
-    let us = (secs - offset_minutes * 60).checked_mul(1_000_000)?.checked_add(micros)?;
+    let us = (secs - offset_secs).checked_mul(1_000_000)?.checked_add(micros)?;
+    let us = if apply_zone && !zoned { crate::core::session_zone::current().to_utc(us) } else { us };
     if bc { crate::core::pg_types::timestamp_in_range(us) } else { Some(us) }
 }
 
@@ -928,10 +976,10 @@ fn digits_past_scale(text: &str, scale: u32) -> bool {
 ///
 /// Checked after rounding to the scale, as PostgreSQL checks it:
 /// `9999999999.995` rounds to 10000000000.00 and overflows, while
-/// `9999999999.994` fits. A precision this engine cannot represent, or one
-/// below the scale, is not checked.
+/// `9999999999.994` fits. A precision this engine cannot represent is not
+/// checked. One below the scale is: `numeric(3, 5)` holds under 0.01.
 pub fn check_numeric_precision(unscaled: i128, precision: u32, scale: u32) -> Result<(), String> {
-    if precision == 0 || precision > 38 || precision < scale {
+    if precision == 0 || precision > 38 {
         return Ok(());
     }
     if unscaled.unsigned_abs() >= 10u128.pow(precision) {
@@ -940,7 +988,7 @@ pub fn check_numeric_precision(unscaled: i128, precision: u32, scale: u32) -> Re
              absolute value less than 10^{}",
             precision,
             scale,
-            precision - scale
+            i64::from(precision) - i64::from(scale)
         ));
     }
     Ok(())
@@ -1936,7 +1984,7 @@ pub fn array_slice(raw: &[u8], lo: i64, hi: i64) -> Option<Vec<u8>> {
 
 /// The element type an array's element OID names, for ordering its elements
 /// as that type; `None` for text, and for an OID no column type here has.
-fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbType> {
+pub(crate) fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbType> {
     use crate::core::db_type::DbType;
     Some(match oid {
         16 => DbType::BOOL,
@@ -3317,6 +3365,150 @@ pub fn canonical_float_cell(db_type: &crate::core::db_type::DbType, bytes: &[u8]
     }
 }
 
+/// Whether two values of `db_type` that `=` calls equal may be stored as
+/// different bytes, so that a key of them is [`equality_key`] and not the
+/// bytes.
+pub fn needs_equality_key(db_type: &crate::core::db_type::DbType) -> bool {
+    use crate::core::db_type::DbType;
+    matches!(db_type, DbType::JSONB | DbType::DECIMAL | DbType::F32 | DbType::F64 | DbType::CHAR)
+        || crate::core::pg_types::has_group_key(db_type)
+}
+
+/// What a stored value of one column is keyed by where equal values have to
+/// meet: the same bytes for two of them exactly when `=` calls them equal.
+/// The stored bytes themselves, borrowed, for every type
+/// [`needs_equality_key`] does not name.
+///
+/// For values of one type and one scale: a sixteen-byte NUMERIC does not say
+/// its scale, so it is its own key.
+pub fn equality_key<'a>(db_type: &crate::core::db_type::DbType, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    use crate::core::db_type::DbType;
+    use std::borrow::Cow;
+    let key = match db_type {
+        DbType::JSONB if !bytes.is_empty() => {
+            let mut key = Vec::with_capacity(bytes.len() + 8);
+            crate::core::jsonb::push_group_key(bytes, &mut key);
+            Some(key)
+        }
+        DbType::DECIMAL => canonical_numeric_cell(bytes),
+        DbType::F32 | DbType::F64 => canonical_float_cell(db_type, bytes),
+        DbType::CHAR => Some(legacy_char_canonical(bytes).to_vec()),
+        t if crate::core::pg_types::has_group_key(t) => return crate::core::pg_types::group_key(t, bytes),
+        _ => None,
+    };
+    key.map_or(Cow::Borrowed(bytes), Cow::Owned)
+}
+
+/// [`equality_key`] of a value an expression gave. A sixteen-byte NUMERIC is
+/// at the engine's scale there, and one expression may give it for one row
+/// and a cell carrying its own scale for the next.
+pub fn computed_equality_key<'a>(
+    db_type: &crate::core::db_type::DbType,
+    bytes: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    if *db_type == crate::core::db_type::DbType::DECIMAL
+        && let Ok(cell) = <[u8; 16]>::try_from(bytes)
+    {
+        // As `canonical_numeric_cell` has it.
+        let mut m = i128::from_le_bytes(cell);
+        let mut s = if m == 0 { 0 } else { DECIMAL_SCALE };
+        while s > 0 && m % 10 == 0 {
+            m /= 10;
+            s -= 1;
+        }
+        return std::borrow::Cow::Owned(decimal_cell_with_scale(m, s));
+    }
+    equality_key(db_type, bytes)
+}
+
+#[cfg(test)]
+mod equality_key_tests {
+    use super::{computed_equality_key, decimal_cell_with_scale, equality_key, needs_equality_key, parse_array_literal_as, DECIMAL_SCALE};
+    use crate::core::db_type::DbType;
+    use crate::core::pg_types::{encode_interval, parse_interval, parse_range};
+
+    /// Values in classes of `=`: one key within a class, another in each.
+    fn check(ty: DbType, classes: Vec<Vec<Vec<u8>>>) {
+        assert!(needs_equality_key(&ty), "{ty:?}");
+        let keys: Vec<Vec<Vec<u8>>> =
+            classes.iter().map(|c| c.iter().map(|v| equality_key(&ty, v).into_owned()).collect()).collect();
+        for (i, a) in keys.iter().enumerate() {
+            for (j, b) in keys.iter().enumerate() {
+                for x in a {
+                    for y in b {
+                        assert_eq!(x == y, i == j, "{ty:?}: classes {i} and {j}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equal_values_have_one_key_and_others_have_others() {
+        check(
+            DbType::F64,
+            [vec![0.0f64, -0.0], vec![f64::NAN, -f64::NAN], vec![1.0], vec![-1.0], vec![f64::INFINITY]]
+                .into_iter()
+                .map(|c| c.into_iter().map(|v| v.to_le_bytes().to_vec()).collect())
+                .collect(),
+        );
+        check(
+            DbType::DECIMAL,
+            vec![
+                vec![decimal_cell_with_scale(10, 1), decimal_cell_with_scale(100, 2), decimal_cell_with_scale(1, 0)],
+                vec![decimal_cell_with_scale(0, 0), decimal_cell_with_scale(0, 3)],
+                vec![decimal_cell_with_scale(10, 0)],
+                vec![decimal_cell_with_scale(-1, 0)],
+            ],
+        );
+        let interval = |t: &str| encode_interval(parse_interval(t).expect(t));
+        check(
+            DbType::INTERVAL,
+            vec![vec![interval("1 mon"), interval("30 days"), interval("720 hours")], vec![interval("1 day"), interval("24:00:00")]],
+        );
+        let array = |t: &str| parse_array_literal_as(t, 1700).expect(t);
+        check(
+            DbType::ARRAY,
+            vec![
+                vec![array("{1.0,2}"), array("{1,2.00}")],
+                vec![array("{2,1}")],
+                vec![array("{{1,2}}")],
+                vec![array("{1,NULL}")],
+                vec![array("{}")],
+            ],
+        );
+        let range = |t: &str| parse_range(&DbType::NUMRANGE, t).expect(t);
+        check(
+            DbType::NUMRANGE,
+            vec![vec![range("[1.0,2)"), range("[1,2.00)")], vec![range("[1,2]")], vec![range("empty")], vec![range("[1,)")]],
+        );
+    }
+
+    /// A number from an expression, at the engine's scale or its own.
+    #[test]
+    fn a_computed_number_is_keyed_by_its_value() {
+        let engine = (15 * 10i128.pow(DECIMAL_SCALE - 1)).to_le_bytes();
+        let own = decimal_cell_with_scale(150, 2);
+        assert_eq!(computed_equality_key(&DbType::DECIMAL, &engine), computed_equality_key(&DbType::DECIMAL, &own));
+        assert_ne!(
+            computed_equality_key(&DbType::DECIMAL, &engine),
+            computed_equality_key(&DbType::DECIMAL, &decimal_cell_with_scale(151, 2))
+        );
+        assert_eq!(
+            computed_equality_key(&DbType::DECIMAL, &[0; 16]),
+            computed_equality_key(&DbType::DECIMAL, &decimal_cell_with_scale(0, 3))
+        );
+    }
+
+    #[test]
+    fn other_types_are_their_own_key() {
+        for ty in [DbType::I32, DbType::I64, DbType::STRING, DbType::UUID, DbType::DATETIME, DbType::DATE, DbType::BOOL] {
+            assert!(!needs_equality_key(&ty), "{ty:?}");
+            assert!(matches!(equality_key(&ty, &[1, 2, 3]), std::borrow::Cow::Borrowed(&[1, 2, 3])), "{ty:?}");
+        }
+    }
+}
+
 /// Each `NUMERIC` column's scale where it is not the engine default, as
 /// `(write_order, scale)`: what `sarg` needs to encode a literal where the
 /// column stores it. A column that keeps each value's own scale is listed
@@ -3580,6 +3772,18 @@ pub fn split_decimal_cell(bytes: &[u8]) -> Option<(i128, Option<u32>)> {
         )),
         _ => None,
     }
+}
+
+/// The units at [`DECIMAL_SCALE`] of a `DECIMAL` cell that says its own
+/// scale, when that scale holds the value exactly.
+pub fn decimal_at_engine_scale(bytes: &[u8]) -> Option<i128> {
+    let (value, scale) = split_decimal_cell(bytes)?;
+    let scale = scale?;
+    if scale <= DECIMAL_SCALE {
+        return value.checked_mul(10i128.pow(DECIMAL_SCALE - scale));
+    }
+    let past = 10i128.pow(scale - DECIMAL_SCALE);
+    (value % past == 0).then(|| value / past)
 }
 
 /// PostgreSQL's binary `numeric` for `unscaled / 10^scale`, with the display

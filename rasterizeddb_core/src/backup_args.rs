@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 
-use rasterizeddb_core::core::backup::BackupConfig;
+use rasterizeddb_core::core::backup::copy::CopyTarget;
+use rasterizeddb_core::core::backup::{BackupConfig, BackupOptions};
 use rasterizeddb_core::core::backup::manifest::RecoveryTarget;
 use rasterizeddb_core::core::backup::s3::{Credentials, Endpoint};
 
@@ -181,6 +182,73 @@ pub struct BackupArgs {
     #[arg(long = "s3-incremental-chunk-mb", value_name = "MIB", default_value_t = 32)]
     pub incremental_chunk_mb: u64,
 
+    /// With incremental snapshots on, take a full one after this many that
+    /// reused earlier objects (default: 0, never because of the count).
+    ///
+    /// A full one uploads everything again, so no object older than it is
+    /// needed to restore it or any later snapshot.
+    #[arg(long = "s3-full-every", value_name = "N", default_value_t = 0)]
+    pub s3_full_every: u32,
+
+    /// With incremental snapshots on, take a full one once the last is this
+    /// many hours old (default: 0, never because of the age).
+    #[arg(long = "s3-full-max-age-hours", value_name = "HOURS", default_value_t = 0)]
+    pub s3_full_max_age_hours: u64,
+
+    /// Encrypt every backup object, and the catalogue, before it leaves this
+    /// server: AES-256-GCM under data keys wrapped by this provider
+    /// (`file:/path/to/key`, `kms+https://…`, `okms+https://…`). Off by
+    /// default. A restore needs the same provider: without its key the backup
+    /// cannot be read by anyone.
+    ///
+    /// The catalogue is then manifest version 8, which older builds refuse.
+    #[arg(long = "s3-encryption-key", value_name = "URI")]
+    pub s3_encryption_key: Option<String>,
+
+    /// A provider `--s3-encryption-key` named before, asked only to unwrap
+    /// keys. May be repeated. `BACKUP ROTATE KEY` wraps every key under the
+    /// current provider, after which this is no longer needed.
+    #[arg(long = "s3-encryption-old-key", value_name = "URI")]
+    pub s3_encryption_old_key: Vec<String>,
+
+    /// Keep a second copy of the backup in this bucket. What the copy lacks is
+    /// copied after every snapshot, log flush and prune, checked against the
+    /// catalogue's hashes, the catalogue last. Off by default.
+    #[arg(long = "s3-copy-bucket", value_name = "BUCKET")]
+    pub s3_copy_bucket: Option<String>,
+
+    /// Prefix of the second copy (default: that of `--s3-prefix`).
+    #[arg(long = "s3-copy-prefix", value_name = "PREFIX")]
+    pub s3_copy_prefix: Option<String>,
+
+    /// Region of the second copy (default: the backup's).
+    #[arg(long = "s3-copy-region", value_name = "REGION")]
+    pub s3_copy_region: Option<String>,
+
+    /// Endpoint of the second copy (default: the backup's when its region is
+    /// not given, else the regional AWS endpoint).
+    #[arg(long = "s3-copy-endpoint", value_name = "URL")]
+    pub s3_copy_endpoint: Option<String>,
+
+    /// Path-style addresses for the second copy's bucket (default: as
+    /// `--s3-path-style`, when the endpoint is the backup's).
+    #[arg(long = "s3-copy-path-style", default_value_t = false)]
+    pub s3_copy_path_style: bool,
+
+    /// Access key of the second copy (default: $RDB_S3_COPY_ACCESS_KEY_ID,
+    /// else the backup's credentials).
+    #[arg(long = "s3-copy-access-key", value_name = "KEY")]
+    pub s3_copy_access_key: Option<String>,
+
+    /// Secret key of the second copy (default:
+    /// $RDB_S3_COPY_SECRET_ACCESS_KEY). Prefer the environment variable.
+    #[arg(long = "s3-copy-secret-key", value_name = "SECRET")]
+    pub s3_copy_secret_key: Option<String>,
+
+    /// Copy only when `BACKUP COPY` asks, not after every change.
+    #[arg(long = "s3-copy-manual", default_value_t = false)]
+    pub s3_copy_manual: bool,
+
     /// Staged log bytes after which archiving is suspended, in MiB
     /// (default: 4096). 0 disables the ceiling.
     ///
@@ -239,6 +307,11 @@ pub struct BackupArgs {
     #[arg(long = "restore-to", value_name = "DIR")]
     pub restore_to: Option<PathBuf>,
 
+    /// With `--restore-from-s3` or `--restore-to`, read the second copy
+    /// (`--s3-copy-bucket`) instead of the backup.
+    #[arg(long = "restore-from-copy", default_value_t = false)]
+    pub restore_from_copy: bool,
+
     /// Stop recovery at this commit sequence. Exact: a transaction is either
     /// wholly applied or wholly absent.
     #[arg(long = "restore-at-lsn", value_name = "N")]
@@ -253,6 +326,11 @@ pub struct BackupArgs {
     /// consistent.
     #[arg(long = "restore-snapshot", value_name = "ID")]
     pub restore_snapshot: Option<String>,
+
+    /// Stop recovery at this mark (`CLUSTER BACKUP MARK`, or `rdb-shard
+    /// backup --mark` over a whole cluster). Exact, for every database.
+    #[arg(long = "restore-at-mark", value_name = "NAME")]
+    pub restore_at_mark: Option<String>,
 
     /// Allow an in-place restore over a --location that already holds data.
     ///
@@ -333,6 +411,8 @@ impl BackupArgs {
             return Err("--s3-part-size-mb must be at least 5, which is S3's minimum".to_string());
         }
 
+        let options = self.options(&region, &endpoint, &credentials)?;
+
         Ok(BackupConfig {
             bucket,
             prefix: self.prefix.clone(),
@@ -356,6 +436,60 @@ impl BackupArgs {
             staging_max_bytes: self.staging_max_mb * 1024 * 1024,
             incremental_min_bytes: self.incremental_min_mb.saturating_mul(1024 * 1024),
             incremental_chunk_bytes: self.incremental_chunk_mb.saturating_mul(1024 * 1024),
+            options,
+        })
+    }
+
+    fn options(&self, region: &str, endpoint: &Endpoint, credentials: &Credentials) -> Result<BackupOptions, String> {
+        let copy = match &self.s3_copy_bucket {
+            None => None,
+            Some(bucket) => {
+                let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+                let access = self.s3_copy_access_key.clone().or_else(|| env("RDB_S3_COPY_ACCESS_KEY_ID"));
+                let secret = self.s3_copy_secret_key.clone().or_else(|| env("RDB_S3_COPY_SECRET_ACCESS_KEY"));
+                let credentials = match (access, secret) {
+                    (Some(access_key), Some(secret_key)) => Credentials {
+                        access_key,
+                        secret_key,
+                        session_token: env("RDB_S3_COPY_SESSION_TOKEN"),
+                    },
+                    (None, None) => credentials.clone(),
+                    _ => return Err("the second copy's access key and secret key must be given together".to_string()),
+                };
+                let same_place = self.s3_copy_endpoint.is_none() && self.s3_copy_region.is_none();
+                let copy_region = self.s3_copy_region.clone().unwrap_or_else(|| region.to_string());
+                let endpoint = match &self.s3_copy_endpoint {
+                    Some(url) => Endpoint::parse(url).map_err(|e| format!("--s3-copy-endpoint {url}: {e}"))?,
+                    None if same_place => endpoint.clone(),
+                    None => Endpoint::parse(&format!("https://s3.{copy_region}.amazonaws.com"))?,
+                };
+                Some(CopyTarget {
+                    bucket: bucket.clone(),
+                    prefix: self.s3_copy_prefix.clone().unwrap_or_else(|| self.prefix.clone()),
+                    region: copy_region,
+                    endpoint,
+                    credentials,
+                    path_style: self.s3_copy_path_style || (same_place && self.path_style),
+                    automatic: !self.s3_copy_manual,
+                })
+            }
+        };
+        if copy.is_none() && self.restore_from_copy {
+            return Err("--restore-from-copy needs --s3-copy-bucket".to_string());
+        }
+        if self.incremental_min_mb == 0 && (self.s3_full_every > 0 || self.s3_full_max_age_hours > 0) {
+            return Err(
+                "--s3-full-every and --s3-full-max-age-hours need --s3-incremental-min-mb: without it every \
+                 snapshot is a full one"
+                    .to_string(),
+            );
+        }
+        Ok(BackupOptions {
+            full_every: self.s3_full_every,
+            full_max_age_secs: self.s3_full_max_age_hours.saturating_mul(3600),
+            encryption_key: self.s3_encryption_key.clone(),
+            encryption_old_keys: self.s3_encryption_old_key.clone(),
+            copy,
         })
     }
 
@@ -365,6 +499,7 @@ impl BackupArgs {
             self.restore_at_lsn.is_some(),
             self.restore_at_time.is_some(),
             self.restore_snapshot.is_some(),
+            self.restore_at_mark.is_some(),
         ]
         .iter()
         .filter(|given| **given)
@@ -372,13 +507,16 @@ impl BackupArgs {
 
         if named > 1 {
             return Err(
-                "give at most one of --restore-at-lsn, --restore-at-time and --restore-snapshot"
+                "give at most one of --restore-at-lsn, --restore-at-time, --restore-at-mark and --restore-snapshot"
                     .to_string(),
             );
         }
 
         if let Some(lsn) = self.restore_at_lsn {
             return Ok(RecoveryTarget::Lsn(lsn));
+        }
+        if let Some(name) = &self.restore_at_mark {
+            return Ok(RecoveryTarget::Mark(name.clone()));
         }
         if let Some(id) = &self.restore_snapshot {
             return Ok(RecoveryTarget::Snapshot(id.clone()));
@@ -410,7 +548,11 @@ fn check_level(flag: &str, level: i32) -> Result<(), String> {
 /// Returns `true` when the process should exit rather than start a server,
 /// which is what `--restore-to` means.
 pub async fn run_restore(args: &BackupArgs, db_location: &str) -> Result<bool, String> {
-    let config = args.to_config()?;
+    let mut config = args.to_config()?;
+    if args.restore_from_copy {
+        let copy = config.options.copy.clone().ok_or("--restore-from-copy needs --s3-copy-bucket")?;
+        config = copy.config(&config);
+    }
     let target = args.recovery_target()?;
 
     // `--restore-to` clones somewhere new and stops. `--restore-from-s3`

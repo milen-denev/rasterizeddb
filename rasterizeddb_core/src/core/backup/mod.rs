@@ -90,12 +90,17 @@ mod staging_ceiling_tests;
 mod offline_start_tests;
 pub mod archive;
 pub mod cold;
+pub mod copy;
+pub mod crypt;
 pub mod manifest;
+pub mod marks;
 
 #[cfg(test)]
 mod pitr_tests;
 #[cfg(test)]
 mod upload_window_tests;
+#[cfg(all(test, feature = "s3_backup"))]
+mod copies_tests;
 pub mod restore;
 pub mod s3;
 pub mod standby;
@@ -108,7 +113,8 @@ pub mod fake_s3;
 pub mod timeutil;
 
 use manifest::{Manifest, RecoveryTarget, SegmentEntry, SnapshotEntry};
-use s3::{Credentials, Endpoint, S3Client, S3Config};
+use crypt::BackupClient;
+use s3::{Credentials, Endpoint, S3Client};
 
 /// Directory inside the database where cut log segments wait to be uploaded.
 pub const STAGING_DIR: &str = "wal_archive";
@@ -184,6 +190,8 @@ const EXCLUDED: &[&str] = &[
     // resumed one would delete from the store the live server still uses.
     "db_kv_erase.pending",
     "db_kv_erase.pending.tmp",
+    // Key/value stores' objects cached on this disk (`kv::disk_cache`): copies.
+    ".rdb_kv_cache",
     // Branches' merge bases: closed copies of databases the snapshot already
     // holds, needed only by a merge on this host.
     ".rdb_branch_bases",
@@ -193,6 +201,8 @@ const EXCLUDED: &[&str] = &[
     // holds them, and until a promotion makes one a database here it is not
     // this one's data. Every walk that skips this list skips them.
     standby::STANDBY_DIR,
+    // Marks not archived yet: the live server's to archive.
+    marks::PENDING_FILE,
     // The change stream's durable slots and spool (`core::cdc_spool`): this
     // server's consumers' places, not the data. A copy restored elsewhere
     // would open slots its consumers never made there.
@@ -404,6 +414,46 @@ pub struct BackupConfig {
     /// between snapshots. The price is one object per piece: more requests,
     /// and a catalogue entry for each (manifest version 7).
     pub incremental_chunk_bytes: u64,
+    /// What came with 1.2.10, every part of it off by default.
+    pub options: BackupOptions,
+}
+
+/// Full snapshots between incremental ones, encryption, and the second copy.
+#[derive(Clone, Debug, Default)]
+pub struct BackupOptions {
+    /// With incremental snapshots on, take a full one (every object uploaded
+    /// again, nothing reused) after this many that could reuse. 0: never
+    /// because of the count.
+    pub full_every: u32,
+    /// The same by age: a full one once the last is this many seconds old.
+    /// 0: never because of the age.
+    pub full_max_age_secs: u64,
+    /// The key provider that wraps this backup's data keys. Setting it is
+    /// what turns encryption on. See [`crypt`].
+    pub encryption_key: Option<String>,
+    /// Providers asked only to unwrap: what `encryption_key` was before.
+    pub encryption_old_keys: Vec<String>,
+    /// Where every backup is copied to. See [`copy`].
+    pub copy: Option<copy::CopyTarget>,
+}
+
+impl BackupOptions {
+    /// Refuses what cannot work before anything is uploaded.
+    fn check(&self) -> io::Result<()> {
+        let refuse = |e: String| Err(io::Error::new(io::ErrorKind::InvalidInput, e));
+        if self.encryption_key.is_none() && !self.encryption_old_keys.is_empty() {
+            return refuse("--s3-encryption-old-key needs --s3-encryption-key: the provider keys are wrapped by from now on".into());
+        }
+        for _uri in self.encryption_key.iter().chain(&self.encryption_old_keys) {
+            #[cfg(feature = "tde")]
+            if let Err(e) = crate::core::tde::kek::check_uri(_uri) {
+                return refuse(format!("backup encryption key: {e}"));
+            }
+            #[cfg(not(feature = "tde"))]
+            return refuse("--s3-encryption-key needs a server built with the tde feature".into());
+        }
+        Ok(())
+    }
 }
 
 impl BackupConfig {
@@ -509,6 +559,8 @@ pub(crate) struct CopyGates {
 
 impl CopyGates {
     pub(crate) async fn hold() -> CopyGates {
+        #[cfg(test)]
+        let _in_turn = gate_turn().lock().await;
         let relocation = relocation_gate().write().await;
         let compaction = compaction_gate().write().await;
         let deletion = deletion_gate().write().await;
@@ -536,11 +588,38 @@ pub(crate) fn excluded_from_copy(name: &str) -> bool {
     excluded_file(name) || name.ends_with(crate::core::wal::SEGMENT_SUFFIX)
 }
 
+/// Held while a snapshot takes its three gates, in test builds.
+///
+/// The gates are shared by every test in the process. A test that holds the
+/// deletion gate alone ([`hold_snapshot_gate`]) and then starts a rename
+/// stalled when another test's snapshot sat on the relocation gate, waiting
+/// for the deletion gate: the rename could not start, and the test let the
+/// gate go only after it had. A server never holds the deletion gate alone.
+#[cfg(test)]
+fn gate_turn() -> &'static tokio::sync::Mutex<()> {
+    static TURN: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    TURN.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// The deletion gate as [`hold_snapshot_gate`] holds it. No snapshot can
+/// begin to take its gates until this is dropped.
+#[cfg(test)]
+pub(crate) struct HeldSnapshotGate {
+    _deletion: tokio::sync::RwLockWriteGuard<'static, ()>,
+    _in_turn: tokio::sync::MutexGuard<'static, ()>,
+}
+
 /// The deletion gate as a snapshot holds it while it fixes where its copy
 /// begins, for tests.
 #[cfg(test)]
-pub(crate) async fn hold_snapshot_gate() -> tokio::sync::RwLockWriteGuard<'static, ()> {
-    deletion_gate().write().await
+pub(crate) async fn hold_snapshot_gate() -> HeldSnapshotGate {
+    let in_turn = gate_turn().lock().await;
+    // Waits out a snapshot that is copying, so that none holds the
+    // relocation gate once this returns.
+    let relocation = relocation_gate().write().await;
+    let deletion = deletion_gate().write().await;
+    drop(relocation);
+    HeldSnapshotGate { _deletion: deletion, _in_turn: in_turn }
 }
 
 /// The compaction gate as a snapshot's copy holds it, for tests.
@@ -639,7 +718,7 @@ const CATALOGUE_RETRY_CEILING: Duration = if cfg!(test) {
 
 pub struct BackupService {
     config: BackupConfig,
-    client: Arc<S3Client>,
+    client: BackupClient,
     /// Database directory this service backs up.
     location: String,
     instance_id: String,
@@ -697,6 +776,22 @@ pub struct BackupService {
     activity: activity::ActivityLog,
     /// See [`CatalogueState`].
     catalogue: std::sync::Mutex<CatalogueState>,
+    /// The second copy's progress ([`copy`]); idle without a target.
+    copy: copy::CopyState,
+}
+
+/// What a snapshot may take from earlier ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    /// Every object an earlier snapshot stored with the same bytes, unless a
+    /// full one is due.
+    Allowed,
+    /// Nothing, but large files still go to objects of their own, which the
+    /// next snapshot can reuse.
+    Nothing,
+    /// Nothing, and every file in one archive: what a rollover takes before
+    /// it deletes every older generation.
+    OneArchive,
 }
 
 /// How long `BACKUP WAL` waits for a declining checkpoint to cut its log: a
@@ -755,14 +850,10 @@ impl BackupService {
             ));
         }
 
-        let client = Arc::new(S3Client::new(S3Config {
-            endpoint: config.endpoint.clone(),
-            region: config.region.clone(),
-            bucket: config.bucket.clone(),
-            credentials: config.credentials.clone(),
-            path_style: config.path_style,
-            max_attempts: config.max_attempts,
-        })?);
+        let client = BackupClient::new(&config)?;
+        if let Some(copy) = &config.options.copy {
+            copy.check(&config)?;
+        }
 
         let instance_id = read_or_create_instance_id(location)?;
 
@@ -814,6 +905,7 @@ impl BackupService {
             included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(state.clone()),
+            copy: Default::default(),
         });
         if let CatalogueState::Unreachable { last_error, .. } = &state {
             service
@@ -857,6 +949,7 @@ impl BackupService {
         });
         if loaded {
             service.abandon_orphaned_uploads().await;
+            service.sweep_abandoned_snapshots().await;
         }
         Ok(service)
     }
@@ -990,6 +1083,7 @@ impl BackupService {
                     service.activity.schedule(activity::Operation::Catalogue, activity::Next::NotScheduled);
                     if service.catalogue_state() == CatalogueState::Loaded {
                         service.abandon_orphaned_uploads().await;
+                        service.sweep_abandoned_snapshots().await;
                         service.spawn_schedules();
                     }
                     return;
@@ -1416,17 +1510,24 @@ impl BackupService {
     /// Incremental when `incremental_min_bytes` is set: see
     /// [`BackupConfig::incremental_min_bytes`].
     pub async fn snapshot_now(self: &Arc<Self>) -> io::Result<SnapshotReport> {
-        self.take_snapshot(false).await
+        self.take_snapshot(Reuse::Allowed).await
     }
 
-    /// `full` refuses to reuse anything an earlier snapshot stored, so the
-    /// result depends on no older object — what a rollover needs before it
-    /// deletes every older generation.
-    async fn take_snapshot(self: &Arc<Self>, full: bool) -> io::Result<SnapshotReport> {
+    /// [`Self::snapshot_now`], reusing nothing an earlier snapshot stored:
+    /// `BACKUP DATABASE FULL`. Later incremental ones build on it.
+    pub async fn snapshot_full(self: &Arc<Self>) -> io::Result<SnapshotReport> {
+        self.take_snapshot(Reuse::Nothing).await
+    }
+
+    async fn take_snapshot(self: &Arc<Self>, reuse: Reuse) -> io::Result<SnapshotReport> {
         self.require_catalogue()?;
         let _one_at_a_time = self.snapshot_lock.lock().await;
         let attempt = self.activity.begin(activity::Operation::Snapshot);
-        let result = self.take_snapshot_locked(full).await;
+        let mut id = None;
+        let result = self.take_snapshot_locked(reuse, &mut id).await;
+        if let (Err(_), Some(id)) = (&result, id) {
+            self.discard_objects_of(&id).await;
+        }
         attempt.finish(&result, |report| {
             format!(
                 "{}: {} files, {} bytes compressed, in {:.1}s",
@@ -1440,10 +1541,16 @@ impl BackupService {
     }
 
     /// [`Self::take_snapshot`] once it holds `snapshot_lock`.
-    async fn take_snapshot_locked(self: &Arc<Self>, full: bool) -> io::Result<SnapshotReport> {
+    async fn take_snapshot_locked(
+        self: &Arc<Self>,
+        reuse: Reuse,
+        started_id: &mut Option<String>,
+    ) -> io::Result<SnapshotReport> {
         let started = std::time::Instant::now();
         let started_at = timeutil::now_unix();
 
+        #[cfg(test)]
+        let in_turn = gate_turn().lock().await;
         // Exclusive for the whole copy, and first: see `RELOCATION_GATE`.
         let no_relocation = relocation_gate().write().await;
         // Exclusive for the whole copy: compaction is the one writer whose
@@ -1452,6 +1559,8 @@ impl BackupService {
         // Exclusive only until the copy's start is fixed below: see
         // `DELETION_GATE`.
         let no_deletion = deletion_gate().write().await;
+        #[cfg(test)]
+        drop(in_turn);
 
         // Before the first cut, so each location's log is a stream of this
         // snapshot and its window opens with the copy's.
@@ -1532,7 +1641,8 @@ impl BackupService {
             timeutil::format_basic(started_at),
             fastrand::u32(..)
         );
-        let key = self.config.key(&format!("snapshots/{id}.rdba.zst"));
+        *started_id = Some(id.clone());
+        let key = self.object_key(&format!("snapshots/{id}.rdba.zst"));
 
         info!(
             "Snapshot {} starting: {} files from {} at LSN {}",
@@ -1545,9 +1655,18 @@ impl BackupService {
         let staged_before = self.staged_lengths(&locations)?;
         // Large files first, as objects of their own (or references to ones an
         // earlier snapshot stored); the rest into this snapshot's archive.
+        let (reuse, incremental_depth, full_at) = self.plan_reuse(reuse, started_at).await;
         let (archived, objects, objects_uncompressed, objects_compressed) =
-            if !full && self.config.incremental_min_bytes > 0 {
-                self.store_large_files(&id, &files, &dropped).await?
+            if reuse != Reuse::OneArchive && self.config.incremental_min_bytes > 0 {
+                let reusable = match reuse {
+                    Reuse::Allowed => {
+                        let mut found = self.manifest.lock().await.reusable_objects();
+                        found.retain(|_, key| self.client.reusable(key));
+                        found
+                    }
+                    _ => HashMap::new(),
+                };
+                self.store_large_files(&id, &files, &dropped, reusable).await?
             } else {
                 (files.clone(), Vec::new(), 0, 0)
             };
@@ -1676,6 +1795,8 @@ impl BackupService {
             cold_copied_at: cold.copied_at,
             uncovered: cold.uncovered.clone(),
             generations,
+            incremental_depth,
+            full_at,
         };
 
         // Released before the archive flush: that is network work and holding
@@ -1758,6 +1879,93 @@ impl BackupService {
             report.end_lsn
         );
         Ok(report)
+    }
+
+    /// What this snapshot may reuse, how many in a row could, and when the
+    /// full one they build on finished ([`BackupOptions::full_every`]).
+    async fn plan_reuse(&self, asked: Reuse, now: u64) -> (Reuse, u32, u64) {
+        if asked != Reuse::Allowed || self.config.incremental_min_bytes == 0 {
+            return (asked, 0, 0);
+        }
+        let options = &self.config.options;
+        let manifest = self.manifest.lock().await;
+        let Some(newest) = manifest.snapshots_newest_first().first().copied() else {
+            return (Reuse::Nothing, 0, 0);
+        };
+        let depth = newest.incremental_depth.saturating_add(1);
+        // One taken before depths were recorded counts as a full one.
+        let full_at = if newest.full_at == 0 { newest.finished_at } else { newest.full_at };
+        let too_many = options.full_every > 0 && depth > options.full_every;
+        let too_old = options.full_max_age_secs > 0 && now.saturating_sub(full_at) >= options.full_max_age_secs;
+        if too_many || too_old {
+            info!(
+                "This snapshot is a full one: {}",
+                if too_many {
+                    format!("{} incremental ones since the last (--s3-full-every)", newest.incremental_depth)
+                } else {
+                    format!("the last finished at {} (--s3-full-max-age-hours)", timeutil::format_rfc3339(full_at))
+                }
+            );
+            return (Reuse::Nothing, 0, 0);
+        }
+        (Reuse::Allowed, depth, full_at)
+    }
+
+    /// Removes what a snapshot that failed had uploaded. No restore could
+    /// have picked it up, since only the catalogue names one; it is storage
+    /// nobody would delete. Best-effort, and never for a snapshot that made
+    /// it into the catalogue before the failure.
+    async fn discard_objects_of(&self, id: &str) {
+        let removed: io::Result<usize> = async {
+            let listed = self.client.list_prefix(&self.config.key(&format!("snapshots/{id}"))).await?;
+            let keys: Vec<String> = listed.into_iter().map(|(key, _)| key).collect();
+            // Under the lock a snapshot joins the catalogue under.
+            if self.manifest.lock().await.snapshots.iter().any(|s| s.id == id) || keys.is_empty() {
+                return Ok(0);
+            }
+            self.client.delete_objects(&keys).await?;
+            Ok(keys.len())
+        }
+        .await;
+        match removed {
+            Ok(0) => {}
+            Ok(n) => info!("Snapshot {id} was abandoned; the {n} object(s) it had uploaded are removed"),
+            Err(e) => debug!("What the abandoned snapshot {id} had uploaded could not be removed: {e}"),
+        }
+    }
+
+    /// Removes the objects of snapshots a stop cut short, which no catalogue
+    /// names. Only ones begun over a day ago: another process of this server
+    /// handing over to this one may still be recording a younger one.
+    async fn sweep_abandoned_snapshots(&self) {
+        let limit = format!("snap-{}", timeutil::format_basic(timeutil::now_unix().saturating_sub(86_400)));
+        let root = self.config.key("snapshots/");
+        let listed = match self.client.list_prefix(&root).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                debug!("Could not list {root} for abandoned snapshots: {e}");
+                return;
+            }
+        };
+        let orphans: Vec<String> = {
+            let manifest = self.manifest.lock().await;
+            let named: std::collections::HashSet<&str> = manifest.snapshots.iter().flat_map(|s| s.keys()).collect();
+            listed
+                .into_iter()
+                .map(|(key, _)| key)
+                .filter(|key| {
+                    let own = key.strip_prefix(&root).unwrap_or_default();
+                    own.starts_with("snap-") && own < limit.as_str() && !named.contains(key.as_str())
+                })
+                .collect()
+        };
+        if orphans.is_empty() {
+            return;
+        }
+        match self.client.delete_objects(&orphans).await {
+            Ok(()) => info!("Removed {} object(s) of snapshots that never finished", orphans.len()),
+            Err(e) => warn!("Could not remove {} object(s) of snapshots that never finished: {e}", orphans.len()),
+        }
     }
 
     /// Total bytes waiting in the staging directory.
@@ -2087,9 +2295,11 @@ impl BackupService {
             owned.push((name.clone(), path.clone(), seal));
         }
         let dropped = dropped.clone();
+        let client = self.client.clone();
+        let object = key.to_string();
 
         let producer = tokio::task::spawn_blocking(move || -> io::Result<u64> {
-            let sink = PartSink::new(tx, part_size);
+            let sink = client.sealing(&object, PartSink::new(tx, part_size))?;
             let mut encoder = new_encoder(sink, level, threads, long_range)?;
 
             let mut writer = archive::ArchiveWriter::new(&mut encoder, owned.len() as u32)?;
@@ -2122,7 +2332,7 @@ impl BackupService {
 
             // `finish` flushes the zstd frame into the sink; the sink's own
             // `finish` then releases whatever is left as the final part.
-            encoder.finish()?.finish()?;
+            encoder.finish()?.finish()?.finish()?;
             Ok(total)
         });
 
@@ -2155,8 +2365,8 @@ impl BackupService {
         id: &str,
         files: &[(String, PathBuf)],
         dropped: &DroppedDuringCopy,
+        reusable: HashMap<(String, u64), String>,
     ) -> io::Result<(Vec<(String, PathBuf)>, Vec<manifest::FileObject>, u64, u64)> {
-        let reusable = self.manifest.lock().await.reusable_objects();
         let mut archived = Vec::new();
         let mut objects = Vec::new();
         let (mut uncompressed, mut compressed) = (0u64, 0u64);
@@ -2213,7 +2423,7 @@ impl BackupService {
                 continue;
             }
 
-            let key = self.config.key(&format!("snapshots/{id}/{index:06}.zst"));
+            let key = self.object_key(&format!("snapshots/{id}/{index:06}.zst"));
             let Some((sha256, stored)) = self.upload_file_object(&key, path, 0, len, dropped).await?
             else {
                 uncompressed -= len;
@@ -2274,7 +2484,7 @@ impl BackupService {
             if let Some(key) = reusable.get(&(sha256.clone(), want)) {
                 pieces.push(manifest::Piece { len: want, sha256, key: key.clone() });
             } else {
-                let key = self.config.key(&format!("snapshots/{id}/{index:06}.{number:06}.zst"));
+                let key = self.object_key(&format!("snapshots/{id}/{index:06}.{number:06}.zst"));
                 let Some((sha256, stored)) =
                     self.upload_file_object(&key, path, offset, want, dropped).await?
                 else {
@@ -2314,6 +2524,8 @@ impl BackupService {
         let long_range = self.config.long_range;
         let path = path.to_path_buf();
         let dropped = dropped.clone();
+        let client = self.client.clone();
+        let object = key.to_string();
 
         let producer = tokio::task::spawn_blocking(move || -> io::Result<Option<String>> {
             // Opened before anything reaches the sink: a file left out sends
@@ -2328,7 +2540,7 @@ impl BackupService {
             if offset > 0 {
                 file.seek(std::io::SeekFrom::Start(offset))?;
             }
-            let sink = PartSink::new(tx, part_size);
+            let sink = client.sealing(&object, PartSink::new(tx, part_size))?;
             let mut encoder = new_encoder(sink, level, threads, long_range)?;
             encoder.set_pledged_src_size(Some(len))?;
             let mut file = std::io::BufReader::with_capacity(256 * 1024, file);
@@ -2345,7 +2557,7 @@ impl BackupService {
                 encoder.write_all(&chunk[..want])?;
                 remaining -= want as u64;
             }
-            encoder.finish()?.finish()?;
+            encoder.finish()?.finish()?.finish()?;
             Ok(Some(to_hex(&digest.finalize())))
         });
 
@@ -2377,111 +2589,9 @@ impl BackupService {
         (available / 2).clamp(1, 8) as u32
     }
 
-    /// Consumes parts and writes them to `key`.
-    ///
-    /// A body that fits in one part goes out as a plain `PUT` — three requests
-    /// saved on every small database, which is most of them.
-    async fn upload_parts(
-        self: &Arc<Self>,
-        key: String,
-        rx: kanal::AsyncReceiver<Vec<u8>>,
-    ) -> io::Result<u64> {
-        let first = rx.recv().await.ok();
-        let Some(first) = first else {
-            // Nothing produced at all: the compressor failed and its error is
-            // the one worth reporting.
-            return Ok(0);
-        };
-
-        let second = rx.recv().await.ok();
-        let Some(second) = second else {
-            let total = first.len() as u64;
-            self.client.put_object(&key, &first).await?;
-            return Ok(total);
-        };
-
-        let upload_id = self.client.create_multipart_upload(&key).await?;
-        match self
-            .run_multipart(&key, &upload_id, first, second, rx)
-            .await
-        {
-            Ok(total) => Ok(total),
-            Err(e) => {
-                // An abandoned multipart upload is billed until a lifecycle
-                // rule reaps it, so it is cleaned up here even though the
-                // operation as a whole has already failed.
-                if let Err(abort) = self.client.abort_multipart_upload(&key, &upload_id).await {
-                    warn!("Could not abort the multipart upload for {key}: {abort}");
-                }
-                Err(e)
-            }
-        }
-    }
-
-    async fn run_multipart(
-        self: &Arc<Self>,
-        key: &str,
-        upload_id: &str,
-        first: Vec<u8>,
-        second: Vec<u8>,
-        rx: kanal::AsyncReceiver<Vec<u8>>,
-    ) -> io::Result<u64> {
-        let permits = Arc::new(Semaphore::new(self.config.upload_concurrency.max(1)));
-        let mut tasks = Vec::new();
-        let mut total = 0u64;
-        let mut part_number = 1u32;
-
-        let spawn_part = |body: Vec<u8>, number: u32, total: &mut u64| {
-            *total += body.len() as u64;
-            let client = self.client.clone();
-            let permits = permits.clone();
-            let key = key.to_string();
-            let upload_id = upload_id.to_string();
-            tokio::spawn(async move {
-                let _permit = permits.acquire_owned().await;
-                client
-                    .upload_part(&key, &upload_id, number, &body)
-                    .await
-                    .map(|etag| (number, etag))
-            })
-        };
-
-        tasks.push(spawn_part(first, part_number, &mut total));
-        part_number += 1;
-        tasks.push(spawn_part(second, part_number, &mut total));
-
-        while let Ok(body) = rx.recv().await {
-            part_number += 1;
-            if part_number as u64 > MAX_PARTS {
-                return Err(io::Error::other(
-                    "snapshot exceeded S3's 10 000-part limit; raise --s3-part-size-mb",
-                ));
-            }
-            tasks.push(spawn_part(body, part_number, &mut total));
-        }
-
-        let mut parts = Vec::with_capacity(tasks.len());
-        let mut failure = None;
-        for task in tasks {
-            match task.await {
-                Ok(Ok(part)) => parts.push(part),
-                Ok(Err(e)) => {
-                    failure.get_or_insert(e);
-                }
-                Err(e) => {
-                    failure.get_or_insert(io::Error::other(format!("part upload panicked: {e}")));
-                }
-            }
-        }
-        if let Some(e) = failure {
-            return Err(e);
-        }
-
-        parts.sort_by_key(|(number, _)| *number);
-        self.client
-            .complete_multipart_upload(key, upload_id, &parts)
-            .await?;
-        Ok(total)
+    /// [`upload_parts`] to this backup's bucket.
+    async fn upload_parts(self: &Arc<Self>, key: String, rx: kanal::AsyncReceiver<Vec<u8>>) -> io::Result<u64> {
+        upload_parts(self.client.raw(), self.config.upload_concurrency, key, rx).await
     }
 
     // ---- log archiving -----------------------------------------------------
@@ -2853,7 +2963,7 @@ impl BackupService {
         };
         let seal = self.customer_key(database)?;
         let sequence = self.next_segment_sequence().await;
-        let key = self.config.key(&sidecars::object_suffix(database, sequence));
+        let key = self.object_key(&sidecars::object_suffix(database, sequence));
         let body = std::mem::take(&mut capture.body);
         let (level, threads, long_range) = (self.config.segment_level, self.compression_threads(), self.config.long_range);
         let compressed = tokio::task::spawn_blocking(move || compress_bundle(&body, level, threads, long_range))
@@ -2922,6 +3032,11 @@ impl BackupService {
         let cut = self.cut_together().await;
         let staged = self.staged_by_stream()?;
         if cut.is_none() && staged.iter().all(|(_, paths)| paths.is_empty()) {
+            // A mark whose logs had nothing left to stage is reached already.
+            if self.record_marks().await {
+                self.publish_manifest().await?;
+                self.forget_recorded_marks().await;
+            }
             return Ok(ArchiveReport::default());
         }
         let staged_names: Vec<String> = staged.iter().map(|(name, _)| name.clone()).collect();
@@ -2978,7 +3093,7 @@ impl BackupService {
                     let sequence = self.next_segment_sequence().await;
                     // The root's bundles keep the flat layout an older build wrote, so
                     // its catalogue entries and objects line up across the upgrade.
-                    let key = self.config.key(&if database.is_empty() {
+                    let key = self.object_key(&if database.is_empty() {
                         format!("wal/{sequence:016x}-{first_lsn:016x}.wseg.zst")
                     } else {
                         format!("wal/{database}/{sequence:016x}-{first_lsn:016x}.wseg.zst")
@@ -3105,8 +3220,13 @@ impl BackupService {
             None => false,
         };
 
-        if report.bundles > 0 || recorded || shipped > 0 {
+        let marked = self.record_marks().await;
+
+        if report.bundles > 0 || recorded || shipped > 0 || marked {
             self.publish_manifest().await?;
+            if marked {
+                self.forget_recorded_marks().await;
+            }
             info!(
                 "Archived {} log segments in {} bundle(s), {} -> {} bytes, through LSN {}",
                 report.segments,
@@ -3290,6 +3410,12 @@ impl BackupService {
 
     // ---- catalogue ---------------------------------------------------------
 
+    /// Where a new object goes: under the prefix, and named as sealed when
+    /// backups are encrypted ([`crypt`]).
+    fn object_key(&self, suffix: &str) -> String {
+        self.client.object_name(self.config.key(suffix))
+    }
+
     async fn publish_manifest(&self) -> io::Result<()> {
         // The last line of defence: publishing the placeholder would replace
         // every snapshot and bundle the real catalogue lists.
@@ -3306,9 +3432,12 @@ impl BackupService {
             // moves would otherwise leave a restore repointing a storage pool
             // at a path this installation no longer uses.
             manifest.source_location = self.location.clone();
-            (self.config.key(manifest::MANIFEST_KEY), manifest.encode())
+            (self.config.key(manifest::MANIFEST_KEY), self.client.encode_catalogue(&manifest)?)
         };
         self.client.put_object(&key, &body).await?;
+        // Whatever this catalogue added or removed is what the second copy
+        // lacks now.
+        self.copy.wake();
         Ok(())
     }
 
@@ -3345,6 +3474,10 @@ impl BackupService {
             // survivor replays is behind every snapshot kept.
             let kept: std::collections::HashSet<u64> = manifest.segments.iter().map(|s| s.sequence).collect();
             manifest.fences.retain(|f| kept.contains(&f.segment_sequence));
+            // A mark no snapshot kept can be restored to goes with them.
+            let served: Vec<String> =
+                manifest.marks.iter().filter(|m| manifest.snapshot_for_mark(m).is_some()).map(|m| m.name.clone()).collect();
+            manifest.marks.retain(|m| served.contains(&m.name));
             // A sidecar shipment below every kept snapshot's first sequence
             // is applied by no restore: each starts from its snapshot's
             // full shipment, which is at or above it.
@@ -3390,7 +3523,7 @@ impl BackupService {
     async fn roll_over(self: &Arc<Self>) -> io::Result<(SnapshotReport, u32)> {
         // Full, never incremental: the prune below removes every older
         // generation, and a snapshot that reused their objects would lose them.
-        let report = self.take_snapshot(true).await?;
+        let report = self.take_snapshot(Reuse::OneArchive).await?;
         let removed = self.prune_keeping(1).await?;
 
         // Stamped only once both halves are done, and published on its own
@@ -3414,6 +3547,26 @@ impl BackupService {
             report.key, removed
         );
         Ok((report, removed))
+    }
+
+    // ---- encryption --------------------------------------------------------
+
+    /// The wrapped data keys, when backups are encrypted.
+    pub fn encryption_header(&self) -> Option<crypt::EncryptionHeader> {
+        self.client.encryption_header()
+    }
+
+    /// `BACKUP ROTATE KEY`: seals from now on under a new data key, and wraps
+    /// every key again under the configured provider. Returns the new key's
+    /// id. If the catalogue cannot be published the new key stays in use, and
+    /// the next catalogue that goes up records it: an object sealed under it
+    /// is not listed before then either.
+    pub async fn rotate_encryption_key(self: &Arc<Self>) -> io::Result<String> {
+        self.require_catalogue()?;
+        let id = self.client.rotate().await?;
+        self.publish_manifest().await?;
+        info!("Backups are sealed under key {id} from here on");
+        Ok(id)
     }
 
     // ---- background --------------------------------------------------------
@@ -3472,6 +3625,7 @@ impl BackupService {
 
     /// The schedules themselves, once the catalogue is loaded.
     fn spawn_schedules(self: &Arc<Self>) {
+        self.spawn_copy();
         // A database whose generation no snapshot copied — one fenced before
         // this service was up to see it, such as every database's first open
         // after the upgrade that added generations — has no restore point
@@ -4083,14 +4237,18 @@ pub async fn install_waiting(config: BackupConfig, location: &str) -> io::Result
 
 /// Reads the catalogue at the prefix, or a new one when there is none.
 async fn read_catalogue(
-    client: &S3Client,
+    client: &BackupClient,
     config: &BackupConfig,
     instance_id: &str,
 ) -> Result<Manifest, CatalogueError> {
     let manifest_key = config.key(manifest::MANIFEST_KEY);
     match client.get_object(&manifest_key).await {
         Ok(bytes) => {
-            let existing = Manifest::decode(&bytes).map_err(CatalogueError::Refused)?;
+            let existing = client.open_catalogue(&bytes).await.map_err(|e| {
+                // A key service that does not answer is an outage like the
+                // bucket's; a key refused is not.
+                if e.kind() == io::ErrorKind::NotConnected { CatalogueError::Unreachable(e) } else { CatalogueError::Refused(e) }
+            })?;
             if existing.instance_id != instance_id {
                 return Err(CatalogueError::Refused(io::Error::other(format!(
                     "s3://{}/{} already holds backups for instance {}, but this database is {}. \
@@ -4105,6 +4263,7 @@ async fn read_catalogue(
                 existing.snapshots.len(),
                 existing.segments.len()
             );
+            start_encrypting(client, config).await?;
             Ok(existing)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -4112,9 +4271,29 @@ async fn read_catalogue(
                 "No backup catalogue at s3://{}/{}; starting a new one for instance {}",
                 config.bucket, manifest_key, instance_id
             );
+            start_encrypting(client, config).await?;
             Ok(Manifest::new(instance_id.to_string()))
         }
         Err(e) => Err(CatalogueError::Unreachable(e)),
+    }
+}
+
+/// The first key of a prefix nothing sealed is in yet, when the server is
+/// started with a key provider. The next catalogue written records it.
+async fn start_encrypting(client: &BackupClient, config: &BackupConfig) -> Result<(), CatalogueError> {
+    match client.start_encrypting().await {
+        Ok(true) => {
+            info!(
+                "Backups to s3://{}/{} are encrypted from here on. Objects already there stay as they are \
+                 until retention removes them; BACKUP ROLLOVER replaces them now.",
+                config.bucket,
+                config.normalized_prefix()
+            );
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotConnected => Err(CatalogueError::Unreachable(e)),
+        Err(e) => Err(CatalogueError::Refused(e)),
     }
 }
 
@@ -4124,6 +4303,15 @@ pub static VERIFY_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 pub static VERIFY_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static VERIFY_LAST_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static VERIFY_LAST_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Which of the two backups a restore reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Origin {
+    #[default]
+    Backup,
+    /// The second copy ([`copy`]).
+    Copy,
+}
 
 /// What a `VERIFY BACKUP` found: the snapshot restored and each table's
 /// verdict. An `Err` is a backup that did not restore, or a table that failed.
@@ -4143,7 +4331,18 @@ impl BackupService {
         scratch: Option<std::path::PathBuf>,
         target: manifest::RecoveryTarget,
     ) -> Result<VerifiedBackup, String> {
-        let outcome = self.verify_inner(scratch, target).await;
+        self.verify_from(scratch, target, Origin::Backup).await
+    }
+
+    /// [`Self::verify_now`] of the backup or of its second copy.
+    pub async fn verify_from(
+        &self,
+        scratch: Option<std::path::PathBuf>,
+        target: manifest::RecoveryTarget,
+        origin: Origin,
+    ) -> Result<VerifiedBackup, String> {
+        let config = self.config_of(origin).map_err(|e| e.to_string())?;
+        let outcome = self.verify_inner(&config, scratch, target).await;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -4180,8 +4379,22 @@ impl BackupService {
         }
     }
 
+    /// What a restore from `origin` reads.
+    pub fn config_of(&self, origin: Origin) -> io::Result<BackupConfig> {
+        match origin {
+            Origin::Backup => Ok(self.config.clone()),
+            Origin::Copy => self.config.options.copy.as_ref().map(|c| c.config(&self.config)).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no second copy is configured: start the server with --s3-copy-bucket",
+                )
+            }),
+        }
+    }
+
     async fn verify_inner(
         &self,
+        config: &BackupConfig,
         scratch: Option<std::path::PathBuf>,
         target: manifest::RecoveryTarget,
     ) -> Result<VerifiedBackup, String> {
@@ -4206,7 +4419,7 @@ impl BackupService {
         if resolved(&scratch).starts_with(resolved(live)) {
             return Err("the scratch directory must be outside the one this server runs from".to_string());
         }
-        let report = match restore_from(self.config(), &scratch, target).await {
+        let report = match restore_from(config, &scratch, target).await {
             Ok(report) => report,
             Err(e) => {
                 crate::core::database::catalog::remove_eventually(&scratch);
@@ -4246,15 +4459,119 @@ pub async fn restore_from(
     target_dir: &Path,
     target: RecoveryTarget,
 ) -> io::Result<restore::RestoreReport> {
-    let client = S3Client::new(S3Config {
-        endpoint: config.endpoint.clone(),
-        region: config.region.clone(),
-        bucket: config.bucket.clone(),
-        credentials: config.credentials.clone(),
-        path_style: config.path_style,
-        max_attempts: config.max_attempts,
-    })?;
+    let client = BackupClient::new(config)?;
     restore::run(&client, config, target_dir, target).await
+}
+
+// ---- uploads ----
+
+/// Consumes parts and writes them to `key`.
+///
+/// A body that fits in one part goes out as a plain `PUT` — three requests
+/// saved on every small database, which is most of them.
+pub(super) async fn upload_parts(
+    client: &Arc<S3Client>,
+    concurrency: usize,
+    key: String,
+    rx: kanal::AsyncReceiver<Vec<u8>>,
+) -> io::Result<u64> {
+    let first = rx.recv().await.ok();
+    let Some(first) = first else {
+        // Nothing produced at all: the compressor failed and its error is
+        // the one worth reporting.
+        return Ok(0);
+    };
+
+    let second = rx.recv().await.ok();
+    let Some(second) = second else {
+        let total = first.len() as u64;
+        // The parts are sealed already, whatever the name says.
+        client.put_object(&key, &first).await?;
+        return Ok(total);
+    };
+
+    let upload_id = client.create_multipart_upload(&key).await?;
+    match run_multipart(client, concurrency, &key, &upload_id, first, second, rx)
+        .await
+    {
+        Ok(total) => Ok(total),
+        Err(e) => {
+            // An abandoned multipart upload is billed until a lifecycle
+            // rule reaps it, so it is cleaned up here even though the
+            // operation as a whole has already failed.
+            if let Err(abort) = client.abort_multipart_upload(&key, &upload_id).await {
+                warn!("Could not abort the multipart upload for {key}: {abort}");
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn run_multipart(
+    client: &Arc<S3Client>,
+    concurrency: usize,
+    key: &str,
+    upload_id: &str,
+    first: Vec<u8>,
+    second: Vec<u8>,
+    rx: kanal::AsyncReceiver<Vec<u8>>,
+) -> io::Result<u64> {
+    let permits = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut tasks = Vec::new();
+    let mut total = 0u64;
+    let mut part_number = 1u32;
+
+    let spawn_part = |body: Vec<u8>, number: u32, total: &mut u64| {
+        *total += body.len() as u64;
+        let client = client.clone();
+        let permits = permits.clone();
+        let key = key.to_string();
+        let upload_id = upload_id.to_string();
+        tokio::spawn(async move {
+            let _permit = permits.acquire_owned().await;
+            client
+                .upload_part(&key, &upload_id, number, &body)
+                .await
+                .map(|etag| (number, etag))
+        })
+    };
+
+    tasks.push(spawn_part(first, part_number, &mut total));
+    part_number += 1;
+    tasks.push(spawn_part(second, part_number, &mut total));
+
+    while let Ok(body) = rx.recv().await {
+        part_number += 1;
+        if part_number as u64 > MAX_PARTS {
+            return Err(io::Error::other(
+                "snapshot exceeded S3's 10 000-part limit; raise --s3-part-size-mb",
+            ));
+        }
+        tasks.push(spawn_part(body, part_number, &mut total));
+    }
+
+    let mut parts = Vec::with_capacity(tasks.len());
+    let mut failure = None;
+    for task in tasks {
+        match task.await {
+            Ok(Ok(part)) => parts.push(part),
+            Ok(Err(e)) => {
+                failure.get_or_insert(e);
+            }
+            Err(e) => {
+                failure.get_or_insert(io::Error::other(format!("part upload panicked: {e}")));
+            }
+        }
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+
+    parts.sort_by_key(|(number, _)| *number);
+    client
+        .complete_multipart_upload(key, upload_id, &parts)
+        .await?;
+    Ok(total)
 }
 
 // ---- shared plumbing -------------------------------------------------------
@@ -4887,6 +5204,7 @@ mod tests {
             staging_max_bytes: 4 * 1024 * 1024 * 1024,
             incremental_min_bytes: 0,
             incremental_chunk_bytes: 0,
+            options: Default::default(),
         }
     }
 
@@ -5039,17 +5357,7 @@ mod tests {
         config.endpoint = endpoint;
         config.path_style = true;
         config.max_attempts = 1;
-        let client = Arc::new(
-            S3Client::new(S3Config {
-                endpoint: config.endpoint.clone(),
-                region: config.region.clone(),
-                bucket: config.bucket.clone(),
-                credentials: config.credentials.clone(),
-                path_style: config.path_style,
-                max_attempts: config.max_attempts,
-            })
-            .unwrap(),
-        );
+        let client = BackupClient::new(&config).unwrap();
         let service = Arc::new(BackupService {
             config,
             client,
@@ -5069,6 +5377,7 @@ mod tests {
             included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(CatalogueState::Loaded),
+            copy: Default::default(),
         });
         service.attach_to_logs().unwrap();
 
@@ -5114,17 +5423,7 @@ mod tests {
 
     /// A service over `location` that never reaches its bucket.
     fn offline_service(location: &str, config: BackupConfig) -> Arc<BackupService> {
-        let client = Arc::new(
-            S3Client::new(S3Config {
-                endpoint: config.endpoint.clone(),
-                region: config.region.clone(),
-                bucket: config.bucket.clone(),
-                credentials: config.credentials.clone(),
-                path_style: config.path_style,
-                max_attempts: config.max_attempts,
-            })
-            .unwrap(),
-        );
+        let client = BackupClient::new(&config).unwrap();
         Arc::new(BackupService {
             config,
             client,
@@ -5144,6 +5443,7 @@ mod tests {
             included: Default::default(),
             activity: Default::default(),
             catalogue: std::sync::Mutex::new(CatalogueState::Loaded),
+            copy: Default::default(),
         })
     }
 

@@ -11,6 +11,16 @@
 //! - **Durability of commits:** a command any node applied is applied by
 //!   every node that gets that far.
 //!
+//! - **Reads:** a read served by any node, through ReadIndex or straight
+//!   from a leader's lease, sees every command committed before it began.
+//!
+//! Every node has a clock of its own, running fast or slow within a bound,
+//! and may stand still for a while (its loop held up) and then take its
+//! ticks and messages in one burst, as a server's does; its lease, as last
+//! published, is read meanwhile. Tests that break what a lease rests on
+//! (a clock beyond the bound, a restart that forgets its promises) check
+//! that this simulation would notice.
+//!
 //! And at the end, once the network is healed: a leader exists and every
 //! node has applied every command acknowledged as committed.
 
@@ -54,7 +64,50 @@ struct Node {
     disk: Disk,
     /// Applied commands, in order.
     applied: Vec<u64>,
+    /// The index `applied` reflects. The core's own runs ahead of it: it
+    /// counts a snapshot the moment it steps one, and the node may be held
+    /// up before it installs it.
+    applied_index: Index,
+    /// This node's clock: where it began, and its rate in thousandths of
+    /// true time.
+    clock_start: u64,
+    clock_rate: u64,
+    /// Held up until this step: takes no tick and no message.
+    held_until: u64,
+    /// Ticks and messages that came meanwhile.
+    held_ticks: u32,
+    held: Vec<Message>,
+    /// The lease as its loop last published it.
+    lease: Option<Lease>,
 }
+
+/// What of the lease machinery a simulation runs, or breaks.
+#[derive(Clone, Copy)]
+struct Leases {
+    timing: LeaseTiming,
+    /// Clocks run at up to this many thousandths off true time.
+    drift_permille: u64,
+    /// A started node forgets that it may have promised (a bug).
+    forget_on_restart: bool,
+    /// Nodes are held up now and then: this many steps in a thousand.
+    hold_ups: u64,
+    /// Each for up to this many steps.
+    hold_steps: u64,
+    /// Nodes crash and are back at once, while what they promised still
+    /// counts: this many steps in a thousand.
+    restarts: u64,
+    /// True time per step (and tick), in milliseconds.
+    step_ms: u64,
+}
+
+impl Default for Leases {
+    fn default() -> Self {
+        Leases { timing: LeaseTiming::default(), drift_permille: 50, forget_on_restart: false, hold_ups: 10, hold_steps: 20, restarts: 5, step_ms: STEP_MS }
+    }
+}
+
+/// True time per step, in milliseconds (a server's tick).
+const STEP_MS: u64 = 100;
 
 fn encode(sm: &[u64]) -> Vec<u8> {
     sm.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -94,12 +147,21 @@ struct Sim {
     /// Leadership policy every node is given (`RaftNode::set_leadership`).
     witnesses: Vec<NodeId>,
     preferred: Option<NodeId>,
+    leases: Leases,
+    /// Reads served straight from a published lease, and those that missed
+    /// a command committed before them.
+    lease_reads: u64,
+    stale_reads: u64,
 }
 
 impl Sim {
     fn new(seed: u64, n: u64) -> Sim {
+        Sim::with_leases(seed, n, Leases::default(), 10)
+    }
+
+    fn with_leases(seed: u64, n: u64, leases: Leases, election: u32) -> Sim {
         let config = Config::new(1..=n);
-        let timing = Timing { election: 10, heartbeat: 2, max_append: 16, max_inflight: 64 };
+        let timing = Timing { election, heartbeat: 2, max_append: 16, max_inflight: 64 };
         let mut sim = Sim {
             rng: Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
             nodes: BTreeMap::new(),
@@ -121,9 +183,24 @@ impl Sim {
             forwarded_applied: 0,
             witnesses: Vec::new(),
             preferred: None,
+            leases,
+            lease_reads: 0,
+            stale_reads: 0,
         };
         for id in 1..=n {
-            sim.nodes.insert(id, Node { raft: None, disk: Disk::default(), applied: Vec::new() });
+            let node = Node {
+                raft: None,
+                disk: Disk::default(),
+                applied: Vec::new(),
+                applied_index: 0,
+                clock_start: sim.rng.below(1 << 40),
+                clock_rate: 1_000 - leases.drift_permille + sim.rng.below(2 * leases.drift_permille + 1),
+                held_until: 0,
+                held_ticks: 0,
+                held: Vec::new(),
+                lease: None,
+            };
+            sim.nodes.insert(id, node);
             sim.start(id);
         }
         sim
@@ -133,14 +210,41 @@ impl Sim {
     /// the log and hard state as persisted.
     fn start(&mut self, id: NodeId) {
         let seed = self.rng.next();
+        let now = self.clock(id);
+        let leases = self.leases;
         let node = self.nodes.get_mut(&id).unwrap();
         let d = &node.disk;
         let log = RaftLog::restore(d.snap_index, d.snap_term, d.entries.clone(), d.hard.commit.max(d.snap_index))
             .unwrap_or_else(|e| panic!("node {id} could not restore its log: {e}"));
         node.applied = d.snap_data.clone();
+        node.applied_index = d.snap_index;
         let mut raft = RaftNode::new(id, d.hard, log, self.config.clone(), self.timing.clone(), seed);
         raft.set_leadership(self.witnesses.clone(), self.preferred);
+        raft.set_lease_timing(leases.timing);
+        if leases.forget_on_restart {
+            raft.set_clock(now.saturating_sub(MAX_LEASE_HOLD_MS));
+        }
+        raft.set_clock(now);
         node.raft = Some(raft);
+    }
+
+    /// What `id`'s clock reads now.
+    fn clock(&self, id: NodeId) -> u64 {
+        let n = &self.nodes[&id];
+        n.clock_start + self.step * self.leases.step_ms * n.clock_rate / 1_000
+    }
+
+    /// Reads `id`'s published lease as a session's thread does, whatever
+    /// its loop is doing: the clock first, then the lease.
+    fn lease_read(&mut self, id: NodeId) {
+        let now = self.clock(id);
+        let node = &self.nodes[&id];
+        if node.raft.is_some() && node.lease.is_some_and(|l| now < l.until_ms) {
+            self.lease_reads += 1;
+            if node.applied.len() < self.committed.len() {
+                self.stale_reads += 1;
+            }
+        }
     }
 
     /// A simulation whose nodes all run under this leadership policy.
@@ -162,6 +266,10 @@ impl Sim {
         let node = self.nodes.get_mut(&id).unwrap();
         node.raft = None;
         node.applied.clear();
+        node.lease = None;
+        node.held.clear();
+        node.held_ticks = 0;
+        node.held_until = 0;
         // What it sent and what was sent to it is lost with it.
         self.net.retain(|(_, to, m)| *to != id && m.from() != id);
     }
@@ -176,7 +284,11 @@ impl Sim {
             let ready = {
                 let Some(raft) = self.nodes.get_mut(&id).unwrap().raft.as_mut() else { return };
                 let r = raft.ready();
-                if r.is_empty() {
+                // Published before anything the ready sends.
+                let lease = raft.lease().filter(|l| raft.log().applied() >= l.from_index);
+                let empty = r.is_empty();
+                self.nodes.get_mut(&id).unwrap().lease = lease;
+                if empty {
                     return;
                 }
                 r
@@ -193,6 +305,7 @@ impl Sim {
                     node.disk.entries.clear();
                 }
                 node.applied = decode(data);
+                node.applied_index = meta.index;
             }
             if let Some(from) = ready.truncate_from {
                 node.disk.entries.retain(|e| e.index < from);
@@ -206,6 +319,7 @@ impl Sim {
             }
             // 2. Apply what is committed.
             for e in &ready.committed {
+                node.applied_index = e.index;
                 if let EntryData::Command(c) = &e.data {
                     let v = u64::from_le_bytes(c[..8].try_into().unwrap());
                     node.applied.push(v);
@@ -276,8 +390,10 @@ impl Sim {
         let mut still = Vec::new();
         for (id, ctx, index) in std::mem::take(&mut self.granted) {
             let node = &self.nodes[&id];
-            let Some(raft) = &node.raft else { continue };
-            if raft.log().applied() < index {
+            if node.raft.is_none() {
+                continue;
+            }
+            if node.applied_index < index {
                 still.push((id, ctx, index));
                 continue;
             }
@@ -324,8 +440,15 @@ impl Sim {
         }
     }
 
+    /// The leader of the latest term: one held up or cut off still takes
+    /// itself for the leader of an earlier one, and commands sent to it
+    /// alone kept the group from committing anything it could miss.
     fn leader(&self) -> Option<NodeId> {
-        self.nodes.iter().find(|(_, n)| n.raft.as_ref().is_some_and(|r| r.role() == Role::Leader)).map(|(i, _)| *i)
+        self.nodes
+            .iter()
+            .filter_map(|(i, n)| n.raft.as_ref().filter(|r| r.role() == Role::Leader).map(|r| (r.term(), *i)))
+            .max()
+            .map(|(_, i)| i)
     }
 
     /// One step: ticks, deliveries, faults, a proposal now and then.
@@ -337,8 +460,19 @@ impl Sim {
         self.step += 1;
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for &id in &ids {
-            if let Some(r) = self.nodes.get_mut(&id).unwrap().raft.as_mut() {
+            let (now, step) = (self.clock(id), self.step);
+            let node = self.nodes.get_mut(&id).unwrap();
+            let Some(r) = node.raft.as_mut() else { continue };
+            if step < node.held_until {
+                node.held_ticks += 1;
+                continue;
+            }
+            r.set_clock(now);
+            for _ in 0..std::mem::take(&mut node.held_ticks) + 1 {
                 r.tick();
+            }
+            for m in std::mem::take(&mut node.held) {
+                let _ = r.step(m);
             }
         }
         // Deliver what is due, in a shuffled order.
@@ -357,13 +491,20 @@ impl Sim {
             if !self.connected(from, to) || (faults && self.rng.chance(self.drop_percent)) {
                 continue;
             }
-            if let Some(r) = self.nodes.get_mut(&to).unwrap().raft.as_mut() {
-                let _ = r.step(m);
+            let (now, step) = (self.clock(to), self.step);
+            let node = self.nodes.get_mut(&to).unwrap();
+            if let Some(r) = node.raft.as_mut() {
+                if step < node.held_until {
+                    node.held.push(m);
+                } else {
+                    r.set_clock(now);
+                    let _ = r.step(m);
+                }
             }
         }
         if propose
             && self.rng.chance(30)
-            && let Some(l) = self.leader()
+            && let Some(l) = self.leader().filter(|l| !self.is_held(*l))
         {
             let c = self.next_command;
             if self.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap().propose(c.to_le_bytes().to_vec()).is_ok() {
@@ -374,8 +515,9 @@ impl Sim {
         if propose && self.rng.chance(15) {
             let pick = ids[self.rng.below(ids.len() as u64) as usize];
             let (ctx, c) = (self.next_ctx, self.next_command);
-            if let Some(r) = self.nodes.get_mut(&pick).unwrap().raft.as_mut()
-                && r.propose_forwarded(ctx, c.to_le_bytes().to_vec()).is_ok()
+            if self.nodes[&pick].raft.is_some()
+                && self.step >= self.nodes[&pick].held_until
+                && self.nodes.get_mut(&pick).unwrap().raft.as_mut().unwrap().propose_forwarded(ctx, c.to_le_bytes().to_vec()).is_ok()
             {
                 self.next_ctx += 1;
                 self.next_command += 1;
@@ -387,8 +529,9 @@ impl Sim {
             let pick = ids[self.rng.below(ids.len() as u64) as usize];
             let ctx = self.next_ctx;
             let committed = self.committed.len();
-            if let Some(r) = self.nodes.get_mut(&pick).unwrap().raft.as_mut()
-                && r.read_index(ctx).is_ok()
+            if self.nodes[&pick].raft.is_some()
+                && self.step >= self.nodes[&pick].held_until
+                && self.nodes.get_mut(&pick).unwrap().raft.as_mut().unwrap().read_index(ctx).is_ok()
             {
                 self.next_ctx += 1;
                 self.reads.insert((pick, ctx), committed);
@@ -408,21 +551,56 @@ impl Sim {
                 46..=55 => {
                     self.cut.clear();
                 }
-                56..=60 => self.compact(pick),
+                56..=60 if !self.is_held(pick) => self.compact(pick),
+                // Leadership asked to move, to anyone.
+                61..=63 => {
+                    if let Some(l) = self.leader().filter(|l| !self.is_held(*l)) {
+                        let _ = self.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap().transfer_leader(pick);
+                    }
+                }
+                // Its loop is held up.
+                n if (100..100 + self.leases.hold_ups).contains(&n) => {
+                    let until = self.step + 1 + self.rng.below(self.leases.hold_steps);
+                    self.nodes.get_mut(&pick).unwrap().held_until = until;
+                }
+                n if (300..300 + self.leases.restarts).contains(&n) && self.nodes[&pick].raft.is_some() => {
+                    self.crash(pick);
+                    self.start(pick);
+                }
                 _ => {}
             }
         }
         for &id in &ids {
-            self.drain(id);
+            if !self.is_held(id) {
+                self.drain(id);
+            }
+            self.lease_read(id);
         }
         self.check();
+        for &id in &ids {
+            self.lease_read(id);
+        }
         self.serve_reads();
+    }
+
+    fn is_held(&self, id: NodeId) -> bool {
+        self.step < self.nodes[&id].held_until
     }
 
     fn heal(&mut self) {
         self.cut.clear();
+        for n in self.nodes.values_mut() {
+            n.held_until = 0;
+        }
+        // An election timeout near the network's own delays never settles on
+        // a leader: such a run ends with a sane one, on every node.
+        let retimed = self.timing.election < 10;
+        self.timing.election = self.timing.election.max(10);
         let ids: Vec<NodeId> = self.nodes.keys().copied().collect();
         for id in ids {
+            if retimed {
+                self.crash(id);
+            }
             if self.nodes[&id].raft.is_none() {
                 self.start(id);
             }
@@ -485,6 +663,10 @@ fn run_with(mut sim: Sim, seed: u64, nodes: u64, steps: u64) {
     }
     assert!(sim.committed.len() > before, "seed {seed}: no progress after healing");
     assert!(sim.reads_served > 0, "seed {seed}: no read was ever served");
+    assert_eq!(sim.stale_reads, 0, "seed {seed}: reads under a lease missed committed commands");
+    if sim.leases.timing.hold_ms > 0 {
+        assert!(sim.lease_reads > 0, "seed {seed}: no read was ever served under a lease");
+    }
     if nodes > 1 {
         assert!(sim.forwarded_applied > 0, "seed {seed}: no forwarded proposal was ever applied");
     }
@@ -502,6 +684,100 @@ fn raft_sim_five_nodes_many_seeds() {
     for seed in 1_000..1_150 {
         run(seed, 5, 3_000);
     }
+}
+
+/// Leases attacked: elections wanted long before promises run out (an
+/// election timeout of 300 ms against promises of 1 s), clocks at both ends
+/// of the bound, five nodes and three.
+#[test]
+fn raft_sim_leases_hold_against_short_elections() {
+    let leases = Leases { timing: LeaseTiming { hold_ms: MAX_LEASE_HOLD_MS, drift_permille: 100 }, drift_permille: 100, ..Default::default() };
+    for seed in 5_000..5_200 {
+        run_with(Sim::with_leases(seed, 3, leases, 3), seed, 3, 3_000);
+    }
+    for seed in 5_200..5_260 {
+        run_with(Sim::with_leases(seed, 5, leases, 3), seed, 5, 3_000);
+    }
+}
+
+/// Without leases every read goes through ReadIndex, as before.
+#[test]
+fn raft_sim_without_leases() {
+    let leases = Leases { timing: LeaseTiming { hold_ms: 0, ..Default::default() }, ..Default::default() };
+    for seed in 6_000..6_050 {
+        let mut sim = Sim::with_leases(seed, 3, leases, 10);
+        for _ in 0..1_000 {
+            sim.tick(true);
+        }
+        assert_eq!(sim.lease_reads, 0);
+        run_with(sim, seed, 3, 0);
+    }
+}
+
+/// Stale reads under a lease, over many seeds, of a broken setup.
+fn stale_reads(leases: Leases, seeds: std::ops::Range<u64>) -> u64 {
+    let mut stale = 0;
+    for seed in seeds {
+        let mut sim = Sim::with_leases(seed, 3, leases, 3);
+        for _ in 0..3_000 {
+            sim.tick(true);
+        }
+        stale += sim.stale_reads;
+        if stale > 0 {
+            break;
+        }
+    }
+    stale
+}
+
+/// The simulation notices what a lease does not survive: were these to
+/// pass with no stale read, the runs above would prove nothing.
+#[test]
+fn raft_sim_notices_broken_leases() {
+    let hold = LeaseTiming { hold_ms: MAX_LEASE_HOLD_MS, drift_permille: 0 };
+    // Held up often, since a leader that takes its ticks steps down by
+    // itself, and for long: the others must outlast their promises, elect
+    // one of them and commit a command before it is back.
+    let sound = Leases { timing: hold, drift_permille: 0, hold_ups: 60, hold_steps: 60, restarts: 30, ..Default::default() };
+    assert_eq!(stale_reads(sound, 7_000..7_300), 0, "a sound lease served a stale read");
+    let drift = Leases { drift_permille: 900, ..sound };
+    assert!(stale_reads(drift, 7_000..7_300) > 0, "clocks far beyond the bound went unnoticed");
+    // Promises that last many steps, so an election fits in what is left of
+    // them.
+    let sound = Leases { step_ms: 20, ..sound };
+    assert_eq!(stale_reads(sound, 8_000..8_300), 0, "a sound lease served a stale read");
+    let forget = Leases { forget_on_restart: true, ..sound };
+    assert!(stale_reads(forget, 8_000..8_300) > 0, "restarts that forget promises went unnoticed");
+}
+
+/// A leader that sent `TimeoutNow` has no lease for the rest of its term,
+/// arriving or not.
+#[test]
+fn raft_a_transfer_ends_the_lease() {
+    let mut sim = Sim::new(11, 3);
+    sim.drop_percent = 0;
+    for _ in 0..100 {
+        sim.tick(false);
+    }
+    let l = sim.leader().unwrap();
+    let term = sim.nodes[&l].raft.as_ref().unwrap().term();
+    assert!(sim.nodes[&l].lease.is_some());
+    let to = (1..=3).find(|n| *n != l).unwrap();
+    for _ in 0..20 {
+        sim.tick_with(false, false);
+    }
+    sim.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap().transfer_leader(to).unwrap();
+    sim.drain(l);
+    assert!(sim.nodes[&l].lease.is_none(), "the lease outlived the transfer");
+    // The message is lost, and so is each it sends again until it gives
+    // up: the leader stays, and ReadIndex serves it.
+    for _ in 0..50 {
+        sim.net.retain(|(_, _, m)| !matches!(m, Message::TimeoutNow { .. }));
+        sim.tick_with(false, false);
+        assert!(sim.nodes[&l].lease.is_none());
+    }
+    let r = sim.nodes[&l].raft.as_ref().unwrap();
+    assert!(r.role() == Role::Leader && r.term() == term);
 }
 
 /// A follower down while entries commit, back up in an idle cluster: the
@@ -563,6 +839,8 @@ fn raft_codec_round_trips_every_message() {
         Message::ReadIndexResp { term: 6, from: 1, ctx: 77, index: 41 },
         Message::Propose { term: 6, from: 3, ctx: 9, data: vec![1, 2, 3, 4] },
         Message::ProposeResp { term: 6, from: 1, ctx: 9, index: 42, entry_term: 6 },
+        Message::LeaseRequest { term: 6, from: 1, sent_ms: 123_456, hold_ms: 900 },
+        Message::LeaseGrant { term: 6, from: 2, sent_ms: 123_456, hold_ms: 900 },
     ];
     for m in messages {
         let bytes = rasterizeddb_raft::codec::encode_message(&m);

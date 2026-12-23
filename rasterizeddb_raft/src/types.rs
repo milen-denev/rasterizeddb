@@ -106,6 +106,14 @@ pub enum Message {
     /// in, or `index` 0 when it did not take it (not the leader any more,
     /// or transferring).
     ProposeResp { term: Term, from: NodeId, ctx: u64, index: Index, entry_term: Term },
+    /// The leader asks a voter to promise that for `hold_ms`, from when it
+    /// reads this, it helps elect nobody (`node`'s "Leases"). `sent_ms` is
+    /// the leader's own clock when it asked; it means nothing to the
+    /// receiver, which only sends it back. A node from before leases
+    /// cannot read this message and never promises.
+    LeaseRequest { term: Term, from: NodeId, sent_ms: u64, hold_ms: u64 },
+    /// The promise was made: `sent_ms` and `hold_ms` are the request's.
+    LeaseGrant { term: Term, from: NodeId, sent_ms: u64, hold_ms: u64 },
 }
 
 impl Message {
@@ -121,7 +129,9 @@ impl Message {
             | Message::ReadIndex { term, .. }
             | Message::ReadIndexResp { term, .. }
             | Message::Propose { term, .. }
-            | Message::ProposeResp { term, .. } => *term,
+            | Message::ProposeResp { term, .. }
+            | Message::LeaseRequest { term, .. }
+            | Message::LeaseGrant { term, .. } => *term,
         }
     }
 
@@ -137,7 +147,9 @@ impl Message {
             | Message::ReadIndex { from, .. }
             | Message::ReadIndexResp { from, .. }
             | Message::Propose { from, .. }
-            | Message::ProposeResp { from, .. } => *from,
+            | Message::ProposeResp { from, .. }
+            | Message::LeaseRequest { from, .. }
+            | Message::LeaseGrant { from, .. } => *from,
         }
     }
 }

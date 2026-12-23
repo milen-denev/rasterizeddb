@@ -37,8 +37,83 @@ const FEW_ROWS: u64 = 500_000;
 /// Past this many partitions the interval grows whatever they hold.
 const MANY_PARTITIONS: usize = 1_000;
 
+/// The instants a number in a `bigint` time column may stand for: the years
+/// 1 to 9999. One outside them is most often written in another unit than
+/// the table's, and is refused.
+const FIRST_INSTANT: i64 = -62_135_596_800 * 1_000_000;
+const PAST_INSTANTS: i64 = 253_402_300_800 * 1_000_000;
+
 fn refusal(code: &'static str, message: impl Into<String>) -> Refusal {
     (code, message.into())
+}
+
+/// What the numbers of a `bigint` time column count from 1970-01-01 UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeUnit {
+    Seconds,
+    Milliseconds,
+    Microseconds,
+}
+
+impl TimeUnit {
+    pub fn read(text: &str) -> Result<TimeUnit, Refusal> {
+        [TimeUnit::Seconds, TimeUnit::Milliseconds, TimeUnit::Microseconds]
+            .into_iter()
+            .find(|u| u.word().eq_ignore_ascii_case(text.trim()))
+            .ok_or_else(|| {
+                refusal("22023", format!("invalid value for \"time_unit\": \"{text}\" (seconds, milliseconds or microseconds)"))
+            })
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            TimeUnit::Seconds => "seconds",
+            TimeUnit::Milliseconds => "milliseconds",
+            TimeUnit::Microseconds => "microseconds",
+        }
+    }
+
+    /// Microseconds in one.
+    fn micros(self) -> i64 {
+        match self {
+            TimeUnit::Seconds => 1_000_000,
+            TimeUnit::Milliseconds => 1_000,
+            TimeUnit::Microseconds => 1,
+        }
+    }
+
+    /// The instant `value` stands for, a row's.
+    pub fn instant(self, value: i128) -> Result<i64, Refusal> {
+        value
+            .checked_mul(self.micros() as i128)
+            .filter(|at| (FIRST_INSTANT as i128..PAST_INSTANTS as i128).contains(at))
+            .map(|at| at as i64)
+            .ok_or_else(|| {
+                refusal(
+                    "22008",
+                    format!("the time {value} is out of range: in {}, the table's \"time_unit\", it is not in the years 1 to 9999", self.word()),
+                )
+            })
+    }
+
+    /// The number that stands for `at`, a whole one's instant.
+    pub fn value(self, at: i64) -> i64 {
+        at.div_euclid(self.micros())
+    }
+
+    /// Where a partition's bound of `value` is. Far past any row's instant
+    /// it is the end of time, so that the length of a partition is a number.
+    fn edge(self, value: i128) -> i64 {
+        let at = value.saturating_mul(self.micros() as i128);
+        let far = i64::MAX as i128 / 2;
+        if at < -far {
+            i64::MIN
+        } else if at > far {
+            i64::MAX
+        } else {
+            at as i64
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -67,6 +142,9 @@ pub struct Options {
     /// The rows a new row group of the table's partitions ends at; the
     /// engine's (`analytics.row_group_rows`) while `None`.
     pub row_group_size: Option<u32>,
+    /// What the time column counts when it is a `bigint`, and `None` for any
+    /// other type. Chosen when the table is made.
+    pub time_unit: Option<TimeUnit>,
 }
 
 /// What `row_group_size` may be.
@@ -158,7 +236,7 @@ impl Options {
             "time_column" => {
                 return Err(refusal("0A000", "\"time_column\" is what the table is partitioned by: it is chosen when the table is made"));
             }
-            "partition_by" | "partitions" => {
+            "partition_by" | "partitions" | "time_unit" => {
                 return Err(refusal(
                     "0A000",
                     format!("\"{name}\" places every row the table holds: it is chosen when the table is made"),
@@ -206,6 +284,9 @@ impl Options {
         if let Some(n) = self.row_group_size {
             out.push(format!("row_group_size={n}"));
         }
+        if let Some(unit) = self.time_unit {
+            out.push(format!("time_unit={}", unit.word()));
+        }
         out
     }
 
@@ -229,6 +310,10 @@ impl Options {
             }
             if name == "row_group_size" {
                 out.row_group_size = value.parse().ok();
+                continue;
+            }
+            if name == "time_unit" {
+                out.time_unit = TimeUnit::read(value).ok();
                 continue;
             }
             let slot = match name {
@@ -338,6 +423,10 @@ pub fn options_of(group: &str) -> Result<Option<Options>, Refusal> {
             out.partitions = Some(partitions_of(value)?);
             continue;
         }
+        if name == "time_unit" {
+            out.time_unit = Some(TimeUnit::read(value)?);
+            continue;
+        }
         out.set(name, Some(value))?;
     }
     Ok(Some(out))
@@ -347,19 +436,24 @@ pub fn options_of(group: &str) -> Result<Option<Options>, Refusal> {
 // The statements
 // ---------------------------------------------------------------------------
 
-/// The columns of a `CREATE TABLE`'s list whose declared type is an instant,
-/// as they are written, in order.
-fn time_columns(list: &str) -> Vec<String> {
+/// The types an analytics table's time column may have, and those of one
+/// with a `time_unit`.
+const TIMES: &[&str] = &["timestamptz", "timestamp", "date"];
+const COUNTS: &[&str] = &["bigint", "int8"];
+
+/// The columns of a `CREATE TABLE`'s list whose declared type is one of
+/// `types`, as they are written, in order.
+fn columns_of_type(list: &str, types: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     for piece in crate::core::sql_scan::split_top_level(list, b',') {
         let (toks, _) = lock_set::tokens_spanned(piece);
         let [Tok::Word { text, quoted }, Tok::Word { text: kind, quoted: false }, ..] = toks.as_slice() else { continue };
         let not_a_column = !quoted
             && ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "LIKE"].iter().any(|w| text.eq_ignore_ascii_case(w));
-        if not_a_column || !["timestamptz", "timestamp", "date"].iter().any(|t| kind.eq_ignore_ascii_case(t)) {
+        if not_a_column || !types.iter().any(|t| kind.eq_ignore_ascii_case(t)) {
             continue;
         }
-        // An array of instants is not one.
+        // An array of them is not one.
         if piece.contains('[') || toks.iter().any(|t| lock_set::is_kw(t, "ARRAY")) {
             continue;
         }
@@ -419,15 +513,18 @@ fn expand_tokens(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) 
     let mut column = None;
     let mut by = None;
     let mut buckets = None;
+    let mut unit = None;
     settings.retain(|(name, value)| {
         match name.as_str() {
             "time_column" => column = Some(value.clone().unwrap_or_default()),
             "partition_by" => by = Some(value.clone().unwrap_or_default()),
             "partitions" => buckets = Some(value.clone().unwrap_or_default()),
+            "time_unit" => unit = Some(value.clone().unwrap_or_default()),
             _ => {}
         }
-        !matches!(name.as_str(), "time_column" | "analytics" | "partition_by" | "partitions")
+        !matches!(name.as_str(), "time_column" | "analytics" | "partition_by" | "partitions" | "time_unit")
     });
+    let unit = unit.as_deref().map(TimeUnit::read).transpose()?;
     let buckets = buckets.as_deref().map(partitions_of).transpose()?;
     let by = match (by, buckets) {
         (Some(named), _) if named.trim().is_empty() => return Err(refusal("22023", "parameter \"partition_by\" needs a column's name")),
@@ -446,7 +543,17 @@ fn expand_tokens(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) 
     let column = match column {
         Some(named) if named.trim().is_empty() => return Err(refusal("22023", "parameter \"time_column\" needs a column's name")),
         Some(named) => named,
-        None => match time_columns(list).into_iter().next() {
+        // Any of several bigints could be the time.
+        None if unit.is_some() => match columns_of_type(list, COUNTS).as_slice() {
+            [only] => only.clone(),
+            _ => {
+                return Err(refusal(
+                    "42P16",
+                    "\"time_unit\" is for a table whose time is a bigint column: name that column with \"time_column\"",
+                ));
+            }
+        },
+        None => match columns_of_type(list, TIMES).into_iter().next() {
             Some(first) => first,
             // Made without one it was a table with no partitions, whose
             // retention could never be set, and a notice said so.
@@ -454,7 +561,8 @@ fn expand_tokens(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) 
                 return Err(refusal(
                     "42P16",
                     "an analytics table is partitioned by time, and this one has no timestamptz, timestamp or date column: \
-                     declare its time as one of those, or use CREATE TABLE … USING columnar for a table with no partitions",
+                     declare its time as one of those, or for a bigint that counts seconds, milliseconds or microseconds set \
+                     \"time_column\" and \"time_unit\", or use CREATE TABLE … USING columnar for a table with no partitions",
                 ));
             }
         },
@@ -463,6 +571,7 @@ fn expand_tokens(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) 
         return Err(refusal("22023", "\"partition_by\" names the time column: the table is partitioned by it already"));
     }
     options.partitions = by.as_ref().map(|_| buckets.unwrap_or(PARTITIONS));
+    options.time_unit = unit;
     let mut with = String::from("analytics = true");
     for entry in options.listed().iter().skip(1) {
         let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
@@ -669,14 +778,16 @@ pub fn older_than(now: i64, age: &str) -> Option<i64> {
     parse_interval(age).map(|i| before(now, i))
 }
 
-/// The stretch of time of one partition; an open end is the end of time.
-pub fn stretch(bound: &Bound) -> Option<(i64, i64)> {
+/// The stretch of time of one partition; an open end is the end of time. The
+/// bounds of a table with a `time_unit` are numbers of that unit.
+pub fn stretch(bound: &Bound, unit: Option<TimeUnit>) -> Option<(i64, i64)> {
     // The time column is the key's last: alone, or after a bucket's number.
     let Bound::Range { from, to } = bound else { return None };
     let at = |edge: Option<&Edge>| match edge? {
         Edge::Min => Some(i64::MIN),
         Edge::Max => Some(i64::MAX),
         Edge::Value(Scalar::Instant(v)) => Some(*v),
+        Edge::Value(Scalar::Int(v)) => unit.map(|u| u.edge(*v)),
         Edge::Value(_) => None,
     };
     Some((at(from.last())?, at(to.last())?))
@@ -703,6 +814,22 @@ pub fn printed(kind: Kind, at: i64) -> String {
         out.push_str("+00");
     }
     out
+}
+
+/// [`printed`], or the number of a time column with a unit.
+pub fn bound_text(kind: Kind, unit: Option<TimeUnit>, at: i64) -> String {
+    match unit {
+        Some(unit) => unit.value(at).to_string(),
+        None => printed(kind, at),
+    }
+}
+
+/// The key value of a time column at `at`.
+pub fn key_at(unit: Option<TimeUnit>, at: i64) -> Scalar {
+    match unit {
+        Some(unit) => Scalar::Int(unit.value(at) as i128),
+        None => Scalar::Instant(at),
+    }
 }
 
 /// The length of a partition: a run of calendar months, or of time.
@@ -762,7 +889,7 @@ impl Step {
             Step::Months(n) => {
                 let (y, m, _) = civil_from_days(at.div_euclid(DAY));
                 let first = (y * 12 + m as i64 - 1).div_euclid(n) * n;
-                let start = |total: i64| days_from_civil(total.div_euclid(12), total.rem_euclid(12) as u32 + 1, 1) * DAY;
+                let start = |total: i64| days_from_civil(total.div_euclid(12), total.rem_euclid(12) as u32 + 1, 1).saturating_mul(DAY);
                 (start(first), start(first + n))
             }
         }
@@ -785,6 +912,11 @@ pub fn place(options: &Options, kind: Kind, held: &[Held], at: i64) -> Result<(i
             let step = Step::of(age("partition_interval", text)?)?;
             if kind == Kind::Date && matches!(step, Step::Time(t) if t % DAY != 0) {
                 return Err(refusal("22023", "\"partition_interval\" must be whole days: the table is partitioned by a date"));
+            }
+            if let Some(unit) = options.time_unit
+                && matches!(step, Step::Time(t) if t % unit.micros() != 0)
+            {
+                return Err(refusal("22023", format!("\"partition_interval\" must be whole {}, the table's \"time_unit\"", unit.word())));
             }
             step
         }
@@ -922,6 +1054,54 @@ mod tests {
         assert_eq!(o.retained_from(at("2026-03-01 00:00:00")), Some(at("2025-03-01 00:00:00")));
         assert_eq!(options_of("fillfactor = 70").unwrap(), None);
         assert_eq!(Options::decode(""), None);
+    }
+
+    /// A time column that counts: every unit has the instants of the others,
+    /// and a number that cannot be one is refused, not wrapped.
+    #[test]
+    fn a_bigint_time_column_counts_in_its_unit() {
+        let ok = |sql: &str| expand(sql).expect("recognised").expect("accepted");
+        assert_eq!(
+            ok("CREATE ANALYTICS TABLE m (ts bigint, v int) WITH (time_unit = 'Milliseconds')"),
+            "CREATE TABLE m (ts bigint, v int) PARTITION BY RANGE (\"ts\") USING columnar \
+             WITH (analytics = true, time_unit = 'milliseconds')"
+        );
+        assert!(ok("CREATE ANALYTICS TABLE m (id bigint, ts int8) WITH (time_unit = 'seconds', time_column = 'ts')").contains("RANGE (\"ts\")"));
+        for (bad, code) in [
+            ("CREATE ANALYTICS TABLE m (id bigint, ts bigint) WITH (time_unit = 'seconds')", "42P16"),
+            ("CREATE ANALYTICS TABLE m (ts int) WITH (time_unit = 'seconds')", "42P16"),
+            ("CREATE ANALYTICS TABLE m (ts bigint) WITH (time_unit = 'hours')", "22023"),
+        ] {
+            assert_eq!(expand(bad).unwrap().unwrap_err().0, code, "{bad}");
+        }
+        let day = at("2026-01-01 00:00:00");
+        for (unit, per) in [(TimeUnit::Seconds, 1), (TimeUnit::Milliseconds, 1_000), (TimeUnit::Microseconds, 1_000_000)] {
+            let o = Options { time_unit: Some(unit), partition_interval: Some("1 day".into()), ..Options::default() };
+            assert_eq!(Options::decode(&o.encode()), Some(o.clone()));
+            let first = 1_767_225_600 * per;
+            assert_eq!(unit.instant(first), Ok(day));
+            assert_eq!(place(&o, Kind::Int, &[], unit.instant(first).unwrap()), Ok((day, day + DAY)));
+            assert_eq!(place(&o, Kind::Int, &[], unit.instant(first - 1).unwrap()), Ok((day - DAY, day)));
+            // Before 1970.
+            assert_eq!(place(&o, Kind::Int, &[], unit.instant(-1).unwrap()), Ok((-DAY, 0)));
+            for far in [i64::MAX, i64::MIN] {
+                assert_eq!(unit.instant(far as i128).unwrap_err().0, "22008");
+            }
+            let bound = |from: i128, to: Edge| Bound::Range { from: vec![Edge::Value(Scalar::Int(from))], to: vec![to] };
+            let end = Edge::Value(Scalar::Int(first + 86_400 * per));
+            assert_eq!(stretch(&bound(first, end.clone()), Some(unit)), Some((day, day + DAY)));
+            assert_eq!(stretch(&bound(i64::MIN as i128, Edge::Max), Some(unit)), Some((i64::MIN, i64::MAX)));
+            assert_eq!(stretch(&bound(first, end), None), None);
+            assert_eq!((unit.value(day) as i128, unit.value(day + DAY) as i128), (first, first + 86_400 * per));
+        }
+        // Not a whole number of the unit.
+        let odd = |unit| Options { time_unit: Some(unit), partition_interval: Some("60.5 seconds".into()), ..Options::default() };
+        assert_eq!(place(&odd(TimeUnit::Seconds), Kind::Int, &[], 0).unwrap_err().0, "22023");
+        assert!(place(&odd(TimeUnit::Milliseconds), Kind::Int, &[], 0).is_ok());
+        assert_eq!(Options::default().set("time_unit", Some("seconds")).unwrap_err().0, "0A000");
+        // The last month there is, and one that ends past every instant.
+        let long = Options { partition_interval: Some("400000 years".into()), ..Options::default() };
+        assert!(place(&long, Kind::Timestamp, &[], day).is_ok_and(|(from, to)| from <= day && day < to));
     }
 
     #[test]

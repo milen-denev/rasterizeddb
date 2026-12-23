@@ -24,8 +24,10 @@ async fn main() -> Result<()> {
         .await?;
 
     // Every row into the file, and out of the table once the file is safe.
+    // `replace`, for these are made-up rows: a drain does not replace a file
+    // otherwise, which may be the only copy of what it holds.
     let written = client
-        .export_crdb("crdb_events", &path, &Export::new().drain(true).meta(b"batch 1".to_vec()))
+        .export_crdb("crdb_events", &path, &Export::new().drain(true).replace(true).meta(b"batch 1".to_vec()))
         .await?;
     println!("exported {} rows in {} bytes", written.rows, written.bytes);
     let left: i64 = client.fetch_scalar("SELECT count(*) FROM crdb_events", params![]).await?;

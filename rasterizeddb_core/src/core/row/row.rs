@@ -561,11 +561,39 @@ pub fn any_cell_type(rows: &[u8], mut wanted: impl FnMut(u8) -> bool) -> Option<
 /// `{"a":1.0}` are one row to `DISTINCT` and `UNION`, as `=` says they are. A
 /// document's type tag is left out of its key: a scan reports a stored
 /// document as text and a computed one as `jsonb`, and the two are the same
-/// value. A NULL keeps its tag, so it never meets a value.
+/// value. A NULL keeps its tag, so it never meets a value. Any other cell is
+/// keyed by its type and [`crate::core::value_codec::equality_key`]: 1.5 is
+/// 1.50, -0 is 0, `1 day` is `24:00:00`.
 ///
 /// `None` when the row cannot be read; the caller then compares its bytes.
 pub fn value_key(row: &[u8], document: impl Fn(usize) -> bool) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(row.len() + 16);
+    push_value_key(row, document, |_| false, &mut out).then_some(out)
+}
+
+/// Appends [`value_key`] of `row` to `out`; `false`, and nothing appended,
+/// when the row cannot be read. `one_form(position)`: every equal value of
+/// that column has the same bytes, so its cells are keyed by them.
+pub fn push_value_key(
+    row: &[u8],
+    document: impl Fn(usize) -> bool,
+    one_form: impl Fn(usize) -> bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    let start = out.len();
+    let read = push_cells_by_value(row, document, one_form, out).is_some();
+    if !read {
+        out.truncate(start);
+    }
+    read
+}
+
+fn push_cells_by_value(
+    row: &[u8],
+    document: impl Fn(usize) -> bool,
+    one_form: impl Fn(usize) -> bool,
+    out: &mut Vec<u8>,
+) -> Option<()> {
     for (position, cell) in serialized_cells(row).ok()?.enumerate() {
         let cell = cell.ok()?;
         out.extend_from_slice(&cell.schema_id.to_le_bytes());
@@ -573,26 +601,22 @@ pub fn value_key(row: &[u8], document: impl Fn(usize) -> bool) -> Option<Vec<u8>
             || (cell.column_type != DbType::NULL && document(position))
         {
             out.push(u8::MAX);
-            crate::core::jsonb::push_group_key(cell.data, &mut out);
-        } else if let Some(canonical) = (cell.column_type == DbType::DECIMAL)
-            .then(|| crate::core::value_codec::canonical_numeric_cell(cell.data))
-            .flatten()
-        {
-            // A NUMERIC carrying its own scale by its value: 1.5 is 1.50.
-            out.extend_from_slice(&(canonical.len() as u32).to_le_bytes());
-            out.extend_from_slice(&canonical);
-        } else if cell.column_type == DbType::CHAR {
-            // A legacy `CHAR` by its one stored form
-            // (`value_codec::legacy_char_canonical`).
-            out.push(DbType::CHAR.to_byte());
-            out.extend_from_slice(&crate::core::value_codec::legacy_char_canonical(cell.data));
-        } else {
+            crate::core::jsonb::push_group_key(cell.data, out);
+        } else if one_form(position) {
             out.push(cell.column_type.to_byte());
             out.extend_from_slice(&(cell.data.len() as u32).to_le_bytes());
             out.extend_from_slice(cell.data);
+        } else {
+            // A sixteen-byte NUMERIC of a column with a scale is read at the
+            // engine's here: one column's cells are all read alike, so equal
+            // keys are still equal values.
+            let key = crate::core::value_codec::computed_equality_key(&cell.column_type, cell.data);
+            out.push(cell.column_type.to_byte());
+            out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            out.extend_from_slice(&key);
         }
     }
-    Some(out)
+    Some(())
 }
 
 /// Everything after the first `n` rows of a serialized result, as a subslice.
@@ -761,6 +785,42 @@ pub enum ReturnResult {
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    /// Rows `=` calls equal have one key, whichever bytes hold them, and a
+    /// NULL, whose cell holds its type's zeroes, meets no value.
+    #[test]
+    fn a_rows_value_key_is_its_values() {
+        use crate::core::value_codec::decimal_cell_with_scale;
+        let key = |cells: &[(DbType, Vec<u8>)]| {
+            let columns = cells
+                .iter()
+                .enumerate()
+                .map(|(i, (ty, bytes))| {
+                    let mut data = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
+                    if !bytes.is_empty() {
+                        data.into_slice_mut().copy_from_slice(bytes);
+                    }
+                    Column { schema_id: schema_id_of(i as u64), data, column_type: ty.clone() }
+                })
+                .collect();
+            let mut row = Vec::new();
+            Row { position: 0, columns, length: 0 }.extend_serialized(&mut row);
+            value_key(&row, |_| false).expect("a readable row")
+        };
+        let row = |f: f64, n: Vec<u8>, i: &str| {
+            let interval = crate::core::pg_types::encode_interval(crate::core::pg_types::parse_interval(i).unwrap());
+            [(DbType::F64, f.to_le_bytes().to_vec()), (DbType::DECIMAL, n), (DbType::INTERVAL, interval)]
+        };
+        let one = key(&row(0.0, decimal_cell_with_scale(10, 1), "1 day"));
+        assert_eq!(one, key(&row(-0.0, decimal_cell_with_scale(100, 2), "24:00:00")));
+        assert_ne!(one, key(&row(1.0, decimal_cell_with_scale(10, 1), "1 day")));
+        assert_ne!(one, key(&row(0.0, decimal_cell_with_scale(11, 1), "1 day")));
+        assert_ne!(one, key(&row(0.0, decimal_cell_with_scale(10, 1), "2 days")));
+        let nan = |v: f64| key(&[(DbType::F64, v.to_le_bytes().to_vec())]);
+        assert_eq!(nan(f64::NAN), nan(-f64::NAN));
+        assert_ne!(nan(0.0), key(&[(DbType::NULL, vec![0; 8])]));
+    }
+
     use crate::core::{
         db_type::DbType,
         tokenizer::query_tokenizer::{NumericValue, numeric_to_mb, str_to_mb},

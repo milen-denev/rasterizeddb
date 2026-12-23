@@ -102,6 +102,13 @@ pub struct KvConfig {
     /// Unwritten record bytes held before they are spilled to a delta object.
     /// Bounds the copy a long statement keeps; the overlay still holds the data.
     pub spill_bytes: u64,
+    /// Time-to-live of the writer lease ([`super::leased`]), or 0 for none:
+    /// then nothing stops a second server writing this prefix. Who opens the
+    /// store applies it; the family is told only so it can be shown.
+    pub lease_secs: u64,
+    /// Size of the cache on local disk ([`super::disk_cache`]), or 0 for none.
+    /// Needs the lease.
+    pub disk_cache_bytes: u64,
 }
 
 impl KvConfig {
@@ -117,6 +124,8 @@ impl KvConfig {
             compact_chunk_bytes: 1024 * 1024,
             flush_interval_ms: 200,
             spill_bytes: 8 * 1024 * 1024,
+            lease_secs: 0,
+            disk_cache_bytes: 0,
         }
     }
 
@@ -148,6 +157,20 @@ impl KvConfig {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "kv root must be a non-empty prefix with no trailing slash",
+            ));
+        }
+        let ttl = super::leased::MIN_TTL_SECS..=super::leased::MAX_TTL_SECS;
+        if self.lease_secs != 0 && !ttl.contains(&self.lease_secs) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("LEASE_SECS is {} to {} seconds, or 0 for no writer lease, not {}", ttl.start(), ttl.end(), self.lease_secs),
+            ));
+        }
+        if self.disk_cache_bytes != 0 && self.lease_secs == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "DISK_CACHE_BYTES needs LEASE_SECS: without the writer lease another server can change an object \
+                 under its name, and a copy on disk would be read as if it had not",
             ));
         }
         Ok(())
@@ -405,6 +428,17 @@ impl KvFamily {
         let prefix = format!("{}/", config.root);
         let listed = store.list(&prefix).await?;
         drop(listing);
+        // A leased store never lists these ([`super::leased`]): what follows
+        // would not know one name under it, and take every table for empty.
+        if listed.iter().any(|o| super::leased::is_lease_object(&config.root, &o.key)) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{} is written under a writer lease: open it with one, by setting LEASE_SECS on the store",
+                    store.describe()
+                ),
+            ));
+        }
         // Shared by every family serving this prefix, so a copy pauses one
         // opened after it began as surely as one open before. A read-only
         // copy has nothing to pause and takes its own.

@@ -6791,13 +6791,13 @@ fn decimal_type_of(expr: &[Token], cx: &Cx) -> Option<(u32, u32)> {
         if p <= 38 {
             (p.max(1), s)
         } else {
-            let int = p - s;
+            let int = p.saturating_sub(s);
             (38, (38u32.saturating_sub(int)).max(s.min(6)).min(s))
         }
     };
     let union = |a: (u32, u32), b: (u32, u32)| -> (u32, u32) {
         let s = a.1.max(b.1);
-        fit(s + (a.0 - a.1).max(b.0 - b.1), s)
+        fit(s + a.0.saturating_sub(a.1).max(b.0.saturating_sub(b.1)), s)
     };
     // Parentheses around the whole.
     if expr.first().is_some_and(|t| t.is_op("(")) && matching_paren(expr, 0) == Some(expr.len() - 1) {
@@ -6827,7 +6827,7 @@ fn decimal_type_of(expr: &[Token], cx: &Cx) -> Option<(u32, u32)> {
         return match op.as_str() {
             "+" | "-" => {
                 let s = a.1.max(b.1);
-                Some(fit(s + (a.0 - a.1).max(b.0 - b.1) + 1, s))
+                Some(fit(s + a.0.saturating_sub(a.1).max(b.0.saturating_sub(b.1)) + 1, s))
             }
             "*" => Some(fit(a.0 + b.0 + 1, a.1 + b.1)),
             _ => None,

@@ -29,6 +29,7 @@ use crate::core::database::Database;
 use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::database::relation::Relation;
 use crate::core::mvcc::TxId;
+use crate::core::rql::applied_names;
 
 const APPLIED_TABLE: &str = "__rdb_shard_applied";
 
@@ -158,15 +159,203 @@ pub fn admits_session() -> Result<(), String> {
     }
 }
 
-/// How long a follower's read waits for its leader's read point.
+/// Whether this node may take a snapshot at a timestamp (`shard::clock`):
+/// it knows which transactions are prepared, which in a Raft group is the
+/// leader alone, and in a certified group nobody.
+pub fn takes_clock_snapshots() -> bool {
+    RAFT.get().is_none_or(|(group, _, _)| !super::certified::enabled() && group.reads().serves())
+}
+
+/// Whether this node answers for its shard's writes: alone, a group's
+/// leader, or any member of a certified group.
+pub fn answers_for_shard() -> bool {
+    RAFT.get().is_none_or(|(group, _, _)| super::certified::enabled() || group.reads().serves())
+}
+
+/// The applied index in this database counts a log that is gone: read once
+/// and removed, and the index begins again at 0. Left by a restore at a
+/// backup mark (`backup::marks`) and by a clone split.
+pub const RESET_APPLIED_FILE: &str = "rdb_raft_reset_applied";
+
+/// The shard this node becomes, while it is a learner of the shard it
+/// copies (`--raft-join` with `--raft-clone`).
+static CLONE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Starts this node as a clone that becomes `shard`; before [`install`].
+pub fn set_clone(shard: u32) {
+    let _ = CLONE.set(shard);
+}
+
+/// The shard this node is to become, if it is a clone not split off yet.
+pub fn clone_of_another() -> Option<u32> {
+    CLONE.get().copied()
+}
+
+/// Has every member of this node's Raft group run `sql`, a `SHARD`
+/// statement just run here, at one place in the log. Without it a follower
+/// that takes over would not know of a fence, a span or a map, and would
+/// take writes to rows that are moving. Nothing without a group, or in a
+/// certified one, whose members each answer for themselves.
+pub fn replicate_statement(db: &Arc<Database>, sql: &str) -> Result<(), String> {
+    if RAFT.get().is_none() || super::certified::enabled() || !answers_for_shard() {
+        return Ok(());
+    }
+    let tx = db.transactions.begin();
+    capture::record(db.id, tx, Op::Ddl { sql: sql.to_string() });
+    db.transactions.mark_wrote(tx);
+    if let Err(e) = db.commit_written_transaction(tx) {
+        db.abort_transaction(tx);
+        capture::discard(db.id, tx);
+        return Err(format!("this ran here, and the other members of the Raft group were not told: {e}; run it again"));
+    }
+    db.transactions.flush_deferred().map_err(|e| e.to_string())
+}
+
+/// `SHARD MEMBER …`: the group's configuration, changed by its leader.
+pub async fn change_members(change: impl FnOnce(&mut rasterizeddb_raft::Config, u64) -> Result<bool, String>) -> Result<(), String> {
+    let Some((group, node, _)) = RAFT.get() else {
+        return Err("55000: this node runs no Raft group (--raft-id)".to_string());
+    };
+    if super::certified::enabled() {
+        return Err("0A000: a certified group's members are those it was started with".to_string());
+    }
+    let s = group.status();
+    if !s.serves {
+        return Err(format!(
+            "25006: a Raft group's members are changed on its leader ({})",
+            s.leader.map_or("unknown".to_string(), |l| l.to_string())
+        ));
+    }
+    let mut next = rasterizeddb_raft::Config { voters: s.voters.into_iter().collect(), learners: s.learners.into_iter().collect() };
+    if !change(&mut next, *node)? {
+        return Ok(());
+    }
+    group.change_config(next).await.map(drop).map_err(|e| format!("55000: the Raft group's members were not changed: {e:?}; try again"))
+}
+
+/// `SHARD MEMBER PROMOTE`: a learner votes only once it holds the log, or
+/// the group could be left with a quorum that does not.
+pub async fn promote(id: u64) -> Result<(), String> {
+    let behind = group().map(|(g, _)| g.status()).and_then(|s| {
+        let matched = s.matched.get(&id).copied()?;
+        (s.learners.contains(&id) && (matched == 0 || matched + 1_000 < s.last_index)).then(|| (matched, s.last_index))
+    });
+    if let Some((matched, last)) = behind {
+        return Err(format!("55000: member {id} has {matched} of the log's {last} entries; promote it once it has caught up"));
+    }
+    change_members(|c, _| {
+        if c.voters.contains(&id) {
+            return Ok(false);
+        }
+        if !c.learners.remove(&id) {
+            return Err(format!("42704: the group has no member {id}; add it first (SHARD MEMBER ADD)"));
+        }
+        c.voters.insert(id);
+        Ok(true)
+    })
+    .await
+}
+
+/// How long a read waits for its group's read point.
 const READ_BARRIER: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How this replica confirms that it leads before it serves a read
+/// (`--raft-reads`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadMode {
+    /// Not at all: a leader cut off from its group may serve reads that
+    /// miss newer commits until check-quorum steps it down.
+    Leader = 0,
+    /// By its lease, no message sent; without one, as `Quorum`.
+    Lease = 1,
+    /// By a round to a quorum for every read (ReadIndex).
+    Quorum = 2,
+}
+
+static READ_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(ReadMode::Leader as u8);
+
+/// Sets [`ReadMode`]; at start, before [`install`].
+pub fn set_read_mode(mode: ReadMode) {
+    READ_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn read_mode() -> ReadMode {
+    match READ_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => ReadMode::Lease,
+        2 => ReadMode::Quorum,
+        _ => ReadMode::Leader,
+    }
+}
+
+/// Reads served under the lease, and reads that asked a quorum.
+pub static LEASE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static QUORUM_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a read may be served here at once, asking nobody: no Raft
+/// group, or its leader under a lease (or `--raft-reads leader`). Cheap: a
+/// read path that cannot wait asks this, and leaves the statement to one
+/// that goes through [`statement_barrier`] when it is `false`.
+pub fn read_confirmed() -> bool {
+    let Some((group, _, _)) = RAFT.get() else {
+        return true;
+    };
+    if super::certified::enabled() {
+        return true;
+    }
+    let view = group.reads();
+    match read_mode() {
+        ReadMode::Leader => view.serves(),
+        ReadMode::Lease if view.leased() && view.settled() => {
+            LEASE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Waits until this replica may serve a linearizable read: under its lease,
+/// or with a read point a quorum confirmed (a follower's comes from its
+/// leader), applied here.
+async fn confirm_read(group: &super::raft_group::Group) -> Result<(), String> {
+    use super::raft_group::GroupError;
+    let deadline = tokio::time::Instant::now() + READ_BARRIER;
+    let late = || "57P03: a read waited too long for its Raft group's read point; retry".to_string();
+    let view = group.reads();
+    loop {
+        if read_mode() == ReadMode::Lease && view.leased() {
+            LEASE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            break;
+        }
+        QUORUM_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match tokio::time::timeout_at(deadline, group.read_index()).await {
+            Ok(Ok(_)) => break,
+            // A leader just elected serves once its term's first entry has
+            // committed, a moment later; one deposed meanwhile asks the
+            // next leader.
+            Ok(Err(GroupError::NotLeader { .. })) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok(Err(e)) => return Err(format!("57P03: a read could not get a read point from its Raft group: {e:?}")),
+            Err(_) => return Err(late()),
+        }
+    }
+    // What a follower may have shown already is shown here too.
+    while view.serves() && !view.settled() {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(late());
+        }
+        tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+    }
+    Ok(())
+}
+
 /// Before a statement on a session of this replica (B4.1). On the leader:
-/// nothing. On a follower: a write is refused (25006, with the leader to
-/// go to), and a read first waits for a read point from the leader
-/// (forwarded ReadIndex) and for this replica to apply through it, so it
-/// sees every write committed before it began. Statements that read no
-/// table (SET, SHOW, BEGIN, …) pass as they are.
+/// a read waits until this node is known to lead still ([`ReadMode`]). On a
+/// follower: a write is refused (25006, with the leader to go to), and a
+/// read first waits for a read point from the leader (forwarded ReadIndex)
+/// and for this replica to apply through it, so it sees every write
+/// committed before it began. Statements that read no table (SET, SHOW,
+/// BEGIN, …) pass as they are.
 pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     let Some((group, _, _)) = RAFT.get() else {
         return Ok(());
@@ -175,16 +364,30 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     if super::certified::enabled() {
         return Ok(());
     }
-    let s = group.status();
-    if s.serves {
+    if read_confirmed() {
         return Ok(());
     }
+    let s = group.status();
     let head = stmt.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_uppercase();
     const WRITES: &[&str] = &[
         "INSERT", "UPDATE", "DELETE", "MERGE", "COPY", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE",
         "VACUUM", "REINDEX", "CLUSTER", "REFRESH", "IMPORT", "CALL", "DO", "COMMENT", "LOCK", "NOTIFY", "PREPARE",
     ];
-    if WRITES.contains(&head.as_str()) || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b" FOR UPDATE") {
+    let writes = WRITES.contains(&head.as_str()) || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b" FOR UPDATE");
+    if s.serves && writes {
+        // Its commit asks the quorum. A leader just elected may still be
+        // applying what the last one committed, though, rows and fences
+        // alike: a write reads them first.
+        let deadline = tokio::time::Instant::now() + READ_BARRIER;
+        while group.reads().serves() && !group.reads().caught_up() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("57P03: this shard replica was just elected and still applies its log; retry".to_string());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        return Ok(());
+    }
+    if writes {
         return Err(format!(
             "25006: cannot run {head} on a follower of this shard's Raft group (leader: {}); connect to the leader",
             s.leader.map_or("unknown".to_string(), |l| l.to_string())
@@ -193,11 +396,7 @@ pub async fn statement_barrier(stmt: &str) -> Result<(), String> {
     if !matches!(head.as_str(), "SELECT" | "WITH" | "TABLE" | "VALUES" | "EXECUTE" | "EXPLAIN" | "FETCH") {
         return Ok(());
     }
-    match tokio::time::timeout(READ_BARRIER, group.read_index()).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(format!("57P03: a follower read could not get a read point from the leader: {e:?}")),
-        Err(_) => Err("57P03: a follower read waited too long for the leader's read point; retry".to_string()),
-    }
+    confirm_read(group).await
 }
 
 /// Proposes `database`'s committing transaction `tx` (sharding-plan.md B3,
@@ -216,7 +415,8 @@ pub fn propose_commit(database: &Database, members: &[(TxId, bool)], tx: TxId) -
     if ops.is_empty() {
         return Ok(None);
     }
-    let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None };
+    let clock = if super::clock::active() { super::clock::now() } else { 0 };
+    let command = Command { origin_node: *node, origin_tx: tx, database: database.name.clone(), ops, cert: None, clock };
     register_origin(*node, &database.name, tx);
     let proposed = run_block(group.propose(capture::encode(&command)));
     // Applied here means committed by a quorum: the apply claimed the
@@ -378,6 +578,15 @@ async fn applied_of(db: &Arc<Database>) -> Result<u64, String> {
     if !db.has_table(APPLIED_TABLE) {
         exec(db, &format!("CREATE TABLE IF NOT EXISTS {APPLIED_TABLE} (idx BIGINT NOT NULL)"), None).await?;
     }
+    // Counted here, the indexes of a log that is gone would pass over the
+    // new group's first entries.
+    if let Some(note) = db.location.as_deref().map(|d| std::path::Path::new(d).join(RESET_APPLIED_FILE))
+        && note.exists()
+    {
+        exec(db, &format!("DELETE FROM {APPLIED_TABLE}"), None).await?;
+        std::fs::remove_file(&note).map_err(|e| format!("{}: {e}", note.display()))?;
+        return Ok(0);
+    }
     let out = exec(db, &format!("SELECT MAX(idx) FROM {APPLIED_TABLE}"), None).await?;
     let rows = crate::core::row::row::vec_into_rows(&out[1..]).map_err(|e| e.to_string())?;
     Ok(rows
@@ -475,7 +684,32 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
 }
 
 impl ShardMachine {
+    /// Leaves the source's group at its Split entry `index`: the data made
+    /// durable, the split recorded, and the process started again as the
+    /// first member of a group of its own (`raft_snapshot::finish_detach`).
+    /// Met again after a crash before the record, the entry does the same.
+    fn detach(&self, index: Index, split: super::ownership::Split) -> ! {
+        let members = RAFT.get().map(|(g, node, _)| {
+            let s = g.status();
+            s.voters.into_iter().chain(s.learners).filter(|id| id != node).collect::<Vec<_>>()
+        });
+        let done = super::raft_snapshot::make_durable(&self.catalog)
+            .and_then(|()| super::raft_snapshot::record_detach(&self.root, &self.catalog, index, &split, &members.unwrap_or_default()));
+        match done {
+            Ok(()) => log::warn!("split off at entry {index} as shard {}: restarting as a group of its own", split.to),
+            // Nothing recorded: the start that follows takes the entry again.
+            Err(e) => {
+                log::error!("the split at entry {index} could not be recorded: {e}; restarting to try again");
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        }
+        super::raft_snapshot::restart()
+    }
+
     async fn apply_command(&mut self, index: Index, c: Command) -> Result<(), String> {
+        if c.clock != 0 {
+            super::clock::observe(c.clock);
+        }
         // Certified: the verdict first, on every node, for every entry
         // (replayed ones too, so the window is the one every node holds).
         let mut foreign_keys: Option<Vec<super::certify::Key>> = None;
@@ -532,6 +766,14 @@ impl ShardMachine {
         if index <= done {
             self.applied.insert(c.database.clone(), done);
             return Ok(());
+        }
+        // The Split entry of the shard this node becomes: it has applied all
+        // the source had, and leaves the group here.
+        if let (Some(me), [Op::Ddl { sql }]) = (clone_of_another(), c.ops.as_slice())
+            && let Some(split) = crate::core::introspect::split_statement(sql)
+            && split.to == me
+        {
+            self.detach(index, split);
         }
         // This node's own entry, met again after a restart (or after its
         // commit path gave up): its rows are here if its transaction
@@ -599,7 +841,7 @@ impl ShardMachine {
             // ever.
             let owner = crate::core::mvcc::owner::OwnerRelease::for_root(&db.row_locks, tx);
             APPLYING.insert((db.id, tx));
-            let result = async {
+            let result = super::ownership::as_replica(async {
                 for op in &c.ops {
                     match op {
                         Op::Insert { table, row } => insert(&db, table, row, tx).await?,
@@ -608,12 +850,29 @@ impl ShardMachine {
                             delete(&db, table, old, tx).await?;
                             insert(&db, table, new, tx).await?;
                         }
+                        Op::Ddl { sql } if crate::core::introspect::is_shard_statement(sql) => {
+                            crate::core::introspect::replay_shard_statement(&db, sql).await?;
+                        }
                         Op::Ddl { sql } => {
                             exec(&db, sql, Some(tx)).await?;
                         }
                     }
                 }
                 exec(&db, &format!("INSERT INTO {APPLIED_TABLE} (idx) VALUES ({index})"), Some(tx)).await?;
+                // The names it wrote to the catalogues, before its commit
+                // shows them to this member's statements.
+                let mut written: Vec<&'static str> = Vec::new();
+                for op in &c.ops {
+                    let table = match op {
+                        Op::Insert { table, .. } | Op::Update { table, .. } => applied_names::catalogue(table),
+                        Op::Ddl { sql } => applied_names::written_by(sql),
+                        Op::Delete { .. } => None,
+                    };
+                    if let Some(table) = table.filter(|t| !written.contains(t)) {
+                        written.push(table);
+                    }
+                }
+                applied_names::add(&db, &written, tx).await?;
                 // Rows only: no sync of its own. The entry is durable in the
                 // Raft log already and the applied index commits with the
                 // rows, so a crash before the next sync loses both, and the
@@ -636,7 +895,7 @@ impl ShardMachine {
                     db.sync_own_location().map_err(|e| e.to_string())?;
                 }
                 Ok::<(), String>(())
-            }
+            })
             .await;
             APPLYING.remove(&(db.id, tx));
             let Err(e) = result else { break (tx, owner) };

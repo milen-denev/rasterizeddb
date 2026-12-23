@@ -71,7 +71,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     if kv.cursor.is_some() {
         list = list.push(small_button("MORE", Some(Message::KvScan(true))));
     }
-    let keys = container(scrollable(list).style(theme::scroller))
+    let keys = container(scrollable(list).spacing(8).style(theme::scroller))
         .width(Length::Fixed(340.0))
         .height(Fill)
         .padding(4)

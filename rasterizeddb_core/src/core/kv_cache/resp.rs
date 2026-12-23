@@ -96,7 +96,7 @@ impl std::fmt::Debug for RespTls {
 }
 
 pub use crate::core::listen::{Listeners as RespListeners, SocketSpec as RespSocket};
-use crate::core::listen::{Sock, StdSock, TLS_HANDSHAKE, accept_tcp};
+use crate::core::listen::{LiveConnection, Sock, StdSock, TLS_HANDSHAKE, accept_tcp};
 #[cfg(unix)]
 use crate::core::listen::accept_unix;
 
@@ -211,7 +211,7 @@ pub async fn serve(
     let main = tokio::runtime::Handle::current();
     let mut workers = Vec::with_capacity(threads);
     for i in 0..threads {
-        let (tx, mut rx) = mpsc::unbounded_channel::<(StdSock, String)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(StdSock, String, LiveConnection)>();
         let (database, handle, config, main) = (database.clone(), handle.clone(), config.clone(), main.clone());
         std::thread::Builder::new()
             .name(format!("kv-io-{i}"))
@@ -224,13 +224,16 @@ pub async fn serve(
                     }
                 };
                 runtime.block_on(async move {
-                    while let Some((socket, peer)) = rx.recv().await {
+                    while let Some((socket, peer, live)) = rx.recv().await {
                         let Ok(socket) = Sock::from_std(socket) else {
                             continue;
                         };
                         let (database, handle, config, main) =
                             (database.clone(), handle.clone(), config.clone(), main.clone());
-                        tokio::spawn(connection(socket, peer, database, handle, config, main));
+                        tokio::spawn(async move {
+                            let _live = live;
+                            connection(socket, peer, database, handle, config, main).await
+                        });
                     }
                 });
             })?;
@@ -240,13 +243,19 @@ pub async fn serve(
     loop {
         #[cfg(unix)]
         let (socket, peer) = tokio::select! {
+            biased;
+            _ = crate::shutdown::stopping() => break,
             accepted = accept_tcp(listeners.tcp.as_ref()) => accepted?,
             accepted = accept_unix(listeners.unix.as_ref()) => accepted?,
         };
         #[cfg(not(unix))]
-        let (socket, peer) = accept_tcp(listeners.tcp.as_ref()).await?;
+        let (socket, peer) = tokio::select! {
+            biased;
+            _ = crate::shutdown::stopping() => break,
+            accepted = accept_tcp(listeners.tcp.as_ref()) => accepted?,
+        };
 
-        if let Err(refused) = workers[next % threads].send((socket, peer)) {
+        if let Err(refused) = workers[next % threads].send((socket, peer, LiveConnection::new())) {
             log::error!(
                 "kv cache: I/O thread {} is gone; refusing a connection from {}",
                 next % threads,
@@ -255,6 +264,8 @@ pub async fn serve(
         }
         next = next.wrapping_add(1);
     }
+    crate::core::listen::end_connections(&listeners, "kv cache").await;
+    Ok(())
 }
 
 async fn connection(

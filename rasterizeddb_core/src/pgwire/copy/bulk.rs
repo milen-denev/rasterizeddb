@@ -86,6 +86,8 @@ struct Shape {
     /// Their types, for a binary COPY.
     oids: Vec<i64>,
     format: Copy,
+    /// What the rows are held to when the table is a partition itself.
+    bound: Option<Arc<crate::core::rql::declared_partitions::RowBound>>,
 }
 
 /// The rows of one block, by the partition they go to.
@@ -201,6 +203,7 @@ impl Shape {
             columns: taken,
             oids: columns.iter().map(|(_, oid)| *oid).collect(),
             format: copy.clone(),
+            bound: None,
         })
     }
 
@@ -297,6 +300,9 @@ impl Shape {
             });
         }
         executor::check_constraints_hold(&self.schema.name, &self.schema, &row.columns_writing_data, self.database).ok()?;
+        if let Some(bound) = &self.bound {
+            bound.hold(&row.columns_writing_data).ok()?;
+        }
         Some(row)
     }
 }
@@ -811,7 +817,8 @@ impl Lane {
         if sent_on && !schema.special.is_column_only() {
             return None;
         }
-        let shape = Shape::of(database.id, schema, columns, copy)?;
+        let mut shape = Shape::of(database.id, schema, columns, copy)?;
+        shape.bound = crate::core::rql::declared_partitions::row_bound(database, schema, tx).await.ok()?;
         let routes = if database.declared_partitions.contains(table) {
             let routes = Routes::load(database, state, table).await?;
             let places = routes
@@ -940,28 +947,39 @@ impl Lane {
             if self.routes.is_some() && crate::core::rql::triggers::may_have_triggers(database, &name).await {
                 return Ok(false);
             }
+            // The routes and the bound were read before this table's lock. A
+            // partition made since takes rows from the default one, and a
+            // table may have been attached: the statements place such a row.
+            let bound = Box::pin(crate::core::rql::declared_partitions::row_bound(database, &table.schema, tx)).await?;
+            let unread = self.routes.is_none() && self.shape.bound.is_none();
+            if let Some(bound) = bound.filter(|b| unread || b.is_default())
+                && rows.iter().any(|row| bound.hold(&row.columns_writing_data).is_err())
+            {
+                return Ok(false);
+            }
             if table.schema.special.is_column_only() {
                 only.push((table, rows));
                 continue;
             }
             targets.push((table, rows));
         }
+        // (Before a row of the block is taken anywhere: one that cannot be
+        // packed sends the whole block to the statements.)
+        let packed = off_the_reactor(|| run::par_map(targets, |(table, rows)| table.pack(rows).map(|p| (table, p))));
+        let Ok(packed) = packed.into_iter().collect::<Result<Vec<(Target, Packed)>, String>>() else { return Ok(false) };
+        let several = packed.len() > 1 || !only.is_empty();
         if !only.is_empty() {
-            // Rows a group holds are in no log a replica or a change stream
-            // reads: by the statements then.
+            // Rows a group holds are in no log a shard's replica reads: by
+            // the statements then. (`store::append` tells a change stream.)
             #[cfg(feature = "sharding_raft")]
             if crate::core::shard::capture::active() {
-                return Ok(false);
-            }
-            #[cfg(feature = "logical_replication")]
-            if crate::core::cdc::active() {
                 return Ok(false);
             }
             // Every row held to what an INSERT holds it to before any is
             // taken: one that fails is the statement path's to report.
             for (table, rows) in &mut only {
                 if crate::core::ledger_hooks::admit(&table.schema, crate::core::ledger_hooks::WriteKind::Insert).is_err()
-                    || crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert).is_err()
+                    || crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert, &table.schema.name).is_err()
                     || rows.iter_mut().any(|row| table.hold_loaded(row).is_err())
                 {
                     return Ok(false);
@@ -988,9 +1006,6 @@ impl Lane {
             }
             add_groups(full, tx).await?;
         }
-        let packed = off_the_reactor(|| run::par_map(targets, |(table, rows)| table.pack(rows).map(|p| (table, p))));
-        let Ok(packed) = packed.into_iter().collect::<Result<Vec<(Target, Packed)>, String>>() else { return Ok(false) };
-        let several = packed.len() > 1;
         for (i, (table, rows)) in packed.into_iter().enumerate() {
             match table.append_packed(&rows, tx).await.map_err(|e| e.to_string())? {
                 Appended::Written => {}

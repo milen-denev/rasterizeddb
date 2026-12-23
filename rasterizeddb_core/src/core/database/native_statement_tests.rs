@@ -2351,3 +2351,17 @@ async fn a_cascade_fires_the_childs_triggers_over_native() {
     let said = simple(&c, Some(&session), "SELECT string_agg(pid::text, ',' ORDER BY id) FROM kid").await;
     assert_eq!(said.results[0].1[0][0].as_deref(), Some("30,40"), "{said:?}");
 }
+
+/// The native error has no field for the code: it ends the message, and does
+/// not lead it as well.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_names_its_code_once_over_native() {
+    let (_dir, db) = database().await;
+    let c = context(&db, false);
+    ok(&c, "CREATE TABLE dz (id INT, v BIGINT, w BIGINT) USING column_only").await;
+    ok(&c, "INSERT INTO dz (id, v, w) SELECT g, g, 0 FROM generate_series(1, 5) g").await;
+    assert_eq!(refused(&c, "SELECT sum(v / w) FROM dz").await, "division by zero (SQLSTATE 22012)");
+    let e = refused(&c, "UPDATE dz SET v = 0").await;
+    assert!(e.ends_with(" (SQLSTATE 0A000)") && !e.starts_with("0A000"), "{e}");
+}

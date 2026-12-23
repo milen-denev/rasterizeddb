@@ -160,12 +160,12 @@ impl SessionState {
 
     /// Whether a `SET LOCAL` of `key` just run is there to be read back: in a
     /// block, or in a statement outside one for a parameter that is kept
-    /// ([`Settings`]). One that is accepted and not acted on (`TimeZone`)
+    /// ([`Settings`]). One that is accepted and not acted on (`DateStyle`)
     /// reads as its fixed value.
     pub(super) fn keeps_local(&self, key: &str) -> bool {
         let fixed = matches!(
             key,
-            "timezone" | "log_timezone" | "datestyle" | "intervalstyle" | "client_encoding" | "standard_conforming_strings"
+            "log_timezone" | "datestyle" | "intervalstyle" | "client_encoding" | "standard_conforming_strings"
         );
         self.transaction.is_some() || (self.settings_scope && !fixed)
     }
@@ -342,6 +342,8 @@ pub(super) fn change_of(stmt: &str) -> Option<(bool, String)> {
         // AUTHORIZATION`.
         "authorization" => "session_authorization".to_string(),
         "session" if word(rest).0.eq_ignore_ascii_case("AUTHORIZATION") => "session_authorization".to_string(),
+        // `SET [SESSION | LOCAL] TIME ZONE …`, `RESET TIME ZONE`.
+        "time" if word(rest).0.eq_ignore_ascii_case("ZONE") => "timezone".to_string(),
         // A gateway's marks on its connection, not settings.
         "rdb.global_txn" | "rdb.shard_part" => return None,
         name => name.to_string(),

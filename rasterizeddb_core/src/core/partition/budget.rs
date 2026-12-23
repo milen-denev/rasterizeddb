@@ -62,8 +62,13 @@ pub const MAX_OPEN_LIMIT: usize = 1_000_000;
 pub const MIN_OPEN: usize = 16;
 /// Descriptors reserved for everything that is not a partition.
 const RESERVE: u64 = 2048;
-/// Descriptors per open partition.
-pub const PER_PARTITION: u64 = 10;
+/// Descriptors an open partition holds: two files, two handles each. Its
+/// staging files are open only while they hold bytes.
+pub const PER_PARTITION: u64 = 4;
+/// Descriptors the soft limit is raised by for each partition the largest
+/// budget allows: more than one holds, for staging files, spills and
+/// connections. The limit costs nothing until it is used.
+const RAISED_PER_PARTITION: u64 = 10;
 /// Partitions an open closes to make room, at most; the board rounds trim
 /// the rest of an overrun.
 pub const CLOSES_PER_OPEN: usize = 2;
@@ -718,7 +723,7 @@ pub fn target_under(soft: u64, hard: u64, plain: u64, max_open: usize) -> Option
 /// The descriptors `max_open` open partitions need over the reserve, with no
 /// plain table open: what a start raises the soft limit toward.
 pub fn descriptors_for(max_open: usize) -> u64 {
-    RESERVE + max_open as u64 * PER_PARTITION
+    RESERVE + max_open as u64 * RAISED_PER_PARTITION
 }
 
 /// The hard `RLIMIT_NOFILE`, the most the soft limit can be raised to; `None`
@@ -779,7 +784,7 @@ mod tests {
     #[test]
     fn the_descriptor_target_reaches_the_largest_budget_within_the_hard_limit() {
         let max = DEFAULT_MAX_OPEN;
-        let wanted = RESERVE + max as u64 * PER_PARTITION;
+        let wanted = RESERVE + max as u64 * RAISED_PER_PARTITION;
         assert_eq!(target_under(1024, 524_288, 0, max), Some(wanted));
         assert_eq!(target_under(1024, 4096, 0, max), Some(4096));
         assert_eq!(target_under(wanted, 524_288, 0, max), None);
@@ -799,7 +804,8 @@ mod tests {
         assert_eq!(target_under(1024, 524_288, 0, max), Some(RESERVE + 51_200));
         // The hard limit caps the target, and the budget follows the cap.
         assert_eq!(target_under(1024, 40_000, 0, max), Some(40_000));
-        assert_eq!(limit_under(40_000, 0, max), ((40_000 - RESERVE) / PER_PARTITION) as usize);
+        assert_eq!(limit_under(40_000, 0, max), max);
+        assert_eq!(limit_under(20_000, 0, max), ((20_000 - RESERVE) / PER_PARTITION) as usize);
         assert_eq!(limit_under(524_288, 0, max), max);
         assert_eq!(limit_under(524_288, 0, DEFAULT_MAX_OPEN), DEFAULT_MAX_OPEN);
         // A ceiling under the floor is the floor.
@@ -906,12 +912,12 @@ mod tests {
     /// off the partitions' share, within the floor and the ceiling.
     #[test]
     fn open_plain_tables_shrink_the_derived_budget() {
-        assert_eq!(limit_for(20_000, 0), ((20_000 - RESERVE) / PER_PARTITION) as usize);
+        assert_eq!(limit_for(10_000, 0), ((10_000 - RESERVE) / PER_PARTITION) as usize);
         assert_eq!(limit_for(20_000, 12_000), ((20_000 - RESERVE - 12_000) / PER_PARTITION) as usize);
         assert_eq!(limit_under(524_288, 60_000, DEFAULT_MAX_OPEN), DEFAULT_MAX_OPEN);
         assert_eq!(limit_for(2_256, 400), MIN_OPEN);
         // Review B's case: 500 indexed tables (60 descriptors each) under a
-        // soft limit of 43,008 leave room for about 1,100 partitions, not
+        // soft limit of 43,008 leave room for about 2,700 partitions, not
         // the 4,096 the old charge of 25 a table claimed.
         assert_eq!(limit_for(43_008, 500 * 60), ((43_008 - RESERVE - 500 * 60) / PER_PARTITION) as usize);
     }

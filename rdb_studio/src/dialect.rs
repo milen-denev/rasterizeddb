@@ -35,9 +35,10 @@
 use crate::model::{
     BrokerBinding, BrokerCreateKind, BrokerExchange, BrokerForm, BrokerPublishForm, BrokerQueue, BrokerReadForm,
     BrokerSubscription, BrokerTopic,
-    BackupEntry, BranchDiffRow, BranchForm, BranchInfo, BranchPointKind, ColumnInfo,
+    BackupEntry, BackupMark, BranchDiffRow, BranchForm, BranchInfo, BranchPointKind, ColumnInfo,
     ConfigEntry, DatabaseInfo, Flavor, KvStore, Grid, IndexInfo, IndexOwner, MergePolicy, PartitionInfo,
-    PeerStatus, Relationship, RestoreReport, RebalanceStep, RestoreTarget, ReplicationSlot, StartupProfile, VerifyRow, DeclaredPartition, RoleInfo, ShardInfo, ShardsSnapshot, Stat,
+    PeerStatus, Relationship, RestoreReport, RebalanceStep, RestoreTarget, ReplicationSlot, Publication, StartupProfile, VerifyRow, DeclaredPartition, RoleInfo, ShardInfo, ShardsSnapshot, Stat,
+    DatabaseQuota, ShardClock, ShardMember, ShardSplit,
     StatementRecord, StatementShape, StorageLocation, TableInfo, TableLoad, TablePlacement,
 };
 
@@ -647,6 +648,69 @@ pub fn redact_passwords(sql: &str) -> String {
     lines.join("\n")
 }
 
+/// [`redact_passwords`], and every other secret a statement is likely to
+/// hold: for what is written to a file and stays there.
+///
+/// A string given to a name that says it is one (`s3.secret_key = '…'`), a
+/// `password=…` within a connection string, and the password of a URL.
+pub fn redact_secrets(sql: &str) -> String {
+    const NAMES: [&str; 7] =
+        ["secret", "password", "passphrase", "token", "private_key", "access_key", "api_key"];
+    let sql = redact_passwords(sql);
+    let lexed = crate::sqllex::lex(&sql);
+    let mut cuts: Vec<(usize, usize, usize, String)> = Vec::new();
+    let mut named = false;
+    for token in &lexed.tokens {
+        let text = lexed.text(token);
+        match token.token.kind {
+            crate::sqllex::Kind::Comment => continue,
+            crate::sqllex::Kind::String => {
+                let masked = if named { "'********'".to_string() } else { mask_within(text) };
+                if masked != text {
+                    cuts.push((token.line, token.token.start, token.token.end, masked));
+                }
+                // The next line of a literal is a string of its own.
+                continue;
+            }
+            crate::sqllex::Kind::Word if text.eq_ignore_ascii_case("to") => continue,
+            crate::sqllex::Kind::Operator => continue,
+            crate::sqllex::Kind::Word | crate::sqllex::Kind::Quoted => {
+                let name = text.to_ascii_lowercase();
+                named = NAMES.iter().any(|secret| name.contains(secret));
+            }
+            _ => named = false,
+        }
+    }
+    if cuts.is_empty() {
+        return sql;
+    }
+    let mut lines: Vec<String> = crate::sqllex::lines(&sql).iter().map(|l| l.to_string()).collect();
+    for (line, start, end, masked) in cuts.into_iter().rev() {
+        lines[line].replace_range(start..end, &masked);
+    }
+    lines.join("\n")
+}
+
+/// A string literal without the password of a connection string or URL in it.
+fn mask_within(literal: &str) -> String {
+    let mut out = literal.to_string();
+    if let Some(at) = out.to_ascii_lowercase().find("password=") {
+        let from = at + "password=".len();
+        let to = out[from..].find([' ', '\'', '&', ';']).map_or(out.len(), |n| from + n);
+        out.replace_range(from..to, "********");
+    }
+    if let Some(scheme) = out.find("://") {
+        let from = scheme + 3;
+        let host = out[from..].find(['/', '?', ' ']).map_or(out.len(), |n| from + n);
+        if let Some(at) = out[from..host].rfind('@')
+            && let Some(colon) = out[from..from + at].find(':')
+        {
+            out.replace_range(from + colon + 1..from + at, "********");
+        }
+    }
+    out
+}
+
 /// What to send for the runtime configuration.
 pub fn config_sql(flavor: Flavor) -> &'static str {
     match flavor {
@@ -774,11 +838,17 @@ pub fn parse_statement_records(grid: &Grid) -> Vec<StatementRecord> {
             username: grid.value(row, "username").unwrap_or_default().to_string(),
             statement: grid.value(row, "statement").unwrap_or_default().to_string(),
             error: grid.value(row, "error").unwrap_or_default().to_string(),
+            own: false,
         })
         .collect()
 }
 
 pub fn parse_statement_shapes(grid: &Grid) -> Vec<StatementShape> {
+    // A server from before 1.2.10 has neither column.
+    let kept = |row, column: &str| {
+        grid.column_index(column)?;
+        Some(grid.value(row, column).unwrap_or_default().trim().to_string())
+    };
     (0..grid.rows.len())
         .map(|row| StatementShape {
             queryid: grid.value(row, "queryid").unwrap_or_default().trim().to_string(),
@@ -793,7 +863,10 @@ pub fn parse_statement_shapes(grid: &Grid) -> Vec<StatementShape> {
             materialised: grid.number(row, "materialised"),
             materialised_ms: grid.real(row, "materialised_ms"),
             errors: grid.number(row, "errors"),
+            last_sqlstate: kept(row, "last_sqlstate"),
+            last_error: kept(row, "last_error"),
             last_seen: grid.value(row, "last_seen").unwrap_or_default().trim().to_string(),
+            own: false,
             statement: grid.value(row, "statement").unwrap_or_default().to_string(),
         })
         .collect()
@@ -1135,6 +1208,77 @@ pub fn rollover_sql() -> &'static str {
     "BACKUP ROLLOVER"
 }
 
+/// The named points of the archive (RasterizedDB 1.2.10). An older server
+/// answers it as a parameter it does not know; see [`parse_backup_marks`].
+pub const BACKUP_MARKS_SQL: &str = "SHOW CLUSTER MARKS";
+
+/// `SHOW CLUSTER MARKS`, or `None` when that is not what answered.
+pub fn parse_backup_marks(grid: &Grid) -> Option<Vec<BackupMark>> {
+    grid.column_index("restorable")?;
+    let text = |row: usize, name: &str| grid.value(row, name).unwrap_or_default().to_string();
+    Some(
+        (0..grid.rows.len())
+            .map(|row| BackupMark {
+                name: text(row, "name"),
+                taken_at: text(row, "taken_at"),
+                archived: grid.value(row, "state") == Some("archived"),
+                restorable: grid.flag(row, "restorable").unwrap_or(false),
+                shard: grid.number(row, "shard"),
+                map_epoch: grid.number(row, "map_epoch"),
+                map_digest: grid.value(row, "map_digest").map(str::to_string),
+                prepared: grid.number(row, "prepared").unwrap_or(0),
+                points: text(row, "points"),
+            })
+            .collect(),
+    )
+}
+
+/// A mark's name as the server takes it: 1 to 100 bytes, printable.
+fn mark_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("a mark needs a name".to_string());
+    }
+    if name.len() > 100 || name.chars().any(char::is_control) {
+        return Err("a mark's name is 1 to 100 printable characters".to_string());
+    }
+    Ok(quote_literal(name))
+}
+
+/// Names this point of the archive, and returns once the log is archived up
+/// to it.
+pub fn take_mark_sql(name: &str) -> Result<String, String> {
+    Ok(format!("CLUSTER BACKUP MARK {}", mark_name(name)?))
+}
+
+/// Forgets a mark. Retention may then delete what it kept.
+pub fn drop_mark_sql(name: &str) -> Result<String, String> {
+    Ok(format!("CLUSTER BACKUP DROP MARK {}", mark_name(name)?))
+}
+
+/// What the database holds and what it may (RasterizedDB 1.2.10); `None`
+/// where there is no such statement.
+pub fn database_quota_sql(flavor: Flavor) -> Option<&'static str> {
+    matches!(flavor, Flavor::Rasterized).then_some("SHOW DATABASE QUOTA")
+}
+
+/// `SHOW DATABASE QUOTA`, or `None` when that is not what answered.
+pub fn parse_database_quota(grid: &Grid) -> Option<Vec<DatabaseQuota>> {
+    grid.column_index("used_bytes")?;
+    grid.column_index("limit_bytes")?;
+    Some(
+        (0..grid.rows.len())
+            .map(|row| DatabaseQuota {
+                database: grid.value(row, "database").unwrap_or_default().to_string(),
+                used: grid.number(row, "used_bytes").unwrap_or(0),
+                limit: grid.number(row, "limit_bytes"),
+                state: grid.value(row, "state").unwrap_or_default().to_string(),
+                refused: grid.number(row, "refused_writes").unwrap_or(0),
+            })
+            .collect(),
+    )
+}
+
 /// Rebuild the database into `target_dir`, stopping where `target` says.
 ///
 /// The directory is a string literal rather than an identifier: it is a path,
@@ -1167,6 +1311,7 @@ pub fn restore_sql(target_dir: &str, target: &RestoreTarget) -> Result<String, S
         RestoreTarget::Time(instant) => {
             sql.push_str(&format!(" AT TIME {}", quote_literal(instant.trim())))
         }
+        RestoreTarget::Mark(name) => sql.push_str(&format!(" AT MARK {}", mark_name(name)?)),
     }
 
     Ok(sql)
@@ -1214,6 +1359,10 @@ pub fn in_place_restore_command(status: &[Stat], target: &RestoreTarget) -> Stri
             command.push_str(&format!(" --restore-at-time {}", shell_quote(instant.trim())));
         }
         RestoreTarget::Time(_) => {}
+        RestoreTarget::Mark(name) if !name.trim().is_empty() => {
+            command.push_str(&format!(" --restore-at-mark {}", shell_quote(name.trim())));
+        }
+        RestoreTarget::Mark(_) => {}
     }
     command
 }
@@ -1269,6 +1418,7 @@ pub fn verify_backup_sql(target: &RestoreTarget) -> Result<String, String> {
         RestoreTarget::Time(instant) => {
             sql.push_str(&format!(" AT TIME {}", quote_literal(instant.trim())))
         }
+        RestoreTarget::Mark(name) => sql.push_str(&format!(" AT MARK {}", mark_name(name)?)),
     }
     Ok(sql)
 }
@@ -1491,6 +1641,51 @@ pub fn parse_replication_slots(grid: &Grid) -> Vec<ReplicationSlot> {
 /// Drops a slot. Refused by both servers while a consumer is attached.
 pub fn drop_replication_slot_sql(name: &str) -> String {
     format!("SELECT pg_drop_replication_slot({})", quote_literal(name))
+}
+
+/// Every publication. The columns both servers have.
+pub fn publications_sql() -> &'static str {
+    "SELECT pubname, puballtables FROM pg_publication ORDER BY pubname"
+}
+
+/// The tables of every publication, one row each.
+pub fn publication_tables_sql() -> &'static str {
+    "SELECT pubname, tablename FROM pg_publication_tables ORDER BY pubname, tablename"
+}
+
+pub fn parse_publications(publications: &Grid, tables: &Grid) -> Vec<Publication> {
+    (0..publications.rows.len())
+        .filter_map(|row| {
+            let name = publications.value(row, "pubname")?.to_string();
+            let all_tables = matches!(publications.value(row, "puballtables"), Some("t" | "true"));
+            let tables = (0..tables.rows.len())
+                .filter(|_| !all_tables)
+                .filter(|r| tables.value(*r, "pubname") == Some(name.as_str()))
+                .filter_map(|r| tables.value(r, "tablename").map(str::to_string))
+                .collect();
+            Some(Publication { name, all_tables, tables })
+        })
+        .collect()
+}
+
+/// `CREATE PUBLICATION` over a comma-separated list of tables, or over every
+/// table when the list is empty.
+pub fn create_publication_sql(name: &str, tables: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("a publication needs a name".to_string());
+    }
+    let tables: Vec<String> =
+        tables.split(',').map(str::trim).filter(|t| !t.is_empty()).map(quote_ident).collect();
+    Ok(if tables.is_empty() {
+        format!("CREATE PUBLICATION {} FOR ALL TABLES", quote_ident(name))
+    } else {
+        format!("CREATE PUBLICATION {} FOR TABLE {}", quote_ident(name), tables.join(", "))
+    })
+}
+
+pub fn drop_publication_sql(name: &str) -> String {
+    format!("DROP PUBLICATION {}", quote_ident(name))
 }
 
 pub fn parse_restore_report(grid: &Grid) -> Option<RestoreReport> {
@@ -1792,6 +1987,55 @@ pub const RESTRICTED_BODY: &str = "This login reaches its own database only: a R
 pub const SHOW_SHARD_LOAD_SQL: &str = "SHOW SHARD LOAD";
 /// Two-phase parts prepared on the shard reached.
 pub const SHOW_PREPARED_SQL: &str = "SHOW PREPARED TRANSACTIONS";
+/// The reached shard's Raft group, the clone split it is a side of, and its
+/// commit clock (1.2.10). Read only: `rdb-shard` changes members and splits.
+pub const SHOW_SHARD_MEMBERS_SQL: &str = "SHOW SHARD MEMBERS";
+pub const SHOW_SHARD_SPLIT_SQL: &str = "SHOW SHARD SPLIT";
+pub const SHOW_SHARD_CLOCK_SQL: &str = "SHOW SHARD CLOCK";
+
+pub fn parse_shard_members(grid: &Grid) -> Vec<ShardMember> {
+    if grid.column_index("matched").is_none() || grid.column_index("role").is_none() {
+        return Vec::new();
+    }
+    (0..grid.rows.len())
+        .map(|row| ShardMember {
+            id: grid.number(row, "id").unwrap_or(0),
+            role: grid.value(row, "role").unwrap_or_default().to_string(),
+            own: grid.flag(row, "self").unwrap_or(false),
+            address: grid.value(row, "address").map(str::to_string),
+            matched: grid.number(row, "matched"),
+            last_index: grid.number(row, "last_index").unwrap_or(0),
+        })
+        .collect()
+}
+
+pub fn parse_shard_split(grid: &Grid) -> Vec<ShardSplit> {
+    if grid.column_index("side").is_none() {
+        return Vec::new();
+    }
+    let v = |row: usize, c: &str| grid.value(row, c).unwrap_or_default().to_string();
+    (0..grid.rows.len())
+        .map(|row| ShardSplit {
+            side: v(row, "side"),
+            state: v(row, "state"),
+            shard: grid.number(row, "shard").unwrap_or(0),
+            lo: v(row, "lo"),
+            hi: v(row, "hi"),
+            id: v(row, "id"),
+        })
+        .collect()
+}
+
+pub fn parse_shard_clock(grid: &Grid) -> Option<ShardClock> {
+    let stamping = grid.value(0, "stamping")?.to_string();
+    Some(ShardClock {
+        stamping,
+        clock_ms: grid.number(0, "clock_ms"),
+        prepared: grid.number(0, "prepared").unwrap_or(0),
+        open_snapshots: grid.number(0, "open_snapshots").unwrap_or(0),
+    })
+}
+
 /// A gateway's rebalance: the planner's moves, a run, and the run's state.
 pub const SHOW_REBALANCE_PLAN_SQL: &str = "SHOW REBALANCE PLAN";
 pub const REBALANCE_SQL: &str = "REBALANCE CLUSTER";
@@ -2960,9 +3204,89 @@ LEFT JOIN pg_tablespace t ON t.oid = d.dattablespace
 WHERE NOT d.datistemplate
 ORDER BY d.datname";
 
+/// A statement with its values and layout taken out, so that one the console
+/// sent is known again in the server's lists, which write `$1` for a value
+/// and may cut a long text short.
+pub fn statement_key(sql: &str) -> String {
+    use crate::sqllex::{self, Kind};
+    const LONG: usize = 240;
+    let lexed = sqllex::lex(sql);
+    let mut key = String::new();
+    for token in &lexed.tokens {
+        let text = lexed.text(token);
+        let part = match token.token.kind {
+            Kind::Comment => continue,
+            Kind::Number | Kind::String | Kind::Param => "?".to_string(),
+            Kind::Word => text.to_ascii_uppercase(),
+            _ if text.trim().is_empty() || text == ";" => continue,
+            _ => text.to_string(),
+        };
+        key.push_str(&part);
+        key.push(' ');
+        if key.len() >= LONG {
+            break;
+        }
+    }
+    match key.char_indices().nth(LONG) {
+        Some((at, _)) => key[..at].to_string(),
+        None => key,
+    }
+}
+
+/// The name of the button that sends `sql`: what it does, in the statement's
+/// own words.
+pub fn statement_verb(sql: &str) -> String {
+    let upper = sql.trim_start().to_ascii_uppercase();
+    let words: Vec<&str> = upper.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let word = |at: usize| words.get(at).copied().unwrap_or_default();
+    match word(0) {
+        "DROP" if word(1) == "MATERIALIZED" => "DROP VIEW".to_string(),
+        "DROP" | "TRUNCATE" if matches!(word(1), "TABLE" | "INDEX" | "VIEW" | "DATABASE" | "ROLE" | "USER" | "FUNCTION" | "TRIGGER" | "PUBLICATION" | "SUBSCRIPTION" | "TOPIC" | "BRANCH") => {
+            format!("{} {}", word(0), word(1))
+        }
+        "DROP" => "DROP".to_string(),
+        "TRUNCATE" => "TRUNCATE".to_string(),
+        "DELETE" => "DELETE ROW".to_string(),
+        "VACUUM" if word(1) == "FULL" => "VACUUM FULL".to_string(),
+        "VACUUM" => "VACUUM".to_string(),
+        "ALTER" => match words.iter().position(|w| *w == "DROP") {
+            Some(at) if matches!(word(at + 1), "COLUMN" | "CONSTRAINT" | "PARTITION") => format!("DROP {}", word(at + 1)),
+            Some(_) => "DROP".to_string(),
+            None => format!("ALTER {}", word(1)).trim_end().to_string(),
+        },
+        "SELECT" if word(1) == "PG_TERMINATE_BACKEND" => "END SESSION".to_string(),
+        "SELECT" | "" => "RUN".to_string(),
+        verb => verb.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn a_statement_is_known_by_its_shape() {
+        let sent = statement_key("SELECT * FROM \"t\" WHERE \"id\" > 5 ORDER BY \"id\" LIMIT 200;");
+        assert_eq!(sent, statement_key("select *\n FROM \"t\" where \"id\" > $1 order by \"id\" limit $2"));
+        assert_ne!(sent, statement_key("SELECT * FROM \"u\" WHERE \"id\" > 5 ORDER BY \"id\" LIMIT 200"));
+        assert_eq!(statement_key("SHOW TABLES"), statement_key("show tables -- mine"));
+    }
+
+    #[test]
+    fn a_dialogs_button_says_what_it_does() {
+        for (sql, verb) in [
+            ("DROP TABLE \"t\"", "DROP TABLE"),
+            ("DELETE FROM \"t\" WHERE \"id\" = '1'", "DELETE ROW"),
+            ("VACUUM FULL \"t\"", "VACUUM FULL"),
+            ("ALTER TABLE \"t\" DROP COLUMN \"c\"", "DROP COLUMN"),
+            ("ALTER TABLE \"t\" SET ACCESS METHOD columnar", "ALTER TABLE"),
+            ("SELECT pg_terminate_backend(7)", "END SESSION"),
+            ("REFRESH MATERIALIZED VIEW v", "REFRESH"),
+        ] {
+            assert_eq!(statement_verb(sql), verb, "{sql}");
+        }
+    }
 
     #[test]
     fn a_refusal_to_this_login_is_not_a_missing_feature() {
@@ -3330,6 +3654,46 @@ mod tests {
         assert_eq!(theirs.rows_scanned, None);
         assert_eq!(theirs.errors, None);
         assert!(theirs.last_seen.is_empty());
+        assert_eq!((theirs.last_sqlstate.clone(), theirs.last_error.clone()), (None, None));
+    }
+
+    #[test]
+    fn what_goes_to_a_file_holds_no_secret() {
+        for (sql, kept) in [
+            ("SET CONFIG s3.secret_key = 'abc'", "SET CONFIG s3.secret_key = '********'"),
+            ("ALTER SYSTEM SET x.api_key TO 'abc'", "ALTER SYSTEM SET x.api_key TO '********'"),
+            (
+                "CREATE SUBSCRIPTION s CONNECTION 'host=h password=pw user=u' PUBLICATION p",
+                "CREATE SUBSCRIPTION s CONNECTION 'host=h password=******** user=u' PUBLICATION p",
+            ),
+            (
+                "IMPORT DATABASE FROM 'postgresql://u:p@ss@h:5432/db'",
+                "IMPORT DATABASE FROM 'postgresql://u:********@h:5432/db'",
+            ),
+            ("CREATE ROLE a PASSWORD 'x'", "CREATE ROLE a PASSWORD '********'"),
+        ] {
+            assert_eq!(redact_secrets(sql), kept);
+        }
+        for plain in ["SELECT 'https://example.com/a:b@c'", "SELECT token FROM t WHERE name = 'x'", "SELECT 'a'"] {
+            assert_eq!(redact_secrets(plain), plain);
+        }
+    }
+
+    /// A server that keeps the last failure says so per shape; one without
+    /// the columns must not read as "never failed".
+    #[test]
+    fn a_shape_s_last_failure_is_read_where_the_server_keeps_it() {
+        let row = |state: Option<&str>, error: Option<&str>| {
+            vec![Some("1".to_string()), state.map(str::to_string), error.map(str::to_string)]
+        };
+        let grid = Grid {
+            columns: ["queryid", "last_sqlstate", "last_error"].map(str::to_string).to_vec(),
+            rows: vec![row(Some("42P01"), Some("relation \"x\" does not exist")), row(None, None)],
+            ..Grid::default()
+        };
+        let shapes = parse_statement_shapes(&grid);
+        assert_eq!(shapes[0].last_sqlstate.as_deref(), Some("42P01"));
+        assert_eq!(shapes[1].last_error.as_deref(), Some(""));
     }
 
     /// The console sends each server its own spelling, even though
@@ -3538,6 +3902,14 @@ mod tests {
         assert!(sql.contains("'o''brien'::regclass"));
     }
 
+    /// `js.enabled = not built` lists `on` and `off` and takes neither.
+    #[test]
+    fn a_setting_that_is_not_built_in_is_not_offered() {
+        let entry = ConfigEntry { value: "not built".into(), hot: true, options: "on|off".into(), ..ConfigEntry::default() };
+        assert!(!entry.editable());
+        assert!(ConfigEntry { value: "off".into(), ..entry }.editable());
+    }
+
     #[test]
     fn a_cold_setting_is_refused_rather_than_sent() {
         let entry = ConfigEntry {
@@ -3643,6 +4015,15 @@ mod tests {
         // The server's own list wins over every fallback.
         let reported = entry("mode", "async", "async|all");
         assert_eq!(reported.choices().len(), 2);
+        // RasterizedDB lists some with commas.
+        let commas = entry("key_reads_by_index", "on", "on, off");
+        assert_eq!(commas.choices().iter().map(|c| c.to_string()).collect::<Vec<_>>(), ["on", "off"]);
+        assert_eq!(choice_of(&commas.choices(), "off"), Some((1, String::new())));
+        // A range is not a choice of one.
+        let bounded = entry("row_group_rows", "122880", "1024 to 122880");
+        assert!(bounded.choices().is_empty());
+        assert_eq!(bounded.range(), Some("1024 to 122880"));
+        assert_eq!(mode.range(), None);
         // A number is a text box.
         assert!(entry("ack_timeout_ms", "5000", "").choices().is_empty());
         // PostgreSQL lists an empty value among an enum's choices.
@@ -3669,6 +4050,119 @@ mod tests {
             restore_sql("/tmp/copy", &RestoreTarget::Snapshot("snap-1".into())).unwrap(),
             "RESTORE DATABASE FROM SNAPSHOT 'snap-1' TO '/tmp/copy'"
         );
+        assert_eq!(
+            restore_sql("/tmp/copy", &RestoreTarget::Mark(" before o'clock ".into())).unwrap(),
+            "RESTORE DATABASE FROM S3 TO '/tmp/copy' AT MARK 'before o''clock'"
+        );
+    }
+
+    fn grid(columns: &[&str], rows: &[&[Option<&str>]]) -> Grid {
+        Grid {
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            rows: rows.iter().map(|r| r.iter().map(|v| v.map(str::to_string)).collect()).collect(),
+            ..Grid::default()
+        }
+    }
+
+    #[test]
+    fn a_marks_statements_name_it_exactly() {
+        assert_eq!(take_mark_sql(" a'b ").unwrap(), "CLUSTER BACKUP MARK 'a''b'");
+        assert_eq!(drop_mark_sql("a'b").unwrap(), "CLUSTER BACKUP DROP MARK 'a''b'");
+        let target = RestoreTarget::Mark("nightly".into());
+        assert_eq!(verify_backup_sql(&target).unwrap(), "VERIFY BACKUP AT MARK 'nightly'");
+        assert!(in_place_restore_command(&[], &target).ends_with("--restore-replace --restore-at-mark nightly"));
+        assert!(target.discards_later_commits());
+        assert!(target.label().contains("\"nightly\""), "{}", target.label());
+        for bad in ["", "  ", "a\nb"] {
+            assert!(take_mark_sql(bad).is_err(), "{bad:?}");
+            assert!(restore_sql("/tmp/x", &RestoreTarget::Mark(bad.into())).is_err(), "{bad:?}");
+        }
+        assert!(take_mark_sql(&"x".repeat(101)).is_err());
+    }
+
+    /// An older server answers an unknown `SHOW` with one empty column, and
+    /// that must not read as "none": the page would offer what is not there.
+    #[test]
+    fn a_server_without_a_statement_is_not_one_with_no_rows() {
+        let unknown = grid(&["cluster marks"], &[&[Some("")]]);
+        assert_eq!(parse_backup_marks(&unknown), None);
+        assert_eq!(parse_database_quota(&unknown), None);
+        assert_eq!(parse_shard_clock(&unknown), None);
+        assert!(parse_shard_members(&unknown).is_empty());
+        assert!(parse_shard_split(&unknown).is_empty());
+        assert_eq!(database_quota_sql(Flavor::Postgres), None);
+    }
+
+    #[test]
+    fn the_answers_of_1_2_10_are_read() {
+        let columns = ["name", "taken_at", "state", "restorable", "shard", "map_epoch", "map_digest", "prepared", "points", "map"];
+        let marks = parse_backup_marks(&grid(
+            &columns,
+            &[
+                &[Some("a"), Some("t"), Some("archived"), Some("yes"), Some("2"), Some("7"), Some("00ff"), Some("1"), Some("p"), Some("m")],
+                &[Some("b"), Some("t"), Some("pending"), Some("no"), None, None, None, Some("0"), Some("p"), None],
+            ],
+        ))
+        .unwrap();
+        assert!(marks[0].archived && marks[0].restorable);
+        assert_eq!((marks[0].shard, marks[0].map_epoch, marks[0].map_digest.as_deref()), (Some(2), Some(7), Some("00ff")));
+        assert!(!marks[1].archived && !marks[1].restorable);
+        assert_eq!((marks[1].shard, marks[1].map_digest.as_deref()), (None, None));
+
+        let quota = parse_database_quota(&grid(
+            &["database", "used_bytes", "limit_bytes", "state", "refused_writes"],
+            &[&[Some("app"), Some("10"), Some("10"), Some("full"), Some("3")], &[Some("own"), Some("5"), None, Some("unlimited"), Some("0")]],
+        ))
+        .unwrap();
+        assert!(quota[0].is_full() && quota[0].refused == 3);
+        assert_eq!(quota[1].limit, None);
+
+        let members = parse_shard_members(&grid(
+            &["id", "role", "self", "address", "matched", "last_index"],
+            &[&[Some("1"), Some("leader"), Some("t"), None, Some("9"), Some("9")], &[Some("2"), Some("voter"), Some("f"), Some("b:7"), None, Some("9")]],
+        ));
+        assert!(members[0].own && members[0].address.is_none());
+        assert_eq!((members[1].address.as_deref(), members[1].matched), (Some("b:7"), None));
+
+        let split = parse_shard_split(&grid(
+            &["side", "state", "shard", "lo", "hi", "id"],
+            &[&[Some("clone"), Some("copying"), Some("3"), None, None, None]],
+        ));
+        assert_eq!((split[0].shard, split[0].lo.as_str(), split[0].running()), (3, "", true));
+    }
+
+    #[test]
+    fn a_topic_is_selected_with_the_read_controls() {
+        let form = |partition: &str, from: &str, limit: &str| BrokerReadForm {
+            partition: partition.into(),
+            from: from.into(),
+            limit: limit.into(),
+        };
+        assert_eq!(
+            broker_select_sql("o'rders", &form("", "EARLIEST", "100")).unwrap(),
+            "SELECT partition, \"offset\", time, key, value, headers\nFROM broker_read('o''rders', max_rows => 100)\n\
+             ORDER BY partition, \"offset\";"
+        );
+        assert_eq!(
+            broker_select_sql("t", &form("2", "17", "")).unwrap(),
+            "SELECT partition, \"offset\", time, key, value, headers\nFROM broker_read('t', partition => 2, from_offset => 17)\n\
+             ORDER BY partition, \"offset\";"
+        );
+        // `max_rows` would keep the oldest.
+        let latest = broker_select_sql("t", &form("", "latest", "5")).unwrap();
+        assert!(latest.ends_with("FROM broker_read('t')\nORDER BY time DESC, \"offset\" DESC\nLIMIT 5;"), "{latest}");
+        assert!(broker_select_sql("t", &form("x", "", "")).is_err());
+        assert!(broker_select_sql("t", &form("", "", "1; DROP")).is_err());
+        assert!(broker_select_probe_sql("t").contains("max_rows => 0"));
+    }
+
+    #[test]
+    fn a_message_is_sent_in_a_block_with_its_statement_unchanged() {
+        let form = BrokerPublishForm { target: "t".into(), value: "a;b".into(), ..Default::default() };
+        let sql = broker_transaction_sql(&form).unwrap();
+        assert!(sql.starts_with("BEGIN;\n") && sql.ends_with(";\nCOMMIT;"), "{sql}");
+        assert!(sql.contains(&broker_publish_sql(&form).unwrap()), "{sql}");
+        assert!(broker_transaction_sql(&BrokerPublishForm::default()).is_err());
     }
 
     /// A path is a literal, not an identifier. Quoting it the other way would
@@ -3798,6 +4292,22 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert!(!slots[0].temporary && slots[0].active);
         assert_eq!(drop_replication_slot_sql("dbz"), "SELECT pg_drop_replication_slot('dbz')");
+    }
+
+    #[test]
+    fn a_publication_lists_its_tables_or_all_of_them() {
+        let publications = index_grid(&["pubname", "puballtables"], &[&["every", "t"], &["some", "false"]]);
+        let tables = index_grid(
+            &["pubname", "tablename"],
+            &[&["every", "a"], &["some", "a"], &["some", "b"]],
+        );
+        let read = parse_publications(&publications, &tables);
+        assert!(read[0].all_tables && read[0].tables.is_empty());
+        assert_eq!((read[1].all_tables, read[1].tables.as_slice()), (false, &["a".to_string(), "b".into()][..]));
+
+        assert_eq!(create_publication_sql("p", " ").unwrap(), "CREATE PUBLICATION \"p\" FOR ALL TABLES");
+        assert_eq!(create_publication_sql("p", "a, B,").unwrap(), "CREATE PUBLICATION \"p\" FOR TABLE \"a\", \"B\"");
+        assert!(create_publication_sql(" ", "a").is_err());
     }
 
     /// Only `Latest` replays everything; the warning hangs off this.
@@ -4590,6 +5100,50 @@ pub fn broker_read_sql(topic: &str, form: &BrokerReadForm) -> Result<String, Str
         sql.push_str(&format!(" LIMIT {n}"));
     }
     Ok(sql)
+}
+
+/// Asks whether a topic can be read with `SELECT`, reading none of it.
+pub fn broker_select_probe_sql(topic: &str) -> String {
+    format!("SELECT count(*) FROM broker_read({}, max_rows => 0)", broker_quote(topic))
+}
+
+/// A `SELECT` of a topic's messages (RasterizedDB 1.2.10) from the read
+/// controls. It takes nothing from any subscription.
+pub fn broker_select_sql(topic: &str, form: &BrokerReadForm) -> Result<String, String> {
+    let mut arguments = broker_name("A topic", topic)?;
+    if let Some(p) = broker_int("A partition", &form.partition)? {
+        arguments.push_str(&format!(", partition => {p}"));
+    }
+    let start = match form.from.trim() {
+        "" => String::new(),
+        from => broker_start(from)?,
+    };
+    let limit = broker_int("A limit", &form.limit)?;
+    // The function reads forwards, so the newest are the end of an order.
+    let tail = if start == "LATEST" {
+        let newest = "ORDER BY time DESC, \"offset\" DESC".to_string();
+        limit.map_or(newest.clone(), |n| format!("{newest}\nLIMIT {n}"))
+    } else {
+        if start.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            arguments.push_str(&format!(", from_offset => {start}"));
+        }
+        if let Some(n) = limit {
+            arguments.push_str(&format!(", max_rows => {n}"));
+        }
+        "ORDER BY partition, \"offset\"".to_string()
+    };
+    Ok(format!(
+        "SELECT partition, \"offset\", time, key, value, headers\nFROM broker_read({arguments})\n{tail};"
+    ))
+}
+
+/// The publish form's statement in a block of its own, to add others to: the
+/// message is sent when the block commits.
+pub fn broker_transaction_sql(form: &BrokerPublishForm) -> Result<String, String> {
+    Ok(format!(
+        "BEGIN;\n-- The statements the message belongs with go here.\n{};\nCOMMIT;",
+        broker_publish_sql(form)?
+    ))
 }
 
 /// `BROKER POP`: takes messages off a queue and acknowledges them.

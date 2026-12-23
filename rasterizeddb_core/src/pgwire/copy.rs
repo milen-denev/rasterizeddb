@@ -56,8 +56,27 @@ pub(crate) struct Copy {
     pub force_quote: Vec<String>,
     pub force_quote_all: bool,
     /// `(FORMAT crdb)`: the table as one column file (docs/crdb-files.md),
-    /// not as rows.
-    pub crdb: bool,
+    /// not as rows, and what else was asked of it.
+    pub crdb: Option<CrdbOptions>,
+}
+
+/// The options of `COPY … (FORMAT crdb)`: those of `EXPORT CRDB` for `TO`,
+/// of `IMPORT CRDB` for `FROM`.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(not(feature = "columnar"), allow(dead_code))]
+pub(crate) struct CrdbOptions {
+    /// `DRAIN`: the rows of the file go from the table.
+    pub drain: bool,
+    /// `META '<hex>'`: the caller's block of the file's header.
+    pub meta: Vec<u8>,
+    /// `FILE_ID '<hex>'`: what the file is named by.
+    pub file_id: Option<[u8; 16]>,
+    /// `ONCE`: a file taken before is not taken again.
+    pub once: bool,
+    /// `SET (column = value, …)`: columns given one value.
+    pub set: Vec<(String, String)>,
+    /// `PUBLISH_TO topic`: the broker topic told of the import.
+    pub publish: Option<String>,
 }
 
 /// `(sqlstate, message)`.
@@ -67,8 +86,8 @@ fn refuse(code: &'static str, message: impl Into<String>) -> Refusal {
     (code, message.into())
 }
 
-/// The words and punctuation of a COPY statement, quotes kept.
-fn tokens(sql: &str) -> Vec<String> {
+/// The words and punctuation of a COPY statement, quotes kept: where each is.
+fn token_spans(sql: &str) -> Vec<std::ops::Range<usize>> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -80,12 +99,12 @@ fn tokens(sql: &str) -> Vec<String> {
         }
         if b == b'\'' {
             let end = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len());
-            out.push(sql[i..end].to_string());
+            out.push(i..end);
             i = end.max(i + 1);
             continue;
         }
         if matches!(b, b'(' | b')' | b',' | b';') {
-            out.push((b as char).to_string());
+            out.push(i..i + 1);
             i += 1;
             continue;
         }
@@ -109,7 +128,7 @@ fn tokens(sql: &str) -> Vec<String> {
             }
             break;
         }
-        out.push(sql[start..i].to_string());
+        out.push(start..i);
     }
     out
 }
@@ -194,7 +213,7 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         escape: b'"',
         force_quote: Vec::new(),
         force_quote_all: false,
-        crdb: false,
+        crdb: None,
     };
     let rest = sql[4..].trim_start();
     // `COPY (query) TO …`.
@@ -206,7 +225,8 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
     } else {
         rest
     };
-    let toks = tokens(after_target);
+    let spans = token_spans(after_target);
+    let toks: Vec<String> = spans.iter().map(|s| after_target[s.clone()].to_string()).collect();
     let mut i = 0usize;
     if copy.query.is_none() {
         let name = toks
@@ -255,12 +275,18 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
     let mut format_set = false;
     let mut null_set = false;
     let mut delimiter_set = false;
+    // The options that only `FORMAT crdb` has, each with its value as it is
+    // written, and the first of those that it has not. The format may come
+    // after them.
+    let mut of_crdb: Vec<(String, String)> = Vec::new();
+    let mut not_crdb: Option<String> = None;
     if toks.get(i).map(String::as_str) == Some("(") {
         // `(FORMAT csv, HEADER, DELIMITER ',' …)`.
         i += 1;
         while i < toks.len() && toks[i] != ")" {
             let option = toks[i].to_ascii_uppercase();
             i += 1;
+            let value_at = i;
             // The value runs to the next `,` or `)` at this level.
             let mut value: Vec<String> = Vec::new();
             let mut depth = 0;
@@ -273,8 +299,19 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                 value.push(toks[i].clone());
                 i += 1;
             }
+            let written = if i > value_at { &after_target[spans[value_at].start..spans[i - 1].end] } else { "" };
             if toks.get(i).map(String::as_str) == Some(",") {
                 i += 1;
+            }
+            if matches!(option.as_str(), "DRAIN" | "META" | "FILE_ID" | "ONCE" | "SET" | "PUBLISH_TO") {
+                if of_crdb.iter().any(|(had, _)| *had == option) {
+                    return Err(refuse("42601", "conflicting or redundant options"));
+                }
+                of_crdb.push((option, written.to_string()));
+                continue;
+            }
+            if option != "FORMAT" && not_crdb.is_none() {
+                not_crdb = Some(option.to_ascii_lowercase());
             }
             let first = value.first();
             match option.as_str() {
@@ -285,7 +322,7 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                         "csv" => Format::Csv,
                         "binary" => Format::Binary,
                         "crdb" => {
-                            copy.crdb = true;
+                            copy.crdb = Some(CrdbOptions::default());
                             Format::Binary
                         }
                         other => {
@@ -427,8 +464,24 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         ));
     }
     let _ = format_set;
-    if copy.crdb && (copy.query.is_some() || !copy.columns.is_empty()) {
-        return Err(refuse("0A000", "COPY (FORMAT crdb) takes a whole table: no query and no column list"));
+    if let Some(options) = &mut copy.crdb {
+        if copy.query.is_some() {
+            return Err(refuse(
+                "0A000",
+                "COPY (FORMAT crdb) takes a table and no query: store the query's rows in a table made USING column_only, and copy that",
+            ));
+        }
+        if let Some(option) = not_crdb {
+            return Err(refuse("0A000", format!("COPY (FORMAT crdb) takes no option \"{option}\"")));
+        }
+        for (option, written) in &of_crdb {
+            crdb_option(options, copy.from, option, written)?;
+        }
+        if options.drain && !copy.columns.is_empty() {
+            return Err(refuse("0A000", "COPY (FORMAT crdb, DRAIN) takes no column list: the other columns of the rows that go would be in no file"));
+        }
+    } else if let Some((option, _)) = of_crdb.first() {
+        return Err(refuse("42601", format!("option \"{}\" not recognized", option.to_ascii_lowercase())));
     }
     if copy.format == Format::Csv {
         if !delimiter_set {
@@ -445,6 +498,49 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         ));
     }
     Ok(copy)
+}
+
+/// Reads one option that `FORMAT crdb` has into `options`: one of `COPY … TO`
+/// is refused for `FROM`, and the other way round. `written` is its value.
+fn crdb_option(options: &mut CrdbOptions, from: bool, option: &str, written: &str) -> Result<(), Refusal> {
+    let name = option.to_ascii_lowercase();
+    if from != matches!(option, "ONCE" | "SET" | "PUBLISH_TO") {
+        let (this, other) = if from { ("COPY FROM", "COPY TO") } else { ("COPY TO", "COPY FROM") };
+        return Err(refuse("42601", format!("{this} (FORMAT crdb) takes no option \"{name}\", which is one of {other}")));
+    }
+    let words: Vec<String> = token_spans(written).into_iter().map(|s| written[s].to_string()).collect();
+    match option {
+        "DRAIN" | "ONCE" => {
+            let on = match words.iter().map(|w| w.trim_matches('\'').to_ascii_lowercase()).collect::<Vec<_>>().join(" ").as_str() {
+                "" | "true" | "on" | "1" => true,
+                "false" | "off" | "0" => false,
+                _ => return Err(refuse("42601", format!("{name} requires a Boolean value"))),
+            };
+            if option == "ONCE" {
+                options.once = on;
+            } else {
+                options.drain = on;
+            }
+        }
+        "PUBLISH_TO" => {
+            let [topic] = words.as_slice() else {
+                return Err(refuse("42601", "PUBLISH_TO takes a broker topic's name"));
+            };
+            options.publish = Some(if topic.starts_with('\'') { string_value(Some(topic))? } else { name_of(topic) });
+        }
+        _ => {
+            #[cfg(feature = "columnar")]
+            {
+                let text = match words.as_slice() {
+                    [text] => Some(string_value(Some(text))?),
+                    _ => None,
+                };
+                super::declared_partition_statements::crdb::copy_option(options, option, written, text)
+                    .map_err(|(code, message)| (kept_code(&code), message))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn matching_paren(text: &str) -> Option<usize> {
@@ -797,8 +893,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let table = copy.table.clone().unwrap_or_default();
-    if copy.crdb {
-        return crdb_from(database, state, stream, &table).await;
+    if copy.crdb.is_some() {
+        return crdb_from(database, state, stream, copy).await;
     }
     let real = table.clone();
     let columns = match target_columns(database, &real, &copy.columns) {
@@ -1017,6 +1113,14 @@ where
     if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
         result = Err((sqlstate_for(&e), e));
     }
+    // A LOCK TABLE of the target holds it off before its query runs.
+    if result.is_ok()
+        && let Err(e) = database
+            .lock_table(&real, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::RowExclusive)
+            .await
+    {
+        result = Err((sqlstate_for(&e), e));
+    }
     if result.is_ok() {
         result = Box::pin(select_into(database, state, query, &copy, &columns, &head, &real)).await?;
     }
@@ -1124,7 +1228,7 @@ async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) 
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     state.names_resolved = true;
-    let ran = super::internal_run(Box::pin(super::execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
+    let ran = super::internal_run(Box::pin(super::execute_inner_statement(database, state, &mut sink, sql, &[], false))).await;
     state.names_resolved = false;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
@@ -1281,6 +1385,11 @@ async fn lane_blocks(
             false => Ok(Ok(())),
         };
     };
+    // The other batches are INSERT statements, checked as such.
+    if crate::core::tenant_quota::is_over(database) {
+        let refusal = crate::core::tenant_quota::refusal(database);
+        return Ok(Err(("53100", refusal.trim_start_matches("53100: ").to_string())));
+    }
     let (loaded, ended) = Box::pin(lane.load(database, state, buf, &ends, done)).await?;
     for block in loaded {
         match block {
@@ -1540,8 +1649,8 @@ async fn copy_to<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if copy.crdb {
-        return crdb_to(database, state, stream, copy.table.as_deref().unwrap_or_default()).await;
+    if copy.crdb.is_some() {
+        return crdb_to(database, state, stream, copy).await;
     }
     let sql = match (&copy.query, &copy.table) {
         (Some(q), _) => q.clone(),
@@ -1563,7 +1672,25 @@ where
         (None, None) => return Ok(Err(refuse("42601", "COPY names no table"))),
     };
     let binary = copy.format == Format::Binary;
-    let rows: Rows = match query_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await? {
+    // The list of imported files a dump carries, which is no table to read.
+    #[cfg(feature = "columnar")]
+    let listed = match &copy.table {
+        Some(table) if !binary => match super::pg_dump::imported_files(database, state, table, &copy.columns).await {
+            Ok(rows) => rows,
+            Err(e) => return Ok(Err((sqlstate_for(&e), e))),
+        },
+        _ => None,
+    };
+    #[cfg(not(feature = "columnar"))]
+    let listed: Option<Vec<Vec<Option<String>>>> = None;
+    let asked = match listed {
+        Some(rows) => {
+            let names = if copy.columns.is_empty() { vec![String::new(); rows.first().map_or(0, Vec::len)] } else { copy.columns.clone() };
+            Ok(Rows { types: vec![25; names.len()], names, rows, description: Some(Vec::new()), data: Vec::new() })
+        }
+        None => query_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await?,
+    };
+    let rows: Rows = match asked {
         Ok(rows) => rows,
         Err(e) => return Ok(Err((sqlstate_for(&e), e))),
     };
@@ -1668,96 +1795,94 @@ fn kept_code(code: &str) -> &'static str {
 }
 
 #[cfg(not(feature = "columnar"))]
-async fn crdb_to<S>(_: &Arc<Database>, _: &mut SessionState, _: &mut S, _: &str) -> io::Result<Result<u64, Refusal>> {
+async fn crdb_to<S>(_: &Arc<Database>, _: &mut SessionState, _: &mut S, _: &Copy) -> io::Result<Result<u64, Refusal>> {
     Ok(Err(refuse("0A000", "COPY (FORMAT crdb): this build has no columnar tables")))
 }
 
 #[cfg(not(feature = "columnar"))]
-async fn crdb_from<S>(_: &Arc<Database>, _: &mut SessionState, _: &mut S, _: &str) -> io::Result<Result<u64, Refusal>> {
+async fn crdb_from<S>(_: &Arc<Database>, _: &mut SessionState, _: &mut S, _: &Copy) -> io::Result<Result<u64, Refusal>> {
     Ok(Err(refuse("0A000", "COPY (FORMAT crdb): this build has no columnar tables")))
 }
 
-/// `COPY table TO STDOUT (FORMAT crdb)`: the table as one column file.
+/// `COPY table TO STDOUT (FORMAT crdb)`: the table as one column file, sent
+/// as it is made.
 #[cfg(feature = "columnar")]
-async fn crdb_to<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, table: &str) -> io::Result<Result<u64, Refusal>>
+async fn crdb_to<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, copy: &Copy) -> io::Result<Result<u64, Refusal>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     use super::declared_partition_statements::crdb;
-    let refusal = |(code, message): (String, String)| (kept_code(&code), message);
-    let own = match crdb::copy_begin(database, state).await? {
-        Ok(own) => own,
-        Err(failure) => return Ok(Err(refusal(failure))),
+    let (Some(table), Some(options)) = (&copy.table, &copy.crdb) else {
+        return Ok(Err(refuse("42601", "COPY names no table")));
     };
-    let (pieces, rows) = match Box::pin(crdb::copy_out(database, state, table)).await? {
-        Ok(made) => made,
-        Err(failure) => {
-            let _ = crdb::copy_end(database, state, own, false).await?;
-            return Ok(Err(refusal(failure)));
+    // In a transaction of the statement's own the rows would be gone before
+    // the client has the file's last bytes, let alone on its disk.
+    if options.drain && state.transaction.as_ref().is_none_or(|t| t.implicit) {
+        return Ok(Err(refuse(
+            "25P01",
+            "COPY (FORMAT crdb, DRAIN) runs inside BEGIN … COMMIT: commit when the file is on your disk",
+        )));
+    }
+    // Said with the COPY's answer, and not lost with a statement it runs.
+    let _notices = crate::core::notice::hold();
+    // The file is made and sent at once, a piece or two ahead: a slow client
+    // holds up the reading, and nothing is gathered.
+    let (to, mut pieces) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let made = crdb::copy_out(database, state, table, &copy.columns, options, to);
+    let out = &mut *stream;
+    // (Ends, and lets go of `pieces`, when the client is gone: the next piece
+    // is refused then, and what was made is undone.)
+    let sent = async move {
+        let mut began = false;
+        while let Some(piece) = pieces.recv().await {
+            if !began {
+                // CopyOutResponse: binary, and no columns of its own.
+                send_message(out, b'H', &[1, 0, 0]).await?;
+                began = true;
+            }
+            send_message(out, b'd', &piece).await?;
         }
+        Ok::<(), io::Error>(())
     };
-    // CopyOutResponse: binary, and no columns of its own.
-    send_message(stream, b'H', &[1, 0, 0]).await?;
-    let mut at = 0i64;
-    let mut failed = None;
-    loop {
-        match crdb::pieces_from(database, state, &pieces, at).await {
-            Ok(got) if got.is_empty() => break,
-            Ok(got) => {
-                at += got.len() as i64;
-                for piece in &got {
-                    send_message(stream, b'd', piece).await?;
-                }
-            }
-            Err(failure) => {
-                failed = Some(refusal(failure));
-                break;
-            }
-        }
-    }
-    Box::pin(crdb::drop_pieces(database, state, &pieces)).await?;
-    let ended = crdb::copy_end(database, state, own, failed.is_none()).await?;
-    if let Some(failure) = failed {
-        return Ok(Err(failure));
-    }
-    if let Err(failure) = ended {
-        return Ok(Err(refusal(failure)));
-    }
+    let (made, sent) = tokio::join!(made, sent);
+    sent?;
+    let rows = match made? {
+        Ok(rows) => rows,
+        Err((code, message)) => return Ok(Err((kept_code(&code), message))),
+    };
     send_message(stream, b'c', &[]).await?;
     Ok(Ok(rows))
 }
 
 /// `COPY table FROM STDIN (FORMAT crdb)`: a column file's rows into the
-/// table.
+/// table, as they arrive.
 #[cfg(feature = "columnar")]
-async fn crdb_from<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, table: &str) -> io::Result<Result<u64, Refusal>>
+async fn crdb_from<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, copy: &Copy) -> io::Result<Result<u64, Refusal>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     use super::declared_partition_statements::crdb;
+    let (Some(table), Some(options)) = (&copy.table, &copy.crdb) else {
+        return Ok(Err(refuse("42601", "COPY names no table")));
+    };
+    // Said with the COPY's answer, and not lost with a statement it runs.
+    let _notices = crate::core::notice::hold();
     let refusal = |(code, message): (String, String)| (kept_code(&code), message);
-    let mut failure: Option<Refusal> = None;
     let own = match crdb::copy_begin(database, state).await? {
         Ok(own) => own,
-        Err(e) => {
-            failure = Some(refusal(e));
-            false
-        }
+        Err(failure) => return Ok(Err(refusal(failure))),
     };
-    let mut file = if failure.is_some() {
-        None
-    } else {
-        match Box::pin(crdb::CopyIn::begin(database, state)).await? {
-            Ok(file) => Some(file),
-            Err(e) => {
-                failure = Some(refusal(e));
-                None
-            }
+    let mut file = match crdb::copy_in(database, state, table, &copy.columns, options).await? {
+        Ok(file) => file,
+        Err(failure) => {
+            let _ = crdb::copy_end(database, state, own, false).await?;
+            return Ok(Err(refusal(failure)));
         }
     };
     send_message(stream, b'G', &[1, 0, 0]).await?;
     state.copy_in_ran = true;
-    let mut gave_up = false;
+    // Read to the client's end even after a failure, as the protocol asks.
+    let mut failure: Option<Refusal> = None;
     loop {
         let mut tag = [0u8; 1];
         tokio::io::AsyncReadExt::read_exact(stream, &mut tag).await?;
@@ -1765,8 +1890,7 @@ where
         match tag[0] {
             b'd' => {
                 if failure.is_none()
-                    && let Some(file) = file.as_mut()
-                    && let Err(e) = Box::pin(file.put(database, state, payload)).await?
+                    && let Err(e) = crdb::copy_push(database, state, &mut file, payload).await?
                 {
                     failure = Some(refusal(e));
                 }
@@ -1775,28 +1899,21 @@ where
             b'f' => {
                 let message = String::from_utf8_lossy(&payload).trim_end_matches('\0').to_string();
                 failure.get_or_insert(("57014", format!("COPY from stdin failed: {message}")));
-                gave_up = true;
                 break;
             }
             b'H' | b'S' => {}
             other => {
                 failure.get_or_insert(("08P01", format!("unexpected message type 0x{other:02X} during COPY from stdin")));
-                gave_up = true;
                 break;
             }
         }
     }
-    let _ = gave_up;
-    let Some(file) = file else {
-        let _ = crdb::copy_end(database, state, own, false).await?;
-        return Ok(Err(failure.unwrap_or(("XX000", "COPY (FORMAT crdb) could not start".to_string()))));
-    };
     if let Some(failure) = failure {
-        Box::pin(file.abandon(database, state)).await?;
+        crdb::copy_abandon(state, file);
         let _ = crdb::copy_end(database, state, own, false).await?;
         return Ok(Err(failure));
     }
-    let done = Box::pin(file.finish(database, state, table)).await?.map_err(refusal);
+    let done = crdb::copy_done(database, state, file).await?.map_err(refusal);
     match crdb::copy_end(database, state, own, done.is_ok()).await? {
         Err(failure) if done.is_ok() => Ok(Err(refusal(failure))),
         _ => Ok(done),
@@ -1908,6 +2025,44 @@ mod tests {
             "0A000"
         );
         assert!(parse_copy("COPYRIGHT").is_none());
+    }
+
+    /// Each option of a column file, and none that is not one of the
+    /// direction's.
+    #[cfg(feature = "columnar")]
+    #[test]
+    fn a_column_files_options_are_read_or_refused() {
+        let to = p("COPY t (b, a) TO STDOUT (DRAIN false, META '00ff', FILE_ID '00112233-4455-6677-8899-aabbccddeeff', FORMAT crdb)");
+        assert_eq!(to.columns, ["b", "a"]);
+        let options = to.crdb.unwrap();
+        assert_eq!((options.drain, options.meta, options.file_id.map(|i| i[15])), (false, vec![0, 255], Some(0xff)));
+        let from = p("COPY t FROM STDIN WITH (FORMAT crdb, ONCE, SET (a = 'x, )', b = now(), \"C\" = -1.5::numeric), PUBLISH_TO Done)");
+        let options = from.crdb.unwrap();
+        assert!(options.once);
+        assert_eq!(options.publish.as_deref(), Some("done"));
+        let set: Vec<(&str, &str)> = options.set.iter().map(|(c, v)| (c.as_str(), v.as_str())).collect();
+        assert_eq!(set, [("a", "'x, )'"), ("b", "now()"), ("C", "-1.5::numeric")]);
+        for (sql, code) in [
+            ("COPY t FROM STDIN (FORMAT crdb, DRAIN)", "42601"),
+            ("COPY t FROM STDIN (FORMAT crdb, META '00')", "42601"),
+            ("COPY t TO STDOUT (FORMAT crdb, ONCE)", "42601"),
+            ("COPY t TO STDOUT (FORMAT crdb, SET (a = 1))", "42601"),
+            ("COPY t TO STDOUT (FORMAT crdb, DRAIN, DRAIN)", "42601"),
+            ("COPY t TO STDOUT (FORMAT crdb, DRAIN maybe)", "42601"),
+            ("COPY t TO STDOUT (FORMAT crdb, META '0')", "42601"),
+            ("COPY t TO STDOUT (FORMAT crdb, FILE_ID '00')", "42601"),
+            ("COPY t FROM STDIN (FORMAT crdb, SET (a = (SELECT 1)))", "42601"),
+            ("COPY t FROM STDIN (FORMAT crdb, SET (a = 1, a = 2))", "42701"),
+            ("COPY t FROM STDIN (FORMAT crdb, SET)", "42601"),
+            ("COPY t FROM STDIN (FORMAT crdb, DELIMITER ',')", "0A000"),
+            ("COPY t TO STDOUT (HEADER, FORMAT crdb)", "0A000"),
+            ("COPY t (a) TO STDOUT (FORMAT crdb, DRAIN)", "0A000"),
+            ("COPY (SELECT 1) TO STDOUT (FORMAT crdb)", "0A000"),
+            ("COPY t TO STDOUT (FORMAT csv, DRAIN)", "42601"),
+            ("COPY t FROM STDIN (ONCE)", "42601"),
+        ] {
+            assert_eq!(parse_copy(sql).unwrap().unwrap_err().0, code, "{sql}");
+        }
     }
 
     #[test]

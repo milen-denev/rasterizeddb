@@ -24,6 +24,7 @@ use log::{debug, error, info, warn};
 use rclite::Arc;
 
 use crate::core::database::Database;
+use crate::core::rql::applied_names;
 use crate::core::rql::executor::execute_in_txn;
 use crate::core::rql::lexer_s1::recognize_query_purpose;
 
@@ -1027,6 +1028,15 @@ async fn apply_one(
     // out, so the sender delivers it again.
     let mut tries = 0usize;
     let (tx, owner) = loop {
+        // Partitions it makes that this node has made for rows of its own.
+        // (Read again at each try: one of them may have been committed.)
+        let made_here = match super::partitions::made_here(database, &record.statements).await {
+            Ok(passed) => passed,
+            Err(e) => {
+                warn!("Could not read this node's partitions for transaction {}:{}: {}", record.origin, record.seq, e);
+                Default::default()
+            }
+        };
         let tx = database.transactions.begin();
         replication.enter_apply(tx, record.origin);
         // The apply's lock owner: a named internal owner, its transaction's
@@ -1037,7 +1047,24 @@ async fn apply_one(
 
         let mut failure: Option<String> = None;
         let mut transient = false;
-        for statement in &record.statements {
+        // The file being passed over: this node took the same one itself.
+        let mut taken: Option<String> = None;
+        for (at, statement) in record.statements.iter().enumerate() {
+            let (statement, zone) = crate::core::session_zone::unmarked(statement);
+            if made_here.has(at) {
+                continue;
+            }
+            if let Some(id) = &taken {
+                match file_ends(database, id, statement).await {
+                    Ok(true) => taken = None,
+                    Ok(false) => {}
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+                continue;
+            }
             // A catalogue change, on the default stream: made in this node's
             // catalogue, not run as a statement (`CatalogOp`). A schema-only
             // record, so it is marked in flight before it runs, and applying
@@ -1074,13 +1101,19 @@ async fn apply_one(
 
             // The peer's statement temporaries arrive as its `CREATE TABLE
             // __cte_…`, which only the peer's own CTE could have issued.
-            let response = crate::core::rql::cte::allowing_temporaries(crate::core::mvcc::owner::under(
+            let run = crate::core::rql::cte::allowing_temporaries(crate::core::mvcc::owner::under(
                 &database.transactions,
                 tx,
                 crate::core::mvcc::owner::OwnerKind::Replication,
                 execute_in_txn(purpose, database.clone(), tx),
-            ))
-            .await;
+            ));
+            // In the zone of the session that ran it, for the whole of it.
+            let response = if zone.is_utc() {
+                run.await
+            } else {
+                let clock = crate::core::statement_clock::StatementClock { zone, ..crate::core::statement_clock::StatementClock::starting(None) };
+                crate::core::statement_clock::scope(clock, run).await
+            };
             if response.first() == Some(&3) {
                 let message = String::from_utf8_lossy(&response[1..]).to_string();
                 if lost_a_lock(&message) {
@@ -1099,6 +1132,28 @@ async fn apply_one(
                     );
                     continue;
                 }
+                // An `IMPORT … ONCE` of a file this node took before it heard
+                // of this one. Its rows are here: with the row on the list
+                // alone skipped, they would be here twice. Whatever the
+                // policy, for nothing is in conflict.
+                if let Some(id) = file_begins(statement).filter(|_| crate::pgwire::sqlstate_for(&message) == "23505") {
+                    info!(
+                        "Transaction {}:{} imports file {}, which this node imported itself: its rows are passed over",
+                        record.origin, record.seq, id
+                    );
+                    taken = Some(id);
+                    continue;
+                }
+                // A partition this node dropped too, by its own retention.
+                if crate::pgwire::sqlstate_for(&message) == "42P01"
+                    && let Some(name) = super::partitions::dropped_here(database, statement).await
+                {
+                    warn!(
+                        "Transaction {}:{} drops \"{}\", which is not here any more: taken as done",
+                        record.origin, record.seq, name
+                    );
+                    continue;
+                }
                 match policy {
                     ConflictPolicy::Skip | ConflictPolicy::LastWriterWins => {
                         warn!(
@@ -1110,13 +1165,38 @@ async fn apply_one(
                         );
                     }
                     ConflictPolicy::Abort => {
-                        failure = Some(format!("{} (`{}`)", message, truncate(statement)));
+                        failure = Some(format!("{} (`{}`){}", message, truncate(statement), made_here.hint));
                         break;
                     }
                 }
             }
         }
 
+        if let Some(id) = taken.filter(|_| failure.is_none()) {
+            failure = Some(format!("the transaction ends inside its import of file {id}, which this node imported itself"));
+        }
+        // The partitioned tables, views, routines and triggers it made are
+        // known to this node's statements before its commit shows them.
+        let mut written: Vec<&'static str> = Vec::new();
+        for statement in &record.statements {
+            if let Some(table) = applied_names::written_by(crate::core::session_zone::unmarked(statement).0)
+                && !written.contains(&table)
+            {
+                written.push(table);
+            }
+        }
+        if failure.is_none() && !written.is_empty() {
+            let added = crate::core::mvcc::owner::under(
+                &database.transactions,
+                tx,
+                crate::core::mvcc::owner::OwnerKind::Replication,
+                applied_names::add(database, &written, tx),
+            );
+            if let Err(e) = added.await {
+                transient = lost_a_lock(&e);
+                failure = Some(e);
+            }
+        }
         replication.leave_apply(tx);
 
         let Some(message) = failure else {
@@ -1341,6 +1421,39 @@ fn lost_a_lock(message: &str) -> bool {
         crate::pgwire::sqlstate_for(message),
         "40P01" | "55P03" | "57014" | "57P01"
     )
+}
+
+/// The file `statement` begins to import `ONCE`, as the list of files names
+/// it.
+fn file_begins(statement: &str) -> Option<String> {
+    #[cfg(feature = "columnar")]
+    return crate::pgwire::declared_partition_statements::crdb::begun(statement);
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = statement;
+        None
+    }
+}
+
+/// Whether `statement` is the last of the import of file `id`, which is
+/// passed over. An error when the file this node took under that id held
+/// something else.
+async fn file_ends(database: &Arc<Database>, id: &str, statement: &str) -> Result<bool, String> {
+    #[cfg(feature = "columnar")]
+    {
+        use crate::pgwire::declared_partition_statements::crdb;
+        let Some((_, theirs)) = crdb::told(statement).filter(|(of, _)| of == id) else { return Ok(false) };
+        match crdb::hash_on_list(database, id).await? {
+            Some(ours) if ours == theirs => Ok(true),
+            Some(_) => Err(format!("this node imported another file under the id of {id}: the two hold different rows")),
+            None => Err(format!("file {id} was forgotten here while a peer's import of it was passed over")),
+        }
+    }
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = (database, id, statement);
+        Ok(false)
+    }
 }
 
 /// Whether a schema change failed because what it makes is already there, or

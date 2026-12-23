@@ -147,6 +147,13 @@ pub struct Partition {
     pub(super) hook: Arc<std::sync::OnceLock<Arc<crate::replication::Replication>>>,
 }
 
+/// Whether a batch's producer id is an idempotent producer's, rather than
+/// none or a SQL transaction's message id.
+#[inline]
+fn is_producer(id: u64) -> bool {
+    id != 0 && id & batch::TRANSACTION_PRODUCER == 0
+}
+
 impl Partition {
     /// A new, empty partition. Its directory is created by the caller.
     pub fn create(
@@ -238,7 +245,7 @@ impl Partition {
             let opened = segment::open(&dir, base, newest)?;
             if newest {
                 for b in opened.scanned {
-                    if b.producer_id != 0 {
+                    if is_producer(b.producer_id) {
                         let st = producers.entry(b.producer_id).or_insert(ProducerState {
                             epoch: b.epoch,
                             history: VecDeque::new(),
@@ -301,7 +308,7 @@ impl Partition {
         let base = self.next.load(Ordering::Relaxed);
         let view = BatchView::trusted(batch);
         let producer = view.producer_id();
-        if producer != 0 {
+        if is_producer(producer) {
             if let Some(dup) = check_producer(&mut st.producers, producer, view.epoch(), view.base_sequence(), view.count())? {
                 return Ok(Appended { base_offset: dup, next_offset: base, duplicate: true });
             }
@@ -386,7 +393,7 @@ impl Partition {
             // segment, and other producers' records in it, for ever.
             seg.note_append(base, count, len as u64, base_time, stamped.max_time.min(now_us()));
         }
-        if producer != 0 {
+        if is_producer(producer) {
             let p = st.producers.entry(producer).or_insert(ProducerState { epoch: stamped.epoch, history: VecDeque::new() });
             p.history.push_back((stamped.base_sequence, count, base));
             if p.history.len() > PRODUCER_HISTORY {
@@ -681,6 +688,26 @@ impl Partition {
             self.mark_durable(upto);
         }
         Ok(Some(WriteRound { files, upto, dir: new_files.then(|| self.dir.clone()).flatten() }))
+    }
+
+    /// Waits until everything below `upto` is as durable as the topic
+    /// promises. `false`: the partition stopped after a write error.
+    pub async fn wait_durable(&self, upto: u64) -> bool {
+        let mut rx = self.subscribe_durable();
+        loop {
+            if self.durable_offset() >= upto {
+                return true;
+            }
+            if self.is_poisoned() {
+                return false;
+            }
+            // Woken by each sync; the timeout sees a partition poisoned
+            // meanwhile.
+            match tokio::time::timeout(std::time::Duration::from_millis(200), rx.changed()).await {
+                Ok(Err(_)) => return false,
+                _ => {}
+            }
+        }
     }
 
     /// Notes that everything below `upto` is durable, and wakes its waiters.

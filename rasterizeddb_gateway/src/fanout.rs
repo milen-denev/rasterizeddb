@@ -17,9 +17,10 @@
 use std::io;
 use std::rc::Rc;
 
-use rasterizeddb_router::rshard::{Merge, PartReply, Request, Response};
+use rasterizeddb_router::rshard::{Merge, PartReply, Request, Response, SCHEMA_MOVED};
 use tokio::io::AsyncWrite;
 
+use crate::config::Consistent;
 use crate::core::{CallError, Core};
 use crate::pg;
 use crate::session::{Outcome, Session};
@@ -41,6 +42,9 @@ impl Session {
         let in_txn = self.txn.status != b'I';
         if let Merge::Coordinator = merge {
             let home = self.core.shared.home(&map);
+            if !in_txn && !writes && self.consistent_fanout == Consistent::Hlc {
+                return self.coordinate_at_clock(msg, home).await;
+            }
             if in_txn {
                 // The home shard coordinates with the others outside this
                 // transaction: right only while it has run nowhere else, so
@@ -79,9 +83,14 @@ impl Session {
                     return Ok(Outcome::Done { error: true });
                 }
             }
-            return self.run_on(conn, home, msg, Vec::new(), None).await;
+            // Not `routed`: the shard is to coordinate it.
+            let by = self.decisions.last().cloned();
+            return self.run_on_as(conn, home, msg, Vec::new(), by.as_ref().map(|d| (d.source, &*d.text)), false).await;
         }
         let shards: Vec<u32> = map.shards().iter().map(|s| s.id).collect();
+        if !self.schema_ready(&shards).await {
+            return Ok(Outcome::Retry);
+        }
         if writes {
             if self.core.shared.cfg.two_phase {
                 return self.fan_write(conn, msg, merge, &shards).await;
@@ -109,8 +118,13 @@ impl Session {
         committing::settle(std::time::Duration::from_secs(5)).await;
         // One snapshot across the shards (B6.1): every multi-shard commit
         // wholly in or wholly out.
-        let consistent = self.consistent_fanout;
-        if consistent && let Err((code, m)) = self.consistent_snapshots(&shards).await {
+        let consistent = self.consistent_fanout != Consistent::Off;
+        let snapped = match self.consistent_fanout {
+            Consistent::Off => Ok(()),
+            Consistent::Barrier => self.consistent_snapshots(&shards).await,
+            Consistent::Hlc => self.clock_snapshots(&shards, None).await,
+        };
+        if let Err((code, m)) = snapped {
             for &s in &shards {
                 let _ = self.quiet_query(s, "ROLLBACK").await;
             }
@@ -141,11 +155,14 @@ impl Session {
         // Parts refused before they ran because the map moved under them
         // (a shard one epoch apart): the shard, and whether it is behind.
         let mut moving: Vec<(u32, bool)> = Vec::new();
+        // ...or because the schema had.
+        let mut schema = false;
         for (s, h) in handles {
             match h.await {
                 Ok(Ok(p)) => parts.push((s, p)),
                 Ok(Err((code, _))) if code.as_bytes() == rasterizeddb_router::rshard::MOVED => moving.push((s, false)),
                 Ok(Err((code, _))) if code.as_bytes() == rasterizeddb_router::rshard::FENCED => moving.push((s, true)),
+                Ok(Err((code, _))) if code.as_bytes() == SCHEMA_MOVED => schema = true,
                 Ok(Err(e)) => {
                     failure.get_or_insert(e);
                 }
@@ -154,7 +171,8 @@ impl Session {
                 }
             }
         }
-        if failure.is_none() && !moving.is_empty() {
+        if failure.is_none() && (schema || !moving.is_empty()) {
+            self.schema_moved = schema;
             // Nothing ran on the refusing shards and the others only read:
             // the statement goes again once the map settles, so every part
             // answers at one epoch. A map one epoch ahead is fetched; a
@@ -174,6 +192,12 @@ impl Session {
             return Ok(Outcome::Retry);
         }
         if let Some((code, m)) = failure {
+            // The parts that did answer still hold their blocks.
+            if consistent {
+                for &s in &shards {
+                    let _ = self.quiet_query(s, "ROLLBACK").await;
+                }
+            }
             self.error_ready(&code, &m);
             return Ok(Outcome::Done { error: true });
         }
@@ -251,6 +275,122 @@ impl Session {
         result
     }
 
+    /// Opens a REPEATABLE READ, READ ONLY block on every shard at one commit
+    /// timestamp (B6.1, `rasterizeddb_core::core::shard::clock`): every
+    /// shard begins and answers its clock, and each then takes the snapshot
+    /// of the highest. Nothing is held up; a transaction prepared on a shard
+    /// at that moment is waited for there. `opening`: the client's own BEGIN
+    /// and what followed it, instead of the gateway's. On an error every
+    /// block is rolled back.
+    async fn clock_snapshots(&mut self, shards: &[u32], opening: Option<&[u8]>) -> Result<(), (String, String)> {
+        const TRIES: usize = 4;
+        let mut asks = opening.map_or_else(|| query_message("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"), <[u8]>::to_vec);
+        push_query(&mut asks, "SHOW TRANSACTION CLOCK");
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let failed = match self.clock_snapshots_once(shards, &asks).await {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            let undo: Vec<(u32, String)> = shards.iter().map(|s| (*s, "ROLLBACK".to_string())).collect();
+            let _ = self.quiet_each(&undo).await;
+            if failed.0 != "40001" || attempt >= TRIES {
+                return Err(failed);
+            }
+        }
+    }
+
+    async fn clock_snapshots_once(&mut self, shards: &[u32], asks: &[u8]) -> Result<(), (String, String)> {
+        let work: Vec<(u32, Vec<u8>)> = shards.iter().map(|s| (*s, asks.to_vec())).collect();
+        let mut at = 0u64;
+        for (s, r) in self.send_each_replies(&work).await {
+            let reply = r.map_err(|e| ("08006".to_string(), format!("shard {s}: {e}")))?;
+            if let Some((_, m)) = pg::messages(&reply).find(|(t, _)| *t == b'E') {
+                let code = pg::error_sqlstate(m).unwrap_or("XX000");
+                let message = pg::error_message(m).unwrap_or_default();
+                // 42704: an older shard reads the SHOW as a parameter's.
+                return Err(if matches!(code, "0A000" | "42704") {
+                    ("0A000".to_string(), format!("rdb.consistent_fanout = hlc needs --commit-timestamps on every shard; shard {s}: {message}"))
+                } else {
+                    (code.to_string(), format!("shard {s}: {message}"))
+                });
+            }
+            let clock = pg::messages(&reply)
+                .find(|(t, _)| *t == b'D')
+                .and_then(|(_, m)| pg::data_row_first(m).flatten())
+                .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u64>().ok())
+                .ok_or_else(|| ("XX000".to_string(), format!("shard {s} answered no clock")))?;
+            at = at.max(clock);
+        }
+        let work: Vec<(u32, String)> = shards.iter().map(|s| (*s, format!("SET TRANSACTION SNAPSHOT 'hlc:{at}'"))).collect();
+        let mut failed = None;
+        for (s, r) in self.quiet_each(&work).await {
+            match r {
+                Ok(None) => {}
+                Ok(Some((code, m))) => {
+                    failed.get_or_insert((code, format!("shard {s}: {m}")));
+                }
+                Err(e) => {
+                    failed.get_or_insert(("08006".to_string(), format!("shard {s}: {e}")));
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Under `rdb.consistent_fanout = hlc` and two-phase commit, a client's
+    /// `BEGIN … REPEATABLE READ … READ ONLY` block opens on every shard at
+    /// one timestamp before its first statement runs, so everything it
+    /// reads, wherever it lives, is of one moment. Any other block is left
+    /// as it is.
+    pub(crate) async fn open_clock_block(&mut self) -> Result<(), (String, String)> {
+        if self.consistent_fanout != Consistent::Hlc
+            || self.txn.status != b'T'
+            || self.txn.shard.is_some()
+            || self.txn.pending.is_empty()
+            || !self.core.shared.cfg.two_phase
+            || self.login.pinned.is_some()
+            || !begins_a_snapshot(&self.txn.opening)
+        {
+            return Ok(());
+        }
+        let shards: Vec<u32> = self.core.map().shards().iter().map(|s| s.id).collect();
+        let opening = self.txn.opening.clone();
+        self.clock_snapshots(&shards, Some(&opening)).await?;
+        self.txn.shard = shards.first().copied();
+        self.txn.shards = shards;
+        self.txn.pending.clear();
+        self.txn.pending_queries = 0;
+        Ok(())
+    }
+
+    /// An autocommit aggregate at one commit timestamp: its partials read in
+    /// blocks opened on every shard at that timestamp, and merged on the
+    /// home shard in its own.
+    async fn coordinate_at_clock(&mut self, msg: &[u8], home: u32) -> io::Result<Outcome> {
+        let shards: Vec<u32> = self.core.map().shards().iter().map(|s| s.id).collect();
+        if let Err((code, m)) = self.clock_snapshots(&shards, None).await {
+            self.error_ready(&code, &m);
+            return Ok(Outcome::Done { error: true });
+        }
+        let outcome = self.coordinate_here(msg, home, false).await;
+        let end = if matches!(outcome, Ok(Outcome::Done { error: false })) { "COMMIT" } else { "ROLLBACK" };
+        let work: Vec<(u32, String)> = shards.iter().map(|s| (*s, end.to_string())).collect();
+        for (s, r) in self.quiet_each(&work).await {
+            if !matches!(r, Ok(None)) {
+                log::warn!("shard {s} did not end a read's block: {r:?}");
+            }
+        }
+        // The block was the gateway's own: the client is in none.
+        self.txn.status = b'I';
+        let at = self.out.len();
+        if at >= 6 && self.out[at - 6..at - 1] == [b'Z', 0, 0, 0, 5] {
+            self.out[at - 1] = b'I';
+        }
+        outcome
+    }
+
     /// A read no one shard can answer (B4.5): each sharded table in
     /// `tables` read from every shard as fan-out parts, loaded into a
     /// temporary table on the home shard (which holds the unsharded ones),
@@ -285,6 +425,9 @@ impl Session {
         let map = self.core.map();
         let shards: Vec<u32> = map.shards().iter().map(|s| s.id).collect();
         let in_txn = self.txn.status != b'I';
+        if !self.schema_ready(&shards).await {
+            return Ok(Outcome::Retry);
+        }
         // The statement's other tables (not gathered) live on the home
         // shard: it runs there. Under two-phase commit every shard joins the
         // block first; without it the block's own shard reads its part inside
@@ -397,6 +540,9 @@ impl Session {
         let map = self.core.map();
         let shards: Vec<u32> = map.shards().iter().map(|s| s.id).collect();
         let home = self.core.shared.home(&map);
+        if !self.schema_ready(&shards).await {
+            return Ok(Outcome::Retry);
+        }
         let cap = self.core.shared.cfg.broadcast_max_bytes;
         // Each table's columns and rows, from the home shard.
         let mut copies: Vec<(String, Vec<String>, Vec<Vec<u8>>)> = Vec::new();
@@ -856,6 +1002,9 @@ impl Session {
             }
             self.end_txn();
         }
+        // In the client's own block other shards' parts may have run: only
+        // the client can start it over.
+        let code = if !implicit && code.as_bytes() == SCHEMA_MOVED { "40001" } else { code };
         self.error_ready(code, m);
         Outcome::Done { error: true }
     }
@@ -897,9 +1046,13 @@ impl Session {
                 _ => return Ok(None),
             }
         }
+        let shards: Vec<u32> = groups.keys().copied().collect();
         if groups.len() == 1 {
-            let s = *groups.keys().next().expect("one group");
-            return self.run_on(conn, s, msg, Vec::new(), None).await.map(Some);
+            let by = self.decisions.last().cloned();
+            return self.run_on(conn, shards[0], msg, Vec::new(), by.as_ref().map(|d| (d.source, &*d.text))).await.map(Some);
+        }
+        if !self.schema_ready(&shards).await {
+            return Ok(Some(Outcome::Retry));
         }
         if !self.core.shared.cfg.two_phase {
             self.error_ready(
@@ -913,7 +1066,6 @@ impl Session {
             return Ok(Some(Outcome::Done { error: true }));
         }
         self.core.counters.borrow_mut().fan_outs += 1;
-        let shards: Vec<u32> = groups.keys().copied().collect();
         let implicit = self.begin_implicit();
         if let Err((code, m)) = self.join_txn(&shards).await {
             return Ok(Some(self.write_failed(implicit, &code, &m).await));
@@ -928,7 +1080,7 @@ impl Session {
                 Err((code, m)) => return Ok(Some(self.write_failed(implicit, &code, &format!("shard {s}: {m}")).await)),
             };
             let mut req = Vec::new();
-            Request::encode_pg(&mut req, id, epoch, &query_message(&rows.statement(idx)));
+            self.encode_checked(&mut req, *s, id, epoch, &query_message(&rows.statement(idx)));
             handles.push((*s, tokio::task::spawn_local(crate::meter::carry(collect_pg(self.core.clone(), *s, id, req)))));
         }
         let mut replies = Vec::with_capacity(handles.len());
@@ -1230,8 +1382,12 @@ impl Session {
             let Some((one, orig)) = crate::split::renumber(&rows.statement(&[i])) else {
                 return Ok(None);
             };
-            let template = match crate::route::template(&self.core, &self.login.database, rasterizeddb_router::rshard::Source::Parse, &one, home).await {
-                Ok(t) => t,
+            let source = rasterizeddb_router::rshard::Source::Parse;
+            let template = match crate::route::template(&self.core, &self.login.database, &self.schema, source, &one, home).await {
+                Ok(r) => {
+                    self.decided_by(source, one.as_str().into(), r.clone());
+                    r.template.clone()
+                }
                 Err(_) => return Ok(None),
             };
             let shard = match template {
@@ -1258,8 +1414,11 @@ impl Session {
             return Ok(Some(Outcome::Done { error: true }));
         }
         let _ = conn;
-        self.core.counters.borrow_mut().fan_outs += 1;
         let shards: Vec<u32> = groups.keys().copied().collect();
+        if !self.schema_ready(&shards).await {
+            return Ok(Some(Outcome::Retry));
+        }
+        self.core.counters.borrow_mut().fan_outs += 1;
         // One shard outside a block: one INSERT is atomic there by itself.
         let implicit = if shards.len() > 1 { self.begin_implicit() } else { false };
         if (implicit || self.txn.status != b'I')
@@ -1285,7 +1444,7 @@ impl Session {
             pg::encode_describe(&mut d, kind);
             pg::encode_sync(&mut d);
             let mut req = Vec::new();
-            Request::encode_pg(&mut req, id, map.epoch(), &d);
+            self.encode_checked(&mut req, first, id, map.epoch(), &d);
             match collect_pg(self.core.clone(), first, id, req).await {
                 Ok(bytes) => {
                     if let Some((_, m)) = pg::messages(&bytes).find(|(t, _)| *t == b'E') {
@@ -1329,7 +1488,7 @@ impl Session {
                 vs.parsed.remove("");
             }
             let mut req = Vec::new();
-            Request::encode_pg(&mut req, id, map.epoch(), &b);
+            self.encode_checked(&mut req, *s, id, map.epoch(), &b);
             handles.push((*s, tokio::task::spawn_local(crate::meter::carry(collect_pg(self.core.clone(), *s, id, req)))));
         }
         let mut replies = Vec::with_capacity(handles.len());
@@ -1442,9 +1601,21 @@ impl Session {
         );
         // A keyed INSERT: rows split by key. A write that fans out with no
         // key: a reference table, every row to every shard.
-        let (key, family, broadcast) = match crate::route::template(&self.core, &self.login.database, rasterizeddb_router::rshard::Source::Parse, &probe, home).await {
-            Ok(rasterizeddb_router::rshard::RouteTemplate::Param { index, family }) => (index as usize, family, false),
-            Ok(rasterizeddb_router::rshard::RouteTemplate::FanOut { writes: true, .. }) => (0, rasterizeddb_router::KeyFamily::Integer, true),
+        self.decisions.clear();
+        let source = rasterizeddb_router::rshard::Source::Parse;
+        let Ok(r) = crate::route::template(&self.core, &self.login.database, &self.schema, source, &probe, home).await else {
+            return Ok(None);
+        };
+        self.decided_by(source, probe.as_str().into(), r.clone());
+        // Its rows go out later, shard by shard, and none is taken back: every
+        // shard is asked now.
+        let every: Vec<u32> = map.shards().iter().map(|s| s.id).collect();
+        if !self.schema_ready(&every).await {
+            return Ok(Some(Outcome::Retry));
+        }
+        let (key, family, broadcast) = match r.template {
+            rasterizeddb_router::rshard::RouteTemplate::Param { index, family } => (index as usize, family, false),
+            rasterizeddb_router::rshard::RouteTemplate::FanOut { writes: true, .. } => (0, rasterizeddb_router::KeyFamily::Integer, true),
             _ => return Ok(None),
         };
         if self.txn.status == b'E' {
@@ -1600,8 +1771,11 @@ impl Session {
             q.extend_from_slice(statement.as_bytes());
             q.push(0);
             let mut req = Vec::new();
-            Request::encode_pg(&mut req, id, epoch, &q);
-            let reply = collect_pg(self.core.clone(), s, id, req).await?;
+            self.encode_checked(&mut req, s, id, epoch, &q);
+            let reply = collect_pg(self.core.clone(), s, id, req).await.map_err(|(code, m)| {
+                // The client's rows are gone by now: it starts the COPY over.
+                (if code.as_bytes() == SCHEMA_MOVED { "40001".to_string() } else { code }, m)
+            })?;
             if let Some((_, m)) = pg::messages(&reply).find(|(t, _)| *t == b'E') {
                 return Err((pg::error_sqlstate(m).unwrap_or("XX000").to_string(), format!("shard {s}: {}", pg::error_message(m).unwrap_or_default())));
             }
@@ -2093,9 +2267,17 @@ impl Session {
     async fn partitioned(&mut self, table: &str, home: u32) -> bool {
         let probe = format!("SELECT count(*) FROM {}", quote_ident(table));
         matches!(
-            crate::route::template(&self.core, &self.login.database, rasterizeddb_router::rshard::Source::Shape, &probe, home).await,
+            crate::route::template(&self.core, &self.login.database, &self.schema, rasterizeddb_router::rshard::Source::Shape, &probe, home).await.map(|r| r.template.clone()),
             Ok(rasterizeddb_router::rshard::RouteTemplate::FanOut { .. })
         )
+    }
+
+    /// One batch for `shard`'s session, which the shard refuses when its
+    /// schema is not the one the batch was routed by.
+    fn encode_checked(&self, req: &mut Vec<u8>, shard: u32, id: u64, epoch: u64, msgs: &[u8]) {
+        Request::begin_pg(req, true, self.checked(shard), id, epoch);
+        req.extend_from_slice(msgs);
+        Request::finish_pg(req);
     }
 
     fn partial(&mut self, code: &str, message: &str, applied: &[u32]) -> Outcome {
@@ -2104,6 +2286,7 @@ impl Session {
         } else {
             format!("{message}; the write already applied on shards {applied:?} and is not undone there")
         };
+        let code = if !applied.is_empty() && code.as_bytes() == SCHEMA_MOVED { "40001" } else { code };
         self.error_ready(code, &msg);
         Outcome::Done { error: true }
     }
@@ -2163,6 +2346,17 @@ fn bind_tail(text: &str, bind: &pg::BindAll) -> Option<String> {
 }
 
 /// A simple Query message for `sql`.
+/// Whether a block's opening messages begin it REPEATABLE READ and READ ONLY.
+fn begins_a_snapshot(opening: &[u8]) -> bool {
+    let Some(text) = pg::messages(opening).next().and_then(|(_, m)| pg::query_text(m)) else {
+        return false;
+    };
+    let words: Vec<String> =
+        text.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).map(str::to_ascii_uppercase).collect();
+    let has = |pair: [&str; 2]| words.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]);
+    has(["REPEATABLE", "READ"]) && has(["READ", "ONLY"])
+}
+
 fn query_message(sql: &str) -> Vec<u8> {
     let mut m = Vec::with_capacity(sql.len() + 6);
     push_query(&mut m, sql);

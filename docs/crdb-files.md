@@ -1,7 +1,7 @@
 # `.crdb` files (preview)
 
-> **Preview**, like the [columnar tables](columnar-tables.md) they come from: read the known
-> faults there first. Keep a file until you have checked that its rows arrived.
+> **Preview**, like the [columnar tables](columnar-tables.md) they come from: read the limits
+> there first. Keep a file until you have checked that its rows arrived.
 
 A `.crdb` file holds a table's rows column by column, encoded as the server's columnar tables
 hold them and compressed once more. It carries rows from one database to another, or out of a
@@ -34,6 +34,11 @@ renames it into place, and only then commits. With `drain`, a failure before the
 the table as it was. If the commit's own answer is lost, the file exists and the rows may
 too: import such files with `once`, so a second import of the same file takes nothing. The disk space
 of drained rows comes back later, in the background.
+
+**A drain does not replace a file.** The file may be the only copy of its rows, so with `drain` an export
+to a path that already has a file fails and deletes nothing. Give each file a name of its own, or allow
+it with `replace` (`Export::replace`, `Replace`, `{ replace: true }`). An export without `drain` replaces
+the file.
 
 The same calls work against the embedded engine (`rasterizeddb_embedded`), which is how a
 program writes `.crdb` files without a server: insert into a column-only table, then export
@@ -88,22 +93,29 @@ IMPORT CRDB INTO events FROM pieces [ONCE] [SET (column = value, …)] [PUBLISH 
 `EXPORT` creates the pieces table and fills it; read it with
 `SELECT piece FROM pieces ORDER BY seq` and write the bytes one after the other. For `IMPORT`,
 create the table and insert the file's bytes in pieces of any size, in order. Dropping the
-pieces table is the client's.
+pieces table is the client's. `COPY` does the same without a table of pieces: see
+[With COPY](#with-copy).
 
 | Clause | Meaning |
 |---|---|
-| `DRAIN` | Deletes the exported rows in the same transaction. Inside `BEGIN … COMMIT`, read the pieces and make the file durable before `COMMIT`. Any table but a plain column-only one is locked against writes (each partition too) until the transaction ends, so writers wait and no change is lost; the drain itself waits for writes already under way, and fails with `40001` if its snapshot is older than one of them. |
+| `DRAIN` | Deletes the exported rows in the same transaction. Inside `BEGIN … COMMIT`, read the pieces and make the file durable before `COMMIT`. Any table but a plain column-only one is locked against writes (each partition too) until the transaction ends, so writers wait and no change is lost; the drain itself waits for writes already under way, and fails with `40001` if its snapshot is older than one of them. A column-only table with triggers, or on a node that replicates, is locked too. See also [Replication](#replication). |
 | `META '<hex>'` | A block of your own in the file's header, at most 1 MiB, kept byte for byte and never read by the server. |
 | `FILE ID '<hex>'` | The file's 16-byte id (a UUID works). A random one otherwise. |
-| `ONCE` | A file id is taken once per table. A repeat is answered `IMPORT 0`; psql shows the notice about it only inside a `BEGIN … COMMIT` block. See [What `ONCE` remembers](#what-once-remembers). |
+| `ONCE` | A file id is taken once per table. A repeat is answered `IMPORT 0`, with a notice that names the file. See [What `ONCE` remembers](#what-once-remembers). |
 | `SET (…)` | Gives a column one value in every imported row: a number, a quoted string, `TRUE`, `FALSE`, `NULL` (each perhaps with a `::type`), or `now()`. |
-| `PUBLISH TO topic` | Sends one broker message to `topic` when the import has committed: a JSON object with `table`, `file_id`, `sha256`, `rows`, `made_at` and `meta`. |
+| `PUBLISH TO topic` | Sends one broker message to `topic` when the import has committed: a JSON object with `table`, `file_id`, `sha256`, `rows`, `made_at` and `meta`. The message is stored with the import, so a server that stops right after the commit sends it at its next start, once. An import ended with `PREPARE TRANSACTION` sends it at `COMMIT PREPARED`. A rollback, or a repeat under `ONCE`, sends none. A topic the role may not write to is refused with `42501`, one that does not exist with `42704`. |
 
 ### What `ONCE` remembers
 
 The file's id, for the table, and nothing about the rows: the same rows in a file with
 another id are taken again, and other rows under a known id are not taken.
 
+- An import without `ONCE` is remembered too (not one into a temporary table). A later import of
+  the same file with `ONCE` takes nothing, also when the rows were deleted since. Two imports
+  without `ONCE` are two copies.
+- When two sessions import the same file with `ONCE` at once, the second waits for the first. It
+  answers `IMPORT 0` if the first commits, and takes the file if the first rolls back.
+- An import that fails or is rolled back is not remembered.
 - A table is one table however its name is written (`bill`, `BILL`, `"Bill"`, `public.bill`).
   A rename keeps the memory.
 - A partition shares its parent's memory: a file imported into the table by name is not taken
@@ -112,6 +124,14 @@ another id are taken again, and other rows under a known id are not taken.
   rows it already holds would be taken again.
 - Dropping the table drops the memory. Dropping a partition (by hand or by `retention`) and
   `TRUNCATE` do not: the files whose rows went are still known, and are not taken again.
+
+`pg_dump` carries this memory as the rows of a table named `rdb_imported_files`. Restore it with the
+rest, and `ONCE` asks that table too. Things to know:
+
+- The table counts when its owner is a superuser or owns the table the file goes into. Otherwise
+  the import sends a `WARNING` and takes the file.
+- A dump of the schema alone, or of single tables (`pg_dump -t`), does not carry the list.
+- If you have a table of your own named `rdb_imported_files`, the list is left out of the dump.
 
 ## With COPY
 
@@ -124,9 +144,28 @@ enough:
 ```
 
 `COPY table TO STDOUT (FORMAT crdb)` and `COPY table FROM STDIN (FORMAT crdb)` are the same
-from any driver that speaks the COPY protocol; the stream is the file's bytes. It takes a
-whole table: no column list, no query, and no file on the server's own disk. The options of the
-statements above (`DRAIN`, `META`, `ONCE`, `SET`, `PUBLISH TO`) are not available through `COPY`.
+from any driver that speaks the COPY protocol; the stream is the file's bytes. The server keeps
+no second copy of the file.
+
+The options of the statements above go in the brackets. Two are spelled with an underscore,
+`FILE_ID` and `PUBLISH_TO`:
+
+```sql
+COPY events TO STDOUT (FORMAT crdb, DRAIN, META '<hex>', FILE_ID '<hex>');
+COPY events FROM STDIN (FORMAT crdb, ONCE, SET (site = 'north', taken_at = now()), PUBLISH_TO imports);
+```
+
+- **`DRAIN`** runs only inside `BEGIN … COMMIT` (`25P01` otherwise). Commit when the file is on
+  your disk; a rollback keeps the rows.
+- **`ONCE`** answers a repeat with `COPY 0`.
+- **A column list** chooses columns. `COPY events (id, note) TO STDOUT (FORMAT crdb)` writes a file with
+  those columns, in that order. `COPY events (id, note) FROM STDIN (FORMAT crdb)` takes those columns
+  of the file and skips the others; one the file does not have is refused (`42703`). `DRAIN` takes no
+  column list (`0A000`).
+- **A query** is refused: `COPY (SELECT …) TO STDOUT (FORMAT crdb)` answers `0A000`. Make a table
+  `USING column_only`, insert the query's rows, and copy that table.
+- A file on the server's own disk cannot be named, and the options of other formats
+  (`DELIMITER`, `HEADER`) are refused (`0A000`).
 
 ## How columns are matched
 
@@ -135,38 +174,62 @@ of the table that the file does not have takes its default, or NULL; if it is `N
 with no default and no `SET`, the file is refused. Types may differ where a cast exists
 (`integer` into `bigint`).
 
+Imported rows are checked as an `INSERT` checks them: `NOT NULL`, `CHECK`, domain checks and the
+table's `INSERT` triggers. A file imported into one partition must hold only rows of that partition
+(`23514` otherwise); import it into the parent to have the rows placed. If the file lacks the
+partition key and the key has a default, import into the parent or give the key with `SET`.
+
 ## What it costs
 
-A column-only table (`USING column_only`) gives and takes its row groups as they are stored,
-with nothing decoded, when the column types match and no `SET` is given. Every other case
-(a row table, a columnar table, a partitioned or analytics table, different types, `SET`,
-defaults) goes through a column-only table made for the statement and dropped by it, which
-costs one extra copy of the rows.
+A column-only table (`USING column_only`) gives its row groups as they are stored, with nothing
+decoded. It takes a file's row groups the same way when the column types match, no `SET` is given, no
+column that the file lacks has a default, and the table has no `CHECK` constraint, no trigger and is
+not a partition. Every other case (a row table, a columnar table, a partitioned or analytics table, and
+a `DRAIN` of a column-only table that has triggers or is on a node that replicates) goes through a
+column-only table made for the statement and dropped by it, which costs one extra copy of the rows.
 
-While the database is replicated (a replica, a shard's Raft group or a change stream is
-attached), an import sends its rows on as `INSERT` statements of their values, and a drain
-as a `DELETE`, so every node and consumer gets them. That path holds the file's rows in
-memory as text while it runs and is several times slower.
+An export has all rows of another session's statement or none, also from an analytics table that
+is being loaded. An export with `DRAIN`, and an import, wait for a `LOCK TABLE` on the table.
 
-An import is all or nothing. A damaged, cut or extended file is refused and nothing of it is
+An import is all or nothing. A damaged, cut or extended file is refused (`22P04`) and nothing of it is
 stored.
+
+## Replication
+
+**Change streams.** With a logical replication slot, imports and drains of a column-only table still
+move whole row groups, and the stream is told of every row. The changes of one transaction are held
+in memory for the stream until it commits.
+
+**Replicas.** On a node that replicates to peers, an import sends its rows on as `INSERT`
+statements. On the node itself a file still goes into a column-only table as row groups when nothing
+has to be computed or checked for a row. Every other import there, and every import on a shard with
+Raft, goes row by row and is several times slower. In all these cases the file's rows are held in memory
+until the import commits.
+
+- Import a file on one node. When two nodes import the same file with `ONCE` before either has heard
+  of the other, its rows are there once. If one of the two imports is without `ONCE`, there can be two
+  copies.
+- Do not give two different files the same id. If two nodes import such files with `ONCE`, the
+  replication stream between them stops.
+- An export with `DRAIN` deletes on the peers exactly the rows that are in the file, by their key.
+  It is refused (`0A000`) when the table has no key, has `DELETE` triggers, or has a row with a NULL in
+  its key. A column-only table has no key, so it cannot be drained there. Export without `DRAIN`
+  and delete the rows with a statement.
 
 ## Limits
 
-- A JSON or JSONB column of a row table or a columnar table travels as its text: the file says
-  `TEXT`. A column-only table writes it as it is stored. Either file goes into a `JSON`, `JSONB` or
-  `TEXT` column of any kind of table.
-- A file with a `TIME`, `TIMETZ`, `INTERVAL`, `POINT`, `LINE`, `LSEG`, `BOX` or `CIRCLE` column cannot be
-  imported into a row table or a columnar table. Import it into a column-only table with the same
-  columns and types, without `SET`, then `ALTER TABLE … SET ACCESS METHOD heap`.
-- The pieces pass through the write-ahead log like any rows, so for the length of the
-  transaction the file is stored a second time.
-- A `PUBLISH TO` message is sent after the commit. If the server stops between the two, the
-  import stands and the message is missing. A transaction ended with `PREPARE TRANSACTION`
-  sends none.
+- A `JSON` or `JSONB` column is in the file as it is declared, and goes into a `JSON`, `JSONB` or `TEXT`
+  column of any kind of table. A column that `--json-shadow-tables` keeps in a second table is written
+  as `JSONB`. Files that hold documents as `TEXT`, as 1.2.9 writes them from a row table, are still
+  taken. A 1.2.9 server run with `--json-shadow-tables` refuses a file with a `JSONB` column.
+- The pieces of `EXPORT CRDB` and `IMPORT CRDB` pass through the write-ahead log like any rows, so
+  the file is stored a second time until the pieces table is dropped. `COPY` has no pieces.
+- An export or import that needs the extra copy described in [What it costs](#what-it-costs) cannot be
+  part of a `PREPARE TRANSACTION` (`0A000`). One directly from or into a column-only table can.
 - The role that runs the statement needs `SELECT` on the whole table to export it (and
   `DELETE`, for `DRAIN`), `INSERT` on the whole table to import into it, `SELECT` on the pieces
   table it imports from, and `CREATE` on the schema for the pieces table an export makes, which
-  the role then owns. Rights on some columns only are not enough.
+  the role then owns. Rights on some columns only are not enough,
+  except for a `COPY … TO` with a column list, which needs `SELECT` on those columns.
 - A role that a row-level security policy holds on the table is refused (`0A000`): a file
   carries rows whole, past the policies.

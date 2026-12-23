@@ -424,7 +424,7 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                     && !sql[i..].trim_start().starts_with("::")
                     && compared_in_a_where(&out[..value_at])
                     && crate::core::value_codec::parse_timestamp_us(&crate::core::value_codec::unquote_sql(&out[value_at..]))
-                        .is_some_and(|us| us.rem_euclid(86_400_000_000) != 0)
+                        .is_some_and(|us| crate::core::session_zone::current().to_local(us).rem_euclid(86_400_000_000) != 0)
                 {
                     out.push_str("::");
                     out.push_str(stamp);
@@ -1117,7 +1117,10 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
             // says why): into a text column it is shown as PostgreSQL shows it.
             let rendered = us.map(|us| {
                 if oid == OID_TIMESTAMPTZ {
-                    crate::core::value_codec::format_timestamptz_us(us)
+                    // The session's wall clock and its offset: the instant
+                    // for a `timestamptz` column, the local time for a
+                    // `timestamp` one.
+                    crate::core::value_codec::show_timestamptz_us(us)
                 } else {
                     crate::core::value_codec::format_timestamp_us(us)
                 }
@@ -1165,11 +1168,14 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
             }
             Ok(quote_literal(&format_uuid(raw)))
         }
+        // As a text one: with its offset, or a `timestamp`'s bare.
         OID_TIMESTAMP | OID_TIMESTAMPTZ => {
             // Checked: a value near the type's end (PostgreSQL's infinity)
             // would wrap to an unrelated instant and be stored as it.
             let us = be_i64(raw)?.checked_add(PG_EPOCH_OFFSET_US).ok_or("timestamp out of range")?;
-            Ok(quote_literal(&format_timestamp_us(us)))
+            // (A bare one under UTC, where both readings are the same.)
+            let zoned = oid == OID_TIMESTAMPTZ && !crate::core::session_zone::current().is_utc();
+            Ok(quote_literal(&if zoned { crate::core::value_codec::show_timestamptz_us(us) } else { format_timestamp_us(us) }))
         }
         OID_DATE => {
             // Days since 2000-01-01.

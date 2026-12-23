@@ -134,6 +134,18 @@ public class LiveFeatureTests(ServerFixture servers)
             Assert.Equal(new FileInfo(path).Length, written.Bytes);
             Assert.Equal(id, written.FileId);
             Assert.False(File.Exists(path + ".part"));
+
+            // The file holds the only copy of the rows: another drain leaves it, and the table, alone.
+            await Run(connection, $"INSERT INTO {from} VALUES (1, NULL, 'later')");
+            var before = await File.ReadAllBytesAsync(path);
+            await Assert.ThrowsAsync<IOException>(() => connection.Admin.ExportCrdbAsync(from, path, new RasterizedDbCrdbExport { Drain = true }));
+            Assert.Equal(before, await File.ReadAllBytesAsync(path));
+            await using (var kept = new RasterizedDbCommand($"SELECT count(*) FROM {from}", connection))
+            {
+                Assert.Equal(1L, await kept.ExecuteScalarAsync());
+            }
+
+            await Run(connection, $"DELETE FROM {from}");
             await using (var left = new RasterizedDbCommand($"SELECT count(*) FROM {from}", connection))
             {
                 Assert.Equal(0L, Convert.ToInt64(await left.ExecuteScalarAsync()));

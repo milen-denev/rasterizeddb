@@ -47,6 +47,7 @@ pub(super) fn config(s3: &fake_s3::FakeS3, snapshot_interval_secs: u64) -> Backu
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
         incremental_chunk_bytes: 0,
+        options: Default::default(),
     }
 }
 

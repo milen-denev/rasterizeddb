@@ -44,11 +44,12 @@ pub const MAX_DECIMAL_SCALE: u16 = 30;
 /// (`value_codec::hold_declared_numeric`).
 pub const SCALED_SLOT_PRECISION: u16 = 38;
 
-/// Whether a NUMERIC column with the declaration `precision` (`None` for
-/// none) keeps each value at its own scale rather than in units at its
-/// declared one.
-pub fn numeric_keeps_own_scale(precision: Option<u16>) -> bool {
-    precision.is_none_or(|p| p > SCALED_SLOT_PRECISION)
+/// Whether a NUMERIC column declared with this precision and scale (`None`
+/// for none) keeps each value at its own scale rather than in units at its
+/// declared one: past 38 digits, past the 30 places the units leave room
+/// for, or with more places than digits (`numeric(3, 5)`: under 0.01).
+pub fn numeric_keeps_own_scale(declared: Option<(u16, u16)>) -> bool {
+    declared.is_none_or(|(p, s)| p > SCALED_SLOT_PRECISION || s > MAX_DECIMAL_SCALE || s > p)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +329,19 @@ pub fn parse_array_element(declared: &str) -> Option<TextTypmod> {
             None => None,
         },
         t => element_typmod(t.to_byte(), modifier).or_else(|| element_typmod(t.to_byte(), None)),
+    }
+}
+
+/// Why an array type's element modifier cannot be kept, if it cannot:
+/// recorded without it, the array took any value and said nothing.
+pub fn array_element_refusal(declared: &str) -> Option<String> {
+    let upper = declared.trim().to_ascii_uppercase();
+    match parse_numeric_modifier(array_base(&upper)?)? {
+        Err(reason) => Some(reason),
+        Ok((_, scale)) if scale > SCALED_SLOT_PRECISION => {
+            Some(format!("a scale of {scale} on the elements of an array is not supported yet: at most {SCALED_SLOT_PRECISION}"))
+        }
+        Ok(_) => None,
     }
 }
 
@@ -1141,16 +1155,10 @@ pub fn precision_of(column: &str, modifiers: &[TypeModifier]) -> Option<u32> {
 /// Returns `None` when the type carries no modifier, which is the ordinary
 /// case and means the column keeps the default scale.
 ///
-/// A precision past [`SCALED_SLOT_PRECISION`] keeps each value at its own
-/// scale (`numeric_keeps_own_scale`), so its scale is not held to the 30
-/// places sixteen bytes of units leave.
+/// A declaration sixteen bytes of units do not hold keeps each value at its
+/// own scale (`numeric_keeps_own_scale`).
 pub fn parse_numeric_modifier(declared: &str) -> Option<Result<(u16, u16), String>> {
-    match parse_numeric_modifier_within(declared, 1000)? {
-        Ok((p, s)) if p <= SCALED_SLOT_PRECISION && s > MAX_DECIMAL_SCALE => {
-            parse_numeric_modifier_within(declared, MAX_DECIMAL_SCALE)
-        }
-        other => Some(other),
-    }
+    parse_numeric_modifier_within(declared, 1000)
 }
 
 /// [`parse_numeric_modifier`] for a cast, which keeps no column: PostgreSQL's
@@ -1183,6 +1191,10 @@ fn parse_numeric_modifier_within(declared: &str, max_scale: u16) -> Option<Resul
     let scale = match parts.next() {
         Some(s) => match s.trim().parse::<u16>() {
             Ok(v) => v,
+            // PostgreSQL 15 on rounds to tens, hundreds …: no column here does.
+            Err(_) if s.trim().parse::<i32>().is_ok_and(|v| (-1000..0).contains(&v)) => {
+                return Some(Err(format!("a negative NUMERIC scale ({}) is not supported yet", s.trim())));
+            }
             Err(_) => return Some(Err(format!("'{}' is not a scale", s.trim()))),
         },
         // `NUMERIC(10)` means ten digits and no fractional part.
@@ -1191,18 +1203,11 @@ fn parse_numeric_modifier_within(declared: &str, max_scale: u16) -> Option<Resul
     if parts.next().is_some() {
         return Some(Err(format!("'{}' has too many type modifiers", text)));
     }
-    if scale > precision {
-        return Some(Err(format!(
-            "NUMERIC scale {} is larger than its precision {}",
-            scale, precision
-        )));
+    if !(1..=1000).contains(&precision) {
+        return Some(Err(format!("NUMERIC precision {precision} must be between 1 and 1000")));
     }
     if scale > max_scale {
-        return Some(Err(format!(
-            "a scale of {} is more than this engine stores: a decimal is held in 38 digits, \
-             so at most {} may be fractional",
-            scale, max_scale
-        )));
+        return Some(Err(format!("NUMERIC scale {scale} must be between -1000 and {max_scale}")));
     }
     Some(Ok((precision, scale)))
 }
@@ -1285,8 +1290,13 @@ mod tests {
     fn an_impossible_modifier_is_refused() {
         // Refused rather than clamped: storing fewer places than the column
         // declares would round every value on the way in and report success.
-        assert!(parse_numeric_modifier("NUMERIC(38, 37)").unwrap().is_err());
-        assert!(parse_numeric_modifier("NUMERIC(4, 6)").unwrap().is_err());
+        assert!(parse_numeric_modifier("NUMERIC(4, 1001)").unwrap().is_err());
+        assert!(parse_numeric_modifier("NUMERIC(4, -2)").unwrap().is_err());
+        // Kept at each value's own scale, where the units have no room.
+        for (declared, own) in [("NUMERIC(38, 37)", true), ("NUMERIC(4, 6)", true), ("NUMERIC(39, 2)", true), ("NUMERIC(38, 30)", false)] {
+            let parsed = parse_numeric_modifier(declared).unwrap().unwrap();
+            assert_eq!(numeric_keeps_own_scale(Some(parsed)), own, "{declared}");
+        }
     }
 
     /// PostgreSQL 17's assignment and explicit-cast rules for `character(n)`

@@ -561,6 +561,12 @@ fn is_session_statement(stmt: &str) -> bool {
         && crate::core::rql::lexer_s1::recognize_query_purpose(stmt).is_none()
 }
 
+/// Whether a session with this mode ([`NativeSession::with_mode`]) has a
+/// transaction block open.
+pub(crate) fn block_open(mode: &AtomicU8) -> bool {
+    mode.load(Ordering::Acquire) & IN_BLOCK != 0
+}
+
 /// One native-protocol connection's session.
 pub(crate) struct NativeSession {
     database: Arc<Database>,
@@ -591,7 +597,9 @@ pub(crate) struct NativeSession {
     /// [`IN_BLOCK`], [`HELD`], [`POISONED`], [`ENDED`]: read without the
     /// lock, so a statement with none of them set pays an atomic load and
     /// nothing else. Shared with what ends the session
-    /// (`SessionCancel::when_terminated`), as `state` is.
+    /// (`SessionCancel::when_terminated`), as `state` is, and with the
+    /// listener, which closes connections outside a block first when it
+    /// stops ([`Self::with_mode`]).
     mode: StdArc<AtomicU8>,
     /// The session's state, made by the first statement that needs one and
     /// let go once nothing of it lasts. A request takes it with `try_lock`.
@@ -705,6 +713,13 @@ impl NativeSession {
     /// `None` is no bound.
     pub(crate) fn with_statement_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
         self.statement_timeout_ms = super::native_statement_limit(timeout).map(|t| (t.as_millis() as u64).max(1));
+        self
+    }
+
+    /// Keeps what holds the session in `mode`, for the listener to read
+    /// ([`block_open`]).
+    pub(crate) fn with_mode(mut self, mode: StdArc<AtomicU8>) -> Self {
+        self.mode = mode;
         self
     }
 
@@ -1119,6 +1134,11 @@ impl NativeSession {
                 // Row-level security's statements (`rql::policies`).
                 || crate::core::rql::policies::parse_policy_statement(stmt).is_some()
         };
+        // The statements of a settling table: the engine has none of them.
+        #[cfg(feature = "columnar")]
+        if !begins_with_data_verb(stmt) && super::declared_partition_statements::settling::parse(stmt).is_some() {
+            return true;
+        }
         // A correlated scalar subquery and a derived table are both written
         // in parentheses: a statement with none has neither, and is not
         // searched for them keyword by keyword.
@@ -1152,9 +1172,11 @@ impl NativeSession {
         }
         let upper_head = stmt[..head_end].to_ascii_uppercase();
         // A table's row-level security policies are dropped with it and
-        // follow its columns' names (`policies::rename_column`).
+        // follow its columns' names (`policies::rename_column`), and so do
+        // the views that read it.
         if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
-            && database.has_table(crate::core::rql::policies::POLICY_TABLE)
+            && (database.has_table(crate::core::rql::policies::POLICY_TABLE)
+                || database.has_table(crate::core::rql::views::VIEW_TABLE))
         {
             return true;
         }
@@ -1289,7 +1311,7 @@ impl NativeSession {
     /// What of `state` outlives the request it just ran.
     fn lasts(&self, state: &SessionState) -> Lasts {
         // What a session of this connection starts with (`new_state`).
-        let (timeout, lock_timeout, shape_change, memory) = state.startup_settings;
+        let (timeout, lock_timeout, shape_change, memory, _) = state.startup_settings;
         let has = |key: &str| state.settings.contains_key(key);
         let held = state.session_user.is_some()
             || state.principal.name != self.user
@@ -1707,7 +1729,7 @@ impl NativeSession {
         &self,
         listener: Option<std::time::Duration>,
     ) -> crate::core::cancel::StatementCancel {
-        let (timeout, lock_timeout, _, memory) = self.role_settings.get().copied().unwrap_or_default();
+        let (timeout, lock_timeout, _, memory, _) = self.role_settings.get().copied().unwrap_or_default();
         let timeout = match timeout {
             Some(0) => None,
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
@@ -1748,7 +1770,7 @@ impl NativeSession {
         // The role's own settings over the listener's, as a PostgreSQL
         // session starts with them; `RESET ALL` comes back to them.
         if let Some(settings) = self.role_settings.get().copied() {
-            let (timeout, lock_timeout, shape_change, memory) = settings;
+            let (timeout, lock_timeout, shape_change, memory, zone) = settings;
             if timeout.is_some() {
                 state.statement_timeout_ms = timeout;
             }
@@ -1760,6 +1782,8 @@ impl NativeSession {
             state.startup_settings.1 = lock_timeout;
             state.startup_settings.2 = shape_change;
             state.startup_settings.3 = memory;
+            state.startup_settings.4 = zone;
+            state.read_zone();
         }
         state.startup_settings.0 = state.statement_timeout_ms;
         state.native = true;

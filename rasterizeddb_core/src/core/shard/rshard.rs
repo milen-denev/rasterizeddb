@@ -37,7 +37,7 @@ use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rasterizeddb_router::rshard::{
-    self, AuthKeys, FENCED, HELLO_FIRST, MOVED, Merge, PROTOCOL, PartReply, Refusal, Request, Response, SESSION_GONE,
+    self, AuthKeys, FENCED, HELLO_FIRST, MOVED, Merge, PROTOCOL, PartReply, Refusal, Request, Response, SCHEMA_MOVED, SESSION_GONE,
 };
 use rclite::Arc;
 use tokio::sync::Mutex;
@@ -322,6 +322,48 @@ struct VSession {
     /// What the large message being run was given
     /// (`core::large_memory`), until its reply has been read.
     room: Option<Room>,
+    /// The schema the gateway routes this session's statements by
+    /// (`Request::PinSchema`): the database's generation counter, and what
+    /// it read then.
+    pinned: Option<SchemaPin>,
+}
+
+/// What [`Request::PinSchema`] pinned a session to.
+struct SchemaPin {
+    generation: StdArc<cacheguard::CacheGuard<AtomicU64>>,
+    at: u64,
+}
+
+impl VSession {
+    /// The refusal of a statement routed by an earlier schema than the one
+    /// here now, before it did anything: one load.
+    fn schema_refusal(&self) -> Option<Response> {
+        let pin = self.pinned.as_ref()?;
+        (pin.generation.load(Ordering::Acquire) != pin.at)
+            .then(|| refuse(SCHEMA_MOVED, true, format!("the schema of database \"{}\" has changed since the statement was routed", self.database)))
+    }
+}
+
+/// Added to a database's generation in the versions gateways are told, so
+/// one from before a restart is never one of this process.
+fn schema_seed() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SEED.get_or_init(|| std::collections::hash_map::RandomState::new().build_hasher().finish())
+}
+
+async fn pin_schema(conn: &Conn, session: u64) -> Response {
+    let Some(s) = session_of(conn, session) else {
+        return refuse(SESSION_GONE, true, format!("session {session} is gone"));
+    };
+    let mut s = s.lock().await;
+    let Some(guard) = conn.catalog.connect(&s.database) else {
+        return refuse(*b"3D000", true, format!("database \"{}\" does not exist", s.database));
+    };
+    let generation = guard.database().schema_generation.clone();
+    let at = generation.load(Ordering::Acquire);
+    s.pinned = Some(SchemaPin { generation, at });
+    Response::Schema { version: schema_seed().wrapping_add(at) }
 }
 
 /// A gateway client's native connection on this shard.
@@ -485,7 +527,10 @@ async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
             let whole = pinned && crate::core::policy_hooks::placement().hosts_pinned_role(&database, "*");
             open_session(conn, session, &database, &role, params, whole).await
         }
-        Request::Pg { session, map_epoch, bytes, routed } => pg(conn, session, bytes, routed, map_epoch, served.map.epoch()).await,
+        Request::Pg { session, map_epoch, bytes, routed, checked } => {
+            pg(conn, session, bytes, routed, checked, map_epoch, served.map.epoch()).await
+        }
+        Request::PinSchema { session } => pin_schema(conn, session).await,
         Request::Reserve { session, bytes } => reserve(conn, session, bytes).await,
         Request::Coordinate { session, map_epoch, partials, bytes } => {
             if let Some(r) = epoch_refusal(map_epoch, served.map.epoch()) {
@@ -964,6 +1009,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
             owned: None,
             whole,
             room: None,
+            pinned: None,
         })),
     );
     if previous.is_some() {
@@ -1048,7 +1094,7 @@ async fn reserve(conn: &Conn, session: u64, bytes: u64) -> Response {
     Response::Done
 }
 
-async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch: u64, served_epoch: u64) -> Response {
+async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, checked: bool, map_epoch: u64, served_epoch: u64) -> Response {
     let bytes = message.as_slice();
     // Asked for before it was sent, or by a gateway that does not ask, now.
     let room = match bytes.len() >= large_memory::LARGE {
@@ -1083,6 +1129,15 @@ async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch
         };
         routed
     };
+    if checked {
+        // Unpinned: a session opened since the gateway's last look.
+        if s.pinned.is_none() {
+            return refuse(SCHEMA_MOVED, true, "the session has pinned no schema");
+        }
+        if let Some(r) = s.schema_refusal() {
+            return r;
+        }
+    }
     match last_tag(bytes) {
         None => return refuse(PROTOCOL, true, "a Pg request must carry whole frontend messages"),
         Some(b'H') => return refuse(*b"0A000", true, "a batch ending in Flush is not in rshard version 1; end it with Sync"),
@@ -1813,6 +1868,9 @@ async fn coordinate_given(conn: &Conn, session: u64, partials: Vec<Vec<u8>>, byt
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
     let mut s = s.lock().await;
+    if let Some(r) = s.schema_refusal() {
+        return r;
+    }
     s.owned = owned;
     s.finished = true;
     merge_partials(session, &mut s, partials, bytes).await
@@ -1977,6 +2035,9 @@ async fn exec_part(conn: &Conn, session: u64, merge: Merge, bytes: &[u8], owned:
             return refuse(SESSION_GONE, true, format!("session {session} is gone"));
         };
         let mut s = s.lock().await;
+        if let Some(r) = s.schema_refusal() {
+            return r;
+        }
         s.owned = owned;
         return match ext_top_part(&mut s, &st, &plan).await {
             Ok(p) => {
@@ -1993,6 +2054,9 @@ async fn exec_part(conn: &Conn, session: u64, merge: Merge, bytes: &[u8], owned:
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
     let mut s = s.lock().await;
+    if let Some(r) = s.schema_refusal() {
+        return r;
+    }
     s.owned = owned;
     if last_tag(bytes).is_none() {
         return refuse(PROTOCOL, true, "an ExecPart request must carry whole frontend messages");

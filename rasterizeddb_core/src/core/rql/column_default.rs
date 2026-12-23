@@ -580,13 +580,18 @@ fn evaluate_in(
         _ => None,
     };
     if let Some(micros) = clock.map(rounded) {
+        let zone = crate::core::session_zone::current();
+        let local = zone.to_local(micros);
         // A wall clock defaulting a `DATE` or a `TIME` column is that instant's
         // date or time of day, not the whole timestamp: the column's encoder
         // would refuse the full text, and `DEFAULT now()` on a date column is
         // ordinary enough that refusing it would be the wrong answer.
         return Ok(match db_type {
-            DbType::DATE => format!("'{}'", format_date_of(micros)),
+            DbType::DATE => format!("'{}'", format_date_of(local)),
             DbType::TIME | DbType::TIMETZ => format!("'{}'", format_time_of(micros, db_type)),
+            // The wall clock and its offset: a `timestamp` column keeps the
+            // first, a `timestamptz` one the instant.
+            _ if !zone.is_utc() => format!("'{}'", crate::core::value_codec::show_timestamptz_us(micros)),
             _ => format!(
                 "'{}'",
                 crate::core::value_codec::format_timestamp_us(micros)
@@ -596,7 +601,7 @@ fn evaluate_in(
 
     // The date and time of day on their own.
     if matches!(upper.as_str(), "CURRENT_DATE" | "CURRENT_DATE()") {
-        let micros = now_micros();
+        let micros = crate::core::session_zone::current().to_local(now_micros());
         return Ok(match db_type {
             // A date default on a timestamp column is that date at midnight,
             // which is what PostgreSQL's own cast does.
@@ -653,8 +658,20 @@ fn evaluate_in(
         return Ok(if upper == "TRUE" { "1" } else { "0" }.to_string());
     }
 
-    // A quoted literal is already in the form an insert takes.
+    // A quoted literal is already in the form an insert takes. A timestamp's
+    // names the same instant whoever inserts: a bare one is UTC's.
     if text.starts_with('\'') && text.ends_with('\'') && text.len() >= 2 {
+        if *db_type == DbType::DATETIME && !crate::core::session_zone::current().is_utc() {
+            let inner = crate::core::value_codec::unquote_sql(text);
+            let read = |text: &str| crate::core::session_zone::in_utc(|| crate::core::value_codec::parse_timestamp_us(text));
+            // One with an offset is as good as written: a `timestamp` column
+            // keeps its wall clock.
+            if let Some(us) = read(&inner)
+                && crate::core::value_codec::parse_timestamp_local_us(&inner) == Some(us)
+            {
+                return Ok(format!("'{}'", crate::core::value_codec::format_timestamptz_us(us)));
+            }
+        }
         return Ok(text.to_string());
     }
 
@@ -765,8 +782,11 @@ fn format_date_of(micros: i64) -> String {
 }
 
 /// The time of day of an instant, with the UTC offset when the column keeps
-/// one. The server reports `TimeZone=UTC`, so the offset is always `+00`.
+/// one, in the session's zone.
 fn format_time_of(micros: i64, db_type: &DbType) -> String {
+    let zone = crate::core::session_zone::current();
+    let east = zone.east_at(micros);
+    let micros = zone.to_local(micros);
     let of_day = micros.rem_euclid(86_400_000_000);
     let hours = of_day / 3_600_000_000;
     let minutes = (of_day % 3_600_000_000) / 60_000_000;
@@ -777,7 +797,9 @@ fn format_time_of(micros: i64, db_type: &DbType) -> String {
         out.push_str(format!(".{:06}", frac).trim_end_matches('0'));
     }
     if matches!(db_type, DbType::TIMETZ) {
-        out.push_str("+00");
+        let mut offset = Vec::with_capacity(9);
+        crate::core::session_zone::push_offset(east, &mut offset);
+        out.push_str(&String::from_utf8_lossy(&offset));
     }
     out
 }

@@ -26,6 +26,15 @@ const FILE: &str = "rdb_prepared";
 /// database: it is held for a small file's write, never for the rows' sync.
 static FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Held (shared) by each prepare and finish from the outcome it records to
+/// the file's line, and taken whole by a backup mark, which reads both at
+/// one instant (`backup::marks`).
+static GATE: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+pub(crate) fn prepared_gate() -> &'static parking_lot::RwLock<()> {
+    &GATE
+}
+
 /// The prepared transactions being finished, as `file path` + NUL + `gid`:
 /// a second `COMMIT PREPARED` (or `ROLLBACK PREPARED`) of one, sent while
 /// the first is still at work, is refused, not run beside it.
@@ -51,6 +60,23 @@ impl Drop for Finishing {
     }
 }
 
+/// The prepared transactions the database in `dir` recorded, by global id.
+pub(crate) fn prepared_in(dir: &std::path::Path) -> Result<BTreeMap<String, TxId>, String> {
+    let path = dir.join(FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut out = BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let (gid, tx) = line.rsplit_once(' ').ok_or_else(|| format!("{}: a malformed line", path.display()))?;
+        let tx: TxId = tx.parse().map_err(|_| format!("{}: a malformed id", path.display()))?;
+        out.insert(gid.to_string(), tx);
+    }
+    Ok(out)
+}
+
 impl Database {
     fn prepared_path(&self) -> Result<PathBuf, String> {
         let dir = self.location.as_deref().ok_or("a database in memory cannot prepare transactions")?;
@@ -60,18 +86,7 @@ impl Database {
     /// The prepared transactions by global id.
     pub fn prepared(&self) -> Result<BTreeMap<String, TxId>, String> {
         let path = self.prepared_path()?;
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        let mut out = BTreeMap::new();
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let (gid, tx) = line.rsplit_once(' ').ok_or_else(|| format!("{}: a malformed line", path.display()))?;
-            let tx: TxId = tx.parse().map_err(|_| format!("{}: a malformed id", path.display()))?;
-            out.insert(gid.to_string(), tx);
-        }
-        Ok(out)
+        prepared_in(path.parent().unwrap_or(std::path::Path::new(".")))
     }
 
     fn save_prepared(&self, all: &BTreeMap<String, TxId>) -> Result<(), String> {
@@ -95,7 +110,9 @@ impl Database {
     }
 
     /// Prepares block transaction `tx` under global id `gid` (module docs).
-    pub fn prepare_transaction(&self, tx: TxId, gid: &str) -> Result<(), String> {
+    /// Answers the shard's clock (`shard::clock`), 0 where commits are not
+    /// stamped.
+    pub fn prepare_transaction(&self, tx: TxId, gid: &str) -> Result<u64, String> {
         if gid.is_empty() || gid.len() > 200 || gid.chars().any(|c| c.is_control() || c == '\n') {
             return Err("42601: a transaction identifier is 1 to 200 printable characters".to_string());
         }
@@ -110,6 +127,7 @@ impl Database {
         self.transactions.check_ids_reserved(tx).map_err(|e| e.to_string())?;
         self.sync_other_locations().map_err(|e| e.to_string())?;
         self.sync_own_location().map_err(|e| e.to_string())?;
+        let _gate = GATE.read();
         self.transactions.prepare(tx).map_err(|e| format!("could not record the transaction prepared: {e}"))?;
         // Read again under the lock: another session may have prepared, or
         // finished, since the check above. On an error here the caller
@@ -120,12 +138,14 @@ impl Database {
             return Err(in_use());
         }
         all.insert(gid.to_string(), tx);
-        self.save_prepared(&all)
+        self.save_prepared(&all)?;
+        Ok(crate::core::shard::clock::note_prepared(self.id, tx))
     }
 
-    /// `COMMIT PREPARED 'gid'` (`commit`) or `ROLLBACK PREPARED 'gid'`: the
-    /// transaction it ended.
-    pub fn finish_prepared(&self, gid: &str, commit: bool) -> Result<TxId, String> {
+    /// `COMMIT PREPARED 'gid' [AT '<timestamp>']` (`commit`, with the
+    /// transaction's commit timestamp, `shard::clock`) or `ROLLBACK PREPARED
+    /// 'gid'`: the transaction it ended.
+    pub fn finish_prepared(&self, gid: &str, commit: bool, at: Option<u64>) -> Result<TxId, String> {
         let missing = || format!("42704: prepared transaction with identifier \"{gid}\" does not exist");
         let _claim = Finishing::claim(format!("{}\0{gid}", self.prepared_path()?.display()))
             .ok_or_else(|| format!("55000: prepared transaction \"{gid}\" is being finished by another session"))?;
@@ -133,11 +153,14 @@ impl Database {
             let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             *self.prepared()?.get(gid).ok_or_else(missing)?
         };
+        let _gate = GATE.read();
         if commit {
+            crate::core::shard::clock::note_decided(self.id, tx, at);
             let family = self.commit_written_transaction(tx).map_err(|e| e.to_string())?;
             drop(family);
         } else {
             self.abort_transaction(tx);
+            crate::core::shard::clock::note_undone(self.id, tx);
         }
         self.transactions.flush_deferred().map_err(|e| e.to_string())?;
         self.sync_own_location().map_err(|e| e.to_string())?;

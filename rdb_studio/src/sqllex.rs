@@ -478,26 +478,60 @@ pub fn identifier(kind: Kind, text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// The statement the cursor is in, as text, for running just that one.
+pub fn statement_at(text: &str, line: usize, column: usize) -> Option<String> {
+    statement_span(text, line, column).map(|span| text[span].to_string())
+}
+
+/// The statement the cursor is in, as the bytes it takes in `text`.
 ///
 /// Statements end at a `;` that is not inside a string, comment or quoted
 /// identifier. A cursor after the last `;` with nothing but whitespace or
 /// comments behind it means the statement just finished — `SELECT 1;|` runs
 /// `SELECT 1`, which is what someone who just typed the semicolon wants.
-pub fn statement_at(text: &str, line: usize, column: usize) -> Option<String> {
+pub fn statement_span(text: &str, line: usize, column: usize) -> Option<std::ops::Range<usize>> {
+    let starts = line_starts(text);
+    let cursor = starts.get(line).map_or(text.len(), |start| (start + column).min(text.len()));
+    let ranges = ranges(text);
+
+    let index = ranges
+        .iter()
+        .position(|&(from, to, _)| cursor >= from && cursor <= to && from != to)
+        .unwrap_or(ranges.len() - 1);
+    let chosen = ranges[..=index].iter().rev().find(|range| range.2)?;
+    trimmed(text, chosen.0, chosen.1)
+}
+
+/// Every statement in `text`, as the bytes it takes, without its `;`.
+pub fn statements(text: &str) -> Vec<std::ops::Range<usize>> {
+    ranges(text)
+        .into_iter()
+        .filter(|range| range.2)
+        .filter_map(|(from, to, _)| trimmed(text, from, to))
+        .collect()
+}
+
+/// The line and byte column of a byte in `text`, both from 0.
+pub fn position_of(text: &str, byte: usize) -> (usize, usize) {
+    let starts = line_starts(text);
+    let line = starts.partition_point(|start| *start <= byte).saturating_sub(1);
+    (line, byte.min(text.len()) - starts[line])
+}
+
+/// The byte a line and byte column are at.
+pub fn byte_at(text: &str, line: usize, column: usize) -> usize {
+    line_starts(text).get(line).map_or(text.len(), |start| (start + column).min(text.len()))
+}
+
+/// Every statement as a byte range, with whether it has anything in it other
+/// than comments.
+fn ranges(text: &str) -> Vec<(usize, usize, bool)> {
     let lexed = lex(text);
     let starts = line_starts(text);
-    let offset = |line: usize, column: usize| -> usize {
-        starts.get(line).map_or(text.len(), |start| (start + column).min(text.len()))
-    };
-    let cursor = offset(line, column);
-
-    // Every statement as a byte range, with whether it has anything in it
-    // other than comments.
     let mut ranges: Vec<(usize, usize, bool)> = Vec::new();
     let mut start = 0usize;
     let mut significant = false;
     for token in &lexed.tokens {
-        let at = offset(token.line, token.token.start);
+        let at = (starts[token.line] + token.token.start).min(text.len());
         if token.token.kind == Kind::Punct && lexed.text(token) == ";" {
             ranges.push((start, at + 1, significant));
             start = at + 1;
@@ -507,15 +541,15 @@ pub fn statement_at(text: &str, line: usize, column: usize) -> Option<String> {
         }
     }
     ranges.push((start, text.len(), significant));
+    ranges
+}
 
-    let index = ranges
-        .iter()
-        .position(|&(from, to, _)| cursor >= from && cursor <= to && from != to)
-        .unwrap_or(ranges.len() - 1);
-    let chosen = ranges[..=index].iter().rev().find(|range| range.2)?;
-    let sql = text[chosen.0..chosen.1].trim();
+fn trimmed(text: &str, from: usize, to: usize) -> Option<std::ops::Range<usize>> {
+    let raw = &text[from..to];
+    let from = from + (raw.len() - raw.trim_start().len());
+    let sql = raw.trim();
     let sql = sql.strip_suffix(';').unwrap_or(sql).trim_end();
-    (!sql.is_empty()).then(|| sql.to_string())
+    (!sql.is_empty()).then(|| from..from + sql.len())
 }
 
 fn line_starts(text: &str) -> Vec<usize> {
@@ -648,6 +682,25 @@ mod tests {
         let text = "select ';' as a; select 2";
         assert_eq!(statement_at(text, 0, 2).as_deref(), Some("select ';' as a"));
         assert_eq!(statement_at(text, 0, 20).as_deref(), Some("select 2"));
+    }
+
+    #[test]
+    fn a_script_splits_into_its_statements() {
+        let text = "select 1;\n-- note\nselect ';';\n\n;select 3";
+        let found: Vec<&str> = statements(text).into_iter().map(|span| &text[span]).collect();
+        assert_eq!(found, ["select 1", "-- note\nselect ';'", "select 3"]);
+        assert!(statements("-- nothing").is_empty());
+    }
+
+    #[test]
+    fn a_byte_has_a_line_and_a_column() {
+        let text = "ab\ncdé\nf";
+        assert_eq!(position_of(text, 0), (0, 0));
+        assert_eq!(position_of(text, 2), (0, 2));
+        assert_eq!(position_of(text, 3), (1, 0));
+        assert_eq!(position_of(text, text.len()), (2, 1));
+        assert_eq!(byte_at(text, 1, 2), 5);
+        assert_eq!(byte_at(text, 9, 0), text.len());
     }
 
     #[test]

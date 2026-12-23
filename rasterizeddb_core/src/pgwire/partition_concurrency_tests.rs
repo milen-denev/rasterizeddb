@@ -1,0 +1,510 @@
+//! Statements on a range-partitioned or an analytics table beside others
+//! that make and drop its partitions: writers of rows that span partitions
+//! never wait where neither the deadlock check nor a timeout finds them, and
+//! a read has all of what another statement wrote or none of it.
+
+use std::time::Duration;
+
+use super::correlated_subquery_tests::pg_rows;
+use super::owner_tests::{Session, ok, send, session};
+use super::*;
+use crate::core::mvcc::owner::{OwnerKind, StatementOwner};
+use crate::core::mvcc::table_locks::{LockOwner, TableMode};
+
+/// Long enough for a statement that does not wait to have finished.
+const SETTLE: Duration = Duration::from_millis(600);
+/// The bound on anything that should finish.
+const BOUND: Duration = Duration::from_secs(30);
+
+async fn db() -> Arc<Database> {
+    crate::replication::test_support::in_memory_database().await
+}
+
+type Running = tokio::task::JoinHandle<(Session, Result<usize, String>)>;
+
+fn spawn(db: &Arc<Database>, mut s: Session, sql: &str) -> Running {
+    let (db, sql) = (db.clone(), sql.to_string());
+    tokio::spawn(async move {
+        let out = send(&db, &mut s, &sql).await;
+        (s, out)
+    })
+}
+
+async fn within<T>(what: &str, f: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(BOUND, f).await.unwrap_or_else(|_| panic!("{what}: did not finish within {BOUND:?}"))
+}
+
+async fn keyed(db: &Arc<Database>, name: &str) -> Session {
+    let mut s = session(db);
+    ok(db, &mut s, &format!("CREATE ANALYTICS TABLE {name} (ts TIMESTAMPTZ NOT NULL, k INT, v BIGINT, PRIMARY KEY (ts, k)) WITH (partition_interval = '1 day')")).await;
+    ok(db, &mut s, &format!("INSERT INTO {name} VALUES ('2026-01-01 00:00:00+00', 1, 1)")).await;
+    s
+}
+
+fn upsert(name: &str, days: &[u32]) -> String {
+    let rows: Vec<String> = days.iter().map(|d| format!("('2026-01-{d:02} 00:00:00+00', 1, 1)")).collect();
+    format!("INSERT INTO {name} VALUES {} ON CONFLICT (ts, k) DO UPDATE SET v = {name}.v + excluded.v", rows.join(", "))
+}
+
+/// A statement that made a partition and then waits for a row of another one
+/// holds nothing on the partition it made: the transaction it waits for may
+/// write there. It held ACCESS EXCLUSIVE to its end, and as its row wait was
+/// another node of the wait-for graph than its table locks, the two waited
+/// for each other for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upserts_across_a_partition_being_made_do_not_wait_for_ever() {
+    let db = db().await;
+    let mut x = keyed(&db, "up").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, &upsert("up", &[1])).await;
+    let y = spawn(&db, session(&db), &upsert("up", &[1, 2]));
+    tokio::time::sleep(SETTLE).await;
+    assert!(!y.is_finished(), "the second upsert did not wait for the first one's row");
+    within("a write to the partition the waiting statement made", ok(&db, &mut x, &upsert("up", &[2]))).await;
+    ok(&db, &mut x, "COMMIT").await;
+    let (_, out) = within("the waiting upsert", y).await.unwrap();
+    out.unwrap();
+    assert_eq!(pg_rows(&db, &mut x, "SELECT sum(v)::text, count(*)::text FROM up").await[0], [Some("5".into()), Some("2".into())]);
+}
+
+/// Two blocks that each hold a row the other's statement needs, one of them
+/// through a statement of two partitions: 40P01 for one, and the other goes
+/// on. The statement's row wait and its table locks are one node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cycle_through_a_statement_of_several_partitions_is_found() {
+    let db = db().await;
+    let mut x = keyed(&db, "cy").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, &upsert("cy", &[1])).await;
+    // Holds ROW EXCLUSIVE on the table for its own statement, and waits for
+    // the row; `x` then waits for that lock.
+    let y = spawn(&db, session(&db), &upsert("cy", &[1, 2]));
+    tokio::time::sleep(SETTLE).await;
+    let (outcome, y) = within("the deadlock", async {
+        let locked = send(&db, &mut x, "LOCK TABLE cy IN SHARE MODE").await;
+        let _ = send(&db, &mut x, "ROLLBACK").await;
+        (locked, y.await.unwrap().1)
+    })
+    .await;
+    let failures = [&outcome, &y].into_iter().filter_map(|r| r.as_ref().err()).collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("40P01"), "{failures:?}");
+}
+
+/// The wait of the session that makes a partition beside a statement, and
+/// the wait of the next statement for its turn, end by `lock_timeout`, by
+/// `statement_timeout` and with the lock that is waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn making_a_partition_waits_as_any_lock_does() {
+    let db = db().await;
+    let mut s = keyed(&db, "mk").await;
+    // The name of the partition to be made, taken by someone else.
+    let other = StatementOwner { owner: LockOwner::autocommit(db.transactions.begin_owner()).unwrap(), kind: OwnerKind::Statement };
+    db.lock_table("mk_p20260102", Some(other), TableMode::AccessExclusive).await.unwrap();
+    let first = spawn(&db, session(&db), &upsert("mk", &[2]));
+    tokio::time::sleep(SETTLE).await;
+    assert!(!first.is_finished());
+    // The next one waits for the first one's turn.
+    ok(&db, &mut s, "SET lock_timeout = '300ms'").await;
+    let e = within("lock_timeout", send(&db, &mut s, &upsert("mk", &[2]))).await.unwrap_err();
+    assert!(e.contains("55P03"), "{e}");
+    ok(&db, &mut s, "SET lock_timeout = 0").await;
+    ok(&db, &mut s, "SET statement_timeout = '500ms'").await;
+    let e = within("statement_timeout", send(&db, &mut s, &upsert("mk", &[2]))).await.unwrap_err();
+    assert!(e.contains("57014"), "{e}");
+    db.row_locks.release_owner(other.owner);
+    within("the first statement", first).await.unwrap().1.unwrap();
+    // The maker itself, by its statement's timeout.
+    let other = StatementOwner { owner: LockOwner::autocommit(db.transactions.begin_owner()).unwrap(), kind: OwnerKind::Statement };
+    db.lock_table("mk_p20260103", Some(other), TableMode::AccessExclusive).await.unwrap();
+    let e = within("statement_timeout of the maker", send(&db, &mut s, &upsert("mk", &[3]))).await.unwrap_err();
+    assert!(e.contains("57014"), "{e}");
+    db.row_locks.release_owner(other.owner);
+    ok(&db, &mut s, "SET statement_timeout = 0").await;
+    within("after them", ok(&db, &mut s, &upsert("mk", &[3]))).await;
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM mk").await[0][0].as_deref(), Some("3"));
+}
+
+/// Many statements over the same two days while the days go by.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_upserts_over_new_partitions_all_finish() {
+    let db = db().await;
+    let mut s = keyed(&db, "ma").await;
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let (db, mut s) = (db.clone(), session(&db));
+        tasks.push(tokio::spawn(async move {
+            let mut added = 0u64;
+            for day in 2..12 {
+                for order in [[day, day + 1], [day + 1, day]] {
+                    match send(&db, &mut s, &upsert("ma", &order)).await {
+                        Ok(_) => added += 2,
+                        Err(e) => assert!(e.contains("40P01") || e.contains("40001"), "{e}"),
+                    }
+                }
+            }
+            added
+        }));
+    }
+    let mut added = 1;
+    for task in tasks {
+        added += within("an upsert", task).await.unwrap();
+    }
+    assert_eq!(pg_rows(&db, &mut s, "SELECT sum(v)::text FROM ma").await[0][0], Some(added.to_string()));
+}
+
+/// How a read is made, and how its count comes back.
+#[derive(Clone, Copy)]
+enum Read {
+    /// The query's one value.
+    Value(&'static str),
+    /// Statements, and the query that counts what they stored.
+    Stored(&'static [&'static str], &'static str),
+}
+
+/// A table of three rows in one partition, `{t}`, read by `read` while
+/// another statement commits: the read is stopped as it first asks for the
+/// partition's lock, `meanwhile` runs, and it goes on. What it counted.
+async fn read_across(db: &Arc<Database>, t: &str, read: Read, meanwhile: &[&str]) -> String {
+    let named = |sql: &str| sql.replace("{t}", t);
+    let mut w = session(db);
+    let mut r = session(db);
+    let prepare: &[&str] = match read {
+        Read::Value(sql) if sql.starts_with("EXECUTE") => &["PREPARE pq AS SELECT count(*)::text FROM {t} WHERE a >= $1"],
+        Read::Stored(..) => &["CREATE TABLE {t}_rows (a BIGINT)", "CREATE TABLE {t}_cols (a BIGINT) USING columnar"],
+        _ => &[],
+    };
+    for sql in prepare {
+        ok(db, &mut r, &named(sql)).await;
+    }
+    let park = crate::core::database::table_for::test_hooks::park_next(&format!("{t}_p20260101"));
+    let running = {
+        let db = db.clone();
+        let (sqls, count): (Vec<String>, String) = match read {
+            Read::Value(sql) => (Vec::new(), named(sql)),
+            Read::Stored(sqls, count) => (sqls.iter().map(|s| named(s)).collect(), named(count)),
+        };
+        tokio::spawn(async move {
+            for sql in &sqls {
+                ok(&db, &mut r, sql).await;
+            }
+            pg_rows(&db, &mut r, &count).await[0][0].clone().unwrap_or_default()
+        })
+    };
+    within("the read's first lock", park.arrived()).await;
+    for sql in meanwhile {
+        within(sql, ok(db, &mut w, &named(sql))).await;
+    }
+    park.release();
+    within("the read", running).await.unwrap()
+}
+
+const READS: &[Read] = &[
+    Read::Value("SELECT count(*)::text FROM {t}"),
+    Read::Value("SELECT count(*)::text FROM {t} WHERE a > 0"),
+    Read::Value("SELECT count(*)::text FROM (SELECT a FROM {t} ORDER BY a) q"),
+    Read::Value("WITH w AS (SELECT a FROM {t}) SELECT count(*)::text FROM w"),
+    Read::Value("WITH one AS (SELECT 1 AS x), w AS (SELECT a, x FROM {t}, one) SELECT count(*)::text FROM w"),
+    Read::Value("SELECT count(*)::text FROM {t} JOIN ones ON ones.x <= {t}.a"),
+    Read::Value("EXECUTE pq(0)"),
+    Read::Stored(&["INSERT INTO {t}_rows SELECT a FROM {t}"], "SELECT count(*)::text FROM {t}_rows"),
+    Read::Stored(&["INSERT INTO {t}_rows SELECT a FROM {t} WHERE a > 0 ORDER BY a"], "SELECT count(*)::text FROM {t}_rows"),
+    Read::Stored(&["INSERT INTO {t}_rows WITH w AS (SELECT a FROM {t}) SELECT a FROM w"], "SELECT count(*)::text FROM {t}_rows"),
+    Read::Stored(&["INSERT INTO {t}_cols SELECT a FROM {t}"], "SELECT count(*)::text FROM {t}_cols"),
+    Read::Stored(&["CREATE TABLE {t}_as AS SELECT a FROM {t}"], "SELECT count(*)::text FROM {t}_as"),
+    Read::Stored(&["CREATE VIEW {t}_v AS SELECT a FROM {t}", "INSERT INTO {t}_cols SELECT a FROM {t}_v"], "SELECT count(*)::text FROM {t}_cols"),
+    Read::Stored(
+        &["EXPORT CRDB FROM {t} INTO {t}_pieces", "CREATE TABLE {t}_back (ts TIMESTAMPTZ, a BIGINT) USING columnar", "IMPORT CRDB INTO {t}_back FROM {t}_pieces"],
+        "SELECT count(*)::text FROM {t}_back",
+    ),
+];
+
+async fn days(db: &Arc<Database>, t: &str) {
+    let mut s = session(db);
+    ok(db, &mut s, &format!("CREATE ANALYTICS TABLE {t} (ts TIMESTAMPTZ NOT NULL, a BIGINT) WITH (partition_interval = '1 day')")).await;
+    ok(db, &mut s, &format!("INSERT INTO {t} SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00', g FROM generate_series(1, 3) g")).await;
+}
+
+/// A statement commits rows into the partition a read has listed and into
+/// partitions it has not: the read has all of them or none. It had those of
+/// the partition there was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_beside_a_statement_that_makes_partitions_sees_all_of_it_or_none() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ones (x INT)").await;
+    ok(&db, &mut s, "INSERT INTO ones VALUES (1)").await;
+    for (i, read) in READS.iter().enumerate() {
+        let t = format!("al{i}");
+        days(&db, &t).await;
+        let load = "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + g * INTERVAL '6 hours', g + 1 FROM generate_series(0, 19) g";
+        let seen = read_across(&db, &t, *read, &[load]).await;
+        let sql = match read {
+            Read::Value(sql) => sql,
+            Read::Stored(sqls, _) => sqls[0],
+        };
+        assert!(seen == "3" || seen == "23", "{sql}: {seen} rows of 3 and then 23");
+    }
+}
+
+/// A transaction drops the partition a read has listed and writes to
+/// another: the read is of before it, or of after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_beside_a_dropped_partition_sees_one_moment() {
+    let db = db().await;
+    for (i, read) in READS.iter().enumerate().filter(|(i, _)| [0, 1, 3, 6, 7, 10, 11].contains(i)) {
+        let t = format!("dr{i}");
+        days(&db, &t).await;
+        let mut s = session(&db);
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ('2026-01-02 00:00:00+00', 1), ('2026-01-02 00:00:00+00', 2)")).await;
+        let meanwhile = ["BEGIN", "INSERT INTO {t} VALUES ('2026-01-02 00:00:00+00', 3), ('2026-01-05 00:00:00+00', 3)", "DROP TABLE {t}_p20260101", "COMMIT"];
+        let seen = read_across(&db, &t, *read, &meanwhile).await;
+        assert!(seen == "5" || seen == "4", "read {i}: {seen} rows of 5 and then 4");
+    }
+}
+
+/// A read inside a block, at both levels: `READ COMMITTED` as a statement
+/// of its own, `REPEATABLE READ` as of the block's first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_in_a_block_sees_all_of_a_statement_or_none() {
+    let db = db().await;
+    for (t, level, want) in [("rc", "READ COMMITTED", "23"), ("rr", "REPEATABLE READ", "3")] {
+        days(&db, t).await;
+        let mut r = session(&db);
+        ok(&db, &mut r, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+        let count = format!("SELECT count(*)::text FROM {t}");
+        assert_eq!(pg_rows(&db, &mut r, &count).await[0][0].as_deref(), Some("3"));
+        let mut w = session(&db);
+        ok(&db, &mut w, &format!("INSERT INTO {t} SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + g * INTERVAL '6 hours', g + 1 FROM generate_series(0, 19) g")).await;
+        assert_eq!(pg_rows(&db, &mut r, &count).await[0][0].as_deref(), Some(want), "{level}");
+        // Its own rows, in a partition it makes, too.
+        ok(&db, &mut r, &format!("INSERT INTO {t} VALUES ('2026-03-01 00:00:00+00', 9)")).await;
+        let own = (want.parse::<u32>().unwrap() + 1).to_string();
+        assert_eq!(pg_rows(&db, &mut r, &count).await[0][0].as_deref(), Some(own.as_str()), "{level}");
+        ok(&db, &mut r, "COMMIT").await;
+    }
+}
+
+/// A write to several partitions fed by a derived table, outside a block:
+/// the derived table's rows are those of the block it runs in, opened after
+/// the statement's snapshot was taken, and it wrote nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_to_several_partitions_reads_its_derived_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ev (id INT, d DATE, v INT) PARTITION BY RANGE (d)").await;
+    ok(&db, &mut s, "CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')").await;
+    ok(&db, &mut s, "CREATE TABLE ev_2 PARTITION OF ev FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')").await;
+    ok(&db, &mut s, "INSERT INTO ev VALUES (1, '2026-01-05', 1), (1, '2026-02-05', 1), (2, '2026-02-06', 1)").await;
+    ok(&db, &mut s, "UPDATE ev SET v = q.v FROM (SELECT 1 AS id, 9 AS v) q WHERE ev.id = q.id").await;
+    assert_eq!(pg_rows(&db, &mut s, "SELECT sum(v)::text FROM ev").await[0][0].as_deref(), Some("19"));
+    ok(&db, &mut s, "DELETE FROM ev USING (SELECT 1 AS id) q WHERE ev.id = q.id").await;
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM ev").await[0][0].as_deref(), Some("1"));
+}
+
+/// A write of a partitioned table that reads the table reads it as it was
+/// before the statement, whichever partition is being written: the second
+/// partition's statement read what the first had written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_reads_its_own_parent_reads_it_as_it_was() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ev (id INT, d DATE, v INT, PRIMARY KEY (id, d)) PARTITION BY RANGE (d)").await;
+    ok(&db, &mut s, "CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')").await;
+    ok(&db, &mut s, "CREATE TABLE ev_2 PARTITION OF ev FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')").await;
+    let sum = "SELECT count(*)::text || ' ' || COALESCE(sum(v), 0)::text FROM ev";
+    // As PostgreSQL 18 answers each, over (1, Jan, 1), (1, Feb, 1), (2, Feb, 1).
+    let writes = [
+        ("UPDATE ev SET v = v + (SELECT sum(v) FROM ev)", "3 12"),
+        ("UPDATE ev SET v = 5 WHERE (SELECT sum(v) FROM ev) = 3", "3 15"),
+        ("UPDATE ev SET v = ev.v + q.s FROM (SELECT sum(v) AS s, 0 AS z FROM ev) q WHERE ev.id > q.z", "3 12"),
+        ("UPDATE ev SET v = 7 WHERE id IN (SELECT id FROM ev WHERE v = 1)", "3 21"),
+        ("UPDATE ev SET v = 9 WHERE NOT EXISTS (SELECT 1 FROM ev o WHERE o.id = ev.id AND o.v = 9)", "3 27"),
+        ("UPDATE ev SET v = (SELECT sum(o.v) FROM ev o WHERE o.id = ev.id)", "3 5"),
+        ("UPDATE ev SET v = ev.v + o.v FROM ev o WHERE o.id = ev.id AND o.d = '2026-01-05'", "3 5"),
+        // Its rows change partition: moved with the values just written.
+        ("UPDATE ev SET d = d + 32, v = v + (SELECT sum(v) FROM ev) WHERE d < '2026-02-01'", "3 6"),
+        ("DELETE FROM ev WHERE (SELECT count(*) FROM ev) = 3", "0 0"),
+        ("DELETE FROM ev WHERE id IN (SELECT id FROM ev GROUP BY id HAVING count(*) = 2)", "1 1"),
+        ("DELETE FROM ev USING ev o WHERE o.id = ev.id AND o.d = '2026-01-05'", "1 1"),
+        // Behind a WITH.
+        ("WITH q AS (SELECT sum(v) AS s FROM ev) UPDATE ev SET v = v + (SELECT s FROM q)", "3 12"),
+        ("WITH q AS (SELECT id, count(*) AS n FROM ev GROUP BY id) UPDATE ev SET v = q.n FROM q WHERE q.id = ev.id", "3 5"),
+        ("WITH q AS (SELECT id FROM ev WHERE v = 1), r AS (SELECT id FROM q WHERE id = 1) UPDATE ev SET v = 7 WHERE id IN (SELECT id FROM r)", "3 15"),
+        ("WITH q AS (SELECT sum(v) AS s FROM ev) UPDATE ev SET d = d + 32, v = v + (SELECT s FROM q) WHERE d < '2026-02-01'", "3 6"),
+        ("WITH q AS (SELECT id FROM ev GROUP BY id HAVING count(*) = 2) DELETE FROM ev USING q WHERE q.id = ev.id", "1 1"),
+        ("WITH q AS (SELECT id + 5 AS id, d, v + 1 AS v FROM ev) INSERT INTO ev SELECT id, d, v FROM q", "6 9"),
+        ("INSERT INTO ev (id, d, v) WITH q AS (SELECT id, d, v FROM ev) SELECT id + 5, d, 0 FROM q", "6 3"),
+    ];
+    for in_block in [false, true] {
+        for (write, expected) in writes {
+            ok(&db, &mut s, "DELETE FROM ev").await;
+            if in_block {
+                ok(&db, &mut s, "BEGIN").await;
+            }
+            // In the block, its own rows from before are among what it reads.
+            ok(&db, &mut s, "INSERT INTO ev VALUES (1, '2026-01-05', 1), (1, '2026-02-05', 1), (2, '2026-02-06', 1)").await;
+            ok(&db, &mut s, write).await;
+            let got = pg_rows(&db, &mut s, sum).await[0][0].clone();
+            assert_eq!(got.as_deref(), Some(expected), "{write} (in a block: {in_block})");
+            if in_block {
+                ok(&db, &mut s, "COMMIT").await;
+                let got = pg_rows(&db, &mut s, sum).await[0][0].clone();
+                assert_eq!(got.as_deref(), Some(expected), "{write} (committed)");
+            }
+        }
+    }
+}
+
+/// What a WITH item before a write may not do: be worked out once for each
+/// partition when that shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_with_item_that_answers_anew_does_not_feed_a_write_of_a_parent() {
+    let db = db().await;
+    let mut s = session(&db);
+    days(&db, "wv").await;
+    ok(&db, &mut s, "INSERT INTO wv VALUES (TIMESTAMPTZ '2026-01-02 00:00:00+00', 4)").await;
+    ok(&db, &mut s, "CREATE TABLE wq (id INT)").await;
+    ok(&db, &mut s, "INSERT INTO wq VALUES (1), (2)").await;
+    let before = pg_rows(&db, &mut s, "SELECT count(*)::text, sum(a)::text FROM wv").await;
+    for write in [
+        "WITH q AS (SELECT random() AS r) UPDATE wv SET a = 0 WHERE (SELECT r FROM q) >= 0",
+        "WITH q AS (DELETE FROM wq RETURNING id) DELETE FROM wv USING q WHERE wv.a = q.id",
+    ] {
+        let e = send(&db, &mut s, write).await.expect_err(write);
+        assert!(e.contains("0A000"), "{write}: {e}");
+    }
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text, sum(a)::text FROM wv").await, before);
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM wq").await[0][0].as_deref(), Some("2"));
+}
+
+/// Such a write beside another writer of its rows loses no update: replayed
+/// on a conflict, or refused with 40001 and nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_reads_its_own_parent_loses_no_update() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ev (id INT, d DATE, v INT) PARTITION BY RANGE (d)").await;
+    ok(&db, &mut s, "CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')").await;
+    ok(&db, &mut s, "CREATE TABLE ev_2 PARTITION OF ev FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')").await;
+    ok(&db, &mut s, "INSERT INTO ev VALUES (1, '2026-01-05', 0), (2, '2026-02-05', 0)").await;
+    let run = |sql: &'static str, tries: usize| {
+        let db = db.clone();
+        async move {
+            let mut s = session(&db);
+            let mut done = 0i64;
+            for _ in 0..tries {
+                match send(&db, &mut s, sql).await {
+                    Ok(_) => done += 1,
+                    Err(e) => assert!(e.contains("40001"), "{sql}: {e}"),
+                }
+            }
+            done
+        }
+    };
+    let both = "UPDATE ev SET v = v + 1 WHERE (SELECT count(*) FROM ev) = 2";
+    let (a, b, c) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(tokio::spawn(run(both, 60)), tokio::spawn(run(both, 60)), tokio::spawn(run("UPDATE ev SET v = v + 1", 60)))
+    })
+    .await
+    .expect("nobody waits for ever");
+    let done = a.unwrap() + b.unwrap() + c.unwrap();
+    assert!(done >= 60, "only {done} of 180 went through");
+    let got = pg_rows(&db, &mut s, "SELECT sum(v)::text FROM ev").await[0][0].clone();
+    assert_eq!(got, Some((2 * done).to_string()));
+}
+
+/// A table with a row trigger, whose writes run a row at a time.
+async fn triggered(db: &Arc<Database>, s: &mut Session) {
+    ok(db, s, "CREATE TABLE totals (id INT PRIMARY KEY, n BIGINT, note TEXT)").await;
+    ok(db, s, "CREATE FUNCTION keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    ok(db, s, "CREATE TRIGGER k BEFORE INSERT OR UPDATE ON totals FOR EACH ROW EXECUTE FUNCTION keep()").await;
+}
+
+/// An `INSERT … SELECT` into a table with triggers stores all of what
+/// another statement wrote, or none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_triggered_insert_reads_a_parent_at_one_moment() {
+    let db = db().await;
+    let mut s = session(&db);
+    triggered(&db, &mut s).await;
+    days(&db, "ti").await;
+    let read = Read::Stored(&["INSERT INTO totals SELECT a, a, 'x' FROM {t}"], "SELECT count(*)::text FROM totals");
+    let load = "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + g * INTERVAL '6 hours', g + 10 FROM generate_series(0, 19) g";
+    let seen = read_across(&db, "ti", read, &[load]).await;
+    assert!(seen == "3" || seen == "23", "{seen} rows of 3 and then 23");
+}
+
+/// A triggered `UPDATE` that waited for its row reads the parent again,
+/// with the partitions made while it waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_triggered_update_reads_the_partitions_made_while_it_waited() {
+    let db = db().await;
+    let mut x = session(&db);
+    triggered(&db, &mut x).await;
+    days(&db, "tu").await;
+    ok(&db, &mut x, "INSERT INTO totals VALUES (1, 0, 'a')").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "UPDATE totals SET note = 'b' WHERE id = 1").await;
+    let y = spawn(&db, session(&db), "UPDATE totals SET n = (SELECT count(*) FROM tu) WHERE id = 1");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!y.is_finished(), "the second write did not wait for the row");
+    ok(&db, &mut x, "INSERT INTO tu VALUES ('2026-01-01 00:00:00+00', 8), ('2026-01-07 00:00:00+00', 8)").await;
+    ok(&db, &mut x, "COMMIT").await;
+    let (_, out) = within("the waiting write", y).await.unwrap();
+    out.unwrap();
+    assert_eq!(pg_rows(&db, &mut x, "SELECT n::text, note FROM totals").await[0], [Some("5".into()), Some("b".into())]);
+    // And one that waits for nothing, of a subquery in its WHERE.
+    ok(&db, &mut x, "DELETE FROM totals WHERE n = (SELECT count(*) FROM tu)").await;
+    assert_eq!(pg_rows(&db, &mut x, "SELECT count(*)::text FROM totals").await[0][0].as_deref(), Some("0"));
+}
+
+/// A read in a block that waits for the parent, by a role whose privileges
+/// are looked up first: it reads what was committed while it waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_read_in_a_block_is_of_after_its_wait() {
+    let db = db().await;
+    days(&db, "hr").await;
+    let mut x = session(&db);
+    ok(&db, &mut x, "CREATE ROLE reader LOGIN").await;
+    ok(&db, &mut x, "GRANT SELECT ON hr TO reader").await;
+    ok(&db, &mut x, "BEGIN").await;
+    ok(&db, &mut x, "LOCK TABLE hr IN ACCESS EXCLUSIVE MODE").await;
+    let read = {
+        let (db, mut r) = (db.clone(), session(&db));
+        tokio::spawn(async move {
+            ok(&db, &mut r, "SET ROLE reader").await;
+            ok(&db, &mut r, "BEGIN").await;
+            pg_rows(&db, &mut r, "SELECT count(*)::text FROM hr").await[0][0].clone()
+        })
+    };
+    tokio::time::sleep(SETTLE).await;
+    assert!(!read.is_finished(), "the read did not wait for the lock");
+    ok(&db, &mut x, "INSERT INTO hr VALUES ('2026-01-01 00:00:00+00', 8), ('2026-01-07 00:00:00+00', 8)").await;
+    ok(&db, &mut x, "COMMIT").await;
+    assert_eq!(within("the read", read).await.unwrap().as_deref(), Some("5"));
+}
+
+/// A policy that reads a parent, in a write that stores what it reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_policy_may_read_a_parent() {
+    let db = db().await;
+    days(&db, "pp").await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE docs (id BIGINT PRIMARY KEY)",
+        "INSERT INTO docs VALUES (1), (2), (50)",
+        "CREATE TABLE kept (id BIGINT)",
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON docs USING (id IN (SELECT a FROM pp))",
+        "CREATE ROLE held LOGIN",
+        "GRANT SELECT ON docs, pp TO held",
+        "GRANT SELECT, INSERT ON kept TO held",
+        "SET ROLE held",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM docs").await[0][0].as_deref(), Some("2"));
+    ok(&db, &mut s, "INSERT INTO kept SELECT id FROM docs").await;
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM kept").await[0][0].as_deref(), Some("2"));
+}

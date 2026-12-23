@@ -96,7 +96,7 @@ impl<'a, 'b> QueryParser<'a, 'b> {
             }
             _ => {
                 let text = crate::core::rql::subquery::value_to_literal(from, mb.into_slice())?;
-                crate::core::value_codec::own_scale_cell(&crate::core::value_codec::unquote_sql(&text))?
+                crate::core::value_codec::own_scale_cell_any(&crate::core::value_codec::unquote_sql(&text))?
             }
         };
         let mut out = MEMORY_POOL.acquire(cell.len());
@@ -293,26 +293,13 @@ impl<'a, 'b> QueryParser<'a, 'b> {
             // A quoted number too: `v = '2.251'` over a `NUMERIC(10,2)` comes
             // here when the column's scale cannot hold it.
             ComparisonOperand::Direct(_) if numeric || *db_type == DbType::STRING => {
-                let rescaled = Self::rescale_decimal_literal(
-                    &operand,
-                    db_type,
-                    crate::core::value_codec::DECIMAL_SCALE,
-                )
-                .ok_or_else(|| {
-                    // Past nine places is a number this arithmetic cannot
-                    // carry, which is not the same as no number at all
-                    // (that was XX000 for `a + 0.000000000001 > 1`).
-                    let places = Self::rescale_decimal_literal(&operand, db_type, 38).is_some();
-                    if places {
-                        format!(
-                            "a NUMERIC literal with more than {} decimal places is not supported in WHERE-clause \
-                             arithmetic",
-                            crate::core::value_codec::DECIMAL_SCALE
-                        )
-                    } else {
-                        "a literal in NUMERIC arithmetic is not a number".to_string()
-                    }
-                })?;
+                // Past nine places, the literal as a cell with its own scale,
+                // which the arithmetic and the comparison read by value.
+                let rescaled = Self::literal_exact_at(&operand, db_type, crate::core::value_codec::DECIMAL_SCALE)
+                    .then(|| Self::rescale_decimal_literal(&operand, db_type, crate::core::value_codec::DECIMAL_SCALE))
+                    .flatten()
+                    .or_else(|| Self::own_scale_literal(&operand, db_type))
+                    .ok_or_else(|| "a literal in NUMERIC arithmetic is not a number".to_string())?;
                 Ok((rescaled, None))
             }
             ComparisonOperand::DirectWithIndex(mb, index)

@@ -45,10 +45,11 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
         let what = match write {
             WriteKind::Update => "UPDATE".to_string(),
             WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
-            // A column added with no value for the rows there are changes
-            // the schema alone: a row group without it reads NULL.
-            WriteKind::Alter(clause) if !(clause.starts_with("RENAME") || matches!(*clause, "NO-OP" | "ADD COLUMN NULL" | "ALTER COLUMN IDENTITY" | "SET ACCESS METHOD")) => {
-                format!("ALTER TABLE … {clause}")
+            WriteKind::Alter(clause) if !alters_schema_alone(clause) => {
+                return Err(format!(
+                    "0A000: ALTER TABLE … {clause} is not supported on column-only table \"{table}\": it would rewrite rows, or need them \
+                     where a row table has them; ALTER TABLE {table} SET ACCESS METHOD heap makes it one"
+                ));
             }
             _ => String::new(),
         };
@@ -73,6 +74,29 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
         WriteKind::RawVersion | WriteKind::Move => "moving row versions".to_string(),
     };
     Err(format!("0A000: {what} is not supported on columnar table \"{table}\" yet"))
+}
+
+/// Whether an `ALTER TABLE` clause (`AlterAction::column_only_label`) leaves
+/// every row group as it is. A column added with no value for the rows there
+/// are reads NULL in a group without it, and one dropped is not asked for;
+/// what is promised of every row is judged over them first (`store::stored`).
+fn alters_schema_alone(clause: &str) -> bool {
+    clause.starts_with("RENAME")
+        || matches!(
+            clause,
+            "NO-OP"
+                | "ADD COLUMN NULL"
+                | "DROP COLUMN"
+                | "SET DEFAULT"
+                | "ALTER COLUMN IDENTITY"
+                | "ALTER COLUMN SETTING"
+                | "DROP CONSTRAINT"
+                | "ADD CHECK"
+                | "VALIDATE CONSTRAINT"
+                | "SET NOT NULL"
+                | "DROP NOT NULL"
+                | "SET ACCESS METHOD"
+        )
 }
 
 /// Freezes the settled rows of `name` after a load committed, when it is a

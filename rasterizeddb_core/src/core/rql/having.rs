@@ -65,6 +65,46 @@ pub enum HavingCond {
     },
     /// Folded at plan time: `SUM(x) = NULL` is unknown for every group.
     Const(Option<bool>),
+    /// A conjunct the comparisons above do not cover (`SUM(a) * SUM(b) > 0`,
+    /// `AVG(x)::int = 2`, `COALESCE(MAX(x), 0) < k`), read by the expression
+    /// evaluator over the finished aggregates: `inputs[i]` is the aggregate
+    /// behind the `i`th column of `schema`.
+    Computed(Box<ComputedCond>),
+}
+
+/// See [`HavingCond::Computed`].
+#[derive(Debug, Clone)]
+pub struct ComputedCond {
+    pub expr: crate::core::rql::expr::Expr,
+    pub schema: Vec<SchemaField>,
+    pub inputs: Vec<usize>,
+}
+
+impl ComputedCond {
+    fn eval(&self, cells: &[Option<Vec<u8>>]) -> Result<Option<bool>, String> {
+        let mut columns: crate::core::row::row::RowColumns = smallvec::SmallVec::new();
+        // A NULL aggregate is left out of the row, as for a computed select
+        // item: that is how a column with no NULL companion reads as NULL.
+        for (field, at) in self.schema.iter().zip(&self.inputs) {
+            let Some(cell) = cells.get(*at) else {
+                return Err(format!("HAVING reads aggregate {at} that was not folded"));
+            };
+            if let Some(bytes) = cell {
+                let mut data = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
+                data.into_slice_mut().copy_from_slice(bytes);
+                columns.push(crate::core::row::row::Column {
+                    schema_id: crate::core::row::row::schema_id_of(field.write_order),
+                    data,
+                    column_type: field.db_type.clone(),
+                });
+            }
+        }
+        let row = crate::core::row::row::Row { position: 0, columns, length: 0 };
+        Ok(match crate::core::rql::expr::eval_output(&self.expr, &row, &self.schema)? {
+            crate::core::rql::expr::Value::Null => None,
+            crate::core::rql::expr::Value::Data { bytes, .. } => Some(bytes.first().is_some_and(|b| *b != 0)),
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +135,10 @@ pub enum HValue {
 pub struct HavingSplit {
     pub having: Option<Having>,
     pub row_terms: Vec<RowTerm>,
+    /// Columns read beside an aggregate (`SUM(x) > k`), each folded as the
+    /// group's smallest value: right only when it is a grouping key, which
+    /// the caller must check.
+    pub key_columns: Vec<String>,
 }
 
 /// A top-level conjunct that reads no aggregate.
@@ -267,12 +311,24 @@ pub fn compare(
 }
 
 impl HavingCond {
+    /// Whether any part is read by the expression evaluator.
+    pub fn is_computed(&self) -> bool {
+        match self {
+            HavingCond::Computed(_) => true,
+            HavingCond::Not(a) => a.is_computed(),
+            HavingCond::And(a, b) | HavingCond::Or(a, b) => a.is_computed() || b.is_computed(),
+            HavingCond::Cmp { .. } | HavingCond::IsNull { .. } | HavingCond::Const(_) => false,
+        }
+    }
+
     /// Evaluates the condition for one group. `values[i]` is aggregate `i`'s
     /// result, `None` for SQL NULL. The answer is three-valued; `HAVING` keeps
-    /// a group only for `Some(true)`.
+    /// a group only for `Some(true)`. `cells` are the same results as stored,
+    /// needed when [`Self::is_computed`].
     pub fn eval(
         &self,
         values: &[Option<HValue>],
+        cells: &[Option<Vec<u8>>],
         bytes_cmp: &dyn Fn(&[u8], &[u8], &DbType) -> Ordering,
     ) -> Result<Option<bool>, String> {
         let operand = |o: &HavingOperand| -> Result<Option<HValue>, String> {
@@ -286,24 +342,25 @@ impl HavingCond {
         };
         Ok(match self {
             HavingCond::Const(v) => *v,
-            HavingCond::Not(inner) => inner.eval(values, bytes_cmp)?.map(|b| !b),
+            HavingCond::Computed(c) => c.eval(cells)?,
+            HavingCond::Not(inner) => inner.eval(values, cells, bytes_cmp)?.map(|b| !b),
             HavingCond::And(a, b) => {
-                let x = a.eval(values, bytes_cmp)?;
+                let x = a.eval(values, cells, bytes_cmp)?;
                 if x == Some(false) {
                     return Ok(Some(false));
                 }
-                match (x, b.eval(values, bytes_cmp)?) {
+                match (x, b.eval(values, cells, bytes_cmp)?) {
                     (_, Some(false)) => Some(false),
                     (Some(true), Some(true)) => Some(true),
                     _ => None,
                 }
             }
             HavingCond::Or(a, b) => {
-                let x = a.eval(values, bytes_cmp)?;
+                let x = a.eval(values, cells, bytes_cmp)?;
                 if x == Some(true) {
                     return Ok(Some(true));
                 }
-                match (x, b.eval(values, bytes_cmp)?) {
+                match (x, b.eval(values, cells, bytes_cmp)?) {
                     (_, Some(true)) => Some(true),
                     (Some(false), Some(false)) => Some(false),
                     _ => None,
@@ -678,6 +735,11 @@ pub fn parse(
             continue;
         }
         if let Some(column) = columns.first() {
+            if let Some((cond, keys)) = computed(text, part, &mut *aggregate, &mut aggregates, &mut agg_texts) {
+                split.key_columns.extend(keys);
+                conds.push(cond);
+                continue;
+            }
             return Err(format!(
                 "HAVING term '{}' tests the column '{}' together with an aggregate; \
                  only a separate top-level AND term may test a grouping column",
@@ -686,6 +748,7 @@ pub fn parse(
             ));
         }
 
+        let folded = aggregates.len();
         let mut p = Parser {
             text,
             toks: part,
@@ -694,13 +757,35 @@ pub fn parse(
             aggregates: &mut aggregates,
             agg_texts: &mut agg_texts,
         };
-        let cond = p.or()?;
-        if p.pos != part.len() {
-            return Err(format!(
-                "unexpected '{}' in HAVING",
-                &text[part[p.pos].start..part[part.len() - 1].end]
-            ));
-        }
+        let read = p.or().and_then(|cond| {
+            if p.pos != part.len() {
+                return Err(format!(
+                    "unexpected '{}' in HAVING",
+                    &text[part[p.pos].start..part[part.len() - 1].end]
+                ));
+            }
+            Ok(cond)
+        });
+        let cond = match read {
+            Ok(cond) => cond,
+            // Arithmetic, a cast or a call over aggregates: the evaluator's.
+            // What it cannot read either is refused as it was.
+            Err(e) => {
+                aggregates.truncate(folded);
+                agg_texts.truncate(folded);
+                match computed(text, part, &mut *aggregate, &mut aggregates, &mut agg_texts) {
+                    Some((cond, keys)) => {
+                        split.key_columns.extend(keys);
+                        cond
+                    }
+                    None => {
+                        aggregates.truncate(folded);
+                        agg_texts.truncate(folded);
+                        return Err(e);
+                    }
+                }
+            }
+        };
         conds.push(cond);
     }
 
@@ -712,6 +797,85 @@ pub fn parse(
         split.having = Some(Having { aggregates, cond });
     }
     Ok(split)
+}
+
+/// One conjunct as a [`HavingCond::Computed`], and the columns it reads
+/// beside its aggregates; `None` when the evaluator does not read it as a
+/// condition either. May leave aggregates it resolved in the lists.
+fn computed(
+    text: &str,
+    part: &[Token],
+    aggregate: &mut dyn FnMut(&str) -> Result<SelectItem, String>,
+    aggregates: &mut Vec<SelectItem>,
+    agg_texts: &mut Vec<String>,
+) -> Option<(HavingCond, Vec<String>)> {
+    let mut slot = |call: String| -> Option<usize> {
+        if let Some(at) = agg_texts.iter().position(|t| *t == call) {
+            return Some(at);
+        }
+        let item = aggregate(&call).ok()?;
+        if !matches!(item, SelectItem::Aggregate { .. }) {
+            return None;
+        }
+        aggregates.push(item);
+        agg_texts.push(call);
+        Some(aggregates.len() - 1)
+    };
+    let mut inputs: Vec<usize> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut rewritten = String::new();
+    let mut from = part[0].start;
+    let mut i = 0usize;
+    while i < part.len() {
+        let (call, next) = if is_aggregate_call(part, i) {
+            let end = aggregate_end(part, i).ok()?;
+            (text[part[i].start..part[end - 1].end].trim().to_string(), end)
+        } else if let Tk::Word(w) = &part[i].tk {
+            let after_cast = i > 0 && matches!(&part[i - 1].tk, Tk::Sym(s) if s == "::");
+            let is_call = matches!(part.get(i + 1).map(|t| &t.tk), Some(Tk::LPar));
+            let column = !after_cast && !is_call && !is_keyword(w);
+            // A word that is no column (`CASE`, `interval`) stays as written.
+            match column.then(|| format!("min({w})")).filter(|c| slot(c.clone()).is_some()) {
+                Some(call) => {
+                    keys.push(w.clone());
+                    (call, i + 1)
+                }
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else {
+            i += 1;
+            continue;
+        };
+        let at = slot(call)?;
+        let position = inputs.iter().position(|x| *x == at).unwrap_or_else(|| {
+            inputs.push(at);
+            inputs.len() - 1
+        });
+        rewritten.push_str(&text[from..part[i].start]);
+        rewritten.push_str(crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX);
+        rewritten.push_str(&position.to_string());
+        from = part[next - 1].end;
+        i = next;
+    }
+    rewritten.push_str(&text[from..part[part.len() - 1].end]);
+    let schema: Vec<SchemaField> = inputs
+        .iter()
+        .enumerate()
+        .map(|(position, at)| {
+            let SelectItem::Aggregate { func, arg, arg_expr, .. } = &aggregates[*at] else {
+                unreachable!("only aggregates are recorded")
+            };
+            crate::core::rql::aggregate::computed_input_field(position, *func, arg.as_ref(), arg_expr.as_ref())
+        })
+        .collect();
+    let (expr, db_type, _) = crate::core::rql::lexer_query::parse_over_aggregates(&rewritten, &schema).ok()?;
+    if db_type != DbType::BOOL {
+        return None;
+    }
+    Some((HavingCond::Computed(Box::new(ComputedCond { expr, schema, inputs })), keys))
 }
 
 /// An operand as parsed, before it is coerced against the other side.
@@ -1234,7 +1398,7 @@ mod tests {
     }
 
     fn eval(h: &Having, values: &[Option<HValue>]) -> Option<bool> {
-        h.cond.eval(values, &|a, b, _| a.cmp(b)).unwrap()
+        h.cond.eval(values, &[], &|a, b, _| a.cmp(b)).unwrap()
     }
 
     fn int(v: i128) -> Option<HValue> {

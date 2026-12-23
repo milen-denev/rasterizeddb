@@ -30,6 +30,22 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
             ("compressed_bytes".to_string(), DbType::I64),
             ("detail".to_string(), DbType::STRING),
         ]),
+        BackupStatement::Mark { .. } | BackupStatement::ShowMarks => Some(vec![
+            ("name".to_string(), DbType::STRING),
+            ("taken_at".to_string(), DbType::STRING),
+            // `archived`, or `pending` until the next log flush.
+            ("state".to_string(), DbType::STRING),
+            // Whether a snapshot in the catalogue can be restored to it.
+            ("restorable".to_string(), DbType::STRING),
+            // NULL outside a cluster, as the epoch and digest are.
+            ("shard".to_string(), DbType::I64),
+            ("map_epoch".to_string(), DbType::I64),
+            ("map_digest".to_string(), DbType::STRING),
+            ("prepared".to_string(), DbType::I64),
+            ("points".to_string(), DbType::STRING),
+            // The cluster map the shard served, in text form.
+            ("map".to_string(), DbType::STRING),
+        ]),
         BackupStatement::Restore { .. } => Some(vec![
             ("snapshot_id".to_string(), DbType::STRING),
             ("target_dir".to_string(), DbType::STRING),
@@ -50,6 +66,7 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
         BackupStatement::StandbyStatus
         | BackupStatement::StandbyFollow { .. }
         | BackupStatement::StandbyReseed(_) => Some(standby_fields()),
+        BackupStatement::RotateKey => Some(vec![("key_id".to_string(), DbType::STRING)]),
         BackupStatement::StandbyPromote(_) => Some(vec![("promoted".to_string(), DbType::STRING)]),
         _ => None,
     }
@@ -57,9 +74,13 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
 
 pub async fn execute(statement: BackupStatement) -> Vec<u8> {
     match statement {
-        BackupStatement::Snapshot => match require_service() {
+        BackupStatement::Snapshot | BackupStatement::SnapshotFull => match require_service() {
             Err(response) => response,
-            Ok(service) => match service.snapshot_now().await {
+            Ok(service) => match if statement == BackupStatement::SnapshotFull {
+                service.snapshot_full().await
+            } else {
+                service.snapshot_now().await
+            } {
                 Ok(report) => {
                     info!(
                         "BACKUP DATABASE produced {} ({} bytes compressed)",
@@ -70,6 +91,28 @@ pub async fn execute(statement: BackupStatement) -> Vec<u8> {
                 Err(e) => {
                     error!("BACKUP DATABASE failed: {e}");
                     failure(&format!("BACKUP DATABASE failed: {e}"))
+                }
+            },
+        },
+
+        BackupStatement::Copy => match require_service() {
+            Err(response) => response,
+            Ok(service) => match service.copy_now().await {
+                Ok(report) => count(report.copied),
+                Err(e) => {
+                    error!("BACKUP COPY failed: {e}");
+                    failure(&format!("BACKUP COPY failed: {e}"))
+                }
+            },
+        },
+
+        BackupStatement::RotateKey => match require_service() {
+            Err(response) => response,
+            Ok(service) => match service.rotate_encryption_key().await {
+                Ok(id) => rows(vec![row(&[Cell::Text(id)])]),
+                Err(e) => {
+                    error!("BACKUP ROTATE KEY failed: {e}");
+                    failure(&format!("BACKUP ROTATE KEY failed: {e}"))
                 }
             },
         },
@@ -132,14 +175,39 @@ pub async fn execute(statement: BackupStatement) -> Vec<u8> {
             },
         },
 
-        BackupStatement::Restore { target_dir, target } => match require_service() {
+        BackupStatement::Mark { name, epoch, wait } => match require_service() {
             Err(response) => response,
-            Ok(service) => restore(&service, &target_dir, target).await,
+            Ok(service) => match take_mark(&service, &name, epoch, wait).await {
+                Ok(row) => rows(vec![row]),
+                Err(e) => failure(&e),
+            },
         },
 
-        BackupStatement::VerifyBackup { scratch_dir, target } => match require_service() {
+        BackupStatement::DropMark(name) => match require_service() {
             Err(response) => response,
-            Ok(service) => verify_backup(&service, scratch_dir, target).await,
+            Ok(service) => match service.drop_mark(&name).await {
+                Ok(true) => count(1),
+                Ok(false) => failure(&format!("42704: there is no backup mark \"{name}\"")),
+                Err(e) => failure(&e.to_string()),
+            },
+        },
+
+        BackupStatement::ShowMarks => match require_service() {
+            Err(response) => response,
+            Ok(service) => match service.marks().await {
+                Ok(all) => rows(all.iter().map(|(m, archived, restorable)| mark_row(m, *archived, *restorable)).collect()),
+                Err(e) => failure(&format!("SHOW CLUSTER MARKS: {e}")),
+            },
+        },
+
+        BackupStatement::Restore { target_dir, target, origin } => match require_service() {
+            Err(response) => response,
+            Ok(service) => restore(&service, &target_dir, target, origin).await,
+        },
+
+        BackupStatement::VerifyBackup { scratch_dir, target, origin } => match require_service() {
+            Err(response) => response,
+            Ok(service) => verify_backup(&service, scratch_dir, target, origin).await,
         },
 
         BackupStatement::StandbyFollow { name, prefix } => match require_standby() {
@@ -232,6 +300,7 @@ async fn restore(
     service: &Arc<BackupService>,
     target_dir: &str,
     target: RecoveryTarget,
+    origin: backup::Origin,
 ) -> Vec<u8> {
     let path = std::path::Path::new(target_dir);
 
@@ -246,7 +315,11 @@ async fn restore(
         );
     }
 
-    match backup::restore_from(service.config(), path, target).await {
+    let config = match service.config_of(origin) {
+        Ok(config) => config,
+        Err(e) => return failure(&format!("RESTORE failed: {e}")),
+    };
+    match backup::restore_from(&config, path, target).await {
         Ok(report) => {
             info!(
                 "RESTORE rebuilt {} from snapshot {}",
@@ -283,8 +356,9 @@ async fn verify_backup(
     service: &Arc<BackupService>,
     scratch_dir: Option<String>,
     target: RecoveryTarget,
+    origin: backup::Origin,
 ) -> Vec<u8> {
-    match service.verify_now(scratch_dir.map(std::path::PathBuf::from), target).await {
+    match service.verify_from(scratch_dir.map(std::path::PathBuf::from), target, origin).await {
         Ok(v) => {
             info!(
                 "VERIFY BACKUP: snapshot {} restored ({} files, {} log records applied) and {} table(s) verified",
@@ -317,6 +391,82 @@ async fn verify_backup(
     }
 }
 
+/// `CLUSTER BACKUP MARK`: this server's part. In a cluster of several
+/// shards one shard's part alone is no point of the cluster, so it is only
+/// taken with the map epoch `rdb-shard backup --mark` names to every shard.
+async fn take_mark(service: &Arc<BackupService>, name: &str, epoch: Option<u64>, wait: bool) -> Result<Row, String> {
+    #[cfg(feature = "sharding")]
+    let shard = match crate::core::shard::map_state::current() {
+        None => None,
+        Some(served) => {
+            let at = served.map.epoch();
+            match epoch {
+                None if served.map.shards().len() > 1 => {
+                    return Err("0A000: this shard is one of several, and a mark has to be taken on all of them at one point: run \
+                                `rdb-shard backup --mark <name>`"
+                        .to_string());
+                }
+                Some(e) if e != at => {
+                    return Err(format!("40001: this shard serves map epoch {at}, not {e}: a move changed the map; take the mark again"));
+                }
+                _ => {}
+            }
+            if crate::core::shard::ownership::current().is_some_and(|o| !o.fenced.is_empty()) {
+                return Err("55006: a range of this shard is fenced for a move; take the mark after it".to_string());
+            }
+            Some(backup::marks::ShardAt {
+                shard: served.shard_id,
+                map_epoch: at,
+                map_digest: format!("{:016x}", served.map.digest()),
+                map: served.map.to_text(),
+                signature: served.signature.as_ref().map(|s| s.iter().map(|b| format!("{b:02x}")).collect()),
+            })
+        }
+    };
+    #[cfg(not(feature = "sharding"))]
+    let shard = None;
+    if epoch.is_some() && shard.is_none() {
+        return Err("55000: this server is not a shard (--role shard), so it serves no map epoch".to_string());
+    }
+    #[cfg(feature = "sharding_raft")]
+    if !crate::core::shard::raft_apply::answers_for_shard() {
+        return Err("25006: a mark is taken on the leader of a shard's Raft group".to_string());
+    }
+    let mark = service.take_mark(name, shard).await.map_err(|e| e.to_string())?;
+    // The map may have moved on between the look above and the point.
+    #[cfg(feature = "sharding")]
+    if let Some(at) = &mark.shard
+        && (crate::core::shard::map_state::current().is_none_or(|s| s.map.epoch() != at.map_epoch)
+            || crate::core::shard::ownership::current().is_some_and(|o| !o.fenced.is_empty()))
+    {
+        let _ = service.drop_mark(name).await;
+        return Err("40001: a move changed the map while the mark was taken; take it again".to_string());
+    }
+    if wait {
+        service.archive_wal_barrier().await.map_err(|e| format!("the mark is taken but not archived yet: {e}"))?;
+    }
+    let all = service.marks().await.map_err(|e| e.to_string())?;
+    let (archived, restorable) = all.iter().find(|(m, _, _)| m.name == name).map_or((false, false), |(_, a, r)| (*a, *r));
+    Ok(mark_row(&mark, archived, restorable))
+}
+
+fn mark_row(m: &backup::marks::BackupMark, archived: bool, restorable: bool) -> Row {
+    let shard = m.shard.as_ref();
+    let number = |n: Option<u64>| n.map_or(Cell::Null, Cell::Number);
+    row(&[
+        Cell::Text(m.name.clone()),
+        Cell::Text(backup::timeutil::format_rfc3339(m.taken_at)),
+        Cell::Text(if archived { "archived" } else { "pending" }.to_string()),
+        Cell::Text(if restorable { "yes" } else { "no" }.to_string()),
+        number(shard.map(|s| s.shard as u64)),
+        number(shard.map(|s| s.map_epoch)),
+        shard.map_or(Cell::Null, |s| Cell::Text(s.map_digest.clone())),
+        Cell::Number(m.prepared.len() as u64),
+        Cell::Text(m.points()),
+        shard.map_or(Cell::Null, |s| Cell::Text(s.map.clone())),
+    ])
+}
+
 async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
     let manifest = service.manifest_snapshot().await;
     let mut out = Vec::with_capacity(manifest.snapshots.len() + manifest.segments.len());
@@ -331,8 +481,9 @@ async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
             Cell::Number(snapshot.uncompressed_bytes),
             Cell::Number(snapshot.compressed_bytes),
             Cell::Text(format!(
-                "{}{} files, zstd level {}, s3://{}/{}{}",
+                "{}{}{} files, zstd level {}, s3://{}/{}{}",
                 coverage_warning(snapshot),
+                reuse_note(snapshot),
                 snapshot.file_count,
                 snapshot.compression_level,
                 service.config().bucket,
@@ -382,6 +533,14 @@ pub fn coverage_warning(snapshot: &backup::manifest::SnapshotEntry) -> String {
     )
 }
 
+/// Says of an incremental snapshot what it rests on.
+fn reuse_note(snapshot: &backup::manifest::SnapshotEntry) -> String {
+    match snapshot.reuses().len() {
+        0 => String::new(),
+        n => format!("incremental, with objects of {n} earlier snapshot(s); "),
+    }
+}
+
 /// What a snapshot holds of tables on a key/value store, which come back as
 /// of their copy rather than the restore's target.
 fn cold_note(snapshot: &backup::manifest::SnapshotEntry) -> String {
@@ -420,6 +579,7 @@ fn require_service() -> Result<Arc<BackupService>, Vec<u8>> {
 enum Cell {
     Text(String),
     Number(u64),
+    Null,
 }
 
 fn row(cells: &[Cell]) -> Row {
@@ -431,6 +591,7 @@ fn row(cells: &[Cell]) -> Row {
                 crate::core::value_codec::count_as_bigint(*n).to_le_bytes().to_vec(),
                 DbType::I64,
             ),
+            Cell::Null => (Vec::new(), DbType::NULL),
         };
         let mut block = MEMORY_POOL.acquire(bytes.len());
         block.into_slice_mut().copy_from_slice(&bytes);

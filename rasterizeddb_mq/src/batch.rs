@@ -457,6 +457,12 @@ fn stamp(buf: &mut [u8], base_offset: u64, now_us: i64) -> Stamped {
     }
 }
 
+/// The bit a batch's producer id has when the id is not a producer's but the
+/// message's own: one a SQL transaction published, which the server looks for
+/// after a crash so as not to send it twice. No client may use it, and no
+/// duplicate check keeps it.
+pub const TRANSACTION_PRODUCER: u64 = 1 << 63;
+
 /// The length a batch's header claims, once at least [`O_LENGTH`] + 4 bytes
 /// are in: what a reader of concatenated batches steps by.
 #[inline]

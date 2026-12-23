@@ -456,9 +456,11 @@ fn the_memory_guard_ends_a_statement_and_the_server_stays_up() {
     let (mut server, port) = start(&dir, &["--memory-limit", "1"]);
     let mut pg = Pg::connect(port);
     let began = Instant::now();
-    let e = pg.query("SELECT pg_sleep(5)").expect_err("ended by the guard");
+    // The guard looks again ten seconds after it found nothing to end, which
+    // it may have before this connection was there.
+    let e = pg.query("SELECT pg_sleep(30)").expect_err("ended by the guard");
     assert!(e.starts_with("53200: out of memory: the server passed its memory limit"), "{e}");
-    assert!(began.elapsed() < Duration::from_secs(4), "ended early, not at the end: {:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_secs(20), "ended early, not at the end: {:?}", began.elapsed());
     assert!(server.0.try_wait().unwrap().is_none(), "the server is still running");
     // A fresh connection is served.
     let _ = Pg::connect(port);

@@ -109,10 +109,18 @@ pub struct Session {
     /// connection task heard them; drained by each run of the editor. Unused
     /// over native, whose notices come back with their answer.
     notices: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The statements the console sent for its own pages, as
+    /// [`dialect::statement_key`] writes them, so the pages about the
+    /// server's load can leave them out.
+    own: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// The editor's own native connection ([`Session::run_editor`]), opened by
     /// its first run.
     editor: Arc<tokio::sync::OnceCell<rasterizeddb_client::SimpleSession>>,
 }
+
+/// Why a wire session moves no `.crdb` file.
+pub const CRDB_NEEDS_NATIVE: &str =
+    ".crdb files travel over the native protocol: connect with a native profile";
 
 /// The notices kept for the editor, at most: a server raising one per row of
 /// a loop must not grow the console without bound.
@@ -255,21 +263,24 @@ async fn connect_native(profile: Connection) -> Result<Session, String> {
         ..Options::default()
     };
 
-    let connected = tokio::time::timeout(
-        NATIVE_CONNECT_TIMEOUT,
-        rasterizeddb_client::Client::connect(&address, options(wanted)),
-    )
-    .await;
+    // Under trust nobody proves who they are, but the role still has to be
+    // named: a trust login that names none is no administrator once the
+    // database has roles, and most of the console's pages are refused to it.
+    let user = profile.user.trim();
+    let open = async |options: Options| {
+        if profile.login == NativeLogin::Trust && !user.is_empty() {
+            rasterizeddb_client::Client::connect_as_role(&address, options, user).await
+        } else {
+            rasterizeddb_client::Client::connect(&address, options).await
+        }
+    };
+    let connected = tokio::time::timeout(NATIVE_CONNECT_TIMEOUT, open(options(wanted))).await;
     // A server from before database selection over native refuses a login
     // naming one. It serves its default database there, which will do when
     // that is the profile's: checked against what it says it serves below.
     let (connected, unselected) = match connected {
         Ok(Err(e)) if wanted.is_some() && e.may_predate_database_selection() => (
-            tokio::time::timeout(
-                NATIVE_CONNECT_TIMEOUT,
-                rasterizeddb_client::Client::connect(&address, options(None)),
-            )
-            .await,
+            tokio::time::timeout(NATIVE_CONNECT_TIMEOUT, open(options(None))).await,
             true,
         ),
         other => (other, false),
@@ -359,6 +370,7 @@ async fn connect_native(profile: Connection) -> Result<Session, String> {
         encrypted: !socket,
         verified,
         notices: Arc::default(),
+        own: Arc::default(),
         editor: Arc::default(),
     })
 }
@@ -427,6 +439,7 @@ async fn connect_wire(profile: Connection) -> Result<Session, String> {
             notices: notices.clone(),
         })),
         notices,
+        own: Arc::default(),
         editor: Arc::default(),
     })
 }
@@ -463,13 +476,21 @@ async fn open_wire(
         } else {
             tls_connector()
         };
-        match connect_tls(&config, connector, notices.clone()).await {
+        // The driver's own default goes on in cleartext when the server says
+        // it has no TLS, without saying so: `require` would not be kept, and
+        // the link would be shown as encrypted. Falling back is decided below.
+        let mut secured = config.clone();
+        secured.ssl_mode(tokio_postgres::config::SslMode::Require);
+        match connect_tls(&secured, connector, notices.clone()).await {
             Ok(client) => return Ok((client, true, verify)),
+            // The server answered, over TLS, with a refusal: cleartext would
+            // get the same one, or a worse worded one.
+            Err(e) if e.as_db_error().is_some() => return Err(describe(&refusal(&e), profile)),
             // A verifying profile never falls back to cleartext: the point
             // of it is that nobody in between can read or answer for the
             // server.
             Err(e) if profile.tls == TlsMode::Require || verify => {
-                return Err(describe_tls(&e));
+                return Err(describe_tls(&with_causes(&e)));
             }
             Err(_) => { /* prefer: fall through to cleartext */ }
         }
@@ -478,7 +499,7 @@ async fn open_wire(
     let (client, connection) = config
         .connect(NoTls)
         .await
-        .map_err(|e| describe(&e.to_string(), profile))?;
+        .map_err(|e| describe(&refusal(&e), profile))?;
     drive(connection, notices);
     Ok((client, false, false))
 }
@@ -493,10 +514,20 @@ async fn connect_tls(
     config: &tokio_postgres::Config,
     connector: tokio_postgres_rustls::MakeRustlsConnect,
     notices: Arc<std::sync::Mutex<Vec<String>>>,
-) -> Result<Client, String> {
-    let (client, connection) = config.connect(connector).await.map_err(|e| with_causes(&e))?;
+) -> Result<Client, tokio_postgres::Error> {
+    let (client, connection) = config.connect(connector).await?;
     drive(connection, notices);
     Ok(client)
+}
+
+/// Why a connection was not made. The driver writes a server's refusal as
+/// "db error" and nothing else, and a failed dial as "error connecting to
+/// server"; what happened is in the refusal's fields or in the causes.
+fn refusal(error: &tokio_postgres::Error) -> String {
+    match error.as_db_error() {
+        Some(db) => format!("{} (SQLSTATE {})", db.message(), db.code().code()),
+        None => with_causes(error),
+    }
 }
 
 /// An error with what caused it: tokio-postgres says only "error performing
@@ -617,8 +648,11 @@ fn describe(error: &str, profile: &Connection) -> String {
     if error.contains("server does not support SSL") || error.contains("no TLS") {
         return format!("{} — the server has TLS disabled; set TLS to `disable`", error);
     }
+    if error.contains("TLS is required") {
+        return format!("{} — this server takes no cleartext; set TLS to `require`", error);
+    }
     let at = endpoint(&profile.host, profile.port);
-    if error.contains("3D000") || error.contains("does not exist") {
+    if error.contains("3D000") || (error.contains("does not exist") && error.contains("database")) {
         return format!("{} — no database named `{}` on {}", error, profile.database, at);
     }
     if error.contains("Connection refused") {
@@ -700,25 +734,26 @@ impl Session {
         }
     }
 
-    /// Writes every row of `table` to a `.crdb` file at `path`: the rows and
-    /// the bytes written. The table keeps its rows.
-    pub async fn export_crdb(&self, table: &str, path: &std::path::Path) -> Result<(u64, u64), String> {
-        let Some(client) = self.native() else {
-            return Err(".crdb files travel over the native protocol: connect with a native profile".to_string());
-        };
-        let written = client.export_crdb(table, path, &rasterizeddb_client::crdb::Export::new()).await.map_err(|e| native_error(&e))?;
-        Ok((written.rows, written.bytes))
+    /// Writes `table`'s rows to a `.crdb` file at `path`, as `options` say.
+    pub async fn export_crdb(
+        &self,
+        table: &str,
+        path: &std::path::Path,
+        options: &rasterizeddb_client::crdb::Export,
+    ) -> Result<rasterizeddb_client::crdb::Exported, String> {
+        let client = self.native().ok_or_else(|| CRDB_NEEDS_NATIVE.to_string())?;
+        client.export_crdb(table, path, options).await.map_err(|e| native_error(&e))
     }
 
-    /// Takes the `.crdb` file at `path` into `table`, one time only: the rows
-    /// stored, and whether the file had been imported there before.
-    pub async fn import_crdb(&self, table: &str, path: &std::path::Path) -> Result<(u64, bool), String> {
-        let Some(client) = self.native() else {
-            return Err(".crdb files travel over the native protocol: connect with a native profile".to_string());
-        };
-        let taken =
-            client.import_crdb(table, path, &rasterizeddb_client::crdb::Import::new().once(true)).await.map_err(|e| native_error(&e))?;
-        Ok((taken.rows, taken.repeat))
+    /// Takes the `.crdb` file at `path` into `table`, as `options` say.
+    pub async fn import_crdb(
+        &self,
+        table: &str,
+        path: &std::path::Path,
+        options: &rasterizeddb_client::crdb::Import,
+    ) -> Result<rasterizeddb_client::crdb::Imported, String> {
+        let client = self.native().ok_or_else(|| CRDB_NEEDS_NATIVE.to_string())?;
+        client.import_crdb(table, path, options).await.map_err(|e| native_error(&e))
     }
 
     /// Runs one statement and returns its rows.
@@ -726,6 +761,7 @@ impl Session {
     /// Everything the console itself sends goes through here; a statement that
     /// returns no rows comes back as an empty grid carrying the server's tag.
     pub async fn query(&self, sql: &str) -> Result<Grid, String> {
+        self.remember(sql);
         let outcomes = self.run(sql).await?;
         Ok(outcomes
             .into_iter()
@@ -734,6 +770,25 @@ impl Session {
                 Outcome::Affected { .. } => None,
             })
             .unwrap_or_default())
+    }
+
+    fn remember(&self, sql: &str) {
+        /// Pages send a few dozen shapes; paging by key never adds one.
+        const KEPT: usize = 5_000;
+        let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        if own.len() < KEPT {
+            for part in crate::sqllex::statements(sql) {
+                own.insert(crate::dialect::statement_key(&sql[part]));
+            }
+        }
+    }
+
+    /// Whether the console sent `statement` for one of its own pages.
+    pub fn sent_itself(&self, statement: &str) -> bool {
+        self.own
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&crate::dialect::statement_key(statement))
     }
 
     /// Runs whatever the user typed, which may be several statements.
@@ -908,10 +963,50 @@ impl Canceller {
     }
 }
 
+/// What a refusal said beyond its message.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ErrorInfo {
+    /// The SQLSTATE, `42703`.
+    pub sqlstate: Option<String>,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+    /// Where in the text sent the server points, in characters from 1. The
+    /// wire protocol carries it; the native one does not.
+    pub position: Option<u32>,
+}
+
+impl ErrorInfo {
+    fn of_wire(error: &tokio_postgres::Error) -> Self {
+        let Some(db) = error.as_db_error() else { return Self::default() };
+        ErrorInfo {
+            sqlstate: Some(db.code().code().to_string()),
+            detail: db.detail().map(str::to_string),
+            hint: db.hint().map(str::to_string),
+            position: match db.position() {
+                Some(tokio_postgres::error::ErrorPosition::Original(at)) => Some(*at),
+                _ => None,
+            },
+        }
+    }
+
+    fn of_native(error: &rasterizeddb_client::Error) -> Self {
+        let sqlstate = match error {
+            rasterizeddb_client::Error::Server(message) => message
+                .strip_suffix(')')
+                .and_then(|m| m.rsplit_once(" (SQLSTATE "))
+                .map(|(_, code)| code.to_string()),
+            _ => None,
+        };
+        ErrorInfo { sqlstate, ..Self::default() }
+    }
+}
+
 /// What a run of the editor answered.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorAnswer {
     pub result: Result<Vec<Outcome>, String>,
+    /// What a failure said beyond its message; empty for a run that worked.
+    pub error: ErrorInfo,
     /// The notices the run raised, in order.
     pub notices: Vec<String>,
     /// Where the editor's transaction stands after the run; `None` over the
@@ -960,6 +1055,7 @@ impl Session {
                     Err(e) => {
                         return EditorAnswer {
                             result: Err(native_error(&e)),
+                            error: ErrorInfo::of_native(&e),
                             notices: Vec::new(),
                             transaction: None,
                         };
@@ -975,6 +1071,7 @@ impl Session {
                     Ok(answer) => EditorAnswer {
                         notices: answer.notices.clone(),
                         result: Ok(outcomes(answer)),
+                        error: ErrorInfo::default(),
                         transaction,
                     },
                     // A failed run's notices too: among them the server's
@@ -983,6 +1080,7 @@ impl Session {
                     // statements looked to have stayed.
                     Err(e) => EditorAnswer {
                         result: Err(native_error(&e)),
+                        error: ErrorInfo::of_native(&e),
                         notices: editor.failure_notices(),
                         transaction,
                     },
@@ -993,19 +1091,28 @@ impl Session {
                 let (client, reopened) = match link.open().await {
                     Ok(opened) => opened,
                     Err(e) => {
-                        return EditorAnswer { result: Err(e), notices: Vec::new(), transaction: None };
+                        return EditorAnswer {
+                            result: Err(e),
+                            error: ErrorInfo::default(),
+                            notices: Vec::new(),
+                            transaction: None,
+                        };
                     }
                 };
-                let result = run_wire_capped(&client, sql, max_rows).await;
+                let (result, error) = match run_wire_capped(&client, sql, max_rows).await {
+                    Ok(outcomes) => (Ok(outcomes), ErrorInfo::default()),
+                    Err(e) => (Err(sql_error(&e)), ErrorInfo::of_wire(&e)),
+                };
                 let mut notices =
                     std::mem::take(&mut *self.notices.lock().unwrap_or_else(|e| e.into_inner()));
                 if reopened {
                     notices.insert(0, WIRE_REOPENED_NOTICE.to_string());
                 }
-                EditorAnswer { result, notices, transaction: None }
+                EditorAnswer { result, error, notices, transaction: None }
             }
             (Backend::Native(_), Canceller::Wire { .. }) => EditorAnswer {
                 result: Err("internal: a wire canceller for a native session".to_string()),
+                error: ErrorInfo::default(),
                 notices: Vec::new(),
                 transaction: None,
             },
@@ -1036,14 +1143,14 @@ async fn run_wire_capped(
     client: &Client,
     sql: &str,
     max_rows: Option<u64>,
-) -> Result<Vec<Outcome>, String> {
+) -> Result<Vec<Outcome>, tokio_postgres::Error> {
     use futures_core::Stream;
 
-    let stream = client.simple_query_raw(sql).await.map_err(|e| sql_error(&e))?;
+    let stream = client.simple_query_raw(sql).await?;
     let mut stream = Box::pin(stream);
     let mut collector = Collector::new(max_rows);
     while let Some(message) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        collector.take(message.map_err(|e| sql_error(&e))?);
+        collector.take(message?);
     }
     Ok(collector.finish())
 }

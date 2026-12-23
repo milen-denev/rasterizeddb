@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use rclite::Arc;
 
-use super::expr::{self, bind, Env, BE, K};
+use super::expr::{self, bind, Env, TextKind, BE, K};
 use super::value::*;
 use crate::core::columnar::group::GroupMeta;
 use crate::core::columnar::sql::ast::*;
@@ -116,6 +116,15 @@ pub struct FieldMeta {
     /// A DECIMAL column's stored decimal places (`SchemaField::scale`);
     /// the scan brings its values to the engine's scale.
     pub scale: u32,
+    /// Declared `character varying`, which a `character(n)` is compared with
+    /// in another way than with a `text`.
+    pub varchar: bool,
+}
+
+impl FieldMeta {
+    fn kind(&self) -> TextKind {
+        if self.varchar { TextKind::Varchar } else { TextKind::Text }
+    }
 }
 
 pub type Catalog = std::collections::HashMap<String, std::sync::Arc<TableMeta>>;
@@ -385,6 +394,9 @@ pub struct ScopeCol {
     pub from_pos: u32,
     /// Distinct values it is estimated to hold (0: unknown), for join sizes.
     pub ndv: f64,
+    /// Which string type it is; `None` where that is not known (a derived
+    /// table's column).
+    pub kind: Option<TextKind>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -393,8 +405,18 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// The column of the name. A name without quotes is one in lower case;
+    /// but SQL of the engine's own may name a stored `"Id"` as it is spelled,
+    /// without quotes (a client's text comes here in lower case already).
     pub fn resolve(&self, qualifier: Option<&Ident>, name: &Ident) -> Result<Option<usize>, String> {
-        let n = name.folded();
+        let folded = name.folded();
+        Ok(match self.named(qualifier, &folded)? {
+            None if folded != name.text => self.named(qualifier, &name.text)?,
+            found => found,
+        })
+    }
+
+    fn named(&self, qualifier: Option<&Ident>, n: &str) -> Result<Option<usize>, String> {
         let q = qualifier.map(Ident::folded);
         let mut found = None;
         for (i, c) in self.cols.iter().enumerate() {
@@ -412,6 +434,11 @@ impl Scope {
             found = Some(i);
         }
         Ok(found)
+    }
+
+    /// Which string type the column of the name is.
+    fn kind(&self, qualifier: Option<&Ident>, name: &Ident) -> Option<TextKind> {
+        self.cols[self.resolve(qualifier, name).ok()??].kind
     }
 
     fn concat(&self, other: &Scope) -> Scope {
@@ -438,6 +465,10 @@ impl Env for RowEnv<'_> {
             }
         }
         Ok(None)
+    }
+
+    fn text_kind(&mut self, q: Option<&Ident>, n: &Ident) -> Option<TextKind> {
+        self.scope.kind(q, n)
     }
 }
 
@@ -498,6 +529,10 @@ impl Env for SubstEnv<'_> {
         }
         RowEnv { scope: self.scope }.special(e)
     }
+
+    fn text_kind(&mut self, q: Option<&Ident>, n: &Ident) -> Option<TextKind> {
+        self.scope.kind(q, n)
+    }
 }
 
 // -------------------------------------------------------------- planner
@@ -555,6 +590,12 @@ fn payload_last(plan: Plan, keys: &[BE], aggs: &[AggSpec]) -> Plan {
     let lkeys = lk2.iter().map(|k| k.remap(&|i| i + first)).collect();
     let left = Plan::Join { left: a, right: b, kind, lkeys: lk1, rkeys: rk1, residual: None };
     Plan::Join { left: Box::new(left), right: s, kind, lkeys, rkeys: rk2, residual: None }
+}
+
+/// The key, on both sides, of a join without an equality: one value, so that
+/// every row of a side is a partner of every row of the other.
+fn any_key() -> BE {
+    BE::lit(Scalar::Int(1), Ty::Int)
 }
 
 /// A relation of a FROM clause while joins are planned.
@@ -629,7 +670,9 @@ fn plain_scan(p: &Plan) -> Option<(&std::sync::Arc<TableMeta>, Vec<usize>, Optio
 fn one_scan(plan: Plan) -> Plan {
     let Plan::Join { left, right, kind, lkeys, rkeys, residual } = plan else { return plan };
     let whole = |left, right, rkeys, residual| Plan::Join { left, right, kind, lkeys: lkeys.clone(), rkeys, residual };
-    if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+    // (Without an equality one match ends the search, where all the tests
+    // together would look at every pair.)
+    if !matches!(kind, JoinKind::Semi | JoinKind::Anti) || lkeys.iter().all(BE::is_const) {
         return whole(left, right, rkeys, residual);
     }
     let width = left.shape().len();
@@ -782,7 +825,7 @@ impl<'a> Planner<'a> {
                     .names
                     .iter()
                     .zip(planned.plan.shape())
-                    .map(|(n, (ty, db))| ScopeCol { qual: None, name: n.clone(), ty, db, from_pos: 0, ndv: 0.0 })
+                    .map(|(n, (ty, db))| ScopeCol { qual: None, name: n.clone(), ty, db, from_pos: 0, ndv: 0.0, kind: None })
                     .collect(),
             };
             let mut keys = Vec::new();
@@ -819,7 +862,7 @@ impl<'a> Planner<'a> {
                 let to = ls.iter().zip(&rs).map(|(a, b)| expr::union_type(a, b)).collect::<Result<Vec<_>, String>>()?;
                 let mut inputs = Vec::with_capacity(2);
                 for (plan, is) in [(l.plan, ls), (r.plan, rs)] {
-                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (a.0 != Ty::Int || a.1 == b.1)) {
+                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!matches!(a.0, Ty::Int | Ty::F64) || a.1 == b.1)) {
                         inputs.push(plan);
                         continue;
                     }
@@ -872,7 +915,7 @@ impl<'a> Planner<'a> {
                     .fields
                     .iter()
                     .enumerate()
-                    .filter(|(_, f)| self.wanted.as_ref().is_none_or(|w| w.contains(&f.name)))
+                    .filter(|(_, f)| self.wanted.as_ref().is_none_or(|w| wants(w, &f.name)))
                     .map(|(i, _)| i)
                     .collect();
                 let scope = Scope {
@@ -885,6 +928,7 @@ impl<'a> Planner<'a> {
                             db: meta.fields[c].db.clone(),
                             from_pos: 0,
                             ndv: meta.ndv(c),
+                            kind: Some(meta.fields[c].kind()),
                         })
                         .collect(),
                 };
@@ -968,7 +1012,7 @@ impl<'a> Planner<'a> {
             }
         }
         if lkeys.is_empty() {
-            return Err("LEFT JOIN without an equality".into());
+            (lkeys, rkeys) = (vec![any_key()], vec![any_key()]);
         }
         let both = side_by_side(&l.scope, &r.scope);
         // Every row of the left once, or as often as its key is on the right.
@@ -1009,7 +1053,7 @@ impl<'a> Planner<'a> {
             }
         }
         if lkeys.is_empty() {
-            return Err("FULL JOIN without an equality".into());
+            (lkeys, rkeys) = (vec![any_key()], vec![any_key()]);
         }
         let residual = and_all(residual);
         let (est, base) = (l.est + r.est, l.base.max(r.base));
@@ -1169,7 +1213,119 @@ impl<'a> Planner<'a> {
         Ok((cur, with_subquery))
     }
 
+    /// `s` over two tables joined by the names of columns (`USING`, `NATURAL
+    /// JOIN`), with the condition written as equalities and the columns
+    /// that are one of both named as the one side's: the side whose rows are
+    /// all kept. `None` where it has no such join.
+    fn spelled_out(&self, s: &Select, order: &[OrderItem], ctes: &[Cte]) -> Result<Option<(Select, Vec<OrderItem>)>, String> {
+        let [TableRef::Join { left, right, kind, on: Some(Expr::Function { name, args, .. }) }] = &s.from[..] else { return Ok(None) };
+        if name != crate::core::columnar::sql::parser::BY_NAMES {
+            return Ok(None);
+        }
+        let side = |t: &TableRef| -> Result<(Ident, Vec<String>, Vec<DbType>), String> {
+            let TableRef::Table { name, alias } = t else { return Err("a join by names of more than two tables".into()) };
+            let table = name.folded();
+            let meta = self.catalog.get(&table).filter(|_| !ctes.iter().any(|c| c.name.folded() == table) && self.wanted.is_none());
+            let meta = meta.ok_or("a join by names of something else than a table")?;
+            let (names, types) = meta.fields.iter().map(|f| (f.name.clone(), f.db.clone())).unzip();
+            Ok((alias.as_ref().unwrap_or(name).clone(), names, types))
+        };
+        let ((l, l_names, l_types), (r, r_names, r_types)) = (side(left)?, side(right)?);
+        let common: Vec<String> = if args.is_empty() {
+            l_names.iter().filter(|n| r_names.contains(n)).cloned().collect()
+        } else {
+            let named = |e: &Expr| match e {
+                Expr::Column { name, .. } => name.folded(),
+                _ => String::new(),
+            };
+            args.iter().map(named).collect()
+        };
+        if common.iter().any(|n| !l_names.contains(n) || !r_names.contains(n)) {
+            return Err("a column in USING that is not in both tables".into());
+        }
+        // (The one column of an `int` and a `bigint` is a `bigint`, whichever
+        // side it is read from.)
+        let type_in = |names: &[String], types: &[DbType], n: &String| names.iter().position(|m| m == n).map(|i| types[i].clone());
+        if common.iter().any(|n| type_in(&l_names, &l_types, n) != type_in(&r_names, &r_types, n)) {
+            return Err("a join by names of columns of two types".into());
+        }
+        let main = match kind {
+            JoinKind_::Inner | JoinKind_::Left => &l,
+            JoinKind_::Right => &r,
+            _ => return Err("a FULL JOIN by names".into()),
+        };
+        let column = |of: &Ident, n: &String| Expr::Column { qualifier: Some(of.clone()), name: Ident { text: n.clone(), quoted: true } };
+        let same = |n| Expr::Binary { op: BinOp::Eq, left: column(&l, n).boxed(), right: column(&r, n).boxed() };
+        let on = common.iter().map(same).reduce(|a, b| Expr::Binary { op: BinOp::And, left: a.boxed(), right: b.boxed() });
+        let kind = match &on {
+            Some(_) => *kind,
+            // No name in common: every pair.
+            None if *kind == JoinKind_::Inner => JoinKind_::Cross,
+            None => return Err("an outer NATURAL JOIN with no column in common".into()),
+        };
+        fn of_main(e: &mut Expr, common: &[String], main: &Ident) {
+            if let Expr::Column { qualifier: qualifier @ None, name } = e {
+                if common.contains(&name.folded()) {
+                    *qualifier = Some(main.clone());
+                }
+                return;
+            }
+            for c in e.children_mut() {
+                of_main(c, common, main);
+            }
+        }
+        let mut out = s.clone();
+        out.from = vec![TableRef::Join { left: left.clone(), right: right.clone(), kind, on }];
+        let mut items = Vec::new();
+        for it in &s.items {
+            match it {
+                // The columns of both once, before the rest of each.
+                SelectItem::Wildcard { of: None, exclude, replace } => {
+                    if !exclude.is_empty() || !replace.is_empty() {
+                        return Err("EXCLUDE or REPLACE over a join by names".into());
+                    }
+                    let rest = |of: &Ident, names: &[String]| {
+                        names.iter().filter(|n| !common.contains(n)).map(|n| column(of, n)).collect::<Vec<_>>()
+                    };
+                    let all = common.iter().map(|n| column(main, n)).chain(rest(&l, &l_names)).chain(rest(&r, &r_names));
+                    items.extend(all.map(|expr| SelectItem::Expr { expr, alias: None }));
+                }
+                it => items.push(it.clone()),
+            }
+        }
+        let said: Vec<String> = items
+            .iter()
+            .filter_map(|i| match i {
+                SelectItem::Expr { alias: Some(a), .. } => Some(a.folded()),
+                SelectItem::Expr { expr, .. } => Some(output_name(expr).0),
+                _ => None,
+            })
+            .collect();
+        out.items = items;
+        let mut order = order.to_vec();
+        // (ORDER BY means an output column first.)
+        let by: Vec<String> = common.iter().filter(|n| !said.contains(n)).cloned().collect();
+        if order.iter().any(|o| o.expr.has_subquery()) || out.clauses().any(Expr::has_subquery) {
+            return Err("a subquery over a join by names".into());
+        }
+        order.iter_mut().for_each(|o| of_main(&mut o.expr, &by, main));
+        for it in &mut out.items {
+            if let SelectItem::Expr { expr, .. } = it {
+                if expr.has_subquery() {
+                    return Err("a subquery over a join by names".into());
+                }
+                of_main(expr, &common, main);
+            }
+        }
+        let clauses = out.selection.iter_mut().chain(&mut out.group_by).chain(&mut out.having).chain(&mut out.qualify).chain(&mut out.distinct_on);
+        clauses.for_each(|e| of_main(e, &common, main));
+        Ok(Some((out, order)))
+    }
+
     fn select(&self, s: &Select, order: &[OrderItem], limit: Option<u64>, offset: Option<u64>, ctes: &[Cte]) -> Result<Planned, String> {
+        if let Some((s, order)) = self.spelled_out(s, order, ctes)? {
+            return self.select(&s, &order, limit, offset, ctes);
+        }
         let (mut rel, subq) = self.from_where(s, ctes)?;
         for c in subq {
             rel = self.subquery_conjunct(rel, &c, ctes)?;
@@ -1504,7 +1660,8 @@ impl<'a> Planner<'a> {
             for c in now {
                 let Expr::Window { func, frame, .. } = &c else { unreachable!() };
                 let f = win_spec(func, *frame, env)?;
-                out.push((c, BE::col(width + funcs.len(), f.ty, f.db.clone())));
+                let col = BE::col(width + funcs.len(), f.ty, f.db.clone());
+                out.push((c, sum_shown(col, matches!(f.f, WinF::Agg(WinAgg::Sum)), f.arg.as_ref())?));
                 funcs.push(f);
             }
             plan = Plan::Window { input: Box::new(plan), parts, order: keys, funcs };
@@ -1517,9 +1674,9 @@ impl<'a> Planner<'a> {
         match c {
             Expr::Exists { query, negated } => {
                 let (inner, keys, residual) = self.correlated(query, &rel.scope, ctes, false)?;
-                let (lkeys, rkeys): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
+                let (mut lkeys, mut rkeys): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
                 if lkeys.is_empty() {
-                    return Err("EXISTS without an equality correlation".into());
+                    (lkeys, rkeys) = (vec![any_key()], vec![any_key()]);
                 }
                 Ok(Rel {
                     plan: Plan::Join {
@@ -1547,19 +1704,19 @@ impl<'a> Planner<'a> {
             }
             Expr::InSubquery { expr, query, negated } => {
                 let sub = self.query(query, ctes)?;
-                if sub.plan.shape().len() != 1 {
-                    return Err("IN subquery of several columns".into());
+                let (lkeys, rkeys) = self.keys_in(expr, &rel.scope, &sub.plan, query, ctes)?;
+                // (A row with a NULL is not in it, nor not in it, by those of
+                // its values that are not.)
+                if *negated && lkeys.len() > 1 {
+                    return Err("NOT IN of several columns".into());
                 }
-                let l = bind(expr, &mut RowEnv { scope: &rel.scope })?;
-                let (rty, rdb) = sub.plan.shape()[0].clone();
-                let (l2, r) = coerce_keys(l, BE::col(0, rty, rdb))?;
                 Ok(Rel {
                     plan: Plan::Join {
                         left: Box::new(rel.plan),
                         right: Box::new(sub.plan),
                         kind: if *negated { JoinKind::AntiNullAware } else { JoinKind::Semi },
-                        lkeys: vec![l2],
-                        rkeys: vec![r],
+                        lkeys,
+                        rkeys,
                         residual: None,
                     },
                     scope: rel.scope,
@@ -1591,7 +1748,7 @@ impl<'a> Planner<'a> {
                     let val = inner_shape.len() - 1;
                     for (i, (ty, db)) in inner_shape.iter().enumerate() {
                         let name = format!("\u{0}{}", at + i);
-                        scope.cols.push(ScopeCol { qual: Some("\u{0}sub".into()), name, ty: *ty, db: db.clone(), from_pos: u32::MAX, ndv: 0.0 });
+                        scope.cols.push(ScopeCol { qual: Some("\u{0}sub".into()), name, ty: *ty, db: db.clone(), from_pos: u32::MAX, ndv: 0.0, kind: None });
                     }
                     plan = Plan::Join {
                         left: Box::new(plan),
@@ -1656,19 +1813,19 @@ impl<'a> Planner<'a> {
             let (inner, lkeys, rkeys, negated) = match &e {
                 Expr::Exists { query, negated } => {
                     let (inner, keys, residual) = self.correlated(query, &outer, ctes, false)?;
-                    if residual.is_some() || keys.is_empty() {
+                    if residual.is_some() {
                         return Err("EXISTS under OR with more than equalities".into());
                     }
-                    let (l, r): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
+                    let (mut l, mut r): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
+                    if l.is_empty() {
+                        (l, r) = (vec![any_key()], vec![any_key()]);
+                    }
                     (inner.plan, l, r, *negated)
                 }
                 Expr::InSubquery { expr, query, .. } => {
                     let inner = self.query(query, ctes)?.plan;
-                    let shape = inner.shape();
-                    let [(ty, db)] = &shape[..] else { return Err("IN subquery of several columns".into()) };
-                    let l = bind(expr, &mut RowEnv { scope: &outer })?;
-                    let (l, r) = coerce_keys(l, BE::col(0, *ty, db.clone()))?;
-                    (inner, vec![l], vec![r], false)
+                    let (l, r) = self.keys_in(expr, &outer, &inner, query, ctes)?;
+                    (inner, l, r, false)
                 }
                 _ => unreachable!(),
             };
@@ -1694,6 +1851,78 @@ impl<'a> Planner<'a> {
         rel.plan = Plan::Project { input: Box::new(add_filter(rel.plan, pred)), exprs: keep };
         rel.est *= 0.5;
         Ok(rel)
+    }
+
+    /// The keys of `e IN (q)`, `e` one value or a row of several, and `sub`
+    /// what `q` is planned as.
+    fn keys_in(&self, e: &Expr, scope: &Scope, sub: &Plan, q: &Query, ctes: &[Cte]) -> Result<(Vec<BE>, Vec<BE>), String> {
+        let shape = sub.shape();
+        let Some(row) = crate::core::columnar::sql::parser::row_of(e) else {
+            let [(ty, db)] = &shape[..] else { return Err("IN subquery of several columns".into()) };
+            let l = bind(e, &mut RowEnv { scope })?;
+            let (l, r) = self.key_beside(l, e, scope, BE::col(0, *ty, db.clone()), q, ctes)?;
+            return Ok((vec![l], vec![r]));
+        };
+        if row.len() != shape.len() {
+            return Err("IN subquery of another number of columns".into());
+        }
+        let mut keys = (Vec::with_capacity(row.len()), Vec::with_capacity(row.len()));
+        for (i, (e, (ty, db))) in row.iter().zip(shape).enumerate() {
+            let l = bind(e, &mut RowEnv { scope })?;
+            if matches!(l.db, DbType::BPCHAR(_)) || matches!(db, DbType::BPCHAR(_)) {
+                return Err("IN subquery of several columns with a character(n) among them".into());
+            }
+            let (l, r) = coerce_keys(l, BE::col(i, ty, db))?;
+            keys.0.push(l);
+            keys.1.push(r);
+        }
+        Ok(keys)
+    }
+
+    /// The keys of `l IN (q)`: `l` as `e` is written over `scope`, and `r`,
+    /// the column `q` gives.
+    fn key_beside(&self, l: BE, e: &Expr, scope: &Scope, r: BE, q: &Query, ctes: &[Cte]) -> Result<(BE, BE), String> {
+        let (l, r) = expr::beside_char(l, r, &mut |right| {
+            if right { self.first_kind(q, ctes) } else { expr::text_kind(e, &mut |q, n| scope.kind(q, n)) }
+        })?;
+        coerce_keys(l, r)
+    }
+
+    /// Which string type the one column of `q` is, where `q` reads tables
+    /// alone and they say it.
+    fn first_kind(&self, q: &Query, ctes: &[Cte]) -> Option<TextKind> {
+        fn tables<'t>(t: &'t TableRef, out: &mut Vec<&'t Ident>) -> bool {
+            match t {
+                TableRef::Table { name, .. } => {
+                    out.push(name);
+                    true
+                }
+                TableRef::Derived { .. } => false,
+                TableRef::Join { left, right, .. } => tables(left, out) && tables(right, out),
+            }
+        }
+        let SetExpr::Select(s) = &q.body else { return None };
+        let [SelectItem::Expr { expr, .. }] = &s.items[..] else { return None };
+        let mut names = Vec::new();
+        if !q.with.is_empty() || !s.from.iter().all(|t| tables(t, &mut names)) {
+            return None;
+        }
+        let mut fields: Vec<&FieldMeta> = Vec::new();
+        for name in names {
+            let name = name.folded();
+            if ctes.iter().any(|c| c.name.folded() == name) {
+                return None;
+            }
+            fields.extend(&self.catalog.get(&name)?.fields);
+        }
+        let kind = expr::text_kind(expr, &mut |_, n| {
+            let n = n.folded();
+            let mut kinds = fields.iter().filter(|f| f.name == n).map(|f| f.kind());
+            let first = kinds.next()?;
+            kinds.all(|k| k == first).then_some(first)
+        });
+        // (A bare literal a subquery gives is a text.)
+        kind.map(|k| if k == TextKind::Untyped { TextKind::Text } else { k })
     }
 
     /// Plans a correlated subquery against `outer`. Returns the inner plan,
@@ -1768,7 +1997,7 @@ impl<'a> Planner<'a> {
         for (o, i) in &keys_ast {
             let ob = bind(o, &mut RowEnv { scope: outer })?;
             let ib = bind(i, &mut RowEnv { scope: &rel.scope })?;
-            keys.push(coerce_keys(ob, ib)?);
+            keys.push(join_keys((ob, o, outer), (ib, i, &rel.scope))?);
         }
         if scalar {
             if !rest.is_empty() {
@@ -1849,7 +2078,7 @@ fn derived_rel(plan: Plan, names: &[String], qual: &str, est: f64, ndv: &[f64]) 
             .iter()
             .zip(shape)
             .zip(ndv)
-            .map(|((n, (ty, db)), ndv)| ScopeCol { qual: Some(qual.to_string()), name: n.clone(), ty, db, from_pos: 0, ndv })
+            .map(|((n, (ty, db)), ndv)| ScopeCol { qual: Some(qual.to_string()), name: n.clone(), ty, db, from_pos: 0, ndv, kind: None })
             .collect(),
     };
     Rel { plan, scope, est, base: est }
@@ -1863,9 +2092,23 @@ fn side_by_side(l: &Scope, r: &Scope) -> Scope {
     both
 }
 
+/// The keys `a = b` joins by: each side bound, as it is written, and the
+/// scope its names are of.
+fn join_keys(a: (BE, &Expr, &Scope), b: (BE, &Expr, &Scope)) -> Result<(BE, BE), String> {
+    let ((x, xe, xs), (y, ye, ys)) = (a, b);
+    let (x, y) = expr::beside_char(x, y, &mut |right| {
+        let (e, scope) = if right { (ye, ys) } else { (xe, xs) };
+        expr::text_kind(e, &mut |q, n| scope.kind(q, n))
+    })?;
+    coerce_keys(x, y)
+}
+
 fn coerce_keys(a: BE, b: BE) -> Result<(BE, BE), String> {
     let (a, b) = (expr::plain(a), expr::plain(b));
-    if expr::alike(a.ty, b.ty) {
+    if a.ty.only_shown() || b.ty.only_shown() {
+        return Err("a join by values the engine only shows".into());
+    }
+    if expr::compared_alike(a.ty, b.ty) {
         return Ok((a, b));
     }
     match (a.ty, b.ty) {
@@ -2147,9 +2390,6 @@ impl Joining {
         }
         self.edges = keep;
         let kind = if lkeys.is_empty() { JoinKind::Cross } else { JoinKind::Inner };
-        if kind == JoinKind::Cross && cur.est > 100_000.0 && r.est > 100_000.0 {
-            return Err("cross join of two large relations".into());
-        }
         let base = cur.base.max(r.base);
         // The hash table is built over the right side: the smaller one.
         let (l, lkeys, r, rkeys) =
@@ -2438,9 +2678,8 @@ fn equi(c: &Expr, l: &Scope, r: &Scope) -> Result<Option<(BE, BE)>, String> {
     } else {
         return Ok(None);
     };
-    let a = bind(a, &mut RowEnv { scope: l })?;
-    let b = bind(b, &mut RowEnv { scope: r })?;
-    coerce_keys(a, b).map(Some)
+    let (x, y) = (bind(a, &mut RowEnv { scope: l })?, bind(b, &mut RowEnv { scope: r })?);
+    join_keys((x, &**a, l), (y, &**b, r)).map(Some)
 }
 
 fn sides(c: &Expr, l: &Scope, r: &Scope) -> Result<(bool, bool), String> {
@@ -2459,6 +2698,7 @@ fn sides(c: &Expr, l: &Scope, r: &Scope) -> Result<(bool, bool), String> {
 }
 
 pub fn add_filter(plan: Plan, pred: BE) -> Plan {
+    let pred = expr::null_as_bool(pred);
     match plan {
         Plan::Scan { table, cols, filter } => {
             let filter = match filter {
@@ -2473,6 +2713,7 @@ pub fn add_filter(plan: Plan, pred: BE) -> Plan {
 }
 
 fn and_all(v: Vec<BE>) -> Option<BE> {
+    let v: Vec<BE> = v.into_iter().map(expr::null_as_bool).collect();
     match v.len() {
         0 => None,
         1 => v.into_iter().next(),
@@ -2489,11 +2730,20 @@ fn output_name(e: &Expr) -> (String, u8) {
     };
     match e {
         Expr::Column { name, .. } => (name.folded(), 2),
+        Expr::Function { name, .. } if name == crate::core::columnar::sql::parser::LABEL_AT => ("array_position".into(), 2),
+        Expr::Function { name, .. } if name == crate::core::columnar::sql::parser::LABEL_OF => ("array".into(), 2),
+        Expr::Function { name, .. } if name == "__AT_UTC" => ("timezone".into(), 2),
+        // An operator the parser reads as a call.
+        Expr::Function { name, .. } if name.starts_with("__") => ("?column?".into(), 0),
         Expr::Function { name, .. } => (name.to_ascii_lowercase(), 2),
         Expr::Window { func, .. } => output_name(func),
         Expr::Extract { .. } => ("extract".into(), 2),
         Expr::Substring { .. } => ("substring".into(), 2),
         Expr::Exists { negated: false, .. } => ("exists".into(), 2),
+        // A subquery's answer in its place, of a type of ours.
+        Expr::Cast { expr, ty } if ty.name == expr::SOME_STRING || matches!(**expr, Expr::Literal(Literal::Float(_))) => {
+            ("?column?".into(), 0)
+        }
         Expr::Cast { expr, ty } => inner(expr, &|| ty.name.to_ascii_lowercase()),
         Expr::Case { otherwise: Some(e), .. } => inner(e, &|| "case".into()),
         Expr::Case { .. } => ("case".into(), 1),
@@ -2576,6 +2826,10 @@ impl Env for WinEnv<'_> {
             Some((_, b)) => Ok(Some(b.clone())),
             None => self.under.special(e),
         }
+    }
+
+    fn text_kind(&mut self, q: Option<&Ident>, n: &Ident) -> Option<TextKind> {
+        self.under.text_kind(q, n)
     }
 }
 
@@ -2763,6 +3017,30 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
         }
         return Ok(AggSpec { f: AggF::CountStar, arg: None, by: None, distinct: false, ty: Ty::Int, db: DbType::I64 });
     }
+    // `count(x ORDER BY y)`: of these the order changes nothing.
+    if let Some(Expr::Function { name: o, args: of, .. }) = args.first()
+        && o == crate::core::columnar::sql::parser::ORDERED
+    {
+        let exact = matches!(
+            name.as_str(),
+            "COUNT" | "COUNT_IF" | "SUM" | "AVG" | "MIN" | "MAX" | "BOOL_AND" | "EVERY" | "BOOL_OR" | "BIT_AND" | "BIT_OR" | "BIT_XOR"
+        );
+        if !exact || *distinct {
+            return Err("ordered aggregate".into());
+        }
+        for by in &of[1..] {
+            if bind(by, env)?.ty.only_shown() {
+                return Err("an aggregate ordered by a value of this type".into());
+            }
+        }
+        let args = std::iter::once(&of[0]).chain(&args[1..]).cloned().collect();
+        let spec = agg_spec_in(&Expr::Function { name: name.clone(), args, distinct: false, star: false }, env)?;
+        // Doubles added in another order give another last digit.
+        if matches!(spec.f, AggF::Sum | AggF::Avg) && spec.arg.as_ref().is_some_and(|a| a.ty == Ty::F64) {
+            return Err("ordered sum of doubles".into());
+        }
+        return Ok(spec);
+    }
     let count = match name.as_str() {
         "PERCENTILE_CONT" | "PERCENTILE_DISC" | "QUANTILE" | "QUANTILE_CONT" | "QUANTILE_DISC" | "FIRST" | "LAST"
         | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" | "STRING_AGG" => 2,
@@ -2795,7 +3073,7 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
             K::Lit(Scalar::Str(d)) => d.clone(),
             _ => return Err("STRING_AGG with a delimiter that is not a constant string".into()),
         };
-        let arg = bind(&args[0], env)?;
+        let arg = expr::as_text(bind(&args[0], env)?);
         if arg.ty != Ty::Str {
             return Err(format!("STRING_AGG of {:?}", arg.ty));
         }
@@ -2889,6 +3167,13 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
     Ok(AggSpec { f, arg: Some(arg), by, distinct: *distinct, ty, db })
 }
 
+/// An aggregate's or window's answer as it is shown: a sum of reals is a
+/// real. It is added up in double, which is the closer sum; PostgreSQL adds
+/// in real, in the rows' order, and its last digit may be another.
+fn sum_shown(col: BE, is_sum: bool, arg: Option<&BE>) -> Result<BE, String> {
+    if is_sum && arg.is_some_and(expr::is_real) { expr::cast_to(col, Ty::F64, DbType::F32) } else { Ok(col) }
+}
+
 /// Binds above an aggregation: group keys and aggregate calls are columns of
 /// the aggregate's output; a bare column must be a key.
 struct AggEnv<'a> {
@@ -2928,12 +3213,16 @@ impl Env for AggEnv<'_> {
         }
         if let Some(a) = self.calls.iter().position(|c| c == e) {
             let s = &self.aggs[a];
-            return Ok(Some(BE::col(self.nk + a, s.ty, s.db.clone())));
+            return Ok(Some(sum_shown(BE::col(self.nk + a, s.ty, s.db.clone()), matches!(s.f, AggF::Sum), s.arg.as_ref())?));
         }
         if matches!(e, Expr::Exists { .. } | Expr::Subquery(_) | Expr::InSubquery { .. }) {
             return Err("subquery above an aggregate".into());
         }
         Ok(None)
+    }
+
+    fn text_kind(&mut self, q: Option<&Ident>, n: &Ident) -> Option<TextKind> {
+        self.input.kind(q, n)
     }
 }
 
@@ -2948,6 +3237,12 @@ pub fn wanted_columns(q: &Query) -> Option<HashSet<String>> {
         }
     }, &mut star);
     if star { None } else { Some(names) }
+}
+
+/// Whether `wanted`, of [`wanted_columns`], may name the column `name`: as it
+/// is spelled, or in lower case ([`Scope::resolve`]).
+pub fn wants(wanted: &HashSet<String>, name: &str) -> bool {
+    wanted.contains(name) || wanted.contains(&name.to_ascii_lowercase())
 }
 
 fn walk_query(q: &Query, f: &mut dyn FnMut(&Expr), star: &mut bool) {
@@ -2992,6 +3287,8 @@ fn walk_table(t: &TableRef, f: &mut dyn FnMut(&Expr), star: &mut bool) {
             walk_table(left, f, star);
             walk_table(right, f, star);
             if let Some(on) = on {
+                // By the names both have: all are looked at.
+                *star |= matches!(on, Expr::Function { name, .. } if name == crate::core::columnar::sql::parser::BY_NAMES);
                 walk_expr(on, f, star);
             }
         }
@@ -3015,6 +3312,58 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr), _star: &mut bool) {
     }
 }
 
+/// Whether nothing in `plan` looks inside a value the engine only carries
+/// ([`Ty::Opaque`]): an array, a `jsonb` or a range is not joined, grouped,
+/// sorted or compared by its stored bytes, which would be other rows than
+/// PostgreSQL's. Asked of the whole plan, before it is run, so that no way
+/// into it is forgotten.
+pub fn sound(plan: &Plan) -> Result<(), String> {
+    let held = |what: &str| Err(format!("{what} a value of a type the engine only shows"));
+    let any = |v: &[BE]| v.iter().any(|e| e.ty.only_shown() || e.looks_inside());
+    let inside = |v: &[BE]| v.iter().any(BE::looks_inside);
+    let sorts = |keys: &[SortKey]| keys.iter().any(|k| k.e.ty.only_shown() || k.e.looks_inside());
+    match plan {
+        Plan::Scan { filter, .. } if filter.as_ref().is_some_and(BE::looks_inside) => return held("a condition on"),
+        Plan::Filter { pred, .. } if pred.looks_inside() => return held("a condition on"),
+        Plan::Project { exprs, .. } if inside(exprs) => return held("a computation on"),
+        Plan::Join { lkeys, rkeys, .. } | Plan::Exists { lkeys, rkeys, .. } if any(lkeys) || any(rkeys) => return held("a join by"),
+        Plan::Join { residual: Some(r), .. } if r.looks_inside() => return held("a join by"),
+        Plan::Exists { tests, .. } if tests.iter().any(|(_, t)| t.as_ref().is_some_and(BE::looks_inside)) => return held("a join by"),
+        Plan::Agg { keys, .. } if any(keys) => return held("GROUP BY"),
+        Plan::Agg { aggs, .. } => {
+            for a in aggs {
+                // (Counted, or picked by another: not looked at.)
+                let carried = match a.f {
+                    AggF::Count => !a.distinct,
+                    AggF::Pick { .. } => true,
+                    _ => false,
+                };
+                let bad = |e: &BE, carried: bool| e.looks_inside() || e.ty.only_shown() && !carried;
+                if a.arg.as_ref().is_some_and(|e| bad(e, carried)) || a.by.as_ref().is_some_and(|e| bad(e, false)) {
+                    return held("an aggregate of");
+                }
+            }
+        }
+        Plan::Sort { keys, .. } if sorts(keys) => return held("ORDER BY"),
+        Plan::Distinct { input } if input.shape().iter().any(|(ty, _)| ty.only_shown()) => return held("DISTINCT of"),
+        Plan::Union { all: false, .. } if plan.shape().iter().any(|(ty, _)| ty.only_shown()) => return held("UNION of"),
+        Plan::Window { parts, order, funcs, .. } => {
+            if any(parts) || sorts(order) {
+                return held("a window over");
+            }
+            for f in funcs {
+                let carried = matches!(f.f, WinF::Agg(WinAgg::Count) | WinF::Offset(_) | WinF::First | WinF::Last);
+                if f.arg.as_ref().is_some_and(|e| e.looks_inside() || e.ty.only_shown() && !carried) {
+                    return held("a window function of");
+                }
+            }
+        }
+        Plan::Shared { plan, .. } => return sound(plan),
+        _ => {}
+    }
+    plan.inputs().into_iter().try_for_each(sound)
+}
+
 /// The decimal places each output column of `plan` is shown at, as the
 /// row executor and PostgreSQL show them: a column read through keeps its
 /// stored scale, and so do `SUM`/`MIN`/`MAX` of one; `AVG` has sixteen;
@@ -3031,4 +3380,98 @@ pub fn output_scales(plan: &Plan) -> Vec<u32> {
             _ => DEC_SCALE,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plan for each place that would look inside a value the engine only
+    /// carries: every one is refused, and what only carries it is not.
+    #[test]
+    fn nothing_looks_inside_a_value_the_engine_only_shows() {
+        // An integer, then an array.
+        let rows = || Box::new(Plan::Empty(vec![(Ty::Int, DbType::I32), (Ty::Opaque, DbType::ARRAY)]));
+        let id = || BE::col(0, Ty::Int, DbType::I32);
+        let held = || BE::col(1, Ty::Opaque, DbType::ARRAY);
+        let key = |e: BE| SortKey { e, desc: false, nulls_first: false };
+        let agg = |f: AggF, arg: BE, by: Option<BE>, distinct: bool| Plan::Agg {
+            input: rows(),
+            keys: vec![id()],
+            aggs: vec![AggSpec { f, ty: arg.ty, db: arg.db.clone(), arg: Some(arg), by, distinct }],
+        };
+        let whole = Frame { rows: false, start: Bound::All, end: Bound::All };
+        let window = |parts: Vec<BE>, order: Vec<SortKey>, f: WinF| Plan::Window {
+            input: rows(),
+            parts,
+            order,
+            funcs: vec![WinSpec { f, arg: Some(held()), otherwise: Scalar::Null, frame: whole, ty: Ty::Opaque, db: DbType::ARRAY }],
+        };
+        let join = |lkeys: Vec<BE>, rkeys: Vec<BE>, residual: Option<BE>| Plan::Join {
+            left: rows(),
+            right: rows(),
+            kind: JoinKind::Inner,
+            lkeys,
+            rkeys,
+            residual,
+        };
+        let same = |a: BE, b: BE| BE::new(K::Cmp(expr::Cmp::Eq, Box::new(a), Box::new(b)), Ty::Bool);
+        let null = |e: BE| BE::new(K::IsNull(Box::new(e), false), Ty::Bool);
+        let cells = |a: BE, b: BE| BE::new(K::CellCmp { cmp: expr::Cmp::Eq, db: DbType::ARRAY, l: Box::new(a), r: Box::new(b) }, Ty::Bool);
+        let under = |plan: Plan| Plan::Shared { key: "k".into(), plan: std::sync::Arc::new(plan) };
+        let refused = [
+            ("a condition", Plan::Filter { input: rows(), pred: same(held(), held()) }),
+            ("a condition under another", Plan::Filter { input: rows(), pred: null(same(held(), held())) }),
+            ("a list", Plan::Filter { input: rows(), pred: BE::new(K::InList(Box::new(held()), vec![Scalar::Null], false), Ty::Bool) }),
+            ("a computed column", Plan::Project { input: rows(), exprs: vec![BE::new(K::Cast(Box::new(held())), Ty::Str)] }),
+            ("a computed one compared", Plan::Filter { input: rows(), pred: cells(BE::new(K::Func(expr::Func::Coalesce, vec![held()]), Ty::Opaque), held()) }),
+            ("a call", Plan::Project { input: rows(), exprs: vec![BE::new(K::Func(expr::Func::Coalesce, vec![held()]), Ty::Opaque)] }),
+            ("a constant", Plan::Project { input: rows(), exprs: vec![BE::lit(Scalar::Str(b"{1}".to_vec()), Ty::Opaque)] }),
+            ("a join", join(vec![held()], vec![held()], None)),
+            ("a join's other condition", join(vec![id()], vec![id()], Some(same(held(), BE::col(3, Ty::Opaque, DbType::ARRAY))))),
+            ("EXISTS", Plan::Exists { left: rows(), right: rows(), lkeys: vec![held()], rkeys: vec![held()], tests: vec![(true, None)] }),
+            (
+                "EXISTS by more than a key",
+                Plan::Exists { left: rows(), right: rows(), lkeys: vec![id()], rkeys: vec![id()], tests: vec![(true, Some(same(held(), held())))] },
+            ),
+            ("GROUP BY", Plan::Agg { input: rows(), keys: vec![held()], aggs: Vec::new() }),
+            ("min", agg(AggF::Min, held(), None, false)),
+            ("max", agg(AggF::Max, held(), None, false)),
+            ("mode", agg(AggF::Mode, held(), None, false)),
+            ("a percentile", agg(AggF::Disc(0.5), held(), None, false)),
+            ("a count of distinct ones", agg(AggF::Count, held(), None, true)),
+            ("about how many distinct ones", agg(AggF::Approx, held(), None, false)),
+            ("the value where one is least", agg(AggF::Pick { max: false }, id(), Some(held()), false)),
+            ("ORDER BY", Plan::Sort { input: rows(), keys: vec![key(held())] }),
+            ("DISTINCT", Plan::Distinct { input: rows() }),
+            ("UNION", Plan::Union { inputs: vec![*rows(), *rows()], all: false }),
+            ("PARTITION BY", window(vec![held()], Vec::new(), WinF::First)),
+            ("a window's ORDER BY", window(Vec::new(), vec![key(held())], WinF::First)),
+            ("min over a window", window(Vec::new(), Vec::new(), WinF::Agg(WinAgg::Min))),
+            ("a WITH query", under(Plan::Distinct { input: rows() })),
+            ("a plan under another", Plan::Limit { input: Box::new(Plan::Distinct { input: rows() }), limit: None, offset: 0 }),
+        ];
+        for (what, plan) in &refused {
+            assert!(sound(plan).is_err(), "{what}");
+        }
+        let taken = [
+            ("shown", Plan::Project { input: rows(), exprs: vec![held(), BE::null(Ty::Opaque, DbType::ARRAY)] }),
+            ("NULL or not", Plan::Filter { input: rows(), pred: null(held()) }),
+            ("counted", agg(AggF::Count, held(), None, false)),
+            ("picked by another", agg(AggF::Pick { max: true }, held(), Some(id()), false)),
+            ("carried through a join", join(vec![id()], vec![id()], None)),
+            ("carried through a sort", Plan::Sort { input: rows(), keys: vec![key(id())] }),
+            ("UNION ALL", Plan::Union { inputs: vec![*rows(), *rows()], all: true }),
+            ("the row before's", window(Vec::new(), vec![key(id())], WinF::Offset(-1))),
+            ("of a WITH query", under(*rows())),
+            ("compared as the row executor does", Plan::Filter { input: rows(), pred: cells(held(), held()) }),
+            (
+                "compared with a constant",
+                Plan::Filter { input: rows(), pred: null(cells(held(), BE { k: K::Lit(Scalar::Str(b"{1}".to_vec())), ty: Ty::Opaque, db: DbType::ARRAY })) },
+            ),
+        ];
+        for (what, plan) in &taken {
+            assert_eq!(sound(plan), Ok(()), "{what}");
+        }
+    }
 }

@@ -432,18 +432,18 @@ impl ColumnTransformer {
         let mut own_1 = [0u8; 17];
         let mut own_2 = [0u8; 17];
         let (input1, input2) = match self.compare_at {
-            Some(common) => self.lift_for_wide_compare(input1, input2, common, &mut lifted_1, &mut lifted_2)?,
+            Some(common) => self.lift_for_wide_compare(input1, input2, common, (&mut lifted_1, &mut own_1), (&mut lifted_2, &mut own_2))?,
             None => (
                 match self.column_1_scale {
                     Some(scale) => match lift_to_engine_scale(input1, scale, &mut lifted_1) {
-                        Err(EvalError::ArithmeticOverflow) if self.compares() => own_scale_cell(input1, scale, &mut own_1),
+                        Err(EvalError::ArithmeticOverflow | EvalError::InexactNumeric) => own_scale_cell(input1, scale, &mut own_1),
                         other => other?,
                     },
                     None => input1,
                 },
                 match self.column_2_scale {
                     Some(scale) => match lift_to_engine_scale(input2, scale, &mut lifted_2) {
-                        Err(EvalError::ArithmeticOverflow) if self.compares() => own_scale_cell(input2, scale, &mut own_2),
+                        Err(EvalError::ArithmeticOverflow | EvalError::InexactNumeric) => own_scale_cell(input2, scale, &mut own_2),
                         other => other?,
                     },
                     None => input2,
@@ -696,6 +696,8 @@ pub struct EvaluatedOperand {
     /// The expression as written, which identifies it.
     pub text: String,
     pub expr: crate::core::rql::expr::Expr,
+    /// Whether the expression is read exactly (`expr::output_is_wide`).
+    wide: bool,
     /// The type the expression yields.
     pub db_type: DbType,
     /// The table's schema, which the evaluator resolves NULL companions in.
@@ -784,6 +786,7 @@ impl EvaluatedOperand {
         }
         Ok(Self {
             text: text.to_string(),
+            wide: crate::core::rql::expr::output_is_wide(&expr),
             expr,
             db_type,
             schema: schema.to_vec(),
@@ -797,8 +800,12 @@ impl EvaluatedOperand {
         row: &R,
         as_type: &DbType,
     ) -> Result<Option<MemoryBlock>, EvalError> {
+        // Exactly, where it is compared as a NUMERIC: cut to nine places,
+        // `CASE … THEN c * c END > 0` lost the row of 0.000001.
+        let wide = self.wide && *as_type == DbType::DECIMAL;
+        let eval = |row: &crate::core::row::row::Row| crate::core::rql::expr::eval_output_planned(&self.expr, wide, row, &self.schema);
         let value = match row.row() {
-            Some(row) => crate::core::rql::expr::eval(&self.expr, row, &self.schema),
+            Some(row) => eval(row),
             None => {
                 let columns = self
                     .reads
@@ -815,7 +822,7 @@ impl EvaluatedOperand {
                     length: 0,
                     columns,
                 };
-                crate::core::rql::expr::eval(&self.expr, &built, &self.schema)
+                eval(&built)
             }
         }
         .map_err(|e| EvalError::from_expression(&e))?;
@@ -824,6 +831,11 @@ impl EvaluatedOperand {
             crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
         };
         if db_type == *as_type {
+            // At the engine's scale when nine places hold it: the form the
+            // literals and the sets it is compared with have.
+            if wide && let Some(units) = crate::core::value_codec::decimal_at_engine_scale(&bytes) {
+                return Ok(Some(pooled_copy(&units.to_le_bytes())));
+            }
             return Ok(Some(pooled_copy(&bytes)));
         }
         // Compared at another width than the expression yields — an `int4`
@@ -1080,8 +1092,8 @@ impl ColumnTransformer {
         input1: &'a [u8],
         input2: &'a [u8],
         common: u32,
-        lifted_1: &'a mut [u8; 16],
-        lifted_2: &'a mut [u8; 16],
+        (lifted_1, own_1): (&'a mut [u8; 16], &'a mut [u8; 17]),
+        (lifted_2, own_2): (&'a mut [u8; 16], &'a mut [u8; 17]),
     ) -> Result<(&'a [u8], &'a [u8]), EvalError> {
         let engine = crate::core::value_codec::DECIMAL_SCALE;
         if self.in_set.is_some() {
@@ -1096,10 +1108,19 @@ impl ColumnTransformer {
                 },
             ));
         }
-        Ok((
-            lift_decimal_to(input1, self.column_1_scale.unwrap_or(engine), common, lifted_1)?,
-            lift_decimal_to(input2, self.column_2_scale.unwrap_or(engine), common, lifted_2)?,
-        ))
+        let (scale_1, scale_2) = (self.column_1_scale.unwrap_or(engine), self.column_2_scale.unwrap_or(engine));
+        // A side that says its own scale (an arithmetic result past nine
+        // places), or one an i128 cannot carry at `common`: both by value.
+        if input1.len() == 16 && input2.len() == 16 {
+            if let (Ok(a), Ok(b)) = (
+                lift_decimal_to(input1, scale_1, common, lifted_1),
+                lift_decimal_to(input2, scale_2, common, lifted_2),
+            ) {
+                return Ok((a, b));
+            }
+        }
+        let own = |input: &'a [u8], scale: u32, buf: &'a mut [u8; 17]| if input.len() == 16 { own_scale_cell(input, scale, buf) } else { input };
+        Ok((own(input1, scale_1, own_1), own(input2, scale_2, own_2)))
     }
 }
 
@@ -1108,16 +1129,9 @@ impl ColumnTransformer {
 /// over a NUMERIC(38,2) failed "integer out of range" on the lift to nine.
 #[cold]
 fn own_scale_cell<'a>(input: &[u8], scale: u32, buf: &'a mut [u8; 17]) -> &'a [u8] {
-    let raw = i128::from_le_bytes(input.try_into().expect("a lift overflows only a 16-byte cell"));
+    let raw = i128::from_le_bytes(input.try_into().expect("only a 16-byte cell is lifted"));
     buf.copy_from_slice(&crate::core::value_codec::decimal_cell_with_scale(raw, scale));
     &buf[..]
-}
-
-impl ColumnTransformer {
-    #[inline]
-    fn compares(&self) -> bool {
-        matches!(self.transformer_type, ColumnTransformerType::ComparerOperation(_))
-    }
 }
 
 /// A `NUMERIC` stored at `from` places, at `to` places (`to >= from`),

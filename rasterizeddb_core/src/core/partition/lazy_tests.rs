@@ -2361,7 +2361,7 @@ async fn an_instance_kept_past_its_close_stays_counted() {
 /// holds exactly `PER_PARTITION` (the budget subtracts that per open
 /// partition from the descriptors it counts in use), and the count the
 /// budget reads sees every descriptor a plain table holds. Settled, a plain
-/// table holds twenty (four providers, five each), whatever its indexes:
+/// table holds eight (four files, two handles each), whatever its indexes:
 /// review B of P5b-2b measured 40 with its primary key's index and 20 more
 /// per added index, which was the instances each DDL replaced still held
 /// for up to two seconds (fixed in P5b-3, `schema_changes_give_a_plain_
@@ -2388,7 +2388,7 @@ async fn the_budget_counts_what_tables_and_partitions_hold() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(held(&stem), super::budget::PER_PARTITION, "an open partition does not hold what the budget assumes");
     let plain = held("plain");
-    assert_eq!(plain, 20, "a plain table with two indexes holds {plain} descriptors, settled");
+    assert_eq!(plain, 8, "a plain table with two indexes holds {plain} descriptors, settled");
     assert!(
         super::budget::descriptors_in_use() >= fds_under(dir.path()).len() as u64,
         "the budget's count misses descriptors this process holds"

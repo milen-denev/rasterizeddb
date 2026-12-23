@@ -52,6 +52,18 @@ pub enum Relay {
     Tcp(String),
 }
 
+/// How a read that reaches several shards sees them (`rdb.consistent_fanout`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Consistent {
+    /// Each shard at its own snapshot.
+    Off,
+    /// One snapshot, taken while the anchor holds commit decisions.
+    Barrier,
+    /// One snapshot, at a commit timestamp of the shards' hybrid logical
+    /// clocks.
+    Hlc,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub listen: Vec<SocketAddr>,
@@ -89,6 +101,10 @@ pub struct Config {
     /// shard (B4.5) rather than refused.
     pub gather: bool,
     pub template_cache_per_core: usize,
+    /// Statements routed by a template are refused by a shard whose schema
+    /// has moved since, and routed again ([`crate::schema`]). On; off is
+    /// what gateways did before 1.2.10.
+    pub schema_check: bool,
     pub template_cache_shared: usize,
     pub auth_cache_secs: u64,
     pub admin: Option<SocketAddr>,
@@ -129,6 +145,15 @@ pub struct Config {
     /// on, a lightly loaded gateway pays more wake-ups per statement (its
     /// sessions are spread thin), so it is for a gateway whose cores fill.
     pub balance_cores: bool,
+    /// How `SET rdb.consistent_fanout = on` takes one snapshot across the
+    /// shards: `barrier` (the default) holds commit decisions on the anchor
+    /// while the parts begin; `hlc` reads every shard at one commit
+    /// timestamp and holds nobody up, which needs `--commit-timestamps` on
+    /// every shard. A session names either itself as well.
+    pub consistent_fanout_mode: Consistent,
+    /// Whether two-phase commits carry one commit timestamp to every part
+    /// (on by default). A shard that gives none leaves the commit without.
+    pub commit_clock: bool,
     /// The lock timeout every part of a multi-shard transaction runs under
     /// (ms), so a deadlock across shards, which no shard's own detector
     /// sees whole, ends in an error instead of a hang (B6).
@@ -222,6 +247,7 @@ impl Default for Config {
             gather_max_bytes: 256 << 20,
             broadcast_max_bytes: 16 << 20,
             template_cache_per_core: 4096,
+            schema_check: true,
             template_cache_shared: 65_536,
             auth_cache_secs: 60,
             admin: None,
@@ -241,6 +267,8 @@ impl Default for Config {
             kv_listen: None,
             kv_shards: BTreeMap::new(),
             two_phase: false,
+            consistent_fanout_mode: Consistent::Barrier,
+            commit_clock: true,
             balance_cores: false,
             two_phase_lock_timeout_ms: 5000,
             deadlock_check_ms: 1000,
@@ -408,6 +436,13 @@ impl Config {
             "gather_max_bytes" => self.gather_max_bytes = num(v)? as usize,
             "broadcast_max_bytes" => self.broadcast_max_bytes = num(v)? as usize,
             "template_cache_per_core" => self.template_cache_per_core = num(v)?.max(16) as usize,
+            "schema_check" => {
+                self.schema_check = match v.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err(format!("schema_check is on or off, not {v:?}")),
+                }
+            }
             "template_cache_shared" => self.template_cache_shared = num(v)?.max(16) as usize,
             "auth_cache_secs" => self.auth_cache_secs = num(v)?,
             "admin" => self.admin = opt(v).map(|a| a.parse()).transpose().map_err(|_| "not host:port")?,
@@ -426,6 +461,20 @@ impl Config {
             }
             "two_phase" => {
                 self.two_phase = match v.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err("on or off".into()),
+                }
+            }
+            "consistent_fanout_mode" => {
+                self.consistent_fanout_mode = match v.to_ascii_lowercase().as_str() {
+                    "barrier" => Consistent::Barrier,
+                    "hlc" => Consistent::Hlc,
+                    _ => return Err("barrier or hlc".into()),
+                }
+            }
+            "commit_clock" => {
+                self.commit_clock = match v.to_ascii_lowercase().as_str() {
                     "on" | "true" | "1" => true,
                     "off" | "false" | "0" => false,
                     _ => return Err("on or off".into()),

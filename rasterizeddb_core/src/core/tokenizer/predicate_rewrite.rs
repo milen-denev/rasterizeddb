@@ -3622,6 +3622,55 @@ fn arithmetic_over(text: &str, schema: &SmallVec<[SchemaField; 20]>, wanted: imp
             })
 }
 
+/// Whether `text` has arithmetic outside quotes; a leading sign is none.
+fn has_arithmetic(text: &str) -> bool {
+    let mut quote: Option<u8> = None;
+    let mut operand = false;
+    for &c in text.as_bytes() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                b'\'' | b'"' => {
+                    quote = Some(c);
+                    operand = true;
+                }
+                b'+' | b'-' | b'*' | b'/' | b'%' if operand => return true,
+                b'(' | b',' | b'=' | b'<' | b'>' => operand = false,
+                c if c.is_ascii_whitespace() || c == b'+' || c == b'-' => {}
+                _ => operand = true,
+            },
+        }
+    }
+    false
+}
+
+/// Whether `rest`, what follows an operand, is a NULL test and nothing more.
+fn is_null_test(rest: &str) -> bool {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let is = |w: &str, k: &str| w.eq_ignore_ascii_case(k);
+    match words.as_slice() {
+        [a] => is(a, "ISNULL") || is(a, "NOTNULL"),
+        [a, b] => is(a, "IS") && is(b, "NULL"),
+        [a, b, c] => is(a, "IS") && is(b, "NOT") && is(c, "NULL"),
+        _ => false,
+    }
+}
+
+/// Whether `text` may test arithmetic for NULL (`a + 1 IS NULL`), which the
+/// scan's reader has no form for ("syntax error at or near IS"). Coarse: only
+/// says the terms are worth reading one by one.
+fn null_tests_arithmetic(text: &str) -> bool {
+    crate::core::sql_scan::contains_ignore_ascii_case(text, b"null") && has_arithmetic(text)
+}
+
+/// Whether the one comparison `body` is arithmetic tested for NULL.
+fn tests_arithmetic_for_null(body: &str) -> bool {
+    comparison_operator(body).is_some_and(|(at, _, keyword)| {
+        keyword && is_null_test(&body[at..]) && has_arithmetic(&body[..at]) && comparison_operator(&body[..at]).is_none()
+    })
+}
+
 /// [`needs_evaluator`], or arithmetic over a column that keeps each value's
 /// own scale ([`own_scale_arithmetic`]).
 fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
@@ -4406,6 +4455,7 @@ pub fn lift_evaluated_operands(
         && !may_compare_an_array(clause, schema)
         && !mentions_containment(clause)
         && !mentions_compared_groups(clause)
+        && !null_tests_arithmetic(clause)
     {
         return Ok(clause.to_string());
     }
@@ -4728,6 +4778,24 @@ fn typed_constant(item: &str, field: &SchemaField) -> Result<Option<String>, Str
     // of thousands is not parsed item by item.
     if cast_literal(item).is_some_and(|(_, ty)| ty == own || EvaluatedOperand::compares(&ty)) {
         return Ok(None);
+    }
+    // `CAST('1' AS integer)` as `'1'::integer`, which a list reads as its
+    // value. As a call the list was worked out for every row, and a key's
+    // index was not used: 426 ms for 200 keys of 15,000 rows, and 3 ms so.
+    if called
+        && let Some(written) = crate::core::rql::executor::cast_call_as_suffix(item)
+        && let Some((value, name)) = written.rsplit_once("::")
+        && matches!(
+            crate::core::rql::expr::cast_target(name),
+            Some(DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL)
+        )
+    {
+        // `(-1)::bigint` is an expression to the list, `'-1'::bigint` is not.
+        let whole = value.strip_prefix("(-").and_then(|v| v.strip_suffix(')'));
+        return Ok(Some(match whole.filter(|v| v.bytes().all(|b| b.is_ascii_digit())) {
+            Some(digits) => format!("'-{digits}'::{name}"),
+            None => written,
+        }));
     }
     let Ok(expr) = parse(item, &[]) else {
         return Ok(None);
@@ -5263,6 +5331,7 @@ fn lift_term(
         && !in_after_non_column(term)
         && !mentions_containment(term)
         && !mentions_compared_groups(term)
+        && !null_tests_arithmetic(term)
     {
         return Ok(term.to_string());
     }
@@ -5317,7 +5386,7 @@ fn lift_term(
         // onto the comparison below still leaves an unknown row out.
         let case = format!("CASE WHEN ({body}) THEN true WHEN NOT ({body}) THEN false END");
         format!("{} = true", lift_operand(&case, schema, true)?)
-    } else if plain {
+    } else if plain && !tests_arithmetic_for_null(body) {
         // Let through for a `DISTINCT FROM` the sugar rewrite reads itself.
         return Ok(term.to_string());
     } else {
@@ -6051,7 +6120,8 @@ fn lift_comparison(
             return Ok(format!("({}) {}", lifted, rest.trim_start()));
         }
     }
-    if !evaluated(left_text, schema) {
+    let null_tested = is_null_test(rest) && comparison_operator(left_text).is_none() && has_arithmetic(left_text);
+    if !evaluated(left_text, schema) && !null_tested {
         // The operand is the tokenizer's own. A list item or a bound that
         // needs the evaluator is lifted on its own: `price BETWEEN qty % 7
         // AND 10` was refused as "BETWEEN bounds must be separated by AND",
@@ -7069,7 +7139,13 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
     // one of them beside a computed operand that may be the other.
     let live = || schema.iter().filter(|f| !f.is_deleted);
     let (dates, stamps) = (live().any(|f| f.db_type == DbType::DATE), live().any(|f| stamp(&f.db_type)));
-    if !(dates || stamps) || (!(dates && stamps) && !toks.iter().any(|t| matches!(t, Tok::Lifted(_)))) {
+    // In a zone other than UTC a `timestamp` beside a `timestamptz` is a
+    // number to be moved as well.
+    let moved = !crate::core::session_zone::current().is_utc();
+    let both_stamps = moved
+        && live().any(|f| f.literal_type() == DbType::TIMESTAMP)
+        && live().any(|f| f.literal_type() == DbType::DATETIME);
+    if !(dates || stamps) || (!(dates && stamps) && !both_stamps && !toks.iter().any(|t| matches!(t, Tok::Lifted(_)))) {
         return toks;
     }
     let kind = |i: usize| -> Option<(String, DbType)> {
@@ -7086,7 +7162,12 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
     let operand_kind = |i: usize| -> Option<(String, DbType)> {
         let Some(Tok::Lifted(text)) = toks.get(i) else { return kind(i) };
         let (expression, _) = read_lifted(text, 0)?;
-        let t = crate::core::processor::transformer::EvaluatedOperand::new(&expression, schema).ok()?.db_type;
+        let operand = crate::core::processor::transformer::EvaluatedOperand::new(&expression, schema).ok()?;
+        let t = if moved && operand.db_type == DbType::DATETIME && crate::core::rql::expr::yields_timestamp(&operand.expr) {
+            DbType::TIMESTAMP
+        } else {
+            operand.db_type
+        };
         (t == DbType::DATE || stamp(&t)).then(|| (format!("({expression})"), t))
     };
     let comparison = |t: Option<&Tok>| {
@@ -7101,13 +7182,15 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
     // is.
     let target = |other: &DbType| if *other == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" };
     let side = |at: usize, name: &str, t: &DbType, other: &DbType| -> Option<Tok> {
-        if *t == DbType::DATE {
+        if *t == DbType::DATE || moved && *t == DbType::TIMESTAMP && *other == DbType::DATETIME {
             lift_operand_typed(&format!("{name}::{}", target(other)), schema).ok().map(|(text, _)| Tok::Lifted(text))
         } else {
             toks.get(at).cloned()
         }
     };
-    let mixed = |ta: &DbType, tb: &DbType| (*ta == DbType::DATE) != (*tb == DbType::DATE);
+    let mixed = |ta: &DbType, tb: &DbType| {
+        (*ta == DbType::DATE) != (*tb == DbType::DATE) || moved && (*ta == DbType::DATETIME) != (*tb == DbType::DATETIME)
+    };
     // `x op y` for one bound of a BETWEEN: lifted when the two are a date and
     // a timestamp column, as written otherwise.
     let bound = |x: usize, op: &str, y: usize| -> Option<[Tok; 3]> {
@@ -7245,7 +7328,17 @@ fn date_columns_against_stamp_constants<'a>(
                 !bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'(' | b'[' | b':'))
             });
             let off_midnight = cast.and_then(|_| {
-                let us = crate::core::value_codec::parse_timestamp_us(&crate::core::value_codec::unquote_sql(&clause[i..end]))?;
+                // The wall clock a date is compared with: a `timestamptz`'s
+                // is the session's.
+                let text = crate::core::value_codec::unquote_sql(&clause[i..end]);
+                let zoned = cast.is_some_and(|at| clause[..at].ends_with(['z', 'Z']));
+                let us = if zoned {
+                    crate::core::session_zone::current().to_local(crate::core::value_codec::parse_timestamp_us(&text)?)
+                } else if crate::core::session_zone::current().is_utc() {
+                    crate::core::value_codec::parse_timestamp_us(&text)?
+                } else {
+                    crate::core::value_codec::parse_timestamp_local_us(&text)?
+                };
                 (us.rem_euclid(86_400_000_000) != 0).then(|| us.div_euclid(86_400_000_000))
             });
             match (cast, off_midnight) {
@@ -9950,6 +10043,17 @@ mod tests {
         assert_eq!(rd("'1' = doc->'n'"), format!("({flag} = 0 AND '1' = doc -> 'n')"));
     }
 
+    /// `a + 1 IS NULL` without parentheses, as with them.
+    #[test]
+    fn arithmetic_is_tested_for_null() {
+        for clause in ["age + 1 IS NULL", "age + 1 IS NOT NULL", "age * 2 IS NULL OR id = 1", "NOT (age * id IS NULL)", "age + 1 ISNULL"] {
+            let lifted = lift_evaluated_operands(clause, &schema()).unwrap();
+            assert!(lifted.as_bytes().contains(&LIFTED_OPEN), "{clause}: not lifted: {lifted}");
+            let out = rewrite_scan_where(clause, &schema()).unwrap_or_else(|e| panic!("{clause}: {e} (lifted: {lifted})"));
+            assert!(out.contains("NULL"), "{clause}: {out}");
+        }
+    }
+
     /// Arithmetic over a NULL is NULL, and a comparison with it holds for no
     /// row; it was "unknown column 'null' is not defined in the schema". Only
     /// a plain chain folds: a side that is anything else keeps its text.
@@ -10825,6 +10929,9 @@ mod typed_constant_tests {
             (format!("id = ANY(ARRAY['{A}'::uuid, '{B}'])"), format!("id IN ('{A}', '{B}')")),
             (format!("id <> ALL (ARRAY[CAST('{A}' AS uuid)])"), format!("id NOT IN ('{A}')")),
             ("tm IN (CAST('10:00' AS time))".to_string(), "tm IN ('10:00:00')".to_string()),
+            ("n IN (CAST('1' AS int), 2)".to_string(), "n IN ('1'::int, 2)".to_string()),
+            ("n IN (CAST(-1 AS bigint), CAST(2 AS integer))".to_string(), "n IN ('-1'::bigint, 2::integer)".to_string()),
+            ("n IN (CAST(-1.5 AS integer))".to_string(), "n IN ((-1.5)::integer)".to_string()),
             ("n IN (2::int, NULL::int)".to_string(), "n IN (2::int, NULL)".to_string()),
             ("k IN ('a', NULL::character varying(3))".to_string(), "k IN ('a', NULL)".to_string()),
         ] {
@@ -10841,7 +10948,7 @@ mod typed_constant_tests {
         for clause in [
             format!("id IN ('{A}'::uuid, '{B}'::uuid)"),
             format!("id IN ('{A}')"),
-            "n IN (CAST('1' AS int), 2)".to_string(),
+            "n IN ('1'::int, 2)".to_string(),
             "k IN ('CAST(1 AS uuid)', 'x::uuid')".to_string(),
             format!("n + id IN (CAST('{A}' AS uuid))"),
             format!("k = 'x' || CAST('{A}' AS uuid)"),

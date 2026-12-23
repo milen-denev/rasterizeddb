@@ -111,7 +111,8 @@ pub async fn bind(addr: &str, port: Option<u16>, socket: Option<&SocketSpec>) ->
     }
 
     let tcp = match port {
-        Some(port) => Some(TcpListener::bind((addr, port)).await?),
+        Some(port) if addr.contains(':') && !addr.starts_with('[') => Some(rastcp::bind::tcp(&format!("[{addr}]:{port}")).await?),
+        Some(port) => Some(rastcp::bind::tcp(&format!("{addr}:{port}")).await?),
         None => None,
     };
 
@@ -325,7 +326,58 @@ pub async fn tls_accept(
     }
 }
 
-/// Accepts connections until a listener fails, running each on one of
+/// Connections being served by the protocols of this module's callers.
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One connection counted in [`LIVE`], from its accept to its end.
+pub struct LiveConnection(());
+
+impl LiveConnection {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> LiveConnection {
+        LIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        LiveConnection(())
+    }
+}
+
+impl Drop for LiveConnection {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Waits, at most `limit`, for the connections these protocols still serve
+/// once their accept loops ended ([`end_connections`]). Returns how many are
+/// left.
+pub async fn drain(limit: std::time::Duration) -> usize {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let left = LIVE.load(std::sync::atomic::Ordering::Acquire);
+        if left == 0 || tokio::time::Instant::now() >= deadline {
+            return left;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// At a stop, after the accept loop: every connection of `listeners` runs
+/// what its client had sent and ends. Waits until all have, for the caller to
+/// keep its I/O threads until then ([`drain`] bounds the process's wait).
+pub async fn end_connections(listeners: &Listeners, name: &str) {
+    #[cfg(unix)]
+    {
+        let ports: Vec<u16> = listeners.tcp_port().into_iter().collect();
+        let paths: Vec<std::path::PathBuf> = listeners.socket_path().into_iter().collect();
+        if let Err(e) = rastcp::handover::end_reads(&ports, &paths) {
+            log::warn!("{name}: the open connections are cut at the end of the process: {e}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (listeners, name);
+    drain(std::time::Duration::from_secs(365 * 24 * 3600)).await;
+}
+
+/// Accepts connections until a listener fails or the process stops, running each on one of
 /// `threads` I/O threads named `<name>-io-<n>`. `handler` is called on the
 /// connection's own thread, inside its runtime.
 pub async fn serve_per_core<F, Fut>(listeners: Listeners, name: &str, threads: usize, handler: F) -> io::Result<()>
@@ -336,7 +388,7 @@ where
     let threads = threads.max(1);
     let mut workers = Vec::with_capacity(threads);
     for i in 0..threads {
-        let (tx, mut rx) = mpsc::unbounded_channel::<(StdSock, String)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(StdSock, String, LiveConnection)>();
         let handler = handler.clone();
         let label = name.to_string();
         std::thread::Builder::new().name(format!("{name}-io-{i}")).spawn(move || {
@@ -349,9 +401,13 @@ where
             };
             let local = tokio::task::LocalSet::new();
             local.block_on(&runtime, async move {
-                while let Some((socket, peer)) = rx.recv().await {
+                while let Some((socket, peer, live)) = rx.recv().await {
                     let Ok(socket) = Sock::from_std(socket) else { continue };
-                    tokio::task::spawn_local(handler(socket, peer));
+                    let served = handler(socket, peer);
+                    tokio::task::spawn_local(async move {
+                        let _live = live;
+                        served.await;
+                    });
                 }
             });
         })?;
@@ -359,12 +415,18 @@ where
     }
     let mut next = 0usize;
     loop {
-        let (socket, peer) = listeners.accept().await?;
-        if let Err(refused) = workers[next % threads].send((socket, peer)) {
+        let (socket, peer) = tokio::select! {
+            biased;
+            _ = crate::shutdown::stopping() => break,
+            accepted = listeners.accept() => accepted?,
+        };
+        if let Err(refused) = workers[next % threads].send((socket, peer, LiveConnection::new())) {
             log::error!("{name}: I/O thread {} is gone; refusing a connection from {}", next % threads, refused.0.1);
         }
         next = next.wrapping_add(1);
     }
+    end_connections(&listeners, name).await;
+    Ok(())
 }
 
 /// One I/O thread per CPU this process may run on, unless `threads` says.

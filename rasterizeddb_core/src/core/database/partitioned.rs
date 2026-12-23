@@ -893,7 +893,7 @@ impl Database {
                     ct.type_modifiers
                         .iter()
                         .find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
-                        .map(|m| m.precision),
+                        .map(|m| (m.precision, m.scale)),
                 )
             })
             .map(|c| c.name.clone())

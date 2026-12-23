@@ -509,6 +509,7 @@ impl Parser {
     fn table_ref(&mut self) -> Result<TableRef, String> {
         let mut left = self.table_primary()?;
         loop {
+            let natural = self.eat_kw("NATURAL");
             let kind = if self.eat_kw("CROSS") {
                 self.expect_kw("JOIN")?;
                 JoinKind::Cross
@@ -526,14 +527,33 @@ impl Parser {
                 self.eat_kw("OUTER");
                 self.expect_kw("JOIN")?;
                 k
-            } else if self.is_kw("NATURAL") {
-                return Err("NATURAL JOIN".into());
+            } else if natural {
+                return Err("NATURAL without JOIN".into());
             } else {
                 break;
             };
             let right = self.table_primary()?;
-            let on = if kind == JoinKind::Cross {
+            let on = if natural {
+                if kind == JoinKind::Cross {
+                    return Err("NATURAL CROSS JOIN".into());
+                }
+                Some(Expr::Function { name: BY_NAMES.into(), args: Vec::new(), distinct: false, star: true })
+            } else if kind == JoinKind::Cross {
                 None
+            } else if self.eat_kw("USING") {
+                self.expect_sym("(")?;
+                let mut names = Vec::new();
+                loop {
+                    names.push(Expr::Column { qualifier: None, name: self.ident()? });
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
+                if self.is_kw("AS") {
+                    return Err("USING with an alias".into());
+                }
+                Some(Expr::Function { name: BY_NAMES.into(), args: names, distinct: false, star: true })
             } else if self.eat_kw("ON") {
                 Some(self.expr()?)
             } else {
@@ -716,8 +736,8 @@ impl Parser {
         if negated {
             return Err("NOT before an unknown predicate".into());
         }
-        // inet containment: `a <<= b`, `a << b`, `a >>= b`, `a >> b`.
-        for (sym, name) in [("<<=", "__INET_WITHIN_EQ"), ("<<", "__INET_WITHIN"), (">>=", "__INET_CONTAINS_EQ"), (">>", "__INET_CONTAINS")] {
+        // inet containment: `a <<= b`, `a >>= b`.
+        for (sym, name) in [("<<=", "__INET_WITHIN_EQ"), (">>=", "__INET_CONTAINS_EQ")] {
             if self.peek().is_some_and(|t| t.is_sym(sym)) {
                 self.at += 1;
                 let r = self.concat()?;
@@ -785,13 +805,33 @@ impl Parser {
         Ok(Expr::Binary { op, left: l.boxed(), right: r.boxed() })
     }
 
+    /// `||` and the operators that bind as it does, from left to right: those
+    /// of bits, and `<<` and `>>`, which are containment between two `inet`.
     fn concat(&mut self) -> Result<Expr, String> {
-        let mut l = self.additive()?;
-        while self.eat_sym("||") {
-            let r = self.additive()?;
-            l = Expr::Binary { op: BinOp::Concat, left: l.boxed(), right: r.boxed() };
+        const OTHERS: [(&str, &str); 5] =
+            [("&", "__BIT_AND"), ("|", "__BIT_OR"), ("#", "__BIT_XOR"), ("<<", "__INET_WITHIN"), (">>", "__INET_CONTAINS")];
+        let mut l = self.bits_operand()?;
+        loop {
+            if self.eat_sym("||") {
+                let r = self.bits_operand()?;
+                l = Expr::Binary { op: BinOp::Concat, left: l.boxed(), right: r.boxed() };
+                continue;
+            }
+            let Some((_, name)) = OTHERS.iter().find(|(sym, _)| self.peek().is_some_and(|t| t.is_sym(sym))) else { break };
+            self.at += 1;
+            let r = self.bits_operand()?;
+            l = Expr::Function { name: (*name).into(), args: vec![l, r], distinct: false, star: false };
         }
         Ok(l)
+    }
+
+    /// `~ a + b` is `~ (a + b)`.
+    fn bits_operand(&mut self) -> Result<Expr, String> {
+        if self.eat_sym("~") {
+            let e = self.bits_operand()?;
+            return Ok(Expr::Function { name: "__BIT_NOT".into(), args: vec![e], distinct: false, star: false });
+        }
+        self.additive()
     }
 
     fn additive(&mut self) -> Result<Expr, String> {
@@ -900,7 +940,7 @@ impl Parser {
             let with = self.next()?.is_kw("WITH");
             self.expect_kw("TIME")?;
             self.expect_kw("ZONE")?;
-            if name != "TIMESTAMP" || !modifiers.is_empty() {
+            if !(name == "TIMESTAMP" || name == "TIME" && !with) || !modifiers.is_empty() {
                 return Err(format!("{name} with or without time zone"));
             }
             if with {
@@ -928,6 +968,14 @@ impl Parser {
                     self.expect_sym(")")?;
                     return Ok(Expr::Subquery(Box::new(q)));
                 }
+                if self.is_kw("ARRAY") && self.peek_at(1).is_some_and(|t| t.is_sym("[")) {
+                    let labels = self.labels()?;
+                    self.expect_sym(")")?;
+                    self.expect_sym("[")?;
+                    let at = self.expr()?;
+                    self.expect_sym("]")?;
+                    return Ok(of_labels(LABEL_OF, at, labels));
+                }
                 let e = self.expr()?;
                 if self.peek().is_some_and(|t| t.is_sym(",")) {
                     // A row, which only a comparison with another takes.
@@ -951,6 +999,11 @@ impl Parser {
                     "DATE" | "TIMESTAMP" if matches!(self.peek(), Some(Tok::Str(_))) => {
                         let Tok::Str(s) = self.next()? else { unreachable!() };
                         return Ok(Expr::Literal(if up == "DATE" { Literal::Date(s) } else { Literal::Timestamp(s) }));
+                    }
+                    "TIME" if matches!(self.peek(), Some(Tok::Str(_))) => {
+                        let Tok::Str(s) = self.next()? else { unreachable!() };
+                        let ty = TypeName { name: up, modifiers: Vec::new() };
+                        return Ok(Expr::Cast { expr: Expr::Literal(Literal::Str(s)).boxed(), ty });
                     }
                     "INTERVAL" => return self.interval(),
                     "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" if !self.peek().is_some_and(|t| t.is_sym("(")) => {
@@ -1019,12 +1072,44 @@ impl Parser {
                     return Err(format!("unexpected {w}"));
                 }
                 if call {
+                    if up == "ARRAY_POSITION" && self.peek_at(1).is_some_and(|t| t.is_kw("ARRAY")) {
+                        self.expect_sym("(")?;
+                        let labels = self.labels()?;
+                        self.expect_sym(",")?;
+                        let x = self.expr()?;
+                        self.expect_sym(")")?;
+                        return Ok(of_labels(LABEL_AT, x, labels));
+                    }
                     return self.function(up);
                 }
                 self.name_rest(Ident { text: w, quoted: false })
             }
             t => Err(format!("unexpected {t:?}")),
         }
+    }
+
+    /// `ARRAY['sad', 'ok']::text[]`: an enum's labels in their order, as the
+    /// statement path writes a comparison of two and the greatest of some
+    /// (`rql::enum_order`).
+    fn labels(&mut self) -> Result<Vec<Expr>, String> {
+        self.expect_kw("ARRAY")?;
+        self.expect_sym("[")?;
+        let mut labels = Vec::new();
+        loop {
+            match self.next()? {
+                Tok::Str(s) => labels.push(Expr::Literal(Literal::Str(s))),
+                t => return Err(format!("an array of {t:?}")),
+            }
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        self.expect_sym("]")?;
+        self.expect_sym("::")?;
+        self.expect_kw("TEXT")?;
+        self.expect_sym("[")?;
+        self.expect_sym("]")?;
+        Ok(labels)
     }
 
     fn name_rest(&mut self, first: Ident) -> Result<Expr, String> {
@@ -1046,6 +1131,9 @@ impl Parser {
         let mut distinct = false;
         let mut star = false;
         let mut inner = false;
+        // `sum(x ORDER BY y)`: whether an order can change the answer is the
+        // planner's to say, which knows the types.
+        let mut ordered: Vec<Expr> = Vec::new();
         if self.eat_sym("*") {
             star = true;
         } else if !self.peek().is_some_and(|t| t.is_sym(")")) {
@@ -1066,7 +1154,10 @@ impl Parser {
                 inner = matches!(name.as_str(), "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE")
                     && matches!(&order[..], [OrderItem { expr, desc: false, .. }] if args.first() == Some(expr));
                 if !inner {
-                    return Err("ordered aggregate".into());
+                    if args.is_empty() || matches!(name.as_str(), "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE") {
+                        return Err("ordered aggregate".into());
+                    }
+                    ordered = order.into_iter().map(|o| o.expr).collect();
                 }
             }
         }
@@ -1099,6 +1190,11 @@ impl Parser {
             let value = if star { Expr::Literal(Literal::Int(1)) } else { args.remove(0) };
             args.insert(0, Expr::Case { operand: None, whens: vec![(cond, value)], otherwise: None });
             star = false;
+        }
+        if !ordered.is_empty() {
+            let x = args.remove(0);
+            let args_of = std::iter::once(x).chain(ordered).collect();
+            args.insert(0, Expr::Function { name: ORDERED.into(), args: args_of, distinct: false, star: false });
         }
         let func = Expr::Function { name, args, distinct, star };
         if !self.eat_kw("OVER") {
@@ -1228,8 +1324,16 @@ impl Parser {
     }
 }
 
-/// `'1 year 2 mons'`: quantity and unit pairs.
+/// The text of an interval, however PostgreSQL lets it be written.
 pub(crate) fn interval_text(text: &str) -> Result<(i64, i64, i64), String> {
+    interval_pairs(text).or_else(|e| {
+        let iv = crate::core::pg_types::parse_interval(text).ok_or(e)?;
+        Ok((i64::from(iv.months), i64::from(iv.days), iv.micros))
+    })
+}
+
+/// `'1 year 2 mons'`: quantity and unit pairs.
+fn interval_pairs(text: &str) -> Result<(i64, i64, i64), String> {
     let mut acc = (0i64, 0i64, 0i64);
     let parts: Vec<&str> = text.split_whitespace().collect();
     if parts.len() % 2 != 0 || parts.is_empty() {
@@ -1342,7 +1446,8 @@ mod tests {
             "select row_number() over w from t",
             "select percentile_cont(0.5) from t",
             "select * from t for update",
-            "select a from t natural join u",
+            "select a from t natural u",
+            "select a from t natural cross join u",
             "insert into t values (1)",
         ] {
             assert!(parse_query(sql).is_err(), "{sql}");
@@ -1350,11 +1455,30 @@ mod tests {
     }
 }
 
+/// The condition of a join by the names of columns, `USING (a, b)` or
+/// `NATURAL` (none said), as a call of them. The planner spells it out.
+pub(crate) const BY_NAMES: &str = "__BY_NAMES";
+
+/// The first argument of an aggregate that has an ORDER BY, as a call of it
+/// and what it is ordered by. Only an aggregate takes one apart.
+pub(crate) const ORDERED: &str = "__ORDERED";
+
+/// `array_position(ARRAY[…]::text[], x)`, as a call of `x` and the labels.
+pub(crate) const LABEL_AT: &str = "__LABEL_AT";
+/// `(ARRAY[…]::text[])[i]`, as a call of `i` and the labels.
+pub(crate) const LABEL_OF: &str = "__LABEL_OF";
+
+fn of_labels(name: &str, x: Expr, labels: Vec<Expr>) -> Expr {
+    let args = std::iter::once(x).chain(labels).collect();
+    Expr::Function { name: name.into(), args, distinct: false, star: false }
+}
+
 /// The name a row constructor `(a, b)` is parsed as, until a comparison
 /// spells it out; anywhere else it is a function no one knows.
 const ROW: &str = "__ROW";
 
-fn row_of(e: &Expr) -> Option<&[Expr]> {
+/// The values of the row constructor `e`, where it is one.
+pub(crate) fn row_of(e: &Expr) -> Option<&[Expr]> {
     match e {
         Expr::Function { name, args, .. } if name == ROW => Some(args),
         _ => None,

@@ -52,6 +52,8 @@ mod partition_aggregates;
 mod logical_replication;
 mod copy;
 pub(crate) mod notify;
+#[cfg(feature = "broker")]
+pub mod broker_outbox;
 mod explain;
 mod temp_tables;
 mod session_values;
@@ -107,6 +109,8 @@ mod vector_arith_tests;
 #[cfg(test)]
 mod engine_bug_tests;
 #[cfg(test)]
+mod result_stream_tests;
+#[cfg(test)]
 mod correlated_subquery_tests;
 #[cfg(test)]
 mod direct_fill_tests;
@@ -126,6 +130,28 @@ mod debezium_queries_tests;
 mod derived_pushdown_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_storage_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_alter_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_compare_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_types_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_queries_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_memory_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_parts_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_settle_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_crdb_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_files_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod partition_concurrency_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
@@ -166,10 +192,12 @@ pub(crate) mod proxied;
 pub fn set_frontend_upstream(gateway: String) -> Result<(), String> {
     proxied::set_upstream(gateway)
 }
+mod result_stream;
 mod wire_out;
 
 pub(crate) use native_session::{NativeSession, NativeTemplate, NativeTextStep, begins_with_data_verb as native_begins_with_data_verb};
 pub(crate) use native_session::is_transaction_control as native_session_is_transaction_control;
+pub(crate) use native_session::block_open as native_block_open;
 pub use native_session::{set_native_role_fast_path, NATIVE_ROLE_FAST_PATH_TAKEN};
 #[cfg(test)]
 pub(crate) use native_session::{
@@ -595,7 +623,7 @@ pub async fn start_pgwire_on(
     let tcp = match listen.tcp {
         Some((addr, port)) => {
             LISTEN_PORT.store(port, Ordering::Relaxed);
-            Some(TcpListener::bind(format!("{}:{}", addr, port)).await?)
+            Some(rastcp::bind::tcp(&format!("{}:{}", addr, port)).await?)
         }
         None => None,
     };
@@ -924,6 +952,7 @@ async fn serve_pgwire(
     let mut failed_accepts: u64 = 0;
     let mut last_capacity_warning: Option<tokio::time::Instant> = None;
 
+    crate::handover::listener_ready();
     loop {
         #[cfg(unix)]
         let accepted = tokio::select! {
@@ -1253,7 +1282,7 @@ async fn drain_pgwire_connections(active: &AtomicUsize, sessions: &SessionsEnd) 
 
     log::info!("pgwire server stopping, draining {} session(s)", remaining);
 
-    let deadline = tokio::time::Instant::now() + DRAIN_GRACE;
+    let deadline = tokio::time::Instant::now() + crate::shutdown::drain_grace(DRAIN_GRACE);
 
     loop {
         // Idle sessions outside a block have nothing to finish: ended at
@@ -2527,6 +2556,13 @@ where
     // The role's ALTER ROLE … SET values, under the client's own (R2).
     let parameters = with_role_settings(database, &principal.name, parameters).await;
     let parameters = parameters.as_ref();
+    let zone = match startup_zone(parameters) {
+        Ok(zone) => zone,
+        Err(e) => {
+            send_fatal_error_response(stream, "22023", &e).await?;
+            return Ok(());
+        }
+    };
     // This session's cancel target: a process id unique among live sessions
     // and a secret key from the cryptographic generator, removed from the
     // registry when the session ends (the guard is dropped).
@@ -2546,6 +2582,7 @@ where
         application_name: parameters.get("application_name").cloned().unwrap_or_default(),
         superuser: principal.may_administer(),
         session_authorization: principal.name.clone(),
+        time_zone: zone.unwrap_or_default().name(),
     }
     .send(stream, None)
     .await?;
@@ -2562,12 +2599,13 @@ where
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
+        zone,
     );
     let viewer = crate::core::cancel::Viewer { user: principal.name.clone(), superuser: principal.superuser };
     crate::core::cancel::VIEWER.scope(viewer, SESSION_CANCEL
         .scope(
             registration.session.clone(),
-            run_message_loop(
+            crate::core::session_zone::connection(run_message_loop(
                 catalog,
                 database,
                 auth.clone(),
@@ -2576,7 +2614,7 @@ where
                 stream,
                 startup_timeout,
                 registration.pid,
-            ),
+            )),
         ))
         .await
 }
@@ -2743,7 +2781,8 @@ async fn with_role_settings<'a>(
 /// (`statement_timeout`, `lock_timeout`, `rdb.shape_change`,
 /// `statement_memory`), read as a StartupMessage carrying them is read: for
 /// a native connection, which has no StartupMessage to merge them into.
-pub(crate) type StartupSettings = (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>);
+pub(crate) type StartupSettings =
+    (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>, Option<crate::core::session_zone::SessionZone>);
 
 pub(crate) fn role_startup_settings(settings: &[(String, String)]) -> StartupSettings {
     let parameters: HashMap<String, String> = settings.iter().cloned().collect();
@@ -2752,7 +2791,19 @@ pub(crate) fn role_startup_settings(settings: &[(String, String)]) -> StartupSet
         startup_lock_timeout(&parameters),
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
+        startup_zone(&parameters).ok().flatten(),
     )
+}
+
+/// `TimeZone` as the StartupMessage (or the role) asked for it, in any case
+/// as drivers spell it. A zone nobody knows is refused, as PostgreSQL
+/// refuses the login: under UTC every value would be off, unsaid.
+fn startup_zone(parameters: &HashMap<String, String>) -> Result<Option<crate::core::session_zone::SessionZone>, String> {
+    let direct = parameters.iter().find(|(name, _)| name.eq_ignore_ascii_case("timezone")).map(|(_, v)| v.clone());
+    match direct.or_else(|| startup_setting(parameters, "timezone", |v| Some(v.to_string()))) {
+        Some(value) => crate::core::session_zone::parse(&value).map(|(zone, _)| Some(zone)),
+        None => Ok(None),
+    }
 }
 
 /// A time setting (`name`, milliseconds) from the StartupMessage: the
@@ -2918,6 +2969,7 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         ("RESET", "QUERY") => Some("RESET QUERY STATS"),
         ("BACKUP", _) => Some("BACKUP"),
         ("RESTORE", _) => Some("RESTORE"),
+        ("CLUSTER", "BACKUP") => Some("CLUSTER BACKUP"),
         // Restores the archive and reads every value back: superuser's.
         ("VERIFY", "BACKUP") => Some("VERIFY BACKUP"),
         // A standby writes another server's database into this one's
@@ -2966,7 +3018,6 @@ where
     send_parameter_status(stream, "client_encoding", "UTF8").await?;
     send_parameter_status(stream, "DateStyle", "ISO, MDY").await?;
     send_parameter_status(stream, "standard_conforming_strings", "on").await?;
-    send_parameter_status(stream, "TimeZone", "UTC").await?;
     // A driver reads the binary form of a date, a time or an interval as a
     // 64-bit integer only when it is told so here: without it pgjdbc read
     // the eight bytes as a float, and every timestamp was 2000-01-01 from
@@ -2986,6 +3037,7 @@ struct Reported {
     application_name: String,
     superuser: bool,
     session_authorization: String,
+    time_zone: String,
 }
 
 impl Reported {
@@ -2994,6 +3046,7 @@ impl Reported {
             application_name: show_parameter(state, "application_name").unwrap_or_default(),
             superuser: state.principal.may_administer(),
             session_authorization: state.session_user.as_ref().unwrap_or(&state.principal).name.clone(),
+            time_zone: show_parameter(state, "timezone").unwrap_or_default(),
         }
     }
 
@@ -3011,6 +3064,9 @@ impl Reported {
         }
         if before.is_none_or(|b| b.application_name != self.application_name) {
             send_parameter_status(stream, "application_name", &self.application_name).await?;
+        }
+        if before.is_none_or(|b| b.time_zone != self.time_zone) {
+            send_parameter_status(stream, "TimeZone", &self.time_zone).await?;
         }
         Ok(())
     }
@@ -3043,7 +3099,7 @@ async fn run_message_loop<S>(
     // `statement_timeout` and `lock_timeout` from the StartupMessage.
     // And `rdb.shape_change` (Q2), when the StartupMessage named one.
     // And `statement_memory`, in bytes, when it named one.
-    startup_timeouts: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
+    startup_timeouts: StartupSettings,
     // The process id `BackendKeyData` gave the session.
     backend_pid: i32,
 ) -> io::Result<()>
@@ -3070,6 +3126,7 @@ where
     }
     state.statement_memory = startup_timeouts.3;
     state.startup_settings = startup_timeouts;
+    state.read_zone();
     // A connection that drops mid-transaction must not leave it running: it
     // would hold back reclamation forever and its versions would never resolve.
     // The loop returns from several places, so the cleanup is a guard rather
@@ -3129,9 +3186,29 @@ where
 struct OwnedStatementTx<'a> {
     database: &'a Arc<Database>,
     tx: Option<TxId>,
+    /// Given up after `tx` has ended (a field's drop follows the guard's).
+    alias: Option<crate::core::mvcc::row_locks::AliasGuard<'a>>,
 }
 
 impl OwnedStatementTx<'_> {
+    /// The statement's transaction, begun the first time it is asked for:
+    /// its owner O, or one that acts for O when O's was taken.
+    fn begin(&mut self) -> TxId {
+        if let Some(tx) = self.tx {
+            return tx;
+        }
+        let tx = match crate::core::mvcc::owner::adopt_transaction() {
+            Some(o) => o,
+            None => {
+                let tx = self.database.transactions.begin_autocommit();
+                self.alias = crate::core::mvcc::owner::ensure().map(|o| self.database.row_locks.owner_alias(tx, o.owner));
+                tx
+            }
+        };
+        self.tx = Some(tx);
+        tx
+    }
+
     /// The statement closes the transaction itself from here on.
     fn disarm(&mut self) {
         self.tx = None;
@@ -3682,6 +3759,9 @@ struct SessionState {
     /// (`declared_partition_statements::crdb`): the session's role may do
     /// anything with them, though no catalogue says they are its own.
     own_tables: Vec<String>,
+    /// The parent of the partition this session makes is locked by the
+    /// statement it makes it for (`declared_partition_statements::analytics`).
+    parent_held: bool,
     /// Partitions made beside this session's transaction for its rows
     /// (`declared_partition_statements::analytics`).
     analytics_made: declared_partition_statements::analytics::Made,
@@ -3758,6 +3838,8 @@ struct SessionState {
     /// One of those may have changed since: looked at before the next
     /// `ReadyForQuery`.
     report_due: bool,
+    /// `TimeZone`, read from `settings` (or the login) as they change.
+    zone: crate::core::session_zone::SessionZone,
     /// The session serves a native-protocol connection, whose messages are
     /// one answer to one request: nothing can be read from the client while
     /// a statement runs, and nothing sent to it between requests.
@@ -3802,7 +3884,7 @@ struct SessionState {
     /// What the StartupMessage set (`statement_timeout`, `lock_timeout`,
     /// `rdb.shape_change`): the values `RESET ALL` returns them to, as in
     /// PostgreSQL, where a connection option is the session's default.
-    startup_settings: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
+    startup_settings: StartupSettings,
     /// The session serves a native-protocol connection's transaction block
     /// (`native_session`), not a PostgreSQL client: a statement's engine
     /// answer is kept whole in `native_result` instead of being encoded as
@@ -4047,11 +4129,10 @@ struct SessionTransaction {
     /// `NOTIFY`s raised in the block, sent when it commits (`notify`) and
     /// dropped with it when it does not.
     notifies: Vec<(String, String)>,
-    /// `BROKER` statements run once the block has committed, as the
-    /// session's own (an import's message, `declared_partition_statements::crdb`),
-    /// and dropped with it when it does not.
+    /// The messages the block published, sent when it commits
+    /// (`broker_outbox`).
     #[cfg(feature = "broker")]
-    after_commit: Vec<String>,
+    outbox: broker_outbox::Outbox,
     /// Tables whose row files give their room back once the block has
     /// committed: an export moved or drained the rows that waited in them.
     #[cfg(feature = "columnar")]
@@ -4113,6 +4194,10 @@ struct SessionTransaction {
     aborted: bool,
     /// The database the block runs in, for the abort at the error.
     database: Arc<Database>,
+    /// The block asked for its shard's clock and waits for the timestamp of
+    /// its snapshot (`SHOW TRANSACTION CLOCK`, `core::shard::clock`).
+    #[cfg(feature = "sharding")]
+    clock: Option<crate::core::shard::clock::Reservation>,
     /// The block's lock owner (its root), released when the block ends: by
     /// each ending path after its last durability step and before it replies
     /// (finding L4), and by the drop on any path that forgets to.
@@ -4197,6 +4282,7 @@ impl SessionState {
             names_resolved: false,
             plpgsql_values: None,
             own_tables: Vec::new(),
+            parent_held: false,
             analytics_made: Default::default(),
             system_catalog: false,
             system_statement: false,
@@ -4218,6 +4304,7 @@ impl SessionState {
             login_application_name: String::new(),
             reported: None,
             report_due: false,
+            zone: Default::default(),
             native: false,
             error_text: String::new(),
             error_base: Some(0),
@@ -4228,7 +4315,7 @@ impl SessionState {
             stale_plan: false,
             learned_write: None,
             write_capture: None,
-            startup_settings: (None, None, None, None),
+            startup_settings: (None, None, None, None, None),
             native_capture: false,
             native_result: None,
         }
@@ -4251,7 +4338,7 @@ impl SessionState {
     /// made earlier in the block no longer puts its old value back at the
     /// block's end, as in PostgreSQL.
     fn reset_all(&mut self) {
-        let (statement_timeout, lock_timeout, shape_change, statement_memory) = self.startup_settings;
+        let (statement_timeout, lock_timeout, shape_change, statement_memory, _) = self.startup_settings;
         self.statement_memory = statement_memory;
         self.default_isolation = IsolationLevel::default();
         self.default_read_only = false;
@@ -4273,6 +4360,26 @@ impl SessionState {
             session.set_application_name(self.settings.get("application_name").unwrap_or(&self.login_application_name));
         }
         self.report_due = self.reported.is_some();
+        self.read_zone();
+    }
+
+    /// Takes the session's zone from its settings, or from its login.
+    fn read_zone(&mut self) {
+        let login = self.startup_settings.4.unwrap_or_default();
+        let was = self.zone;
+        self.zone = match self.settings.get("timezone") {
+            Some(name) => crate::core::session_zone::parse(name).map_or(login, |(zone, _)| zone),
+            None => login,
+        };
+        if was != self.zone {
+            // A learned parse may hold a constant as the old zone read it.
+            self.text_shapes.clear();
+            for statement in self.statements.values_mut() {
+                statement.prepared = PreparedSelect::Unknown;
+                statement.write = learned_write::Learned::default();
+            }
+        }
+        crate::core::session_zone::set_session(self.zone);
     }
 
     /// Whether a commit in this session waits for its `fdatasync`.
@@ -5487,6 +5594,8 @@ async fn hold_locks(
     stmt: &str,
     plain: &str,
     locks: &mut [String],
+    tx: &mut OwnedStatementTx<'_>,
+    source: &mut Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<Result<Vec<(String, String)>, (String, String)>> {
     use crate::core::rql::{lock_set, privileges};
     use crate::core::sql_scan::fold_core_statement;
@@ -5519,7 +5628,7 @@ async fn hold_locks(
         let text = temp_tables::rewrite(&state.temp_tables, &text).unwrap_or(text);
         // A partitioned parent holds no rows to lock.
         let of_parent = lock_set::relation_references(&text).first().is_some_and(|r| database.declared_partitions.contains(&r.name));
-        let held = match Box::pin(held_to_policies(database, state, &text, &[], !of_parent)).await? {
+        let held = match Box::pin(held_to_policies(database, state, &text, &[], !of_parent, tx, source)).await? {
             Ok(applied) => applied.text,
             Err(e) => return Ok(Err(e)),
         };
@@ -5545,13 +5654,16 @@ async fn hold_locks(
 /// names, for the session's role. `locked` are the relations whose rows were
 /// locked ahead of it ([`hold_locks`]). A policy may read a partitioned
 /// parent, which holds no rows of its own: with `expand` such a parent
-/// becomes its partitions.
+/// becomes its partitions, listed as the statement's own are, under its `tx`
+/// and `source` (`declared_partition_statements::rewrite`).
 async fn held_to_policies(
     database: &Arc<Database>,
     state: &mut SessionState,
     stmt: &str,
     locked: &[(String, String)],
     expand: bool,
+    tx: &mut OwnedStatementTx<'_>,
+    source: &mut Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<Result<crate::core::rql::policies::Applied, (String, String)>> {
     use crate::core::rql::policies;
     let role = state.principal.name.clone();
@@ -5579,7 +5691,7 @@ async fn held_to_policies(
     let Some(text) = applied.text.take() else { return Ok(Ok(applied)) };
     let text = if expand && crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
         use declared_partition_statements::Rewrite;
-        match Box::pin(declared_partition_statements::rewrite(database, state, &text)).await? {
+        match Box::pin(declared_partition_statements::rewrite(database, state, &text, tx, source)).await? {
             Ok(Rewrite::Unchanged) => text,
             Ok(Rewrite::Text(again)) => again,
             Ok(Rewrite::Many { .. }) => {
@@ -9567,7 +9679,10 @@ where
                     with_method = rewritten;
                     with_method.as_str()
                 }
-                None => stmt,
+                None => {
+                    crate::core::rql::declared_partitions::note_row_partitions(stmt, method.trim_matches(|c| c == '\'' || c == '"'));
+                    stmt
+                }
             }
         }
         _ => stmt,
@@ -9627,8 +9742,13 @@ where
     // locks (see `ReplyHold`): held on the signal, drained below once the
     // signal's scope, and with it the owner's, has ended.
     let holds_reply = state.transaction.is_none();
+    // A statement run for another (a partition made for a row): it stops
+    // with that one, which stays the session's running statement.
+    let outer = crate::core::cancel::current();
+    let nested = outer.is_some() && INTERNAL_RUN.try_with(|_| ()).is_ok();
     let cancel = {
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
+            .within(outer)
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
             .with_owner_cell(state.advisory.begin_statement(database, state.transaction.as_ref().map(|t| t.id)))
             .with_reserved(state.text_room);
@@ -9658,12 +9778,16 @@ where
     // slot still holds this statement, so a cancel that arrives late trips a
     // signal no one reads instead of stopping the next statement. Set here,
     // above the query-stats paths, for the reason the scope below is.
-    let _published = SESSION_CANCEL
-        .try_with(|session| {
-            session.statement_started(stmt);
-            session.publish(cancel.clone())
+    let _published = (!nested)
+        .then(|| {
+            SESSION_CANCEL
+                .try_with(|session| {
+                    session.statement_started(stmt);
+                    session.publish(cancel.clone())
+                })
+                .ok()
         })
-        .ok();
+        .flatten();
 
     // The statement is **not** dropped when the client goes: it is asked to
     // stop, and unwinds through the ordinary scan-error path. Dropping it would
@@ -9693,6 +9817,7 @@ where
     let clock = crate::core::statement_clock::StatementClock {
         transaction_us: state.transaction.as_ref().map_or(state.message_us, |t| t.started_us),
         statement_us: state.message_us,
+        zone: state.zone,
     };
     let result = crate::core::statement_clock::scope(clock, crate::core::cancel::STATEMENT_CANCEL
         .scope(cancel, async {
@@ -9721,7 +9846,11 @@ where
                                 // deferred DROP never reaches the statement
                                 // path's guards (`catalog_guards`).
                                 match Box::pin(catalog_guards(database, state, stream, stmt)).await {
-                                    Ok(true) => return Ok(()),
+                                    // (With the locks of the DDL it ran.)
+                                    Ok(true) => {
+                                        transactional = std::mem::take(&mut state.kept_ddl_locks);
+                                        return Ok(());
+                                    }
                                     Ok(false) => {}
                                     Err(e) => return Err(e),
                                 }
@@ -10573,6 +10702,16 @@ where
         }
         other => other,
     };
+    // A learned read does not pass where the text path confirms that this
+    // replica may serve one (`statement_barrier`).
+    #[cfg(feature = "sharding_raft")]
+    if matches!(step, WatchStep::Run(_))
+        && !state.view_internal
+        && let Err(e) = crate::core::shard::raft_apply::statement_barrier(query).await
+    {
+        fail_statement(state, stream, "57P03", e.trim_start_matches("57P03: ")).await?;
+        return Ok(());
+    }
 
     // A prepared keyed write (`learned_write`): the text path makes a
     // statement of it for the executor, the same but for the values on
@@ -10606,6 +10745,7 @@ where
         let plain = !matches!(write, Write::Text)
             && !read_only
             && !crate::core::write_floor::is_low()
+            && !crate::core::tenant_quota::is_over(database)
             && state.transaction.as_ref().is_none_or(|t| database.block_drops_pending(t.id).is_empty())
             && privilege_statements::check(database, state, query).await.is_none()
             && (state.principal.may_administer()
@@ -11312,7 +11452,14 @@ where
         // met the same superseded version (100% 40001 against an incrementer
         // of the same row). Inside a block the statement cannot be undone
         // alone, and its conflict is reported.
-        None if crate::core::rql::statement_snapshot::is_write_read_at_the_wire(stmt) => {
+        //
+        // A write of a partitioned table that reads any relation too is one
+        // of these: it runs as a statement per partition, and each read what
+        // the ones before it had written (`UPDATE p SET v = v + (SELECT
+        // sum(v) FROM p)`).
+        None if crate::core::rql::statement_snapshot::is_write_read_at_the_wire(stmt)
+            || Box::pin(declared_partition_statements::writes_a_parent_and_reads(database, stmt)).await =>
+        {
             let replays = if state.current_tx().is_none() { WIRE_REPLAYS } else { 1 };
             for attempt in 1..=replays {
                 state.defer_conflict = attempt < replays;
@@ -11342,6 +11489,33 @@ where
         }
         None => execute_single_statement(database, state, stream, stmt, result_formats, omit_description).await,
     }
+}
+
+/// [`execute_single_statement`] for a statement another one runs or names
+/// (a routed `INSERT`'s query, a view's fill, an `EXECUTE`'s): in a database
+/// with partitioned tables a read among them is one snapshot's, as
+/// [`run_statement_plain`] runs a client's, so a parent's partitions are
+/// read as they were at one moment.
+async fn execute_inner_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use crate::core::rql::statement_snapshot;
+    let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
+    if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && !statement_snapshot::in_scope()
+        && statement_snapshot::is_read_only(stmt)
+    {
+        return statement_snapshot::scope(run).await;
+    }
+    run.await
 }
 
 /// How many times the wire runs a CTE- or derived-table-fed write that
@@ -11386,7 +11560,22 @@ where
     let resp = match state.current_tx() {
         Some(tx) => {
             let purpose = QueryPurpose::PreparedRows(run.rows);
-            crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx).await
+            let rows = result_stream::stream_for(state, &purpose);
+            let read = crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx);
+            match rows {
+                None => read.await,
+                Some(rows) => {
+                    let under = result_stream::Description {
+                        fields: run.fields.as_deref().map(std::borrow::Cow::Borrowed),
+                        scales: run.scales.as_deref().map(std::borrow::Cow::Borrowed),
+                        of: None,
+                    };
+                    match Box::pin(result_stream::run(database, state, stream, stmt, rows, read, under, result_formats, omit_description)).await? {
+                        result_stream::Ended::Unsent(answer) => answer,
+                        result_stream::Ended::Answered => return Ok(()),
+                    }
+                }
+            }
         }
         // Inside an autocommit transaction even though it writes nothing: the
         // in-place overwrite gate sees readers only in `running`, so a read
@@ -11407,8 +11596,23 @@ where
                 }
                 None => {
                     let purpose = QueryPurpose::PreparedRows(run.rows);
-                    crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit())
-                        .await
+                    let rows = result_stream::stream_for(state, &purpose);
+                    let read =
+                        crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit());
+                    match rows {
+                        None => read.await,
+                        Some(rows) => {
+                            let under = result_stream::Description {
+                                fields: run.fields.as_deref().map(std::borrow::Cow::Borrowed),
+                                scales: run.scales.as_deref().map(std::borrow::Cow::Borrowed),
+                                of: None,
+                            };
+                            match Box::pin(result_stream::run(database, state, stream, stmt, rows, read, under, result_formats, omit_description)).await? {
+                                result_stream::Ended::Unsent(answer) => answer,
+                                result_stream::Ended::Answered => return Ok(()),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -11975,6 +12179,16 @@ where
     {
         return Ok(true);
     }
+    // A parent's locks before anything of it goes: outside a block each
+    // delete below commits by itself, and the DROP that then waited for a
+    // reader's block had already taken the partitions out of the catalogue,
+    // so that reader's next statement read a table with none (0 rows).
+    if let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
+        && let Err((code, message)) = declared_partition_statements::lock_dropped(database, state, names).await
+    {
+        fail_statement(state, stream, &code, &message).await?;
+        return Ok(true);
+    }
     // A dropped relation's owner and grants go with it, in its transaction:
     // kept, a table created later under the name took them over.
     if database.has_table(crate::core::rql::privileges::ACL_TABLE)
@@ -12112,6 +12326,14 @@ where
 {
     let resolved = std::mem::take(&mut state.names_resolved);
     let given = stmt;
+    let snapshots_before = crate::core::rql::statement_snapshot::mark();
+    // The statement's transaction, when it has one of its own (below): the
+    // rewrite of partitioned parents may take the statement's snapshot,
+    // which is taken for it.
+    let mut owned_tx = OwnedStatementTx { database, tx: None, alias: None };
+    // What an `INSERT … SELECT` or a `CREATE TABLE … AS` that reads a parent
+    // reads it under.
+    let mut source: Option<crate::core::mvcc::Visibility> = None;
     // A statement run for another (a trigger's body, a view's query, a
     // `PREPARE`d text) is a client's text too, and meets the guard here.
     if let Some((code, message)) = catalogue_guard(state, stmt) {
@@ -12170,6 +12392,15 @@ where
     {
         return pg_dump::answer(database, state, stream, stmt, kind, omit_description).await;
     }
+    // Its lock of the list of imported files, which is no table.
+    #[cfg(feature = "columnar")]
+    let unlisted = pg_dump::without_imported_files(database, state, stmt);
+    #[cfg(feature = "columnar")]
+    let stmt = match unlisted.as_deref() {
+        Some("") => return send_command_complete(stream, "LOCK TABLE").await,
+        Some(rest) => rest,
+        None => stmt,
+    };
     // `PREPARE`, `EXECUTE`, `DEALLOCATE` (`sql_prepare`): before any
     // rewrite, which would act on a `PREPARE`'s statement as if it ran now.
     if let Some(parsed) = sql_prepare::parse(stmt) {
@@ -12401,7 +12632,7 @@ where
         && !state.principal.may_administer()
         && state.role_rights()
     {
-        match Box::pin(hold_locks(database, state, stmt, plain, locks)).await? {
+        match Box::pin(hold_locks(database, state, stmt, plain, locks, &mut owned_tx, &mut source)).await? {
             Ok(relations) => locked = relations,
             Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
         }
@@ -12997,13 +13228,29 @@ where
     // A partitioned parent (`rql::declared_partitions`), after the views: a
     // view may read one. A read becomes the partitions its WHERE can reach,
     // a write is routed to them.
+    let names_a_parent = database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await;
+    // An UPDATE or DELETE run a row at a time (`trigger_exec`) that only
+    // reads parents keeps their names: it reads again after each wait for a
+    // row, and lists the partitions anew each time. A list written into its
+    // text here had none of those made during the wait.
+    let reads_later = names_a_parent
+        && ["UPDATE", "DELETE"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), verb))
+        && !crate::core::rql::lock_set::relation_references(stmt)
+            .iter()
+            .any(|r| r.is_written() && database.declared_partitions.contains(&r.name))
+        && (role_scoped || trigger_exec::firing(database, state, stmt).await.is_some());
+    if names_a_parent {
+        // The catalogue reads above (privileges, views, functions) took the
+        // statement's snapshot in a block. It is taken anew once the parents
+        // are locked: what committed while they were waited for is read.
+        crate::core::rql::statement_snapshot::rewind(snapshots_before);
+    }
     let partition_text;
     let mut to_partition = false;
-    let stmt = if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
-        && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
-    {
+    let stmt = if names_a_parent && !reads_later {
         use declared_partition_statements::Rewrite;
-        match Box::pin(declared_partition_statements::rewrite(database, state, stmt)).await? {
+        match Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
             Ok(Rewrite::Unchanged) => stmt,
             Ok(Rewrite::Text(text)) => {
                 // The partition is named by this execution's key: the next
@@ -13078,7 +13325,7 @@ where
                 .iter()
                 .find(|r| r.is_written())
                 .is_some_and(|r| database.declared_partitions.contains(&r.name));
-        match Box::pin(held_to_policies(database, state, stmt, &locked, !of_no_partition)).await? {
+        match Box::pin(held_to_policies(database, state, stmt, &locked, !of_no_partition && !reads_later, &mut owned_tx, &mut source)).await? {
             Ok(applied) => {
                 rls_check = applied.check.filter(|_| !of_no_partition);
                 policy_names = applied.names;
@@ -13110,7 +13357,7 @@ where
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         let ran = trigger_exec::run_triggered_write_checked(
-            database, state, stream, stmt, event, &table, result_formats, omit_description, check,
+            database, state, stream, stmt, event, &table, result_formats, omit_description, check, source,
         )
         .await;
         state.partition_internal = was_partition;
@@ -13126,12 +13373,34 @@ where
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         let ran =
-            trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description).await;
+            trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description, source).await;
         state.partition_internal = was_partition;
         state.policy_reads = around;
         state.temp_tables.extend(hidden);
         return ran;
     }
+    // Neither: the parents it reads are written out after all.
+    let read_text;
+    let stmt = if reads_later {
+        use declared_partition_statements::Rewrite;
+        match Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
+            Ok(Rewrite::Unchanged) => stmt,
+            Ok(Rewrite::Text(text)) => {
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
+                read_text = text;
+                read_text.as_str()
+            }
+            Ok(Rewrite::Many { .. }) => {
+                let message = "this write reads a partitioned table in a way that is not supported here";
+                return fail_statement(state, stream, "0A000", message).await;
+            }
+            Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+        }
+    } else {
+        stmt
+    };
 
     // A data-modifying CTE and the statement it feeds are one statement, so
     // they need one transaction. Outside an explicit block there is none yet —
@@ -13142,7 +13411,6 @@ where
     // second owner beside it: its CTE bodies and the outer statement hold
     // their locks as O. Should O already have been begun as a plain owner, a
     // transaction of its own acts for it through an alias instead.
-    let mut _cte_alias: Option<crate::core::mvcc::row_locks::AliasGuard<'_>> = None;
     let cte_tx = match state.current_tx() {
         Some(tx) => Some((tx, false)),
         // A derived table read at the wire too: its rows and the write are
@@ -13150,26 +13418,14 @@ where
         None if crate::core::rql::cte::has_with_clause(stmt)
             || crate::core::rql::statement_snapshot::is_write_read_at_the_wire(stmt) =>
         {
-            let tx = match crate::core::mvcc::owner::adopt_transaction() {
-                Some(o) => o,
-                None => {
-                    let tx = database.transactions.begin_autocommit();
-                    _cte_alias = crate::core::mvcc::owner::ensure()
-                        .map(|o| database.row_locks.owner_alias(tx, o.owner));
-                    tx
-                }
-            };
-            Some((tx, true))
+            Some((owned_tx.begin(), true))
         }
-        None => None,
+        // Begun for the snapshot, for what no longer reads as a WITH.
+        None => owned_tx.tx.map(|tx| (tx, true)),
     };
     let effective_tx = cte_tx
         .map(|(tx, _)| tx)
         .unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
-    let mut owned_tx = OwnedStatementTx {
-        database,
-        tx: cte_tx.and_then(|(tx, owned)| owned.then_some(tx)),
-    };
 
     // A unique index is a constraint; rewritten into the ALTER TABLE the engine
     // enforces before anything else looks at the statement. It is still tagged
@@ -13241,6 +13497,17 @@ where
         )
         .await?;
         return Ok(());
+    }
+
+    // Another ALTER of one, outside a block, runs in a block of its own: the
+    // rows that wait in its row files are moved into row groups before the
+    // schema changes, and a statement that then failed left the schema
+    // changed and the rows, given back by its rollback, in the old layout,
+    // where their bytes read as made-up values. (In a read-only session it
+    // is refused below as any other.)
+    #[cfg(feature = "columnar")]
+    if state.transaction.is_none() && !state.default_read_only && !unique_index && alters_column_only(database, stmt) {
+        return Box::pin(alter_in_own_block(database, state, stream, stmt)).await;
     }
 
     // DDL `database::block_ddl` does not cover does not participate in
@@ -13381,12 +13648,18 @@ where
     let copied;
     #[cfg(feature = "columnar")]
     let mut answer = None;
+    // (In a block that failed nothing is answered: the check below says so.)
     #[cfg(feature = "columnar")]
-    if catalog.is_none() && crate::core::columnar::exec::may_answer(stmt) {
+    let asked = catalog.is_none()
+        && !state.transaction.as_ref().is_some_and(|t| t.failed)
+        && crate::core::columnar::exec::may_answer(stmt);
+    #[cfg(feature = "columnar")]
+    if asked {
         answer = Box::pin(crate::core::columnar::exec::try_run_described(
             database,
             stmt,
             state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
+            crate::core::row::row_stream::enabled() && !state.native_capture && !state.defer_conflict,
         ))
         .await;
     }
@@ -13394,7 +13667,7 @@ where
     let refused = match &answer {
         Some(Err(e)) if e.starts_with(crate::core::columnar::exec::fallback::REFUSAL) => Some(e.clone()),
         // Not parsed: the row executor would refuse the table by itself.
-        None if catalog.is_none() && crate::core::columnar::exec::may_answer(stmt) => Some(String::new()),
+        None if asked => Some(String::new()),
         _ => None,
     };
     #[cfg(feature = "columnar")]
@@ -13422,11 +13695,22 @@ where
     if let Some(answer) = answer {
         return match answer {
             Ok(d) => {
+                let rows = match d.rows {
+                    crate::core::columnar::exec::Rows::Whole(rows) => rows,
+                    crate::core::columnar::exec::Rows::Chunks(rows) => {
+                        let under = result_stream::Description {
+                            fields: Some(std::borrow::Cow::Owned(d.fields)),
+                            scales: Some(std::borrow::Cow::Owned(d.scales)),
+                            of: None,
+                        };
+                        return Box::pin(result_stream::send_answer(state, stream, stmt, rows, under, result_formats, omit_description)).await;
+                    }
+                };
                 send_engine_response(
                     state,
                     stream,
                     stmt,
-                    d.rows,
+                    rows,
                     PurposeKind::QueryRows,
                     Some(std::borrow::Cow::Owned(d.fields)),
                     Some(&d.scales),
@@ -13522,8 +13806,8 @@ where
         }
     }
 
-    let materialized = match crate::core::rql::cte::materialize(stmt, database, effective_tx).await
-    {
+    let source_read = crate::core::rql::cte::materialize(stmt, database, effective_tx);
+    let materialized = match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
         Ok(m) => m,
         Err(e) => {
             if let Some(c) = &catalog {
@@ -13544,8 +13828,9 @@ where
     // the same way a CTE does, and for the same reason: the scan reads one
     // relation at a time. Run after the CTE rewrite so a derived table inside a
     // CTE body is handled too.
+    let source_read = crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx);
     let derived =
-        match crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx).await {
+        match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
             Ok(d) => d,
             Err(e) => {
                 if let Some(m) = &materialized {
@@ -13579,7 +13864,7 @@ where
     }
     // One parse memo per statement: its describe, its scales and its run
     // read the same SELECT (`lexer_query::parse_memo_scope`).
-    let result = Box::pin(crate::core::rql::lexer_query::parse_memo_scope(execute_single_statement_inner(
+    let ran = Box::pin(crate::core::rql::lexer_query::parse_memo_scope(execute_single_statement_inner(
         database,
         state,
         stream,
@@ -13587,8 +13872,8 @@ where
         result_formats,
         omit_description,
         unique_index,
-    )))
-    .await;
+    )));
+    let result = crate::core::rql::statement_snapshot::with_source(source, ran).await;
 
     state.statement_tx = restore_tx;
 
@@ -14235,6 +14520,20 @@ where
         fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
         return Ok(());
     }
+    // A database over its storage quota (`core::tenant_quota`), by the same
+    // list; the server's own writes to its catalogue tables go on.
+    if crate::core::tenant_quota::is_over(database)
+        && match &purpose {
+            QueryPurpose::InsertRow(d) => !crate::core::tenant_quota::exempt_table(&d.table_name),
+            QueryPurpose::UpdateRow(sql) => !crate::core::tenant_quota::exempt_update(sql),
+            QueryPurpose::AddColumn(_) | QueryPurpose::CreateTable(_) | QueryPurpose::CreateIndex(_) => true,
+            _ => false,
+        }
+    {
+        let refusal = crate::core::tenant_quota::refusal(database);
+        fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
+        return Ok(());
+    }
 
     if read_only {
         let verb = match purpose_kind {
@@ -14303,18 +14602,40 @@ where
         #[cfg(feature = "broker")]
         _ if matches!(purpose_exec, QueryPurpose::Broker(_)) => {
             let QueryPurpose::Broker(sql) = &purpose_exec else { unreachable!() };
-            privilege_statements::broker_statement(database, state, sql).await
+            match Box::pin(broker_outbox::statement(database, state, sql)).await {
+                Some(answer) => answer,
+                None => privilege_statements::broker_statement(database, state, sql).await,
+            }
         }
-        Some(tx) => {
-            crate::core::rql::executor::execute_in_txn(purpose_exec, database.clone(), tx).await
-        }
-        None => {
-            crate::core::rql::executor::execute_with_sync(
-                purpose_exec,
-                database.clone(),
-                state.synchronous_commit(),
-            )
-            .await
+        tx => {
+            let rows = result_stream::stream_for(state, &purpose_exec);
+            let wait = state.synchronous_commit();
+            let read = async {
+                match tx {
+                    Some(tx) => crate::core::rql::executor::execute_in_txn(purpose_exec, database.clone(), tx).await,
+                    None => crate::core::rql::executor::execute_with_sync(purpose_exec, database.clone(), wait).await,
+                }
+            };
+            match rows {
+                None => read.await,
+                Some(rows) => {
+                    let under = result_stream::Description {
+                        fields: select_fields.as_deref().map(std::borrow::Cow::Borrowed),
+                        scales: select_scales.as_deref().map(std::borrow::Cow::Borrowed),
+                        of: Some((&purpose, shape_epoch_before)),
+                    };
+                    match Box::pin(result_stream::run(database, state, stream, stmt, rows, read, under, result_formats, omit_description)).await? {
+                        result_stream::Ended::Unsent(answer) => answer,
+                        // Learned only from a description still good.
+                        result_stream::Ended::Answered => {
+                            if database.shape_epoch() == shape_epoch_before {
+                                crate::core::rql::prepared::note_description(&select_fields, &select_scales);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         }
     };
     // The result is built and the statement holds its locks: a table that
@@ -15230,6 +15551,7 @@ fn engine_integrity_phrase(message: &str, statement: &str) -> Option<&'static st
         ("violates foreign key constraint", "23503"),
         ("violates not-null constraint", "23502"),
         ("violates check constraint", "23514"),
+        ("violates partition constraint", "23514"),
     ];
     let lower = message.to_lowercase();
     let spans: Vec<(usize, usize)> = client_forms(statement)
@@ -15462,6 +15784,25 @@ fn insert_arity_refusal_of(database: &Database, sql: &str) -> Option<&'static st
     crate::core::rql::executor::insert_arity_refusal(view.schema(), sql)
 }
 
+/// `message` without the code it leads with (`22012: division by zero`),
+/// when that is `sqlstate`, which the client is given in a field of its own.
+///
+/// Only for text that leaves the server: inside it a message travels alone,
+/// and its code is read back from it ([`sqlstate_for`]). A sharding refusal
+/// (`RDB02`) keeps its code, which the gateway looks for in the message.
+pub(crate) fn without_code<'m>(message: &'m str, sqlstate: &str) -> &'m str {
+    if sqlstate.len() != 5 || sqlstate.starts_with("RDB") {
+        return message;
+    }
+    match message.get(..5) {
+        Some(head) if head.eq_ignore_ascii_case(sqlstate) => match message[5..].strip_prefix(": ") {
+            Some(rest) if !rest.trim().is_empty() => rest,
+            _ => message,
+        },
+        _ => message,
+    }
+}
+
 pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     let raw = message.to_ascii_lowercase();
     // Matched outside quoted text: a message quotes the value or statement
@@ -15495,7 +15836,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100", "3D000",
+        "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
+        "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
+        "42P20", "53200", "53400", "54000", "54001", "55006", "57014",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
@@ -15553,6 +15896,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("() is supported only as an item of a select with no from") {
         return "0A000";
     }
+    // `FOR UPDATE` of a table whose rows nothing names: feature_not_supported.
+    if has(" needs a unique column on ") && has(" to identify the rows it locks") {
+        return "0A000";
+    }
     if has("more than one row returned by a subquery used as an expression") {
         return "21000";
     }
@@ -15587,10 +15934,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return if has("(the disk is full)") { "53100" } else { "58030" };
     }
     // A partition that could not be opened for lack of file descriptors
-    // (`partition::table::out_of_resources`): `insufficient_resources`, as
+    // (`partition::table::out_of_resources`), or a table or database that
+    // could not be made (`handles::require`), and a JavaScript call that found
+    // every worker process busy (`core::js`): `insufficient_resources`, as
     // PostgreSQL reports running out of them. Early, for the reason above.
-    // `core::js`: every worker process stayed busy.
-    if has("insufficient resources: partition") || has("insufficient resources: no javascript worker") {
+    if has("insufficient resources: ") {
         return "53000";
     }
     // A collecting aggregate past PostgreSQL's size limit
@@ -15982,7 +16330,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     } else if has("cannot affect row a second time") {
         // cardinality_violation.
         "21000"
-    } else if has("violates check constraint") || (has("check constraint") && has("is violated by some row")) {
+    } else if has("violates check constraint") || has("violates partition constraint") || (has("check constraint") && has("is violated by some row")) {
         "23514"
     } else if has("permission denied") || has("is not a superuser") {
         "42501"
@@ -16469,7 +16817,7 @@ fn open_block(
         id,
         notifies: Vec::new(),
         #[cfg(feature = "broker")]
-        after_commit: Vec::new(),
+        outbox: broker_outbox::Outbox::default(),
         #[cfg(feature = "columnar")]
         compact_after: Vec::new(),
         // A chained block starts fresh: `SET LOCAL` belongs to the block that
@@ -16487,6 +16835,8 @@ fn open_block(
         // The message that opened the block, as PostgreSQL stamps it.
         started_us: state.message_us,
         aborted: false,
+        #[cfg(feature = "sharding")]
+        clock: None,
         database: database.clone(),
         owner: crate::core::mvcc::owner::OwnerRelease::for_root(&database.row_locks, id),
     });
@@ -16618,11 +16968,17 @@ async fn commit_block(
     // The block's notifications, sent once it has committed (`notify`).
     let notifies = std::mem::take(&mut t.notifies);
     #[cfg(feature = "broker")]
-    let after_commit = std::mem::take(&mut t.after_commit);
+    let outbox = std::mem::take(&mut t.outbox);
     #[cfg(feature = "columnar")]
     let compact_after = std::mem::take(&mut t.compact_after);
+    // A message is durable in its topic within moments, whatever this
+    // session's `synchronous_commit`: the rows it speaks of come first.
+    #[cfg(feature = "broker")]
+    let must_sync = !outbox.is_empty();
+    #[cfg(not(feature = "broker"))]
+    let must_sync = false;
     let settings = t.settings.take();
-    let committed = Box::pin(commit_block_inner(database, state, t)).await;
+    let committed = Box::pin(commit_block_inner(database, state, t, must_sync)).await;
     state.advisory.end_block();
     // A block that did not commit takes its settings back (08007 did).
     if let (Err((code, _)), Some(undo)) = (&committed, settings)
@@ -16647,15 +17003,8 @@ async fn commit_block(
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
         }
-        // What the block is done for cannot be undone by a message that
-        // could not be sent: said in the log, and the commit stands.
         #[cfg(feature = "broker")]
-        for sql in &after_commit {
-            let answer = privilege_statements::broker_statement(database, state, sql).await;
-            if answer.first() == Some(&3) {
-                log::warn!("a message of a committed block was not published: {}", String::from_utf8_lossy(&answer[1..]));
-            }
-        }
+        broker_outbox::sent_after_commit(database, outbox).await;
     }
     committed
 }
@@ -16664,6 +17013,7 @@ async fn commit_block_inner(
     database: &Arc<Database>,
     state: &SessionState,
     t: SessionTransaction,
+    must_sync: bool,
 ) -> Result<(), (&'static str, String)> {
     // Did the block put anything on disk? Asked before the commit, which
     // retires the transaction and forgets the answer.
@@ -16781,7 +17131,7 @@ async fn commit_block_inner(
     // Unless this session set `synchronous_commit = off`, in which case the
     // promise was never made: the records are in the log and the log writer
     // syncs them within `wal_writer_delay_ms`.
-    if state.committing_sync {
+    if must_sync || state.committing_sync {
         if let Err(e) = database.sync_own_location() {
             log::error!("Could not make the block's rows durable: {}", e);
             database.block_ddl_abort(t.id).await;
@@ -16826,6 +17176,84 @@ fn leaves_column_only(database: &Arc<Database>, sql: &str) -> bool {
         matches!(&a.action, crate::core::rql::lexer_alter::AlterAction::SetAccessMethod { kind } if !kind.is_column_only())
             && matches!(database.relation(&a.table_name), Some(crate::core::database::relation::Relation::Plain(t)) if t.schema.special.is_column_only())
     })
+}
+
+/// Whether `sql` is an `ALTER TABLE` that may change the layout of a
+/// column-only table's rows, or makes a table one and then does more to it.
+/// Not one that takes the table off its columns ([`leaves_column_only`]),
+/// which commits a move of its own and is refused in a block; and not one
+/// that only renames.
+#[cfg(feature = "columnar")]
+fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
+    use crate::core::rql::lexer_alter::AlterAction;
+    if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER") {
+        return false;
+    }
+    let Ok(actions) = crate::core::rql::lexer_alter::parse_alter_table_actions(sql) else { return false };
+    let Some(first) = actions.first() else { return false };
+    let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(&first.table_name) else { return false };
+    let only = table.schema.special.is_column_only();
+    drop(table);
+    let becomes = actions.iter().any(|a| matches!(&a.action, AlterAction::SetAccessMethod { kind } if kind.is_column_only()));
+    let leaves = actions.iter().any(|a| matches!(&a.action, AlterAction::SetAccessMethod { kind } if !kind.is_column_only()));
+    let plain = |a: &AlterAction| {
+        matches!(
+            a,
+            AlterAction::RenameTable { .. }
+                | AlterAction::RenameColumn { .. }
+                | AlterAction::RenameConstraint { .. }
+                | AlterAction::RenameIndex { .. }
+                | AlterAction::SetAccessMethod { .. }
+                | AlterAction::NoOp { .. }
+        )
+    };
+    (only || becomes) && !leaves && !actions.iter().all(|a| plain(&a.action))
+}
+
+/// Runs `stmt`, an `ALTER TABLE` of a column-only table, in a block of its
+/// own: its schema and its row files are kept aside (`database::block_ddl`),
+/// so a failure or a crash puts both back as they were.
+#[cfg(feature = "columnar")]
+async fn alter_in_own_block<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // What it says on its way is said with its own completion.
+    let notices = crate::core::notice::hold();
+    if let Err(e) = view_statements::open_own_block(database, state).await? {
+        drop(notices);
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    // (Its names are the tables' own by now: a temporary table's is written.)
+    let ran = Box::pin(view_statements::run_resolved_ddl(database, state, stmt)).await;
+    // The locks it kept go with the block.
+    state.kept_ddl_locks = false;
+    let failure = match &ran {
+        Ok(Ok(_)) => None,
+        Ok(Err(message)) => {
+            let code = state.statement_sqlstate.take().filter(|c| state.statement_failed && c != "XX000");
+            Some((code.unwrap_or_else(|| sqlstate_for(message).to_string()), message.clone()))
+        }
+        Err(e) => Some(("XX000".to_string(), e.to_string())),
+    };
+    let ended = Box::pin(end_own_block(database, state, failure.is_none())).await;
+    let _ = ran?;
+    drop(notices);
+    let failure = failure.or_else(|| ended.err().map(|(code, message)| (code.to_string(), message)));
+    // The caller runs the statement again whole, under the owner it has,
+    // which this block's aborted transaction may be.
+    if state.defer_conflict && matches!(&failure, Some((code, _)) if code == "40001") {
+        if let Some(owner) = crate::core::mvcc::owner::ensure() {
+            crate::core::mvcc::owner::outlive_adopted(owner.owner.id());
+        }
+        state.deferred_conflict = true;
+        state.statement_failed = true;
+        return Ok(());
+    }
+    match failure {
+        None => send_command_complete(stream, "ALTER TABLE").await,
+        Some((code, message)) => fail_statement(state, stream, &code, &message).await,
+    }
 }
 
 /// A committed block's writes go to the other instances, and after them
@@ -17073,6 +17501,117 @@ where
     Ok(())
 }
 
+/// The string literal `t` holds first, and what follows it.
+#[cfg(feature = "sharding_2pc")]
+fn literal_and_rest(t: &str) -> Option<(String, &str)> {
+    let inner = &t[t.find('\'')? + 1..];
+    let mut at = 0;
+    loop {
+        let quote = at + inner[at..].find('\'')?;
+        if inner[quote + 1..].starts_with('\'') {
+            at = quote + 2;
+            continue;
+        }
+        return Some((inner[..quote].replace("''", "'"), &inner[quote + 1..]));
+    }
+}
+
+/// `SHOW TRANSACTION CLOCK` and `SET TRANSACTION SNAPSHOT 'hlc:<timestamp>'`
+/// (`core::shard::clock`): a gateway's snapshot across shards; `None` for
+/// any other statement.
+#[cfg(feature = "sharding")]
+async fn clock_snapshot<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> io::Result<Option<bool>>
+where
+    S: AsyncWrite + Unpin,
+{
+    use crate::core::shard::clock;
+    let t = stmt.trim_start();
+    if !t.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show") || w.eq_ignore_ascii_case("set ")) {
+        return Ok(None);
+    }
+    let t = t.trim_end().trim_end_matches(';').trim_end();
+    let words: Vec<&str> = t.split_whitespace().take(5).collect();
+    let is = |any: &[&str]| words.len() == any.len() && words.iter().zip(any).all(|(w, k)| k.is_empty() || w.eq_ignore_ascii_case(k));
+    let asks = is(&["SHOW", "TRANSACTION", "CLOCK"]);
+    let at = is(&["SET", "TRANSACTION", "SNAPSHOT", ""])
+        .then(|| clock::parse_snapshot(words[3].trim_matches('\'')))
+        .flatten();
+    if !asks && at.is_none() {
+        return Ok(None);
+    }
+    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+        // Refused as any statement of a failed block is.
+        return Ok(None);
+    }
+    if !clock::active() {
+        fail_statement(state, stream, "0A000", "commits are not stamped here (--commit-timestamps)").await?;
+        return Ok(Some(true));
+    }
+    let fits = state
+        .transaction
+        .as_ref()
+        .is_some_and(|t| !t.implicit && t.read_only && t.level == IsolationLevel::RepeatableRead && !t.queried && t.savepoints.is_empty());
+    if !fits {
+        fail_statement(
+            state,
+            stream,
+            "25001",
+            "a snapshot at a timestamp is taken as the first thing in a REPEATABLE READ READ ONLY block",
+        )
+        .await?;
+        return Ok(Some(true));
+    }
+    #[cfg(feature = "sharding_raft")]
+    if !crate::core::shard::raft_apply::takes_clock_snapshots() {
+        fail_statement(state, stream, "57P03", "only the leader of a shard's group takes a snapshot at a timestamp; retry").await?;
+        return Ok(Some(true));
+    }
+    let Some(block) = state.transaction.as_mut() else {
+        return Ok(None);
+    };
+    let Some(ts) = at else {
+        let held = clock::Reservation::open(&database.transactions);
+        let text = held.clock.to_string();
+        block.clock = Some(held);
+        send_row_description(stream, &[("transaction_clock", DbType::STRING)], &[]).await?;
+        send_data_row(stream, &[Some(text.as_bytes())]).await?;
+        send_command_complete(stream, "SHOW").await?;
+        return Ok(Some(true));
+    };
+    let Some(held) = block.clock.take() else {
+        fail_statement(state, stream, "55000", "SHOW TRANSACTION CLOCK comes before the snapshot at a timestamp").await?;
+        return Ok(Some(true));
+    };
+    let id = block.id;
+    let taken = clock::take_snapshot(database.id, &database.transactions, id, &held, ts).await;
+    drop(held);
+    // Asked after the clock moved past the timestamp: a replica that no
+    // longer leads would lack commits below it.
+    #[cfg(feature = "sharding_raft")]
+    let taken = match taken {
+        Ok(()) => match crate::core::shard::raft_apply::statement_barrier("SELECT").await {
+            Ok(()) if !crate::core::shard::raft_apply::takes_clock_snapshots() => {
+                Err("40001: this shard's leader changed while the snapshot was taken; retry".to_string())
+            }
+            confirmed => confirmed,
+        },
+        refused => refused,
+    };
+    match taken {
+        Ok(()) => send_command_complete(stream, "SET").await?,
+        Err(e) => {
+            let (code, message) = e.split_once(": ").unwrap_or(("XX000", e.as_str()));
+            fail_statement(state, stream, code, message).await?;
+        }
+    }
+    Ok(Some(true))
+}
+
 /// `PREPARE TRANSACTION 'gid'`, `COMMIT PREPARED 'gid'`, `ROLLBACK PREPARED
 /// 'gid'` (`core::database::prepared`); `None` for any other statement.
 #[cfg(feature = "sharding_2pc")]
@@ -17094,18 +17633,31 @@ where
         ["ROLLBACK", "PREPARED", ..] => 2,
         _ => return Ok(None),
     };
-    let gid = match (t.find('\''), t.rfind('\'')) {
-        (Some(a), Some(b)) if b > a => t[a + 1..b].replace("''", "'"),
-        _ => {
-            fail_statement(state, stream, "42601", "the transaction identifier is a string literal").await?;
-            return Ok(Some(true));
-        }
+    let Some((gid, rest)) = literal_and_rest(t) else {
+        fail_statement(state, stream, "42601", "the transaction identifier is a string literal").await?;
+        return Ok(Some(true));
     };
+    let options: Vec<String> = rest.split_whitespace().map(str::to_ascii_uppercase).collect();
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    // `PREPARE … WITH CLOCK` is answered with the shard's clock in the tag,
+    // and `COMMIT PREPARED 'gid' AT '<timestamp>'` brings the transaction's
+    // commit timestamp (`core::shard::clock`).
+    let (options, with_clock) = match options.as_slice() {
+        [head @ .., "WITH", "CLOCK"] if kind == 0 => (head, true),
+        all => (all, false),
+    };
+    let decided_at = match options {
+        ["AT", at] if kind == 1 => at.trim_matches('\'').parse::<u64>().ok().filter(|t| *t != 0),
+        _ => None,
+    };
+    if !(options.is_empty() || decided_at.is_some() || (kind == 0 && options == ["OR", "COMMIT", "READ", "ONLY"])) {
+        fail_statement(state, stream, "42601", &format!("syntax error at or near \"{}\"", options[0])).await?;
+        return Ok(Some(true));
+    }
     // `PREPARE TRANSACTION 'gid' OR COMMIT READ ONLY`, a gateway's: a part
     // that changed nothing and holds no row lock has nothing to prepare, so
     // it ends here and now, and is left out of the second phase.
-    let or_commit_read_only =
-        kind == 0 && t.rfind('\'').is_some_and(|q| t[q + 1..].split_whitespace().map(str::to_ascii_uppercase).eq(["OR", "COMMIT", "READ", "ONLY"]));
+    let or_commit_read_only = kind == 0 && !options.is_empty();
     let fail = |e: String| {
         let code = e.get(..5).filter(|c| c.bytes().all(|b| b.is_ascii_alphanumeric()) && e.as_bytes().get(5) == Some(&b':'));
         (code.map(str::to_string).unwrap_or_else(|| "XX000".to_string()), e.splitn(2, ": ").last().unwrap_or(&e).to_string())
@@ -17181,20 +17733,24 @@ where
             send_error_response(stream, "58030", &format!("the transaction's notifications could not be kept for its outcome: {e}")).await?;
             return Ok(Some(true));
         }
-        if let Err(e) = database.prepare_transaction(t.id, &gid) {
-            prepared_notes::take(database, &gid);
-            state.undo_block_settings(&t);
-            database.block_ddl_abort(t.id).await;
-            database.abort_transaction(t.id);
-            t.owner.release();
-            advisory::prepared::release(database, t.id);
-            let (code, msg) = fail(e);
-            send_error_response(stream, &code, &msg).await?;
-            return Ok(Some(true));
-        }
+        let clock = match database.prepare_transaction(t.id, &gid) {
+            Ok(clock) => clock,
+            Err(e) => {
+                prepared_notes::take(database, &gid);
+                state.undo_block_settings(&t);
+                database.block_ddl_abort(t.id).await;
+                database.abort_transaction(t.id);
+                t.owner.release();
+                advisory::prepared::release(database, t.id);
+                let (code, msg) = fail(e);
+                send_error_response(stream, &code, &msg).await?;
+                return Ok(Some(true));
+            }
+        };
         database.block_ddl_commit(t.id).await;
         t.owner.release();
-        send_command_complete(stream, "PREPARE TRANSACTION").await?;
+        let tag = if with_clock { format!("PREPARE TRANSACTION {clock}") } else { "PREPARE TRANSACTION".to_string() };
+        send_command_complete(stream, &tag).await?;
         return Ok(Some(true));
     }
     if state.transaction.is_some() {
@@ -17202,7 +17758,7 @@ where
         fail_statement(state, stream, "25001", &format!("{verb} cannot run inside a transaction block")).await?;
         return Ok(Some(true));
     }
-    match database.finish_prepared(&gid, kind == 1) {
+    match database.finish_prepared(&gid, kind == 1, decided_at) {
         Ok(tx) => {
             advisory::prepared::release(database, tx);
             let held = prepared_notes::take(database, &gid);
@@ -17212,6 +17768,11 @@ where
                 for (channel, payload) in &notes {
                     notify::publish(database.id, pid, channel, payload);
                 }
+            }
+            // Its messages: no session holds their rows (`broker_outbox`).
+            #[cfg(feature = "broker")]
+            if kind == 1 {
+                broker_outbox::drain(database).await;
             }
             send_command_complete(stream, if kind == 1 { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" }).await?
         }
@@ -17339,6 +17900,10 @@ where
     // Two-phase commit, a shard's half (sharding-plan.md B5).
     #[cfg(feature = "sharding_2pc")]
     if let Some(answered) = two_phase(database, state, stream, stmt).await? {
+        return Ok(answered);
+    }
+    #[cfg(feature = "sharding")]
+    if let Some(answered) = clock_snapshot(database, state, stream, stmt).await? {
         return Ok(answered);
     }
     // Every form below opens with one of these words, so any other statement
@@ -18035,7 +18600,7 @@ where
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
-            let ran = Box::pin(execute_single_statement(database, state, stream, &text, result_formats, omit_description)).await;
+            let ran = Box::pin(execute_inner_statement(database, state, stream, &text, result_formats, omit_description)).await;
             // A prepared schema change is the branch log's as its bound text.
             if ran.is_ok() && !state.statement_failed && schema_verb(&text) {
                 state.branch_ddl.push(text);
@@ -18173,9 +18738,10 @@ fn session_rewrite(
 /// list (`search_path = "$user", public`) is kept as written.
 ///
 /// `None` for one whose value decides how this server reads and writes
-/// values (`TimeZone`, `DateStyle`, …): `SHOW` reports those as they are,
+/// values (`DateStyle`, …): `SHOW` reports those as they are,
 /// whatever a `SET` asked for, rather than claim a behaviour nothing here
-/// has. And for what is not this shape (`SET TIME ZONE …`, `SET ROLE …`).
+/// has. And for what is not this shape (`SET ROLE …`), or is read elsewhere
+/// (`TimeZone`).
 fn plain_setting(stmt: &str) -> Option<(bool, String, Option<String>)> {
     let s = stmt.trim().trim_end_matches(';').trim();
     let lower = s.to_ascii_lowercase();
@@ -19068,6 +19634,23 @@ where
     // whose value decides how this server behaves is acknowledged and
     // reported as the server has it, as before.
     if s_lower.starts_with("set ") || s_lower.starts_with("reset ") {
+        if set_config::change_of(s).is_some_and(|(_, k)| k == "timezone") {
+            match crate::core::session_zone::read_set(s) {
+                Ok(Some((_, name))) => {
+                    state.settings.insert("timezone".to_string(), name);
+                }
+                Ok(None) => {
+                    state.settings.remove("timezone");
+                }
+                Err(e) => {
+                    let code = if e.starts_with("syntax") { "42601" } else { "22023" };
+                    fail_statement(state, stream, code, &e).await?;
+                    return Ok(true);
+                }
+            }
+            send_command_complete(stream, if s_lower.starts_with("reset ") { "RESET" } else { "SET" }).await?;
+            return Ok(true);
+        }
         let Some((_, key, value)) = plain_setting(s) else {
             // A role change this did not read is never acknowledged: the
             // client would take the rows of the wrong role for that one's.
@@ -19081,7 +19664,7 @@ where
                 fail_statement(state, stream, "42601", "syntax error in SET or RESET of a parameter").await?;
                 return Ok(true);
             }
-            // `RESET TimeZone` and the like: back to what it always is here.
+            // `RESET DateStyle` and the like: back to what it always is here.
             if let Some(key) = s_lower.trim().trim_end_matches(';').strip_prefix("reset ") {
                 if !is_plain_setting_name(key.trim()) {
                     return Ok(false);
@@ -19682,7 +20265,8 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         "datestyle" => "ISO, MDY".to_string(),
         "intervalstyle" => "postgres".to_string(),
         "standard_conforming_strings" | "integer_datetimes" => "on".to_string(),
-        "timezone" | "log_timezone" => "UTC".to_string(),
+        "timezone" => state.startup_settings.4.unwrap_or_default().name(),
+        "log_timezone" => "UTC".to_string(),
         "search_path" => "\"$user\", public".to_string(),
         "application_name" => state.login_application_name.clone(),
         // What this server does, whatever a `SET` asked for: `bytea` is
@@ -20196,6 +20780,23 @@ where
         send_row_description(stream, col_meta, result_formats).await?;
     }
 
+    send_serialized_rows(stream, col_meta, scales, rows_bytes, result_formats).await?;
+    send_command_complete(stream, command_tag).await?;
+    Ok(())
+}
+
+/// The DataRows of [`send_serialized_query_result`], under `col_meta`.
+async fn send_serialized_rows<S>(
+    stream: &mut S,
+    col_meta: &[(String, DbType)],
+    scales: Option<&[u32]>,
+    rows_bytes: &[u8],
+    result_formats: &[i16],
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let invalid = |e: io::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
     // Planned from the first row; every row is still checked against it.
     let fixed_shape = crate::core::row::row::serialized_rows(rows_bytes)
         .next()
@@ -20259,8 +20860,6 @@ where
     if !frame.is_empty() {
         stream.write_all(&frame).await?;
     }
-
-    send_command_complete(stream, command_tag).await?;
     Ok(())
 }
 
@@ -20960,16 +21559,15 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
         }
 
         DbType::DATETIME | DbType::TIMESTAMP => {
-            // 8-byte LE microseconds since the Unix epoch. The server reports
-            // TimeZone=UTC at startup, so a `timestamptz`'s offset is always
-            // +00; a `timestamp` has none, and PostgreSQL shows it bare.
+            // 8-byte LE microseconds since the Unix epoch: a `timestamptz` in
+            // the session's zone, with its offset; a `timestamp` has none,
+            // and PostgreSQL shows it bare.
             let Some(us) = le_i64(bytes) else { return None };
-            let mut out = Vec::with_capacity(29);
-            crate::core::value_codec::format_timestamp_us_into(us, &mut out);
             if db_type == DbType::DATETIME {
-                crate::core::value_codec::push_utc_offset(&mut out);
+                crate::core::value_codec::show_timestamptz_us(us)
+            } else {
+                crate::core::value_codec::format_timestamp_us(us)
             }
-            String::from_utf8(out).ok()?
         }
 
         DbType::UUID => {
@@ -21718,6 +22316,9 @@ where
     for notice in crate::core::notice::drain() {
         send_engine_notice(stream, &notice).await?;
     }
+    // A reply another statement reads (`internal_run`) keeps the code in the
+    // message: that statement may pass the message on without its field.
+    let message = if INTERNAL_RUN.try_with(|_| ()).is_ok() { message } else { without_code(message, sqlstate) };
     // A name stored with its spaces stood in for, as the client wrote it.
     let message = crate::core::sql_scan::shown_spaces(message);
     let message = field_text(&message);

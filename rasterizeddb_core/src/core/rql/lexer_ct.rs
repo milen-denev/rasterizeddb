@@ -100,7 +100,7 @@ impl CreateTable {
                     self.type_modifiers
                         .iter()
                         .find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
-                        .map(|m| m.precision),
+                        .map(|m| (m.precision, m.scale)),
                 )
             })
             .map(|c| c.name.clone())
@@ -476,6 +476,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 "JSON" | "JSONB"
             );
 
+            if let Some(reason) = crate::core::rql::type_modifier::array_element_refusal(&full_type) {
+                rejection.replace(reason);
+                return None;
+            }
             // `character(n)` and `character varying(n)`: the length is
             // recorded (`type_modifier::TextTypmod`), so every write is held
             // to it and a `character(n)` value is stored, compared and keyed
@@ -513,7 +517,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 None => {}
             }
 
-            let data_type = if is_json && crate::json_shadow_tables() {
+            // (A column-only table's rows go into row groups, as do those of
+            // a table made for a file.)
+            let whole = kind.is_column_only() || crate::core::rql::cte::is_file_stage(&table_name);
+            let data_type = if is_json && !whole && crate::core::rql::json_map::shreds_new_columns() {
                 // Shredded: the column holds a reference and the sidecar says
                 // which table the document was taken apart into.
                 json_columns.push(crate::core::rql::json_map::JsonColumn {

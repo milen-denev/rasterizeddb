@@ -25,6 +25,17 @@
 //! supported", the page prints the start-up command that does it, filled in
 //! from the destination and the recovery target already chosen — because the
 //! moment someone needs that is the worst moment to be reading documentation.
+//!
+//! # Marks, sealing and reuse (1.2.10)
+//!
+//! A mark names a point of every database's log at once; the panel under the
+//! catalogue lists them, and a press on one aims the restore at it. It is
+//! there when `SHOW CLUSTER MARKS` answers.
+//!
+//! `SHOW BACKUPS` has no columns for what a snapshot reuses of earlier ones or
+//! whether it is encrypted: both are read out of its `detail` and the object's
+//! name ([`BackupEntry::reuses`], [`BackupEntry::sealed_under`]). The columns
+//! appear when the status query has an `encryption` row.
 
 use iced::widget::{Space, column, container, pick_list, row, rule, scrollable, text};
 use iced::{Center, Element, Fill, Length};
@@ -43,7 +54,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let Some(snapshot) = &studio.backup else {
         return framed(
             "BACKUPS",
-            Some(small_button("RELOAD", Some(Message::ReloadBackups))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadBackups))),
             container(text("Loading…").size(13).color(theme::TEXT_FAINT))
                 .center_x(Fill)
                 .center_y(Fill)
@@ -51,8 +62,31 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         );
     };
 
+    // With marks under it the catalogue needs a height of its own: a small
+    // window scrolls the page instead of squeezing it away.
+    let body: Element<'_, Message> = if snapshot.marks.is_some() {
+        iced::widget::responsive(move |size| page(studio, snapshot, manageable, size.height >= TALL)).into()
+    } else {
+        page(studio, snapshot, manageable, true)
+    };
+
+    framed(
+        "BACKUPS",
+        Some(small_button("REFRESH   F5", Some(Message::ReloadBackups))),
+        body,
+    )
+}
+
+/// The height from which the catalogue, the marks and the restore form have
+/// room under the facts.
+const TALL: f32 = 700.0;
+/// What they get in a lower window.
+const LOWER: f32 = 460.0;
+
+fn page<'a>(studio: &'a Studio, snapshot: &'a BackupSnapshot, manageable: bool, tall: bool) -> Element<'a, Message> {
+    let flavor = studio.flavor();
     let state = snapshot.state();
-    let body = match &state {
+    match &state {
         BackupState::NotCompiled => unavailable(studio, snapshot, false, flavor),
         BackupState::NotConfigured => unavailable(studio, snapshot, true, flavor),
         BackupState::Unreadable(error) => unreadable(studio, snapshot, error.clone()),
@@ -68,24 +102,23 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             }
 
             page = page.push(actions(studio, snapshot, manageable));
-            page = page.push(
-                row![
-                    container(catalogue(studio, entries)).width(Fill),
-                    container(restore_panel(studio, snapshot, manageable))
-                        .width(Length::Fixed(430.0)),
-                ]
-                .spacing(10)
-                .height(Fill),
-            );
-            page.into()
+            let mut stored = column![catalogue(studio, snapshot, entries)].spacing(10);
+            if let Some(marks) = &snapshot.marks {
+                stored = stored.push(marks_panel(studio, marks, manageable));
+            }
+            let lower = row![
+                container(stored).width(Fill),
+                container(restore_panel(studio, snapshot, manageable))
+                    .width(Length::Fixed(430.0)),
+            ]
+            .spacing(10);
+            if tall {
+                page.push(lower.height(Fill)).into()
+            } else {
+                scrollable(page.push(lower.height(LOWER))).spacing(8).height(Fill).style(theme::scroller).into()
+            }
         }
-    };
-
-    framed(
-        "BACKUPS",
-        Some(small_button("RELOAD", Some(Message::ReloadBackups))),
-        body,
-    )
+    }
 }
 
 /// A server that has backups but cannot describe them.
@@ -181,12 +214,11 @@ fn unreadable<'a>(
         panel = panel.push(rule::horizontal(1).style(theme::hairline));
         panel = panel.push(section_label("WHAT THE SERVER DID SAY"));
         panel = panel.push(
-            container(super::metric_grid(studio, "backup:status", &snapshot.status))
-                .height(Length::Fixed(26.0 + snapshot.status.len() as f32 * 19.0)),
+            super::metric_rows(studio, "backup:status", &snapshot.status),
         );
     }
 
-    container(scrollable(panel).height(Fill).style(theme::scroller))
+    container(scrollable(panel).spacing(8).height(Fill).style(theme::scroller))
         .padding(10)
         .into()
 }
@@ -241,12 +273,11 @@ fn unavailable<'a>(
         panel = panel.push(rule::horizontal(1).style(theme::hairline));
         panel = panel.push(section_label("WHAT THE SERVER REPORTS"));
         panel = panel.push(
-            container(super::metric_grid(studio, "backup:status", &snapshot.status))
-                .height(Length::Fixed(26.0 + snapshot.status.len() as f32 * 19.0)),
+            super::metric_rows(studio, "backup:status", &snapshot.status),
         );
     }
 
-    container(scrollable(panel).height(Fill).style(theme::scroller))
+    container(scrollable(panel).spacing(8).height(Fill).style(theme::scroller))
         .padding(10)
         .into()
 }
@@ -317,6 +348,15 @@ fn health(status: &[Stat]) -> Element<'_, Message> {
         ));
     }
 
+    if value(status, "last_copy_outcome").as_deref() == Some("failed") {
+        any = true;
+        let why = status.iter().find(|s| s.metric == "last_copy_outcome").map_or("", |s| s.detail.as_str());
+        warnings = warnings.push(caution(
+            "THE SECOND COPY IS NOT BEING MADE",
+            format!("The last attempt failed: {why}. The backup itself is not affected."),
+        ));
+    }
+
     if !any {
         return Space::new().height(0).into();
     }
@@ -361,6 +401,19 @@ fn summary<'a>(status: &'a [Stat], entries: &'a [BackupEntry]) -> Element<'a, Me
     let stored: u64 = entries.iter().map(|b| b.compressed_bytes).sum();
     let snapshots = entries.iter().filter(|b| b.is_snapshot()).count();
 
+    let mut facts = row![
+        labelled("NEWEST SNAPSHOT", value(status, "newest_snapshot").unwrap_or_default()),
+        labelled("SOURCE", value(status, "source_directory").unwrap_or_default()),
+        labelled("STAGED", bytes(number(status, "staged_bytes").unwrap_or(0))),
+    ]
+    .spacing(24);
+    if let Some(encryption) = value(status, "encryption") {
+        facts = facts.push(labelled("ENCRYPTED BEFORE UPLOAD", if encryption == "off" { "no".into() } else { encryption }));
+    }
+    if let Some(copy) = second_copy(status) {
+        facts = facts.push(labelled("SECOND COPY", copy));
+    }
+
     column![
         row![
             tile(
@@ -389,15 +442,24 @@ fn summary<'a>(status: &'a [Stat], entries: &'a [BackupEntry]) -> Element<'a, Me
             ),
         ]
         .spacing(10),
-        row![
-            labelled("NEWEST SNAPSHOT", value(status, "newest_snapshot").unwrap_or_default()),
-            labelled("SOURCE", value(status, "source_directory").unwrap_or_default()),
-            labelled("STAGED", bytes(number(status, "staged_bytes").unwrap_or(0))),
-        ]
-        .spacing(24),
+        facts,
     ]
     .spacing(10)
     .into()
+}
+
+/// Where the second copy is and whether it is up to date; `None` from a
+/// server that does not say.
+fn second_copy(status: &[Stat]) -> Option<String> {
+    let destination = value(status, "copy_destination")?;
+    if destination == "none" {
+        return Some(destination);
+    }
+    Some(match flag(status, "copy_is_behind") {
+        Some(true) => format!("{destination} · behind"),
+        Some(false) => format!("{destination} · up to date"),
+        None => destination,
+    })
 }
 
 fn labelled(label: &'static str, v: String) -> Element<'static, Message> {
@@ -497,7 +559,11 @@ fn actions<'a>(
 // Catalogue
 // ---------------------------------------------------------------------------
 
-fn catalogue<'a>(studio: &'a Studio, entries: &'a [BackupEntry]) -> Element<'a, Message> {
+fn catalogue<'a>(
+    studio: &'a Studio,
+    snapshot: &'a BackupSnapshot,
+    entries: &'a [BackupEntry],
+) -> Element<'a, Message> {
     if entries.is_empty() {
         return framed(
             "CATALOGUE",
@@ -510,7 +576,9 @@ fn catalogue<'a>(studio: &'a Studio, entries: &'a [BackupEntry]) -> Element<'a, 
     }
 
     let layout = super::GridLayout::new(studio, "backup");
-    let columns = vec![
+    let sealing = snapshot.reports_sealing();
+    let reusing = sealing && entries.iter().any(|e| e.reuses() > 0);
+    let mut columns = vec![
         super::GridColumn::new("kind", "KIND", 80.0),
         super::GridColumn::new("id", "ID", 260.0),
         super::GridColumn::new("created", "CREATED", 176.0),
@@ -518,9 +586,16 @@ fn catalogue<'a>(studio: &'a Studio, entries: &'a [BackupEntry]) -> Element<'a, 
         super::GridColumn::new("stored", "STORED", 90.0).right(),
         super::GridColumn::new("original", "ORIGINAL", 90.0).right(),
         super::GridColumn::new("ratio", "RATIO", 70.0).right(),
-        super::GridColumn::new("action", "", 104.0).unsortable(),
-        super::GridColumn::new("detail", "WHERE", 420.0),
+        super::GridColumn::new("action", "RESTORE", 104.0).unsortable(),
     ];
+    columns.push(super::GridColumn::new("detail", "WHERE", 420.0));
+    // Beside the date, where they are seen without scrolling.
+    if sealing {
+        columns.insert(3, super::GridColumn::new("sealed", "ENCRYPTED", 160.0));
+    }
+    if reusing {
+        columns.insert(3, super::GridColumn::new("reuses", "BUILDS ON", 150.0));
+    }
     let widths = super::column_widths(&layout, &columns);
 
     let count = entries.len();
@@ -534,6 +609,8 @@ fn catalogue<'a>(studio: &'a Studio, entries: &'a [BackupEntry]) -> Element<'a, 
         "original" => super::SortKey::number(entry.uncompressed_bytes as f64),
         "ratio" => super::SortKey::number(entry.ratio()),
         "detail" => super::SortKey::text(&entry.detail),
+        "reuses" => super::SortKey::number(entry.reuses() as f64),
+        "sealed" => super::SortKey::text(entry.sealed_under().unwrap_or_default()),
         "kind" => super::SortKey::text(&entry.kind),
         _ => super::SortKey::text(&entry.created_at),
     });
@@ -553,9 +630,7 @@ fn catalogue<'a>(studio: &'a Studio, entries: &'a [BackupEntry]) -> Element<'a, 
             Space::new().into()
         };
 
-        let line = super::grid_row(
-            &widths,
-            vec![
+        let mut cells = vec![
                 super::grid_cell(
                     entry.kind.to_uppercase(),
                     false,
@@ -572,9 +647,16 @@ fn catalogue<'a>(studio: &'a Studio, entries: &'a [BackupEntry]) -> Element<'a, 
                 super::grid_cell(bytes(entry.uncompressed_bytes), true, theme::TEXT_FAINT),
                 super::grid_cell(format!("{:.1}×", entry.ratio()), true, theme::TEXT_FAINT),
                 action,
-                super::grid_cell(entry.detail.clone(), false, theme::TEXT_FAINT),
-            ],
-        );
+        ];
+        cells.push(super::grid_cell(entry.detail.clone(), false, theme::TEXT_FAINT));
+        if sealing {
+            let key = entry.sealed_under().map_or_else(|| "no".to_string(), |key| format!("key {key}"));
+            cells.insert(3, super::grid_cell(key, false, theme::TEXT_DIM));
+        }
+        if reusing {
+            cells.insert(3, super::grid_cell(builds_on(entry), false, theme::TEXT_DIM));
+        }
+        let line = super::grid_row(&widths, cells);
 
         let styled = container(line).width(Length::Fixed(super::grid_total(&widths)));
         body = body.push(if selected {
@@ -594,6 +676,108 @@ fn catalogue<'a>(studio: &'a Studio, entries: &'a [BackupEntry]) -> Element<'a, 
             body.into(),
         ),
     )
+}
+
+/// Whether a snapshot stands alone, in the catalogue's words.
+fn builds_on(entry: &BackupEntry) -> String {
+    match (entry.is_snapshot(), entry.reuses()) {
+        (false, _) => String::new(),
+        (true, 0) => "nothing: full".to_string(),
+        (true, 1) => "1 earlier snapshot".to_string(),
+        (true, n) => format!("{n} earlier snapshots"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Marks
+// ---------------------------------------------------------------------------
+
+/// The named points a restore stops at exactly. A press on one aims the
+/// restore form at it, and DROP is then for that one.
+fn marks_panel<'a>(studio: &'a Studio, marks: &'a [BackupMark], manageable: bool) -> Element<'a, Message> {
+    use super::{GridColumn, ListRow, SortKey};
+    let picked = marks.iter().find(|m| studio.restore_kind == RestoreKind::Mark && studio.restore_mark.trim() == m.name);
+    // A lone server's marks have no shard and no map.
+    let sharded = marks.iter().any(|m| m.shard.is_some());
+
+    let mut columns = vec![
+        GridColumn::new("name", "MARK", 190.0).flex(110.0),
+        GridColumn::new("taken", "TAKEN", 176.0),
+        GridColumn::new("state", "LOG", 90.0),
+        GridColumn::new("restorable", "RESTORABLE", 100.0),
+    ];
+    if sharded {
+        columns.push(GridColumn::new("shard", "SHARD", 70.0).right());
+        columns.push(GridColumn::new("epoch", "MAP EPOCH", 90.0).right());
+        columns.push(GridColumn::new("digest", "MAP DIGEST", 150.0));
+    }
+    columns.push(GridColumn::new("prepared", "PREPARED", 90.0).right());
+    columns.push(GridColumn::new("points", "UP TO COMMIT", 220.0).flex(120.0));
+
+    let word = |v: &str, colour| (v.to_string(), colour, SortKey::text(v));
+    let number = |v: Option<u64>| {
+        (v.map_or_else(String::new, |n| n.to_string()), theme::TEXT_DIM, v.map_or(SortKey::Empty, |n| SortKey::number(n as f64)))
+    };
+    let rows: Vec<ListRow> = marks
+        .iter()
+        .map(|m| {
+            let mut cells = vec![
+                word(&m.name, theme::TEXT),
+                word(&m.taken_at, theme::TEXT_DIM),
+                if m.archived { word("archived", theme::OK) } else { word("pending", theme::WARN) },
+                if m.restorable { word("yes", theme::OK) } else { word("no", theme::WARN) },
+            ];
+            if sharded {
+                cells.push(number(m.shard));
+                cells.push(number(m.map_epoch));
+                cells.push(word(m.map_digest.as_deref().unwrap_or_default(), theme::TEXT_DIM));
+            }
+            cells.push(number(Some(m.prepared)));
+            cells.push(word(&m.points, theme::TEXT_FAINT));
+            ListRow { cells, press: Some(Message::UseMark(m.name.clone())), active: picked == Some(m) }
+        })
+        .collect();
+
+    let ready = manageable && dialect::take_mark_sql(&studio.mark_name).is_ok();
+    let form = row![
+        container(
+            iced::widget::text_input("a name for this point", &studio.mark_name)
+                .on_input(Message::MarkName)
+                .padding([5, 8])
+                .size(12)
+                .font(theme::MONO)
+                .style(theme::input),
+        )
+        .max_width(200.0)
+        .width(Fill),
+        small_button("TAKE MARK…", ready.then_some(Message::TakeMark)),
+        iced::widget::button(text("DROP…").size(11).font(theme::MONO))
+            .padding([5, 10])
+            .style(theme::destructive)
+            .on_press_maybe(picked.filter(|_| manageable).map(|m| Message::DropMark(m.name.clone()))),
+    ]
+    .spacing(6)
+    .align_y(Center);
+    let hint = text(if marks.is_empty() {
+            "A mark is a point a restore stops at exactly, in every database at once. On a cluster of several shards, \
+             `rdb-shard backup --mark` takes one on all of them."
+        } else {
+            "Press a mark to restore to it, or to drop it. What it needs stays in the bucket until it is dropped."
+        })
+        .size(10)
+        .color(theme::TEXT_FAINT);
+
+    let mut body = column![form, hint].spacing(6);
+    if !rows.is_empty() {
+        // Five are seen at once; more scroll.
+        let height = 26.0 + rows.len().min(5) as f32 * super::ROW_HEIGHT + super::BAR;
+        body = body.push(container(super::list_grid(studio, "marks", columns, rows, "")).height(Length::Fixed(height)));
+    }
+    container(column![section_label(format!("MARKS · {}", marks.len())), body].spacing(4))
+        .padding(8)
+        .width(Fill)
+        .style(theme::panel)
+        .into()
 }
 
 // ---------------------------------------------------------------------------
@@ -616,7 +800,7 @@ fn restore_panel<'a>(
         column![
             text("Recover to").size(11).font(theme::MONO).color(theme::TEXT_DIM),
             pick_list(
-                RestoreKind::ALL,
+                RestoreKind::offered(snapshot.marks.is_some()),
                 Some(studio.restore_kind),
                 Message::RestoreKindChanged,
             )
@@ -661,6 +845,11 @@ fn restore_panel<'a>(
             ))
             .size(10)
             .color(theme::TEXT_FAINT),
+        ]
+        .spacing(4)),
+        RestoreKind::Mark => form.push(column![
+            super::field("Mark", &studio.restore_mark, Message::RestoreMark),
+            mark_note(snapshot, studio.restore_mark.trim()),
         ]
         .spacing(4)),
     };
@@ -745,6 +934,13 @@ fn restore_panel<'a>(
     form = form.push(rule::horizontal(1).style(theme::hairline));
     form = form.push(in_place(&snapshot.status, &target));
 
+    if let Some(why) = &studio.restore_error {
+        form = form.push(rule::horizontal(1).style(theme::hairline));
+        form = form.push(text("LAST RESTORE FAILED").size(10).font(theme::MONO).color(theme::BAD));
+        form = form.push(
+            container(text(why).size(11).font(theme::MONO)).padding(8).width(Fill).style(theme::error_box),
+        );
+    }
     if let Some(report) = &studio.restore_report {
         form = form.push(rule::horizontal(1).style(theme::hairline));
         form = form.push(report_panel(report));
@@ -753,8 +949,33 @@ fn restore_panel<'a>(
     framed(
         "RESTORE",
         None,
-        scrollable(form).height(Fill).style(theme::scroller).into(),
+        scrollable(form).spacing(8).height(Fill).style(theme::scroller).into(),
     )
+}
+
+/// What the restore form says of the mark typed or picked.
+fn mark_note<'a>(snapshot: &'a BackupSnapshot, name: &str) -> Element<'a, Message> {
+    let (said, colour) = match snapshot.mark(name) {
+        _ if name.is_empty() => {
+            ("Press a mark in the list, or type its name. Every database stops exactly there.".to_string(), theme::TEXT_FAINT)
+        }
+        None => (format!("No mark \"{name}\" is in the catalogue."), theme::WARN),
+        Some(m) if !m.archived => {
+            ("Its log is not archived yet: ARCHIVE WAL uploads it, and the mark can then be restored.".to_string(), theme::WARN)
+        }
+        Some(m) if !m.restorable => ("No snapshot from before this mark is left to restore from.".to_string(), theme::WARN),
+        Some(m) => match m.shard {
+            Some(shard) => (
+                format!(
+                    "Shard {shard}'s part of a cluster's mark. For the whole cluster, `rdb-shard restore --mark` checks \
+                     every shard's archive and prints the steps."
+                ),
+                theme::TEXT_DIM,
+            ),
+            None => (format!("Taken at {}. Every database stops exactly there.", m.taken_at), theme::TEXT_FAINT),
+        },
+    };
+    text(said).size(10).color(colour).into()
 }
 
 /// What the last `VERIFY BACKUP` found, one line per table.
@@ -820,10 +1041,7 @@ fn in_place<'a>(status: &'a [Stat], target: &RestoreTarget) -> Element<'a, Messa
         )
         .size(10)
         .color(theme::TEXT_FAINT),
-        container(text(command).size(10).font(theme::MONO).color(theme::TEXT))
-            .padding(8)
-            .width(Fill)
-            .style(theme::tile),
+        command_box(command),
     ]
     .spacing(5)
     .into()
@@ -867,7 +1085,37 @@ fn report_panel(report: &RestoreReport) -> Element<'_, Message> {
         );
     }
 
-    lines.into()
+    let command = format!("rasterizeddb_server --location {}", shell_word(&report.target_dir));
+    lines
+        .push(Space::new().height(4))
+        .push(text("To look at the copy, start a server on it, with a port of its own:").size(11).color(theme::TEXT_DIM))
+        .push(command_box(command))
+        .into()
+}
+
+/// A path as one word of a shell command.
+fn shell_word(path: &str) -> String {
+    if !path.is_empty() && path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@".contains(c)) {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// A command to run elsewhere, and what copies it.
+fn command_box<'a>(command: String) -> Element<'a, Message> {
+    container(
+        row![
+            text(command.clone()).size(10).font(theme::MONO).color(theme::TEXT).width(Fill),
+            small_button("COPY", Some(Message::CopyText(command, "command copied"))),
+        ]
+        .spacing(8)
+        .align_y(iced::Center),
+    )
+    .padding(8)
+    .width(Fill)
+    .style(theme::tile)
+    .into()
 }
 
 fn pair(label: &'static str, v: String) -> Element<'static, Message> {
@@ -919,6 +1167,16 @@ mod tests {
         assert_eq!(flag(&[stat("configured", "false")], "configured"), Some(false));
         assert_eq!(flag(&[stat("configured", "true")], "configured"), Some(true));
         assert_eq!(flag(&[stat("configured", "t")], "configured"), Some(true));
+    }
+
+    /// Nothing is said of a second copy by a server that has no such row.
+    #[test]
+    fn the_second_copy_is_named_with_its_state() {
+        assert_eq!(second_copy(&[]), None);
+        assert_eq!(second_copy(&[stat("copy_destination", "none")]).as_deref(), Some("none"));
+        let copy = |behind| [stat("copy_destination", "s3://b/p"), stat("copy_is_behind", behind)];
+        assert_eq!(second_copy(&copy("true")).as_deref(), Some("s3://b/p · behind"));
+        assert_eq!(second_copy(&copy("false")).as_deref(), Some("s3://b/p · up to date"));
     }
 
     #[test]

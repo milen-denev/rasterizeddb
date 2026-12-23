@@ -609,8 +609,9 @@ pub fn outer_refs(inner_sql: &str) -> Vec<(String, String)> {
 /// a literal no document parses from.
 /// `zoned`: the value, when it is a timestamp, is a `timestamptz`
 /// (`cte::zoned_timestamp_items`), whose literal carries its `+00`, so a text
-/// column it is assigned to or compared with sees PostgreSQL's text.
-pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: bool) -> Result<String, String> {
+/// column it is assigned to or compared with sees PostgreSQL's text; one said
+/// to be a `timestamp` is its wall clock, bare. `None`: not known.
+pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: Option<bool>) -> Result<String, String> {
     match rows.len() {
         // No rows makes the expression NULL, and NULL is what it becomes.
         // It used to be an empty string, which is a *value*: `WHERE id = ''`
@@ -629,8 +630,8 @@ pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: boo
             } else {
                 column.column_type.clone()
             };
-            let literal = if zoned && db_type == DbType::DATETIME {
-                zoned_timestamp_literal(column.data.into_slice())
+            let literal = if let (Some(zoned), DbType::DATETIME) = (zoned, &db_type) {
+                if zoned { zoned_timestamp_literal(column.data.into_slice()) } else { bare_timestamp_literal(column.data.into_slice()) }
             } else if matches!(db_type, DbType::F64 | DbType::F32) {
                 // A float stays a float: written back bare, `0.1` is a
                 // `numeric` constant, so `(SELECT max(f) …)` over a float8
@@ -1966,11 +1967,15 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         // A `timestamp` (without time zone) has the same eight bytes and
         // text; it had no arm, and `(SELECT now()::timestamp)` was refused.
         DbType::DATETIME | DbType::TIMESTAMP => {
-            value_codec::quote_sql(&value_codec::format_timestamp_us(i64::from_le_bytes(le::<
-                8,
-            >(
-                bytes,
-            )?)))
+            // Its stored microseconds, which either type reads back as they
+            // are: with UTC's offset once a bare text would be read in the
+            // session's zone.
+            let us = i64::from_le_bytes(le::<8>(bytes)?);
+            value_codec::quote_sql(&if crate::core::session_zone::current().is_utc() {
+                value_codec::format_timestamp_us(us)
+            } else {
+                value_codec::format_timestamptz_us(us)
+            })
         }
         // A result value may carry its own display scale (an `AVG`); see
         // `value_codec::decimal_cell_with_scale`.
@@ -2110,12 +2115,20 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
 /// a substituted value by, and keeps exact inside an `IN` list over
 /// `character(n)` (`predicate_rewrite::spell_out_list_or_range`), where a
 /// computed item written in the statement is read blank-padded.
-/// A `timestamptz` value's literal, with the `+00` its text has (the session
-/// is UTC). Read back into a `timestamp` column the zone is discarded and
-/// the value is the same; into a `timestamptz` one it is the same instant.
+/// A `timestamptz` value's literal, with its offset in the session's zone.
+/// Read back into a `timestamp` column the zone is discarded and the value is
+/// its wall clock here, as PostgreSQL casts it; into a `timestamptz` one it is
+/// the same instant.
 pub fn zoned_timestamp_literal(bytes: &[u8]) -> Option<String> {
     let us = i64::from_le_bytes(bytes.try_into().ok()?);
-    Some(value_codec::quote_sql(&value_codec::format_timestamptz_us(us)))
+    Some(value_codec::quote_sql(&value_codec::show_timestamptz_us(us)))
+}
+
+/// A `timestamp` value's literal: its wall clock, bare. A `timestamptz` column
+/// reads it in the session's zone, as PostgreSQL's assignment cast does.
+pub fn bare_timestamp_literal(bytes: &[u8]) -> Option<String> {
+    let us = i64::from_le_bytes(bytes.try_into().ok()?);
+    Some(value_codec::quote_sql(&value_codec::format_timestamp_us(us)))
 }
 
 pub fn subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Option<String> {
@@ -2225,13 +2238,8 @@ pub fn quantified_predicate(
         } else {
             column.column_type.clone()
         };
-        let key = match (db_type == DbType::DECIMAL)
-            .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
-            .flatten()
-        {
-            Some(canonical) => canonical,
-            None => bytes.to_vec(),
-        };
+        // By value: `x = ALL` and `x <> ANY` ask whether two values differ.
+        let key = value_codec::equality_key(&db_type, bytes).into_owned();
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
@@ -2440,8 +2448,8 @@ pub fn rows_to_value_list_as(
     out.push('(');
     let mut had_null = false;
     let mut first = true;
-    // Keyed by type tag and stored bytes, so equal values of different types
-    // (a UNION can mix them) are never merged.
+    // Keyed by type tag and value, so equal values of different types (a
+    // UNION can mix them) are never merged.
     let mut seen: ahash::HashSet<(u8, std::borrow::Cow<[u8]>)> =
         ahash::HashSet::with_capacity_and_hasher(rows.len(), Default::default());
 
@@ -2463,18 +2471,7 @@ pub fn rows_to_value_list_as(
         } else {
             column.column_type.clone()
         };
-        let key = if db_type == DbType::JSONB {
-            let mut key = Vec::with_capacity(bytes.len() + 8);
-            crate::core::jsonb::push_group_key(bytes, &mut key);
-            std::borrow::Cow::Owned(key)
-        } else if let Some(canonical) = (db_type == DbType::DECIMAL)
-            .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
-            .flatten()
-        {
-            std::borrow::Cow::Owned(canonical)
-        } else {
-            std::borrow::Cow::Borrowed(bytes)
-        };
+        let key = value_codec::equality_key(&db_type, bytes);
         if !seen.insert((db_type.to_byte(), key)) {
             continue;
         }
@@ -2515,6 +2512,41 @@ pub fn rows_to_value_list_as(
 #[cfg(test)]
 mod correlation_tests {
     use super::*;
+
+    /// Two values `=` calls equal are one value to a quantifier and to a
+    /// list, whichever bytes hold them.
+    #[test]
+    fn equal_values_are_one_whatever_their_bytes() {
+        let row = |ty: DbType, bytes: &[u8]| {
+            let mut data = crate::memory_pool::MEMORY_POOL.acquire(bytes.len());
+            data.into_slice_mut().copy_from_slice(bytes);
+            let mut columns = crate::core::row::row::RowColumns::new();
+            columns.push(crate::core::row::row::Column { schema_id: 0, data, column_type: ty });
+            Row { position: 0, columns, length: 0 }
+        };
+        let interval = |t: &str| {
+            row(DbType::INTERVAL, &crate::core::pg_types::encode_interval(crate::core::pg_types::parse_interval(t).unwrap()))
+        };
+        let float = |f: f64| row(DbType::F64, &f.to_le_bytes());
+        for (equal, other) in [
+            ([interval("1 mon"), interval("30 days")], interval("1 day")),
+            ([float(0.0), float(-0.0)], float(1.0)),
+        ] {
+            let sql = |quantifier: &str| format!("SELECT 1 FROM t WHERE v {quantifier} (SELECT v FROM u)");
+            let predicate = |quantifier: &str, rows: &[Row]| {
+                let sql = sql(quantifier);
+                let found = crate::core::sql_scan::find_quantified_subquery(&sql).unwrap().unwrap();
+                quantified_predicate(&found, rows, false, true).unwrap()
+            };
+            assert!(predicate("= ALL", &equal).starts_with("(v = "), "{}", predicate("= ALL", &equal));
+            assert!(predicate("<> ANY", &equal).starts_with("(v <> "), "{}", predicate("<> ANY", &equal));
+            assert_eq!(rows_to_value_list(&equal, false, true).unwrap().0.matches(',').count(), 0);
+            let [first, _] = equal;
+            let two = [first, other];
+            assert!(predicate("<> ANY", &two).starts_with("(v IS NOT NULL"), "{}", predicate("<> ANY", &two));
+            assert_eq!(rows_to_value_list(&two, false, true).unwrap().0.matches(',').count(), 1);
+        }
+    }
 
     #[test]
     fn a_row_operand_is_told_from_a_single_one() {

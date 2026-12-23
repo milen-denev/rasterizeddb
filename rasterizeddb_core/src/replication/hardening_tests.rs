@@ -627,6 +627,7 @@ async fn a_replicating_node_restores_with_its_whole_stream() {
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
         incremental_chunk_bytes: 0,
+        options: Default::default(),
     };
     let service = BackupService::connect(config.clone(), &dir.path().to_string_lossy()).await.expect("connect");
     service.snapshot_now().await.expect("snapshot");

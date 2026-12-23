@@ -4,6 +4,8 @@ pub mod incompat;
 pub mod index_checkpoint;
 #[cfg(feature = "sharding_2pc")]
 mod prepared;
+#[cfg(feature = "sharding_2pc")]
+pub(crate) use prepared::{prepared_gate, prepared_in};
 #[cfg(test)]
 mod catalogue_present_tests;
 #[cfg(all(test, feature = "storage_pools"))]
@@ -1732,6 +1734,8 @@ impl Database {
     pub async fn try_new_named(location: &str, in_memory: bool, name: &str) -> Result<Self, String> {
         let mut installed_root_log = false;
         if !in_memory {
+            use crate::core::storage_providers::handles;
+            handles::require(handles::FOR_A_DATABASE).map_err(|e| e.to_string())?;
             let dir_exists = tokio::fs::metadata(location).await.is_ok();
 
             if !dir_exists {
@@ -2257,7 +2261,7 @@ impl Database {
                 transactions.set_row_locks(&row_locks);
                 row_locks
             },
-            schema_generation: StdArc::new(std::sync::atomic::AtomicU64::new(0).into()),
+            schema_generation: StdArc::new(std::sync::atomic::AtomicU64::new(first_schema_generation()).into()),
             shape_epoch: std::sync::atomic::AtomicU64::new(0).into(),
             replication: replication.clone(),
             location: (!in_memory).then(|| location.to_string()),
@@ -2746,6 +2750,9 @@ impl Database {
     }
 
     fn commit_family(&self, tx: crate::core::mvcc::TxId, family: TransactionFamily) -> TransactionFamily {
+        #[cfg(feature = "sharding")]
+        crate::core::shard::clock::commit(self.id, &self.transactions, tx, || self.transactions.commit(tx));
+        #[cfg(not(feature = "sharding"))]
         self.transactions.commit(tx);
         // After the commit, so "committed before another began" implies
         // "visible to its snapshot" (`mvcc::ssi`, Order with the snapshot).
@@ -3463,6 +3470,9 @@ impl Database {
         if let Some(relation) = self.relation(old_name) {
             crate::core::ledger_hooks::admit_io(relation.schema(), crate::core::ledger_hooks::WriteKind::Alter("RENAME"))?;
         }
+        // The name a column-only table's changed layout is marked under.
+        #[cfg(feature = "columnar")]
+        let marked_as = self.relaid_key(old_name);
         // §7: under ACCESS EXCLUSIVE on both names, taken in name order by
         // the statement before anything here ran.
         debug_assert!(
@@ -3724,11 +3734,27 @@ impl Database {
         drop(table);
         self.take_table(old_name);
         self.open_renamed_table(new_name).await;
+        // The mark goes with the table: a snapshot older than its last
+        // `ADD COLUMN` is refused under the new name too.
+        #[cfg(feature = "columnar")]
+        if let (Some(from), Some(to)) = (marked_as, self.relaid_key(new_name)) {
+            crate::core::columnar::store::move_relaid(&from, &to);
+        }
 
         info!("Renamed table {} to {}", old_name, new_name);
         Ok(())
         })
         .await
+    }
+
+    /// What a plain table's changed layout is marked under
+    /// (`columnar::store::note_relaid`).
+    #[cfg(feature = "columnar")]
+    fn relaid_key(&self, table: &str) -> Option<String> {
+        match self.relation(table)? {
+            relation::Relation::Plain(table) => Some(crate::core::columnar::store::relaid_key(&table)),
+            relation::Relation::Partitioned(_) => None,
+        }
     }
 
     /// A rename's test points: the power-loss failpoint `test.rename.<label>`,
@@ -4842,6 +4868,7 @@ impl Database {
             warn!("CREATE TABLE refused: {}", reason);
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
         }
+        crate::core::storage_providers::handles::require(crate::core::storage_providers::handles::FOR_A_TABLE)?;
         self.add_table_unguarded(create_table).await
     }
 
@@ -5089,6 +5116,15 @@ impl Database {
             SpecialTable::Vault => incompat::VAULT_V1,
             SpecialTable::Columnar | SpecialTable::ColumnOnly => incompat::COLUMNAR_V1,
         };
+        match self.location.as_deref() {
+            Some(root) => incompat::require(std::path::Path::new(root), flag),
+            None => Ok(()),
+        }
+    }
+
+    /// Marks the directory as holding what `flag` (`incompat`) names. Nothing
+    /// to mark for a database in memory.
+    pub(crate) fn require_on_disk(&self, flag: &str) -> io::Result<()> {
         match self.location.as_deref() {
             Some(root) => incompat::require(std::path::Path::new(root), flag),
             None => Ok(()),
@@ -5365,7 +5401,9 @@ impl Database {
         auth: crate::native_auth::NativeAuthConfig,
         listen: NativeListen,
     ) -> io::Result<()> {
-        Self::bind_native(database, catalog, auth, listen, true).await?.run().await
+        let server = Self::bind_native(database, catalog, auth, listen, true).await?;
+        crate::handover::listener_ready();
+        server.run().await
     }
 
     /// Binds the native listener(s) `listen` describes for the catalogue's
@@ -5481,6 +5519,8 @@ impl Database {
             ));
         }
 
+        let open = StdArc::new(NativeConnections::default());
+
         // The unix socket, decided and bound before the TCP listener so that
         // a socket that cannot be served stops start-up before anything does.
         let socket_server = match listen.socket.as_ref() {
@@ -5515,8 +5555,7 @@ impl Database {
             // Ctrl+C and SIGTERM stop the accept loop and let in-flight queries
             // finish, rather than dropping every connection where it stands.
             if on_signals {
-                let shutdown = server.shutdown_handle();
-                crate::shutdown::on_termination(move || shutdown.shutdown());
+                drain_on_termination(server.shutdown_handle(), open.clone());
             }
             Some(server)
         } else {
@@ -5543,8 +5582,7 @@ impl Database {
         let socket = socket_server.map(|(socket_server, socket_requires_auth)| {
             let socket_server = Arc::new(socket_server);
             if on_signals {
-                let shutdown = socket_server.shutdown_handle();
-                crate::shutdown::on_termination(move || shutdown.shutdown());
+                drain_on_termination(socket_server.shutdown_handle(), open.clone());
             }
 
             let socket_context = NativeContext {
@@ -5561,6 +5599,7 @@ impl Database {
             socket,
             context,
             listen,
+            open,
         })
     }
 }
@@ -5572,6 +5611,7 @@ pub struct NativeServer {
     socket: Option<(Arc<TcpServer>, NativeContext)>,
     context: NativeContext,
     listen: NativeListen,
+    open: StdArc<NativeConnections>,
 }
 
 impl NativeServer {
@@ -5623,12 +5663,18 @@ impl NativeServer {
             socket,
             context,
             listen,
+            open,
         } = self;
+        let socket_open = open.clone();
         let socket_task = socket.map(|(socket_server, context)| {
             tokio::spawn(async move {
                 info!("Also listening on {}", socket_server.local_endpoint());
                 if let Err(e) = socket_server
-                    .run_with_session(context, open_native_session, serve_native_request)
+                    .run_with_closable_session(
+                        context,
+                        move |context, principal, connection, closer| open_listed(&socket_open, context, principal, connection, closer),
+                        serve_native_request,
+                    )
                     .await
                 {
                     error!("The unix socket listener stopped with an error: {}", e);
@@ -5640,7 +5686,11 @@ impl NativeServer {
             let fut = async move {
                 info!("Database started, listening on {}", listen);
                 if let Err(e) = server
-                    .run_with_session(context, open_native_session, serve_native_request)
+                    .run_with_closable_session(
+                        context,
+                        move |context, principal, connection, closer| open_listed(&open, context, principal, connection, closer),
+                        serve_native_request,
+                    )
                     .await
                 {
                     error!("Server stopped with an error: {}", e);
@@ -7143,6 +7193,11 @@ pub(crate) struct NativeConnection {
     activity: std::sync::OnceLock<crate::core::cancel::CancelRegistration>,
     /// Who is at the other end, for `client_addr`.
     peer: Option<std::net::SocketAddr>,
+    /// Its session's mode, which says whether it holds a block
+    /// (`pgwire::native_block_open`), and its place among the listener's
+    /// connections.
+    mode: StdArc<std::sync::atomic::AtomicU8>,
+    listed: Option<ListedConnection>,
 }
 
 impl NativeConnection {
@@ -7248,7 +7303,7 @@ impl NativeConnection {
         }
         let database =
             resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)?;
-        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed);
+        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed).with_mode(self.mode.clone());
         let _ = self.session.set(made);
         Ok(self.session.get().expect("set just above"))
     }
@@ -7360,6 +7415,8 @@ pub(crate) fn gateway_native_connection(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: None,
+        mode: StdArc::default(),
+        listed: None,
     });
     (context, connection)
 }
@@ -7410,6 +7467,8 @@ impl DirectEndpoint {
             admission: tokio::sync::OnceCell::new(),
             activity: std::sync::OnceLock::new(),
             peer: None,
+            mode: StdArc::default(),
+            listed: None,
         });
         NativeDirect { context, connection }
     }
@@ -7496,7 +7555,80 @@ fn open_native_session(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: connection.peer.socket_addr(),
+        mode: StdArc::default(),
+        listed: None,
     }
+}
+
+/// [`open_native_session`] on a listener that closes its connections one by
+/// one when it stops.
+fn open_listed(
+    open: &StdArc<NativeConnections>,
+    context: &NativeContext,
+    principal: &StdArc<rastcp::session::Principal>,
+    connection: &rastcp::server::ConnectionInfo,
+    closer: rastcp::server::ConnectionCloser,
+) -> NativeConnection {
+    let mut opened = open_native_session(context, principal, connection);
+    opened.listed = Some(open.add(opened.mode.clone(), closer));
+    opened
+}
+
+/// The open connections of a native listener, each with whether it holds a
+/// transaction block and how to close it.
+#[derive(Default)]
+pub(crate) struct NativeConnections {
+    next: std::sync::atomic::AtomicU64,
+    open: parking_lot::Mutex<std::collections::HashMap<u64, (StdArc<std::sync::atomic::AtomicU8>, rastcp::server::ConnectionCloser)>>,
+}
+
+impl NativeConnections {
+    fn add(self: &StdArc<Self>, mode: StdArc<std::sync::atomic::AtomicU8>, closer: rastcp::server::ConnectionCloser) -> ListedConnection {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.open.lock().insert(id, (mode, closer));
+        ListedConnection { list: self.clone(), id }
+    }
+
+    /// Closes every connection outside a block: one running a statement
+    /// after it has answered.
+    fn close_idle(&self) {
+        for (mode, closer) in self.open.lock().values() {
+            if !crate::pgwire::native_block_open(mode) {
+                closer.close();
+            }
+        }
+    }
+}
+
+struct ListedConnection {
+    list: StdArc<NativeConnections>,
+    id: u64,
+}
+
+impl Drop for ListedConnection {
+    fn drop(&mut self) {
+        self.list.open.lock().remove(&self.id);
+    }
+}
+
+/// At the process's stop: the listener accepts nothing more and closes the
+/// connections outside a block; one in a block is closed when the block
+/// ends, or at the deadline, its block rolled back.
+fn drain_on_termination(shutdown: rastcp::server::ShutdownHandle, open: StdArc<NativeConnections>) {
+    crate::shutdown::on_termination(move || {
+        shutdown.stop_accepting();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + crate::shutdown::drain_grace(std::time::Duration::from_secs(10));
+            loop {
+                open.close_idle();
+                if shutdown.active_connections() == 0 || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            shutdown.shutdown();
+        });
+    });
 }
 
 /// A session in the listener's own database, for a connection that is
@@ -7800,6 +7932,9 @@ fn with_sqlstate(mut answer: Vec<u8>) -> Vec<u8> {
         return answer;
     }
     let code = crate::pgwire::sqlstate_of_message(message);
+    // Said once, at the end: not in front of the message too.
+    let led = message.len() - crate::pgwire::without_code(message, code).len();
+    answer.drain(at + 1..at + 1 + led);
     answer.extend_from_slice(format!(" (SQLSTATE {code})").as_bytes());
     answer
 }
@@ -8814,6 +8949,15 @@ fn rows_of(response: &[u8]) -> u64 {
         Some(2) => crate::core::row::row::count_serialized_rows(&response[1..]),
         _ => 0,
     }
+}
+
+/// Where a database's `schema_generation` starts: each instance opened in
+/// this process counts from a number of its own, so a database dropped and
+/// created again under its name never repeats a generation the first one had
+/// (a gateway tells the two apart by it, `shard::rshard`).
+fn first_schema_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32
 }
 
 /// Bumps the schema generation when dropped — that is, once the change it

@@ -1,0 +1,428 @@
+//! A shard's schema changes under gateways that have already routed the
+//! statements: DDL sent to the shards directly, through another session of
+//! the same gateway, and through another gateway. Every statement after it
+//! runs, and is described, as the shards' tables are now.
+//!
+//! Two shards and two gateways of real processes. Needs the engine's binary:
+//! `RDB_CORE_BIN`, or `rasterizeddb_core` beside this test's gateway binary;
+//! without one the tests say so and pass. `RDB_GATEWAY_BIN` runs another
+//! gateway (an older one, against a newer shard).
+
+#![cfg(unix)]
+
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use rasterizeddb_router::KeyFamily;
+use rasterizeddb_router::key::{KeyValue, shard_block};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+use tokio_postgres::{Client, SimpleQueryMessage};
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn gateway_bin() -> PathBuf {
+    std::env::var_os("RDB_GATEWAY_BIN").map_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_rasterizeddb_gateway")), PathBuf::from)
+}
+
+fn core_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RDB_CORE_BIN") {
+        return Some(PathBuf::from(p));
+    }
+    let beside = Path::new(env!("CARGO_BIN_EXE_rasterizeddb_gateway")).with_file_name("rasterizeddb_core");
+    beside.exists().then_some(beside)
+}
+
+fn wait_port(port: u16, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(200)).is_err() {
+        assert!(Instant::now() < deadline, "{what} did not listen on {port}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+async fn connect(port: u16) -> Client {
+    let url = format!("host=127.0.0.1 port={port} user=rasterized password=pw123456 dbname=postgres");
+    let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.expect("login");
+    tokio::spawn(conn);
+    client
+}
+
+/// The shard an integer key lives on: the lower half of the blocks is shard
+/// 0's.
+fn shard_of(key: i64) -> usize {
+    (shard_block(KeyValue::Int(key as i128), KeyFamily::Integer).unwrap() >> 47) as usize
+}
+
+struct Cluster {
+    dir: PathBuf,
+    procs: Vec<Child>,
+    /// The shards' own pgwire ports, and the gateways'.
+    shards: [u16; 2],
+    gateways: [u16; 2],
+}
+
+impl Cluster {
+    fn start(name: &str, core: &Path) -> Cluster {
+        let dir = std::env::temp_dir().join(format!("rdb-gw-schema-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.distinguished_name.push(DnType::CommonName, "schema-test-ca");
+        std::fs::write(dir.join("ca.pem"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
+        let issuer = Issuer::new(ca, ca_key);
+        for who in ["shard", "gw"] {
+            let key = KeyPair::generate().unwrap();
+            let mut p = CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).unwrap();
+            p.distinguished_name.push(DnType::CommonName, who);
+            std::fs::write(dir.join(format!("{who}.pem")), p.signed_by(&key, &issuer).unwrap().pem()).unwrap();
+            std::fs::write(dir.join(format!("{who}.key")), key.serialize_pem()).unwrap();
+        }
+        let links = [free_port(), free_port()];
+        let (shards, gateways) = ([free_port(), free_port()], [free_port(), free_port()]);
+        std::fs::write(
+            dir.join("cluster.map"),
+            format!(
+                "rasterizeddb shard map\nformat 1\ncluster {:032x}\nepoch 1\nroute_v 1\nshard 0 127.0.0.1:{}\nshard 1 127.0.0.1:{}\nrange 0x0 0\nrange 0x800000000000 1\n",
+                7, links[0], links[1]
+            ),
+        )
+        .unwrap();
+        let mut c = Cluster { dir, procs: Vec::new(), shards, gateways };
+        let d = c.dir.clone();
+        let p = |f: &str| d.join(f).to_str().unwrap().to_string();
+        for n in 0..2 {
+            let child = Command::new(core)
+                .args(["--location", &p(&format!("s{n}")), "--protocol", "pgwire", "--pg-addr", "127.0.0.1", "--pg-port", &shards[n].to_string(), "--pg-default-db", "postgres"])
+                .args(["--role", "shard", "--cluster-map", &p("cluster.map"), "--shard-id", &n.to_string(), "--cluster-id", "7"])
+                .args(["--shard-listen", &format!("127.0.0.1:{}", links[n]), "--shard-cert", &p("shard.pem"), "--shard-key", &p("shard.key")])
+                .args(["--gateway-ca", &p("ca.pem"), "--peer-ca", &p("ca.pem"), "--log-level", "warn"])
+                .env("RASTERIZEDDB_PG_PASSWORD", "pw123456")
+                .env_remove("NOTIFY_SOCKET")
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(p(&format!("s{n}.log"))).unwrap())
+                .spawn()
+                .expect("the engine");
+            c.procs.push(child);
+        }
+        for n in 0..2 {
+            wait_port(links[n], "a shard");
+            wait_port(shards[n], "a shard's pgwire");
+        }
+        for (n, port) in gateways.iter().enumerate() {
+            let conf = p(&format!("gw{n}.conf"));
+            std::fs::write(
+                &conf,
+                format!(
+                    "listen = 127.0.0.1:{port}\nworkers = 2\nmap = {}\nhome_shard = 0\ngateway_name = gw{n}\nshard_trust = ca:{}\nshard_cert = {}\nshard_key = {}\nauth = scram\nunrouted = fan_out\ntwo_phase = on\nsession_pool = 4\n",
+                    p("cluster.map"), p("ca.pem"), p("gw.pem"), p("gw.key")
+                ),
+            )
+            .unwrap();
+            let child = Command::new(gateway_bin())
+                .args(["--config", &conf])
+                .env_remove("NOTIFY_SOCKET")
+                .stdout(Stdio::null())
+                .stderr(std::fs::File::create(p(&format!("gw{n}.log"))).unwrap())
+                .spawn()
+                .expect("the gateway");
+            c.procs.push(child);
+            wait_port(*port, "a gateway");
+        }
+        c
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for p in self.procs.iter_mut().rev() {
+            let _ = p.kill();
+            let _ = p.wait();
+        }
+        if std::env::var_os("RDB_KEEP_TEST_DIR").is_none() {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// How the DDL reaches the shards.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    /// On each shard's own port, the home shard last.
+    Direct,
+    /// Through the gateway the readers use, on a session sent to each shard
+    /// by its route key.
+    SameGateway,
+    /// The same through the other gateway.
+    OtherGateway,
+}
+
+struct Run {
+    cluster: Cluster,
+    way: Way,
+    ddl: Vec<Client>,
+    problems: Vec<String>,
+}
+
+fn text(e: &tokio_postgres::Error) -> String {
+    e.as_db_error().map_or_else(|| e.to_string(), |d| format!("{} {}", d.code().code(), d.message()))
+}
+
+/// Rows as `a|b;c|d`, or `ERROR <sqlstate> …`.
+async fn simple(c: &Client, sql: &str) -> String {
+    match c.simple_query(sql).await {
+        Err(e) => format!("ERROR {}", text(&e)),
+        Ok(ms) => ms
+            .iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| r.get(i).unwrap_or("NULL").to_string()).collect::<Vec<_>>().join("|")),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(";"),
+    }
+}
+
+/// The result columns of a statement prepared now, as `name:type`.
+async fn described(c: &Client, sql: &str) -> String {
+    match c.prepare(sql).await {
+        Err(e) => format!("ERROR {}", text(&e)),
+        Ok(s) => s.columns().iter().map(|c| format!("{}:{}", c.name(), c.type_())).collect::<Vec<_>>().join(","),
+    }
+}
+
+impl Run {
+    async fn new(way: Way, core: &Path) -> Run {
+        let cluster = tokio::task::block_in_place(|| Cluster::start(&format!("{way:?}"), core));
+        let ddl = match way {
+            Way::Direct => vec![connect(cluster.shards[1]).await, connect(cluster.shards[0]).await],
+            Way::SameGateway | Way::OtherGateway => {
+                let port = cluster.gateways[matches!(way, Way::OtherGateway) as usize];
+                let mut v = Vec::new();
+                for shard in [1, 0] {
+                    let c = connect(port).await;
+                    let key = (1i64..).find(|k| shard_of(*k) == shard).unwrap();
+                    c.simple_query(&format!("SET rdb.route_key = {key}")).await.unwrap();
+                    v.push(c);
+                }
+                v
+            }
+        };
+        Run { cluster, way, ddl, problems: Vec::new() }
+    }
+
+    /// `sql` on every shard.
+    async fn ddl(&self, sql: &str) {
+        for c in &self.ddl {
+            c.simple_query(sql).await.unwrap_or_else(|e| panic!("{:?}: {sql}: {}", self.way, text(&e)));
+        }
+    }
+
+    /// `sql` on the home shard alone (a global table's DDL).
+    async fn ddl_home(&self, sql: &str) {
+        self.ddl[1].simple_query(sql).await.unwrap_or_else(|e| panic!("{:?}: {sql}: {}", self.way, text(&e)));
+    }
+
+    fn check(&mut self, what: &str, got: String, want: &str) {
+        if got != want {
+            self.problems.push(format!("{:?}: {what}: got {got:?}, want {want:?}", self.way));
+        }
+    }
+
+    /// Rows each shard holds itself (`rdb.shard_part`).
+    async fn held(&self, sql: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in self.cluster.shards {
+            let c = connect(p).await;
+            let _ = c.simple_query("SET rdb.shard_part = on").await;
+            out.push(simple(&c, sql).await);
+        }
+        out
+    }
+}
+
+/// Every change of the matrix on one cluster, each table warmed first on two
+/// sessions of the first gateway (two, so more than one worker holds its
+/// templates).
+async fn matrix(way: Way) {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut r = Run::new(way, &core).await;
+    let readers = [connect(r.cluster.gateways[0]).await, connect(r.cluster.gateways[0]).await];
+    let sharded = |t: &str| format!("CREATE TABLE {t} (id BIGINT PRIMARY KEY, v BIGINT) PARTITION BY HASH (id)");
+    let keys: Vec<i64> = (1..=8).collect();
+    assert!(keys.iter().any(|k| shard_of(*k) == 0) && keys.iter().any(|k| shard_of(*k) == 1));
+
+    // ADD COLUMN, DROP COLUMN, a type change.
+    for t in ["c_add", "c_drop", "c_type"] {
+        r.ddl(&sharded(t)).await;
+        for k in &keys {
+            readers[0].simple_query(&format!("INSERT INTO {t} (id, v) VALUES ({k}, {k}0)")).await.unwrap();
+        }
+        for c in &readers {
+            for k in &keys {
+                assert_eq!(simple(c, &format!("SELECT * FROM {t} WHERE id = {k}")).await, format!("{k}|{k}0"));
+            }
+            assert_eq!(described(c, &format!("SELECT * FROM {t} WHERE id = $1")).await, "id:int8,v:int8");
+            assert_eq!(simple(c, &format!("SELECT count(*) FROM {t}")).await, "8");
+        }
+    }
+    r.ddl("ALTER TABLE c_add ADD COLUMN w TEXT DEFAULT 'x'").await;
+    r.ddl("ALTER TABLE c_drop DROP COLUMN v").await;
+    r.ddl("ALTER TABLE c_type ALTER COLUMN v TYPE TEXT").await;
+    for (i, c) in readers.iter().enumerate() {
+        for k in &keys {
+            let got = simple(c, &format!("SELECT * FROM c_add WHERE id = {k}")).await;
+            r.check(&format!("ADD COLUMN, reader {i}, key {k}"), got, &format!("{k}|{k}0|x"));
+            let got = simple(c, &format!("SELECT * FROM c_drop WHERE id = {k}")).await;
+            r.check(&format!("DROP COLUMN, reader {i}, key {k}"), got, &format!("{k}"));
+            let got = simple(c, &format!("SELECT * FROM c_type WHERE id = {k}")).await;
+            r.check(&format!("type change, reader {i}, key {k}"), got, &format!("{k}|{k}0"));
+        }
+        for (t, want) in [("c_add", "id:int8,v:int8,w:text"), ("c_drop", "id:int8"), ("c_type", "id:int8,v:text")] {
+            let got = described(c, &format!("SELECT * FROM {t} WHERE id = $1")).await;
+            r.check(&format!("Describe of {t}, reader {i}"), got, want);
+        }
+    }
+
+    // The shard key changed: dropped, and created again keyed by the other
+    // column.
+    let two = |t: &str, key: &str| format!("CREATE TABLE {t} (a BIGINT NOT NULL, b BIGINT NOT NULL, v BIGINT, PRIMARY KEY (a, b)) PARTITION BY HASH ({key})");
+    r.ddl(&two("rekeyed", "a")).await;
+    // Pairs whose two values live on different shards.
+    let pairs: Vec<(i64, i64)> = (1..=40).map(|a| (a, 1000 + a)).filter(|(a, b)| shard_of(*a) != shard_of(*b)).take(6).collect();
+    assert_eq!(pairs.len(), 6);
+    let mut inserts = Vec::new();
+    for c in &readers {
+        inserts.push(c.prepare("INSERT INTO rekeyed (a, b, v) VALUES ($1, $2, $3)").await.unwrap());
+        for (a, b) in &pairs {
+            assert_eq!(simple(c, &format!("SELECT v FROM rekeyed WHERE a = {a} AND b = {b}")).await, "");
+        }
+    }
+    readers[0].execute(&inserts[0], &[&pairs[0].0, &pairs[0].1, &0i64]).await.unwrap();
+    r.ddl("DROP TABLE rekeyed").await;
+    r.ddl(&two("rekeyed", "b")).await;
+    for (n, (a, b)) in pairs.iter().enumerate() {
+        let i = n % 2;
+        let got = match readers[i].execute(&inserts[i], &[a, b, &7i64]).await {
+            Ok(n) => n.to_string(),
+            Err(e) => format!("ERROR {}", text(&e)),
+        };
+        r.check(&format!("shard key changed: prepared INSERT ({a}, {b}), reader {i}"), got, "1");
+        let got = simple(&readers[1 - i], &format!("SELECT v FROM rekeyed WHERE a = {a} AND b = {b}")).await;
+        r.check(&format!("shard key changed: read ({a}, {b})"), got, "7");
+    }
+    let got = simple(&readers[0], "SELECT count(*) FROM rekeyed").await;
+    r.check("shard key changed: count", got, "6");
+
+    // Sharded, then a reference table (every shard a whole copy): a stale
+    // fan-out counts each row once per shard, a stale key writes to one.
+    r.ddl(&sharded("to_ref")).await;
+    for c in &readers {
+        for k in &keys {
+            simple(c, &format!("SELECT v FROM to_ref WHERE id = {k}")).await;
+        }
+        simple(c, "SELECT count(*) FROM to_ref").await;
+        simple(c, "SELECT id FROM to_ref").await;
+    }
+    readers[0].simple_query("INSERT INTO to_ref (id, v) VALUES (1, 1)").await.unwrap();
+    r.ddl("DROP TABLE to_ref").await;
+    r.ddl("CREATE TABLE to_ref (id BIGINT PRIMARY KEY, v BIGINT)").await;
+    r.ddl("SHARD REFERENCE TABLE to_ref").await;
+    let got = simple(&readers[0], "INSERT INTO to_ref (id, v) VALUES (1, 1)").await;
+    r.check("sharded to reference: INSERT", got, "");
+    let got = simple(&readers[1], "INSERT INTO to_ref (id, v) VALUES (2, 2)").await;
+    r.check("sharded to reference: INSERT, the other reader", got, "");
+    let held = r.held("SELECT count(*) FROM to_ref").await.join(",");
+    r.check("sharded to reference: rows each shard holds", held, "2,2");
+    for (i, c) in readers.iter().enumerate() {
+        let got = simple(c, "SELECT count(*) FROM to_ref").await;
+        r.check(&format!("sharded to reference: count, reader {i}"), got, "2");
+        let got = simple(c, "SELECT id FROM to_ref").await;
+        r.check(&format!("sharded to reference: rows, reader {i}"), got, "1;2");
+    }
+
+    // A sharded table renamed away, and a global one (home shard) in its
+    // place.
+    r.ddl(&sharded("moved")).await;
+    for c in &readers {
+        for k in &keys {
+            simple(c, &format!("SELECT v FROM moved WHERE id = {k}")).await;
+        }
+        simple(c, "SELECT count(*) FROM moved").await;
+        described(c, "SELECT * FROM moved WHERE id = $1").await;
+    }
+    for k in &keys {
+        readers[0].simple_query(&format!("INSERT INTO moved (id, v) VALUES ({k}, 1)")).await.unwrap();
+    }
+    r.ddl("ALTER TABLE moved RENAME TO moved_away").await;
+    r.ddl_home("CREATE TABLE moved (id BIGINT PRIMARY KEY, v TEXT)").await;
+    for (i, c) in readers.iter().enumerate() {
+        let got = described(c, "SELECT * FROM moved WHERE id = $1").await;
+        r.check(&format!("renamed away, a global table in its place: Describe, reader {i}"), got, "id:int8,v:text");
+        for k in keys.iter().filter(|k| (**k % 2) as usize == i) {
+            let got = simple(c, &format!("INSERT INTO moved (id, v) VALUES ({k}, 'g')")).await;
+            r.check(&format!("renamed away: INSERT {k}, reader {i}"), got, "");
+        }
+    }
+    for (i, c) in readers.iter().enumerate() {
+        let got = simple(c, "SELECT count(*) FROM moved").await;
+        r.check(&format!("renamed away: count, reader {i}"), got, "8");
+        for k in &keys {
+            let got = simple(c, &format!("SELECT v FROM moved WHERE id = {k}")).await;
+            r.check(&format!("renamed away: read {k}, reader {i}"), got, "g");
+        }
+        let got = simple(c, "SELECT count(*) FROM moved_away").await;
+        r.check(&format!("renamed away: the table under its new name, reader {i}"), got, "8");
+    }
+
+    // A global table, then a sharded one of its name.
+    r.ddl_home("CREATE TABLE spread (id BIGINT PRIMARY KEY, v BIGINT)").await;
+    for c in &readers {
+        for k in &keys {
+            simple(c, &format!("SELECT v FROM spread WHERE id = {k}")).await;
+        }
+        simple(c, "SELECT count(*) FROM spread").await;
+        described(c, "SELECT * FROM spread WHERE id = $1").await;
+    }
+    r.ddl_home("DROP TABLE spread").await;
+    r.ddl(&sharded("spread")).await;
+    for k in &keys {
+        let i = (*k % 2) as usize;
+        let got = simple(&readers[i], &format!("INSERT INTO spread (id, v) VALUES ({k}, {k})")).await;
+        r.check(&format!("global to sharded: INSERT {k}, reader {i}"), got, "");
+    }
+    for (i, c) in readers.iter().enumerate() {
+        for k in &keys {
+            let got = simple(c, &format!("SELECT v FROM spread WHERE id = {k}")).await;
+            r.check(&format!("global to sharded: read {k}, reader {i}"), got, &k.to_string());
+        }
+        let got = simple(c, "SELECT count(*) FROM spread").await;
+        r.check(&format!("global to sharded: count, reader {i}"), got, "8");
+    }
+
+    let shown = r.problems.join("\n  ");
+    assert!(r.problems.is_empty(), "{} stale answers:\n  {shown}", r.problems.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ddl_sent_to_the_shards_directly() {
+    matrix(Way::Direct).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ddl_through_another_session_of_the_gateway() {
+    matrix(Way::SameGateway).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ddl_through_another_gateway() {
+    matrix(Way::OtherGateway).await;
+}

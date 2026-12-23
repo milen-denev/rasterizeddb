@@ -722,6 +722,62 @@ pub enum SelectItem {
 /// collides with a real column: a schema cannot hold a name with this prefix.
 pub(crate) const COMPUTED_INPUT_PREFIX: &str = "__agg_";
 
+/// The column aggregate `slot` of a computed expression is read as: its result
+/// type and scale, named `__agg_<slot>`. One place for the computed select item
+/// and the computed `HAVING` condition.
+pub(crate) fn computed_input_field(
+    slot: usize,
+    func: AggFunc,
+    arg: Option<&SchemaField>,
+    arg_expr: Option<&ArgExpression>,
+) -> SchemaField {
+    let ty = func.result_type(arg.map(|f| &f.db_type));
+    let mut synth_field = SchemaField::new(
+        format!("{COMPUTED_INPUT_PREFIX}{slot}"),
+        ty.clone(),
+        ty.get_size(),
+        0,
+        slot as u64,
+        false,
+    );
+    // SUM, MIN and MAX of a `NUMERIC(p, s)` column fold its stored
+    // integers, so their result is at the column's scale; AVG divides at
+    // the engine scale or wider (`AggFunc::decimal_output_scale`). Carried
+    // here so the expression lifts it to the engine scale like a column
+    // read — `MIN(v) + 1` over a `NUMERIC(10,2)` added 1 to 100 as 10^9
+    // to 10^4.
+    if matches!(ty, DbType::DECIMAL) {
+        synth_field.scale = func.synthetic_scale(arg);
+    }
+    // `array_agg(n)` is an array of its argument's type, so an element
+    // of it is one: `(array_agg(n ORDER BY ts DESC))[1]` over a bigint
+    // was described (and sent) as text, and a driver reading an integer
+    // refused the column.
+    if matches!(func, AggFunc::ArrayAgg) && arg_expr.is_none() {
+        if let Some(element) = arg.map(|f| &f.db_type) {
+            if matches!(
+                element,
+                DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::BOOL | DbType::INET | DbType::UUID
+            ) {
+                synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(element.to_byte(), None));
+            }
+        }
+    }
+    // MIN and MAX of a `timestamp` (without time zone) column are one
+    // too, so `max(a)::text` has no offset (`expr::yields_timestamp`).
+    if matches!(
+        func,
+        AggFunc::Min | AggFunc::Max
+    ) && ty == DbType::DATETIME
+    {
+        synth_field.without_time_zone = match arg_expr {
+            Some(computed) => crate::core::rql::expr::yields_timestamp(&computed.expr),
+            None => arg.is_some_and(|f| f.without_time_zone),
+        };
+    }
+    synth_field
+}
+
 #[derive(Debug, Clone)]
 pub struct ComputedInput {
     pub func: AggFunc,
@@ -918,7 +974,7 @@ impl ScalarFunc {
             ScalarFunc::ClockTimestamp => crate::core::statement_clock::wall_us().to_le_bytes().to_vec(),
             // The transaction's date, as `now()` is the transaction's instant.
             ScalarFunc::CurrentDate => {
-                let micros = crate::core::statement_clock::transaction_us();
+                let micros = crate::core::session_zone::current().to_local(crate::core::statement_clock::transaction_us());
                 const DAY: i64 = 86_400_000_000;
                 // `rem_euclid` rather than `%`: a pre-epoch instant has a
                 // negative remainder, which would round the day *up* and put
@@ -1156,6 +1212,8 @@ pub struct ComputedKey {
     /// can never shadow a scanned column.
     pub write_order: u64,
     pub expr: crate::core::rql::expr::Expr,
+    /// Whether `expr` is read exactly (`expr::output_is_wide`), decided once.
+    pub wide: bool,
     /// The fields the expression reads, with their NULL companions — carried
     /// for the same reason as [`AggregateFilter::schema`]: the fold has no
     /// schema of its own to tell a NULL from a zero.
@@ -1932,26 +1990,7 @@ impl Acc {
                 return;
             }
             if let Some(value) = bytes {
-                // -0.0 and 0.0 are one value to `=`, and so to DISTINCT.
-                let zero = match own {
-                    DbType::F64 if value.len() == 8 && f64::from_le_bytes(value.try_into().unwrap()) == 0.0 => {
-                        Some(0f64.to_le_bytes().to_vec())
-                    }
-                    DbType::F32 if value.len() == 4 && f32::from_le_bytes(value.try_into().unwrap()) == 0.0 => {
-                        Some(0f32.to_le_bytes().to_vec())
-                    }
-                    // A legacy `CHAR`'s cells of one value are one value
-                    // (`value_codec::legacy_char_canonical`).
-                    DbType::CHAR => Some(crate::core::value_codec::legacy_char_canonical(value).to_vec()),
-                    // A NUMERIC carrying its own scale: 1.5 and 1.50 are one.
-                    DbType::DECIMAL => crate::core::value_codec::canonical_numeric_cell(value),
-                    _ => None,
-                };
-                match zero {
-                    Some(canonical) => seen.insert(canonical),
-                    None if !seen.contains(value) => seen.insert(value.to_vec()),
-                    None => false,
-                };
+                insert_distinct(seen, keys, own, value);
             }
             return;
         }
@@ -2222,11 +2261,27 @@ impl Acc {
             }
         }
         if let (
-            Acc::Distinct { seen, null, collation, keys, .. },
-            Acc::Distinct { seen: theirs, null: their_null, .. },
+            Acc::Distinct { seen, null, collation, keys, ty, .. },
+            Acc::Distinct { seen: theirs, null: their_null, keys: their_keys, .. },
         ) = (&mut *self, other)
         {
             match collation {
+                // No value on either side is in other bytes than its key.
+                None if keys.is_empty()
+                    && their_keys.is_empty()
+                    && *ty != DbType::JSONB
+                    && !crate::core::pg_types::has_group_key(ty) =>
+                {
+                    seen.extend(theirs.iter().cloned())
+                }
+                None => {
+                    // (In a fixed order here too.)
+                    let mut theirs: Vec<&Vec<u8>> = theirs.iter().collect();
+                    theirs.sort();
+                    for value in theirs {
+                        insert_distinct(seen, keys, ty, value);
+                    }
+                }
                 Some(strength) => {
                     // In a fixed order, so which spelling stands for a key
                     // does not depend on how the rows were split.
@@ -2238,7 +2293,6 @@ impl Acc {
                         }
                     }
                 }
-                None => seen.extend(theirs.iter().cloned()),
             }
             *null |= *their_null;
             return;
@@ -2532,11 +2586,19 @@ impl Acc {
             // values sort together); a tie goes to the run met first.
             AggFunc::Mode => {
                 let present: Vec<&Vec<u8>> = values.iter().filter_map(|(_, v)| v.as_ref()).collect();
+                let ty = elem.as_ref().map_or(DbType::UNKNOWN, |f| f.db_type.clone());
+                let by_value = crate::core::value_codec::needs_equality_key(&ty);
                 let mut best: Option<(&Vec<u8>, usize)> = None;
                 let mut i = 0;
                 while i < present.len() {
                     let mut j = i + 1;
-                    while j < present.len() && present[j] == present[i] {
+                    let key = by_value.then(|| crate::core::value_codec::computed_equality_key(&ty, present[i]));
+                    while j < present.len()
+                        && (present[j] == present[i]
+                            || key.as_ref().is_some_and(|key| {
+                                *key == crate::core::value_codec::computed_equality_key(&ty, present[j])
+                            }))
+                    {
                         j += 1;
                     }
                     if best.is_none_or(|(_, n)| j - i > n) {
@@ -3772,9 +3834,10 @@ pub struct Folder<'p> {
     /// form (`value_codec::legacy_char_canonical`): an older build's `''`
     /// and `' '`, or `'a'` and `'a '`, are one value and one group.
     legacy_char_keys: Vec<bool>,
-    /// The float columns among the key (`F32`/`F64`): keyed by their one cell
-    /// per value (`value_codec::canonical_float_cell`), so -0 groups with 0.
-    float_keys: Vec<Option<DbType>>,
+    /// The columns of the key that are keyed by their one form per value:
+    /// floats (`value_codec::canonical_float_cell`), so -0 groups with 0, and
+    /// intervals, arrays and ranges (`pg_types::group_key`).
+    value_keys: Vec<Option<DbType>>,
     /// Set when any key source may be a document. A document's key part is
     /// then not the value the group shows, so each group also keeps its first
     /// row's key in the plain form, and that is what is emitted.
@@ -4002,20 +4065,22 @@ impl<'p> Folder<'p> {
             KeySource::Computed(k) => crate::core::rql::expr::static_type(&k.expr) == DbType::DECIMAL,
             KeySource::Column(_) => crate::core::value_codec::keeps_own_scale(f),
         });
-        // A float key shows its first row's value too (-0 or 0, as written).
-        let float_keys: Vec<Option<DbType>> = key_sources
+        // A float key shows its first row's value too (-0 or 0, as written),
+        // and so does an interval's, an array's or a range's.
+        let by_value = |t: &DbType| matches!(t, DbType::F32 | DbType::F64) || crate::core::pg_types::has_group_key(t);
+        let value_keys: Vec<Option<DbType>> = key_sources
             .iter()
             .zip(plan.group_by.iter())
             .map(|(source, f)| match source {
-                KeySource::Column(_) if matches!(f.db_type, DbType::F32 | DbType::F64) => Some(f.db_type.clone()),
+                KeySource::Column(_) if by_value(&f.db_type) => Some(f.db_type.clone()),
                 KeySource::Computed(k) => {
                     let t = crate::core::rql::expr::static_type(&k.expr);
-                    matches!(t, DbType::F32 | DbType::F64).then_some(t)
+                    by_value(&t).then_some(t)
                 }
                 _ => None,
             })
             .collect();
-        let shown = (document_keys.iter().any(|d| *d) || own_scale_keys || float_keys.iter().any(Option::is_some))
+        let shown = (document_keys.iter().any(|d| *d) || own_scale_keys || value_keys.iter().any(Option::is_some))
             .then(Vec::new);
         let legacy_char_keys: Vec<bool> = key_sources
             .iter()
@@ -4043,7 +4108,7 @@ impl<'p> Folder<'p> {
             keys: GroupKeys::default(),
             document_keys,
             legacy_char_keys,
-            float_keys,
+            value_keys,
             shown,
             plain: Vec::new(),
             accs: Vec::new(),
@@ -4212,13 +4277,16 @@ impl<'p> Folder<'p> {
                     .iter()
                     .zip(&self.document_keys)
                     .zip(&self.legacy_char_keys)
-                    .zip(&self.float_keys)
+                    .zip(&self.value_keys)
                 {
                     match source {
                         // A computed key has no scanned column: its bytes come
                         // from evaluating the expression against the row.
                         KeySource::Computed(k) => {
-                            let value = crate::core::rql::expr::eval(&k.expr, row, &k.schema)?;
+                            // Exactly, as the select list computes it: at the
+                            // engine's nine places `GROUP BY c * c` put
+                            // 0.000000000001 in the group of 0.
+                            let value = crate::core::rql::expr::eval_output_planned(&k.expr, k.wide, row, &k.schema)?;
                             push_computed_key_part(&mut self.key, plain.as_deref_mut(), &value, &k.expr, *document);
                         }
                         KeySource::Column(slot) => push_column_key_part(
@@ -4473,7 +4541,7 @@ impl<'p> Folder<'p> {
             .iter()
             .zip(&self.document_keys)
             .zip(&self.legacy_char_keys)
-            .zip(&self.float_keys)
+            .zip(&self.value_keys)
             .enumerate()
         {
             match source {
@@ -4980,9 +5048,81 @@ fn fold_by_groups(
     }
 }
 
+/// What a DISTINCT aggregate knows a value of `ty` by, where its bytes do not
+/// say it: equal values, one key.
+fn distinct_key(ty: &DbType, value: &[u8]) -> Option<Vec<u8>> {
+    if *ty == DbType::JSONB {
+        let mut key = Vec::with_capacity(value.len() + 5);
+        crate::core::jsonb::push_group_key(value, &mut key);
+        return Some(key);
+    }
+    crate::core::pg_types::has_group_key(ty).then(|| crate::core::pg_types::group_key(ty, value).into_owned())
+}
+
+/// Adds `value` to a DISTINCT aggregate's `seen` unless a value equal to it
+/// is there: the first spelling met is the one that stays, so 1.0 before 1
+/// sums and shows as 1.0. `keys` holds the key of each value seen that is not
+/// its own key.
+pub(crate) fn insert_distinct(
+    seen: &mut std::collections::HashSet<Vec<u8>>,
+    keys: &mut std::collections::HashSet<Vec<u8>>,
+    ty: &DbType,
+    value: &[u8],
+) {
+    use crate::core::value_codec;
+    // A document, an interval, an array or a range: `{"a": 1}` is
+    // `{"a": 1.0}`, and `1 day` is `24:00:00`. The key is not a value of the
+    // type, so it is never looked for among them.
+    if let Some(key) = distinct_key(ty, value) {
+        if keys.insert(key) {
+            seen.insert(value.to_vec());
+        }
+        return;
+    }
+    // One of the equal values is the key here: 0 of -0, the one NaN, 1.5 of
+    // 1.50, a legacy `CHAR`'s one stored form.
+    let form = match ty {
+        DbType::F64 | DbType::F32 => value_codec::canonical_float_cell(ty, value),
+        DbType::DECIMAL => value_codec::canonical_numeric_cell(value),
+        DbType::CHAR => Some(value_codec::legacy_char_canonical(value).to_vec()),
+        _ => None,
+    };
+    match form {
+        Some(form) if form != value => {
+            if !seen.contains(&form) && keys.insert(form) {
+                seen.insert(value.to_vec());
+            }
+        }
+        _ => {
+            if !seen.contains(value) && (keys.is_empty() || !keys.contains(value)) {
+                seen.insert(value.to_vec());
+            }
+        }
+    }
+}
+
+/// Appends the part of a key of a value that is keyed by more than its bytes
+/// (`pg_types::group_key`), and to `plain` the value as it is, which is what
+/// its group shows. `false`, and nothing appended, for any other type.
+fn push_value_key_part(key: &mut Vec<u8>, plain: Option<&mut Vec<u8>>, ty: &DbType, bytes: &[u8]) -> bool {
+    if !crate::core::pg_types::has_group_key(ty) {
+        return false;
+    }
+    let put = |out: &mut Vec<u8>, b: &[u8]| {
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    };
+    put(key, &crate::core::pg_types::group_key(ty, bytes));
+    if let Some(plain) = plain {
+        put(plain, bytes);
+    }
+    true
+}
+
 /// Appends a plain grouping column's part of a key from its stored bytes
-/// (`None` for a NULL): a legacy `CHAR` and a float by their one form per
-/// value, with the float as written kept for what the group shows. Shared
+/// (`None` for a NULL): a legacy `CHAR`, a float, an interval, an array and a
+/// range by their one form per value, with the value as written kept for
+/// what the group shows. Shared
 /// by the fold over rows and the fold over cells, so the two key alike.
 fn push_column_key_part(
     key: &mut Vec<u8>,
@@ -4990,8 +5130,13 @@ fn push_column_key_part(
     raw: Option<&[u8]>,
     document: bool,
     legacy_char: bool,
-    float: Option<&DbType>,
+    by_value: Option<&DbType>,
 ) {
+    if let (Some(b), Some(t)) = (raw, by_value)
+        && push_value_key_part(key, plain.as_deref_mut(), t, b)
+    {
+        return;
+    }
     let canonical;
     let float_canonical;
     let value = match raw {
@@ -4999,7 +5144,7 @@ fn push_column_key_part(
             canonical = crate::core::value_codec::legacy_char_canonical(b);
             Some(&canonical[..])
         }
-        Some(b) => match float.and_then(|t| crate::core::value_codec::canonical_float_cell(t, b)) {
+        Some(b) => match by_value.and_then(|t| crate::core::value_codec::canonical_float_cell(t, b)) {
             Some(c) => {
                 float_canonical = c;
                 Some(&float_canonical[..])
@@ -5056,7 +5201,18 @@ fn push_computed_key_part(
     let crate::core::rql::expr::Value::Data { bytes, db_type } = value else {
         return push_key_part(key, plain, None, false);
     };
-    let canonical = crate::core::value_codec::canonical_float_cell(db_type, bytes);
+    // (Only where the value is kept beside its key: the group shows it.)
+    if plain.is_some() && push_value_key_part(key, plain.as_deref_mut(), db_type, bytes) {
+        return;
+    }
+    // A NUMERIC at the engine's scale is keyed as one carrying its own is:
+    // which of the two an expression gives may differ from row to row.
+    let canonical = match <[u8; 16]>::try_from(bytes.as_slice()) {
+        Ok(cell) if *db_type == DbType::DECIMAL => {
+            Some(crate::core::value_codec::decimal_cell_with_scale(i128::from_le_bytes(cell), DECIMAL_SCALE))
+        }
+        _ => crate::core::value_codec::canonical_float_cell(db_type, bytes),
+    };
     push_key_part(
         key,
         plain.as_deref_mut(),
@@ -5073,7 +5229,7 @@ fn push_computed_key_part(
             let m = i128::from_le_bytes(bytes.as_slice().try_into().ok()?);
             let v = crate::core::rql::pg_numeric::PgNum::new(m, DECIMAL_SCALE)?.round_to(s)?;
             Some(crate::core::value_codec::decimal_cell_with_scale(v.m, v.s))
-        })
+        }).or_else(|| Some(bytes.clone()))
     } else {
         canonical.as_ref().map(|_| bytes.clone())
     };
@@ -5758,13 +5914,20 @@ fn compare(&self, a: &Row, b: &Row) -> std::cmp::Ordering {
 fn having_holds(h: &Having, accs: &[Acc]) -> Result<bool, String> {
     let mut values: Vec<Option<crate::core::rql::having::HValue>> =
         Vec::with_capacity(h.aggregates.len());
+    // The finished cells themselves, for a condition the evaluator reads.
+    let computed = h.cond.is_computed();
+    let mut cells: Vec<Option<Vec<u8>>> = Vec::new();
     for (item, acc) in h.aggregates.iter().zip(accs.iter()) {
         let SelectItem::Aggregate { func, .. } = item else {
             return Err("HAVING reads something that is not an aggregate".to_string());
         };
         let (result_type, scale) = crate::core::rql::having::aggregate_result(item)
             .ok_or("HAVING reads something that is not an aggregate")?;
-        let value = match acc.finish_nullable(*func, &result_type)? {
+        let finished = acc.finish_nullable(*func, &result_type)?;
+        if computed {
+            cells.push(finished.clone());
+        }
+        let value = match finished {
             None => None,
             Some(bytes) => Some(
                 crate::core::rql::having::HValue::from_stored(&bytes, &result_type, scale)
@@ -5776,7 +5939,7 @@ fn having_holds(h: &Having, accs: &[Acc]) -> Result<bool, String> {
     if values.len() != h.aggregates.len() {
         return Err("HAVING aggregates were not all folded".to_string());
     }
-    Ok(h.cond.eval(&values, &compare_values)? == Some(true))
+    Ok(h.cond.eval(&values, &cells, &compare_values)? == Some(true))
 }
 
 /// The fold as it was before `Folder` — a map from key `Vec` to group number,
@@ -7331,6 +7494,7 @@ mod tests {
             group_by: vec![bucket.clone()],
             computed_keys: vec![ComputedKey {
                 write_order: bucket.write_order,
+                wide: crate::core::rql::expr::output_is_wide(&expr),
                 expr,
                 schema: vec![x],
                 item: Some(0),
@@ -8096,6 +8260,7 @@ mod fold_equivalence {
             group_by: vec![synthetic, k1.clone()],
             computed_keys: vec![ComputedKey {
                 write_order: 1000,
+                wide: crate::core::rql::expr::output_is_wide(&key_expr),
                 expr: key_expr,
                 schema: sch,
                 item: Some(0),

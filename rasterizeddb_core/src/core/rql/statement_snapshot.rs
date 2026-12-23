@@ -75,6 +75,44 @@ fn fresh_reads() -> parking_lot::Mutex<Reads> {
     parking_lot::Mutex::new(Reads { snapshots: smallvec::SmallVec::new(), tables: Some(Vec::new()), pending: None })
 }
 
+tokio::task_local! {
+    /// The snapshot the statement's source is read under ([`with_source`]).
+    static SOURCE: Visibility;
+}
+
+/// Runs `f`, a statement that stores what it reads (`INSERT … SELECT`,
+/// `CREATE TABLE … AS`), so that what [`of_source`] wraps reads under
+/// `snapshot`: the one its partitions were listed for
+/// (`declared_partition_statements::rewrite`). Its own checks and writes
+/// read as of now, as they do without it: scoped whole, an upsert would
+/// not see the row it conflicts with.
+pub fn with_source<F: std::future::Future>(
+    snapshot: Option<Visibility>,
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    match snapshot {
+        Some(snapshot) => futures::future::Either::Left(SOURCE.scope(snapshot, f)),
+        None => futures::future::Either::Right(f),
+    }
+}
+
+/// Runs `f`, which reads the rows such a statement stores, under the
+/// snapshot [`with_source`] gave it, if one did.
+pub fn of_source<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    under(SOURCE.try_with(Clone::clone).ok(), f)
+}
+
+/// Runs `f` with every read of it under `snapshot`, when there is one.
+pub fn under<F: std::future::Future>(snapshot: Option<Visibility>, f: F) -> impl std::future::Future<Output = F::Output> {
+    match snapshot {
+        Some(snapshot) => {
+            let reads = Reads { snapshots: smallvec::smallvec![snapshot], tables: None, pending: None };
+            futures::future::Either::Left(READ.scope(parking_lot::Mutex::new(reads), f))
+        }
+        None => futures::future::Either::Right(f),
+    }
+}
+
 /// Runs `f` with one snapshot for all its reads.
 ///
 /// Not an `async fn`, so `f` is stored once rather than once as an
@@ -123,6 +161,46 @@ pub(crate) fn in_write_scope() -> bool {
 /// of another database left this one's reads unshared.
 pub fn get_or_take(manager: &Arc<TransactionManager>, take: impl FnOnce() -> Visibility) -> Visibility {
     get_or_take_noting(manager, Noting::Unknown, take)
+}
+
+/// [`get_or_take`] for a relation the statement materialised itself, read
+/// under `tx`. A snapshot the statement took outside any transaction, before
+/// the relation was filled under `tx`, does not see it, nor does one taken
+/// for another transaction (a write to several partitions runs in a block
+/// opened after its snapshot was taken): `take`'s does. A later snapshot
+/// reads no more here, for the relation holds this statement's rows only.
+pub(crate) fn get_or_take_derived(
+    manager: &Arc<TransactionManager>,
+    tx: crate::core::mvcc::TxId,
+    take: impl Fn() -> Visibility,
+) -> Visibility {
+    use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX};
+    let bare = |own| own == FROZEN_TX || own == NO_TX;
+    let kept = get_or_take_noting(manager, Noting::Derived, &take);
+    match &kept {
+        Visibility::AsOf { snapshot, .. } if !bare(tx) => match manager.snapshot_within(snapshot, tx) {
+            Some(seen) if !bare(snapshot.own) => Visibility::for_snapshot(seen, manager.clone()),
+            _ => take(),
+        },
+        _ => kept,
+    }
+}
+
+/// The snapshot this statement holds for `manager`'s database becomes `tx`'s,
+/// at the moment it was taken: the statement runs from here in a block opened
+/// for it (a write to several partitions). Left the statement's own, a read
+/// made outside any transaction id did not see the derived table the block
+/// had filled, and `UPDATE parent … FROM (SELECT …) q` changed no row.
+pub(crate) fn hand_over(manager: &Arc<TransactionManager>, tx: crate::core::mvcc::TxId) {
+    let _ = READ.try_with(|read| {
+        for kept in read.lock().snapshots.iter_mut() {
+            if let Visibility::AsOf { manager: m, snapshot } = kept
+                && Arc::ptr_eq(m, manager)
+            {
+                *kept = Visibility::for_snapshot(manager.snapshot_as(snapshot, tx), manager.clone());
+            }
+        }
+    });
 }
 
 /// How many snapshots the statement holds: a mark for [`rewind`].

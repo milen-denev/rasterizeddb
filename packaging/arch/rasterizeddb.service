@@ -22,6 +22,9 @@ RestartSec=5
 # when memory is short: that ends one statement and not the service.
 OOMPolicy=continue
 LimitNOFILE=1048576
+# An update without a refused connection (SIGUSR2, docs/zero-downtime.md):
+# the server names the new process as the service's.
+NotifyAccess=main
 
 NoNewPrivileges=yes
 ProtectSystem=strict

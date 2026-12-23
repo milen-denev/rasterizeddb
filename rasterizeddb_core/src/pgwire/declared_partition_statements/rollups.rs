@@ -2,7 +2,7 @@
 //! by the analytics job, and kept when the retention job drops what they
 //! were made of.
 
-use super::analytics::{Own, making, note, ran};
+use super::analytics::{Own, making, note};
 use super::*;
 use crate::core::rql::analytics as settings;
 use crate::core::rql::rollups::{self, Rollup, Stored};
@@ -46,7 +46,7 @@ pub(in crate::pgwire) async fn create(
     let loaded = match load(database, state, &draft.source).await {
         // By time alone, or by a `partition_by` bucket and then time.
         Ok(Some(loaded))
-            if matches!(loaded.kinds.last(), Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz))
+            if (matches!(loaded.kinds.last(), Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz)) || loaded.parent.time_unit().is_some())
                 && (loaded.kinds.len() == 1 || loaded.parent.analytics.as_ref().is_some_and(|o| o.partitions.is_some())) =>
         {
             loaded
@@ -90,14 +90,29 @@ pub(in crate::pgwire) async fn create(
     };
     // Its own name for ever: a rename of the view leaves it.
     let store = format!("{}{:x}_{:x}", rollups::STORE, settings::now(), crate::core::rql::catalog_model::oid_of(&view.name));
-    let rollup = match draft.finish(&types, &view.columns, every, store, loaded.parent.keys.last().expect("a time key"), *loaded.kinds.last().expect("a time key")) {
+    let time = loaded.parent.keys.last().expect("a time key");
+    let mut rollup = match draft.finish(&types, &view.columns, every, store, time, loaded.time_kind(), loaded.parent.time_unit()) {
         Ok(rollup) => rollup,
         Err(e) => return Ok(Err(refused(e))),
     };
-    let kept = match types_of(database, &rollup.partial(&rollup.source, (None, None))).await? {
-        Ok(kept) => kept,
-        Err(e) => return Ok(Err(e)),
-    };
+    let mut kept = Vec::new();
+    if rollup.has_groups() {
+        match types_of(database, &rollup.grouped(&rollup.source, (None, None))).await? {
+            Ok(types) => kept = types,
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    if !rollup.distinct.is_empty() {
+        rollup.types = kept[rollup.keys.len()..].to_vec();
+        let types = match types_of(database, &rollup.distinct_asks()).await? {
+            Ok(types) => types,
+            Err(e) => return Ok(Err(e)),
+        };
+        for (read, ty) in rollup.distinct.iter_mut().zip(&types) {
+            read.ty.clone_from(ty);
+        }
+        kept.extend(types);
+    }
     let columns: Vec<String> = rollup.kept_columns().iter().zip(&kept).map(|(name, ty)| format!("{name} {ty}")).collect();
     let using = if cfg!(feature = "columnar") { " USING columnar" } else { "" };
     let make = format!("CREATE TABLE {} (part BIGINT, kept BOOLEAN, {}){using}", quote_ident(&rollup.store), columns.join(", "));
@@ -105,6 +120,9 @@ pub(in crate::pgwire) async fn create(
     let made = run_internal_ddl(database, state, &make).await;
     state.system_catalog = was;
     if let Err(e) = made? {
+        return Ok(Err(engine(e)));
+    }
+    if let Err(e) = rollups::fence(database, &rollup) {
         return Ok(Err(engine(e)));
     }
     view.rollup = Some(Box::new(rollup));
@@ -202,13 +220,42 @@ pub(super) async fn keep(
     own.run("COMMIT").await
 }
 
+/// Which partitions a look at a rollup aggregates, of those changed since
+/// their rows were made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// Each.
+    All,
+    /// Those left alone since the last look. The first look after a start
+    /// takes each: until then every read of the view reads the whole source.
+    Due,
+    /// Between two of those, the ones the store has no rows of yet, whether
+    /// they are written to or not.
+    Early,
+}
+
+/// What a look did, and how many stretches of time it left without rows in
+/// the store.
+#[derive(Clone, Copy, Default)]
+struct Looked {
+    done: u64,
+    left: usize,
+}
+
 /// Brings the store of `view` up to date: every partition changed since its
 /// rows were made, or with `all` unset only those left alone since the last
 /// call. The number of partitions aggregated.
 pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef, all: bool) -> Result<u64, Failure> {
-    /// The marks of the partitions at the last look, by store and name.
-    static SEEN: LazyLock<std::sync::Mutex<HashMap<(String, String), u64>>> = LazyLock::new(Default::default);
-    let Some(rollup) = &view.rollup else { return Ok(0) };
+    look(database, view, if all { Look::All } else { Look::Due }).await.map(|l| l.done)
+}
+
+async fn look(database: &Arc<Database>, view: &ViewDef, how: Look) -> Result<Looked, Failure> {
+    /// The marks of the partitions at the last look, by database, store and
+    /// name.
+    static SEEN: LazyLock<std::sync::Mutex<HashMap<(u64, String, String), u64>>> = LazyLock::new(Default::default);
+    /// The stores looked at since the start, by database.
+    static LOOKED: LazyLock<std::sync::Mutex<std::collections::HashSet<(u64, String)>>> = LazyLock::new(Default::default);
+    let Some(rollup) = &view.rollup else { return Ok(Looked::default()) };
     // Row-level security put on the source since the view was made: the job
     // reads past it, for an owner it holds.
     if Box::pin(policy_paths::owner_is_held(database, &view.name, &asked_of(rollup))).await.map_err(|(code, message)| refuse(code, message))? {
@@ -220,11 +267,11 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
             ),
         ));
     }
-    let Some(schema) = database.schema_view(&rollup.source) else { return Ok(0) };
+    let Some(schema) = database.schema_view(&rollup.source) else { return Ok(Looked::default()) };
     let fields = visible_fields(schema.schema());
     drop(schema);
     let parent = dp::load(database, &rollup.source, |key| field(&fields, key).and_then(Kind::of), None).await.map_err(engine)?;
-    let Some(partitions) = parent.as_ref().and_then(rollups::partitions_of) else { return Ok(0) };
+    let Some(partitions) = parent.as_ref().and_then(rollups::partitions_of) else { return Ok(Looked::default()) };
     let turn = making(database.id, &rollup.store);
     let _turn = turn.lock().await;
     let mut own = Own::new(database, ROLE);
@@ -239,7 +286,8 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
             k.retain(|name, _| partitions.iter().any(|p| p.0 == *name));
         }
     }
-    let mut done = 0;
+    let first = LOOKED.lock().unwrap_or_else(|e| e.into_inner()).insert((database.id, rollup.store.clone())) && known.is_empty();
+    let mut looked = Looked::default();
     // The partitions of one stretch of time (one for each `partition_by`
     // bucket) share the store's rows of it: aggregated together.
     let mut stretches: Vec<(i64, i64, Vec<String>)> = Vec::new();
@@ -254,25 +302,38 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
         if names.iter().all(|name| known.get(name).is_some_and(|s| *s == at(s.mark) && rollups::holds(database, name, s))) {
             continue;
         }
-        let mut settled = true;
+        let missing = names.iter().any(|name| !known.contains_key(name));
+        if how == Look::Early && !missing {
+            continue;
+        }
+        let (mut settled, mut met) = (true, true);
         for name in &names {
             let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name) else { continue };
             let mark = table.mark_unchanged();
-            let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((rollup.store.clone(), name.clone()), mark);
+            let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((database.id, rollup.store.clone(), name.clone()), mark);
             settled &= seen == Some(mark);
+            met &= seen.is_some();
         }
-        if !all && !settled {
+        // One that is always written to is never settled: it gets its rows
+        // once, and new ones only as often as the view asks for.
+        let now = match how {
+            Look::All => true,
+            Look::Due => settled || first,
+            Look::Early => met,
+        };
+        if !now {
+            looked.left += missing as usize;
             continue;
         }
         match aggregate(database, &mut own, rollup, &names, from).await {
             Ok(Some(marks)) => {
                 for (name, mark) in names.into_iter().zip(marks) {
-                    SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((rollup.store.clone(), name.clone()), mark);
+                    SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((database.id, rollup.store.clone(), name.clone()), mark);
                     database.views.rollups.entry(rollup.store.clone()).or_default().insert(name, at(mark));
                 }
-                done += 1;
+                looked.done += 1;
             }
-            Ok(None) => {}
+            Ok(None) => looked.left += missing as usize,
             Err(e) => {
                 own.rollback().await;
                 return Err(e);
@@ -282,7 +343,7 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
     // Read by every reader of the view: in row groups at once, when there is
     // enough of it to matter.
     #[cfg(feature = "columnar")]
-    if done > 0
+    if looked.done > 0
         && let Some(crate::core::database::relation::Relation::Plain(store)) = database.relation(&rollup.store)
         && store.schema.special.is_columnar()
     {
@@ -291,7 +352,7 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
             crate::core::columnar::store::freeze(&store, true).await.map_err(|e| engine(e.to_string()))?;
         }
     }
-    Ok(done)
+    Ok(looked)
 }
 
 /// Writes the groups of partitions `names`, one stretch of time, in place of
@@ -330,21 +391,59 @@ fn every(rollup: &Rollup, job: u64) -> u64 {
     said.max(job)
 }
 
-/// The job's turn at the rollups: those whose time has come.
+/// Looks made for a rollup before its next time, for the partitions the last
+/// one left without rows. Few, as each may hold up a partition's writers for
+/// [`WAIT_MS`].
+const EARLY: u32 = 3;
+
+/// The job's last look at a rollup whose time had come.
+#[derive(Clone, Copy)]
+struct Turned {
+    at: i64,
+    left: usize,
+    early: u32,
+}
+
+/// The job's turn at the rollups: those whose time has come, and those with
+/// partitions that have no rows in the store yet.
 pub(super) async fn pass(database: &Arc<Database>) {
     if !database.has_table(views::VIEW_TABLE) {
         return;
     }
+    static TURNED: LazyLock<std::sync::Mutex<HashMap<(u64, String), Turned>>> = LazyLock::new(Default::default);
     let Ok(all) = views::load(database, None, None).await else { return };
     for view in all {
         let Some(rollup) = &view.rollup else { continue };
-        let wait = every(rollup, 0) as i64 * 1_000_000;
-        if ran(database.id, &view.name, "rollup").is_some_and(|r| settings::now() - r.at < wait) {
-            continue;
+        // (A replica or a restore brings the view and not the flag.)
+        if let Err(e) = rollups::fence(database, rollup) {
+            log::warn!("analytics: \"{}\": {e}", view.name);
         }
+        let wait = every(rollup, 0) as i64 * 1_000_000;
+        let key = (database.id, rollup.store.clone());
+        let last = TURNED.lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
         let started = std::time::Instant::now();
-        let done = refresh(database, &view, false).await;
-        note(database.id, &view.name, "rollup", started, done.map_err(|(_, m)| m));
+        let turned = match last {
+            Some(last) if settings::now() - last.at < wait => {
+                if last.left == 0 || last.early >= EARLY {
+                    continue;
+                }
+                match look(database, &view, Look::Early).await {
+                    // (Not noted: the view's next time stays what it was.)
+                    Ok(looked) => Turned { left: looked.left, early: last.early + 1, ..last },
+                    Err((_, message)) => {
+                        log::warn!("analytics: the rollup job of \"{}\" failed: {message}", view.name);
+                        Turned { early: last.early + 1, ..last }
+                    }
+                }
+            }
+            _ => {
+                let looked = look(database, &view, Look::Due).await;
+                let left = looked.as_ref().map_or(0, |l| l.left);
+                note(database.id, &view.name, "rollup", started, looked.map(|l| l.done).map_err(|(_, m)| m));
+                Turned { at: settings::now(), left, early: 0 }
+            }
+        };
+        TURNED.lock().unwrap_or_else(|e| e.into_inner()).insert(key, turned);
     }
 }
 

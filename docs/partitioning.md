@@ -1384,6 +1384,11 @@ the budget it derives with the SIMD line. A unit whose hard limit is low
 proportionally smaller budget; set `LimitNOFILE` to at least 43,008 (or
 size `partition.open_budget` to it).
 
+*Since 1.2.10* an open partition holds four descriptors, and the budget counts
+it as four. The soft limit is still raised for ten each, which leaves room for
+staging files and spills; under a low hard limit the full budget of 4,096
+partitions needs 2,048 + 4,096 × 4 = 18,432, and what plain tables hold.
+
 **The ceiling is a setting.** The 4,096 above is `partition.max_open`'s
 default: `--partition-max-open N`, the `RDB_PARTITION_MAX_OPEN` environment
 variable, or `SET CONFIG partition.max_open = N` (saved, applied at the

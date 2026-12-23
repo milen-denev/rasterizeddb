@@ -56,6 +56,8 @@ const INCOMING_DIR: &str = "incoming";
 pub const INSTALL: &str = "install";
 const SWAPPED: &str = "install.swapped";
 pub const INSTALLED: &str = "installed";
+/// An install whose copied prepared transactions are still to be dropped.
+const FRESH: &str = "installed.fresh";
 const RETIRED_DIR: &str = "retired";
 const COMPLETE: &str = ".complete";
 
@@ -558,7 +560,13 @@ impl Installed {
 /// cut short. `true` when one was finished; [`record_horizons`] must then
 /// run once the catalogue is open, before anything else starts a
 /// transaction.
-pub fn finish_install(root: &Path) -> Result<bool, String> {
+///
+/// `clone`: this node copies another shard, whose place in the cluster it
+/// does not take: its own map, epoch and ranges stay ([`OF_THE_SHARD`]).
+pub fn finish_install(root: &Path, clone: bool) -> Result<bool, String> {
+    let kept = |name: &std::ffi::OsStr| {
+        KEPT.iter().any(|k| name == *k) || (clone && OF_THE_SHARD.iter().any(|k| name == *k))
+    };
     let rdir = raft_dir(root);
     let rec = match std::fs::read(rdir.join(INSTALL)) {
         Ok(b) => b,
@@ -579,7 +587,7 @@ pub fn finish_install(root: &Path) -> Result<bool, String> {
         // stays). Redone whole: nothing of the new copy is in place yet.
         std::fs::create_dir_all(&retired).map_err(io_err(&retired))?;
         for e in std::fs::read_dir(root).map_err(io_err(root))?.flatten() {
-            if KEPT.iter().any(|k| e.file_name() == *k) {
+            if kept(&e.file_name()) {
                 continue;
             }
             let to = retired.join(e.file_name());
@@ -594,7 +602,7 @@ pub fn finish_install(root: &Path) -> Result<bool, String> {
     // Phase 2: the copy in. Redone: what was moved is gone from `staged`.
     if staged.is_dir() {
         for e in std::fs::read_dir(&staged).map_err(io_err(&staged))?.flatten() {
-            if e.file_name() == COMPLETE || KEPT.iter().any(|k| e.file_name() == *k) {
+            if e.file_name() == COMPLETE || kept(&e.file_name()) {
                 continue;
             }
             let to = root.join(e.file_name());
@@ -604,6 +612,7 @@ pub fn finish_install(root: &Path) -> Result<bool, String> {
     }
     // The record of what came in, horizons to follow (`record_horizons`).
     let installed = Installed { source, index, horizons: HashMap::new() };
+    write_durably(&rdir, FRESH, b"")?;
     write_durably(&rdir, INSTALLED, &installed.encode())?;
     std::fs::remove_file(rdir.join(INSTALL)).map_err(io_err(&rdir.join(INSTALL)))?;
     let _ = std::fs::remove_file(rdir.join(SWAPPED));
@@ -617,6 +626,144 @@ pub fn finish_install(root: &Path) -> Result<bool, String> {
 /// What an install leaves of this node's own root: the Raft directory, and
 /// the settings saved with `SET CONFIG` (this node's, not the leader's).
 const KEPT: &[&str] = &["raft", crate::configuration::saved::FILE_NAME];
+
+/// What says which shard a directory is and what it serves, and what only
+/// the shard it was copied from decides.
+const OF_THE_SHARD: &[&str] = &[
+    super::start::EPOCH_FILE,
+    super::start::INSTALLED_MAP_FILE,
+    "rdb_shard_map.sig",
+    super::ownership::STATE_FILE,
+    super::clock::FILE,
+    "rdb_2pc_decisions",
+    SPLIT_FILE,
+];
+
+/// A copy's prepared transactions are the source's to decide: rolled back
+/// here, as the source's decision arrives with its rows in the log. Left
+/// prepared, they would hold their rows' locks against that very entry.
+/// Once after an install ([`FRESH`]), before the group starts: later ones
+/// are this node's own, prepared while it led.
+pub fn drop_prepared_once(root: &Path, catalog: &crate::core::database::catalog::DatabaseCatalog) -> Result<(), String> {
+    let mark = raft_dir(root).join(FRESH);
+    if !mark.exists() {
+        return Ok(());
+    }
+    drop_prepared(catalog)?;
+    std::fs::remove_file(&mark).map_err(io_err(&mark))
+}
+
+fn drop_prepared(catalog: &crate::core::database::catalog::DatabaseCatalog) -> Result<(), String> {
+    #[cfg(feature = "sharding_2pc")]
+    for db in catalog.all() {
+        for gid in db.prepared()?.into_keys() {
+            db.finish_prepared(&gid, false, None).map_err(|e| format!("database {}: {gid}: {e}", db.name))?;
+        }
+    }
+    let _ = catalog;
+    Ok(())
+}
+
+// ------------------------------------------------------------ clone splits
+
+/// Under the Raft directory: this node left the source's group, and has not
+/// started as its own yet.
+const DETACHED: &str = "detached";
+/// Beside the data, for good: the split this shard came from.
+pub const SPLIT_FILE: &str = "rdb_shard_split";
+/// The source group's log and state, on their way out.
+const SOURCE_DIR: &str = "raft.source";
+
+/// How a shard made by a clone split came to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitOff {
+    /// The Split entry's index in the source's log.
+    pub index: Index,
+    pub split: super::ownership::Split,
+    /// The source group's members then, whose messages this node refuses.
+    pub source: Vec<NodeId>,
+    /// Every database, by directory relative to the root (empty: the root).
+    databases: Vec<String>,
+}
+
+impl SplitOff {
+    fn encode(&self) -> String {
+        let s = &self.split;
+        let ids: Vec<String> = self.source.iter().map(u64::to_string).collect();
+        let mut out = format!("split {} {:#x} {:#x} {} {}\nsource {}\n", self.index, s.lo, s.hi, s.to, s.id, ids.join(" "));
+        for d in &self.databases {
+            out.push_str(&format!("db {d}\n"));
+        }
+        out
+    }
+
+    fn decode(text: &str) -> Option<SplitOff> {
+        let hex = |s: &str| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok();
+        let mut lines = text.lines();
+        let head: Vec<&str> = lines.next()?.split(' ').collect();
+        let ["split", index, lo, hi, to, id] = head.as_slice() else { return None };
+        let split = super::ownership::Split { lo: hex(lo)?, hi: hex(hi)?, to: to.parse().ok()?, id: id.to_string() };
+        let source = lines.next()?.strip_prefix("source")?.split_whitespace().map(|n| n.parse().ok()).collect::<Option<_>>()?;
+        let databases = lines.map(|l| l.strip_prefix("db ").map(str::to_string)).collect::<Option<_>>()?;
+        Some(SplitOff { index: index.parse().ok()?, split, source, databases })
+    }
+
+    /// The split the shard at `root` came from, if it came from one.
+    pub fn load(root: &Path) -> Result<Option<SplitOff>, String> {
+        read_split(&root.join(SPLIT_FILE))
+    }
+}
+
+fn read_split(path: &Path) -> Result<Option<SplitOff>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(t) => SplitOff::decode(&t).map(Some).ok_or_else(|| format!("{} is malformed", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Records that this node left the source's group at `index`; the data is
+/// durable through it. The start that follows acts on it.
+pub fn record_detach(
+    root: &Path,
+    catalog: &crate::core::database::catalog::DatabaseCatalog,
+    index: Index,
+    split: &super::ownership::Split,
+    source: &[NodeId],
+) -> Result<(), String> {
+    let default = catalog.default_name();
+    let databases = catalog.names().into_iter().map(|n| if n == default { String::new() } else { n }).collect();
+    let off = SplitOff { index, split: split.clone(), source: source.to_vec(), databases };
+    write_durably(&raft_dir(root), DETACHED, off.encode().as_bytes())
+}
+
+/// At start, before the catalogue opens: finishes leaving the source's
+/// group, redone whole after a crash until the group's directory is gone.
+/// The split this node came from, now or at an earlier start.
+pub fn finish_detach(root: &Path) -> Result<Option<SplitOff>, String> {
+    let rdir = raft_dir(root);
+    if let Some(off) = read_split(&rdir.join(DETACHED))? {
+        write_durably(root, SPLIT_FILE, off.encode().as_bytes())?;
+        for d in &off.databases {
+            let dir = root.join(d);
+            if dir.is_dir() {
+                write_durably(&dir, super::raft_apply::RESET_APPLIED_FILE, b"")?;
+            }
+        }
+        // The group's log, vote and configuration go in one step.
+        let gone = root.join(SOURCE_DIR);
+        if gone.exists() {
+            remove_any(&gone)?;
+        }
+        std::fs::rename(&rdir, &gone).map_err(io_err(&rdir))?;
+        sync_dir(root)?;
+    }
+    let gone = root.join(SOURCE_DIR);
+    if gone.exists() {
+        let _ = remove_any(&gone);
+    }
+    SplitOff::load(root)
+}
 
 fn remove_any(p: &Path) -> Result<(), String> {
     if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }.map_err(io_err(p))
@@ -685,11 +832,12 @@ impl super::raft_group::Snapshots for NodeSnapshots {
 }
 
 /// Restarts this process in place, to install a snapshot
-/// ([`finish_install`] runs at the start). On Unix the same process id
+/// ([`finish_install`] runs at the start) or to leave a group
+/// ([`finish_detach`]). On Unix the same process id
 /// runs the same binary with the same arguments; elsewhere the process
 /// exits for its supervisor to start again.
 pub fn restart() -> ! {
-    log::warn!("restarting to install a raft snapshot");
+    log::warn!("restarting in place");
     // Waited for here: the next image would not know them as its children.
     crate::core::js::stop();
     #[cfg(unix)]
@@ -807,8 +955,8 @@ mod tests {
             }
             write_durably(&rdir, SWAPPED, b"").unwrap();
         }
-        assert!(finish_install(root).unwrap());
-        assert!(!finish_install(root).unwrap(), "nothing left to install");
+        assert!(finish_install(root, false).unwrap());
+        assert!(!finish_install(root, false).unwrap(), "nothing left to install");
         assert_eq!(std::fs::read(root.join("raft/raft_log")).unwrap(), b"keep me");
         assert!(!root.join("old.db").exists() && !root.join("gone").exists());
         assert_eq!(std::fs::read(root.join("shop/t.db")).unwrap(), b"shop rows");
@@ -816,5 +964,66 @@ mod tests {
         let installed = Installed::load(root).unwrap().unwrap();
         assert_eq!((installed.source, installed.index), (1, 42));
         BUILT.lock().unwrap().remove("t-install");
+    }
+
+    /// A clone that recorded its split leaves the source's group whole at
+    /// the next start, however often that start is cut short, and keeps who
+    /// it came from.
+    #[test]
+    fn a_detached_clone_leaves_its_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("raft")).unwrap();
+        std::fs::create_dir_all(root.join("shop")).unwrap();
+        std::fs::write(root.join("raft/log"), b"the source's").unwrap();
+        assert_eq!(finish_detach(root).unwrap(), None);
+        assert!(root.join("raft/log").exists());
+
+        let off = SplitOff {
+            index: 42,
+            split: super::super::ownership::Split { lo: 0x10, hi: 0x20, to: 7, id: "a-1".into() },
+            source: vec![1, 2, 3],
+            databases: vec![String::new(), "shop".into()],
+        };
+        assert_eq!(SplitOff::decode(&off.encode()), Some(off.clone()));
+        write_durably(&raft_dir(root), DETACHED, off.encode().as_bytes()).unwrap();
+        // Cut short after its first steps: the group is still there.
+        write_durably(root, SPLIT_FILE, off.encode().as_bytes()).unwrap();
+        assert_eq!(finish_detach(root).unwrap(), Some(off.clone()));
+        assert!(!root.join("raft").exists() && !root.join(SOURCE_DIR).exists());
+        for d in ["", "shop"] {
+            assert!(root.join(d).join(super::super::raft_apply::RESET_APPLIED_FILE).exists(), "{d:?}");
+        }
+        // Its own group's directory, from then on, is left alone.
+        std::fs::create_dir_all(root.join("raft")).unwrap();
+        assert_eq!(finish_detach(root).unwrap(), Some(off));
+        assert!(root.join("raft").exists());
+    }
+
+    /// A clone's install keeps the clone's own place in the cluster; a
+    /// replica's takes the leader's.
+    #[test]
+    fn a_clone_keeps_its_own_map() {
+        for clone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let own = super::super::start::EPOCH_FILE;
+            std::fs::write(root.join(own), b"mine").unwrap();
+            std::fs::write(root.join("rows"), b"old").unwrap();
+            let staged = incoming(root, "snap");
+            std::fs::create_dir_all(&staged).unwrap();
+            std::fs::write(staged.join(own), b"the leader's").unwrap();
+            std::fs::write(staged.join("rows"), b"new").unwrap();
+            std::fs::write(staged.join(COMPLETE), b"").unwrap();
+            let mut w = W(Vec::new());
+            w.bytes(b"snap");
+            w.u64(1);
+            w.u64(9);
+            write_durably(&raft_dir(root), INSTALL, &w.0).unwrap();
+            assert!(finish_install(root, clone).unwrap());
+            assert_eq!(std::fs::read(root.join("rows")).unwrap(), b"new");
+            let kept: &[u8] = if clone { b"mine" } else { b"the leader's" };
+            assert_eq!(std::fs::read(root.join(own)).unwrap(), kept);
+        }
     }
 }

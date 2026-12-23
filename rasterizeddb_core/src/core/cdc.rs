@@ -114,9 +114,13 @@ fn count_slot(database: u64, added: bool) {
 }
 
 fn internal(table: &str) -> bool {
-    // (`crdb_stage_`: the table an `EXPORT CRDB` or `IMPORT CRDB` makes for
-    // itself and drops before it ends.)
-    table.starts_with("__") || table.starts_with("crdb_stage_")
+    table.starts_with("__") || is_stage(table)
+}
+
+/// The table an `EXPORT CRDB` or `IMPORT CRDB` makes for itself and drops
+/// before it ends. A server without such statements has none.
+fn is_stage(table: &str) -> bool {
+    crate::core::rql::cte::is_file_stage(table)
 }
 
 tokio::task_local! {

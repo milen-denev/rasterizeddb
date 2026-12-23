@@ -29,6 +29,7 @@
 //! SHOW STORAGE STATS                         -- the same facts as (metric, value, detail)
 //! SHOW STORAGE LOCATIONS                     -- a row per location
 //! SHOW STORAGE STORES                        -- a row per key/value store
+//! SHOW STORAGE CACHES                        -- a row per disk cache of one
 //! SHOW STORAGE PLACEMENTS                    -- a row per table
 //! SHOW STORAGE POLICY
 //! SHOW STORAGE KEYS                          -- what SET accepts
@@ -829,12 +830,12 @@ fn show(tokens: &[String], database: &Arc<Database>) -> Result<Vec<String>, Stri
         // `LOCATIONS`, `STORES` and `PLACEMENTS` return columns, not lines, and
         // are answered by `execute_structured`. Reaching here means the caller
         // did not check `is_structured` first.
-        "LOCATIONS" | "PLACEMENTS" | "STORES" => {
+        "LOCATIONS" | "PLACEMENTS" | "STORES" | "CACHES" => {
             Err(format!("SHOW STORAGE {} returns rows, not text", what))
         }
         other => Err(format!(
             "unknown SHOW STORAGE {:?}: try SHOW STORAGE, SHOW STORAGE LOCATIONS, \
-             SHOW STORAGE STORES, SHOW STORAGE PLACEMENTS, SHOW STORAGE POLICY or \
+             SHOW STORAGE STORES, SHOW STORAGE CACHES, SHOW STORAGE PLACEMENTS, SHOW STORAGE POLICY or \
              SHOW STORAGE KEYS",
             other
         )),
@@ -942,6 +943,8 @@ enum Structured {
     /// settings back: `db_kv.cfg` is on the server's disk, and the client
     /// asking is usually not on that machine.
     Stores,
+    /// A row per key/value store with a disk cache this server has open.
+    Caches,
     Placements,
 }
 
@@ -957,6 +960,7 @@ fn structured_kind(sql: &str) -> Option<Structured> {
         "SHOW STORAGE STATS" => Some(Structured::Stats),
         "SHOW STORAGE LOCATIONS" => Some(Structured::Locations),
         "SHOW STORAGE STORES" => Some(Structured::Stores),
+        "SHOW STORAGE CACHES" => Some(Structured::Caches),
         "SHOW STORAGE PLACEMENTS" | "SHOW STORAGE TABLES" => Some(Structured::Placements),
         _ => None,
     }
@@ -1002,6 +1006,21 @@ pub fn structured_fields(sql: &str) -> Option<Vec<(String, DbType)>> {
             number("tables"),
             flag("opened"),
             flag("supported"),
+            text("lease"),
+        ],
+        Structured::Caches => vec![
+            text("store"),
+            number("entries"),
+            number("bytes"),
+            number("max_bytes"),
+            number("hits"),
+            number("misses"),
+            number("hit_bytes"),
+            number("writes"),
+            number("evictions"),
+            number("corrupt"),
+            number("write_errors"),
+            number("skipped"),
         ],
         Structured::Placements => vec![text("table_name"), text("location"), flag("mirrored")],
     })
@@ -1020,6 +1039,7 @@ pub fn execute_structured(sql: &str, database: &Arc<Database>) -> Result<Vec<u8>
         Structured::Stats => stats_rows(pool, database),
         Structured::Locations => location_rows(pool, database),
         Structured::Stores => store_rows(database),
+        Structured::Caches => cache_rows(database),
         Structured::Placements => placement_rows(pool, database)?,
     };
 
@@ -1196,9 +1216,40 @@ fn store_rows(database: &Arc<Database>) -> Vec<Row> {
                 Cell::Number(tables),
                 Cell::Flag(store.opened),
                 Cell::Flag(store.supported),
+                Cell::Text(store.lease),
             ])
         })
         .collect()
+}
+
+#[cfg(feature = "kv_storage")]
+fn cache_rows(database: &Arc<Database>) -> Vec<Row> {
+    database
+        .kv
+        .disk_caches()
+        .into_iter()
+        .map(|(store, s)| {
+            structured_row(&[
+                Cell::Text(store),
+                Cell::Number(s.entries),
+                Cell::Number(s.bytes),
+                Cell::Number(s.max_bytes),
+                Cell::Number(s.hits),
+                Cell::Number(s.misses),
+                Cell::Number(s.hit_bytes),
+                Cell::Number(s.writes),
+                Cell::Number(s.evictions),
+                Cell::Number(s.corrupt),
+                Cell::Number(s.write_errors),
+                Cell::Number(s.skipped),
+            ])
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "kv_storage"))]
+fn cache_rows(_database: &Arc<Database>) -> Vec<Row> {
+    Vec::new()
 }
 
 /// No stores exist in a build without the feature, so the form is empty rather

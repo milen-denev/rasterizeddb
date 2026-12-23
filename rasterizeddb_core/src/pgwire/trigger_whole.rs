@@ -4,6 +4,7 @@
 //! has its own triggers, and `trigger_exec` fires them for one at a time.
 
 use super::*;
+use crate::core::mvcc::Visibility;
 use crate::core::rql::cte::CteDef;
 use crate::core::rql::triggers::HeldAction;
 
@@ -168,7 +169,7 @@ pub(super) async fn run_whole(
     let kept_result = state.native_result.take();
     state.names_resolved = true;
     let ran =
-        internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
+        internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
     state.names_resolved = false;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
@@ -400,6 +401,7 @@ pub(super) async fn run_with_clause<S>(
     rest: &str,
     result_formats: &[i16],
     omit_description: bool,
+    source: Option<Visibility>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -414,7 +416,7 @@ where
     // Its privileges were asked as it was written (`fire_in_block`).
     let was_internal = std::mem::replace(&mut state.partition_internal, true);
     let fired = StatementTriggers::of_statement();
-    let mut ran = Box::pin(with_parts(database, state, &mut out, defs, rest, result_formats, omit_description, &fired)).await;
+    let mut ran = Box::pin(with_parts(database, state, &mut out, defs, rest, result_formats, omit_description, &fired, source.as_ref())).await;
     if matches!(ran, Ok(Ok(_))) {
         match Box::pin(fired.end(database, state)).await {
             Ok(Ok(())) => {}
@@ -424,6 +426,19 @@ where
     }
     state.partition_internal = was_internal;
     answer(database, state, stream, own_block, &out, ran?).await
+}
+
+/// `source`, the snapshot the partitions a statement reads were listed for,
+/// with what the transaction open has written by now: a part sees the rows
+/// of the parts before it.
+fn of_transaction(state: &SessionState, source: Option<&Visibility>) -> Option<Visibility> {
+    let source = source?;
+    Some(match (source, state.current_tx()) {
+        (Visibility::AsOf { manager, snapshot }, Some(tx)) => {
+            Visibility::for_snapshot(manager.snapshot_as(snapshot, tx), manager.clone())
+        }
+        _ => source.clone(),
+    })
 }
 
 /// The parts of [`run_with_clause`]: the command tag, or `None` when the
@@ -438,8 +453,10 @@ async fn with_parts(
     result_formats: &[i16],
     omit_description: bool,
     fired: &StatementTriggers,
+    source: Option<&Visibility>,
 ) -> io::Result<Result<Option<String>, Failure>> {
     use crate::core::rql::lexer_ir::returning_split;
+    use crate::core::rql::statement_snapshot::{under, with_source};
     // Each definition that has run, by name, as it is written from then on.
     let mut known: Vec<(String, String)> = Vec::new();
     for def in defs {
@@ -447,6 +464,7 @@ async fn with_parts(
         let body = crate::core::sql_scan::after_leading_comments(def.body.trim());
         let writes = ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(body, w));
         let returns = returning_split(body).is_some();
+        let source = of_transaction(state, source);
         let rows = match firing_alone(database, state, body).await {
             Some(Firing::Table { event, table, triggers }) => {
                 let all = match triggers {
@@ -456,7 +474,7 @@ async fn with_parts(
                 let with = clause(&known, body);
                 let mut returned = Vec::new();
                 let ran = fresh(Box::pin(fire_in_block(
-                    database, state, &mut returned, body, event, &table, &all, &[], false, None, &with, fired,
+                    database, state, &mut returned, body, event, &table, &all, &[], false, None, &with, fired, source,
                 )));
                 if let Err(e) = ran.await? {
                     return Ok(Err(e));
@@ -465,12 +483,17 @@ async fn with_parts(
             }
             _ if writes && !returns => {
                 let text = with_before(&clause(&known, body), body);
-                match fresh(Box::pin(run_whole(database, state, &text, &[], true))).await? {
+                match fresh(with_source(source, Box::pin(run_whole(database, state, &text, &[], true)))).await? {
                     Ok(reply) => reply,
                     Err(e) => return Ok(Err(e)),
                 }
             }
-            _ => match fresh(Box::pin(run_whole(database, state, &alone(&known, def), &[], false))).await? {
+            // (One that writes and returns stores what it reads.)
+            _ if writes => match fresh(with_source(source, Box::pin(run_whole(database, state, &alone(&known, def), &[], false)))).await? {
+                Ok(reply) => reply,
+                Err(e) => return Ok(Err(e)),
+            },
+            _ => match fresh(under(source, Box::pin(run_whole(database, state, &alone(&known, def), &[], false)))).await? {
                 Ok(reply) => reply,
                 Err(e) => return Ok(Err(e)),
             },
@@ -486,6 +509,7 @@ async fn with_parts(
     }
     let rest = crate::core::sql_scan::after_leading_comments(rest.trim());
     let with = clause(&known, rest);
+    let source = of_transaction(state, source);
     if let Some(Firing::Table { event, table, triggers }) = firing_alone(database, state, rest).await {
         let all = match triggers {
             Ok(all) => all,
@@ -504,11 +528,13 @@ async fn with_parts(
             None,
             &with,
             fired,
+            source,
         )));
         return Ok(ran.await?.map(Some));
     }
     let text = with_before(&with, rest);
-    Ok(fresh(Box::pin(run_whole(database, state, &text, result_formats, omit_description))).await?.map(|reply| {
+    let run = with_source(source, Box::pin(run_whole(database, state, &text, result_formats, omit_description)));
+    Ok(fresh(run).await?.map(|reply| {
         out.extend_from_slice(&reply);
         None
     }))

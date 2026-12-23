@@ -171,6 +171,13 @@ fn ordered_comparison(
     operation: &ComparerOperation,
 ) -> std::result::Result<bool, EvalError> {
     use std::cmp::Ordering;
+    // A stored range that cannot be read is an error, not a value that is
+    // like no other. (A value of no bytes is a NULL's.)
+    if crate::core::pg_types::range_element(db_type).is_some()
+        && [input1, input2].iter().any(|x| !x.is_empty() && crate::core::pg_types::range_sort_key(db_type, x).is_none())
+    {
+        return Err(EvalError::OperandSizeMismatch);
+    }
     let ordering = crate::core::processor::concurrent_processor::compare_bytes_as_type(
         db_type.clone(),
         input1,

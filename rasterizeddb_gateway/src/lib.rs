@@ -46,6 +46,7 @@ pub mod pg;
 pub mod rebalance;
 pub mod relay;
 pub mod route;
+pub mod schema;
 pub mod scram;
 pub mod session;
 pub mod split;
@@ -204,6 +205,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         board: Board::new(workers),
         hooks,
         schema_epoch: AtomicU64::new(0),
+        schemas: Default::default(),
         draining: AtomicBool::new(false),
         holds: Default::default(),
         sessions: AtomicUsize::new(0),
@@ -771,6 +773,7 @@ fn probe_shared(cfg: Config) -> Shared {
         board: Board::new(1),
         hooks: Hooks::default(),
         schema_epoch: AtomicU64::new(0),
+        schemas: Default::default(),
         draining: AtomicBool::new(false),
         holds: Default::default(),
         sessions: AtomicUsize::new(0),

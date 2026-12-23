@@ -655,6 +655,23 @@ struct KeyColumn {
     /// rather than matched by bytes (a NUMERIC(10,2) 1.50 is 150 units, an
     /// unconstrained 1.5 is 1500000000, and a float 1.5 is neither).
     number: Option<KeyNumber>,
+    /// Both sides are of one type whose equal values may be stored as
+    /// different bytes (`pg_types::has_group_key`), by its
+    /// [`DbType::to_byte`] code: matched by `pg_types::group_key`, read once
+    /// a row ([`valued_step`]).
+    valued: Option<u8>,
+}
+
+/// The type two key columns are matched in by `pg_types::group_key`, when
+/// both are of it. Every array is one type here: its bytes name its
+/// elements'.
+fn valued_key(l: &SchemaField, r: &SchemaField) -> Option<u8> {
+    let one = |f: &SchemaField| match &f.db_type {
+        DbType::ARRAY | DbType::ARRAYOF(_) => Some(DbType::ARRAY.to_byte()),
+        t if crate::core::pg_types::has_group_key(t) => Some(t.to_byte()),
+        _ => None,
+    };
+    one(l).filter(|t| one(r) == Some(*t))
 }
 
 /// How a numeric join key is read when the two sides' types differ
@@ -670,8 +687,10 @@ enum KeyNumber {
     /// A `date` against a timestamp: both as the instant, the date at its
     /// midnight, as PostgreSQL's `date = timestamp` compares them. Matched by
     /// bytes, four of a date met eight of a timestamp and `a.d = b.ts` joined
-    /// nothing, without a word.
-    Instant,
+    /// nothing, without a word. `wall`: this side is a wall clock (a date, a
+    /// `timestamp`) and the other a `timestamptz`; it is the instant it names
+    /// in the session's zone.
+    Instant { wall: crate::core::session_zone::SessionZone },
 }
 
 /// A numeric key's value in the common type ([`KeyNumber`]): an exact
@@ -686,6 +705,27 @@ enum KeyNumberValue {
     Wide([u8; 24]),
 }
 
+impl KeyNumberValue {
+    /// Appends the value, as bytes that differ for two values that do.
+    fn push(self, out: &mut Vec<u8>) {
+        match self {
+            KeyNumberValue::Exact(m, s) => {
+                out.push(0);
+                out.extend_from_slice(&m.to_le_bytes());
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            KeyNumberValue::Float(bits) => {
+                out.push(1);
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            KeyNumberValue::Wide(digest) => {
+                out.push(2);
+                out.extend_from_slice(&digest);
+            }
+        }
+    }
+}
+
 impl KeyNumber {
     /// The key of a NUMERIC past 38 digits (`wide_numeric`). Read as no
     /// number at all it met nothing, itself included, and the join answered
@@ -694,7 +734,7 @@ impl KeyNumber {
     fn read_wide(self, bytes: &[u8]) -> Option<KeyNumberValue> {
         use crate::core::rql::wide_numeric::{canonical_wide_cell, read_cell};
         match self {
-            KeyNumber::Instant => None,
+            KeyNumber::Instant { .. } => None,
             KeyNumber::Exact { .. } => {
                 let cell = canonical_wide_cell(bytes)?;
                 // Short once the zeros at its end are gone: as a short one.
@@ -735,7 +775,7 @@ impl KeyNumber {
             }
         };
         match self {
-            KeyNumber::Instant => {
+            KeyNumber::Instant { wall } => {
                 let us = match ty {
                     DbType::DATE => (i64::from(i32::from_be_bytes(bytes.try_into().ok()?))
                         + i64::from(crate::core::pg_types::PG_EPOCH_DAYS))
@@ -743,7 +783,7 @@ impl KeyNumber {
                     DbType::DATETIME | DbType::TIMESTAMP => i64::from_le_bytes(bytes.try_into().ok()?),
                     _ => return None,
                 };
-                Some(KeyNumberValue::Exact(i128::from(us), 0))
+                Some(KeyNumberValue::Exact(i128::from(if wall.is_utc() { us } else { wall.to_utc(us) }), 0))
             }
             KeyNumber::Exact { scale } => exact(scale).map(|v| KeyNumberValue::Exact(v.m, v.s)),
             KeyNumber::Float { scale } => {
@@ -796,8 +836,15 @@ fn key_numbers(l: &SchemaField, r: &SchemaField) -> Option<(KeyNumber, KeyNumber
     let float = |t: &DbType| matches!(t, DbType::F32 | DbType::F64);
     let number = |t: &DbType| integer(t) || float(t) || *t == DbType::DECIMAL;
     let stamp = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
-    if (l.db_type == DbType::DATE && stamp(&r.db_type)) || (stamp(&l.db_type) && r.db_type == DbType::DATE) {
-        return Some((KeyNumber::Instant, KeyNumber::Instant));
+    let dated = |t: &DbType| *t == DbType::DATE || stamp(t);
+    if dated(&l.db_type) && dated(&r.db_type) {
+        let zone = crate::core::session_zone::current();
+        let instant = |f: &SchemaField| f.literal_type() == DbType::DATETIME;
+        let moved = !zone.is_utc() && instant(l) != instant(r);
+        if moved || (l.db_type == DbType::DATE) != (r.db_type == DbType::DATE) {
+            let read = |f: &SchemaField| KeyNumber::Instant { wall: if moved && !instant(f) { zone } else { Default::default() } };
+            return Some((read(l), read(r)));
+        }
     }
     if !number(&l.db_type) || !number(&r.db_type) {
         return None;
@@ -915,6 +962,62 @@ fn key_bytes<'r>(row: RowRef<'r>, key: KeyColumn) -> Option<KeyValue<'r>> {
 #[inline]
 fn composite_key<'r>(row: RowRef<'r>, keys: &[KeyColumn]) -> Option<SmallVec<[KeyValue<'r>; 4]>> {
     keys.iter().map(|k| key_bytes(row, *k)).collect()
+}
+
+/// Appends a row's key columns as one run of bytes, equal for two rows
+/// exactly when every column's values are, each part after its length.
+/// `None` as [`key_bytes`] answers it, with part of a key left in `out`.
+fn push_row_value_key(row: RowRef<'_>, keys: &[KeyColumn], out: &mut Vec<u8>) -> Option<()> {
+    for key in keys {
+        let value = key_bytes(row, *key)?;
+        let at = out.len();
+        out.extend_from_slice(&[0; 4]);
+        if let Some(number) = value.number {
+            number.push(out);
+        } else if value.document {
+            crate::core::jsonb::push_group_key(value.bytes, out);
+        } else if let Some(ty) = key.valued {
+            out.extend_from_slice(&crate::core::pg_types::group_key(&DbType::from_byte(ty), value.bytes));
+        } else {
+            out.extend_from_slice(value.bytes);
+        }
+        let len = (out.len() - at - 4) as u32;
+        out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    }
+    Some(())
+}
+
+/// Rows' keys made from their values, end to end in one buffer.
+struct ValueKeys {
+    bytes: Vec<u8>,
+    /// Each row's key as its start and end; an end of 0 is no key (one is
+    /// never empty: each part has its length before it).
+    spans: Vec<(usize, usize)>,
+}
+
+impl ValueKeys {
+    /// The keys of the rows `wanted`, by row index.
+    fn of(rows: &RowSet, keys: &[KeyColumn], wanted: impl Iterator<Item = usize>) -> Result<Self, String> {
+        let mut made = ValueKeys { bytes: Vec::new(), spans: vec![(0, 0); rows.len()] };
+        for (n, at) in wanted.enumerate() {
+            stop_if_cancelled(n)?;
+            if made.spans[at].1 != 0 {
+                continue;
+            }
+            let start = made.bytes.len();
+            match rows.get(at).and_then(|row| push_row_value_key(row, keys, &mut made.bytes)) {
+                Some(()) => made.spans[at] = (start, made.bytes.len()),
+                None => made.bytes.truncate(start),
+            }
+        }
+        Ok(made)
+    }
+
+    #[inline]
+    fn get(&self, row: u32) -> Option<&[u8]> {
+        let (start, end) = self.spans[row as usize];
+        (end != 0).then(|| &self.bytes[start..end])
+    }
 }
 
 /// One hash-join step: joins relation `idx` onto the tuples so far.
@@ -1336,10 +1439,15 @@ impl<T: PackedKey> PackedKeys<T> {
     }
 }
 
-/// Whether the key columns match by their bytes as stored: no number read in
-/// a common type, no document, no legacy `CHAR`, no trailing blanks to drop.
-fn matched_by_stored_bytes(keys: &[KeyColumn]) -> bool {
-    keys.iter().all(|k| k.number.is_none() && !k.document && !k.legacy_char && !k.blank_padded)
+/// Whether the key columns match by bytes of one width: as stored, or an
+/// interval by its length, which is as wide ([`pack_row`]). No number read in
+/// a common type, no array or range, no document, no legacy `CHAR`, no
+/// trailing blanks to drop.
+fn matched_by_fixed_bytes(keys: &[KeyColumn]) -> bool {
+    let interval = DbType::INTERVAL.to_byte();
+    keys.iter().all(|k| {
+        k.number.is_none() && k.valued.is_none_or(|t| t == interval) && !k.document && !k.legacy_char && !k.blank_padded
+    })
 }
 
 /// The byte width of each key column in the relation's first row that has
@@ -1371,7 +1479,15 @@ fn pack_row<T: PackedKey>(row: RowRef<'_>, keys: &[KeyColumn], widths: &[usize])
         if value.bytes.len() != *width {
             return Packing::Odd;
         }
-        padded[at..at + width].copy_from_slice(value.bytes);
+        if key.valued.is_some() {
+            // An interval, the one such type packed: `1 day` is `24:00:00`.
+            let Some(interval) = crate::core::pg_types::decode_interval(value.bytes) else {
+                return Packing::Odd;
+            };
+            padded[at..at + width].copy_from_slice(&crate::core::pg_types::interval_sort_key(interval).to_le_bytes());
+        } else {
+            padded[at..at + width].copy_from_slice(value.bytes);
+        }
         at += width;
     }
     Packing::Key(T::from_padded(padded))
@@ -1408,13 +1524,13 @@ fn pack_rows<T: PackedKey>(
 /// and `hash_step` asks for a row's key each time it hashes it and each time
 /// it compares it with another: a probe that meets one candidate reads three
 /// keys from three rows, wherever in memory those rows are. When the key
-/// columns match by their stored bytes and every key of the joined relation
-/// has the same column widths, sixteen bytes or fewer in all, each row's key
-/// is read once into an integer (`packed`), and the step hashes and compares
-/// integers. The pairs are the same: keys of the same widths are equal as
-/// integers exactly when each column's bytes are equal, and a key of any
-/// other width on the other side equals none of them, so it is read as no
-/// key.
+/// columns match by bytes ([`matched_by_fixed_bytes`]) and every key of the
+/// joined relation has the same column widths, sixteen bytes or fewer in all,
+/// each row's key is read once into an integer (`packed`), and the step
+/// hashes and compares integers. The pairs are the same: keys of the same
+/// widths are equal as integers exactly when each column's bytes are equal,
+/// and a key of any other width on the other side equals none of them, so it
+/// is read as no key.
 #[allow(clippy::too_many_arguments)]
 fn keyed_step(
     kind: JoinKind,
@@ -1430,7 +1546,7 @@ fn keyed_step(
     right_keys: &[KeyColumn],
     packed: bool,
 ) -> Result<Vec<u32>, String> {
-    if packed && matched_by_stored_bytes(left_keys) && matched_by_stored_bytes(right_keys) {
+    if packed && matched_by_fixed_bytes(left_keys) && matched_by_fixed_bytes(right_keys) {
         if let Some(widths) = packed_widths(&scanned[idx], right_keys) {
             let step = if widths.iter().sum::<usize>() <= 8 {
                 packed_step::<u64>(kind, idx, left_rel, width, scanned, combined, eligible, left_ok, anti, left_keys, right_keys, &widths)
@@ -1441,6 +1557,9 @@ fn keyed_step(
                 return step;
             }
         }
+    }
+    if left_keys.iter().chain(right_keys).any(|k| k.valued.is_some()) {
+        return valued_step(kind, idx, left_rel, width, scanned, combined, eligible, left_ok, anti, left_keys, right_keys);
     }
     let (left_rows, right_rows) = (&scanned[left_rel], &scanned[idx]);
     if left_keys.len() == 1 {
@@ -1474,6 +1593,48 @@ fn keyed_step(
             |at| right_rows.get(at as usize).and_then(|row| composite_key(row, right_keys)),
         )
     }
+}
+
+/// [`keyed_step`] where a key column is matched by a key made from its value
+/// ([`KeyColumn::valued`]): each row's is made once, not each time the row is
+/// hashed or compared.
+#[allow(clippy::too_many_arguments)]
+fn valued_step(
+    kind: JoinKind,
+    idx: usize,
+    left_rel: usize,
+    width: usize,
+    scanned: &[RowSet],
+    combined: &[u32],
+    eligible: Option<&[bool]>,
+    left_ok: Option<&[bool]>,
+    anti: bool,
+    left_keys: &[KeyColumn],
+    right_keys: &[KeyColumn],
+) -> Result<Vec<u32>, String> {
+    // Only the rows `hash_step` asks for: of the earlier relation, those the
+    // tuples so far hold.
+    let held = combined
+        .chunks_exact(width)
+        .enumerate()
+        .filter(|(t, tuple)| tuple[left_rel] != NO_ROW && left_ok.is_none_or(|ok| ok[*t]))
+        .map(|(_, tuple)| tuple[left_rel] as usize);
+    let left = ValueKeys::of(&scanned[left_rel], left_keys, held)?;
+    let admitted = (0..scanned[idx].len()).filter(|r| eligible.is_none_or(|e| e[*r]));
+    let right = ValueKeys::of(&scanned[idx], right_keys, admitted)?;
+    hash_step::<&[u8], HeadsByRow>(
+        kind,
+        idx,
+        left_rel,
+        width,
+        scanned,
+        combined,
+        eligible,
+        left_ok,
+        anti,
+        |at: u32| left.get(at),
+        |at: u32| right.get(at),
+    )
 }
 
 /// [`keyed_step`] over packed keys, or `None` when a key of the joined
@@ -2060,6 +2221,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                         blank_padded: false,
                         legacy_char: f.db_type == DbType::CHAR,
                         number: None,
+                        valued: None,
                     };
                     (key, f.db_type == DbType::JSONB, text_kind(f), f.clone())
                 });
@@ -2075,6 +2237,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                         blank_padded: false,
                         legacy_char: f.db_type == DbType::CHAR,
                         number: None,
+                        valued: None,
                     };
                     (key, f.db_type == DbType::JSONB, text_kind(f), f.clone())
                 });
@@ -2088,8 +2251,11 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                         l.number = Some(ln);
                         r.number = Some(rn);
                     }
-                    // Matched by value only when both sides are documents;
-                    // anything else keeps matching by bytes.
+                    // `1 day` meets `24:00:00`, `{1.0}` meets `{1}`.
+                    let valued = valued_key(&l_field, &r_field);
+                    l.valued = valued;
+                    r.valued = valued;
+                    // Matched as documents only when both sides are.
                     l.document = l_doc && r_doc;
                     r.document = l_doc && r_doc;
                     // `character(n)` against `character varying`: the
@@ -2764,9 +2930,10 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
     // an empty value. The first of each group is kept, so an `ORDER BY` that
     // has already run is not disturbed.
     //
-    // A document column is the exception: two rows holding `{"a":1}` and
-    // `{"a":1.0}` there are the same row, so with one in the select list each
-    // row is keyed by `value_key` instead, built once per row.
+    // A column whose equal values may be stored as different bytes is the
+    // exception (`{"a":1}` and `{"a":1.0}`, 1.0 and 1.00, 0 and -0, `1 day`
+    // and `24:00:00`): with one in the select list each row is keyed by
+    // `value_key` instead, built once per row.
     if plan.distinct {
         let state = ahash::RandomState::new();
         let document = |position: usize| {
@@ -2774,20 +2941,37 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
                 .get(position)
                 .is_some_and(|item| item.field.db_type == DbType::JSONB)
         };
-        // A legacy `CHAR` is keyed by its one stored form too (`value_key`).
-        let legacy_char = (0..plan.items.len())
-            .any(|position| plan.items.get(position).is_some_and(|item| item.field.db_type == DbType::CHAR));
-        let value_keys: Option<Vec<Vec<u8>>> = ((0..plan.items.len()).any(document) || legacy_char).then(|| {
-            (0..starts.len() as u32)
-                .map(|i| {
-                    let row = row_at(i);
-                    crate::core::row::row::value_key(row, document).unwrap_or_else(|| row.to_vec())
-                })
-                .collect()
+        // A NUMERIC column with a declared scale has one form per value.
+        let declared_scale = |position: usize| {
+            plan.items.get(position).is_some_and(|item| {
+                item.field.db_type == DbType::DECIMAL
+                    && item.reads_column()
+                    && !crate::core::value_codec::keeps_own_scale(&item.field)
+            })
+        };
+        let by_value = plan.items.iter().enumerate().any(|(position, item)| {
+            crate::core::value_codec::needs_equality_key(&item.field.db_type) && !declared_scale(position)
+        });
+        // The keys end to end, and where each ends.
+        let value_keys: Option<(Vec<u8>, Vec<usize>)> = by_value.then(|| {
+            let mut keys: Vec<u8> = Vec::with_capacity(rows.len());
+            let mut ends: Vec<usize> = Vec::with_capacity(starts.len());
+            for i in 0..starts.len() as u32 {
+                let row = row_at(i);
+                if !crate::core::row::row::push_value_key(row, document, declared_scale, &mut keys) {
+                    keys.extend_from_slice(row);
+                }
+                ends.push(keys.len());
+            }
+            (keys, ends)
         });
         let key_at = |i: u32| -> &[u8] {
             match value_keys.as_ref() {
-                Some(keys) => &keys[i as usize],
+                Some((keys, ends)) => {
+                    let i = i as usize;
+                    let start = if i == 0 { 0 } else { ends[i - 1] };
+                    &keys[start..ends[i]]
+                }
                 None => row_at(i),
             }
         };
@@ -7622,6 +7806,11 @@ fn build_aggregate_stage(
             // A term that reads no aggregate would have to move into `WHERE`,
             // which is already split per relation by the time HAVING is seen.
             // Refused rather than dropped: dropping it widens the result.
+            if let Some(column) = split.key_columns.first() {
+                return Err(format!(
+                    "HAVING over a join tests the column '{column}' together with an aggregate (not supported)"
+                ));
+            }
             if let Some(term) = split.row_terms.first() {
                 return Err(format!(
                     "HAVING term '{}' over a join must test an aggregate; move it to WHERE",
@@ -7921,13 +8110,7 @@ fn figure_column_name(text: &str) -> Option<(String, u8)> {
         }
         // `(n)::int BETWEEN 2 AND 4` is a comparison of the cast, not a cast:
         // what follows `::` is a type name only when nothing but one could be.
-        let type_like = type_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'(' | b')' | b'[' | b']' | b',' | b'"'));
-        let operator_word = ["BETWEEN", "IN", "IS", "LIKE", "ILIKE", "SIMILAR", "AND", "OR", "NOT"]
-            .iter()
-            .any(|w| find_keyword(type_name, w, 0).is_some());
-        if !type_like || operator_word {
+        if !is_type_alone(type_name) {
             return None;
         }
         return cast_name(figure_column_name(operand), type_name);
@@ -7988,6 +8171,17 @@ fn cast_name(operand: Option<(String, u8)>, type_name: &str) -> Option<(String, 
     Some((pg_type_name(type_name), 1))
 }
 
+/// Whether what follows a `::` can be a type's name and nothing after it.
+fn is_type_alone(type_name: &str) -> bool {
+    let type_like = type_name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'(' | b')' | b'[' | b']' | b',' | b'"' | b'.'));
+    let operator_word = ["BETWEEN", "IN", "IS", "LIKE", "ILIKE", "SIMILAR", "AND", "OR", "NOT"]
+        .iter()
+        .any(|w| find_keyword(type_name, w, 0).is_some());
+    type_like && !operator_word
+}
+
 /// Whether `text` is one operand — a name, a constant, a call, a
 /// parenthesised group or a cast of one — rather than operators over several.
 fn is_single_operand(text: &str) -> bool {
@@ -8000,8 +8194,9 @@ fn is_single_operand(text: &str) -> bool {
     {
         return true;
     }
-    if let Some((operand, _)) = crate::core::rql::expr::trailing_cast(text) {
-        return is_single_operand(operand);
+    if let Some((operand, type_name)) = crate::core::rql::expr::trailing_cast(text) {
+        // (`'1'::int = '2'` is a comparison: more than a type follows its `::`.)
+        return is_type_alone(type_name) && is_single_operand(operand);
     }
     if is_column_reference(text)
         || text.parse::<f64>().is_ok()
@@ -9490,6 +9685,7 @@ mod packed_key_tests {
                 blank_padded: false,
                 legacy_char: false,
                 number: None,
+                valued: None,
             })
             .collect()
     }
@@ -9569,21 +9765,91 @@ mod packed_key_tests {
         assert!(packed_steps > 200 && refused > 20, "{packed_steps} packed, {refused} refused");
     }
 
-    /// A key that is not matched by its stored bytes is never packed.
+    /// A key that is not matched by bytes of one width is never packed.
     #[test]
     fn keys_read_another_way_are_not_packed() {
         let plain = keys(1);
-        assert!(matched_by_stored_bytes(&plain));
-        for change in 0..4 {
+        assert!(matched_by_fixed_bytes(&plain));
+        for change in 0..5 {
             let mut key = plain.clone();
             match change {
                 0 => key[0].document = true,
                 1 => key[0].blank_padded = true,
                 2 => key[0].legacy_char = true,
+                3 => key[0].valued = Some(DbType::ARRAY.to_byte()),
                 _ => key[0].number = Some(KeyNumber::Exact { scale: 2 }),
             }
-            assert!(!matched_by_stored_bytes(&key), "change {change}");
+            assert!(!matched_by_fixed_bytes(&key), "change {change}");
         }
+    }
+
+    /// Equal intervals and arrays stored as different bytes meet, in every
+    /// join kind, alone and beside a key matched by its bytes; a NULL and a
+    /// tuple with no row on this side meet nothing.
+    #[test]
+    fn a_key_of_equal_values_in_other_bytes_meets() {
+        let interval = |t: &str| {
+            crate::core::pg_types::encode_interval(crate::core::pg_types::parse_interval(t).expect("an interval"))
+        };
+        let array = |t: &str| crate::core::value_codec::parse_array_literal_as(t, 1700).expect("an array");
+        // Three classes of `=`, in other bytes on each side; row 3 is NULL.
+        let sides: [[(Vec<u8>, Vec<u8>); 4]; 2] = [
+            [
+                (interval("1 day"), array("{1.0}")),
+                (interval("1 mon"), array("{2}")),
+                (interval("5 days"), array("{}")),
+                (interval("0"), array("{}")),
+            ],
+            [
+                (interval("24:00:00"), array("{1.00}")),
+                (interval("30 days"), array("{2.0}")),
+                (interval("6 days"), array("{NULL}")),
+                (interval("0"), array("{}")),
+            ],
+        ];
+        let relation = |side: &[(Vec<u8>, Vec<u8>)]| -> Vec<Row> {
+            side.iter()
+                .enumerate()
+                .map(|(i, (a, b))| {
+                    let mut columns: crate::core::row::row::RowColumns = SmallVec::new();
+                    for (c, bytes) in [a, b].into_iter().enumerate() {
+                        columns.push(Column { schema_id: c as u32, data: mb(bytes), column_type: DbType::STRING });
+                        columns.push(Column {
+                            schema_id: 10 + c as u32,
+                            data: mb(&[u8::from(i == 3)]),
+                            column_type: DbType::BOOL,
+                        });
+                    }
+                    Row { position: 0, columns, length: 0 }
+                })
+                .collect()
+        };
+        let scanned = sets(vec![relation(&sides[0]), relation(&sides[1])]);
+        let combined = [0, NO_ROW, 1, NO_ROW, 2, NO_ROW, 3, NO_ROW, NO_ROW, NO_ROW];
+        let mut both = keys(2);
+        both[0].valued = Some(DbType::INTERVAL.to_byte());
+        both[1].valued = Some(DbType::ARRAY.to_byte());
+        let mut mixed = both.clone();
+        mixed[1].valued = None;
+        let pairs = |kind: JoinKind, anti: bool, keys: &[KeyColumn]| -> Vec<(u32, u32)> {
+            let made = keyed_step(kind, 1, 0, 2, &scanned, &combined, None, None, anti, keys, keys, true).unwrap();
+            let mut pairs: Vec<(u32, u32)> = made.chunks_exact(2).map(|t| (t[0], t[1])).collect();
+            pairs.sort_unstable();
+            pairs
+        };
+        const NO: u32 = NO_ROW;
+        for keys in [&both[..1], &both[1..], &both[..]] {
+            assert_eq!(pairs(JoinKind::Inner, false, keys), [(0, 0), (1, 1)]);
+            assert_eq!(pairs(JoinKind::Left, false, keys), [(0, 0), (1, 1), (2, NO), (3, NO), (NO, NO)]);
+            assert_eq!(pairs(JoinKind::Left, true, keys), [(2, NO), (3, NO), (NO, NO)]);
+            assert_eq!(pairs(JoinKind::Right, false, keys), [(0, 0), (1, 1), (NO, 2), (NO, 3)]);
+            assert_eq!(
+                pairs(JoinKind::Full, false, keys),
+                [(0, 0), (1, 1), (2, NO), (3, NO), (NO, 2), (NO, 3), (NO, NO)]
+            );
+        }
+        // The array by its bytes: `{1.0}` is not `{1.00}`.
+        assert!(pairs(JoinKind::Inner, false, &mixed).is_empty());
     }
 }
 
@@ -10442,5 +10708,31 @@ mod replace_qualified_tests {
         assert_eq!(r(r#""d"."cc" + "dd"."c" + "x"."d"."c""#), r#""d"."cc" + "dd"."c" + "x"."d"."c""#);
         assert_eq!(r(r#"'"d"."c"' || d.c"#), r#"'"d"."c"' || d__c"#);
         assert_eq!(r(r#""é"."c" || "d"."c""#), r#""é"."c" || d__c"#);
+    }
+}
+
+#[cfg(test)]
+mod column_name_tests {
+    use super::pg_column_name;
+
+    /// PostgreSQL 18's names for select items without an alias.
+    #[test]
+    fn a_comparison_of_casts_is_not_named_by_the_last_type() {
+        for (item, name) in [
+            ("'1'::int = '2'::int", "?column?"),
+            ("1::int + 2::bigint", "?column?"),
+            ("a::text = b::text", "?column?"),
+            ("'a'::text || 'b'::text", "?column?"),
+            ("a::int IN (1, 2::int)", "?column?"),
+            ("'1'::int", "int4"),
+            ("'1'::text::int", "int4"),
+            ("1::pg_catalog.int4", "int4"),
+            ("('1'::int)", "int4"),
+            ("a::numeric(10,2)", "a"),
+            ("a::text::varchar(3)", "a"),
+            ("(a + 1)::int", "int4"),
+        ] {
+            assert_eq!(pg_column_name(item), name, "{item}");
+        }
     }
 }

@@ -653,9 +653,12 @@ pub async fn delete_rows_routed(
     {
         table.data()?;
         crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
-        let seen = visibility.clone().unwrap_or_else(|| table.visibility_for(deleted_by));
+        // One snapshot for both halves. A snapshot of its own for the row
+        // files let rows moved into groups between the two be found in
+        // neither: `DELETE 0`, and every row still there.
+        let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(deleted_by));
         let groups = crate::core::columnar::store::delete_where(table, condition, alias.as_deref(), &seen, deleted_by).await?;
-        let rows = table.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, None).await?;
+        let rows = table.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, Some(seen), None).await?;
         if groups > 0 {
             crate::core::columnar::store::reclaim_soon(table.clone());
         }
@@ -668,6 +671,13 @@ pub async fn delete_rows_routed(
         crate::core::columnar::store::reclaim_soon(table.clone());
     }
     Ok(n)
+}
+
+/// The database that owns `table`, as its cache scope names it: nothing for
+/// a table built outside one.
+#[cfg(feature = "columnar")]
+pub(crate) fn database_of<S: StorageIO>(table: &Table<S>) -> &str {
+    table.cache_scope.split_once('\0').map_or("", |(database, _)| database)
 }
 
 impl<S: StorageIO> Table<S> {
@@ -811,6 +821,10 @@ impl<S: StorageIO> Drop for Table<S> {
         // A stored permit if the task is not waiting yet: never lost.
         self.services_released.notify_one();
         if let Ok(d) = self.data() {
+            #[cfg(feature = "columnar")]
+            if self.schema.special.is_column_only() {
+                crate::core::columnar::store::unregister_only(&*d.io_pointers);
+            }
             crate::core::index_store::load::closed(&self.gate, &d.seal.closed);
         }
     }
@@ -1050,6 +1064,11 @@ fn same_unique_value(db_type: &DbType, stored: &[u8], value: &[u8]) -> bool {
         let one = |b: &[u8]| crate::core::value_codec::canonical_float_cell(db_type, b).unwrap_or_else(|| b.to_vec());
         return one(stored) == one(value);
     }
+    // An interval, a range or an array by its value: '24 hours' duplicates
+    // '1 day', '[1,2.0)' the numrange '[1.0,2)'.
+    if crate::core::pg_types::has_group_key(db_type) {
+        return stored == value || crate::core::pg_types::group_key(db_type, stored) == crate::core::pg_types::group_key(db_type, value);
+    }
     if *db_type == DbType::JSONB {
         crate::core::jsonb::values_equal(stored, value).unwrap_or_else(|| stored == value)
     } else if *db_type == DbType::DECIMAL && (crate::core::value_codec::is_numeric_cell_with_scale(stored) || crate::core::value_codec::is_numeric_cell_with_scale(value)) {
@@ -1161,7 +1180,8 @@ impl OwnKeys {
                 one.extend_from_slice(&canonical);
             } else {
                 one.clear();
-                one.extend_from_slice(value);
+                // '24 hours' duplicates '1 day'; any other type's bytes are its key.
+                one.extend_from_slice(&crate::core::pg_types::group_key(&field.db_type, value));
             }
             out.extend_from_slice(&(one.len() as u32).to_le_bytes());
             out.extend_from_slice(&one);
@@ -2270,7 +2290,7 @@ impl<S: StorageIO> Table<S> {
         // forget sweep before one can run.
         #[cfg(feature = "columnar")]
         if schema.special.is_column_only() {
-            crate::core::columnar::store::register_only(&io_pointers.get_name(), columnar_changes.clone(), io_schema.clone());
+            crate::core::columnar::store::register_only(&*io_pointers, columnar_changes.clone(), io_schema.clone());
         }
         Self {
             schema,
@@ -2457,7 +2477,7 @@ impl<S: StorageIO> Table<S> {
         if self.schema.special.is_column_only()
             && let Ok(d) = self.data()
         {
-            crate::core::columnar::store::unregister_only(&d.io_pointers.get_name());
+            crate::core::columnar::store::unregister_only(&*d.io_pointers);
         }
     }
 
@@ -2927,26 +2947,29 @@ impl<S: StorageIO> Table<S> {
         let Some(manager) = versions.as_ref() else {
             return Visibility::All;
         };
-        let noting = if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
-            // A relation the reading transaction made for its statement is
-            // read as that transaction sees it. The statement's snapshot may
-            // be another's: the wire materialises `UPDATE … FROM (SELECT …)
-            // x` and takes it there, and the update then runs under an id of
-            // its own. What it materialised in turn (an EXISTS counted for
-            // each joined row) came back empty, and the update changed
-            // nothing, saying so. Not a session's temporary table, which
-            // outlives a statement and may be the one being written.
-            if self.max_writer.load(AtomicOrdering::SeqCst) == tx
-                && tx != crate::core::mvcc::transaction::FROZEN_TX
-                && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
-            {
-                return self.visibility_for(tx);
+        // A session's temporary table is read as any table: it outlives the
+        // statement, and the transaction that last wrote it.
+        if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+        {
+            // It holds this statement's rows and no others, so it is read as
+            // the transaction that filled it: the reader's id may be another
+            // of the statement's (none at all for a subquery, a savepoint
+            // for a write in a block), under which the rows did not show.
+            let filled_by = self.last_writer();
+            if filled_by > crate::core::mvcc::transaction::FROZEN_TX {
+                return self.visibility_for(filled_by);
             }
-            crate::core::rql::statement_snapshot::Noting::Derived
-        } else {
-            crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer)
-        };
+            return crate::core::rql::statement_snapshot::get_or_take_derived(manager, tx, || self.visibility_for(tx));
+        }
+        let noting = crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer);
         crate::core::rql::statement_snapshot::get_or_take_noting(manager, noting, || self.visibility_for(tx))
+    }
+
+    /// The highest transaction id that ever wrote this table (since it was
+    /// opened): a snapshot whose `xmin` is above it sees every write there is.
+    pub(crate) fn last_writer(&self) -> TxId {
+        self.max_writer.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The snapshot a write's statement already read under, when it read
@@ -5994,6 +6017,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Insert,
+            &self.schema.name,
         )?;
 
         self.note_write(written_by);
@@ -6183,6 +6207,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::InsertVersion,
+            &self.schema.name,
         )?;
         // A rewrite's added column (its DEFAULT) is held to its declared
         // text length as any insert is; the copied columns already hold.
@@ -6857,6 +6882,7 @@ impl<S: StorageIO> Table<S> {
         info!("Querying row (bytes mode)");
 
         let _gate = self.compaction_gate.read().await;
+        crate::core::row::row_stream::scan_holds(&self.compaction_gate);
         let _read = d.read_guard();
 
         // The SNAPSHOT is taken first, then the generation — that order is
@@ -7629,9 +7655,10 @@ impl<S: StorageIO> Table<S> {
             if !where_clause.trim().is_empty() || limit.is_some() || collect.is_some() {
                 return Err(column_only_refusal(&self.schema.name, "DELETE with RETURNING or a LIMIT,").into());
             }
-            let seen = visibility.clone().unwrap_or_else(|| self.visibility_for(deleted_by));
+            // (One snapshot for both, as in `delete_rows_routed`.)
+            let seen = visibility.unwrap_or_else(|| self.target_visibility_under_lock(deleted_by));
             let groups = crate::core::columnar::store::drop_all(self, &seen, deleted_by).await?;
-            let rows = self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await?;
+            let rows = self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, Some(seen), collect).await?;
             return Ok(groups + rows);
         }
         self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await
@@ -7717,6 +7744,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Delete,
+            &self.schema.name,
         )?;
 
         self.note_write(deleted_by);
@@ -8201,6 +8229,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::shard_hooks::check_stamp(
             self.data()?.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Update,
+            &self.schema.name,
         )?;
 
         // A statement naming its row by a unique key tries the point path

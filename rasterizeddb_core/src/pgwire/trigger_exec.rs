@@ -210,7 +210,7 @@ async fn query_held(
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let ran =
-        internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, false))).await;
+        internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
@@ -1674,7 +1674,11 @@ fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]
                     && !names_a_zone(text.strip_suffix(" BC").unwrap_or(text))
                     && field(fields, name).is_some_and(|f| !f.without_time_zone) =>
             {
-                J::String(crate::core::rql::expr::with_utc_offset(text.clone()))
+                // As written: the wall clock of the session's zone.
+                match crate::core::value_codec::parse_timestamp_us(text) {
+                    Some(us) => J::String(crate::core::value_codec::show_timestamptz_us(us)),
+                    None => string(),
+                }
             }
             _ => string(),
         };
@@ -2008,6 +2012,7 @@ pub(super) async fn run_triggered_write<S>(
     firing: Firing,
     result_formats: &[i16],
     omit_description: bool,
+    source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2015,11 +2020,11 @@ where
     let stmt = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
     match firing {
         Firing::Table { event, table, triggers: Ok(all) } => {
-            run_with(database, state, stream, stmt, event, &table, all, result_formats, omit_description, None).await
+            run_with(database, state, stream, stmt, event, &table, all, result_formats, omit_description, None, source).await
         }
         Firing::Truncate(Ok(all)) => Box::pin(trigger_whole::run_truncate(database, state, stream, stmt, all)).await,
         Firing::With { defs, rest } => {
-            Box::pin(trigger_whole::run_with_clause(database, state, stream, &defs, &rest, result_formats, omit_description)).await
+            Box::pin(trigger_whole::run_with_clause(database, state, stream, &defs, &rest, result_formats, omit_description, source)).await
         }
         Firing::Table { triggers: Err((code, message)), .. } | Firing::Truncate(Err((code, message))) => {
             fail_statement(state, stream, &code, &message).await
@@ -2041,6 +2046,7 @@ pub(super) async fn run_triggered_write_checked<S>(
     result_formats: &[i16],
     omit_description: bool,
     check: String,
+    source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2054,11 +2060,12 @@ where
     } else {
         Vec::new()
     };
-    run_with(database, state, stream, stmt, event, table, all, result_formats, omit_description, Some(check)).await
+    run_with(database, state, stream, stmt, event, table, all, result_formats, omit_description, Some(check), source).await
 }
 
 /// The write `stmt` to `table` with the triggers `all` and the policy check
-/// `check`, in one transaction.
+/// `check`, in one transaction. `source` is the snapshot the partitions an
+/// `INSERT … SELECT` reads were listed for.
 #[allow(clippy::too_many_arguments)]
 async fn run_with<S>(
     database: &Arc<Database>,
@@ -2071,6 +2078,7 @@ async fn run_with<S>(
     result_formats: &[i16],
     omit_description: bool,
     check: Option<String>,
+    source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2097,6 +2105,7 @@ where
         check.as_deref(),
         "",
         &fired,
+        source,
     ))
     .await?;
     if result.is_ok()
@@ -2152,7 +2161,7 @@ where
 ///
 /// `with` is the `WITH` clause the statement's own queries read, or "".
 /// `fired` keeps the statement triggers of the client's statement, whose
-/// `AFTER` ones its end fires.
+/// `AFTER` ones its end fires. `source` is [`run_with`]'s.
 #[allow(clippy::too_many_arguments)]
 async fn fire_in_block(
     database: &Arc<Database>,
@@ -2167,6 +2176,7 @@ async fn fire_in_block(
     check: Option<&str>,
     with: &str,
     fired: &trigger_whole::StatementTriggers,
+    source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<Result<String, Failure>> {
     let Some(view) = database.schema_view(table) else {
         return Ok(Err(("42P01".into(), format!("relation \"{table}\" does not exist"))));
@@ -2190,6 +2200,7 @@ async fn fire_in_block(
         check,
         with,
         fired,
+        source,
     ))
     .await;
     state.partition_internal = was_internal;
@@ -2331,6 +2342,7 @@ async fn fire_write(
     rls_check: Option<&str>,
     with: &str,
     fired: &trigger_whole::StatementTriggers,
+    read_under: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<Result<String, Failure>> {
     let row_triggers = |timing: Timing, event: Event| -> Vec<&(TriggerDef, PlBlock)> {
         all.iter().filter(|(t, _)| t.row_level && t.timing == timing && t.events.contains(&event)).collect()
@@ -2390,14 +2402,9 @@ async fn fire_write(
         Event::Insert | Event::Update | Event::Delete if as_it_stands => {
             state.triggers_suppressed.push(table.to_string());
             let text = trigger_whole::with_before(with, stmt);
-            let (ran, held) = triggers::holding(Box::pin(trigger_whole::run_whole(
-                database,
-                state,
-                &text,
-                result_formats,
-                omit_description,
-            )))
-            .await;
+            let run = Box::pin(trigger_whole::run_whole(database, state, &text, result_formats, omit_description));
+            let run = crate::core::rql::statement_snapshot::with_source(read_under, run);
+            let (ran, held) = triggers::holding(run).await;
             state.triggers_suppressed.pop();
             let tag = match ran? {
                 Ok(reply) => {
@@ -2447,7 +2454,7 @@ async fn fire_write(
                 }
                 Err(e) => return Ok(Err(e)),
             };
-            let tuples: Vec<Values> = match Box::pin(insert_rows(database, state, &source, schema, fields, with)).await? {
+            let tuples: Vec<Values> = match Box::pin(insert_rows(database, state, &source, schema, fields, with, read_under)).await? {
                 Ok(tuples) => tuples,
                 Err(e) => return Ok(Err(e)),
             };
@@ -3563,6 +3570,7 @@ async fn insert_rows(
     schema: &crate::core::row::schema::TableSchema,
     fields: &[crate::core::row::schema::SchemaField],
     with: &str,
+    read_under: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<Result<Vec<Values>, Failure>> {
     use crate::core::rql::column_default::identity_of;
     use crate::core::rql::lexer_ir::Overriding;
@@ -3570,7 +3578,7 @@ async fn insert_rows(
         Ok(split) => split,
         Err(e) => return Ok(Err(("42601".into(), e))),
     };
-    let mut rows = match tuples_of_insert(database, state, &head, fields, with).await? {
+    let mut rows = match tuples_of_insert(database, state, &head, fields, with, read_under).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err(e)),
     };
@@ -3601,6 +3609,7 @@ async fn tuples_of_insert(
     head: &str,
     fields: &[crate::core::row::schema::SchemaField],
     with: &str,
+    read_under: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<Result<Vec<Values>, Failure>> {
     let all_columns: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // The column list, if any, and what follows it.
@@ -3697,7 +3706,8 @@ async fn tuples_of_insert(
     } else {
         trigger_whole::with_before(with, source)
     };
-    let rows = match query_resolved(database, state, &query_text).await? {
+    let read = Box::pin(query_resolved(database, state, &query_text));
+    let rows = match crate::core::rql::statement_snapshot::under(read_under, read).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err(failure(e))),
     };

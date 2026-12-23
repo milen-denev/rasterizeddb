@@ -24,9 +24,11 @@ Target: `rasterizeddb_core::core::backup`, edition 2024.
 | `backup::standby` — a physical log standby of one database, from another server's prefix | **Done.** §14 |
 | Changes the log did not describe: logged, or fenced by generation | **Done.** §15 |
 | Incremental snapshots: unchanged files, and unchanged pieces of large files, reused | **Done.** §10.15 |
+| A full snapshot every N or by age; cleanup after one cut short | **Done.** §10.15 |
+| `backup::crypt` — objects and catalogue sealed before upload, key rotation | **Done.** §10.18 |
+| `backup::copy` — a verified second copy in another bucket or region | **Done.** §10.19 |
 
-Not done: cross-region replication of the prefix, and encryption at rest
-beyond whatever the bucket applies. §13.
+Not done: §13.
 
 ## 1. The shape of a backup
 
@@ -248,6 +250,16 @@ process list.
 | `--s3-wal-bundle-mb` | 64 | Flush early when staging reaches this |
 | `--s3-retain-snapshots` | 7 | 0 = keep everything |
 | `--s3-rollover-hours` | 0 | Fresh snapshot, then delete every earlier generation. 0 = never |
+| `--s3-incremental-min-mb` | 0 | Files of at least this many MiB are stored by content and reused. 0 = every snapshot is one full archive. §10.15 |
+| `--s3-incremental-chunk-mb` | 32 | Size of the pieces a large file is stored in |
+| `--s3-full-every` | 0 | After this many incremental snapshots, a full one. 0 = never by count |
+| `--s3-full-max-age-hours` | 0 | A full one once the last is this old. 0 = never by age |
+| `--s3-encryption-key` | — | Key provider; setting it seals every object before upload. §10.18 |
+| `--s3-encryption-old-key` | — | A provider used before, asked only to unwrap. May be repeated |
+| `--s3-copy-bucket` | — | Setting it keeps a second copy. §10.19 |
+| `--s3-copy-prefix`, `-region`, `-endpoint`, `-path-style` | the backup's | Where the second copy is |
+| `--s3-copy-access-key`, `--s3-copy-secret-key` | the backup's | Or `RDB_S3_COPY_ACCESS_KEY_ID`, `RDB_S3_COPY_SECRET_ACCESS_KEY`, `RDB_S3_COPY_SESSION_TOKEN` |
+| `--s3-copy-manual` | off | Copy only on `BACKUP COPY` |
 | `--s3-staging-max-mb` | 4096 | Safety valve; see §10.7. 0 = no ceiling |
 | `--s3-backup-now` | off | Snapshot at *every* start, on top of the schedule |
 | `--s3-start-offline` | off | Start even when the bucket does not answer; hold the log locally until it does. See §10.6a |
@@ -260,7 +272,9 @@ Restore:
 | `--restore-to <DIR>` | Restore into `DIR` and exit |
 | `--restore-at-lsn <N>` | Exact cut on the commit sequence |
 | `--restore-at-time <TS>` | Cut at the last flush at or before `TS` |
+| `--restore-at-mark <NAME>` | Exact cut of every database at a mark (`CLUSTER BACKUP MARK`, §8.1) |
 | `--restore-snapshot <ID>` | That snapshot, and only enough log to make it consistent |
+| `--restore-from-copy` | Read the second copy instead of the backup (§10.19) |
 | `--restore-replace` | Allow in-place restore over a non-empty `--location` |
 
 `--restore-replace` **renames** the existing directory to
@@ -288,14 +302,21 @@ rasterizeddb_core --location /var/lib/rasterized \
 ```sql
 BACKUP DATABASE;                  -- snapshot, then archive, so it is restorable
 BACKUP DATABASE TO S3;            -- same; naming the destination reads better
+BACKUP DATABASE FULL;             -- reuses nothing an earlier snapshot stored
 BACKUP WAL;                       -- point-in-time barrier: archive everything so far
+CLUSTER BACKUP MARK 'name';       -- name this point, and archive up to it (§8.1)
+CLUSTER BACKUP DROP MARK 'name';  -- forget it; retention may then remove what it needed
+SHOW CLUSTER MARKS;               -- one row per mark
 BACKUP PRUNE;                     -- apply the retention policy now
+BACKUP COPY;                      -- bring the second copy up to date now (§10.19)
+BACKUP ROTATE KEY;                -- seal under a new data key from now on (§10.18)
 SHOW BACKUPS;                     -- one row per snapshot and per segment bundle
 
 RESTORE DATABASE FROM S3 TO '/var/lib/rasterized-restored';
 RESTORE DATABASE FROM S3 TO '/tmp/verify' AT LSN 918273;
 RESTORE DATABASE FROM S3 TO '/tmp/verify' AT TIME '2026-08-20T10:00:00Z';
 RESTORE DATABASE FROM SNAPSHOT 'snap-20260820T134737Z-b57e1f06' TO '/tmp/verify';
+RESTORE DATABASE FROM COPY TO '/tmp/verify';   -- from the second copy; VERIFY BACKUP takes it too
 ```
 
 These work over both the rastcp protocol and pgwire, because both route through
@@ -305,6 +326,29 @@ the same statement recogniser.
 swapped the files underneath the server executing it would leave every open
 table reading storage that no longer describes what it thinks it does. In-place
 restore is `--restore-from-s3`, which runs before any table is opened.
+
+### 8.1 Marks
+
+A mark is a named point a restore stops at exactly. It records the commit
+sequence of every database's log at one moment, where `AT LSN` names only one
+log's, and the transactions prepared then. It works on any server with
+backups; `rdb-shard backup --mark` takes the same mark on every shard of a
+cluster (sharding.md §12).
+
+- `CLUSTER BACKUP MARK 'name'` returns once the logs are archived up to it.
+  With `NOWAIT` it returns once the mark is durable on the server, and the next
+  log flush archives it. `EPOCH n` refuses on a shard that serves another map
+  epoch.
+- `SHOW CLUSTER MARKS` answers `name`, `taken_at`, `state` (`pending` or
+  `archived`), `restorable`, `shard`, `map_epoch`, `map_digest`, `prepared`,
+  `points` and `map`.
+- Retention (`BACKUP PRUNE`, `--s3-retain-snapshots`, `--s3-rollover-hours`)
+  keeps the snapshot and the bundles a mark needs. A mark is kept until it is
+  dropped, and so is its storage.
+- Marks are a list in the catalogue. A catalogue without marks is written as
+  before. A server older than 1.2.10 reads one with marks, but drops them when
+  it writes it, and its pruning does not know them: do not let an older server
+  archive to a prefix whose marks you need.
 
 ## 9. What it costs in requests
 
@@ -820,6 +864,18 @@ about four pieces, not 20 GiB.
 * **Retention.** An object, or a piece, is deleted only when no surviving
   snapshot names it. A snapshot that reused an object retention removed while
   it ran is abandoned, and the next one uploads it again (§10.7).
+* **A full one now and then.** `--s3-full-every N` takes a snapshot that
+  reuses nothing after N that could, `--s3-full-max-age-hours` once the last
+  full one is that old, and `BACKUP DATABASE FULL` at once. A chain of
+  incremental snapshots is never replayed — each names all its objects — so
+  this is not about restore time: it bounds how many snapshots one damaged
+  object can spoil. The catalogue records each snapshot's distance from its
+  full one; `SHOW BACKUPS` says how many earlier snapshots it holds objects
+  of. Off by default.
+* **Cut short.** Only the catalogue makes a snapshot, and it is written last,
+  so a restore never sees a partial one. The objects a failed snapshot had
+  uploaded are deleted when it fails; those of a server that was stopped, at a
+  later start, once they are a day old and no catalogue names them.
 * **What it trades.** A restore depends on objects earlier snapshots wrote,
   and files outside the archive lose zstd's long-distance matching against
   each other. Rollovers always take a full snapshot, so a generation never
@@ -880,12 +936,109 @@ it ("segment compressor panicked: task … was cancelled") and the last commits
 stayed staged until the next start. A bucket that does not answer within the
 limit is logged and the staged segments ship at the next start.
 
+### 10.18 Encryption before upload
+
+With `--s3-encryption-key <provider>` every object is encrypted on this server,
+and the catalogue with it: the bucket's owner, and anyone who gets its
+credentials, holds ciphertext. Off by default.
+
+The provider is any of those a customer-keyed database takes
+([kms-hardening.md](kms-hardening.md)): `file:/path/to/key`, `kms+https://…`,
+`okms+https://…`. It holds the key-encryption key and never sees the data.
+
+- **Objects** — archives, pieces, log bundles, sidecar shipments — are sealed
+  with AES-256-GCM in 64 KiB chunks, the same envelope customer-keyed databases
+  use, each under a key derived for that object from the current *data key*.
+  Their name ends in the data key's id, and the name is authenticated with the
+  content: an object altered, cut short or put under another's name does not
+  open.
+- **The catalogue** is sealed too. Around it, in the clear, are the format
+  version, the instance id and the data keys, *wrapped* by the provider, with
+  each one's id, provider and age. No key is ever written in the clear, to the
+  bucket, the log or an error.
+- **`BACKUP ROTATE KEY`** makes a new data key for what is uploaded from then
+  on, and wraps every data key again under the current provider. No object is
+  rewritten: each still names the key it was sealed under. Compromised data keys
+  are a reason to follow it with `BACKUP ROLLOVER`, which replaces the objects.
+- **Changing the provider**: start with the new one as `--s3-encryption-key` and
+  the previous as `--s3-encryption-old-key`, run `BACKUP ROTATE KEY`, and drop
+  the old one from the flags.
+- **A missing or wrong key** is an error that says so, at start-up and at a
+  restore; nothing is written over a catalogue that could not be opened. A key
+  service that does not answer is an outage, and retried like the bucket's.
+- **Turning it on** for a prefix that already has backups seals what comes next.
+  Older objects stay as they are until retention or `BACKUP ROLLOVER` removes
+  them, and a sealed snapshot reuses none of them.
+- **Turning it off** is not possible in place: use another prefix.
+
+What it does not hide: how many objects there are, their sizes and times, and
+the database names in `wal/<database>/…`. And it cannot tell an old but genuine
+catalogue, put back by someone who can write to the bucket, from the current
+one; bucket versioning with Object Lock is what covers that.
+
+**Losing the key-encryption key loses the backup.** Keep a `file:` key somewhere
+other than the machine being backed up.
+
+The catalogue is version 8 when sealed. Older builds refuse it and name the
+version. It needs the `tde` feature (default build); without it the flag is
+refused.
+
+### 10.19 A second copy
+
+With `--s3-copy-bucket` the server keeps a copy of the prefix somewhere else:
+another region, provider or account. After every change to the backup — a
+snapshot, a log flush, a prune — and on `BACKUP COPY` it copies what the other
+place lacks, then the catalogue.
+
+- **Verified on the way.** Each object is decoded as it passes: decrypted if the
+  backup is, decompressed, and compared with the length and hash the catalogue
+  has for it. Every request carries the MD5 of its body, so the store refuses
+  what arrived damaged. A damaged object in the *backup* stops the copy and is
+  named — the copy keeps its last good catalogue.
+- **The catalogue goes last**, so a copy cut short is not one a restore could
+  pick up: it finds the previous catalogue, whose objects are deleted only after
+  the new one is in place.
+- **Resumed by object.** What a copy cut short had finished is read back and
+  verified, and not sent again. An object is sent whole: a cut inside a large
+  one starts that object over.
+- **Retention follows.** What the backup no longer names is removed from the
+  copy. The copy protects against losing the bucket, not against deleting
+  backups; for that, turn on versioning or Object Lock at the destination.
+- **Sealed objects stay sealed**, under the same keys (§10.18), so the copy
+  needs the same provider to restore.
+- **Refused** when it would overlap the backup's own prefix, or when the
+  destination already holds another database's backup.
+
+`SHOW BACKUP STATUS` has `copy_destination`, `copy_last_at`, `copy_is_behind`
+and the last attempt. A copy that fails is tried again after one minute, then
+two, up to an hour; the backup itself goes on.
+
+```sh
+rasterizeddb_core --location /var/lib/rasterized \
+  --s3-bucket my-backups --s3-region eu-central-1 --s3-prefix prod/orders \
+  --s3-copy-bucket my-backups-dr --s3-copy-region eu-west-1 --s3-copy-prefix prod/orders
+
+# The first region is gone.
+rasterizeddb_core --location /var/lib/rasterized \
+  --s3-bucket my-backups --s3-region eu-central-1 --s3-prefix prod/orders \
+  --s3-copy-bucket my-backups-dr --s3-copy-region eu-west-1 --s3-copy-prefix prod/orders \
+  --restore-to /var/lib/rasterized-restored --restore-from-copy
+```
+
+A restored server should back up to a prefix of its own. The bytes pass through
+this server, which reads every new object once more to do it: a full snapshot
+costs its size in download and again in upload.
+
+A database sealed under its customer's key is stored inside its own envelope,
+which this server may not open; the copy checks the frame around it.
+
 ## 11. Tests
 
 | Suite | Covers |
 |---|---|
 | `core::backup::*` unit tests | Manifest resolution, archive round-trip and corruption, part cutting, bundling, timestamps |
 | `core::backup::pitr_tests` | Staging, concatenation, exact-LSN cuts, transactions split across a checkpoint, and the fuzzy-copy-plus-replay claim |
+| `core::backup::copies_tests` | Full snapshots by count and age, retention with shared objects, snapshots cut short; sealing, wrong and missing keys, rotation, altered objects; the second copy: resumed, damaged at either end, following retention, restored from. Against the in-process store, no network |
 | `tests/s3_backup_minio.rs` | SigV4 against a real server: signing, path escaping, multipart, batch delete, streaming, pooling; plus an opt-in probe of the TLS path against real AWS |
 | `tests/s3_backup_end_to_end.rs` | Backup and restore a live database, reopen it, and query it — including under concurrent writes, with a point-in-time target, after retention has pruned, after a corrupted snapshot failed a previous attempt, driven only by the background scheduler, and across a staging suspension |
 | `tests/s3_backup_scale.rs` | Opt-in volume test: a many-part multipart upload of incompressible data, restored and compared byte for byte |
@@ -926,8 +1079,9 @@ Things the implementation cannot do for you:
   restarted has nobody to do that for it. A one-line bucket rule covers the
   remainder.
 - **Restrict the credentials.** The client needs `s3:PutObject`,
-  `s3:GetObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload` and
-  `s3:ListBucketMultipartUploads` on the prefix, and nothing else.
+  `s3:GetObject`, `s3:DeleteObject`, `s3:AbortMultipartUpload`,
+  `s3:ListBucket` and `s3:ListBucketMultipartUploads` on the prefix, and
+  nothing else. The second copy (§10.19) needs the same on its own prefix.
 - **Verify a restore, on a schedule.** `VERIFY BACKUP` does the whole drill
   in one statement: it restores the newest snapshot and its archived log (or
   `FROM SNAPSHOT '<id>'`, `AT LSN n`, `AT TIME '<t>'`) into a scratch
@@ -965,7 +1119,8 @@ relying on it.
 - **Content-defined pieces.** Pieces are cut at fixed offsets (§10.15). A
   table that grows at its end or is rewritten in place keeps its other pieces;
   one whose bytes shift (a compaction rewriting it) uploads all of them again.
-- **Encryption at rest beyond the bucket's own.** No SSE-C or client-side key.
+- **Resuming a copy inside an object** (§10.19). It resumes at the object.
+- **Detecting a rolled-back catalogue** (§10.18).
 - **Restoring a single table.** The unit is the database directory.
 - **Parallel segment download on restore.** Bundles are fetched in order; a
   restore is bounded by decompression and disk rather than by round-trip

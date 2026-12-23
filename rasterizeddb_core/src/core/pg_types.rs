@@ -1204,7 +1204,9 @@ pub(crate) fn encode_range_element(element: &DbType, text: &str) -> Option<Vec<u
             Some(crate::core::value_codec::encode_pg_numeric(unscaled))
         }
         DbType::DATETIME => {
-            let us = crate::core::value_codec::parse_timestamp_us(text)?;
+            // (A range's element type does not say whether it has a zone: a
+            // bare text is UTC's in every session, as it is shown.)
+            let us = crate::core::session_zone::in_utc(|| crate::core::value_codec::parse_timestamp_us(text))?;
             Some(
                 (us - crate::core::value_codec::PG_EPOCH_OFFSET_US)
                     .to_be_bytes()
@@ -1583,6 +1585,202 @@ pub fn range_bounds_key(db_type: &DbType, bytes: &[u8]) -> Option<(i128, i128, b
     Some((lower, upper, range.lower_inclusive, range.upper_inclusive))
 }
 
+/// What a range is ordered by, field after field, as PostgreSQL's
+/// `range_cmp` orders two: the empty one first (`false`), then by the lower
+/// bound, one that takes its value in before one that leaves it out, then by
+/// the upper bound, where it is the other way round. Two ranges are equal
+/// exactly when these are. `None` for bytes that are no range.
+pub fn range_sort_key(db_type: &DbType, bytes: &[u8]) -> Option<(bool, i128, bool, i128, bool)> {
+    let element = range_element(db_type)?;
+    let range = decode_range(db_type, bytes)?;
+    if range.empty {
+        return Some((false, i128::MIN, false, i128::MIN, false));
+    }
+    let bound = |b: &Option<Vec<u8>>, unbounded: i128| match b {
+        Some(b) => range_element_key(&element, b),
+        None => Some(unbounded),
+    };
+    Some((
+        true,
+        bound(&range.lower, i128::MIN)?,
+        !range.lower_inclusive,
+        bound(&range.upper, i128::MAX)?,
+        range.upper_inclusive,
+    ))
+}
+
+/// Whether equal values of `db_type` may be stored as different bytes in a
+/// way [`group_key`] tells: `1 day` and `24:00:00`, `{1.0}` and `{1}`,
+/// `[1.0,2)` and `[1,2)`.
+pub fn has_group_key(db_type: &DbType) -> bool {
+    matches!(db_type, DbType::INTERVAL | DbType::ARRAY | DbType::ARRAYOF(_)) || range_element(db_type).is_some()
+}
+
+/// What a value of `db_type` is grouped and made distinct by: the same bytes
+/// for two values exactly when `=` calls them equal. Borrowed where the
+/// stored bytes are that already, or are not a value of the type.
+///
+/// Only for the types [`has_group_key`] names. A document, a NUMERIC cell, a
+/// float and a legacy `CHAR` have keys of their own (`jsonb::push_group_key`,
+/// `value_codec::canonical_numeric_cell` and `canonical_float_cell`).
+pub fn group_key<'a>(db_type: &DbType, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
+    let key = match db_type {
+        DbType::INTERVAL => decode_interval(bytes).map(|iv| interval_sort_key(iv).to_be_bytes().to_vec()),
+        DbType::ARRAY | DbType::ARRAYOF(_) => array_group_key(bytes),
+        t if range_element(t).is_some() => range_sort_key(t, bytes).map(|(some, lower, open, upper, closed)| {
+            let mut out = Vec::with_capacity(35);
+            out.extend_from_slice(&[u8::from(some), u8::from(open), u8::from(closed)]);
+            out.extend_from_slice(&lower.to_be_bytes());
+            out.extend_from_slice(&upper.to_be_bytes());
+            out
+        }),
+        _ => None,
+    };
+    key.map_or(Cow::Borrowed(bytes), Cow::Owned)
+}
+
+/// The type of an array's elements, by OID, when equal ones may be written
+/// as different texts. An element is kept as its text.
+fn keyed_element(oid: i32) -> Option<DbType> {
+    Some(match oid {
+        700 => DbType::F32,
+        701 => DbType::F64,
+        1186 => DbType::INTERVAL,
+        1700 => DbType::DECIMAL,
+        3802 => DbType::JSONB,
+        3904 => DbType::INT4RANGE,
+        3926 => DbType::INT8RANGE,
+        3906 => DbType::NUMRANGE,
+        3908 => DbType::TSRANGE,
+        3910 => DbType::TSTZRANGE,
+        3912 => DbType::DATERANGE,
+        _ => return None,
+    })
+}
+
+/// The elements of two arrays, `None` for a NULL, each as what `=` compares
+/// it by: one key for `1` and `1.0` of a `numeric[]`. Either side may be a
+/// literal whose elements are as they were written; both are then read as
+/// the other's type (`{01}` holds the `1` of an `int[]`, `{yes}` the `t` of
+/// a `boolean[]`). `None` for bytes that are not an array.
+#[allow(clippy::type_complexity)]
+pub(crate) fn array_element_keys(a: &[u8], b: &[u8]) -> Option<(Vec<Option<Vec<u8>>>, Vec<Option<Vec<u8>>>)> {
+    use crate::core::value_codec::{decode_array_dims, element_type_of_oid, encode_element};
+    let ((oid_a, _, a), (oid_b, _, b)) = (decode_array_dims(a)?, decode_array_dims(b)?);
+    let ty = keyed_element(oid_a).or_else(|| keyed_element(oid_b));
+    // Two arrays of one type hold their elements in that type's one text,
+    // but for a boolean, which may be the word it was written as.
+    let read_as = if oid_a != oid_b || oid_a == 16 {
+        element_type_of_oid(oid_a).or_else(|| element_type_of_oid(oid_b))
+    } else {
+        None
+    };
+    let keys = |elements: Vec<Option<&[u8]>>| -> Vec<Option<Vec<u8>>> {
+        elements
+            .into_iter()
+            .map(|e| {
+                e.map(|e| {
+                    let mut key = Vec::with_capacity(e.len() + 8);
+                    if let Some(ty) = &ty {
+                        push_element_key(ty, e, &mut key);
+                    } else if let Some(ty) = &read_as {
+                        // Tagged, so that a text the type refuses is never
+                        // taken for another value's bytes.
+                        match std::str::from_utf8(e).ok().and_then(|text| encode_element(ty, text)) {
+                            Some(cell) => {
+                                key.push(1);
+                                key.extend_from_slice(&cell);
+                            }
+                            None => {
+                                key.push(0);
+                                key.extend_from_slice(e);
+                            }
+                        }
+                    } else {
+                        key.extend_from_slice(e);
+                    }
+                    key
+                })
+            })
+            .collect()
+    };
+    Some((keys(a), keys(b)))
+}
+
+/// [`group_key`] of an array: its dimensions and its elements' keys. `None`
+/// when its bytes are its key, as for elements whose text is one per value.
+fn array_group_key(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (oid, dims, elements) = crate::core::value_codec::decode_array_dims(bytes)?;
+    // An empty array has several stored forms.
+    if elements.is_empty() {
+        return Some(Vec::new());
+    }
+    let element = keyed_element(oid)?;
+    let mut out = Vec::with_capacity(bytes.len() + 16);
+    out.push(dims.len() as u8);
+    for d in &dims {
+        out.extend_from_slice(&(*d as u64).to_be_bytes());
+    }
+    for e in &elements {
+        let Some(e) = e else {
+            out.push(0);
+            continue;
+        };
+        out.push(1);
+        // An element is kept as its text.
+        let at = out.len();
+        out.extend_from_slice(&[0; 4]);
+        push_element_key(&element, e, &mut out);
+        let len = (out.len() - at - 4) as u32;
+        out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+    }
+    Some(out)
+}
+
+fn push_element_key(element: &DbType, raw: &[u8], out: &mut Vec<u8>) {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return out.extend_from_slice(raw);
+    };
+    // A numeric's own digits: a cell of the engine's scale would round them.
+    if *element == DbType::DECIMAL {
+        fn signed(text: &str) -> (bool, &str) {
+            match text.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, text),
+            }
+        }
+        let written: String;
+        let (mut negative, mut digits) = signed(text);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            // A literal's `1e1` or `+10`, as its plain digits.
+            let number = crate::core::value_codec::own_scale_cell_any(text)
+                .and_then(|cell| crate::core::rql::wide_numeric::read_cell(&cell, None));
+            let Some(number) = number else {
+                return out.extend_from_slice(raw);
+            };
+            written = number.to_text();
+            (negative, digits) = signed(&written);
+        }
+        let digits = digits.trim_start_matches('0');
+        let digits = if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits };
+        if negative && !digits.is_empty() {
+            out.push(b'-');
+        }
+        return out.extend_from_slice(digits.as_bytes());
+    }
+    let Some(cell) = crate::core::value_codec::encode_element(element, text) else {
+        return out.extend_from_slice(raw);
+    };
+    if *element == DbType::JSONB {
+        crate::core::jsonb::push_group_key(&cell, out);
+    } else if let Some(one) = crate::core::value_codec::canonical_float_cell(element, &cell) {
+        out.extend_from_slice(&one);
+    } else {
+        out.extend_from_slice(&group_key(element, &cell));
+    }
+}
+
 #[cfg(test)]
 mod interval_unit_tests {
     use super::parse_interval;
@@ -1625,5 +1823,34 @@ mod geometry_count_tests {
         assert_eq!(format_path(&one_point).as_deref(), Some("[(1,2)]"));
         one_point.pop();
         assert_eq!(format_path(&one_point), None, "a point cut short");
+    }
+}
+
+#[cfg(test)]
+mod range_order_tests {
+    use super::{parse_range, range_sort_key};
+    use crate::core::db_type::DbType;
+    use crate::core::processor::concurrent_processor::compare_bytes_as_type;
+    use std::cmp::Ordering;
+
+    /// The order PostgreSQL gives them, all distinct.
+    const ORDERED: [&str; 8] = ["empty", "(,2)", "[1,2)", "[1,2]", "[1,)", "(1,2)", "(1,2]", "[2,3)"];
+
+    #[test]
+    fn ranges_order_as_postgresql_orders_them() {
+        let bytes: Vec<Vec<u8>> = ORDERED.iter().map(|t| parse_range(&DbType::NUMRANGE, t).expect(t)).collect();
+        for (i, a) in bytes.iter().enumerate() {
+            for (j, b) in bytes.iter().enumerate() {
+                assert_eq!(compare_bytes_as_type(DbType::NUMRANGE, a, b), i.cmp(&j), "{} and {}", ORDERED[i], ORDERED[j]);
+            }
+        }
+        // Another scale is the same bound.
+        let scaled = parse_range(&DbType::NUMRANGE, "[1.0,2.00)").unwrap();
+        assert_eq!(compare_bytes_as_type(DbType::NUMRANGE, &scaled, &bytes[2]), Ordering::Equal);
+        // What is no range is equal to none, the empty one included.
+        for broken in [&[0u8; 0][..], &[2, 0, 0], &[0, 0, 0, 0, 9, 1]] {
+            assert_eq!(range_sort_key(&DbType::NUMRANGE, broken), None);
+            assert!(bytes.iter().all(|b| compare_bytes_as_type(DbType::NUMRANGE, broken, b) == Ordering::Less));
+        }
     }
 }

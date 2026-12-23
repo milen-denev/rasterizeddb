@@ -26,23 +26,89 @@ pub struct RaftNet {
     pub ca: String,
 }
 
+/// The addresses of members learned at run time, one `ID ADDR` a line,
+/// under the group's directory.
+const MEMBERS_FILE: &str = "members";
+
+static INSTALLED: std::sync::OnceLock<Arc<RastcpTransport>> = std::sync::OnceLock::new();
+
+/// This node's transport, once its group runs.
+pub fn transport() -> Option<&'static Arc<RastcpTransport>> {
+    INSTALLED.get()
+}
+
 /// Sends through one lazily dialled mux client per peer; a send that fails
 /// drops the client, so the next one dials again.
 pub struct RastcpTransport {
     net: RaftNet,
+    /// Members that joined after the start (`SHARD MEMBER ADD`), or moved,
+    /// and the file they are kept in.
+    learned: std::sync::Mutex<BTreeMap<NodeId, String>>,
+    file: std::path::PathBuf,
     clients: std::sync::Mutex<BTreeMap<NodeId, Arc<rastcp::mux::MuxClient>>>,
 }
 
 impl RastcpTransport {
-    pub fn new(net: RaftNet) -> Arc<RastcpTransport> {
-        Arc::new(RastcpTransport { net, clients: std::sync::Mutex::new(BTreeMap::new()) })
+    /// `dir`: the group's own directory, where learned addresses are kept.
+    pub fn new(net: RaftNet, dir: &std::path::Path) -> Result<Arc<RastcpTransport>, String> {
+        let file = dir.join(MEMBERS_FILE);
+        let mut learned = BTreeMap::new();
+        match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                for line in text.lines().filter(|l| !l.is_empty()) {
+                    let (id, addr) = line
+                        .split_once(' ')
+                        .and_then(|(id, a)| Some((id.parse::<NodeId>().ok()?, a.to_string())))
+                        .ok_or_else(|| format!("{}: malformed line {line:?}", file.display()))?;
+                    learned.insert(id, addr);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        }
+        let t = Arc::new(RastcpTransport {
+            net,
+            learned: std::sync::Mutex::new(learned),
+            file,
+            clients: std::sync::Mutex::new(BTreeMap::new()),
+        });
+        let _ = INSTALLED.set(t.clone());
+        Ok(t)
+    }
+
+    /// Where `id` is reached.
+    pub fn address(&self, id: NodeId) -> Option<String> {
+        self.learned.lock().unwrap().get(&id).or_else(|| self.net.peers.get(&id)).cloned()
+    }
+
+    /// Learns where `id` is reached, durably.
+    pub fn learn(&self, id: NodeId, addr: &str) -> Result<(), String> {
+        use std::io::Write;
+        let mut learned = self.learned.lock().unwrap();
+        let mut next = learned.clone();
+        next.insert(id, addr.to_string());
+        let io = |e: std::io::Error| format!("{}: {e}", self.file.display());
+        let tmp = self.file.with_extension("tmp");
+        let mut f = std::fs::File::create(&tmp).map_err(io)?;
+        for (id, addr) in &next {
+            writeln!(f, "{id} {addr}").map_err(io)?;
+        }
+        f.sync_all().map_err(io)?;
+        drop(f);
+        std::fs::rename(&tmp, &self.file).map_err(io)?;
+        if let Some(dir) = self.file.parent() {
+            crate::core::sync_path::sync_dir(dir).map_err(io)?;
+        }
+        *learned = next;
+        self.clients.lock().unwrap().remove(&id);
+        Ok(())
     }
 
     async fn client(self: &Arc<Self>, to: NodeId) -> Result<Arc<rastcp::mux::MuxClient>, String> {
         if let Some(c) = self.clients.lock().unwrap().get(&to) {
             return Ok(c.clone());
         }
-        let addr = self.net.peers.get(&to).ok_or_else(|| format!("raft peer {to} has no address"))?;
+        let addr = &self.address(to).ok_or_else(|| format!("raft peer {to} has no address"))?;
         let e = |x: rastcp::error::RastcpError| x.to_string();
         let client = rastcp::client::TcpClientBuilder::new(addr)
             .no_timeout()

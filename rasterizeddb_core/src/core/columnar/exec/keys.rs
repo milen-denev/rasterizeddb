@@ -144,7 +144,9 @@ pub fn any_null<C: AsRef<Col>>(cols: &[C]) -> Option<Vec<bool>> {
             Some(o) => o.iter_mut().zip(n).for_each(|(a, b)| *a |= *b),
         }
     }
-    out
+    // (A computed column may say of every row that it is no NULL: NOT IN of
+    // such a list is not of a list with a NULL.)
+    out.filter(|n| n.iter().any(|x| *x))
 }
 
 /// Clears `ok[i]` where `a`'s row `ai[i]` and `b`'s row `bi[i]` (row `i`
@@ -485,6 +487,16 @@ enum KeyCol {
     Own(Col),
 }
 
+impl KeyCol {
+    /// The column, of the batch `build` the table was made over.
+    fn of<'a>(&'a self, build: &'a Batch) -> &'a Col {
+        match self {
+            KeyCol::At(i) => &build.cols[*i],
+            KeyCol::Own(c) => c,
+        }
+    }
+}
+
 /// A batch's rows by their join keys: the first row of each key, and after
 /// every row the next with its key. A row with a NULL in its key is in
 /// neither.
@@ -526,12 +538,19 @@ fn parts_of<C: AsRef<Col>>(cols: &[C], rows: usize) -> Option<Vec<(i64, u64)>> {
         .collect()
 }
 
-/// The pairs of rows with equal keys, by probe row, and the probe rows
-/// with a NULL in their key.
+/// The pairs of rows with equal keys, by probe row.
 pub struct Pairs {
     pub probe: Vec<u32>,
     pub build: Vec<u32>,
-    pub nulls: Option<Vec<bool>>,
+}
+
+/// The most pairs handed on at a time.
+pub const PAIRS: usize = 1 << 16;
+
+/// The pairs to hand on at a time when `columns` columns are gathered for
+/// them: some megabytes, however many columns there are.
+pub fn lot(columns: usize) -> usize {
+    ((8 << 20) / (columns.max(1) * 16)).clamp(1024, PAIRS)
 }
 
 fn int_key(keys: &[BE]) -> bool {
@@ -541,7 +560,11 @@ fn int_key(keys: &[BE]) -> bool {
 impl RowTable {
     /// About what it holds.
     pub fn bytes(&self) -> usize {
-        self.next.len() * 16 + self.nulls.as_ref().map_or(0, Vec::len)
+        let own = match &self.found {
+            Found::Hash(_, own) => own.iter().map(|c| if let KeyCol::Own(c) = c { c.data.bytes() } else { 0 }).sum(),
+            Found::Int(_) | Found::Packed(..) => 0,
+        };
+        self.next.len() * 16 + self.nulls.as_ref().map_or(0, Vec::len) + own
     }
 
     pub fn new(b: &Batch, keys: &[BE]) -> Result<RowTable, String> {
@@ -594,28 +617,86 @@ impl RowTable {
         }
     }
 
+    /// Whether the rows of a chain all have one key, not only one hash;
+    /// `build` is the batch the table was made over. Looks at every row that
+    /// has another after it: to be asked once.
+    pub fn exact(&self, build: &Batch) -> bool {
+        let Found::Hash(_, own) = &self.found else { return true };
+        let (at, after): (Vec<u32>, Vec<u32>) =
+            self.next.iter().enumerate().filter(|(_, n)| **n != NONE).map(|(i, n)| (i as u32, *n)).unzip();
+        let mut ok = vec![true; at.len()];
+        for o in own {
+            let c = o.of(build);
+            same(c, &at, c, Some(&after), &mut ok);
+        }
+        ok.iter().all(|x| *x)
+    }
+
     /// The rows of `probe` paired with those of `build` (the batch the
-    /// table was made over) that have the same key.
+    /// table was made over) that have the same key. For tables whose keys
+    /// repeat little: [`RowTable::each_pairs`] is for the others.
     pub fn pairs(&self, build: &Batch, probe: &Batch, keys: &[BE]) -> Result<Pairs, String> {
+        let mut out = Pairs { probe: Vec::new(), build: Vec::new() };
+        self.each_pairs(build, probe, keys, PAIRS, &|_| false, &mut |pi, bi, _| {
+            if out.probe.is_empty() {
+                out = Pairs { probe: pi, build: bi };
+            } else {
+                out.probe.extend(pi);
+                out.build.extend(bi);
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Hands on the pairs of `probe`'s rows with `build`'s of the same key,
+    /// by probe row, at most `lot` at a time (but at most one a probe row where
+    /// no key repeats): a few keys with many rows on both sides make more
+    /// pairs than there is memory for. With each lot
+    /// comes the probe row before which every row has had all its pairs; the
+    /// last lot, which may be empty, comes with the number of rows. Rows whose
+    /// first candidate `skip` names are left out. The answer: the probe rows
+    /// with a NULL in their key.
+    pub fn each_pairs(
+        &self,
+        build: &Batch,
+        probe: &Batch,
+        keys: &[BE],
+        lot: usize,
+        skip: &dyn Fn(u32) -> bool,
+        f: &mut dyn FnMut(Vec<u32>, Vec<u32>, usize) -> Result<(), String>,
+    ) -> Result<Option<Vec<bool>>, String> {
         let cols = eval_cols(probe, keys)?;
         let (heads, nulls) = self.heads(&cols, probe.rows);
+        let mut hand = |mut pi: Vec<u32>, mut bi: Vec<u32>, done: usize| {
+            if let Some(ok) = self.alike(build, &cols, &pi, &bi) {
+                keep(&ok, &mut pi, &mut bi);
+            }
+            f(pi, bi, done)
+        };
         let (mut pi, mut bi): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
         if self.unique {
             probe::hits(kernels(), &heads, &mut pi, &mut bi);
         } else {
             for (i, h) in heads.iter().enumerate() {
                 let mut j = *h;
+                if j == NONE || skip(j) {
+                    continue;
+                }
                 while j != NONE {
+                    if pi.len() >= lot {
+                        super::room::check()?;
+                        let next = || Vec::with_capacity(lot);
+                        hand(std::mem::replace(&mut pi, next()), std::mem::replace(&mut bi, next()), i)?;
+                    }
                     pi.push(i as u32);
                     bi.push(j);
                     j = self.next[j as usize];
                 }
             }
         }
-        if let Some(ok) = self.alike(build, &cols, &pi, &bi) {
-            keep(&ok, &mut pi, &mut bi);
-        }
-        Ok(Pairs { probe: pi, build: bi, nulls })
+        hand(pi, bi, probe.rows)?;
+        Ok(nulls)
     }
 
     /// Which probe rows have a build row of their keys that passes `test`
@@ -631,14 +712,22 @@ impl RowTable {
         let cols = eval_cols(probe, keys)?;
         let (heads, nulls) = self.heads(&cols, probe.rows);
         let mut found = vec![false; probe.rows];
+        let mut passing = |pi: &[u32], bi: &[u32], found: &mut [bool]| -> Result<Vec<bool>, String> {
+            super::room::check()?;
+            let mut ok = test(pi, bi)?;
+            if let Some(alike) = self.alike(build, &cols, pi, bi) {
+                ok.iter_mut().zip(alike).for_each(|(o, a)| *o &= a);
+            }
+            pi.iter().zip(&ok).filter(|(_, ok)| **ok).for_each(|(i, _)| found[*i as usize] = true);
+            Ok(ok)
+        };
         let (mut pi, mut bi): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
         probe::hits(kernels(), &heads, &mut pi, &mut bi);
         let mut round = 0;
         while !pi.is_empty() {
-            // A few rows with many candidates each: all of those at once.
+            // A few rows with many candidates each: many of those at once.
             round += 1;
-            let last = round == 8 && !self.unique;
-            if last {
+            if round == 8 && !self.unique {
                 let (mut p, mut b) = (Vec::new(), Vec::new());
                 for (i, h) in pi.iter().zip(&bi) {
                     let mut j = *h;
@@ -646,16 +735,21 @@ impl RowTable {
                         p.push(*i);
                         b.push(j);
                         j = self.next[j as usize];
+                        if p.len() == PAIRS {
+                            passing(&p, &b, &mut found)?;
+                            p.clear();
+                            b.clear();
+                            if found[*i as usize] {
+                                break;
+                            }
+                        }
                     }
                 }
-                (pi, bi) = (p, b);
+                passing(&p, &b, &mut found)?;
+                break;
             }
-            let mut ok = test(&pi, &bi)?;
-            if let Some(alike) = self.alike(build, &cols, &pi, &bi) {
-                ok.iter_mut().zip(alike).for_each(|(o, a)| *o &= a);
-            }
-            pi.iter().zip(&ok).filter(|(_, ok)| **ok).for_each(|(i, _)| found[*i as usize] = true);
-            if last || self.unique {
+            let ok = passing(&pi, &bi, &mut found)?;
+            if self.unique {
                 break;
             }
             let mut n = 0;
@@ -675,11 +769,7 @@ impl RowTable {
         let Found::Hash(_, own) = &self.found else { return None };
         let mut ok = vec![true; pi.len()];
         for (o, c) in own.iter().zip(cols) {
-            let a = match o {
-                KeyCol::At(i) => &build.cols[*i],
-                KeyCol::Own(c) => c,
-            };
-            same(a, bi, c.as_ref(), Some(pi), &mut ok);
+            same(o.of(build), bi, c.as_ref(), Some(pi), &mut ok);
         }
         Some(ok)
     }
@@ -723,4 +813,53 @@ pub fn keep(ok: &[bool], a: &mut Vec<u32>, b: &mut Vec<u32>) {
     }
     a.truncate(n);
     b.truncate(n);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(rows: usize, of: impl Fn(usize) -> Option<String>) -> Batch {
+        let db = crate::core::db_type::DbType::STRING;
+        let mut b = ColBuilder::new(Ty::Str, db, rows);
+        (0..rows).for_each(|i| b.push(&of(i).map_or(Scalar::Null, |t| Scalar::Str(t.into_bytes()))));
+        Batch::new(vec![b.finish()], rows)
+    }
+
+    /// Text keys found by their hash: the rows of a chain have one key, so
+    /// its first row tells of the others, and what was matched is not
+    /// matched again.
+    #[test]
+    fn a_text_key_with_many_rows_is_matched_once() {
+        let left = texts(5000, |i| (i % 7 != 0).then(|| format!("key {}", i % 4)));
+        let right = texts(5000, |i| Some(format!("key {}", i % 5)));
+        let key = [BE::col(0, Ty::Str, crate::core::db_type::DbType::STRING)];
+        let table = RowTable::new(&left, &key).unwrap();
+        assert!(!table.unique && table.exact(&left));
+        let matched = std::cell::RefCell::new(vec![false; left.rows]);
+        let mut pairs = 0;
+        let nulls = table
+            .each_pairs(&left, &right, &key, 1024, &|l| matched.borrow()[l as usize], &mut |_, li, _| {
+                assert!(li.len() <= 1024);
+                pairs += li.len();
+                li.iter().for_each(|l| matched.borrow_mut()[*l as usize] = true);
+                Ok(())
+            })
+            .unwrap();
+        assert!(nulls.is_none());
+        let want: Vec<bool> = (0..left.rows).map(|i| i % 7 != 0).collect();
+        assert_eq!(*matched.borrow(), want);
+        // (Of the first lots only: not five thousand times five thousand.)
+        assert!(pairs < 10 * left.rows, "{pairs} pairs");
+    }
+
+    /// A column that says of every row that it is no NULL has none.
+    #[test]
+    fn no_null_among_many_that_are_none() {
+        let mut b = texts(3, |i| Some(i.to_string()));
+        b.cols[0].nulls = Some(vec![false; 3]);
+        assert!(any_null(&b.cols).is_none());
+        b.cols[0].nulls = Some(vec![false, true, false]);
+        assert_eq!(any_null(&b.cols), Some(vec![false, true, false]));
+    }
 }

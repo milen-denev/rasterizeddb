@@ -12,6 +12,7 @@
 //! and for recovering onto a fresh host — and restoring in place is the CLI's
 //! `--restore-from-s3`, which runs before any table is opened.
 
+use crate::core::backup::Origin;
 use crate::core::backup::manifest::RecoveryTarget;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,10 +20,27 @@ pub enum BackupStatement {
     /// Full snapshot, followed by an archive flush so it is immediately
     /// restorable.
     Snapshot,
+    /// `BACKUP DATABASE FULL`: a snapshot that reuses nothing an earlier one
+    /// stored.
+    SnapshotFull,
+    /// `BACKUP COPY`: bring the second copy up to date now.
+    Copy,
+    /// `BACKUP ROTATE KEY`: seal from now on under a new data key.
+    RotateKey,
     /// Cut the log and upload everything staged. The point-in-time barrier.
     ArchiveWal,
     /// List what the catalogue holds.
     Show,
+    /// `CLUSTER BACKUP MARK '<name>' [EPOCH <n>] [NOWAIT]`: name this
+    /// instant as a point a restore can stop at (`core::backup::marks`).
+    /// `epoch`: the cluster map every shard must serve for it, given by
+    /// `rdb-shard backup --mark`, which sends this to each. `NOWAIT` leaves
+    /// archiving it to the next flush.
+    Mark { name: String, epoch: Option<u64>, wait: bool },
+    /// `CLUSTER BACKUP DROP MARK '<name>'`.
+    DropMark(String),
+    /// `SHOW CLUSTER MARKS`.
+    ShowMarks,
     /// Apply the retention policy now.
     Prune,
     /// Take a fresh full snapshot and delete every earlier generation.
@@ -34,6 +52,8 @@ pub enum BackupStatement {
     Restore {
         target_dir: String,
         target: RecoveryTarget,
+        /// The backup, or with `FROM COPY` its second copy.
+        origin: Origin,
     },
     /// `VERIFY BACKUP [FROM SNAPSHOT '<id>' | AT LSN n | AT TIME '<t>' |
     /// LATEST] [TO '<scratch dir>']`: restore into a scratch directory (every
@@ -43,6 +63,7 @@ pub enum BackupStatement {
     VerifyBackup {
         scratch_dir: Option<String>,
         target: RecoveryTarget,
+        origin: Origin,
     },
     /// `STANDBY FOLLOW DATABASE <name> FROM S3 PREFIX '<prefix>'`: keep a
     /// closed copy of another server's database from its backup prefix, in
@@ -72,6 +93,10 @@ pub fn parse(sql: &str) -> Result<Option<BackupStatement>, String> {
     match words[0].to_ascii_uppercase().as_str() {
         "BACKUP" => parse_backup(&words).map(Some),
         "RESTORE" => parse_restore(&words).map(Some),
+        "CLUSTER" if words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("BACKUP")) => parse_mark(&words).map(Some),
+        "SHOW" if words.len() == 3 && words[1].eq_ignore_ascii_case("CLUSTER") && words[2].eq_ignore_ascii_case("MARKS") => {
+            Ok(Some(BackupStatement::ShowMarks))
+        }
         "VERIFY" if words.len() >= 2 && words[1].eq_ignore_ascii_case("BACKUP") => {
             parse_verify_backup(&words).map(Some)
         }
@@ -102,15 +127,48 @@ fn parse_backup(words: &[String]) -> Result<BackupStatement, String> {
     match what.to_ascii_uppercase().as_str() {
         // `TO S3` is accepted and ignored: there is one configured destination
         // and naming it reads better in a runbook than leaving it implicit.
-        "DATABASE" | "SNAPSHOT" => Ok(BackupStatement::Snapshot),
+        "DATABASE" | "SNAPSHOT" => match words.get(2) {
+            Some(w) if w.eq_ignore_ascii_case("FULL") => Ok(BackupStatement::SnapshotFull),
+            _ => Ok(BackupStatement::Snapshot),
+        },
+        "COPY" => Ok(BackupStatement::Copy),
+        "ROTATE" if words.get(2).is_some_and(|w| w.eq_ignore_ascii_case("KEY")) => Ok(BackupStatement::RotateKey),
         "WAL" | "LOG" => Ok(BackupStatement::ArchiveWal),
         "PRUNE" => Ok(BackupStatement::Prune),
         "ROLLOVER" => Ok(BackupStatement::Rollover),
         other => Err(format!(
             "BACKUP {other} is not something this engine backs up; \
-             expected DATABASE, WAL, PRUNE or ROLLOVER"
+             expected DATABASE [FULL], WAL, PRUNE, ROLLOVER, COPY or ROTATE KEY"
         )),
     }
+}
+
+/// The marks' statements ([`BackupStatement::Mark`]).
+fn parse_mark(words: &[String]) -> Result<BackupStatement, String> {
+    const FORMS: &str = "CLUSTER BACKUP MARK '<name>' [EPOCH <n>] [NOWAIT] or CLUSTER BACKUP DROP MARK '<name>'";
+    let is = |at: usize, k: &str| words.get(at).is_some_and(|w| w.eq_ignore_ascii_case(k));
+    let quoted = |at: usize| words.get(at).filter(|w| w.starts_with('\'')).map(|w| unquote(w)).ok_or(format!("the statement is {FORMS}"));
+    if is(2, "DROP") && is(3, "MARK") && words.len() == 5 {
+        return Ok(BackupStatement::DropMark(quoted(4)?));
+    }
+    if !is(2, "MARK") {
+        return Err(format!("the statement is {FORMS}"));
+    }
+    let name = quoted(3)?;
+    let mut at = 4;
+    let mut epoch = None;
+    if is(at, "EPOCH") {
+        epoch = Some(words.get(at + 1).and_then(|w| w.parse().ok()).ok_or(format!("EPOCH takes a map epoch: {FORMS}"))?);
+        at += 2;
+    }
+    let wait = !is(at, "NOWAIT");
+    if !wait {
+        at += 1;
+    }
+    if at != words.len() {
+        return Err(format!("the statement is {FORMS}"));
+    }
+    Ok(BackupStatement::Mark { name, epoch, wait })
 }
 
 /// `STANDBY FOLLOW DATABASE <name> FROM S3 PREFIX '<prefix>'`, and
@@ -180,7 +238,7 @@ fn parse_restore(words: &[String]) -> Result<BackupStatement, String> {
         return Err("RESTORE only takes DATABASE: RESTORE DATABASE ... TO '<dir>'".to_string());
     }
 
-    let (target_dir, target) = parse_restore_clauses(words, "RESTORE DATABASE")?;
+    let (target_dir, target, origin) = parse_restore_clauses(words, "RESTORE DATABASE")?;
 
     let target_dir = target_dir.ok_or(
         "RESTORE DATABASE needs a destination: RESTORE DATABASE FROM S3 TO '/path/to/new/dir'. \
@@ -191,14 +249,16 @@ fn parse_restore(words: &[String]) -> Result<BackupStatement, String> {
     Ok(BackupStatement::Restore {
         target_dir,
         target: target.unwrap_or(RecoveryTarget::Latest),
+        origin,
     })
 }
 
 fn parse_verify_backup(words: &[String]) -> Result<BackupStatement, String> {
-    let (scratch_dir, target) = parse_restore_clauses(words, "VERIFY BACKUP")?;
+    let (scratch_dir, target, origin) = parse_restore_clauses(words, "VERIFY BACKUP")?;
     Ok(BackupStatement::VerifyBackup {
         scratch_dir,
         target: target.unwrap_or(RecoveryTarget::Latest),
+        origin,
     })
 }
 
@@ -207,9 +267,10 @@ fn parse_verify_backup(words: &[String]) -> Result<BackupStatement, String> {
 fn parse_restore_clauses(
     words: &[String],
     statement: &str,
-) -> Result<(Option<String>, Option<RecoveryTarget>), String> {
+) -> Result<(Option<String>, Option<RecoveryTarget>, Origin), String> {
     let mut target_dir: Option<String> = None;
     let mut target: Option<RecoveryTarget> = None;
+    let mut origin = Origin::Backup;
     let mut index = 2;
 
     while index < words.len() {
@@ -220,6 +281,10 @@ fn parse_restore_clauses(
                 let next = words.get(index + 1).map(|w| w.to_ascii_uppercase());
                 match next.as_deref() {
                     Some("S3") => index += 2,
+                    Some("COPY") => {
+                        origin = Origin::Copy;
+                        index += 2;
+                    }
                     Some("SNAPSHOT") => {
                         let id = unquote(words.get(index + 2).ok_or(
                             "FROM SNAPSHOT needs a snapshot id, as in FROM SNAPSHOT 'snap-...'",
@@ -228,7 +293,7 @@ fn parse_restore_clauses(
                         index += 3;
                     }
                     _ => {
-                        return Err("FROM must be followed by S3 or SNAPSHOT '<id>'".to_string());
+                        return Err("FROM must be followed by S3, COPY or SNAPSHOT '<id>'".to_string());
                     }
                 }
             }
@@ -270,9 +335,10 @@ fn parse_restore_clauses(
                         )?;
                         set_once(&mut target, RecoveryTarget::Time(unix))?;
                     }
+                    "MARK" => set_once(&mut target, RecoveryTarget::Mark(unquote(value)))?,
                     other => {
                         return Err(format!(
-                            "AT {other} is not a recovery target; use LSN or TIME"
+                            "AT {other} is not a recovery target; use LSN, TIME or MARK"
                         ));
                     }
                 }
@@ -287,7 +353,7 @@ fn parse_restore_clauses(
             }
         }
     }
-    Ok((target_dir, target))
+    Ok((target_dir, target, origin))
 }
 
 /// Rejects a second recovery target rather than letting the last one silently
@@ -357,15 +423,15 @@ mod tests {
     fn verify_backup_takes_restore_targets_and_an_optional_scratch_directory() {
         assert_eq!(
             ok("VERIFY BACKUP"),
-            BackupStatement::VerifyBackup { scratch_dir: None, target: RecoveryTarget::Latest }
+            BackupStatement::VerifyBackup { scratch_dir: None, target: RecoveryTarget::Latest, origin: Origin::Backup }
         );
         assert_eq!(
             ok("verify backup at lsn 42 to '/var/tmp/v';"),
-            BackupStatement::VerifyBackup { scratch_dir: Some("/var/tmp/v".into()), target: RecoveryTarget::Lsn(42) }
+            BackupStatement::VerifyBackup { scratch_dir: Some("/var/tmp/v".into()), target: RecoveryTarget::Lsn(42), origin: Origin::Backup }
         );
         assert_eq!(
             ok("VERIFY BACKUP FROM SNAPSHOT 'snap-1'"),
-            BackupStatement::VerifyBackup { scratch_dir: None, target: RecoveryTarget::Snapshot("snap-1".into()) }
+            BackupStatement::VerifyBackup { scratch_dir: None, target: RecoveryTarget::Snapshot("snap-1".into()), origin: Origin::Backup }
         );
         assert!(parse("VERIFY BACKUP AT LSN 1 AT LSN 2").is_err());
         assert!(parse("VERIFY BACKUP sideways").unwrap_err().contains("VERIFY BACKUP"));
@@ -381,6 +447,29 @@ mod tests {
         assert_eq!(ok("BACKUP LOG"), BackupStatement::ArchiveWal);
         assert_eq!(ok("BACKUP PRUNE"), BackupStatement::Prune);
         assert_eq!(ok("SHOW BACKUPS"), BackupStatement::Show);
+        assert_eq!(ok("BACKUP DATABASE FULL"), BackupStatement::SnapshotFull);
+        assert_eq!(ok("backup copy;"), BackupStatement::Copy);
+        assert_eq!(ok("BACKUP ROTATE KEY"), BackupStatement::RotateKey);
+        assert!(parse("BACKUP ROTATE").is_err());
+        assert!(matches!(
+            ok("RESTORE DATABASE FROM COPY TO '/tmp/x' AT LSN 3"),
+            BackupStatement::Restore { origin: Origin::Copy, target: RecoveryTarget::Lsn(3), .. }
+        ));
+        assert!(matches!(ok("VERIFY BACKUP FROM COPY"), BackupStatement::VerifyBackup { origin: Origin::Copy, .. }));
+        assert_eq!(
+            ok("cluster backup mark 'before the move' epoch 7 nowait;"),
+            BackupStatement::Mark { name: "before the move".into(), epoch: Some(7), wait: false }
+        );
+        assert_eq!(ok("CLUSTER BACKUP MARK 'm'"), BackupStatement::Mark { name: "m".into(), epoch: None, wait: true });
+        assert_eq!(ok("CLUSTER BACKUP DROP MARK 'm'"), BackupStatement::DropMark("m".into()));
+        assert_eq!(ok("SHOW CLUSTER MARKS"), BackupStatement::ShowMarks);
+        assert!(parse("CLUSTER BACKUP MARK m").is_err());
+        assert!(parse("CLUSTER BACKUP MARK 'm' EPOCH x").is_err());
+        assert!(parse("CLUSTER orders USING orders_pkey").unwrap().is_none());
+        assert_eq!(
+            ok("RESTORE DATABASE TO '/tmp/x' AT MARK 'm'"),
+            BackupStatement::Restore { target_dir: "/tmp/x".into(), target: RecoveryTarget::Mark("m".into()), origin: Origin::Backup }
+        );
     }
 
     #[test]
@@ -397,6 +486,7 @@ mod tests {
             BackupStatement::Restore {
                 target_dir: "/var/lib/rdb-restored".to_string(),
                 target: RecoveryTarget::Latest,
+                origin: Origin::Backup,
             }
         );
     }
@@ -408,6 +498,7 @@ mod tests {
             BackupStatement::Restore {
                 target_dir: "/tmp/x".to_string(),
                 target: RecoveryTarget::Lsn(918_273),
+                origin: Origin::Backup,
             }
         );
     }
@@ -434,6 +525,7 @@ mod tests {
             BackupStatement::Restore {
                 target_dir: "/tmp/x".to_string(),
                 target: RecoveryTarget::Snapshot("snap-20260820T100000Z-deadbeef".to_string()),
+                origin: Origin::Backup,
             }
         );
     }
@@ -476,7 +568,7 @@ mod tests {
     fn an_unknown_backup_subject_is_rejected() {
         let err = parse("BACKUP TABLE users").unwrap_err();
         assert!(
-            err.contains("expected DATABASE, WAL, PRUNE or ROLLOVER"),
+            err.contains("expected DATABASE [FULL], WAL, PRUNE, ROLLOVER, COPY or ROTATE KEY"),
             "{err}"
         );
     }
