@@ -19,6 +19,7 @@ pub mod bits;
 pub mod chunk;
 pub mod exec;
 pub mod group;
+pub mod marks;
 pub mod sql;
 pub mod store;
 pub mod crdb;

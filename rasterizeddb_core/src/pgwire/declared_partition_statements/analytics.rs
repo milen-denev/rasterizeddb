@@ -722,6 +722,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                         if crate::core::columnar::store::waiting(&t).await.is_some() {
                             move_waiting_soon(database.clone(), p.name.clone());
                         }
+                        crate::core::columnar::store::reclaim_soon(t.clone());
                         continue;
                     }
                     // (With no age to wait for, the ones made before the
@@ -1160,7 +1161,7 @@ pub(crate) fn move_waiting_soon(database: Arc<Database>, table: String) {
         moving.insert(key.clone(), None);
     }
     tokio::spawn(async move {
-        let moved = move_waiting(&database, &table).await;
+        let moved = move_by_groups(&database, &table).await;
         let mut moving = MOVING.lock().unwrap_or_else(|e| e.into_inner());
         match moved {
             Ok(n) if n > 0 => {
@@ -1176,8 +1177,134 @@ pub(crate) fn move_waiting_soon(database: Arc<Database>, table: String) {
     });
 }
 
-/// [`move_waiting_soon`], now: how many rows were moved. A move that meets
-/// another of the same rows is made again: it finds them moved.
+/// The rows waiting from which a move no longer needs the table to itself:
+/// every query reads them one by one, and one idle transaction that has
+/// written to the table would keep them there until it ends.
+#[cfg(feature = "columnar")]
+const PILED_UP: u64 = 1 << 18;
+
+/// Moves the waiting rows of `table` a row group at a time, each in a
+/// transaction of its own that holds the table in SHARE: writers wait for one
+/// group at most, and no statement has a row in hand that changes its place.
+/// The lock is asked for by trying. When it is not to be had, the rows wait
+/// for another time, or, where there are many, are moved beside the writers.
+#[cfg(feature = "columnar")]
+async fn move_by_groups(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
+    use crate::core::columnar::store;
+    use crate::core::database::relation::Relation;
+    let mut all = 0u64;
+    let mut last = None;
+    loop {
+        let Some(Relation::Plain(target)) = database.relation(table) else { break };
+        if !target.schema.special.is_column_only() {
+            break;
+        }
+        // Before the lock, or every writer would wait with this one for a
+        // merge that is still being made.
+        let Some(mover) = store::rewrite::try_mover(&*target) else { break };
+        let moved = move_one_group(database, table, &target, &mover).await?;
+        drop(mover);
+        match moved {
+            Some(0) => {
+                last.get_or_insert(target);
+                break;
+            }
+            Some(n) => {
+                all += n;
+                last = Some(target);
+            }
+            None => {
+                if store::waiting(&target).await.is_some_and(|slots| slots >= PILED_UP) {
+                    return Ok(all + move_waiting(database, table).await?);
+                }
+                log::debug!("columnar: the rows of {table} wait in its row files while others write to it");
+                last.get_or_insert(target);
+                break;
+            }
+        }
+    }
+    if let Some(target) = last
+        && all > 0
+    {
+        make_room(table, &target).await;
+    }
+    Ok(all)
+}
+
+/// [`move_by_groups`]' one step: how many rows were moved, or `None` when the
+/// writers of the table did not let go of it.
+#[cfg(feature = "columnar")]
+async fn move_one_group(
+    database: &Arc<Database>,
+    table: &str,
+    target: &rclite::Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    mover: &tokio::sync::OwnedMutexGuard<()>,
+) -> Result<Option<u64>, Failure> {
+    use crate::core::mvcc::owner::{self, OwnerKind};
+    let mut own = Own::new(database, "rdb_analytics");
+    own.run("BEGIN").await?;
+    let owner = own.state.current_tx().and_then(|tx| Some((tx, owner::LockOwner::block(tx)?)));
+    let Some((tx, holder)) = owner else {
+        own.rollback().await;
+        return Err(engine("no transaction to move rows in".to_string()));
+    };
+    let mut held = false;
+    let mut wait = std::time::Duration::from_millis(5);
+    for _ in 0..8 {
+        held = database.row_locks.table_locks().try_acquire(holder, table, TableMode::Share);
+        if held || target.is_retired() {
+            break;
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 2;
+    }
+    if !held {
+        own.rollback().await;
+        return Ok(None);
+    }
+    // (Another by this name now: the next look is at that one.)
+    if target.is_retired() {
+        own.rollback().await;
+        return Ok(Some(0));
+    }
+    let moved = owner::under(&database.transactions, tx, OwnerKind::Block, crate::core::columnar::store::move_group(&**target, tx, mover)).await;
+    match moved {
+        Ok(0) => {
+            own.rollback().await;
+            Ok(Some(0))
+        }
+        Ok(n) => match own.run("COMMIT").await {
+            Ok(()) => Ok(Some(n)),
+            Err(e) => {
+                own.rollback().await;
+                Err(e)
+            }
+        },
+        Err(e) => {
+            own.rollback().await;
+            Err(engine(e.to_string()))
+        }
+    }
+}
+
+/// After rows of `target` were moved into row groups: those left behind are
+/// dead to every snapshot that begins now, and the row files give their room
+/// back, so that the next query does not read past them. The groups may be
+/// small ones, which are put together.
+#[cfg(feature = "columnar")]
+async fn make_room(
+    table: &str,
+    target: &rclite::Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+) {
+    if let Err(e) = target.compact().await {
+        log::debug!("columnar: the row files of {table} keep the room of the rows moved out of them for now: {e}");
+    }
+    crate::core::columnar::store::reclaim_soon(target.clone());
+}
+
+/// [`move_waiting_soon`], now, and all of them at once: how many rows were
+/// moved. A move that meets another of the same rows is made again: it finds
+/// them moved.
 #[cfg(feature = "columnar")]
 pub(crate) async fn move_waiting(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
     for wait in [5, 20, 60] {
@@ -1211,13 +1338,8 @@ async fn move_waiting_once(database: &Arc<Database>, table: &str) -> Result<u64,
                 own.rollback().await;
                 return Err(e);
             }
-            // The rows left behind are dead to every snapshot that begins
-            // now: the row files give their room back, so that the next
-            // query does not read past them.
-            if let Some(target) = target
-                && let Err(e) = target.compact().await
-            {
-                log::debug!("columnar: the row files of {table} keep the room of the rows moved out of them for now: {e}");
+            if let Some(target) = target {
+                make_room(table, &target).await;
             }
             Ok(n)
         }

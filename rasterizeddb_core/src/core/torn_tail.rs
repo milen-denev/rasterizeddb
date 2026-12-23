@@ -276,9 +276,18 @@ pub fn classify_path(path: &Path) -> Option<FixedRecordFile> {
 pub struct SidecarWrites {
     /// Each write: the file, where (`None`: at its end), the bytes.
     files: Vec<(String, Option<u64>, Vec<u8>)>,
+    /// Not without a log ([`SidecarWrites::only_logged`]).
+    must_log: bool,
 }
 
 impl SidecarWrites {
+    /// Writes that may not land one by one: [`SidecarWrites::commit`] refuses
+    /// them (`Unsupported`), having written nothing, where there is no log to
+    /// make them one step.
+    pub fn only_logged() -> SidecarWrites {
+        SidecarWrites { must_log: true, ..SidecarWrites::default() }
+    }
+
     /// Adds `bytes`, whole records, to the end of sidecar `file`, after any
     /// added to it before.
     pub fn add(&mut self, file: String, bytes: &[u8]) {
@@ -325,6 +334,9 @@ impl SidecarWrites {
         // this statement's records together, as a log's transaction would.
         let definition = schema_io.hold_definition();
         let txn = providers[0].begin_txn();
+        if txn == 0 && self.must_log {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "nothing is logged here"));
+        }
         let mut logged = None;
         for (io, (_, offset, bytes)) in providers.iter().zip(&self.files) {
             let at = match offset {

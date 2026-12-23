@@ -32926,6 +32926,34 @@ async fn execute_with_need_inner(
                                 {
                                     untruncated.push((name.clone(), why));
                                 }
+                                // Its row groups too, without the rows that
+                                // were deleted from them.
+                                #[cfg(feature = "columnar")]
+                                if table.schema.special.is_column_only() {
+                                    match Box::pin(crate::core::columnar::store::rewrite::make_whole(&*table)).await {
+                                        Ok(left) if left.rows == 0 && left.closed => _ = crate::core::notice::push(
+                                            "NOTICE",
+                                            "00000",
+                                            format!("a server before 1.2.10 cannot read \"{name}\": what was deleted from its row groups stays on record here"),
+                                        ),
+                                        Ok(left) if left.rows > 0 => _ = crate::core::notice::push(
+                                            "NOTICE",
+                                            "00000",
+                                            format!(
+                                                "\"{name}\" keeps {} deleted rows in its row groups that a transaction may still see; \
+                                                 a server before 1.2.10 cannot read the table until VACUUM FULL has run without one",
+                                                left.rows
+                                            ),
+                                        ),
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            error!("VACUUM FULL failed for {}: {}", name, e);
+                                            let mut result = vec![3u8];
+                                            result.extend_from_slice(format!("VACUUM FULL failed for {name}: {e}").as_bytes());
+                                            return result;
+                                        }
+                                    }
+                                }
                             }
                             Err(e) => {
                                 error!("VACUUM FULL failed for {}: {}", name, e);

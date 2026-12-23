@@ -162,6 +162,8 @@ mod derived_pushdown_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_marks_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_storage_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_alter_tests;

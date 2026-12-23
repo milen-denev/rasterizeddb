@@ -14,11 +14,18 @@
 //! - `CHANGED` (kind 3): group id. Some of its rows were deleted or updated
 //!   since it was frozen, or were dead when it was: the table's pointer file
 //!   says which (`super::store::Changes`).
+//! - `MARKS` (kind 4): group id, a transaction, and the rows of the group it
+//!   deleted ([`super::marks`]). Only a column-only table has them, and only
+//!   once some of a group's rows were deleted; a server before 1.2.10
+//!   refuses a table with such a record.
 //!
 //! Records are framed by [`crate::core::framed_log`] (length, CRC, torn-tail
 //! rule), one append-only file per table.
 
+use std::collections::HashMap;
+
 use super::chunk::{self, Column, Encoding, Stats};
+use super::marks::{self, Marks, Rows};
 use super::types::Class;
 use crate::core::framed_log::{self, Format};
 
@@ -59,13 +66,14 @@ pub const GROUP_BYTES: usize = 64 << 20;
 pub const KIND_ADD: u8 = 1;
 pub const KIND_DROP: u8 = 2;
 pub const KIND_CHANGED: u8 = 3;
+pub const KIND_MARKS: u8 = 4;
 pub const LAYOUT: u8 = 1;
 
 pub const FORMAT: Format = Format {
     name: "columnar manifest",
     max_record_len: 16 << 20,
     layout: LAYOUT,
-    known_kind: |k| matches!(k, KIND_ADD | KIND_DROP | KIND_CHANGED),
+    known_kind: |k| matches!(k, KIND_ADD | KIND_DROP | KIND_CHANGED | KIND_MARKS),
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,7 +87,13 @@ pub struct ChunkMeta {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupMeta {
+    /// What the group's records in the manifest call it now.
     pub id: u64,
+    /// What this process calls it: the id it had when it was added, or when
+    /// the table was opened. It stays when the group's records are written
+    /// again under another id, and only a group made of others has a new one.
+    /// Not on disk.
+    pub addr: u64,
     pub seg_offset: u64,
     pub seg_len: u64,
     pub rows: u32,
@@ -199,6 +213,31 @@ pub fn changed_record(id: u64) -> Vec<u8> {
     framed_log::finish(&FORMAT, b).expect("fixed size")
 }
 
+/// The rows `rows` of group `id`, which has `of`, deleted by `tx`.
+pub fn marks_record(id: u64, tx: u64, rows: &Rows, of: u32) -> Vec<u8> {
+    let mut b = framed_log::begin(KIND_MARKS, LAYOUT);
+    put_u64(&mut b, id);
+    put_u64(&mut b, tx);
+    marks::encode(rows, of, &mut b);
+    framed_log::finish(&FORMAT, b).expect("a bit a row at most")
+}
+
+/// The records that say of group `g` all there is to say: that it is there,
+/// changed, dropped (as `dropped_tx` tells) and what `marks` has of it.
+pub fn whole_records(g: &GroupMeta, marks: Option<&Marks>) -> Result<Vec<u8>, String> {
+    let mut b = add_record(g)?;
+    if g.changed {
+        b.extend(changed_record(g.id));
+    }
+    if let Some(by) = g.dropped_tx {
+        b.extend(drop_record(g.id, by));
+    }
+    for (tx, rows) in marks.map_or(&[][..], Marks::sets) {
+        b.extend(marks_record(g.id, *tx, rows, g.rows));
+    }
+    Ok(b)
+}
+
 struct Cursor<'a>(&'a [u8]);
 
 impl<'a> Cursor<'a> {
@@ -229,6 +268,12 @@ impl<'a> Cursor<'a> {
 pub struct Manifest {
     /// Every group ever added, by id, with its drop when it has one.
     pub groups: Vec<GroupMeta>,
+    /// The rows deleted from them, by group id; not of a group that is
+    /// dropped for good.
+    pub marks: HashMap<u64, Marks>,
+    /// Whether it has a record of deleted rows, one that still says something
+    /// or not.
+    pub marked: bool,
     /// Bytes of intact records; a torn tail after it is cut before appending.
     pub valid_len: usize,
 }
@@ -261,6 +306,11 @@ impl Manifest {
     /// dropped; damage followed by an intact record is refused.
     pub fn replay(bytes: &[u8]) -> Result<Manifest, String> {
         let mut groups: Vec<GroupMeta> = Vec::new();
+        let mut marks: HashMap<u64, Marks> = HashMap::new();
+        let mut marked = false;
+        // Where each id is in `groups`: a record names a group, and a table
+        // that lives long has many of both.
+        let mut at: HashMap<u64, usize> = HashMap::new();
         let end = framed_log::scan(&FORMAT, bytes, |_, kind, payload| {
             let mut c = Cursor(payload);
             if c.u8()? != LAYOUT {
@@ -300,11 +350,12 @@ impl Manifest {
                         }
                         columns.push(ChunkMeta { offset, len, encoding, stats });
                     }
-                    if groups.iter().any(|g| g.id == id) {
+                    if at.insert(id, groups.len()).is_some() {
                         return Err(format!("row group {id} added twice"));
                     }
                     groups.push(GroupMeta {
                         id,
+                        addr: id,
                         seg_offset,
                         seg_len,
                         rows,
@@ -319,20 +370,37 @@ impl Manifest {
                 }
                 KIND_CHANGED => {
                     let id = c.u64()?;
-                    let g = groups.iter_mut().find(|g| g.id == id).ok_or(format!("change of unknown row group {id}"))?;
-                    g.changed = true;
+                    let k = *at.get(&id).ok_or_else(|| format!("change of unknown row group {id}"))?;
+                    groups[k].changed = true;
                 }
                 KIND_DROP => {
                     let id = c.u64()?;
                     let tx = c.u64()?;
-                    let g = groups.iter_mut().find(|g| g.id == id).ok_or(format!("drop of unknown row group {id}"))?;
-                    g.dropped_tx = Some(tx);
+                    let k = *at.get(&id).ok_or_else(|| format!("drop of unknown row group {id}"))?;
+                    groups[k].dropped_tx = Some(tx);
+                    if tx == crate::core::mvcc::transaction::NO_TX {
+                        marks.remove(&id);
+                    }
+                }
+                KIND_MARKS => {
+                    marked = true;
+                    let id = c.u64()?;
+                    let tx = c.u64()?;
+                    let k = *at.get(&id).ok_or_else(|| format!("deleted rows of unknown row group {id}"))?;
+                    if tx == crate::core::mvcc::transaction::NO_TX {
+                        return Err(format!("deleted rows of row group {id} name no transaction"));
+                    }
+                    let of = groups[k].rows;
+                    let rows = marks::decode(c.0, of).map_err(|e| format!("row group {id}: {e}"))?;
+                    if groups[k].dropped_tx != Some(crate::core::mvcc::transaction::NO_TX) {
+                        marks.entry(id).or_default().add(tx, rows, of);
+                    }
                 }
                 k => return Err(format!("unknown manifest record kind {k}")),
             }
             Ok(())
         })?;
-        Ok(Manifest { groups, valid_len: end.valid_len })
+        Ok(Manifest { groups, marks, marked, valid_len: end.valid_len })
     }
 }
 
@@ -357,6 +425,7 @@ mod tests {
         }
         let g = GroupMeta {
             id: 1,
+            addr: 1,
             seg_offset: 0,
             seg_len: bytes.len() as u64,
             rows: 100,
@@ -372,6 +441,7 @@ mod tests {
         log.extend(drop_record(1, 50));
         let mut g2 = g.clone();
         g2.id = 2;
+        g2.addr = 2;
         log.extend(add_record(&g2).unwrap());
         log.extend(changed_record(2));
         g2.changed = true;
@@ -388,5 +458,78 @@ mod tests {
         // Group 1 is dropped: only group 2 counts toward the frozen slots.
         assert_eq!(m.frozen_slots(), 100);
         assert_eq!(m.live().count(), 1);
+    }
+
+    fn group(id: u64, rows: u32) -> GroupMeta {
+        GroupMeta {
+            id,
+            addr: id,
+            seg_offset: 0,
+            seg_len: 0,
+            rows,
+            created_tx: 7,
+            dropped_tx: None,
+            first_slot: id,
+            slots: rows as u64,
+            changed: false,
+            fields: Vec::new(),
+            columns: Vec::new(),
+        }
+    }
+
+    /// A record of deleted rows is read back; cut anywhere it is a torn end,
+    /// and with a good record behind it, damage.
+    #[test]
+    fn deleted_rows_round_trip_and_damage_is_refused() {
+        let add = add_record(&group(3, 1000)).unwrap();
+        let rows = |r: &[u32]| Rows::new(r.to_vec(), 1000);
+        let mut log = add.clone();
+        log.extend(marks_record(3, 9, &rows(&[1, 5]), 1000));
+        log.extend(marks_record(3, 11, &rows(&[7]), 1000));
+        let before = log.len();
+        log.extend(marks_record(3, 9, &rows(&[6, 999]), 1000));
+        let m = Manifest::replay(&log).unwrap();
+        let mut want = Marks::default();
+        want.add(9, rows(&[1, 5, 6, 999]), 1000);
+        want.add(11, rows(&[7]), 1000);
+        assert_eq!(m.marks[&3], want);
+        for cut in before..log.len() {
+            assert_eq!(Manifest::replay(&log[..cut]).unwrap().valid_len, before, "{cut}");
+            if cut > before {
+                let mut damaged = log[..cut].to_vec();
+                damaged.extend(changed_record(3));
+                assert!(Manifest::replay(&damaged).is_err(), "{cut}");
+            }
+        }
+        // The records of a group written whole say the same of it.
+        let mut g = m.groups[0].clone();
+        g.dropped_tx = Some(12);
+        let again = Manifest::replay(&whole_records(&g, m.marks.get(&3)).unwrap()).unwrap();
+        assert_eq!((&again.groups[0], &again.marks[&3]), (&g, &want));
+        // Dropped for good: nothing is kept of them, before or after.
+        let mut gone = log.clone();
+        gone.extend(drop_record(3, 0));
+        gone.extend(marks_record(3, 15, &rows(&[8]), 1000));
+        assert!(Manifest::replay(&gone).unwrap().marks.is_empty());
+        for bad in [marks_record(4, 9, &rows(&[1]), 1000), marks_record(3, 0, &rows(&[1]), 1000), marks_record(3, 9, &Rows::List(vec![1000]), 2000)] {
+            let mut log = add.clone();
+            log.extend(bad);
+            assert!(Manifest::replay(&log).is_err());
+        }
+    }
+
+    /// Reading a manifest takes time in proportion to its records.
+    #[test]
+    fn many_records_are_read_in_time() {
+        let mut log = Vec::new();
+        for id in 1..=50_000u64 {
+            log.extend(add_record(&group(id, 10)).unwrap());
+            log.extend(drop_record(id, if id % 100 == 0 { 9 } else { 0 }));
+        }
+        let begun = std::time::Instant::now();
+        let m = Manifest::replay(&log).unwrap();
+        assert_eq!(m.groups.len(), 50_000);
+        assert_eq!(m.groups.iter().filter(|g| g.dropped_tx == Some(9)).count(), 500);
+        assert!(begun.elapsed() < std::time::Duration::from_secs(5), "{:?}", begun.elapsed());
     }
 }

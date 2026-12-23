@@ -1049,6 +1049,8 @@ async fn add_groups(loading: Vec<(Target, Loading)>, tx: TxId) -> Result<(), Str
         let (table, group) = group.map_err(|e| e.to_string())?;
         if let Some(group) = group {
             crate::core::columnar::store::append(&table, vec![group], tx).await.map_err(|e| e.to_string())?;
+            // (Many small loads make many small groups.)
+            crate::core::columnar::store::reclaim_soon(table);
         }
     }
     Ok(())

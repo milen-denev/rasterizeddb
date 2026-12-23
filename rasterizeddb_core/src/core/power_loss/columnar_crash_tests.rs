@@ -12,7 +12,9 @@ use std::sync::Arc as StdArc;
 
 const READ: &str = "SELECT id, n, s FROM os";
 
-/// `M` moves the waiting rows into groups; anything else is a statement.
+/// `M` moves the waiting rows into groups, `P` tidies the groups up, `R`
+/// deletes rows in a transaction that is rolled back; anything else is a
+/// statement.
 const STEPS: &[&str] = &[
     "INSERT INTO os (id, n, s) VALUES (100, 1, 'single'), (101, 2, 'rows')",
     "M",
@@ -31,8 +33,20 @@ const STEPS: &[&str] = &[
 ];
 
 async fn step(db: &Arc<Database>, what: &str) -> Result<(), String> {
+    use crate::core::columnar::store;
     if what == "M" {
         analytics::move_waiting(db, "os").await.map(|_| ()).map_err(|e| e.1.clone())
+    } else if what == "P" || what == "R" {
+        let Some(crate::core::database::relation::Relation::Plain(table)) = db.relation("os") else { return Err("no table".to_string()) };
+        if what == "P" {
+            return store::rewrite::pass(&*table, false).await.map(|_| ()).map_err(|e| e.to_string());
+        }
+        let tx = db.transactions.begin();
+        let seen = table.visibility_for(tx);
+        let deleted = Box::pin(store::delete_where(&table, "id % 3 = 1", None, &seen, tx)).await;
+        drop(seen);
+        db.abort_transaction(tx);
+        deleted.map(|_| ()).map_err(|e| e.to_string())
     } else {
         exec(db, what).await.map(|_| ())
     }
@@ -56,6 +70,29 @@ fn strangers(got: &[Vec<Vec<u8>>], before: &[Vec<Vec<u8>>], after: &[Vec<Vec<u8>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_inside_a_column_only_tables_step_keeps_the_step_whole() {
     cut_each("CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT) USING column_only", STEPS).await;
+}
+
+/// Rows deleted from groups that keep their bytes, groups written again
+/// without them, and the manifest made short.
+const MARK_STEPS: &[&str] = &[
+    "DELETE FROM os WHERE id < 3",
+    "R",
+    "P",
+    "INSERT INTO os (id, n, s) SELECT g, g % 7, 'load ' || g FROM generate_series(200, 899) g",
+    "DELETE FROM os WHERE id % 2 = 0",
+    "P",
+    "INSERT INTO os (id, n, s) VALUES (100, 1, 'single'), (101, 2, NULL)",
+    "M",
+    "DELETE FROM os WHERE id = 301",
+    "VACUUM FULL os",
+    "INSERT INTO os (id, n, s) SELECT g, g, 'second load' FROM generate_series(1000, 1399) g",
+    "DELETE FROM os WHERE id >= 1000 AND id < 1010",
+    "R",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_inside_a_delete_from_row_groups_keeps_the_step_whole() {
+    cut_each("CREATE TABLE os (id BIGINT NOT NULL, n BIGINT, s TEXT) USING column_only", MARK_STEPS).await;
 }
 
 /// Deletes and compactions over a row table, cut the same way: what a

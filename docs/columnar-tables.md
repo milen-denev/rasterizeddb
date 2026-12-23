@@ -129,19 +129,33 @@ statement that reads it, `SELECT *` among them, is refused (`0A000`). Name such 
 
 ### Deleting rows and disk space
 
-A `DELETE … WHERE` rewrites every column group that holds a matching row, without that row. A
-delete of a few rows spread over the whole table therefore rewrites the whole table. Two
-transactions that delete from the same groups at once: one fails with `40001` and can be tried
-again. In `REPEATABLE READ`, a `DELETE` can also fail with `40001` when the server moved waiting rows
-into column groups after the transaction began.
+A `DELETE … WHERE` notes which rows of a column group are gone and leaves the group as it is, so
+deleting a few rows spread over a large table writes little. A group that loses all its rows is
+dropped. (Before 1.2.10 every group with a matching row was written again.)
 
-**The disk space comes back later, not when the statement returns.** The new groups are written
-beside the old ones, so the table's file first grows. The old groups are given back in the
-background, once no transaction or query can still read them. In a test, a 12.1 MB table of
-600,000 rows took 18.0 MB right after half its rows were deleted and 6.1 MB one second later. A
-long transaction holds the old groups for as long as it runs. `EXPORT CRDB … DRAIN` frees space
-the same way. The file of a table that still has rows may keep some free room for later loads:
-up to 4 MB or a quarter of its data, whichever is more.
+Transactions that delete different rows do not wait for each other, also in the same group. Two
+that delete the same row do: the second waits for the first, as in a normal table, and then runs its
+statement again in `READ COMMITTED`, or fails with `40001` in `REPEATABLE READ` and `SERIALIZABLE`
+if the first committed. In `REPEATABLE READ`, a `DELETE` can also fail with `40001` when the server
+moved waiting rows into column groups after the transaction began.
+
+**The disk space comes back later, not when the statement returns.** In the background, a group that
+has lost a quarter of its rows is written again without them, and small groups, as many small loads
+leave them, are put together. The new group is written beside the old ones, so the table's file
+first grows. The old groups are given back once no transaction or query can still read them. A long
+transaction holds the old groups for as long as it runs. `EXPORT CRDB … DRAIN` frees space the same
+way. A group that has lost fewer rows keeps their space; `VACUUM FULL` takes them out of every
+group. The file of a table that still has rows may keep some free room for later loads: up to 4 MB
+or a quarter of its data, whichever is more.
+
+`pg_rdb_columnar_columns` counts the NULLs of deleted rows too, until their group is written again.
+
+**Going back to a server before 1.2.10.** Such a server cannot read a table that has deleted rows
+noted in its groups. Before you go back, run `SET CONFIG analytics.delete_marks = off` in the
+`postgres` database and then `VACUUM FULL` of each column-only table rows were deleted from, with no
+transaction open. `VACUUM FULL` says so in a notice when a table is still not readable there. This
+does not work for a table whose files are on a key/value store: export it with
+`EXPORT CRDB` and import it on the older server.
 
 To remove old rows from a large table, partition it by time (below) and let whole partitions be
 dropped, or export them with `EXPORT CRDB … DRAIN` ([crdb-files.md](crdb-files.md)).
@@ -347,7 +361,8 @@ and row by row on the replica.
   is kept too, and the restored table waits for its owner before it settles rows (see
   [settling-tables.md](settling-tables.md)).
 - **`BACKUP DATABASE`, `BACKUP WAL` and `RESTORE DATABASE`** carry both kinds of table, including
-  rows written and deleted between the backup and the `BACKUP WAL`.
+  rows written and deleted between the backup and the `BACKUP WAL`. Column groups that the server
+  puts together after a backup are in the next `BACKUP WAL` again, as new data.
 - **`CREATE BRANCH`** carries both kinds and analytics tables. A branch's diff, merge, reset and
   promote work on them.
 
@@ -367,7 +382,9 @@ None is needed in normal use. The variables are read from the environment at sta
 | `RDB_COLUMNAR_COMPRESS_TEXT=0` | on | New groups do not store long text by a table of its most common byte sequences, and take more space. |
 | `RDB_COLUMNAR_KEY_READS=0` | on | A lookup by a whole key on a columnar table does not go to the index. |
 | `RDB_COLUMNAR_REFREEZE=0` | on | A query that finds rows not yet in the column copy does not start a background refresh of it (a load still does). |
-| `RDB_COLUMNAR_RECLAIM=0` | on | Space freed by a delete is not given back by itself, but at the next load into the table or by the periodic sweep. |
+| `RDB_COLUMNAR_RECLAIM=0` | on | Space freed by a delete is not given back by itself, but at the next load into the table or by the periodic sweep. This also turns off what `RDB_COLUMNAR_MERGE=0` does. |
+| `RDB_COLUMNAR_MERGE=0` | on | Small column groups are not put together, and those that lost many rows are not written again without them. |
+| `RDB_COLUMN_ONLY_DELETE_MARKS=0` | on | A `DELETE … WHERE` writes every group that holds a matching row again, as before 1.2.10. |
 | `RDB_COLUMN_ONLY_FALLBACK_ROWS` | 5,000,000 | The most rows a column-only table may have for a query the columnar engine does not run to be answered from a copy; `0` refuses such queries. |
 | `RDB_COLUMNAR_CRC=always` | first read | A column's checksum is verified at every read, not only the first time the server reads it. |
 
@@ -380,6 +397,8 @@ Some have a setting that works without a restart and is kept over one. A superus
 | `analytics.row_group_rows` | `RDB_COLUMNAR_GROUP_ROWS`, 1,024 to 122,880 |
 | `analytics.key_reads_by_index` | `RDB_COLUMNAR_KEY_READS` |
 | `analytics.compress_text` | `RDB_COLUMNAR_COMPRESS_TEXT` |
+| `analytics.merge_groups` | `RDB_COLUMNAR_MERGE` |
+| `analytics.delete_marks` | `RDB_COLUMN_ONLY_DELETE_MARKS` |
 
 ## Limits
 
